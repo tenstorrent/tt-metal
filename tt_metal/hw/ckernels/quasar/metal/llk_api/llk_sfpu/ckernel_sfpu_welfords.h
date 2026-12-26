@@ -56,28 +56,65 @@ constexpr std::uint32_t WELFORDS_FP32_LO16_MASK = 0xFFFF;  // fp32 bits [15:0]  
 
 enum class WelfordsOutputLayout : std::uint8_t { Row, Face };
 
+constexpr std::uint32_t WELFORDS_UINT16_MAX = 0xFFFF;  // largest sample count one MOD0_USHORT immediate holds
+constexpr std::uint32_t WELFORDS_FP16B_ONE = 0x3F80;   // 1.0f as a MOD0_FLOATB immediate
+
 /**
  * @brief Load 1/(idx+1) into WELFORDS_RECIP_REG.
- * @tparam RECIPROCAL_SIZE: Length of reciprocal_lut; 0 divides on the RISC-V instead.
+ * @tparam RECIPROCAL_SIZE: Length of reciprocal_lut. 0 computes the reciprocal in the vector unit from the
+ *         integer sample count, with no table and no RISC-V floating point.
+ * @note The table-free path uses SFPNONLINEAR's reciprocal as it comes: an approximate reciprocal (about 7
+ *       mantissa bits), with no refinement step. The Wormhole and Blackhole kernels divide exactly here.
+ * @note N == 1 is loaded as the constant 1.0 on the table-free path. The first sample leaves
+ *       M2 = (1 - 1/N) * x^2, so any error in 1/1 would put a bias in the variance that grows with the square
+ *       of the data's mean, not with its spread.
  */
 template <std::size_t RECIPROCAL_SIZE>
 inline void _welfords_load_recip_(
     const std::uint32_t idx, [[maybe_unused]] const std::array<std::uint32_t, RECIPROCAL_SIZE>& reciprocal_lut) {
-    std::uint32_t bits;
     if constexpr (RECIPROCAL_SIZE > 0) {
         LLK_ASSERT(idx < RECIPROCAL_SIZE, "welfords: reciprocal LUT is shorter than the sample index");
-        bits = reciprocal_lut[idx];
+        const std::uint32_t bits = reciprocal_lut[idx];
+        TT_SFPLOADI(
+            WELFORDS_RECIP_REG,
+            sfpi::SFPLOADI_MOD0_UPPER,
+            bits >> WELFORDS_FP32_HI16_SHIFT /* imm16: high half of 1/(idx+1) */);
+        TT_SFPLOADI(
+            WELFORDS_RECIP_REG,
+            sfpi::SFPLOADI_MOD0_LOWER,
+            bits & WELFORDS_FP32_LO16_MASK /* imm16: low half of 1/(idx+1), high half preserved */);
     } else {
-        bits = __builtin_bit_cast(std::uint32_t, 1.0f / static_cast<float>(idx + 1));
+        // N = idx + 1 as an integer, N -> fp32, then the vector unit's reciprocal, all in place.
+        const std::uint32_t n = idx + 1;
+        if (n == 1) {
+            TTI_SFPLOADI(WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ONE /* imm16: 1.0f */);
+            return;
+        }
+        if (n <= WELFORDS_UINT16_MAX) {
+            TT_SFPLOADI(WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_USHORT, n /* imm16: N, zero-extended */);
+        } else {
+            TT_SFPLOADI(
+                WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_UPPER, n >> WELFORDS_FP32_HI16_SHIFT /* imm16: N[31:16] */);
+            TT_SFPLOADI(
+                WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_LOWER, n & WELFORDS_FP32_LO16_MASK /* imm16: N[15:0] */);
+        }
+        TTI_SFPCAST(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPNONLINEAR(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, p_sfpnonlinear::RECIP_MODE);  // 1/N
     }
-    TT_SFPLOADI(
-        WELFORDS_RECIP_REG,
-        sfpi::SFPLOADI_MOD0_UPPER,
-        bits >> WELFORDS_FP32_HI16_SHIFT /* imm16: high half of 1/(idx+1) */);
-    TT_SFPLOADI(
-        WELFORDS_RECIP_REG,
-        sfpi::SFPLOADI_MOD0_LOWER,
-        bits & WELFORDS_FP32_LO16_MASK /* imm16: low half of 1/(idx+1), high half preserved */);
+}
+
+/**
+ * @brief Table-free 1/(idx+1) for a sample count known to fit one immediate: three instructions, no branch.
+ * @note Always inlined: called once per tile row, where a call, its return and the range check of
+ *       @ref _welfords_load_recip_ cost more math-thread cycles than the three instructions themselves.
+ * @note Not for idx == 0: the first sample takes @ref _welfords_load_recip_, which loads an exact 1.0.
+ */
+__attribute__((always_inline)) inline void _welfords_load_recip_narrow_(const std::uint32_t idx) {
+    // TT_SFPLOADI does not mask its immediate: a wider count would spill into the instruction's mode bits.
+    LLK_ASSERT(idx + 1 <= WELFORDS_UINT16_MAX, "welfords: sample count does not fit one SFPLOADI immediate");
+    TT_SFPLOADI(WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_USHORT, idx + 1 /* imm16: N, zero-extended */);
+    TTI_SFPCAST(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    TTI_SFPNONLINEAR(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, p_sfpnonlinear::RECIP_MODE);  // 1/N
 }
 
 /**
@@ -136,13 +173,34 @@ inline void _welfords_load_quad_() {
     TTI_SFPTRANSP;
 }
 
-/** @brief Fold all four rows of quad (I, J); start_idx is the sample index of tile row 0. */
-template <std::size_t RECIPROCAL_SIZE, std::uint32_t I, std::uint32_t J>
+/**
+ * @brief Fold all four rows of quad (I, J); start_idx is the sample index of tile row 0.
+ * @tparam NARROW: table-free only; every sample count of the tile fits one immediate (the caller checked).
+ */
+template <std::size_t RECIPROCAL_SIZE, bool NARROW, std::uint32_t I, std::uint32_t J>
 inline void _calculate_welfords_quad_(
     const std::uint32_t start_idx, const std::array<std::uint32_t, RECIPROCAL_SIZE>& reciprocal_lut) {
     constexpr std::uint32_t QUAD_IDX = (I * FACE_R_DIM) + (J * WELFORDS_QUAD_ROWS);
 
+    static_assert(!NARROW || RECIPROCAL_SIZE == 0, "NARROW is the table-free path: it would ignore a table");
+
     _welfords_load_quad_<I, J>();
+    if constexpr (NARROW) {
+        if constexpr (QUAD_IDX == 0) {
+            // The only row that can be the first sample: the general load makes 1/1 exact.
+            _welfords_load_recip_<RECIPROCAL_SIZE>(start_idx, reciprocal_lut);
+        } else {
+            _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 0);
+        }
+        _welfords_replay_row_<p_sfpu::LREG0 /* INPUT_LREG */>();
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 1);
+        _welfords_replay_row_<p_sfpu::LREG1 /* INPUT_LREG */>();
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 2);
+        _welfords_replay_row_<p_sfpu::LREG2 /* INPUT_LREG */>();
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 3);
+        _welfords_replay_row_<p_sfpu::LREG3 /* INPUT_LREG */>();
+        return;
+    }
     _welfords_load_recip_<RECIPROCAL_SIZE>(start_idx + QUAD_IDX + 0, reciprocal_lut);
     _welfords_replay_row_<p_sfpu::LREG0 /* INPUT_LREG */>();
     _welfords_load_recip_<RECIPROCAL_SIZE>(start_idx + QUAD_IDX + 1, reciprocal_lut);
@@ -194,15 +252,45 @@ inline void _calculate_welfords_quad_rows_(
  * @brief Fold every quad of the tile, top to bottom (Q is the flat quad index).
  * @note Unrolled at compile time because each quad addresses Dest with its own immediate.
  */
-template <std::size_t RECIPROCAL_SIZE, std::uint32_t Q = 0>
+template <std::size_t RECIPROCAL_SIZE, bool NARROW = false, std::uint32_t Q = 0>
 inline void _calculate_welfords_all_quads_(
     const std::uint32_t start_idx, const std::array<std::uint32_t, RECIPROCAL_SIZE>& reciprocal_lut) {
     if constexpr (Q < WELFORDS_QUADS_PER_TILE) {
         _calculate_welfords_quad_<
             RECIPROCAL_SIZE,
+            NARROW,
             Q / WELFORDS_QUADS_PER_FACE_PAIR /* I */,
             Q % WELFORDS_QUADS_PER_FACE_PAIR /* J */>(start_idx, reciprocal_lut);
-        _calculate_welfords_all_quads_<RECIPROCAL_SIZE, Q + 1>(start_idx, reciprocal_lut);
+        _calculate_welfords_all_quads_<RECIPROCAL_SIZE, NARROW, Q + 1>(start_idx, reciprocal_lut);
+    }
+}
+
+/**
+ * @brief Table-free fold of one tile whose sample counts do not all fit one SFPLOADI immediate.
+ * @note A run-time loop, kept out of line: it only runs once a stream passes 65503 samples.
+ */
+__attribute__((noinline)) inline void _calculate_welfords_tile_looped_(const std::uint32_t start_idx) {
+    constexpr std::array<std::uint32_t, 0> no_lut{};
+    std::uint32_t idx = start_idx;
+    for (std::uint32_t pair = 0; pair < WELFORDS_FACE_PAIRS; ++pair) {
+        for (std::uint32_t quad = 0; quad < WELFORDS_QUADS_PER_FACE_PAIR; ++quad) {
+            const std::uint32_t base = (pair * WELFORDS_FACE_PAIR_STRIDE) + (quad * WELFORDS_QUAD_ROWS);
+            // As _welfords_load_quad_, with the quad's Dest address taken at run time.
+            TTI_SFPTRANSP;
+            TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + WELFORDS_LEFT_EVEN);
+            TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + WELFORDS_LEFT_ODD);
+            TT_SFPLOAD(p_sfpu::LREG2, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + WELFORDS_RIGHT_EVEN);
+            TT_SFPLOAD(p_sfpu::LREG3, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + WELFORDS_RIGHT_ODD);
+            TTI_SFPTRANSP;
+            _welfords_load_recip_<0 /* RECIPROCAL_SIZE */>(idx++, no_lut);
+            _welfords_replay_row_<p_sfpu::LREG0 /* INPUT_LREG */>();
+            _welfords_load_recip_<0 /* RECIPROCAL_SIZE */>(idx++, no_lut);
+            _welfords_replay_row_<p_sfpu::LREG1 /* INPUT_LREG */>();
+            _welfords_load_recip_<0 /* RECIPROCAL_SIZE */>(idx++, no_lut);
+            _welfords_replay_row_<p_sfpu::LREG2 /* INPUT_LREG */>();
+            _welfords_load_recip_<0 /* RECIPROCAL_SIZE */>(idx++, no_lut);
+            _welfords_replay_row_<p_sfpu::LREG3 /* INPUT_LREG */>();
+        }
     }
 }
 
@@ -254,7 +342,16 @@ inline void calculate_welfords(
     [[maybe_unused]] const std::uint32_t start_row = 0,
     [[maybe_unused]] const std::uint32_t num_rows = TILE_R_DIM) {
     if constexpr (!PARTIAL_TILE) {
-        _calculate_welfords_all_quads_<RECIPROCAL_SIZE>(start_idx, reciprocal_lut);
+        if constexpr (RECIPROCAL_SIZE == 0) {
+            // One range check per tile instead of one per row: the tile's last sample count is start_idx + 32.
+            if (start_idx <= WELFORDS_UINT16_MAX - TILE_R_DIM) {
+                _calculate_welfords_all_quads_<RECIPROCAL_SIZE, true /* NARROW */>(start_idx, reciprocal_lut);
+            } else {
+                _calculate_welfords_tile_looped_(start_idx);
+            }
+        } else {
+            _calculate_welfords_all_quads_<RECIPROCAL_SIZE>(start_idx, reciprocal_lut);
+        }
     } else {
         if (num_rows == 0) {
             return;

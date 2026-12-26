@@ -3010,6 +3010,8 @@ class WELFORDS(TemplateParameter):
     state_dst: int = 0
     save_after_tiles: int = 0
     tiles_per_block: int = 0
+    # Sample index of the stream's first row: the stream starts as if base_idx samples came before it.
+    base_idx: int = 0
 
     def convert_to_cpp(self) -> str:
         def b(value: bool) -> str:
@@ -3017,6 +3019,7 @@ class WELFORDS(TemplateParameter):
 
         lines: list[str] = [
             f"constexpr std::size_t WELFORDS_RECIP_SIZE = {self.reciprocal_size};",
+            f"constexpr std::uint32_t WELFORDS_BASE_IDX = {self.base_idx};",
             f"constexpr bool WELFORDS_PARTIAL_LAST_TILE = {b(self.partial_last_tile)};",
             f"constexpr std::uint32_t WELFORDS_START_ROW = {self.welfords_start_row};",
             f"constexpr std::uint32_t WELFORDS_NUM_ROWS = {self.welfords_num_rows};",
@@ -3030,6 +3033,24 @@ class WELFORDS(TemplateParameter):
             f"constexpr std::uint32_t WELFORDS_STATE_DST = {self.state_dst};",
             f"constexpr std::uint32_t WELFORDS_SAVE_AFTER_TILES = {self.save_after_tiles};",
             f"constexpr std::uint32_t WELFORDS_TILES_PER_BLOCK = {self.tiles_per_block};",
+        ]
+        return "\n".join(lines)
+
+
+@dataclass
+class WELFORDS_EXCHANGE(TemplateParameter):
+    """Compile-time settings of sfpu_welfords_exchange_quasar_test.cpp: units combined, rsqrt path, epsilon."""
+
+    units: int = 4
+    accurate_rsqrt: bool = True
+    exchange_eps: float = 1e-5
+
+    def convert_to_cpp(self) -> str:
+        eps_bits = struct.unpack("<I", struct.pack("<f", self.exchange_eps))[0]
+        lines: list[str] = [
+            f"constexpr std::uint32_t WELFORDS_EXCHANGE_UNITS = {self.units};",
+            f"constexpr bool WELFORDS_EXCHANGE_ACCURATE_RSQRT = {str(self.accurate_rsqrt).lower()};",
+            f"constexpr std::uint32_t WELFORDS_EXCHANGE_EPS_BITS = {eps_bits:#010x};",
         ]
         return "\n".join(lines)
 
