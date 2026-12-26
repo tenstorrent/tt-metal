@@ -70,6 +70,18 @@ def down_plan(P, kb, kin=12):
     return out, kin // kb
 
 
+def bias_image(P1, layer, w):
+    """[4, 10, PAGE]: per grid row of the plan P1 (Mlp.NAMES) the biases of its router columns, one fp32 tile each"""
+    b = w(f"model.layers.{layer}.mlp.gate.e_score_correction_bias").reshape(-1)
+    im = np.zeros((4, 10, PAGE), np.uint8)
+    for y in range(10):
+        for r, hf in enumerate(hf for s, hf in P1[y][1] if s == "router"):
+            for c in range(4):
+                v = b[128 * c + hf : 128 * c + hf + 32]
+                im[c, y, r * 4096 : r * 4096 + 4096] = tiles32(np.repeat(v[None], 32, 0).astype(np.float32)).reshape(-1).view(np.uint8)
+    return im
+
+
 class Matmul:
     """tables and shape of one 2D matmul; offsets are relative to its base (an L1 offset)"""
 
@@ -473,6 +485,8 @@ class AttnIn:
 class Mlp:
     """the MLP half of the layers with experts, for one chunk size. m1.home: matmul 1's inputs, out: the output in bf16"""
 
+    NAMES = ["router", "pre", "shared_gu"]
+
     def __init__(self, f, layer0, offs):
         self.f, T, R = f, f.T, f.R
         p = S.per(R)
@@ -484,7 +498,7 @@ class Mlp:
         self.workers = [c for c in GRID if c not in self.readers]
         self.send = send_nocs(self.readers, self.workers)
         # step numbers of the regions: 1 matmul 1, 2 glue 1, 3 shuffle 1, 4 glue 2, 5 experts, 6 glue 3, 7 shuffle 2, 8 glue 4 to matmul 3, 9 glue 5
-        self.P1, s1 = plan(layer0, ["router", "pre", "shared_gu"], 6, offs)
+        self.P1, s1 = plan(layer0, self.NAMES, 6, offs)
         self.P2, s2 = plan(layer0, ["post"], 6, offs)
         self.P3, s3 = down_plan(self.P2, 6)
         h, o, c = Matmul.sizes(R, self.P1, s1, 6)
@@ -596,17 +610,6 @@ class Mlp:
         self.end = f.region("out", self.out, o2 // 2, 9, 10)
         self.glue5 = f.glue({i: [(0, self.m2.rows[x] * self.m2.cols, out2, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m2.rows[x]})
         self.out_at = S.mm_out(R, self.P2, self.m2.cols, "post", self.out)
-
-    def bias_image(self, layer, w):
-        """[4, 10, PAGE]: per grid row the biases of its router columns, one fp32 tile each"""
-        b = w(f"model.layers.{layer}.mlp.gate.e_score_correction_bias").reshape(-1)
-        im = np.zeros((4, 10, PAGE), np.uint8)
-        for y in range(10):
-            for r, hf in enumerate(hf for s, hf in self.P1[y][1] if s == "router"):
-                for c in range(4):
-                    v = b[128 * c + hf : 128 * c + hf + 32]
-                    im[c, y, r * 4096 : r * 4096 + 4096] = tiles32(np.repeat(v[None], 32, 0).astype(np.float32)).reshape(-1).view(np.uint8)
-        return im
 
     def images(self, bias):
         """what the shuffle before matmul 1 has to load; bias: DRAM tensor of bias_image"""

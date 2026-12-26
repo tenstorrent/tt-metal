@@ -16,7 +16,17 @@ from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 
 D.noc = F.noc = common.noc
-F.dram = lambda m, a, page: MagicMock(shape=np.shape(a))
+USED = {}  # bytes per chip in DRAM, by the line that asks for it
+
+
+def count(m, a, page):
+    at = [x for x in traceback.extract_stack() if x.filename.endswith(("frame.py", "chain.py"))]
+    k = f"{at[-1].filename.split('/')[-1]}:{at[-1].name}" + ("" if at[-1].name not in ("table", "image") else f" <- {at[-2].name}")
+    USED[k] = USED.get(k, 0) + np.asarray(a).nbytes // 4
+    return MagicMock(shape=np.shape(a))
+
+
+F.dram = count
 
 
 def stage(name, make, parked=False):
@@ -67,9 +77,14 @@ for T in [int(a) for a in sys.argv[1:]] or [128, 512]:
     a = Stub(T // 32)
     print(f"RES T {T}: attention's block ends at {a.end >> 10} KB, output at {a.home >> 10} KB")
     try:
-        c = C.Chain(MagicMock(), Checkpoint(), W, T, MagicMock(), 0x15A000, dict(swa=a, dsa=a))
+        USED.clear()
+        fixed = C.Fixed(MagicMock(), Checkpoint(), W, stop=41)
+        print(f"RES   shared by all chunk sizes: {sum(USED.values()) / 1e6:.0f} MB")
+        USED.clear()
+        c = C.Chain(MagicMock(), fixed, W, T, MagicMock(), 0x15A000, dict(swa=a, dsa=a))
         n = [sum(1 for l, *_ in c.progs if l == k) for k in (0, 1, 2)]
         print(f"RES T {T} chain: fits; {len(c.progs)} programs, layers 0, 1, 2 have {n}")
+        print(f"RES   DRAM per chip {sum(USED.values()) / 1e6:.0f} MB:", ", ".join(f"{k} {v / 1e6:.1f}" for k, v in sorted(USED.items(), key=lambda a: -a[1])[:9]))
         print("RES   layer 2:", ", ".join(p[1] for p in c.progs if p[0] == 2))
     except AssertionError as e:
         where = [(x.filename.split("/")[-1], x.lineno) for x in traceback.extract_tb(e.__traceback__)]

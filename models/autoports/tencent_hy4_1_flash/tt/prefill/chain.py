@@ -10,21 +10,36 @@ from ..decode.program import Hc
 from ..weights import layout as L
 from . import frame as F
 from .device import dram
+from .plan import plan
+
+
+class Fixed:
+    """what the chains of all chunk sizes share in DRAM: boundary constants, router biases, second copies of the down projections,
+    constants of the engram layers"""
+
+    def __init__(self, m, ck, W, layers=range(42), stop=None):
+        self.w = lambda n: ck.raw(n).float().numpy()
+        self.layers, self.stop, self.eng = list(layers), stop, [l for l in L.ENGRAM if l in layers]
+        self.consts = F.constants(Hc(ck), m)
+        self.down = {l: dram(m, F.shared_down(l) if l else F.dense_down(), F.PAGE) for l in self.layers if l != stop}
+        moe = [l for l in self.layers if l]
+        P1 = plan(moe[0], F.Mlp.NAMES, 6, W.off[moe[0]])[0] if moe else None
+        self.bias = {l: dram(m, F.bias_image(P1, l, self.w), F.PAGE) for l in moe if l != stop}
+        self.econ = dram(m, np.repeat(F.engram_constants(self.w, self.eng)[None], 4, 0), F.PAGE) if self.eng else None
 
 
 class Chain:
     """one chunk size. attention: {"swa": a, "dsa": a}, a.names: segments of the first matmul, a.control(plan): its control block,
     a.home: where it leaves gate x values (offset in the block), a.end: end of its place, a.programs(layer) -> [(name, program, tensors)]"""
 
-    def __init__(self, m, ck, W, T, l1, size, attention, layers=range(42), stop=None):
-        """l1: the shared block, `size` bytes per core. stop: the layer whose attention only leaves state behind"""
-        self.m, self.W, self.T, self.att, self.layers, self.stop = m, W, T, attention, list(layers), stop
-        self.w = lambda n: ck.raw(n).float().numpy()
+    def __init__(self, m, fixed, W, T, l1, size, attention):
+        """l1: the shared block, `size` bytes per core. fixed.stop: the layer whose attention only leaves state behind"""
+        self.m, self.W, self.T, self.att, self.layers, self.stop = m, W, T, attention, fixed.layers, fixed.stop
+        self.consts, self.down, self.bias, self.econ = fixed.consts, fixed.down, fixed.bias, fixed.econ
         t0 = time.time()
         frame = lambda parked=False: F.Frame(m, T, size=size, l1=l1, parked=parked)
         kind = lambda l: "dsa" if l in L.DSA else "swa"
         first = {k: next(l for l in self.layers if kind(l) == k) for k in {kind(l) for l in self.layers}}
-        self.consts = F.constants(Hc(ck), m)
         self.A, self.O, self.after_att, self.after_mlp, self.before, self.mlp, self.dense = {}, {}, {}, {}, {}, None, None
         if any(self.layers):
             l = next(l for l in self.layers if l)
@@ -63,12 +78,8 @@ class Chain:
         self.start = F.Start(f, self.start_edge, W.embedding(), 1)
         self.park = F.Park(f) if frame(True).parked else None
         self.oimg = {k: f.image(o.m.image) for k, o in self.O.items()}
-        moe = [l for l in self.layers if l and l != stop]
-        self.bias = {l: dram(m, self.mlp.bias_image(l, self.w), F.PAGE) for l in moe}
-        self.down = {l: dram(m, F.shared_down(l) if l else F.dense_down(), F.PAGE) for l in self.layers if l != stop}
-        el = [l for l in L.ENGRAM if l in self.layers]
+        el = fixed.eng
         self.vec = {l: dram(m, np.zeros((4, -(-T * 384 * 2 // F.PAGE) + -(-T // 512), F.PAGE), np.uint8), F.PAGE) for l in el}
-        self.econ = dram(m, np.repeat(F.engram_constants(self.w, el)[None], 4, 0), F.PAGE) if el else None
         self.page = dram(m, np.zeros((4, F.PAGE), np.uint8), F.PAGE)  # start, end, slot
         self.progs, self.tid = self._list(kind, el), None
         print(f"prefill chain T {T}: {len(self.progs)} programs for {len(self.layers)} layers described in {time.time() - t0:.1f} s", flush=True)
