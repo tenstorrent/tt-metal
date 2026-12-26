@@ -48,7 +48,7 @@ worker_l1=$("$root/python_env/bin/python" -c "import ttnn; print(ttnn.device.get
 [[ $worker_l1 =~ ^[0-9]+$ ]]
 server=(vllm.entrypoints.openai.api_server)
 if [[ $1 == --prefix && ${CASCADE_CACHE_CHAT_TOKENS:-1} == 1 ]]; then
-    server=(models.autoports.nemotron_cascade.serving.cached_server --tokenizer-mode cascade)
+    server=(models.autoports.nemotron_cascade.serving.cached_server --tokenizer-mode cascade_chat)
 fi
 # Give EngineCore time to release TT traces and close the fabric before worker exit.
 exec "$root/python_env/bin/python" -m "${server[@]}" \

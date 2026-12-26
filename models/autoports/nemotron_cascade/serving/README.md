@@ -625,7 +625,7 @@ and the combined sample. Preserve the accepted output for future pairs.
 ## Repeated chat tokenization
 
 The default `serve.sh --prefix` uses the registered Cascade tokenizer
-with the original vLLM HF renderer. Set `CASCADE_CACHE_CHAT_TOKENS=0`
+with a subclass of the pinned HF renderer. Set `CASCADE_CACHE_CHAT_TOKENS=0`
 to disable the in-process chat cache. Diagnostic launches use the
 original tokenizer. Each chat is rendered in full. The cache compares
 the complete UTF-8 text of an earlier request with the new prefix.
@@ -830,3 +830,29 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   All host descriptor and layout checks passed for the sweep,
   including 22 program descriptors across four ranks with the
   reserved fused Mamba metadata.
+
+### Online chat renderer
+
+* 05:57:39–06:07:02. Estimate 0.18 h, actual 0.156 h. The direct
+  `cascade` tokenizer tests above exercise apply_chat_template with
+  tokenization requested. The online server renders plain text first,
+  so 8f65d41d387 did not activate the optimization in a real chat
+  request. Its async renderer reached zero hits in 83 turns.
+* The new `cascade_chat` mode keeps the upstream parser, template and
+  postprocessing. It uses cached IDs only at the later tokenization
+  step for ordinary untruncated chat. All requests using offsets,
+  special tokens, altered templates or truncation retain HF processing.
+  The online history belongs to the renderer's tokenizer, independent
+  of which backend worker performed rendering. The separate direct
+  mode still uses the original HF renderer. Explicitly requesting
+  direct tokenization can populate the workers' own bounded histories.
+* On the pinned CPU OnlineRenderer the same 83 SWE2 turns required
+  2.987 s on 8f65, 0.667 s with the new adapter. The second identical
+  56.5k chat took 110.26 vs 3.54 ms. A direct cache hit suggested a
+  100 ms opportunity. All 2,224,292 IDs matched the captured uncached
+  server. The integrated async test repeated the exact result in
+  0.568 s including request validation and serialization. Run
+  `python -m models.autoports.nemotron_cascade.serving.check_tokenizer`
+  with a recorded SWE2 reply log to repeat. Controls include salted
+  simultaneous clients, raw text with identical markers, template
+  overrides, offsets and truncation. These are CPU measurements.

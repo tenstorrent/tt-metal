@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only exact controls for the rendered-chat tokenizer cache."""
 
+import asyncio
 import inspect
 import json
 import os
@@ -232,6 +233,7 @@ def main():
     from vllm.tokenizers.registry import get_tokenizer
 
     from . import cached_server
+    from .check_online import check_online
 
     registry = cached_server.RENDERER_REGISTRY
     assert registry.load_renderer_cls("cascade") is registry.load_renderer_cls("hf")
@@ -244,6 +246,7 @@ def main():
     check_renderer(reference, cached, checkpoint)
     if len(sys.argv) > 1:
         swe(reference, cached, Path(sys.argv[1]))
+    asyncio.run(check_online(checkpoint, Path(sys.argv[1]) if len(sys.argv) > 1 else None))
 
 
 if __name__ == "__main__":

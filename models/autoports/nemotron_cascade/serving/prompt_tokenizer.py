@@ -27,6 +27,20 @@ ALLOWED = {
 }
 
 
+def cacheable(kwargs, template, *, tokenized):
+    return not (
+        kwargs.keys() - ALLOWED
+        or kwargs.get("tokenize") is not tokenized
+        or kwargs.get("return_dict") is not False
+        or kwargs.get("add_generation_prompt") is not True
+        or kwargs.get("continue_final_message")
+        or kwargs.get("documents") is not None
+        or kwargs.get("enable_thinking", True) is not True
+        or kwargs.get("truncate_history_thinking", False) is not False
+        or kwargs.get("chat_template") not in (None, template)
+    )
+
+
 def settings(tokenizer):
     # Capture mutable tokenization options, including the exact added-token
     # rules that fence a cached prefix from any BPE merge in the suffix.
@@ -105,22 +119,13 @@ def with_template_cache(tokenizer, capacity=16):
 
         @wraps(type(tokenizer).apply_chat_template)
         def apply_chat_template(self, conversation, *args, **kwargs):
-            nonlocal hits, reused_ids
             plain = super().apply_chat_template
             if (
                 args
                 or not isinstance(conversation, list)
                 or not conversation
                 or not isinstance(conversation[0], dict)
-                or kwargs.keys() - ALLOWED
-                or kwargs.get("tokenize") is not True
-                or kwargs.get("return_dict") is not False
-                or kwargs.get("add_generation_prompt") is not True
-                or kwargs.get("continue_final_message")
-                or kwargs.get("documents") is not None
-                or kwargs.get("enable_thinking", True) is not True
-                or kwargs.get("truncate_history_thinking", False) is not False
-                or kwargs.get("chat_template") not in (None, template)
+                or not cacheable(kwargs, template, tokenized=True)
                 or not unchanged(self)
             ):
                 return plain(conversation, *args, **kwargs)
@@ -129,11 +134,16 @@ def with_template_cache(tokenizer, capacity=16):
             # variables or user-supplied IDs are inferred from cache state.
             render = {k: v for k, v in kwargs.items() if k not in ("tokenize", "return_dict")}
             text = plain(conversation, tokenize=False, **render)
-            if not isinstance(text, str) or not text.endswith(MARKER):
-                return plain(conversation, **kwargs)
+            ids = self.cascade_rendered_ids(text)
+            return ids if ids is not None else plain(conversation, **kwargs)
+
+        def cascade_rendered_ids(self, text):
+            nonlocal hits, reused_ids
+            if not isinstance(text, str) or not text.endswith(MARKER) or not unchanged(self):
+                return None
             data = text.encode("utf-8")
             if len(data) > MAX_BYTES:
-                return self.encode(text, add_special_tokens=False)
+                return None
 
             with lock:
                 now = monotonic()
@@ -160,12 +170,12 @@ def with_template_cache(tokenizer, capacity=16):
                 suffix = data[len(match) - len(MARKER) :].decode("utf-8")
                 tail = self.encode(suffix, add_special_tokens=False)
                 if not tail or tail[0] != 12:
-                    return plain(conversation, **kwargs)
+                    return None
                 ids = saved.tolist()
                 ids.extend(tail)
 
             if not unchanged(self) or not ids or ids[-1] != 12:
-                return plain(conversation, **kwargs)
+                return None
             with lock:
                 if match is not None:
                     hits += 1
