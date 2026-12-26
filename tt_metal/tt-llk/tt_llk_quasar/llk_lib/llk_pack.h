@@ -31,18 +31,49 @@ constexpr std::uint32_t PACK_MOP_OUTER_LOOP_LO_SHIFT = 9;
  * @param num_tiles: Number of tiles to pack at a time.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
-inline void _llk_pack_mop_config_(const std::uint8_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
+inline void _llk_pack_mop_config_(
+    const std::uint8_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape, const bool clr_dvalid = false)
 {
+    const std::uint32_t num_faces      = static_cast<std::uint32_t>(tensor_shape.total_num_faces());
+    const bool is_full_tile            = (num_faces == NUM_FACES);
     const std::uint32_t MOP_OUTER_LOOP = num_tiles;
-    const std::uint32_t MOP_INNER_LOOP =
-        (static_cast<std::uint32_t>(tensor_shape.total_num_faces()) == NUM_FACES) ? 1 : static_cast<std::uint32_t>(tensor_shape.total_num_faces());
+    const std::uint32_t MOP_INNER_LOOP = is_full_tile ? 1u : num_faces;
+    const std::uint32_t src_tile_idx_inc = is_full_tile ? 1u : tiny_face_stride(tensor_shape);
 
-    // RT: Use defines to remove these constexpr, and replace with a single TT_OP_PACR_FACE_INC
-    std::uint32_t pack_instrn;
-    pack_instrn = TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/);
+    if (src_tile_idx_inc == 1u)
+    {
+        const std::uint32_t pack_instrn =
+            TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/);
+        ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn);
+        if (clr_dvalid)
+        {
+            temp.set_last_outer_loop_instr(
+                TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*ClrDatValid*/));
+        }
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
 
-    const std::uint32_t src_tile_idx_inc  = tensor_shape.total_num_faces() < NUM_FACES ? tiny_face_stride(tensor_shape) : 1;
+    const std::uint32_t pack_instrn = TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/);
     const std::uint32_t incr_to_next_face = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, src_tile_idx_inc);
+
+    if (clr_dvalid)
+    {
+        const std::uint32_t total_faces = MOP_OUTER_LOOP * MOP_INNER_LOOP;
+        const std::uint32_t pack_last   = TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*ClrDatValid*/);
+        if (total_faces == 1u)
+        {
+            ckernel_template temp(1u, 1u, pack_last);
+            temp.program_bank0_sw_cntl(instrn_buffer);
+        }
+        else
+        {
+            ckernel_template temp(1u, total_faces - 1u, pack_instrn, incr_to_next_face);
+            temp.set_end_op(pack_last);
+            temp.program_bank0_sw_cntl(instrn_buffer);
+        }
+        return;
+    }
 
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn, incr_to_next_face);
     temp.program_bank0_sw_cntl(instrn_buffer);
@@ -59,14 +90,14 @@ inline void _llk_pack_mop_config_(const std::uint8_t buf_desc_id, const std::uin
  * @param num_tiles: Number of tiles to pack at a time.
  * @note @ref _llk_pack_ is the matching execute call on this thread.
  */
-inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = NUM_TILES)
+inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = NUM_TILES, const bool clr_dvalid = false)
 {
     // Clear all sub-counters (TILE, FACE, ROW) to wipe residual state a prior op
     // (e.g. strided pack_untilize) may have left behind.
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
 
-    _llk_pack_mop_config_(buf_desc_id, num_tiles, tensor_shape);
+    _llk_pack_mop_config_(buf_desc_id, num_tiles, tensor_shape, clr_dvalid);
 }
 
 /**

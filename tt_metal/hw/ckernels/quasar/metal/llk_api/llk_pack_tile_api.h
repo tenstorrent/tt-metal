@@ -24,12 +24,12 @@
  * Programs the Pack0 BFD table entry from the output DFB's
  * info (shape, L1 base, formats); the DFB id never doubles as the BFD id.
  */
-inline void llk_pack_init(const std::uint32_t pack_output) {
+inline void llk_pack_init(const std::uint32_t pack_output, const bool clr_dvalid = false) {
     const std::uint8_t output_id = static_cast<std::uint8_t>(get_output_id(pack_output));
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
 
     llk_pack_program_bfd(output_id);
-    _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
+    _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, tensor_shape, ckernel::trisc::NUM_TILES, clr_dvalid);
     // DEST bank tracking is deliberately not touched here: this per-op init may run inside a tile loop (pack_init,
     // binary_op_init_common etc). The once-per-program bank-0 reset lives in llk_pack_dest_init.
 }
