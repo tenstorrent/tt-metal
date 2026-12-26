@@ -517,7 +517,13 @@ def run(
         if down is not None:
             defines.append(("MIXED_HEAD", "1"))
     if metadata is not None and (prompt_groups or mode == "LM_HEAD"):
-        assert x.shape[-2] == 128
+        if x.shape[-2] != 128:
+            assert os.getenv("CASCADE_LONG_TAILS", "0") == "1"
+            assert batch == 32 and mode in ("LM_HEAD", "MOE") and x.shape[-2] in (256, 512, 1024)
+            assert metadata.dtype in (ttnn.int32, ttnn.uint32) and metadata.shape[-1] == 32
+        if long_prompt:
+            # Only the parallel histogram bounds its work by metadata[2].
+            assert parallel_bucket
         defines.append(("PARTIAL_PAGE", "1"))
     if packed_head_clients:
         assert mode == "LM_HEAD" and packed_head_clients in (2, 4, 8)
