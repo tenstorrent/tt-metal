@@ -49,6 +49,16 @@ inline void cascade_add_three_squares() {
 }
 #endif
 
+#if MAMBA_PROBE & (1 << 23)
+// Preserve independent product rounding without staging intermediate
+// products in Dst. A plain sum lets the SFPI compiler contract a
+// preceding multiply. Pin the second operation to 1*a+b instead.
+inline sfpi::vFloat cascade_add_products(sfpi::vFloat a, sfpi::vFloat b) {
+    const sfpi::vFloat one = 1.0f;
+    return __builtin_rvtt_sfpmad(a.get(), one.get(), b.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+}
+#endif
+
 // Tiles 0..3 hold S, x, B and C. Keep the rounded products
 // separate from the sum to preserve the same FP32 rounding points.
 template <int iterations>
@@ -61,8 +71,15 @@ inline void cascade_state_terms(uint32_t dt, uint32_t decay) {
         const sfpi::vFloat x = sfpi::dst_reg[32];
         const sfpi::vFloat b = sfpi::dst_reg[64];
         const sfpi::vFloat dx = x * step;
+#if MAMBA_PROBE & (1 << 23)
+        const sfpi::vFloat c = sfpi::dst_reg[96];
+        const sfpi::vFloat next = cascade_add_products(old * keep, dx * b);
+        sfpi::dst_reg[0] = next;
+        sfpi::dst_reg[96] = next * c;
+#else
         sfpi::dst_reg[0] = old * keep;
         sfpi::dst_reg[64] = dx * b;
+#endif
         sfpi::dst_reg++;
     }
 }
@@ -93,6 +110,11 @@ inline void cascade_accumulate_state(uint32_t decay) {
         const sfpi::vFloat dx = sfpi::dst_reg[160];
         const sfpi::vFloat b = sfpi::dst_reg[192];
         const sfpi::vFloat c = sfpi::dst_reg[224];
+#if MAMBA_PROBE & (1 << 23)
+        const sfpi::vFloat next = cascade_add_products(old * keep, dx * b);
+        sfpi::dst_reg[offset] = next;
+        const sfpi::vFloat term = next * c;
+#else
         sfpi::dst_reg[offset] = old * keep;
         sfpi::dst_reg[192] = dx * b;
         const sfpi::vFloat retained = sfpi::dst_reg[offset];
@@ -101,11 +123,16 @@ inline void cascade_accumulate_state(uint32_t decay) {
         sfpi::dst_reg[offset] = next;
         sfpi::dst_reg[224] = next * c;
         const sfpi::vFloat term = sfpi::dst_reg[224];
+#endif
         if constexpr (tile == 1) {
             sfpi::dst_reg[0] = term;
         } else {
             const sfpi::vFloat sum = sfpi::dst_reg[0];
+#if MAMBA_PROBE & (1 << 23)
+            sfpi::dst_reg[0] = cascade_add_products(sum, term);
+#else
             sfpi::dst_reg[0] = sum + term;
+#endif
         }
         sfpi::dst_reg++;
     }
@@ -299,7 +326,9 @@ inline void step(uint32_t core, uint32_t user) {
         unary_bcast_uninit<BroadcastType::ROW>(18);
         binop_with_scalar_tile_init();
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_state_terms, (8), 0, VectorMode::RC, dt, decay));
+#if !(MAMBA_PROBE & (1 << 23))
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_state_output, (8), 0, VectorMode::RC));
+#endif
 #else
         copy_from(18, 0, 1);
         unary_bcast_init<BroadcastType::ROW>(18);

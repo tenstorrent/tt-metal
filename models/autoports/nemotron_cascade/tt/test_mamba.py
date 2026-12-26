@@ -179,7 +179,7 @@ def exercise(
         if live_state:
             for begin in (0, 32, 64):
                 lanes = ts[:, begin : begin + 32]
-                if not (probe >> 20):
+                if not ((probe >> 20) & 7):
                     for j in range(6 if begin == 0 else 5):
                         prev = 11 if j == 0 else 19 + j
                         d = (lanes[:, :, 20 + j] - lanes[:, :, prev]) % 2**32
@@ -257,6 +257,9 @@ def main():
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument(
+        "--register-sweep", action="store_true", help="Test state arithmetic without temporary Dst products."
+    )
     parser.add_argument("--bank-sweep", action="store_true", help="Compare B16 state DRAM order and reader writeback.")
     parser.add_argument(
         "--partition-sweep", action="store_true", help="Compare assignment of live B16 rows to 96 recurrent workers."
@@ -311,6 +314,28 @@ def main():
         or args.probe != [None]
     ):
         parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
+    if args.register_sweep:
+        if (
+            args.batch not in (1, 16)
+            or args.probe != [None]
+            or args.bucket_sweep
+            or args.partition_sweep
+            or args.bank_sweep
+            or args.carry_sweep
+            or args.face_gather_sweep
+            or args.overlap_sweep
+            or not args.against
+            or args.dump
+            or args.also_stagger
+            or not args.benchmark
+            or (args.batch == 16 and (not args.solo or not args.stagger))
+            or (args.batch == 1 and args.stagger)
+        ):
+            parser.error(
+                "Register sweep requires --benchmark --against and either --batch 1 or --batch 16 --solo --stagger"
+            )
+        schedules = (1033, 1288) if args.batch == 1 else (496, 496 | (4 << 16), 496 | (7 << 16))
+        args.probe = [mode | carry for mode in schedules for carry in (0, 1 << 23)]
     if args.partition_sweep or args.bank_sweep:
         if (
             args.probe != [None]
@@ -407,7 +432,7 @@ def main():
                     args.against,
                     args.solo,
                     probe,
-                    live_state=args.partition_sweep or args.bank_sweep,
+                    live_state=args.partition_sweep or args.bank_sweep or (args.register_sweep and args.batch == 16),
                 )
                 if args.also_stagger and (probe is None or (probe & 7) in (0, 1)):
                     exercise(

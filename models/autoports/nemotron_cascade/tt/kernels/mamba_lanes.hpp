@@ -77,8 +77,8 @@ static_assert(counted_tokens % 32 == 0);
 // six-user stripe may rotate, but the physical state indices do not.
 inline uint32_t mamba_first_user(uint32_t core) {
     const uint32_t stripe = core / 32;
-#if BATCH_SIZE == 16 && (MAMBA_PROBE >> 20)
-    constexpr uint32_t schedule = MAMBA_PROBE >> 20;
+#if BATCH_SIZE == 16 && ((MAMBA_PROBE >> 20) & 7)
+    constexpr uint32_t schedule = (MAMBA_PROBE >> 20) & 7;
     const uint32_t lane = core % 32;
     if constexpr (schedule == 1 || schedule == 2) {
         return (stripe + schedule) % 3;
