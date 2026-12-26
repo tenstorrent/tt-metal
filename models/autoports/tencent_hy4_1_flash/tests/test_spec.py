@@ -4,6 +4,7 @@
   python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N] [at=p,q]     several texts; layers: the N worst positions, or these, layer by layer
   python tests/test_spec.py 0-41 long32k far=32512 ram [stages]     pass times at this position, and KL there
   python tests/test_spec.py 0-41 own_quantum,mixed4k groups ram     from 2048 on: groups that the pass and the one-user program choose, and their logits' error
+  python tests/test_spec.py 0-41 mixed4k parts ram                  every item of the one-user step and of passes of 1, 2 and 4 rows, us, at 80 and 2520
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
   python tests/test_spec.py 0-41 own ram      the served model's own four texts to their end, 4 and 5 rows a pass as served, against the serving bounds. The KL by
                                               position goes to <work>/spec/own_pass.npz; tests/spec_pair.py pairs it with the one-user program's (no boards)
@@ -81,6 +82,10 @@ def main(layers, texts, a):
             return
         if "own" in a:
             own_texts(v)
+            one.close()
+            return
+        if "parts" in a:
+            parts(one, v, texts[0])
             one.close()
             return
         if "groups" in a:
@@ -381,6 +386,60 @@ def own_texts(v):
     d, e = 100 * (b.mean() - a.mean()), 196 * np.sqrt(a.var() / len(a) + b.var() / len(b))
     print(f"RES own_* together, KL below 2048 {kl[pos < 2048].mean():.4f}, from 2048 on {kl[pos >= 2048].mean():.4f}")
     check("own_* together: top-1 from 2048 on at most 1 point worse than below", d >= -1, f"{100 * a.mean():.2f} of {len(a)}, {100 * b.mean():.2f} of {len(b)}; difference {d:+.2f} points, 95% interval {d - e:+.2f} to {d + e:+.2f}")
+
+
+def parts(one, v, name):
+    """us of every item, from its input at the first W core to the next one's, one-user step and passes of 1, 2, 4 rows after the same tokens; and ms of the
+    whole step going on by itself (trace), so that what lies outside the items (start, engram's rows, head, token) is the difference"""
+    m, tok, at, own = v.m, np.r_[120002, 120002, np.asarray(Golden(name).tokens)].astype(int), 0, 0
+    for pos in (80, 2520):
+        while own < pos:
+            one.force(tok[own : own + 3], own, 1)
+            one.step()
+            own += 1
+            if one.trace is None:
+                ttnn.synchronize_device(m)
+                one.capture()
+        while at < pos:
+            n = min(8, pos - at)
+            v.block(tok[at : at + n + 2], at, 0)
+            v.step()
+            at += n
+            if v.trace is None:
+                ttnn.synchronize_device(m)
+                v.capture()
+        ttnn.synchronize_device(m)
+        for rows in (0, 1, 2, 4):  # 0: the one-user step
+            p, d, A = (one, one.d, M) if rows == 0 else (v, v.d, SM)
+            it = d.items if rows == 0 else d.items[: d.nv]
+            put = (lambda: one.force(tok[pos : pos + 3], pos, 1)) if rows == 0 else (lambda: v.block(tok[pos : pos + rows + 2], pos, 0))
+            took, n = np.zeros(len(it) - 1), 4
+            while True:
+                n = min(n, len(it))
+                v.d.arena.now = None  # all counts from zero
+                put()
+                d.run(n)
+                (one if rows == 0 else v.one).feed += n == len(it)  # with the head the host has got a token, and served the number after it
+                ttnn.synchronize_device(m)
+                mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
+                t = [int(min((mem[d.ix[x], (A.STAMPS + 512 + (i % 4) * 64) // 4].astype(np.int64) for x in d.r.W), key=int)) for i in range(n - 4, n)]
+                took[n - 4 : n - 1] = [((y - x) % 2**32) / 1350 for x, y in zip(t, t[1:])]
+                if n == len(it):
+                    break
+                n += 3
+            v.d.arena.now = None
+            put()
+            p.step()
+            ttnn.synchronize_device(m)
+            t0 = time.perf_counter()
+            for _ in range(40):
+                p.step()
+            ttnn.synchronize_device(m)
+            ms = (time.perf_counter() - t0) / 40 * 1e3
+            kinds = {n: [took[i] for i in range(len(took)) if it[i][0] == k] for n, k in (("window", SWA), ("sparse", DSA), ("experts", MOE), ("dense", DENSE), ("engram", ENG))}
+            other = [it[i][0] for i in range(len(took)) if it[i][0] not in (SWA, DSA, MOE, DENSE, ENG)]
+            print(f"RES at {pos}, {'one-user step' if rows == 0 else f'pass, {rows} rows'}: {ms:.3f} ms; items {took.sum() / 1e3:.3f} ms, outside them {ms - took.sum() / 1e3:.3f}; "
+                  + ", ".join(f"{k} {len(x)} x {np.mean(x):.1f} us (median {np.median(x):.1f}) = {np.sum(x) / 1e3:.3f} ms" for k, x in kinds.items() if x) + (f", other kinds {other}" if other else ""), flush=True)
 
 
 def groups(one, v, name, slot):
