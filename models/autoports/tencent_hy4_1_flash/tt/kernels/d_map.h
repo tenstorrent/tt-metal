@@ -24,7 +24,7 @@ constexpr uint32_t C_SUM = 0x00, C_HOME = 0x10, C_W = 0x20, C_QI = 0x30, C_QV = 
 // CUT: lo, hi, shift, 1 = final, candidates in [lo, hi), wanted of them, 1 = tie mode, the tied score. HDR1: n1. HDR2: groups, tokens
 constexpr uint32_t CUT = 0x200, HDR2 = 0x240, ROW = 0x300, QIDX = 0x800, QV = 0x1800, SUMIN = 0xA800, SUMOUT = 0xC800, HOMEIN = 0xCC00, ROWOUT = 0xDC00,
                    WTILE = 0xE400, KRING = 0xE800, SCORES = 0x17000, HOWN = 0x1A000, HIN = 0x1A400, HSUM = 0x20400, HXIN = 0x20800, HTOT = 0x22800,
-                   AMBIN = 0x22C00, AMBS = 1088, AXIN = 0x29400, AXS = 576, SELIN = 0x2E400, SELS = 2112, HDR1 = 0x3A9F0, LST = 0x3AA00,
+                   AMBIN = 0x22C00, AMBS = 1088, AXIN = 0x29400, AXS = 576, SELIN = 0x2E000, SELS = 2112, HDR1 = 0x3A9F0, LST = 0x3AA00,
                    SELOUT = 0x3B200, AMBOUT = 0x3BA40, UNITS = 0x3C100, PIN = 0x58000, LIN = 0x7A000, PT = 0x9C000, OOUT = 0xBC000, ONES = 0xBD000,
                    LATW = 0xBE000, TABLE = 0xBF000, ITD = 0xC0000, STAMPS = 0xC8000, SIZE = 0xCC000;  // ITD: 1 KB per item: cos, sin of the position, of the group's first
 constexpr uint32_t UNIT = 18 * TS;
