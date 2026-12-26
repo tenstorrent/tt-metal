@@ -3,6 +3,26 @@
 #include "fabric.hpp"
 #include "attention_prefill_dataflow.hpp"
 
+inline uint64_t prefill_peer(uint32_t core, uint32_t offset) {
+#if PREFILL_WORKERS == 110 && KV_LANES > 1
+    constexpr uint32_t xy[] = {
+        get_compile_time_arg_val(0),
+        get_compile_time_arg_val(1),
+        get_compile_time_arg_val(2),
+        get_compile_time_arg_val(3),
+        get_compile_time_arg_val(4),
+        get_compile_time_arg_val(5),
+        get_compile_time_arg_val(6),
+        get_compile_time_arg_val(7),
+        get_compile_time_arg_val(8),
+        get_compile_time_arg_val(9),
+        get_compile_time_arg_val(10)};
+    return get_noc_addr(xy[core % 11] & 255, xy[core / 11] >> 8, offset);
+#else
+    return peer_addr(core, offset);
+#endif
+}
+
 inline void prefill_barrier(uint32_t core) {
     if constexpr (cascade_prefill::worker_count == 100) {
         barrier(core);
@@ -74,7 +94,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
-    if constexpr (lanes > 1) {
+    if constexpr (lanes > 1 && !serial) {
         for (uint32_t level = 0; level < 5; ++level) {
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(22) + level * 32), 0);
         }
@@ -99,13 +119,14 @@ void kernel_main() {
     const uint32_t total = solo ? ((length + 31) / 32) * 8 : count(length);
     const uint32_t groups = solo ? 1 : lanes;
     const uint32_t local_heads = solo ? 1 : heads;
-    for (uint32_t work = core; core < wave && work < total * groups; work += wave) {
+    for (uint32_t work = first_work(core); (serial || core < wave) && work < (serial ? 1 : work_limit(total, groups));
+         work += next_work) {
         const uint32_t i = work / groups;
         const uint32_t lane = work % groups;
-        if (lanes > 1 && !solo) {
-            const uint32_t row = first_row(task(i, total));
+        if (lanes > 1 && !serial && !solo) {
+            const uint32_t row = first_row(work_item(core, i, total));
             const uint32_t n = active(start + row);
-            const uint32_t pages = (start + minimum(end_row(task(i, total)), length) + 127) / 128;
+            const uint32_t pages = (start + minimum(end_row(work_item(core, i, total)), length) + 127) / 128;
             if (lane >= n) {
                 continue;
             }
@@ -113,7 +134,7 @@ void kernel_main() {
                 const uint32_t signal = get_write_ptr(22) + level * 32;
                 if (lane & stride) {
                     cb_wait_front(21, 1);
-                    noc_semaphore_inc(peer_addr(core - stride, signal), 1);
+                    noc_semaphore_inc(prefill_peer(core - stride, signal), 1);
                     cb_pop_front(21, 1);
                     if (total * lanes > wave) {
                         // The parent has consumed this child's entire online
@@ -138,14 +159,15 @@ void kernel_main() {
                     cb_reserve_back(17, heads);
                     cb_reserve_back(18, heads);
                     cb_reserve_back(19, heads * 4);
-                    noc_async_read(peer_addr(core + stride, get_read_ptr(state)), get_write_ptr(17), heads * 4096);
-                    noc_async_read(peer_addr(core + stride, get_read_ptr(state + 1)), get_write_ptr(18), heads * 4096);
+                    noc_async_read(prefill_peer(core + stride, get_read_ptr(state)), get_write_ptr(17), heads * 4096);
                     noc_async_read(
-                        peer_addr(core + stride, get_read_ptr(state + 2)), get_write_ptr(19), 4 * heads * 4096);
+                        prefill_peer(core + stride, get_read_ptr(state + 1)), get_write_ptr(18), heads * 4096);
+                    noc_async_read(
+                        prefill_peer(core + stride, get_read_ptr(state + 2)), get_write_ptr(19), 4 * heads * 4096);
                     noc_async_read_barrier();
                     if (total * lanes > wave) {
                         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 0);
-                        noc_semaphore_inc(peer_addr(core + stride, get_write_ptr(22) + 128), 1);
+                        noc_semaphore_inc(prefill_peer(core + stride, get_write_ptr(22) + 128), 1);
                     }
                     cb_push_back(17, heads);
                     cb_push_back(18, heads);
@@ -158,7 +180,7 @@ void kernel_main() {
         }
         cb_wait_front(8, local_heads * 4);
         const auto src = get_read_ptr(8);
-        const uint32_t tile = task(i, total) * local_heads * 4;
+        const uint32_t tile = work_item(core, i, total) * local_heads * 4;
         const uint32_t valid_tiles = minimum(local_heads * 4, ((length + 31) / 32) * 32 - tile);
         if (tail && (length % 32) && tile / 32 == length / 32) {
             for (uint32_t j = 0; j < valid_tiles; ++j) {

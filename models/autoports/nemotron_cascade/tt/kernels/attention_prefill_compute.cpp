@@ -35,6 +35,46 @@ inline void masked_page(uint32_t state, uint32_t next, bool prior) {
     cb_pop_front(scores, nheads * 4);
 }
 
+template <uint32_t scale>
+inline void merge_pair(uint32_t state, uint32_t child_m, uint32_t next) {
+    using namespace cascade_prefill;
+    constexpr uint32_t f = 16, child_f = 20;
+    const uint32_t child_l = child_m + 1, child_o = child_m + 2;
+    reconfig_data_format_srca(state);
+    pack_reconfig_data_format(next);
+    max_block<VectorMode::C>(state, child_m, next, heads);
+    sub_exp_block<scale>(state, next, f, heads);
+    sub_exp_block<scale>(child_m, next, child_f, heads);
+    online_mul_add_fp32<heads, 1, false, false>(state + 1, f, next + 1);
+    online_mul_add_fp32<heads, 1, true, false>(child_l, child_f, next + 1);
+    online_mul_add_fp32<heads, 4, false, true>(state + 2, f, next + 2);
+    online_mul_add_fp32<heads, 4, true, true>(child_o, child_f, next + 2);
+    cb_pop_front(state, heads);
+    cb_pop_front(child_m, heads);
+}
+
+inline void save_state(uint32_t source, uint32_t saved) {
+    using namespace cascade_prefill;
+    reconfig_data_format_srca(source);
+    copy_init(source);
+    pack_reconfig_data_format(saved);
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t n = i == 2 ? 4 * heads : heads;
+        cb_wait_front(source + i, n);
+        cb_reserve_back(saved + i, n);
+        for (uint32_t t = 0; t < n; ++t) {
+            tile_regs_acquire();
+            copy_tile(source + i, t, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, saved + i);
+            tile_regs_release();
+        }
+        cb_pop_front(source + i, n);
+        cb_push_back(saved + i, n);
+    }
+}
+
 void kernel_main() {
     using namespace cascade_prefill;
     constexpr uint32_t q = 4, k = 5, v = 6, out = 8, scores = 9, f = 16;
@@ -59,12 +99,13 @@ void kernel_main() {
         }
         return;
     }
-    for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
+    for (uint32_t work = first_work(core); (serial || core < wave) && work < work_limit(total, lanes);
+         work += next_work) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
-        const uint32_t row = first_row(task(i, total));
+        const uint32_t row = first_row(work_item(core, i, total));
         const uint32_t first = start + row;
-        const uint32_t end = start + minimum(end_row(task(i, total)), length);
+        const uint32_t end = start + minimum(end_row(work_item(core, i, total)), length);
         const uint32_t n = active(first);
         if (lane >= n) {
             continue;
@@ -94,24 +135,34 @@ void kernel_main() {
         }
         cb_pop_front(q, heads * 4);
         online_reduce_sum_fp32(state + 1, heads);
-        if constexpr (lanes > 1) {
-            constexpr uint32_t child_m = 17, child_l = 18, child_o = 19, child_f = 20;
+        if constexpr (serial) {
+            // The saved state at level L represents the completed left
+            // subtree of size 2^L. Even an incomplete right subtree must
+            // climb to every ancestor before normalizing its output.
+            for (uint32_t stride = 1, level = 0; stride < n; stride *= 2, ++level) {
+                const uint32_t saved = 24 + level * 3;
+                if (lane & stride) {
+                    merge_pair<scale>(saved, state, next);
+                    const auto old = state;
+                    state = next;
+                    next = old;
+                } else if (lane + 1 < n) {
+                    // The sibling of this completed subtree starts at
+                    // lane + 1, even if that sibling is a partial subtree.
+                    save_state(state, saved);
+                    break;
+                }
+            }
+            if (lane + 1 < n) {
+                continue;
+            }
+        } else if constexpr (lanes > 1) {
             for (uint32_t stride = 1; stride < n; stride *= 2) {
                 if (lane & stride) {
                     break;
                 }
                 if (lane + stride < n) {
-                    reconfig_data_format_srca(state);
-                    pack_reconfig_data_format(next);
-                    max_block<VectorMode::C>(state, child_m, next, heads);
-                    sub_exp_block<scale>(state, next, f, heads);
-                    sub_exp_block<scale>(child_m, next, child_f, heads);
-                    online_mul_add_fp32<heads, 1, false, false>(state + 1, f, next + 1);
-                    online_mul_add_fp32<heads, 1, true, false>(child_l, child_f, next + 1);
-                    online_mul_add_fp32<heads, 4, false, true>(state + 2, f, next + 2);
-                    online_mul_add_fp32<heads, 4, true, true>(child_o, child_f, next + 2);
-                    cb_pop_front(state, heads);
-                    cb_pop_front(child_m, heads);
+                    merge_pair<scale>(state, 17, next);
                     uint32_t last = state;
                     state = next;
                     next = last;

@@ -70,10 +70,11 @@ void kernel_main() {
     const uint32_t total = solo ? ((length + 31) / 32) * 8 : count(length);
     const uint32_t groups = solo ? 1 : lanes;
     const uint32_t local_heads = solo ? 1 : heads;
-    for (uint32_t work = core; core < wave && work < total * groups; work += wave) {
+    for (uint32_t work = first_work(core); (serial || core < wave) && work < work_limit(total, groups);
+         work += next_work) {
         const uint32_t i = work / groups;
         const uint32_t lane = work % groups;
-        const uint32_t item = task(i, total);
+        const uint32_t item = work_item(core, i, total);
         const uint32_t row = solo ? item / 8 * 32 : first_row(item);
         const uint32_t first = start + row;
         const uint32_t end = start + minimum(solo ? row + 32 : end_row(item), length);

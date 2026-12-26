@@ -12,7 +12,17 @@ constexpr uint32_t active(uint32_t first) { return first / 128 + 1 < lanes ? fir
 constexpr uint32_t worker_count = PREFILL_WORKERS;
 // Every stripe group occupies a contiguous interval within a wave.
 // Keep the same rank within a group when a worker advances a wave.
-constexpr uint32_t wave = lanes > 1 ? 96 : worker_count;
+// With 110 workers, a T1024 dispatch has seven waves of nine
+// groups. Two additional workers handle the last four heads on
+// their own, using the same logical lanes and a local reduction.
+constexpr bool extra = worker_count == 110 && lanes > 1;
+constexpr bool serial = extra && heads == 2;
+constexpr uint32_t wave = extra ? 108 : lanes > 1 ? 96 : worker_count;
+constexpr uint32_t first_work(uint32_t core) { return serial ? 0 : core; }
+constexpr uint32_t next_work = serial ? 1 : wave;
+constexpr uint32_t work_limit(uint32_t total, uint32_t groups) {
+    return serial ? lanes : (total - static_cast<uint32_t>(extra)) * groups;
+}
 static_assert(wave % lanes == 0);
 // A traced T32 uses metadata[2] directly. A traced T128 opts in
 // with metadata[6] so existing call sites keep their static extent.
@@ -35,6 +45,9 @@ constexpr uint32_t task(uint32_t i, uint32_t total) {
     const uint32_t p = i / (2 * worker_count);
     const uint32_t j = i % (2 * worker_count);
     return j < worker_count ? total - 1 - worker_count * p - j : p * worker_count + j - worker_count;
+}
+constexpr uint32_t work_item(uint32_t core, uint32_t i, uint32_t total) {
+    return serial ? core - wave : task(i, total);
 }
 constexpr uint32_t half_row(uint32_t row, uint32_t half) { return (row / 16) * 1024 + half * 512 + (row % 16) * 32; }
 constexpr uint32_t minimum(uint32_t x, uint32_t y) { return x < y ? x : y; }
