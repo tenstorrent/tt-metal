@@ -156,7 +156,7 @@ class Prefill:
         self.max_pos, self.last = max_pos, last
         self.layers = sorted(weights) if layers is None else layers
         self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
-        self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": "false"} | (fid or {})
+        self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": int(os.environ.get("PF_EXP_FAST", 0))} | (fid or {})
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.rep = rep
         ones = torch.ones(32, 32)
@@ -253,7 +253,7 @@ class Prefill:
              "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
-        d |= {"EXP_APPROX": self.fid["EXP"]} | {f"{k}_FID": v for k, v in self.fid.items() if k != "EXP"}
+        d |= {"EXP_FAST": self.fid["EXP"]} | {f"{k}_FID": v for k, v in self.fid.items() if k != "EXP"}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
         fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731
