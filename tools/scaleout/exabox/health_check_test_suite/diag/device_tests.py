@@ -417,6 +417,15 @@ def read_result_summary(path: Path) -> dict | None:
     return summary if isinstance(summary, dict) else None
 
 
+# A step that could not run for want of a part of the install (an option or test the runtime lacks, a missing module,
+# a kernel source missing or not building).
+SETUP_ERR = re.compile(
+    r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
+    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*|No module named [^\n]*"
+    r"|Kernel file [^\n]* doesn't exist[^\n]*",
+    re.I,
+)
+
 # The reason the runner gives a step whose pytest id does not collect (a test module that does not import, a binary
 # that is not built): the step never ran, so it says nothing about the chips.
 RUNNER_NOT_COLLECTED = "does not collect"
@@ -424,16 +433,25 @@ RUNNER_NOT_COLLECTED = "does not collect"
 
 def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str], list[str]]:
     """(passed, failed, failures, not_run) over the runner steps. A step PASSes or WARNs, or FAILs or HANGs; a FAIL
-    whose test does not collect never ran and goes to not_run; steps left out by the config or by the user (SKIP)
-    count as none of these."""
+    whose test does not collect, or that failed on a missing part of the install (SETUP_ERR), never ran its workload
+    and goes to not_run; steps left out by the config or by the user (SKIP) count as none of these."""
     doc = json.loads(status_json.read_text())
     passed, failed, failures, not_run = 0, 0, [], []
     for step in doc.get("steps", []):
-        status = step.get("status")
-        line = f"{step.get('key')}: {status} {step.get('reason', '')}".rstrip()
+        status, reason = step.get("status"), str(step.get("reason", ""))
+        # A per-chip step has one "device N ...: cause" line per failed chip; its reason has the cause only when
+        # several chips share it.
+        chips = [d for d in step.get("details", []) if d.startswith("device ")]
+        if chips and not SETUP_ERR.search(reason) and all(SETUP_ERR.search(d) for d in chips):
+            reason += f" ({chips[0]})"
+        line = f"{step.get('key')}: {status} {reason}".rstrip()
         if status in ("PASS", "WARN"):
             passed += 1
-        elif status == "FAIL" and str(step.get("reason", "")).startswith(RUNNER_NOT_COLLECTED):
+        elif status == "FAIL" and (
+            reason.startswith(RUNNER_NOT_COLLECTED)
+            # an uncorrected GDDR error the runner appended (tests/didt/runner/checks.py) is a fault even so
+            or (SETUP_ERR.search(reason) and "uncorrected GDDR EDC" not in reason)
+        ):
             not_run.append(line)
         elif status in ("FAIL", "HANG", "PENDING", "RUN"):
             failed += 1
@@ -462,8 +480,8 @@ def run_didt_runner(
 ) -> None:
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed. A step that failed or hung, or a timeout, is a FAIL. A run that failed no step but
-    never wrote its status, ran nothing, or had a step whose test does not collect is a setup error: not a fault of
-    the unit, and never a PASS."""
+    never wrote its status, ran nothing, or had a step whose test does not collect or that failed on a missing part
+    of the install is a setup error: not a fault of the unit, and never a PASS."""
     out_dir = logs_dir.parent / name
     # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
     # interpreter, the run's own logs dir and the config copy didt_config_arg writes there (no user-controlled input),

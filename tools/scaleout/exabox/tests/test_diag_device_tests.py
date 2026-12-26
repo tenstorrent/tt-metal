@@ -327,6 +327,10 @@ run_dir = out / "LOG_2026_11_27_10_00_host_abc"
 run_dir.mkdir(parents=True)
 print(f"run dir {run_dir}  (32 chips)", flush=True)
 not_collected = ("nd:minimal", "FAIL", "does not collect: tests/didt/test_minimal_matmul.py::test_minimal_matmul")
+# per-chip lines as tests/didt/runner/steps.py _device_line writes them
+no_kernel_3 = "device 3 bdf=0000:04:00.0 tray=1 asic=4: TT_THROW: Kernel file a.cpp doesn't exist in any of the searched paths!"
+no_kernel_5 = "device 5 bdf=0000:06:00.0 tray=1 asic=6: TT_THROW: Kernel file b.cpp doesn't exist in any of the searched paths!"
+numeric_7 = "device 7 bdf=0000:08:00.0 tray=1 asic=8: 3/20 checks, pattern random"
 steps = {
     "pass": [("nd:minimal", "PASS"), ("nd:ff1", "WARN")],
     "fail": [("nd:minimal", "PASS"), ("nd:ff1", "HANG")],
@@ -335,9 +339,24 @@ steps = {
     "some_not_collected": [not_collected, ("nd:ff1", "PASS")],
     "not_collected_and_fail": [not_collected, ("nd:ff1", "FAIL", "PCC mismatch on 3 chips")],
     "killed": [not_collected, ("maxutil:all-devices", "RUN")],
+    "no_kernel": [("nd:minimal", "FAIL", "TT_THROW: Kernel file ttnn/cpp/k.cpp doesn't exist in any of the searched paths!")],
+    "no_module": [("nd:minimal", "FAIL", "ModuleNotFoundError: No module named 'tests.tests_common'")],
+    "no_kernel_edc": [("nd:minimal", "FAIL", "Kernel file k.cpp doesn't exist; uncorrected GDDR EDC on 2 instance(s)")],
+    "one_chip_no_kernel": [("nd:ff1", "FAIL", "failed on 1/32 chips", [no_kernel_3])],
+    "chips_no_kernel": [("nd:ff1", "FAIL", "failed on 2/32 chips", [no_kernel_3, no_kernel_5])],
+    "chips_no_kernel_and_numeric": [("nd:ff1", "FAIL", "failed on 2/32 chips", [no_kernel_3, numeric_7])],
+    "one_chip_no_kernel_edc": [
+        ("nd:ff1", "FAIL", "failed on 1/32 chips; uncorrected GDDR EDC on 1 instance(s)", [no_kernel_3])
+    ],
+    "one_chip_no_kernel_and_hang": [("nd:ff1", "HANG", "hung on 1/32 chips, failed on 1", [no_kernel_3])],
     "empty": [],
 }[mode]
-doc = {"steps": [{"key": s[0], "status": s[1], "reason": s[2] if len(s) > 2 else "r"} for s in steps]}
+doc = {
+    "steps": [
+        {"key": s[0], "status": s[1], "reason": s[2] if len(s) > 2 else "r", "details": s[3] if len(s) > 3 else []}
+        for s in steps
+    ]
+}
 (run_dir / "status.json").write_text(json.dumps(doc))
 sys.exit(0 if mode in ("pass", "empty") else 1)
 """
@@ -445,6 +464,32 @@ class TestDidtRunnerGrading(unittest.TestCase):
         self.assertIn("passed=0 failed=0 not run: nd:minimal: FAIL does not collect", check.details)
         self.assertEqual(check.data["testcases"]["failures"], [])
         self.assertEqual(check.data["rc"], 1)
+
+    def test_a_step_that_failed_on_a_missing_part_of_the_install_is_a_setup_error_not_f19(self):
+        for mode in ("no_kernel", "no_module"):
+            with self.subTest(mode):
+                check, _, _ = self.run_fake(mode)
+                self.assert_setup_error(check)
+                self.assertEqual(check.data["testcases"]["failures"], [])
+
+    def test_a_setup_error_named_only_in_the_per_chip_lines_is_a_setup_error(self):
+        for mode in ("one_chip_no_kernel", "chips_no_kernel"):
+            with self.subTest(mode):
+                check, _, _ = self.run_fake(mode)
+                self.assert_setup_error(check)
+                self.assertIn("Kernel file a.cpp doesn't exist", check.details)
+
+    def test_a_fault_beside_a_setup_error_stays_a_fail(self):
+        for mode in (
+            "no_kernel_edc",
+            "chips_no_kernel_and_numeric",
+            "one_chip_no_kernel_edc",
+            "one_chip_no_kernel_and_hang",
+        ):
+            with self.subTest(mode):
+                check, _, _ = self.run_fake(mode)
+                self.assertEqual(check.status, FAIL, check.details)
+                self.assertNotIn(SETUP_ERROR, check.data)
 
     def test_one_step_that_does_not_collect_keeps_the_run_from_passing(self):
         check, _, _ = self.run_fake("some_not_collected")
