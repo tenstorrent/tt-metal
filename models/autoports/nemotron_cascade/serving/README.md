@@ -507,3 +507,14 @@ retained even when later checks succeed.
   per tile on average. The CPU fixture checked the B1 128-token step
   floor against 4a44cfa2e4e output. It changes from 3.27477 to 3.12357 ms.
   Selecting --bfp8 head at the same time failed as intended.
+* 04:22:45–04:36:20, e9a9bc7931b B16 parallel row sampling, actual
+  0.226 h including 0.160 h queued. Full stochastic replay took
+  826.56 µs vs 1,396.00 µs serial per rank. Repeated logits took
+  835.16 vs 1,488.86 µs. Greedy took 205.19 vs 278.90 µs.
+  B1 stochastic was 155.15 and 153.43 µs. All four ranks matched
+  the baseline token IDs and metadata in every replay, including the
+  0xf0f0, 0x0f0f, 0xaa55 and 0x1991 mixed draw masks. Each of the
+  32 possible prompt tile rows passed greedy and nucleus checks.
+  Enable this split by default at B16. B1 uses the same shader and
+  buffer allocation as before. The standalone sampler permits
+  --no-parallel-rows for a paired diagnostic.

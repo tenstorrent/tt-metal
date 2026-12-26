@@ -66,7 +66,7 @@ class Sampler:
         owner_only=True,
         bank_lut=True,
         histogram="fused",
-        parallel_rows=False,
+        parallel_rows=True,
     ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
@@ -336,7 +336,7 @@ def probe(
     owner_only=True,
     bank_lut=True,
     histogram="fused",
-    parallel_rows=False,
+    parallel_rows=True,
 ):
     sampler = Sampler(
         mesh,
@@ -573,7 +573,7 @@ if __name__ == "__main__":
     parser.add_argument("--owner-only", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--bank-lut", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="fused")
-    parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=True)
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
