@@ -1294,10 +1294,6 @@ TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeTinyTileRowBroad
 }
 
 TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeColBroadcastThenDestReuseSrcB) {
-    if (this->arch_ == ARCH::QUASAR) {
-        GTEST_SKIP() << "Back-to-back destination-reuse tests are not yet supported on Quasar";
-    }
-
     unit_tests::compute::binary::SingleCoreBinaryConfig test_config = {
         .num_tiles = 128,
         .block_size = 4,
