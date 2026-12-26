@@ -189,3 +189,37 @@ At the final T1024 chunk the KV read floor is 67.080 ms per mixer (524,064 page 
 ## Tail-page reader
 
 The last partial decode page previously formed its mask by computing and writing 2,048 pairs per worker, then waited for Q and a DRAM commit before loading the final KV page. On be89bf34c3b the measured gap from Q publication through a one-token mixer root was 32,503 cycles. A non-root full page takes only about 16k cycles. Replace every repeated mask row with 64 explicit pair writes, four local NoC copy doublings and one face copy pass. The 8 KiB local payload floor is 256 cycles. Allow ~1.5k cycles in copy and fence overhead. At 6–10 scalar cycles per pair, expect 4–10k visible cycles saved once projection overlap is accounted for. Also stream the already-cached portion of the page before Q publication, then insert the final row straight from the local CB4 into the two active KV buffers. The backing store still receives the writer's append. Avoiding the serialized 64 KiB read has a 2,048-cycle local payload floor, compared with 512 bytes for the current row. Target 2–3k additional cycles. Leave the long two-NoC streams unchanged. Estimated 0.14 h, script and addressing checks 04:20:21–04:21:55 (0.026 h). Offline checks covered the 128 possible masks and all scattered K and V row offsets.
+
+## Combined measurements for the two arithmetic studies
+
+40647b3448e ran 04:24:20–04:27:35 UTC (0.054 h, 0.039 h decode and 0.015 h prompt). Each row below shows the median whole-layer time in µs after each cumulative change. Each candidate matched baseline bits on layer 19 at all 128 short positions and all 16 synthetic mixed-position rows at 0, 128, 255, 4,096 and 32,768.
+
+| Batch | Prior tokens | Original | Delayed clear | + merged factors | + paired exp | + fused updates |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 92.726 | 92.488 | 92.709 | 90.626 | 90.399 |
+| 1 | 128 | 91.575 | 89.413 | 88.622 | 87.194 | 85.853 |
+| 1 | 255 | 87.518 | 84.877 | 84.227 | 82.433 | 81.873 |
+| 1 | 4,096 | 117.391 | 114.502 | 110.087 | 108.377 | 107.863 |
+| 1 | 32,768 | 173.586 | 170.167 | 165.418 | 161.741 | 159.382 |
+| 16 | 0 | 128.123 | 124.688 | 125.302 | 123.764 | 123.248 |
+| 16 | 128 | 137.065 | 133.537 | 132.545 | 131.173 | 131.005 |
+| 16 | 255 | 132.757 | 130.393 | 129.668 | 128.215 | 128.238 |
+| 16 | 4,096 | 258.616 | 256.513 | 249.957 | 245.866 | 245.945 |
+| 16 | 32,768 | 853.242 | 854.774 | 844.556 | 857.293 | 847.045 |
+
+At B1 with 128 prior tokens, measured root cycles from Q publication to the arrival of a child fell from 17,991 to 14,344 with the delayed clear, against a 2,048-cycle estimate. Merging the factors saved 1,005 cycles on the root's final level against an estimated 2,500. Pairing exponentials saved another 2,859 cycles to child arrival, vs the 2,000 estimate. At 32,768, a B1 worker owns 2–3 pages, and the fused update saved 1,516 mixer cycles, near the expected 1,000–2,000. At B16 and 32,768, the paired exponentials regressed wall time by 12.7 µs while shortening the marked mixer by 3,533 cycles. The full combination was faster in all evaluated configurations. Adopt all four in db1754b3ca7. The subsequent reader study starts from this baseline.
+
+Prompt mixer measurements in µs for the same snapshot follow. The third and fourth variants each include fused QK and use alternative approaches to P × V. All T1024 output and KV bits matched eight original T128 launches on every rank at the first four prefixes. All cases passed FP32 checks, sampling long rows as above.
+
+| Prefix | Rows | Original | Fused QK | + combined state update | + fused P × V |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 1024 | 1,022.67 | 1,026.90 | 1,023.84 | 1,029.14 |
+| 127 | 1024 | 1,451.09 | 1,469.30 | 1,479.17 | 1,482.23 |
+| 4096 | 1024 | 2,534.04 | 2,469.02 | 2,441.99 | 2,396.23 |
+| 32768 | 1024 | 9,978.11 | 9,131.61 | 8,958.92 | 8,484.17 |
+| 131072 | 128 | 4,556.84 | 4,135.67 | 4,035.71 | 3,797.04 |
+| 131072 | 1024 | 35,602.87 | 32,255.32 | 31,417.43 | 29,507.67 |
+| 1047552 | 1024 | 274,359.25 | 247,330.13 | 240,567.73 | 225,182.07 |
+| 1048448 | 128 | 34,473.78 | 31,049.53 | 30,250.19 | 28,344.69 |
+
+Choose fused QK and fused P × V (76fe9bbaec3). At 1M, the T1024 saving of 49.18 ms is within the 40–65 ms estimate. This gives 14.71% active-grid HiFi4 utilization and 29.79% of the repeated-read limit. The saving projects to 151 s for the entire 1M prompt across six layers. The small regressions at starts 0 and 127 total at most 0.19 ms across those layers. They do not justify duplicating the captured T1024 programs.
