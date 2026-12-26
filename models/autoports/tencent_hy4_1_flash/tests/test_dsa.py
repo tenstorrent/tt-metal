@@ -8,6 +8,7 @@ garbage before. Checks: the scores, the chosen groups against an exact choice fr
 lower id), the output per head against fp64 on that choice, attn_heads against the golden, the new rows in DRAM."""
 import faulthandler, functools, os, re, sys, threading
 import numpy as np, torch, ttnn
+from ttnn._experimental.reload import read_core_l1
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, load_cfg, rope_tables
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
@@ -205,7 +206,7 @@ def main():
             prog[ttnn.MeshCoordinateRange(k, k)] = p
 
         def stalled():  # where every core is
-            rd = lambda chip, c, a, n: np.frombuffer(bytes(ttnn._ttnn.multi_device.read_core_l1(m, ttnn.MeshCoordinate(0, chip), ttnn.CoreCoord(*c), a, n * 4)), np.uint32)
+            rd = lambda chip, c, a, n: np.array(read_core_l1(m, ttnn.CoreCoord(*c), a, n * 4, ttnn.MeshCoordinate(0, chip)), np.uint32)
             try:
                 for chip in range(4):
                     for j, c in enumerate(KC):
@@ -258,6 +259,8 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good):
         hw = G["kv"][-1][704:720].astype(np.float64) / np.sqrt(2048)
         ref = np.maximum(q @ keyq[:own].astype(np.float64).T, 0).T @ hw
         e = np.abs(dev - ref)
+        if os.environ.get("DSA_SAVE"):
+            np.savez(os.environ["DSA_SAVE"], dev=dev, ref=ref, kg=kg[0], q=q, hw=hw, keyq=keyq[:own])
         print(f"RES scores of {own} groups: range {ref.min():.2f}..{ref.max():.2f}, error max {e.max():.1e} mean {e.mean():.1e}")
         fail += ["scores"] * bool(not e.max() < 0.05)
         want = set(np.lexsort((np.arange(own), -y.astype(np.int64)))[:511].tolist())
