@@ -58,8 +58,6 @@ static_assert(COMPRESSED_FACE_MM_GROUP == 8, "the face compressed_custom_mm exec
 // load fills whole registers and tile t of a group is taken from register t. With wider registers the load would read
 // past the metadata of the group, and a register would hold the entries of more than one tile.
 constexpr std::uint32_t COMPRESSED_FACE_MM_VECTOR_REGISTER_BYTES = COMPRESSED_FACE_MM_ENTRIES_PER_TILE * sizeof(std::uint32_t);
-// Number of the vlenb CSR, which holds the size of a vector register in bytes.
-constexpr std::uint16_t COMPRESSED_FACE_MM_VLENB_CSR = 0xC22;
 
 /**
  * @brief Initializes the unpacker for the face version of compressed matrix multiply: Input0 -> SrcB, Input1
@@ -80,7 +78,7 @@ inline void _llk_unpack_face_compressed_custom_mm_init_(
     const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
 {
     LLK_ASSERT(
-        (ckernel::csr_read<COMPRESSED_FACE_MM_VLENB_CSR, false /*fence*/>() == COMPRESSED_FACE_MM_VECTOR_REGISTER_BYTES),
+        (ckernel::csr_read<ckernel::CSR::VLENB, false /*fence*/>() == COMPRESSED_FACE_MM_VECTOR_REGISTER_BYTES),
         "face compressed_custom_mm needs 16 B vector registers (VLEN = 128)");
 
     // What the init of the tile version does, with one UNPACR0_TILE per face instead of one per tile.
