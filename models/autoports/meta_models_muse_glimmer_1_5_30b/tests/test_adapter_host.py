@@ -2,15 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """The adapter (tt/generator_vllm.py) driven as the plugin drives it, over the checking stand-in (tt/standin.py)."""
 import os
-from types import SimpleNamespace
 
 import hostonly  # noqa: F401  no real ttnn in this process
 import numpy as np
 import pytest
 import torch
 import ttnn
+from plugin_sim import BLOCK, CONTEXT, USERS, params, prefill, table, words
 
-BLOCK, USERS, CONTEXT = 128, 16, 4096
 
 
 @pytest.fixture
@@ -27,33 +26,6 @@ def model(monkeypatch):
         m.warmup_model_prefill(m.kv, trace)
         m.warmup_model_decode(m.kv, trace)
     return m
-
-
-def params(n, seeds=None, t=1.0):
-    return SimpleNamespace(temperature=[t] * n, top_k=[64] * n, top_p=[0.95] * n, seed=seeds or [None] * n)
-
-
-def table(*rows, batch=None):
-    out = torch.zeros(batch or len(rows), CONTEXT // BLOCK, dtype=torch.int32)
-    for i, r in enumerate(rows):
-        out[i, : len(r)] = torch.tensor(r)
-    return out
-
-
-def prefill(m, toks, blocks, slots=None, start=0, sp=None, mask=None):
-    n = len(toks)
-    t = torch.zeros(n, max(map(len, toks)), dtype=torch.int64)
-    for i, x in enumerate(toks):
-        t[i, : len(x)] = torch.tensor(x)
-    return m.prefill_forward(
-        tokens=t, page_table=table(*blocks), kv_cache=m.kv, prompt_lens=[len(x) for x in toks],
-        start_pos=[start] * n if isinstance(start, int) else start, empty_slots=slots, sampling_params=sp,
-        prefill_sampling_mask=mask,
-    )  # fmt: skip
-
-
-def words(n, seed):
-    return np.random.default_rng(seed).integers(1000, 9000, n).tolist()
 
 
 def test_steady_steps_and_reload_agree(model):

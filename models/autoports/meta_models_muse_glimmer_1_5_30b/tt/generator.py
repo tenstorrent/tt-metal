@@ -26,6 +26,7 @@ from .device import FABRIC
 from .prefill import Prefill
 from .sampler import Sampler
 from .sampling_ref import RowParams
+from .spec import MASK_TOKEN, Accept
 
 SAMPLER_HUB = (5, 9)
 DTYPE = "bfp8"
@@ -129,10 +130,75 @@ class Lane:
         self.trace = {}
 
 
+class SpecLane(Lane):
+    """16 rows in groups: one trace verifies a block of tokens per request, draws, accepts and drafts the next block (DESIGN.md,
+    Speculative decoding). Its host side is tt/speculator.py."""
+
+    def __init__(self, mesh, share, make_drafter=None, **kw):
+        super().__init__(mesh, 16, share, groups=True, taps=make_drafter is not None, **kw)
+        self.accept = Accept(mesh, self.dec, self.sampler, SAMPLER_HUB)
+        self.drafter = make_drafter(self) if make_drafter else None
+
+    def queue_start(self):
+        """the drafts for the first cycle, from the positions and tokens the host has loaded"""
+        if self.drafter:
+            self.drafter.run_block()
+        return self.accept.record
+
+    def queue_cycle(self):
+        self.queue(True)
+        self.accept.run()
+        if self.drafter:
+            self.drafter.run()
+        return self.accept.record
+
+    def warmup(self):
+        self.load([0] * 16, [-1] * 16)
+        self.sampler.set_params([RowParams.make()] * 16)
+        self.dec.run()
+        self.program = self.sampler.program(self.dec.logits_address())
+        self.queue_cycle()
+        self.queue_start()
+        ttnn.synchronize_device(self.mesh)
+
+    def capture(self):
+        logger.info("Muse speculation lane: {} KB for buffers, weight ring {} KB", self.dec.room >> 10, self.dec.ring >> 10)
+        self.load([0] * 16, [-1] * 16)
+        for name, queue in (("start", self.queue_start), ("cycle", self.queue_cycle)):
+            if name == "start" and not self.drafter:
+                continue
+            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            try:
+                out = queue()
+            finally:
+                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+            self.trace[name] = (tid, out)
+
+    def start(self, tokens, positions, leaders, starts, table, params):
+        self.set_table(table)
+        self.sampler.set_params([RowParams.make(*(p or (0.0, 1, 1.0, 0))) for p in params])
+        rec = torch.zeros(1, 1, 1, 128, dtype=torch.int32)
+        rec[..., 32:48], rec[..., 48:64] = torch.from_numpy(positions), MASK_TOKEN
+        at = torch.from_numpy(np.flatnonzero((leaders == np.arange(16)) & (positions >= 0)))
+        rec[..., 48 + at] = torch.from_numpy(tokens)[at]
+        self.load(rec[0, 0, 0, 48:64].numpy(), positions, leaders)
+        D.l1_sharded(self.mesh, [SAMPLER_HUB], rec, ttnn.uint32, into=self.accept.record)
+        if self.drafter:
+            self.drafter.set_starts(starts)
+            ttnn.execute_trace(self.mesh, self.trace["start"][0], cq_id=0, blocking=False)
+
+    def cycle(self) -> Output:
+        tid, out = self.trace["cycle"]
+        ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+        host = out.cpu(blocking=False)
+        return Output(host, ttnn.record_event(self.mesh, 0), False, 64)
+
+
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = L.BLOCK
     fabric_config = FABRIC
+    spec_rows, spec_groups = 16, (1, 2, 4)
 
     @classmethod
     def build(cls, hf_config, mesh_device, *, max_batch, max_seq_len):
@@ -157,6 +223,9 @@ class Generator:
         for r in sorted(self.decode_batch_sizes, reverse=True):  # the largest one's sampler buffers serve them all
             if r <= self.max_batch:
                 self.lanes[r] = Lane(mesh, r, self.lanes[self.max_batch].sampler if self.lanes else None, **kw)
+        self.spec = None
+        if os.environ.get("MUSE_SPECULATE") == "1":
+            self.spec = SpecLane(mesh, self.lanes[self.max_batch].sampler, None, **kw)
         self.head = Lane(mesh, 1, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
         self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len)
         self.current = None  # the lane that holds the live rows
@@ -172,7 +241,7 @@ class Generator:
             self.pf.warmup(False)
 
     def warmup_decode(self, trace: bool) -> None:
-        for lane in self.lanes.values():
+        for lane in (*self.lanes.values(), *([self.spec] if self.spec else [])):
             lane.capture() if trace else lane.warmup()
 
     # ---------------------------------------------------------------- prefill
@@ -213,6 +282,17 @@ class Generator:
         out.live = np.flatnonzero(np.asarray(step.inputs[1]) >= 0).tolist() if step.inputs is not None else None
         return out
 
+    # ---------------------------------------------------------------- speculation
+    def spec_start(self, size, tokens, positions, leaders, starts, table, params) -> None:
+        self.current = None
+        self.spec.start(tokens, positions, leaders, starts, table, params)
+
+    def spec_table(self, table) -> None:
+        self.spec.set_table(table)
+
+    def spec_cycle(self) -> Output:
+        return self.spec.cycle()
+
     def read_start(self, out: Output):
         return out, [out.event]
 
@@ -222,10 +302,10 @@ class Generator:
             dec = self.head.dec if out.live is None else self.lanes[out.rows].dec
             return dec.host_logits(out.host, out.live).numpy()
         t = ttnn.to_torch(ttnn.get_device_tensors(out.host)[0]).reshape(-1)[: out.rows]
-        return t.numpy().astype(np.int64)
+        return t.numpy().astype(np.int64) if out.rows <= 16 else t.to(torch.int64).numpy().astype(np.int32)
 
     def close(self) -> None:
-        for lane in (*self.lanes.values(), self.head):
+        for lane in (*self.lanes.values(), self.head, *([self.spec] if self.spec else [])):
             lane.release()
         for tid in self.pf.traces.values():
             ttnn.release_trace(self.mesh, tid)
