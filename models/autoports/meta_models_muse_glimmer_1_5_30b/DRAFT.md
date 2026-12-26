@@ -70,7 +70,7 @@ lane. Everything else is program buffers, shared with the other lanes.
 
 ## 8 rows beside 16, one state
 `Drafter(rows=8)` and `Drafter(rows=16)` are four programs (A + B and B of each). They share weights, RoPE tables, cache, `starts` and Shared,
-and any may follow any other: a launch leaves only the cache, the record and its counters behind.
+and any may follow any other, or a decode step. What a launch leaves behind: the cache, the record, its counters, and old values in DEST (below).
 - Counters only grow, and other chips increment some of them, so a program cannot start them anew. A launch with stage A counts 2 gathers,
   1 norm and 1 all-reduce more than one without. Every RISC therefore keeps two numbers, its launches and those with stage A, and derives
   each counter from them. The owners of rows 8-15 run in the 8-row programs too, only to count.
@@ -89,6 +89,21 @@ and any may follow any other: a launch leaves only the cache, the record and its
   rows every draft was wrong until the next prefill: served, the 8-row lane made 1.02 tokens per cycle. Texts stayed right, and the tests
   above never ran a decode step. Run draftL6 (2cf11570beb): decode alone does it (7 of 7 drafts right before, 0 after), not the sampler,
   accept or stage A; of the k tiles in L1 only the lower halves of 0 and 1 differed. Now cleared too (4bd46b12519).
+  Run draftL7 (tests/test_draft_lane.py, one greedy prompt of 9000 tokens, 16 cycles): 4.75 tokens per cycle at 8 rows, 4.00 at 16 counting at
+  most 8; the same drafts before and after a decode step.
+- The mask is now an assignment of 0 and no product (mask.hpp, 2887f782b88), so an exp that overflows in a masked place cannot become NaN. With
+  keys 10000 x too large in the masked places (tests/test_draft_mask.py) the product gave NaN in 5 of 5 cases (draftK1), the assignment the
+  bits it gives with ordinary keys, which are also the product's (draftK2). No cost: 2.736 / 2.569 ms per launch at 16 rows (A + B / B alone)
+  before and after, 2.572 / 2.402 before and 2.571 / 2.400 after at 8.
+- Run draftK3 (tests/test_lanes.py 200 1, 2887f782b88), tokens per cycle with the lane held fixed, in brackets counting at most 8:
+
+  | prompt | 16 rows | 8 rows | 8 rows before (lanes5, a62d2eb67dd) |
+  |---|---|---|---|
+  | 37 | 2.36 (2.17) | 2.32 | 1.06 |
+  | 9000 | 6.88 (4.88) | 5.15 | 1.09 |
+
+- Other places that pack rows nobody wrote, by reading (decode, draft; the sampler and accept have no compute kernels): decode/sdpa_c.cpp 53
+  and 161, decode/prep_c.cpp 200, draft/stream_c.cpp 256 and 328. None of those rows is read.
 - Keys that went through the norm cannot do this: the largest |score| the gains of the five layers allow is 37, exp overflows above 88.
 
 Run draftP4 (b267b811617, tests/test_draft_pair.py, all bfp8, fp32 taps): 30 launches of the four programs in mixed order, 12 of them from traces
@@ -134,6 +149,7 @@ the work up.
 | speed | 0.8 | 0.5 (04:47-05:18Z): 2.83 -> 1.90 ms, most of it by bfp4 weights; ended by the coordinator with ~0.3 ms of idle DRAM left |
 | a fault of my own: the edits for 8 rows (5a15e5dd883) packed the block's k through a CB of 32-row tiles; a format change does not re-program the packer's loop, so rows 16-31 kept old L1. Committed unmeasured with a speed change on top, first blamed on that one. Since then: branch `draft`, tests with exit codes | - | 0.4 |
 | 8 rows and both Drafters on one state | not estimated apart | 3.0 (05:42-08:43Z), ~2 of it waits for the boards, one of them after a failed reset. Three faults: the root's tile layout, bfp8 exponents at 8 rows, stale rows in the block's k |
+| mask as an assignment, siblings of the fault, both lanes together | none given | 0.4 (10:42-11:03Z), 3 board jobs. No gain in speed or drafts expected or measured; a safeguard |
 | wrong drafts of the served 8-row lane (above) | 1.5 more (the coordinator's budget, set at 10:02Z) | 1.2 to the fix (09:31-10:42Z), 6 board jobs of ~3 min. First blamed on stage A, then cleared the programs before it by launching them with idle rows only, which leave harmless values |
 
 ## Results
