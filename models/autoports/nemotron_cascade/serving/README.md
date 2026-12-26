@@ -1964,3 +1964,20 @@ generator, actual 0.376 h device shared with the main run ledger.
   SFPI compilation passed for Mamba B1, attention B4 and MoE
   B16. Compare on `tt.test_joint_decode --rms` with the L1
   residual handoff, sampler and TP readback options enabled.
+
+### TP residual arithmetic
+
+* 19:47:05 UTC, estimate 0.07 h through isolated tests. Existing
+  decode runs four full-tile SFPU additions. There are 32 vector
+  groups per tile, 4–16 in active rows at B1–16. At six issued
+  cycles per group including dependencies, cutting these four
+  calls to two shorter ones could save 0.5–1.0 µs/layer, or
+  26–52 µs per step. `CASCADE_TP_SUM=1` limits all adds to active
+  faces. Mode 2 also loads rank tiles 0 through 3 into separate
+  FP32 destination registers and adds them left-to-right in one
+  SFPU call. The final residual add stays last. No prefill
+  changes. `tt.collective --sum-sweep` uses random FP32 residuals,
+  all six widths and both alternating sites, retains the BF16
+  rounding check, and requires equality against sequential FP32
+  additions on all four ranks. Offline SFPI compilation passed
+  on Mamba B1, attention B16 and compressed expert B6.

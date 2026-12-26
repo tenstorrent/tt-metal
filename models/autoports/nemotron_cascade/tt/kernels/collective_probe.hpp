@@ -20,11 +20,16 @@ void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     collective_write(core);
     if (core < 84) {
-        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
-        cb_wait_front(6, 1);
-        noc_async_write_page(core, dst, get_read_ptr(6));
+#ifdef FP32_OUTPUT
+        constexpr uint32_t result = 52, bytes = 4096;
+#else
+        constexpr uint32_t result = 6, bytes = 2048;
+#endif
+        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes};
+        cb_wait_front(result, 1);
+        noc_async_write_page(core, dst, get_read_ptr(result));
         noc_async_write_barrier();
-        cb_pop_front(6, 1);
+        cb_pop_front(result, 1);
     }
 }
 #else

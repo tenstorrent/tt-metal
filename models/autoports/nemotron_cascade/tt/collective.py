@@ -84,7 +84,7 @@ class CollectivePool:
 
 
 class Collective:
-    def __init__(self, mesh, batch, pool=None, *, transport=None, readback=None):
+    def __init__(self, mesh, batch, pool=None, *, transport=None, readback=None, rank_sum=None):
         if tuple(mesh.shape) != (1, 4) or not (1 <= batch <= 16 or batch == 32):
             raise ValueError("Expected a 1x4 TP mesh with 1..16 or 32 active rows")
         self.pool = pool if pool is not None else CollectivePool(mesh, batch)
@@ -113,6 +113,11 @@ class Collective:
         if readback not in (0, 1, 2, 3) or (readback and batch not in valid_widths) or (batch == 16 and readback > 1):
             raise ValueError("Invalid collective readback mode")
         self.readback = readback
+        if rank_sum is None:
+            rank_sum = int(os.getenv("CASCADE_TP_SUM", "0")) if batch <= 16 else 0
+        if rank_sum not in (0, 1, 2) or (rank_sum and batch > 16):
+            raise ValueError("Invalid collective sum mode")
+        self.rank_sum = rank_sum
 
     def _sender(self, program, rank, site, link, slot, sem, corners, direction):
         core = self.pool.helpers[2 * site + link]
@@ -207,6 +212,13 @@ class Collective:
                     kernel = kernels[index]
                     kernel.defines = [*kernel.defines, ("TP_READBACK", str(self.readback))]
                 program.kernels = kernels
+            if self.rank_sum:
+                # The last descriptor runs on all compute cores in both
+                # split-NoC and ordinary decode launches.
+                kernels = list(program.kernels)
+                compute = kernels[-1]
+                compute.defines = [*compute.defines, ("TP_SUM", str(self.rank_sum))]
+                program.kernels = kernels
             writer = program.kernels[1].runtime_args
             for i in range(84):
                 owner = program.kernels[writers[i]].runtime_args if writers else writer
@@ -225,25 +237,26 @@ class Collective:
         return mesh_program
 
 
-def probe(mesh, batch, pool, *, readback=None):
+def probe(mesh, batch, pool, *, readback=None, rank_sum=None, fp32=False):
     """Inject known producer tiles, check each chip and time alternating sites under trace."""
-    collective = Collective(mesh, batch, pool, readback=readback)
+    collective = Collective(mesh, batch, pool, readback=readback, rank_sum=rank_sum)
     print(f"B{batch} payload={collective.payload} chunk={collective.chunk}")
     torch.manual_seed(721)
-    x = torch.randn(32, 2688, dtype=torch.bfloat16)
+    x = torch.randn(32, 2688, dtype=torch.float32 if fp32 else torch.bfloat16)
     partial = torch.randn(4, 32, 2688, dtype=torch.bfloat16)
     expected = partial[0].float()
     for p in partial[1:]:
         expected += p.float()
-    expected = (expected + x.float()).bfloat16()[:batch]
+    expected = (expected + x.float()).to(x.dtype)[:batch]
 
     def upload(tensor, shard):
         mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh)
-        return ttnn.from_torch(tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper)
+        dtype = ttnn.float32 if tensor.dtype == torch.float32 else ttnn.bfloat16
+        return ttnn.from_torch(tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper)
 
     residual = upload(x, False)
     inputs = upload(partial, True)
-    output = upload(torch.zeros_like(partial), True)
+    output = upload(torch.zeros_like(partial, dtype=x.dtype), True)
     rt = ttnn.RuntimeArgs()
 
     def xy(pos):
@@ -266,18 +279,25 @@ def probe(mesh, batch, pool, *, readback=None):
         "WRITER": ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         "COMPUTE": ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
     }
+    flags = [("FP32_INPUT", "1"), ("FP32_OUTPUT", "1")] if fp32 else []
+    cbs = [_cb(6, 2), _cb(0, 1)]
+    if fp32:
+        cbs.append(_cb(52, 1, True))
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        configs["COMPUTE"].unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "collective_probe.hpp"),
             core_ranges=collective.workers,
-            defines=[(role, "1"), ("BATCH_SIZE", str(batch))],
+            defines=[(role, "1"), ("BATCH_SIZE", str(batch)), *flags],
             config=config,
             runtime_args=rt,
         )
         for role, config in configs.items()
     ]
-    desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=[_cb(6, 2), _cb(0, 1)], semaphores=[])
-    programs = [collective.program(desc, site) for site in range(2)]
+    desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+    programs = [collective.program(desc, site, fp32_input=fp32) for site in range(2)]
 
     def step():
         for program in programs:
@@ -301,7 +321,7 @@ def probe(mesh, batch, pool, *, readback=None):
     ttnn.synchronize_device(mesh)
     trials = []
     try:
-        for _ in range(1 if readback is None else 5):
+        for _ in range(1 if readback is None and rank_sum is None else 5):
             start = time.perf_counter()
             for _ in range(100):
                 ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
@@ -311,14 +331,17 @@ def probe(mesh, batch, pool, *, readback=None):
     finally:
         ttnn.release_trace(mesh, trace)
     print(
-        f"B{batch} readback={collective.readback} us per layer including test input/output {statistics.median(trials):.3f}",
+        f"B{batch} readback={collective.readback} rank_sum={collective.rank_sum} fp32={fp32} "
+        f"us per layer including test input/output {statistics.median(trials):.3f}",
         [round(x, 3) for x in trials],
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--readback-sweep", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--readback-sweep", action="store_true")
+    mode.add_argument("--sum-sweep", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -330,7 +353,13 @@ if __name__ == "__main__":
     )
     try:
         pool = CollectivePool(device)
-        if args.readback_sweep:
+        if args.sum_sweep:
+            for batch_size in (1, 2, 4, 6, 8, 16):
+                for variant in (0, 1, 2):
+                    probe(device, batch_size, pool, rank_sum=variant, fp32=True)
+                if batch_size in (1, 16):
+                    probe(device, batch_size, pool, rank_sum=2)
+        elif args.readback_sweep:
             for batch_size in (2, 4, 6, 8, 16):
                 for variant in range(2 if batch_size == 16 else 4):
                     probe(device, batch_size, pool, readback=variant)
