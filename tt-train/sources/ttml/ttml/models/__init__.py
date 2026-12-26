@@ -88,6 +88,12 @@ from .nanogpt import NanoGPT, NanoGPTConfig, create_nanogpt
 from .llama import Llama, LlamaConfig
 from .deepseek import DeepSeek, DeepSeekConfig
 from .qwen3 import Qwen3, Qwen3Config
+from .builder import (
+    HfModel,
+    HfModelSpec,
+    check_hf,
+    from_hf,
+)
 
 __all__ = [
     # C++ enums / classes
@@ -102,6 +108,8 @@ __all__ = [
     "DeepSeek",
     "DeepSeekConfig",
     "EmbeddingPlacement",
+    "HfModel",
+    "HfModelSpec",
     "Llama",
     "LlamaConfig",
     "LinearRegression",
@@ -111,4 +119,6 @@ __all__ = [
     "Qwen3Config",
     "create_linear_regression_model",
     "create_nanogpt",
+    "check_hf",
+    "from_hf",
 ]

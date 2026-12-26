@@ -13,7 +13,7 @@ import numpy as np
 import ttnn
 import ttml
 
-from ttml.common.utils import NON_SEQ_ITERABLES, validate_positive_int
+from ttml.common.utils import NON_SEQ_ITERABLES, is_positive_finite, validate_finite_float, validate_positive_int
 from ttml.parallel import mark_partial, partial_axes
 
 from .linear import (
@@ -110,6 +110,18 @@ class LoraConfig:
     lora_dropout: float = 0.0
     verbose: bool = False
     target_blocks: dict[str, LoraBlocks] = field(default_factory=dict, kw_only=True)
+
+    def __post_init__(self) -> None:
+        self.rank = validate_positive_int(self.rank, what="LoraConfig.rank")
+        if not is_positive_finite(self.alpha):
+            raise ValueError(f"LoraConfig.alpha must be a finite positive number, got {self.alpha!r}")
+        self.alpha = float(self.alpha)
+        self.lora_dropout = validate_finite_float(self.lora_dropout, name="LoraConfig.lora_dropout")
+        if not 0.0 <= self.lora_dropout < 1.0:
+            raise ValueError(f"LoraConfig.lora_dropout must be in [0, 1), got {self.lora_dropout!r}")
+        for flag_name in ("use_rslora", "is_bias_trainable", "verbose"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(f"LoraConfig.{flag_name} must be bool, got {type(getattr(self, flag_name)).__name__}")
 
 
 def _create_lora_A(in_features: int, rank: int, mapper=None):

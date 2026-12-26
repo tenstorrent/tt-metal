@@ -28,6 +28,7 @@ from ttml.formats import (
     CustomTransform,
     PathLike,
     RopePermute,
+    TensorRef,
     TensorTransform,
     Transpose,
     WeightRule,
@@ -38,6 +39,7 @@ from ttml.formats import (
 from ._spec import (
     HF_FLOAT_DTYPES,
     HfLoadPlan,
+    HfSpec,
     HfSpecLike,
     check_fused_layout,
     check_spec_kind,
@@ -340,6 +342,153 @@ def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
     )
 
 
+def _validate_plan_overrides(
+    ttml_to_rule: Mapping[str, tuple[WeightRule, TensorRef]],
+    slice_names: Sequence[str],
+    pad_allowed: Sequence[str],
+) -> dict[str, int]:
+    """Validate ``slice_rows`` and ``allow_row_padding`` names against *ttml_to_rule*, returning
+    ``target_slices`` (``{hf_name: expected_rows}``)."""
+    target_slices: dict[str, int] = {}
+    for name in slice_names:
+        if name not in ttml_to_rule:
+            raise ValueError(f"{name}: slice_rows names a parameter not in spec")
+        rule, ref = ttml_to_rule[name]
+        target_ref = rule.target.tensors[0]
+        if (
+            rule.ttml.combine != "single"
+            or rule.target.combine != "single"
+            or len(rule.ttml.tensors) != 1
+            or len(rule.target.tensors) != 1
+            or len(ref.shape) != 2
+            or len(target_ref.shape) != 2
+            or target_ref.transforms
+            or ref.transforms
+        ):
+            raise ValueError(f"{name}: slice_rows supports only a 1-to-1 untransformed 2-D HF tensor")
+        target_slices[target_ref.name] = target_ref.shape[0]
+
+    for name in pad_allowed:
+        if name not in ttml_to_rule:
+            raise ValueError(f"{name}: allow_row_padding names a parameter not in spec")
+        _, ref = ttml_to_rule[name]
+        if len(ref.shape) != 2:
+            raise ValueError(f"{name}: allow_row_padding supports only 2-D parameters")
+
+    return target_slices
+
+
+def _validate_checkpoint_sources(
+    ckpt: HfCheckpoint,
+    rules: Sequence[WeightRule],
+    source: Callable[[str], str | None],
+    *,
+    target_slices: Mapping[str, int] | None = None,
+    tied_embeddings: tuple[str, str] | None = None,
+) -> dict[str, str]:
+    """Validate that *ckpt* holds every float tensor required by *rules* with matching shape (and tied-embedding
+    equality when *tied_embeddings* is set), returning the resolved ``{hf_name: checkpoint_key}`` map."""
+    slices = target_slices or {}
+    resolved_sources = _check_missing_sources(rules, source, tied_embeddings=tied_embeddings)
+    for rule in rules:
+        for ref in rule.target.tensors:
+            src = resolved_sources[ref.name]
+            _check_stored_dtype(src, ckpt.dtype(src), _DEFAULT_ALLOWED_DTYPES)
+            shape = ckpt.shape(src)
+            if ref.name in slices:
+                n_rows = slices[ref.name]
+                if len(shape) != 2 or shape[0] < n_rows or shape[1] != ref.shape[1]:
+                    raise RuntimeError(
+                        f"{src}: has shape {list(shape)}; " f"the model's config implies [>= {n_rows}, {ref.shape[1]}]"
+                    )
+            elif shape != ref.shape:
+                raise RuntimeError(f"{src}: has shape {list(shape)}; the model's config implies {list(ref.shape)}")
+    if tied_embeddings is not None:
+        _check_tied_embeddings(ckpt, rules, tied_embeddings, source=source)
+    return resolved_sources
+
+
+def _resolve_load_plan(
+    ckpt: HfCheckpoint,
+    spec: HfSpec,
+    param_names: Collection[str],
+    *,
+    pre_by_name: Mapping[str, str] | None = None,
+    caller_aliases: Mapping[str, str] | None = None,
+    caller_pad_allowed: Sequence[str] | None = None,
+    caller_slice_rows: Sequence[str] | None = None,
+) -> tuple[tuple[WeightRule, ...], dict[str, str], tuple[str, ...], tuple[str, ...], Callable[[str], str | None],]:
+    """Run ``spec.prepare_load`` (when set), merge aliases and overrides, and build the checkpoint-key lookup."""
+    plan_aliases: Mapping[str, str] = {}
+    plan_pad: tuple[str, ...] = ()
+    plan_slices: tuple[str, ...] = ()
+    active_rules: Sequence[WeightRule] = spec.rules
+
+    if spec.prepare_load is not None:
+        if pre_by_name is not None:
+            normalized_rules = normalize_rules_to_primaries(spec.rules, pre_by_name, require_known=False)
+            prepare_spec = replace(spec, rules=normalized_rules)
+            active_rules = normalized_rules
+        else:
+            prepare_spec = spec
+        load_plan = spec.prepare_load(ckpt, frozenset(param_names), prepare_spec)
+        if load_plan is not None:
+            if not isinstance(load_plan, HfLoadPlan):
+                raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(load_plan).__name__}")
+            if load_plan.rules is not None:
+                active_rules = load_plan.rules
+            plan_aliases = load_plan.aliases
+            plan_pad = tuple(load_plan.allow_row_padding)
+            plan_slices = tuple(load_plan.slice_rows)
+
+    merged_aliases: dict[str, str] = {**spec.aliases, **plan_aliases, **(caller_aliases or {})}
+    effective_pad = plan_pad if caller_pad_allowed is None else tuple(caller_pad_allowed)
+    effective_slices = plan_slices if caller_slice_rows is None else tuple(caller_slice_rows)
+    if pre_by_name is not None:
+        pad_allowed = tuple(sorted({pre_by_name.get(name, name) for name in effective_pad}))
+        slice_names = tuple(sorted({pre_by_name.get(name, name) for name in effective_slices}))
+        active_rules = normalize_rules_to_primaries(
+            active_rules,
+            pre_by_name,
+            require_known=True,
+            missing_msg="the spec maps parameters the model does not have:",
+        )
+    else:
+        pad_allowed = tuple(effective_pad)
+        slice_names = tuple(effective_slices)
+
+    def source(name: str) -> str | None:
+        if name in ckpt.names:
+            return name
+        alias = merged_aliases.get(name)
+        return alias if alias in ckpt.names else None
+
+    return tuple(active_rules), merged_aliases, pad_allowed, slice_names, source
+
+
+def check(directory: PathLike | HfCheckpoint, spec: HfSpec) -> None:
+    """Validate on the host (with no device) that *directory* holds every float tensor *spec* requires with matching
+    shapes, aliases, ``prepare_load`` plans, and tied-embedding equality."""
+    if not isinstance(spec, HfSpec):
+        raise TypeError(f"spec must be an HfSpec, got {type(spec).__name__}")
+    with ExitStack() as stack:
+        ckpt = (
+            directory
+            if isinstance(directory, HfCheckpoint)
+            else stack.enter_context(HfCheckpoint(directory, spec.canonical_name))
+        )
+        active_rules, _, pad_allowed, slice_names, source = _resolve_load_plan(ckpt, spec, spec.ttml_names)
+        ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
+        target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
+        _validate_checkpoint_sources(
+            ckpt,
+            active_rules,
+            source,
+            target_slices=target_slices,
+            tied_embeddings=spec.tied_embeddings,
+        )
+
+
 def load(
     model: Any,
     directory: PathLike | HfCheckpoint,
@@ -409,94 +558,26 @@ def load(
             else stack.enter_context(HfCheckpoint(directory, resolved_canon))
         )
 
-        plan_aliases: Mapping[str, str] = {}
-        plan_pad: tuple[str, ...] = ()
-        plan_slices: tuple[str, ...] = ()
-        active_rules = resolved.rules
-
-        if resolved.prepare_load is not None:
-            normalized_rules = normalize_rules_to_primaries(resolved.rules, pre_by_name, require_known=False)
-            normalized_spec = replace(resolved, rules=normalized_rules)
-            active_rules = normalized_rules
-            load_plan = resolved.prepare_load(ckpt, frozenset(param_names), normalized_spec)
-            if load_plan is not None:
-                if not isinstance(load_plan, HfLoadPlan):
-                    raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(load_plan).__name__}")
-                if load_plan.rules is not None:
-                    active_rules = load_plan.rules
-                plan_aliases = load_plan.aliases
-                plan_pad = tuple(load_plan.allow_row_padding)
-                plan_slices = tuple(load_plan.slice_rows)
-
-        merged_aliases: dict[str, str] = {**resolved.aliases, **plan_aliases, **caller_aliases}
-        effective_pad = plan_pad if caller_pad_allowed is None else caller_pad_allowed
-        effective_slices = plan_slices if caller_slice_rows is None else caller_slice_rows
-        pad_allowed: tuple[str, ...] = tuple(sorted({pre_by_name.get(name, name) for name in effective_pad}))
-        pad_allowed_set = frozenset(pad_allowed)
-        slice_names: tuple[str, ...] = tuple(sorted({pre_by_name.get(name, name) for name in effective_slices}))
-
-        active_rules = normalize_rules_to_primaries(
-            active_rules,
-            pre_by_name,
-            require_known=True,
-            missing_msg="the spec maps parameters the model does not have:",
+        active_rules, merged_aliases, pad_allowed, slice_names, source = _resolve_load_plan(
+            ckpt,
+            resolved,
+            param_names,
+            pre_by_name=pre_by_name,
+            caller_aliases=caller_aliases,
+            caller_pad_allowed=caller_pad_allowed,
+            caller_slice_rows=caller_slice_rows,
         )
+        pad_allowed_set = frozenset(pad_allowed)
         ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
+        target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
 
-        row_slices: dict[str, int] = {}
-        for name in slice_names:
-            if name not in ttml_to_rule:
-                raise ValueError(f"{name}: slice_rows names a parameter not in spec")
-            rule, ref = ttml_to_rule[name]
-            target_ref = rule.target.tensors[0]
-            if (
-                rule.ttml.combine != "single"
-                or rule.target.combine != "single"
-                or len(rule.ttml.tensors) != 1
-                or len(rule.target.tensors) != 1
-                or len(ref.shape) != 2
-                or len(target_ref.shape) != 2
-                or target_ref.transforms
-                or ref.transforms
-            ):
-                raise ValueError(f"{name}: slice_rows supports only a 1-to-1 untransformed 2-D HF tensor")
-            row_slices[name] = target_ref.shape[0]
-
-        for name in pad_allowed:
-            if name not in ttml_to_rule:
-                raise ValueError(f"{name}: allow_row_padding names a parameter not in spec")
-            _, ref = ttml_to_rule[name]
-            if len(ref.shape) != 2:
-                raise ValueError(f"{name}: allow_row_padding supports only 2-D parameters")
-
-        def source(name: str) -> str | None:
-            if name in ckpt.names:
-                return name
-            alias = merged_aliases.get(name)
-            return alias if alias in ckpt.names else None
-
-        resolved_sources = _check_missing_sources(active_rules, source, tied_embeddings=resolved.tied_embeddings)
-
-        # Map target tensor name -> spec rows when its 1-to-1 TTML parameter requests row slicing.
-        target_slices = {ttml_to_rule[name][0].target.tensors[0].name: n_rows for name, n_rows in row_slices.items()}
-
-        for rule in active_rules:
-            for ref in rule.target.tensors:
-                src = resolved_sources[ref.name]
-                _check_stored_dtype(src, ckpt.dtype(src), _DEFAULT_ALLOWED_DTYPES)
-                shape = ckpt.shape(src)
-                if ref.name in target_slices:
-                    n_rows = target_slices[ref.name]
-                    if len(shape) != 2 or shape[0] < n_rows or shape[1] != ref.shape[1]:
-                        raise RuntimeError(
-                            f"{src}: has shape {list(shape)}; "
-                            f"the model's config implies [>= {n_rows}, {ref.shape[1]}]"
-                        )
-                elif shape != ref.shape:
-                    raise RuntimeError(f"{src}: has shape {list(shape)}; the model's config implies {list(ref.shape)}")
-
-        if resolved.tied_embeddings is not None:
-            _check_tied_embeddings(ckpt, active_rules, resolved.tied_embeddings, source=source)
+        resolved_sources = _validate_checkpoint_sources(
+            ckpt,
+            active_rules,
+            source,
+            target_slices=target_slices,
+            tied_embeddings=resolved.tied_embeddings,
+        )
 
         agreement_state = (
             ckpt._directory,

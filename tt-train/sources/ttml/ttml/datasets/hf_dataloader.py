@@ -98,6 +98,10 @@ def sft_collate_fn(
     examples: list,
     max_seq_len: int,
     pad_token_id: int,
+    *,
+    mapper: Optional[Any] = None,
+    batch_size: Optional[int] = None,
+    pad_to_max_seq_len: bool = False,
 ) -> Batch:
     """Collate a list of SFT examples into a :class:`Batch` with ttml tensors.
 
@@ -119,17 +123,42 @@ def sft_collate_fn(
     3. Normalises ``loss_mask`` so that ``mean(loss * loss_mask)`` equals the
        per-completion-token loss regardless of batch composition.
 
+    ``mapper`` (a ``ttnn`` mesh mapper) distributes the three tensors over the mesh, sharding the
+    batch dim across the data-parallel devices as ``causal_lm_collate_fn`` does. ``batch_size``
+    pads a short batch (the last one of a dataloader that keeps every example) with fully masked
+    rows up to that size, so the batch still splits evenly over the data-parallel devices and
+    its loss is the mean over its real tokens alone. ``pad_to_max_seq_len`` pads every batch to
+    ``max_seq_len`` instead of its longest example's length: device attention needs a whole number
+    of 32-token tiles, and one shape for every batch compiles its programs once. The three are
+    keyword-only.
+
     Returns a :class:`Batch` with ttml tensors in the standard shapes:
 
     * ``input_ids``  — ``[B, 1, 1, T]`` uint32
     * ``labels``     — ``[B, T]``        uint32
     * ``loss_mask``  — ``[B, 1, T, 1]`` bfloat16
     """
-    batch_size = len(examples)
-    seq_len = min(
-        max(len(e["input_ids"]) for e in examples),
-        max_seq_len,
-    )
+    from ttml.common.utils import validate_positive_int
+
+    if not examples:
+        raise ValueError("sft_collate_fn: examples must be non-empty")
+    max_seq_len = validate_positive_int(max_seq_len, what="sft_collate_fn: max_seq_len")
+    if not isinstance(pad_to_max_seq_len, bool):
+        raise TypeError(f"sft_collate_fn: pad_to_max_seq_len must be bool, got {type(pad_to_max_seq_len).__name__}")
+    if batch_size is not None:
+        batch_size = validate_positive_int(batch_size, what="sft_collate_fn: batch_size")
+        if len(examples) > batch_size:
+            raise ValueError(f"sft_collate_fn: {len(examples)} examples for a batch of {batch_size}")
+    else:
+        batch_size = len(examples)
+    for i, ex in enumerate(examples):
+        if len(ex["labels"]) != len(ex["input_ids"]):
+            raise ValueError(
+                f"sft_collate_fn: example {i} has {len(ex['input_ids'])} input_ids and {len(ex['labels'])} labels"
+            )
+    seq_len = max_seq_len if pad_to_max_seq_len else min(max(len(e["input_ids"]) for e in examples), max_seq_len)
+    if seq_len == 0:
+        raise ValueError("sft_collate_fn: examples must contain at least one token")
 
     input_ids_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
     labels_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
@@ -154,20 +183,10 @@ def sft_collate_fn(
 
     return Batch(
         input_ids=ttml.autograd.Tensor.from_numpy(
-            input_ids_np.reshape(batch_size, 1, 1, seq_len),
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.UINT32,
+            input_ids_np.reshape(batch_size, 1, 1, seq_len), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper
         ),
-        labels=ttml.autograd.Tensor.from_numpy(
-            labels_np,
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.UINT32,
-        ),
-        loss_mask=ttml.autograd.Tensor.from_numpy(
-            loss_mask_np,
-            ttnn.Layout.TILE,
-            ttnn.DataType.BFLOAT16,
-        ),
+        labels=ttml.autograd.Tensor.from_numpy(labels_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper),
+        loss_mask=ttml.autograd.Tensor.from_numpy(loss_mask_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper),
     )
 
 

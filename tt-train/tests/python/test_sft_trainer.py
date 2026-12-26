@@ -110,6 +110,65 @@ def test_sft_collate_fn_prompt_zeroed_completion_nonzero():
     assert mask[0, 0, 5, 0] == 0.0, "padding should be masked"
 
 
+def test_sft_collate_fn_pads_short_batch_and_max_seq_len():
+    examples = [{"input_ids": [1, 2, 3, 4], "labels": [-100, 3, 4, 5]} for _ in range(3)]
+    batch = sft_collate_fn(examples, max_seq_len=32, pad_token_id=99, batch_size=4)
+    ids, labels, mask = batch.input_ids._arr, batch.labels._arr, batch.loss_mask._arr
+    assert ids.shape == (4, 1, 1, 4) and labels.shape == (4, 4) and mask.shape == (4, 1, 4, 1)
+    assert (ids[3] == 99).all() and (labels[3] == 99).all()
+    assert not mask[3].any() and not mask[:3, 0, 0, 0].any() and mask[:3, 0, 1:, 0].all()
+    assert mask.sum() == pytest.approx(4 * 4, rel=1e-3)
+
+    # batch_size and pad_to_max_seq_len combine into one fixed [batch_size, max_seq_len] shape.
+    combined = sft_collate_fn(examples, max_seq_len=32, pad_token_id=99, batch_size=4, pad_to_max_seq_len=True)
+    c_ids, c_mask = combined.input_ids._arr, combined.loss_mask._arr
+    assert c_ids.shape == (4, 1, 1, 32) and c_mask.shape == (4, 1, 32, 1)
+    assert not c_mask[3].any() and not c_mask[:3, 0, 0, 0].any() and not c_mask[:3, 0, 4:, 0].any()
+    assert c_mask[:3, 0, 1:4, 0].all() and c_mask.sum() == pytest.approx(4 * 32, rel=1e-3)
+
+    # pad_to_max_seq_len pads a single short example to max_seq_len with masked tail.
+    padded = sft_collate_fn(
+        [{"input_ids": [1, 2, 3], "labels": [2, 3, 4]}], max_seq_len=64, pad_token_id=99, pad_to_max_seq_len=True
+    )
+    p_ids, p_labels, p_mask = padded.input_ids._arr, padded.labels._arr, padded.loss_mask._arr
+    assert p_ids.shape == (1, 1, 1, 64) and p_labels.shape == (1, 64) and p_mask.shape == (1, 1, 64, 1)
+    assert (p_ids[0, 0, 0, 3:] == 99).all() and (p_labels[0, 3:] == 99).all()
+    assert not p_mask[0, 0, 3:].any() and (p_mask[0, 0, :3] > 0).all()
+    assert p_mask.sum() == pytest.approx(64, rel=1e-3)
+
+    # All-ignored labels stay zero without divide-by-zero when padded.
+    all_ignored = sft_collate_fn(
+        [{"input_ids": [1, 2, 3], "labels": [-100, -100, -100]}],
+        max_seq_len=8,
+        pad_token_id=0,
+        batch_size=2,
+        pad_to_max_seq_len=True,
+    )
+    assert all_ignored.loss_mask._arr.shape == (2, 1, 8, 1) and not all_ignored.loss_mask._arr.any()
+
+
+def test_sft_collate_fn_option_guards(expect_error):
+    examples = [{"input_ids": [1, 2, 3], "labels": [2, 3, 4]}]
+    with expect_error(ValueError, "examples must be non-empty"):
+        sft_collate_fn([], 32, 0)
+    with expect_error(ValueError, "3 input_ids and 5 labels"):
+        sft_collate_fn([{"input_ids": [1, 2, 3], "labels": [2, 3, 4, 5, 6]}], 32, 0, pad_to_max_seq_len=True)
+    with expect_error(ValueError, "at least one token"):
+        sft_collate_fn([{"input_ids": [], "labels": []}], 32, 0)
+    with expect_error(ValueError, "max_seq_len must be positive"):
+        sft_collate_fn(examples, 0, 0)
+    with expect_error(TypeError, "positional"):
+        sft_collate_fn(examples, 32, 0, None)
+    with expect_error(ValueError, "for a batch of"):
+        sft_collate_fn(examples * 3, 32, 0, batch_size=2)
+    with expect_error(TypeError, "batch_size must be int"):
+        sft_collate_fn(examples, 32, 0, batch_size=True)
+    with expect_error(ValueError, "batch_size must be positive"):
+        sft_collate_fn(examples, 32, 0, batch_size=0)
+    with expect_error(TypeError, "pad_to_max_seq_len must be bool"):
+        sft_collate_fn(examples, 32, 0, pad_to_max_seq_len=32)  # type: ignore[arg-type]
+
+
 # ---------------------------------------------------------------------------
 # InMemoryDataloader
 # ---------------------------------------------------------------------------
