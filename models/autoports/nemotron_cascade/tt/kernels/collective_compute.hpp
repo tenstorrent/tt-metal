@@ -7,6 +7,21 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 
+// Blackhole packs FP32 ties away from zero. Apply the LLK's IEEE conversion
+// before narrowing, including for exactly halfway residual sums.
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template <int N>
+inline void cascade_residual_rne() {
+#pragma GCC unroll 0
+    for (int i = 0; i < N; ++i) {
+        sfpi::dst_reg[0] = float32_to_bf16_rne(sfpi::dst_reg[0]);
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 // Fixed rank order on all chips, one BF16 round after the FP32 sum and residual.
 inline void collective_sum(uint32_t core) {
     if (core >= 84) {
@@ -24,6 +39,8 @@ inline void collective_sum(uint32_t core) {
     }
     copy_tile(35, 0, 1);
     add_binary_tile(0, 1, 0);
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, cascade_residual_rne, (2 * ((BATCH_SIZE + 3) / 4)), 0, VectorMode::R));
     tile_regs_commit();
     cb_reserve_back(6, 1);
     tile_regs_wait();
