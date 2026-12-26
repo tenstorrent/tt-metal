@@ -102,7 +102,6 @@ inline void _llk_unpack_hw_configure_(
 
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(unpA_tile_size));
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_B>(), LOWER_HALFWORD(unpB_tile_size));
-    ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::None;
 }
 
 /**
@@ -198,14 +197,6 @@ inline void _llk_unpack_reconfig_tile_shape_srca_(const std::uint32_t tile_size,
     // Set Z-dim to number of faces
     constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.ZDim, cfg::Sec::S0>(unpack_num_faces);
-
-    // Keep matmul's CFGSHIFTMASK SrcA stride in sync when reconfig runs after _llk_unpack_AB_matmul_init_.
-    if (__builtin_expect(ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseA, 0))
-    {
-        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
-        cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-            hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
-    }
 }
 
 /**
@@ -249,15 +240,6 @@ inline void _llk_unpack_reconfig_tile_shape_srcb_(const std::uint32_t tile_size,
 
     // Set Z-dim to number of faces
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.ZDim, cfg::Sec::S1>(unpack_num_faces);
-
-    // Keep matmul's SyncFull !reuse_a CFGSHIFTMASK stride (KT_DIM * TILE_SIZE_B) in sync across post-init reconfig.
-    if (__builtin_expect(ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseB, 0))
-    {
-        hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
-        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
-        cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-            hal::gpr<p_gpr_unpack::TMP_LO>());
-    }
 }
 
 /**
@@ -338,16 +320,8 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
     if constexpr (dim_stride_target == p_dim_stride_target::FACE_ROW_MAJOR)
     {
         // Reprogram tile size + face geometry. issue_stall=false: the STALL_CFG/UNPACK0 above already drained.
-        // (tile_size is re-written here; it is the same value stored just above -- a harmless duplicate,
-        // and _llk_unpack_reconfig_tile_shape_srca_ also refreshes Scratch::val when matmul owns it.)
+        // (tile_size is re-written here; it is the same value stored just above -- a harmless duplicate.)
         _llk_unpack_reconfig_tile_shape_srca_<false /*issue_stall*/>(tile_size, tensor_shape);
-    }
-    else if (__builtin_expect(ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseA, 0))
-    {
-        // Keep matmul's CFGSHIFTMASK SrcA stride in sync when reconfig runs after _llk_unpack_AB_matmul_init_.
-        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
-        cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-            hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
     }
 }
 
@@ -423,16 +397,7 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
     if constexpr (dim_stride_target == p_dim_stride_target::FACE_ROW_MAJOR)
     {
         // Reprogram tile size + face geometry. issue_stall=false: the STALL_CFG/UNPACK1 above already drained.
-        // (_llk_unpack_reconfig_tile_shape_srcb_ also refreshes Scratch::val when matmul owns it.)
         _llk_unpack_reconfig_tile_shape_srcb_<false /*issue_stall*/>(tile_size, tensor_shape);
-    }
-    else if (__builtin_expect(ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseB, 0))
-    {
-        // Keep matmul's SyncFull !reuse_a CFGSHIFTMASK stride (KT_DIM * TILE_SIZE_B) in sync across post-init reconfig.
-        hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
-        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
-        cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-            hal::gpr<p_gpr_unpack::TMP_LO>());
     }
 }
 

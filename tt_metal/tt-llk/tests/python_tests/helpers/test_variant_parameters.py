@@ -3360,19 +3360,3 @@ class MATMUL_KERNEL_BROADCAST(TemplateParameter):
             f"constexpr std::uint32_t KERNEL_BROADCAST_A = {self.kernel_broadcast_a}u;\n"
             f"constexpr std::uint32_t KERNEL_BROADCAST_B = {self.kernel_broadcast_b}u;"
         )
-
-
-@dataclass
-class MATMUL_UNPACK_RECONFIG(TemplateParameter):
-    """Configure matmul_unpack_cfgshiftmask_test.cpp to init under an initial format, pre-fill Scratch::val, then reconfig."""
-
-    reconfig_after_init: bool = False
-    init_format: DataFormat = DataFormat.Float16_b
-    init_tile_size: int = 128
-
-    def convert_to_cpp(self) -> str:
-        return (
-            f"constexpr bool RECONFIG_AFTER_INIT = {str(self.reconfig_after_init).lower()};\n"
-            f"constexpr std::uint32_t INIT_UNPACK_FORMAT = static_cast<std::uint32_t>(DataFormat::{self.init_format.name});\n"
-            f"constexpr std::uint32_t INIT_TILE_SIZE = {self.init_tile_size}u;"
-        )

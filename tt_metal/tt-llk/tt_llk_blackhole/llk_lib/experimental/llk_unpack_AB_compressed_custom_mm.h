@@ -132,7 +132,6 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
     // tilize whose CFGSHIFTMASK reads SCRATCH_SEC0); wait for its contexts to retire first.
     hal_lib::wait_for_next_context(1);
 
-    ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::None;
     hcfg::write<hcfg::Access::MMIO, hcfg::Scratch::val, hcfg::Sec::S0>(68);
     hcfg::write<hcfg::Access::MMIO, hcfg::Scratch::val, hcfg::Sec::S1>(36);
     hcfg::write<hcfg::Access::MMIO, hcfg::Scratch::val, hcfg::Sec::S2>(20);

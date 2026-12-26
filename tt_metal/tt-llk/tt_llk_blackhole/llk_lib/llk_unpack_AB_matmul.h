@@ -157,16 +157,10 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
     LLK_ASSERT(tile_size > 0 && tile_size <= 0xffff, "Matmul tile size must fit the SrcA address-step register");
     LLK_ASSERT(stride_tiles > 0 && stride_tiles <= 0xffff / tile_size, "Matmul column stride must fit the SrcA address-step register");
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(tile_size * stride_tiles));
-    if (ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseA)
-    {
-        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
-        hal::cfg::write<
-            hal::cfg::Access::TensixCfgUnit,
-            hal::cfg::Scratch::val,
-            hal::cfg::Sec::S0,
-            hal::cfg::GprTransferSize::Bits32,
-            hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
-    }
+    hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+    hal::cfg::
+        write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Scratch::val, hal::cfg::Sec::S0, hal::cfg::GprTransferSize::Bits32, hal::cfg::WrcfgCompletion::Wait>(
+            hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
 }
 
 /**
@@ -276,7 +270,6 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
                 hal::cfg::GprTransferSize::Bits32,
                 hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
             program_mop(replay_buf_run_len);
-            ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::ReuseA;
         }
     }
     else
@@ -356,7 +349,6 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
                     hal::cfg::GprTransferSize::Bits32,
                     hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP_LO>());
                 program_mop(replay_buf_run_len);
-                ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::ReuseB;
             }
         }
     }
