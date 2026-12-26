@@ -16,7 +16,9 @@ from .collective import Collective
 from .model import Model
 
 
-def variants(width, handoff, rms):
+def variants(width, handoff, rms, publish):
+    if publish:
+        return ("control", "targeted") if width > 1 else ("control",)
     if rms:
         return ("control", "stripes" if rms == 2 else "multicast")
     if handoff:
@@ -24,7 +26,7 @@ def variants(width, handoff, rms):
     return ("control", "draw") if width == 1 else ("control", "tp", "draw")
 
 
-def prepare(m, widths, handoff, rms):
+def prepare(m, widths, handoff, rms, publish):
     # Share the sampler inbox, gates, parameters and LUT. Rebuild only
     # descriptors so every trace has exactly the serving L1 layout.
     candidate = m.sampler
@@ -36,6 +38,9 @@ def prepare(m, widths, handoff, rms):
     control.counted = False
 
     def select(width, name):
+        if publish:
+            m.union_publish = 7 if name == "targeted" else 0
+            return
         if rms:
             os.environ["CASCADE_RMS_MULTICAST"] = "1" if name == "multicast" else "0"
             os.environ["CASCADE_PACK_RMS"] = "1" if name == "stripes" else "0"
@@ -49,7 +54,7 @@ def prepare(m, widths, handoff, rms):
         m.rings[width] = Collective(m.mesh, width, m.ring_pool, readback=mode)
 
     for width in widths:
-        for name in variants(width, handoff, rms):
+        for name in variants(width, handoff, rms, publish):
             print("warming", width, name, flush=True)
             select(width, name)
             m.warmup(width, sample=True)
@@ -58,13 +63,13 @@ def prepare(m, widths, handoff, rms):
         for head in (False, True):
             p.trace(head)
     for width in widths:
-        for name in variants(width, handoff, rms):
+        for name in variants(width, handoff, rms, publish):
             select(width, name)
             m._trace(width, True, True)
             m.traces[("test", width, name)] = m.traces.pop((width, True, True))
 
 
-def compare(m, tokens, context, widths, handoff, rms):
+def compare(m, tokens, context, widths, handoff, rms, publish):
     # Shared read-only pages, private last page and private decode block.
     start = context - 128
     pages = context // 128
@@ -73,11 +78,20 @@ def compare(m, tokens, context, widths, handoff, rms):
     m.prompt.prefill(tokens[:start], 0, 0, table[0], save=18, save_at=start)
     ends = torch.arange(context, context - 128 * 16, -128)
     slots = [(7 * i + 3) % 16 for i in range(16)]
+
+    def traffic():
+        assert m.id_pages == 24
+        values = torch.stack([ttnn.to_torch(t).view(24, 16)[1:, 0].clone() for t in ttnn.get_device_tensors(m.ids)])
+        assert torch.equal(values, values[:1].expand_as(values))
+        assert ((values >= 6) & (values <= 6 * live)).all()
+        return values
+
     for b in widths:
         m.sampler.set_params([1.0] * b, [0.95] * b, [2**58 + 786 * i for i in range(b)])
         for live in [b, b - 1] if b in (6, 16) and context == 4096 else [b]:
             control = {}
-            for name in variants(b, handoff, rms):
+            counts = {}
+            for name in variants(b, handoff, rms, publish):
                 for i in range(live):
                     m.prompt.prefill(tokens[ends[i] - 128 : ends[i]], start, slots[i], table[i], restore=18)
                 m._table(table[:b])
@@ -99,9 +113,13 @@ def compare(m, tokens, context, widths, handoff, rms):
                     if name == "control":
                         assert logits.isfinite().all()
                         control[step] = (logits, ids)
+                        if publish and b > 1:
+                            counts[step] = traffic()
                     else:
                         torch.testing.assert_close(logits, control[step][0], atol=0, rtol=0)
                         torch.testing.assert_close(ids, control[step][1], atol=0, rtol=0)
+                        if publish:
+                            torch.testing.assert_close(traffic(), counts[step], atol=0, rtol=0)
                 if name == "control":
                     baseline = elapsed
                 delta = [x - y for x, y in zip(baseline[1:], elapsed[1:], strict=True)]
@@ -125,7 +143,7 @@ def compare(m, tokens, context, widths, handoff, rms):
                     flush=True,
                 )
 
-                if (handoff or rms) and live == b and b in (1, 6, 16):
+                if live == b and (((handoff or rms) and b in (1, 6, 16)) or (publish and b > 1)):
                     # Continue the identical thirteen-step trajectory with
                     # no uploads, completions or synchronization in the loop.
                     begin = time.perf_counter()
@@ -140,6 +158,10 @@ def compare(m, tokens, context, widths, handoff, rms):
                     if name == "control":
                         reference = final, ids
                         before = us
+                        if publish:
+                            last_counts = traffic()
+                    if publish:
+                        torch.testing.assert_close(traffic(), last_counts, atol=0, rtol=0)
                     torch.testing.assert_close(final, reference[0], atol=0, rtol=0)
                     torch.testing.assert_close(ids, reference[1], atol=0, rtol=0)
                     for meta in ttnn.get_device_tensors(m.meta):
@@ -157,16 +179,16 @@ def compare(m, tokens, context, widths, handoff, rms):
                     )
 
 
-def run(mesh, handoff=False, rms=False):
+def run(mesh, handoff=False, rms=False, publish=False):
     data = torch.load("/tmp/cascade-reference/bench-context.pt", weights_only=True, mmap=True)
     tokens = (data["tokens"] if isinstance(data, dict) else data).flatten().int()
     m = Model(mesh, 16, 1048576, prefix_slots=2)
     widths = (1, 2, 4, 6, 8, 16)
     try:
         m.allocate_cache(320, 128)
-        prepare(m, widths, handoff, rms)
+        prepare(m, widths, handoff, rms, publish)
         for context in (4096, 32768):
-            compare(m, tokens, context, widths, handoff, rms)
+            compare(m, tokens, context, widths, handoff, rms, publish)
     finally:
         m.close()
 
@@ -189,7 +211,10 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare pinned worker residuals with DRAM at the configured TP and sampler settings",
     )
+    mode.add_argument("--publish", action="store_true", help="Compare targeted score and gate transfers")
     args = parser.parse_args()
+    if args.publish:
+        os.environ["CASCADE_PROFILE_UNIONS"] = "1"
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(
@@ -199,6 +224,6 @@ if __name__ == "__main__":
         trace_region_size=256000000,
     )
     try:
-        run(device, args.handoff, args.rms)
+        run(device, args.handoff, args.rms, args.publish)
     finally:
         ttnn.close_mesh_device(device)

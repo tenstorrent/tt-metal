@@ -122,6 +122,7 @@ class Model:
         # The sampler and embedding read/write only page zero. In a
         # bandwidth study, one additional page per MoE travels with the
         # same output copy, with no new host synchronization.
+        self.union_publish = int(os.getenv("CASCADE_UNION_PUBLISH", "0"))
         self.shared_bfp8 = os.getenv("CASCADE_SHARED_BFP8") == "1"
         profile_unions = os.getenv("CASCADE_PROFILE_UNIONS", os.getenv("CASCADE_PROFILE_DECODE", "0"))
         self.id_pages = 24 if profile_unions == "1" else 1
@@ -172,6 +173,7 @@ class Model:
                 route_union=batch > 1 and args["mode"] == "MOE",
                 omit_padding=batched_experts,
                 union_shared=int(shared),
+                union_publish=self.union_publish if batched_experts else 0,
                 union_log=log if shared else None,
                 combined_union_log=None if shared else log,
                 **args,
