@@ -1,5 +1,5 @@
 """Tokens per step of the device's drafts on the texts of reference/draft_accept.py. args: file of texts, tag to save under, K,.. [weights: rest,
-feed-forward,head,fidelity; several sets divided by /, saved under TAG.844 and so on]. The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
+feed-forward,head,fidelity; several sets divided by /, saved under TAG.844 and so on]. DRAFT_ROWS=8: the program of 8 rows (K 7, 3). The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
 one draft per start position. Compare with: reference/draft_accept.py report --variants raw --skip 300 --ks 3 7 15 --file F --tag TAG"""
 import json, os, sys, time
 import numpy as np, torch, ttnn
@@ -20,9 +20,9 @@ def inputs(rig, vpos, npos, lead, tok):
 
 
 def run(mesh, file, tag, ks, dtypes):
-    ck = L.Checkpoint(); rig = Rig(mesh, ck, dtypes=dtypes); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); same = [0, 0]
-    t = torch.zeros(1, 1, 64, 16 * PT, dtype=torch.int32)  # every row: block j at physical block j
-    for u in range(16):
+    ck = L.Checkpoint(); R = int(os.environ.get("DRAFT_ROWS", 16)); rig = Rig(mesh, ck, dtypes=dtypes, rows=R); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); same = [0, 0]
+    t = torch.zeros(1, 1, 64, R * PT, dtype=torch.int32)  # every row: block j at physical block j
+    for u in range(R):
         for j in range(128): t[0, 0, (j + 4 * u) % 64, u * PT + j // 64] = j
     ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), rig.table)
     A.set_starts([0] * 16); B.set_starts([0] * 16)
@@ -30,17 +30,17 @@ def run(mesh, file, tag, ks, dtypes):
         name = text["name"]; ref = f"{REF}d_fp32/{name}.safetensors"
         if not os.path.exists(ref): continue
         t0 = time.time(); r = load_file(ref); f = load_file(f"{REF}fp32/{name}.safetensors"); feats, ids = f["feats"].float(), f["ids"].long(); T = len(ids); starts = r["starts"].tolist(); assert T <= 16384
-        for p in range(0, T, 16):
-            v = [q if q < T else -1 for q in range(p, p + 16)]; x = torch.zeros(16, feats.shape[1]); x[: T - p] = feats[p : p + 16]
-            D.l1_sharded(mesh, rig.st, x.reshape(16, 5, 26, 256).permute(2, 1, 0, 3).reshape(1, 26, 80, 256), ttnn.bfloat16, ttnn.Tile((16, 32)), into=rig.taps)
-            inputs(rig, v, list(range(p + 16, p + 32)), [0] * 16, [0] * 16); A.run()
+        for p in range(0, T, R):
+            v = [q if q < T else -1 for q in range(p, p + R)] + [-1] * (16 - R); x = torch.zeros(R, feats.shape[1]); x[: T - p] = feats[p : p + R]
+            D.l1_sharded(mesh, rig.st, x.reshape(R, 5, 26, 256).permute(2, 1, 0, 3).reshape(1, 26, 5 * R, 256), ttnn.bfloat16, ttnn.Tile((R, 32)), into=rig.taps)
+            inputs(rig, v, list(range(p + R, p + R + 16)), [0] * 16, [0] * 16); A.run()
         ttnn.synchronize_device(mesh); t1 = time.time(); res = dict(r); line = []
         for K in ks:
-            n, G = K + 1, 16 // (K + 1); w = torch.zeros(len(starts), K, dtype=torch.int64)
+            n, G = K + 1, R // (K + 1); w = torch.zeros(len(starts), K, dtype=torch.int64)
             for i in range(0, len(starts), G):
-                s = (starts[i : i + G] + [starts[-1]] * G)[:G]; npos = [q + j for q in s for j in range(n)]
-                inputs(rig, [-1] * 16, npos, [g * n for g in range(G) for _ in range(n)], [int(ids[q]) if j == 0 else 201818 for q in s for j in range(n)]); B.run()
-                rec = ttnn.to_torch(ttnn.get_device_tensors(rig.record)[0]).reshape(-1)[48:64].reshape(G, n)[:, 1:].long(); w[i : i + G] = rec[: len(starts) - i]
+                s = (starts[i : i + G] + [starts[-1]] * G)[:G]; npos = [q + j for q in s for j in range(n)] + [-1] * (16 - R)
+                inputs(rig, [-1] * 16, npos, [g * n for g in range(G) for _ in range(n)] + [0] * (16 - R), [int(ids[q]) if j == 0 else 201818 for q in s for j in range(n)] + [201818] * (16 - R)); B.run()
+                rec = ttnn.to_torch(ttnn.get_device_tensors(rig.record)[0]).reshape(-1)[48 : 48 + R].reshape(G, n)[:, 1:].long(); w[i : i + G] = rec[: len(starts) - i]
             res[f"walk_raw_{K}"] = w; act = ids[torch.tensor(starts)[:, None] + torch.arange(1, K + 1)]
             acc = lambda x: 1 + (x == act).long().cumprod(-1).sum(-1).float().mean(); line.append(f"K {K}: {acc(w):.3f} (fp32 {acc(r[f'walk_raw_{K}']):.3f}), drafts equal {float((w == r[f'walk_raw_{K}']).float().mean()):.3f}")
         save_file(res, f"{out}/{name}.safetensors"); print(f"OUT {name}: {T} tokens, {len(starts)} starts, {t1 - t0:.0f} + {time.time() - t1:.0f} s; " + "; ".join(line), flush=True)

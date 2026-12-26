@@ -23,10 +23,10 @@ def err(x, r):
 class Rig:
     """the drafter's inputs without a target program"""
 
-    def __init__(self, mesh, ck, head=True, dtypes=("bfp8",) * 3):
+    def __init__(self, mesh, ck, head=True, dtypes=("bfp8",) * 3, rows=16):
         """dtypes: of the rest, the feed-forward and the head; a fourth entry: the fidelity of their products"""
         dtypes, self.fidelity = tuple(dtypes[:3]), (*dtypes, "HiFi2")[3]
-        self.mesh = mesh
+        self.mesh, self.nr = mesh, rows
         cache = os.environ["MUSE_TT_CACHE"]
         self.dtypes = dtypes; self.w = DR.load_weights(mesh, ck.get("norm.weight"), cache, dtypes[:2])
         self.head = L.upload(mesh, lambda: L.head_tensor(ck), dtypes[2], f"{cache}/head") if head else None
@@ -34,10 +34,10 @@ class Rig:
         self.rows = ttnn.from_torch(ck.get("embed_tokens.weight")[None, None].to(torch.bfloat16), dtype=ttnn.bfloat16, **rep)
         st = [D.place()["streams"][s] for s in range(26)]
         self.all = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
-        self.taps = D.l1_sharded(mesh, st, torch.zeros(1, 26, 80, 256), ttnn.bfloat16, ttnn.Tile((16, 32)))
+        self.taps = D.l1_sharded(mesh, st, torch.zeros(1, 26, 5 * rows, 256), ttnn.bfloat16, ttnn.Tile((rows, 32)))
         z = lambda cores, n: D.l1_sharded(mesh, cores, torch.zeros(1, len(cores), 1, n, dtype=torch.int32), ttnn.uint32)
         self.pos, self.state, self.record, self.tokens = z(self.all, 48), z([D.HUBS[1]], 32), z([DR.WALK], 128), z([DR.WALK], 16)
-        self.table = ttnn.from_torch(torch.zeros(1, 1, 64, 16 * PT, dtype=torch.int32), dtype=ttnn.uint32, **rep)
+        self.table = ttnn.from_torch(torch.zeros(1, 1, 64, rows * PT, dtype=torch.int32), dtype=ttnn.uint32, **rep)
         self.kv = [[self.kv_tensor() for _ in range(2)] for _ in range(5)]
         self.st = st
 
@@ -52,7 +52,7 @@ class Rig:
         stages = "".join(c for c in cfg if c in "AB"); rest = cfg[len(stages):]
         return DR.Draft(self.mesh, self.w, taps=self.taps, pos=self.pos, state=self.state, table=self.table, table_width=PT, kv=self.kv, record=self.record, tokens=self.tokens,
                         embed_rows=self.rows, head=self.head if rest.endswith("H") else None, stages=stages, layers=int(rest[0]) if rest else 5,
-                        halves=1 if rest.endswith("h") else 3, dtypes=self.dtypes, fidelity=self.fidelity, **kw)
+                        halves=1 if rest.endswith("h") else 3, dtypes=self.dtypes, fidelity=self.fidelity, rows=self.nr, **kw)
 
     def load(self, g, ctx, feats, complete):
         """inputs of a case; complete: the cache also holds the rows the last verify committed (stage B alone)"""
@@ -108,7 +108,7 @@ def attention(rig, dr, g, ctx, hidden):
     q, k, v = (w(x).reshape(16, -1, 128) for x in "qkv")  # [row, head, 128]
     dq = dr.tiles([dr.sd[0]], 364, 32, False)[:, 0].reshape(4, 16, 8, 128).transpose(0, 1).reshape(16, 32, 128); print(f"OUT   q: {err(dq, q / 128**0.5)}, heads {[round(float((dq[:, h] * 128**0.5 - q[:, h]).norm() / q[:, h].norm()), 3) for h in range(32)]}")
     P = DR.PREP
-    dk, dv = (dr.tiles(P, u, 8, False).reshape(4, 8, 16, 8, 32) for u in (248, 240))
+    dk, dv = (dr.tiles(P, u, 8, False).reshape(4, 8, 16, 8, 32) for u in (256, 240))
     for name, x, ref in (("k", dk, k), ("v", dv, v)):  # 32-row tiles read as pairs of 16-row ones: the first of a pair counts
         print(f"OUT   block {name}: {err(x[..., ::2, :].reshape(4, 8, 16, 128).permute(2, 0, 1, 3).reshape(16, 32, 128), ref.repeat_interleave(4, 1))}")
     slots, res = dr.tiles(P, 24, 125, False).reshape(4, 8, 16, 25, 5, 32), []

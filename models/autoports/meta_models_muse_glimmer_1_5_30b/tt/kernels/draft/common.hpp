@@ -34,7 +34,7 @@ constexpr uint32_t B0 = B * TB16 / 2048;       // first B tile
 constexpr uint32_t ROW_GAIN = 8, ROW_C = 10, ROW_OUT = 11, NSEL = 12;
 // prep core of q head h
 constexpr uint32_t P_Q = 0, P_K = 4, P_ROPE = 8, P_E = 16, P_GM = 17, P_Z = 18, P_OUT = 20, P_SLOT = 24, P_GAIN = 152;  // slots: [25][5]; gains fp32 [5][q 4, k 4]
-constexpr uint32_t P_V32 = 240, P_K32 = 248;      // 4 x 32 x 32 bf16 tiles each (at R = 16)
+constexpr uint32_t P_V32 = 240, P_K32 = 256;      // 4 x 32 x 32 bf16 tiles each (16 units at R = 8)
 constexpr uint32_t NS = 24;                       // SDPA cores per KV head
 // SDPA core (may lie in the strips: the first 400 units are not its own)
 constexpr uint32_t S_CTX = 400, S_MASK = 424, S_E = 440, S_OUT = 456;  // [5 layers][k, v][4 bfp8 tiles] | [4][4] | [4][4] | [4 heads][5]

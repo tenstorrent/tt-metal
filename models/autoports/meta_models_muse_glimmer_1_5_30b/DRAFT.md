@@ -29,7 +29,7 @@ head h (4 tiles, 16 rows) go to the prep core of head h.
 
 **Stage A.** Tiles 2 c, 2 c + 1 of each tap and stream (chip c) -> collector -> strips (260 tiles) -> fc -> all-reduce -> c -> strips ->
 k, v of layer s / 4, kind s % 4 (K of head 2c, of 2c + 1, V, V) on streams 0-19. K: RMS norm, gain, RoPE at the verified positions on the
-stream core itself; 1 / rms(c) enters after the matmul. bfp8 rows are multicast to the SDPA cores (22 KB for the 5 layers).
+stream core itself; 1 / rms(c) enters after the matmul. bfp8 rows go to the SDPA cores that hold their blocks (22 KB for the 5 layers).
 **Context K, V.** Block j of group g (KV head x of the chip) is on SDPA core x * 24 + (j + 6 g) % 24. All its blocks of the 5 layers are read
 into L1 at the start of the launch (at most 4 per layer, 680 KB), the core that holds the rows' block puts the new rows in, writes the
 touched tiles back and then serves the 5 layers from L1. Only rows below the group's next anchor are written: rejected rows are never
@@ -41,7 +41,7 @@ read, so storing them buys nothing (interface point 2 allows it).
    norm gains as rows of a tile, S = the row selector (zero on group leaders for tap 1). h[t - 1] is the same tile read one row (32 B)
    lower: rows of a face are contiguous, and the row that crosses a face is a leader's or the previous face's last one.
 4. The result to all strips: the collector waits for all 26 slices, because it lands in the same buffer the d matmul has just read.
-5. q, k, v matmul -> prep cores: RMS norm, gains, RoPE of q and k; Q to the SDPA cores; block-internal attention (both directions, same
+5. q, k, v matmul -> prep cores: RMS norm, gains, RoPE of q and k; Q through the collector to the SDPA cores; block-internal attention (both directions, same
    group) on the prep core while the SDPA cores do the context.
 6. SDPA: exp(q k), row x token mask made once per launch (window start per row, `starts`, the anchor, the group's rows), e @ V and sums
    for the 4 heads; partial sums straight to the 8 prep cores (up to 24 x 5 tiles), division there. An empty context gives no block:
@@ -52,7 +52,8 @@ read, so storing them buys nothing (interface point 2 allows it).
 0-7, then the head, 8 columns at a time. After each 8 columns the SFPU makes every tile row's maximum and the row's owner (16 cores)
 updates its best 16 while DRAM streams the next columns, so only the last block's selection is on the critical path.
 **Selector.** The chips exchange 16 candidates x 16 rows (2 KB, one packet per hub); the owner of row r reads 16 successor rows of its
-candidates and 16 predecessor rows of row r - 1's, tilizes them together (rows 0-15 / 16-31 of 8 tiles), scores = (P * g) @ T^T + unary
+candidates and 16 predecessor rows of row r - 1's, tilizes them together (rows 0-15 / 16-31 of 8 tiles), scores = (P * g) @ T^T + unary (raw logits:
+no softcap, no multiplier; 4.84 against 3.56 tokens per step at K = 15 in fp32)
 -> best successor of every predecessor (16 bytes). Core (5, 9) walks 15 tables and writes the record and `tokens`.
 
 ## Cores (110)
@@ -82,14 +83,52 @@ The same kernels with STAGE_B off: taps -> KV, ~0.2 ms and 0.09 GB per step. The
 8 rows are builds of the same code; the all-reduce and fc are DRAM bound (0.15 ms) at any row count. Cheap in code, one more program per lane.
 
 ## Order of work, hours
+Actual: agent time from the first line of code, waits for the boards (shared with a server and the prefill work) included where they held
+the work up.
 | step | estimate h | actual h |
 |---|---|---|
 | this page | 0.3 | 0.3 |
-| stage A against c, k, v and the stored KV | 0.8 | |
-| attention half of a layer | 0.8 | |
-| feed-forward half, 5 layers | 0.4 | |
-| head, candidates, selector, walk | 0.8 | |
-| whole program, acceptance on the texts | 0.5 | |
-| speed | 0.8 | |
+| kernels, host side, goldens and tests written | - | 0.3 |
+| stage A against c, k, v and the stored KV | 0.8 | matched on its first launch |
+| attention half, feed-forward half, 5 layers | 1.2 | 0.15: one fault, the norms' gains were missing in the convolution kernels' projections |
+| head, candidates, selector, walk, whole program | 1.3 | 0.2: the test re-used a record that already held drafts; the stream kernel was 13 KB too large with stage A in |
+| acceptance on the texts | in the above | 0.1 |
+| speed | 0.8 | open |
 
 ## Results
+**Against fp32 goldens** (tests/test_draft.py; relative error per row, mean / worst; 1 x 16, 2 x 8, 4 x 4, an empty context, the 2048
+window; bfp8, HiFi2): context c 0.6 / 0.7 %, k 1.0 / 1.6 %, v 1.0-1.3 / 1.9 %; residual after layer 0 1.2 / 1.7 %, after layer 4 2.6-4.1 /
+7.5 %, that residual normed 0.9-3.4 / 6.1 %; raw logits 0.3-1.9 / 4.3 %. The four chips agree bit for bit.
+
+**Tokens per step** (tests/test_draft_accept.py: the program drafts at 1920 positions of 10 GPQA replies the target wrote, with fp32 taps
+and its own context K, V; reference/draft_accept.py report --skip 300: `steps` is what a run gets that goes on where each step ended,
+`uniform` the mean over all positions, which has less noise). Time: 100 launches from a trace (tests/test_draft_time.py), 1 x 16.
+| weights: rest, feed-forward, head | steps K = 3 / 7 / 15 | uniform | drafts equal to fp32's at K = 15 | ms |
+|---|---|---|---|---|
+| fp32 | 2.78 / 3.53 / 4.07 | 2.95 / 4.22 / 5.36 | | |
+| bfp8, bfp8, bfp8 | 2.77 / 3.50 / 4.07 | 2.95 / 4.23 / 5.37 | 90-99 % by text | 2.83 |
+| bfp8, bfp4, bfp8 | 2.77 / 3.54 / 3.97 | 2.94 / 4.21 / 5.33 | 75-98 % | 2.35 |
+| bfp8, bfp8, bfp4 | 2.77 / 3.48 / 4.11 | 2.97 / 4.22 / 5.35 | 68-98 % | - |
+| bfp8, bfp4, bfp4 | 2.78 / 3.51 / 3.93 | 2.95 / 4.23 / 5.32 | 64-97 % | 2.03 |
+
+**Where 2.83 ms go** (bfp8, us; floor: DRAM at 512 GB/s)
+| part | measured | floor |
+|---|---|---|
+| launch start to stage A's end (x of layer 0 out; the rows' K, V are stored behind it) | 195 | 150 |
+| 5 x attention half | 5 x 115-140 | 5 x 61 |
+| 5 x feed-forward half | 5 x 245 | 5 x 230 |
+| head | 695 | 707 (its first tiles wait in the ring) |
+| last tile maxima, 16 best, exchange | 20 | - |
+| codebook rows, scores, walk | 20 | - |
+| end to the next launch's start | 55 | - |
+| **all** | **2831** | **2302** |
+
+Stage A alone: 0.33 ms per launch.
+
+**Attempts at speed** (expected / measured, ms)
+| change | expected | measured | kept |
+|---|---|---|---|
+| bfp4 feed-forward weights | -0.49 | -0.48 | |
+| bfp4 head copy (192 MB of DRAM) | -0.33 | -0.32 | |
+| LoFi for the weights' products, bfp8 | small, DRAM bound | +0.01 (noise) | no |
+| LoFi with bfp4 feed-forward and head | -0.1 | -0.02 | |
