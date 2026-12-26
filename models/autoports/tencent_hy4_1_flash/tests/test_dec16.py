@@ -301,10 +301,10 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
         for o in range(4):
             for c in range(4):
-                for l, core in enumerate(d.r.lanes):
+                for w, core in enumerate(d.r.lanes):
                     a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
-                    got[0][o, c, l * 4 : l * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
-                    got[1][o, c, l * 4 : l * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
+                    got[0][o, c, w * 4 : w * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
+                    got[1][o, c, w * 4 : w * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
         rep("last job: sums", got[0].sum(1).reshape(32, 512), num, 1e-2)
         rep("last job: divisors", got[1].sum(1).reshape(1, 32), den[None], 1e-2)
         print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
@@ -313,12 +313,11 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         o1, oref = flat(ol[:, ::4]).reshape(16, 32, 512), sp.o(d, t)
         if rel_worst(o1.reshape(16, -1), oref.reshape(16, -1)) > 1e-2:
             sink = np.exp(d.hc.w(f"model.layers.{l}.self_attn.learnable_sink_param").reshape(-1))
-            c = [np.corrcoef(o1[u, i], oref[u, i])[0, 1] for i in range(8)]
-            k = [(o1[u, i] @ oref[u, i]) / (oref[u, i] @ oref[u, i]) for i in range(8)]
-            print("RES   last user, heads 0-7: device / reference", np.round(k, 3).tolist(), "correlation", np.round(c, 3).tolist())
+            fit = lambda a, b: round(float((a @ b) / (b @ b)), 2)
+            for v in (u, 0, 3):
+                for i in (0, 1, 4, 9, 31):
+                    print(f"RES   user {v} head {i}: device / reference by 16 values", [fit(o1[v, i, 16 * p :][:16], oref[v, i, 16 * p :][:16]) for p in range(32)])
             print("RES   divisor", den[:8].round(2).tolist(), "sink", sink[:8].round(2).tolist())
-            print("RES   head 0 device", o1[u, 0, :20].round(3).tolist())
-            print("RES   head 0 reference", oref[u, 0, :20].round(3).tolist(), "sums", num[0, :20].round(3).tolist())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
         rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
