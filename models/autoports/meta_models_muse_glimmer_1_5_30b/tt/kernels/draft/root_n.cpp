@@ -12,7 +12,7 @@ void kernel_main() {
         const uint32_t a = 2 + 4 * i;
         rect[i] = get_noc_multicast_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), get_arg_val<uint32_t>(a + 2), get_arg_val<uint32_t>(a + 3), 0);
     }
-    uint32_t k = (d::launch() - 1) * n;
+    uint32_t k = d::counted(d::launch(), n - STAGE_A, 1);
     for (uint32_t it = 0; it < n; ++it) {
         const uint32_t tile = sum + (it & 1) * d::TB32;
         auto at = [&](uint32_t r, uint32_t c) { return d::at(tile + 64 * r + (c < 16 ? 4 * c : ROWS * 64 + 4 * (c - 16))); };
@@ -22,11 +22,14 @@ void kernel_main() {
                     invalidate_l1_cache();
                 }
             }
+            for (uint32_t c = d::STREAMS; c < 32; ++c) {  // no core's: 0 for the row sum only
+                *at(r, c) = 0;
+            }
         }
         d::push(d::T_EV);
         cb_wait_front(d::INV_OUT, 1);
         for (uint32_t r = 0; r < ROWS; ++r) {
-            for (uint32_t c = 0; c < d::STREAMS; ++c) {
+            for (uint32_t c = 0; c < 32; ++c) {  // the whole tile: the next program's rows may be as many or not
                 *at(r, c) = EMPTY;
             }
         }

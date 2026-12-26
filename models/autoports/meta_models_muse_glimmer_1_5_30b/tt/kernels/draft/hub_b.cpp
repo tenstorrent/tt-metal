@@ -48,7 +48,7 @@ void kernel_main() {
         return q.h[q.next++];
     };
     const uint32_t launch = d::launch();
-    uint32_t g = (launch - 1) * d::NAR;
+    uint32_t g = d::counted(launch, d::NAR_B, 1);
     constexpr uint32_t sync = SYNC;
     // this launch's landing buffers are mine now; send no data before every peer says the same
     for (auto& q : dirs) {

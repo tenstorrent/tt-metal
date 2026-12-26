@@ -3,7 +3,7 @@ divided by /] [NAME=value constructor options of Draft, comma separated]"""
 import sys, time
 import torch, ttnn
 from safetensors.torch import load_file
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft import REF, Rig, check, verdict
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft import REF, Rig, check, golden, rows_of, verdict
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import draft as DR
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
@@ -12,7 +12,7 @@ GHZ = 1.35
 
 
 def marks(dr, chip=0):
-    w = dr.words()[chip][:, 1024:1216].reshape(len(dr.cores), 3, 64); at = lambda c: w[dr.cores.index(c)]
+    w = dr.words()[chip][:, 976:1168].reshape(len(dr.cores), 3, 64); at = lambda c: w[dr.cores.index(c)]
     st = torch.stack([at(c) for c in dr.st]); t0 = int(st[:, 1, 0].min()); us = lambda x: (((x - t0) & 0xFFFFFFFF).double() / (GHZ * 1000))
     say = lambda name, x: print(f"OUT     {name:<28} first {float(us(x).min()):8.1f}  last {float(us(x).max()):8.1f} us", flush=True)
     B, A, l = "B" in dr.stages, "A" in dr.stages, dr.layers
@@ -41,9 +41,9 @@ if __name__ == "__main__":
     kw = {k: int(v) if v.isdigit() else v for k, v in (x.split("=") for x in (sys.argv[4].split(",") if len(sys.argv) > 4 else []))}
     ck = L.Checkpoint(); mesh = open_mesh(); res = []
     try:
-        g = load_file(f"{REF}tt_goldens/{case}.safetensors"); ctx = load_file(f"{REF}tt_goldens/ctx_agent_requests.safetensors"); feats = load_file(f"{REF}fp32/agent_requests.safetensors")["feats"].float()
+        g = golden(case); ctx = load_file(f"{REF}tt_goldens/ctx_agent_requests.safetensors"); feats = load_file(f"{REF}fp32/agent_requests.safetensors")["feats"].float()
         for dt, c in ((d, c) for d in sets for c in cfgs):
-            if c == cfgs[0]: rig = Rig(mesh, ck, dtypes=dt)
+            if c == cfgs[0]: rig = Rig(mesh, ck, dtypes=dt, rows=rows_of(case))
             dr = rig.draft(c, **kw); rig.load(g, ctx, feats, "A" not in c); dr.set_starts(rig.starts); dr.run(); ttnn.synchronize_device(mesh)
             t = ttnn.begin_trace_capture(mesh, cq_id=0); dr.run(); ttnn.end_trace_capture(mesh, t, cq_id=0)
             for n in (100, 100):

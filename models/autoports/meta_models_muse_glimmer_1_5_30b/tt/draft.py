@@ -104,8 +104,36 @@ def load_weights(mesh, target_norm, cache=None, dtypes=("bfp8", "bfp8")) -> dict
     return out
 
 
+class Shared:
+    """what every drafter program on a mesh can have in common, so that any may follow any other: the counters (common.hpp), the root's sums,
+    `starts`. Persistent L1 per core: 3904 + 4096 + 64 B; marks: 768 more for the kernels' time stamps (tests)"""
+
+    def __init__(self, mesh, marks=False):
+        self.mesh, self.marks, self.gains = mesh, marks, {}
+        self.cores = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
+        i32 = lambda *s: torch.zeros(*s, dtype=torch.int32)  # noqa: E731
+        self.sync = D.l1_sharded(mesh, self.cores, i32(1, len(self.cores), 1, 976 + 192 * marks), ttnn.uint32)
+        self.starts = D.l1_sharded(mesh, [D.HUBS[1]], i32(1, 1, 1, 16), ttnn.uint32)
+        self.sums = D.l1_sharded(mesh, [D.HUBS[0]], i32(1, 1, 1, 1024) - 1, ttnn.uint32)  # two fp32 tiles of up to 16 rows, "empty"
+        self.rep = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        self.rope = [ttnn.from_torch(t[None, None], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, **self.rep) for t in D.rope_tables()]
+
+    def gains_of(self, w: dict, rows: int):
+        """the norms' gains of q and k in tiles of `rows` rows"""
+        if rows not in self.gains:
+            g = w["gains"].reshape(-1, 1, 32).expand(-1, rows, -1).reshape(1, 1, -1, 32)
+            self.gains[rows] = ttnn.from_torch(g, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((rows, 32)), **self.rep)
+        return self.gains[rows]
+
+    def set_starts(self, starts: list):
+        """per row (the group leaders' count) the first position with context K, V in the cache; stays until the next call"""
+        p = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
+        p[..., : len(starts)] = torch.tensor(starts, dtype=torch.int32)
+        D.l1_sharded(self.mesh, [D.HUBS[1]], p, ttnn.uint32, into=self.starts)
+
+
 class Draft:
-    def __init__(self, mesh, w: dict, *, taps, pos, state, table, table_width: int, kv: list, record, tokens, embed_rows, head=None, rows=16, stages="AB", starts=None,
+    def __init__(self, mesh, w: dict, *, taps, pos, state, table, table_width: int, kv: list, record, tokens, embed_rows, head=None, rows=16, stages="AB", shared=None,
                  layers=LAYERS, halves=3, fidelity="HiFi2", dtypes=("bfp8", "bfp8", "bfp8"), window=4, ring_kb=None):  # fmt: skip
         """taps, pos, state, table: Decode's; table_width: its pt_w; kv: per layer the tensors of this chip's KV heads 2 c and 2 c + 1 in the target's
         block format; record: tt/spec.py's, on WALK; tokens: the sampler's, on WALK; embed_rows: the target's raw table; head: its head
@@ -119,24 +147,12 @@ class Draft:
         taken = {*D.HUBS, *PREP, ROPE, WALK}
         free = [c for c in p["free"] if c not in taken]  # strip cores last
         self.owners, self.sd = free[:16], free[16 : 16 + 2 * NS]
-        self.cores = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
         self.tile = ttnn.Tile((rows, 32))
-        self.sync = D.l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1216, dtype=torch.int32), ttnn.uint32)
-        self.starts = starts or D.l1_sharded(mesh, [D.HUBS[1]], torch.zeros(1, 1, 1, 16, dtype=torch.int32), ttnn.uint32)
-        s = torch.zeros(2 * rows, 32, dtype=torch.int32)
-        s[:, : L.STREAMS] = -1
-        self.sums = D.l1_sharded(mesh, [D.HUBS[0]], s.reshape(2, rows, 2, 16).permute(0, 2, 1, 3).reshape(1, 1, 1, -1), ttnn.uint32)
-        rep = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-        self.rope = [ttnn.from_torch(t[None, None], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, **rep) for t in D.rope_tables()]
-        g = w["gains"].reshape(-1, 1, 32).expand(-1, rows, -1).reshape(1, 1, -1, 32)
-        self.gains = ttnn.from_torch(g, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile, **rep)
+        self.shared = sh = shared or Shared(mesh)
+        assert sh.mesh is mesh and rows in (8, 16)
+        self.cores, self.sync, self.starts, self.sums, self.rope, self.gains = sh.cores, sh.sync, sh.starts, sh.sums, sh.rope, sh.gains_of(w, rows)
+        self.set_starts = sh.set_starts
         self.room = self.mpd = None
-
-    def set_starts(self, starts: list):
-        """per row (the group leaders' count) the first position with context K, V in the cache; stays until the next call"""
-        p = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
-        p[..., : len(starts)] = torch.tensor(starts, dtype=torch.int32)
-        D.l1_sharded(self.mesh, [D.HUBS[1]], p, ttnn.uint32, into=self.starts)
 
     def _cbs(self) -> list:
         R, t16, t32 = self.rows, self.rows * 64, self.rows * 128
@@ -195,7 +211,7 @@ class Draft:
         cbs, addr = self._cbs(), lambda t: t.buffer_address()  # noqa: E731
         ub = {t: str(L.GROUP * L.TILE_BYTES[d] // 64) for t, d in zip("AMH", self.dtypes)}
         head = self.head is not None
-        defs = dict(ROWS=R, LAYERS=self.layers, HALVES=self.halves, STAGE_A=int(A), STAGE_B=int(B), HEAD=int(head), CHIP=chip, SYNC=addr(self.sync),
+        defs = dict(ROWS=R, LAYERS=self.layers, HALVES=self.halves, STAGE_A=int(A), STAGE_B=int(B), HEAD=int(head), CHIP=chip, MARKED=int(self.shared.marks), SYNC=addr(self.sync),
                     POSV=addr(self.pos), PT_W=self.table_width, UA=ub["A"], UM=ub["M"], UH=ub["H"])  # fmt: skip
         defs = [(k, str(x)) for k, x in defs.items()]
         nsum = A + B * (2 * self.layers - (self.halves == 1) + head)
@@ -214,7 +230,7 @@ class Draft:
             args("stream_c", c, [s])
         for h, c in enumerate(D.HUBS):
             args("hub_b", c, [*((2, 1) if h == 0 else (1, 2)), *xy([c]), h == 0, *xy(self.st[13 * h : 13 * h + 13]), *xy(self.owners[:R])])
-        for r, c in enumerate(self.owners[:R]):
+        for r, c in enumerate(self.owners):  # rows beyond R only count the launches
             st = [q for s, k in enumerate(self.st) for q in (*xy([k]), valid[s])]
             args("owner_n", c, [r, *xy([D.HUBS[0]]), *xy([WALK]), *xy([self.owners[(r + 1) % R]]), addr(self.w["predecessor"]), addr(self.w["successor"])] + st)
             args("owner_c", c, [r])
@@ -234,7 +250,7 @@ class Draft:
             args("sdpa_c", c, [x, i % NS])
         where = dict(stream_b=self.st, stream_n=self.st, stream_c=self.st, hub_b=D.HUBS, root_n=[D.HUBS[0]], root_c=[D.HUBS[0]], collector_n=[D.HUBS[1]],
                      rope_n=[ROPE], rope_c=[ROPE], sdpa_b=self.sd, sdpa_n=self.sd, prep_n=PREP, prep_c=PREP, sdpa_c=self.sd,
-                     owner_n=self.owners[:R], owner_c=self.owners[:R], walk_n=[WALK])  # fmt: skip
+                     owner_n=self.owners, owner_c=self.owners, walk_n=[WALK])  # fmt: skip
         names = [n for n in where if (B or n not in ("prep_n", "prep_c", "sdpa_c")) and (head or n not in ("owner_n", "owner_c", "walk_n"))]
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for i in F32_CBS:
@@ -273,7 +289,7 @@ class Draft:
 
     # ---------------------------------------------------------------- tests
     def words(self) -> torch.Tensor:
-        """[4, cores, 1216] the sync words of every core"""
+        """[4, cores, words] the sync words of every core"""
         return (D.read_sharded(self.sync, self.cores).to(torch.int64) & 0xFFFFFFFF)[:, :, 0]
 
     def peek(self, cores: list, unit: int, nbytes: int) -> torch.Tensor:
@@ -299,12 +315,16 @@ class Draft:
 
 
 class Drafter:
-    """what tt/generator.py's SpecLane drives: stages A + B after a verify, stage B alone before the first one. The two programs share weights
-    and `starts` and have their own counters."""
+    """what tt/generator.py's SpecLane drives: stages A + B after a verify, stage B alone before the first one. Drafters of several lanes
+    (rows=8 beside rows=16) take the same `shared` and weights: their four programs may then follow each other in any order, because all
+    that a launch leaves for the next one is the cache kv, the record, and the counters in `shared`. `starts` is one tensor for all of
+    them, by row: set it again at a change of lanes that moves a group's first row. Build every lane before the first launch (a program
+    takes the L1 that is free then)."""
 
-    def __init__(self, mesh, w: dict, **kw):
-        self.full = Draft(mesh, w, stages="AB", **kw)
-        self.block = Draft(mesh, w, stages="B", starts=self.full.starts, **kw)
+    def __init__(self, mesh, w: dict, shared=None, **kw):
+        self.shared = shared or Shared(mesh)
+        self.full = Draft(mesh, w, stages="AB", shared=self.shared, **kw)
+        self.block = Draft(mesh, w, stages="B", shared=self.shared, **kw)
 
     def run(self):
         self.full.run()
@@ -313,4 +333,4 @@ class Drafter:
         self.block.run()
 
     def set_starts(self, starts):
-        self.full.set_starts([int(x) for x in starts])
+        self.shared.set_starts([int(x) for x in starts])

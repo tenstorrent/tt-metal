@@ -6,7 +6,11 @@
 void kernel_main() {
     const uint32_t r = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::O16, d::T16, d::O16);
-    d::await_inputs(d::launch());
+    const uint32_t n = d::launch();
+    if (r >= ROWS) {
+        return;
+    }
+    d::await_inputs(n);
     if (d::is_leader(r)) {
         return;
     }

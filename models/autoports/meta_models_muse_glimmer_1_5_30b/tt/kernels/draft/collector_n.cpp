@@ -89,8 +89,7 @@ void kernel_main() {
     noc_async_write_multicast(in, all | in, 320, 109);
     *d::word(d::F_POS) = n;
     noc_semaphore_set_multicast(SYNC + 16 * d::F_POS, all | (SYNC + 16 * d::F_POS), 109);
-    constexpr uint32_t GATHERS = 2 * STAGE_A + STAGE_B * (5 * LAYERS - 3 * (HALVES == 1) + HEAD);
-    n_act = (n - 1) * GATHERS, n_out = n_act * d::STREAMS, n_att = (n - 1) * LAYERS * STAGE_B;
+    n_act = d::counted(n, STAGE_B * (5 * LAYERS - 3 * (HALVES == 1) + HEAD), 2), n_out = n_act * d::STREAMS, n_att = (n - 1) * LAYERS * STAGE_B;
     if constexpr (STAGE_A) {
         gather(0, d::TC, false);
         gather(d::ACT_H, d::HC, true);

@@ -6,7 +6,7 @@
 namespace {
 uint32_t me, col_x, col_y, hub_x, hub_y, hub_slot, root_x, root_y, sum_addr, prep_xy, sdpa_xy, owner_xy;
 uint32_t n_act, n_inv, n_ar, n_colo, n_q, n_sum = 0;
-constexpr uint32_t GATHERS = 2 * STAGE_A + STAGE_B * (5 * LAYERS - 3 * (HALVES == 1) + HEAD), INVS = STAGE_A + STAGE_B * (2 * LAYERS - (HALVES == 1) + HEAD);
+constexpr uint32_t GATHERS_B = STAGE_B * (5 * LAYERS - 3 * (HALVES == 1) + HEAD), INVS_B = STAGE_B * (2 * LAYERS - (HALVES == 1) + HEAD);
 
 // my slice of c bf16 tiles, packed at arena unit `to` + me * c, to the same place on the collector
 void exchange(uint32_t to, uint32_t c) {
@@ -153,7 +153,7 @@ void kernel_main() {
     a += 4 * d::NS;
     owner_xy = a;
     const uint32_t n = d::launch(), before = n - 1;
-    n_act = before * GATHERS, n_inv = before * INVS, n_ar = before * d::NAR, n_colo = n_q = before * LAYERS * STAGE_B;
+    n_act = d::counted(n, GATHERS_B, 2), n_inv = d::counted(n, INVS_B, 1), n_ar = d::counted(n, d::NAR_B, 1), n_colo = n_q = before * LAYERS * STAGE_B;
     *d::word(d::F_BASE) = d::addr(0);
     d::mark(0);
     d::await_inputs(n);

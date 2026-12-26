@@ -9,7 +9,9 @@ namespace {
 uint32_t me, n_ar, n_inv = 0;
 constexpr uint32_t H = d::ACT_H, F = d::ACT_F;
 ALWI void mark(uint32_t i) {
-    PACK((reinterpret_cast<volatile uint32_t*>(SYNC + d::MARKS)[128 + i] = (uint32_t)ckernel::read_wall_clock()));
+    if constexpr (MARKED) {
+        PACK((reinterpret_cast<volatile uint32_t*>(SYNC + d::MARKS)[128 + i] = (uint32_t)ckernel::read_wall_clock()));
+    }
 }
 // K x C weight tiles from the ring times K activation tiles from arena unit `in`, C columns left in DEST (acquired); the activations are
 // counted as they land and freed at the end
@@ -330,7 +332,7 @@ void head() {
 
 void kernel_main() {
     me = get_arg_val<uint32_t>(0);
-    n_ar = (d::launch() - 1) * d::NAR;
+    n_ar = d::counted(d::launch(), d::NAR_B, 1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::WA, d::F32);
     mark(0);
     c::take(d::T_EV);  // the constants are in

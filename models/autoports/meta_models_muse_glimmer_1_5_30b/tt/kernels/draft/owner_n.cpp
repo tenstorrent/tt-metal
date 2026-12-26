@@ -14,6 +14,9 @@ void kernel_main() {
     const uint32_t hub_x = get_arg_val<uint32_t>(1), hub_y = get_arg_val<uint32_t>(2), walk_x = get_arg_val<uint32_t>(3), walk_y = get_arg_val<uint32_t>(4);
     auto sx = [](uint32_t s) { return get_arg_val<uint32_t>(9 + 3 * s); };
     auto sy = [](uint32_t s) { return get_arg_val<uint32_t>(10 + 3 * s); };
+    if (r >= ROWS) {  // counts the launches of the programs with fewer rows
+        return;
+    }
     d::await_inputs(n);
 
     Best best(TOP);  // of the tiles, by their maximum; id = stream << 8 | tile
