@@ -225,6 +225,19 @@ def exercise(mesh, args):
                         return last(timer, probe, mode)
 
                     compare_probe(launch, residual, got, f"{case} {kind}", stages, 84, suffix)
+            if args.pipeline_sweep and not direct:
+                if not args.fp32 or length <= 128 or os.getenv("CASCADE_POST_PIPELINE") == "1":
+                    raise ValueError("Compare to a nonpipelined FP32 control for T256 or longer")
+                for noc0 in (True, False):
+                    name = f"{case} {kind} pipeline read_noc={int(not noc0)}"
+                    with patch.dict(os.environ, CASCADE_POST_PIPELINE="1"), patch.object(args, "read_noc0", noc0):
+                        last()
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+                        if args.benchmark:
+                            benchmark(mesh, last, name, length)
+                        if args.profile:
+                            profile(last, [s for s in stages if s not in (4, 5)], 84)
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             if args.dual_sweep:
                 for transport in (1, 2):
                     name = f"{case} {kind} dual {transport}"
@@ -259,6 +272,7 @@ if __name__ == "__main__":
     compare.add_argument("--compare-workers", action="store_true")
     compare.add_argument("--sender-sweep", action="store_true")
     compare.add_argument("--dual-sweep", action="store_true")
+    compare.add_argument("--pipeline-sweep", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)
     mode.add_argument("--direct", action="store_false", dest="multicast")

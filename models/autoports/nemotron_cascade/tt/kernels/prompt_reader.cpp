@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt_read.hpp"
 
+#ifdef PIPE_POST
+#include "prompt_write.hpp"
+#endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifndef PIPE_POST
     if (core >= 84) {
         return;
     }
+#endif
     for (uint32_t group = 0; group < GROUPS; ++group) {
 #ifdef POST
 #ifdef PARTIAL_ONLY
@@ -15,11 +20,18 @@ void kernel_main() {
         if (core < 32) {
             column(49, get_arg_val<uint32_t>(3), core + group * 128, 32);
         }
-        if (!group) {
+        if (core < 84 && !group) {
             column(3, get_arg_val<uint32_t>(2), core, 84, 32);
         }
 #endif
-        input(35, core, group);
+        if (core < 84) {
+            input(35, core, group);
+        }
+#ifdef PIPE_POST
+        // Gather group g+1 while the writer exchanges group g. All
+        // workers participate in the local delivery barriers.
+        gather<49, 32>(core);
+#endif
 #else
         input(49, core, group);
         if (!group) {

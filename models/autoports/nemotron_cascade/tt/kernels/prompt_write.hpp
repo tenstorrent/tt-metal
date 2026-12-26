@@ -107,7 +107,9 @@ inline void gather(uint32_t core) {
         cb_wait_front(cb, 4);
     }
     barrier(core);
+#ifndef PIPE_POST
     stamp(4);
+#endif
 #ifdef UNICAST_INPUT
     // All producers send one 32-token tile per phase. Stagger the
     // starting receiver to avoid sending all 84 tiles to one endpoint.
@@ -214,7 +216,9 @@ inline void gather(uint32_t core) {
     // receivers still consume the previous group.
     barrier(core);
 #endif
+#ifndef PIPE_POST
     stamp(5);
+#endif
     if (core < cols) {
         cb_pop_front(cb, 4);
     }
@@ -227,7 +231,7 @@ inline void gather(uint32_t core) {
 inline void write_prompt_group(uint32_t core, uint32_t group) {
     stamp(0);
 #ifdef POST
-#ifndef PARTIAL_ONLY
+#if !defined(PARTIAL_ONLY) && !defined(PIPE_POST)
     gather<49, 32>(core);
 #endif
     if (core >= 84) {

@@ -1003,3 +1003,25 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   All 65,536 ordered keys at 17 peaks × 9 scales matched the existing
   Q40 weights exactly in a host check. Nine SFPI builds passed across
   both RISCs and histogram variants. Device comparison pending.
+
+### Overlap the next output projection with TP exchange
+
+* 06:40–06:43 UTC, estimate 0.20 h including measurement, 0.05 h host
+  preparation. On d73048ca887, standalone T1024 post for Mamba and GQA
+  took 705.86 and 717.26 µs. Direct TP and residual took 537.15 µs.
+  The pipelining bound is at most 7/8 of the difference, about
+  148–158 µs per layer at T1024 or 4.35 ms over 23 + 6 layers.
+  Predict 80–130 µs actual savings per layer. T128 has no overlap
+  opportunity. CASCADE_POST_PIPELINE=1 opts into one group of lookahead
+  on standalone FP32 output stages from T256. The reader owns the
+  activation gather, weights and two residual groups. While BRISC
+  exchanges four partials, math projects the next group into the spare
+  half of CB6. CB34 holds two rows. Each reduction preserves the four
+  chip contributions and residual order, with separate output CB52.
+  The standalone partials, scan fusion and expert paths are unchanged.
+  CPU verified 576 descriptor variants, 2,533 queue interleavings by
+  distinct reachable state at group counts 2/3/4/8/16 and 20 offline
+  Blackhole kernel builds. The hardware comparison is
+  `tt.test_prompt_projection --fp32 --cases post --pipeline-sweep
+  --benchmark --length 1024`, including both reader NoCs and exact
+  comparison to the current output on all four ranks.

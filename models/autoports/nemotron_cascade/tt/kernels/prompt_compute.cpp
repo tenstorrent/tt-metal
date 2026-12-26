@@ -95,7 +95,22 @@ void kernel_main() {
         }
 #endif
         project_columns<ktiles>(core);
+#ifdef PIPE_POST
+        // Project one group ahead. CB6 holds two groups of BF16
+        // partials. The reduction writes FP32 results to a separate
+        // queue, preserving both TP addition order and output order.
+        if (group != 0) {
+            for (uint32_t row = 0; row < 4; ++row) {
+                collective_sum(core);
+            }
+        }
+#endif
     }
+#ifdef PIPE_POST
+    for (uint32_t row = 0; row < 4; ++row) {
+        collective_sum(core);
+    }
+#endif
 #ifndef POST
     cb_pop_front(1, 1);
 #endif

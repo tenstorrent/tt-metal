@@ -70,7 +70,7 @@ inline void project_columns(uint32_t core) {
 #endif
     emit<6, 4>();
 #endif
-#ifdef POST
+#if defined(POST) && !defined(PIPE_POST)
     for (uint32_t row = 0; row < 4; ++row) {
         collective_sum(core);
     }

@@ -178,9 +178,20 @@ def _run(
         raise ValueError("Token ids and the embedding shards must be supplied together")
     fp_input = embeddings is None and x.dtype == ttnn.float32
     fp_output = post and output.dtype == ttnn.float32
+    # Keep partial and residual groups separate. With early projection
+    # the next group's BF16 tiles coexist with the previous TP exchange.
+    pipeline = (
+        post
+        and groups > 1
+        and fp_output
+        and weight is not None
+        and scan is None
+        and os.getenv("CASCADE_POST_PIPELINE", "0") == "1"
+    )
     cbs = [_cb(2, 128 if post else 168), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
     if post:
-        cbs.extend([_cb(34, 4), _cb(35, 4, fp_input)])
+        depth = 8 if pipeline else 4
+        cbs.extend([_cb(34, depth), _cb(35, depth, fp_input)])
     else:
         cbs.extend(
             [
@@ -194,6 +205,8 @@ def _run(
             ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
+    if pipeline:
+        flags.append(("PIPE_POST", "1"))
     if broadcast_rms:
         flags.append(("RMS_MULTICAST", "1"))
     if overlap_rows:
@@ -306,7 +319,7 @@ def _run(
             kernel_source=str(KERNELS / f"{source}_{name}.cpp"),
             core_ranges=_workers(),
             defines=flags,
-            compile_time_args=[xy(i) for i in range(10)] if name == "writer" else [],
+            compile_time_args=[xy(i) for i in range(10)] if name == "writer" or (pipeline and name == "reader") else [],
             runtime_args=rt,
             config=config,
         )
