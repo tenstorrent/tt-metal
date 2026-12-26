@@ -23,6 +23,7 @@ def main(text, n):
     with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         u = OneUser(m, Weights(m, ck), tab, bail=300_000_000)
+        u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks))
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
         hist = [120002, 120002] + g.tokens[:n].tolist()
         u.force(hist[:3], 0)

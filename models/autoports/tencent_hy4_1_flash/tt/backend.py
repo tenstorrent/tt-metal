@@ -78,7 +78,7 @@ class DeviceBackend(Backend):
     @classmethod
     def plan(cls, text_config, num_chips, max_len, slots):
         buckets = tuple(b for b in (1, 16) if b < slots) + (slots,)
-        return BackendPlan(slots=slots, kv_block=256, pool_tokens=max(max_len, int(os.environ.get("HY41_POOL_TOKENS", 1 << 21))), max_len=max_len, prefill_chunk=2048, decode_buckets=buckets, ring=1024, snapshots=int(os.environ.get("HY41_SNAPSHOTS", 48)))
+        return BackendPlan(slots=slots, kv_block=256, pool_tokens=max(max_len, int(os.environ.get("HY41_POOL_TOKENS", 3 << 19))), max_len=max_len, prefill_chunk=2048, decode_buckets=buckets, ring=1024, snapshots=int(os.environ.get("HY41_SNAPSHOTS", 48)))
 
     def __init__(self, mesh, model_path, text_config, plan):
         self.m, self.plan_, self.layers = mesh, plan, range(42)
