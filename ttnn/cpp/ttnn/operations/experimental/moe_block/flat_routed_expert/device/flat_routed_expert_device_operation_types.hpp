@@ -33,8 +33,6 @@ struct FlatLayoutOptions {
     // The 1,536 x 7,168 two-matrix layout can split down K across eight cores.
     // This changes the packed weights, and requires a row-major output.
     bool split_down_k = false;
-    // Interleave small experts with two long runs in succession. Requires both weight rings.
-    bool pin_two_experts = false;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }

@@ -88,7 +88,6 @@ class FlashLayer:
                 layer,
                 w,
                 combine_landing=stage.combine_landing,
-                pin_two_experts=stage.forward_chunks == 1,
             )
         elif self.ffn != "none":
             raise ValueError("Unsupported Flash FFN")

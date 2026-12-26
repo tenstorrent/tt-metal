@@ -103,7 +103,7 @@ def check_kernel(kernel, text, args, width):
 
     needed = {}
     if kernel in ("gate_up_compute", "down_compute"):
-        needed.update(down_ksplit=8, pin_two_experts=int(width == 1))
+        needed.update(down_ksplit=8, pin_chunk_sub_blocks=1, down_weights_per_load=1)
     if kernel in ("gate_up_compute", "shared_expert_compute"):
         # ExpertActivationKind::Relu2Softcap with a float32 limit of 16.
         needed.update(expert_activation=4, expert_activation_limit_bits=0x41800000)

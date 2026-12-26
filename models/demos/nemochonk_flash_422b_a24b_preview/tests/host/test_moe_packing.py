@@ -63,10 +63,6 @@ def test_split_is_part_of_layout_key():
     assert len({tuple(lay.key()) for lay in (legacy, original, split)}) == 3
     assert fw.flat_layout(split, arena_bytes=1300000).split_down_k
     assert not original.split_down_k
-    paired = fw.flat_layout(split, pin_two_experts=True)
-    assert paired.key() != split.key() and paired.split_down_k
-    assert not split.pin_two_experts and fw.flat_layout(paired).pin_two_experts
-    assert "pin_two_experts" not in fw.FLAT_PACKING_FIELDS
 
 
 def test_routed_read_traffic():

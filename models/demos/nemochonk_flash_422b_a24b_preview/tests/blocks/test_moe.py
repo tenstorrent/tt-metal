@@ -105,21 +105,6 @@ def test_flash_moe_plan(mesh_device, device_params, flash_moe, chunks):
 
 @stage_mesh
 @pytest.mark.parametrize("flash_moe", [5], indirect=True)
-def test_flash_moe_pin_two_plan(mesh_device, device_params, flash_moe):
-    """Separate the program cache choices without changing the bank layout."""
-    ref, single = flash_moe
-    paired = FlashMoE(mesh_device, 5, ref.w[5], pin_two_experts=True)
-    a, b = single._block(CHUNK), paired._block(CHUNK)
-    assert a is not b and a is single._block(CHUNK) and b is paired._block(CHUNK)
-    base, candidate = single._routed_layout(a), paired._routed_layout(b)
-    assert not base["pin_two_experts"] and candidate["pin_two_experts"]
-    check_routed_traffic(candidate)
-    assert single._routed_key(base) == paired._routed_key(candidate)
-    assert torch.equal(single.checkpoint_ids, paired.checkpoint_ids)
-
-
-@stage_mesh
-@pytest.mark.parametrize("flash_moe", [5], indirect=True)
 def test_flash_moe_placement_plan(mesh_device, device_params, flash_moe):
     """Different layer placements share the same program and keep router order."""
     ref, first = flash_moe

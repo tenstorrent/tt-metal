@@ -31,10 +31,11 @@ constexpr unsigned char pack_dst_format[4] = {
 """
 
 
-def _expert(width):
+def _expert():
     return dict(
         down_ksplit=8,
-        pin_two_experts=int(width == 1),
+        pin_chunk_sub_blocks=1,
+        down_weights_per_load=1,
         expert_activation=4,
         expert_activation_limit_bits=0x41800000,
     )
@@ -42,7 +43,7 @@ def _expert(width):
 
 @pytest.mark.parametrize("width", [1, 4])
 def test_expert_descriptor(width):
-    record = check_kernel("gate_up_compute", _header(), _expert(width), width)
+    record = check_kernel("gate_up_compute", _header(), _expert(), width)
     assert record["fidelity"] == "LoFi"
     assert record["unpack_src"] == {0: "BFP8_B", 1: "BFP4_B", 3: "BFP8_B"}
     assert record["pack_dst"][3] == "BFP8_B"
@@ -63,20 +64,21 @@ def test_expert_descriptor(width):
 )
 def test_rejects_compiler_precision_drift(before, after, reason, expect_error):
     with expect_error(ValueError, reason):
-        check_kernel("gate_up_compute", _header().replace(before, after), _expert(1), 1)
+        check_kernel("gate_up_compute", _header().replace(before, after), _expert(), 1)
 
 
 @pytest.mark.parametrize(
     "key",
     [
         "down_ksplit",
-        "pin_two_experts",
+        "pin_chunk_sub_blocks",
+        "down_weights_per_load",
         "expert_activation",
         "expert_activation_limit_bits",
     ],
 )
 def test_rejects_wrong_expert_plan(key, expect_error):
-    args = _expert(4)
+    args = _expert()
     args[key] += 1
     with expect_error(ValueError, key):
         check_kernel("gate_up_compute", _header(), args, 4)
@@ -139,8 +141,8 @@ def test_rejects_malformed_jit_cache(tmp_path, expect_error):
     path.mkdir(parents=True)
     (path / "chlkc_math.cpp").touch()
     (path / "chlkc_descriptors.h").write_text(_header())
-    params = _expert(1)
-    del params["pin_two_experts"]
+    params = _expert()
+    del params["pin_chunk_sub_blocks"]
     (path / "named_ct_arg_map_generated.h").write_text(",".join(f'{{"{k}",{v}}}' for k, v in params.items()))
-    with expect_error(ValueError, "pin_two_experts"):
+    with expect_error(ValueError, "pin_chunk_sub_blocks"):
         audit(tmp_path, 1)

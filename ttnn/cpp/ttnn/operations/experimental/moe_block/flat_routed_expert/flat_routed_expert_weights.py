@@ -240,7 +240,6 @@ FLAT_LAYOUT_FIELDS = (
     "h_bf16",
     "relu2_softcap",
     "split_down_k",
-    "pin_two_experts",
 )
 
 # The plan's (as_dict) fields the weights' bank layout is made from (flat_weight_regions / flat_weight_shapes): the

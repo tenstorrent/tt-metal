@@ -1176,13 +1176,6 @@ FlatRoutedExpertPlan make_plan(
             add_chains(ids, p.down_chains);
         }
     }
-    if (cfg.layout.pin_two_experts) {
-        TT_FATAL(
-            p.down_ksplit == 8 && p.pin == 1 && p.gate_up_weight_ring_blocks == 2 * p.gate_up_k_blocks &&
-                p.down_weights_per_load(),
-            "flat_routed_expert: pin_two_experts requires split_down_k, pin=1 and two resident weight regions");
-        p.pin_two_experts = true;
-    }
     return p;
 }
 }  // namespace plan_detail

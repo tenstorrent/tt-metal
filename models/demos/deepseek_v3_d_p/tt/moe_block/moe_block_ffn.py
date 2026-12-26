@@ -103,7 +103,6 @@ class MoEBlockFfnOptions:
     combine_landing: the combine's landing pool (CombineLanding): "rings" (one ring a source chip, in the accumulators'
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
-    pin_two_experts: interleave cold loads across two long runs on the Flash split-down path.
     align_head_to_chunks: use one head row block per packed chunk so each token has the same TP owner and
         router sum order as a one-chunk forward. Dispatch, experts and combine still run once on all rows.
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
@@ -112,7 +111,6 @@ class MoEBlockFfnOptions:
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
-    pin_two_experts: bool = False
     align_head_to_chunks: bool = False
 
 
@@ -272,8 +270,6 @@ class TtMoEBlockFfn:
         validate_moe_block_capacity(forward_chunks)
         opts = self.options
         split_down_k = getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False)
-        if opts.pin_two_experts and not split_down_k:
-            raise ValueError("Pinning two experts requires the Flash BFP4_B split-down path")
         key = (
             id(self.mesh),
             chunk,
@@ -315,7 +311,6 @@ class TtMoEBlockFfn:
                 layout=moe_block_utils.FlatLayoutOptions(
                     relu2_softcap=self.act == "relu2_softcap",
                     split_down_k=split_down_k,
-                    pin_two_experts=opts.pin_two_experts,
                 ),
                 combine=_combine_config(opts),
             )

@@ -102,7 +102,6 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
         trace_median_ms=median(row["replay_ms"]),
         fabric_payload_bytes=runner._FABRIC_PAYLOAD_SIZE,
         serving_conversion="projected",
-        pin_two_experts=moe.options.pin_two_experts,
         remapped_slots=moe.dims.router.remap_experts,
         down_ksplit=moe._routed_layout(block)["down_ksplit"],
         routed_weight_format="bfloat4_b",
@@ -123,7 +122,6 @@ def _measure_layer(mesh, stage, root, layer, groups, results, failures):
             ref.w[layer],
             cache_path=folder,
             combine_landing=stage.combine_landing,
-            pin_two_experts=stage.forward_chunks == 1,
         )
         width = stage.forward_chunks
         block = moe._block(CHUNK * width, width)

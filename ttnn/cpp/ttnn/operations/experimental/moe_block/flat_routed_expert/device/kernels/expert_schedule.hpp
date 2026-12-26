@@ -291,8 +291,8 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
         }
     };
     uint32_t tail = cold;
-    if ((flat_options::down_ksplit == 1 || flat_options::pin_two_experts) && chunk_sub_blocks == 1 &&
-        flat_options::down_weights_per_load && cold >= 2 && cold < other_count && plain.sub_blocks[others[cold]] >= 4) {
+    if (chunk_sub_blocks == 1 && flat_options::down_weights_per_load && cold >= 2 && cold < other_count &&
+        plain.sub_blocks[others[cold]] >= 4) {
         // Shortest cold runs first. Each intervening load adds at most one entry,
         // so total entries stay below 2 * local_experts.
         for (uint32_t j = 0; j < cold / 2; ++j) {
@@ -363,12 +363,9 @@ inline void build_schedule(
         schedule.max_tokens = tokens > schedule.max_tokens ? tokens : schedule.max_tokens;
     }
     schedule.loads = schedule.entries;
-    // Stable insertion sort. The split down projection sends only active rows.
-    // Put the longer runs first within each sub-block count to limit the work
-    // left after the final weight read.
-    auto work = [&](uint32_t i) { return flat_options::down_ksplit > 1 ? schedule.tokens[i] : schedule.sub_blocks[i]; };
+    // most sub-blocks first (ties: local expert order; an insertion sort, stable)
     for (uint32_t entry = 1; entry < schedule.entries; ++entry) {
-        for (uint32_t at = entry; at > 0 && work(at) > work(at - 1); --at) {
+        for (uint32_t at = entry; at > 0 && schedule.sub_blocks[at] > schedule.sub_blocks[at - 1]; --at) {
             const uint32_t first_row = schedule.first_row[at], tokens = schedule.tokens[at];
             const uint16_t sub_blocks = schedule.sub_blocks[at];
             const uint8_t expert = schedule.expert[at];

@@ -31,7 +31,6 @@ constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
 // Base ratio of the longest run to the others' mean. Long runs with resident down weights use half this ratio.
 constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio");
-constexpr bool pin_two_experts = get_named_compile_time_arg_val("pin_two_experts") != 0;
 // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
 // instead of once per schedule entry
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;

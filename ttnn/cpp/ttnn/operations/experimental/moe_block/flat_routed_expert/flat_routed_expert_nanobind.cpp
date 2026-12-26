@@ -60,7 +60,6 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["gate_up_k_blocks"] = p.gate_up_k_blocks;
     d["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
     d["pin_chunk_sub_blocks"] = p.pin;
-    d["pin_two_experts"] = p.pin_two_experts;
     d["down_weight_ring_experts"] = p.down_weight_ring_experts;
     d["down_weights_per_load"] = p.down_weights_per_load();
     d["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
@@ -111,7 +110,6 @@ void bind_flat_routed_expert(nb::module_& mod) {
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
             relu2_softcap (bool): use two weights and squared ReLU with a tanh cap of 16.
             split_down_k (bool): split a 1,536 x 7,168 two-matrix down projection eight ways. Requires row-major Y.
-            pin_two_experts (bool): use small loads during two long runs in succession. Requires split_down_k and pin=1.
     )doc")
         .def(
             "__init__",
@@ -120,29 +118,25 @@ void bind_flat_routed_expert(nb::module_& mod) {
                bool x_bf16,
                bool h_bf16,
                bool relu2_softcap,
-               bool split_down_k,
-               bool pin_two_experts) {
+               bool split_down_k) {
                 new (self) FlatLayoutOptions{
                     .arena_bytes = arena_bytes,
                     .x_bf16 = x_bf16,
                     .h_bf16 = h_bf16,
                     .relu2_softcap = relu2_softcap,
-                    .split_down_k = split_down_k,
-                    .pin_two_experts = pin_two_experts};
+                    .split_down_k = split_down_k};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
             nb::arg("h_bf16") = false,
             nb::arg("relu2_softcap") = false,
-            nb::arg("split_down_k") = false,
-            nb::arg("pin_two_experts") = false)
+            nb::arg("split_down_k") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def_rw("relu2_softcap", &FlatLayoutOptions::relu2_softcap)
         .def_rw("split_down_k", &FlatLayoutOptions::split_down_k)
-        .def_rw("pin_two_experts", &FlatLayoutOptions::pin_two_experts)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });

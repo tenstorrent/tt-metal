@@ -69,11 +69,11 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     monkeypatch.setattr(ttnn, "as_tensor", read)
     monkeypatch.setattr(ttnn, "ShardTensorToMesh", lambda mesh, dim: None)
 
-    def block(*, pin=False):
-        return FlashMoE(mesh, 3, inputs, pin_two_experts=pin, cache_path=tmp_path)
+    def block():
+        return FlashMoE(mesh, 3, inputs, cache_path=tmp_path)
 
     kwargs = {"nongated": True}
-    cold = block(pin=True)
+    cold = block()
     saved = cold._host_sources([0], **kwargs)
     assert len(saved) == len(cache) == 2
     assert all(p.parent.name == "projected-v1" and p.parent.parent.parent == tmp_path for p in cache)

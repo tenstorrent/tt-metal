@@ -85,7 +85,6 @@ struct FlatRoutedExpertPlan {
     // the pin chunk (the op's `pin`) where the gate/up ring holds two whole experts - the pinned schedule's regions -
     // else 0: a smaller ring has no region for a cycling expert, so the schedule stays in plain order
     uint32_t pin = 0;
-    bool pin_two_experts = false;
     // 16-column units in a full-sync DST: the gate/up compute runs one row tile in column passes of this many units in
     // a half-sync DST (the matmul costs ~30% less); 0: one pass
     uint32_t gate_up_col_pass_units = 0;

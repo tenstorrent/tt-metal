@@ -248,12 +248,10 @@ def measure_moe_case(
     picks, weight_bits = check_placement(moe.last_head, return_weights=True)
     logical_ids = feed_forward.checkpoint_ids[picks]
     layout = feed_forward._routed_layout(moe)
-    assert layout["pin_two_experts"] == feed_forward.options.pin_two_experts
     assert moe.dtypes.routed_weights == ttnn.bfloat4_b
     counts = expert_counts(picks)
     check_routed_traffic(layout)
     r.update(
-        pin_two_experts=layout["pin_two_experts"],
         remapped_slots=feed_forward.dims.router.remap_experts,
         logical_topk_sha256=_digest(logical_ids),
         router_weights_sha256=_digest(weight_bits),

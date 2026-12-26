@@ -154,7 +154,6 @@ std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
         {"rows_per_sub_block", p.row_tiles_per_sub_block * TILE_HEIGHT},
         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
         {"pin_chunk_sub_blocks", p.pin},
-        {"pin_two_experts", p.pin_two_experts ? 1u : 0u},
         {"pin_min_ratio", p.pin ? kPinMinRatio : 0u}};
 }
 

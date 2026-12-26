@@ -108,15 +108,9 @@ relay their reduced column to the four writers, which each emit two adjacent col
 This keeps the combine's row and trailer format. A different K slice changes the packed weights,
 so the packing keys include the starting tile and length for every worker.
 
-The split schedule orders experts by token count and pins the busiest one when its sub-block count
-reaches four times the other active experts' mean. The ordinary schedule orders by sub-block count
-with an eight-times threshold. Both schedules preserve each expert's dispatch rows and placement.
-
-The optional Flash `pin_two_experts` schedule uses the same trigger. When a second run has at
-least four 128-row sub-blocks and two other loads each have at most two sub-blocks, share the
-short loads between the long runs. The first run retires before the second takes over. This
-requires two resident regions in each projection and `pin=1`. The program key includes the
-option. The weight packing key is unchanged.
+Flash uses the same expert schedule as the other models. The gate/up and down weight rings
+each hold two experts. The shared scheduler can interleave short loads with either one or
+two long runs. Each projection reads a given expert once, even across multiple runs.
 
 ## Roles and kernels (`device/kernels`)
 
@@ -166,7 +160,6 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 | `x_bf16`, `h_bf16` | false | Use BF16 for the tilized input or intermediate. |
 | `relu2_softcap` | false | Use the two-matrix clamped activation. |
 | `split_down_k` | false | Use the Flash eight-way down projection. |
-| `pin_two_experts` | false | Split two long expert runs on the Flash eight-way path. |
 
 ## Tests
 

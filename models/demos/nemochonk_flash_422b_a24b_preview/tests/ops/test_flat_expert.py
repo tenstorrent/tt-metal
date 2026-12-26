@@ -14,15 +14,8 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import Che
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
-@pytest.mark.parametrize(
-    "split_down_k,pin_two",
-    [
-        pytest.param(False, False, id="columns"),
-        pytest.param(True, False, id="split8"),
-        pytest.param(True, True, id="split8-two"),
-    ],
-)
-def test_two_projection_experts(device, request, split_down_k, pin_two):
+@pytest.mark.parametrize("split_down_k", [False, True], ids=["columns", "split8"])
+def test_two_projection_experts(device, request, split_down_k):
     fw = flat_weights_module()
     ref = NemoChonkReference(
         {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[5]
@@ -41,16 +34,11 @@ def test_two_projection_experts(device, request, split_down_k, pin_two):
         I=7168,
         gids=[gids],
         n_global=512,
-        layout={
-            "relu2_softcap": True,
-            "split_down_k": split_down_k,
-            "pin_two_experts": pin_two,
-        },
+        layout=dict(relu2_softcap=True, split_down_k=split_down_k),
         act="relu2_softcap",
     )
     assert op.lay["nongated"] and op.lay["gate_up_pairs_per_core"] == 4
     assert op.lay["down_ksplit"] == (8 if split_down_k else 1)
-    assert op.lay["pin_two_experts"] is pin_two
     print("Flash expert plan", op.lay["down_core_count"], op.lay["row_tiles_per_sub_block"])
 
     def quantize(w):
@@ -66,6 +54,8 @@ def test_two_projection_experts(device, request, split_down_k, pin_two):
     # Cross the 4x pin threshold, flip the hot expert, idle and then resume.
     schedules = [(33, 117), (129, 1), (384, 1), (385, 1), (31, 2257)]
     if split_down_k:
+        assert op.lay["pin_chunk_sub_blocks"] == 1 and op.lay["down_weights_per_load"]
+        assert op.lay["row_tiles_per_sub_block"] == 4
         # Hold the first long run steady as the second crosses four 128-row
         # blocks. Reverse them and return to a single long run after idle.
         schedules.extend([(1000, 384, 1, 3, 33, 97), (1000, 385, 1, 3, 33, 97), (545, 1000, *([4] * 13), 3)])
@@ -120,7 +110,7 @@ def test_flat_expert_activation(device, bf16):
     up = torch.zeros((hidden, intermediate), dtype=torch.bfloat16)
     up[:, :hidden].fill_diagonal_(1)
     pair = up, up.T.contiguous()
-    layout = dict(relu2_softcap=True, split_down_k=not bf16, pin_two_experts=not bf16, x_bf16=bf16, h_bf16=bf16)
+    layout = dict(relu2_softcap=True, split_down_k=not bf16, x_bf16=bf16, h_bf16=bf16)
     op = flat_weights_module().FlatRoutedExpert(
         device,
         [[pair] * 32],
