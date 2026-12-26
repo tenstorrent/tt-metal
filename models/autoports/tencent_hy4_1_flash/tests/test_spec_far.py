@@ -15,6 +15,7 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   ties:     the page table repeats 16 blocks up to 255 times: more equal scores at the cut than candidates are kept (CAP), so the choice goes on by group number
   pages:    the same text, 700 tokens by rounds while the slot's table gets a block only when the step that writes its first position is submitted, as under vLLM: the
             rounds stop ahead of every edge and go on behind it
+  times=N:  edge (and its rounds) N times in one process
   most=P:   with text: no length beyond P
   save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
@@ -36,6 +37,7 @@ TEXT = [8192, 32768, 65280, 65536, 131072, 262144, 524288, 1047808]
 
 def main(what):
     most = next((int(w[5:]) for w in what if w.startswith("most=")), 1 << 20)
+    times = next((int(w[6:]) for w in what if w.startswith("times=")), 1)
     save, against = (next((w.split("=", 1)[1] for w in what if w.startswith(k)), None) for k in ("save=", "against="))
     known, kept = dict(np.load(against)) if against else {}, {}
     share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
@@ -48,6 +50,7 @@ def main(what):
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
         t0, v, u, bad = time.time(), b.verify, b.u, []
+        print(f"RES warm at {time.strftime('%H:%M:%S', time.gmtime())}", flush=True)
 
         def lists():
             a = [ttnn.to_torch(t).numpy().reshape(-1, 8, v.d.lists.shape[-1])[:4, :5] for t in ttnn.get_device_tensors(v.d.lists)]
@@ -181,18 +184,19 @@ def main(what):
                 compare("ties", P, ids[B:], 1)
         if "edge" in what:
             ids, P = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][:4096]].astype(np.int32), 1792
-            b.write_pages(0, 0, np.r_[np.arange(1, 11), 0])
-            print(f"RES edge: starts [{time.time() - t0:.0f} s]", flush=True)
-            faulthandler.dump_traceback_later(60)
-            b.prefill(0, ids[: P + 2], 0, P, "none", None)
-            ttnn.synchronize_device(m)
-            faulthandler.cancel_dump_traceback_later()
-            print(f"RES edge: {P} tokens read [{time.time() - t0:.0f} s]", flush=True)
-            b.snapshot_save(0, P, 1)
-            b.write_pages(1, 0, np.r_[np.arange(1, 8), 20, 21, 22, 0])
-            compare("edge", P, ids[P:], 1, {f"{k}, then 4 rows": [k, 4] for k in (1, 2, 3)}, 300)
-            if "rounds" in what:
-                rounds("edge", P, ids[P:], 1, 400)
+            for turn in range(times):
+                b.write_pages(0, 0, np.r_[np.arange(1, 11), 0])
+                print(f"RES edge: starts, {turn + 1} of {times} [{time.time() - t0:.0f} s]", flush=True)
+                faulthandler.dump_traceback_later(60)
+                b.prefill(0, ids[: P + 2], 0, P, "none", None)
+                ttnn.synchronize_device(m)
+                faulthandler.cancel_dump_traceback_later()
+                print(f"RES edge: {P} tokens read [{time.time() - t0:.0f} s]", flush=True)
+                b.snapshot_save(0, P, 1)
+                b.write_pages(1, 0, np.r_[np.arange(1, 8), 20, 21, 22, 0])
+                compare("edge", P, ids[P:], 1, {f"{k}, then 4 rows": [k, 4] for k in (1, 2, 3)}, 300)
+                if "rounds" in what:
+                    rounds("edge", P, ids[P:], 1, 400)
         if "pages" in what:
             ids, P = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][:4096]].astype(np.int32), 1792
             b.write_pages(0, 0, np.r_[np.arange(1, 8), 0])
@@ -239,7 +243,8 @@ def main(what):
         ttnn.synchronize_device(m)
         mem = v.d.read()
         print(f"RES parts behind the first since the last change of programs, by chip, all sparse layers and the drafter's: {v.d.parts(mem).tolist()}", flush=True)
-        if not share[0] and {"text", "repeated", "ties", "edge", "forks"} & set(what):
+        # a job with a long case must have had batches in parts. edge alone cannot: 4 rows at position 2100 have at most 4 x 17 = 68 units of 8 groups on a chip, 72 fit
+        if not share[0] and ({"text", "repeated", "ties", "forks"} & set(what) or NU < 68):
             bad.append("no batch ran in parts: not tested")
         if save:
             np.savez(save, **kept)
