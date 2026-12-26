@@ -108,12 +108,12 @@ class DeviceBackend(Backend):
             self.pre = Prefill(self.m, self.ck, self.weights, self.tables, self.u.d, self.arena, sizes=tuple(int(v) for v in os.environ["HY41_PREFILL"].split(",")))
 
     def warmup(self, trace):
-        if trace:  # a capture runs nothing; the prefill's compiles first
-            if self.pre:
-                self.pre.capture()
+        if trace:  # decode's captures run nothing; the prefill's runs each chunk size once, in slot 0
+            self.u.capture()
             if self.sixteen:
                 self.sixteen.capture()
-            self.u.capture()
+            if self.pre:
+                self.pre.capture()
             return
         self.u.force([PAD_ID, PAD_ID, PAD_ID], 0)
         self.u.step()
@@ -130,17 +130,17 @@ class DeviceBackend(Backend):
     def prefill(self, slot, tokens, start, end, want, sampling):
         """tokens: ids of positions start - 2 .. end - 1. The prompt's last token goes through decode, which gives the first new one"""
         t, at, last = np.asarray(tokens), start, end if want == "none" else end - 1
-        if self.pre:
-            for at in range(start, last, self.pre.sizes[-1]):
+        while at < end:
+            if self.pre and at < last and at % self.plan_.kv_block == 0:  # the only places where a chunk may start
                 n = min(self.pre.sizes[-1], last - at)
                 self.pre.chunk(slot, t[at - start : at - start + n + 2], at, n)
-            at = last
-            self._count("prefill_tokens", last - start)
-        else:
-            self._count("prefill_tokens_by_decode", last - start)
-        for p in range(at, end):
-            self.u.force(t[p - start : p - start + 3], p, slot, sampling if p == end - 1 and want == "token" else GREEDY)
-            feed = self.u.step()
+                self._count("prefill_tokens", n)
+            else:
+                n = 1
+                self.u.force(t[at - start : at - start + 3], at, slot, sampling if at == end - 1 and want == "token" else GREEDY)
+                feed = self.u.step()
+                self._count("prefill_tokens_by_decode", at < last)
+            at += n
         self.rows = None
         if want == "token":
             return self.u.token(feed)
