@@ -98,7 +98,12 @@ def main():
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
     args = parser.parse_args()
     torch.set_num_threads(2)
-    dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=16000000)
+    dev = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        trace_region_size=16000000,
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+    )
     try:
         exercise(dev, args.layer, args.steps, args.batch)
     finally:
