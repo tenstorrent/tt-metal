@@ -417,7 +417,7 @@ ALWI void matmul_block_k(
 #endif
 }
 
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) && defined(TRISC_MATH)
 template <std::uint32_t ct_dim, std::uint32_t rt_dim, std::uint32_t kt_dim, bool row_mop = false, bool k_gt_1 = true>
 ALWI void matmul_block_math_dynamic_throttle_static(
     std::uint32_t in0_cb_id,
@@ -487,6 +487,7 @@ ALWI void matmul_block_init(
 #ifdef ARCH_BLACKHOLE
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
     constexpr ckernel::MatmulConfig cfg{
         .ct_dim = ct_dim,
         .rt_dim = rt_dim,
@@ -502,6 +503,7 @@ ALWI void matmul_block_init(
     UNPACK((llk_unpack_AB_matmul_block_init<cfg>(in0_cb_id, in1_cb_id, transpose, runtime_kt_dim)));
     MATH((llk_math_matmul_block_init<cfg>(in0_cb_id, in1_cb_id, transpose)));
     MATH((throttled_mop_status = 0));
+#endif
 #else
     matmul_block_init<row_mop>(
         in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, (kt_dim != 0) ? kt_dim : runtime_kt_dim, call_line);
@@ -530,6 +532,7 @@ ALWI void matmul_block(
 #ifdef ARCH_BLACKHOLE
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
     constexpr ckernel::MatmulConfig cfg{
         .ct_dim = ct_dim,
         .rt_dim = rt_dim,
@@ -545,6 +548,7 @@ ALWI void matmul_block(
     UNPACK((llk_unpack_AB_matmul_block<cfg>(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, runtime_kt_dim)));
     MATH((matmul_block_math_dynamic_throttle_static<ct_dim, rt_dim, kt_dim, row_mop, k_gt_1>(
         in0_cb_id, in1_cb_id, idst, transpose, 1u)));
+#endif
 #else
     matmul_block<row_mop>(
         in0_cb_id,
@@ -586,6 +590,7 @@ ALWI void matmul_block_k(
 #ifdef ARCH_BLACKHOLE
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
     constexpr ckernel::MatmulConfig cfg{
         .ct_dim = ct_dim,
         .rt_dim = rt_dim,
@@ -602,6 +607,7 @@ ALWI void matmul_block_k(
         in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, k_steps, in1_k_stride, in0_k_stride, runtime_kt_dim)));
     MATH((matmul_block_math_dynamic_throttle_static<ct_dim, rt_dim, kt_dim, row_mop, k_gt_1>(
         in0_cb_id, in1_cb_id, idst, transpose, k_steps)));
+#endif
 #else
     matmul_block_k<row_mop>(
         in0_cb_id,

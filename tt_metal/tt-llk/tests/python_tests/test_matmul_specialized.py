@@ -61,22 +61,22 @@ pytestmark = pytest.mark.skipif(
 
 @dataclass
 class MATMUL_SPEC_MODE(TemplateParameter):
-    mode: int
+    spec_mode: int
 
     def convert_to_cpp(self) -> str:
-        return f"#define MATMUL_SPEC_MODE {self.mode}"
+        return f"#define MATMUL_SPEC_MODE {self.spec_mode}"
 
 
 @dataclass
 class SPEC_MATMUL_CONFIG(TemplateParameter):
-    ct_dim: int
-    rt_dim: int
-    kt_dim: int
-    row_mop: bool = False
-    k_gt_1: bool = False
-    in0_fmt: DataFormat | None = None
-    in1_fmt: DataFormat | None = None
-    dst_fmt: DataFormat | None = None
+    spec_ct_dim: int
+    spec_rt_dim: int
+    spec_kt_dim: int
+    spec_row_mop: bool = False
+    spec_k_gt_1: bool = False
+    spec_in0_fmt: DataFormat | None = None
+    spec_in1_fmt: DataFormat | None = None
+    spec_dst_fmt: DataFormat | None = None
 
     def convert_to_cpp(self) -> str:
         def _fmt(f):
@@ -84,14 +84,14 @@ class SPEC_MATMUL_CONFIG(TemplateParameter):
 
         return "\n".join(
             [
-                f"#define SPEC_CT_DIM {self.ct_dim}",
-                f"#define SPEC_RT_DIM {self.rt_dim}",
-                f"#define SPEC_KT_DIM {self.kt_dim}",
-                f"#define SPEC_ROW_MOP {'true' if self.row_mop else 'false'}",
-                f"#define SPEC_K_GT_1 {'true' if self.k_gt_1 else 'false'}",
-                f"#define SPEC_IN0_FMT {_fmt(self.in0_fmt)}",
-                f"#define SPEC_IN1_FMT {_fmt(self.in1_fmt)}",
-                f"#define SPEC_DST_FMT {_fmt(self.dst_fmt)}",
+                f"#define SPEC_CT_DIM {self.spec_ct_dim}",
+                f"#define SPEC_RT_DIM {self.spec_rt_dim}",
+                f"#define SPEC_KT_DIM {self.spec_kt_dim}",
+                f"#define SPEC_ROW_MOP {'true' if self.spec_row_mop else 'false'}",
+                f"#define SPEC_K_GT_1 {'true' if self.spec_k_gt_1 else 'false'}",
+                f"#define SPEC_IN0_FMT {_fmt(self.spec_in0_fmt)}",
+                f"#define SPEC_IN1_FMT {_fmt(self.spec_in1_fmt)}",
+                f"#define SPEC_DST_FMT {_fmt(self.spec_dst_fmt)}",
             ]
         )
 
@@ -176,14 +176,14 @@ def _run_specialized_matmul(
             templates=[
                 MATMUL_SPEC_MODE(mode),
                 SPEC_MATMUL_CONFIG(
-                    ct_dim=ct_dim,
-                    rt_dim=rt_dim,
-                    kt_dim=kt_dim,
-                    row_mop=row_mop,
-                    k_gt_1=k_gt_1,
-                    in0_fmt=formats.input_format if pass_formats_static else None,
-                    in1_fmt=formats.input_format if pass_formats_static else None,
-                    dst_fmt=formats.output_format if pass_formats_static else None,
+                    spec_ct_dim=ct_dim,
+                    spec_rt_dim=rt_dim,
+                    spec_kt_dim=kt_dim,
+                    spec_row_mop=row_mop,
+                    spec_k_gt_1=k_gt_1,
+                    spec_in0_fmt=formats.input_format if pass_formats_static else None,
+                    spec_in1_fmt=formats.input_format if pass_formats_static else None,
+                    spec_dst_fmt=formats.output_format if pass_formats_static else None,
                 ),
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle_level),
@@ -518,14 +518,14 @@ def _run_specialized_matmul_tiny(
             templates=[
                 MATMUL_SPEC_MODE(mode),
                 SPEC_MATMUL_CONFIG(
-                    ct_dim=ct_dim,
-                    rt_dim=rt_dim,
-                    kt_dim=kt_dim,
-                    row_mop=False,
-                    k_gt_1=kt_dim > 1,
-                    in0_fmt=formats.input_format,
-                    in1_fmt=formats.input_format,
-                    dst_fmt=formats.output_format,
+                    spec_ct_dim=ct_dim,
+                    spec_rt_dim=rt_dim,
+                    spec_kt_dim=kt_dim,
+                    spec_row_mop=False,
+                    spec_k_gt_1=kt_dim > 1,
+                    spec_in0_fmt=formats.input_format,
+                    spec_in1_fmt=formats.input_format,
+                    spec_dst_fmt=formats.output_format,
                 ),
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(0),

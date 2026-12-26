@@ -2,12 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
-
 import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
-from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.format_config import InputOutputFormat
 from helpers.llk_params import (
+    DataFormat,
     DestAccumulation,
     DestSync,
     MathFidelity,
@@ -34,51 +33,14 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
-    TemplateParameter,
 )
 from helpers.tilize_untilize import tilize_block
+from test_matmul_specialized import MATMUL_SPEC_MODE, SPEC_MATMUL_CONFIG
 
 pytestmark = pytest.mark.skipif(
     get_chip_architecture() != ChipArchitecture.BLACKHOLE,
     reason="Blackhole-only specialized matmul LLKs",
 )
-
-
-@dataclass
-class MATMUL_SPEC_MODE(TemplateParameter):
-    mode: int
-
-    def convert_to_cpp(self) -> str:
-        return f"#define MATMUL_SPEC_MODE {self.mode}"
-
-
-@dataclass
-class SPEC_MATMUL_CONFIG(TemplateParameter):
-    ct_dim: int
-    rt_dim: int
-    kt_dim: int
-    row_mop: bool = False
-    k_gt_1: bool = False
-    in0_fmt: DataFormat | None = None
-    in1_fmt: DataFormat | None = None
-    dst_fmt: DataFormat | None = None
-
-    def convert_to_cpp(self) -> str:
-        def _fmt(f):
-            return f"DataFormat::{f.name}" if f is not None else "DataFormat::Invalid"
-
-        return "\n".join(
-            [
-                f"#define SPEC_CT_DIM {self.ct_dim}",
-                f"#define SPEC_RT_DIM {self.rt_dim}",
-                f"#define SPEC_KT_DIM {self.kt_dim}",
-                f"#define SPEC_ROW_MOP {'true' if self.row_mop else 'false'}",
-                f"#define SPEC_K_GT_1 {'true' if self.k_gt_1 else 'false'}",
-                f"#define SPEC_IN0_FMT {_fmt(self.in0_fmt)}",
-                f"#define SPEC_IN1_FMT {_fmt(self.in1_fmt)}",
-                f"#define SPEC_DST_FMT {_fmt(self.dst_fmt)}",
-            ]
-        )
 
 
 def _run_perf_pair(
@@ -188,14 +150,14 @@ def _run_perf_pair(
         [
             MATMUL_SPEC_MODE(mode),
             SPEC_MATMUL_CONFIG(
-                ct_dim=ct,
-                rt_dim=rt,
-                kt_dim=kt,
-                row_mop=False,
-                k_gt_1=(kt > 1),
-                in0_fmt=fmt.input_format,
-                in1_fmt=fmt.input_format,
-                dst_fmt=fmt.output_format,
+                spec_ct_dim=ct,
+                spec_rt_dim=rt,
+                spec_kt_dim=kt,
+                spec_row_mop=False,
+                spec_k_gt_1=(kt > 1),
+                spec_in0_fmt=fmt.input_format,
+                spec_in1_fmt=fmt.input_format,
+                spec_dst_fmt=fmt.output_format,
             ),
         ],
     )
