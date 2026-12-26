@@ -302,6 +302,31 @@ The first expectation was wrong for o_proj. I took its time for DRAM time becaus
 asked for at once, and then with the first reads spread over all banks, it still takes about 300 us at 128, 512 and 2048 tokens. The
 cause is not known yet (P4's probe p_fmm1).
 
+### Where the time of a 2048 chunk goes (profile of layers 0-5, ee330d86fab, mixed4k from position 0, one run)
+
+Scaled to 42 layers: 327.2 ms. Floors from tools/prefill_floor.py; the start, the engram layers and layer 0's MLP have none yet.
+
+| Part | Measured, ms | Floor, ms | Gap, ms |
+|---|---|---|---|
+| Attention (sliding 16.3; sparse with choice, lists, parts 44.5) | 60.8 | 8.1 | 52.8 |
+| Choice of 16 experts (glue 2) | 42.5 | 0.0 (sorting not counted) | 42.4 |
+| Experts | 73.2 | 39.8 | 33.4 |
+| Shuffles out and in | 53.2 | 17.0 | 36.2 |
+| Shuffles 1 and 2 | 26.5 | 6.6 | 19.8 |
+| Boundaries | 9.6 | 1.6 | 8.0 |
+| Engram, all of it (4 layers) | 10.0 | none | - |
+| Attention matmul | 16.3 | 9.9 | 6.4 |
+| Parking the residual and back | 6.8 | none | - |
+| o_proj, matmuls 1 to 3 | 22.3 | 14.1 | 8.3 |
+
+The job itself ended with FAIL: the test judged a sparse layer's output behind each of its four passes, though it is whole only behind the
+last one (there it was right: 1.4e-2 in layer 1). Test corrected in 524a8c04cc9. The same profile at 512 did not run: chip 3's ethernet
+core did not come up (07:38), to be repeated.
+
+What holds the matmuls back (P4, p_fmm1, 128 tokens, layer 2, one run each): attention matmul 330 us, without DRAM reads 322, without
+sending the weights 154, without both 155 (FPU floor 22). Matmul 1: 126, 128, 107, 104 (floor 5). So DRAM is not the limit, but the
+multicasts along the rows and the handshake of every step. o_proj and matmuls 2 and 3 are not measured this way.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
