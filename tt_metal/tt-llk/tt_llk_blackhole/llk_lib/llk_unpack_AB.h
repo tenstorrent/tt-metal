@@ -28,19 +28,24 @@ using namespace ckernel::unpacker;
 namespace hal_lib
 {
 
-// One face from L1 into the next SrcA/SrcB bank, advancing channel-0 Z by z_increment, handing the bank to math:
-constexpr hal::unpack::Transfer unpack_face(const std::uint8_t z_increment)
+// One face from L1 into the next SrcA/SrcB bank, advancing channel-0 Z by z_increment, handing the bank to math.
+// The UNPACR names config_context, and the unpack thread's context offset adds to it.
+constexpr hal::unpack::Transfer unpack_face(const std::uint8_t z_increment, const std::uint8_t config_context)
 {
     return {
         .increments = {.channel0 = {.z = z_increment}},
+        .context    = hal::unpack::Context::explicit_context(config_context),
         .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
     };
 }
 
-inline constexpr hal::Operation unpack_srca = hal::unpack::Unpacker0.operation().transfer<unpack_face(1)>();
-inline constexpr hal::Operation unpack_srcb = hal::unpack::Unpacker1.operation().transfer<unpack_face(1)>();
+template <std::uint8_t ConfigContext>
+inline constexpr hal::Operation unpack_srca = hal::unpack::Unpacker0.operation().transfer<unpack_face(1, ConfigContext)>();
+template <std::uint8_t ConfigContext>
+inline constexpr hal::Operation unpack_srcb = hal::unpack::Unpacker1.operation().transfer<unpack_face(1, ConfigContext)>();
 // Z += 2 moves down a column of faces (transpose allows at most two face columns).
-inline constexpr std::uint32_t unpack_srca_transpose = hal::unpack::Unpacker0.operation().transfer<unpack_face(2)>();
+template <std::uint8_t ConfigContext>
+inline constexpr std::uint32_t unpack_srca_transpose = hal::unpack::Unpacker0.operation().transfer<unpack_face(2, ConfigContext)>();
 
 // SrcA face (channel-0 Z) counter to 1, i.e. the top of the next column of faces.
 inline constexpr std::uint32_t setadc_srca_z1 = adc::AddrCounter {.channel0 = {.z = 1}}.for_clients<adc::Client::Unpacker0>().operation();
@@ -86,11 +91,12 @@ inline std::uint32_t _llk_unpack_AB_srcb_face_r_dim_(const ckernel::TensorShape 
  * own SrcA and SrcB banks before each face, because the FPU reads at least MAX_FPU_ROWS rows per face.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam ConfigContext: Unpack config context the UNPACRs name, values = <0/1>; see @ref _llk_unpack_AB_init_
  * @param transpose_of_faces: Whether to transpose faces (reorder faces 0,2,1,3)
  * @param tensor_shape_a: Tensor shape of source A
  * @param tensor_shape_b: Tensor shape of source B
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, std::uint8_t ConfigContext = 0>
 inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b)
 {
     const std::uint32_t num_faces_r_dim = tensor_shape_a.num_faces_r_dim;
@@ -107,9 +113,13 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
             "num_faces_c_dim has to be either 1 or 2 with transpose due to stride limitations in UNPACR instruction");
     }
 
+    static_assert(ConfigContext <= 1, "unpacker 1 has two config contexts");
+    static constexpr hal::Operation unpack_srca = hal_lib::unpack_srca<ConfigContext>;
+    static constexpr hal::Operation unpack_srcb = hal_lib::unpack_srcb<ConfigContext>;
+
     const std::uint32_t outerloop = transpose_of_faces ? num_faces_c_dim : num_faces_r_dim;
     const std::uint32_t innerloop = transpose_of_faces ? num_faces_r_dim : num_faces_c_dim;
-    const std::uint32_t srca_op   = transpose_of_faces ? hal_lib::unpack_srca_transpose : hal_lib::unpack_srca;
+    const std::uint32_t srca_op   = transpose_of_faces ? hal_lib::unpack_srca_transpose<ConfigContext> : unpack_srca;
     // With transpose, move SrcA to the top of the next column of faces.
     const std::uint32_t srca_next_column = transpose_of_faces ? hal_lib::setadc_srca_z1 : hal::nop::thread_operation();
 
@@ -122,19 +132,19 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
         const std::uint32_t srcb_next_row = hal::counters::adc::AddrCounter {.channel0 = {.z = tensor_shape_b.num_faces_c_dim}}
                                                 .for_clients<hal::counters::adc::Client::Unpacker1>()
                                                 .operation();
-        hal::mop::program(hal::mop::loop(outerloop, hal_lib::unpack_srcb, hal::mop::loop(innerloop, srca_op), srcb_next_row, srca_next_column));
+        hal::mop::program(hal::mop::loop(outerloop, unpack_srcb, hal::mop::loop(innerloop, srca_op), srcb_next_row, srca_next_column));
     }
     else if constexpr (BType == BroadcastType::ROW)
     {
         LLK_ASSERT(num_faces_c_dim >= num_faces_r_dim, "BroadcastType::ROW does not support a 32x16 SrcA tile");
         LLK_ASSERT(tensor_shape_b.num_faces_c_dim >= num_faces_c_dim, "BroadcastType::ROW needs a SrcB face for every column of SrcA faces");
         // Re-read B's first row of faces for every row of A faces.
-        hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_srcb, srca_op), hal_lib::setadc_srcb_z0, srca_next_column));
+        hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, unpack_srcb, srca_op), hal_lib::setadc_srcb_z0, srca_next_column));
     }
     else if constexpr (BType == BroadcastType::SCALAR)
     {
         LLK_ASSERT(!transpose_of_faces, "SrcA transpose is not supported with scalar broadcast");
-        hal::mop::program(hal::mop::loop(1 /*count*/, hal_lib::unpack_srcb, hal::mop::loop(tensor_shape_a.total_num_faces(), hal_lib::unpack_srca)));
+        hal::mop::program(hal::mop::loop(1 /*count*/, unpack_srcb, hal::mop::loop(tensor_shape_a.total_num_faces(), unpack_srca)));
     }
     else // BType == BroadcastType::NONE
     {
@@ -152,14 +162,14 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
                 []
                 {
                     hal::run(clear_srca);
-                    hal::run(hal_lib::unpack_srca);
+                    hal::run(unpack_srca);
                     hal::run(clear_srcb);
-                    hal::run(hal_lib::unpack_srcb);
+                    hal::run(unpack_srcb);
                 });
             hal::mop::program(hal::mop::loop(num_faces_r_dim, hal::mop::loop(num_faces_c_dim, hal::replay::get_operation<replay_range>())));
             return;
         }
-        hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, srca_op, hal_lib::unpack_srcb), srca_next_column));
+        hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, srca_op, unpack_srcb), srca_next_column));
     }
 }
 
@@ -170,6 +180,9 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
  * set by @ref _llk_unpack_AB_srcb_face_r_dim_.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam ConfigContext: Unpack config context the UNPACRs name, values = <0/1>. 0 for @ref _llk_unpack_AB_, which
+ *         alternates the two contexts with the context offset; 1 for an op that writes its base addresses to
+ *         context 1 itself and keeps the offset at 0.
  * @param tensor_shape_a: Tensor shape of source A
  * @param tensor_shape_b: Tensor shape of source B, e.g. [1,32] for ROW/SCALAR broadcast
  * @param transpose: Transpose mode for SrcA face order and/or within-face transpose, values = <None/IntraFace/InterFace/Both>
@@ -180,7 +193,7 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
  * @ref _llk_unpack_AB_ is the matching execute call.
  * @ref _llk_math_eltwise_binary_init_ is the matching init on the math thread (consumes SrcA/SrcB).
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, std::uint8_t ConfigContext = 0>
 inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b, const ckernel::Transpose transpose)
 {
     namespace cfg = hal::cfg;
@@ -204,7 +217,7 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, cons
         hal_lib::config_unpacker_x_end<p_setadc::UNP_B>(srcb_face_r_dim);
     }
 
-    _llk_unpack_AB_mop_config_<BType>(transpose_of_faces, tensor_shape_a, tensor_shape_b);
+    _llk_unpack_AB_mop_config_<BType, ConfigContext>(transpose_of_faces, tensor_shape_a, tensor_shape_b);
 }
 
 /**
