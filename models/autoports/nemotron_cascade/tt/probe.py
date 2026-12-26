@@ -25,12 +25,12 @@ def measure(device, data, width, height, pages):
         config=ttnn.ReaderConfigDescriptor(),
     )
     desc = ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb], semaphores=[])
-    ttnn.generic_op([data], desc)
+    ttnn.generic_op([data, data], desc)
     ttnn.synchronize_device(device)
     trace = ttnn.begin_trace_capture(device, cq_id=0)
     try:
         for _ in range(40):
-            ttnn.generic_op([data], desc)
+            ttnn.generic_op([data, data], desc)
     finally:
         ttnn.end_trace_capture(device, trace, cq_id=0)
     times = []

@@ -24,6 +24,7 @@ def check():
 
 
 def main():
+    os.chdir(ROOT)
     p = argparse.ArgumentParser()
     p.add_argument("--timeout", type=int, default=900)
     p.add_argument("--idle", type=int, default=240)
