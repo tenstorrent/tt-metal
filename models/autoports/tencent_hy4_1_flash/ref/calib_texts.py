@@ -29,7 +29,7 @@ import texts
 WORK = os.environ.get("HY_CALIB", "/home/ttuser/bringup-hy41-opus56/work/calib")
 EVAL_DATA = "/home/ttuser/bringup-hy41-opus56/work/evals"
 CAP = 2300  # tokens per sequence
-NTOK = {"think": 26000, "aya": 5000, "tools": 5000, "commits": 14000}
+NTOK = {"think": 26000, "aya": 5000, "tools": 5000, "commits": 14000, "solutions": 10000, "files": 11000}
 
 
 def rows(ds, config, offset, length=1):
@@ -170,6 +170,32 @@ def commits():
             yield f"tt-metal commit {h}", msgs, texts.TOOLS
 
 
+def solutions():
+    """Worked solutions without the reasoning, each with its code; several share a sequence."""
+    ds = "open-thoughts/OpenThoughts-114k"
+    for i in range(1, 20):  # row 0 of each block may be in `think`
+        for b in (3000, 12400, 1160):
+            r = rows(ds, "default", b, 20)[i]
+            m = r and re.search(r"<\|begin_of_solution\|>(.*?)<\|end_of_solution\|>", r["conversations"][1]["value"], re.S)
+            if m and "```" in m[1]:
+                q = r["conversations"][0]["value"][:1500]
+                yield f"{ds} row {b + i} (solution)", [{"role": "user", "content": q}, {"role": "assistant", "content": m[1].strip()}], None
+
+
+def files():
+    """Source files of the repository as an answer that writes a module."""
+    used = {f[0] for f in texts.LONG_FILES}
+    names = [p for p in git("ls-tree", "-r", "--name-only", texts.BASE, "models", "tools", "scripts", "tests/scripts").splitlines()
+             if p.endswith(".py") and p not in used and "autoports" not in p]  # fmt: skip
+    for p in np.random.default_rng(10).permutation(names):
+        s = re.sub(r"\A(#.*\n)+", "", texts.repo_file(str(p)) or "").strip()
+        if 3500 < len(s) < 8000 and s.count("\ndef ") + s.count("\nclass ") >= 3:
+            ask = f"Write the Python module `{os.path.basename(p)}` with " + ", ".join(
+                f"`{n}`" for n in re.findall(r"^(?:def|class) (\w+)", s, re.M)[:8])  # fmt: skip
+            yield f"tt-metal file {p}", [{"role": "user", "content": ask + "."},
+                {"role": "assistant", "content": f"Here is the module:\n\n```python\n{s}\n```"}], None  # fmt: skip
+
+
 def shingles(s, n=12):
     w = re.findall(r"\w+", s.lower())
     return {hash(tuple(w[i : i + n])) for i in range(len(w) - n + 1)}
@@ -210,7 +236,7 @@ def forbidden():
 def main():
     tok, bad = texts.Tok(), forbidden()
     src, k = [], 0
-    for name, gen in (("think", think), ("aya", aya), ("tools", tools), ("commits", commits)):
+    for name, gen in (("think", think), ("aya", aya), ("tools", tools), ("commits", commits), ("solutions", solutions), ("files", files)):
         total, pend = 0, []
 
         def emit(ids, what):
@@ -233,7 +259,7 @@ def main():
             if any(shingles(m.get(f) or "") & bad for m in msgs for f in ("content", "reasoning_content")):
                 print("overlap, dropped:", what)
                 continue
-            if name == "aya":  # short dialogues, each rendered on its own, share one sequence
+            if name in ("aya", "solutions"):  # short dialogues, each rendered on its own, share one sequence
                 pend.append((ids, what))
                 if sum(len(i) for i, _ in pend) > 1600:
                     emit(np.concatenate([i for i, _ in pend])[:CAP], [w for _, w in pend])

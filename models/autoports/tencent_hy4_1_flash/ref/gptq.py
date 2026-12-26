@@ -66,11 +66,11 @@ def factor(H, damp):
     H^-1 = U' U with U = T^-1, and an error at input b changes input a > b by U[b, a] / U[b, b]."""
     n = len(H)
     order = H.diagonal().argsort(descending=True)
-    h = H[order][:, order].double()
+    h = H[order][:, order].clone()
     h.diagonal().add_(damp * h.diagonal().mean())
     T = torch.linalg.cholesky(h.flip(0, 1)).flip(0, 1)
-    U = torch.linalg.solve_triangular(T, torch.eye(n, dtype=torch.double), upper=True)
-    return order.int(), (U / U.diagonal()[:, None]).T.float().contiguous()
+    U = torch.linalg.solve_triangular(T, torch.eye(n), upper=True)
+    return order.int(), (U / U.diagonal()[:, None]).T.contiguous()
 
 
 def sweep(w, H=None, damp=0.03, modes=2):
@@ -130,11 +130,12 @@ class Layer:
 
 
 def calib_data(l):
-    f = safe_open(f"{CALIB}/layer_{l:02d}.safetensors", "pt")
-    return [f.get_tensor(n) for n in ("moe_in", "top_ids", "top_w")]
+    with safe_open(f"{CALIB}/layer_{l:02d}.safetensors", "pt") as f:
+        return [f.get_tensor(n) for n in ("moe_in", "top_ids", "top_w")]
 
 
-def calib():
+def calib(every=4):
+    """Resumes from <calib>/state.safetensors."""
     t0 = time.time()
     src = json.load(open(f"{CALIB}/sources.json"))["sequences"]
     seqs = [hy_ref.Seq(np.load(f"{CALIB}/{s['seq']:02d}/tokens.npy")) for s in src]
@@ -150,7 +151,21 @@ def calib():
         return out
 
     ref.moe = moe
-    fin = ref.run(seqs)
+    state, start = f"{CALIB}/state.safetensors", 0
+    lens = [s.T for s in seqs]
+    if os.path.exists(state):
+        with safe_open(state, "pt") as f:
+            start = int(f.get_tensor("next"))
+            for s, x in zip(seqs, f.get_tensor("x").split(lens)):
+                s.x = x.clone()
+        print("resume at layer", start, flush=True)
+
+    def done(l, ss):
+        if (l + 1) % every == 0:
+            save_file({"x": torch.cat([s.x for s in ss]), "next": torch.tensor(l + 1)}, state + ".tmp")
+            os.replace(state + ".tmp", state)
+
+    fin = ref.run(seqs, on_layer_done=done, start=start)
     nll = []
     for s, h in zip(seqs, fin):
         nll.append(float(-ref.logits(h[:-1]).log_softmax(-1).gather(1, s.ids[1:, None]).mean()))
