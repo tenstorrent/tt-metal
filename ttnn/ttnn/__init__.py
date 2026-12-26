@@ -511,7 +511,9 @@ ttnn.Tensor.__rsub__ = lambda self, other, *args, **kwargs: ttnn.subtract(other,
 ttnn.Tensor.__mul__ = lambda self, *args, **kwargs: ttnn.multiply(self, *args, **kwargs)
 ttnn.Tensor.__rmul__ = lambda self, *args, **kwargs: ttnn.multiply(self, *args, **kwargs)
 ttnn.Tensor.__truediv__ = lambda self, *args, **kwargs: ttnn.divide(self, *args, **kwargs)
-ttnn.Tensor.__rtruediv__ = lambda self, *args, **kwargs: ttnn.rdiv(self, *args, **kwargs)
+ttnn.Tensor.__rtruediv__ = lambda self, other, *args, **kwargs: (
+    ttnn.rdiv(self, other, *args, **kwargs) if self.dtype == ttnn.bfloat16 else ttnn.div(other, self, *args, **kwargs)
+)
 ttnn.Tensor.__eq__ = lambda self, *args, **kwargs: ttnn.eq(self, *args, **kwargs)
 ttnn.Tensor.__ne__ = lambda self, *args, **kwargs: ttnn.ne(self, *args, **kwargs)
 ttnn.Tensor.__gt__ = lambda self, *args, **kwargs: ttnn.gt(self, *args, **kwargs)
