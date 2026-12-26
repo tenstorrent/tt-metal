@@ -6,7 +6,13 @@
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_face_map, flat_weights_module, gather_batches
+from models.demos.deepseek_v3_d_p.tests.moe_block.test_flat_gather import emulate_gather
+from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
+    _pages,
+    flat_face_map,
+    flat_weights_module,
+    gather_batches,
+)
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     _expected_placement,
@@ -103,12 +109,13 @@ def test_nongated_layout(expect_error):
         fw.flat_weight_regions([(w1, w1, w2)], plan)
 
 
-@pytest.mark.parametrize("nongated", [False, True])
-def test_batch_sources(nongated):
+@pytest.mark.parametrize("nongated,units", [(False, 0), (False, 2), (True, 0)])
+def test_batch_sources(nongated, units):
     # Two down workers per matrix, one bank each. No K split on the legacy plan.
     layout = dict(
         nongated=nongated,
-        gate_up_pairs_per_core=1,
+        units_per_core=units,
+        gate_up_pairs_per_core=0 if units else 1,
         column_groups_per_weight_slot=1,
         gate_up_weight_slots=2,
         gate_up_k_blocks=1,
@@ -116,13 +123,20 @@ def test_batch_sources(nongated):
         down_columns_per_core=[4, 4],
         down_first_columns=[0, 4],
         dram_banks=2,
-        down_weight_region_tiles=16,
+        down_weight_region_tiles=17,
         down_weight_regions_per_bank=2,
         down_bank_patterns=[[0, 0], [1, 1]],
         down_weight_region_bases=[0, 0],
     )
     stride = 2 if nongated else 3
     faces = flat_face_map(256, 64, 4, layout)
+    # Check every value, including the order inside each face and the bank padding.
+    values = torch.arange(1, 4 * stride * 256 * 64 + 1, dtype=torch.float32).view(4, stride, -1)
+    weights = [tuple(v.view(256, 64) for v in row[:-1]) + (row[-1].view(64, 256),) for row in values]
+    srcs = [w for expert in weights for w in expert]
+    regions = flat_weights_module().flat_weight_regions(weights, layout)
+    for name, regs in zip(("w_gu", "w_d"), regions, strict=True):
+        assert torch.equal(emulate_gather(srcs, faces[name]), _pages(regs, layout["dram_banks"]))
     if nongated:
         ids = faces["w_gu"][:, 0].view(4, 8, 2).permute(2, 0, 1) // 64
         assert ids[:, :, 0].tolist() == [[0, 2, 4, 6]] * 2

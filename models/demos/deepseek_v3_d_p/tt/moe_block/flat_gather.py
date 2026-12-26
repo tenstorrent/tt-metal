@@ -9,7 +9,7 @@ pack / requantize (~4 min a Kimi-K3 layer of 896 experts that way).
       and each of its 4 faces (16 x 16), the source face it holds: ((s * NT + tile) * 4 + face), or -1 (padding: zeros).
       Nongated plans use s = e * 2 + m (0 Wu, 1 Wd). Gated sources s = e * 3 + m (local expert e; m 0 Wg [H, I], 1 Wu [H, I], 2 Wd [I, H]), tile = the source's row-major
       tile index, NT its tiles. Derived by running the C++ op's own weight prep (flat_routed_expert_weights.
-      flat_weight_regions + bank_host_tensor) on index tensors, every face checked to be one source face, in order.
+      flat_weight_regions + bank_host_tensor) on a 2 x 2 grid of face IDs per tile.
   gather(mesh, srcs, face_map, dst, pages=None)  device: one data-movement program a chip (the same everywhere) - each
       dest page: the source tiles its faces come from read into L1, the faces copied (a bfp face: its 16 shared exponent
       bytes and its mantissa bytes), the page written. srcs: the NS source tensors in s order, DRAM interleaved, the
@@ -134,48 +134,35 @@ void kernel_main() {
 _BFP = {ttnn.bfloat4_b: (576, 16, 128), ttnn.bfloat8_b: (1088, 16, 256)}
 
 
-def _ids(s: int, NT: int, R: int, C: int) -> torch.Tensor:
-    """Source s's [R, C] as index values: 1 + ((s NT + tile) 4 + face) 256 + position in the face (int64)."""
-    r = torch.arange(R).view(-1, 1)
-    c = torch.arange(C).view(1, -1)
-    tile = (r // 32) * (C // 32) + (c // 32)
-    face = ((r % 32) // 16) * 2 + (c % 32) // 16
-    pos = (r % 16) * 16 + (c % 16)
-    return 1 + ((s * NT + tile) * 4 + face) * 256 + pos
-
-
 def _pages(regions: list, banks: int) -> torch.Tensor:
-    """bank_host_tensor's host matrix of one device's regions -> [pages, 32, 32] (page t banks + b)."""
+    """Bank-major host matrix to pages interleaved by bank, for weights or face IDs."""
+    tile = regions[0].shape[-1]
     host = flat_weights_module().bank_host_tensor(regions, banks)
-    T = host.shape[0] // 32
-    return host.view(T, 32, banks, 32).permute(0, 2, 1, 3).reshape(T * banks, 32, 32)
+    return host.view(-1, tile, banks, tile).transpose(1, 2).reshape(-1, tile, tile)
 
 
 def flat_face_map(H: int, I: int, E: int, lay: dict) -> dict:
-    """{"w_gu" / "w_d": int32 [pages, 4]} - each dest page's 4 faces' sources (module docstring)."""
-    NT = (H // 32) * (I // 32)
+    """Map each destination tile's four faces to source faces, with -1 for zero padding."""
     stride = 2 if lay.get("nongated") else 3
-    assert (E * stride * NT * 4) * 256 + 256 < 2**31, "index values past int32"
-    W_l = [
-        tuple(_ids(e * stride + i, NT, H, I).to(torch.int32) for i in range(stride - 1))
-        + (_ids(e * stride + stride - 1, NT, I, H).to(torch.int32),)
-        for e in range(E)
+    assert H % 32 == I % 32 == 0
+    count = (H // 32) * (I // 32) * 4
+    assert E * stride * count < 2**31, "face IDs past int32"
+
+    def source(s, rows, cols):
+        # Number faces in tile order, then arrange them in matrix order for the packer.
+        # One-based IDs leave zero available for bank and region padding.
+        ids = torch.arange(1 + s * count, 1 + (s + 1) * count, dtype=torch.int32)
+        return ids.view(rows // 32, cols // 32, 2, 2).transpose(1, 2).reshape(rows // 16, cols // 16)
+
+    weights = [
+        tuple(source(s + i, H, I) for i in range(stride - 1)) + (source(s + stride - 1, I, H),)
+        for s in range(0, E * stride, stride)
     ]
-    regions, dregs = flat_weights_module().flat_weight_regions(W_l, lay)
-    del W_l
-    out = {}
-    pos = torch.arange(256, dtype=torch.int64)
-    for name, regs in (("w_gu", regions), ("w_d", dregs)):
-        tiles = _pages(regs, lay["dram_banks"])  # [pages, 32, 32]
-        P = tiles.shape[0]
-        faces = tiles.reshape(P, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(P, 4, 256).to(torch.int64)
-        first = faces[:, :, 0]
-        pad = first == 0
-        assert bool((faces[pad] == 0).all()), f"{name}: a face partly padding"
-        ok = (faces == first.unsqueeze(-1) + pos) | pad.unsqueeze(-1)
-        assert bool(ok.all()), f"{name}: a face is not one source face in order (a transposed or split face)"
-        out[name] = torch.where(pad, torch.full_like(first, -1), (first - 1) // 256).to(torch.int32)
-    return out
+    regions = flat_weights_module().flat_weight_regions(weights, lay, tile=2)
+    return {
+        name: _pages(regs, lay["dram_banks"]).reshape(-1, 4) - 1
+        for name, regs in zip(("w_gu", "w_d"), regions, strict=True)
+    }
 
 
 def gather_batches(face_map: dict, NT: int, E: int, per: int, *, nongated: bool = False) -> list:

@@ -49,13 +49,13 @@ def down_k_block_tiles(pcd, it):
     return max(k for k in (8, 4, 2, 1) if k * pcd <= 16 and it % k == 0)
 
 
-def _hg_units(Wg, Wu):
-    """(Wg, Wu) [H, I] -> [H, 2 I]: unit u's 32 columns = gate 16 u..16 u + 15 then up 16 u..16 u + 15."""
+def _hg_units(Wg, Wu, half):
+    """Interleave half tiles of gate and up along the output columns."""
     H, I = Wg.shape
-    return torch.cat([Wg.reshape(H, I // 16, 16), Wu.reshape(H, I // 16, 16)], dim=2).reshape(H, 2 * I)
+    return torch.cat([Wg.reshape(H, I // half, half), Wu.reshape(H, I // half, half)], dim=2).reshape(H, 2 * I)
 
 
-def flat_weight_regions(W_l, lay):
+def flat_weight_regions(W_l, lay, *, tile=32):
     """One device's weights in the plan's per-core bank regions. W_l: per local expert (Wg [H, I], Wu [H, I],
     Wd [I, H]), or (Wu, Wd) for a nongated plan.
     lay: the plan's as_dict(). Returns (gate/up regions, one a weight slot; down regions, down_weight_
@@ -71,8 +71,11 @@ def flat_weight_regions(W_l, lay):
       banks the core's blocks sit in order of k from its region base (down_weight_region_bases[d]), in regions of
       down_weight_region_tiles (the widest core's share of one bank), zero-padded. The layout follows the plan (the
       chip's DRAM endpoints and harvesting), so a cache of packed weights is keyed on these fields; flat_weight_shapes
-      sizes the tensors by running this same packing on shape-only tensors."""
-    tiles = lambda w: w.view(w.shape[0] // 32, 32, w.shape[1] // 32, 32).permute(0, 2, 1, 3)  # noqa: E731
+      sizes the tensors by running this same packing on shape-only tensors.
+
+    Packing only moves tiles and half-column groups. For the gather map, use tile=2 and represent each
+    16×16 face by a single source index. The same slices then describe the exact 32×32 weight layout."""
+    tiles = lambda w: w.view(w.shape[0] // tile, tile, w.shape[1] // tile, tile).permute(0, 2, 1, 3)  # noqa: E731
     nu = lay.get("units_per_core") or 0
     nongated = lay.get("nongated", False)
     if nongated and nu:
@@ -80,9 +83,9 @@ def flat_weight_regions(W_l, lay):
     if not W_l or any(len(w) != (2 if nongated else 3) for w in W_l):
         raise ValueError("Expert matrix count disagrees with the flat plan")
     if nu:  # 16-column units: unit u's tile = [gate | up] of columns 16 u..; a column group's NU units in order
-        U_l = [tiles(_hg_units(a, b)) for a, b, _ in W_l]
+        U_l = [tiles(_hg_units(a, b, tile // 2)) for a, b, _ in W_l]
     T_l = [(None if nongated else tiles(w[0]), tiles(w[0 if nongated else 1]), tiles(w[-1])) for w in W_l]
-    it = W_l[0][0].shape[1] // 32
+    it = W_l[0][0].shape[1] // tile
     RG, NP = lay["column_groups_per_weight_slot"], lay["gate_up_pairs_per_core"]
     regions = []
     for r in range(lay["gate_up_weight_slots"]):
@@ -95,12 +98,12 @@ def flat_weight_regions(W_l, lay):
                     if nu:
                         Ut = U_l[e_]
                         units = range((p0 + pl) * nu, (p0 + pl + 1) * nu)
-                        blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, 32, 32))
+                        blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, tile, tile))
                         continue
                     cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
                     projections = (Wu_t,) if nongated else (Wg_t, Wu_t)
                     blocks.append(
-                        torch.stack([w_[ks, c_] for c_ in cols for w_ in projections], dim=1).reshape(-1, 32, 32)
+                        torch.stack([w_[ks, c_] for c_ in cols for w_ in projections], dim=1).reshape(-1, tile, tile)
                     )
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
@@ -115,7 +118,7 @@ def flat_weight_regions(W_l, lay):
         p_ = pcds[d]
         cols = slice(col0s[d], col0s[d] + p_)
         start = starts[d]
-        return torch.cat([down[start : start + kt, cols].reshape(-1, 32, 32) for _, _, down in T_l])
+        return torch.cat([down[start : start + kt, cols].reshape(-1, tile, tile) for _, _, down in T_l])
 
     # down core d's block k goes to the bank in pattern entry k % banks. A core with c entries naming bank b takes c
     # consecutive regions there, from its region base u: regions (u .. u + c - 1) x banks + b (bank_sharded puts region
@@ -128,13 +131,13 @@ def flat_weight_regions(W_l, lay):
         pat = pats[d]
         assert len(pat) == banks and all(0 <= b < banks for b in pat), f"down core {d}: bad bank pattern {pat}"
         k_ = down_k_block_tiles(pcds[d], kt)
-        blocks = dreg(d).reshape(-1, k_ * pcds[d], 32, 32)
+        blocks = dreg(d).reshape(-1, k_ * pcds[d], tile, tile)
         for b in sorted(set(pats[d])):
             c = pats[d].count(b)
-            mine = blocks[[k for k in range(blocks.shape[0]) if pats[d][k % banks] == b]].reshape(-1, 32, 32)
+            mine = blocks[[k for k in range(blocks.shape[0]) if pats[d][k % banks] == b]].reshape(-1, tile, tile)
             if mine.shape[0] > c * sub:
                 raise ValueError(f"down core {d}: {mine.shape[0]} tiles in bank {b} past its {c} regions of {sub}")
-            pad = torch.zeros(c * sub - mine.shape[0], 32, 32, dtype=mine.dtype, device=mine.device)
+            pad = torch.zeros(c * sub - mine.shape[0], tile, tile, dtype=mine.dtype, device=mine.device)
             run = torch.cat([mine, pad])
             for i in range(c):
                 r = (bases[d] + i) * banks + b
@@ -149,10 +152,11 @@ def bank_host_tensor(regions, banks):
     """Equal-size regions [tiles, 32, 32] -> the [rows, banks * 32] host matrix whose column block b is bank b: region
     i contiguous in bank i % banks at row offset (i // banks) * region rows (zero regions pad the list to whole
     banks)."""
+    tile = regions[0].shape[-1]
     per = -(-len(regions) // banks)
     regions = list(regions) + [torch.zeros_like(regions[0])] * (per * banks - len(regions))
     return torch.cat(
-        [torch.cat([regions[b + h * banks] for h in range(per)]).reshape(-1, 32) for b in range(banks)], dim=1
+        [torch.cat([regions[b + h * banks] for h in range(per)]).reshape(-1, tile) for b in range(banks)], dim=1
     )
 
 
