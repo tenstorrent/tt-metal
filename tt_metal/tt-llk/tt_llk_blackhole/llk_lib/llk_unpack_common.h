@@ -55,6 +55,51 @@ inline __attribute__((always_inline)) std::uint32_t store_then_load(volatile std
 }
 
 /**
+ * @brief Do unpacker 1's first L1 unpack, so that no op depends on it.
+ *
+ * After a chip reset, unpacker 1's first L1 unpack gives zeros if SrcB clears are queued ahead of it (e.g. from a
+ * datacopy, #62995). This spends that unpack on one row, read from the start of L1, into a SrcB bank that is not handed
+ * to math.
+ *
+ * @param unpB_src_format: Source data format of operand B in L1, as configured.
+ * @param unpB_dst_format: Destination data format of operand B, as configured.
+ * @note SrcB cannot take 32-bit datums (such an operand unpacks to Dest), so the row is then unpacked as Float16_b and
+ *       the configured formats are restored.
+ * @note Leaves unpacker 1's x_end at one row and its context 0 base address at the start of L1: every op's init sets the
+ *       datum counts it uses, and every op writes the base address before it unpacks.
+ */
+inline void _llk_unpack_warm_up_srcb_unpacker_(const std::uint32_t unpB_src_format, const std::uint32_t unpB_dst_format)
+{
+    namespace cfg          = hal::cfg;
+    namespace sync         = hal::sync;
+    constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
+
+    const auto set_formats = [](const std::uint32_t src_format, const std::uint32_t dst_format)
+    {
+        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::Unpacker1Idle>();
+        cfg::write<cfg::Access::TensixCfgUnit, TileDsc.InDataFormat, cfg::Sec::S1>(masked_data_format(src_format));
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Out_data_format, cfg::Sec::S1>(masked_data_format(dst_format));
+    };
+    const std::uint32_t dst_format = masked_data_format(unpB_dst_format);
+    const bool is_32bit            = dst_format == to_underlying(DataFormat::Float32) || dst_format == to_underlying(DataFormat::Int32);
+
+    if (is_32bit)
+    {
+        set_formats(to_underlying(DataFormat::Float16_b), to_underlying(DataFormat::Float16_b));
+    }
+    // An earlier kernel can leave the base address past the end of L1. Written from the RISC-V, as every op writes it: a
+    // write queued as an instruction could land after the first op's own and send its first tile to the start of L1.
+    cfg::state_bank().write<cfg::Unpacker[1].Cntx[0].Base, cfg::Sec::S0>(0);
+    sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+    hal_lib::config_unpacker_x_end<p_setadc::UNP_B>(1);
+    hal::unpack::Unpacker1.transfer<hal::unpack::Transfer {.handoff = hal::unpack::SrcHandoff::Keep}>();
+    if (is_32bit)
+    {
+        set_formats(unpB_src_format, unpB_dst_format);
+    }
+}
+
+/**
  * @brief Configure the unpacker hardware for both operands A and B.
  *
  * Programs the per-operand source/destination data formats, face dimensions and face counts via
@@ -99,6 +144,8 @@ inline void _llk_unpack_hw_configure_(
         0 /*transpose_xy_srca_en*/,
         unpA_num_faces,
         unpB_num_faces);
+
+    _llk_unpack_warm_up_srcb_unpacker_(unpB_src_format, unpB_dst_format);
 
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(unpA_tile_size));
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_B>(), LOWER_HALFWORD(unpB_tile_size));
