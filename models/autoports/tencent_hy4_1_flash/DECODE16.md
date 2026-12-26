@@ -126,6 +126,22 @@ popular are needed, for any N from 32 to 128 (layers 1, 2, 5, 11; the union of t
 is left of the gap at half efficiency, needs ring space, and keeps batch invariance if the order of an expert's sum is a fixed
 permutation. Not built: shorter latencies gain twice as much per us.
 
+## Whole step, 42 layers, 16 different texts
+`tests/test_step16.py 0-41 speed ram` at 3931465b735 (first sparse version): 16 parts of one long text, 3840 tokens each, then 100 free-running
+steps per context, one run. Contexts above 4K repeat a user's own blocks in its page table: all keys are read and scored, the text is not a real long one.
+
+| Tokens per user | 4K | 32K | 128K | 1M |
+|---|---|---|---|---|
+| ms per step | 30.46 | 29.63 | 32.88 | 117.5 |
+| tokens/s, 16 users | 525 | 540 | 487 | 136 |
+| roofline.py's floor, 204 experts per layer | 20.5 | 20.7 | 21.3 | 26.8 |
+| distinct experts, last layer, last step | 152 | 140 | 145 | 154 |
+
+- 24.0 ms (600 tokens) and 26.4 ms (4096) of the accuracy runs are too good: their rows are copies of 4 texts, so fewer experts are read.
+- Real routes: 4 rows of each of the 4 golden texts need 194 / 187 / 181 / 189 distinct experts in layers 1 / 2 / 5 / 11, not the 204 of uniform
+  routing. If all layers are like that, the floor is about 1.2 ms lower than in the table.
+- 1M: the first version selects for one user after the other. The second is estimated to save 4.5 ms per step at 4K (12 items, 530 -> 155 us).
+
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
 part of it. So a user lies on 1-3 cores, only they get its query (unicast) and send a histogram, and no multicast is needed. User core u
