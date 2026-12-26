@@ -49,6 +49,22 @@ repos:
       args: ["--style=file"]
 - repo: local
   hooks:
+    - id: check-spdx-headers
+      name: Check source SPDX headers
+      entry: python scripts/check_spdx_headers.py
+      language: python
+      additional_dependencies: [PyYAML==6.0.3]
+      types: [file]
+      files: '(\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inl|cu|cuh|py|sh|bash|cmake)$|(^|/)CMakeLists\.txt$)'
+    - id: test-spdx-headers
+      name: Test source SPDX header checker
+      entry: python -m unittest discover -s scripts -p test_check_spdx_headers.py
+      language: python
+      additional_dependencies: [PyYAML==6.0.3]
+      files: ^(scripts/(test_)?check_spdx_headers\.py|\.github/spdx_ignore\.yaml|\.pre-commit-config\.yaml)$
+      pass_filenames: false
+- repo: local
+  hooks:
     - id: prefer-expect-error
       name: "tests: use the expect_error fixture instead of pytest.raises"
       language: pygrep
