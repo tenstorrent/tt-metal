@@ -86,6 +86,7 @@ def run(
     retain_down=None,
     dense_tiles=None,
     pipe_gather=0,
+    overlap_gate=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -370,6 +371,9 @@ def run(
         defines.append(("GROUP_PROMPT", "1"))
         if batch_router:
             defines.append(("BATCH_ROUTER", "1"))
+        if overlap_gate:
+            assert long_prompt and batch_router and overlap_gate in (1, 2)
+            defines.append(("OVERLAP_GATE", str(overlap_gate)))
         if pipe_gather:
             assert long_prompt and (local_moves & 2) and retain_down == 2 and pipe_gather in (1, 2, 3)
             defines.append(("PIPE_GATHER", str(pipe_gather)))

@@ -42,6 +42,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             retain_down=args.retain,
             dense_tiles=args.dense,
             pipe_gather=args.gather,
+            overlap_gate=args.overlap_gate,
             partial_layout=args.partial,
             line_exchange=args.lines,
             split=args.split,
@@ -91,6 +92,7 @@ if __name__ == "__main__":
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--split", type=int, default=0)
     p.add_argument("--local", type=int, default=0)
+    p.add_argument("--overlap-gate", type=int, default=0)
     p.add_argument("--gather", type=int, default=0)
     p.add_argument("--dense", type=int, default=0)
     p.add_argument("--retain", type=int, default=0)
