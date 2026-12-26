@@ -31,6 +31,7 @@ def exercise(
     pair_carry=False,
     share_decay=0,
     scan_overlap=0,
+    scan_release=0,
 ):
     from transformers import DynamicCache
 
@@ -86,6 +87,7 @@ def exercise(
             pair_carry=pair_carry,
             share_decay=share_decay,
             scan_overlap=scan_overlap,
+            scan_release=scan_release,
             timing=timer,
         )
 
@@ -158,6 +160,7 @@ def exercise(
                 pair_carry=pair_carry,
                 share_decay=share_decay,
                 scan_overlap=scan_overlap,
+                scan_release=scan_release,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -222,6 +225,7 @@ def exercise(
                 pair_carry=pair_carry and physical == length,
                 share_decay=share_decay if physical == length else 0,
                 scan_overlap=scan_overlap if physical == length else 0,
+                scan_release=scan_release if physical == length else 0,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -286,6 +290,12 @@ def exercise(
         all_stamps = download(timer).long()
         stamps = all_stamps[:, :32, :]
         if split_norm:
+            if share_decay == 2:
+                for tag, lo, hi in (("state", 0, 32), ("BC", 32, 48), ("dt", 48, 49), ("X", 49, 81), ("decay", 81, 97)):
+                    part = all_stamps[:, lo:hi, :]
+                    for i, j in ((1, 9), (9, 2), (2, 10)):
+                        d = (part[:, :, j] - part[:, :, i]) % 2**32
+                        print(f"SSD {tag} {i}..{j} median={d.median()} max={d.max()}")
             norm = all_stamps[:, 49:81, :]
             for a, b in ((2, 5), (5, 6), (6, 8)):
                 elapsed = (norm[:, :, b] - norm[:, :, a]) % 2**32
@@ -319,6 +329,7 @@ def main():
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-pair-carry", action="store_true")
+    p.add_argument("--compare-release", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7), nargs="+", default=[])
     p.add_argument("--compare-overlap", type=int, choices=(0, 1, 2, 3), nargs="+", default=[])
     p.add_argument("--compare-decay", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--compare-broadcast", action="store_true")
@@ -417,9 +428,12 @@ def main():
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
-                schedules = [(share, 0) for share in args.compare_decay] + [(2, mask) for mask in args.compare_overlap]
-                for share, mask in schedules:
-                    print(f"SSD shared B {share=} {mask=}", flush=True)
+                schedules = [(share, 0, 0) for share in args.compare_decay] + [
+                    (2, mask, 0) for mask in args.compare_overlap
+                ]
+                schedules.extend((2, case // 4, case % 4) for case in args.compare_release)
+                for share, mask, release in schedules:
+                    print(f"SSD shared B {share=} {mask=} {release=}", flush=True)
                     other = exercise(
                         dev,
                         i,
@@ -439,6 +453,7 @@ def main():
                         pair_carry=True,
                         share_decay=share,
                         scan_overlap=mask,
+                        scan_release=release,
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)

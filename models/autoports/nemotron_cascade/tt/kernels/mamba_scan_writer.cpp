@@ -126,6 +126,14 @@ void kernel_main() {
             noc_async_write(get_read_ptr(37), peer_addr(channel, get_write_ptr(38)), 4096);
         }
 #endif
+#ifdef EARLY_X
+        if (channel < 32) {
+            // Deliver X into the same alternating CB15 window as
+            // B and C. The channel worker's own CB15 stays at base.
+            const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + channel) * 2048;
+            noc_async_write(get_read_ptr(14), peer_addr(channel, dst), 2048);
+        }
+#endif
 #ifdef PUSH_SCAN_BC
         if (core >= 32 && core < 48) {
             // CB15 on these producers is never advanced. Alternate
@@ -183,8 +191,23 @@ void kernel_main() {
             exchange(core, get_read_ptr(16), get_write_ptr(17), 8192);
 #endif
         }
+        stamp(9);
         barrier(core);
         stamp(2);
+#ifdef EARLY_BC
+        // B, C and dt are fully replicated by this barrier. Let the
+        // convolution and prefix producers run their next block now.
+        if (core >= 32 && core < 48) {
+            cb_pop_front(14, 1);
+        } else if (core == 48) {
+            cb_pop_front(16, 2);
+        }
+#endif
+#ifdef EARLY_X
+        if (channel < 32) {
+            cb_pop_front(14, 1);
+        }
+#endif
 #ifdef EARLY_GATE
         if (core < 32) {
             cb_push_back(38, 1);
@@ -199,9 +222,11 @@ void kernel_main() {
 #ifndef PREFIX_BROADCAST
             noc_async_read(peer_addr(48, get_read_ptr(16)), get_write_ptr(17), 8192);
 #endif
+#ifndef EARLY_X
             if (!helper) {
                 noc_async_read(peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
             }
+#endif
 #ifndef PUSH_SCAN_BC
             for (uint32_t lane = 0; lane < 8; ++lane) {
 #ifdef PREFIX_BROADCAST
@@ -327,17 +352,28 @@ void kernel_main() {
             cb_wait_front(20, 1);
             stamp(4);
         }
+        stamp(10);
         barrier(core);
 #ifdef SHARE_SCAN_DECAY
         if (core < 32) {
             cb_push_back(26, 4);
         }
 #endif
-        if (conv) {
+        if (conv
+#ifdef EARLY_X
+            && channel >= 32
+#endif
+#ifdef EARLY_BC
+            && (core < 32 || core >= 48)
+#endif
+        ) {
             cb_pop_front(14, 1);
-        } else if (core == 48) {
+        }
+#ifndef EARLY_BC
+        if (core == 48) {
             cb_pop_front(16, 2);
         }
+#endif
         if (channel < 32) {
             for (uint32_t lane = 0; lane < 16; ++lane) {
 #ifdef PREFIX_BROADCAST
@@ -400,7 +436,7 @@ void kernel_main() {
 #endif
     }
 #if defined(SPLIT_SCAN_NORM) && defined(STAGE_TIMES) && !defined(MAMBA_FUSED_POST)
-    if (channel < 32) {
+    if (core >= 32) {
         stamp(8);
         flush_stamps(core);
     }
