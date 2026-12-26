@@ -100,3 +100,16 @@ top-1 98.85 %. The fp32 CPU model with bfp8 weights alone gives 0.0023 / 0.0062 
 Bugs found on the way (each had a clean-looking symptom): tokens written past a 64-B L1 tensor into sync words (stale slices);
 prep cores not counting the head's norm multicast (stale 1 / rms from the 2nd launch); masked garbage keys (inf * 0); SDPA
 waiting for a tail block that could not land in a ring shorter than the user's blocks (hang at 131072).
+
+### Speed attempts on the decode step
+| change | expected | measured (ms per step, batch 1 at 128 / 32K; batch 16 at 128 / 32K) | accuracy | kept |
+|---|---|---|---|---|
+| base: HiFi4, ring 640 KB | - | 15.46 / 15.95; 22.79 / 27.00 | KL 0.0024, top-1 98.85 % | - |
+| HiFi2 | -82 us per layer of matmul time where compute is critical | 14.85 at 4K / 15.06; 22.53 at 4K / 26.41 | KL 0.0043, p95 0.0079 (640 steps) | no |
+| HiFi3 | -40 us | 15.04 / 15.52; 22.42 / 26.74 | KL 0.0020, p95 0.0052 (640 steps) | yes |
+| ring 1100 KB at batch 1 (prefetch across the parts of a layer that wait) | up to the DRAM floor | 14.08 / 14.39 (0.984 / 0.981 of the floor) | same bits | yes |
+| ring 300 KB | - | 16.15 / 16.62; 23.03 / 27.26 | same bits | no |
+
+Served path (prefill 60 % of each reference text in scheduler chunks, teacher-forced decode of the rest at 16 rows,
+tests/test_served_accuracy.py): KL mean 0.0025, p95 0.0041, top-1 99.25 % over 2790 positions. Greedy and seeded text of 16
+rows equals the same requests alone in the 1-row lane, token for token (tests/test_generator_decode.py).
