@@ -1,8 +1,8 @@
-**Status:** current item: long evals on build b10: DeepSWE (20), Terminal-Bench (10), Omniscience (300), GPQA (198) | started: 2026-12-26T19:58Z | next: a shorter 32-row cycle, final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: rows not stored at multiples of 8192 tokens under speculation (defect in every speculating build so far): test and fix | started: 2026-12-26T21:53Z | next: build b11 with the fix and, if it passes, the shorter 32-row cycle; all checks and gated evals again | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-Measured on build b10 (01da36d90d3), the current ship candidate; measured again if a later build ships.
+Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it); every gate is measured again on the build with the fix.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
