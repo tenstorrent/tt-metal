@@ -3,6 +3,7 @@
 """Check joined rank outputs, position-zero reset, traced replay and warm step time."""
 
 import argparse
+import faulthandler
 import time
 
 import torch
@@ -89,6 +90,7 @@ if __name__ == "__main__":
     p.add_argument("--positions", type=int, default=128)
     p.add_argument("--reps", type=int, default=100)
     args = p.parse_args()
+    faulthandler.dump_traceback_later(60)
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     dev = ttnn.open_mesh_device(

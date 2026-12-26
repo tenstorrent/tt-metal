@@ -27,15 +27,17 @@ inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_
 #include "collective_reader.hpp"
 #endif
 #ifdef EMBED
-// Each embedding is a 5376-byte interleaved stick. Read just the two
+// Each embedding uses 84 interleaved 64-byte sticks. Read just the two
 // 16-element faces for the rows this worker normalizes or residual-adds.
 inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
-    const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 5376};
     const auto* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9));
     cb_reserve_back(cb, n);
     for (uint32_t i = 0; i < n; i++) {
         for (uint32_t row = 0; row < BATCH_SIZE; row++) {
-            const auto src = table.get_noc_addr(ids[row], (start + i) * 64);
+            const uint32_t id = ids[row];
+            const InterleavedAddrGen<true> table = {
+                .bank_base_address = get_arg_val<uint32_t>(30 + (id >> 14)), .page_size = 64};
+            const auto src = table.get_noc_addr((id & 16383) * 84 + start + i);
             noc_async_read(src, get_write_ptr(9) + 64 * (row + 1), 64);
         }
         noc_async_read_barrier();

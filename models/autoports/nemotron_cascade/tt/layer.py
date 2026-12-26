@@ -61,6 +61,7 @@ def run(
     site=0,
     ids=None,
     timing=None,
+    embeddings=None,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -82,6 +83,9 @@ def run(
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=[fmt]))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
+    if embeddings is not None:
+        assert len(args) < 30
+        args += [0] * (29 - len(args)) + embeddings
     addresses = [0 if t is None else (t if isinstance(t, int) else t.buffer_address()) for t in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):

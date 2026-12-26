@@ -64,7 +64,15 @@ class Model:
         start = time.monotonic()
         weights = Weights()
         pattern = json.loads((weights.path / "config.json").read_text())["hybrid_override_pattern"]
-        self.embeddings = ttnn.to_device(host_tensor(self.mesh, weights["backbone.embeddings.weight"]), self.mesh)
+        print("Cascade loading embeddings", flush=True)
+        # Keep each replicated host transfer below 96 MiB. Store aligned faces
+        # as 64-byte pages, independent of DRAM address generator padding.
+        self.embeddings = []
+        for part in weights["backbone.embeddings.weight"].chunk(8):
+            value = host_tensor(self.mesh, part.reshape(-1, 32).clone())
+            self.embeddings.append(ttnn.to_device(value, self.mesh))
+            ttnn.synchronize_device(self.mesh)
+            print(f"embedding shard {len(self.embeddings)} loaded", flush=True)
         self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
         self.head = upload(self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
         for index, kind in enumerate(pattern):
@@ -89,7 +97,7 @@ class Model:
         print(f"Cascade allocated {pages*block} KV tokens on TP4", flush=True)
 
     def _forward(self, batch, observe=None, head=True):
-        x = self.embeddings
+        x = self.embeddings[0]
         for i, args in enumerate(self.layers):
             y = self.buffers[i % 2]
             run(
@@ -102,6 +110,7 @@ class Model:
                 collective=self.rings[batch],
                 site=i % 2,
                 ids=self.ids if not i else None,
+                embeddings=self.embeddings if not i else None,
                 **args,
             )
             x = y
