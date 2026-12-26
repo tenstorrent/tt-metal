@@ -18,8 +18,11 @@ from models.autoports.tencent_hy4_1_flash.tt.decode16.program import M, U, faces
 ok = True
 
 
-def check(name, good, text=""):
+def check(name, good, text="", of=None):
+    """of: how many things were compared; a comparison of nothing fails"""
     global ok
+    if of is not None and not of:
+        good, text = False, "nothing compared " + text
     ok &= bool(good)
     print(f"RES {name}: {'ok' if good else 'BAD'} {text}")
 
@@ -292,7 +295,7 @@ def main(l, what, chain, big=None, text="reason"):
     ref = bits(got[0], 0)
     for (name, _, row, _), r in list(zip(sets, got))[1:]:
         b = bits(r, row)
-        check(f"same user, {name}: streams and next input bit for bit", all((p == q).all() for p, q in zip(ref, b)), f"{sum(int((p != q).sum()) for p, q in zip(ref, b))} values differ")
+        check(f"same user, {name}: streams and next input bit for bit", all((p == q).all() for p, q in zip(ref, b)), f"{sum(int((p != q).sum()) for p, q in zip(ref, b))} values differ", of=min(q.size for q in b))
     if len(got) == 3 and ok:
         times(d, tm, chain, kind)
     print("RES", "PASS" if ok else "FAIL")
@@ -303,7 +306,7 @@ def rings_after(d, r, t, act):
     """the rings in DRAM: the new row of every active user, nothing else changed; the row against the reference"""
     want = d.ring_h.copy()
     rows = np.stack([r.raw(c, M.KTOK, 640, np.uint16) for c in d.r.k], 1)
-    check("token rows the same on all chips", (rows[:, act] == rows[:1, act]).all())
+    check("token rows the same on all chips", (rows[:, act] == rows[:1, act]).all(), of=rows[:, act].size)
     for u in np.flatnonzero(act):
         want[d.slot_of[u], t[u] % 1024] = rows[0, u]
     want = np.concatenate([one.ring_pages(x) for x in want])
@@ -599,7 +602,7 @@ def layers(a, b, reps):
     bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
     for name, row, r in zip(("row 7 of 16", "alone"), (7, 0), others):
         df = sum(int((p != q).sum()) for p, q in zip(bits(got, 0), bits(r, row)))
-        check(f"same user, {name}: streams and next input bit for bit", df == 0, f"{df} values differ")
+        check(f"same user, {name}: streams and next input bit for bit", df == 0, f"{df} values differ", of=got.v()[:, 0].size)
     if tm:
         S = lambda cs, who, it, k: tm.mem[:, [d.ix[c] for c in cs], (M.STAMPS + who * 256 + (it % 4) * 64) // 4 + k].astype(np.int64)
         t0 = S(d.r.W, 2, n - 4, 0).min(1)

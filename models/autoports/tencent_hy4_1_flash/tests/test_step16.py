@@ -32,11 +32,16 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 TEXTS = ("reason", "code", "agentic", "mixed4k")
 UNUSED = 5
-ok = True
+ok, EMPTY = True, []
 
 
-def check(name, good, note=""):
+def check(name, good, note="", of=None, asked=False):
+    """of: how many things were compared. With 0 it says so and is never ok; it fails, unless the caller asked for none (repeat 0)"""
     global ok
+    if of is not None and not of:
+        EMPTY.append(name)
+        ok &= asked
+        return print(f"RES {name}: nothing compared{'' if asked else ', WRONG'} {note}", flush=True)
     ok &= bool(good)
     print(f"RES {name}: {'ok' if good else 'WRONG'} {note}", flush=True)
 
@@ -212,9 +217,9 @@ def few(layers, ram):
             for k in (0, 84, 85, 86, 170, n - 1):
                 print(f"RES row {(3, 10)[r]} position {a + k}: {values(got[0][k : k + 1, r])}; the text goes on with {int(g.tokens[a + k + 1]) if a + k + 1 < len(g.tokens) else None}", flush=True)
             good = np.isfinite(got[0][:, r]).all() and (np.abs(got[0][:, r]).max(1) > 0).all()
-            check(f"row {(3, 10)[r]}: {n} steps from {a}: logits are numbers and not all zero", good)
+            check(f"row {(3, 10)[r]}: {n} steps from {a}: logits are numbers and not all zero", good, of=n)
             d = (got[0][:, r] != got[1][:, r]).any(1)
-            check(f"row {(3, 10)[r]}: the same logits with the image loaded at other steps", not d.any(), f"{n - d.sum()} of {n} steps equal; not: {np.flatnonzero(d)[:20].tolist()}")
+            check(f"row {(3, 10)[r]}: the same logits with the image loaded at other steps", not d.any(), f"{n - d.sum()} of {n} steps equal; not: {np.flatnonzero(d)[:20].tolist()}", of=n)
             w = (pos >= a) & (pos < a + n)
             if w.any():
                 kl, top1 = metrics.compare(np.asarray(g.logits()[rrows[w]]), got[0][pos[w] - a, r])
@@ -270,7 +275,9 @@ def repeat(layers, ram, rounds):
                     print(f"RES   round {q}: {diff.sum()} of {diff.size} rows differ, {diff.any(1).sum()} steps, the first at position {a + k} row {u}; rows {np.flatnonzero(diff.any(0)).tolist()}", flush=True)
                 bad += int(diff.sum())
                 print(f"RES step: positions {a}-{b - 1}, round {q} of {n}, {time.time() - t0:.0f} s", flush=True)
-            check(f"positions {a}-{b - 1}, {n} rounds against the first: every logit of 16 different texts bit for bit", bad == 0 and np.isfinite(first).all() and (np.abs(first).max(2) > 0).all(), f"{n * (b - a) * 16 - bad} of {n * (b - a) * 16} rows")
+            check(f"positions {a}-{b - 1}: logits are numbers and not all zero", np.isfinite(first).all() and (np.abs(first).max(2) > 0).all())
+            total = n * (b - a) * 16
+            check(f"positions {a}-{b - 1}, {n} rounds against the first: every logit of 16 different texts bit for bit", bad == 0, f"{total - bad} of {total} rows", of=total, asked=rounds == 0)
             at = b
             if stuck(six.d, f"positions {a}-{b - 1}"):
                 return
@@ -314,8 +321,8 @@ def repeat(layers, ram, rounds):
             print(f"RES step: pair {pair} of 12, rows {rows.tolist()} at {where}", flush=True)
             if stuck(six.d, f"rows at {where}"):
                 return check("two long rows after a load of the image: no wait gave up", False)
-        check("the long rows' logits are numbers and not all zero", not odd, f"not so (pair, row): {odd}")
-        check("12 pairs of long rows, each through sparse layers 1024 and 2048 after a load of the image: every logit bit for bit", bad == 0, f"{seen - bad} of {seen} rows equal")
+        check("the long rows' logits are numbers and not all zero", not odd, f"not so (pair, row): {odd}", of=seen)
+        check("12 pairs of long rows, each through sparse layers 1024 and 2048 after a load of the image: every logit bit for bit", bad == 0, f"{seen - bad} of {seen} rows equal", of=seen)
         one.close()
 
 
@@ -368,7 +375,7 @@ def texts(layers, ram, long):
             return
 
         def score(name, ref, pos, rows, have):
-            check(f"{name}: logits finite", all(np.isfinite(v).all() and np.abs(v).max() > 0 for v in have.values()))
+            check(f"{name}: logits finite", all(np.isfinite(v).all() and np.abs(v).max() > 0 for v in have.values()), of=len(have))
             # in metrics.compare's own blocks, each given back after it: the tables in RAM leave little room for logits
             out = [metrics.compare(np.asarray(ref.logits()[rows[i : i + 256]]), np.stack([have.pop(int(v)) for v in pos[i : i + 256]])) for i in range(0, len(pos), 256)]
             kl, top1 = (np.concatenate(v) for v in zip(*out))
@@ -489,10 +496,10 @@ def swe(layers, ram):
         out = [j.result() for j in jobs]
         p, kl, top1 = np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out]), np.concatenate([o[2] for o in out])
         check("every scored position there once, in both rows", (p == pos).all() and compared == len(pos), f"{len(p)} and {compared} of {len(pos)}")
-        check("logits are numbers and not all zero", bad == 0)
+        check("logits are numbers and not all zero", bad == 0, of=len(pos))
         for b, s in metrics.buckets(kl, top1, p, [0, 8192, 16384, 24576, 30720]):
             print("RES own_swe32k", b, s, flush=True)
-        check(f"row {B}, {LATE} steps later, in another slot, beside other neighbours: every logit as in row {A}", not differ, f"{len(differ)} of {compared} positions differ; first {[d[:2] for d in differ[:5]]}")
+        check(f"row {B}, {LATE} steps later, in another slot, beside other neighbours: every logit as in row {A}", not differ, f"{len(differ)} of {compared} positions differ; first {[d[:2] for d in differ[:5]]}", of=compared)
         kb, tb = kl.copy(), top1.copy()
         if d := [d for d in differ if d[2] is not None]:
             i = np.searchsorted(p, [v[0] for v in d])
@@ -576,12 +583,12 @@ def main(layers, n, ram):
                 for u in range(t, 16, 4):
                     print(f"RES   row {u:2d} text {t}: difference to the one-user program by position", [float(f"{rel(raw[u][q], ref[q]):.0e}") if q in raw[u] else None for q in range(len(ref))])
         same = [v for u in range(4, 16) for v in got[u].values()]
-        check("copies in other rows and slots, later steps: logits bit for bit", len(same) and all(v == 0.0 for v in same), f"{sum(v == 0.0 for v in same)} of {len(same)} rows")
+        check("copies in other rows and slots, later steps: logits bit for bit", all(v == 0.0 for v in same), f"{sum(v == 0.0 for v in same)} of {len(same)} rows", of=len(same))
         if any(v != 0.0 for v in same):
             for u in range(4, 16):
                 print(f"RES   row {u}: largest difference by position", {q: float(f"{v:.1e}") for q, v in list(got[u].items())[:12]})
         fin = [np.isfinite(v).all() and np.abs(v).max() > 0 for u in range(4) for v in got[u].values()]
-        check("logits finite and not all zero", all(fin))
+        check("logits finite and not all zero", all(fin), of=len(fin))
         if whole:
             for t in range(4):
                 pos, rows = at[t]
@@ -603,7 +610,7 @@ def main(layers, n, ram):
         print(f"RES free run: {(time.perf_counter() - t0) / steps * 1e3:.3f} ms per step")
         run = np.stack([six.tokens(f0 + i) for i in range(steps + 1 - 12, steps + 1)]).T
         print("RES its last tokens, rows 0-3", run[:4].tolist())
-        check("the unused row has no token, all others have", (run[UNUSED] == 0x1FFFF).all() and (np.delete(run, UNUSED, 0) < 120832).all())
+        check("the unused row has no token, all others have", (run[UNUSED] == 0x1FFFF).all() and (np.delete(run, UNUSED, 0) < 120832).all(), of=run.size)
         if stuck(six.d, "free run"):
             return one, six
         # the one-user program goes on with a row's state, then the 16 again
@@ -617,7 +624,7 @@ def main(layers, n, ram):
             return one, six
         six.force(last, pos, slot.tolist(), [GREEDY] * 16)
         t = six.tokens(six.step())
-        check("next token from both programs after changes of bucket", all(first[u] == t[u] for u in first), f"{first} {t[[0, 2]].tolist()}")
+        check("next token from both programs after changes of bucket", all(first[u] == t[u] for u in first), f"{first} {t[[0, 2]].tolist()}", of=len(first))
         stuck(six.d, "after the changes")
         return one, six
 
@@ -637,5 +644,5 @@ if __name__ == "__main__":
         texts(layers, "ram" in sys.argv, "long" in sys.argv)
     else:
         main(layers, int(sys.argv[2]), "ram" in sys.argv)
-    print("RES", "PASS" if ok else "FAIL")
+    print("RES", "PASS" if ok else "FAIL", f"({len(EMPTY)} comparisons had nothing to compare: {EMPTY})" if EMPTY else "")
     sys.exit(not ok)
