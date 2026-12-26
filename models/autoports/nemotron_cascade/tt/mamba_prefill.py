@@ -14,9 +14,9 @@ def run(
     length,
     *,
     read_noc0=True,
-    compact=False,
+    compact=True,
     timing=None,
-    broadcast_prefix=False,
+    broadcast_prefix=True,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 

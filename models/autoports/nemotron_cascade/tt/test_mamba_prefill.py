@@ -240,7 +240,8 @@ def main():
         for i in args.layer:
             for n in args.length:
                 print("SSD NoC", int(not args.read_noc0), flush=True)
-                first = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, counted=args.counted)
+                fast = not (args.compare_compact or args.compare_broadcast)
+                first = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, fast, args.counted, fast)
                 if args.compare_compact:
                     print("SSD compact", flush=True)
                     second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True, args.counted)
@@ -253,7 +254,9 @@ def main():
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_noc:
                     print("SSD NoC", int(args.read_noc0), flush=True)
-                    second = exercise(dev, i, n, args.benchmark, args.prefix, not args.read_noc0)
+                    second = exercise(
+                        dev, i, n, args.benchmark, args.prefix, not args.read_noc0, fast, args.counted, fast
+                    )
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
     finally:
