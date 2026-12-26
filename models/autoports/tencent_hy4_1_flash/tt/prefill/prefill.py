@@ -14,6 +14,7 @@ from .device import dram
 from . import dsa as sparse, swa as sliding
 
 BLOCK = 256
+REACH = 1 << 20  # positions the tables and maps cover; a chunk's whole size has to lie below it, however full it is (Dsa.inputs)
 MS = {128: 62, 512: 100, 2048: 256}  # a chunk's time in the whole model (6ccbcdf5d03, PREFILL.md)
 
 
@@ -60,11 +61,12 @@ class Prefill:
         if self.arena.load("prefill"):
             ttnn.synchronize_device(self.m)
 
-    def take(self, left):
+    def take(self, left, start=0):
         """how many of a prompt's `left` tokens the next chunk should take, so that all of them take the least time (not simply as many
         as fit: 641 tokens are 256 ms in one 2048 chunk, 162 as 512 + 128). The same while others decode: a call's chunks run back to
-        back, so small ones would only make the pause longer (4 x 100 ms); the server's decode steps between calls bound it"""
-        sizes = self.sizes
+        back, so small ones would only make the pause longer (4 x 100 ms); the server's decode steps between calls bound it. start: where
+        the chunk begins; sizes that would end past REACH are left out (128 always fits, a start is a multiple of 256)"""
+        sizes = [T for T in self.sizes if start + T <= REACH]
         cost = lambda n: next(MS[T] for T in sizes if n <= T)  # a chunk costs what its size costs, however full it is
 
         def best(n):  # -> (ms, first chunk) of the last n tokens; chunks before the last one are whole and end on a block's edge

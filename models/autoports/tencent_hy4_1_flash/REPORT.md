@@ -246,9 +246,11 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Open
 
-- **Defect in 0c4763cf7d0 with drafts on (HY41_SPEC), found by reading at 19:51Z, fix under way:** a reply that reaches position 1,048,573 makes the drafter read 64 bytes past the slot's page table into L1 where weights lie
+- **Defect in 0c4763cf7d0 with drafts on (HY41_SPEC), found by reading at 19:51Z, fixed in 24d9962187c, not yet run on the boards:** a reply that reaches position 1,048,573 makes the drafter read 64 bytes past the slot's page table into L1 where weights lie
   (sparse layer 0's latent norm, pooled-key matrices); from then on other requests' tokens can be wrong as well, until the program is loaded again. Not possible with `--max-model-len` below 1,048,576. No session has come
-  near it (longest prompt 131,072). Fix: rounds stop at 1,048,572, the last tokens come from single rows of the pass. Needed before release: a test that fails without it, and one on the boards at the table's end.
+  near it (longest prompt 131,072). Fix: rounds stop at 1,048,572, the last tokens come from single rows of the pass. On the host's stand-in 60 of 60 runs at the table's end are wrong without it, 0 of 100 with it. Needed before release: a run on the boards at the table's end.
+- **Second fault at the end of a 1M context, in every build so far:** a cached start inside the last 2,048 tokens that is no multiple of 2048, with a long rest behind it, chose a chunk whose size reaches past 1,048,576; an
+  assertion then ended the server (no wrong data). Fixed: `Prefill.take` knows the start and leaves such sizes out; `tests/test_p_take.py` (host) sees the fault without it and none with it.
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
   is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
 - 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
