@@ -157,6 +157,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P5 DSA index, selection, attention, state | 4 | 4.1 so far (01:31-05:40, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
 | P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 for 128 tokens (02:36-03:34); then 3.5 (03:34-07:06, much of it waiting for the boards) for the stop, the clearing bug, 512 tokens and the soak | about 48 ms estimated at 128, target 200 | 87.1 ms at 128 tokens, 138.9 at 512, correct (ee330d86fab) |
+| P6c defect past 2048, qualification of 128/512/2048, order of work by gap, long prompts on paper, multicast audit | - (not planned) | 2.5 so far (07:06-09:35, about 1 of it waiting for the boards) | - | three sizes qualified (8c3ef958bc6); the defect was decode's; one stage of prefill rewritten for the multicast rule, not run yet |
 
 ## Measured (layer 2, mixed4k, all 4 chips; slowest core and chip; no fabric traffic beside it)
 
