@@ -25,6 +25,19 @@ void kernel_main() {
         tail = count > 0 && count < 32 ? count : 32;
         if (core < 32) {
             cb_reserve_back(19, 1);
+#ifdef COMPACT_SCAN
+            auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(19));
+            for (uint32_t face = 0; face < 4; ++face) {
+                for (uint32_t row = 0; row < 16; ++row) {
+                    const uint32_t r = (face / 2) * 16 + row;
+#pragma GCC unroll 8
+                    for (uint32_t pair = 0; pair < 8; ++pair) {
+                        const uint32_t c = (face % 2) * 16 + pair * 2;
+                        mask[128 * face + 8 * row + pair] = c > r ? 0xff80ff80 : c == r ? 0xff800000 : 0;
+                    }
+                }
+            }
+#else
             auto* mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(19));
             for (uint32_t r = 0; r < 32; ++r) {
                 for (uint32_t c = 0; c < 32; ++c) {
@@ -32,16 +45,24 @@ void kernel_main() {
                     mask[offset] = c > r ? 0xff80 : 0;
                 }
             }
+#endif
             cb_push_back(19, 1);
         }
     }
     for (uint32_t b = 0; b < blocks; ++b) {
-        cb_reserve_back(4, 81);
+#ifdef COMPACT_SCAN
+        constexpr uint32_t tiles = 2;
+        const uint32_t xbc = 1, gate = 0;
+#else
+        constexpr uint32_t tiles = 81;
+        const uint32_t xbc = 32 + core, gate = core;
+#endif
+        cb_reserve_back(4, tiles);
         const uint32_t page = 32 + core;
-        const uint32_t src = get_write_ptr(4) + page * 2048;
+        const uint32_t src = get_write_ptr(4) + xbc * 2048;
         noc_async_read_page(b * 81 + page, in, src);
         if (core < 32) {
-            noc_async_read_page(b * 81 + core, in, get_write_ptr(4) + core * 2048);
+            noc_async_read_page(b * 81 + core, in, get_write_ptr(4) + gate * 2048);
         }
         noc_async_read_barrier();
         if (core < 48) {
@@ -79,7 +100,7 @@ void kernel_main() {
             }
             cb_push_back(12, 3);
         }
-        cb_push_back(4, 81);
+        cb_push_back(4, tiles);
     }
     if (core < 48) {
         noc_async_write_page(slot * 48 + core, hist, history);

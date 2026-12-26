@@ -118,7 +118,7 @@ inline void conv(uint32_t core) {
         if (t < 3) {
             copy_tile(12, t, 1);
         } else {
-#ifdef MAMBA
+#if defined(MAMBA) || defined(COMPACT_SCAN)
             copy_tile(4, 1, 1);
 #else
             copy_tile(4, 32 + core, 1);

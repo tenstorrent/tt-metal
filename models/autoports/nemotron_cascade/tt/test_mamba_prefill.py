@@ -10,7 +10,7 @@ import torch
 
 
 @torch.inference_mode()
-def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
+def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False, compact=False):
     from transformers import DynamicCache
 
     import ttnn
@@ -44,8 +44,8 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
     meta[0, 2] = length % 32
     metadata = ttnn.from_torch(meta, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
-    def run():
-        mamba_prefill.run(mesh, inp, out, aux, metadata, capacity, read_noc0=read_noc0)
+    def run(timer=None):
+        mamba_prefill.run(mesh, inp, out, aux, metadata, capacity, read_noc0=read_noc0, compact=compact, timing=timer)
 
     def download(t):
         return torch.stack([ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(t)])
@@ -96,7 +96,7 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
             tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             start = upload(mesh, projected[:, begin:end], True)
             result = upload(mesh, torch.zeros(4, n, 1024), True)
-            mamba_prefill.run(mesh, start, result, saved, tags, n, read_noc0=read_noc0)
+            mamba_prefill.run(mesh, start, result, saved, tags, n, read_noc0=read_noc0, compact=compact)
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
         first = part(0, split, save=3)
@@ -143,6 +143,15 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
             ttnn.release_trace(mesh, trace)
         print(f"SSD mixer layer={index} T={length} median us={statistics.median(times):.3f} samples={times}")
 
+        timer = ttnn.from_torch(
+            torch.zeros(100, 32, dtype=torch.int32), device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+        )
+        run(timer)
+        stamps = download(timer).long()[:, :32, :]
+        for i in range(8):
+            d = (stamps[:, :, i + 1] - stamps[:, :, i]) % 2**32
+            print(f"SSD final block {i}..{i+1} median cycles {d.median()} maximum {d.max()}")
+
     return actual, got_history, got_state
 
 
@@ -156,6 +165,7 @@ def main():
     p.add_argument("--prefix", action="store_true")
     p.add_argument("--read-noc0", action="store_true")
     p.add_argument("--compare-noc", action="store_true")
+    p.add_argument("--compare-compact", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
     dev = ttnn.open_mesh_device(
@@ -169,6 +179,11 @@ def main():
             for n in args.length:
                 print("SSD NoC", int(not args.read_noc0), flush=True)
                 first = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0)
+                if args.compare_compact:
+                    print("SSD compact", flush=True)
+                    second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True)
+                    for a, b in zip(first, second, strict=True):
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_noc:
                     print("SSD NoC", int(args.read_noc0), flush=True)
                     second = exercise(dev, i, n, args.benchmark, args.prefix, not args.read_noc0)

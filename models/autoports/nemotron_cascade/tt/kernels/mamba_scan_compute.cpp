@@ -18,7 +18,11 @@ __attribute__((noinline, noclone)) void matrix(
 
 inline void prefix() {
     tile_regs_acquire();
+#ifdef COMPACT_SCAN
+    copy_from(4, 1, 0);
+#else
     copy_from(4, 80, 0);
+#endif
     copy_from(25, 0, 1);
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
@@ -71,7 +75,11 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     tile_regs_acquire();
     copy_from(18, 1, 0);
     exp_tile_init<false>();
+#ifdef COMPACT_SCAN
+    exp_tile<false>(0, VectorMode::C);
+#else
     exp_tile<false>(0);
+#endif
     output(31);  // exp(prefix)
     cb_wait_front(22, 1);
     cb_wait_front(28, 4);
@@ -86,7 +94,11 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
     copy_from(15, core, 1);
+#ifdef COMPACT_SCAN
+    copy_tile(4, 0, 2);
+#else
     copy_tile(4, core, 2);
+#endif
     binop_with_scalar_tile_init();
     mul_unary_tile(1, skip);
     add_binary_tile_init();
@@ -112,6 +124,28 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_pop_front(22, 1);
     cb_reserve_back(26, 4);
     pack_reconfig_data_format(26);
+#ifdef COMPACT_SCAN
+    // All columns share exp(prefix[last] - prefix). Reuse the vector
+    // twice while retaining unrounded products until the BF16 pack.
+    for (uint32_t base = 0; base < 4; base += 2) {
+        tile_regs_acquire();
+        copy_from(18, 1, 2);
+        binop_with_scalar_tile_init();
+        rsub_unary_tile(2, total, VectorMode::C);
+        exp_tile_init<false>();
+        exp_tile<false>(2, VectorMode::C);
+        copy_from(15, B + base, 0);
+        copy_tile(15, B + base + 1, 1);
+        sfpu_bcast_col_init();
+        sfpu_mul_bcast_col(0, 2);
+        sfpu_mul_bcast_col(1, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, 26);
+        pack_tile(1, 26);
+        tile_regs_release();
+    }
+#else
     for (uint32_t i = 0; i < 4; ++i) {
         tile_regs_acquire();
         copy_from(15, B + i, 0);
@@ -127,6 +161,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
         pack_tile(0, 26);
         tile_regs_release();
     }
+#endif
     cb_push_back(26, 4);
     cb_pop_front(15, 48);
     cb_pop_front(18, 3);
@@ -167,9 +202,14 @@ void kernel_main() {
     if (core == 48) {
         cb_wait_front(25, 2);
     }
+#ifdef COMPACT_SCAN
+    constexpr uint32_t input_tiles = 2;
+#else
+    constexpr uint32_t input_tiles = 81;
+#endif
     uint32_t prior = 10;
     for (uint32_t b = 0; b < blocks; ++b) {
-        cb_wait_front(4, 81);
+        cb_wait_front(4, input_tiles);
         if (core < 48) {
             cascade_ssm::conv(core);
         } else {
@@ -183,7 +223,7 @@ void kernel_main() {
             cascade_ssm::group_norm(core);
             cb_pop_front(21, 32);
         }
-        cb_pop_front(4, 81);
+        cb_pop_front(4, input_tiles);
     }
     if (core < 32) {
         cb_pop_front(19, 1);

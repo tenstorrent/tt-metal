@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "fabric.hpp"
+#include "profile.hpp"
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
@@ -8,7 +9,9 @@ void kernel_main() {
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
     const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
     bool saved = false;
+    stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
+        stamp(1);
         if (core < 32) {
             cb_reserve_back(15, 48);
         }
@@ -18,6 +21,7 @@ void kernel_main() {
             cb_wait_front(16, 2);
         }
         barrier(core);
+        stamp(2);
         if (core < 32) {
             // The delayed pops at the next barrier keep remote producers
             // from overwriting these single-tile buffers on the next chunk.
@@ -51,8 +55,10 @@ void kernel_main() {
                 dest[2048 + row] = p;
             }
             cb_push_back(18, 3);
+            stamp(3);
             cb_reserve_back(21, 32);
             cb_wait_front(20, 1);
+            stamp(4);
         }
         barrier(core);
         if (core < 48) {
@@ -66,7 +72,9 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(21, 32);
+            stamp(5);
             cb_wait_front(27, 1);
+            stamp(6);
             noc_async_write_page(b * 32 + core, out, get_read_ptr(27));
             // CB27 is pushed after scan finishes updating this block's
             // FP32 carry. The next block cannot consume it until the
@@ -86,6 +94,7 @@ void kernel_main() {
         barrier(core);
         if (core < 32) {
             cb_pop_front(20, 1);
+            stamp(7);
         }
     }
     if (core < 32) {
@@ -102,5 +111,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(11, 4);
+        stamp(8);
+        flush_stamps(core);
     }
 }

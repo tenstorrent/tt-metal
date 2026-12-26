@@ -5,7 +5,7 @@
 from pathlib import Path
 
 
-def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
+def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False, compact=False, timing=None):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
     In the final block tail in 1..31 masks the remaining rows from the
@@ -32,6 +32,11 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
 
     fp = {10: 4, 11: 4, 16: 2, 17: 2, 18: 3, 25: 2, 29: 4, 30: 4, 31: 1}
     bf = {4: 81, 12: 3, 13: 7, 14: 1, 15: 48, 19: 1, 20: 1, 21: 32, 22: 1, 23: 1, 24: 2, 26: 4, 27: 1, 28: 4, 33: 1}
+    if compact:
+        # Two input columns per worker, double buffered with their lags.
+        bf.update({4: 4, 12: 6})
+    if timing is not None:
+        bf[36] = 1
     cbs = []
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for cb, count in (bf | fp).items():
@@ -51,7 +56,8 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
         xy(0, 0),
         xy(9, 9),
         metadata.buffer_address(),
-        *([0] * 7),
+        *([0] * 6),
+        timing.buffer_address() if timing is not None else 0,
         *(x.buffer_address() for x in aux),
     ]
     runtime = ttnn.RuntimeArgs()
@@ -81,12 +87,15 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
             ttnn.KernelDescriptor(
                 kernel_source=str(Path(__file__).parent / "kernels" / f"mamba_scan_{name}.cpp"),
                 core_ranges=cores,
-                defines=[("BATCH_SIZE", "1")] + ([("MAMBA", "1")] if name == "writer" else []),
+                defines=[("BATCH_SIZE", "1")]
+                + ([("MAMBA", "1")] if name == "writer" else [])
+                + ([("COMPACT_SCAN", "1")] if compact else [])
+                + ([("STAGE_TIMES", "1")] if timing is not None else []),
                 compile_time_args=[xy(i, i) for i in range(10)] if name == "writer" else [],
                 runtime_args=runtime,
                 config=config,
             )
         )
     desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=flags)
-    ttnn.generic_op([projected, metadata, *aux, output], desc)
+    ttnn.generic_op([projected, metadata, *aux] + ([timing] if timing is not None else []) + [output], desc)
     return output
