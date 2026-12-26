@@ -182,6 +182,9 @@ inline void _topk_uint16_move_dest_tile_to_pack_half_(std::uint32_t dst_tile_ind
 // when sorting descending and for negative values when sorting ascending.
 // Needs 32-bit DEST and raw INT32 loads/stores. Fuse each newly loaded pair of tiles once, after
 // they are transposed into DEST and before their local sort; defuse each output tile once.
+// Instruction count of the _topk_fuse_tile_ replay body; the record and every replay of it use this length.
+constexpr std::uint32_t TOPK_FUSE_BODY_LEN = 19;
+
 template <bool largest>
 inline void _topk_fuse_tile_() {
     // Lanes-on FIRST: the constant programming below goes through the SFPCONFIG path, which is
@@ -194,12 +197,26 @@ inline void _topk_fuse_tile_() {
     set_dst_write_addr(0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 
-    // 9-slot body: one 32-lane vector per replay. The XOR complement runs only in lanes selected
-    // by the value-sign test; the AND mask and the OR must be unconditional, hence the bracketing.
-    load_replay_buf<Exec>(0, 9, [] {
+    // One 32-lane vector per replay of the body. The XOR complement runs only in lanes selected by the
+    // value-sign test; the AND mask and the OR must be unconditional, hence the bracketing.
+    load_replay_buf<Exec>(0, TOPK_FUSE_BODY_LEN, [] {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);    // value [bf16|0x0000]
         TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 128);  // index [garbage|u16]
         TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);                        // L1 &= 0x0000FFFF (#50215)
+        // Zero exponent -> +0.0, so -0.0, +0.0 and the subnormals form one tie class: ((w << 1) >> 24) == 0 exactly
+        // for those encodings of a [bf16|0] word.
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
+        TTI_SFPSHFT(1, 0, p_sfpu::LREG2, 1);
+        TTI_SFPSHFT((-24) & 0xFFF, 0, p_sfpu::LREG2, 1);
+        TTI_SFPSETCC(0, p_sfpu::LREG2, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);
+        TOPK_SFPENCC_ALL_LANES_ON();
+        // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign; an infinity is unchanged.
+        TTI_SFPIADD(
+            (-255) & 0xFFF, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
+        TTI_SFPSHFT((-23) & 0xFFF, 0, p_sfpu::LREG0, 1);
+        TTI_SFPSHFT(23, 0, p_sfpu::LREG0, 1);
+        TOPK_SFPENCC_ALL_LANES_ON();
         TTI_SFPSETCC(0, p_sfpu::LREG0, 0, largest ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
         TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);  // complement enabled lanes
         TOPK_SFPENCC_ALL_LANES_ON();                      // all lanes back on
@@ -208,13 +225,13 @@ inline void _topk_fuse_tile_() {
         TTI_INCRWC(0, 2, 0, 0);  // next 32-lane vector (Matrix-unit issue, free vs the SFPU port)
     });
     for (int i = 1; i < 64; i++) {
-        TTI_REPLAY(0, 9, 0, 0);
+        TTI_REPLAY(0, TOPK_FUSE_BODY_LEN, 0, 0);
     }
 
     set_dst_write_addr(0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 
-    // Slots 0..8 now hold the fuse body; make the network re-record its cached windows.
+    // Slots [0, TOPK_FUSE_BODY_LEN) now hold the fuse body; make the network re-record its cached windows.
     topk_replay_init = 0;
 }
 
@@ -344,12 +361,29 @@ inline void _topk_stamp_tile_rank_range_(std::uint32_t dst_tile_index, std::uint
             } else {
                 TTI_SFPAND(0, p_sfpu::LREG14, p_sfpu::LREG0, 0);  // clear the stale tag field only
             }
-            // -0.0 -> +0.0: (w << 1) == 0 exactly for the two zero encodings.
+            // -0.0 -> +0.0: (w << 1) == 0 exactly for the two zero encodings. A bf16 key (TAG_BITS == 16) also folds
+            // its subnormals, ((w << 1) >> 24) == 0, so they tie with zero as the 16-bit DEST engines' keys do; an fp32
+            // key with a narrow tag (the MoE gate's) keeps its subnormals.
             TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
             TTI_SFPSHFT(1, 0, p_sfpu::LREG1, 1);
+            if constexpr (TAG_BITS == 16) {
+                TTI_SFPSHFT((-24) & 0xFFF, 0, p_sfpu::LREG1, 1);
+            }
             TTI_SFPSETCC(0, p_sfpu::LREG1, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);  // zero lanes -> +0.0
             TOPK_SFPENCC_ALL_LANES_ON();
+            if constexpr (TAG_BITS == 16) {
+                // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign; an infinity is
+                // unchanged.
+                TTI_SFPIADD(
+                    (-255) & 0xFFF,
+                    p_sfpu::LREG1,
+                    p_sfpu::LREG1,
+                    sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
+                TTI_SFPSHFT((-23) & 0xFFF, 0, p_sfpu::LREG0, 1);
+                TTI_SFPSHFT(23, 0, p_sfpu::LREG0, 1);
+                TOPK_SFPENCC_ALL_LANES_ON();
+            }
             // Tag with the sequence position, sign-conditioned.
             TTI_SFPOR(0, p_sfpu::LREG2, p_sfpu::LREG0, 0);
             TTI_SFPSETCC(0, p_sfpu::LREG0, 0, largest ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
@@ -826,8 +860,8 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
 // pack/unpack transport is a bit identity, so later local sorts and merges see canonical data. The 16-bit-DEST
 // engines need no sweep (their bf16 SrcA datacopy already canonicalizes +-0, silicon-
 // probed), uint16-in-fp32-dest values carry no live sign bit after their own strip, and
-// fused packed keys never take the comparator-stable path (their bf16 slab is widened into
-// 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
+// fused packed keys never take the comparator-stable path (_topk_fuse_tile_ folds -0.0 into +0.0
+// while it builds the keys).
 // Predicate: (x & 0x7FFFFFFF) == 0 (zero magnitude); action: x &= 0x7FFFFFFF (-> +0.0).
 inline void _topk_canonicalize_negzero_value_tiles_() {
     TOPK_SFPENCC_ALL_LANES_ON();

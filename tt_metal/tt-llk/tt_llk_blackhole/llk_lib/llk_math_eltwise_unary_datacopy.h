@@ -35,6 +35,25 @@ inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
            (!is_fp32_dest_acc_en && !acc_to_dest && !int8 && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
 }
 
+// An A2D copy into an FP32 Dst moves with MOVA2D when SrcA holds an 8-bit-exponent float. With fp32 accumulation
+// enabled, Blackhole's MOVA2D reads SrcA as TF32 (tt-isa-documentation MOVA2D.md: "On Blackhole, MOV[DBG][A,B]2D
+// pretend that SrcAFmt is TF32 whenever fp32 accumulation is enabled") and writes each datum to Dst32b bit for bit,
+// so -0.0, NaN and subnormals survive, which an ELWADD (0 + x) would turn into +0.0, inf and 0. FP16 keeps ELWADD:
+// its 5-bit exponent does not read as TF32.
+inline bool eltwise_unary_a2d_fp32_uses_mova2d(const std::uint32_t dst_format)
+{
+    if (dst_format == 255) // unset; it masks to Bfp2_b
+    {
+        return false;
+    }
+    const std::uint32_t fmt = masked_data_format(dst_format);
+    return fmt == to_underlying(DataFormat::Float16_b) || fmt == to_underlying(DataFormat::Tf32) || fmt == to_underlying(DataFormat::Float32) ||
+           fmt == to_underlying(DataFormat::Bfp8_b) || fmt == to_underlying(DataFormat::Bfp4_b) || fmt == to_underlying(DataFormat::Bfp2_b);
+}
+
+// Whether the A2D MOP last programmed by eltwise_unary_configure_mop moves with MOVA2D into an FP32 Dst.
+static bool a2d_mop_is_fp32_mova2d = false;
+
 namespace hal_lib
 {
 namespace datacopy
@@ -317,6 +336,15 @@ inline void _llk_math_eltwise_unary_datacopy_(
 
         if constexpr (type == DataCopyType::A2D)
         {
+            LLK_ASSERT(
+                !(is_fp32_dest_acc_en && a2d_mop_is_fp32_mova2d) || eltwise_unary_a2d_fp32_uses_mova2d(dst_format),
+                "A2D datacopy dst_format differs from the format its init programmed");
+            if (is_fp32_dest_acc_en && a2d_mop_is_fp32_mova2d)
+            {
+                // MOVA2D flushes -0.0 and subnormals while the Src zero flag is enabled, so a format reconfig after the
+                // init must not leave the copy with a different flag than its init chose.
+                math::_configure_src_zero_flag_(math::copy_zero_flag_disable);
+            }
             hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         }
         else if constexpr (type == DataCopyType::B2D)
@@ -416,7 +444,8 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
 /**
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
- * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
+ * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16 and the 8-bit-exponent floats of
+ * eltwise_unary_a2d_fp32_uses_mova2d, which stay on MOVA2D) or the datum is UInt8; B2D uses
  * MOVB2D (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
  * acc_to_dest) with loop counts derived from the broadcast type.
  *
@@ -455,7 +484,9 @@ inline void eltwise_unary_configure_mop(
         std::uint32_t innerloop = (rows_per_inst == p_mova2d::MOV_1_ROW) ? total_rows : (total_rows >> 3);
         std::uint32_t outerloop = tilize ? 1 : num_faces;
 
-        if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
+        a2d_mop_is_fp32_mova2d = is_fp32_dest_acc_en && eltwise_unary_a2d_fp32_uses_mova2d(dst_format);
+        if (!a2d_mop_is_fp32_mova2d && (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) ||
+                                        (dst_format == to_underlying(DataFormat::UInt8))))
         {
             // use elwadd to handle unpacking data into src A as fp16, but dest is in fp32 mode OR to handle uint8 datums
             mop::program(mop::loop(

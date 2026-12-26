@@ -1050,6 +1050,45 @@ def test_typecast_bfloat8_b_ignores_reciprocal_tile_padding(device, width):
     _assert_ignores_tile_padding(result, expected, atol=1e-6)
 
 
+@pytest.mark.parametrize("input_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "rm_to_tile"])
+def test_typecast_bfloat16_to_float32_is_exact_for_every_bit_pattern(device, input_layout):
+    """bfloat16 is the top half of float32, so widening is exact: -0.0, NaN, infinities and subnormals included."""
+    bits = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
+    torch_input = bits.view(torch.bfloat16).reshape(1, 1, 256, 256)
+    expected = torch_input.float().view(torch.int32)
+
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=input_layout, device=device)
+    output = ttnn.typecast(input_tensor, ttnn.float32, output_layout=ttnn.TILE_LAYOUT)
+    output = ttnn.to_torch(output).view(torch.int32)
+
+    mismatch = output != expected
+    assert not mismatch.any(), (
+        f"{mismatch.sum().item()} of 65536 patterns differ, e.g. bf16 0x{expected[mismatch][0].item() >> 16 & 0xFFFF:04x} "
+        f"-> 0x{output[mismatch][0].item() & 0xFFFFFFFF:08x}"
+    )
+
+
+def test_typecast_bfloat8_b_to_float32_is_exact(device):
+    """Every bfloat8_b value, -0.0 included, is a float32 value, so the widening is exact."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(1, 1, 64, 256) * 2.0 ** torch.randint(-20, 20, (1, 1, 64, 256))
+    torch_input.view(-1)[::17] = -0.0
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(input_tensor).float().view(torch.int32)
+
+    output = ttnn.to_torch(ttnn.typecast(input_tensor, ttnn.float32)).view(torch.int32)
+    mismatch = output != expected
+    assert not mismatch.any(), f"{mismatch.sum().item()} values differ"
+
+
+def test_divide_keeps_the_sign_of_a_bfloat16_negative_zero(device):
+    torch_input = torch.full([1, 1, 32, 32], -0.0, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    ones = ttnn.from_torch(torch.ones_like(torch_input), layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.to_torch(ttnn.divide(ones, input_tensor, dtype=ttnn.float32))
+    assert torch.equal(output, torch.full_like(output, -float("inf")))
+
+
 # float -> uint16 edge cases as (FP32 bits, expected): truncation toward zero, saturating at
 # 65535. A bfloat16 source takes the rows whose low 16 bits are zero (exact in bfloat16).
 _UINT16_EDGE_CASES = [
