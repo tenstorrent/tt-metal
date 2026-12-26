@@ -42,8 +42,9 @@ FORCE_INLINE void reload_from_cb_to_dst(
     // Reconfigure srcA back
     reconfig_data_format_srca(mm_partials_dfb_id, in1_dfb_id);
 #ifdef ARCH_BLACKHOLE
-    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
-        in0_dfb_id, in1_dfb_id);
+    ckernel::experimental::
+        matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
+            in0_dfb_id, in1_dfb_id);
 #else
     matmul_block_init(
         in0_dfb_id, in1_dfb_id, static_cast<uint32_t>(in1_transpose_tile), out_subblock_w, out_subblock_h, in0_block_w);
@@ -291,8 +292,9 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_dfb_id, in1_dfb_id, mm_partials_dfb_ids[0]);
 #ifdef ARCH_BLACKHOLE
-    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
-        in0_dfb_id, in1_dfb_id);
+    ckernel::experimental::
+        matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
+            in0_dfb_id, in1_dfb_id);
 #else
     matmul_block_init(
         in0_dfb_id, in1_dfb_id, static_cast<uint32_t>(in1_transpose_tile), out_subblock_w, out_subblock_h, in0_block_w);
@@ -396,7 +398,7 @@ void kernel_main() {
 #ifndef SKIP_COMPUTE
                     // Compute output sub-block
 #ifdef ARCH_BLACKHOLE
-                    experimental::
+                    ckernel::experimental::
                         matmul_block_k<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
                             input0_dfb_id,
                             in1_dfb_id,

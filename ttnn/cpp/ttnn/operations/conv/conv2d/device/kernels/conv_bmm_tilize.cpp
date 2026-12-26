@@ -297,8 +297,9 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(mm_in0_cb_id, in1_cb_id, out_cb_id);
 #ifdef ARCH_BLACKHOLE
-    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, (in0_block_w > 1)>(
-        mm_in0_cb_id, in1_cb_id);
+    ckernel::experimental::
+        matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, (in0_block_w > 1)>(
+            mm_in0_cb_id, in1_cb_id);
 #else
     matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
 #endif
@@ -349,7 +350,7 @@ void kernel_main() {
                         }
                         reconfig_data_format(in0_pretilize_cb_id, in1_cb_id, in0_pretilize_cb_id, in0_cb_id);
 #ifdef ARCH_BLACKHOLE
-                        experimental::matmul_block_init<
+                        ckernel::experimental::matmul_block_init<
                             out_subblock_w,
                             out_subblock_h,
                             in0_block_w,
@@ -411,7 +412,7 @@ void kernel_main() {
 
                     reconfig_data_format(in0_cb_id, in1_cb_id, in0_cb_id, mm_in0_cb_id);
 #ifdef ARCH_BLACKHOLE
-                    experimental::
+                    ckernel::experimental::
                         matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, (in0_block_w > 1)>(
                             mm_in0_cb_id, in1_cb_id);
 #else
@@ -462,7 +463,7 @@ void kernel_main() {
                             // Reconfigure srcA back
                             reconfig_data_format_srca(matmul_partials_cb, in1_cb_id);
 #ifdef ARCH_BLACKHOLE
-                            experimental::matmul_block_init<
+                            ckernel::experimental::matmul_block_init<
                                 out_subblock_w,
                                 out_subblock_h,
                                 in0_block_w,
@@ -480,7 +481,7 @@ void kernel_main() {
 
                         // Compute output sub-block
 #ifdef ARCH_BLACKHOLE
-                        experimental::matmul_block_k<
+                        ckernel::experimental::matmul_block_k<
                             out_subblock_w,
                             out_subblock_h,
                             in0_block_w,

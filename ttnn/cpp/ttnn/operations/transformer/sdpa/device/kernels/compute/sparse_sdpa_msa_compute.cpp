@@ -173,7 +173,7 @@ void kernel_main() {
                 {
                     // Use pack width 1 because Q tilize changes packer addrmods; wider packs need extra reinit.
 #ifdef ARCH_BLACKHOLE
-                    experimental::mm_no_mop_init_static<
+                    ckernel::experimental::mm_no_mop_init_static<
                         1,
                         qsb,
                         DHt,
@@ -281,7 +281,7 @@ void kernel_main() {
                     // PV reads V as srcA and probabilities as srcB.
                     reconfig_data_format(cb_v_src, cb_qk_im);
 #ifdef ARCH_BLACKHOLE
-                    experimental::mm_no_mop_init_static<
+                    ckernel::experimental::mm_no_mop_init_static<
                         1,
                         qsb,
                         KT_stride,

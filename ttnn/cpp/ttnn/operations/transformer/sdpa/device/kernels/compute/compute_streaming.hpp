@@ -223,7 +223,7 @@ void blocked_matmul_and_pack_static(
     uint32_t inner_dim,
     bool skip_pack_configure = false) {
     tile_regs_acquire();
-    experimental::matmul_block_no_mop_k_static<
+    ckernel::experimental::matmul_block_no_mop_k_static<
         subblock_w,
         subblock_h,
         matmul_stride,

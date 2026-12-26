@@ -67,7 +67,7 @@ ALWI void sdpa_pv_mm_setup(
 #ifdef ARCH_BLACKHOLE
 template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, bool transpose, bool k_gt_1 = true>
 ALWI void sdpa_mm_init_static(uint32_t in0_cb, uint32_t in1_cb) {
-    experimental::mm_no_mop_init_static<
+    ckernel::experimental::mm_no_mop_init_static<
         ct_dim,
         rt_dim,
         kt_dim,
@@ -79,7 +79,7 @@ ALWI void sdpa_mm_init_static(uint32_t in0_cb, uint32_t in1_cb) {
 
 template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, bool transpose, bool k_gt_1 = true>
 ALWI void sdpa_mm_reinit_static(uint32_t in0_cb, uint32_t in1_cb) {
-    experimental::mm_no_mop_reinit_static<
+    ckernel::experimental::mm_no_mop_reinit_static<
         ct_dim,
         rt_dim,
         kt_dim,
@@ -481,7 +481,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MATMUL_RECIP");
             constexpr uint32_t N = 1;
 #ifdef ARCH_BLACKHOLE
-            experimental::matmul_1x1_init<false>(cur_sum_cb, col_identity_cb);
+            ckernel::experimental::matmul_1x1_init<false>(cur_sum_cb, col_identity_cb);
 #else
             matmul_block_init(cur_sum_cb, col_identity_cb, 0, N, 1, N);
 #endif
@@ -496,7 +496,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             CircularBuffer(scratch_cb).reserve_back(1);
             tile_regs_acquire();
 #ifdef ARCH_BLACKHOLE
-            experimental::matmul_1x1_tiles(cur_sum_cb, col_identity_cb, 0, 0, 0);
+            ckernel::experimental::matmul_1x1_tiles(cur_sum_cb, col_identity_cb, 0, 0, 0);
 #else
             matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
 #endif

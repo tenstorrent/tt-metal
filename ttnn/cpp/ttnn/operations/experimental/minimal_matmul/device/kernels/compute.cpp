@@ -361,8 +361,9 @@ void matmul_blocks_static(
         uint32_t in1_index_offset = 0;
         for (uint32_t N_start = 0; N_start < N_block_tiles; N_start += subblock_w) {
             tile_regs_acquire();
-            experimental::matmul_block_k<subblock_w, subblock_h, K_block_tiles, false, false, (K_block_tiles > 1)>(
-                in0_cb, in1_cb, in0_index_offset, in1_index_offset, 0, K_block_tiles, full_N_block_tiles);
+            ckernel::experimental::
+                matmul_block_k<subblock_w, subblock_h, K_block_tiles, false, false, (K_block_tiles > 1)>(
+                    in0_cb, in1_cb, in0_index_offset, in1_index_offset, 0, K_block_tiles, full_N_block_tiles);
             tile_regs_commit();
             tile_regs_wait();
             uint32_t write_dst_index = 0;
@@ -529,7 +530,7 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
             const bool use_static_sb = (current_subblock_w == subblock_w) && (current_subblock_h == subblock_h);
             if (use_static_sb) {
-                experimental::
+                ckernel::experimental::
                     matmul_block_init<subblock_w, subblock_h, K_block_tiles, false, false, (K_block_tiles > 1)>(
                         in0_cb, in1_cb);
             } else {

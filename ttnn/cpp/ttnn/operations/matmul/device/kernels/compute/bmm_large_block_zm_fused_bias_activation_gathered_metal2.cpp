@@ -63,7 +63,7 @@ FORCE_INLINE void reload_from_dfb_to_dst(
     // Reconfigure srcA back
     reconfig_data_format_srca(mm_partials_dfb_id, in1_dfb_id);
 #ifdef ARCH_BLACKHOLE
-    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
+    ckernel::experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
         in0_dfb_id, in1_dfb_id);
 #else
     matmul_block_init(in0_dfb_id, in1_dfb_id, /*transpose=*/false, out_subblock_w, out_subblock_h, in0_block_w);
@@ -141,7 +141,7 @@ void kernel_main() {
     constexpr bool spill = num_blocks > 1 && (out_block_num_tiles / out_subblock_num_tiles) > 1;
 
 #ifdef ARCH_BLACKHOLE
-    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
+    ckernel::experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
         in0_dfb_id, in1_dfb_id);
 #else
     matmul_block_init(in0_dfb_id, in1_dfb_id, /*transpose=*/false, out_subblock_w, out_subblock_h, in0_block_w);
@@ -194,7 +194,7 @@ void kernel_main() {
 
                 // Compute output sub-block
 #ifdef ARCH_BLACKHOLE
-                experimental::matmul_block_k<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
+                ckernel::experimental::matmul_block_k<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
                     input0_dfb_id,
                     in1_dfb_id,
                     in0_index_subblock_offset,

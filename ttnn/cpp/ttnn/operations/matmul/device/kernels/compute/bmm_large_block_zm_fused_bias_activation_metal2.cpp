@@ -147,7 +147,7 @@ FORCE_INLINE void reload_from_dfb_to_dst(
     // Reconfigure srcA back
     reconfig_data_format_srca(mm_partials_reload_dfb_id, in1_dfb_id);
 #ifdef ARCH_BLACKHOLE
-    experimental::
+    ckernel::experimental::
         matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, (in0_block_w > 1)>(
             in0_dfb_id, in1_dfb_id);
 #else
@@ -349,7 +349,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_dfb_id, in1_dfb_id, mm_partials_dfb_id);
 #ifdef ARCH_BLACKHOLE
     constexpr uint32_t safe_last_subblock_w = last_subblock_padded ? last_subblock_w_valid : out_subblock_w;
-    experimental::matmul_block_init<
+    ckernel::experimental::matmul_block_init<
         out_subblock_w,
         out_subblock_h,
         in0_block_w,
@@ -433,7 +433,7 @@ void kernel_main() {
                         transpose_tile_block<in0_block_num_tiles>(in0_transpose_dfb, in0_dfb);
                         reconfig_data_format_srca(in0_transpose_dfb_id, in1_dfb_id);
 #ifdef ARCH_BLACKHOLE
-                        experimental::matmul_block_init<
+                        ckernel::experimental::matmul_block_init<
                             out_subblock_w,
                             out_subblock_h,
                             in0_block_w,
@@ -508,14 +508,14 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
                             if constexpr (last_subblock_padded) {
                                 if (is_last_in1_subblock_padded) {
-                                    experimental::matmul_block_init<
+                                    ckernel::experimental::matmul_block_init<
                                         safe_last_subblock_w,
                                         out_subblock_h,
                                         in0_block_w,
                                         (in1_transpose_tile != 0),
                                         false,
                                         (in0_block_w > 1)>(in0_dfb_id, in1_dfb_id);
-                                    experimental::matmul_block_k<
+                                    ckernel::experimental::matmul_block_k<
                                         safe_last_subblock_w,
                                         out_subblock_h,
                                         in0_block_w,
@@ -529,7 +529,7 @@ void kernel_main() {
                                         0,
                                         in0_block_w,
                                         in1_block_w);
-                                    experimental::matmul_block_init<
+                                    ckernel::experimental::matmul_block_init<
                                         out_subblock_w,
                                         out_subblock_h,
                                         in0_block_w,
@@ -537,7 +537,7 @@ void kernel_main() {
                                         false,
                                         (in0_block_w > 1)>(in0_dfb_id, in1_dfb_id);
                                 } else {
-                                    experimental::matmul_block_k<
+                                    ckernel::experimental::matmul_block_k<
                                         out_subblock_w,
                                         out_subblock_h,
                                         in0_block_w,
@@ -553,7 +553,7 @@ void kernel_main() {
                                         in1_block_w);
                                 }
                             } else {
-                                experimental::matmul_block_k<
+                                ckernel::experimental::matmul_block_k<
                                     out_subblock_w,
                                     out_subblock_h,
                                     in0_block_w,
@@ -914,7 +914,7 @@ void kernel_main() {
 #endif
                     // reconfigure init for matmul
 #ifdef ARCH_BLACKHOLE
-                    experimental::matmul_block_init<
+                    ckernel::experimental::matmul_block_init<
                         out_subblock_w,
                         out_subblock_h,
                         in0_block_w,

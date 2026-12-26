@@ -36,7 +36,7 @@ FORCE_INLINE void reload_from_cb_to_dst(
     // Reconfigure srcA back
     reconfig_data_format_srca(mm_partials_cb_id, in1_cb_id);
 #ifdef ARCH_BLACKHOLE
-    experimental::
+    ckernel::experimental::
         matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, (in0_block_w > 1)>(
             in0_cb_id, in1_cb_id);
 #else
@@ -206,7 +206,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb_id, in1_cb_id, mm_partials_cb_ids[0]);
 #ifdef ARCH_BLACKHOLE
-    experimental::
+    ckernel::experimental::
         matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, (in0_block_w > 1)>(
             in0_cb_id, in1_cb_id);
 #else
@@ -306,7 +306,7 @@ void kernel_main() {
 #ifndef SKIP_COMPUTE
                     // Compute output sub-block
 #ifdef ARCH_BLACKHOLE
-                    experimental::matmul_block_k<
+                    ckernel::experimental::matmul_block_k<
                         out_subblock_w,
                         out_subblock_h,
                         in0_block_w,

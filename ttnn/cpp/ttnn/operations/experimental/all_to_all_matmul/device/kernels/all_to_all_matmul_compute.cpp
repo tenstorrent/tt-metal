@@ -40,7 +40,7 @@ ALWI void matmul_slot_block(uint32_t cb_a, uint32_t cb_w, uint32_t cb_out, uint3
     reconfig_data_format(cb_w, cb_a);  // matmul: srcA = in1 (W), srcB = in0 (A)
     PACK((pack_reconfig_data_format(cb_out)));
 #ifdef ARCH_BLACKHOLE
-    experimental::matmul_block_init<sub_w, sub_h, Kt, false, false, (Kt > 1)>(cb_a, cb_w);
+    ckernel::experimental::matmul_block_init<sub_w, sub_h, Kt, false, false, (Kt > 1)>(cb_a, cb_w);
 #else
     matmul_block_init(cb_a, cb_w, /*transpose=*/false, sub_w, sub_h, Kt);
 #endif
@@ -53,7 +53,8 @@ ALWI void matmul_slot_block(uint32_t cb_a, uint32_t cb_w, uint32_t cb_out, uint3
             tile_regs_acquire();
             const uint32_t a0 = m * sub_h * Kt;
 #ifdef ARCH_BLACKHOLE
-            experimental::matmul_block_k<sub_w, sub_h, Kt, false, false, (Kt > 1)>(cb_a, cb_w, a0, n0, 0, Kt, block_n);
+            ckernel::experimental::matmul_block_k<sub_w, sub_h, Kt, false, false, (Kt > 1)>(
+                cb_a, cb_w, a0, n0, 0, Kt, block_n);
 #else
             for (uint32_t k = 0; k < Kt; ++k) {
                 matmul_block(cb_a, cb_w, a0 + k, (k * block_n) + n0, 0, /*transpose=*/false, sub_w, sub_h, Kt);
