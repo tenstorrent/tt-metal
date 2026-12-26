@@ -1734,3 +1734,21 @@ generator, actual 0.376 h device shared with the main run ledger.
   `tt.test_joint_decode --handoff` mode includes terminal-state
   comparison after 96 successive on-device draws without host
   synchronization between steps.
+
+### Sweep first-token audit
+
+* 17:05:15–17:06:54 UTC, estimate 0.08 h, actual 0.028 h
+  preparation. `python -m models.autoports.nemotron_cascade.serving.wave_audit
+  --clients JOB/quick-sweep.jsonl` also accepts `sweep.jsonl`.
+  Intersect each client's wait for the first token and subsequent
+  decode interval with the union of adapter activity across clients.
+  Partition each wall interval exactly once among prompts, decodes,
+  both and uncovered time. The engine fields independently report
+  vLLM cumulative times divided by completed requests. Queue time
+  can overlap other users' prefills, so avoid adding it to adapter
+  times. The asynchronous prefill completion observer must be enabled
+  for observed completion of intermediate calls. These host-visible
+  windows can include queued work.
+* CPU checks passed against all six point rounds at 65950df9335, a
+  two-user overlap fixture and 1,000 random overlapping interval sets
+  cross-checked against direct nanosecond counting.
