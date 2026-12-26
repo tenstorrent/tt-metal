@@ -654,6 +654,13 @@ int eng_loop_tokens(void* lp, uint64_t seq, int32_t* out, double timeout_us) {
         if (i < 100) _mm_pause(); else usleep(20);
     }
 }
+// for the report of a timeout, out[21]: the 16 words the device wrote last (tag << 17 | token), feeds served, feeds claimed, reloads
+// taken, reloads given, error
+void eng_loop_look(void* lp, int64_t* out) {
+    auto* p = (Loop*)lp;
+    for (int i = 0; i < MAXB; i++) out[i] = ((volatile uint32_t*)p->host)[i];
+    out[16] = p->served.load(), out[17] = p->claimed.load(), out[18] = p->cmd_r.load(), out[19] = p->cmd_w.load(), out[20] = p->error.load();
+}
 uint64_t eng_loop_served(void* lp) { return ((Loop*)lp)->served.load(); }
 int eng_loop_state(void* lp) { return ((Loop*)lp)->error.load(); }
 // host time from seeing the tokens to the first layer's flags written / to the last layer's: 4096 bins of 50 ns; cleared

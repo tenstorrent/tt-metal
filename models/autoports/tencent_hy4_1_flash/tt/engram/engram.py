@@ -35,7 +35,7 @@ def lib():
                    eng_loop_open=(P, [P, P, I, P, I, I, I, I, I, P, I, D]), eng_loop_iova=(C.c_uint64, [P, I]),
                    eng_loop_layer_bytes=(C.c_uint64, [P]), eng_loop_mark=(None, [P, C.c_uint32]),
                    eng_loop_reload=(I, [P, C.c_uint64, I, P, P]), eng_loop_tokens=(I, [P, C.c_uint64, P, D]),
-                   eng_loop_served=(C.c_uint64, [P]), eng_loop_state=(I, [P]), eng_loop_hist=(None, [P, P, P]),
+                   eng_loop_served=(C.c_uint64, [P]), eng_loop_look=(None, [P, P]), eng_loop_state=(I, [P]), eng_loop_hist=(None, [P, P, P]),
                    eng_loop_abort=(None, [P]), eng_loop_selftest=(Q, [P, I, Q, D, I, P]), eng_loop_close=(None, [P]))  # fmt: skip
         for k, (r, a) in sig.items():
             f = getattr(d, k)
@@ -153,8 +153,16 @@ class TokenLoop:
         out = np.empty(16, np.int32)
         r = lib().eng_loop_tokens(self.h, seq, out.ctypes.data, timeout_s * 1e6)
         if r:
-            raise TimeoutError(f"feed {seq}: no tokens") if r > 0 else KeyError(f"feed {seq}: a reload, or too old")
+            raise TimeoutError(f"feed {seq}: no tokens; {self.look()}") if r > 0 else KeyError(f"feed {seq}: a reload, or too old")
         return out
+
+    def look(self):
+        """where both sides stand, in words"""
+        w = np.empty(21, np.int64)
+        lib().eng_loop_look(self.h, w.ctypes.data)
+        served, claimed, taken, given, error = (int(v) for v in w[16:])
+        tags = sorted({int(v) >> 17 for v in w[:16]})
+        return f"host loop: feeds served {served}, claimed {claimed}, reloads taken {taken} of {given}, error {error}; the device's line has tags {tags} (next would be {(served + 1) & 0x7FFF})"
 
     @property
     def served(self):

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The device model behind tt/generator_vllm.py. Interface: backend_api.py, rules: serve/CONTRACT.md."""
+import collections
 import os
+import subprocess
+import sys
 import time
 
 import numpy as np
@@ -99,20 +102,22 @@ class DeviceBackend(Backend):
         self.weights = Weights(mesh, self.ck)
         self.tables = E.Tables()
         self.counts, self.rows, self.u = {}, None, None
+        self.last_ops, self.reported = collections.deque(maxlen=48), False  # for the report of a stop
+        self.bail = int(os.environ.get("HY41_BAIL", 0))  # tests: cycles after which a wait inside a decode program gives up and says so
 
     def _count(self, k, n=1):
         self.counts[k] = self.counts.get(k, 0) + n
 
     def allocate(self, num_blocks):
         self.arena = Arena(self.m, M.PM_TOP + 4 * M.PM_GEN)
-        self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks, arena=self.arena)
+        self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, bail=self.bail, pool_blocks=num_blocks, arena=self.arena)
         self.snaps = Snapshots(self.u.d, self.plan_.snapshots)
         self.sixteen = self.pre = None
         if os.environ.get("HY41_SIXTEEN", "1") == "1":
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
-            self.sixteen = SixteenUsers(self.u)
-        sizes = os.environ.get("HY41_PREFILL", "")  # chunk sizes, e.g. "128"; empty: prompts through decode. Off: the experts stage can stop a chip (REPORT.md)
+            self.sixteen = SixteenUsers(self.u, bail=self.bail)
+        sizes = os.environ.get("HY41_PREFILL", "")  # chunk sizes, e.g. "128,512,2048"; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
 
@@ -144,6 +149,7 @@ class DeviceBackend(Backend):
         while at < end:
             if self.pre and at < last and at % self.plan_.kv_block == 0:  # the only places where a chunk may start
                 n = self.pre.take(last - at)
+                self.last_ops.append(("chunk", slot, at, n))
                 self.pre.chunk(slot, t[at - start : at - start + n + 2], at, n)
                 chunks += 1
                 self._count("prefill_tokens", n)
@@ -151,11 +157,12 @@ class DeviceBackend(Backend):
                 n = 1
                 self.u.force(t[at - start : at - start + 3], at, slot, sampling if at == end - 1 and want == "token" else GREEDY)
                 feed = self.u.step()
+                self.last_ops.append(("prompt token", slot, at, feed))
                 self._count("prefill_tokens_by_decode", at < last)
             at += n
         self.rows = None
         if want == "token":
-            return self.u.token(feed, 10.0 + 2.0 * chunks)  # the chunks are only queued so far
+            return self._wait(lambda: self.u.token(feed, 10.0 + 2.0 * chunks))  # the chunks are only queued so far
         if want == "logits":
             return self.u.d.read_logits()
         ttnn.synchronize_device(self.m)
@@ -172,6 +179,7 @@ class DeviceBackend(Backend):
                 rows = [w or dict(slot=0, pos=-1, last3=[PAD_ID] * 3, sampling=GREEDY) for w in self.rows]
                 self.sixteen.force(*([w[k] for w in rows] for k in ("last3", "pos", "slot", "sampling")))
             feed = self.sixteen.step()
+            self.last_ops.append(("16 users", step.want, feed, None if r is None else [(w["slot"], w["pos"]) for w in self.rows if w]))
             return dict(out=self.sixteen.read_logits() if step.want == "logits" else None, feed16=feed, want=step.want)
         out = np.zeros(step.bucket, np.int32) if step.want == "token" else np.zeros((step.bucket, self.plan_.vocab), np.float32)
         feeds = [None] * step.bucket
@@ -183,6 +191,7 @@ class DeviceBackend(Backend):
                     w["last3"], w["pos"] = w["last3"][1:] + [self.u.token(w["feed"])], w["pos"] + 1
                 self.u.force(w["last3"], w["pos"], w["slot"], w["sampling"])
             feeds[i] = w["feed"] = self.u.step()
+            self.last_ops.append(("one user", step.want, w["feed"], None if r is None else (w["slot"], w["pos"])))
             if step.want == "logits":
                 out[i] = self.u.d.read_logits()
         return dict(out=out, feeds=feeds, want=step.want)
@@ -190,13 +199,32 @@ class DeviceBackend(Backend):
     def read_begin(self, handle):
         return handle, []
 
+    def _wait(self, tokens):
+        """tokens(), and if the device does not answer: where it stands, before the process ends and the chips lose their state"""
+        try:
+            return tokens()
+        except TimeoutError as e:
+            if not self.reported:
+                self.reported = True
+                print(f"STOPPED: {e}\nSTOPPED: arena holds {self.arena.now}; the last operations, oldest first:", file=sys.stderr)
+                for op in list(self.last_ops):
+                    print("STOPPED:  ", *op, file=sys.stderr)
+                sys.stderr.flush()
+                to = os.environ.get("HY41_TRIAGE", "")  # a file: also tools/triage of tt-metal, about a minute
+                if to:
+                    root = os.environ["TT_METAL_HOME"]
+                    with open(to, "w") as f:
+                        rc = subprocess.run(["timeout", "150", sys.executable, "tools/triage/triage.py"], cwd=root, stdout=f, stderr=subprocess.STDOUT).returncode
+                    print(f"STOPPED: triage rc {rc} in {to}", file=sys.stderr, flush=True)
+            raise
+
     def read_end(self, h):
         if h["want"] == "token":
             if "feed16" in h:
-                return self.sixteen.tokens(h["feed16"]).astype(np.int32)
+                return self._wait(lambda: self.sixteen.tokens(h["feed16"])).astype(np.int32)
             for i, f in enumerate(h["feeds"]):
                 if f is not None:
-                    h["out"][i] = self.u.token(f)
+                    h["out"][i] = self._wait(lambda: self.u.token(f))
         return h["out"]
 
     def snapshot_save(self, slot, pos, snap):
