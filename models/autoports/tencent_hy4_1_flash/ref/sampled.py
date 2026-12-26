@@ -9,7 +9,7 @@ excess in nats per token with its standard error, for all tokens and on both sid
 where the excess is 0 is the temperature the tokens look like. Weight formats add some excess (about their KL). So does text that was
 tokenised again instead of logged as ids, so only replies with served ids can show a fault of the sampler.
 --drawn-from V: with the logits <goldens>/<text>/quant_V_logits.npy (quant_sim.py --save) as the device's: the excess that exact sampling
-from them would have under fp32 (no sampling error), and the excess of the served tokens under them, 0 if they were drawn from them.
+from them would have under fp32 (no sampling error; V = device: <work>/own/device_<text>.npz of tests/test_model.py), and the excess of the served tokens under them, 0 if they were drawn from them.
 """
 import argparse
 
@@ -34,7 +34,13 @@ def main():
     for t in a.texts:
         g = Golden(t)
         lg, pos = g.logits(), g.logit_positions()
-        other = np.load(f"{g.dir}/quant_{a.drawn_from}_logits.npy", mmap_mode="r") if a.drawn_from else None
+        other, row = None, np.arange(len(pos))
+        if a.drawn_from == "device":
+            with np.load(f"/home/ttuser/bringup-hy41-opus56/work/own/device_{t}.npz") as z:
+                other, at_dev = z["logits"], z["pos"]
+            row = np.searchsorted(at_dev, pos)
+        elif a.drawn_from:
+            other = np.load(f"{g.dir}/quant_{a.drawn_from}_logits.npy", mmap_mode="r")
         keep = np.flatnonzero(metrics.target_mask(g.model_mask, pos))
         tg = np.append(g.tokens[1:], 0)[pos]
         for i in range(0, len(keep), 256):
@@ -48,8 +54,9 @@ def main():
                 r += [-lp.gather(1, y)[:, 0] - h, (p * lp**2).sum(-1) - h**2]
             rows.append(torch.stack(r, 1).numpy())
             if a.drawn_from:
+                assert a.drawn_from != "device" or (at_dev[row[k]] == pos[k]).all()
                 lp = (x / a.temperature).log_softmax(-1)
-                lq = (torch.from_numpy(np.array(other[k])).double() / a.temperature).log_softmax(-1)
+                lq = (torch.from_numpy(np.array(other[row[k]])).double() / a.temperature).log_softmax(-1)
                 q, h = lq.exp(), -(lp.exp() * lp).sum(-1)
                 hq = -(q * lq).sum(-1)
                 dev.append(torch.stack([-(q * lp).sum(-1) - h, -lq.gather(1, y)[:, 0] - hq, (q * lq**2).sum(-1) - hq**2], 1).numpy())

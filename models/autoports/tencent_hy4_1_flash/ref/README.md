@@ -9,6 +9,7 @@ Code here, data in `/home/ttuser/bringup-hy41-opus56/work/goldens/<text>/` (`HY_
 | `texts.py` | the fixed texts: tokens, roles, masks |
 | `make_goldens.py` | `short` (resid, stages, logits), `long` (32768 + 384, resumable), `ids` (token files, see below) |
 | `own_texts.py` | token files for `make_goldens.py ids` from the eval proxy's log: one-turn replies, agent conversations, the 131072 text |
+| `sampler.cpp`, `sampler_check.py` | the device sampler's arithmetic on the host, its draws against softmax(logits / T) |
 | `sampled.py` | were the served tokens drawn from the fp32 distribution at the serving temperature |
 | `goldens.py` | loader: `Golden("reason").stage(1, "top_ids")` |
 | `metrics.py` | KL(ref \|\| test) mean/p95, top-1, per position bucket |
@@ -67,9 +68,22 @@ From GPQA-10, run `gpqa10_a` (server build 2daf31a9dd6, thinking on, temperature
 | all before / from position 2048 | 6764 / 4424 | 0.0178 / 0.0155 | 0.075 / 0.060 | 95.73 / 95.48 |
 
   The hand-written texts give 0.0106 / 0.057 / 97.02, so they understated the cost of the formats. 1% of the positions hold 24% of the sum.
-- `sampled.py`: the served tokens are 0.032 +- 0.008 nats more surprising under fp32 at 0.9 than tokens drawn from it (z +4.0); they look like
-  temperature 0.94. The formats explain part: variant A predicts them 0.014 nats better than fp32 (at temperature 1). The rest is about 2
-  standard errors and may come from tokenising again. Not a proven fault of the sampler; repeat it on replies with served ids.
+- The boards agree with the simulation: KL mean 0.0168, top-1 95.6 (one-user program, 0e1ebf65a21), so the weight formats are the device's error.
+
+### Are the served tokens drawn at the temperature asked for? (`sampled.py`, `sampler_check.py`, `tests/test_sampler.py`)
+Under fp32 at 0.9 the served tokens are 0.0322 +- 0.0080 nats more surprising than tokens drawn from it:
+
+| Part | Nats per token | Basis |
+|---|---|---|
+| device error (weight formats) | +0.0152 | the one-user program's logits; most of these tokens came from 16-user steps |
+| sampler | -0.0003 +- 0.0005 | its fp32 operations on the host, 2.9 million draws from the logits of `own_*` |
+| tokenising again, rest, chance | +0.0170 +- 0.0080 | remainder; needs a reply with served ids to be split |
+
+- The noise is a hash of request seed, position and vocabulary index, a 31-bit uniform and two fp32 logarithms. Over all 2^31 uniforms its mean and
+  variance equal those of Gumbel noise to 7 digits; the largest error, 0.29, is at the lowest value, which cannot win.
+- On the boards: 148480 sampled draws of the one-user and the 16-user program, from real and from nearly flat logits, at 0.6, 0.9 and 1.2: every token is the one
+  the host computes, chi-square within 1.6 standard deviations, excess +0.003 +- 0.003. Draws made 3% too warm fail the test. Not covered: how a
+  request's temperature reaches the program.
 
 `own_texts.py session LOG NAME=ITEM --total 33152` makes the 32K text from an agent's conversation; turns that no logged reply matches stay
 unmasked. `own_texts.py prompt own_131k` has written `<work>/own/own_131k_prompt.json` (130432 tokens of repository files and a question);
