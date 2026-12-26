@@ -22,6 +22,7 @@ constexpr uint32_t BU = 7, BG = 8 * BU, BP = 2 * BU;  // a batch: units of 8 gro
 constexpr uint32_t UNITB = 18 * 2048, NUNIT = 16, UUN = VUK + VUK_BYTES, UUN_END = UUN + NUNIT * UNITB;
 // lanes: the selection's block, then a slot per packet
 constexpr uint32_t LVK = LDSA, LIQ = LDSA + 0x5800, LQV = 0xB0000, LOC = 0xC2400, LDSA_END = LOC + 48 * OPK;
+constexpr uint32_t ULOG = 0xF6000;  // hub: a word per item, distinct experts; 512 B on, the clock when its output was sent
 }  // namespace d16
 // an item for the selection's block: positions and slots from the step's header
 #define U_SEL_JOB(seq, sub) vs::Job{seq, sub, reinterpret_cast<const volatile uint32_t*>(B + d16::HDR + 4 * d16::H_POS), reinterpret_cast<const volatile uint32_t*>(B + d16::HDR + 4 * d16::H_SLOT)}

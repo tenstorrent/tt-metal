@@ -18,7 +18,7 @@ from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
-from models.autoports.tencent_hy4_1_flash.tt.decode16.program import M as D16
+from models.autoports.tencent_hy4_1_flash.tt.decode16.program import MOE, M as D16
 from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
@@ -87,6 +87,19 @@ def speed(layers, ram):
             ms = (time.perf_counter() - t0) * 10
             mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
             run = np.stack([six.tokens(f - i) for i in range(20)])
+            if six.d.sparse == 2:
+                n = [int(mem[D16.ULOG // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]
+                t = [mem[(D16.ULOG + 512) // 4 + i] for i in range(len(six.d.items))]
+                d = [(int(b) - int(a)) % 2**32 / 1350 for a, b in zip(t, t[1:])]  # item i + 1, from its input to the next one's
+                by = {}
+                for (k, l), v in zip(six.d.items[1:], d):
+                    by.setdefault(("window", "sparse", "experts", "dense", "start", "engram", "head")[k], []).append((l, round(v, 1)))
+                for k, v in by.items():
+                    print(f"RES   us per item, {k}: mean {np.mean([x for _, x in v]):.1f} x {len(v)} = {sum(x for _, x in v) / 1e3:.2f} ms: {v}")
+                i = [j for j, (k, _) in enumerate(six.d.items) if k == MOE]
+                a, b = np.polyfit([n[i.index(j)] for j in i], [d[j - 1] for j in i], 1)
+                print(f"RES   experts' items: {a:.3f} us per distinct expert + {b:.1f} us")
+                print(f"RES   distinct experts in the last step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
             print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
             if stuck(six.d, f"context {ctx}"):
                 return
