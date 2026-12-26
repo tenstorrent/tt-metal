@@ -609,3 +609,30 @@ Run `HF_HUB_OFFLINE=1 python check_gpqa_stream.py --bench 16384` in this directo
 Run `python tail_patterns.py "$SNAPSHOT/gpqa198"` or supply any other completed suite directory. For each field separately, this finds the longest trailing repetition containing at least five exact cycles and at least 128 IDs or 256 characters. A final partial cycle is allowed. No text is printed. This diagnostic is independent of the original score, review flags and grading. The ID test applies to the complete captured sequence where it is available, including any stop token. Character tests operate on returned fields including reasoning, without whitespace trimming. These tests can miss a loop that ended early, a changed delimiter or an inexact repeat.
 
 Exhaustive comparison with naive matching on 32,767 short binary sequences agreed, as did synthetic long repeats with a 520-ID period and a four-character period. On the existing legacy GPQA-198 capture, the only such suffix is task 95, period 6 and length 74,063 characters. For d6654d01b53 τ³, task 8 had 279,997 trailing reasoning characters at period 2,324 and task 4 had 309,960 at period 1,427. Each repeated across three stock trials, all capped. No matching endings occurred in the other 670 replies. No matches in the db4ecd5fea7 τ³ run, d6654d01b53 Terminal or Pro30, or short Pro on all four earlier builds. The three GPQA-10 jobs completed by 20:03 UTC also had no such suffixes. The live server and evaluator protocol are unchanged. Implementation and checks 20:02:55–20:03:45 UTC, 0.014 h vs 0.04 h estimated.
+
+## BF16 server smoke tests at 4fd3de21cf2
+
+The immutable `20261226-210707-4fd3de21cf2` snapshot used the same hash for the server and evaluator. This historical harness predates the 128K GPQA change. Its ten clients requested 65,536 output tokens each, all with server-default thinking. Its short Pro run used one client. `gates.validate_suite` reproduced both scores and the device job exited cleanly.
+
+| Metric | Diamond 10 | Pro 2 |
+|---|---:|---:|
+| Audited passes | 8/10 | 2/2 |
+| Wilson 95% | 49.02–94.33% | 34.24–100% |
+| Wall s | 575.802 | 245.374 |
+| Generated | 197,198 | 25,090 |
+| Mean TTFT ms | 572.50 | 264.28 |
+| Active tok/s user / total | 97.450 / 342.946 | 200.945 / 200.867 |
+| Wall tok/s slot / total | 34.248 / 342.476 | 102.252 / 102.252 |
+| Host decode / all steps | 0 / 65,538 | 0 / 25,090 |
+| Host final prompt rows / all | 0 / 10 | 0 / 82 |
+| Prompt / cached / fresh | 1,959 / 0 / 1,959 | 1,996,849 / 1,913,984 / 82,865 |
+| Prefill / decode s | 0.745 / 574.859 | 17.616 / 124.429 |
+| Prefill share | 0.1294% | 12.4018% |
+| Overlap / idle s | 0 / 0.198 | 0 / 103.329 |
+| Uncovered host gap ms | 0.001893 | 0.002857 |
+
+Both runs processed every fresh token once, with zero preemption, regenerated history, count discrepancy or missing step events. Client and server output counts agreed. Diamond recorded 197,197 active rows, one fewer than output IDs because of the capped answer. The ten prompt hashes matched the frozen manifest. Nine answers had valid final lines. Task 4 returned a wrong option after 50,185 tokens. Task 8 used the full 65,536 without final content. The 868 complete 256-character blocks in its reasoning were distinct. No repeated endings or suspect text. Original token IDs are unavailable for these Diamond replies.
+
+Pro recorded all 82 exact prompt and reply ID sequences, verified against usage. All 82 tool calls matched the execution trajectories. OpenLibrary changed only the MARC publisher parser and passed 59/59 required tests. Its only two network warnings were XML namespace strings at calls 50 and 51. Vuls changed Ubuntu support dates in `config/os.go` and passed 60/60. No fetched fixes or package installs. Both size strata scored 1/1, Wilson 20.65–100%. The 67 logged prefill chunks for 24 requests covered 54,344 tokens with no omissions or duplicated work.
+
+Device wall 21:07:07–21:24:14 UTC, 0.285 h including startup and cleanup. Diamond took 0.160 h vs 0.25–0.75 h estimated and Pro 0.068 h vs 0.08 h. Monitoring overlapped other work. Audit and documentation 21:20:16–21:24:59 UTC (0.079 h including verifier waits, estimated 0.10 h).
