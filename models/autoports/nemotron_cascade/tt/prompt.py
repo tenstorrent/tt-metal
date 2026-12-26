@@ -23,6 +23,10 @@ class Prompt:
             if not 33 <= minimum <= 128:
                 raise ValueError("Expected CASCADE_TAIL_MIN from 33 to 128")
             self.tail_min = minimum if minimum < 128 else None
+        elif length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "0") == "1":
+            # At these crossovers the shorter traces would revisit most
+            # expert weights at least once. Compare with test_long_tails.
+            self.tail_min = {256: 161, 512: 289, 1024: 641}[length]
         self.model = model
         mesh = model.mesh
         self.collective = Collective(mesh, 32, model.ring_pool)
@@ -54,9 +58,12 @@ class Prompt:
     def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0):
         m = self.model
         valid = tokens.numel()
-        partial = self.length == 128 and self.tail_min is not None and self.tail_min <= valid < 128
-        if partial and (pos % 128 or save or through):
-            raise ValueError("A partial page requires an aligned start and cannot publish a snapshot")
+        partial = self.tail_min is not None and self.tail_min <= valid < self.length
+        if partial:
+            if pos % 128:
+                raise ValueError("A partial trace requires an aligned start")
+            if (save or through) and not (save and 0 < through <= valid and through % 128 == 0):
+                raise ValueError("A partial trace can only save at a completed page")
         if not 1 <= valid <= self.length or (self.length > 32 and valid != self.length and not partial):
             raise ValueError("Bad number of prompt rows")
         ids = torch.zeros(self.length, dtype=torch.int32)
@@ -74,7 +81,9 @@ class Prompt:
 
     def wide_forward(self, head, observe, *, packed=None):
         m = self.model
-        tail_meta = m.meta if self.tail_min is not None else None
+        # A packed trace uses independent metadata and selects row 127 of
+        # every client. Its shared projections always cover the full width.
+        tail_meta = m.meta if packed is None and self.tail_min is not None else None
         mesh = m.mesh
         x = m.embeddings[0]
         for i, layer in enumerate(m.layers):
@@ -205,16 +214,18 @@ class Prompt:
             raise ValueError("Can only restore a positive multiple of 128 tokens")
         if save and (save_at % 128 or not pos < save_at <= pos + n or (save_at - pos) % 32):
             raise ValueError("Snapshot requires a completed, aligned prompt page")
-        if self.wide and self.wide.tail_min is not None and self.wide.tail_min <= n < 128 and pos % 128 == 0:
-            trace = self.wide.trace(project)
-            m._table(table.reshape(1, -1))
-            self.wide.inputs(tokens, pos, slot, restore=restore, save=save)
-            ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
-            index = (n - 1) % 32
-            return m.read(1, first=index)[0] if readout is None else readout(index)
         for group in (self.bulk, *self.intermediate, self.wide):
-            if group is None or n < group.length or pos % 128:
+            if group is None or pos % 128:
                 continue
+            if n < group.length:
+                if group.tail_min is None or n < group.tail_min:
+                    continue
+                trace = group.trace(project)
+                m._table(table.reshape(1, -1))
+                group.inputs(tokens, pos, slot, restore=restore, save=save, through=save_at - pos if save else 0)
+                ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
+                index = (n - 1) % 32
+                return m.read(1, first=index)[0] if readout is None else readout(index)
             size = group.length
             stop = n - n % size
             middle = group.trace(False) if n > size else None

@@ -1981,3 +1981,34 @@ generator, actual 0.376 h device shared with the main run ledger.
   rounding check, and requires equality against sequential FP32
   additions on all four ranks. Offline SFPI compilation passed
   on Mamba B1, attention B16 and compressed expert B6.
+
+### Counted multi-page suffixes
+
+* 19:49:04 UTC, estimate 0.24 h through joined measurements.
+  Concurrent final prompts shared only 1.022 s of 16.179 s
+  observed prefill windows on GPQA198, 16.407 s of 1713.636 s
+  across d6654d01b53 long evals, and 4.320 s of 265.853 s on
+  db4ecd5fea7 Tau. Even perfect batching of arbitrary-length final
+  clients could not save more than these shared windows. Many
+  single-user suffixes take multiple traces, each of which revisits
+  much of the expert table.
+* Use approximate 23/43/63/90/135 ms costs for T32/128/256/512/1024.
+  A 241-token reply extension currently takes a full T128 trace
+  and a partial T128, about 86 ms. One T256 could save ~23 ms.
+  Replay uncached lengths in the successful reply logs, excluding
+  probe calls and subtracting vLLM's cached prefix. Project 80.68 s
+  saved on d6654 SWE30, 7.97 s on Terminal, 45.43 s on db4 Tau
+  and 3.16 s on 65950 GPQA198 if these costs apply. This estimate
+  assumes aligned chunks up to the final suffix and ignores route
+  mix, partial occupancy and SDPA time at longer contexts.
+* `CASCADE_LONG_TAILS=1` opts into T256 at 161 live tokens, T512 at
+  289 and T1024 at 641. Full and partial lengths use the same
+  captured trace. Packed independent clients keep separate static
+  traces. The mixer receives the live row count, the expert histogram
+  skips padded tokens, and the vocabulary projection gathers the
+  correct final tile. Only a completed 128-token page can produce
+  a snapshot. A host replay of 4,940 lengths and offsets preserved
+  all restore and save boundaries and every final tile index.
+  With the switch off all schedules matched the prior code. With
+  it on 3,204 schedules used fewer traces. Invalid alignment,
+  lengths and partial-page snapshot requests were rejected.
