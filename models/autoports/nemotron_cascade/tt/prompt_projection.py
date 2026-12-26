@@ -188,6 +188,7 @@ def _run(
         and scan is None
         and os.getenv("CASCADE_POST_PIPELINE", "1") == "1"
     )
+    faces = not post and os.getenv("CASCADE_PROMPT_FACES", "0") == "1"
     span = 21
     dual = 0
     if not post and multicast in ("relay", "relay_unicast"):
@@ -207,7 +208,7 @@ def _run(
             [
                 _cb(0, 7, fp_input),
                 _cb(1, 1),
-                _cb(7, 12, True),
+                _cb(7, 1 if faces else 12, True),
                 _cb(8, 1, True),
                 _cb(9, 4, True),
                 _cb(33, 1, True),
@@ -233,6 +234,10 @@ def _run(
             raise ValueError("Unknown prompt RMS schedule")
         if norm_mode:
             flags.append(("PROMPT_NORM", str(norm_mode)))
+        if faces:
+            if norm_mode != 5 or broadcast_rms:
+                raise ValueError("Packed partials require schedule 5 with inverse pulls")
+            flags.append(("PROMPT_FACES", "1"))
         if norm_mode & 3:
             cbs.append(_cb(37, 1))
     if broadcast_rms:

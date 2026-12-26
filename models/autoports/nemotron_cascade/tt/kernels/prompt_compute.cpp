@@ -25,6 +25,23 @@ inline void cascade_prompt_terms() {
         sfpi::dst_reg++;
     }
 }
+#ifdef PROMPT_FACES
+// A four-row stripe uses two vectors, even and odd columns. Keep
+// the original index order on every lane. The first 128 packed bytes
+// then contain the 32 independent sums for this row group.
+template <int groups>
+inline void cascade_prompt_stripes() {
+    sfpi::vFloat even = sfpi::dst_reg[0];
+    sfpi::vFloat odd = sfpi::dst_reg[1];
+#pragma GCC unroll 11
+    for (int k = 1; k < groups; ++k) {
+        even += sfpi::dst_reg[2 * k];
+        odd += sfpi::dst_reg[2 * k + 1];
+    }
+    sfpi::dst_reg[0] = even;
+    sfpi::dst_reg[1] = odd;
+}
+#endif
 }  // namespace ckernel::sfpu
 #endif
 
@@ -67,12 +84,19 @@ inline void normalize(uint32_t core) {
         cb_pop_front(0, 7);
     }
     if (core < 4) {
-        cb_wait_front(7, 12);
+#ifdef PROMPT_FACES
+        constexpr uint32_t partials = 1;
+#else
+        constexpr uint32_t partials = 12;
+#endif
+        cb_wait_front(7, partials);
         tile_regs_acquire();
         reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
-#if PROMPT_NORM & 4
+#ifdef PROMPT_FACES
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_prompt_stripes, (12), 0, VectorMode::None));
+#elif PROMPT_NORM & 4
         norm_terms<7, 3, false>(1);
         norm_terms<7, 3, false>(4);
         norm_terms<7, 3, false>(7);
@@ -90,7 +114,7 @@ inline void normalize(uint32_t core) {
         rsqrt_tile_init();
         rsqrt_tile(0, VectorMode::C);
         emit<8>();
-        cb_pop_front(7, 12);
+        cb_pop_front(7, partials);
     }
     cb_wait_front(9, 4);
     cb_wait_front(49, 4);

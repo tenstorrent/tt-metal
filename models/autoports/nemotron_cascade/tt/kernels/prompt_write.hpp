@@ -31,7 +31,9 @@ inline void norm_column(uint32_t tile, uint32_t flat, bool sending) {
 inline void normalize(uint32_t core, uint32_t group) {
 #if PROMPT_NORM & 3
     const uint32_t packed = get_write_ptr(37);
+#ifndef PROMPT_FACES
     const uint32_t scalars = packed + 128;
+#endif
     const uint32_t receive = packed + 256;
 #endif
 #ifdef FP32_INPUT
@@ -67,13 +69,23 @@ inline void normalize(uint32_t core, uint32_t group) {
         noc_async_read_barrier();
         cb_push_back(0, 7);
         cb_wait_front(33, 1);
-#if PROMPT_NORM & 2
+#if (PROMPT_NORM & 2) || defined(PROMPT_FACES)
         norm_column(get_read_ptr(33), packed, true);
 #endif
     }
     barrier(core);
     stamp(2);
     if (core < 4) {
+#ifdef PROMPT_FACES
+        // One four-row stripe per producer. Write into its first two
+        // rows and leave the other half unused. Four stripes per face.
+        cb_reserve_back(7, 1);
+        for (uint32_t i = 0; i < 12; ++i) {
+            noc_async_read(peer_addr(core * 12 + i, packed), get_write_ptr(7) + i * 256, 128);
+        }
+        noc_async_read_barrier();
+        cb_push_back(7, 1);
+#else
         cb_reserve_back(7, 12);
 #if PROMPT_NORM & 2
         for (uint32_t i = 0; i < 12; ++i) {
@@ -90,8 +102,9 @@ inline void normalize(uint32_t core, uint32_t group) {
         noc_async_read_barrier();
 #endif
         cb_push_back(7, 12);
+#endif
         cb_wait_front(8, 1);
-#if PROMPT_NORM & 1
+#if (PROMPT_NORM & 1) && !defined(PROMPT_FACES)
         norm_column(get_read_ptr(8), scalars, true);
 #endif
     }
@@ -120,7 +133,9 @@ inline void normalize(uint32_t core, uint32_t group) {
         cb_reserve_back(9, 4);
         for (uint32_t i = 0; i < 4; ++i) {
             const uint32_t row = (core + i) % 4;
-#if PROMPT_NORM & 1
+#ifdef PROMPT_FACES
+            noc_async_read(peer_addr(row, get_read_ptr(8)), receive + row * 128, 128);
+#elif PROMPT_NORM & 1
             noc_async_read(peer_addr(row, scalars), receive + row * 128, 128);
 #else
             noc_async_read(peer_addr(row, get_read_ptr(8)), get_write_ptr(9) + row * 4096, 4096);
