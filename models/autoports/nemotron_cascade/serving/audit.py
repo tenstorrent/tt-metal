@@ -9,7 +9,7 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-from .step_timing import EVENT, PREFILL_COUNTS, prefill_intervals, read
+from .step_timing import EVENT, PREFILL_COUNTS, UNION, prefill_intervals, read
 
 
 def phase_checks(directory, path, steps, events):
@@ -120,6 +120,98 @@ def point_checks(path, steps, events):
     )
 
 
+def phase_windows(directory):
+    """Independently recover every measured request window and its logical KV reads."""
+    path = directory / "step_timing.bin"
+    steps = read(path)
+    unions = directory / "expert_unions.bin"
+    contexts = {}
+    if unions.exists():
+        for i, context, *counts in UNION.iter_unpack(unions.read_bytes()):
+            active = steps[i]["active"]
+            assert i not in contexts and 1 <= active <= steps[i]["batch"]
+            assert 0 <= context <= 1048576 * active
+            assert all(6 <= n <= 6 * active for n in counts)
+            contexts[i] = context
+        assert set(contexts) == {i for i, s in steps.items() if not s["host"]}
+
+    finishes = [(t, n, f, watch) for t, _, tag, n, f, watch in EVENT.iter_unpack(path.read_bytes()) if tag == b"F"]
+    windows = []
+    for (begin, complete), (end, batch, finals, watch) in zip(prefill_intervals(path), finishes, strict=True):
+        assert begin <= end <= complete and finals <= batch
+        assert not watch or finals < batch
+        windows.append((begin, end, complete, batch, finals))
+    with (directory / "validation.jsonl").open("rb") as f:
+        phases = list(map(json.loads, f))
+    for start, stop in zip(phases[::2], phases[1::2], strict=True):
+        mode = start["test"]
+        if mode not in ("point", "sweep", "quick-sweep", "cache", "packed", "probe", "mixed"):
+            continue
+        calls = [w for w in windows if start["perf_ns"] <= w[0] <= stop["perf_ns"]]
+        assert all(w[2] <= stop["perf_ns"] for w in calls)
+        prior = start["perf_ns"]
+        offset = start["steps"]
+        seen = delivered = restored = computed = context_sum = preemptions = 0
+        with (directory / f"{mode}.jsonl").open("rb") as f:
+            for trial in map(json.loads, f):
+                if "error" in trial:
+                    continue
+                rows = trial["rows"]
+                begin = round(1e9 * min(r["start"] for r in rows))
+                assert prior <= begin
+                count = trial["adapter_calls"]
+                selected = calls[seen : seen + count]
+                assert len(selected) == count
+                assert all(begin <= w[0] for w in selected)
+                assert trial["adapter_ns"] <= sum(end - b for b, end, *_ in selected)
+                prompt_ready = sorted(end for _, end, _, _, finals in selected for _ in range(finals))
+                assert trial["time_to_first_token_seconds_count"] == len(rows)
+                first = sorted(round(1e9 * r["times"][0]) for r in rows)
+                assert all(a <= b for a, b in zip(prompt_ready, first, strict=True))
+                restored += sum(r["cached"] or 0 for r in rows)
+                preemptions += trial["preemptions"]
+                seen += count
+
+                indices = range(offset + 1, offset + 1 + trial["steps"])
+                active = [steps[i] for i in indices]
+                assert all(begin <= s["begin"] <= s["ready"] <= stop["perf_ns"] for s in active)
+                assert trial["host"] == sum(s["host"] for s in active)
+                replies = sum(len(r["times"]) - 1 for r in rows)
+                issued = sum(s["active"] for s in active)
+                assert issued == replies, (mode, trial["name"], issued, replies)
+                # A batch may report several rows at once and client threads
+                # can run in a different order. At every arrival, at least that
+                # many token results must already have reached the host.
+                completed = sorted(s["ready"] for s in active for _ in range(s["active"]))
+                received = sorted(round(1e9 * t) for r in rows for t in r["times"][1:])
+                assert all(a <= b for a, b in zip(completed, received, strict=True))
+                if contexts and not trial["host"]:
+                    # Each request's decode starts at the full logical prompt
+                    # length (even after a prefix hit). Its first sampled ID
+                    # came from prefill. Add the remaining consecutive lengths.
+                    expected = 0
+                    for r in rows:
+                        n = len(r["times"]) - 1
+                        expected += n * r["prompt"] + n * (n - 1) // 2
+                    assert expected == sum(contexts[i] for i in indices), (mode, trial["name"])
+                    context_sum += expected
+                delivered += replies
+                computed += sum(r["prompt"] for r in rows)
+                offset += trial["steps"]
+                prior = max([w[2] for w in selected] + [s["ready"] for s in active])
+        assert seen == len(calls) and offset == stop["steps"]
+        yield dict(
+            phase=mode,
+            delivered_decode=delivered,
+            calls=seen,
+            preemptions=preemptions,
+            intermediate=sum(n - f for _, _, _, n, f in calls),
+            cached_tokens=restored,
+            uncached_tokens=computed - restored,
+            checked_kv_tokens=context_sum if contexts and not stop["test_host"] else None,
+        )
+
+
 def audit(directory):
     path = directory / "step_timing.bin"
     steps = read(path)
@@ -134,5 +226,12 @@ def audit(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    for rec in audit(parser.parse_args().directory):
+    parser.add_argument(
+        "--reconcile", action="store_true", help="Check complete request windows against issued slots and KV contexts"
+    )
+    args = parser.parse_args()
+    for rec in audit(args.directory):
         print(json.dumps(rec))
+    if args.reconcile:
+        for rec in phase_windows(args.directory):
+            print(json.dumps(rec))

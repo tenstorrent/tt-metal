@@ -2195,3 +2195,25 @@ across 127 GPQA replies. These projections exclude unmeasured
 changes in scheduler overlap and route mix. The test predates
 the new expert schedules and does not replace their joined
 checks or final HTTP qualification.
+
+### Check complete served windows
+
+* 21:31:02–21:33:25 UTC. Estimate 0.05 h, actual ~0.04 h.
+  Run `python -m models.autoports.nemotron_cascade.serving.audit JOB --reconcile`
+  after a successful validation. This host-only check leaves serving
+  untouched. A sorted arrival cannot precede the corresponding
+  sorted readiness timestamp even if client threads run in another
+  order. Check this separately for first tokens and decode tokens.
+  For each measured wave independently, compare the issued active
+  rows with delivered inter-token intervals. Where routing records
+  exist, also sum the logical KV lengths of those rows. Each client's
+  consecutive positions start at the full prompt length including
+  prefix hits. A one-token completion contributes zero decode reads.
+* d8af9ab2355 matched 9,525 decoded IDs and 364,832,011 KV tokens
+  in the quick sweep, 32,478 IDs and 28,799,394 KV tokens in mixed.
+  Both 4fd63d77aeb mixed probes agreed. The 4fd3de21cf2 validation
+  passed all timestamp and active-row checks, including 53,802
+  decoded IDs across the staggered and resumed probes. It had no
+  route file. Negative tests on private copies changed one context
+  by one and moved an observed ID before its result was ready.
+  Both failed the corresponding assertions.
