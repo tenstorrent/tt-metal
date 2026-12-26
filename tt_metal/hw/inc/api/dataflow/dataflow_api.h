@@ -1273,7 +1273,7 @@ FORCE_INLINE void noc_async_read_page(
     } else if constexpr (has_page_size_v<AddrGen>) {
         page_size = addrgen.page_size;
     } else {
-        page_size = (1 << addrgen.log_base_2_of_page_size);
+        page_size = (1U << addrgen.log_base_2_of_page_size);
     }
     if constexpr (enable_noc_tracing) {
         RECORD_NOC_EVENT_WITH_ID(NocEventType::READ, dst_local_l1_addr, id, addrgen, offset, page_size, -1, false, noc);
@@ -1449,7 +1449,7 @@ FORCE_INLINE void noc_async_write_page(
     } else if constexpr (has_page_size_v<AddrGen>) {
         page_size = addrgen.page_size;
     } else {
-        page_size = (1 << addrgen.log_base_2_of_page_size);
+        page_size = (1U << addrgen.log_base_2_of_page_size);
     }
     if constexpr (enable_noc_tracing) {
         RECORD_NOC_EVENT_WITH_ID(

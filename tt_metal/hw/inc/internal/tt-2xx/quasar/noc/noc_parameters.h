@@ -306,43 +306,43 @@
 
 // NOC CMD fields
 // CMD_LO
-#define NOC_CMD_AT (0x1 << 0)
-#define NOC_CMD_CPY (0x0 << 0)
-#define NOC_CMD_RD (0x0 << 1)
-#define NOC_CMD_WR (0x1 << 1)
-#define NOC_CMD_WR_BE (0x1 << 2)
-#define NOC_CMD_WR_INLINE (0x1 << 3)
-#define NOC_CMD_WR_INLINE_64 (0x1 << 4)
-#define NOC_CMD_RESP_MARKED (0x1 << 5)
-#define NOC_CMD_BRCST_PACKET (0x1 << 6)
-#define NOC_CMD_VC_LINKED (0x1 << 7)
-#define NOC_CMD_PATH_RESERVE (0x1 << 8)
-#define NOC_CMD_MEM_RD_DROP_ACK (0x1 << 9)
-#define NOC_CMD_DYNA_ROUTING_EN (0x1 << 10)
-#define NOC_CMD_L1_ACC_AT (0x1 << 11)
-#define NOC_CMD_FLUSH (0x1 << 12)
-#define NOC_CMD_SNOOP (0x1 << 13)
+#define NOC_CMD_AT (0x1U << 0)
+#define NOC_CMD_CPY (0x0U << 0)
+#define NOC_CMD_RD (0x0U << 1)
+#define NOC_CMD_WR (0x1U << 1)
+#define NOC_CMD_WR_BE (0x1U << 2)
+#define NOC_CMD_WR_INLINE (0x1U << 3)
+#define NOC_CMD_WR_INLINE_64 (0x1U << 4)
+#define NOC_CMD_RESP_MARKED (0x1U << 5)
+#define NOC_CMD_BRCST_PACKET (0x1U << 6)
+#define NOC_CMD_VC_LINKED (0x1U << 7)
+#define NOC_CMD_PATH_RESERVE (0x1U << 8)
+#define NOC_CMD_MEM_RD_DROP_ACK (0x1U << 9)
+#define NOC_CMD_DYNA_ROUTING_EN (0x1U << 10)
+#define NOC_CMD_L1_ACC_AT (0x1U << 11)
+#define NOC_CMD_FLUSH (0x1U << 12)
+#define NOC_CMD_SNOOP (0x1U << 13)
 #define NOC_CMD_STATIC_VC(vc) (((uint32_t)(vc)) << 14)
 #define NOC_RESP_STATIC_VC(vc) (((uint32_t)(vc)) << 20)
 #define NOC_CMD_PORT_REQ_MASK(m) (((uint32_t)(m)) << 26)
-#define NOC_CMD_VC_STATIC (0x1 << 15)  // TODO remove
+#define NOC_CMD_VC_STATIC (0x1U << 15)  // TODO remove
 
 // CMD_HI
 #define NOC_CMD_PKT_TAG_ID(id) (((uint32_t)(id)) << 0)
-#define NOC_CMD_FORCE_DIM_ROUTING (0x1 << 4)
+#define NOC_CMD_FORCE_DIM_ROUTING (0x1U << 4)
 
 // NOC Broadcast fields
 // BRCST_LO
 #define NOC_CMD_BRCST_XY(y) (((uint32_t)(y)) << 0)
-#define NOC_BRCST_SRC_INCLUDE (0x1 << 1)
+#define NOC_BRCST_SRC_INCLUDE (0x1U << 1)
 #define NOC_BRCST_CTRL_STATE(x) (((uint32_t)(x)) << 2)
-#define NOC_BRCST_ACTIVE_NODE (0x1 << 4)
+#define NOC_BRCST_ACTIVE_NODE (0x1U << 4)
 #define NOC_BRCST_CTRL_END_NODE(x) (((uint32_t)(x)) << 5)
-#define NOC_BRCST_QUAD_EXCL_ENABLE (0x1 << 13)
+#define NOC_BRCST_QUAD_EXCL_ENABLE (0x1U << 13)
 #define NOC_BRCST_QUAD_EXCL_COORD_X(x) (((uint32_t)(x)) << 14)
 #define NOC_BRCST_QUAD_EXCL_COORD_Y(y) (((uint32_t)(y)) << 22)
-#define NOC_BRCST_QUAD_EXCL_DIR_X (0x1 << 30)
-#define NOC_BRCST_QUAD_EXCL_DIR_Y (0x1 << 31)
+#define NOC_BRCST_QUAD_EXCL_DIR_X (0x1U << 30)
+#define NOC_BRCST_QUAD_EXCL_DIR_Y (0x1U << 31)
 
 // BRCST_HI
 #define NOC_BRCST_STRIDED_KEEP_X(x) (((uint32_t)(x)) << 0)
@@ -352,7 +352,7 @@
 
 //
 // NOC CTRL fields
-#define NOC_CTRL_SEND_REQ (0x1 << 0)
+#define NOC_CTRL_SEND_REQ (0x1U << 0)
 //
 #define NOC_CTRL_STATUS_READY 0x0
 // Atomic command codes
@@ -368,14 +368,14 @@
 #define NOC_AT_INS_ACC 0x9
 #define NOC_AT_INS_RISCV_AMO 0xA
 
-#define NOC_AT_IND_32(index) ((index) << 0)
-#define NOC_AT_IND_32_SRC(index) ((index) << 10)
-#define NOC_AT_WRAP(wrap) ((wrap) << 2)
+#define NOC_AT_IND_32(index) (((uint32_t)(index)) << 0)
+#define NOC_AT_IND_32_SRC(index) (((uint32_t)(index)) << 10)
+#define NOC_AT_WRAP(wrap) (((uint32_t)(wrap)) << 2)
 // #define NOC_AT_INCR(incr)         ((incr) << 6)
-#define NOC_AT_INS(ins) ((ins) << 12)
-#define NOC_AT_TILE_MAP_IND(ind) ((ind) << 2)
-#define NOC_AT_ACC_FORMAT(format) (((format) << 0) & 0x7)
-#define NOC_AT_ACC_SAT_DIS(dis) ((dis) << 3)
+#define NOC_AT_INS(ins) (((uint32_t)(ins)) << 12)
+#define NOC_AT_TILE_MAP_IND(ind) (((uint32_t)(ind)) << 2)
+#define NOC_AT_ACC_FORMAT(format) ((((uint32_t)(format)) << 0) & 0x7)
+#define NOC_AT_ACC_SAT_DIS(dis) (((uint32_t)(dis)) << 3)
 
 ///
 
