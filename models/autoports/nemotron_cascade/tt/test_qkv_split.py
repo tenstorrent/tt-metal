@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paired TP attention calls with identical history and different projection placement."""
 
+import argparse
 import statistics
 import time
 
@@ -14,12 +15,12 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def trial(mesh):
+def trial(mesh, sweep=False):
     model = load_layer(mesh, Weights(), 5, "*", 1)
     hidden = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"][5]
     x = upload(mesh, hidden[:32].reshape(32, 2688).float(), dtype=ttnn.float32)
     out = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
-    table = torch.randperm(1025, dtype=torch.int32)
+    table = torch.randperm(8192 if sweep else 1025, dtype=torch.int32)
     pages = torch.zeros(1, 8192, dtype=torch.int32)
     pages[0, : len(table)] = table
     info = torch.full((1, 32), -1, dtype=torch.int32)
@@ -43,6 +44,10 @@ def trial(mesh):
             run(mesh, 1, split=split, qkv_tiles=late, timing=clock, site=site, **kw)
 
     settings = [(s, k) for s in (0, 1, 60) for k in (0, 12, 24, 36)]
+    positions = [127, 4096, 32767, 32768, 65536, 131072]
+    if sweep:
+        positions.append(1048575)
+        settings = [(0, 0), *((s, 24) for s in (40, 44, 48, 50, 54, 56, 60, 64, 70, 80)), (60, 0), (60, 12)]
     traces = {}
     references = {}
     try:
@@ -57,7 +62,7 @@ def trial(mesh):
                 ttnn.end_trace_capture(mesh, trace, cq_id=0)
             traces[setting] = trace
             print("captured", setting, flush=True)
-        for pos in (127, 4096, 32767, 32768, 65536, 131072):
+        for pos in positions:
             info[0, 1] = pos
             ttnn.copy_host_to_device_tensor(host_tensor(mesh, info), meta)
             # Re-establish the identical baseline after writing the previous
@@ -95,6 +100,9 @@ def trial(mesh):
 
 
 if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--sweep", action="store_true")
+    args = p.parse_args()
     torch.set_num_threads(2)
     torch.manual_seed(47711)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -105,6 +113,6 @@ if __name__ == "__main__":
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        trial(device)
+        trial(device, args.sweep)
     finally:
         ttnn.close_mesh_device(device)

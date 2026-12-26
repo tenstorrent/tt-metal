@@ -93,6 +93,7 @@ class Prompt:
                     row_offsets=self.row_offsets,
                     local_relay=2 if self.length == 1024 else 0,
                     reader_gather=3 if self.length == 1024 else 0,
+                    ring_finish=3 if self.length in (128, 1024) else 0,
                     relay_packet=2 if self.length in (128, 1024) else 0,
                     metadata=tail_meta,
                     **{k: v for k, v in layer.items() if k != "routes"},

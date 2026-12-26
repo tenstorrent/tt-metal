@@ -125,7 +125,7 @@ def run(
     full_cache=False,
     routes=None,
     mamba_probe=None,
-    qkv_tiles=0,
+    qkv_tiles=None,
     packed_head_clients=0,
     handoff=0,
     handoff_last=False,
@@ -311,6 +311,12 @@ def run(
                 specs[cb] = (specs[cb][0], tensor.dtype)
     if full_columns and mode in ("ATTENTION", "LM_HEAD"):
         specs[3] = (84, ttnn.bfloat16)
+    if mode == "ATTENTION" and batch == 1 and full_columns and read_noc0 and split is None:
+        # QKV and paged K/V contend for the first 40 readers. Move
+        # the final 24 K tiles onto the opposite network as a group.
+        split = 60
+        if qkv_tiles is None:
+            qkv_tiles = 24
     if qkv_tiles:
         assert mode == "ATTENTION" and batch == 1 and full_columns and qkv_tiles in (12, 24, 36)
         # CB3 wraps after this column. All 32 output-projection tiles
