@@ -36,7 +36,8 @@ class Accept:
         rt[hub[0]][hub[1]] = [dec.rows, dec.pos.buffer_address(), sampler.tokens.buffer_address(), self.record.buffer_address(), *xy([D.HUBS[1]]),
                               dec.state.buffer_address(), sampler.positions.buffer_address(), MASK_TOKEN, *xy(sampler.owners)]  # fmt: skip
         k = ttnn.KernelDescriptor(kernel_source=str(KERNELS / "accept.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                                  core_ranges=D.crs([hub]), compile_time_args=[], runtime_args=rt, config=ttnn.WriterConfigDescriptor())  # fmt: skip
+                                  core_ranges=D.crs([hub]), compile_time_args=[dec.rows], runtime_args=rt, config=ttnn.WriterConfigDescriptor())  # fmt: skip
+        # rows as a compile-time argument: the kernel takes it from the runtime ones, but the program cache must tell the lanes apart
         self.program = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
         self.io = [sampler.tokens, self.record]
 
