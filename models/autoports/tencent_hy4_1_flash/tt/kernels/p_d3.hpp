@@ -4,11 +4,11 @@
 //     Per head: q = q_a W_q, qv = q[0:192] W_k; scores [qv | q rotated] [latent | k_rot]^T; exp(s / 16) times mask; sums over
 //     the latents and of the exponentials; values = sums W_v. The exponentials are not normalised, so chips' sums just add up.
 //  b (p_d3_o*): the owner of a head adds the 4 chips' parts: sum / (exp(sink) + exponentials) times the gate -> o_proj's input
-// A block: 16 latent tiles, 2 rotary, 1 mask, bf16. Blocks travel in halves of up to 4; a set's ring holds two halves. A chip that
+// A block: 16 latent tiles, 2 rotary, 1 mask, bf16. Blocks travel in halves of up to HALF (3 or 4); a set's ring holds two halves. A chip that
 // has no group for a row sends one block of zeros, so that all counts stay the same.
 #pragma once
 #include <cstdint>
-constexpr uint32_t R = PD_R, PER = PD_PER, SETS = 3, SENDERS = 4, HALF = 4, BT = 19;
+constexpr uint32_t R = PD_R, PER = PD_PER, SETS = 3, SENDERS = 4, HALF = PD_HALF, BT = 19;
 constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096, BLOCK = BT * T16, QPAGE = 32 * T16, KRPAGE = 2 * T32, WPAGE = 16 * T8, WP = 30, LISTPAGE = 1088, PTPAGE = 8192, GROUP = 4608;
 constexpr uint32_t PART = 9 * T16;  // 8 value tiles, 1 of row sums
 enum : uint32_t { CHUNK = 0x80, CHUNK2 = 0xC0, C_READY = 0x510, C_CR = 0x520 /* and 0x530 */, F_ROW = 0x540, F_HALF = 0x550, F_SRC = 0x560,

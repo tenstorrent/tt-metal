@@ -17,11 +17,21 @@ def l1_map(R, reach, pages=1):
     """reach: the largest end of a chunk these programs are for. Offsets from the stage's base -> (defines, end, scratch of the shuffle). `pages`: of the shuffle's table per core"""
     team, perq = shape(R)
     tiles = -(-(-(-reach // 16)) // 32)
-    d, at = dict(PD_R=R), 4096
-    for name, size in (("P_QN", 32 * T16), ("P_WQ", 2 * 8 * WPAGE), ("P_IQ", 64 * T16), ("P_ROPE", 2 * T32), ("P_ONES", 16 * T16), ("P_HW", T32), ("P_WT", 16 * T32), ("P_PT", 8192), ("P_KRAW", 4 * KEYPAGE), ("P_KEYS", KSLOTS * 4 * T8),
-                       ("P_SC", -(-tiles // team) * T32), ("P_SCIN", perq * tiles * 128), ("P_SORT", 4 * max(tiles * 32, 2048)), ("P_EX", 4 * perq * XS), ("P_LIST", perq * LISTPAGE), ("P_SHUF", pages * 16384 + 16 * 4096)):  # fmt: skip
-        d[name], at = at, at + (size + T32 - 1) // T32 * T32
-    return d, at
+    d = dict(PD_R=R)
+
+    def lay(at, regions):
+        for name, size in regions:
+            d[name], at = at, at + (size + T32 - 1) // T32 * T32
+        return at
+
+    # scores lie where the inputs of the queries were: scoring starts when all queries are made, on every core of the team. What
+    # the shuffle needs lies there as well: it starts when all chips have entered it
+    a = lay(4096, [("P_QN", 32 * T16), ("P_WQ", 2 * 8 * WPAGE), ("P_ROPE", 2 * T32)])
+    b = lay(4096, [("P_SC", -(-tiles // team) * T32), ("P_SCIN", perq * tiles * 128)])
+    c = lay(4096, [("P_SHUF", pages * 16384 + 16 * 4096)])
+    e = lay(max(a, b, c), [("P_IQ", 64 * T16), ("P_ONES", 16 * T16), ("P_HW", T32), ("P_WT", 16 * T32), ("P_PT", 8192), ("P_KRAW", 4 * KEYPAGE), ("P_KEYS", KSLOTS * 4 * T8)])
+    lay(max(a, b, c), [("P_LIST", perq * LISTPAGE)])  # second program
+    return d, lay(e, [("P_SORT", 4 * max(tiles * 32, 2048)), ("P_EX", 4 * perq * XS)])
 
 
 def weights(src, layer):

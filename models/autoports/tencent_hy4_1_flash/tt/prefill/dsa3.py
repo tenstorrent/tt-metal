@@ -6,7 +6,7 @@ from ..weights.wpack import pack
 from . import device as D, shuffle as S
 
 T8, T16, T32 = 1088, 2048, 4096
-SETS, HALF, BT, WP, WPAGE, PART, LISTPAGE = 3, 4, 19, 30, 16 * T8, 9 * T16, 1088
+SETS, BT, WP, WPAGE, PART, LISTPAGE = 3, 19, 30, 16 * T8, 9 * T16, 1088
 
 
 def head_core(s, h):
@@ -18,22 +18,21 @@ def head_core(s, h):
 
 def l1_map(R, reach, pages=1):
     """offsets from the stage's base -> (defines, end). reach: the largest end of a chunk"""
-    per, rows = -(-R // 11), -(-R // SETS)
+    per, rows, half = -(-R // 11), -(-R // SETS), 4 if R <= 4 else 3
     groups = -(-reach // 16) + 2
-    d = dict(PD_R=R, PD_PER=per, S_GROUPS=groups)
+    d = dict(PD_R=R, PD_PER=per, PD_HALF=half, S_GROUPS=groups)
 
     def lay(at, regions):
         for name, size in regions:
             d[name], at = at, at + (size + T32 - 1) // T32 * T32
         return at
 
-    ring = lay(4096, [("P_RING", 2 * HALF * BT * T16)])
-    a = lay(ring, [("P_W", WP * WPAGE), ("P_QN", 32 * T16), ("P_ROPE", 2 * T32), ("P_ONES", T16), ("P_Q", 6 * T16), ("P_QV", 18 * T16), ("P_E", HALF * T16), ("P_N", 17 * T32)])
+    ring = lay(4096, [("P_RING", 2 * half * BT * T16)])
+    a = lay(ring, [("P_W", WP * WPAGE), ("P_QN", 32 * T16), ("P_ROPE", 2 * T32), ("P_ONES", T16), ("P_Q", 6 * T16), ("P_QV", 18 * T16), ("P_E", half * T16), ("P_N", 17 * T32)])
     s = lay(ring, [("S_PT", 8192), ("S_MASK", groups * 4), ("S_LISTS", 32 * LISTPAGE), ("S_ZERO", 128)])
-    b = lay(max(a, s), [("P_PART", rows * PART), ("P_SUM", per * 4 * PART), ("P_SHUF", pages * 16384 + 16 * 4096)])
-    end = lay(4096, [("P_GATE", 16 * T16), ("P_REC", T32), ("P_TMP", T32)])  # second program: where the first one's ring was
-    assert end <= d["P_PART"]
-    return d, b
+    # the shuffle starts when all chips have entered it: what it needs and what arrives lies over the first program's buffers
+    c = lay(4096, [("P_GATE", 16 * T16), ("P_REC", T32), ("P_TMP", T32), ("P_SHUF", pages * 16384 + 16 * 4096), ("P_SUM", per * 4 * PART)])
+    return d, lay(max(a, s, c), [("P_PART", rows * PART)])
 
 
 def weights(src, layer):
