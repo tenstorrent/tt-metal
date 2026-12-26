@@ -207,7 +207,7 @@ if __name__ == "__main__":
     mode.add_argument("--direct", action="store_false", dest="multicast")
     parser.add_argument("--striped", action="store_true")
     parser.add_argument("--unicast", action="store_true")
-    parser.add_argument("--read-noc0", action="store_true")
+    parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
     parser.add_argument("--sweep", action="store_true")

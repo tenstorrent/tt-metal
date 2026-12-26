@@ -94,10 +94,12 @@ def _ring(collective, kernels, cbs, groups):
 
 def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast, read_noc0):
     post = collective is not None
-    # Staggered NoC0 unicast wins with 84 activation producers. With
-    # only 32, stripe the gather over disjoint rows of the 10x10 grid.
+    # NoC1 relays adjacent slices while NoC0 reads projection weights.
+    # The 81-column mixer benefits from a multicast down each column.
     if multicast is None and weight is not None:
-        multicast = "striped" if post else "unicast"
+        multicast = "relay" if width == 81 else "relay_unicast"
+    if read_noc0 is None:
+        read_noc0 = weight is not None
     rows = output.shape[-2]
     if rows <= 0 or rows % 128:
         raise ValueError("Expected full 128-row groups")
@@ -202,7 +204,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
     return output
 
 
-def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=None, read_noc0=False):
+def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=None, read_noc0=None):
     """Normalize and multiply groups of 128 token rows by one input projection."""
     return _run(
         mesh,
@@ -232,7 +234,7 @@ def post(
     *,
     timing=None,
     multicast=None,
-    read_noc0=False,
+    read_noc0=None,
 ):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
     return _run(
