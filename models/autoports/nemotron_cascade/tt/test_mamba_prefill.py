@@ -268,6 +268,7 @@ def main():
     p.add_argument("--compare-compact", action="store_true")
     p.add_argument("--compare-split", action="store_true")
     p.add_argument("--compare-pipeline", action="store_true")
+    p.add_argument("--compare-recommended", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -300,15 +301,18 @@ def main():
                     )
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
-                if args.compare_pipeline:
-                    for lookahead, wide_carry, gather in (
+                if args.compare_pipeline or args.compare_recommended:
+                    schedules = (
                         (False, True, False),
                         (True, False, False),
                         (True, True, False),
                         (False, False, True),
                         (True, False, True),
                         (True, True, True),
-                    ):
+                    )
+                    if not args.compare_pipeline:
+                        schedules = ((96 < n <= 128, False, True),)
+                    for lookahead, wide_carry, gather in schedules:
                         print(f"SSD split workers {lookahead=} {wide_carry=} {gather=}", flush=True)
                         other = exercise(
                             dev,
