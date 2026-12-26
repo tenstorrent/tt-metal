@@ -32,6 +32,11 @@ refused. Options: `--upstream`, `--model` (default: first of `/v1/models`), `--c
 the LAN). It logs everything, sets temperature, top_p and the output cap on every request, and removes anything that
 would turn thinking off (counted as `pin_violations`).
 
+Each record also has the token ids as served (the proxy asks for `return_token_ids` and takes them out of what the
+harness gets): `reply.token_ids` (generated, choice 0) and `prompt_ids` = `{"base": uid | null, "shared": n, "new": [...]}`,
+meaning the prompt is the first `n` ids of record `base`'s prompt followed by its `reply.token_ids`, then `new`.
+`proxy.prompt_ids(log)` returns `{uid: whole prompt ids}`.
+
 ## Setups
 
 | | GPQA Diamond | MMLU-Pro | SWE-bench Pro V1 | Terminal-Bench 2.1 |
