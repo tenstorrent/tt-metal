@@ -1,6 +1,6 @@
 # Device jobs
 
-271 completed wrappers, 37 nonzero exits, 3 reset notices, 13.2276 h inside the job command.
+293 completed wrappers, 37 nonzero exits, 3 reset notices, 14.6965 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -281,4 +281,26 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-141753 | db4ecd5fea7 | evals.serve_eval | 0.61626 | 1 | — |
 | 20261226-145452 | 0ddb50ce072 | tt.sampler | 0.01612 | 0 | — |
 | 20261226-145550 | db4ecd5fea7 | tt.context_sweep | 0.64622 | 0 | — |
-| 20261226-153437 | 65950df9335 | shell wrapper | — | — | — |
+| 20261226-153437 | 65950df9335 | shell wrapper | 0.05695 | 0 | — |
+| 20261226-153802 | 65950df9335 | tt.test_buckets | 0.04278 | 0 | — |
+| 20261226-154037 | 65950df9335 | serving.validate | 0.29588 | 0 | — |
+| 20261226-155822 | 65950df9335 | evals.serve_eval | 0.27256 | 0 | — |
+| 20261226-161444 | 8f3b252b6ac | tt.test_prompt_projection | 0.02695 | 0 | — |
+| 20261226-161621 | f28ef7c8bd1 | tt.test_attention_exponential | 0.00972 | 0 | — |
+| 20261226-161656 | 166391ec561 | tt.test_long_group | 0.00945 | 0 | — |
+| 20261226-161730 | 09f75e38f89 | tt.test_shared_tail, tt.test_long_group | 0.01445 | 0 | — |
+| 20261226-161823 | d8af9ab2355 | tt.context_sweep | 0.03501 | 0 | — |
+| 20261226-162029 | 82f641adc7e | tt.collective | 0.00361 | 0 | — |
+| 20261226-162042 | dc8a1160b03 | shell wrapper | 0.05945 | 0 | — |
+| 20261226-162417 | 65950df9335 | serving.validate | 0.11863 | 0 | — |
+| 20261226-163124 | 65950df9335 | serving.validate | 0.11836 | 0 | — |
+| 20261226-163830 | 83d7cc81585 | tt.sampler | 0.03639 | 0 | — |
+| 20261226-164041 | b3b280dd4f4 | tt.test_pair_read | 0.01806 | 0 | — |
+| 20261226-164147 | ab1dfa2d42f | tt.test_packed | 0.03501 | 0 | — |
+| 20261226-164353 | 85c7df926ca | tt.test_shared_tail, tt.test_long_group | 0.01389 | 0 | — |
+| 20261226-164443 | 4ba23e660ea | tt.test_shared_tail | 0.00639 | 0 | — |
+| 20261226-164507 | 637bf7b8f26 | tt.test_prompt_projection | 0.00528 | 0 | — |
+| 20261226-164526 | 65950df9335 | tt.context_sweep | 0.06557 | 0 | — |
+| 20261226-164922 | db4ecd5fea7 | evals.serve_eval | 0.21533 | 0 | — |
+| 20261226-170218 | 2942d830be5 | tt.test_long_group | 0.00917 | 0 | — |
+| 20261226-170251 | 845e86d6bb7 | tt.test_attention_prefill, tt.profile_attention_prefill, tt.test_attention_poly, tt.test_attention_exponential | — | — | — |

@@ -1,4 +1,4 @@
-Current item — QKV read overlap at B1 | 2026-12-26T16:50:49Z | Next — compare joint T1024 transports and served traffic | B1 32768 DRAM 65.56%
+Current item — joint T1024 transports and served traffic | 2026-12-26T17:03:25Z | Next — integrate paired placement, sampler and TP trials | B1 32768 DRAM 65.56%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 15:58:52 UTC
+### Accounting through 2026-12-26 17:03:25 UTC
 
-$757.9436 API-equivalent · 1,464,414,555 tokens
+$798.9655 API-equivalent · 1,543,120,378 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -210,8 +210,19 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | send the first output rows during projection at T128 | 2254240 | 2243020 | 0 | 2890 | 2257130 | 1.1026 | 0.0554 |
 | separate prompt device completion and logits transfer | 5775641 | 5760623 | 0 | 5160 | 5780801 | 2.6308 | 0.1817 |
 | integrated fp32, layer and bucket replay on 65950df9335 | 2590856 | 2583383 | 0 | 2529 | 2593385 | 1.1943 | 0.0969 |
-| HTTP point, session reuse, mixed admission, API and staggered replay on 65950df9335 | 11225520 | 11187185 | 0 | 12249 | 11237769 | 5.2715 | 0.2978 |
-| Total (elapsed) | 1461993958 | 1452015602 | 0 | 2420597 | 1464414555 | 757.9436 | 14.3157 |
+| HTTP point, session reuse, mixed admission, API and staggered replay on 65950df9335 | 11225520 | 11187185 | 0 | 12249 | 11237769 | 5.2715 | 0.2979 |
+| GPQA-10 and short SWE-bench Pro on 65950df9335 | 16707945 | 16669187 | 0 | 14021 | 16721966 | 7.5386 | 0.3024 |
+| measure expert transfers and prompt packing | 4890916 | 4880658 | 0 | 3003 | 4893919 | 2.1544 | 0.0314 |
+| verify expert counters and test joint relay and reader placement | 4192960 | 4126390 | 0 | 5032 | 4197992 | 2.3844 | 0.0341 |
+| check precision changes after the last attention against the fp32 bounds | 11587899 | 11531452 | 0 | 17344 | 11605243 | 5.7579 | 0.0753 |
+| overlap BFP8 expert reads while validating HTTP replay | 10171387 | 10064450 | 0 | 14857 | 10186244 | 5.4756 | 0.1294 |
+| reconstruct served sweep floors and per-user rates | 2784898 | 2736927 | 0 | 9491 | 2794389 | 1.8582 | 0.0559 |
+| recurrent placement and prompt transfer results | 8641726 | 8561672 | 0 | 14579 | 8656305 | 4.6483 | 0.1370 |
+| overlap expert ring completion with local compute | 735175 | 727572 | 0 | 2416 | 737591 | 0.4485 | 0.0214 |
+| 128-token expert grouping by distinct rows | 3364569 | 3336634 | 0 | 9489 | 3374058 | 1.9377 | 0.0345 |
+| verify physical floors on 65950df9335 | 3916867 | 3855358 | 0 | 3885 | 3920752 | 2.1896 | 0.0442 |
+| QKV read overlap at B1 | 11588628 | 11477597 | 0 | 28736 | 11617364 | 6.6287 | 0.2100 |
+| Total (elapsed) | 1540576928 | 1529983499 | 0 | 2543450 | 1543120378 | 798.9655 | 15.3914 |
 
 <!-- cost end -->
 
@@ -1331,3 +1342,7 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * [Full development sweep at 65950df9335](measurements/65950df9335.md), 236.042 s. Measured with real prefixes through 131072. B1/16 5.0632/23.4368 ms at 32768 vs 5.4114/23.8351 earlier. The 23 expert programs at B1 fell 2623.46→2306.39 µs. At the same batch and length, attention costs 908.42 µs vs a 341.82 µs floor. T131072 improved 26.108→24.817 s, 10.82% FPU utilization. The default temperature and top-p sampling settings did not change.
 * QKV placement estimate .35 h. With 4096 cached at B1, norm, gather and QKV take 93.72 + 130.30 µs, rising to 113.43 + 229.50 at 32768. Compulsory input read time across six layers is 80.64 µs. Up to 56 workers without a QKV column start pulling KV immediately, contending with just 40 workers reading QKV. Shard the 84 K tiles like the Mamba projection, and vary the fraction of workers per network. Expect to recover a third of the 118.91 µs context-dependent increase, ~40 µs at 32768, and 15 µs at short contexts. Check the same TP outputs at six lengths through 131072. Preserve page coverage, append ordering and the attention reduction tree.
+
+* 7fd98f9d714 queued the 12 paired QKV schedules on contexts 127, 4096, 32767, 32768, 65536, 131072 with identical random physical pages. The shared input weight macro is now DUAL_INPUT_K and disabled for attention outside the study.
+* 20261226-164922-db4ecd5fea7 with f501db147e7. The missing short GPQA now completed. Validated independently by gates.validate_suite. 9/10 (95% Wilson 59.58–98.21%), 207089 generated tokens from 1959 prompt tokens, 591.819 s (775.192 with startup). 86.047 t/s/user, 350.399 active total, 349.920 wall throughput, .490941 s TTFT. 0/56259 host steps, zero preemptions. No effect on selection.
+* 2942d830be5, 33.007 s. Exact results on every chip and after repeated trace across five layers, two routing distributions and three schedules vs eight individual calls. Median per layer averaged across E1, E8, E22, E43 and E51 scaled to 23 layers, ms for varied / identical rows. Original 76.171/45.078, prepare next input wave on reader 74.269/45.474, also packet state reuse and unroll three 73.999/45.123. Gain 2.172 ms on varied rows vs 2.22 expected. Regresses .045 ms for all identical rows. Use both together at T1024 and packet setting 2 on T128 pending the complete replay. Leave 256 and 512 alone until measured.
