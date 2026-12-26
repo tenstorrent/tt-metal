@@ -9,7 +9,7 @@ text "same": one token over and over: all tokens want the same few experts and t
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with. "random": the same with random tokens.
 
 served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
-once: an own_* text is read once instead of four times, so without the check of repeats and without the forced run. The KL of every scored position of an own_* text is
+once: an own_* text is read once instead of four times, so without the check of repeats and without the forced run; with twice also a second time, for the repeat. The KL of every scored position of an own_* text is
 kept in work/own, with P_TAG in the name, for tests/p_pair.py.
 noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
 
@@ -42,7 +42,17 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 SIZE = 0x15A400  # what the 2048-token chain needs
 
 
+def check_golden(text):
+    """before anything is loaded: is the reference whole?"""
+    g = Golden(text)  # opens tokens, roles and masks
+    at, x = g.logit_positions(), g.logits()
+    assert x.shape == (len(at), 120832), f"{text}: logits {x.shape} for {len(at)} positions"
+    assert np.isfinite(x[[0, len(at) // 2, -1]]).all() and x[-1].any(), f"{text}: logits are not finished"
+
+
 def main(cases, sizes):
+    for text in {c[0] for c in cases} - {"rep", "random", "same"}:
+        check_golden(text)
     ck, tab, bad = Checkpoint(), E.Tables(), []
     n = next((int(x[7:]) for x in sys.argv if x.startswith("stress=")), 0)
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
@@ -293,7 +303,8 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
             ttnn.synchronize_device(m)
             print(f"forced decode: {i + 1} of {n - 1} tokens", flush=True)
     b = tail() if forced else None
-    for _ in range(0 if once else 3):
+    again = 3 if not once else 1 if "twice" in sys.argv else 0
+    for _ in range(again):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
@@ -315,7 +326,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
     u.force(ids[n - 1 : n + 2], n - 1)
     tok = u.token(u.step())
     first = (time.perf_counter() - t0) * 1e3
-    print(f"RES SUMMARY {text} prompt {n}{f', a chunk starts at {edge}' if edge else ''}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}; logits {zlib.crc32(np.ascontiguousarray(a).tobytes()):08x}", flush=True)
+    print(f"RES SUMMARY {text} prompt {n}{f', a chunk starts at {edge}' if edge else ''}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); {'read once, repeats not looked at' if not again else f"read {again + 1} times, repeats {'differ' if bad else 'equal'}"}; logits {zlib.crc32(np.ascontiguousarray(a).tobytes()):08x}", flush=True)
     if not forced:
         return bad + ["not finite"] * (not np.isfinite(a).all())  # the distance to the golden is only shown: no forced run to judge it by
     vf, vg, fg = kl.values() if ref is not None else (*kl.values(), 0.0, 0.0)
