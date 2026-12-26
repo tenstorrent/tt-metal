@@ -39,8 +39,8 @@ def compare(m, seed, root):
     original = prompt_module.run
     modes = ["control", "rank", "separate", "staged"]
     traces = []
-    for mode in modes:
 
+    def schedule(mode):
         def step(*args, **kwargs):
             if kwargs.get("prompt_groups"):
                 independent = mode in ("separate", "staged")
@@ -58,9 +58,16 @@ def compare(m, seed, root):
                 )
             return original(*args, **kwargs)
 
-        with patch.object(prompt_module, "run", step):
+        return patch.object(prompt_module, "run", step)
+
+    # Compile every GenericOp before taking the first trace so all
+    # persistent program-cache allocations precede all captures.
+    for mode in modes:
+        with schedule(mode):
             page.forward(True)
             ttnn.synchronize_device(mesh)
+    for mode in modes:
+        with schedule(mode):
             trace = ttnn.begin_trace_capture(mesh, cq_id=0)
             try:
                 page.forward(True)
