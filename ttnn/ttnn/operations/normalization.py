@@ -388,7 +388,6 @@ def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_gr
     Returns: CoreGrid
     """
     assert num_channels % num_groups == 0
-    assert num_channels % ttnn.TILE_SIZE == 0
     compute_grid = device.compute_with_storage_grid_size()
     return _find_expected_dram_grid(compute_grid.x, compute_grid.y, num_channels, num_groups, input_nhw, num_batches)
 
