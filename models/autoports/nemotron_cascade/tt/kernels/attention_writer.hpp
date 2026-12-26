@@ -97,7 +97,7 @@ inline void mixer(uint32_t core) {
     noc_async_read_barrier();
     // Fence the local flag resets and destination clears before any remote
     // notifications. Each child publishes only once and then keeps its
-    // state live in L1 through the closing multicast barrier.
+    // state live in L1 through the closing barrier.
     barrier(core);
     stamp(10);
     if (lane < n) {
@@ -121,12 +121,37 @@ inline void mixer(uint32_t core) {
             stamp(25);
         }
     }
-    // Each root packs eight contiguous query heads. Pull its rows from
-    // the 84 consumers in parallel instead of serializing many tiny
-    // loopback multicasts. Rotate roots to distribute read traffic.
+    // Wait until all reader page-table accesses and reductions are done.
+    // A solo request would serialize every consumer at one hot root. Send
+    // eight 256-byte strips to the retired CB30 and transpose locally.
     barrier(core);
     stamp(26);
-    if (core < 84) {
+    if constexpr (BATCH_SIZE == 1) {
+        const auto packed = get_write_ptr(30);
+        if (core == 0) {
+            const auto src = get_read_ptr(28);
+            for (uint32_t t = 0; t < 4; ++t) {
+                for (uint32_t half = 0; half < 2; ++half) {
+                    exchange(core, src + t * 2048 + half * 512, packed + (t * 2 + half) * 256, 256);
+                }
+            }
+        }
+        barrier(core);
+        if (core < 84) {
+            for (uint32_t h = 0; h < 8; ++h) {
+                for (uint32_t t = 0; t < 4; ++t) {
+                    for (uint32_t half = 0; half < 2; ++half) {
+                        noc_async_read(
+                            get_noc_addr(packed + (t * 2 + half) * 256 + h * 32),
+                            dst + (h * 4 + t) * 2048 + half * 512,
+                            32);
+                    }
+                }
+            }
+            noc_async_read_barrier();
+        }
+    } else if (core < 84) {
+        // Rotate independent roots to distribute the read traffic.
         const auto src = get_read_ptr(28);
         for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
             const uint32_t target = (i + core) % BATCH_SIZE;
