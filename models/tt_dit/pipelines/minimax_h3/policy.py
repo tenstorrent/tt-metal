@@ -762,17 +762,21 @@ def refine_sound_listed(env: Mapping[str, str], weights: str | None, recipe: tup
 #: `MINIMAX_H3_FAST_SOUND` picks the sound of a job with a low-res first stage, a refine pass and the Euler sampler.
 #: Unset, today's: the first stage's, or the refine pass's as `REFINE_SOUND_ENV` says. `last`: the refine pass's.
 #: `grid4`: the sound steps once down the model's own grid over the forwards of both passes (3 + 1: 1.00, 0.90, 0.75,
-#: 0.50 at shift 3), so the refine pass takes it as the first stage left it, not clean and under no fresh noise. The
-#: picture's schedule and noise are the same for all three. A job of any other kind keeps its sound; one with a
+#: 0.50 at shift 3), so the refine pass takes it as the first stage left it, not clean and under no fresh noise.
+#: `even4`: the same in even steps (1.00, 0.75, 0.50, 0.25), whose small last step leaves less noise in a voice. The
+#: picture's schedule and noise are the same for all four. A job of any other kind keeps its sound; one with a
 #: reference soundtrack has the refine pass's already, so `last` changes nothing there.
 FAST_SOUND_ENV = "MINIMAX_H3_FAST_SOUND"
+FAST_SOUNDS = ("last", "grid4", "even4")
 
 
 def fast_sound(env: Mapping[str, str]) -> str | None:
-    """The sound `MINIMAX_H3_FAST_SOUND` asks for, `last` or `grid4`; None when unset."""
+    """The sound `MINIMAX_H3_FAST_SOUND` asks for, one of `FAST_SOUNDS`; None when unset."""
     asked = env.get(FAST_SOUND_ENV)
-    if asked not in (None, "last", "grid4"):
-        raise ValueError(f"{FAST_SOUND_ENV} is 'last' or 'grid4', or unset for today's sound, got {asked!r}")
+    if asked not in (None, *FAST_SOUNDS):
+        raise ValueError(
+            f"{FAST_SOUND_ENV} is one of {', '.join(FAST_SOUNDS)}, or unset for today's sound, got {asked!r}"
+        )
     if asked and not refine_sound(env):
         raise ValueError(f"{FAST_SOUND_ENV}={asked} takes the refine pass's sound: unset {REFINE_SOUND_ENV}=off")
     return asked

@@ -1393,16 +1393,17 @@ def test_fast_sound_changes_the_sound_of_a_lightx2v_fast_request_and_not_its_pic
     assert [seen.sound_levels for seen in split.passes] == [grid4.passes[i].sound_levels for i in (first_pass, refine)]
 
 
-def test_grid4_steps_the_sound_of_a_request_with_a_voice_and_leaves_the_voice_clean(monkeypatch):
+@pytest.mark.parametrize(("sound", "levels"), [("grid4", [1.0, 0.9, 0.75, 0.5]), ("even4", [1.0, 0.75, 0.5, 0.25])])
+def test_the_sound_of_a_request_with_a_voice_steps_down_once_and_the_voice_stays_clean(monkeypatch, sound, levels):
     references = [*_pictures("first", "last"), MiniMaxH3Reference(audio=VOICE)]
-    today, grid4 = _fast_sound_requests(monkeypatch, (None, "grid4"), _asks(3, 1, "euler"), references=references)
-    assert _same_passes(grid4, today, "video", "picture_levels")
-    first_pass, refine = grid4.passes[0], grid4.passes[-1]
-    assert first_pass.sound_levels == pytest.approx([1.0, 0.9, 0.75, 0.5])
-    assert refine.sound_levels == pytest.approx([0.5, 0.0])
+    today, asked = _fast_sound_requests(monkeypatch, (None, sound), _asks(3, 1, "euler"), references=references)
+    assert _same_passes(asked, today, "video", "picture_levels")
+    first_pass, refine = asked.passes[0], asked.passes[-1]
+    assert first_pass.sound_levels == pytest.approx(levels)
+    assert refine.sound_levels == pytest.approx([levels[-1], 0.0])
     assert torch.equal(refine.audio[: len(VOICE_ROWS)], VOICE_ROWS)
     assert torch.equal(refine.audio, first_pass.left)  # as it was left: no fresh noise
-    assert grid4.sound is refine.left and grid4.log == ["MINIMAX_H3_FAST_SOUND=grid4"]
+    assert asked.sound is refine.left and asked.log == [f"MINIMAX_H3_FAST_SOUND={sound}"]
 
 
 @pytest.mark.parametrize(
@@ -1440,10 +1441,17 @@ def test_fast_sound_changes_nothing_on_any_other_request_and_says_so(
 @pytest.mark.parametrize(
     ("env", "message"),
     [
-        ({FAST_SOUND_ENV: "on"}, "MINIMAX_H3_FAST_SOUND is 'last' or 'grid4', or unset for today's sound, got 'on'"),
-        ({FAST_SOUND_ENV: ""}, "MINIMAX_H3_FAST_SOUND is 'last' or 'grid4', or unset for today's sound, got ''"),
+        (
+            {FAST_SOUND_ENV: "on"},
+            "MINIMAX_H3_FAST_SOUND is one of last, grid4, even4, or unset for today's sound, got 'on'",
+        ),
+        (
+            {FAST_SOUND_ENV: ""},
+            "MINIMAX_H3_FAST_SOUND is one of last, grid4, even4, or unset for today's sound, got ''",
+        ),
         ({FAST_SOUND_ENV: "last", REFINE_SOUND_ENV: "off"}, "unset MINIMAX_H3_REFINE_SOUND=off"),
         ({FAST_SOUND_ENV: "grid4", SAMPLER_ENV: "lcm"}, "MINIMAX_H3_FAST_SOUND=grid4 has no form for the LCM sampler"),
+        ({FAST_SOUND_ENV: "even4", SAMPLER_ENV: "lcm"}, "MINIMAX_H3_FAST_SOUND=even4 has no form for the LCM sampler"),
     ],
 )
 def test_a_request_with_a_bad_fast_sound_is_refused_before_any_device_work(monkeypatch, expect_error, env, message):
