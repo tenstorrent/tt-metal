@@ -1,87 +1,156 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Exact packing-thread exponential and replay experiments on centered QK."""
+"""Compare every output bit of a fused prefill against a compatible ancestor."""
 
 import argparse
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 
-def specialized_llk(nonpositive):
-    # Derive the test kernel directly from the pinned Blackhole
-    # implementation. The model never modifies or replaces a platform file.
+def comparison_kernels(original, revision):
+    """Compare only the attention mixer with an earlier compatible snapshot."""
     root = Path(os.environ["TT_METAL_HOME"])
-    source = (root / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h").read_text()
-    a = source.index("    _sfpu_exp_fp32_load_imm32_", source.index("inline void _sfpu_exp_fp32_accurate_tti_("))
-    init = source[a : source.index("    // Instructions", a)]
-    body = source[source.index("        // LREG1 = a;", a) : source.index("    // The first vector", a)]
-    body = body[: body.index("        if constexpr")] + body[body.index("        TTI_SFPMUL(") :]
-    body = body.replace("    };\n    auto tail = [] {\n", "")
-    if nonpositive:
-        # For finite input a<=0, i=round(a/ln2) <=0. When i is
-        # strictly negative, e<=255+i<255. At i==0 the polynomial
-        # is bounded on [-ln2/2,0] so e<255 too. Retain underflow.
-        body = body[: body.index("        TTI_SFPMULI(")] + body[body.index("        TTI_SFPEXEXP(") :]
-        body = body[: body.index("        TTI_SFPIADD(\n")] + body[body.index("        TTI_SFPMOV(") :]
-    count = 22 if nonpositive else 24
-    assert body.count("TTI_") == count and body.count("};") == 1
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"], cwd=root, text=True
+    ).strip()
+    subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=root, check=True)
+    directory = Path.cwd() / "sdpa-baseline"
+    shutil.copytree(original, directory)
+    names = ["attention_prefill_compute.cpp", "attention_prefill_fused.hpp", "attention_prefill_overlap.hpp"]
+    for name in names:
+        source = f"{commit}:models/autoports/nemotron_cascade/tt/kernels/{name}"
+        (directory / name).write_bytes(subprocess.check_output(["git", "show", source], cwd=root))
+    print("Baseline mixer", commit, flush=True)
+    return directory
+
+
+OPTIONS = ("direct", "sum", "late", "group", "add", "delta", "early")
+
+
+def inline_delta(target, data):
+    # The completed-page peak lives in LREG0 and LREG4. While the prior
+    # maximum is still resident, overwrite the previous state with
+    # (old - max) * scale using two separate FP32 operations.
+    path = target / "attention_max.hpp"
+    header = path.read_text()
+    before = header.index("            horizontal_reduce_swap();", header.index("// Earlier complete pages"))
+    after = header.index("        }", before)
+    path.write_text(
+        header[:before]
+        + """
+            TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG2, 0);
+            TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG3, 0);
+            horizontal_reduce_swap();
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG2, p_sfpu::LREG2, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LCONST_neg1, p_sfpu::LREG3, p_sfpu::LREG3, 0);
+            TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+            TT_SFPSTORE(p_sfpu::LREG2, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW);
+            TT_SFPSTORE(p_sfpu::LREG3, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW + 4);
+"""
+        + header[after:]
+    )
+    before = data.index("        if (!initial) {", data.index("        ckernel::cascade_page_max"))
+    after = data.index("        tile_regs_commit();", before)
+    return data[:before] + data[after:]
+
+
+def early_product(data):
+    # Launch output head zero while PACK exponentiates the last head.
+    data = data.replace(
+        "namespace cascade_prefill {",
+        """namespace cascade_prefill {
+constexpr bool early_pv = heads == 4 || heads == 2;
+constexpr uint32_t score_batch = (early_pv ? 2 : 4) * heads;""",
+    )
+    data = data.replace("cb_reserve_back(scores, heads * 4);", "cb_reserve_back(scores, score_batch);")
+    data = data.replace("cb_push_back(scores, heads * 4);", "cb_push_back(scores, score_batch);")
+    data = data.replace("if (h + 1 < heads)", "if (early_pv || h + 1 < heads)")
+    a = data.index("            reconfig_data_format(k, q);")
+    b = data.index("            tile_regs_commit();", a)
+    data = (
+        data[:a]
+        + """
+            if (h + 1 < heads) {
+                reconfig_data_format(k, q);
+                matmul_block_init<true>(q, k, true, 4, 1, 4);
+                matmul_block_k<true>(q, k, (h + 1) * 4, 0, peak, true, 4, 1, 4, 4, 4);
+            } else {
+                constexpr uint32_t values = 6;
+                cb_wait_front(values, 16);
+                cb_wait_front(scores, score_batch);
+                reconfig_data_format(values, scores);
+                matmul_block_init<true>(scores, values, false, 4, 1, 4);
+                matmul_block_k<true>(scores, values, 0, 0, 0, false, 4, 1, 4, 4, 4);
+            }
+"""
+        + data[b:]
+    )
+    a = data.index("        pack_tile<true>(curr, next + 1, h);")
     return (
-        "#ifdef TRISC_PACK\nnamespace ckernel::sfpu {\n"
-        + "inline void pack_exp_four() {\n"
-        + init
-        + "    auto vector = [] {\n"
-        + body
-        + f"    load_replay_buf<Exec>(0, {count}, vector);\n"
-        + "    for (uint32_t i = 1; i < 128; ++i) {\n"
-        + f"        TTI_REPLAY(0, {count}, 0, 0);\n"
-        + "    }\n}\n}\n#endif\n"
+        data[:a]
+        + """
+        if (early_pv && h + 1 == heads / 2) {
+            cb_push_back(scores, score_batch);
+            cb_reserve_back(scores, score_batch);
+        }
+"""
+        + data[a:]
     )
 
 
-def variant(original, target, kind):
-    shutil.copytree(original, target)
-    path = target / "attention_prefill_overlap.hpp"
-    data = path.read_text()
-    if kind.startswith("rowmax"):
-        a = data.index("        binary_max_tile_init();")
-        b = data.index("        if (!initial) {", data.index("        ckernel::cascade_center_scale", a))
-        data = (
-            '#include "attention_max.hpp"\n'
-            + data[:a]
-            + """
-        if (!initial) {
-            reconfig_data_format_srca(state);
-            copy_init(state);
-            copy_tile(state, h, prev);
-        }
-        binary_max_tile_init();
-        ckernel::cascade_page_max<scale>(curr, peak, initial);
-"""
-            + data[b:]
-        )
-        if kind == "rowmax":
-            path.write_text(data)
-            return target
-        kind = kind.split("_")[1]
-    start = data.index("        for (uint32_t", data.index("        exp_packthread_tile_init<"))
-    end = data.index("        PACK(TTI_STALLWAIT", start)
-    if kind == "fourtile":
-        data = (
-            data[:start]
-            + "        exp_packthread_tile<false, false, InputClamping::ClampToNegative, 128, true>(curr, VectorMode::None);\n"
-            + data[end:]
-        )
-    else:
-        assert kind in ("replay", "centered")
-        data = (
-            specialized_llk(kind == "centered")
-            + data[:start]
-            + "        PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, pack_exp_four, curr, VectorMode::None)));\n"
-            + data[end:]
-        )
-    path.write_text(data)
-    return target
+def direct_pack(original, mode):
+    """Time exact accumulation into a fixed numerator bank when scale == 1 on every row."""
+    directory = Path.cwd() / f"sdpa-direct-{mode}"
+    shutil.copytree(original, directory)
+    p = directory / "attention_prefill_compute.cpp"
+    body = p.read_text()
+    assert body.count("output_page<scores, v, f>(state, next, initial);") == 1
+    body = body.replace(
+        "        cb_wait_front(q, heads * 4);",
+        """
+        // The writer derives the state bank from total page parity.
+        // Accumulate all full pages into the numerator bank needed by
+        // the last of those pages. A masked tail alternates as usual.
+        const uint32_t full = (first + 1) / 128;
+        const uint32_t num = (((full + n - 1 - lane) / n) % 2) ? 15 : 12;
+        cb_wait_front(q, heads * 4);
+""",
+    ).replace(
+        "output_page<scores, v, f>(state, next, initial);", "output_page<scores, v, f>(state, next, initial, num);"
+    )
+    p.write_text(body)
+    p = directory / "attention_prefill_fused.hpp"
+    body = p.read_text()
+    a = body.index("// Keep the P @ V product")
+    b = body.index("}  // namespace cascade_prefill", a)
+    flags = dict(
+        direct_sum=mode != "direct",
+        delayed=mode not in ("direct", "sum"),
+        add_only=mode == "add",
+        all_pv=mode in ("group", "delta", "early"),
+    )
+    options = "".join(f"constexpr bool {name} = {int(value)};\n" for name, value in flags.items())
+    update = Path(__file__).with_name("test_attention_pack.hpp").read_text()
+    overlap = directory / "attention_prefill_overlap.hpp"
+    src = overlap.read_text()
+    if mode == "early":
+        src = early_product(src)
+        update = update.replace("    cb_wait_front(v, 16);", "    if (!early_pv) { cb_wait_front(v, 16); }")
+        begin = update.index("        reconfig_data_format(v, scores);")
+        end = update.index("        if (!initial &&", begin)
+        update = update[:begin] + "        if (!early_pv || h) {\n" + update[begin:end] + "        }\n" + update[end:]
+    if mode == "delta":
+        src = inline_delta(directory, src)
+    elif flags["delayed"]:
+        idx = src.index("            exp_tile_init<false>();")
+        end = src.index("        }", idx)
+        src = src[:idx] + src[end:]
+    overlap.write_text(src)
+    p.write_text(body[:a] + options + update + body[b:])
+    return directory
 
 
 def main():
@@ -95,16 +164,19 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--reps", type=int, default=2)
     p.add_argument(
-        "--cuts",
-        nargs="+",
-        default=["fourtile", "replay", "centered"],
-        choices=("fourtile", "replay", "centered", "rowmax", "rowmax_fourtile", "rowmax_replay", "rowmax_centered"),
+        "--against", default="3db8412e5c1", help="A local ancestor with the same CB layout and compatible headers"
     )
+    p.add_argument("--options", choices=OPTIONS, nargs="+", default=[])
     args = p.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(1546)
     original = attention_prefill.KERNELS
-    variants = {k: variant(original, Path.cwd() / f"sdpa-exp-{k}", k) for k in args.cuts}
+    baseline = comparison_kernels(original, args.against)
+    variants = [("base", baseline), ("candidate", original)]
+    for mode in args.options:
+        variants.append((mode, direct_pack(original, mode)))
+    failures = []
+    variants.append(("repeat", baseline))
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
@@ -127,6 +199,10 @@ def main():
             (total - 1024, 1024, 1.0),
             (4096, 128, 40.0),
             (4096, 1024, 32000.0),
+            (4096, 1024, 0.0),  # Every online correction factor is exactly one.
+            (8193, 1024, 1.0),
+            (32768, 128, 0.0),
+            (262144, 1024, 1.0),
         ):
             pos = torch.full((1, 32), -1, dtype=torch.int32)
             pos[0, :2] = torch.tensor([11, prefix])
@@ -144,11 +220,12 @@ def main():
                 attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length)
 
             reference = None
-            for label, path in (("base", original), *variants.items(), ("repeat", original)):
+            for label, path in variants:
                 print(f"Exp {label} prefix={prefix} length={length} gain={gain}", flush=True)
                 attention_prefill.KERNELS = path
                 measure(mesh, step, args.reps if gain == 1 else 0)
-                for target in ttnn.get_device_tensors(out):
+                mismatch = False
+                for rank, target in enumerate(ttnn.get_device_tensors(out)):
                     result = ttnn.to_torch(target).view(length, 1024)
                     assert torch.isfinite(result).all()
                     if reference is None:
@@ -156,8 +233,25 @@ def main():
                         if gain == 1:
                             layer.check(result[rows], expected)
                     else:
-                        assert torch.equal(result.view(torch.int16), reference.view(torch.int16))
-                print("All four ranks exact", flush=True)
+                        a = result.view(torch.int16)
+                        b = reference.view(torch.int16)
+                        if not torch.equal(a, b):
+                            mismatch = True
+                            error = (
+                                label,
+                                prefix,
+                                length,
+                                gain,
+                                rank,
+                                int((a != b).sum()),
+                                (result.float() - reference.float()).abs().max().item(),
+                            )
+                            print("BF16 mismatch:", error, flush=True)
+                            failures.append(error)
+                if not mismatch:
+                    print("All four ranks exact", flush=True)
+        # Complete the independent timing probes and report every failure.
+        assert not failures, failures
     finally:
         attention_prefill.KERNELS = original
         ttnn.close_mesh_device(mesh)

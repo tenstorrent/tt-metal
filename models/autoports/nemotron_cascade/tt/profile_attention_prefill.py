@@ -125,16 +125,25 @@ def specialize(original, target, cut):
             "        exp_packthread_tile_init<",
             "        PACK(TTI_STALLWAIT(p_stall::STALL_PACK",
         )
-    if cut == "no_max":
-        source = omit(
-            source,
-            "        binary_max_tile_init();",
-            "        if (!initial) {",
-            """
-        fill_tile_init();
-        fill_tile(peak, 0.0f);
+    if cut in ("no_max", "no_scale"):
+        peak = target / "attention_max.hpp"
+        body = peak.read_text()
+        if cut == "no_max":
+            body = omit(
+                body,
+                "        cascade_page_max_step<true>",
+                "        if (!initial) {",
+                """
+        TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+        TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
 """,
-        )
+            )
+        else:
+            assert body.count("cascade_page_center<p_sfpu::") == 2
+            body = "".join(
+                line for line in body.splitlines(keepends=True) if "cascade_page_center<p_sfpu::" not in line
+            )
+        peak.write_text(body)
     if cut == "no_factor":
         source = omit(
             source,
@@ -145,8 +154,6 @@ def specialize(original, target, cut):
             fill_tile(prev, 1.0f);
 """,
         )
-    if cut == "no_scale":
-        source = omit(source, "        sfpu_bcast_col_init();", "        if (!initial) {")
     if cut == "no_sum_packs":
         source = omit(
             source,

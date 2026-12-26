@@ -477,3 +477,38 @@ Run 8c7162783fd in `20261226-141247-8c7162783fd` via `python -m models.autoports
 | 131,072 | 288.783 | 287.132 | 278.417 | 2,787.542 | 2,748.339 | 2,696.492 |
 
 At B1 32,768, the eight-row score saves 1.49 µs and the fused update a further 4.19 µs, compared with 2 and 7 µs estimated. Keep both. B1 at zero loses 1.62 µs with no merge or correction work, a cold case with no existing cache. Analysis and activation estimate 0.04 h, actual 14:19:37–14:20:42 UTC (0.018 h), overlapping GPQA preparation.
+
+### Conditional numerator and denominator updates
+
+The complete-page path reads and scales four prior numerator tiles and one denominator before adding the new products. The earlier exposed cost of the numerator alone was 38.25 ms at eight waves. After seven waves and fused correction this leaves about 22–25 ms. At the end of a 1M prompt each of 12 stripes visits roughly 683 pages. On exchangeable, independent maxima the chance that all 32 rows keep their maximum on page j is ((j−1)/j)^32. Its average for j = 2 to 683 is about 84%. The exact decision uses no distribution assumption. Check all 32 actual FP32 factor bit patterns on UNPACK while the FPU runs P × V. If all equal +1, try a direct pack accumulation into the numerator. Keep a fixed numerator bank during the full-page portion using final page parity to preserve the original handoff. Alternatively also pack the old denominator onto the existing column sums. Keep the previous SFPU rescaling whenever any factor differs. This saves about 14 ms if the L1 adder rounds like the SFPU, allowing 4–7 ms for the check, additional branches and pack reconfiguration. A further 3–5 ms may be exposed for the denominator. Reject on any output-bit mismatch. The stress control sets all Q to zero to force the direct path on every page. Test also 40× and 32,000× Q and a nonaligned prefix. Offline bank checks covered all 8,193 cache page counts for each of 12 lanes.
+
+Estimate 0.20 h. Initial study and static code generation 14:24:41–14:27:13, 14:29:05–14:31:06 and 14:35:16–14:35:45 UTC (0.084 h), overlapping the τ³ audit.
+
+### Independent exponential approximation experiment
+
+The usual centered specialization above takes 22 SFPU instructions per vector on PACK. A complete page contains only unmasked keys. For x in [−87,0], compute the nearest integer j to x log2(e) by adding 1.5 × 2^23 in the FMA, then subtract that offset. Its low nine encoded bits already hold j mod 512. Shift them by 23 and add to the bits of a polynomial evaluated on the centered remainder. This gives a normalized exponent without branches. Replace values below −87 by zero after the computation. The absolute tail neglected per logit is at most 1.65e−38. No masked-page or previous-maximum factor arithmetic changes. With the existing two-part ln2 and the constant and linear coefficients fixed at one, fit coefficients on 32,769 points in [−0.34661,0.34661] minimizing the maximum relative error. Try degree 5 (18 instructions) and degree 4 (16). Project 7.2 and 10.9 ms saved on 268 million vectors across 110 cores at 1.35 GHz.
+
+A host FMA emulation on 8,388,609 uniformly spaced FP32 points in [−87,0] gave max relative error 1.96e−7 and 83 BF16 differences (0.00099%) from a double-precision exponential for degree 5. Degree 4 gave max relative error 5.38e−6 and 3,542 BF16 differences (0.0422%). The isolated study runs the actual PACK replay on 409,600 known input logits and then evaluates every alternative against FP32 SDPA. Each of the six 128-token real checkpoint projections generates a synthetic 8,192-token cache via repeated independent shuffles. Use 1,024 query rows per rank, check all 128 terminal rows per rank vs FP32, and count every change from the exact-path BF16 result. Additional randomized caches cover 131,072 and the end of 1M. Separate launches verify bitwise equality of T1024 vs T128 and of T128 tails vs T32 including all cache bits. The study uses independent kernel copies in the frozen job. No model selection is based on one evaluation score.
+
+Estimated 0.30 h. Range reduction and coefficients 14:39:20–14:41:50, host numerical sweep 14:42:34–14:43:01, device test implementation 14:43:39–14:45:37 and static generation checks 14:47:01–14:47:15 (0.086 h total).
+
+### Further exact correction bounds
+
+If the scalar test shows unchanged peaks, no exponential of the previous peak difference need be evaluated. Pack the scaled difference first. Check the 32 values for ±0 on UNPACK and execute the existing exact column exponential in the output stage only when at least one changes. About 8 vectors × 24 instructions plus initialization and synchronization are avoided, up to 3–5 ms on long prompts. A separate candidate folds the previous-maximum subtraction and scale into the same row reduction, preserving the exact difference and multiplication order. Avoid two setup and addressing passes, targeting ~2 ms. Test direct SFPU addition with the same zero-difference condition as a fallback if L1 pack addition rounds differently.
+
+For a group of four entirely unchanged heads, the corresponding exchangeable probability model gives about 59% useful iterations. Read a single mask during the first P × V instead of one mailbox pass per head. In a wholly stationary group, keep the MOP across all heads, compute pairs into all eight FP32 slots and pack directly, then copy and accumulate all prior denominators with one reconfiguration. This saves up to three matmul and three copy reconfigurations and two pack handshakes. Allowing 500 cycles per head gives an optimistic ~4 ms. Test moving the first P × V onto MATH while PACK handles the last QK exponential. The previous overlap covers three of four QK passes and leaves the final exponential without a concurrent matmul. The last free half always occupies slots 0–3 with two or four heads. Publish probabilities in two equal CB batches so the consumer can use the earlier scores during the last exponential. At peak the extra overlap is 14.46 ms ÷ 4 = 3.62 ms on 110 workers, leaving perhaps 2–3 ms after synchronization.
+
+Estimated 0.18 h. First overlap draft 14:56:17–14:58:48 and 15:01:02–15:01:20. Delayed, grouped and SFPU fallback preparation with host kernel generation checks 15:14:00–15:17:51 UTC, combined 0.111 h.
+
+### Row maximum and centered replay verified together
+
+Run f28ef7c8bd1 in `20261226-161621-f28ef7c8bd1` via `python -m models.autoports.nemotron_cascade.tt.test_attention_exponential --cuts rowmax rowmax_centered`. Device time 16:16:21–16:16:56 UTC (0.010 h) after 1.916 h in queue. All 24 rank groups agreed in every output bit, including the two saturation tests at query gains 40 and 32,000. The sampled million-token FP32 comparison gave PCC 0.99999881 and relative error 0.001762. Timings in ms.
+
+| Prefix | T | Original | Fused maximum | Also centered replay | Original repeated |
+|---:|---:|---:|---:|---:|---:|
+| 32,768 | 128 | 0.982 | 0.969 | 0.957 | 0.980 |
+| 32,768 | 1,024 | 6.297 | 6.217 | 6.137 | 6.298 |
+| 131,072 | 1,024 | 21.237 | 20.971 | 20.660 | 21.260 |
+| 1,047,552 | 1,024 | 160.022 | 157.661 | 155.042 | 160.110 |
+
+The maximum saves 2.36 ms vs 4–8 expected. The second change contributes 2.62 ms in the joint experiment, consistent with its isolated result. Adopt both statically. The study for later changes compares all output bits against the original source in local ancestor 3db8412e5c1.
