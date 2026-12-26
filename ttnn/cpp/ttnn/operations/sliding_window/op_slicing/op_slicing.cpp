@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "op_slicing.hpp"
+#include <algorithm>
 #include <tuple>
+#include <utility>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/functions.hpp>
@@ -31,6 +33,41 @@ static uint32_t compute_max_num_slices(
         return tt::div_up(output_sliced_dim, slice_rounding_value);
     }
     return output_sliced_dim;
+}
+
+// Output window [start, end) that the next slice computes. Some windows receive no input: conv_transpose2d gap rows when
+// the stride exceeds the dilated kernel, or conv2d rows that lie entirely in padding. Such a window is grown in steps of
+// the slice rounding until it reaches an input row or column, forward first and then backward for a trailing window, so
+// that the op computes those rows itself. The L1 estimate and the execution must use the same windows.
+static std::pair<uint32_t, uint32_t> grow_window_to_input(
+    const OpSliceAttr& op_slice_attr,
+    Op2DSliceConfig::SliceType slice_type,
+    uint32_t start,
+    uint32_t end,
+    uint32_t slice_rounding_value,
+    const Shape& input_shape,
+    const Shape& output_shape) {
+    const bool slice_by_height = slice_type == Op2DSliceConfig::SliceType::DRAM_HEIGHT;
+    const uint32_t output_height = output_shape[1];
+    const uint32_t output_width = output_shape[2];
+    const uint32_t output_sliced_dim = slice_by_height ? output_height : output_width;
+    const int input_sliced_dim = static_cast<int>(slice_by_height ? input_shape[1] : input_shape[2]);
+
+    auto has_input = [&]() {
+        const auto [input_start, input_end] =
+            slice_by_height ? op_slice_attr.get_input_slice({start, 0}, {end, output_width})
+                            : op_slice_attr.get_input_slice({0, start}, {output_height, end});
+        const auto first = static_cast<int>(slice_by_height ? std::get<0>(input_start) : std::get<1>(input_start));
+        const auto last = static_cast<int>(slice_by_height ? std::get<0>(input_end) : std::get<1>(input_end));
+        return std::max(0, first) < std::min(input_sliced_dim, last);
+    };
+    while (!has_input() && end < output_sliced_dim) {
+        end = std::min(output_sliced_dim, end + slice_rounding_value);
+    }
+    while (!has_input() && start > 0) {
+        start -= std::min(start, slice_rounding_value);
+    }
+    return {start, end};
 }
 
 static uint32_t compute_L1_usage_for_slice_config(
@@ -71,11 +108,20 @@ static uint32_t compute_L1_usage_for_slice_config(
             continue;
         }
 
+        const auto [window_start, window_end] = grow_window_to_input(
+            *op_slice_attr,
+            dram_slice_config.slice_type,
+            output_slice_dim_start,
+            output_slice_dim_end,
+            slice_rounding_value,
+            input_shape,
+            output_shape);
+
         uint32_t output_slice_height_start, output_slice_height_end, input_slice_height_start, input_slice_height_end;
         uint32_t output_slice_width_start, output_slice_width_end, input_slice_width_start, input_slice_width_end;
         if (dram_slice_config.slice_type == Op2DSliceConfig::SliceType::DRAM_HEIGHT) {
-            output_slice_height_start = output_slice_dim_start;
-            output_slice_height_end = output_slice_dim_end;
+            output_slice_height_start = window_start;
+            output_slice_height_end = window_end;
             output_slice_width_start = 0;
             output_slice_width_end = output_width;
             auto [input_slice_start, input_slice_end] = op_slice_attr->get_input_slice(
@@ -97,8 +143,8 @@ static uint32_t compute_L1_usage_for_slice_config(
         } else {
             output_slice_height_start = 0;
             output_slice_height_end = output_height;
-            output_slice_width_start = output_slice_dim_start;
-            output_slice_width_end = output_slice_dim_end;
+            output_slice_width_start = window_start;
+            output_slice_width_end = window_end;
 
             auto [input_slice_start, input_slice_end] = op_slice_attr->get_input_slice(
                 {output_slice_height_start, output_slice_width_start},
@@ -122,7 +168,7 @@ static uint32_t compute_L1_usage_for_slice_config(
                 {output_slice_height_start, output_slice_width_start},
                 {output_slice_height_end, output_slice_width_end},
                 dram_slice_config));
-        output_slice_dim_start += output_slice_size;
+        output_slice_dim_start = window_end;
         slice_index++;
     }
     return max_memory_consumed;
@@ -398,11 +444,20 @@ void run_sliced_op(
             continue;
         }
 
+        const auto [window_start, window_end] = grow_window_to_input(
+            *op_slice_attr,
+            dram_slice_config.slice_type,
+            output_slice_dim_start,
+            output_slice_dim_end,
+            slice_rounding_value,
+            input_tensor.logical_shape(),
+            output_tensors[0].get().logical_shape());
+
         uint32_t output_slice_height_start, output_slice_height_end, input_slice_height_start, input_slice_height_end;
         uint32_t output_slice_width_start, output_slice_width_end, input_slice_width_start, input_slice_width_end;
         if (dram_slice_config.slice_type == Op2DSliceConfig::SliceType::DRAM_HEIGHT) {
-            output_slice_height_start = output_slice_dim_start;
-            output_slice_height_end = output_slice_dim_end;
+            output_slice_height_start = window_start;
+            output_slice_height_end = window_end;
             output_slice_width_start = 0;
             output_slice_width_end = output_width;
             auto [input_slice_start, input_slice_end] = op_slice_attr->get_input_slice(
@@ -424,8 +479,8 @@ void run_sliced_op(
         } else {
             output_slice_height_start = 0;
             output_slice_height_end = output_height;
-            output_slice_width_start = output_slice_dim_start;
-            output_slice_width_end = output_slice_dim_end;
+            output_slice_width_start = window_start;
+            output_slice_width_end = window_end;
 
             auto [input_slice_start, input_slice_end] = op_slice_attr->get_input_slice(
                 {output_slice_height_start, output_slice_width_start},
@@ -527,7 +582,7 @@ void run_sliced_op(
                     batch_size, output_slice_height_end, output_slice_width_end, output_channels},
                 ttsl::SmallVector<uint32_t>{1, 1, 1, 1});
         }
-        output_slice_dim_start += output_slice_size;
+        output_slice_dim_start = window_end;
         slice_index++;
     }
 }
