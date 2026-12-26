@@ -49,6 +49,21 @@ Optional:
                                             e.g. --validation-args "--min-connections 2 --hard-fail"
                                             Use this for any run_cluster_validation flag (relaxed validation, strict
                                             failure, connectivity prints, metrics logging, etc.)
+    --qsfp-module-reset [tool-path]         On every link retrain iteration, each host first resets the QSFP-DD
+                                            modules on its own side of the missing links (tt-qsfp reset over
+                                            IPMI I2C; tt-qsfp ships in the tt-syseng-diag package >= 0.2.0), then
+                                            the usual Ethernet link retrain runs. The tool must be at the same
+                                            path on every host (default: \$QSFP_RESET_TOOL, else
+                                            $QSFP_RESET_TOOL_DEFAULT) and each host needs passwordless sudo for
+                                            ipmitool. tt-qsfp's per-cage result codes are logged and written to
+                                            qsfp_module_reset_report_<host>.csv; a failed reset never stops the
+                                            Ethernet link retrain. With a docker image the reset is
+                                            issued on the host over ssh-to-self (the container cannot see the
+                                            host's sudo rules), so key-based ssh to itself must work without an
+                                            agent. Hosts missing any of this are named before the run and skip
+                                            the module reset there. Tuning flags (--qsfp-reset-settle-s,
+                                            --qsfp-reset-timeout-s, --qsfp-reset-dry-run) go through
+                                            --validation-args.
     --help                                  Display this help message and exit
 
 ================================================================================
@@ -73,6 +88,10 @@ DOCKER_IMAGE=""
 DOCKER_IMAGE_DEFAULT="ghcr.io/tenstorrent/tt-metal/exabox-tools:latest"
 SKIP_VERSION_CHECK=false
 SKIP_CROSS_HOST_PORT_DOWN=false
+# Host-side QSFP-DD module reset inside run_cluster_validation's retrain loop (--qsfp-module-reset).
+QSFP_MODULE_RESET=false
+QSFP_RESET_TOOL_DEFAULT="/usr/local/bin/tt-qsfp"
+QSFP_RESET_TOOL="${QSFP_RESET_TOOL:-$QSFP_RESET_TOOL_DEFAULT}"
 CABLING_DESCRIPTOR_PATH="/data/scaleout_configs/bh_glx_exabox/cabling_descriptor.textproto"
 DEPLOYMENT_DESCRIPTOR_PATH="/data/scaleout_configs/bh_glx_exabox/deployment_descriptor.textproto"
 ITERATIONS=50
@@ -200,9 +219,22 @@ while [[ $# -gt 0 ]]; do
                     echo "Error: --cross-host-port-down is not allowed in --validation-args; it is handled automatically before each reset (disable with --skip-cross-host-port-down)."
                     exit 1
                 fi
+                if [[ "$_a" == "--qsfp-module-reset" || "$_a" == "--qsfp-module-reset="* || "$_a" == "--qsfp-reset-tool" || "$_a" == "--qsfp-reset-tool="* ]]; then
+                    echo "Error: $_a is not allowed in --validation-args; use this script's --qsfp-module-reset [tool-path], which also checks each host for it."
+                    exit 1
+                fi
             done
             VALIDATION_EXTRA_ARGS+=("${_extra[@]}")
             shift 2
+            ;;
+        --qsfp-module-reset)
+            QSFP_MODULE_RESET=true
+            if [[ -n "$2" ]] && [[ "$2" != --* ]]; then
+                QSFP_RESET_TOOL="$2"
+                shift 2
+            else
+                shift
+            fi
             ;;
         --help)
             show_help
@@ -220,6 +252,23 @@ done
 # --image is optional: fall back to the default image when omitted entirely.
 if [[ -z "$DOCKER_IMAGE" ]]; then
     DOCKER_IMAGE="$DOCKER_IMAGE_DEFAULT"
+fi
+
+if [[ "$QSFP_MODULE_RESET" == true ]]; then
+    for _arg in "${VALIDATION_EXTRA_ARGS[@]}"; do
+        if [[ "$_arg" == "--skip-retrain" || "$_arg" == "--skip-retrain="* ]]; then
+            echo "Error: --qsfp-module-reset runs inside the link retrain loop; drop --skip-retrain from --validation-args or drop --qsfp-module-reset."
+            exit 1
+        fi
+    done
+    if [[ "$QSFP_RESET_TOOL" != /* ]]; then
+        echo "Error: --qsfp-module-reset tool path must be absolute (it is run on every host): $QSFP_RESET_TOOL"
+        exit 1
+    fi
+    # Inside the container the binary runs as the caller's uid and cannot see the host's sudo
+    # rules, so the module reset is issued on the host over ssh-to-self.
+    VALIDATION_EXTRA_ARGS+=(--qsfp-module-reset --qsfp-reset-tool "$QSFP_RESET_TOOL")
+    [[ "$DOCKER_IMAGE" != "none" ]] && VALIDATION_EXTRA_ARGS+=(--qsfp-reset-via-ssh)
 fi
 
 # If the operator forwarded --help / -h through --validation-args, just print
@@ -452,6 +501,11 @@ fi
 echo "Number of iterations: $ITERATIONS"
 echo "Skip version check: $SKIP_VERSION_CHECK"
 echo "Skip cross-host port down: $SKIP_CROSS_HOST_PORT_DOWN"
+if [[ "$QSFP_MODULE_RESET" == true ]]; then
+    echo "QSFP module reset: every retrain iteration, tool $QSFP_RESET_TOOL (tt-qsfp from tt-syseng-diag >= 0.2.0)"
+else
+    echo "QSFP module reset: off"
+fi
 echo "Output directory: $OUTPUT_DIR"
 if [[ ${#VALIDATION_EXTRA_ARGS[@]} -gt 0 ]]; then
     echo "Extra validation args: ${VALIDATION_EXTRA_ARGS[*]}"
@@ -465,6 +519,12 @@ if [[ "$SKIP_VERSION_CHECK" == false ]]; then
     if ! run_version_check_gate "$HOSTS" "$MPI_IF" "${MPI_EXTRA_ARGS[@]}"; then
         exit 1
     fi
+fi
+
+# With --qsfp-module-reset, name the hosts that can actually issue it (see
+# run_qsfp_reset_preflight in utils/host_utils.sh). Informational: nothing here changes the run.
+if [[ "$QSFP_MODULE_RESET" == true ]]; then
+    run_qsfp_reset_preflight "$HOSTS" "$MPI_IF" "$QSFP_RESET_TOOL" "$([[ "$DOCKER_IMAGE" != "none" ]] && echo true || echo false)" "${MPI_EXTRA_ARGS[@]}"
 fi
 
 # Create output directory if it doesn't exist and resolve to an absolute path so

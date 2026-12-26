@@ -18,6 +18,12 @@
 #include <tuple>
 #include <unordered_set>
 #include <thread>
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <sys/wait.h>
+#include <nlohmann/json.hpp>
 
 #include "tools/scaleout/validation/utils/ethernet_link_metrics_serialization.hpp"
 #include "tools/scaleout/validation/utils/ethernet_link_api.hpp"
@@ -1515,6 +1521,430 @@ void log_unretrainable_channels(
     yaml_file.close();
     log_output_rank0(
         "Unretrainable channels (" + std::to_string(channels.size()) + " endpoints) written to: " + yaml_path.string());
+}
+
+// ============================================================================
+// QSFP-DD Module Reset
+// ============================================================================
+
+std::vector<QsfpCage> collect_local_qsfp_cages(
+    const tt::tt_metal::AsicTopology& missing_topology, const PhysicalSystemDescriptor& physical_system_descriptor) {
+    const auto& asic_descriptors = physical_system_descriptor.get_asic_descriptors();
+    const auto local_rank = physical_system_descriptor.get_local_mpi_rank();
+    std::unordered_map<BoardType, Board> boards;
+    std::set<QsfpCage> cages;
+
+    for (const auto& [asic_id, asic_connections] : missing_topology) {
+        if (!asic_descriptors.contains(asic_id) ||
+            physical_system_descriptor.get_mpi_rank_for_asic(asic_id) != local_rank) {
+            continue;
+        }
+        const auto& asic_desc = asic_descriptors.at(asic_id);
+        auto board_it = boards.find(asic_desc.board_type);
+        if (board_it == boards.end()) {
+            board_it = boards.emplace(asic_desc.board_type, create_board(asic_desc.board_type)).first;
+        }
+        const Board& board = board_it->second;
+        for (const auto& [dst_asic_id, eth_connections] : asic_connections) {
+            for (const auto& eth_connection : eth_connections) {
+                const AsicChannel asic_channel{*asic_desc.asic_location, ChanId{eth_connection.src_chan}};
+                const Port* port = nullptr;
+                try {
+                    port = &board.get_port_for_asic_channel(asic_channel);
+                } catch (const std::exception& e) {
+                    log_warning(
+                        tt::LogDistributed,
+                        "No port mapping for {} tray {} asic {} channel {}; not resetting a module for it ({})",
+                        asic_desc.host_name,
+                        *asic_desc.tray_id,
+                        *asic_desc.asic_location,
+                        eth_connection.src_chan,
+                        e.what());
+                    continue;
+                }
+                if (port->port_type != PortType::QSFP_DD) {
+                    continue;
+                }
+                cages.insert(QsfpCage{.tray_id = *asic_desc.tray_id, .port_id = *port->port_id});
+            }
+        }
+    }
+    return std::vector<QsfpCage>(cages.begin(), cages.end());
+}
+
+const char* to_string(QsfpResetResult result) {
+    switch (result) {
+        case QsfpResetResult::Ok: return "ok";
+        case QsfpResetResult::Failed: return "failed";
+        case QsfpResetResult::NotPresent: return "not_present";
+        case QsfpResetResult::BusFault: return "bus_fault";
+        case QsfpResetResult::BmcTimeout: return "bmc_timeout";
+        case QsfpResetResult::IpmiUnavailable: return "ipmi_unavail";
+        case QsfpResetResult::NotSupported: return "not_supported";
+        case QsfpResetResult::UsageError: return "usage_error";
+        case QsfpResetResult::TimedOut: return "timed_out";
+        case QsfpResetResult::SshFailed: return "ssh_failed";
+        case QsfpResetResult::ToolError: return "tool_error";
+    }
+    return "unknown";
+}
+
+bool is_permanent_qsfp_reset_failure(QsfpResetResult result) {
+    return result == QsfpResetResult::IpmiUnavailable || result == QsfpResetResult::UsageError ||
+           result == QsfpResetResult::ToolError;
+}
+
+namespace {
+
+// tt-qsfp per-port error_code strings (--format json) to outcomes.
+std::optional<QsfpResetResult> result_from_error_code(const std::string& code) {
+    static const std::unordered_map<std::string, QsfpResetResult> table = {
+        {"ok", QsfpResetResult::Ok},
+        {"failed", QsfpResetResult::Failed},
+        {"not_present", QsfpResetResult::NotPresent},
+        {"bus_fault", QsfpResetResult::BusFault},
+        {"bmc_timeout", QsfpResetResult::BmcTimeout},
+        {"ipmi_unavail", QsfpResetResult::IpmiUnavailable},
+        {"not_supported", QsfpResetResult::NotSupported},
+    };
+    auto it = table.find(code);
+    if (it == table.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+// tt-qsfp exit status (and the wrappers around it) to an outcome that applies to every cage of
+// the invocation. Used when the JSON report is missing or incomplete.
+QsfpResetResult result_from_exit_code(int rc, bool via_ssh) {
+    switch (rc) {
+        case 0: return QsfpResetResult::Ok;
+        case 1: return QsfpResetResult::Failed;
+        case 2: return QsfpResetResult::UsageError;
+        case 3: return QsfpResetResult::NotPresent;
+        case 4: return QsfpResetResult::BusFault;
+        case 5: return QsfpResetResult::BmcTimeout;
+        case 6: return QsfpResetResult::IpmiUnavailable;
+        case 7: return QsfpResetResult::NotSupported;
+        case 124: return QsfpResetResult::TimedOut;
+        case 255: return via_ssh ? QsfpResetResult::SshFailed : QsfpResetResult::ToolError;
+        default: return QsfpResetResult::ToolError;
+    }
+}
+
+// Parses "ubbN" / "qsfpM" from the tool's JSON port entries.
+std::optional<uint32_t> parse_prefixed_number(const std::string& s, const char* prefix) {
+    const std::string p(prefix);
+    if (s.size() <= p.size() || s.compare(0, p.size(), p) != 0) {
+        return std::nullopt;
+    }
+    uint32_t value = 0;
+    for (size_t i = p.size(); i < s.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+            return std::nullopt;
+        }
+        value = value * 10 + static_cast<uint32_t>(s[i] - '0');
+    }
+    return value;
+}
+
+// Pulls the per-port outcomes out of tt-qsfp's JSON envelope. The tool may print other lines
+// (e.g. an ssh banner or a Python traceback) around the JSON, so the parse starts at the first
+// '{'. Returns false if no usable envelope was found.
+bool parse_qsfp_json_report(
+    const std::string& output, uint32_t tray, std::map<QsfpCage, QsfpCageResetOutcome>& outcomes) {
+    const auto start = output.find('{');
+    const auto end = output.rfind('}');
+    if (start == std::string::npos || end == std::string::npos || end < start) {
+        return false;
+    }
+    nlohmann::json report = nlohmann::json::parse(output.substr(start, end - start + 1), nullptr, false);
+    if (report.is_discarded() || !report.is_object() || !report.contains("ports") || !report["ports"].is_array()) {
+        return false;
+    }
+    bool any = false;
+    for (const auto& port : report["ports"]) {
+        if (!port.is_object()) {
+            continue;
+        }
+        const auto ubb = parse_prefixed_number(port.value("ubb", ""), "ubb");
+        const auto cage_port = parse_prefixed_number(port.value("port", ""), "qsfp");
+        const auto result = result_from_error_code(port.value("error_code", ""));
+        if (!ubb || !cage_port || !result || *ubb != tray) {
+            continue;
+        }
+        QsfpCageResetOutcome outcome;
+        outcome.result = *result;
+        if (*result != QsfpResetResult::Ok) {
+            outcome.detail = port.value("detail", "");
+            if (outcome.detail.empty() && port.contains("data") && port["data"].is_object()) {
+                outcome.detail = port["data"].value("reason", "");
+            }
+        }
+        outcomes[QsfpCage{.tray_id = *ubb, .port_id = *cage_port}] = std::move(outcome);
+        any = true;
+    }
+    return any;
+}
+
+std::string shell_quote(const std::string& arg) {
+    std::string out = "'";
+    for (char c : arg) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
+        }
+    }
+    out += "'";
+    return out;
+}
+
+std::string describe_cages(const std::vector<QsfpCage>& cages) {
+    std::map<uint32_t, std::vector<uint32_t>> by_tray;
+    for (const auto& cage : cages) {
+        by_tray[cage.tray_id].push_back(cage.port_id);
+    }
+    std::string s;
+    for (const auto& [tray, ports] : by_tray) {
+        if (!s.empty()) {
+            s += "; ";
+        }
+        s += "ubb" + std::to_string(tray);
+        for (auto p : ports) {
+            s += " qsfp" + std::to_string(p);
+        }
+    }
+    return s;
+}
+
+}  // namespace
+
+std::map<QsfpCage, QsfpCageResetOutcome> reset_local_qsfp_modules(
+    const std::vector<QsfpCage>& cages, const QsfpModuleResetConfig& config, const std::string& hostname) {
+    std::map<QsfpCage, QsfpCageResetOutcome> outcomes;
+    if (cages.empty()) {
+        return outcomes;
+    }
+    std::map<uint32_t, std::vector<uint32_t>> by_tray;
+    for (const auto& cage : cages) {
+        by_tray[cage.tray_id].push_back(cage.port_id);
+    }
+    log_info(
+        tt::LogDistributed,
+        "[{}] QSFP module reset{}{}: {}",
+        hostname,
+        config.dry_run ? " (dry run)" : "",
+        config.via_ssh ? " via ssh" : "",
+        describe_cages(cages));
+
+    // --ubb and --port form a cartesian product in the tool, so one invocation per UBB keeps the
+    // selection exact. --format json gives one error_code per cage; the exit status is the most
+    // severe of them and is the fallback when the JSON is unusable.
+    for (const auto& [tray, ports] : by_tray) {
+        std::string cmd = "timeout --signal=TERM --kill-after=10s " + std::to_string(config.tool_timeout_seconds) +
+                          "s " + shell_quote(config.tool_path) + " reset --no-color --format json --ubb ubb" +
+                          std::to_string(tray) + " --port";
+        for (auto p : ports) {
+            cmd += " qsfp" + std::to_string(p);
+        }
+        if (config.dry_run) {
+            cmd += " --dry-run";
+        }
+        if (config.via_ssh) {
+            // Same ssh options mpirun's launcher uses on these clusters; the inner command is one
+            // quoted argument so the remote shell sees it unchanged.
+            cmd =
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+                "-o LogLevel=ERROR " +
+                shell_quote(hostname) + " " + shell_quote(cmd);
+        }
+        cmd += " 2>&1";
+
+        auto set_all = [&](QsfpResetResult result, const std::string& detail) {
+            for (auto p : ports) {
+                outcomes[QsfpCage{.tray_id = tray, .port_id = p}] = QsfpCageResetOutcome{result, detail};
+            }
+        };
+
+        FILE* pipe = popen(cmd.c_str(), "r");
+        if (pipe == nullptr) {
+            log_error(tt::LogDistributed, "[{}] QSFP module reset ubb{}: could not start: {}", hostname, tray, cmd);
+            set_all(QsfpResetResult::ToolError, "could not start the tool");
+            continue;
+        }
+        std::string output;
+        char buf[4096];
+        while (fgets(buf, sizeof(buf), pipe) != nullptr) {
+            output += buf;
+        }
+        const int status = pclose(pipe);
+        int rc = -1;
+        if (status != -1 && WIFEXITED(status)) {
+            rc = WEXITSTATUS(status);
+        }
+        {
+            std::istringstream lines(output);
+            std::string line;
+            while (std::getline(lines, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                if (!line.empty()) {
+                    log_debug(tt::LogDistributed, "[{}] qsfp ubb{}: {}", hostname, tray, line);
+                }
+            }
+        }
+
+        // Prefer the per-cage codes; whatever the JSON does not name gets the exit-status outcome.
+        std::map<QsfpCage, QsfpCageResetOutcome> from_json;
+        const bool have_json = parse_qsfp_json_report(output, tray, from_json);
+        const QsfpResetResult exit_result = result_from_exit_code(rc, config.via_ssh);
+        std::string exit_detail;
+        if (exit_result == QsfpResetResult::TimedOut) {
+            exit_detail = "timed out after " + std::to_string(config.tool_timeout_seconds) + "s";
+        } else if (exit_result == QsfpResetResult::SshFailed) {
+            exit_detail = "ssh to " + hostname + " failed";
+        } else if (exit_result == QsfpResetResult::ToolError) {
+            exit_detail = rc == 127   ? "tool not found: " + config.tool_path
+                          : rc == 126 ? "tool not executable: " + config.tool_path
+                                      : "exit code " + std::to_string(rc);
+        } else if (exit_result != QsfpResetResult::Ok && !have_json) {
+            // No JSON to quote, so keep the tool's own text as the detail, on one line.
+            std::istringstream lines(output);
+            std::string line;
+            while (std::getline(lines, line)) {
+                while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) {
+                    line.pop_back();
+                }
+                if (!line.empty()) {
+                    exit_detail += (exit_detail.empty() ? "" : " | ") + line;
+                }
+            }
+        }
+        for (auto p : ports) {
+            const QsfpCage cage{.tray_id = tray, .port_id = p};
+            auto it = from_json.find(cage);
+            // The wrapper outcomes (timeout / ssh) describe the whole invocation and win over a
+            // JSON the tool may have printed before being killed.
+            if (it != from_json.end() && exit_result != QsfpResetResult::TimedOut &&
+                exit_result != QsfpResetResult::SshFailed) {
+                outcomes[cage] = it->second;
+            } else {
+                outcomes[cage] = QsfpCageResetOutcome{exit_result, exit_detail};
+            }
+        }
+
+        std::string summary;
+        bool all_ok = true;
+        for (auto p : ports) {
+            const auto& outcome = outcomes[QsfpCage{.tray_id = tray, .port_id = p}];
+            if (!summary.empty()) {
+                summary += ", ";
+            }
+            summary += "qsfp" + std::to_string(p) + " " + to_string(outcome.result);
+            if (outcome.result != QsfpResetResult::Ok) {
+                all_ok = false;
+                if (!outcome.detail.empty()) {
+                    summary += " (" + outcome.detail + ")";
+                }
+            }
+        }
+        if (all_ok) {
+            log_info(tt::LogDistributed, "[{}] QSFP module reset ubb{}: {}", hostname, tray, summary);
+        } else if (exit_result == QsfpResetResult::IpmiUnavailable) {
+            log_error(
+                tt::LogDistributed,
+                "[{}] QSFP module reset ubb{}: {} -- tt-qsfp needs ipmitool and a passwordless sudo rule for it on "
+                "this host; module resets are skipped here for the rest of the run",
+                hostname,
+                tray,
+                summary);
+        } else {
+            log_error(
+                tt::LogDistributed,
+                "[{}] QSFP module reset ubb{}: {} (exit {}); command: {}",
+                hostname,
+                tray,
+                summary,
+                rc,
+                cmd);
+            if (!have_json && exit_result == QsfpResetResult::ToolError) {
+                log_error(tt::LogDistributed, "[{}] tt-qsfp output: {}", hostname, output);
+            }
+        }
+    }
+    return outcomes;
+}
+
+void log_qsfp_module_reset_summary(
+    const std::map<QsfpCage, QsfpCageResetStats>& qsfp_reset_stats,
+    const std::string& hostname,
+    const std::filesystem::path& output_path) {
+    if (qsfp_reset_stats.empty()) {
+        return;
+    }
+    std::string summary;
+    uint32_t cages_ok = 0;
+    for (const auto& [cage, stats] : qsfp_reset_stats) {
+        if (!summary.empty()) {
+            summary += "; ";
+        }
+        summary += "ubb" + std::to_string(cage.tray_id) + " qsfp" + std::to_string(cage.port_id) + " " +
+                   std::to_string(stats.ok) + "/" + std::to_string(stats.attempts) + " ok";
+        if (stats.last != QsfpResetResult::Ok) {
+            summary += " (last: " + std::string(to_string(stats.last));
+            if (!stats.last_detail.empty()) {
+                summary += ": " + stats.last_detail;
+            }
+            summary += ")";
+        } else {
+            ++cages_ok;
+        }
+    }
+    log_info(
+        tt::LogDistributed,
+        "[{}] QSFP module resets this run: {} cage(s), {} with a successful last reset: {}",
+        hostname,
+        qsfp_reset_stats.size(),
+        cages_ok,
+        summary);
+
+    // Best-effort, like the other reports: a filesystem problem must not fail the run.
+    std::error_code ec;
+    std::filesystem::create_directories(output_path, ec);
+    if (ec) {
+        log_warning(
+            tt::LogDistributed,
+            "[{}] Could not create output directory for QSFP module reset report: {} ({})",
+            hostname,
+            output_path.string(),
+            ec.message());
+        return;
+    }
+    const std::filesystem::path csv_path = output_path / ("qsfp_module_reset_report_" + hostname + ".csv");
+    std::ofstream csv_file(csv_path);
+    if (!csv_file.is_open()) {
+        log_warning(tt::LogDistributed, "[{}] Could not open {} for writing", hostname, csv_path.string());
+        return;
+    }
+    auto csv_quote = [](std::string s) {
+        for (auto& c : s) {
+            if (c == '"') {
+                c = '\'';
+            } else if (c == '\n' || c == '\r') {
+                c = ' ';
+            }
+        }
+        return "\"" + s + "\"";
+    };
+    csv_file << "Host,UBB,Port,Reset_Attempts,Reset_Ok,Last_Result,Last_Detail\n";
+    for (const auto& [cage, stats] : qsfp_reset_stats) {
+        csv_file << hostname << ',' << cage.tray_id << ',' << cage.port_id << ',' << stats.attempts << ',' << stats.ok
+                 << ',' << to_string(stats.last) << ',' << csv_quote(stats.last_detail) << '\n';
+    }
+    csv_file.close();
+    log_info(tt::LogDistributed, "[{}] QSFP module reset report written to: {}", hostname, csv_path.string());
 }
 
 bool reset_local_ethernet_links(

@@ -8,6 +8,8 @@
 #include <optional>
 #include <chrono>
 #include <sstream>
+#include <map>
+#include <thread>
 #include <unordered_map>
 
 #include <cxxopts.hpp>
@@ -56,6 +58,7 @@ struct InputArgs {
     std::optional<uint32_t> min_connections = std::nullopt;  // Relaxed validation mode
     bool skip_retrain = false;                               // Report missing links without reset_ethernet_links
     bool cross_host_port_down = false;
+    QsfpModuleResetConfig qsfp_reset;  // Host-side module reset of missing links on every retrain iteration
 
     // link_reset subcommand args
     std::optional<std::string> reset_host = std::nullopt;
@@ -123,6 +126,30 @@ cxxopts::Options create_validation_options() {
         "cross-host-port-down",
         "Bring down all cross-host Ethernet ports (from golden connectivity) and exit; requires "
         "--cabling-descriptor-path/--deployment-descriptor-path or --factory-descriptor-path",
+        cxxopts::value<bool>()->default_value("false"))(
+        "qsfp-module-reset",
+        "On every link retrain iteration, each host first resets the QSFP-DD modules on its own side of the "
+        "missing links (tt-qsfp reset over IPMI, from the tt-syseng-diag package >= 0.2.0; needs passwordless "
+        "sudo for ipmitool on each host). The tool's per-cage result codes are logged and written to "
+        "qsfp_module_reset_report_<host>.csv; a failed reset never stops the Ethernet link retrain. On-board "
+        "links are not touched. Cannot be combined with --skip-retrain",
+        cxxopts::value<bool>()->default_value("false"))(
+        "qsfp-reset-tool",
+        "Path to the tt-qsfp binary used by --qsfp-module-reset (bare name is resolved via PATH)",
+        cxxopts::value<std::string>()->default_value("tt-qsfp"))(
+        "qsfp-reset-settle-s",
+        "Seconds to wait after all hosts have reset their modules, before the Ethernet link reset",
+        cxxopts::value<uint32_t>()->default_value("1"))(
+        "qsfp-reset-timeout-s",
+        "Timeout in seconds for each tt-qsfp invocation (one per UBB)",
+        cxxopts::value<uint32_t>()->default_value("120"))(
+        "qsfp-reset-dry-run",
+        "Pass --dry-run to tt-qsfp: print the module resets that would be issued without touching the modules",
+        cxxopts::value<bool>()->default_value("false"))(
+        "qsfp-reset-via-ssh",
+        "Run tt-qsfp through 'ssh <this host>' rather than directly. Use when this tool runs inside a "
+        "container as an unprivileged user (the host's sudo rules are not visible in there); passwordless ssh "
+        "to every host is already required by mpirun",
         cxxopts::value<bool>()->default_value("false"))("h,help", "Print usage information");
 
     return options;
@@ -254,6 +281,25 @@ void parse_validation_args(int argc, char* argv[], InputArgs& input_args) {
         if (input_args.skip_retrain) {
             log_output_rank0(
                 "Link retrain disabled (--skip-retrain). Missing connections will be reported and left as-is.");
+        }
+
+        // Parse QSFP module reset options
+        input_args.qsfp_reset.enabled = result["qsfp-module-reset"].as<bool>();
+        input_args.qsfp_reset.tool_path = result["qsfp-reset-tool"].as<std::string>();
+        input_args.qsfp_reset.settle_seconds = result["qsfp-reset-settle-s"].as<uint32_t>();
+        input_args.qsfp_reset.tool_timeout_seconds = result["qsfp-reset-timeout-s"].as<uint32_t>();
+        input_args.qsfp_reset.dry_run = result["qsfp-reset-dry-run"].as<bool>();
+        input_args.qsfp_reset.via_ssh = result["qsfp-reset-via-ssh"].as<bool>();
+        if (input_args.qsfp_reset.enabled) {
+            TT_FATAL(
+                !input_args.skip_retrain,
+                "--qsfp-module-reset runs inside the link retrain loop and cannot be combined with --skip-retrain");
+            TT_FATAL(input_args.qsfp_reset.tool_timeout_seconds > 0, "--qsfp-reset-timeout-s must be positive");
+            log_output_rank0(
+                "QSFP module reset enabled" + std::string(input_args.qsfp_reset.dry_run ? " (dry run)" : "") +
+                std::string(input_args.qsfp_reset.via_ssh ? " (via ssh to each host)" : "") + ": tool " +
+                input_args.qsfp_reset.tool_path + ", settle " + std::to_string(input_args.qsfp_reset.settle_seconds) +
+                " s, timeout " + std::to_string(input_args.qsfp_reset.tool_timeout_seconds) + " s per UBB");
         }
 
         // Parse min-connections
@@ -414,6 +460,11 @@ int main(int argc, char* argv[]) {
     const bool link_retrain_supported = cluster.supports_ethernet_link_retraining();
     uint32_t num_retrains = 0;
     std::unordered_map<EthChannelIdentifier, uint32_t> link_retrain_counts;
+    std::map<QsfpCage, QsfpCageResetStats> qsfp_reset_stats;
+    // Set once tt-qsfp reports something that cannot change within this run on this host (tool
+    // missing, no ipmitool/sudo, bad arguments); later iterations then skip the tool here.
+    bool qsfp_reset_disabled_on_host = false;
+    const std::string local_hostname = physical_system_descriptor.my_host_name();
     if (input_args.skip_retrain && !missing_asic_topology.empty()) {
         log_output_rank0("Skipping link retrain (--skip-retrain); leaving post-reset missing links in place.");
     }
@@ -426,6 +477,50 @@ int main(int argc, char* argv[]) {
         log_output_rank0(
             "Link Retrain Iteration " + std::to_string(num_retrains + 1) + ": Retraining " +
             std::to_string(retrained_links.size()) + " link endpoints");
+
+        if (input_args.qsfp_reset.enabled) {
+            // Each host resets the modules on its own side of the missing links. Both ends of a
+            // cross-host cable are covered because the missing topology holds both directions.
+            // A failed reset is recorded per cage and warned about: the ERISC link reset below still runs.
+            auto cages = collect_local_qsfp_cages(missing_asic_topology, physical_system_descriptor);
+            if (!cages.empty() && !qsfp_reset_disabled_on_host) {
+                const auto outcomes = reset_local_qsfp_modules(cages, input_args.qsfp_reset, local_hostname);
+                std::string not_ok;
+                for (const auto& [cage, outcome] : outcomes) {
+                    auto& stats = qsfp_reset_stats[cage];
+                    stats.attempts++;
+                    stats.last = outcome.result;
+                    stats.last_detail = outcome.detail;
+                    if (outcome.result == QsfpResetResult::Ok) {
+                        stats.ok++;
+                    } else {
+                        not_ok += (not_ok.empty() ? "" : ", ") + std::string("ubb") + std::to_string(cage.tray_id) +
+                                  " qsfp" + std::to_string(cage.port_id) + " " + to_string(outcome.result);
+                        if (is_permanent_qsfp_reset_failure(outcome.result)) {
+                            qsfp_reset_disabled_on_host = true;
+                        }
+                    }
+                }
+                if (!not_ok.empty()) {
+                    log_warning(
+                        tt::LogDistributed,
+                        "[{}] QSFP module reset did not succeed on {}; continuing with the link retrain{}",
+                        local_hostname,
+                        not_ok,
+                        qsfp_reset_disabled_on_host ? " and skipping module resets on this host for the rest of the run"
+                                                    : "");
+                }
+            } else if (!cages.empty()) {
+                log_debug(
+                    tt::LogDistributed,
+                    "[{}] QSFP module reset skipped on this host (disabled earlier in this run)",
+                    local_hostname);
+            }
+            // All hosts' modules are back through MgmtInit before any ERISC reset, then one
+            // cluster-wide settle.
+            distributed_context.barrier();
+            std::this_thread::sleep_for(std::chrono::seconds(input_args.qsfp_reset.settle_seconds));
+        }
 
         reset_ethernet_links(physical_system_descriptor, missing_asic_topology);
         links_reset = true;
@@ -452,6 +547,7 @@ int main(int argc, char* argv[]) {
     distributed_context.barrier();
     if (num_retrains >= input_args.max_retrains && !missing_asic_topology.empty()) {
         log_link_retrain_summary(link_retrain_counts, num_retrains, input_args.output_path);
+        log_qsfp_module_reset_summary(qsfp_reset_stats, local_hostname, input_args.output_path);
         log_unretrainable_channels(
             missing_asic_topology, physical_system_descriptor, num_retrains, input_args.output_path);
         log_output_rank0("Encountered unrecoverable state. Please check the system and try again.");
@@ -459,6 +555,7 @@ int main(int argc, char* argv[]) {
     }
     if (links_reset) {
         log_link_retrain_summary(link_retrain_counts, num_retrains, input_args.output_path);
+        log_qsfp_module_reset_summary(qsfp_reset_stats, local_hostname, input_args.output_path);
         log_output_rank0("Rediscovering ethernet links after successful link retraining");
         cluster.rediscover_ethernet_links();
     }
