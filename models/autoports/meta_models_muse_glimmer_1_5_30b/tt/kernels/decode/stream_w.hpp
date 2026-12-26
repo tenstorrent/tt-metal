@@ -35,9 +35,11 @@ struct Stream {
         base = i.fifo_limit - i.fifo_size;
         issued = *get_cb_tiles_received_ptr(cb);
     }
+    // A read still in the command buffer is not counted as outstanding yet: the count means something only once the buffer is ready
+    // (noc_async_read_barrier_with_trid in dataflow_api.h does the same).
     FORCE_INLINE bool retire() {
         const uint32_t t = tid0 + (n_done % window);
-        if (n_done == n_issued || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
+        if (n_done == n_issued || !noc_cmd_buf_ready(on[t], read_cmd_buf) || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
             return false;
         }
         *get_cb_tiles_received_ptr(cb) += units[t];  // the CB's own write pointer is not used (pos is)
@@ -79,10 +81,6 @@ struct Stream {
         pend_skip = 0;
         pos += len;
         ++n_issued;
-#if defined(T_CMD_WAIT)
-        while (!noc_cmd_buf_ready(x, read_cmd_buf)) {
-        }
-#endif
         while (retire()) {
         }
     }

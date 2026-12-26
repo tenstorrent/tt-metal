@@ -78,7 +78,8 @@ void kernel_main() {
                     }
                 }
             }
-            while (arrived < issued && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + arrived % TRIDS)) arrived++;
+            // the count of a read still in the command buffer is 0: poll it only once the buffer is ready
+            while (arrived < issued && noc_cmd_buf_ready(noc_index, read_cmd_buf) && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + arrived % TRIDS)) arrived++;
         } else {
             if (room > total) room = total;
             if (granted < room) {
