@@ -123,7 +123,7 @@ struct Attend {
                 while (part(h, true));
                 ++h.b, h.i = 0;
             }
-            known(h, b * BG + BG - 1, true);
+            known(h, b * BG + BG, true);  // the next batch's first group: so both RISCs find the same last batch, whatever they have looked at
             const bool last = h.m != ~0u && b * BG + BG >= h.m, own = last && !half && own_here();
             const uint32_t end = h.m - 1;
             const volatile tt_l1_ptr uint32_t* l = L(B + VUK + vs::LST);
