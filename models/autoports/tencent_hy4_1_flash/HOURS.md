@@ -17,3 +17,6 @@
 | Later: decode program that stays resident between steps (gate by a host word) | 1 | | 73 us of dispatch per step, ~1.2 % | bound measured (test_step stamps), not built |
 | Later: q_a and kv_a split over the chips instead of replicated | 1.5 | | up to 7.6 us per layer of DRAM (0.32 ms per step, 6 %) for one more exchange (~3 us) in front of the scores; pays only while DRAM, not latency, bounds the layer | not built |
 | Drafter (DFly2.1) bound for one user, on the CPU reference (subagent) | 1.5 | | maybe 2x tokens/s for one user | running |
+| Weights: host tensors made in the reader threads | 0.2 | 0.2 | 2.0 s -> about 0.5 s per layer when the files are in memory | 3 layers in 5.7 s, bytes checked on the devices (tests/test_weights.py); with the CPU shared by the reference jobs the whole load still took 270 s |
+| Sliding-window and global attention mixed in one program | 0.3 | 0.1 | | layers 4-6 PASS, 132 us per layer |
+| Whole model, first runs | 0.5 | 0.6 so far | | first step hangs; layers 4-6 do not |
