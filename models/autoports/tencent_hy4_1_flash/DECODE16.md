@@ -378,6 +378,20 @@ build is qualified again. Both runs from 0c4763cf7d0, compared with tools/paired
 If SUM=1 fails, ROT=4 alone (SUM=0) is run on both sets and has to meet the same bar against the old settings; if it fails too, both defaults go back to ROT=1, SUM=0 and repeat 0 is run on
 that build (set by the main session at 18:13Z, also before any paired number). Top-1 in pairs is shown beside it and has no bar of its own.
 
+Result (19:05Z): inside the bar in both sets, **ROT=4 and SUM=1 outside the router stay**. New less old settings by position, 95 % interval over blocks of 64:
+
+| Texts | positions | KL old -> new | difference | top-1 old -> new | first token right with new / old alone | logs old, new |
+|---|---|---|---|---|---|---|
+| four own_* | 11,188 | 0.01691 -> 0.01696 | +0.00005 (-0.00022 to +0.00033) | 95.69 -> 95.51, -0.18 (-0.37 to +0.01) | 54 / 74 | 1226_181328, 1226_173654 |
+| own_swe32k | 17,509 | 0.00831 -> 0.00821 | -0.00010 (-0.00028 to +0.00008) | 97.30 -> 97.35, +0.05 (-0.10 to +0.19) | 87 / 79 | 1226_181141, 1226_173701 |
+| own_* from 2048 on (no bar) | 4,424 | 0.01537 -> 0.01580 | +0.00043 (-0.00013 to +0.00099) | 95.43 -> 95.34, -0.09 (-0.36 to +0.18) | 20 / 24 | |
+| mixed4k (no bar) | 186 | 0.0352 -> 0.0392 | +0.0040 (-0.0013 to +0.0093) | 94.09 -> 92.47 | 1 / 4 | |
+
+Against it: as a set of its own, own_* from 2048 on would miss the bar, and top-1 is lower on all five short texts. own_swe32k, nearly all of it behind 8K, shows neither.
+own_swe32k with 16 users against one user (fd5149841c9), by position: KL +0.00002 (-0.00018 to +0.00023), top-1 -0.03 (-0.17 to +0.11); its two rows, 37 steps apart, are bit for bit equal at all
+17,509 positions, with the new and with the old settings.
+Repeat 0 of 0c4763cf7d0 (1226_173657): 6,400 of 6,400 rows at 1000-1199 and 3,840 of 3,840 in the long pairs. It compares nothing at 2060-2259 and 3700-3899; that is what repeat 2 is for.
+
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
 part of it. So a user lies on 1-3 cores, only they get its query (unicast) and send a histogram, and no multicast is needed. User core u
