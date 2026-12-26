@@ -90,32 +90,19 @@ inline void wait_sem(uint32_t s, uint32_t v) {
     }
 #endif
 }
-inline void wait_feed(uint32_t s, uint32_t v) {  // the host sets all bits to release everyone
+inline void wait_feed(uint32_t s, uint32_t v) {  // the host sets all bits to release everyone, also a core that waits already
 #ifdef TRISC_UNPACK
-    invalidate_l1_cache();
-    if (*L(B + s) != 0xffffffff) wait_sem(s, v);
-#endif
-}
-// OL comes as 16 packets of 64 B, one from each K core, without a count: the last word of each tells that it is there
-inline void clear_o() {
-    for (uint32_t d = 0; d < 16; ++d) L(B + dec::OL + d * 64 + 60)[0] = kmap::EMPTY;
-}
-inline void wait_o() {
-#ifdef TRISC_UNPACK
-    const uint32_t t0 = now();
-    for (uint32_t d = 0; d < 16;) {
-        invalidate_l1_cache();
-        const uint32_t a = B + dec::OL + d * 64 + 60;
-        if (*L(a) != kmap::EMPTY) { ++d; continue; }
 #ifdef DEC_BAIL
-        if (now() - t0 > DEC_BAIL) {
-            volatile uint32_t* k = L(B + dec::STUCK + 16 * dec::TR);
-            if (k[0] == 0) { k[1] = 0; k[2] = *L(a); k[0] = a; }
-            return;
-        }
+    const uint32_t t0 = now();
+#endif
+    for (;;) {
+        invalidate_l1_cache();
+        const uint32_t f = *L(B + s);
+        if (f == 0xffffffff || (int32_t)(f - v) >= 0) return;
+#ifdef DEC_BAIL
+        if (now() - t0 > DEC_BAIL) { wait_sem(s, v); return; }
 #endif
     }
-    (void)t0;
 #endif
 }
 uint32_t item;

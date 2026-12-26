@@ -33,7 +33,14 @@ E=$(date +%s)
 NOTRUN=; [ $RC -eq 1 ] && grep -qE "(trisc|brisc|ncrisc)[0-9]* build failed|: error: " "$LOG" && ! grep -qE "device timeout|hang|TT_FATAL" "$LOG" && NOTRUN=1
 [ -n "$NOTRUN" ] && echo "djob: kernel compile error, no reset"
 if [ $RC -ne 0 ] && [ -z "$NOTRUN" ] && { [ $RC -ge 124 ] || grep -qE "TT_THROW|TT_FATAL|critical" "$LOG"; }; then
-  echo "djob: unclean exit rc=$RC, reset"; sleep 1; "$SMI" -r >>"$LOG.reset" 2>&1 && echo "djob: reset ok" || { echo "djob: RESET FAILED, see $LOG.reset"; tail -5 "$LOG.reset"; }; sleep 60
+  echo "djob: unclean exit rc=$RC, reset"; sleep 1
+  OK=
+  for TRY in 1 2 3; do  # a chip may not come back on the PCIe bus the first time
+    "$SMI" -r >>"$LOG.reset" 2>&1; sleep 60
+    if ! tail -40 "$LOG.reset" | grep -q "Error when re-initializing" && [ "$(timeout 40 "$SMI" -s 2>/dev/null | grep -c '"board_type"')" -ge 4 ]; then OK=1; break; fi
+    echo "djob: reset $TRY did not bring back all chips, see $LOG.reset"; : >"$LOG.reset.$TRY"; echo "=== try $TRY failed" >>"$LOG.reset"; for i in $(seq 45); do echo >>"$LOG.reset"; done
+  done
+  [ -n "$OK" ] && echo "djob: reset ok" || echo "djob: RESET FAILED 3 times"
 fi
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d @$S +%FT%TZ)" "$(date -u -d @$E +%FT%TZ)" $((E-S)) $RC "$(git rev-parse --short HEAD)" "$N" "$*" >> $WORK/jobs/jobs.tsv
 echo "djob[$N] rc=$RC $((E-S))s"; grep -vE "\| info |riscv-tt-elf|^In file included|^ +from " "$LOG" | tail -n ${DJOB_TAIL:-40} | cut -c1-400
