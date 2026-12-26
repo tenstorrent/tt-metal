@@ -120,6 +120,9 @@ def main(layer, T, start, end, text, reps):
                 ttnn.deallocate(t["ring"])
                 t["ring"] = D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
         after = np.stack([ttnn.to_torch(a).numpy().reshape(6 * 32, -1) for a in ttnn.get_device_tensors(t["ring"])]).astype(np.int64).astype(np.uint32)
+        if os.environ.get("DUMP"):  # chip 0's L1 and parked rows, for tests/p_swa_parts.py
+            park = {k: ttnn.to_torch(ttnn.get_device_tensors(t[k])[0]).numpy().reshape(t[k].shape[-2], -1) for k in ("qa", "lat", "kr", "gate")}
+            np.savez(f"{WORK}/dump.npz", l1=got[0], defs=np.array(str(defs)), args=np.array([layer, T, start, end]), text=np.array(text), **park)
     ok = []
     # output
     home, out = defs["P_HOME"] // 4, np.zeros((4, T, 16, 256), np.float32)
