@@ -190,7 +190,7 @@ All gains are expected, none measured; ms per 2048 chunk. Hours: work left, with
 | Boundary beside both shuffles | bound 7.3 (512: 1.8, 128: 0.2) | the same | 4 | on paper |
 | Passes take every fourth tile row | bound 1.6 | the same | 1.5 | on paper |
 | A, scores | 0 | 6-9 (131K: 20-35) | 2 | designed; waits for p_dsaclk |
-| Experts: kernel, split experts read once | 6 or dropped, 16 at most | same | 3 | waits for p_fxk1 |
+| Experts: large and small tasks in turns | bound 5 | same | 0.5 | probe p_fmix queued; bits change, KL rule. Two slices before packing: measured, dropped. Split experts read once: about 85 us a layer expected on today's list, below the limit of 100; looked at again behind this |
 | bfp8 inputs | 3.6 | 3.6 | 1.5 | only if the outputs stay |
 | C, weights kept over the passes | 1.8-3.1 | 4.3-5.6 | 2 | designed; waits for p_page2 |
 | Parts beside the next pass, behind "every fourth tile row" | bound about 6 | the same | 6 | on paper; L1 has to be laid out anew |
