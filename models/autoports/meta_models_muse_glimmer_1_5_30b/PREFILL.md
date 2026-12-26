@@ -279,7 +279,18 @@ attention's own q and e, all exact here. The simulation with everything in fp32 
 So in these layers the formats explain the device's error, and bfp8 weights and KV are most of it. The cut bit shrinks each
 product by 0.28 %: V has gain -2.7e-3 to -3.1e-3 on the device. The post norms remove most of it. Layer 0's remaining
 difference (about 1.7e-3 if independent) is not attributed. Predicted before the run: HiFi4 everywhere lowers layer 3 to
-about 4.17e-3 and layer 0 by about 0.36e-3. What this is worth in KL is not known.
+about 4.17e-3 and layer 0 by about 0.36e-3. Measured (f883f2d7c6f, output error x 1e-3, 2560 tokens of the long text):
+
+| layer | multicast | ring, HiFi2 | HiFi3 attention | HiFi3 everywhere | HiFi4 everywhere |
+|---|---|---|---|---|---|
+| 0 | 5.25 | 5.24 | 4.94 | 4.63 | 4.61 |
+| 3 | 4.52 | 4.52 | 4.29 | 4.12 | 4.13 |
+| 7 | 4.49 | 4.48 | 4.30 | 4.12 | 4.13 |
+| 27 | 6.66 | 6.66 | 6.38 | 6.23 | 6.22 |
+| 51 | 6.60 | 6.60 | 6.31 | 6.10 | 6.10 |
+
+Layer 3 came out as predicted. Layer 0 improved by 0.63e-3, not 0.36e-3: the simulation misses something there. HiFi4 gives
+nothing over HiFi3.
 
 ## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
 
