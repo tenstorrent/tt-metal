@@ -340,6 +340,12 @@ Tags that are waited for, what else can lie there, and why the next one cannot c
 
 KIN is checked in builds with wait limits: a key that was replaced while it was in use is noted like a wait that gave up.
 
+On the boards with the fixes: test_v_sel `miss`, `copy`, `slow` pass (they stop without), a soak of 76,339 steps without a wrong token (9ce1b20a885, 12:35Z), and two long
+rows alone on the chips, `test_step16 few` (1226_120919): long32k behind 32768 KL 0.0183, top-1 95.56, as beside 15 others, and 384 of 384 steps bit for bit equal with the image
+loaded at another step. `list` passed on the old kernels too, so the direction "a word of a list taken for a histogram's tag" is by reading only.
+A row that reads a block nobody wrote gives infinities, and they stay in its window ring and in what it writes: a test that jumps to a position
+must write everything first (1226_115157 failed for that reason, not because of the program).
+
 Do companions matter? No. A user's list has the order of its batches wherever the split between K cores falls, and the cuts come from summed histograms. In the
 soak's log 91 of 91 comparisons between different sets of rows are equal, for slots past 2048 restarted with their own state and without item 1024 k in between.
 Restarting a slot needs its state: the keys of an unfinished group of 4 tokens lie once per slot, layer and chip and are overwritten 4 groups later. The
