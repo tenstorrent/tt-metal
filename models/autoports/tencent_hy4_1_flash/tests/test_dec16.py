@@ -334,25 +334,25 @@ def own_inputs(d, r, t, sp, tab, name):
 
 
 def router(d, r, t, g, ck, l, name):
-    """information: the scores (sigmoid + bias) of all 512 experts as the user cores had them against fp32, and every user whose 16 experts are not the reference's: the
+    """information: the scores (sigmoid + bias) of the experts from 192 on as the user cores had them against fp32 (the item's last multicast, the experts' sum, lies
+    over the first 12 rows of 16 when the item is over; the choice is made long before), and every user whose 16 experts are not the reference's: the
     gap between its 16th and 17th score in fp32, and how far the device's scores of the experts that changed are off"""
     bias = ck.raw(f"model.layers.{l}.mlp.gate.e_score_correction_bias").float().numpy().astype(np.float64)
     ref = 1 / (1 + np.exp(-g.stage(l, "router_logits").numpy()[t].astype(np.float64))) + bias
     raw = np.stack([r.raw(c, M.SCORES, 8192, np.float32) for c in d.r.user], 1)  # [chip, core, 16 faces.. of 16 users]: user u's row in every face
     dev = np.stack([raw[0, u].reshape(32, 16, 16)[:, u].reshape(-1) for u in range(16)]).astype(np.float64)
     ids, want = np.stack([r.raw(c, M.TIDS, 16, np.uint16)[0] for c in d.r.user]), g.stage(l, "top_ids").numpy()[t]
-    e, order = abs(dev - ref), np.sort(ref, 1)[:, ::-1]
-    top = np.argsort(-ref, 1)[:, :32]  # those that can matter
-    near = np.take_along_axis(e, top, 1)
+    e, order = abs(dev - ref)[:, 192:], np.sort(ref, 1)[:, ::-1]
+    near = e[abs(ref - order[:, 15:16])[:, 192:] < 0.02]  # those that can matter
     same = [set(a.tolist()) == set(b.tolist()) for a, b in zip(ids, want)]
-    own = [set(np.argsort(-v, kind="stable")[:16].tolist()) == set(a.tolist()) for v, a in zip(dev, ids)]
-    print(f"RES   router, {name}: {sum(same)} of 16 users as fp32; scores off by: median {np.median(e):.2e}, max {e.max():.2e}, rms {np.sqrt((e**2).mean()):.3e}; the 32 best: median {np.median(near):.2e}, max {near.max():.2e}, "
-          f"rms {np.sqrt((near**2).mean()):.3e}; gap of 16th and 17th: median {np.median(order[:, 15] - order[:, 16]):.2e}, least {(order[:, 15] - order[:, 16]).min():.2e}; choice fits the scores read back: {sum(own)} of 16")
+    off = lambda u, i: f"{i} (fp32 {ref[u, i]:.6f}, " + (f"off {dev[u, i] - ref[u, i]:+.2e})" if i >= 192 else "not to be read any more)")
+    print(f"RES   router, {name}: {sum(same)} of 16 users as fp32; scores off by: median {np.median(e):.2e}, max {e.max():.2e}, rms {np.sqrt((e**2).mean()):.3e}; within 0.02 of the 16th: median {np.median(near):.2e}, max {near.max():.2e}, "
+          f"rms {np.sqrt((near**2).mean()):.3e}; gap of 16th and 17th: median {np.median(order[:, 15] - order[:, 16]):.2e}, least {(order[:, 15] - order[:, 16]).min():.2e}")
     for u in range(16):
         if not same[u]:
             a, b = sorted(set(want[u].tolist()) - set(ids[u].tolist())), sorted(set(ids[u].tolist()) - set(want[u].tolist()))
-            print(f"RES     user {u} at {t[u]}: gap {order[u, 15] - order[u, 16]:.2e}; left out " + ", ".join(f"{i} (fp32 {ref[u, i]:.6f}, off {dev[u, i] - ref[u, i]:+.2e})" for i in a) + "; taken "
-                  + ", ".join(f"{i} (fp32 {ref[u, i]:.6f}, off {dev[u, i] - ref[u, i]:+.2e})" for i in b))
+            print(f"RES     user {u} at {t[u]}: gap {order[u, 15] - order[u, 16]:.2e}; left out " + ", ".join(off(u, i) for i in a) + "; taken "
+                  + ", ".join(off(u, i) for i in b))
     if os.environ.get("HY41_DUMP"):
         np.savez(f"{os.environ['HY41_DUMP']}_{name.split()[0]}.npz", t=t, dev=dev, ref=ref, ids=ids, want=want)
 

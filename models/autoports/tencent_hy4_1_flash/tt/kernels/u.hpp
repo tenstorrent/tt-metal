@@ -57,7 +57,7 @@ constexpr uint32_t OOP = PRIV;                                                  
 // then exact. (Accumulating on top of T_BIG instead does not do: the packer rounds ties to even, so they depend on the sum so far.)
 constexpr uint32_t OEX = PRIV, OSD = OEX + 48 * H32, OPR = OSD + 24 * H32, OGU = OPR + 16 * H32, OPO = OGU + 3 * H32;
 constexpr uint32_t OEG = PRIV, OHD = PRIV, TEV = HIGH;                                                       // TEV: this chip's engram inputs, 12 half tiles bf16
-// U_SUM: how the owners add up the W cores' partial sums that need no exact order (all but the experts'). 0: fp32 on the SFPU, 1 (the default): on
+// U_SUM: how the owners add up the W cores' partial sums that need no exact order (all but the experts' and the routing scores'). 0: fp32 on the SFPU, 1 (the default): on
 // the FPU, two at a time, read as TF32 (11 significant bits) into an fp32 sum
 // U_ROT: passes over the rotary part of the sparse attention's scores (u_att_c.hpp), 1 or 4 (the default). The FPU rounds each of a lane's 8 products to 2^-11 of
 // the largest one before it adds them; with more passes fewer places share a lane

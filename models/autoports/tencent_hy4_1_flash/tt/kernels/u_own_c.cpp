@@ -210,18 +210,19 @@ void kernel_main() {
             if (kind == MOE) {
                 if (me < LATO) {
                     next(H_P);
+                    // the scores exactly in any case: read as TF32 their error was 1.5 times as large, and they decide which experts a token gets
+                    if (U_SUM && me < 12) {
 #if U_SUM
-                    adds_begin(A32);
-                    tile_regs_acquire();
-                    adds(A32, B + IN, WS);
-                    if (me >= 12) {
-                        begin_sfpu();
-#else
-                    begin_sfpu();
-                    tile_regs_acquire();
-                    sum_halves(B + IN, WS);
-                    if (me >= 12) {
+                        adds_begin(A32);
+                        tile_regs_acquire();
+                        adds(A32, B + IN, WS);
 #endif
+                    } else {
+                        begin_sfpu();
+                        tile_regs_acquire();
+                        sum_halves(B + IN, WS);
+                    }
+                    if (me >= 12) {
                         ld(F32T, nw, 0);
                         BSFPU(u_scores);
                     }
