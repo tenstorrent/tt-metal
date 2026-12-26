@@ -141,7 +141,6 @@ class Decode:
         t16, t32, n = self.rows * 64, self.rows * 128, self.valid
         if self.room is None:  # L1 below the persistent buffers: build every program's buffers before the first program
             self.room = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank // 64 * 64
-            self.room = min(self.room, 1290 * 1024)
         td, tq = ttnn.TileDescriptor(self.tile), ttnn.TileDescriptor(self.tile16)
         a, m, h = (L.TILE_BYTES[d] for d in self.dtypes)
         fd = lambda i, f, page, tile=None: ttnn.CBFormatDescriptor(buffer_index=i, data_format=f, page_size=page, **({"tile": tile} if tile else {}))  # noqa: E731,E501
@@ -268,6 +267,8 @@ class Decode:
             defs.append(("DUMP", "1"))
         if os.environ.get("MUSE_STALL"):  # tests: DRAM idle time of the stream cores (stream_b.cpp)
             defs.append(("STALL", "1"))
+        if os.environ.get("MUSE_NOKV"):  # tests: the attention's compute without its DRAM reads (sdpa_b.cpp)
+            defs.append(("NOKV", "1"))
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]

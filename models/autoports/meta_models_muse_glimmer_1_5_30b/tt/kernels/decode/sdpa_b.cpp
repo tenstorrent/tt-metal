@@ -40,6 +40,14 @@ void kernel_main() {
             const uint32_t C = d::logical(P, u);
             for (uint32_t j = d::first_block(r, C); j <= r.hi; j += d::SDPA) {
                 const uint32_t p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pt)[u * PT_W + j / d::SDPA];
+#if defined(NOKV)  // timing of the compute alone: blocks arrive at once, unread
+                (void)p;
+                while (!s.room(d::KVB / 64)) {
+                }
+                s.issued += d::KVB / 64;
+                *get_cb_tiles_received_ptr(d::KRING) += d::KVB / 64;
+                continue;
+#endif
                 s.block(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB, d::KVB);
             }
         }
