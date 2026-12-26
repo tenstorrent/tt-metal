@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 inline void prompt_compute(uint32_t core) {
-    for (uint32_t b = 0; b < 4; b++) {
+#ifdef LONG_PROMPT
+    constexpr uint32_t blocks = 32;
+#else
+    constexpr uint32_t blocks = 4;
+#endif
+    for (uint32_t b = 0; b < blocks; b++) {
         normalize(core);
         if (core < 4) {
             cb_wait_front(2, 90);
@@ -12,9 +17,22 @@ inline void prompt_compute(uint32_t core) {
         }
     }
     cb_wait_front(18, 1);
+#ifdef LONG_PROMPT
+    const uint32_t count = read_tile_value(18, 0, 0);
+    const uint32_t groups = (count + 5) / 6;
+#else
     const auto groups = read_tile_value(18, 0, 0);
+#endif
     for (uint32_t g = 0; g < groups; g++) {
+#ifdef LONG_PROMPT
+        const uint32_t steps = count - 6 * g > 6 ? 6 : count - 6 * g;
+        constexpr uint32_t ktiles = 15;
+        const uint32_t width = steps * 15;
+#else
+        constexpr uint32_t steps = 1;
         const auto width = read_tile_value(18, 0, g + 1) * 15;
+        const auto ktiles = width;
+#endif
         if (core < width) {
             cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
@@ -39,43 +57,46 @@ inline void prompt_compute(uint32_t core) {
             cb_pop_front(2, 90);
         }
         if (core < 84) {
-            cb_wait_front(19, 1);
-            tile_regs_acquire();
-            reconfig_data_format_srca(19);
-            copy_init(19);
-            copy_tile(19, 0, 0);
-            cb_pop_front(19, 1);
-            cb_wait_front(5, 90);
-            reconfig_data_format<SrcOrder::Reverse>(5, 15);
-            matmul_init(5, 15);
-            for (uint32_t k = 0; k < width; k += 5) {
-                cb_wait_front(15, 5);
-                for (uint32_t j = 0; j < 5; ++j) {
-                    matmul_tiles(5, 15, k + j, j, 0);
+            for (uint32_t s = 0; s < steps; s++) {
+                cb_wait_front(19, 1);
+                tile_regs_acquire();
+                reconfig_data_format_srca(19);
+                copy_init(19);
+                copy_tile(19, 0, 0);
+                cb_pop_front(19, 1);
+                cb_wait_front(5, 90);
+                reconfig_data_format<SrcOrder::Reverse>(5, 15);
+                matmul_init(5, 15);
+                for (uint32_t k = 0; k < ktiles; k += 5) {
+                    cb_wait_front(15, 5);
+                    for (uint32_t j = 0; j < 5; ++j) {
+                        matmul_tiles(5, 15, s * 15 + k + j, j, 0);
+                    }
+                    cb_pop_front(15, 5);
                 }
-                cb_pop_front(15, 5);
+
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(20, 1);
+                pack_reconfig_data_format(20);
+                pack_tile(0, 20);
+                cb_push_back(20, 1);
+                tile_regs_release();
             }
             cb_pop_front(5, 90);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_reserve_back(20, 1);
-            pack_reconfig_data_format(20);
-            pack_tile(0, 20);
-            cb_push_back(20, 1);
-            tile_regs_release();
         }
     }
     cb_pop_front(18, 1);
     if (core < 84) {
-        cb_wait_front(16, 4);
+        cb_wait_front(16, blocks);
         reconfig_data_format_srca(16);
         pack_reconfig_data_format(6);
         copy_init(16);
-        for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t i = 0; i < blocks; i++) {
             tile_regs_acquire();
             copy_tile(16, i, 0);
             emit();
         }
-        cb_pop_front(16, 4);
+        cb_pop_front(16, blocks);
     }
 }

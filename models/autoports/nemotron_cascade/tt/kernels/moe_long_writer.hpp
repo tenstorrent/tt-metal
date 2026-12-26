@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "moe_prompt_plan.hpp"
+
+namespace prompt_moe {
+// Each record describes 1..32 tokens of one expert. The low 16 bits
+// index packed (token, gate) pairs. The remaining bytes give length and
+// expert ID. There are at most floor((8192+130*31)/32) = 381 records.
+inline void bucket(uint32_t addr) {
+    auto plan = words(addr);
+    auto decisions = words(get_write_ptr(16));
+    auto ends = words(get_write_ptr(2));
+    clear(get_write_ptr(2), 144 * 4);
+    for (uint32_t t = 0; t < 1024; t++) {
+        auto row = decisions + 16 * t;
+        for (uint32_t j = 0; j < 8; j++) {
+            ends[row[j]]++;
+        }
+    }
+    uint32_t base = 512;
+    uint32_t count = 0;
+    for (uint32_t e = 0; e < 130; e++) {
+        uint32_t n = ends[e];
+        ends[e] = base;
+        for (uint32_t i = 0; i < n; i += 32) {
+            uint32_t rows = n - i > 32 ? 32 : n - i;
+            plan[++count] = (e << 24) | (rows << 16) | (base + i);
+        }
+        base += n;
+    }
+    for (uint32_t t = 0; t < 1024; t++) {
+        auto row = decisions + 16 * t;
+        for (uint32_t j = 0; j < 8; j++) {
+            const uint32_t e = row[j], end = ends[e];
+            plan[end] = (t << 16) | row[8 + j];
+            ends[e] = end + 1;
+        }
+    }
+    plan[0] = count;
+    // Every worker needs exactly the same gather and scatter order.
+    exchange(0, addr, addr, 8704 * 4);
+    noc_async_write_barrier();
+}
+
+template <uint32_t bytes, bool scatter>
+inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
+    const uint32_t n = (record >> 16) & 255;
+    auto entries = plan + (record & 65535);
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t t = entries[r] >> 16;
+        auto from = src + offset(scatter ? r : t) * bytes;
+        auto to = dst + offset(scatter ? t : r) * bytes;
+        noc_async_read(get_noc_addr(from), to, 16 * bytes);
+        noc_async_read(get_noc_addr(from + 256 * bytes), to + 256 * bytes, 16 * bytes);
+    }
+    noc_async_read_barrier();
+}
+
+inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
+    uint32_t peer = core % 15;
+    const uint32_t dst = get_write_ptr(2) + 2048 * core;
+    for (uint32_t i = 0; i < 15; i++) {
+        noc_async_write(src, peer_addr(index * 15 + peer, dst), 2048);
+        if (++peer == 15) {
+            peer = 0;
+        }
+    }
+    noc_async_writes_flushed();
+}
+}  // namespace prompt_moe
+
+inline void long_writer(uint32_t core) {
+    using namespace prompt_moe;
+    stamp(0);
+    norm_router(core);
+    stamp(1);
+    cb_reserve_back(14, 18);
+    auto addr = get_write_ptr(14);
+    if (core == 0) {
+        bucket(addr);
+    }
+    if (core < 84) {
+        cb_reserve_back(16, 32);
+        clear(get_write_ptr(16), 32 * 4096);
+    }
+    barrier(core);
+    stamp(2);
+    const auto plan = words(addr);
+    const auto count = plan[0];
+    cb_push_back(14, 18);
+    cb_reserve_back(18, 1);
+    words(get_write_ptr(18))[0] = count;
+    cb_push_back(18, 1);
+#ifdef STAGE_TIMES
+    words(get_write_ptr(36))[20] = count;
+#endif
+    for (uint32_t begin = 0; begin < count; begin += 6) {
+        uint32_t n = count - begin > 6 ? 6 : count - begin;
+        auto list = plan + 1 + begin;
+        if (core < 84) {
+            for (uint32_t j = 0; j < n; j++) {
+                move_rows<2, false>(plan, list[j], get_read_ptr(50), get_write_ptr(22));
+                assign_tile(core, j, get_write_ptr(22));
+            }
+        }
+        barrier(core);
+        if (!begin) {
+            stamp(7);
+        }
+        if (core < 15 * n) {
+            cb_reserve_back(2, 90);
+            cb_push_back(2, 90);
+            cb_reserve_back(13, 1);
+            auto gate = halves(get_write_ptr(13));
+            auto record = list[core / 15];
+            auto rows = (record >> 16) & 255;
+            auto entries = plan + (record & 65535);
+            for (uint32_t r = 0; r < rows; r++) {
+                gate[offset(r)] = static_cast<uint16_t>(entries[r]);
+            }
+            cb_push_back(13, 1);
+            cb_wait_front(21, 1);
+        }
+        barrier(core);
+        if (!begin) {
+            stamp(8);
+        }
+        if (core < n * 15) {
+            push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
+        }
+        barrier(core);
+        if (!begin) {
+            stamp(9);
+        }
+        if (core < n * 15) {
+            cb_pop_front(21, 1);
+        }
+        if (core < 84) {
+            cb_reserve_back(5, 90);
+            cb_push_back(5, 90);
+            for (uint32_t j = 0; j < n; j++) {
+                cb_reserve_back(19, 1);
+                move_rows<4, false>(plan, list[j], get_write_ptr(16), get_write_ptr(19));
+                cb_push_back(19, 1);
+                cb_wait_front(20, 1);
+                move_rows<4, true>(plan, list[j], get_read_ptr(20), get_write_ptr(16));
+                cb_pop_front(20, 1);
+                if (!begin && !j) {
+                    stamp(10);
+                }
+            }
+        }
+        barrier(core);
+        if (!begin) {
+            stamp(3);
+        }
+    }
+    stamp(4);
+    if (core < 84) {
+        cb_push_back(16, 32);
+        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
+        for (uint32_t i = 0; i < 32; i++) {
+            cb_wait_front(6, 1);
+            noc_async_write_page(i * 84 + core, dst, get_read_ptr(6));
+            noc_async_write_barrier();
+            cb_pop_front(6, 1);
+        }
+    }
+    stamp(5);
+    flush_stamps(core);
+}

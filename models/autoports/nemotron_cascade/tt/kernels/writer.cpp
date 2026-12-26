@@ -75,11 +75,18 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
 #endif
 #ifdef GROUP_PROMPT
 #include "moe_prompt_writer.hpp"
+#ifdef LONG_PROMPT
+#include "moe_long_writer.hpp"
+#endif
 #endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
 #ifdef GROUP_PROMPT
+#ifdef LONG_PROMPT
+    long_writer(core);
+#else
     prompt_writer(core);
+#endif
     return;
 #endif
     stamp(0);

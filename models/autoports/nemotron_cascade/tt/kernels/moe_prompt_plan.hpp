@@ -5,6 +5,11 @@
 // The head of each wave lists up to six expert shards and up to 32
 // original rows. A dense BF16 gate per (expert, packed row) follows.
 namespace prompt_moe {
+#ifdef LONG_PROMPT
+constexpr uint32_t blocks = 32;
+#else
+constexpr uint32_t blocks = 4;
+#endif
 constexpr uint32_t stride = 136;
 constexpr uint32_t header = 16;
 using Words = volatile tt_l1_ptr uint32_t*;

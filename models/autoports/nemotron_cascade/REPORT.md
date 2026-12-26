@@ -1,4 +1,4 @@
-Current item — packed prefill transport | 2026-12-26T03:05:28Z | Next — longer expert blocks | B1 32768 DRAM 28.54% synthetic
+Current item — 1024-token expert projection | 2026-12-26T03:07:17Z | Next — aligned accuracy and speed | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 15 passes, 1 failure, 6 unfinished on a diagnostic B16-only server | Missed | 36e17092431 |
-| DRAM, B1 at 32768 | ≥50% | 28.54% on synthetic history, 12.159 ms | Missed | 06091bead75 |
+| DRAM, B1 at 32768 | ≥50% | 52.17% synthetic, 6.653 ms, final build pending | Missed pending final check | 38b2df9d47d |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 84.81 tokens/s | Missed | a5f2b6bce90 |
 | Served first token, same point | ≤56 ms | 284.19 ms | Missed | a5f2b6bce90 |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
@@ -131,3 +131,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * 74bf7760273 activation exchange, 84 producers and consumers with two barriers. NoC0/1 paired 32-byte pulls 9.51/9.72 µs, one 544-byte pull 19.19/8.99 µs. No reliable B1 gain. For 2048 bytes a pull took 57.80/72.62 µs vs 24.12/34.99 for a direct write to each peer and 114.99/119.90 multicast. The T128 prompt does this twice per wave. Test direct writes.
 * 61f136bc244 NoC0 with full columns, B1 position-zero times in µs. E 140.19, M 82.77, GQA 93.52, head 673.66. The GQA mixer also changed. Enable full columns for the reduction in all four. At the last producer the fastest rank spent 0.37–0.39 µs publishing, 1.24–1.44 waiting, ~2.67 reading and ~1.19 adding and storing. Other ranks waited 5–23 µs due to skew.
 * 19b11b65167 head identical vs full for all 131072 B1 and 2097152 B16 logits. T128 grouped E under NoC0 with full wave buffers 3.870 ms vs 5.003. Enable the buffers and let the scheduler reuse up-projection input space until it releases wave zero. Direct-write experiment estimate 0.3 h. The two exchanges take ~111k cycles in wave zero. Reducing transfer time by 25 µs per exchange across 32 waves would save 1.6 ms per layer. Pairing shared slices could save another two exchanges of each kind, up to 0.24 ms.
+* 03899de0d50 B1 active SFPU vs full, exact E/M/GQA/head, 138.06/82.47/93.54/625.07 µs. The head also included the active-row gather. Estimated savings of all four vs 61f136bc244 total 0.105 ms. Enable active rows for B1.
+* 38b2df9d47d B1 synthetic history, 5 samples of 12 unsampled steps, trace allocation tracking. 32768 6.653 ms vs 3.471 ms, 52.17%. 128 6.221 ms vs 3.275 ms, 52.64%. DRAM criterion reached in this trial. Need to confirm on final setup. Weight scale and accuracy unchanged by the NoC swap. This trial used grouped prefill, before enabling the longer B1 expert window.
+* T1024 expert estimate 1.5 h. Eight 128-token executions of E cost ~31 ms at the new window size. Pack the 8192 assignments by expert and then into 32-token tiles, six tiles concurrently over 90 workers. The assignment count bounds tile count between 256 and 382 at two shared and six routed per token. At 5.161 MB per tile that gives a DRAM floor 2.58–3.85 ms per E before weight reuse. Input packing, output scatter and continuous FP32 accumulation are on the critical path. Test vs 8 fixed 128-row calls.

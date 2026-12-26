@@ -117,7 +117,7 @@ inline void norm_router(uint32_t core) {
         }
         noc_async_read_barrier();
     }
-    for (uint32_t b = 0; b < 4; ++b) {
+    for (uint32_t b = 0; b < blocks; ++b) {
         if (core < 12) {
             cb_wait_front(33, 1);
         }
@@ -148,7 +148,13 @@ inline void norm_router(uint32_t core) {
             }
             noc_async_read_barrier();
             select_experts(core, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9), b * 32);
-            noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(17) + (b * 32 + core) * 64), 64);
+#ifdef LONG_PROMPT
+            // The FP32 sums aren't initialized until after bucketing.
+            constexpr uint32_t choices_cb = 16;
+#else
+            constexpr uint32_t choices_cb = 17;
+#endif
+            noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(choices_cb) + (b * 32 + core) * 64), 64);
             noc_async_write_barrier();
         }
         barrier(core);
