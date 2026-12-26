@@ -327,14 +327,17 @@ others (two programs), token by token those of the last session. Pair test: ever
 | decode, latent (moe_in) | 5e-3 | 8.2e-3 one user, 9.5e-3 16 users: FAILS | 9b1ae11c845 (to 2e-2) | bfp8 weights; on the same weights the check at 4e-3 is separate |
 | decode, shared expert | 1e-2 | 8.9e-3, 9.0e-3: passes | 9b1ae11c845 (to 3e-2) | |
 | 16 users, divisors of the sparse attention | 1e-2 | 1.2e-2 to 1.9e-2: FAILS | dcc138826f9 (only shown) | shown in part: rounding the inputs to bf16 gives up to 1.1e-2, the device's query is 7e-3 off as well; from the device's own query 2.2e-3; the quotient o is within its 1e-2 (7.6e-3) |
-| 16 users, sums over all chips per head (the served version) | 1e-2 | 2.5e-2, 2.6e-2: FAILS | a086dfa15b8 (written with 3e-2 when its sibling had failed at 1e-2) | open; from the device's own query, per user, 2.7e-3 to 7.6e-3 |
+| 16 users, sums over all chips per head (the served version) | 1e-2 | 2.5e-2, 2.6e-2: FAILS | a086dfa15b8 (written with 3e-2 when its sibling had failed at 1e-2) | the formats alone give 2.7e-2 and 3.9e-2 at these positions (host); the kernels' own part is 2.7e-3 to 7.6e-3 per user, per head not yet measured (queued) |
 | streams after one attention, engram or dense item | 5e-3 | one user 1.0e-3 to 3.0e-3, 16 users up to 4.2e-3: passes | 0f1b31f0331 (to 1e-2) | |
 | 16 users, streams after chained layers | 0.1 | 4.6e-2: passes | was 0.15, one user has 0.1 | |
-| 16 users, first sparse version (never served), kv_a's rope part | 1e-2 | 3.9 to 9.9: FAILS | 44f7ec7247d (dropped, no cause written down) | unknown; that version is being deleted |
+| 16 users, first sparse version (never served), kv_a's rope part | 1e-2 | 3.9 to 9.9: FAILS | 44f7ec7247d (dropped, no cause written down) | unknown; that version was deleted in a2d7cad1571 (the default's 32 kernel binaries are unchanged by it) |
 | 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
 | verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2; back in 4b7b9495a55) | formats alone give 1.6e-2 to 2.7e-2 there |
 | verify pass (not served), mixed4k 2040-2149, KL | 0.02 | 0.283, top-1 92.7: FAILS | b82f47fe6f0 (not judged; back in e7ba3874d17) | output of a tool, where fp32 itself is wrong by 7.3 nats a token |
 | verify pass (not served), reason 0-79, KL | 0.02 | 0.0212: FAILS | not judged in log 1226_103137, whose PASS is therefore wrong | open |
+
+Never run until now: for a sparse item alone, test_dec16 returned before "streams after" (5e-3), "next input" (1e-2) and "next input identical on all cores"
+(since a086dfa15b8). They run again from a2d7cad1571 on; results open.
 
 The bounds that decide what is served, KL and top-1 on own_* against fp32, were not changed by any of this.
 
