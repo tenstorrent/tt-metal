@@ -102,7 +102,44 @@ inline void _llk_unpack_hw_configure_(
 
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(unpA_tile_size));
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_B>(), LOWER_HALFWORD(unpB_tile_size));
+    ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::None;
+    ckernel::unpacker::unpA_in_data_format = static_cast<std::uint8_t>(masked_data_format(unpA_src_format));
+    ckernel::unpacker::unpB_in_data_format = static_cast<std::uint8_t>(masked_data_format(unpB_src_format));
 }
+
+namespace hal_lib
+{
+
+inline __attribute__((always_inline)) void sync_matmul_scratch_after_reconfig_srca()
+{
+    if (__builtin_expect(ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseA, 0))
+    {
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+        hal::cfg::write<
+            hal::cfg::Access::TensixCfgUnit,
+            hal::cfg::Scratch::val,
+            hal::cfg::Sec::S0,
+            hal::cfg::GprTransferSize::Bits32,
+            hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+    }
+}
+
+inline __attribute__((always_inline)) void sync_matmul_scratch_after_reconfig_srcb()
+{
+    if (__builtin_expect(ckernel::unpacker::matmul_scratch_mode == ckernel::unpacker::MatmulScratchMode::ReuseB, 0))
+    {
+        hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+        hal::cfg::write<
+            hal::cfg::Access::TensixCfgUnit,
+            hal::cfg::Scratch::val,
+            hal::cfg::Sec::S0,
+            hal::cfg::GprTransferSize::Bits32,
+            hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP_LO>());
+    }
+}
+
+} // namespace hal_lib
 
 /**
  * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_hw_configure_, kept for experimental/2_0 callers.
@@ -197,6 +234,7 @@ inline void _llk_unpack_reconfig_tile_shape_srca_(const std::uint32_t tile_size,
     // Set Z-dim to number of faces
     constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.ZDim, cfg::Sec::S0>(unpack_num_faces);
+    hal_lib::sync_matmul_scratch_after_reconfig_srca();
 }
 
 /**
@@ -240,6 +278,7 @@ inline void _llk_unpack_reconfig_tile_shape_srcb_(const std::uint32_t tile_size,
 
     // Set Z-dim to number of faces
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.ZDim, cfg::Sec::S1>(unpack_num_faces);
+    hal_lib::sync_matmul_scratch_after_reconfig_srcb();
 }
 
 /**
@@ -301,6 +340,7 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
     // byte mask (the RMWCIB mask drops the upper bits); the HAL asserts the value fits the field, so mask it here.
     constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.InDataFormat, cfg::Sec::S0>(masked_data_format(unpack_src_format));
+    ckernel::unpacker::unpA_in_data_format = static_cast<std::uint8_t>(masked_data_format(unpack_src_format));
 
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].Unp_LF8_4b_exp, cfg::Sec::S0>(
         ((unpack_src_format & 0x1F) == static_cast<std::uint32_t>(DataFormat::Fp8_e4m3)) ? 1 : 0);
@@ -320,8 +360,13 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
     if constexpr (dim_stride_target == p_dim_stride_target::FACE_ROW_MAJOR)
     {
         // Reprogram tile size + face geometry. issue_stall=false: the STALL_CFG/UNPACK0 above already drained.
-        // (tile_size is re-written here; it is the same value stored just above -- a harmless duplicate.)
+        // (tile_size is re-written here; it is the same value stored just above -- a harmless duplicate,
+        // and _llk_unpack_reconfig_tile_shape_srca_ also refreshes Scratch::val when matmul owns it.)
         _llk_unpack_reconfig_tile_shape_srca_<false /*issue_stall*/>(tile_size, tensor_shape);
+    }
+    else
+    {
+        hal_lib::sync_matmul_scratch_after_reconfig_srca();
     }
 }
 
@@ -383,6 +428,7 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
     // 4-bit format fields: see the srcA impl for the masking.
     constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.InDataFormat, cfg::Sec::S1>(masked_data_format(unpack_src_format));
+    ckernel::unpacker::unpB_in_data_format = static_cast<std::uint8_t>(masked_data_format(unpack_src_format));
 
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].Unp_LF8_4b_exp, cfg::Sec::S1>(
         ((unpack_src_format & 0x1F) == static_cast<std::uint32_t>(DataFormat::Fp8_e4m3)) ? 1 : 0);
@@ -397,7 +443,12 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
     if constexpr (dim_stride_target == p_dim_stride_target::FACE_ROW_MAJOR)
     {
         // Reprogram tile size + face geometry. issue_stall=false: the STALL_CFG/UNPACK1 above already drained.
+        // (_llk_unpack_reconfig_tile_shape_srcb_ also refreshes Scratch::val when matmul owns it.)
         _llk_unpack_reconfig_tile_shape_srcb_<false /*issue_stall*/>(tile_size, tensor_shape);
+    }
+    else
+    {
+        hal_lib::sync_matmul_scratch_after_reconfig_srcb();
     }
 }
 

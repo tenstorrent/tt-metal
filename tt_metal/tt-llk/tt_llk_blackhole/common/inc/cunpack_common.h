@@ -18,6 +18,24 @@ constexpr std::uint32_t TILE_DESC_SIZE = 2; // Unpacker descriptor size in dword
 constexpr std::uint32_t CONFIG_SIZE    = 2; // Unpacker configuration size in dwords
 constexpr std::uint32_t NUM_UNPACKERS  = 2; // Number of unpackers
 
+// Tracks whether Blackhole matmul currently owns hal::cfg::Scratch::val (SCRATCH_SEC0) for CFGSHIFTMASK address
+// stepping, so post-init reconfig_data_format / reconfig_tile_shape calls keep Scratch::val synced with TILE_SIZE_A
+// (ReuseA) or KT_DIM * TILE_SIZE_B (ReuseB) without adding any per-execute overhead to _llk_unpack_AB_matmul_.
+enum class MatmulScratchMode : std::uint8_t
+{
+    None   = 0,
+    ReuseA = 1,
+    ReuseB = 2,
+};
+
+inline MatmulScratchMode matmul_scratch_mode = MatmulScratchMode::None;
+
+// Cached unpacker L1 input data formats (4-bit masked; 0xff = unknown before _llk_unpack_hw_configure_), updated by
+// _llk_unpack_hw_configure_ and _llk_unpack_reconfig_data_format_src{a,b}_impl_. Reading these avoids an MMIO
+// CFG-bus read (which stalls draining prior Tensix CFG writes) in _llk_unpack_AB_matmul_init_.
+inline std::uint8_t unpA_in_data_format = 0xffu;
+inline std::uint8_t unpB_in_data_format = 0xffu;
+
 // Unpack tile descriptor
 struct unpack_tile_descriptor_t
 {

@@ -40,16 +40,43 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
     constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
-    _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-        formats.unpack_A_src,
-        formats.unpack_B_src,
-        formats.unpack_A_dst,
-        formats.unpack_B_dst,
-        in1_tensor_shape,
-        in0_tensor_shape,
-        TILE_SIZE_UNPACK_B,
-        TILE_SIZE_UNPACK_B);
-    _llk_unpack_AB_matmul_init_<KERNEL_BROADCAST_A, KERNEL_BROADCAST_B, dest_sync>(0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+    if constexpr (RECONFIG_AFTER_INIT)
+    {
+        // Pre-fill Scratch::val with a bogus stride before init (modeled on PR #67790), init under INIT_UNPACK_FORMAT
+        // (e.g. Bfp8_b so CFGSHIFTMASK is selected), then reconfig_data_format to the actual runtime formats before
+        // executing _llk_unpack_AB_matmul_ (matching SDPA matmul_blocks).
+        hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP0>(), 36u);
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+        hal::cfg::write<
+            hal::cfg::Access::TensixCfgUnit,
+            hal::cfg::Scratch::val,
+            hal::cfg::Sec::S0,
+            hal::cfg::GprTransferSize::Bits32,
+            hal::cfg::WrcfgCompletion::Wait>(hal::gpr<p_gpr_unpack::TMP0>());
+
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            INIT_UNPACK_FORMAT, INIT_UNPACK_FORMAT, INIT_UNPACK_FORMAT, INIT_UNPACK_FORMAT, in1_tensor_shape, in0_tensor_shape, INIT_TILE_SIZE, INIT_TILE_SIZE);
+        _llk_unpack_AB_matmul_init_<KERNEL_BROADCAST_A, KERNEL_BROADCAST_B, dest_sync>(
+            0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+        _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+            formats.unpack_A_src, formats.unpack_A_dst, TILE_SIZE_UNPACK_B, in1_tensor_shape);
+        _llk_unpack_reconfig_data_format_srcb_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+            formats.unpack_B_src, formats.unpack_B_dst, TILE_SIZE_UNPACK_B, in0_tensor_shape);
+    }
+    else
+    {
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            in1_tensor_shape,
+            in0_tensor_shape,
+            TILE_SIZE_UNPACK_B,
+            TILE_SIZE_UNPACK_B);
+        _llk_unpack_AB_matmul_init_<KERNEL_BROADCAST_A, KERNEL_BROADCAST_B, dest_sync>(
+            0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+    }
 
     LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_A[RT_DIM * KT_DIM - 1])), "unpack A buffer top address is outside L1");
     LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[KT_DIM * CT_DIM - 1])), "unpack B buffer top address is outside L1");
