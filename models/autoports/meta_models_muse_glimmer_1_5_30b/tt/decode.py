@@ -21,6 +21,7 @@ HUBS = [(5, 0), (6, 0)]
 PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
 SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
 PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two helpers compute (HA, HB of common.hpp)
+QPARTS = (8, 10)  # the same for groups of 8 K rows of QKVG (AA, AB)
 WIDE = 16  # activation slices from this one on go to every core
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
@@ -209,7 +210,7 @@ class Decode:
             strip = [c for c in sd if c in sc]
             rest = [c for c in self.cores if c not in sc]
             pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
-            hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
+            hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m), fd(44, FMT[self.dtypes[0]], a))  # noqa: E731
             q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc)
             inner = [c for c in sd if c not in sc]
             if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
@@ -279,7 +280,7 @@ class Decode:
                 shape += [row * tb[t], lens[t][s] // 24, 24 * tb[t]] if t in lens else [0, 0, 0]
             at = [w[t].buffer_address() for w in self.weights for t in parts]
             at += [self.head.buffer_address()] if self.head is not None else []
-            rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + shape + at
+            rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + shape + at + (xy([h[s] for h in self.helpers]) if self.help else [])
             h = v(HUBS[s // 13])
             rn[c[0]][c[1]] = [sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(),
                               self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + (
@@ -312,10 +313,12 @@ class Decode:
                         continue
                     s = self.helpers[h].index(c)
                     g0, bk = 52 - PARTS[0] - PARTS[1] + (PARTS[0] if h else 0), [b for b, _ in banks_of(s)]
-                    row = int(L.place(lens["M"], s, torch.tensor([0]))[1][0]) * tb["M"]
-                    sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3] + (bk + [0] * 4)[:4] + [w["M"].buffer_address() + row for w in self.weights])
-                    sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y])
-                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - (0 if c in self.strip_cores else 8 * WIDE)])
+                    row = {t: int(L.place(lens[t], s, torch.tensor([0]))[1][0]) * tb[t] for t in "AM"}
+                    qkvg, k0 = int(s < 24), 0 if c in self.strip_cores else 8 * WIDE
+                    sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3, h, qkvg] + (bk + [0] * 4)[:4]
+                                          + [w[t].buffer_address() + row[t] for t in "AM" for w in self.weights])  # fmt: skip
+                    sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y, qkvg])
+                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - k0, qkvg * QPARTS[h], 8 * (26 - QPARTS[0] - QPARTS[1] + (QPARTS[0] if h else 0)) - k0])
         dm = lambda n: ttnn.DataMovementConfigDescriptor(  # noqa: E731
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
             noc=(ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default)[n])  # fmt: skip

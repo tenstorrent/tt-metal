@@ -29,9 +29,13 @@ void kernel_main() {
         for (uint32_t o = 0; o < g; o += part) {
             const uint32_t end = g - o < part ? g : o + part;
             [[maybe_unused]] const uint32_t was = s.idle;
-            if (HELP && t == 1) {  // the helpers read groups OWN .. KGRP - 1 of gate and of up
-                for (uint32_t p = 0; p < 3; ++p) {
-                    const uint32_t lo = p * d::KGRP > o ? p * d::KGRP : o, hi_ = p * d::KGRP + (p < 2 ? d::OWN : d::KGRP), hi = hi_ < end ? hi_ : end;
+            if (HELP && t < 2) {  // without the helpers' groups: OWN .. KGRP - 1 of gate and of up, AOWN .. AGRP - 1 of QKVG
+                const uint32_t m[4] = {0, d::OWN, d::KGRP, d::KGRP + d::OWN}, q[2] = {0, g > d::AGRP ? d::AOWN : 0};
+                const uint32_t* at = t ? m : q;
+                const uint32_t n = t ? 3 : 2, last = t ? 2 * d::KGRP : g > d::AGRP ? d::AGRP : 0;
+                for (uint32_t p = 0; p < n; ++p) {
+                    const uint32_t l = p + 1 == n ? last : at[2 * p], h = p + 1 == n ? g : at[2 * p + 1];
+                    const uint32_t lo = l > o ? l : o, hi = h < end ? h : end;
                     if (lo < hi) {
                         run(a, lo, hi - lo, gb);
                     }
@@ -45,7 +49,16 @@ void kernel_main() {
 #endif
         }
     };
+    volatile tt_l1_ptr uint32_t* go = d::word(sync, d::P_STATE);
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        if constexpr (HELP) {  // the layer before is read: the helpers may start on this one's
+            noc_async_writes_flushed();
+            *go = *go + 1;
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t at = 17 + 2 * LAYERS + HEAD + 2 * h;
+                noc_async_write(reinterpret_cast<uint32_t>(go), get_noc_addr(get_arg_val<uint32_t>(at), get_arg_val<uint32_t>(at + 1), SYNC + 16 * d::F_GO), 4);
+            }
+        }
         if constexpr (HALVES & 1) {
             read(0);
         }
@@ -57,5 +70,6 @@ void kernel_main() {
         read(2);
     }
     s.finish();
+    noc_async_write_barrier();
     d::mark(sync, 1);
 }

@@ -49,14 +49,17 @@ constexpr uint32_t EACC = 48, R_OUT = 49, MASK = 50, T_Q = 51, T_R1 = 52, R1_OUT
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members][5] x fp32
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block (and its mask pushed)
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
-// The gate and up matmuls are summed in three fixed parts of the K range (tiles of 4 K x 6 columns to a group): OWN groups on
-// the stream core, HA and HB on its two helpers, SDPA cores that read those weights while the DRAM waits for the attention
-// (HELP; without it the stream core computes the three parts itself, so that every batch size gives the same bits).
+// The gate, up and QKVG matmuls are summed in three fixed parts of the K range: OWN (AOWN) groups on the stream core, HA and HB
+// (AA and AB) on its two helpers, SDPA cores that read those weights while the DRAM waits for the attention (HELP; without it
+// the stream core computes the three parts itself, so that every batch size gives the same bits). A group: 4 K x 6 columns of
+// gate or up, 8 K x 3 columns of QKVG (streams 0-23).
 constexpr uint32_t HRING = 57, HW = 58;  // helpers: their weights, 64-B units / tiles
 constexpr uint32_t HP = 59;              // helpers: 12 x fp32, partial gate and up columns
 constexpr uint32_t GH = 60, T_GH = 61;   // stream cores: the partial sums of parts HA and HB, [2][12] x fp32
+constexpr uint32_t HWA = 44;             // HRING as tiles of the A tensor
 constexpr uint32_t T_AH = 62;            // helpers: the FFN's activations have landed
 constexpr uint32_t KGRP = 52, OWN = KGRP - HA - HB, WIDE = 16;  // groups of gate (up); slices from WIDE on go to every core
+constexpr uint32_t AGRP = 26, AA = 8, AB = 10, AOWN = AGRP - AA - AB;
 constexpr uint32_t T16 = 1024, T32 = 2048;  // bytes of a 16-row tile
 constexpr uint32_t SDPA = 64, BLOCK = 128, WINDOW = 2048, KVB = 34816;  // SDPA cores, tokens and bytes of a KV block
 
@@ -114,7 +117,8 @@ constexpr uint32_t F_R2 = 128;    // prep: + group
 constexpr uint32_t F_OUT = 136;   // collector: + user: attention rows delivered
 constexpr uint32_t F_COLO = 152;  // attention rows multicast
 constexpr uint32_t F_POS = 153;   // launches whose positions and tokens have landed
-constexpr uint32_t F_GH = 160;    // stream cores: + part: partial sums delivered
+constexpr uint32_t F_GH = 160;    // stream cores: + part: partial sums delivered, 2 per layer
+constexpr uint32_t F_GO = 162;    // helpers: layers whose weights they may read
 constexpr uint32_t F_SEEN = 154;  // + RISC: launches this RISC has started
 constexpr uint32_t P_STATE = 48;  // counters kept across launches, 8 words per RISC: BRISC 48.., NCRISC 56..
 constexpr uint32_t MARKS = 4096;  // byte offset of the timestamps: 3 RISC groups x 64 words

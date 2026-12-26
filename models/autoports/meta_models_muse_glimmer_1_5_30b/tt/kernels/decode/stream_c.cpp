@@ -57,6 +57,15 @@ FORCE_INLINE void pack_at(uint32_t cb, uint32_t at, uint32_t n) {
         pack_tile<true>(i, cb, at + i);
     }
 }
+// C columns over K activations from k0 on, to tiles at.. of cb
+template <uint32_t WCB, uint32_t U, uint32_t K, uint32_t C>
+void part(uint32_t k0, uint32_t cb, uint32_t at) {
+    matmul<WCB, U, K, C>(d::ACT_H, k0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_at(cb, at, C);
+    tile_regs_release();
+}
 FORCE_INLINE void copy_from(uint32_t cb) {
     reconfig_full_operand_srca(cb);
     copy_init(cb);
@@ -226,22 +235,10 @@ template <uint32_t WCB, uint32_t U>
 void ffn() {
     cb_reserve_back(d::G, 2 * d::FC);
     for (uint32_t m = 0; m < 2; ++m) {
-        matmul<WCB, U, 4 * d::OWN, d::FC>(d::ACT_H);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_at(d::G, m * d::FC, d::FC);
-        tile_regs_release();
+        part<WCB, U, 4 * d::OWN, d::FC>(0, d::G, m * d::FC);
         if constexpr (!HELP) {
-            matmul<WCB, U, 4 * HA, d::FC>(d::ACT_H, 4 * d::OWN);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_at(d::GH, m * d::FC, d::FC);
-            tile_regs_release();
-            matmul<WCB, U, 4 * HB, d::FC>(d::ACT_H, 4 * (d::OWN + HA));
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_at(d::GH, (2 + m) * d::FC, d::FC);
-            tile_regs_release();
+            part<WCB, U, 4 * HA, d::FC>(4 * d::OWN, d::GH, m * d::FC);
+            part<WCB, U, 4 * HB, d::FC>(4 * (d::OWN + HA), d::GH, (2 + m) * d::FC);
         }
     }
     cb_push_back(d::G, 2 * d::FC);
@@ -298,7 +295,31 @@ void ffn() {
 template <uint32_t WCB, uint32_t U>
 void attention() {
     if (me < 24) {
-        matmul<WCB, U, d::HT, 3>(d::ACT_H);
+        cb_reserve_back(d::G, 2 * d::FC);
+        part<WCB, U, 8 * d::AOWN, 3>(0, d::G, 0);
+        if constexpr (!HELP) {
+            part<WCB, U, 8 * d::AA, 3>(8 * d::AOWN, d::GH, 0);
+            part<WCB, U, 8 * d::AB, 3>(8 * (d::AOWN + d::AA), d::GH, 12);
+        }
+        cb_push_back(d::G, 2 * d::FC);
+        cb_wait_front(d::G, 2 * d::FC);
+        cb_wait_front(d::ACT_H, d::HT);
+        if constexpr (HELP) {
+            take(d::T_GH);
+        }
+        tile_regs_acquire();
+        copy_from(d::G);
+        for (uint32_t i = 0; i < 3; ++i) {
+            copy_tile(d::G, i, i);
+        }
+        add_binary_tile_init();
+        for (uint32_t h = 0; h < 2; ++h) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                copy_tile(d::GH, 12 * h + i, 7);
+                add_binary_tile(i, 7, i, TOP);
+            }
+        }
+        cb_pop_front(d::G, 2 * d::FC);
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(d::QKV);

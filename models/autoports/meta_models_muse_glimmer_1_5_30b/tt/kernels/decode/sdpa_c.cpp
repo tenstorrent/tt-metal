@@ -121,20 +121,22 @@ void attend(uint32_t u, uint32_t nb, bool mask_first, bool tail, bool mask_last)
         cb_pop_front(d::KRING, m * UNITS);
     }
 }
-// a helper's part of the FFN: 6 gate, then 6 up columns over n groups of K, activations from tile k0 of ACT_H on
-void help(uint32_t n, uint32_t k0) {
+// a helper's part: `ms` times C columns over n groups of 24 / C activations from tile k0 of ACT_H on
+template <uint32_t WCB, uint32_t U, uint32_t C>
+void help(uint32_t ms, uint32_t n, uint32_t k0) {
+    constexpr uint32_t KG = 24 / C;
     take(d::T_AH);
     cb_reserve_back(d::HP, 12);
-    for (uint32_t m = 0; m < 2; ++m) {
-        reconfig_full_operand<SrcOrder::Reverse>(d::ACT_H, d::HW);
-        matmul_block_init(d::ACT_H, d::HW, 0, d::FC, 1, 4);
+    for (uint32_t m = 0; m < ms; ++m) {
+        reconfig_full_operand<SrcOrder::Reverse>(d::ACT_H, WCB);
+        matmul_block_init(d::ACT_H, WCB, 0, C, 1, KG);
         tile_regs_acquire();
         for (uint32_t g = 0; g < n; ++g) {
-            ring::front<d::HRING>(d::HW, UM);
-            for (uint32_t j = 0; j < 4; ++j) {
-                matmul_block(d::ACT_H, d::HW, k0 + 4 * g + j, j * d::FC, 0, 0, d::FC, 1, 4);
+            ring::front<d::HRING>(WCB, U);
+            for (uint32_t j = 0; j < KG; ++j) {
+                matmul_block(d::ACT_H, WCB, k0 + KG * g + j, j * C, 0, 0, C, 1, KG);
             }
-            ring::pop<d::HRING>(UM);
+            ring::pop<d::HRING>(U);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -142,8 +144,8 @@ void help(uint32_t n, uint32_t k0) {
         if constexpr (ROWS != 16) {  // the packer's tile shape
             pack_init(d::HP);
         }
-        for (uint32_t i = 0; i < d::FC; ++i) {
-            pack_tile<true>(i, d::HP, d::FC * m + i);
+        for (uint32_t i = 0; i < C; ++i) {
+            pack_tile<true>(i, d::HP, C * m + i);
         }
         tile_regs_release();
     }
@@ -158,8 +160,12 @@ void kernel_main() {
     d::await_inputs();
     const uint32_t P = get_arg_val<uint32_t>(0), me = P % 8, grp = P / 8;
     const uint32_t helps = HELP ? get_arg_val<uint32_t>(1) : 0, k0 = helps ? get_arg_val<uint32_t>(2) : 0;
+    const uint32_t qkvg = helps ? get_arg_val<uint32_t>(3) : 0, q0 = helps ? get_arg_val<uint32_t>(4) : 0;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        if (qkvg) {
+            help<d::HWA, UA, 3>(1, qkvg, q0);
+        }
         for (uint32_t u = 0; u < NV; ++u) {
             const uint32_t pos = d::position(u), C = d::logical(P, u);
             const d::Range r = d::range(l, pos);
@@ -199,7 +205,7 @@ void kernel_main() {
             pack5(d::R1_OUT);
         }
         if (helps) {
-            help(helps, k0);
+            help<d::HW, UM, d::FC>(2, helps, k0);
         }
     }
 }

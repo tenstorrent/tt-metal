@@ -35,6 +35,7 @@ void kernel_main() {
     // helper: its part, the stream core's NoC address
     const uint32_t part = HELP ? get_arg_val<uint32_t>(a++) : 2, sx = part < 2 ? get_arg_val<uint32_t>(a++) : 0;
     const uint32_t sy = part < 2 ? get_arg_val<uint32_t>(a++) : 0, gathers = st0();
+    const bool qkvg = part < 2 && get_arg_val<uint32_t>(a++);  // its stream core has columns of QKVG
     const uint32_t me = P % 8, grp = P / 8;  // as leader: users u % 8 == me, logical cores 8 grp .. 8 grp + 7
     d::check(d::Q, A_Q);
     d::check(d::R1, A_R1);
@@ -46,8 +47,26 @@ void kernel_main() {
     const LocalCBInterface& k = get_local_cb_interface(d::KRING);
     const uint32_t ring = k.fifo_limit - k.fifo_size, slots = k.fifo_size / d::KVB;
     uint32_t seq = 0;  // blocks of this core before the current user
+    // helper: when gather g of this launch has landed, compute; `tiles` partial sums to the stream core, then the count f
+    auto assist = [&](uint32_t g, uint32_t tiles, uint32_t count) {
+        if (part < 2) {
+            d::wait_ge(d::word(SYNC, d::F_COL), (gathers + g) * d::STREAMS);
+            token(d::T_AH);
+            cb_wait_front(d::HP, 12);
+            noc_async_write(get_read_ptr(d::HP), get_noc_addr(sx, sy, A_GH + part * 12 * d::TB32), tiles * d::TB32);
+            volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 5);
+            noc_async_writes_flushed();
+            *f = count;
+            noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(sx, sy, SYNC + 16 * (d::F_GH + part)), 4);
+            noc_async_writes_flushed();
+            cb_pop_front(d::HP, 12);
+        }
+    };
     for (uint32_t l = 0; l < LAYERS; ++l) {
         ++n;
+        if (qkvg) {
+            assist(3 * l + 1, 3, 2 * n - 1);
+        }
         uint32_t q = 0, o = 0, li = me, lo = me;  // next user to: get its query, send its sum, reduce, send the reduction
         bool marked = false;
         bool given = false;  // user q's query is with the compute kernel, its tail block is not
@@ -168,20 +187,7 @@ void kernel_main() {
                 }
             }
         }
-        if (part < 2) {  // the weights' activations are in; the partial sums go to the stream core
-            d::wait_ge(d::word(SYNC, d::F_COL), (gathers + 3 * l + 2) * d::STREAMS);
-            d::mark(SYNC, 6);
-            token(d::T_AH);
-            cb_wait_front(d::HP, 12);
-            noc_async_write(get_read_ptr(d::HP), get_noc_addr(sx, sy, A_GH + part * 12 * d::TB32), 12 * d::TB32);
-            volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 5);
-            noc_async_writes_flushed();
-            *f = n;
-            noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(sx, sy, SYNC + 16 * (d::F_GH + part)), 4);
-            noc_async_writes_flushed();
-            cb_pop_front(d::HP, 12);
-            d::mark(SYNC, 7);
-        }
+        assist(3 * l + 2, 12, 2 * n);
     }
     noc_async_write_barrier();  // not the reads: this NoC's are sdpa_b.cpp's
     st[0] = n;

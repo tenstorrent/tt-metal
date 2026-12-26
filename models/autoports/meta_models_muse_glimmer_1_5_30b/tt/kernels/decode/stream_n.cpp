@@ -48,6 +48,15 @@ void send_sums() {
     cb_pop_front(d::S, 1);
     ++n_sum;
 }
+// the helpers' partial sums have landed
+void partials(uint32_t n) {
+    if constexpr (HELP) {
+        d::wait_ge(d::word(sync, d::F_GH), n);
+        d::wait_ge(d::word(sync, d::F_GH + 1), n);
+        cb_reserve_back(d::T_GH, 1);
+        cb_push_back(d::T_GH, 1);
+    }
+}
 void recv_inv() {
     ++n_inv;
     d::wait_ge(d::word(sync, d::F_INV), n_inv);
@@ -184,8 +193,11 @@ void kernel_main() {
             exchange(d::ACT_H, d::T_H, d::HC, 11);
             send_sums();
             collect(d::ACT_H, d::HC, 12);
-            read_w(half++);
             ++n_att;
+            if (me < 24) {
+                partials(2 * n_att - 1);
+            }
+            read_w(half++);
             send_qkvg();
             d::mark(sync, 13);
             recv_inv();
@@ -205,12 +217,7 @@ void kernel_main() {
             read_w(half++);
             recv_inv();
             d::mark(sync, 3);
-            if constexpr (HELP) {
-                d::wait_ge(d::word(sync, d::F_GH), n_att);
-                d::wait_ge(d::word(sync, d::F_GH + 1), n_att);
-                cb_reserve_back(d::T_GH, 1);
-                cb_push_back(d::T_GH, 1);
-            }
+            partials(2 * n_att);
             exchange(d::ACT_F, d::T_F, d::FC, 4);
             collect(d::ACT_F, d::FC, 5);
             all_reduce(6);

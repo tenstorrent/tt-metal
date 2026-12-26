@@ -20,14 +20,15 @@ void kernel_main() {
         s.noc[b] = get_noc_addr_from_bank_id<true>(b, 0);
         s.noc1[b] = get_noc_addr_from_bank_id<true>(b, 0, 1);
     }
-    // helper of a stream core: groups g0 .. g0 + n - 1 of gate and of up, read once the streams have nothing left to read (the
-    // attention's activations are out: every weight of the layer before has been used)
+    // helper of a stream core: its groups of QKVG (none for streams 24, 25), gate and up; the stream core says when a layer's may be
+    // read (it has nothing of the layer before left to read)
     ws::Stream w;
     uint32_t h = kv + LAYERS;
     const uint32_t n = HELP ? get_arg_val<uint32_t>(h++) : 0, g0 = n ? get_arg_val<uint32_t>(h++) : 0;
     const uint32_t ne = n ? get_arg_val<uint32_t>(h++) : 0, vc = n ? get_arg_val<uint32_t>(h++) : 0;
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
-    const uint32_t gathers = st[0];
+    uint32_t layer = st[0];
+    const uint32_t part = n ? get_arg_val<uint32_t>(h++) : 0, a_lines = n ? get_arg_val<uint32_t>(h++) : 0;
     if (n) {
         w.tid0 = 9;
         w.init(d::HRING, 4, vc);
@@ -37,6 +38,19 @@ void kernel_main() {
         h += 4;
     }
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        if (n) {
+            volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::F_GO);
+            ++layer;
+            do {
+                invalidate_l1_cache();
+                s.retire();
+            } while (static_cast<int32_t>(*f - layer) < 0);
+            if (a_lines) {
+                s.drain();
+                w.run(get_arg_val<uint32_t>(h + l) + (d::AOWN + (part ? d::AA : 0)) * UA * 64, part ? d::AB : d::AA, UA * 64);
+                w.drain();
+            }
+        }
         for (uint32_t u = 0; u < NV; ++u) {
             const d::Range r = d::range(l, d::position(u));
             const uint32_t C = d::logical(P, u);
@@ -55,13 +69,8 @@ void kernel_main() {
             }
         }
         if (n) {
-            volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::F_COL);
-            do {
-                invalidate_l1_cache();
-                s.retire();
-            } while (static_cast<int32_t>(*f - (gathers + 3 * l + 1) * d::STREAMS) < 0);
             s.drain();
-            const uint32_t a = get_arg_val<uint32_t>(h + l), gb = UM * 64;
+            const uint32_t a = get_arg_val<uint32_t>(h + LAYERS + l), gb = UM * 64;
             for (uint32_t m = 0; m < 2; ++m) {
                 const uint32_t g = m * d::KGRP + g0;
                 ne == 1 ? w.run(a + g * gb, n, gb) : w.run4(a, g, n, gb);
@@ -69,6 +78,6 @@ void kernel_main() {
             w.drain();
         }
     }
-    st[0] = gathers + 3 * LAYERS + HEAD;
+    st[0] = layer;
     s.finish(true);
 }
