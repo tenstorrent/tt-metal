@@ -100,7 +100,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-        _llk_math_eltwise_unary_sfpu_init_once_();
+        // _calculate_negative_ runs the SFPLOADMACRO program its init writes. Nothing in the tile loop below
+        // reprograms it.
+        ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::negative, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
     {
