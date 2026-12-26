@@ -412,6 +412,72 @@ ALWI void exp_tiles(uint32_t n) {  // DEST tiles 0..n-1, before they are packed
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 }
 
+// home core of a head, sigmoid(gate) -> G. On the math thread, so the pack thread's exp must be finished.
+void gate_sigmoid() {
+    packed();
+    copy_fmt();
+    out_fmt(CB_A32);
+    pack_reconfig_l1_acc(0);
+    for (uint32_t t = 0; t < 4 * R; t += 4) {
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < 4; ++d) copy_tile(CB_D32, GIN + H * QH + t + d, d);
+        sigmoid_tile_init();
+        for (uint32_t d = 0; d < 4; ++d) sigmoid_tile(d);
+        to_pack();
+        for (uint32_t d = 0; d < 4; ++d) put(d, CB_A32, GIN + H * QH + t + d);
+        tile_regs_release();
+    }
+    packed();
+}
+// home core of a head: the three shares -> sum(e v) * (sigmoid(gate) / sum(e)) -> xn (K-tiles of o_proj)
+void merge_heads() {
+    td_wait();
+    copy_fmt();
+    out_fmt(CB_A32);
+    for (uint32_t i = 0; i < R; ++i) {
+        const uint32_t t = 4 * R + i;
+        tile_regs_acquire();
+        copy_tile(CB_D32, NUM + t, 0);
+        copy_tile(CB_D32, MRG + t, 1);
+        copy_tile(CB_D32, MRG + 5 * R + t, 2);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        add_binary_tile(0, 2, 0);
+        recip_tile_init();
+        recip_tile(0);
+        to_pack();
+        put(0, CB_A32, BC + i);
+        tile_regs_release();
+        copy_init(CB_D32);
+    }
+    packed();
+    bin_fmt(CB_A32, CB_A32);
+    mul_init(CB_A32, CB_A32, true);
+    const uint32_t f = QIN + H * QH;  // q has been used up
+    for (uint32_t i = 0; i < R; ++i) {
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < 4; ++d) mul_tiles(CB_A32, CB_A32, GIN + H * QH + i * 4 + d, BC + i, d);
+        to_pack();
+        for (uint32_t d = 0; d < 4; ++d) put(d, CB_A32, f + i * 4 + d);
+        tile_regs_release();
+    }
+    packed();
+    out_fmt(CB_A16);
+    for (uint32_t i = 0; i < R; ++i) {
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < 4; ++d) {
+            const uint32_t t = i * 4 + d;
+            mul_tiles(CB_A32, CB_A32, NUM + t, f + t, d);
+            mul_tiles(CB_A32, CB_A32, MRG + t, f + t, d);
+            mul_tiles(CB_A32, CB_A32, MRG + 5 * R + t, f + t, d);
+        }
+        to_pack();
+        for (uint32_t d = 0; d < 4; ++d) put(d, CB_A16, XN + i * 4 + d);
+        tile_regs_release();
+    }
+    tc_push();
+}
+
 // this core's share (head role / 3, KV blocks with position % 3 == role % 3): exp-weighted value sums and exp sums.
 // The exponential runs on the pack thread while the FPU works on the next tile row.
 void attend(bool glob) {
@@ -425,6 +491,10 @@ void attend(bool glob) {
     }
     exp_init();
     for (uint32_t pass = 0; pass < 2; ++pass) {  // blocks of earlier calls, then this chunk's own
+        if (pass && role % 3 == 0) {  // while the chunk's own blocks are on their way
+            gate_sigmoid();
+            exp_init();
+        }
         for (uint32_t g = 0; g < w.nseg; ++g) {
             const uint32_t lo = glob ? 0 : (w.seg[g].p0 > 16 ? w.seg[g].p0 - 16 : 0);
             for (uint32_t b = pass ? w.seg[g].p0 : lo; b < (pass ? w.seg[g].p1 : w.seg[g].p0); ++b) {
@@ -499,52 +569,6 @@ void attend(bool glob) {
     packed();
     tc_push();
 }
-// home core of a head: the three shares -> sum(e v) / sum(e) * sigmoid(gate) -> xn (K-tiles of o_proj)
-void merge_heads() {
-    td_wait();
-    copy_fmt();
-    out_fmt(CB_A32);
-    auto sum3 = [](uint32_t t) {
-        copy_tile(CB_D32, NUM + t, 0);
-        copy_tile(CB_D32, MRG + t, 1);
-        copy_tile(CB_D32, MRG + 5 * R + t, 2);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-        add_binary_tile(0, 2, 0);
-    };
-    for (uint32_t i = 0; i < R; ++i) {
-        copy_init(CB_D32);
-        tile_regs_acquire();
-        sum3(4 * R + i);
-        recip_tile_init();
-        recip_tile(0);
-        to_pack();
-        put(0, CB_A32, BC + i);
-        tile_regs_release();
-    }
-    packed();
-    out_fmt(CB_A16);
-    for (uint32_t i = 0; i < R; ++i) {
-        for (uint32_t d = 0; d < 4; ++d) {
-            copy_init(CB_D32);
-            tile_regs_acquire();
-            sum3(i * 4 + d);
-            copy_init(CB_D32);
-            copy_tile(CB_D32, BC + i, 1);
-            copy_tile(CB_D32, GIN + H * QH + i * 4 + d, 2);
-            sigmoid_tile_init();
-            sigmoid_tile(2);
-            mul_binary_tile_init();
-            mul_binary_tile(0, 1, 0);
-            mul_binary_tile(0, 2, 0);
-            to_pack();
-            put(0, CB_A16, XN + i * 4 + d);
-            tile_regs_release();
-        }
-    }
-    tc_push();
-}
-
 // silu(gate) * up -> xn (6 K-tiles of down_proj)
 void ffn_act() {
     copy_fmt();

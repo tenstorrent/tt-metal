@@ -279,8 +279,9 @@ void kernel_main() {
         pulled[h] = word(7)[h];
     }
     ts(0);
-    if (DBG & 8) {
-        tok_wait(CB_TC);
+    if (DBG & 8) {  // the weight stream alone: until compute has popped it
+        Popped w(CB_W);
+        while (w.get() < NL * NH * (156 + (s < 24 ? 26 : 0) + 11) * 24) {}
         ts(1);
         *word(4) = ts_i;
         return;
