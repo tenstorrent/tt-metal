@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Time TP readback and exact samplers on identical 52-layer trajectories."""
 
+import argparse
 import copy
 import statistics
 import time
@@ -14,11 +15,13 @@ from .collective import Collective
 from .model import Model
 
 
-def variants(width):
+def variants(width, handoff):
+    if handoff:
+        return ("control", "active", "full")
     return ("control", "draw") if width == 1 else ("control", "tp", "draw")
 
 
-def prepare(m, widths):
+def prepare(m, widths, handoff):
     # Share the sampler inbox, gates, parameters and LUT. Rebuild only
     # descriptors so every trace has exactly the serving L1 layout.
     candidate = m.sampler
@@ -30,12 +33,16 @@ def prepare(m, widths):
     control.counted = False
 
     def select(width, name):
+        if handoff:
+            assert m.ring_pool.worker_gates and m.residual_dtype == ttnn.float32
+            m.handoff = {"control": 0, "active": 1, "full": 2}[name]
+            return
         m.sampler = candidate if name == "draw" else control
         mode = 0 if width == 1 or name == "control" else 1 if width == 16 else 2
         m.rings[width] = Collective(m.mesh, width, m.ring_pool, readback=mode)
 
     for width in widths:
-        for name in variants(width):
+        for name in variants(width, handoff):
             print("warming", width, name, flush=True)
             select(width, name)
             m.warmup(width, sample=True)
@@ -44,13 +51,13 @@ def prepare(m, widths):
         for head in (False, True):
             p.trace(head)
     for width in widths:
-        for name in variants(width):
+        for name in variants(width, handoff):
             select(width, name)
             m._trace(width, True, True)
             m.traces[("test", width, name)] = m.traces.pop((width, True, True))
 
 
-def compare(m, tokens, context, widths):
+def compare(m, tokens, context, widths, handoff):
     # Shared read-only pages, private last page and private decode block.
     start = context - 128
     pages = context // 128
@@ -63,7 +70,7 @@ def compare(m, tokens, context, widths):
         m.sampler.set_params([1.0] * b, [0.95] * b, [2**58 + 786 * i for i in range(b)])
         for live in [b, b - 1] if b in (6, 16) and context == 4096 else [b]:
             control = {}
-            for name in variants(b):
+            for name in variants(b, handoff):
                 for i in range(live):
                     m.prompt.prefill(tokens[ends[i] - 128 : ends[i]], start, slots[i], table[i], restore=18)
                 m._table(table[:b])
@@ -111,22 +118,60 @@ def compare(m, tokens, context, widths):
                     flush=True,
                 )
 
+                if handoff and live == b and b in (1, 6, 16):
+                    # Continue the identical thirteen-step trajectory with
+                    # no uploads, completions or synchronization in the loop.
+                    begin = time.perf_counter()
+                    for _ in range(96):
+                        ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(m.mesh)
+                    us = 1e6 * (time.perf_counter() - begin) / 96
+                    final = m.read(b).bfloat16()
+                    ids = torch.stack(
+                        [ttnn.to_torch(t).reshape(-1)[:b].clone() for t in ttnn.get_device_tensors(m.ids)]
+                    )
+                    if name == "control":
+                        reference = final, ids
+                        before = us
+                    torch.testing.assert_close(final, reference[0], atol=0, rtol=0)
+                    torch.testing.assert_close(ids, reference[1], atol=0, rtol=0)
+                    for meta in ttnn.get_device_tensors(m.meta):
+                        assert (ttnn.to_torch(meta).view(-1, 2)[:b, 1] == context + 109).all()
+                    print(
+                        "persistent",
+                        context,
+                        b,
+                        name,
+                        "step us",
+                        round(us, 2),
+                        "gain",
+                        round(before - us, 2),
+                        flush=True,
+                    )
 
-def run(mesh):
+
+def run(mesh, handoff=False):
     data = torch.load("/tmp/cascade-reference/bench-context.pt", weights_only=True, mmap=True)
     tokens = (data["tokens"] if isinstance(data, dict) else data).flatten().int()
     m = Model(mesh, 16, 1048576, prefix_slots=2)
     widths = (1, 2, 4, 6, 8, 16)
     try:
         m.allocate_cache(320, 128)
-        prepare(m, widths)
+        prepare(m, widths, handoff)
         for context in (4096, 32768):
-            compare(m, tokens, context, widths)
+            compare(m, tokens, context, widths, handoff)
     finally:
         m.close()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--handoff",
+        action="store_true",
+        help="Compare pinned worker residuals with DRAM at the configured TP and sampler settings",
+    )
+    args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(
@@ -136,6 +181,6 @@ if __name__ == "__main__":
         trace_region_size=256000000,
     )
     try:
-        run(device)
+        run(device, args.handoff)
     finally:
         ttnn.close_mesh_device(device)

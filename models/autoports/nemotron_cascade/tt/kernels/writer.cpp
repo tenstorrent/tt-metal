@@ -270,7 +270,20 @@ void kernel_main() {
         const InterleavedAddrGen<true> dst = {
             .bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes_per_tile};
         cb_wait_front(result, 1);
-#if COMPACT_IO == 3 && defined(TP_REDUCE) && defined(FP32_OUTPUT)
+#if defined(WRITE_RESIDUAL_L1)
+        // Pack wrote the local residual directly. Fan out one copy to
+        // this column's RMS stripe on workers 0..11 in the next program.
+        const uint32_t src = get_read_ptr(result);
+        const auto stripe = peer_addr(col / 7, src + 4096 * (1 + col % 7));
+#if WRITE_RESIDUAL_L1 == 2
+        noc_async_write(src, stripe, 4096);
+#elif BATCH_SIZE == 16
+        noc_async_write(src, stripe, 2048);
+#else
+        noc_async_write(src, stripe, 64 * BATCH_SIZE);
+        noc_async_write(src + 1024, stripe + 1024, 64 * BATCH_SIZE);
+#endif
+#elif COMPACT_IO == 3 && defined(TP_REDUCE) && defined(FP32_OUTPUT)
         const auto addr = dst.get_noc_addr(col);
         noc_async_write(get_read_ptr(result), addr, 64);
         noc_async_write(get_read_ptr(result) + 1024, addr + 1024, 64);

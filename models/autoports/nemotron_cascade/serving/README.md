@@ -1713,3 +1713,24 @@ generator, actual 0.376 h device shared with the main run ledger.
   checked metadata, guards, ID uploads, addresses and exposed draws.
   `tt.test_packed --padding` checks complete caches after priming
   guard pages, then times serial, padded and unpadded splits.
+
+### FP32 residual handoff
+
+* 16:51:34–16:55:22 UTC, estimate 0.25 h through device tests,
+  actual 0.063 h preparation. At 65950df9335 B1 after 4,096 tokens
+  the post-read contribution and residual stores took 67.75 µs,
+  excluding the subsequent normalization reads. Eliminating the
+  last DRAM transfer in 51 programs and all but the scale fetch
+  in their successors could save 0.3–1 µs per site or 15–51 µs
+  per step. B16 currently writes and reads all 84 FP32 tiles.
+* `CASCADE_L1_HANDOFF=1` opts into pinned FP32 skip and RMS inputs
+  in two 32 KiB regions of idle prompt inbox storage, alternating by
+  layer. The packer writes the local tile and the writer assembles
+  the adjacent seven-column stripe, sending live faces only.
+  Mode 2 sends whole tiles. Layer observers, prompts, alternate
+  layouts without a worker inbox, BF16 residuals and the final
+  hidden output retain ordinary DRAM behavior. All 624 mock layer
+  layouts and four SFPI compile checks passed. The new
+  `tt.test_joint_decode --handoff` mode includes terminal-state
+  comparison after 96 successive on-device draws without host
+  synchronization between steps.

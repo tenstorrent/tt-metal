@@ -115,7 +115,21 @@ void kernel_main() {
     }
 #endif
 #ifndef POST_ONLY
-#if defined(PACKED_HEAD)
+#if defined(READ_RESIDUAL_L1)
+    // The previous program published these pinned CBs. Only the scale
+    // moves from DRAM. The local norm input is also the immutable skip.
+    if (core < 12) {
+        cb_reserve_back(0, 7);
+        cb_push_back(0, 7);
+    }
+    if (core < 84) {
+        cb_reserve_back(49, 1);
+        cb_push_back(49, 1);
+        cb_reserve_back(35, 1);
+        cb_push_back(35, 1);
+        fetch(1, get_arg_val<uint32_t>(2), core, 1);
+    }
+#elif defined(PACKED_HEAD)
     // Read the two FP32 faces of each final hidden row directly into
     // the matching head lane, retaining the ordinary RMS reduction order.
     static_assert(PACKED_HEAD <= 8 && input_tile_bytes == 4096 && BATCH_SIZE == 32);
@@ -271,7 +285,7 @@ void kernel_main() {
         fetch(3, get_arg_val<uint32_t>(4), 24 * 84 + core, 8, 84);
     }
 #endif
-#ifdef TP_REDUCE
+#if defined(TP_REDUCE) && !defined(READ_RESIDUAL_L1)
 #ifdef EMBED
     if (core < 84) {
         embeddings(35, core, 1);

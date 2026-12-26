@@ -126,6 +126,8 @@ def run(
     mamba_probe=None,
     qkv_tiles=0,
     packed_head_clients=0,
+    handoff=0,
+    handoff_last=False,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -421,6 +423,9 @@ def run(
         defines.append(("FP32_INPUT", "1"))
     if fp32_output:
         defines.append(("FP32_OUTPUT", "1"))
+    if handoff:
+        assert fp32_output and (fp32_input or ids is not None)
+        collective.bind_residual(cbs, defines, site, handoff, fp32_input, not handoff_last)
     if active_math is None:
         active_math = batch == 1 or paired_union or (intermediate and mode == "MAMBA")
     if active_math and batch <= 16 and mode != "PROJECTION_ONLY":
@@ -709,7 +714,11 @@ def run(
         )
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
     if collective is not None:
-        desc = collective.program(desc, site, fp32_input=fp32_input, writers=writers)
+        if handoff:
+            tensors.append(collective.pool.buf)
+        desc = collective.program(
+            desc, site, fp32_input=fp32_input, writers=writers, reuse_skip=bool(handoff and fp32_input)
+        )
     ttnn.generic_op(tensors + [output], desc)
 
 

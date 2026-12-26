@@ -90,6 +90,9 @@ class Model:
         self.context = context
         self.traces = {}
         self.rings = {}
+        self.handoff = int(os.getenv("CASCADE_L1_HANDOFF", "0"))
+        if self.handoff not in (0, 1, 2):
+            raise ValueError("Invalid residual handoff mode")
         self.ring_pool = CollectivePool(self.mesh, prompt_pairs=grouped)
         self.page_ids = None
         self.pages = 0
@@ -137,6 +140,11 @@ class Model:
 
     def _forward(self, batch, observe=None, head=True):
         x = self.embeddings[0]
+        handoff = (
+            self.handoff
+            if observe is None and self.ring_pool.worker_gates and self.residual_dtype == ttnn.float32
+            else 0
+        )
         page = 0
         for i, args in enumerate(self.layers):
             y = self.buffers[i % 2]
@@ -155,6 +163,8 @@ class Model:
                 pages=self.table,
                 collective=self.rings[batch],
                 site=i % 2,
+                handoff=handoff,
+                handoff_last=i == len(self.layers) - 1,
                 ids=self.ids if not i else None,
                 embeddings=self.embeddings if not i else None,
                 route_union=batch > 1 and args["mode"] == "MOE",

@@ -155,7 +155,38 @@ class Collective:
             )
         program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
 
-    def program(self, desc, site, *, fp32_input=False, writers=None):
+    def bind_residual(self, cbs, defines, site, mode, load, store):
+        # The worker shards are in use only on prompt TP. Decode helpers
+        # occupy x=10, outside this grid. Reserve 2 x 8 FP32 tiles locally
+        # for alternating layer boundaries. No new global allocation.
+        assert self.batch <= 16 and self.pool.worker_gates and mode in (1, 2)
+        # Generic descriptors hash CB size and format but not offset.
+        # Key both sites explicitly for repeated calls of a layer kind.
+        defines.append(("HANDOFF_SITE", str(site)))
+        if load:
+            defines.append(("READ_RESIDUAL_L1", "1"))
+        if store:
+            defines.append(("WRITE_RESIDUAL_L1", str(mode)))
+        for index, cb in enumerate(cbs):
+            formats = list(cb.format_descriptors)
+            first = formats[0].buffer_index
+            if load and first in (0, 49):
+                offset = (1 - site) * 32768 + (4096 if first == 0 else 0)
+                if first == 49:
+                    # Skip and norm consume the same immutable local tile.
+                    formats.append(ttnn.CBFormatDescriptor(buffer_index=35, data_format=ttnn.float32, page_size=4096))
+            elif store and first == 52:
+                offset = site * 32768
+            else:
+                continue
+            assert cb.total_size == (7 if first == 0 else 1) * 4096
+            view = ttnn.cb_descriptor_from_sharded_tensor(
+                first, self.pool.buf, address_offset=offset, total_size=cb.total_size, core_ranges=self.workers
+            )
+            view.format_descriptors = formats
+            cbs[index] = view
+
+    def program(self, desc, site, *, fp32_input=False, writers=None, reuse_skip=False):
         if site not in (0, 1):
             raise ValueError("Alternate site 0 and site 1")
         buf, sem = self.pool.buf, self.pool.sem
@@ -165,7 +196,9 @@ class Collective:
         semaphores = list(desc.semaphores) + [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (6, 7, 8)
         ]
-        cbs = [*desc.cbs, _cb(34, 4), _cb(35, 1, fp32_input)]
+        cbs = [*desc.cbs, _cb(34, 4)]
+        if not reuse_skip:
+            cbs.append(_cb(35, 1, fp32_input))
         for rank in range(4):
             program = ttnn.ProgramDescriptor(kernels=list(desc.kernels), cbs=cbs, semaphores=semaphores)
             if self.readback:
