@@ -403,7 +403,7 @@ prompts; 3 is the only one that also helps prompts of 512 and 2048 tokens.
 
 ### Paths in the served prefill kernels that no judged test has taken (26.12. 21:55Z, read by P4, P5 and me independently; nothing changed)
 
-**23:05Z: paths 11 (equal scores at the cut) and 12 (joined list over 4,080 groups) are now a condition for the evals** (main). The drafter's pass keeps 144 to 3,477 groups instead of
+**23:01Z: paths 11 (equal scores at the cut) and 12 (joined list over 4,080 groups) are now a condition for the evals** (main). The drafter's pass keeps 144 to 3,477 groups instead of
 512 where more scores are equal than its list holds; repeats and rows agree bit for bit all the same, only counting the groups shows it. Whether prefill's lists can do that is not known:
 P5 reads every list's bound first, then a stage test with made-up equal scores counts the groups.
 
