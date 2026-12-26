@@ -1,4 +1,4 @@
-Current item — retain T1024 expert weights across repeated slices | 2026-12-26T04:50:18Z | Next — joined candidate timing and served validation | B1 32768 DRAM 59.61%
+Current item — joined B16 and prompt network validation | 2026-12-26T04:51:43Z | Next — four-way and tail results, server candidate | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -513,3 +513,6 @@ Mean marker interval 0.914 µs.
 
 * T1024 down projection reuse estimate 0.35 h. A 320-slice E1 with ~128 routed experts plus two shared weights rereads the down matrix 190 times. (320−130) × 15 × 84 × 2048 B = 490 MB or 958 µs at peak per layer. However the first wave spends 57591 cycles (42.7 µs vs 30.2 µs DRAM) gathering prefixes, doing the down projections and restoring rows. Expect overlap and selection effects to limit savings. Keep each 15-tile column until the last chunk for an expert, and prepare the next prefix during the current multiply where consecutive tiles are guaranteed disjoint. Target 10% of the down phase, ~5.2 ms across 23 layers. Require exact rank data for real and single-token-repeat batches.
 * 0eaf2b46165 combined prefill passed 1024 vs eight 128 blocks and exact state restore at 896, FP32 residuals ~213.6 vs 389.4 ms. All 24 partially filled pages with three-token decode continuations passed. At n=33 after prefix, T32 50.97 ms, T128 38.08 ms. At n=128, 116.07 vs 52.83 ms. BF16 residual control also exact between chunk sizes.
+
+* 23d1a05cac9 B16 normalized columns by vertical relay. M0 155.338→143.872 µs and A5 121.502→100.996 µs. M0 gather 75039→41490 cycles but the next stage waited longer for projection weights (8072→27764). Total expected saving across layers 0.387 ms vs 0.32 predicted. Both gave exact rank outputs vs pulls.
+* 5a4e2207126 T1024 parallel schedule. E1 schedule 475313→71864 cycles, total 5.883→5.578 ms, projected 7.02 ms per 1024 vs target 4. Identical-row 4.994→4.696 ms. With horizontal relay and 6:4 read split also enabled 5.324 and 4.443 ms respectively, exact rank partials. Use this network for large expert prompts along with the 16-worker scheduler for 1024.

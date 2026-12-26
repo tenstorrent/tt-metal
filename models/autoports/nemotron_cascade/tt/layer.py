@@ -77,7 +77,7 @@ def run(
     sparse_exchange=0,
     lookahead=False,
     local_moves=None,
-    parallel_bucket=False,
+    parallel_bucket=None,
     retain_down=0,
     buffer_wave=True,
     push_wave=True,
@@ -90,7 +90,7 @@ def run(
     dual_expert=None,
     split_gate=True,
     early_collect=None,
-    decode_ring=False,
+    decode_ring=None,
     ablation=None,
     full_cache=False,
     routes=None,
@@ -138,10 +138,18 @@ def run(
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     long_prompt = prompt_groups and x.shape[-2] == 1024
+    if decode_ring is None:
+        decode_ring = batch == 16 and mode in ("MAMBA", "ATTENTION") and not split
+    if parallel_bucket is None:
+        parallel_bucket = long_prompt and route_pipeline
     if local_moves is None:
         local_moves = 3 if long_prompt else 0
     if line_exchange is None:
-        line_exchange = 4 if prompt_groups and push_wave and not sparse_exchange else 0
+        line_exchange = 0
+        if prompt_groups and push_wave and not sparse_exchange:
+            line_exchange = 8 if split is None else 4
+            if split is None:
+                split = 4 if read_noc0 else 0
     if prompt_groups:
         assert x.shape[-2] in (128, 1024)
         assert mode == "MOE" and batch == 32 and not route_union and collective is None
