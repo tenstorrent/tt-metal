@@ -70,15 +70,17 @@ def fp32_dir(hf_dir, tmp_path_factory):
 
 @pytest.fixture
 def registries():
-    """The presets, model providers, and loaded plug-ins as the test found them, afterwards."""
+    """The presets, model providers, losses, and loaded plug-ins as the test found them, afterwards."""
     presets = importlib.import_module("ttml.jobs.presets")
     model_mod = importlib.import_module("ttml.jobs.model")
     plugins_mod = importlib.import_module("ttml.jobs.plugins")
+    sft_mod = importlib.import_module("ttml.jobs.strategies.sft")
     presets._load_builtins()
     saved_presets = dict(presets._PRESETS)
     saved_loaded_flag = presets._builtins_loaded
     saved_providers = dict(model_mod._MODEL_PROVIDERS._factories)
     saved_plugins = dict(plugins_mod._loaded)
+    saved_losses = dict(sft_mod._LOSSES._factories)
     yield
     presets._PRESETS.clear()
     presets._PRESETS.update(saved_presets)
@@ -87,6 +89,8 @@ def registries():
     model_mod._MODEL_PROVIDERS._factories.update(saved_providers)
     plugins_mod._loaded.clear()
     plugins_mod._loaded.update(saved_plugins)
+    sft_mod._LOSSES._factories.clear()
+    sft_mod._LOSSES._factories.update(saved_losses)
 
 
 def _by_name(checks) -> dict:
@@ -720,7 +724,10 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
         "release",
     ]
 
-    # When --preset selects a full fine-tune with precision, _reuse_checks omits LoRA and forwards precision.
+    # When --preset selects a full fine-tune with precision, optimizer, and loss, _reuse_checks forwards all of them.
+    from ttml.jobs import register_loss
+
+    register_loss("verify_test_loss", lambda opts, ctx: lambda logits, batch: logits)
     register_preset(
         {
             "preset": {
@@ -731,14 +738,59 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
             "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"precision": {"master_dtype": "float32"}},
+            "training_config": {
+                "precision": {"master_dtype": "float32"},
+                "optimizer": {"type": "SGD", "momentum": 0.9},
+                "sft_config": {"loss": {"type": "verify_test_loss", "options": {"scale": 2.0}}},
+            },
         }
     )
     seen_configs.clear()
     full_checks = _by_name(verify_model(hf_dir, preset="tiny/full-prec", max_sequence_length=32, check_reuse=True))
+    assert full_checks["its presets apply to a job"].ok is True, full_checks["its presets apply to a job"]
     assert full_checks["back-to-back TrainingJob runs release the device cleanly"].ok is True
     assert "lora" not in seen_configs[0]["training_config"]["sft_config"]
     assert seen_configs[0]["training_config"]["precision"] == {"master_dtype": "float32"}
+    assert seen_configs[0]["training_config"]["optimizer"] == {"type": "SGD", "momentum": 0.9, "lr": 1e-4}
+    assert seen_configs[0]["training_config"]["sft_config"]["loss"] == {
+        "type": "verify_test_loss",
+        "options": {"scale": 2.0},
+    }
+
+    # Unregistered optimizer or loss pinned in a preset is caught during host-only preset verification.
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/bad-opt",
+                "models": [str(hf_dir)],
+                "device_type": "p300",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"optimizer": {"type": "UnregisteredOptXYZ"}},
+        }
+    )
+    bad_opt = _by_name(verify_model(hf_dir, preset="tiny/bad-opt", max_sequence_length=32))
+    assert bad_opt["its presets apply to a job"].ok is False
+    assert "UnregisteredOptXYZ" in bad_opt["its presets apply to a job"].detail
+
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/bad-loss",
+                "models": [str(hf_dir)],
+                "device_type": "p300x2",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"loss": {"type": "unregistered_loss_xyz"}}},
+        }
+    )
+    bad_loss = _by_name(verify_model(hf_dir, preset="tiny/bad-loss", max_sequence_length=32))
+    assert bad_loss["its presets apply to a job"].ok is False
+    assert "unregistered_loss_xyz" in bad_loss["its presets apply to a job"].detail
 
     # A second run that fails (e.g. leaked device state) is reported as FAIL and still cleans up.
     events.clear()
