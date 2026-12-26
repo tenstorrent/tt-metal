@@ -5,6 +5,7 @@
 edge: a chunk ends there (a multiple of 256), so that the next one starts at that edge as behind a cached prefix, where a chunk
 of 2048 overwrites rows of the sliding windows that it still needs; without it all chunks start at multiples of the largest size.
 
+text "same": one token over and over: all tokens want the same few experts and the scores of earlier groups are equal; judged against the forced run only.
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with. "random": the same with random tokens.
 
 served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
@@ -75,7 +76,7 @@ def main(cases, sizes):
         dram = ttnn.get_memory_view(m, ttnn.BufferType.DRAM)
         print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip; DRAM free {dram.total_bytes_free_per_bank * 8 / 1e6:.0f} MB per chip", flush=True)
         for text, k, more, *edge in cases:
-            bad += [(text, k, w) for w in (timing(m, u, p, k, sizes, text) if text in ("rep", "random") else one(m, u, p, Golden(text), text, k, more, sizes, *edge))]
+            bad += [(text, k, w) for w in (timing(m, u, p, k, sizes, text) if text in ("rep", "random") else one(m, u, p, Same(k + more + 8) if text == "same" else Golden(text), text, k, more, sizes, *edge))]
         if n and not bad:
             bad += stress(m, u, six, p, *cases[0][:2], sizes, n)
         if six:
@@ -229,6 +230,16 @@ def timing(m, u, p, n, sizes, which="rep"):
     return [] if same and np.isfinite(a).all() else ["repeat"]
 
 
+class Same:
+    """one token over and over; no golden"""
+
+    def __init__(self, n, token=1000):
+        self.tokens, self.model_mask = np.full(n, token, np.int32), np.ones(n, bool)
+
+    def logit_positions(self):
+        return np.arange(len(self.tokens))
+
+
 def one(m, u, p, g, text, n, more, sizes, edge=0):
     assert edge % 256 == 0 and edge < n - 1
     ids, bad = np.r_[[120002, 120002], np.asarray(g.tokens[: n + more])].astype(np.int32), []  # ids[i + 2]: position i
@@ -274,7 +285,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
         print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}); repeats {'differ' if bad else 'equal'}; no golden here", flush=True)
         return bad + ["not finite"] * (not np.isfinite(a).all())
     once = "once" in sys.argv and text.startswith("own_")
-    forced = "noforce" not in sys.argv and not once
+    forced = "noforce" not in sys.argv and not once or text == "same"
     for i in range(n - 1 if forced else 0):
         u.force(ids[i : i + 3], i)
         u.step()
@@ -286,12 +297,12 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
-    ref = np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
+    ref = None if text == "same" else np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
     kl = {}
     pairs = [("prefilled against the golden", ref, a[mine])]
     if forced:
         pairs = [("prefilled against forced", b[mine], a[mine]), *pairs, ("forced against the golden", ref, b[mine])]
-    for name, x, y in pairs:
+    for name, x, y in pairs[: 1 if ref is None else None]:
         k, top1 = metrics.compare(x, y)
         kl[name[:9] + name[-6:]] = k.mean()
         if name == "prefilled against the golden" and text.startswith("own_"):
@@ -307,7 +318,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
     print(f"RES SUMMARY {text} prompt {n}{f', a chunk starts at {edge}' if edge else ''}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}; logits {zlib.crc32(np.ascontiguousarray(a).tobytes()):08x}", flush=True)
     if not forced:
         return bad + ["not finite"] * (not np.isfinite(a).all())  # the distance to the golden is only shown: no forced run to judge it by
-    vf, vg, fg = kl.values()
+    vf, vg, fg = kl.values() if ref is not None else (*kl.values(), 0.0, 0.0)
     if not (np.isfinite(a).all() and vf <= 0.05 and vg <= fg + 0.01):
         bad.append("logits")
     return bad
