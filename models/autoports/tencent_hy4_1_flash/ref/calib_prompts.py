@@ -491,6 +491,17 @@ def serve(out, port, concurrency, temperature, top_p):
     return finish(out) if not bad else 1
 
 
+def link(out, k, src):
+    """<out>/NN/ holds the token files of one sequence, one copy on disk. Always relinked: a number that kept a file of
+    an earlier, differently ordered run would pair the wrong tokens with the wrong roles."""
+    os.makedirs(f"{out}/{k:02d}", exist_ok=True)
+    for n in ("tokens.npy", "roles.npy"):
+        p = f"{out}/{k:02d}/{n}"
+        if os.path.exists(p):
+            os.remove(p)
+        os.link(f"{src}/{n}", p) if src else None
+
+
 def finish(out):
     """sources.json as gptq.py reads it: the answered prompts, then the own_* goldens, held out from any fitting."""
     from goldens import ROOT, Golden
@@ -501,10 +512,7 @@ def finish(out):
         if not os.path.exists(f):
             continue
         s = json.load(open(f))
-        os.makedirs(f"{out}/{k:02d}", exist_ok=True)
-        for n in ("tokens.npy", "roles.npy"):  # one copy on disk, read under the number gptq.py expects
-            if not os.path.exists(f"{out}/{k:02d}/{n}"):
-                os.link(f"{out}/replies/{d}/{n}", f"{out}/{k:02d}/{n}")
+        link(out, k, f"{out}/replies/{d}")
         seqs.append(dict(seq=k, kind="generated", T=s["T"], held_out=False,
                          source=f"calib_prompts.py {s['id']} ({s['kind']}, thinking {'on' if s['think'] else 'off'}): "
                                 f"prompt {s['prompt']} tokens, reply {s['reply']} as served, {s['finish_reason']}, "
@@ -513,14 +521,19 @@ def finish(out):
     for t in sorted(os.listdir(ROOT)):
         if not t.startswith("own_"):
             continue
-        g = Golden(t)
-        d = f"{out}/{k:02d}"
-        os.makedirs(d, exist_ok=True)
+        g, d = Golden(t), f"{out}/{k:02d}"
+        link(out, k, None)  # a stale link would be written through
         np.save(f"{d}/tokens.npy", g.tokens)
         np.save(f"{d}/roles.npy", g.roles)
         seqs.append(dict(seq=k, kind="golden", T=len(g.tokens), source=t, held_out=True))
         k += 1
     json.dump({"sequences": seqs}, open(f"{out}/sources.json", "w"), indent=1, ensure_ascii=False)
+    for d in sorted(os.listdir(out)):  # numbers left over from a run with other prompts
+        if re.fullmatch(r"\d\d", d) and int(d) >= k:
+            for n in os.listdir(f"{out}/{d}"):
+                os.remove(f"{out}/{d}/{n}")
+            os.rmdir(f"{out}/{d}")
+            print("removed, left over from an earlier run:", d)
     n = sum(s["T"] for s in seqs if not s["held_out"])
     a = sum(int((np.load(f"{out}/{s['seq']:02d}/roles.npy") == 2).sum()) for s in seqs if not s["held_out"])
     print(f"{len(seqs)} sequences in {out}: {n} calibration tokens, {a} of them the model's own", flush=True)
