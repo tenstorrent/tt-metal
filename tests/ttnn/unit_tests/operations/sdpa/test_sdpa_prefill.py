@@ -1111,3 +1111,148 @@ def test_flash_mla_prefill_rejects_bad_v_heads(device, expect_error, v_heads):
     v = ttnn.from_torch(fa_rand(1, v_heads, s, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Q num_heads must be >= V num_heads"):
         ttnn.transformer.flash_mla_prefill(q, k, v, is_causal=False, program_config=program_config)
+
+
+def _paged(x, block_size, perm):
+    """[b, nkv, s, d] -> shuffled [b * s / block_size, nkv, block_size, d] blocks (perm[i] is block i's slot)."""
+    b, nkv, s, d = x.shape
+    blocks = x.reshape(b, nkv, s // block_size, block_size, d).transpose(1, 2).reshape(-1, nkv, block_size, d)
+    return blocks[perm.argsort()]
+
+
+@pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
+@pytest.mark.parametrize(
+    "chunk_len, chunk_start, block_size, flexible",
+    [(33, 0, 32, False), (50, 64, 64, False), (33, 64, 64, True), (50, 0, 32, True)],
+    ids=[
+        "len33_start0_block32",
+        "len50_start64_block64",
+        "len33_start64_block64_tensor",
+        "len50_start0_block32_tensor",
+    ],
+)
+def test_chunked_sdpa_stale_kv_past_chunk_end(device, kv_dtype, chunk_len, chunk_start, block_size, flexible):
+    """inf or NaN in the cache rows past the chunk's end (an uncleared or reused paged block) must not change the
+    output. A chunk length that isn't a multiple of 32 reads those rows as the rest of the last K tile."""
+    torch.manual_seed(0)
+    nh, nkv, s, d = 2, 1, 512, 64  # page table rows must be a multiple of 32 bytes
+    end = chunk_start + chunk_len
+    q = torch.randn(1, nh, chunk_len, d)
+    k, v = torch.randn(1, nkv, s, d), torch.randn(1, nkv, s, d)
+    past = torch.arange(s).view(1, 1, s, 1) >= end
+    perm = torch.randperm(s // block_size, generator=torch.Generator().manual_seed(1))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(), q_chunk_size=32, k_chunk_size=64
+    )
+    tt_q = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    page_table = ttnn.from_torch(perm.view(1, -1).to(torch.int32), device=device)
+    if flexible:
+        start = dict(
+            chunk_start_idx_tensor=ttnn.from_torch(torch.tensor([chunk_start], dtype=torch.int32), device=device)
+        )
+    else:
+        start = dict(chunk_start_idx=chunk_start)
+
+    def run(stale):
+        tt_k, tt_v = (
+            ttnn.from_torch(
+                _paged(x.masked_fill(past, stale), block_size, perm),
+                dtype=kv_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+            )
+            for x in (k, v)
+        )
+        out = ttnn.transformer.chunked_scaled_dot_product_attention(
+            tt_q, tt_k, tt_v, page_table, program_config=program_config, **start
+        )
+        return ttnn.to_torch(out).float()
+
+    clean = run(0.0)
+    mask = torch.arange(end).view(1, -1) > torch.arange(chunk_start, end).view(-1, 1)
+    scores = (q @ k[:, :, :end].transpose(-1, -2)) * d**-0.5
+    expected = torch.softmax(scores.masked_fill(mask, float("-inf")), -1) @ v[:, :, :end]
+    passing, pcc = comp_pcc(expected, clean, 0.99 if kv_dtype == ttnn.bfloat16 else 0.98)
+    assert passing, pcc
+    for stale in (float("inf"), float("nan")):
+        out = run(stale)
+        diff = (out - clean).abs()
+        assert torch.equal(
+            out, clean
+        ), f"rows past the chunk = {stale}: max abs diff {diff.nan_to_num(0).max():.3g}, {diff.isnan().sum()} NaN"
+
+
+@pytest.mark.parametrize("is_causal", [True, False], ids=["causal", "noncausal"])
+@pytest.mark.parametrize("s", [33, 70, 100])
+def test_sdpa_nonfinite_kv_tile_padding(device, s, is_causal):
+    """NaN or inf in the tile padding of K and V (what ttnn.divide leaves there for 0 / 0) must not change the
+    output: the padded positions are masked by adding -inf, and NaN + -inf is NaN."""
+    torch.manual_seed(0)
+    nh, d = 2, 64
+    q, k, v = (torch.randn(1, nh, s, d) for _ in range(3))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(), q_chunk_size=32, k_chunk_size=64
+    )
+    tt_q = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    def run(padding):
+        tt_k, tt_v = (
+            ttnn.fill_implicit_tile_padding(
+                ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device), padding
+            )
+            for x in (k, v)
+        )
+        out = ttnn.transformer.scaled_dot_product_attention(
+            tt_q, tt_k, tt_v, is_causal=is_causal, program_config=program_config
+        )
+        return ttnn.to_torch(out).float()
+
+    clean = run(0.0)
+    passing, pcc = comp_pcc(torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal), clean, 0.99)
+    assert passing, pcc
+    for padding in (float("nan"), float("inf")):
+        out = run(padding)
+        diff = (out - clean).abs()
+        assert torch.equal(
+            out, clean
+        ), f"K/V padding = {padding}: max abs diff {diff.nan_to_num(0).max():.3g}, {diff.isnan().sum()} NaN"
+
+
+@pytest.mark.parametrize("n, l", [(33, 20), (70, 50)], ids=["n33_l20", "n70_l50"])
+@pytest.mark.parametrize("k_chunk_size", [64, 128], ids=["k64", "k128"])
+def test_joint_sdpa_nonfinite_kv_tile_padding(device, n, l, k_chunk_size):
+    """NaN or inf in the tile padding of K, V, joint K and joint V must not change either output: the padded
+    positions are masked by adding -inf, and NaN + -inf is NaN."""
+    torch.manual_seed(0)
+    nh, d = 2, 64
+    q, k, v = (torch.randn(1, nh, n, d) for _ in range(3))
+    jq, jk, jv = (torch.randn(1, nh, l, d) for _ in range(3))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=32,
+        k_chunk_size=k_chunk_size,
+    )
+    tt_q, tt_jq = (ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for x in (q, jq))
+
+    def run(padding):
+        tt_k, tt_v, tt_jk, tt_jv = (
+            ttnn.fill_implicit_tile_padding(
+                ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device), padding
+            )
+            for x in (k, v, jk, jv)
+        )
+        out, joint_out = ttnn.transformer.joint_scaled_dot_product_attention(
+            tt_q, tt_k, tt_v, tt_jq, tt_jk, tt_jv, joint_strategy="rear", program_config=program_config
+        )
+        return torch.cat([ttnn.to_torch(out), ttnn.to_torch(joint_out)], dim=2).float()
+
+    clean = run(0.0)
+    cat = [torch.cat(pair, dim=2) for pair in ((q, jq), (k, jk), (v, jv))]
+    passing, pcc = comp_pcc(torch.nn.functional.scaled_dot_product_attention(*cat), clean, 0.99)
+    assert passing, pcc
+    for padding in (float("nan"), float("inf")):
+        out = run(padding)
+        diff = (out - clean).abs()
+        assert torch.equal(
+            out, clean
+        ), f"K/V padding = {padding}: max abs diff {diff.nan_to_num(0).max():.3g}, {diff.isnan().sum()} NaN"

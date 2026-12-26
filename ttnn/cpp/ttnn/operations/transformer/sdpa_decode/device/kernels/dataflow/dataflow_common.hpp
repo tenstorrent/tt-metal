@@ -642,6 +642,40 @@ void read_q(
     }
 }
 
+/******************************************************************************
+ *                   K rows past cur_pos                                       *
+ ******************************************************************************/
+// The causal mask keeps K rows past cur_pos out of the softmax by adding -inf to their scores,
+// but inf + -inf and NaN + -inf are NaN. A cache that was never cleared, or a reused paged block,
+// can hold inf or NaN there, so the reader zeroes those rows: their scores are then finite and
+// the mask takes them to -inf. In speculative mode cur_pos is the group's largest bound; the rows
+// below it are the candidates' own keys, not stale cache.
+
+// Zeroes the rows past cur_pos of a K chunk in L1: Sk_chunk_t tile rows of DHt tiles, tile
+// (row, col) at base + (col * Sk_chunk_t + row) * tile_bytes, tile row 0 starting at
+// position chunk_first_pos. The readers skip the DRAM read of tiles that start past cur_pos.
+template <uint32_t tile_bytes, uint32_t DHt>
+void zero_k_chunk_past_cur_pos(uint32_t base, uint32_t Sk_chunk_t, uint32_t chunk_first_pos, uint32_t cur_pos) {
+    if (chunk_first_pos + Sk_chunk_t * 32 <= cur_pos + 1) {
+        return;
+    }
+    Noc noc;
+    bool wrote_zeros = false;
+    for (uint32_t row = 0; row < Sk_chunk_t; ++row) {
+        if (chunk_first_pos + row * 32 <= cur_pos) {
+            continue;
+        }
+        for (uint32_t col = 0; col < DHt; ++col) {
+            noc.async_write_zeros(CoreLocalMem<uint32_t>(base + (col * Sk_chunk_t + row) * tile_bytes), tile_bytes);
+            wrote_zeros = true;
+        }
+    }
+    zero_k_rows_from<tile_bytes, DHt>(base, Sk_chunk_t, chunk_first_pos / 32, cur_pos + 1);
+    if (wrote_zeros) {
+        noc.write_zeros_l1_barrier();
+    }
+}
+
 // Multicast parameters for K streaming (vertical multicast along y, same x)
 struct KMcastParams {
     bool do_mcast;          // true = sender, false = receiver
@@ -662,6 +696,7 @@ template <
     bool is_page_table_sharded,
     bool use_mcast,
     uint32_t capacity_t,
+    bool zero_past_cur_pos = false,
     typename KReaderType>
 uint32_t read_k(
     uint32_t k_chunk_tiles,
@@ -672,7 +707,8 @@ uint32_t read_k(
     volatile tt_l1_ptr uint16_t* page_table_ptr_u16,
     volatile tt_l1_ptr uint32_t* page_table_ptr_u32,
     uint32_t& barrier_count,
-    const KMcastParams& mcast_params = {}) {
+    const KMcastParams& mcast_params = {},
+    uint32_t cur_pos = 0) {
     Noc noc;
     CircularBuffer cb_k(cb_k_in);
     cb_k.reserve_back(k_chunk_tiles);
@@ -685,6 +721,9 @@ uint32_t read_k(
             for (uint32_t row = 0; row < Sk_chunk_t_dynamic; ++row) {
                 uint32_t k_write_ptr_col = k_write_ptr + row * k_tile_bytes;
                 uint32_t virtual_k_tile_row_num = k_chunk_start_row_num + row;
+                if (zero_past_cur_pos && virtual_k_tile_row_num * 32 > cur_pos) {
+                    continue;
+                }
                 uint32_t physical_k_tile_id =
                     (is_page_table_sharded) ? virtual_seq_tile_id_to_physical_tile_id<
                                                   uint16_t,
@@ -714,6 +753,10 @@ uint32_t read_k(
                 }
             }
             noc.async_read_barrier();
+            if constexpr (zero_past_cur_pos) {
+                zero_k_chunk_past_cur_pos<k_tile_bytes, DHt>(
+                    k_write_ptr, Sk_chunk_t_dynamic, k_chunk_start_row_num * 32, cur_pos);
+            }
             // Multicast the full K^T chunk to all receiver cores at once
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(k_write_ptr),
@@ -754,6 +797,9 @@ uint32_t read_k(
         for (uint32_t row = 0; row < Sk_chunk_t_dynamic; ++row) {
             uint32_t k_write_ptr_col = k_write_ptr + row * k_tile_bytes;
             uint32_t virtual_k_tile_row_num = k_chunk_start_row_num + row;
+            if (zero_past_cur_pos && virtual_k_tile_row_num * 32 > cur_pos) {
+                continue;
+            }
             uint32_t physical_k_tile_id =
                 (is_page_table_sharded)
                     ? virtual_seq_tile_id_to_physical_tile_id<uint16_t, num_kv_heads, block_size_t, DHt, capacity_t>(
@@ -777,6 +823,10 @@ uint32_t read_k(
             }
         }
         noc.async_read_barrier();
+        if constexpr (zero_past_cur_pos) {
+            zero_k_chunk_past_cur_pos<k_tile_bytes, DHt>(
+                k_write_ptr, Sk_chunk_t_dynamic, k_chunk_start_row_num * 32, cur_pos);
+        }
         cb_k.push_back(k_chunk_tiles);
     }
     return k_base_read_ptr;
@@ -871,6 +921,7 @@ template <
     uint32_t cb_v_in,
     uint32_t cb_mask_in,
     bool reuse_k,  // If enabled, read V from K, instead of from DRAM
+    bool zero_past_cur_pos = false,
     typename KReaderType,
     typename VReaderType,
     typename MaskReaderType>
@@ -889,7 +940,8 @@ void read_kv_mask_chunks(
     const MaskReaderType& mask_reader,
     uint32_t k_tile_bytes,
     uint32_t v_tile_bytes,
-    uint32_t PSt) {
+    uint32_t PSt,
+    uint32_t cur_pos = 0) {
     Noc noc;
     CircularBuffer cb_k(cb_k_in);
     CircularBuffer cb_v(cb_v_in);
@@ -904,19 +956,27 @@ void read_kv_mask_chunks(
         uint32_t k_write_ptr = cb_k.get_write_ptr();
         uint32_t k_base_read_ptr = k_write_ptr;
         barrier_count = 0;
+        const uint32_t chunk_first_pos = k_chunk * Sk_chunk_t * 32;
         for (uint32_t col = 0; col < DHt; ++col) {
             uint32_t k_tile_id = k_start_tile_id + col;
             for (uint32_t row = 0; row < Sk_chunk_t; ++row) {
-                noc.async_read(k_reader, CoreLocalMem<uint32_t>(k_write_ptr), k_tile_bytes, {.page_id = k_tile_id}, {});
-                if (++barrier_count == barrier_threshold) {
-                    noc.async_read_barrier();
-                    barrier_count = 0;
+                if (!zero_past_cur_pos || chunk_first_pos + row * 32 <= cur_pos) {
+                    noc.async_read(
+                        k_reader, CoreLocalMem<uint32_t>(k_write_ptr), k_tile_bytes, {.page_id = k_tile_id}, {});
+                    if (++barrier_count == barrier_threshold) {
+                        noc.async_read_barrier();
+                        barrier_count = 0;
+                    }
                 }
                 k_tile_id += DHt;
                 k_write_ptr += k_tile_bytes;
             }
         }
         noc.async_read_barrier();
+        if constexpr (zero_past_cur_pos) {
+            zero_k_chunk_past_cur_pos<get_tile_size(cb_k_in), DHt>(
+                k_base_read_ptr, Sk_chunk_t, chunk_first_pos, cur_pos);
+        }
         cb_k.push_back(k_chunk_tiles);
 
         if constexpr (use_attention_mask) {

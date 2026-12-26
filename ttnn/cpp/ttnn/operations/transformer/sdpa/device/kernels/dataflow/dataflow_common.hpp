@@ -14,6 +14,9 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tile_constants.h"
 #include "api/debug/assert.h"
+#if !defined(ARCH_QUASAR)
+#include "ckernel.h"  // load_blocking
+#endif
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/q_chunk_remapping.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sliding_window_geometry.hpp"
 
@@ -42,6 +45,76 @@ template <uint32_t tile_bytes, bool wait_for_barrier = true>
 void fill_tile_zeros(uint32_t cb_id, uint32_t tile_id) {
     Noc noc;
     fill_tile_zeros<tile_bytes, wait_for_barrier>(noc, cb_id, tile_id);
+}
+
+/******************************************************************************
+ *                   K rows past the valid length                              *
+ ******************************************************************************/
+// K rows past the valid length (cache rows past cur_pos or past the chunk, tile padding) are kept out of the
+// softmax by adding -inf to their scores, but inf + -inf and NaN + -inf are NaN. Those rows can hold inf or NaN
+// (a cache that was never cleared, a reused paged block, padding an earlier op wrote), so the readers zero them:
+// their scores are then finite and the mask takes them to -inf.
+
+// Zeroes rows [first_row, 32) of the 32x32 tile at l1_addr (K rows are sequence positions). The
+// stores always include the tile's last word (row 31 of face 3).
+template <uint32_t tile_bytes>
+void zero_tile_rows(uint32_t l1_addr, uint32_t first_row) {
+    // bf16: four 16x16 faces, rows 0-15 in faces 0-1 and rows 16-31 in faces 2-3.
+    // bfp8 / bfp4: 64 B of exponents, one per face row, then the faces' mantissas.
+    constexpr bool is_bfp = tile_bytes == 1088 || tile_bytes == 576;
+    static_assert(is_bfp || tile_bytes == 2048, "K tile must be bfloat16, bfloat8_b or bfloat4_b");
+    constexpr uint32_t exp_bytes = is_bfp ? 64 : 0;
+    constexpr uint32_t face_bytes = (tile_bytes - exp_bytes) / 4;
+    constexpr uint32_t row_bytes = face_bytes / 16;
+    for (uint32_t face = 0; face < 4; ++face) {
+        const uint32_t face_first_row = face < 2 ? 0 : 16;
+        const uint32_t r0 = first_row > face_first_row ? first_row - face_first_row : 0;
+        if (r0 >= 16) {
+            continue;
+        }
+        if constexpr (is_bfp) {
+            volatile tt_l1_ptr uint8_t* exps = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(l1_addr + face * 16);
+            for (uint32_t r = r0; r < 16; ++r) {
+                exps[r] = 0;
+            }
+        }
+        volatile tt_l1_ptr uint32_t* words =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_addr + exp_bytes + face * face_bytes + r0 * row_bytes);
+        for (uint32_t w = 0; w < (16 - r0) * row_bytes / 4; ++w) {
+            words[w] = 0;
+        }
+    }
+}
+
+// A RISC-V store can retire before L1 processes it, and the NoC and the unpacker are other L1 clients. A blocking
+// load of the last word stored orders every earlier store ahead of the push or forward that follows.
+FORCE_INLINE void drain_l1_stores(uint32_t last_stored_word) {
+    volatile tt_l1_ptr uint32_t* word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(last_stored_word);
+#if defined(ARCH_QUASAR)
+    (void)*word;
+#else
+    (void)ckernel::load_blocking(word);
+#endif
+}
+
+// Zeroes the K rows at positions valid_len and up in a K chunk in L1: Sk_chunk_t tile rows of DHt tiles, tile
+// (row, col) at base + (col * Sk_chunk_t + row) * tile_bytes, tile row 0 holding positions from
+// chunk_first_tile_row * 32. Only the tile row that holds valid_len is touched: the readers zero-fill the tile
+// rows past it instead of reading them.
+template <uint32_t tile_bytes, uint32_t DHt>
+void zero_k_rows_from(uint32_t base, uint32_t Sk_chunk_t, uint32_t chunk_first_tile_row, uint32_t valid_len) {
+    const uint32_t tile_row = valid_len / 32;
+    const uint32_t first_row = valid_len % 32;
+    if (first_row == 0 || tile_row < chunk_first_tile_row || tile_row >= chunk_first_tile_row + Sk_chunk_t) {
+        return;
+    }
+    const uint32_t row = tile_row - chunk_first_tile_row;
+    uint32_t tile_addr = 0;
+    for (uint32_t col = 0; col < DHt; ++col) {
+        tile_addr = base + (col * Sk_chunk_t + row) * tile_bytes;
+        zero_tile_rows<tile_bytes>(tile_addr, first_row);
+    }
+    drain_l1_stores(tile_addr + tile_bytes - sizeof(uint32_t));
 }
 
 // capacity_t = 0 means "no wrap" (legacy / unbounded cache).  Nonzero means the cache
@@ -252,7 +325,7 @@ FORCE_INLINE void read_q_subblock(
     cb.push_back(sb_tiles);
 }
 
-template <uint32_t num_heads, uint32_t block_size_t, uint32_t Wt, typename ReaderType>
+template <uint32_t num_heads, uint32_t block_size_t, uint32_t Wt, bool push = true, typename ReaderType>
 void read_paged_chunk_with_padding(
     const ReaderType& reader,
     const uint32_t cb_id,
@@ -311,7 +384,9 @@ void read_paged_chunk_with_padding(
     // paths on Quasar (NOC channels vs iDMA). Issue both — second is a no-op on WH/BH.
     noc.async_read_barrier();
     noc.write_zeros_l1_barrier();
-    cb.push_back(num_tiles);
+    if constexpr (push) {
+        cb.push_back(num_tiles);
+    }
 }
 
 template <uint32_t tile_bytes>
