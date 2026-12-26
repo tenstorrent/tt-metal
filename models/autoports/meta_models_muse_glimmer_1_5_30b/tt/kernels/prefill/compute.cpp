@@ -170,26 +170,6 @@ struct Seg { uint32_t p0, p1; };
 struct Rows { uint32_t nseg, pos[R], seg_of[R]; Seg seg[R]; } rows[NH];  // a half has R blocks, so at most R segments
 
 #include "score_exp.hpp"
-ALWI void exp_init() {
-#if EXP_MACRO
-    PACK((score_exp_macro_init()));
-#elif EXP_SHORT
-    PACK((score_exp_init()));
-#else
-    exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
-#endif
-}
-ALWI void exp_tiles(uint32_t n) {  // DEST tiles 0..n-1, before they are packed
-    if (DBG & 32) return;
-#if EXP_MACRO
-    PACK((_llk_math_eltwise_unary_sfpu_params_(score_exp_macro, 0, VectorMode::None, 16 * n)));
-#elif EXP_SHORT
-    PACK(({ for (uint32_t t = 0; t < n; ++t) _llk_math_eltwise_unary_sfpu_params_(score_exp_face, t, VectorMode::RC); }));
-#else
-    for (uint32_t t = 0; t < n; ++t) exp_packthread_tile<false, false, InputClamping::ClampToNegative, 8, false>(t);
-#endif
-    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-}
 
 // home core of a head, sigmoid(gate) -> G. On the math thread, so the pack thread's exp must be finished.
 void gate_sigmoid() {

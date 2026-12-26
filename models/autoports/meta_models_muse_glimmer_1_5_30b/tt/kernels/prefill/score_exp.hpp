@@ -1,5 +1,5 @@
-// exp of the scores on the pack thread, bf16 in and out. Also compiled on the host: tests/host/score_exp_sim.cpp runs both versions
-// for every bf16 score on a model of the SFPU.
+// exp of the scores on the pack thread: fp32 in DEST, result rounded to bf16. Also compiled on the host: tests/host/score_exp_sim.cpp runs
+// both versions on a model of the SFPU; tests/test_prefill_exp.py on one core.
 #if defined(TRISC_PACK) || defined(SCORE_EXP_HOST)
 // exp of the scores: _sfpu_exp_21f_bf16_tti_ (exp_packthread_tile) bit for bit for |x| < 87, without its clamps of
 // t = x / ln2 + 127 to 0..255 (LOADI, SWAP, GT, AND). |q| <= 3.87 and |k| <= sqrt(128), so |x| <= 43.8, for masked tokens
@@ -118,5 +118,27 @@ inline void score_exp_macro(uint32_t pairs) {  // dest rows from the counter on,
     for (uint32_t i = 1; i < pairs; ++i) TTI_REPLAY(0, 16, 0, 0);
     score_exp_pass<false, true>();
     TTI_SFPNOP;
+}
+#endif
+#ifndef SCORE_EXP_HOST
+ALWI void exp_init() {
+#if EXP_MACRO
+    PACK((score_exp_macro_init()));
+#elif EXP_SHORT
+    PACK((score_exp_init()));
+#else
+    exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
+#endif
+}
+ALWI void exp_tiles(uint32_t n) {  // DEST tiles 0..n-1, before they are packed
+    if (DBG & 32) return;
+#if EXP_MACRO
+    PACK((_llk_math_eltwise_unary_sfpu_params_(score_exp_macro, 0, VectorMode::None, 16 * n)));
+#elif EXP_SHORT
+    PACK(({ for (uint32_t t = 0; t < n; ++t) _llk_math_eltwise_unary_sfpu_params_(score_exp_face, t, VectorMode::RC); }));
+#else
+    for (uint32_t t = 0; t < n; ++t) exp_packthread_tile<false, false, InputClamping::ClampToNegative, 8, false>(t);
+#endif
+    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 }
 #endif

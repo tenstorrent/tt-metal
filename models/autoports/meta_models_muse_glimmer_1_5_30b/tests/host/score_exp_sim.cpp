@@ -1,5 +1,6 @@
 // The exps of tt/kernels/prefill/score_exp.hpp on a model of the Blackhole SFPU: decodes the instruction words the kernel issues, cycle by
-// cycle, with SFPLOADMACRO schedules. Every bf16 score with |x| <= 43.8 must give the same bits from both versions, also with random gaps
+// cycle, with SFPLOADMACRO schedules. DEST is 32-bit as in the kernel, so scores are fp32: every bf16 value with |x| <= 43.8 and 4 million
+// random fp32 values up to there must give the same bits from both versions, also with random gaps
 // in the issue; two operations on one unit, a read of a product in the cycle after it, two writes of a register in one cycle, or an
 // issued instruction dropped for a scheduled one stop the run. Rules: github.com/tenstorrent/tt-isa-documentation (SFPLOADMACRO, SFPMAD,
 // VectorUnit, VectorUnitMAD). What it cannot show: that the documentation describes the chip. That is the device test's job.
@@ -177,8 +178,7 @@ struct Sfpu {
                 case 0x72: {
                     if (!o.sched) { const uint32_t am = o.w >> 13 & 7; const_cast<Op&>(o).addr = (rwc + (o.w & 0x3ff)) & 0x3ff; if (am == 6) rwc += 2; }
                     if (o.addr / 2 >= dest.size()) die("store outside the tiles", cyc);
-                    V x = L[o.vd]; for (auto& y : x) y &= 0xffff0000;
-                    dest[o.addr / 2] = x; break;
+                    dest[o.addr / 2] = L[o.vd]; break;
                 }
                 case 0x84: for (int i = 0; i < N; ++i) d[i] = mad(a[i], b[i], c[i]); if (mod) die("MAD mode", cyc); late = o.vd; late_sched = o.sched; late_v = d; break;
                 case 0x77: for (int i = 0; i < N; ++i) d[i] = int32_t(c[i] >> 23 & 255) - 127; if (mod) die("EXEXP mode", cyc); wr.push_back({o.vd, d}); break;
@@ -247,8 +247,11 @@ int main() {
     for (uint32_t h = 0; h < 65536; ++h) { const float x = std::bit_cast<float>(h << 16); if (std::fabs(x) <= 43.8f) in.push_back(h << 16); }
     const size_t inputs = in.size();
     std::mt19937 g{7};
+    std::uniform_real_distribution<float> any(-43.8f, 43.8f);
+    while (in.size() < inputs + (4u << 20)) in.push_back(std::bit_cast<uint32_t>(any(g)));
     std::shuffle(in.begin(), in.end(), g);
     double worst = 0;
+    size_t kept = 0;
     for (int tiles : {1, 2, 4, 8}) for (int ties = 0; ties < 2; ++ties) for (double gap : {0.0, 0.02, 0.3, 0.7}) {
         tie_up = ties;
         const size_t rows = 32 * tiles;
@@ -271,11 +274,13 @@ int main() {
             }
             for (size_t r = 0; r < rows; ++r) for (int l = 0; l < N; ++l) {
                 const uint32_t x = in[(at + r * N + l) % in.size()], a = s[0].dest[r][l], b = s[1].dest[r][l];
+                kept |= a & 0xffff;
                 if (a != b) { printf("x %g: short %08x macro %08x\n", std::bit_cast<float>(x), a, b); die("different bits", r); }
                 const double e = std::exp(double(std::bit_cast<float>(x)));
                 worst = std::max(worst, std::fabs(std::bit_cast<float>(a) / e - 1));
             }
         }
     }
-    printf("OK: %zu bf16 scores, same bits from both, with and without gaps; largest relative error against exp %.4f\n", inputs, worst);
+    printf("OK: %zu scores, same bits from both, with and without gaps; largest relative error against exp %.4f\n", in.size(), worst);
+    if (kept) die("a result is not bf16", 0);
 }
