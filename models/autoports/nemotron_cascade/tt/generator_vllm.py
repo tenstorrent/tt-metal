@@ -358,6 +358,12 @@ class PromptCascadeForCausalLM(CachedCascadeForCausalLM):
         "supports_prefill_sampling_mask": True,
     }
 
+    def warmup_model_prefill(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):
+        super().warmup_model_prefill(kv_cache, can_sample_on_device, enable_trace, **kwargs)
+        if can_sample_on_device and os.getenv("CASCADE_TRACE_PROMPT_SAMPLER") == "1":
+            model = self.generator.model
+            model.traces[("prompt_sampler",)] = model.sampler.capture_prompt(model.logits, model.ids, model.meta)
+
     def _prompt_readout(self, i, slot, end, final, sampling_params):
         import torch
 

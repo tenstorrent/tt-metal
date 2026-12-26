@@ -43,7 +43,7 @@ def route_probe(model, slots, tokens, table):
     return logits, unions, slices
 
 
-def check(model, seed):
+def check(model, seed, trace_prompt):
     gen = DeviceGenerator(model, 16, 1048576)
     gen.allocate_cache(8208, 128)
     slots = [
@@ -56,6 +56,8 @@ def check(model, seed):
     gen.prepare_traces((1, 16), True)
     model._trace(1, True, sample=True)
     model._trace(16, True, sample=True)
+    if trace_prompt:
+        model.traces[("prompt_sampler",)] = model.sampler.capture_prompt(model.logits, model.ids, model.meta)
     base = model.prefill(golden[:128], 0, 0, table)
     print("Warm 128 argmax", int(base.argmax()))
     tests = [("golden", golden[:128])] + [
@@ -132,6 +134,7 @@ def check(model, seed):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=1798256473742405309)
+    parser.add_argument("--trace-prompt", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -144,7 +147,7 @@ def main():
     try:
         model = Model(mesh, 16, 1048576, prefix_slots=128, bulk=True)
         try:
-            check(model, args.seed)
+            check(model, args.seed, args.trace_prompt)
         finally:
             model.close()
     finally:

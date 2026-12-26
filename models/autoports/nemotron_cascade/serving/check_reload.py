@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check v1 reload and seed ownership with lagging host positions and row moves."""
 
+import os
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -70,8 +72,13 @@ def check_prompt_draw():
     model.prompt = SimpleNamespace(prefill=prefill)
     g = Generator(model, 2, 1048576)
     g.prefix = PromptCache(2, 2)
+    model.traces = {}
+    model.sampler.capture_prompt = lambda *args: 19
     adapter = PromptCascadeForCausalLM(g)
     cache = adapter.allocate_kv_cache((8208, 1, 128, 128), None, 6)
+    with patch.dict(os.environ, CASCADE_TRACE_PROMPT_SAMPLER="1"):
+        adapter.warmup_model_prefill(cache, True, False)
+        assert model.traces == {("prompt_sampler",): 19}
     params = SimpleNamespace(temperature=[1.0, 1.0], top_p=[0.95, 0.0], top_k=[-1, 1], seed=[None, 7])
     tokens = torch.arange(300, dtype=torch.int32).repeat(2, 1)
     table = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)

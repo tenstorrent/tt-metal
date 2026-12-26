@@ -401,3 +401,24 @@ retained even when later checks succeed.
   floor, 56.83% attained. For TTFT, the larger of 1.30426 ms FPU and
   31.53585 ms one weight read plus the decode step gives 34.81062 ms,
   34.77% attained.
+* 03:59:01–04:01:13, ec73ab913bb, 0.036 h device, total 0.32 h
+  from the start of the prefill sampler including 0.18 h of queueing.
+  All 10 greedy lengths passed, including row 0/15/16/31, 1,024, 1,153
+  and a restored snapshot from an unprojected intermediate. All six
+  128-token stochastic draws matched FP64 on returned logits. Separate
+  route logging matched the timed logits across the entire vocabulary.
+  The golden averaged 107.09 routed experts per layer, 109.43 slices with
+  row splitting, 69.450 ms trace and 5.874 ms copy. The exact five point
+  prompts of 4a44cfa2e4e averaged 91.06 routed experts and 97.31 slices,
+  66.475 ms trace plus 5.212 ms logits copy. Device draw took 1.144 ms
+  including dispatch and ID read. Direct trace through ID read averaged
+  68.057 ms. With 10.318 ms CPU sampling, estimated savings 14.386 ms
+  already, before f13430c5f65. This is a different model commit from the
+  HTTP baseline. The measurements isolate overhead on identical prompts.
+* 04:01:24, estimate 0.12 h. At most 0.721 ms of the prefill sampler's
+  1.144 ms lies outside its 0.423 ms kernel replay. Try one more capture
+  after warmup with CASCADE_TRACE_PROMPT_SAMPLER=1, hoping to remove
+  0.3–0.6 ms of dispatch work. This adds no new buffers. CPU warmup
+  and reload tests passed. A repeat of the CPU sampler timings with
+  serving/host_probe.py gave B1 9.182 ms and B5 31.173 ms median in
+  concurrent CPU traffic.

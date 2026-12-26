@@ -13,6 +13,7 @@ four ranks. Standalone tests synchronize after each launch for the same reason.
 
 import math
 import secrets
+import statistics
 import time
 from pathlib import Path
 
@@ -101,9 +102,28 @@ class Sampler:
         table = torch.exp2(-torch.arange(4096, dtype=torch.float64) / 4096).mul(1 << 31).round().long().int()
         self.lut = ttnn.to_device(_host(mesh, table.expand(8 if bank_lut else 1, -1)), mesh)
         self.programs = {}
+        self.prompt_capture = None
 
     def set_params(self, temperature, top_p, seeds):
         ttnn.copy_host_to_device_tensor(_host(self.mesh, _params(temperature, top_p, seeds)), self.params)
+
+    def capture_prompt(self, logits, ids, meta):
+        """Capture the warmed B1 selector on the same buffers used by decode.
+
+        The caller owns the trace and releases it with the model's other traces.
+        """
+        key = (1, logits.buffer_address(), ids.buffer_address(), meta.buffer_address())
+        if self.prompt_capture is not None or key not in self.programs:
+            raise RuntimeError("Capture the prompt sampler once after warming B1")
+        ttnn.copy_host_to_device_tensor(_host(self.mesh, torch.full((1, 32), -1, dtype=torch.int32)), meta)
+        ttnn.synchronize_device(self.mesh)
+        trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            self.run(logits, ids, meta, 1)
+        finally:
+            ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
+        self.prompt_capture = (logits, ids, meta, trace)
+        return trace
 
     def sample_prompt(self, logits, ids, meta, row, position, temperature, top_p, seed):
         """Sample a single requested row using the warmed B1 program.
@@ -119,7 +139,13 @@ class Sampler:
         state[0, 1] = position
         state[0, 2:6] = _params([temperature], [top_p], [seed])[0, :4]
         ttnn.copy_host_to_device_tensor(_host(self.mesh, state), meta)
-        self.run(logits, ids, meta, 1)
+        if self.prompt_capture is None:
+            self.run(logits, ids, meta, 1)
+        else:
+            x, y, z, trace = self.prompt_capture
+            if x is not logits or y is not ids or z is not meta:
+                raise ValueError("Cannot replace a captured sampler buffer")
+            ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         return self.read(ids, 1)[0, 0]
 
     def _sender(self, program, rank, link, batch, ids):
@@ -386,12 +412,32 @@ def probe(
 
     if shard_vocab and not repeat:
         sampler.set_params([0.0], [1.0], [0])
-        for row in range(32):
-            prompt = scores[:, row].flatten()
-            seed = (1 << 62) + row
-            for temperature in (0.0, 1.0):
-                token = sampler.sample_prompt(logits, ids, meta, row, 1024 + row, temperature, 0.95, seed)
-                assert token.item() == oracle(prompt, temperature, 0.95, seed, 1024 + row), (row, temperature, token)
+        for traced in (False, True):
+            samples = {0.0: [], 1.0: []}
+            if traced:
+                trace = sampler.capture_prompt(logits, ids, meta)
+            try:
+                for row in range(32):
+                    prompt = scores[:, row].flatten()
+                    seed = (1 << 62) + row
+                    for temperature in (0.0, 1.0):
+                        start = time.perf_counter_ns()
+                        token = sampler.sample_prompt(logits, ids, meta, row, 1024 + row, temperature, 0.95, seed)
+                        samples[temperature].append((time.perf_counter_ns() - start) / 1000)
+                        ttnn.synchronize_device(mesh)
+                        assert token.item() == oracle(prompt, temperature, 0.95, seed, 1024 + row), (
+                            row,
+                            temperature,
+                            token,
+                        )
+                for temp, trials in samples.items():
+                    print(
+                        f"Prefill traced={traced} T={temp} submit through ID read median us={statistics.median(trials):.2f}"
+                    )
+            finally:
+                if traced:
+                    sampler.prompt_capture = None
+                    ttnn.release_trace(mesh, trace)
         ttnn.copy_host_to_device_tensor(_host(mesh, torch.zeros_like(state)), meta)
         sampler.run(logits, ids, meta, 1)
         assert sampler.read(ids, 1).item() == rows[0].argmax().item()
