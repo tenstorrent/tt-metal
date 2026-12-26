@@ -2000,6 +2000,14 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         kernel_config.reader_kernel = CMAKE_UNIQUE_NAMESPACE::get_reader_kernel_name_and_defines(
             operation_attributes.subtile_broadcast_type, reader_defines);
         writer_kernel = KernelName::WriterNoBcastNg;
+
+        // Rotate both streams together to spread their first accesses across banks.
+        if (sbt == SubtileBroadcastType::NONE && a.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+            b->memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+            c.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+            reader_defines["ROTATE_START_BANK"] = "1";
+            writer_defines["ROTATE_START_BANK"] = "1";
+        }
     }
 
     // Interleaved row broadcast: walk C in column groups and hold one B tile per column in the reader's held_b
