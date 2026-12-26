@@ -5,6 +5,7 @@ all state), logits compared at the scored positions, then a free run for the tim
   python tests/test_model.py long32k contexts          then the time per step at every context of the run spec
   python tests/test_model.py reason 8 layers 0-3 disk  only these layers between embedding and LM head: does a step end, no comparison; careful: one step at a time"""
 import sys, time
+from pathlib import Path
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -15,6 +16,8 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
+
+WORK = Path(__file__).resolve().parents[5] / "work"
 
 
 def scored(g, n):
@@ -128,6 +131,8 @@ def main(texts, limit):
             stuck = u.d.stuck_report()
             bad |= stuck
             if k and part == (0, 41):
+                if text.startswith("own_"):  # the served model's own replies: kept for the check of the sampler (ref/sampled.py)
+                    np.savez(WORK / "own" / f"device_{text}.npz", pos=pos, logits=got)
                 score(g, pos, rows, got)
             if stuck:
                 break
