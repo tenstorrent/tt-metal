@@ -4,11 +4,15 @@
 
 #include "rotary_embedding_llama_multi_core_program_factory.hpp"
 #include "rotary_embedding_llama_metal2_common.hpp"
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+
+#include <algorithm>
+#include <string>
 
 namespace ttnn::experimental::prim {
 
@@ -106,16 +110,41 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     uint32_t num_cos_sin_tiles =
         2 * head_dim_t * std::max<uint32_t>(1, std::min(num_sin_cos_rows_per_core, rotary_seq_len_t));
 
-    uint32_t input_cb_num_tiles = num_sin_cos_rows_per_core * num_input_tiles;
+    // Quasar keeps cos/sin resident for long sequences (below), so its input ring covers only the rotated rows.
+    uint32_t input_cb_num_tiles =
+        device->arch() == tt::ARCH::QUASAR ? num_cos_sin_tiles : num_sin_cos_rows_per_core * num_input_tiles;
 
     // Reload implementation is used if sequence length is larger than some heuristic threshold where
     // the buffer size will be too large or if sin/cos are not broadcasted across heads.
-    const bool use_reload_impl = num_rows_per_core > 8 || freq_per_head;
+    // Quasar keeps the core's cos/sin rows resident whenever they fit kQuasarMaxResidentCosSinBytes.
+    constexpr uint32_t kQuasarMaxResidentCosSinBytes = 512 * 1024;
+    const bool use_reload_impl =
+        freq_per_head ||
+        (device->arch() == tt::ARCH::QUASAR
+             ? num_cos_sin_tiles * (cos_single_tile_size + sin_single_tile_size) > kQuasarMaxResidentCosSinBytes
+             : num_rows_per_core > 8);
     if (use_reload_impl) {
         // Only size CBs to double buffer head_dim_t tiles for all inputs
         input_cb_num_tiles = num_input_tiles;
         num_cos_sin_tiles = num_input_tiles;
     }
+
+    // Quasar: rows move in blocks of up to get_dest_reg_count tiles, a block row per kQuasarRowsPerCorePerBlockRow
+    // rows. The DM ring wraps only at its exact end: one batch per core and an input ring of whole blocks.
+    constexpr uint32_t kQuasarRowsPerCorePerBlockRow = 16;
+    uint32_t rows_per_block = 1;
+    if (device->arch() == tt::ARCH::QUASAR && !use_reload_impl && batch_per_core == 1) {
+        // The Quasar compute below always runs half-sync DST (no double_buffer_dest override).
+        auto half_sync_config = operation_attributes.compute_kernel_config;
+        half_sync_config.dst_full_sync_en = false;
+        rows_per_block = std::clamp(
+            num_rows_per_core / kQuasarRowsPerCorePerBlockRow,
+            1u,
+            std::max(1u, ttnn::get_dest_reg_count(half_sync_config) / head_dim_t));
+        input_cb_num_tiles =
+            tt::round_up(std::max(input_cb_num_tiles, rows_per_block * num_input_tiles), rows_per_block * head_dim_t);
+    }
+    const uint32_t out_cb_num_tiles = rows_per_block * num_output_tiles;
 
     const uint32_t num_interm_tiles = head_dim_t;
 
@@ -161,7 +190,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     DataflowBufferSpec out_dfb{
         .unique_id = OUT_DFB,
         .entry_size = output_single_tile_size,
-        .num_entries = num_output_tiles,
+        .num_entries = out_cb_num_tiles,
         .data_format_metadata = output_cb_data_format};
     // Zero-fill staging region for the writer (legacy c_27). Ported first as a self-looped DFB
     // (writer = PRODUCER + CONSUMER), a shape Gen2 rejects on DM kernels; now a Scratchpad
@@ -198,7 +227,10 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
         };
     }
 
-    const KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
+    KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
+    if (device->arch() == tt::ARCH::QUASAR) {
+        reload_define.insert({"ROWS_PER_BLOCK", std::to_string(rows_per_block)});
+    }
 
     // ------------------------------------------------------------------
     // Kernels

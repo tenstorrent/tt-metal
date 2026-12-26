@@ -68,22 +68,38 @@ void kernel_main() {
             Wt = 4
     */
 
+    // Input rows (one head x one sequence tile = Wt tiles) are read block_rows at a time under one barrier.
+#ifdef ROWS_PER_BLOCK
+    constexpr uint32_t block_rows = ROWS_PER_BLOCK;
+#else
+    constexpr uint32_t block_rows = 1;
+#endif
+    static_assert(RELOAD_IMPL == 0 || block_rows == 1, "the reload path's cos/sin buffers hold one block of rows");
+    const uint32_t total_rows = (head_end - head_start) * my_rotary_seq_tiles;
+
     for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
-        uint32_t sin_l1_write_addr = 0;
-        uint32_t cos_l1_write_addr = 0;
 #if RELOAD_IMPL == 0
+        // Read this core's cos/sin rows once, ahead of the input: compute waits for all of them before its first row.
         if (my_cos_sin_tiles > 0) {
             dfb_sin.reserve_back(my_cos_sin_tiles);
             dfb_cos.reserve_back(my_cos_sin_tiles);
-            sin_l1_write_addr = dfb_sin.get_write_ptr();
-            cos_l1_write_addr = dfb_cos.get_write_ptr();
+            uint32_t sin_l1_write_addr = dfb_sin.get_write_ptr();
+            uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
+            for (uint32_t t = seq_t_start * Wt; t < rotary_seq_t_end * Wt; ++t) {
+                noc.async_read(s2, CoreLocalMem<uint32_t>(sin_l1_write_addr), sin_tile_bytes, {.page_id = t}, {});
+                noc.async_read(s1, CoreLocalMem<uint32_t>(cos_l1_write_addr), cos_tile_bytes, {.page_id = t}, {});
+                sin_l1_write_addr += sin_tile_bytes;
+                cos_l1_write_addr += cos_tile_bytes;
+            }
+            noc.async_read_barrier();
+            dfb_sin.push_back(my_cos_sin_tiles);
+            dfb_cos.push_back(my_cos_sin_tiles);
         }
 #endif
-
-        // To make sure the sin/cos row are read only once
-        uint32_t sin_cos_row_cnt = 0;
-        bool done_sin_cos = false;
-
+        uint32_t row = 0;
+        uint32_t block_size = 0;
+        uint32_t block_left = 0;
+        uint32_t input_l1_write_addr = 0;
         for (uint32_t head_num = head_start; head_num < head_end; ++head_num) {
             for (uint32_t seq_tile = seq_t_start; seq_tile < rotary_seq_t_end; ++seq_tile) {
 #if RELOAD_IMPL == 1
@@ -91,70 +107,54 @@ void kernel_main() {
                 dfb_cos.reserve_back(Wt);
                 uint32_t sin_l1_write_addr = dfb_sin.get_write_ptr();
                 uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
-#endif
-
-                dfb_input.reserve_back(Wt);
-                uint32_t input_l1_write_addr = dfb_input.get_write_ptr();
-                uint32_t input_curr_idx = batch_id * n_heads * Ht * Wt + head_num * Ht * Wt + seq_tile * Wt;
-                uint32_t cos_curr_idx;
-                uint32_t sin_curr_idx;
+                uint32_t cos_curr_idx = seq_tile * Wt;
+                uint32_t sin_curr_idx = seq_tile * Wt;
                 if constexpr (freq_per_head) {
-                    cos_curr_idx = head_num * cos_Ht * Wt + seq_tile * Wt;
-                    sin_curr_idx = head_num * sin_Ht * Wt + seq_tile * Wt;
-                } else {
-                    cos_curr_idx = seq_tile * Wt;
-                    sin_curr_idx = seq_tile * Wt;
+                    cos_curr_idx += head_num * cos_Ht * Wt;
+                    sin_curr_idx += head_num * sin_Ht * Wt;
                 }
                 for (uint32_t j = 0; j < Wt; ++j) {
-                    // Read input into CB
+                    noc.async_read(
+                        s2,
+                        CoreLocalMem<uint32_t>(sin_l1_write_addr),
+                        sin_tile_bytes,
+                        {.page_id = sin_curr_idx + j},
+                        {});
+                    noc.async_read(
+                        s1,
+                        CoreLocalMem<uint32_t>(cos_l1_write_addr),
+                        cos_tile_bytes,
+                        {.page_id = cos_curr_idx + j},
+                        {});
+                    sin_l1_write_addr += sin_tile_bytes;
+                    cos_l1_write_addr += cos_tile_bytes;
+                }
+#endif
+                if (block_left == 0) {
+                    block_size = total_rows - row < block_rows ? total_rows - row : block_rows;
+                    block_left = block_size;
+                    dfb_input.reserve_back(block_size * Wt);
+                    input_l1_write_addr = dfb_input.get_write_ptr();
+                }
+                uint32_t input_curr_idx = batch_id * n_heads * Ht * Wt + head_num * Ht * Wt + seq_tile * Wt;
+                for (uint32_t j = 0; j < Wt; ++j) {
                     noc.async_read(
                         s0,
                         CoreLocalMem<uint32_t>(input_l1_write_addr),
                         input_tile_bytes,
-                        {.page_id = input_curr_idx},
+                        {.page_id = input_curr_idx + j},
                         {});
-                    input_curr_idx++;
                     input_l1_write_addr += input_tile_bytes;
-
-                    if (!done_sin_cos) {
-                        noc.async_read(
-                            s2,
-                            CoreLocalMem<uint32_t>(sin_l1_write_addr),
-                            sin_tile_bytes,
-                            {.page_id = sin_curr_idx},
-                            {});
-                        noc.async_read(
-                            s1,
-                            CoreLocalMem<uint32_t>(cos_l1_write_addr),
-                            cos_tile_bytes,
-                            {.page_id = cos_curr_idx},
-                            {});
-                        sin_curr_idx++;
-                        cos_curr_idx++;
-                        sin_l1_write_addr += sin_tile_bytes;
-                        cos_l1_write_addr += cos_tile_bytes;
-                    }
                 }
-
-                noc.async_read_barrier();
-                dfb_input.push_back(Wt);
+                ++row;
+                if (--block_left == 0) {
+                    noc.async_read_barrier();
+                    dfb_input.push_back(block_size * Wt);
 #if RELOAD_IMPL == 1
-                dfb_sin.push_back(Wt);
-                dfb_cos.push_back(Wt);
-#else
-
-                if (!done_sin_cos) {
                     dfb_sin.push_back(Wt);
                     dfb_cos.push_back(Wt);
-
-                    // Update sin_cos_row_cnt
-                    sin_cos_row_cnt++;
-
-                    if (sin_cos_row_cnt == my_rotary_seq_tiles) {
-                        done_sin_cos = true;
-                    }
-                }
 #endif
+                }
             }
         }
     }
