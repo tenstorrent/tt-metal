@@ -385,3 +385,19 @@ retained even when later checks succeed.
   at all four ranks. Promote all four optimizations together, reducing
   the sampler inbox reservation by 48 KiB per worker and predicting
   182–185 tokens/s if the measured decode time drops by 0.27–0.34 ms.
+* 03:54:07–03:56:19, served floors and full-window client, estimate 0.12 h,
+  actual 0.037 h. The 1,048,576-token window includes outputs. Record the
+  infeasible 1,048,576+128 point explicitly and run distinct 1,048,448+128
+  requests at both user counts plus 1,048,575+1 at one user. CPU-only
+  check_scheduler.py --sweep observed no preemptions. Sixteen 131,072+128
+  requests used 2,048 chunks then 2,032 total decode steps, peak two active.
+  Sixteen 1,048,448+128 requests used 16,384 chunks, 2,032 decode steps,
+  peak one active. The single 1,048,575+1 request used 1,024 chunks. Live
+  measurements pending. Loopback tested boundary reporting on a reduced
+  context along with the normal concurrency, cache and corruption checks.
+  Read a result with python -m models.autoports.nemotron_cascade.serving.summary
+  path/to/sweep.jsonl, adding --bfp8 up down head for the storage formats
+  actually enabled. The 4a44cfa2e4e BF16 run reported 3.27477 ms decode
+  floor, 56.83% attained. For TTFT, the larger of 1.30426 ms FPU and
+  31.53585 ms one weight read plus the decode step gives 34.81062 ms,
+  34.77% attained.

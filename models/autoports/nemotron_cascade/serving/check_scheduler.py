@@ -180,3 +180,39 @@ if __name__ == "__main__":
             assert s.scheduler_config.async_scheduling
             assert s.scheduler_config.max_num_batched_tokens == (1024 if interleave else 4096)
             probe(s, mode, interleave)
+
+    def sweep(s, length, batch, limit):
+        init_none_hash(sha256)
+        for i in range(batch):
+            s.add_request(request(i, length, limit))
+        peak = 0
+        prefills = decodes = 0
+        for i in range(24000):
+            out = s.schedule()
+            rows = list(out.num_scheduled_tokens)
+            if not rows or out.preempted_req_ids:
+                raise AssertionError(f"Insufficient capacity at {i}: {out.preempted_req_ids}")
+            peak = max(peak, len(s.running))
+            ids = [[] if s.requests[row].is_prefill_chunk else [42] for row in rows]
+            if any(n > 1 for n in out.num_scheduled_tokens.values()):
+                prefills += 1
+            else:
+                decodes += 1
+            result = ModelRunnerOutput(
+                req_ids=rows,
+                req_id_to_index={r: i for i, r in enumerate(rows)},
+                sampled_token_ids=ids,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            )
+            s.update_from_output(out, result)
+            if not s.running and not s.waiting:
+                break
+        else:
+            raise AssertionError("Sweep scheduler failed to drain")
+        print("Sweep", length, batch, limit, "peak active", peak, "prefills", prefills, "decodes", decodes, flush=True)
+
+    if "--sweep" in sys.argv:
+        for length, batch, limit in ((131072, 16, 128), (1048448, 16, 128), (1048575, 1, 1)):
+            sweep(scheduler(4), length, batch, limit)

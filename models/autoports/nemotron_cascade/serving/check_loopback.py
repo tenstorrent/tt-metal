@@ -27,6 +27,7 @@ class Server(ThreadingHTTPServer):
         self.staggered = threading.Barrier(10)
         self.active = self.peak = self.mixed_at = 0
         self.calls = 0
+        self.limit = 1048576
 
     def admit(self, payload):
         p = payload["prompt"]
@@ -55,7 +56,7 @@ class Completion(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/models":
-            body = json.dumps({"data": [{"id": measure.SERVED, "max_model_len": 1048576}]}).encode()
+            body = json.dumps({"data": [{"id": measure.SERVED, "max_model_len": self.server.limit}]}).encode()
         elif self.path == "/metrics":
             body = b"vllm:num_preemptions_total 0.0\n"
             body += b'vllm:request_queue_time_seconds_sum{engine="0"} 3.4e-6\n'
@@ -161,6 +162,18 @@ def check(directory, server):
     assert len(mixed["rows"]) == 17 and mixed["rows"][-1]["prompt"] == 32768
     assert len(mixed["tps_after_arrival"]) == 16
     assert mixed["min_tps"] == min(mixed["tps_each"]) > 0
+    # A small context boundary exercises the exact-boundary exclusion, the
+    # one-token request, and B1/B16 full windows without sending 16M inputs.
+    with patch.object(server, "limit", 1536), patch.dict(measure.SPEC, prefill_lengths=[128, 1536]):
+        sweep = case("sweep", "sweep")
+        lookup = {row["name"]: row for row in sweep}
+        assert "error" in lookup["B16-P1536"]
+        assert len(lookup["B16-P1408-near-limit"]["rows"]) == 16
+        assert lookup["B1-P1535-one-output"]["tps_per_user"] is None
+        from .summary import report
+
+        data = list(report(directory / "sweep.jsonl", {}, 1350))
+        assert data[0]["name"] == "128x128" and data[-1]["host"] == 0
     try:
         measure.compare([dict(tokens=[4, 2])], [dict(tokens=[4, 3])])
     except AssertionError as exc:

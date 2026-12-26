@@ -67,7 +67,13 @@ def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=N
     done = False
     start = time.perf_counter()
     with requests.post(
-        API + "/completions", data=body, headers={"Content-Type": "application/json"}, stream=True, timeout=(10, 3600)
+        API + "/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        stream=True,
+        # Sixteen near-limit requests enter one by one through the shared KV
+        # pool. The device job watchdog remains active during admission.
+        timeout=(10, 43200 if len(prompt) >= 1000000 else 3600),
     ) as response:
         response.raise_for_status()
         for line in response.iter_lines(chunk_size=8192):
@@ -264,6 +270,16 @@ def main():
                             file=out,
                             flush=True,
                         )
+                        if length == limit:
+                            record(
+                                f"B{batch}-P{limit-128}-near-limit",
+                                [
+                                    (prompt(limit - 128, seed + batch * 10000000 + length + i), 128)
+                                    for i in range(batch)
+                                ],
+                            )
+                            if batch == 1:
+                                record(f"B1-P{limit-1}-one-output", [(prompt(limit - 1, seed + 500000000), 1)])
                         continue
                     record(
                         f"B{batch}-P{length}",
