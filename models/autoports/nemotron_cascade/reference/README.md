@@ -23,7 +23,7 @@ python "$R/goldens.py" "$W" "$D/short.pt"
 python "$R/trajectory.py" "$W" "$D/agent.pt" --context 512 --steps 512 --threads 3
 python "$R/trajectory.py" "$W" "$D/long.pt"
 nice -n 15 python "$R/trajectory.py" "$W" "$D/max.pt" --context 1048192 --steps 384 --threads 8 --checkpoint "$D/resume.pt"
-python "$R/../job.py" --timeout 7200 --idle 900 -- python -m models.autoports.nemotron_cascade.reference.compare "$D/short.pt" "$D/agent.pt" "$D/long.pt" "$D/max.pt"
+python "$R/../job.py" --timeout 7200 --idle 900 -- python -m models.autoports.nemotron_cascade.reference.compare --cached "$D/short.pt" "$D/agent.pt" "$D/long.pt" "$D/max.pt"
 ```
 
 The 128-token reasoning sample stores all 53 residual stream boundaries and
@@ -77,6 +77,24 @@ the same KV pages, clips the new hit to the longest surviving 128-aligned
 snapshot and checks that the physical restore count increments by one.
 Every eligible and excluded distribution must then match the cold logits
 exactly. The direct adapter replay excludes HTTP and scheduler timing.
+
+At 62965abc814, `--cached` follows the prefix-enabled server and
+uses `PromptCascadeForCausalLM` unless `CASCADE_DEVICE_PREFILL=0`.
+The prefill sampling mask is false for every intermediate chunk. Only
+the final chunk returns full vocabulary logits. Use `--logits-dir DIR`
+to retain all outputs as FP32 tensors, then run `--exact-directory DIR`
+on the same trajectories to check every entry, including tool rows.
+Output file names include the trajectory stem and replay mode.
+Implementation and CPU mock estimate 0.05 h, actual 0.02 h.
+
+The d6654d01b53 adapter check reproduced all 252182528 entries of
+the five tensors saved in the mixed-head comparison. This equivalence
+checks the masked and ordinary prefill paths. Against FP32 the
+short, agent and long results were respectively 124/128, 471/479
+and 353/358 top-1 matches. Their mean/p95 KL values were
+0.009184/0.017259, 0.015119/0.019562 and 0.002313/0.000826 nats.
+Both eligible cache restores returned the same logits as cold prefill.
+Refer to the model report for the final candidate and bucket results.
 
 ## Agentic sensitivity
 
