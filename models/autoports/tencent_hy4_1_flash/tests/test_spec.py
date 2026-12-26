@@ -13,6 +13,8 @@ Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows 
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
 compared. long: the same around position 2048 and later, where the sparse layers choose; model: the same where that text has tokens of the model. time: ms per pass by rows. stages: where the time of an item goes."""
 import os, sys, time
+
+os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "20")  # a program that hangs: an exception in the host instead of the job's watchdog
 from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -85,7 +87,14 @@ def main(layers, texts, a):
             one.close()
             return
         if "parts" in a:
-            parts(one, v, texts[0])
+            from models.autoports.tencent_hy4_1_flash.tests.test_dfly import dump
+
+            try:
+                parts(one, v, texts[0])
+            except Exception as e:
+                print("RES WRONG", repr(e)[:300], flush=True)
+                dump(one.d.l1.buffer_address())
+                raise
             one.close()
             return
         if "groups" in a:
@@ -409,6 +418,7 @@ def parts(one, v, name):
                 ttnn.synchronize_device(m)
                 v.capture()
         ttnn.synchronize_device(m)
+        print(f"RES both programs at {pos}", flush=True)
         for rows in (0, 1, 2, 4):  # 0: the one-user step
             p, d, A = (one, one.d, M) if rows == 0 else (v, v.d, SM)
             it = d.items if rows == 0 else d.items[: d.nv]
@@ -417,6 +427,7 @@ def parts(one, v, name):
             while True:
                 n = min(n, len(it))
                 v.d.arena.now = None  # all counts from zero
+                print(f"at {pos}, {rows} rows (0: one user): first {n} of {len(it)} items, the last one of kind {it[n - 1][0]}", flush=True)
                 put()
                 d.run(n)
                 (one if rows == 0 else v.one).feed += n == len(it)  # with the head the host has got a token, and served the number after it
