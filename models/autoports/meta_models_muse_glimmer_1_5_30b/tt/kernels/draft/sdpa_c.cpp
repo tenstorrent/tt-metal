@@ -10,9 +10,8 @@ void kernel_main() {
     if (!nb) {
         return;
     }
-    cb_wait_front(d::T_EV, 5);  // the blocks of the 5 layers are complete
-    cb_pop_front(d::T_EV, 5);
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        c::take(d::T_EV);  // the layer's blocks are complete
         for (uint32_t h = 0; h < 4; ++h) {
             const uint32_t q = d::Q + 16 * x + 4 * h;
             c::take(d::T_EV);

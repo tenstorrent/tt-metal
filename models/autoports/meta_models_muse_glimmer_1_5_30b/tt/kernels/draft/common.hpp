@@ -11,11 +11,11 @@
 
 namespace d {
 constexpr uint32_t R = ROWS, STREAMS = 26, HC = 8, HT = 208, FC = 6, FT = 156, TC = 10, TT = 260;
-constexpr uint32_t TB16 = R * 64, TB32 = R * 128, NAR = STAGE_A + STAGE_B * (2 * LAYERS - (HALVES == 1));  // all-reduces per launch
+constexpr uint32_t TB16 = R * 64, TB32 = R * 128, NAR_B = STAGE_B * (2 * LAYERS - (HALVES == 1)), NAR = STAGE_A + NAR_B;  // all-reduces per launch
 // ---- CBs
 constexpr uint32_t A16 = 0, F32 = 1, T16 = 2;     // the arena as R x 32 bf16 / fp32 and 32 x 32 bf16 tiles
 constexpr uint32_t KV = 4;                        // SDPA cores: K, V blocks, bfp8, [5 layers][4 blocks][32 tiles]
-constexpr uint32_t P8 = 5;                        // stream cores: 4 bfp8 R x 32 tiles, context k or v
+constexpr uint32_t P8 = 5;                        // stream cores: 4 bfp8 16 x 32 tiles, context k or v
 constexpr uint32_t E4 = 6;                        // stream cores: 16 bfp4 tiles: channel group -> its 16 channels, for side 0 and side 1
 constexpr uint32_t O16 = 7, O32 = 13;             // owners: the arena as 16 x 32 bf16 / fp32 tiles
 constexpr uint32_t T_ACT = 8, T_EV = 9, T_OUT = 10, T_IN = 11, T_KV = 12;  // tokens: activations landed; events to / from compute; pack -> unpack
@@ -34,7 +34,7 @@ constexpr uint32_t B0 = B * TB16 / 2048;       // first B tile
 constexpr uint32_t ROW_GAIN = 8, ROW_C = 10, ROW_OUT = 11, NSEL = 12;
 // prep core of q head h
 constexpr uint32_t P_Q = 0, P_K = 4, P_ROPE = 8, P_E = 16, P_GM = 17, P_Z = 18, P_OUT = 20, P_SLOT = 24, P_GAIN = 152;  // slots: [25][5]; gains fp32 [5][q 4, k 4]
-constexpr uint32_t P_V32 = 240, P_K32 = 248;      // 4 x 32 x 32 bf16 tiles each (at R = 16)
+constexpr uint32_t P_V32 = 240, P_K32 = P_V32 + 4 * 2048 / TB16;  // 4 x 32 x 32 bf16 tiles each
 constexpr uint32_t NS = 24;                       // SDPA cores per KV head
 // SDPA core (may lie in the strips: the first 400 units are not its own)
 constexpr uint32_t S_CTX = 400, S_MASK = 424, S_E = 440, S_OUT = 456;  // [5 layers][k, v][4 bfp8 tiles] | [4][4] | [4][4] | [4 heads][5]
@@ -46,7 +46,9 @@ constexpr uint32_t R_TAB = 0, R_OUT = 32, R_TMP = 48;  // [2 sets][8] fp32: cos 
 constexpr uint32_t OWN_MX = 0, OWN_G = 16384, OWN_LISTS = 32768, OWN_LIST = 33280, OWN_PREV = 33408, OWN_OUT = 33536, OWN_VAL = 34816, LIST_B = 128;
 constexpr uint32_t OWN_ROWS = 40960, OWN_T = 57344, OWN_PG = 73728, OWN_U = 81920, OWN_S = 83968;
 
-// ---- sync words (16 B each), one L1 tensor at the same address on every core; counters only grow
+// ---- sync words (16 B each), one L1 tensor at the same address on every core; counters only grow. Programs may share the tensor (stages
+// A + B or B alone, 8 or 16 rows) and be launched in any order: what they have counted follows from two numbers every RISC keeps, its
+// launches and those among them that ran stage A. So every RISC of every core of a program must call launch() once, idle owners too.
 constexpr uint32_t F_ACT = 0;     // collector: + stream: slices handed over
 constexpr uint32_t F_OUT = 26;    // collector: + head: attention output delivered
 constexpr uint32_t F_COL = 34;    // strips: slices landed
@@ -61,7 +63,7 @@ constexpr uint32_t F_R = 88;      // prep: + SDPA core
 constexpr uint32_t F_ROPE = 112;  // strips (context positions), prep cores (block positions)
 constexpr uint32_t F_CTX = 113;   // SDPA: + 2 * layer + (k, v)
 constexpr uint32_t F_POS = 123;   // inputs landed
-constexpr uint32_t F_SEEN = 124;  // + RISC: launches
+constexpr uint32_t F_SEEN = 124;  // + RISC: launches, launches with stage A
 constexpr uint32_t F_BASE = 129;  // arena base, for tests
 constexpr uint32_t F_MX = 130;    // owners: + stream: blocks of maxima
 constexpr uint32_t F_GP = 156;    // owners: + stream (8)
@@ -71,7 +73,7 @@ constexpr uint32_t F_NEXT = 184;  // walk core: + row
 constexpr uint32_t F_QALL = 212;  // every core: queries of all heads landed
 constexpr uint32_t F_TMP = 200;   // + RISC slot: sources of flags
 constexpr uint32_t INPUTS = 3584; // byte offset: verified positions, next positions, tokens, leaders, starts: 16 words each
-constexpr uint32_t MARKS = 4096;  // byte offset: 3 x 64 words
+constexpr uint32_t MARKS = 3904;  // byte offset: 3 x 64 words, in test builds (MARKED) only
 
 #if defined(COMPILE_FOR_BRISC)
 constexpr uint32_t RISC = 0;
@@ -82,12 +84,18 @@ constexpr uint32_t RISC = 2 + COMPILE_FOR_TRISC;
 #endif
 inline volatile uint32_t* raw(uint32_t i) { return reinterpret_cast<volatile uint32_t*>(SYNC + 16 * i); }
 // number of this launch, from 1; every RISC of the program calls it once
+inline uint32_t with_a = 0;  // launches with stage A before this one
 inline uint32_t launch() {
     asm volatile("fence");
-    const uint32_t n = *raw(F_SEEN + RISC) + 1;
-    *raw(F_SEEN + RISC) = n;
+    volatile uint32_t* seen = raw(F_SEEN + RISC);
+    const uint32_t n = seen[0] + 1;
+    seen[0] = n;
+    with_a = seen[1];
+    seen[1] = with_a + STAGE_A;
     return n;
 }
+// a counter's value before launch n: `b` per launch from stage B, `a` more from stage A
+inline uint32_t counted(uint32_t n, uint32_t b, uint32_t a) { return (n - 1) * b + with_a * a; }
 inline void await_inputs(uint32_t n) {
     while (static_cast<int32_t>(*raw(F_POS) - n) < 0) {
         asm volatile("fence");
@@ -167,6 +175,10 @@ FORCE_INLINE void flag(uint32_t x, uint32_t y, uint32_t w, uint32_t v) {
     noc_async_writes_flushed();
 }
 constexpr uint32_t MARK0 = RISC * 64;
-FORCE_INLINE void mark(uint32_t i) { reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SYNC + MARKS)[MARK0 + i] = static_cast<uint32_t>(get_timestamp()); }
+FORCE_INLINE void mark(uint32_t i) {
+    if constexpr (MARKED) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SYNC + MARKS)[MARK0 + i] = static_cast<uint32_t>(get_timestamp());
+    }
+}
 #endif
 }  // namespace d

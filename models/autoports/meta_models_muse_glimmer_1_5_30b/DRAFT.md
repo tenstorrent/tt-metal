@@ -64,7 +64,25 @@ no softcap, no multiplier; 4.84 against 3.56 tokens per step at K = 15 in fp32)
 Stream core: activations 364 (hidden 208 + feed-forward 156, which also hold the taps' 260, the attention output and the
 logits), Q 32 (every core), landing 64, residual and sums 60, gate / up 24, convolution constants 60, context k, v and RoPE 20 ->
 ~625, weight ring ~620. SDPA: 364 (strip) + 32 + 680 K, V + 22 rows + 80 masks, exp and sums = 1180. Prep: sums 125. Owners < 100.
-Persistent: 4 KB of sync words per core, `starts` 64 B on (6, 0). Everything else is program buffers, shared with the other lanes.
+Persistent (class Shared): 3904 B of sync words, 4096 B of the norm root's sums on (5, 0), `starts` 64 B on (6, 0); the allocator takes an
+address on every core at once, so 8.1 KB per core, for all drafter programs of a mesh together. It was 8.9 KB for each program, 17.9 KB per
+lane. Everything else is program buffers, shared with the other lanes.
+
+## 8 rows beside 16, one state
+`Drafter(rows=8)` and `Drafter(rows=16)` are four programs (A + B and B of each). They share weights, RoPE tables, cache, `starts` and Shared,
+and any may follow any other: a launch leaves only the cache, the record and its counters behind.
+- Counters only grow, and other chips increment some of them, so a program cannot start them anew. A launch with stage A counts 2 gathers,
+  1 norm and 1 all-reduce more than one without. Every RISC therefore keeps two numbers, its launches and those with stage A, and derives
+  each counter from them. The owners of rows 8-15 run in the 8-row programs too, only to count.
+- The root's tiles have another layout at 8 rows. After use it sets all 32 columns to "empty", and clears the 6 that no core sends just
+  before the row sum, so both layouts find the same state.
+- At 8 rows the block's k needs a packer init for 32-row tiles, not only a format change.
+- The packer writes 16 exponents per face at any tile height, so a bfp8 tile of 8 rows does not fit its page. The context's k, v are packed as
+  tiles of 16 rows and the data movement core closes the gaps. (Before: K, V off by more than 100 %; after: 0.9-1.3 %, run draftP2.)
+- The math loops move 16 rows of every face at any tile height. Rows 8-15 of DEST are leftovers of earlier work, which matters where a
+  taller tile is packed: the block's k. They are now cleared (clear_rows.hpp). The expected effect, right drafts for A + B whatever ran
+  before, is not measured yet.
+- Not covered: a program with stage A alone has no owners, so it needs a Shared of its own (plain lanes).
 
 ## Schedule (us, from the decode program's measured gathers, landings and hand-offs; 650-tile ring = 36 us of DRAM)
 | part | DRAM alone | expected |
@@ -94,6 +112,7 @@ the work up.
 | head, candidates, selector, walk, whole program | 1.3 | 0.2: the test re-used a record that already held drafts; the stream kernel was 13 KB too large with stage A in |
 | acceptance on the texts | in the above | 0.1 |
 | speed | 0.8 | open |
+| a fault of my own: the edits for 8 rows (5a15e5dd883) packed the block's k through a CB of 32-row tiles; a format change does not re-program the packer's loop, so rows 16-31 kept old L1. Committed unmeasured with a speed change on top, first blamed on that one. Since then: branch `draft`, tests with exit codes | - | 0.4 |
 
 ## Results
 **Against fp32 goldens** (tests/test_draft.py; relative error per row, mean / worst; 1 x 16, 2 x 8, 4 x 4, an empty context, the 2048
@@ -130,6 +149,20 @@ is best at K = 3 and 7 (+4 % over all bfp8) and level at K = 15; all bfp4 loses 
 
 Stage A alone: 0.33 ms per launch.
 
+**The same with bfp8 / bfp4 / bfp4, LoFi** (us; timeline of run draftFixT, whose drafts were wrong for a reason that costs no time)
+| part | measured | floor |
+|---|---|---|
+| launch start to x of layer 0 out | 195 | 150 |
+| attention half: layer 0; layers 1-4 | 143; ~103 | 61 |
+| 5 x feed-forward half | 5 x ~141 | 5 x 122 |
+| head | 375 | 375 |
+| last tile maxima to the walk's end | 38 | - |
+| end to the next launch's start | 78 | - |
+| **all** | **1945** | **1440** |
+
+The attention half is a chain of gathers and small products; the weight streams read ahead meanwhile until their rings are full (755 KB a core,
+38 us of DRAM). What the streams idle in the five layers is ~0.3 ms, 1.5 % of a cycle of 21 ms: the most that work on the layers can bring.
+
 **Attempts at speed** (expected / measured, ms)
 | change | expected | measured | kept |
 |---|---|---|---|
@@ -137,6 +170,8 @@ Stage A alone: 0.33 ms per launch.
 | bfp4 head copy (192 MB of DRAM) | -0.33 | -0.32 | yes |
 | LoFi for the weights' products, bfp8 | small, DRAM bound | +0.01 (noise) | no |
 | queries in one flight from the collector; the prep cores' eight multicasts blocked each other for up to 55 us | -0.05 to -0.2 | -0.07 bfp8, -0.08 bfp4 | yes |
-| 1 / rms applied after the first convolution, so the normed input is made while the slices travel (98ef77c5bd2) | -0.02 per layer | none; drafts wrong (0 of 15, residual off by 1.55): rows r and r - 1 need their own rms | no, taken back |
+| 1 / rms applied after the first convolution, so the normed input is made while the slices travel (98ef77c5bd2) | -0.02 per layer | none; wrong besides: the convolution mixes rows r and r - 1, each with its own rms | no |
 | fc, context, convolution kernels, q k v, o in bfp4 too | -0.26 by DRAM | -0.07: the layers are latency bound then | no |
+| K, V of all layers read at once; owners scan the best tiles first (98ef77c5bd2) | -0.02 | not told apart from noise (1.92-1.95) | yes |
+| layer 0's SDPA waits for its own K, V blocks only, not for those of five layers | -0.035 | not measured: its run was withdrawn when work on speed ended | yes |
 | LoFi with bfp4 feed-forward and head | -0.1 | -0.02 | yes |

@@ -38,7 +38,7 @@ void kernel_main() {
         }
     }
     const uint32_t kv = get_write_ptr(d::KV);
-    for (uint32_t l = 0; l < 5; ++l) {
+    const auto complete = [&](uint32_t l) {  // the verified rows into layer l's blocks, here and in DRAM
         d::take(d::T_KV);
         for (uint32_t b = 0; STAGE_A && b < nb; ++b) {
             const uint32_t blk = kv + (4 * l + b) * d::KVB, p = *d::word(d::F_TMP + 8 + b);
@@ -74,7 +74,8 @@ void kernel_main() {
             }
         }
         d::push(d::T_EV);
-    }
+    };
+    complete(0);  // the later layers' while the queries of the layer before them are on their way: layer 0 must not wait for five
     d::mark(0);
     if constexpr (STAGE_B) {
         const uint32_t i5 = 5 * d::TB16;
@@ -90,7 +91,13 @@ void kernel_main() {
                 d::flag(px, py, d::F_R + i, it);
             }
             d::mark(1 + l);
+            if (l + 1 < 5) {
+                complete(l + 1);
+            }
         }
+    }
+    for (uint32_t l = STAGE_B ? LAYERS + 1 : 1; l < 5; ++l) {  // layers this program does not draft with
+        complete(l);
     }
     noc_async_full_barrier();
 }

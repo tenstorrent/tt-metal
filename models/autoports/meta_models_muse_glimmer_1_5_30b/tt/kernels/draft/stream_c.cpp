@@ -9,7 +9,9 @@ namespace {
 uint32_t me, n_ar, n_inv = 0;
 constexpr uint32_t H = d::ACT_H, F = d::ACT_F;
 ALWI void mark(uint32_t i) {
-    PACK((reinterpret_cast<volatile uint32_t*>(SYNC + d::MARKS)[128 + i] = (uint32_t)ckernel::read_wall_clock()));
+    if constexpr (MARKED) {
+        PACK((reinterpret_cast<volatile uint32_t*>(SYNC + d::MARKS)[128 + i] = (uint32_t)ckernel::read_wall_clock()));
+    }
 }
 // K x C weight tiles from the ring times K activation tiles from arena unit `in`, C columns left in DEST (acquired); the activations are
 // counted as they land and freed at the end
@@ -247,7 +249,13 @@ void context() {
             c::norm_rope(d::KG / 2, d::ROPE / 2);
         }
         c::begin_pack();
-        c::put(d::P8, 0, 4);
+        if constexpr (ROWS == 16) {
+            c::put(d::P8, 0, 4);
+        } else {  // as tiles of 16 rows: the packer gives every face 16 exponents, more than a bfp8 tile of 8 rows has room for
+            pack_init(d::P8);
+            c::put(d::P8, 0, 4);
+            pack_init(d::A16);
+        }
         tile_regs_release();
         c::push(d::T_OUT);
     }
@@ -330,7 +338,7 @@ void head() {
 
 void kernel_main() {
     me = get_arg_val<uint32_t>(0);
-    n_ar = (d::launch() - 1) * d::NAR;
+    n_ar = d::counted(d::launch(), d::NAR_B, 1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::WA, d::F32);
     mark(0);
     c::take(d::T_EV);  // the constants are in

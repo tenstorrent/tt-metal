@@ -6,7 +6,7 @@
 namespace {
 uint32_t me, col_x, col_y, hub_x, hub_y, hub_slot, root_x, root_y, sum_addr, prep_xy, sdpa_xy, owner_xy;
 uint32_t n_act, n_inv, n_ar, n_colo, n_q, n_sum = 0;
-constexpr uint32_t GATHERS = 2 * STAGE_A + STAGE_B * (5 * LAYERS - 3 * (HALVES == 1) + HEAD), INVS = STAGE_A + STAGE_B * (2 * LAYERS - (HALVES == 1) + HEAD);
+constexpr uint32_t GATHERS_B = STAGE_B * (5 * LAYERS - 3 * (HALVES == 1) + HEAD), INVS_B = STAGE_B * (2 * LAYERS - (HALVES == 1) + HEAD);
 
 // my slice of c bf16 tiles, packed at arena unit `to` + me * c, to the same place on the collector
 void exchange(uint32_t to, uint32_t c) {
@@ -122,6 +122,18 @@ void send_qkv() {
 void send_context(uint32_t n) {
     d::take(d::T_OUT);
     const uint32_t l = me / 4, kind = me % 4, x = kind & 1, v = kind >> 1, slot = 2 * l + v, src = get_write_ptr(d::P8);
+    if constexpr (ROWS < 16) {  // tiles of 16 rows -> of ROWS rows (exponents, then values), in place: every row moves down
+        invalidate_l1_cache();
+        for (uint32_t t = 0; t < 4; ++t) {
+            const uint32_t a = src + t * 544, b = src + t * d::P8B;
+            for (uint32_t i = 0; i < 2 * ROWS; ++i) {
+                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(b)[i] = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(a)[i / ROWS * 16 + i % ROWS];
+            }
+            for (uint32_t i = 0; i < 8 * ROWS; ++i) {
+                d::at(b + 2 * ROWS)[i] = d::at(a + 32 + i / (4 * ROWS) * 256)[i % (4 * ROWS)];
+            }
+        }
+    }
     uint32_t done = 0;
     for (uint32_t r = 0; r < ROWS; ++r) {
         if (!d::stored(r)) {
@@ -153,7 +165,7 @@ void kernel_main() {
     a += 4 * d::NS;
     owner_xy = a;
     const uint32_t n = d::launch(), before = n - 1;
-    n_act = before * GATHERS, n_inv = before * INVS, n_ar = before * d::NAR, n_colo = n_q = before * LAYERS * STAGE_B;
+    n_act = d::counted(n, GATHERS_B, 2), n_inv = d::counted(n, INVS_B, 1), n_ar = d::counted(n, d::NAR_B, 1), n_colo = n_q = before * LAYERS * STAGE_B;
     *d::word(d::F_BASE) = d::addr(0);
     d::mark(0);
     d::await_inputs(n);

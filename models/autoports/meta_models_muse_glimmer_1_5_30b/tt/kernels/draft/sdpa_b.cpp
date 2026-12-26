@@ -28,12 +28,16 @@ void kernel_main() {
         p[b] = *d::at(tmp + 64 * b + (off[b] & 63));
         *d::word(d::F_TMP + 8 + b) = p[b];  // for sdpa_n.cpp, which stores rows
     }
-    for (uint32_t l = 0; l < 5; ++l) {
+    for (uint32_t l = 0; l < 5; ++l) {  // all at once, among the streams' reads; complete layer by layer
+        noc_async_read_set_trid(1 + l);
         for (uint32_t b = 0; b < nb; ++b) {
             noc_async_read(get_noc_addr_from_bank_id<true>(p[b] % 8, get_arg_val<uint32_t>(4 + l) + p[b] / 8 * d::KVB), kv + (4 * l + b) * d::KVB, d::KVB);
         }
-        noc_async_read_barrier();
+    }
+    for (uint32_t l = 0; l < 5; ++l) {
+        noc_async_read_barrier_with_trid(1 + l);
+        d::mark(l);
         d::push(d::T_KV);
     }
-    d::mark(0);
+    noc_async_read_set_trid(0);
 }
