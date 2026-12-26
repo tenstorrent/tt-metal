@@ -101,7 +101,7 @@ struct Static {  // position in the static stream
 } S;
 
 // [16 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns
-template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT>
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, uint32_t TELL = 0>  // TELL: ready() after every so many
 void mm(uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
     pack_reconfig_data_format<true>(OUT);
@@ -121,6 +121,7 @@ void mm(uint32_t in, uint32_t out) {
         tile_regs_wait();
         for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, OUT, c + j);
         tile_regs_release();
+        if constexpr (TELL) if ((c + cc) % TELL == 0) ready();
     }
     constexpr uint32_t n = NR * NC * TB, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
@@ -145,6 +146,7 @@ void mm_half(uint32_t in, uint32_t out) {
         tile_regs_wait();
         for (uint32_t j = 0; j < CT; ++j) pack_tile<true>(j, OUT, c + j);
         tile_regs_release();
+        if ((c + CT) % 12 == 0) ready();
     }
     constexpr uint32_t n = NR * NC * 544, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
@@ -208,6 +210,7 @@ void experts(uint32_t x, uint32_t out, uint32_t reader, uint32_t big) {
         wr(OUT, B + out);
         for (uint32_t j = 0; j < 48; ++j) pack_tile<true>(0, OUT, j);
         tile_regs_release();
+        for (uint32_t j = 0; j < 6; ++j) ready();
     }
     for (uint32_t e = 0; e < n; ++e) {
         uint32_t have = 0, freed = 0;
@@ -263,6 +266,7 @@ void experts(uint32_t x, uint32_t out, uint32_t reader, uint32_t big) {
 #endif
             for (uint32_t c = 0; c < 4; ++c) pack_tile<true>(c, OUT, b * 4 + c);
             tile_regs_release();
+            if (e == n - 1 && b % 2) ready();  // the sums for four owners are complete
             done(GU + (b + 1) * BLOCK);
         }
         cb_pop_front(Y, 1);
@@ -324,7 +328,6 @@ void kernel_main() {
             STAMP_P(2);
             wait_sem(S_MX, moe + 1);
             experts(MX, OEX, w & 3, t[T_BIG]);
-            ready();
             STAMP_P(4);
             wait_sem(S_MS, moe + 1);
             STAMP_U(5);
@@ -334,6 +337,19 @@ void kernel_main() {
             ++moe;
         } else if (kind == SWA) {
             mm<96, 1, 1>(X, OQA);
+            cb_wait_front(HE, 1);  // the norm's weights are laid out
+            cb_pop_front(HE, 1);
+            sfpu_begin(DH32);
+            readback();
+            tile_regs_acquire();
+            rd(DH32, B + OQA); copy_tile(DH32, 0, 0);
+            rd(DH32, B + WQX); copy_tile(DH32, 0, 1);
+            BSFPU(u_qn);
+            to_pack();
+            wr(OUT, B + OQS); pack_tile<true>(2, OUT, 0);
+            pack_reconfig_data_format<true>(CIN);
+            wr(CIN, B + OQN); pack_tile<true>(0, CIN, 0);
+            tile_regs_release();
             ready();
             mm<3, 18, 4>(X + 3 * H16 * w, OKV);
             ready();
@@ -382,8 +398,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < 2; ++j) { wr(B32, B + AO + j * 2 * H16); pack_tile<true>(2 + j, B32, 0); }
             tile_regs_release();
             readback();
-            mm<4, 96, 4>(AO, OOP);
-            ready();
+            mm<4, 96, 4, W8, 1088, OUT, 12>(AO, OOP);
             STAMP_P(5);
             ++att;
         } else if (kind == ENG) {
@@ -406,7 +421,6 @@ void kernel_main() {
             }
             readback();
             mm_half<7, 96, 4>(DGI, OOP);
-            ready();
         } else if (kind == HEAD) {
             mm<96, 30, 3>(X, OHD);
             sfpu_begin(D32);

@@ -82,7 +82,7 @@ class Decode16:
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.swa, self.rings = [l for k, l in items if k == SWA], rings
         self.ring = ring if ring is not None else ttnn.empty((1, 1, max(len(self.swa), 1) * rings * 32, M.KUNIT // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        assert M.KEND <= M.EVR and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
+        assert M.W_END <= M.END and M.KEND <= M.EVR and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()
@@ -152,12 +152,13 @@ class Decode16:
                     co[c, i * 32 + o] = np.concatenate([f, faces(n[c][:, h])])
             self.put(r.user, M.HCB + i * 64, np.concatenate([base, scale]).astype(np.float32))
             if kind in (SWA, DSA):
-                q = w(f"model.layers.{l}.self_attn.q_a_layernorm.weight")  # groups of 16 values, each in four rows
-                self.put([r.hub], M.QWS + sub * 16384, np.repeat(q.reshape(64, 1, 16), 4, 1))
+                q = w(f"model.layers.{l}.self_attn.q_a_layernorm.weight")
+                for j, core in enumerate(r.W):
+                    self.put([core], M.WQN + sub * 128, q[32 * j : 32 * j + 32])
             if kind == SWA:
                 a = f"model.layers.{l}.self_attn."
                 self.put(r.user, M.LNW + sub * 2048, w(a + "kv_a_layernorm.weight"))
-                sink = one.hi_lo(np.exp(w(a + "learnable_sink_param")).reshape(4, 16))
+                sink = np.exp(w(a + "learnable_sink_param")).reshape(4, 16)
                 for c in range(4):
                     self.put(r.k, M.KSINK + sub * 64, sink[c], c)
             elif kind == ENG:
@@ -258,10 +259,10 @@ class Decode16:
         c = [cb(W, *a) for a in ((0, b8, (32, 32)), (1, b8, (32, 16)), (2, b4, (32, 32)), (3, b16, (32, 32)), (9, b4, (32, 16)), (4, b16, (16, 32)), (5, b16, (16, 16)), (6, f32, (16, 32)), (10, f32, (32, 32)),
                                  (13, f32, (32, 32)), (14, f32, (16, 32)), (18, b8, (16, 32)), (19, b16, (32, 32)), (20, b16, (16, 16)))]  # fmt: skip
         KS = crs(self.r.k)
-        c += [cb(KS, *a) for a in ((0, b16, (16, 32)), (1, b16, (32, 32)), (2, b16, (16, 32)))] + [sync(KS, i, 8) for i in (3, 4)]
+        c += [cb(KS, *a) for a in ((0, b16, (16, 32)), (1, b16, (32, 32)), (2, b16, (16, 32)), (5, f32, (32, 32)))] + [sync(KS, i, 8) for i in (3, 4, 6)]
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2), sync(W, 7, 2)]
-        O, H = crs(self.r.own + self.r.user), crs([self.r.hub])
-        c += [cb(V, *a) for a in ((0, f32, (32, 32)), (4, f32, (32, 32)))] + [cb(H, 13, b16, (32, 32))]
+        O = crs(self.r.own + self.r.user)
+        c += [cb(V, *a) for a in ((0, f32, (32, 32)), (4, f32, (32, 32)))]
         c += [cb(O, *a) for a in ((1, f32, (16, 32)), (2, b16, (16, 32)), (3, f32, (16, 32)), (5, b16, (16, 32)), (6, b16, (32, 32)), (7, f32, (32, 32)), (12, b16, (32, 32)), (13, f32, (32, 32)))]
         return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
 
@@ -297,7 +298,7 @@ class Decode16:
         for n in (0, 1):  # NoC of the bank reads
             cs = [c for c in r.W if r.noc[c] == n]
             add("u_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
-            add("u_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kc, dm(1 - n, n))
+            add("u_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kc + user, dm(1 - n, n))
         add("u_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], False, ttnn.MathFidelity.HiFi3), ct=[*self.slots, APRON])
         add("u_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])] + user, dm(1, 0))
         add("u_own_prep.cpp", r.own, lambda c: [r.own.index(c)], dm(0, 1))
@@ -308,7 +309,7 @@ class Decode16:
         add("u_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("u_hub_c.cpp", [r.hub], lambda c: [], cc([0]))
         if self.swa:
-            for src, cfg in (("u_k_a.cpp", dm(0, 1)), ("u_k_b.cpp", dm(1, 0)), ("u_k_c.cpp", cc([], False, ttnn.MathFidelity.HiFi3))):
+            for src, cfg in (("u_k_a.cpp", dm(0, 1)), ("u_k_b.cpp", dm(1, 0)), ("u_k_c.cpp", cc([5], False, ttnn.MathFidelity.HiFi3))):
                 add(src, r.k, lambda c: [r.k.index(c)], cfg, common=kw)
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))

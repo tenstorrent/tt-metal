@@ -145,8 +145,6 @@ void kernel_main() {
         } else if (kind == SWA || kind == DSA) {
             ++att;
             wait_for(B + S_QIN, WS * att);
-            give(H_P);
-            take(H_STATS);
             bcast(Q, 32 * H16, S_Q, att);
             stamp(B, DM0, it, 0);
         }

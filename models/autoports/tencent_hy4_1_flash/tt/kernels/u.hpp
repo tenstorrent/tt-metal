@@ -21,7 +21,7 @@ constexpr uint32_t S_K = 128, S_IN = 144, S_IN2 = 160, S_EI = 176, S_NX = 192, S
 constexpr uint32_t S_SC = 288, S_G = 304, S_HALF = 208;                                                                                // user core
 constexpr uint32_t S_TW = 224;                                                                                           // W: weights (multicast)
 constexpr uint32_t S_XG = 144, S_WTS = 304, S_QIN = 32, S_IDS = 48, S_MSG = 64, S_KM = 320, S_BW = 336, S_LX = 352, S_BEST = 416;      // hub, LX and BEST: 4 chips (Q, MX, ID, TW, MS, K, SC, X, H are multicast: no other use of their addresses anywhere)
-constexpr uint32_t S_KO = 144, S_KV = 48;                                                                                // W: o from the K cores; user core: the owners' parts of the token's latent
+constexpr uint32_t S_KO = 144, S_KV = 48, S_QS = 64;                                                                                // W: o from the K cores; user core: the owners' parts of the token's latent
 constexpr uint32_t S_KROT = 144, S_KQ = 160, S_KTOK = 176, S_KWIN = 192;                                                  // K cores; KWIN: set by the core itself
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
@@ -57,8 +57,12 @@ constexpr uint32_t OEX = PRIV, OSD = OEX + 48 * H32, OPR = OSD + 24 * H32, OGU =
 constexpr uint32_t OEG = PRIV, OHD = PRIV, TEV = HIGH;                                                       // TEV: this chip's engram inputs, 12 half tiles bf16
 constexpr uint32_t RINGS = PRIV + 96 * H32;
 constexpr uint32_t GUIN = HIGH, TW = EVB;
-constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG + 4 * H32, QP = OV + 4 * H32, OQV = QP + 6 * H16, OQR = OQV + 8 * H32,
+constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG + 4 * H32, QP = OV + 4 * H32, OQV = QP + 6 * H16, OQR = OQV + 8 * H16,
                    AO = OQR + 2 * H32, OQA = AO + 4 * H16;
+// The query's norm is x w / rms(x). x w goes round as it is; 1 / rms(x) is one factor of all scores of a user, so it can come later:
+// the sums of squares of the 32 W cores meet on the user core, the K core multiplies in the exponential.
+// WQN: w, 32 values per attention layer; WQX: those of the layer at hand in four rows; OQS: sums of squares; OQN: x w, bf16
+constexpr uint32_t WQN = OQA + H32, WQX = WQN + 42 * 128 + 128, OQS = WQX + H32, OQN = OQS + H32, W_END = OQN + H16;
 constexpr uint32_t OPD = HIGH, DGI = OPD + 8 * H32;                                                          // layer 0
 constexpr uint32_t OBEST = HIGH, BESTW = OBEST + T32;                                                        // sampler
 // owners: 96 hidden values = 3 half tiles j. IN [j][W core], IN2 [j][8 banks, up projection, -], P [2][chip][j]
@@ -75,14 +79,14 @@ constexpr uint32_t ECO_BYTES = 6 * H32;  // per layer: j x [rows 0-3 nn, 4-7 sca
 constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T32, TB = UO + T32, TO = TB + T32, TIDS = TO + T32, THALF = TIDS + 256, HCB = THALF + 512,
                    TBIAS = HCB + 128 * 64;
 // attention: the token's latent and rotary part (fp32, 576 values in order), its cos and sin, the row the K core keeps (640 bf16), the latent norms
-constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, LNW = UTOK + 2048, UW = LNW + 42 * 2048;  // UW: weights on their way, 16 B apart
-// K cores (u_k.hpp), core c serves user c. Constants: KSINK exp(sink) of the 16 heads per attention layer. State: none, the rings are in DRAM
+constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, UQS = UTOK + 2048, UQK = UQS + T32, LNW = UQK + T32, UW = LNW + 42 * 2048;  // UW: weights on their way, 16 B apart. UQS: sums of squares of the query [32], then zeros; UQK: log2(e) / 16 / rms
+// K cores (u_k.hpp), core c serves user c. Constants: KSINK exp(sink) of the 16 heads per attention layer, fp32. State: none, the rings are in DRAM
 constexpr uint32_t KUNIT = 40960, KSLOT = 1040, KNQ = 20, KTOKEN = 1280;
-constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + 16 * 1024, KO = KT + 2048, KL = KO + 16 * 1024, KEND = KL + 16 * KUNIT;
+constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + T32, KO = KT + T32, KL = KO + 16 * 1024, KEND = KL + 16 * KUNIT;
 // hub
-constexpr uint32_t QIN = PRIV, QS = QIN + WS * H32, RHI = QS + T32, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, QWS = EMB + 0x1000, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,
-                   TOK = BESTS + 512, LINE = TOK + 128, HIST = LINE + 128;  // QWS: 16 KB per attention layer. HIST: [256 feeds][16]
-constexpr uint32_t UBITS = QWS + 42 * 16384, TWH = UBITS + 1024;  // the users' bits [16][16 words], the weights before their multicast (zeros between items)
+constexpr uint32_t RHI = PRIV, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,
+                   TOK = BESTS + 512, LINE = TOK + 128, HIST = LINE + 128;  // HIST: [256 feeds][16]
+constexpr uint32_t UBITS = EMB + 0x1000, TWH = UBITS + 1024;  // the users' bits [16][16 words], the weights before their multicast (zeros between items)
 // lanes
 constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * P2ST, LSE = LS3 + 2 * 16 * PST, LSB = LSE + 5 * 16 * PST, LCNT = LSB + 256;  // LCNT: a counter per slot (16 owners, the hub), 16 B apart
 }  // namespace d16

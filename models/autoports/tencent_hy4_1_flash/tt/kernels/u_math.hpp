@@ -252,42 +252,7 @@ inline void u_face_acc() {
     u_face_plane<4>(S{}); u_face_plane<5>(S{}); u_face_plane<6>(S{}); u_face_plane<7>(S{});
 }
 
-// ---- hub: normed attention query. Tiles 0-5: x, rows = users of a face; tile 7 planes 0-7: sum of squares per row group and column
-inline void u_sq_zero() { u_zero(224, std::make_integer_sequence<int, 8>{}); }
-template <int p>
-sfpi_inline vFloat u_sq_add(vFloat s) {
-    vFloat a = dst_reg[p];
-    return a * a + s;
-}
-template <int g, int... t>
-sfpi_inline void u_sq_group(std::integer_sequence<int, t...>) {
-    vFloat s = dst_reg[224 + 2 * g];
-    ((s = u_sq_add<32 * (t / 8) + t % 8 / 2 * 8 + 2 * g + t % 2>(s)), ...);
-    dst_reg[224 + 2 * g] = s;
-}
-template <int n>
-inline void u_sq() {
-    using S = std::make_integer_sequence<int, 8 * n>;
-    u_sq_group<0>(S{}); u_sq_group<1>(S{}); u_sq_group<2>(S{}); u_sq_group<3>(S{});
-}
-template <int g>
-sfpi_inline void u_sq_end() {
-    vFloat s = colsum(dst_reg[224 + 2 * g]);
-    s = rsqrt(s * (1.0f / 1024.0f) + RMS_EPS);
-    dst_reg[224 + 2 * g] = s;
-}
-inline void u_sq_finish() { u_sq_end<0>(); u_sq_end<1>(); u_sq_end<2>(); u_sq_end<3>(); }
-// tile 0: two hidden tiles of x, 1: scale (planes 2 g), 2: the norm's weights, 4 x 16 per 16 columns, group n = columns 16 n..
-template <int from, int p>
-sfpi_inline void u_q_plane() {  // from: first weight group of this tile
-    constexpr int f = p / 8, g = p % 8 / 2;
-    dst_reg[p] = vFloat(dst_reg[p]) * dst_reg[32 + 2 * g] * dst_reg[64 + 2 * (from + f) + p % 2];
-}
-template <int from, int... p>
-sfpi_inline void u_q_(std::integer_sequence<int, p...>) { (u_q_plane<from, p>(), ...); }
-template <int from>
-inline void u_q() { u_q_<from>(std::make_integer_sequence<int, 32>{}); }
-
+// ---- hub
 // rotary values: tiles 0-3 = [theta][cos, sin] of the high part, 4-7 of the low part (full tiles, 64 values per user)
 template <int p>
 sfpi_inline void u_rope_plane() {
@@ -331,6 +296,29 @@ inline void u_gate() {
         dst_reg[64] = y * dst_reg[64];
         dst_reg++;
     }
+}
+// a part of the query, half tile 0, times the norm's weights (half tile 1, four equal rows); half tile 2: each user's sum of squares before that
+template <int g>
+sfpi_inline void u_qn_group() {
+    vFloat s = 0.0f;
+    { vFloat a = dst_reg[2 * g]; s = a * a + s; dst_reg[2 * g] = a * dst_reg[32]; }
+    { vFloat a = dst_reg[2 * g + 1]; s = a * a + s; dst_reg[2 * g + 1] = a * dst_reg[33]; }
+    { vFloat a = dst_reg[2 * g + 8]; s = a * a + s; dst_reg[2 * g + 8] = a * dst_reg[40]; }
+    { vFloat a = dst_reg[2 * g + 9]; s = a * a + s; dst_reg[2 * g + 9] = a * dst_reg[41]; }
+    s = colsum_(s);
+    dst_reg[64 + 2 * g] = s;
+    dst_reg[65 + 2 * g] = s;
+}
+inline void u_qn() { u_qn_group<0>(); u_qn_group<1>(); u_qn_group<2>(); u_qn_group<3>(); }
+// user core: tile 4 = 32 sums of squares -> tile 5: the factor of the scores' exponents, log2(e) / 16 / rms
+inline void u_qscale() {
+    vFloat a = dst_reg[128], e = dst_reg[129];
+    a = a + e;
+    e = 0.0f;
+    rowsum2(a, e);
+    dst_reg[160] = a;
+    a = colsum_(dst_reg[160]);
+    dst_reg[160] = rsqrt(a * (1.0f / 1024.0f) + RMS_EPS) * (1.4426950408889634f / 16.0f);
 }
 // rotary query: tile 0 = 64 values per user, 1 cos, 2 sin; pairs are neighbours
 template <int p>

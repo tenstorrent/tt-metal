@@ -1,5 +1,5 @@
-// K core, data movement A (NoC 0): reads the window ahead, puts the new token into it and into the ring in DRAM, collects the
-// partial sums of the exponentials, sends o of heads 0-7. Args: user
+// K core, data movement A (NoC 0): reads the window ahead, puts the new token into it and into the ring in DRAM, sends o of
+// heads 0-7. Args: user
 #include "u_k_dm.hpp"
 using namespace d16;
 static uint32_t ring;
@@ -21,8 +21,10 @@ void kernel_main() {
     for (uint32_t h = 0; h < K_HEADS; ++h) wcore[h] = Tx::core(get_common_arg_val<uint32_t>(KA_W + h));
     k_layers(B, DM1, me, [] { invalidate_l1_cache(); }, [](uint32_t a, uint32_t v) { wait_for(a, v); }, [&](const KLayer& y) {
         if (y.pos < 0) return skip_out(B, 0, y.seq);
-        // exp(sink) of the heads goes with the partial sums: third face of the same tile, high and low parts
-        for (uint32_t i = 0; i < 16; ++i) L(B + KT + 1024)[i] = L(B + KSINK + y.sub * 64)[i];
+        for (uint32_t h = 0; h < 16; ++h) {  // exp(sink) of head h in the even columns of row h
+            const uint32_t v = L(B + KSINK + y.sub * 64)[h];
+            for (uint32_t c = 0; c < 16; c += 2) L(B + KT)[16 * h + c] = v;
+        }
         const uint32_t p = y.pos, ip = (p >> 5) & 15, r = p & 31, pg = y.first + ((p >> 5) & 31), lp = B + KL + ip * KUNIT;
         for (uint32_t k = 0; k < K_UNITS; ++k) {  // users start at different banks. The unit of p: the older page (or zeros)
             const uint32_t i = (me + k) & 15, back = ((p >> 5) - i) & 15;
@@ -51,22 +53,8 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         *L(B + S_KWIN) = y.seq;
-        for (uint32_t i = 0; i < K_UNITS; ++i) {  // per unit a row of 16 heads, as bf16 high and low parts
-            cb_wait_front(SIG_A, 1);
-            invalidate_l1_cache();
-            volatile tt_l1_ptr uint32_t *v = L(B + KSUM + i * 1024), *o = L(B + KT + (i >> 3) * 512 + (i & 7) * 64);
-            for (uint32_t h = 0; h < K_HEADS; h += 2) {
-                const uint32_t x = v[h * 8], z = v[h * 8 + 8];  // low half: high part, high half: low part
-                o[h >> 1] = (x & 0xffff) | (z << 16);
-                o[8 + (h >> 1)] = (x >> 16) | (z & 0xffff0000);
-            }
-            cb_pop_front(SIG_A, 1);
-            o[15] |= 0x10000;  // the row's last word is never 0: the mark that it is there
-        }
-        stamp(B, DM1, y.item, 2);
         for (uint32_t d = 0; d < 16; d += K_CT) {
             cb_wait_front(SIG_A, 1);
-            if (d == 0) for (uint32_t i = 0; i < 16; ++i) *L(B + KT + i * 64 + 60) = 0;  // the sums are used up
             send_out(B, wcore, me, 0, d, d + K_CT == 16);
             cb_pop_front(SIG_A, 1);
         }

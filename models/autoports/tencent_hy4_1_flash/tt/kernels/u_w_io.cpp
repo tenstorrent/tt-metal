@@ -1,5 +1,5 @@
 // W core, the other data-movement RISC (on the NoC its reader does not use): sends every result of the compute kernel to
-// where it is summed or used, in the order the compute kernel produces them. Args: core index, 32 owners, 4 cores of the bank, 16 K cores
+// where it is summed or used, in the order the compute kernel produces them. Args: core index, 32 owners, 4 cores of the bank, 16 K cores, 16 user cores
 #include "u_dm.hpp"
 using namespace d16;
 constexpr uint32_t H = 16, HE = 7;
@@ -9,6 +9,7 @@ void kernel_main() {
     const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
     const uint32_t hub = get_common_arg_val<uint32_t>(A_HUB);
     uint32_t &eng = cnt[0], &swa = cnt[1];
+    const uint32_t users = 1 + OWN + 4 + U;
     auto kcore = [&](uint32_t u) { return get_arg_val<uint32_t>(1 + OWN + 4 + u); };
     auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };
     auto peer = [&](uint32_t q, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + OWN + q), B + addr); };
@@ -18,6 +19,15 @@ void kernel_main() {
         write_and_count(
             n, [&](uint32_t i) { for (uint32_t j = 0; j < per; ++j) noc_async_write(B + src + (per * o(i) + j) * H32, owner(o(i), IN + (j * WS + w) * H32), H32); },
             [&](uint32_t i) { return owner(o(i), S_IN); });
+    };
+    // the same as the compute kernel gets it done, four owners at a time
+    auto stream_owners = [&](uint32_t n, uint32_t per, uint32_t src) {
+        for (uint32_t o = 0; o < n; o += 4) {
+            take(H);
+            write_and_count(
+                4, [&](uint32_t i) { for (uint32_t j = 0; j < per; ++j) noc_async_write(B + src + (per * (o + i) + j) * H32, owner(o + i, IN + (j * WS + w) * H32), H32); },
+                [&](uint32_t i) { return owner(o + i, S_IN); });
+        }
     };
     // n half tiles bf16, rows = users: every user's row to its K core, there row `head` of the query tiles q.., then a count
     auto to_k = [&](uint32_t src, uint32_t q, uint32_t n, uint32_t sem) {
@@ -87,20 +97,36 @@ void kernel_main() {
                 8, [&](uint32_t j) { for (uint32_t i = 0; i < 3; ++i) noc_async_write(B + OSD + (3 * j + i) * H32, owner(8 * r + j, IN2 + (10 * i + bank) * H32), H32); },
                 [&](uint32_t j) { return owner(8 * r + j, S_IN2); });
             stamp(B, DM1, it, 1);
-            take(H);
+            stream_owners(EXO, 2, OEX);
             stamp(B, DM1, it, 2);
-            to_owners(EXO, 2, OEX);
             take(H);
             for (uint32_t i = 0; i < 3; ++i) noc_async_write(B + OPO + i * H32, owner(w, IN2 + (10 * i + 8) * H32), H32);
             count_up(owner(w, S_IN2));
             stamp(B, DM1, it, 3);
         } else if (kind == DENSE) {
-            take(H);
-            to_owners(OWN, 3, OOP);
+            stream_owners(OWN, 3, OOP);
         } else {
+            {
+                const volatile tt_l1_ptr uint32_t* n = L(B + WQN + entry(B, it, ntab)[T_SUB] * 128);
+                volatile tt_l1_ptr uint32_t* x = L(B + WQX);
+                for (uint32_t i = 0; i < 32; ++i) {
+                    const uint32_t v = n[i], at = i / 16 * 256 + i % 16;
+                    x[at] = v; x[at + 16] = v; x[at + 32] = v; x[at + 48] = v;
+                }
+                (void)x[256 + 63];
+                give(HE);
+            }
             take(H);
-            noc_async_write(B + OQA, at(hub, B + QIN + H32 * w), H32);
+            noc_async_write(B + OQN, at(hub, B + Q + H16 * w), H16);
             count_up(at(hub, B + S_QIN));
+            {
+                Tx tx;
+                tx.begin(4);  // a NoC write keeps the place within 16 B: the sum stands in every column
+                for (uint32_t u = 0; u < U; ++u) tx.send(Tx::core(get_arg_val<uint32_t>(users + u)), B + OQS + 64 * u + 4 * (w & 3), B + UQS + 4 * w);
+                tx.end();
+                noc_async_writes_flushed();
+                for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(get_arg_val<uint32_t>(users + u), B + S_QS), 1);
+            }
             take(H);
             to_owners(LATS, 1, OKV);  // the token's latent and rotary part
             take(H);
@@ -126,9 +152,7 @@ void kernel_main() {
                 count_up(peer(r + 1, S_OL));
                 *L(B + S_OL) = swa;
             }
-            take(H);
-            stamp(B, DM1, it, 2);
-            to_owners(OWN, 3, OOP);
+            stream_owners(OWN, 3, OOP);
             stamp(B, DM1, it, 3);
         }
         noc_async_writes_flushed();

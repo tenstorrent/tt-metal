@@ -41,11 +41,13 @@ void kernel_main() {
                 for (uint32_t f = 0; f < 4; ++f) noc_async_write(B + ROPE + j * T32 + f * 1024 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
             noc_async_write_barrier();
             wait_for(B + S_KV, kv += LATS);
+            wait_for(B + S_QS, WS * (kv / LATS));
             stamp(B, DM0, it, 0);
             give(H_P);
             take(H_STATS);
             const uint32_t k = get_arg_val<uint32_t>(1);
             noc_async_write(B + UTOK, at(k, B + KTOK), KTOKEN);
+            noc_async_write(B + UQK, at(k, B + KTOK + KTOKEN), 16);
             count_up(at(k, B + S_KTOK));
             stamp(B, DM0, it, 1);
         } else if (kind == MOE) {

@@ -48,17 +48,21 @@ void kernel_main() {
             load(B + UROT, 0);
             load(B + LNW + tab[T_SUB] * 2048, 1);
             load(B + ULAT, 3);
+            load(B + UQS, 4);
             BSFPU(lat_norm);
             BSFPU(rope_split_lat);
+            BSFPU(u_qscale);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format<true>(C_B32);
             wr_at(C_B32, B + UTOK);
             pack_tile<true>(2, C_B32, 0);
+            pack_reconfig_data_format<true>(C_O32);
+            wr_at(C_O32, B + UQK);
+            pack_tile<true>(5, C_O32, 0);
             tile_regs_release();
             cb_reserve_back(H_STATS, 1);
             cb_push_back(H_STATS, 1);
-            pack_reconfig_data_format<true>(C_O32);
         } else if (kind == ENG) {
             sum_owners();
             BSFPU(u_eng_place);
