@@ -29,7 +29,7 @@ from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
 from models.autoports.tencent_hy4_1_flash.tt.spec.program import Verify
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
-SIZE = 0x15C000
+SIZE = M.PM_TOP + 4 * M.PM_GEN  # as served (tt/backend.py); more leaves the 16-user program no room for its buffers
 WAIT = """#include "api/dataflow/dataflow_api.h"
 void kernel_main() {
     const uint32_t n = get_arg_val<uint32_t>(0), t = get_timestamp_32b();
