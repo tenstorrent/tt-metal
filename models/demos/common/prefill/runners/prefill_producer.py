@@ -2214,12 +2214,14 @@ def main() -> None:
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 
+        request_start = time.perf_counter()
         stats = run_schedule(cfg, push_fn=push_forward)
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.
         expected_completions = chunk_layers * (len(warmup) + stats.total_chunks)
         received_completions = wait_for_layer_completions(drain, expected_completions)
+        request_wall_s = time.perf_counter() - request_start
     finally:
         if drain is not None:
             drain.stop()
@@ -2230,9 +2232,14 @@ def main() -> None:
     if FORWARD_CHUNKS > 1:
         fill = stats.total_chunks / (stats.total_pushes * FORWARD_CHUNKS) if stats.total_pushes else 0.0
         packing = f"chunks={stats.total_chunks} forward_chunks={FORWARD_CHUNKS} fill={fill:.2f} "
+    push_rate = total_tokens / stats.wall_s if stats.wall_s else 0.0
+    rate_fields = f"push_rate={push_rate:.0f} tok/s"
+    if drain is not None and received_completions == expected_completions and not drain.reader.failed_chunks:
+        throughput = total_tokens / request_wall_s if request_wall_s else 0.0
+        rate_fields += f" throughput={throughput:.0f} tok/s"
     logger.info(
         f"[producer] DONE wall={stats.wall_s:.1f}s pushes={stats.total_pushes} requests={stats.completed} "
-        f"{packing}tokens={total_tokens} throughput={total_tokens / stats.wall_s if stats.wall_s else 0:.0f} tok/s "
+        f"{packing}tokens={total_tokens} {rate_fields} "
         f"push_ms p50={_percentile(sorted_ms, 0.5):.1f} p90={_percentile(sorted_ms, 0.9):.1f} "
         f"p99={_percentile(sorted_ms, 0.99):.1f}"
     )
