@@ -1,4 +1,4 @@
-Current item — replay served expert choices for first-token floors | 2026-12-26T04:28:14Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
+Current item — qualify packed expert output weights | 2026-12-26T04:29:55Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -380,3 +380,5 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 
 * c57a960995b validates tuple(host.shape)[-2:] after converting the shape. The prior failure also affected 708883668e9 and 76ac20c4e90 (server startup and logit replay). Resubmitted from the fixed revision, canceling two still-queued layer probes bound to older revisions. The first archive hit succeeded, followed by cold writes for the remaining expert layers.
 * Served prompt floor replay estimate 0.15 h. For the same five measured seeds, capture expert unions and executed slices per layer on all ranks, compare logits to uninstrumented calls, and compute the TTFT floor from unique weight bytes and the decode floor. Keep the separate BF16-equivalent tier convention unchanged.
+
+* Down-projection compression estimate 0.3 h. Before combining these measurements, recheck the BF16 emulation of block-float weights in test_precision.py without a snapshot path. The new archive cache must never substitute original weights for this control. Test the new mixed networks and 32K cached adapter replay. E1 previously saved 14.38 µs on the down matrix alone, up to 0.33 ms across layers, and the associated T128 DRAM floor reduction is ~6.4 ms at 119 slices. With compressed head, the 32768 decode floor would be ~2.875 ms and the target step at most 5.75 ms. Retain only if the accuracy and served checks hold.

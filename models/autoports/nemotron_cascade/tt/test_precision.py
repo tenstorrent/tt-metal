@@ -21,6 +21,9 @@ from .model import load_layer
 
 
 class Rounded:
+    # Synthetic control weights must neither read nor populate the original archive.
+    path = None
+
     def __init__(self, weights):
         self.weights = weights
         self.quantize = quantizer(4)
