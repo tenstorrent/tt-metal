@@ -85,7 +85,7 @@ inline void norm_terms(uint32_t first) {
 }
 #endif
 
-#if RMS_MULTICAST == 2
+#ifdef PACK_RMS
 constexpr int rms_stride = 2 * ((BATCH_SIZE + 3) / 4);
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -169,7 +169,7 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
-#if RMS_MULTICAST == 2
+#ifdef PACK_RMS
         constexpr int tiles = (12 * rms_stride + 31) / 32;
         static_assert(tiles >= 1 && tiles <= 3);
         for (int i = 1; i < tiles; ++i) {

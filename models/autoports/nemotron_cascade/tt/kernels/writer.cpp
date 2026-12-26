@@ -162,19 +162,19 @@ void kernel_main() {
     constexpr uint32_t width = 84;
 #else
     const uint32_t base = get_read_ptr(6);
+#ifdef PACK_RMS
+    // Four-row alignment preserves the SFPU lane of each partial.
+    constexpr uint32_t rms_stride = 256 * ((BATCH_SIZE + 3) / 4);
+#else
+    constexpr uint32_t rms_stride = 4096;
+#endif
     cb_reserve_back(7, 12);
     if (core < 12) {
         cb_wait_front(33, 1);
 #ifdef RMS_MULTICAST
         // CB7 starts at the same offset on every worker. Each producer
         // writes one disjoint RMS stripe, including its local copy.
-#if RMS_MULTICAST == 2
-        // Four-row alignment preserves the SFPU lane of each partial.
-        constexpr uint32_t stride = 256 * ((BATCH_SIZE + 3) / 4);
-#else
-        constexpr uint32_t stride = 4096;
-#endif
-        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * stride, BATCH_SIZE * 64);
+        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * rms_stride, BATCH_SIZE * 64);
 #endif
     }
     barrier(core);
@@ -186,7 +186,7 @@ void kernel_main() {
         constexpr uint32_t bytes = BATCH_SIZE * 64;
 #endif
         for (uint32_t i = 0; i < 12; i++) {
-            noc_async_read(peer_addr(i, get_read_ptr(33)), get_write_ptr(7) + i * 4096, bytes);
+            noc_async_read(peer_addr(i, get_read_ptr(33)), get_write_ptr(7) + i * rms_stride, bytes);
         }
         noc_async_read_barrier();
 #endif

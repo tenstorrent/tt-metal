@@ -2093,3 +2093,50 @@ largest inputs, long-running decode, and the active 16-user limit.
   matched 14,800 active row sums exactly with NaNs in inactive
   lanes. Offline SFPI compilation passed for B1 Mamba, B16 GQA
   and compressed B6 experts including the grouped TP add.
+
+### Select peer reads for the packed sum
+
+* 5ab874710e9, 20:54:41–20:59:42 UTC, 0.083 h device after
+  1.14 h queue, ~0.12 h active including preparation and review
+  vs 0.16 h estimated. Exact 160,169,984 active teacher-forced
+  logits and 4,992 sampled rank IDs, also exact after 96 extra
+  self-fed steps on B1/6/16 at each context. Twelve simultaneous
+  multicasts increased latency at every width. With identical
+  payloads and arithmetic, any source bandwidth saving was far
+  smaller than the cost of concurrent grid broadcasts. Leave off.
+
+| Context | B1 | B2 | B4 | B6 | B8 | B16 |
+|---|---|---|---|---|---|---|
+| 4096 added µs | 680.77 | 1145.71 | 1103.17 | 817.79 | 930.22 | 547.17 |
+| 32768 added µs | 607.44 | 1054.38 | 1197.83 | 839.52 | 938.44 | 552.98 |
+
+These are paired medians. At 32768, continuous steps increased
+by 631.95, 815.81 and 552.78 µs at B1, B6 and B16. Even the
+high estimate of 75 µs from compact reductions cannot recover
+this gap. Run the packing comparison against the original
+peer reads alone. `tt.test_joint_decode --packed-rms` now writes
+those same reads into compact stripes via `CASCADE_PACK_RMS=1`.
+Multicast and stripe packing can still be studied independently.
+Offline SFPI compilation passed on all 12 worker binaries. The
+packed probe remains within the prior estimate.
+
+### Isolated TP addition result
+
+* 22a367286e7, 21:00:28–21:00:48 UTC, 0.0056 h device after
+  1.19 h queue, ~0.044 h active vs 0.07 h estimated. All four
+  chips matched the CPU reference exactly, before and after each
+  of five 100-pair trace loops using alternating helper sites.
+  The BF16 conversion check also passed at B1 and B16.
+
+| Batch | Full add µs | Active faces µs | Grouped ranks µs | Best projected saving over 52 layers µs |
+|---|---|---|---|---|
+| 1 | 14.753 | 14.603 | 14.508 | 12.74 |
+| 2 | 14.996 | 14.813 | 14.789 | 10.76 |
+| 4 | 15.456 | 15.182 | 15.200 | 14.25 |
+| 6 | 16.101 | 15.729 | 15.771 | 19.34 |
+| 8 | 16.756 | 16.419 | 16.433 | 17.52 |
+| 16 | 20.771 | 20.591 | 20.621 | 9.36 |
+
+The projection is less than half the estimated gain. The test
+includes a separate input and output alongside the TP exchange.
+Keep the reduction options off pending complete step measurements.

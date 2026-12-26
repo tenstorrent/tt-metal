@@ -37,7 +37,8 @@ def prepare(m, widths, handoff, rms):
 
     def select(width, name):
         if rms:
-            os.environ["CASCADE_RMS_MULTICAST"] = {"control": "0", "multicast": "1", "stripes": "2"}[name]
+            os.environ["CASCADE_RMS_MULTICAST"] = "1" if name == "multicast" else "0"
+            os.environ["CASCADE_PACK_RMS"] = "1" if name == "stripes" else "0"
             return
         if handoff:
             assert m.ring_pool.worker_gates and m.residual_dtype == ttnn.float32
