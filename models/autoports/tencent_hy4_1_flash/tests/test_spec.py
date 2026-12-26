@@ -574,7 +574,11 @@ def group_reference(name):
         pass
     if (own / f"{name}_sel41.npz").exists():  # ref/group_reference.py
         z = np.load(own / f"{name}_sel41.npz")
-        return z["sel"], "fp32", z["tie"]
+        whole, err, tie = float(z["whole"]), z["err"], z["tie"]
+        k = int(err.argmax())
+        check(f"{name}: layer 41 for the groups' reference against its stored output, relative error over the whole text at most 1e-5", whole < 1e-5, f"{whole:.1e}; largest at position {k}: {err[k]:.1e}{', a tie of the 511th and 512th group' if tie[k] else ''}")
+        check(f"{name}: the same at every position but the {int(tie.sum())} with a tie, at most 1e-5", err[~tie].max() < 1e-5, f"largest {err[~tie].max():.1e}")
+        return z["sel"], "fp32", tie
     sel = torch.load(own / f"{name}.pt", weights_only=False, mmap=True)["sel"][-1].numpy()  # ref/spec_own.py
     return sel, "fp32 with the devices' weight formats", np.zeros(len(sel), bool)
 

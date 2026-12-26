@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """The groups that layer 41, the last sparse one, chooses in fp32, for a golden text that has no stored stages of it: this one layer
-from its stored fp32 input. Checked against the layer's stored output, position by position: at most 1e-5 off (rounding of another number
-of threads: 5e-7), but where the 511th and the 512th group's scores are the same to 1e-6: there the stored run may have taken the other one.
+from its stored fp32 input. Two checks against the layer's stored output: relative error over the whole text at most 1e-5 (mixed4k FAILS: 6.4e-4,
+all of it from position 3743, where the 511th and the 512th group's scores are the same to 2e-7 and the stored run took the other one); and
+beside it position by position, at most 1e-5, without the positions where these two scores are the same to 1e-6. The second decides whether the
+file is written; the first is kept in it, is shown by the test that uses it, and makes this script end with 1.
 
   python group_reference.py mixed4k [--threads 4]     -> <work>/spec/own/<text>_sel41.npz: sel [T, 511] prior groups, -1 padded; tie [T], positions whose choice is not decided (tests/test_spec.py groups)"""
 import argparse
@@ -37,4 +39,7 @@ if __name__ == "__main__":
     bad = np.flatnonzero((err > 1e-5) & ~tie)
     print(f"layer 41 of {a.text} against its stored output, {len(err)} positions: relative error median {np.median(err):.1e}, largest without a tie {err[~tie].max():.1e}; ties at the cut {[(int(t), float(f'{err[t]:.1e}')) for t in np.flatnonzero(tie)]}")
     assert not len(bad), f"not the reference's layer at positions {bad[:12]}: nothing written"
-    np.savez(f"{DIR}/{a.text}_sel41.npz", sel=sel.numpy().astype(np.int32), tie=tie)
+    whole, worst = float((sq.x - want).norm() / want.norm()), int(err.argmax())
+    np.savez(f"{DIR}/{a.text}_sel41.npz", sel=sel.numpy().astype(np.int32), tie=tie, err=err, whole=whole)
+    print(f"relative error over the whole text {whole:.1e}, at most 1e-5: {'ok' if whole < 1e-5 else 'FAILS'}; largest at position {worst}: {err[worst]:.1e}{', a tie at the cut' if tie[worst] else ''}")
+    raise SystemExit(whole >= 1e-5)
