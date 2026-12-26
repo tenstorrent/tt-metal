@@ -181,12 +181,20 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same; layer 1, 3072-3584 | 512 | 1762 us (1864 before) | about 320 | same | 1.1e-2 max against fp64 on the device's choice; 2.77 groups |
 | same; layer 5, 2048-4096, four passes | 2048 | 6769 us (7341 before) | about 1300 | same | 1.90 groups |
 | HiFi3 instead of HiFi4 in the stream of latents | 512 | 1855 us against 1864 | | not kept | the same error, no gain: the FPU is not what stage 3 waits for |
+| One scoring team in four reads the query weights and passes them on to three (dsa-wip ac2e7c08a21), on top of the senders sharing the joining | 2048 / 512 / 128 | 6686 / 1750 / 701 us against 6717 / 1733 / 679, one run each | | dropped, no gain shown | errors and choices the same |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
 boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
 2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
+
+Split of the sparse attention at 2048 tokens before those two changes (layer 5, 2048-4096, traced, 6877 us, one run; differences between
+traces of the first k programs; the four passes in brackets):
+
+| Keys, state | Scores | Lists over the ring | Choice | Attention | Parts over the ring | Sum of the chips' parts |
+|---|---|---|---|---|---|---|
+| 129 | 706 (161 144 180 221) | 503 | 479 | 3834 (862 909 994 1069) | 955 | 271 |
 
 ## Known miss: scores of the sparse attention's index, more than 0.1 off (tests/test_p_dsa2.py prints FAIL)
 The test allows a score 0.1 against fp32. The number formats alone (bf16 query inputs, bfp8 query weights, bfp8 keys, bf16 query)
