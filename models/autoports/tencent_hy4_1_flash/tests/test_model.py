@@ -2,7 +2,7 @@
 all state), logits compared at the scored positions, then a free run for the time per step.
 
   python tests/test_model.py reason [first tokens]     KL, top-1 on the model-written tokens; ms per step
-  python tests/test_model.py reason 8 layers 0-3 disk  only these layers between embedding and LM head: does a step end, no comparison"""
+  python tests/test_model.py reason 8 layers 0-3 disk  only these layers between embedding and LM head: does a step end, no comparison; careful: one step at a time"""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -36,12 +36,26 @@ def main(text, n):
         print(f"RES first step after {time.time() - t0:.1f} s", flush=True)
         if bad:
             sys.exit("the first step got stuck")
-        u.capture()
+        first = 1
+        if "careful" in sys.argv:  # two untraced and two traced steps, each looked at before the next
+            for first in range(1, 5):
+                if first == 3:
+                    u.capture()
+                    print("RES captured", flush=True)
+                u.force(hist[first : first + 3], first)
+                u.step()
+                print(f"RES step {first} submitted", flush=True)
+                if u.d.stuck_report():
+                    sys.exit("stuck")
+                print(f"RES step {first} ended", flush=True)
+            first += 1
+        else:
+            u.capture()
         t0, got = time.time(), np.zeros((int(keep.sum()), 120832), np.float32)
         k = int(keep[0])
         if k:
             got[0] = u.d.read_logits()
-        for i in range(1, n):
+        for i in range(first, n):
             u.force(hist[i : i + 3], i)
             u.step()
             if keep[i]:
