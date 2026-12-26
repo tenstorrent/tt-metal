@@ -54,6 +54,10 @@ namespace ckernel {
  * A reset to the default packer mask happens via `reduce_uninit` (or by the next non-reduce init); until then this
  * contract holds for every pack into `ocb`.
  *
+ * NOTE: Call order: for partial-face (1x32..8x32) BFP outputs, the pack init for `ocb` (`compute_kernel_hw_startup`,
+ * `pack_init`, or `pack_reconfig_data_format<true>`) must run before `reduce_init`. Re-initializing the packer for
+ * such an output after `reduce_init` leaves stale masks; call `reduce_init` again afterwards.
+ *
  * Return value: None
  *
  * | Param Type | Name                      | Description                                                                             | Type      | Valid Range                                    | Required |
