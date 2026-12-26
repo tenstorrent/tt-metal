@@ -126,7 +126,7 @@ def test(mesh, weights, data, index, buffer):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--layers", type=int, nargs="+", default=[1])
-    p.add_argument("--noc0", action="store_true")
+    p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-buffer", action="store_true")
     options = p.parse_args()
     torch.set_num_threads(4)

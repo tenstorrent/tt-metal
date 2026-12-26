@@ -16,8 +16,13 @@ def terminal(mesh):
     matrix = upload(mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
     inp = upload(mesh, data["hidden"][-1, :32])
     output = upload(mesh, torch.zeros(4, 32, 32768), True)
-    run(mesh, 16, "LM_HEAD", 1024, inp, gamma, matrix, None, output)
+    run(mesh, 32, "LM_HEAD", 1024, inp, gamma, matrix, None, output)
     actual = torch.cat([ttnn.to_torch(t).view(32, -1).float() for t in ttnn.get_device_tensors(output)], 1)
+    for n in (1, 16):
+        run(mesh, n, "LM_HEAD", 1024, inp, gamma, matrix, None, output)
+        part = torch.cat([ttnn.to_torch(t).view(32, -1)[:n].float() for t in ttnn.get_device_tensors(output)], 1)
+        torch.testing.assert_close(part, actual[:n], rtol=0, atol=0)
+        print("identical logits", n, part.numel(), flush=True)
     gold = data["logits"][:32]
     check(actual, gold)
     kl = torch.nn.functional.kl_div(actual.log_softmax(-1), gold.softmax(-1), reduction="none").sum(-1)

@@ -63,7 +63,7 @@ def run(
     timing=None,
     embeddings=None,
     route_union=False,
-    read_noc0=False,
+    read_noc0=True,
     prompt_groups=False,
     buffer_wave=False,
     full_columns=False,

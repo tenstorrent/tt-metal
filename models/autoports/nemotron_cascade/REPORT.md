@@ -1,4 +1,4 @@
-Current item — projection prefetch depth | 2026-12-26T02:56:28Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
+Current item — NoC0 integration and active-row head | 2026-12-26T02:57:26Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -120,3 +120,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * b3248b2d70a layer 1, B16 union vs solo, all 172032 BF16 partials identical. Branch relative L2 vs fp32 0.001056.
 * 57a89c1e378 initial served adapter comparison, T32 prompt, BF16 weights. Short 124/128 matches, mean KL 0.004766, p95 0.01626. Agent chat cold 472/479 matches, worst p95 0.137. Splitting at token 255 yielded 474/479, worst p95 0.114 and maximum logit change 7.875. At 32768 cold and unaligned resume both matched 355/358. Cold KL mean/p95 by bucket 0.003103/0.000756, 0.001301/0.000062, 0.003906/0.001130. Resume 0.003926/0.000775, 0.000427/0.000055, 0.001927/0.001235, maximum logit change 4.008. Diagnose sensitivity and test shipping aligned cache separately.
 * Projection prefetch estimate 0.2 h. Use the 84-column input buffer and expert exchange space at different times. Buffer all 84 K weights for the routed and shared up projection, 90 routed and 30 shared for down. At 220 GB/s the extra 60 down weights per worker allow ~47 µs more overlap in each MoE. The 40-column attention input gets room for 60 more weights per worker (~22 µs). LM head gains 60 tiles of overlap with normalization. Maximum gain ~1.27 ms.
+* 3889d169879 NoC0 read rates on the actual layouts are 384.63 GB/s routed up, 365.91 down, 382.41 Mamba input and 383.00 head. Corresponding single-layer traces 145.51 µs MoE, 93.43 Mamba, 139.69 GQA and 708.36 head at B1 position 0. Estimated gain over f4182fbdcfd, 2.98 ms per step, excluding changes to attention. Use NoC0 for weights and NoC1 for peer activation traffic. Verify end-to-end.
+* a2d66577452 Mamba 125.53 µs vs 134.52 on NoC1, 0.21 ms recovered vs maximum 0.69 ms. d6abb321ef4 SDPA T128 at 1M improved 83.28→34.42 ms per layer. This is one block at the end of the prompt.
+* Active head estimate 0.15 h. B1 head spends 103172 cycles (~76 µs) finalizing norm and reading 84 full tiles. The 84 single-row payloads need only 5376 B, and the active-only path used in Mamba takes 22675 cycles. Expect 60 µs. Check active logits for both decode shapes against full 32-row prefill.

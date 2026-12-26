@@ -13,7 +13,7 @@
 // CB50 and CB6 each start at offset zero for the first activation exchange.
 // All workers observe the producer's payload before any wrap can occur.
 inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
-#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
+#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY)
     noc_async_read(peer_addr(worker, source), target, 2048);
 #elif BATCH_SIZE == 16
     noc_async_read(peer_addr(worker, source), target, 1024);
@@ -93,7 +93,7 @@ void kernel_main() {
     }
     barrier(core);
     if (core < 84) {
-#if defined(PROJECTION_ONLY) || defined(LM_HEAD) || BATCH_SIZE > 16
+#if defined(PROJECTION_ONLY) || BATCH_SIZE > 16
         constexpr uint32_t bytes = 4096;
 #else
         constexpr uint32_t bytes = BATCH_SIZE * 64;

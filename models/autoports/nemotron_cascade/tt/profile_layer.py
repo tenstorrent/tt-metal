@@ -34,7 +34,7 @@ def collective_timing(ts, kind):
     print("TP post-publication wait cycles per chip and link", (links[:, :, 2] - links[:, :, 1]).tolist())
 
 
-def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0=False):
+def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0=True):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
         raise ValueError("Only synthetic GQA histories of 1..1048576 preceding tokens are supported")
@@ -156,7 +156,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--reps", type=int, default=40)
     parser.add_argument("--union", action="store_true")
-    parser.add_argument("--read-noc0", action="store_true")
+    parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-columns", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(4)
