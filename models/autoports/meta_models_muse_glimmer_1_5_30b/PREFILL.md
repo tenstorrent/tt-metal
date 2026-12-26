@@ -220,8 +220,19 @@ test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicas
 (c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
 layer. The ring at HiFi2 meets (a) with the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). (b) and (c): not run yet.
 Candidate, fixed before the runs: attention (q, k, v, gate columns, scores and values, o) at HiFi3, feed-forward at HiFi2; the
-ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate misses the rule. All runs from snapshot
-d4d273ecfd2.
+ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate misses the rule. Runs from snapshots of
+7276fcdc7cd or later (prefill sources as in d4d273ecfd2).
+
+(b), multicast, written down before any run of the ring (test_long_accuracy.py, long32k, prefill + decode, 7276fcdc7cd):
+
+| positions | n | KL mean | KL p95 | KL max | top-1 % |
+|---|---|---|---|---|---|
+| 8853.. | 703 | 0.00075 | 0.00429 | 0.029 | 99.29 |
+| 17069.. | 636 | 0.00115 | 0.00457 | 0.039 | 98.58 |
+| 32768.. | 741 | 0.00249 | 0.01227 | 0.250 | 98.11 |
+| all | 2080 | 0.00149 | 0.00659 | 0.250 | 98.65 |
+
+So the ring passes (b) with KL mean <= 0.00164, p95 <= 0.00725 and top-1 >= 98.45 over all 2080 positions.
 
 ## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
 

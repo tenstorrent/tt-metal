@@ -1,14 +1,14 @@
 """All layers of the prefill on the 14 short reference texts; writes the hidden states of every position to a file.
 Usage: R|RxN OUT.pt. PF_MODULE picks the module, as in test_prefill_model.py. Score it without the boards:
 python tests/score_prefill_texts.py OUT.pt"""
-import json, sys
+import json, os, sys
 import torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, kv_tensor, plan_of
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_model import P
 
-REF = f"{WORK}/ref/short"
+REF = f"{WORK}/ref/{os.environ.get('PF_REF', 'short')}"  # another set of the same format: PF_REF=loop
 texts, xs = json.load(open(f"{REF}/texts.json")), {}
 ck = L.Checkpoint()
 mesh = open_mesh()

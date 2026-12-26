@@ -8,7 +8,7 @@ M = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(M, "reference"))
 import compare  # noqa: E402
 
-REF = os.path.join(os.environ["HOME"], "bringup-muse-opus56/work/ref/short")
+REF = os.path.join(os.environ["HOME"], "bringup-muse-opus56/work/ref", os.environ.get("PF_REF", "short"))
 
 
 def score(path, norm, head):
