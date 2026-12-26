@@ -95,11 +95,14 @@ void kernel_main() {
         }
     }
 
-    const uint32_t total = count(length);
-    for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
-        const uint32_t i = work / lanes;
-        const uint32_t lane = work % lanes;
-        if constexpr (lanes > 1) {
+    const bool solo = single_page(start, length);
+    const uint32_t total = solo ? ((length + 31) / 32) * 8 : count(length);
+    const uint32_t groups = solo ? 1 : lanes;
+    const uint32_t local_heads = solo ? 1 : heads;
+    for (uint32_t work = core; core < wave && work < total * groups; work += wave) {
+        const uint32_t i = work / groups;
+        const uint32_t lane = work % groups;
+        if (lanes > 1 && !solo) {
             const uint32_t row = first_row(task(i, total));
             const uint32_t n = active(start + row);
             const uint32_t pages = (start + minimum(end_row(task(i, total)), length) + 127) / 128;
@@ -153,10 +156,10 @@ void kernel_main() {
                 continue;
             }
         }
-        cb_wait_front(8, heads * 4);
+        cb_wait_front(8, local_heads * 4);
         const auto src = get_read_ptr(8);
-        const uint32_t tile = task(i, total) * heads * 4;
-        const uint32_t valid_tiles = minimum(heads * 4, ((length + 31) / 32) * 32 - tile);
+        const uint32_t tile = task(i, total) * local_heads * 4;
+        const uint32_t valid_tiles = minimum(local_heads * 4, ((length + 31) / 32) * 32 - tile);
         if (tail && (length % 32) && tile / 32 == length / 32) {
             for (uint32_t j = 0; j < valid_tiles; ++j) {
                 zero_after(src + j * 2048, length % 32);
@@ -167,7 +170,7 @@ void kernel_main() {
             noc_async_write_page(tile + j, out, src + j * 2048);
         }
         noc_async_write_barrier();
-        cb_pop_front(8, heads * 4);
+        cb_pop_front(8, local_heads * 4);
     }
     if constexpr (lanes > 1) {
         prefill_barrier(core);

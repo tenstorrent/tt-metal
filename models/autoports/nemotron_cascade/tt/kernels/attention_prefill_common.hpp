@@ -20,6 +20,16 @@ constexpr uint32_t valid_length(uint32_t length, uint32_t valid, uint32_t dynami
     const bool tail = length == 32 || (length == 128 && dynamic == 1);
     return tail && valid > 0 && valid <= length ? valid : length;
 }
+// Use one independent worker for each of up to 32 head tiles when
+// every valid input belongs to page zero. Keep the striped schedule
+// for longer histories to exploit KV reuse.
+constexpr bool single_page(uint32_t start, uint32_t length) {
+#if (GQA_SUM_PROBE & 32)
+    return heads == 4 && lanes == 12 && start + length <= 128 && start + ((length - 1) / 32) * 32 < 127;
+#else
+    return false;
+#endif
+}
 constexpr uint32_t count(uint32_t length) { return (((length + 31) / 32) * 8 + heads - 1) / heads; }
 constexpr uint32_t first_row(uint32_t item) { return item * heads / 8 * 32; }
 constexpr uint32_t end_row(uint32_t item) { return ((item + 1) * heads + 7) / 8 * 32; }

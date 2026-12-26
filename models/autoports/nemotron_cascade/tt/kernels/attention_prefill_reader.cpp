@@ -11,6 +11,17 @@ inline void make_mask(uint32_t base, uint32_t first, uint32_t end, uint32_t page
             for (uint32_t i = 0; i < 16; ++i) {
                 const uint32_t hi = minimum(first + f / 2 * 16 + i + 1, end);
                 const uint32_t lo = page * 128 + t * 32 + f % 2 * 16;
+#if (GQA_SUM_PROBE & 64)
+                auto* dest = mask + t * 512 + f * 128 + i * 8;
+                if (hi <= lo || hi >= lo + 16) {
+                    const uint32_t value = hi <= lo ? 0xff80ff80u : 0;
+#pragma GCC unroll 8
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        dest[k] = value;
+                    }
+                    continue;
+                }
+#endif
                 for (uint32_t k = 0; k < 8; ++k) {
                     const uint32_t x = lo + k * 2;
                     mask[t * 512 + f * 128 + i * 8 + k] = x >= hi ? 0xff80ff80u : x + 1 == hi ? 0xff800000u : 0;
@@ -57,33 +68,36 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[0] = start;
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[1] = length;
     cb_push_back(3, 1);
-    const uint32_t total = count(length);
-    for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
-        const uint32_t i = work / lanes;
-        const uint32_t lane = work % lanes;
+    const bool solo = single_page(start, length);
+    const uint32_t total = solo ? ((length + 31) / 32) * 8 : count(length);
+    const uint32_t groups = solo ? 1 : lanes;
+    const uint32_t local_heads = solo ? 1 : heads;
+    for (uint32_t work = core; core < wave && work < total * groups; work += wave) {
+        const uint32_t i = work / groups;
+        const uint32_t lane = work % groups;
         const uint32_t item = task(i, total);
-        const uint32_t row = first_row(item);
+        const uint32_t row = solo ? item / 8 * 32 : first_row(item);
         const uint32_t first = start + row;
-        const uint32_t end = start + minimum(end_row(task(i, total)), length);
+        const uint32_t end = start + minimum(solo ? row + 32 : end_row(item), length);
         const uint32_t n = active(first);
         if (lane >= n) {
             continue;
         }
-        cb_reserve_back(4, heads * 4);
+        cb_reserve_back(4, local_heads * 4);
         const uint32_t qbase = get_write_ptr(4);
-        for (uint32_t j = 0; j < heads * 4; ++j) {
-            const uint32_t index = minimum(item * heads + j / 4, (length + 31) / 32 * 8 - 1);
+        for (uint32_t j = 0; j < local_heads * 4; ++j) {
+            const uint32_t index = minimum(item * local_heads + j / 4, (length + 31) / 32 * 8 - 1);
             const uint32_t qtile = index / 8 * 40 + index % 8 * 4 + j % 4;
             noc_async_read_page(qtile, qkv, qbase + j * 2048);
         }
         noc_async_read_barrier();
         if (end - first < 32) {
-            for (uint32_t j = 0; j < heads * 4; ++j) {
+            for (uint32_t j = 0; j < local_heads * 4; ++j) {
                 zero_after(qbase + j * 2048, end - first);
             }
             noc_async_read_barrier();
         }
-        cb_push_back(4, heads * 4);
+        cb_push_back(4, local_heads * 4);
         for (uint32_t page = lane; page * 128 < end; page += n) {
             cb_reserve_back(5, 16);
             cb_reserve_back(6, 16);
@@ -108,7 +122,13 @@ void kernel_main() {
             cb_push_back(5, 16);
             cb_push_back(6, 16);
             if (page * 128 + 128 > first + 1) {
-                causal_mask(first, end, page, item);
+                if (solo) {
+                    cb_reserve_back(7, 4);
+                    make_mask(get_write_ptr(7), first, end, page);
+                    cb_push_back(7, 4);
+                } else {
+                    causal_mask(first, end, page, item);
+                }
             }
         }
     }

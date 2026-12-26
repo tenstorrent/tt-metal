@@ -138,7 +138,7 @@ def test(mesh, start, length, reps, real=None, tail=None, study=0):
     assert torch.isfinite(result).all()
     if tail is not None:
         assert torch.count_nonzero(result[:, length:]) == 0
-    if (length == 1024 and real is None) or tail is not None:
+    if (length in (128, 1024) and real is None) or tail is not None:
         stride = 32 if tail is not None else 128
         # Compare the resident program with separately launched
         # shorter programs on a fresh shuffled cache. This includes ranks and
@@ -194,7 +194,7 @@ if __name__ == "__main__":
         "--study",
         nargs="+",
         type=int,
-        choices=(0, 1, 3, 7, 11, 2, 6, 10, 4, 8, 16, 17, 18, 19, 20, 22, 23, 24, 26, 27),
+        choices=(0, 1, 3, 7, 11, 2, 6, 10, 4, 8, 16, 17, 18, 19, 20, 22, 23, 24, 26, 27, 32, 64, 96),
         default=[0],
     )
     args = parser.parse_args()

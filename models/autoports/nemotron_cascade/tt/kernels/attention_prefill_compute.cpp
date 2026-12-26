@@ -17,9 +17,27 @@
 
 #include "attention_prefill_fused.hpp"
 
+template <uint32_t nheads, uint32_t scale>
+inline void masked_page(uint32_t state, uint32_t next, bool prior) {
+    constexpr uint32_t q = 4, k = 5, v = 6, mask = 7, scores = 9;
+    reconfig_data_format(k, q);
+    pack_reconfig_data_format(scores);
+    matmul_blocks(q, k, scores, nheads, 4, 4, nheads, 1, 4, 1, 4, true);
+    add_mask_block_fp32(scores, mask, nheads * 4);
+    cb_pop_front(mask, nheads * 4);
+    reduce_max_row_fp32<scores, nheads>(next, state, 4, prior);
+    reconfig_data_format(scores, next);
+    pack_reconfig_data_format(scores);
+    sub_exp_block_bcast_cols_inplace<scores, nheads, scale, true, true, VectorMode::RC>(next, next + 1, 4);
+    reconfig_data_format(v, scores);
+    pack_reconfig_data_format(next + 2);
+    matmul_blocks(scores, v, next + 2, nheads, 4, 4, nheads, 1, 4, 1, 4, false);
+    cb_pop_front(scores, nheads * 4);
+}
+
 void kernel_main() {
     using namespace cascade_prefill;
-    constexpr uint32_t q = 4, k = 5, v = 6, mask = 7, out = 8, scores = 9, f = 16;
+    constexpr uint32_t q = 4, k = 5, v = 6, out = 8, scores = 9, f = 16;
     constexpr uint32_t scale = 0x3db504f3;
     const auto core = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(q, k, scores);
@@ -29,6 +47,18 @@ void kernel_main() {
     const uint32_t total = count(length);
     cb_pop_front(3, 1);
     matmul_init(q, k);
+    if (single_page(start, length)) {
+        if (core < ((length + 31) / 32) * 8) {
+            cb_wait_front(q, 4);
+            masked_page<1, scale>(10, 13, false);
+            cb_pop_front(q, 4);
+            online_reduce_sum_fp32(14, 1);
+            recip_block_inplace(14, 1);
+            online_mul_add_fp32<1, 4, false, true, true>(15, 14, out);
+            cb_pop_front(13, 1);
+        }
+        return;
+    }
     for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
@@ -51,19 +81,7 @@ void kernel_main() {
                 next = last;
                 continue;
             }
-            reconfig_data_format(k, q);
-            pack_reconfig_data_format(scores);
-            matmul_blocks(q, k, scores, heads, 4, 4, heads, 1, 4, 1, 4, true);
-            add_mask_block_fp32(scores, mask, heads * 4);
-            cb_pop_front(mask, heads * 4);
-            reduce_max_row_fp32<scores, heads>(next, state, 4, page != lane);
-            reconfig_data_format(scores, next);
-            pack_reconfig_data_format(scores);
-            sub_exp_block_bcast_cols_inplace<scores, heads, scale, true, true, VectorMode::RC>(next, next + 1, 4);
-            reconfig_data_format(v, scores);
-            pack_reconfig_data_format(next + 2);
-            matmul_blocks(scores, v, next + 2, heads, 4, 4, heads, 1, 4, 1, 4, false);
-            cb_pop_front(scores, heads * 4);
+            masked_page<heads, scale>(state, next, page != lane);
             if (page != lane) {
                 sub_exp_block<scale>(state, next, f, heads);
                 cb_pop_front(state, heads);
