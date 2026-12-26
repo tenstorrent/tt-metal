@@ -691,8 +691,8 @@ both the FP32 assertions and exact equality against the old schedule.
 Enable the separate normalization workers and the pipelined gather on
 compact prefix-broadcast scans, adding convolution lookahead only at
 physical T128. Set `CASCADE_FAST_SCAN=0` before constructing traces
-to reproduce the prior schedule. Full Dst carry and folding three
-square terms into one SFPU dispatch remain experiments.
+to reproduce the prior schedule. Full Dst carry stays disabled. The following
+experiments revisit grouped squares and convolution lookahead.
 
 ## Intermediate decode batches
 
@@ -742,3 +742,103 @@ restored from independent slots. Enabled with standalone split and
 pipelined gather. Setting `CASCADE_FAST_SCAN=0` restores the original
 schedule. Estimate 0.15 h, active 0.06 h plus 122.02 s on device and
 0.06 h queued.
+
+### Overlap the normalization write with the next scan
+
+The prior schedule held the following block behind a grid barrier
+until every normalization worker finished its 3,953 cycles of RMS
+and ~440 cycles of publication. A state update takes about 6,700
+cycles, overlapping the normalization workers' reads. Once those
+reads have drained, the first barrier is safe. Defer waiting for
+RMS and writing completed rows to DRAM until just after this next
+barrier. Drain synchronously on the final block, including a counted
+tail. No change to the lifetime of the recurrent state.
+
+At `22c75a2db4f`, compare `tt.test_mamba_prefill --compare-fold
+--compare-defer --benchmark`. Layer 2 T128 preparation dropped from
+9,781 to 6,002 cycles, exceeding the 1.5–2k cycle estimate. T1024
+only dropped 9,746 to 9,058 since state workers also ran convolution.
+
+| Layer 2 tokens | Immediate µs | Deferred µs |
+|---:|---:|---:|
+| 31 | 25.937 | 25.941 |
+| 32 | 25.993 | 25.884 |
+| 128 | 71.391 | 63.137 |
+| 256 | 134.731 | 130.951 |
+| 512 | 258.787 | 251.463 |
+| 1024 | 506.499 | 491.153 |
+
+Layer 0 medians were 71.656 → 63.840 µs at T128 and 506.846 →
+491.090 µs at T1024. All schedules passed the original FP32
+assertions and matched every live output, history and state value,
+including counted and prefix checks. Estimate 0.10 h, active 0.05 h
+plus 112.02 s on device after 0.46 h queued.
+
+### Deliver B and C during the previous state update
+
+A state worker took 2.3–2.7k cycles to pull 18 KiB after the first
+barrier. Convolution workers have slack during state updates. Try
+sending each B or C tile to 16 consumers, requiring at least 1,024
+endpoint cycles for 32 KiB. Alternate CB15 destinations so a new
+push cannot modify the previous block's live B and C. This adds
+96 KiB of scratch to the standalone scan. Expect to save 1–1.5k
+cycles per block. Also remeasure X convolution lookahead when the
+normalization write is deferred. The 3k cycle gap in preparation
+between T128 and T1024 suggests a further 2–3k cycle opportunity.
+
+| Tokens | Delayed write | Add lookahead | Add 16 unicasts | Use full multicast instead |
+|---:|---:|---:|---:|---:|
+| 128 | 63.266 | 63.266 | 60.461 | 186.136 |
+| 256 | 131.791 | 114.946 | 107.163 | 353.165 |
+| 512 | 251.039 | 218.460 | 201.023 | 689.381 |
+| 1024 | 490.844 | 426.660 | 388.971 | 1362.902 |
+
+Medians in µs at `bb115340ec4`. T128 already had lookahead enabled,
+using layer 0 with `--compare-defer --compare-push 1 2 --push-defer
+--prefix --counted`. T256+ used layer 2 with `--compare-defer
+--compare-push 0 1 2 --push-defer --push-lookahead`. Layer 0 T1024
+with `--prefix` measured 491.052, 426.435, 389.711 and 1360.897 µs.
+The layer 2 final-block gather fell from 2,617 to 982 cycles after
+lookahead. The first barrier took 5,990 cycles with direct writes,
+32,818 with full-grid multicast. Reject multicast. All active rows,
+state, history, counted tails and snapshots were exact. Combined
+estimate 0.13 h, active 0.06 h plus 126.02 s on device and 0.17 h
+queued.
+
+### Pair the carry products
+
+The state marker covered about 7.3k cycles with four switches between
+matrix multiply and FP32 copy. Two products and two old states fit
+in four FP32 destination tiles. Process two pairs to save two
+reconfigurations while retaining overlap with packing, targeting
+0.5–1k cycles and 0.25–0.5 ms/T1024 over all layers. At
+`80ca778c29f`, the layer 2 final T1024 state marker fell from
+7,388 to 6,800 cycles. The readout marker rose slightly from 7,790
+to 7,850 cycles. The net 7.083 µs per layer predicts 0.163 ms per
+T1024 block.
+
+| Tokens | Original scan µs | Deferred, lookahead, unicast µs | Add pairs µs |
+|---:|---:|---:|---:|
+| 31 | 30.694 | 25.154 | 25.074 |
+| 32 | 30.575 | 24.727 | 24.582 |
+| 128 | 92.489 | 60.371 | 59.480 |
+| 256 | 171.831 | 106.936 | 105.249 |
+| 512 | 335.435 | 201.027 | 197.929 |
+| 1024 | 662.120 | 389.162 | 382.079 |
+
+Layer 0 with prefix reuse confirmed T128 at 60.312 → 59.606 µs
+and T1024 at 389.447 → 381.977 µs. Reproduce with
+`tt.test_mamba_prefill --compare-push 1 --push-defer --push-lookahead
+--compare-pair-carry --benchmark --layer 2 --length 31 32 128 256
+512 1024`. Repeat with `--layer 0 --length 1024 --prefix` and
+`--layer 0 --length 128 --prefix --counted`. Every candidate
+passed the FP32 and exact schedule assertions, including all 15
+counted tails, final state, history and interior snapshots. Estimate
+0.12 h, active 0.05 h plus 97.02 s on device and 0.14 h queued.
+
+Select split normalization, grouped sum of squares, pipelined gather,
+deferred publication, convolution lookahead, direct B/C unicast
+and paired updates for every physical length of the standalone
+compact scan. The previous unsplit behavior remains reachable with
+`CASCADE_FAST_SCAN=0` before creating traces. The optional joined
+post-projection experiment retains its original buffers and schedule.
