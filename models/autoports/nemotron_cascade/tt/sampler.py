@@ -26,11 +26,7 @@ def _grid(x0, y0, x1, y1):
 
 
 def _host(mesh, x):
-    return ttnn.from_torch(
-        x.contiguous(),
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
+    return ttnn.from_torch(x.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
 
 def _params(temperature, top_p, seeds):
@@ -41,14 +37,7 @@ def _params(temperature, top_p, seeds):
         if t < 0 or not 0 < p <= 1:
             raise ValueError("Invalid sampling parameters")
         scale = 0 if t == 0 else min(0xFFFFFFFF, max(1, round(math.log2(math.e) * 65536 / t)))
-        table[i] = torch.tensor(
-            [
-                scale,
-                max(1, round(p * (1 << 24))),
-                seed & 0xFFFFFFFF,
-                (seed >> 32) & 0xFFFFFFFF,
-            ]
-        )
+        table[i] = torch.tensor([scale, max(1, round(p * (1 << 24))), seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF])
     return table.to(torch.int32).reshape(1, -1)
 
 
@@ -68,11 +57,7 @@ class Sampler:
             ttnn.ShardSpec(self.workers, (32, 1024), ttnn.ShardOrientation.ROW_MAJOR),
         )
         self.recv = ttnn.empty(
-            [1, 1, 32, 64 * 1024],
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=mem,
+            [1, 1, 32, 64 * 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mem
         )
         self.sem = ttnn.create_global_semaphore(mesh, self.workers, 0)
         self.params = ttnn.to_device(_host(mesh, _params([0.0] * 16, [1.0] * 16, [0] * 16)), mesh)
@@ -130,7 +115,7 @@ class Sampler:
             return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
 
         cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.all_cores, 128)]
-        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(6)]
+        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(5)]
         args = [x.buffer_address() for x in [logits, ids, meta, self.params, self.lut, self.recv]]
         args.append(ttnn.get_global_semaphore_address(self.sem))
         args.extend(p.x + (p.y << 8) for p in self.coords + self.targets)
@@ -144,16 +129,9 @@ class Sampler:
             runtime_args=rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
-        upper = ttnn.KernelDescriptor(
-            kernel_source=str(KERNELS / "sample_worker.hpp"),
-            core_ranges=self.workers,
-            defines=[("BATCH_SIZE", str(batch)), ("UPPER_HALF", "1")],
-            runtime_args=rt,
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
-        )
         mesh_program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
-            program = ttnn.ProgramDescriptor(kernels=[worker, upper], semaphores=sem, cbs=cbs)
+            program = ttnn.ProgramDescriptor(kernels=[worker], semaphores=sem, cbs=cbs)
             for i in range(64):
                 program.kernels[0].runtime_args[i % 8][i // 8].append(rank)
             for link in range(2):
@@ -165,12 +143,7 @@ class Sampler:
     def run(self, logits, ids, meta, batch):
         if not 1 <= batch <= 16:
             raise ValueError("Sampler accepts 1..16 rows")
-        key = (
-            batch,
-            logits.buffer_address(),
-            ids.buffer_address(),
-            meta.buffer_address(),
-        )
+        key = (batch, logits.buffer_address(), ids.buffer_address(), meta.buffer_address())
         if key not in self.programs:
             self.programs[key] = self._program(logits, ids, meta, batch)
         ttnn.generic_op([logits, self.params, self.lut, ids, meta], self.programs[key])
@@ -245,13 +218,7 @@ def probe(mesh, repeat=False):
                 gold = torch.tensor(
                     [
                         (
-                            oracle(
-                                rows[i],
-                                temperatures[i],
-                                ps[i],
-                                seeds[i],
-                                int(state[0, 2 * i + 1]) + n - 1,
-                            )
+                            oracle(rows[i], temperatures[i], ps[i], seeds[i], int(state[0, 2 * i + 1]) + n - 1)
                             if i < active
                             else 0
                         )

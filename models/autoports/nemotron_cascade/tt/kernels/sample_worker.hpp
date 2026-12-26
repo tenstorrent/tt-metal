@@ -14,26 +14,15 @@ struct alignas(32) Packet {
     uint32_t owner;
 };
 struct alignas(32) Scratch {
-    Packet here, result, peers[64], upper;
-    uint64_t side_hist[64], group_mass[16];
-    uint32_t group_ties[16];
+    Packet here, result, peers[64];
     uint64_t hist[64], merged[64][64];
     uint64_t weight[N];
     uint32_t keys[N];
     uint32_t lut[4096];
     uint32_t params[16][4], meta[32], ids[16];
     uint32_t tiles[16 * 512];
-    // Scalars follow all page buffers so every NoC transfer stays aligned.
-    uint32_t row;
 };
 static_assert(sizeof(Scratch) <= 128 * 1024);
-static_assert(__builtin_offsetof(Scratch, hist) % 32 == 0);
-static_assert(__builtin_offsetof(Scratch, merged) % 32 == 0);
-static_assert(__builtin_offsetof(Scratch, lut) % 32 == 0);
-static_assert(__builtin_offsetof(Scratch, params) % 32 == 0);
-static_assert(__builtin_offsetof(Scratch, meta) % 32 == 0);
-static_assert(__builtin_offsetof(Scratch, ids) % 32 == 0);
-static_assert(__builtin_offsetof(Scratch, tiles) % 32 == 0);
 
 inline uint32_t x(uint32_t i) { return get_arg_val<uint32_t>(8 + i % 8) & 255; }
 inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
@@ -91,97 +80,18 @@ inline void relay(uint32_t core, volatile Scratch* s) {
     noc_semaphore_inc(get_noc_addr(helper & 255, helper >> 8, get_semaphore(2)), 1);
 }
 
-// BRISC owns the NoC reductions. NCRISC owns the upper 1,024 vocabulary
-// entries in each local range. Semaphore 5 is a local command mailbox.
-// A cleared mailbox acknowledges that all upper-half writes are visible.
-enum Command : uint32_t { Idle, FindMax, HighBits, MiddleBits, LowBits, Count, Finish };
-
-inline volatile tt_l1_ptr uint32_t* command() {
-    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
-}
-
-template <uint32_t Half>
-inline void find_max(volatile Scratch* s, const volatile uint16_t* data) {
+inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
     uint32_t best = 0, token = 0;
-    for (uint32_t i = Half * (N / 2); i < (Half + 1) * (N / 2); ++i) {
-        const uint32_t key = ordered(data[i]);
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t key = ordered(data[i]);
         s->keys[i] = key;
         if (key > best) {
             best = key;
             token = i;
         }
     }
-    auto& result = Half ? s->upper : s->here;
-    result.key = best;
-    result.token = token;
-}
-
-template <uint32_t Half>
-inline void histogram(volatile Scratch* s, uint32_t pass) {
-    const uint32_t shift = 10 - pass * 5;
-    const uint32_t bins = pass ? 32 : 64;
-    const uint32_t mask = pass == 1 ? 0xfc00 : 0xffe0;
-    const uint32_t target = s->result.key;
-    volatile uint64_t* hist = Half ? s->side_hist : s->hist;
-    for (uint32_t i = 0; i < bins; ++i) {
-        hist[i] = 0;
-    }
-    if (pass == 0) {
-        const int32_t peak = q16(target);
-        const uint32_t scale = s->params[s->row][0];
-        for (uint32_t i = Half * (N / 2); i < (Half + 1) * (N / 2); ++i) {
-            const uint32_t key = s->keys[i];
-            const uint64_t w = weight(key, peak, scale, s->lut);
-            s->weight[i] = w;
-            hist[key >> 10] += w;
-        }
-    } else {
-        for (uint32_t i = Half * (N / 2); i < (Half + 1) * (N / 2); ++i) {
-            const uint32_t key = s->keys[i];
-            if ((key & mask) == target) {
-                hist[(key >> shift) & 31] += s->weight[i];
-            }
-        }
-    }
-}
-
-template <uint32_t Half>
-inline void count(volatile Scratch* s) {
-    const uint32_t prefix = s->result.key;
-    uint64_t total = 0;
-    uint32_t tied = 0;
-    for (uint32_t group = Half * 8; group < (Half + 1) * 8; ++group) {
-        uint64_t mass = 0;
-        uint32_t ties = 0;
-        for (uint32_t i = group * 128; i < (group + 1) * 128; ++i) {
-            const uint32_t key = s->keys[i];
-            if (key > prefix) {
-                mass += s->weight[i];
-            }
-            if (key == prefix) {
-                ++ties;
-            }
-        }
-        s->group_mass[group] = mass;
-        s->group_ties[group] = ties;
-        total += mass;
-        tied += ties;
-    }
-    auto& result = Half ? s->upper : s->here;
-    result.mass = total;
-    result.count = tied;
-}
-
-inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
-    s->row = row;
-    noc_semaphore_set(command(), FindMax);
-    find_max<0>(s, data);
-    noc_semaphore_wait(command(), Idle);
-    if (s->upper.key > s->here.key) {
-        s->here.key = s->upper.key;
-        s->here.token = s->upper.token;
-    }
-    s->here.token += core * N;
+    s->here.key = best;
+    s->here.token = core * N + token;
     send_root(core, s);
     if (!core) {
         uint32_t peak = 0;
@@ -203,18 +113,26 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         return;
     }
     const int32_t max_q = q16(s->result.key);
+    for (uint32_t i = 0; i < N; ++i) {
+        s->weight[i] = weight(s->keys[i], max_q, scale, s->lut);
+    }
+
     // Find the nucleus boundary in three radix passes (6,5,5). Every worker
     // owns one histogram column and independently sums it over all 64 ranges.
-    uint32_t prefix = 0;
+    uint32_t prefix = 0, mask = 0;
     uint64_t need = 0;
     for (uint32_t pass = 0; pass < 3; ++pass) {
         const uint32_t shift = 10 - pass * 5;
         const uint32_t bins = pass == 0 ? 64 : 32;
-        noc_semaphore_set(command(), HighBits + pass);
-        histogram<0>(s, pass);
-        noc_semaphore_wait(command(), Idle);
         for (uint32_t i = 0; i < bins; ++i) {
-            s->hist[i] += s->side_hist[i];
+            s->hist[i] = 0;
+        }
+        for (uint32_t i = 0; i < N; ++i) {
+            uint32_t key = s->keys[i];
+            if ((key & mask) == prefix) {
+                const uint32_t bin = (key >> shift) & (bins - 1);
+                s->hist[bin] += s->weight[i];
+            }
         }
         noc_async_write_multicast_loopback_src(addr(s->hist), multicast(addr(s->merged[core])), bins * 8, 64);
         barrier(core);
@@ -245,12 +163,21 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         }
         broadcast(core, s);
         prefix = s->result.key;
+        mask |= (bins - 1) << shift;
     }
-    noc_semaphore_set(command(), Count);
-    count<0>(s);
-    noc_semaphore_wait(command(), Idle);
-    s->here.mass += s->upper.mass;
-    s->here.count += s->upper.count;
+    uint64_t mass = 0;
+    uint32_t ties = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t key = s->keys[i];
+        if (key > prefix) {
+            mass += s->weight[i];
+        }
+        if (key == prefix) {
+            ++ties;
+        }
+    }
+    s->here.mass = mass;
+    s->here.count = ties;
     send_root(core, s);
     if (!core) {
         const uint64_t w = weight(prefix, max_q, scale, s->lut);
@@ -289,21 +216,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     if (core == s->result.owner) {
         uint64_t draw_mass = s->result.mass;
         uint32_t take = s->result.count;
-        const uint64_t tie_weight = weight(prefix, max_q, scale, s->lut);
-        uint32_t group = 0;
-        for (; group < 15; ++group) {
-            uint32_t ties = s->group_ties[group];
-            if (ties > take) {
-                ties = take;
-            }
-            const uint64_t mass = s->group_mass[group] + ties * tie_weight;
-            if (draw_mass < mass) {
-                break;
-            }
-            draw_mass -= mass;
-            take -= ties;
-        }
-        for (uint32_t i = group * 128; i < (group + 1) * 128; ++i) {
+        for (uint32_t i = 0; i < N; ++i) {
             uint32_t key = s->keys[i];
             if (key < prefix || (key == prefix && !take)) {
                 continue;
@@ -330,24 +243,6 @@ void kernel_main() {
     using namespace cascade_sample;
     uint32_t core = get_arg_val<uint32_t>(0);
     auto* s = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1));
-#ifdef UPPER_HALF
-    const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
-    while (true) {
-        noc_semaphore_wait_min(command(), FindMax);
-        const uint32_t action = *command();
-        if (action == Finish) {
-            break;
-        }
-        if (action == FindMax) {
-            find_max<1>(s, data + s->row * N);
-        } else if (action == Count) {
-            count<1>(s);
-        } else {
-            histogram<1>(s, action - HighBits);
-        }
-        noc_semaphore_set(command(), Idle);
-    }
-#else
     relay(core, s);
     const InterleavedAddrGen<true> ids = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 64};
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 128};
@@ -387,6 +282,4 @@ void kernel_main() {
         noc_async_write_page(0, meta, addr(s->meta));
         noc_async_write_barrier();
     }
-    noc_semaphore_set(command(), Finish);
-#endif
 }
