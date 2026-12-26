@@ -48,6 +48,22 @@ void bind_reshard(nb::module_& mod) {
             - Input: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM
             - Output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM
             - ROW_MAJOR: any memory layouts in L1; when either is in DRAM, this page documents HEIGHT_SHARDED input and output
+
+        Example:
+            >>> shape = (1, 1, 64, 64)
+            >>> height_sharded = ttnn.create_sharded_memory_config(
+            ...     shape, core_grid=ttnn.CoreGrid(y=1, x=2), strategy=ttnn.ShardStrategy.HEIGHT
+            ... )
+            >>> block_sharded = ttnn.create_sharded_memory_config(
+            ...     shape, core_grid=ttnn.CoreGrid(y=2, x=2), strategy=ttnn.ShardStrategy.BLOCK
+            ... )
+            >>> tensor = ttnn.from_torch(
+            ...     torch.rand(shape, dtype=torch.bfloat16),
+            ...     layout=ttnn.TILE_LAYOUT,
+            ...     device=device,
+            ...     memory_config=height_sharded,
+            ... )
+            >>> resharded = ttnn.reshard(tensor, block_sharded)
         )doc";
 
     ttnn::bind_function<"reshard">(
