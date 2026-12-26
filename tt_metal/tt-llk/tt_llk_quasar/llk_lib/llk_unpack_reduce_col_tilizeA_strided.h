@@ -44,18 +44,25 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_mop_config_(
         {
             const auto face_start = [idx_inc, num_faces_c_dim](const std::uint32_t f) { return (f / num_faces_c_dim) * 2 * idx_inc + (f % num_faces_c_dim); };
 
+            // Full 4-face (32x32) tiles pack all 4 faces into a single SrcA bank (1 SetDatValid per tile),
+            // matching _llk_math_reduce_. Partial tiles keep one SrcA bank per face.
+            const bool single_bank = (num_faces == NUM_FACES);
+            const std::uint32_t mid_y_inc = single_bank ? ckernel::unpack::UNPACR_STRIDE_MAX_ROWS : 0u;
+            const std::uint32_t mid_dvalid = single_bank ? 0u : 1u;
+
             // Face 0
             TT_UNPACR0_STRIDE(ckernel::unpack::UNPACR_STRIDE_MAX_ROWS /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, 0 /*Set Dvalid*/);
             TT_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, idx_inc);
-            TT_UNPACR0_STRIDE(0 /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
+            TT_UNPACR0_STRIDE(num_faces == 1 ? 0u : mid_y_inc /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, num_faces == 1 ? 1u : mid_dvalid /*Set Dvalid*/);
 
             for (std::uint32_t face = 1; face < num_faces; face++)
             {
+                const bool is_last = (face == num_faces - 1);
                 const std::uint32_t move = (face_start(face) - face_start(face - 1) - idx_inc) & kIndex18BitMask;
                 TT_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, move);
                 TT_UNPACR0_STRIDE(ckernel::unpack::UNPACR_STRIDE_MAX_ROWS /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, 0 /*Set Dvalid*/);
                 TT_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, idx_inc);
-                TT_UNPACR0_STRIDE(0 /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
+                TT_UNPACR0_STRIDE(is_last ? 0u : mid_y_inc /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, is_last ? 1u : mid_dvalid /*Set Dvalid*/);
             }
         });
 
@@ -83,13 +90,17 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_(const 
 {
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
     constexpr std::uint32_t MOP_INNER_LOOP = 1;
-    constexpr std::uint32_t replay_buf_len = 4;
+    constexpr std::uint32_t replay_buf_len = 6;
 
     constexpr std::uint32_t clr_mode = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
 
     load_replay_buf<0, replay_buf_len>(
-        [buf_desc_id_0]
+        [buf_desc_id_0, buf_desc_id_1]
         {
+            // Clear SrcB current bank before partial-row scaler unpack so stale exponents do not leak into unused rows.
+            TTI_UNPACR_NOP(p_unpacr::UNP_B, 0, 0, 0 /* clear curr bank */, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+            TT_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/);
+
             // Face 0; Src_Reg_Y_Cntr_Incr = 0 resets the counter, so each face starts at row 0 of its own SrcA bank
             TTI_UNPACR_NOP(p_unpacr::UNP_A, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC);
             TT_UNPACR0_STRIDE(0 /*Src_Reg_Y_Cntr_Incr*/, 0 /*inc by 1*/, 1 /*set to inc*/, 1 /*Row_Mask_Reg_Sel*/, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
@@ -99,11 +110,9 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_(const 
             TT_UNPACR0_STRIDE(0 /*Src_Reg_Y_Cntr_Incr*/, 0 /*inc by 1*/, 1 /*set to inc*/, 1 /*Row_Mask_Reg_Sel*/, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
         });
 
-    std::uint32_t unpack_srcB_face = TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/);
-    std::uint32_t unpack_srcA      = TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0);
+    std::uint32_t unpack_all = TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0);
 
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_srcA);
-    temp.set_start_op(unpack_srcB_face);
+    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_all);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
