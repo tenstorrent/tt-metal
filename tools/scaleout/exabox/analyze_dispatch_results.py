@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 
 from analysis_common import (
@@ -41,6 +42,10 @@ DISPATCH_ERROR_CATEGORIES = {
     "arc_failure": (re.compile(r"ARC core.*failed", re.IGNORECASE), "warning"),
     "timeout": (re.compile(r"warning.*timed out", re.IGNORECASE), "warning"),
 }
+
+# Per-test lines. A result line ends with the duration; the "listed below" summary lines do not.
+TEST_STARTED = re.compile(r"\[ RUN      \] (\S+)")
+TEST_FINISHED = re.compile(r"\[ +(?:OK|FAILED|SKIPPED) +\] ([^\s,]+).*\(\d+ ms\)")
 
 # CSV field definitions
 SUMMARY_CSV_FIELDS = [
@@ -83,6 +88,7 @@ class LogAnalysis:
     tests_passed: set[str] = field(default_factory=set)
     tests_failed: set[str] = field(default_factory=set)
     tests_skipped: set[str] = field(default_factory=set)
+    tests_incomplete: set[str] = field(default_factory=set)
     failure_details: list[str] = field(default_factory=list)
     skip_reasons: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -116,7 +122,7 @@ class LogAnalysis:
 
     @property
     def status(self) -> str:
-        if self.num_failed > 0 or self.num_passed == 0:
+        if self.num_failed > 0 or self.num_passed == 0 or self.tests_incomplete:
             return "FAILED"
         return "PASSED"
 
@@ -151,6 +157,11 @@ def analyze_log_file(filepath: str) -> LogAnalysis:
         # Filter out summary lines
         if not re.match(r"\d+ tests?", test_name):
             result.tests_skipped.add(test_name)
+
+    # A crash or a kill leaves a test started with no result. Count per rank, so that a result
+    # from one rank does not hide a crash on another.
+    unfinished = Counter(TEST_STARTED.findall(content)) - Counter(TEST_FINISHED.findall(content))
+    result.tests_incomplete = set(unfinished)
 
     # Extract failure details (lines around FAILED markers)
     in_failure = False
@@ -216,6 +227,7 @@ def print_summary(analysis: LogAnalysis) -> None:
     print(f"Passed:              {num_passed}")
     print(f"Failed:              {num_failed}")
     print(f"Skipped:             {num_skipped}")
+    print(f"Incomplete:          {len(analysis.tests_incomplete)}")
     print()
 
 
@@ -248,6 +260,14 @@ def print_test_details(analysis: LogAnalysis) -> None:
             if len(analysis.failure_details) > MAX_ERROR_LINES:
                 print(f"  ... ({len(analysis.failure_details) - MAX_ERROR_LINES} more lines)")
             print()
+
+    if analysis.tests_incomplete:
+        print_separator()
+        print(f"{Colors.RED}INCOMPLETE TESTS ({len(analysis.tests_incomplete)}){Colors.NC}")
+        print_separator()
+        for i, test in enumerate(sorted(analysis.tests_incomplete), 1):
+            print(f"{i:2d}. {test}")
+        print()
 
     if num_skipped > 0:
         print_separator()
@@ -302,6 +322,12 @@ def print_recommendations(analysis: LogAnalysis) -> None:
         )
         recs.append("• If issues persist, report to SYSENG and SCALEOUT teams.")
 
+    if analysis.tests_incomplete:
+        recs.append(
+            f"• {len(analysis.tests_incomplete)} test(s) started but never reported a result. "
+            "The test process crashed or was killed; check the end of the log."
+        )
+
     if analysis.has_critical:
         recs.append(
             "• Critical errors detected (segmentation faults, core dumps). " "Investigate hardware or driver issues."
@@ -311,7 +337,7 @@ def print_recommendations(analysis: LogAnalysis) -> None:
     if analysis.has_warnings:
         recs.append("• Runtime warnings detected. Review timeout messages and ARC core failures.")
 
-    if analysis.num_failed == 0 and analysis.num_passed > 0:
+    if analysis.num_failed == 0 and analysis.num_passed > 0 and not analysis.tests_incomplete:
         if analysis.has_critical or analysis.has_warnings:
             recs.append(f"{Colors.YELLOW}✓ All tests passed, but runtime warnings/errors were detected.{Colors.NC}")
             recs.append("  Review the WARNINGS & CRITICAL ERRORS section above.")
@@ -342,6 +368,7 @@ def output_json(analysis: LogAnalysis):
             "tests_passed": len(analysis.tests_passed),
             "tests_failed": len(analysis.tests_failed),
             "tests_skipped": len(analysis.tests_skipped),
+            "tests_incomplete": len(analysis.tests_incomplete),
             "has_failures": analysis.has_failures,
             "warnings_count": len(analysis.warnings),
             "critical_errors_count": len(analysis.critical_errors),
@@ -350,6 +377,7 @@ def output_json(analysis: LogAnalysis):
             "passed": sorted(analysis.tests_passed),
             "failed": sorted(analysis.tests_failed),
             "skipped": sorted(analysis.tests_skipped),
+            "incomplete": sorted(analysis.tests_incomplete),
         },
     }
     print(json.dumps(result, indent=2))
@@ -368,6 +396,9 @@ def output_text(analysis: LogAnalysis):
     if analysis.num_failed > 0:
         print(f"STATUS: {Colors.RED}FAILED{Colors.NC}")
         print("Some tests failed. See details above.")
+    elif analysis.tests_incomplete:
+        print(f"STATUS: {Colors.RED}FAILED (INCOMPLETE TESTS){Colors.NC}")
+        print("Some tests started but never finished. See details above.")
     elif analysis.num_passed == 0:
         print(f"STATUS: {Colors.RED}FAILED (NO TESTS PASSED){Colors.NC}")
         print("No tests were successfully executed.")
@@ -448,6 +479,21 @@ def output_csv(analysis: LogAnalysis, csv_path: str, csv_prefix: str | None = No
             }
         )
 
+    for test in sorted(analysis.tests_incomplete):
+        detail_rows.append(
+            {
+                "timestamp": ts,
+                "log_file": log_basename,
+                "domain": DOMAIN_DISPATCH,
+                "record_type": "test_result",
+                "test_name": test,
+                "test_status": "INCOMPLETE",
+                "error_category": "test_incomplete",
+                "error_severity": "error",
+                "error_message": "",
+            }
+        )
+
     for cat_key, severity, msg in analysis.categorized_errors:
         detail_rows.append(
             {
@@ -485,10 +531,7 @@ def main():
     else:
         output_text(analysis)
 
-    if analysis.num_failed > 0 or analysis.num_passed == 0:
-        sys.exit(1)
-    else:
-        sys.exit(0)
+    sys.exit(0 if analysis.status == "PASSED" else 1)
 
 
 if __name__ == "__main__":
