@@ -52,8 +52,10 @@ inline void calculate_sfpu_unary_bitwise(const uint value) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vUInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>();
-            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>() = compute_unary_bitwise<BITWISE_OP>(v, scalar);
-            sfpi::dst_reg++;
+            // The store advances the destination through ADDR_MOD_6 (dest += 2). Wormhole's SFPU load and
+            // store pick ADDR_MOD_4..7 with a two-bit field, so ADDR_MOD_6 is selected as 2, as in square and unary
+            // max/min.
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>(ADDR_MOD_2) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
         }
     } else {
         // I32 layout loads vInt, so `scalar` must be vInt to match `v`.
@@ -61,8 +63,8 @@ inline void calculate_sfpu_unary_bitwise(const uint value) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = compute_unary_bitwise<BITWISE_OP>(v, scalar);
-            sfpi::dst_reg++;
+            // See the UInt16 branch: the store advances the destination through ADDR_MOD_6.
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_2) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
         }
     }
 }
