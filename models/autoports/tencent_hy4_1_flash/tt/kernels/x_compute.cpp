@@ -70,14 +70,16 @@ void kernel_main() {
                 UNPACK((res[9] = now()));
             }
             reconfig_full_operand<SrcOrder::Reverse>(X, WGU);
-            matmul_block_init(X, WGU, 0, 3, 1, 48);
-            MATH((xp::phases_0_2()));
+            // the fidelity is named here: the static stream's kernel is built for HiFi4, too slow for these tiles
+            UNPACK((llk_unpack_AB_matmul_init(X, WGU, 0, 3, 1, 48)));
+            MATH((llk_math_matmul_init<MathFidelity::HiFi2>(X, WGU, 0, 3, 1), xp::phases_0_2()));
             UNPACK((get_local_cb_interface(X).fifo_rd_ptr = x));
             tile_regs_acquire();
             for (uint32_t k = 0; k < 48; ++k) {
                 need((k + 1) * ROW);
                 UNPACK((get_local_cb_interface(WGU).fifo_rd_ptr = at(ring, k * ROW) >> 4));
-                matmul_block(X, WGU, k, 0, 0, 0, 3, 1, 48);
+                UNPACK((llk_unpack_AB_matmul(X, WGU, k, 0, 3, 1, 48)));
+                MATH((llk_math_matmul<MathFidelity::HiFi2>(0, 3, 1)));
                 done((k + 1) * ROW);
             }
             tile_regs_commit();

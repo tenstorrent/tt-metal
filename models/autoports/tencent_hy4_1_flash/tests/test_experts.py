@@ -129,7 +129,7 @@ def run(layer, b, slot, text, fly):
             ks.append(K(kernel_source=KD + "x_feed.cpp", source_type=F, core_ranges=at, compile_time_args=[], runtime_args=rf, common_runtime_args=[32] + [v for p in xy for v in p], config=cfg(n, 1 - n)))
         ks.append(K(kernel_source=KD + "x_compute.cpp", source_type=F, core_ranges=cores, compile_time_args=[8, SLOTS, b, STAGES], defines=[("X_PHASE", os.environ.get("PHASE", "2"))], runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[A(tr), nr, A(tx), x_step, A(to), out_step, A(tm), meta_step, A(tf), A(ts), slot],
-                    config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True)))  # fmt: skip
+                    config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True)))  # fmt: skip
         ttnn.generic_op(bufs, ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs))
         ttnn.synchronize_device(m)
         back = lambda t: np.stack([ttnn.to_torch(s).numpy().reshape(32, -1) for s in ttnn.get_device_tensors(t)])

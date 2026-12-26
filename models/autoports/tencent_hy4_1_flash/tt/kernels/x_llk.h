@@ -19,7 +19,7 @@
 namespace xp {
 using namespace ckernel;
 
-// after matmul_block_init at HiFi2: phases 0, 2 instead of 0, 1
+// after a matmul init at HiFi2: phases 0, 2 instead of 0, 1
 inline void phases_0_2() {
     addr_mod_t{
         .srca = {.incr = 0, .clr = 1, .cr = 1},
