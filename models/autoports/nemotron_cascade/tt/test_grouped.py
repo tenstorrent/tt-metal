@@ -138,7 +138,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--whole", action="store_true")
     p.add_argument("--lookahead", action="store_true")
-    p.add_argument("--lines", type=int, choices=[0, 3, 4, 5], default=0)
+    p.add_argument("--lines", type=int, choices=[0, 3, 4, 5, 6, 7, 8], default=0)
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--sparse", type=int, choices=[0, 1, 2, 3], default=0)
     p.add_argument("--pipeline", action="store_true")

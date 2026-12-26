@@ -55,3 +55,40 @@ inline void redistribute(uint32_t core, uint32_t width, uint32_t src, uint32_t d
         }
     }
 }
+
+// Scatter each column to its row once, then forward contiguous groups
+// to the next worker in the vertical ring. Each hop writes a different
+// K range. Wait for data acknowledgement before notifying the receiver.
+template <bool reverse, bool horizontal = false>
+inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t dst) {
+    const uint32_t row = core / 10, col = core % 10;
+    if (core < width) {
+        for (uint32_t i = 0; i < 10; ++i) {
+            const uint32_t target = horizontal ? (row + i) % 10 * 10 + col : row * 10 + (col + i) % 10;
+            noc_async_write(src, peer_addr(target, dst + 2048 * core), 2048);
+        }
+    }
+    barrier(core);
+    const uint32_t direction = ((noc_index == 1) != reverse) ? 9 : 1;
+    const uint32_t adjacent = horizontal ? row * 10 + (col + direction) % 10 : (row + direction) % 10 * 10 + col;
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    const uint64_t signal = peer_addr(adjacent, get_semaphore(2));
+    uint32_t sender = horizontal ? col : row;
+    for (uint32_t hop = 0; hop < 9; hop++) {
+        if constexpr (horizontal) {
+            for (uint32_t k = sender; k < width; k += 10) {
+                const uint32_t p = dst + 2048 * k;
+                noc_async_write(p, peer_addr(adjacent, p), 2048);
+            }
+        } else if (sender * 10 < width) {
+            const uint32_t left = width - sender * 10;
+            const uint32_t p = dst + 20480 * sender;
+            noc_async_write(p, peer_addr(adjacent, p), 2048 * (left < 10 ? left : 10));
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(signal, 1);
+        noc_semaphore_wait_min(ready, hop + 1);
+        sender = (sender + 10 - direction) % 10;
+    }
+    noc_semaphore_set(ready, 0);
+}

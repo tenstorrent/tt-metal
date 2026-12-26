@@ -14,7 +14,11 @@ inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t 
         return;
     }
 #endif
+#if LINE_EXCHANGE >= 6
+    relay_tiles<LINE_EXCHANGE == 7, LINE_EXCHANGE == 8>(core, width, input, output);
+#else
     redistribute<LINE_EXCHANGE != 4, LINE_EXCHANGE != 5>(core, width, input, output);
+#endif
 }
 #endif
 

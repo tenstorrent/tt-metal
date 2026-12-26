@@ -34,7 +34,7 @@ def measure(mesh, arg, side, width, mode, size):
         compile_time_args=coords,
         config=cfg,
     )
-    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(2)]
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(3)]
     desc = ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb], semaphores=sem)
     ttnn.generic_op([arg, arg], desc)
     ttnn.synchronize_device(mesh)
@@ -64,7 +64,7 @@ if __name__ == "__main__":
         )
         for side in range(2):
             for width in [84, 100]:
-                for mode in [1, 3, 4, 5] if args.lines else range(3):
+                for mode in [1, 4, 6, 7, 8] if args.lines else range(3):
                     for size in [2048] if args.lines else [0, 32, 64, 544, 1024, 2048]:
                         measure(dev, data, side, width, mode, size)
     finally:

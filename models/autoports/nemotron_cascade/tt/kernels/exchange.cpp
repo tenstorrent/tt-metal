@@ -54,6 +54,12 @@ void kernel_main() {
             redistribute<false, true>(core, width, src, dst);
         } else if (mode == 5) {
             redistribute<true, false>(core, width, src, dst);
+        } else if (mode == 6) {
+            relay_tiles<false>(core, width, src, dst);
+        } else if (mode == 7) {
+            relay_tiles<true>(core, width, src, dst);
+        } else if (mode == 8) {
+            relay_tiles<false, true>(core, width, src, dst);
         } else if (core < width && bytes) {
             if (mode == 0) {
                 if (bytes == 32) {

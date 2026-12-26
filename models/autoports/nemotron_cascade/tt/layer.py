@@ -182,7 +182,7 @@ def run(
     reuse_qkv = mode == "ATTENTION"
     if lookahead:
         assert prompt_groups and not long_prompt and push_wave and sparse_exchange in (0, 1)
-        # Reclaim the router's temporary space before the first down matmul.
+        # Drop unused projection storage and stream the four final output tiles.
         specs.pop(4)
         specs[6] = (2, ttnn.bfloat16)
     alias_down = (prompt_groups and not lookahead) or reuse_up
@@ -202,7 +202,7 @@ def run(
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
-    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if line_exchange >= 6 else 2)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
         assert len(args) == 15
@@ -272,7 +272,9 @@ def run(
             assert ablation is None
             defines.append(("SPARSE_EXCHANGE", str(sparse_exchange)))
         if line_exchange:
-            assert push_wave and line_exchange in (3, 4, 5)
+            assert push_wave and line_exchange in (3, 4, 5, 6, 7, 8)
+            if line_exchange >= 6:
+                assert not split
             defines.append(("LINE_EXCHANGE", str(line_exchange)))
         if whole_experts is None:
             whole_experts = pair_shared and not long_prompt
