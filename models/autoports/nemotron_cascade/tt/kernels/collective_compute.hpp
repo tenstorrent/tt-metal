@@ -22,7 +22,7 @@ inline void cascade_residual_rne() {
 }  // namespace ckernel::sfpu
 #endif
 
-// Fixed rank order on all chips, one BF16 round after the FP32 sum and residual.
+// Fixed rank order on all chips, optionally keep the residual stream in FP32.
 inline void collective_sum(uint32_t core) {
     if (core >= 84) {
         return;
@@ -30,6 +30,9 @@ inline void collective_sum(uint32_t core) {
     cb_wait_front(34, 4);
     cb_wait_front(35, 1);
     tile_regs_acquire();
+#ifdef FP32_INPUT
+    reconfig_data_format_srca(34);
+#endif
     copy_init(34);
     copy_tile(34, 0, 0);
     add_binary_tile_init();
@@ -37,20 +40,29 @@ inline void collective_sum(uint32_t core) {
         copy_tile(34, i, 1);
         add_binary_tile(0, 1, 0);
     }
+#ifdef FP32_INPUT
+    reconfig_data_format_srca(35);
+    copy_init(35);
+#endif
     copy_tile(35, 0, 1);
     add_binary_tile(0, 1, 0);
+#ifdef FP32_OUTPUT
+    constexpr uint32_t result = 52;
+#else
+    constexpr uint32_t result = 6;
 #if BATCH_SIZE == 32
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, cascade_residual_rne, (8), 0, VectorMode::RC));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, cascade_residual_rne, (2 * ((BATCH_SIZE + 3) / 4)), 0, VectorMode::R));
 #endif
+#endif
     tile_regs_commit();
-    cb_reserve_back(6, 1);
+    cb_reserve_back(result, 1);
     tile_regs_wait();
-    pack_reconfig_data_format(6);
-    pack_tile(0, 6);
-    cb_push_back(6, 1);
+    pack_reconfig_data_format(result);
+    pack_tile(0, result);
+    cb_push_back(result, 1);
     tile_regs_release();
     cb_pop_front(35, 1);
     cb_pop_front(34, 4);

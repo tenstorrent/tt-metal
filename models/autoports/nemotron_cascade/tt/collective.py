@@ -25,9 +25,12 @@ def _grid(x0, y0, x1, y1):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
 
 
-def _cb(index, count):
-    fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=2048)
-    return ttnn.CBDescriptor(total_size=2048 * count, core_ranges=_grid(0, 0, 9, 9), format_descriptors=[fmt])
+def _cb(index, count, fp32=False):
+    size = 4096 if fp32 else 2048
+    fmt = ttnn.CBFormatDescriptor(
+        buffer_index=index, data_format=ttnn.float32 if fp32 else ttnn.bfloat16, page_size=size
+    )
+    return ttnn.CBDescriptor(total_size=size * count, core_ranges=_grid(0, 0, 9, 9), format_descriptors=[fmt])
 
 
 class CollectivePool:
@@ -93,7 +96,7 @@ class Collective:
             )
         program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
 
-    def program(self, desc, site):
+    def program(self, desc, site, *, fp32_input=False):
         if site not in (0, 1):
             raise ValueError("Alternate site 0 and site 1")
         buf, sem = self.pool.buf, self.pool.sem
@@ -103,7 +106,7 @@ class Collective:
         semaphores = list(desc.semaphores) + [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (6, 7, 8)
         ]
-        cbs = [*desc.cbs, _cb(34, 4), _cb(35, 1)]
+        cbs = [*desc.cbs, _cb(34, 4), _cb(35, 1, fp32_input)]
         for rank in range(4):
             program = ttnn.ProgramDescriptor(kernels=list(desc.kernels), cbs=cbs, semaphores=semaphores)
             writer = program.kernels[1].runtime_args

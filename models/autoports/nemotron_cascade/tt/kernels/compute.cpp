@@ -48,6 +48,9 @@ inline void normalize(uint32_t core) {
     if (core < 12) {
         cb_wait_front(0, 7);
         tile_regs_acquire();
+#ifdef FP32_INPUT
+        reconfig_data_format_srca(0);
+#endif
         copy_init(0);
         for (uint32_t i = 0; i < 7; i++) {
             uint32_t dest = i != 0;
@@ -97,6 +100,10 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(49);
         copy_init(49);
         copy_tile(49, 0, 1);
+#ifdef FP32_INPUT
+        reconfig_data_format_srca(1);
+        copy_init(1);
+#endif
         copy_tile(1, 0, 2);
         sfpu_bcast_col_init();
         sfpu_mul_bcast_col(1, 0, active_rows);

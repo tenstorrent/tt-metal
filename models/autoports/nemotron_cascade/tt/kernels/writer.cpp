@@ -139,12 +139,18 @@ void kernel_main() {
     collective_write(core);
     stamp(8);
 #endif
+#ifdef FP32_OUTPUT
+    constexpr uint32_t result = 52, bytes_per_tile = 4096;
+#else
+    constexpr uint32_t result = 6, bytes_per_tile = 2048;
+#endif
     for (uint32_t col = core; col < width; col += 100) {
-        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
-        cb_wait_front(6, 1);
-        noc_async_write_page(col, dst, get_read_ptr(6));
+        const InterleavedAddrGen<true> dst = {
+            .bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes_per_tile};
+        cb_wait_front(result, 1);
+        noc_async_write_page(col, dst, get_read_ptr(result));
         noc_async_write_barrier();
-        cb_pop_front(6, 1);
+        cb_pop_front(result, 1);
     }
     stamp(9);
     flush_stamps(core);

@@ -36,9 +36,9 @@ class Weights:
         }
 
 
-def upload(mesh, x, shard=False):
+def upload(mesh, x, shard=False, *, dtype=ttnn.bfloat16):
     mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh)
-    host = ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+    host = ttnn.from_torch(x.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
     return ttnn.to_device(host, mesh)
 
 
@@ -113,6 +113,13 @@ def run(
         specs[15] = (90, ttnn.bfloat16)
     if full_columns and mode in ("ATTENTION", "LM_HEAD"):
         specs[3] = (84, ttnn.bfloat16)
+    fp32_input = ids is None and x.dtype == ttnn.float32
+    fp32_output = collective is not None and output.dtype == ttnn.float32
+    if fp32_input:
+        specs[0] = (7, ttnn.float32)
+        specs[49] = (1, ttnn.float32)
+    if fp32_output:
+        specs[52] = (1, ttnn.float32)
     cbs = []
     for i, (n, dtype) in specs.items():
         if (prompt_groups or reuse_up) and i == 5:
@@ -138,6 +145,10 @@ def run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    if fp32_input:
+        defines.append(("FP32_INPUT", "1"))
+    if fp32_output:
+        defines.append(("FP32_OUTPUT", "1"))
     if active_math and batch <= 16 and mode != "PROJECTION_ONLY":
         defines.append(("ACTIVE_MATH", "1"))
     if ids is not None:
@@ -178,6 +189,10 @@ def run(
         modes[16] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if route_union or prompt_groups:
         modes[19] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if fp32_input:
+        modes[0] = modes[49] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if collective is not None:
+            modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(
@@ -193,7 +208,7 @@ def run(
     desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
     if collective is not None:
-        desc = collective.program(desc, site)
+        desc = collective.program(desc, site, fp32_input=fp32_input)
     ttnn.generic_op(tensors + [output], desc)
 
 

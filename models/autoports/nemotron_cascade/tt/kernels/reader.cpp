@@ -2,17 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 
+template <uint32_t Bytes = 2048>
 inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_t stride = 1) {
-    const InterleavedAddrGen<true> src = {.bank_base_address = addr, .page_size = 2048};
+    const InterleavedAddrGen<true> src = {.bank_base_address = addr, .page_size = Bytes};
     cb_reserve_back(cb, n);
     const auto base = get_write_ptr(cb);
     for (uint32_t i = 0; i < n; i++) {
-        noc_async_read_page(tile + i * stride, src, base + i * 2048);
+        noc_async_read_page(tile + i * stride, src, base + i * Bytes);
     }
     noc_async_read_barrier();
     cb_push_back(cb, n);
 }
 
+#ifdef FP32_INPUT
+constexpr uint32_t input_tile_bytes = 4096;
+#else
+constexpr uint32_t input_tile_bytes = 2048;
+#endif
 #ifdef MAMBA
 #include "mamba_reader.hpp"
 #elif defined(ATTENTION)
@@ -82,14 +88,14 @@ void kernel_main() {
 #ifdef EMBED
         embeddings(0, core * 7, 7);
 #else
-        fetch(0, get_arg_val<uint32_t>(1), offset + 7 * core, 7);
+        fetch<input_tile_bytes>(0, get_arg_val<uint32_t>(1), offset + 7 * core, 7);
 #endif
     }
     if (core < 84) {
 #ifdef EMBED
         embeddings(49, core, 1);
 #else
-        fetch(49, get_arg_val<uint32_t>(1), offset + core, 1);
+        fetch<input_tile_bytes>(49, get_arg_val<uint32_t>(1), offset + core, 1);
 #endif
         fetch(1, get_arg_val<uint32_t>(2), core, 1);
     }

@@ -23,7 +23,7 @@ class Prompt:
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
 
         if length == 128:
-            self.buffers = [upload(mesh, torch.zeros(length, 2688)) for _ in range(2)]
+            self.buffers = [upload(mesh, torch.zeros(length, 2688), dtype=model.residual_dtype) for _ in range(2)]
             self.partials = upload(mesh, torch.zeros(4, length, 2688), True)
         self.wide = Prompt(model, 128) if length == 32 and model.grouped else None
 

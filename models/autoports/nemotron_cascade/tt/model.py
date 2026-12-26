@@ -3,6 +3,7 @@
 """Persistent TP4 buffers and one trace per active row count."""
 
 import json
+import os
 import time
 from functools import cached_property
 
@@ -51,7 +52,7 @@ def load_layer(mesh, weights, index, kind, capacity):
 
 
 class Model:
-    def __init__(self, mesh_device, batch_size, context, *, prefix_slots=0, grouped=False):
+    def __init__(self, mesh_device, batch_size, context, *, prefix_slots=0, grouped=True, fp32_residual=None):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= batch_size <= 16 or not 1 <= context <= 1048576:
             raise ValueError("Cascade requires TP4, 1..16 slots, context <= 1048576")
         self.mesh = mesh_device
@@ -59,6 +60,10 @@ class Model:
             raise ValueError("Negative prefix slot count")
         self.prefix_slots = prefix_slots
         self.grouped = grouped
+        if fp32_residual is None:
+            fp32_residual = os.environ.get("CASCADE_FP32_RESIDUAL", "0") == "1"
+        self.residual_dtype = ttnn.float32 if fp32_residual else ttnn.bfloat16
+        print("Cascade residual", self.residual_dtype, "grouped", grouped, flush=True)
         self.capacity = batch_size
         self.context = context
         self.traces = {}
@@ -86,7 +91,7 @@ class Model:
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
-        self.buffers = [upload(self.mesh, torch.zeros(32, 2688)) for _ in range(2)]
+        self.buffers = [upload(self.mesh, torch.zeros(32, 2688), dtype=self.residual_dtype) for _ in range(2)]
         self.logits = upload(self.mesh, torch.zeros(4, 32, 32768), True)
         self.ids = ttnn.to_device(host_tensor(self.mesh, torch.zeros(1, 16, dtype=torch.int32)), self.mesh)
         self.meta = ttnn.to_device(host_tensor(self.mesh, torch.full((1, 32), -1, dtype=torch.int32)), self.mesh)

@@ -1,4 +1,4 @@
-Current item — active-row SFPU | 2026-12-26T02:58:33Z | Next — packed prefill throughput | B1 32768 DRAM 28.54% synthetic
+Current item — FP32 residual stream | 2026-12-26T03:01:16Z | Next — aligned accuracy and speed | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -124,3 +124,5 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * a2d66577452 Mamba 125.53 µs vs 134.52 on NoC1, 0.21 ms recovered vs maximum 0.69 ms. d6abb321ef4 SDPA T128 at 1M improved 83.28→34.42 ms per layer. This is one block at the end of the prompt.
 * Active head estimate 0.15 h. B1 head spends 103172 cycles (~76 µs) finalizing norm and reading 84 full tiles. The 84 single-row payloads need only 5376 B, and the active-only path used in Mamba takes 22675 cycles. Expect 60 µs. Check active logits for both decode shapes against full 32-row prefill.
 * Active rows estimate 0.2 h. Skip 30/32 SFPU face iterations for B1 binary operations where possible (2 iterations on each of two faces vs 8 on each of four). On 3889d169879 the 7 RMS squares and 6 adds are within a 7k cycle tail, the second 11 sums, scale and activation gather take 24k, router matmul and sigmoid another 9600. Recovering 4k cycles per layer across 53 projections would save 0.16 ms. Compare active rows bit for bit.
+* b3248b2d70a first T128 trace + 128-token restore passed. 31/32 top-1 matches on the last 32, KL 0.001081 mean and 0.004055 p95. Warm 159.51–186.72 ms with save vs 306 ms for T32 calls. Use this path for aligned whole pages by default. Recheck on NoC0.
+* FP32 residual estimate 0.6 h. CPU control rounding residuals alone reproduced p95 KL 0.044 and 0.104 in the sensitive sections of the agent trajectory. Stock HF vs streamed FP32 matched all 479 top tokens. Retain FP32 sums between layers and through normalization before BF16 matrix multiplications. Three reads and one write of a full extra BF16 tile on each of 84 workers across 52 layers add ~35.8 MB of traffic, 70 µs per decode at peak. Check unaligned and aligned prefill, batch invariance and first-token overhead before choosing the default.
