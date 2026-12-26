@@ -26,6 +26,10 @@ struct SoftmaxBackwardDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
+// Checks that `preallocated_output` can hold the gradient for `softmax_output`: same device, shape, dtype and tile,
+// padded only up to whole tiles. Its memory config is free.
+void check_preallocated_output(const ttnn::Tensor& preallocated_output, const ttnn::Tensor& softmax_output);
+
 }  // namespace ttml::metal::ops::softmax_backward::device
 
 namespace ttnn::prim {
@@ -34,6 +38,7 @@ ttnn::Tensor ttml_softmax_backward(
     const ttnn::Tensor& softmax_output,
     const ttnn::Tensor& upstream_grad,
     uint32_t dim,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt);
 
 }  // namespace ttnn::prim

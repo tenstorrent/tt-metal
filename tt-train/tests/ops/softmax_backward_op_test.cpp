@@ -2,13 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <array>
+#include <exception>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd-workload/cluster.hpp>
+#include <utility>
 #include <vector>
 #include <xtensor-blas/xlinalg.hpp>
 
@@ -19,6 +23,7 @@
 #include "test_utils/random_data.hpp"
 #include "tt-metalium/data_formats/bfloat16.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -95,6 +100,9 @@ ttnn::Tensor to_device_tensor(
         }
         case ttnn::DataType::FLOAT32:
             return ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(host_tensor, device);
+        case ttnn::DataType::BFLOAT8_B:
+            return ttnn::typecast(
+                to_device_tensor(host_tensor, device, ttnn::DataType::BFLOAT16), ttnn::DataType::BFLOAT8_B);
         default: TT_THROW("Unsupported dtype in softmax backward test");
     }
 }
@@ -151,7 +159,8 @@ ttnn::Tensor launch_softmax_backward(
 // Checks `result` against the reference and returns the values it holds.
 xt::xarray<float> expect_matches_reference(
     const SoftmaxBackwardCase& test_case, const SoftmaxBackwardDeviceInputs& inputs, const ttnn::Tensor& result) {
-    // The output inherits the input's memory config, sharded included.
+    // The output inherits the input's dtype and memory config, sharded included.
+    EXPECT_EQ(result.dtype(), inputs.softmax_output.dtype());
     EXPECT_EQ(result.memory_config().memory_layout(), inputs.softmax_output.memory_config().memory_layout());
     auto result_xtensor = ttml::core::to_xtensor(result);
 
@@ -170,6 +179,32 @@ void run_softmax_backward_case(
     std::optional<tt::tt_metal::MemoryConfig> input_memory_config = std::nullopt) {
     const auto inputs = make_softmax_backward_inputs(test_case, dtype_param, device, input_memory_config);
     expect_matches_reference(test_case, inputs, launch_softmax_backward(test_case, inputs, sub_core_grids));
+}
+
+// A device tensor of `like`'s shape and dtype in `memory_config`, filled with 7s so a launch that skips it shows.
+ttnn::Tensor make_preallocated_output(
+    const ttnn::Tensor& like,
+    const tt::tt_metal::MemoryConfig& memory_config,
+    std::optional<ttnn::Shape> shape = std::nullopt,
+    std::optional<ttnn::DataType> dtype = std::nullopt) {
+    const auto out_shape = shape.value_or(like.logical_shape());
+    const auto out_dtype = dtype.value_or(like.dtype());
+    const auto upload_dtype = out_dtype == ttnn::DataType::BFLOAT8_B ? ttnn::DataType::BFLOAT16 : out_dtype;
+    const tt::tt_metal::TensorSpec spec(
+        out_shape,
+        tt::tt_metal::TensorLayout(upload_dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), memory_config));
+    auto tensor = ttnn::Tensor::from_vector(std::vector<float>(out_shape.volume(), 7.0F), spec, like.device());
+    return upload_dtype == out_dtype ? tensor : ttnn::typecast(tensor, out_dtype, memory_config);
+}
+
+template <typename Fn>
+void expect_error_containing(Fn&& fn, const std::string& message) {
+    try {
+        std::forward<Fn>(fn)();
+        ADD_FAILURE() << "expected an error containing \"" << message << "\"";
+    } catch (const std::exception& error) {
+        EXPECT_THAT(error.what(), ::testing::HasSubstr(message));
+    }
 }
 
 // Where a launch runs. Unset fields mean DRAM-interleaved inputs and the full grid.
@@ -506,6 +541,146 @@ TEST_P(SoftmaxBackwardOpTypedTest, NIGHTLY_SoftmaxBackward_llama8b) {
         SCOPED_TRACE(test_case.name);
         run_softmax_backward_case(test_case, GetParam(), s_device);
     }
+}
+
+// The kernel reduces the last dim; every other dim runs on it between two transposes. Cases from moreh's softmax
+// backward tests, with 2D and 3D shapes padded to 4D. Rows shorter than a tile take grad in [-1, 1]: their softmax
+// values are large, so the kernel's rounding of sum(y * grad) reaches the result almost undamped.
+TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_AnyDim) {
+    constexpr std::array<SoftmaxBackwardCase, 11> cases = {{
+        {"single_tile_dim_h", 1, 1, 32, 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"multi_tile_dim_h", 1, 3, 5 * 32, 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"multi_core_dim_h", 5, 6, 32, 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"large_dim_h", 2, 3, 4 * 32, 5 * 32, -2, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"unaligned_dim_h", 1, 1, 15, 10, 2, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"unaligned_multi_tile_dim_h", 1, 1, 2 * 32 + 10, 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"single_tile_dim_c", 1, 15, 32, 32, 1, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"single_tile_dim_n", 15, 1, 32, 32, 0, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"multi_tile_dim_w", 1, 3, 32, 5 * 32, 3, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"unaligned_dim_w", 1, 1, 10, 15, 3, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"unaligned_multi_tile_dim_w", 1, 1, 10, 2 * 32 + 10, -1, 2e-2F, 2e-2F, -10.0F, 10.0F},
+    }};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        run_softmax_backward_case(test_case, GetParam(), s_device);
+    }
+}
+
+TEST_P(SoftmaxBackwardOpTypedTest, NIGHTLY_SoftmaxBackward_AnyDim) {
+    constexpr std::array<SoftmaxBackwardCase, 7> cases = {{
+        {"multi_tiles_per_core_dim_h", 10, 20, 3 * 32, 5 * 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"multi_tiles_per_core_dim_w", 10, 20, 3 * 32, 5 * 32, 3, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"large_dim_w", 2, 3, 4 * 32, 5 * 32, 3, 2e-2F, 2e-2F, -10.0F, 10.0F},
+        {"multi_core_dim_c", 1, 15, 7 * 32, 5 * 32, 1, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"multi_tiles_per_core_dim_c", 109, 15, 32, 32, 1, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"multi_core_dim_n", 15, 1, 7 * 32, 5 * 32, 0, 2e-2F, 2e-2F, -1.0F, 1.0F},
+        {"multi_tiles_per_core_dim_n", 15, 109, 2 * 32, 2 * 32, 0, 2e-2F, 2e-2F, -1.0F, 1.0F},
+    }};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        run_softmax_backward_case(test_case, GetParam(), s_device);
+    }
+}
+
+// The result goes into a preallocated output in any memory config, on the kernel's own path (dim 3) and the
+// composite's (dim 1). The same inputs with outputs in DRAM and then L1 need two programs, as the output's memory
+// config sets the writer's TensorAccessor args.
+TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_PreallocatedOutput) {
+    for (const int32_t dim : {3, 1}) {
+        const SoftmaxBackwardCase test_case{
+            .name = "preallocated_output",
+            .n = 2,
+            .c = 3,
+            .h = 64,
+            .w = 96,
+            .dim = dim,
+            .atol = 2e-2F,
+            .rtol = 2e-2F,
+            // dim 1 reduces rows of 3; see SoftmaxBackward_AnyDim.
+            .grad_min = -1.0F,
+            .grad_max = 1.0F,
+        };
+        SCOPED_TRACE("dim=" + std::to_string(dim));
+        const auto inputs = make_softmax_backward_inputs(test_case, GetParam(), s_device, std::nullopt);
+        for (const auto& memory_config : {ttnn::DRAM_MEMORY_CONFIG, ttnn::L1_MEMORY_CONFIG}) {
+            const auto output = make_preallocated_output(inputs.softmax_output, memory_config);
+            const auto result =
+                ttml::metal::softmax_backward(inputs.softmax_output, inputs.grad, dim, std::nullopt, output);
+            EXPECT_EQ(result.buffer()->address(), output.buffer()->address());
+            EXPECT_EQ(result.memory_config(), memory_config);
+            expect_matches_reference(test_case, inputs, result);
+        }
+    }
+}
+
+// BFLOAT8_B inputs are computed in BFLOAT16 and the result is BFLOAT8_B again. The first three cases are moreh's,
+// the first of them with its preallocated output.
+TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_Bfp8) {
+    constexpr DTypeParam bfp8{"bfp8", ttnn::DataType::BFLOAT8_B};
+    constexpr std::array<SoftmaxBackwardCase, 5> cases = {{
+        {"bfp8_dim_c", 1, 4, 32, 32, 1, 3e-2F, 3e-2F, -1.0F, 1.0F},
+        {"bfp8_multi_tile_dim_c", 2, 8, 64, 64, 1, 3e-2F, 3e-2F, -1.0F, 1.0F},
+        {"bfp8_dim_n", 4, 3, 64, 64, 0, 3e-2F, 3e-2F, -1.0F, 1.0F},
+        {"bfp8_dim_h", 5, 6, 32, 32, 2, 3e-2F, 3e-2F, -1.0F, 1.0F},
+        {"bfp8_dim_w", 5, 6, 32, 32, 3, 3e-2F, 3e-2F, -1.0F, 1.0F},
+    }};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        run_softmax_backward_case(test_case, bfp8, s_device);
+    }
+
+    const auto& test_case = cases[0];
+    const auto inputs = make_softmax_backward_inputs(test_case, bfp8, s_device, std::nullopt);
+    const auto output = make_preallocated_output(inputs.softmax_output, ttnn::DRAM_MEMORY_CONFIG);
+    const auto result =
+        ttml::metal::softmax_backward(inputs.softmax_output, inputs.grad, test_case.dim, std::nullopt, output);
+    EXPECT_EQ(result.buffer()->address(), output.buffer()->address());
+    expect_matches_reference(test_case, inputs, result);
+}
+
+// Both paths reject a preallocated output of another shape or dtype, and mixed input dtypes.
+TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_RejectsMismatchedTensors) {
+    constexpr DTypeParam bf16{"bf16", ttnn::DataType::BFLOAT16};
+    constexpr SoftmaxBackwardCase test_case{
+        .name = "rejects_mismatched_tensors",
+        .n = 1,
+        .c = 2,
+        .h = 32,
+        .w = 64,
+        .dim = 3,
+        .atol = 2e-2F,
+        .rtol = 2e-2F,
+        .grad_min = -10.0F,
+        .grad_max = 10.0F,
+    };
+    const auto inputs = make_softmax_backward_inputs(test_case, bf16, s_device, std::nullopt);
+    const auto& y = inputs.softmax_output;
+    const auto wrong_shape = make_preallocated_output(y, ttnn::DRAM_MEMORY_CONFIG, ttnn::Shape({1U, 2U, 32U, 32U}));
+    const auto wrong_dtype =
+        make_preallocated_output(y, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, ttnn::DataType::FLOAT32);
+    const auto fp32_grad = ttnn::typecast(inputs.grad, ttnn::DataType::FLOAT32);
+    // The kernel walks softmax_output's tile grid, so a tensor padded past whole tiles would get its tiles misplaced.
+    const auto padded = ttml::test_utils::on_device_padded_to({1U, 2U, 32U, 64U}, {1U, 2U, 32U, 96U});
+    for (const int32_t dim : {3, 1}) {
+        SCOPED_TRACE("dim=" + std::to_string(dim));
+        expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, wrong_shape); },
+            "does not match softmax_output shape");
+        expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, padded); },
+            "preallocated_output padded shape");
+        expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, wrong_dtype); },
+            "preallocated_output has unsupported dtype");
+        expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(y, fp32_grad, dim); }, "must have the same dtype");
+    }
+    expect_error_containing(
+        [&] { (void)ttml::metal::softmax_backward(padded, inputs.grad, 3); }, "softmax_output padded shape");
+    expect_error_containing([&] { (void)ttml::metal::softmax_backward(y, padded, 3); }, "upstream_grad padded shape");
+    const auto bfp4 = ttnn::typecast(y, ttnn::DataType::BFLOAT4_B);
+    expect_error_containing(
+        [&] { (void)ttml::metal::softmax_backward(bfp4, bfp4, 3); }, "supports BFLOAT16, FLOAT32 and BFLOAT8_B");
 }
 
 constexpr std::array<DTypeParam, 2> kDTypeParams = {{

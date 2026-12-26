@@ -19,6 +19,7 @@ struct SoftmaxBackwardParams {
 struct SoftmaxBackwardInputs {
     ttnn::Tensor softmax_output;
     ttnn::Tensor upstream_grad;
+    std::optional<ttnn::Tensor> preallocated_output = std::nullopt;
 };
 
 using spec_return_value_t = tt::tt_metal::TensorSpec;

@@ -14,6 +14,24 @@ using namespace tt::tt_metal;
 
 namespace ttml::metal::ops::softmax_backward::device {
 
+void check_preallocated_output(const ttnn::Tensor& preallocated_output, const ttnn::Tensor& softmax_output) {
+    check_device_tensor(
+        preallocated_output,
+        "SoftmaxBackward",
+        "preallocated_output",
+        {.dtypes = {softmax_output.dtype()}, .memory_layout = std::nullopt});
+    check_same_device(preallocated_output, softmax_output, "SoftmaxBackward", "preallocated_output", "softmax_output");
+    TT_FATAL(
+        preallocated_output.logical_shape() == softmax_output.logical_shape(),
+        "SoftmaxBackward: preallocated_output shape {} does not match softmax_output shape {}",
+        preallocated_output.logical_shape(),
+        softmax_output.logical_shape());
+    TT_FATAL(
+        preallocated_output.tensor_spec().tile() == softmax_output.tensor_spec().tile(),
+        "SoftmaxBackward: preallocated_output must have softmax_output's tile shape");
+    check_tile_padding(preallocated_output, "SoftmaxBackward", "preallocated_output");
+}
+
 void SoftmaxBackwardDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     const auto& softmax_output = tensor_args.softmax_output;
@@ -28,6 +46,8 @@ void SoftmaxBackwardDeviceOperation::validate_on_program_cache_miss(
     check_device_tensor(softmax_output, "SoftmaxBackward", "softmax_output", any_memory_layout);
     check_device_tensor(upstream_grad, "SoftmaxBackward", "upstream_grad", any_memory_layout);
     check_same_device(upstream_grad, softmax_output, "SoftmaxBackward", "upstream_grad", "softmax_output");
+    check_tile_padding(softmax_output, "SoftmaxBackward", "softmax_output");
+    check_tile_padding(upstream_grad, "SoftmaxBackward", "upstream_grad");
     TT_FATAL(
         upstream_grad.dtype() == softmax_output.dtype(),
         "Softmax output and upstream gradient must have the same dtype");
@@ -37,10 +57,16 @@ void SoftmaxBackwardDeviceOperation::validate_on_program_cache_miss(
         "Currently only supporting softmax_backward on last dimension (got dim={}, rank={})",
         attributes.dim,
         rank);
+    if (tensor_args.preallocated_output.has_value()) {
+        check_preallocated_output(*tensor_args.preallocated_output, softmax_output);
+    }
 }
 
 SoftmaxBackwardDeviceOperation::spec_return_value_t SoftmaxBackwardDeviceOperation::compute_output_specs(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    if (tensor_args.preallocated_output.has_value()) {
+        return tensor_args.preallocated_output->tensor_spec();
+    }
     const auto& input_tensor = tensor_args.softmax_output;
     return {
         input_tensor.logical_shape(),
@@ -50,6 +76,9 @@ SoftmaxBackwardDeviceOperation::spec_return_value_t SoftmaxBackwardDeviceOperati
 
 SoftmaxBackwardDeviceOperation::tensor_return_value_t SoftmaxBackwardDeviceOperation::create_output_tensors(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    if (tensor_args.preallocated_output.has_value()) {
+        return *tensor_args.preallocated_output;
+    }
     auto output_spec = compute_output_specs(operation_attributes, tensor_args);
     return ttnn::create_device_tensor(output_spec, tensor_args.softmax_output.device());
 }
@@ -77,10 +106,11 @@ ttnn::Tensor ttml_softmax_backward(
     const ttnn::Tensor& softmax_output,
     const ttnn::Tensor& upstream_grad,
     uint32_t dim,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<ttnn::Tensor>& preallocated_output) {
     using OperationType = ttml::metal::ops::softmax_backward::device::SoftmaxBackwardDeviceOperation;
     auto operation_attributes = OperationType::operation_attributes_t{dim, sub_core_grids};
-    auto tensor_args = OperationType::tensor_args_t{softmax_output, upstream_grad};
+    auto tensor_args = OperationType::tensor_args_t{softmax_output, upstream_grad, preallocated_output};
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 
