@@ -3,6 +3,9 @@
 """Replay short layer goldens and test a recurrent handoff from a CPU-prefilled state."""
 
 import argparse
+import json
+import statistics
+import time
 
 import torch
 
@@ -35,7 +38,7 @@ def prefill(weights, i, x):
     return pack_cache(cache.layers[i].conv_states[0], cache.layers[i].recurrent_states[0], 1)
 
 
-def exercise(mesh, layer_index, steps, batch):
+def exercise(mesh, layer_index, steps, batch, benchmark=False):
     import ttnn
 
     from .layer import Weights, check, run, upload
@@ -78,6 +81,49 @@ def exercise(mesh, layer_index, steps, batch):
         check(actual, desired.expand_as(actual))
         check(residual, expected[pos].expand_as(residual))
 
+    if benchmark:
+        # Replay the same layer at position zero, including both TP projections.
+        inp = upload(mesh, x[:32])
+        slots = ttnn.from_torch(
+            torch.stack((torch.arange(16), torch.zeros(16)), dim=1).int().reshape(1, 32),
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+        def launch():
+            run(
+                mesh,
+                batch,
+                "MAMBA",
+                81,
+                inp,
+                g,
+                up,
+                down,
+                out,
+                metadata=slots,
+                aux=aux,
+                extra_cbs=mamba.cbs(),
+                modes=modes,
+            )
+
+        launch()
+        ttnn.synchronize_device(mesh)
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            for _ in range(32):
+                launch()
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        times = []
+        try:
+            for _ in range(7):
+                start = time.perf_counter()
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+                times.append((time.perf_counter() - start) * 1e6 / 32)
+        finally:
+            ttnn.release_trace(mesh, trace)
+        print(f"TP4 Mamba B={batch}, median us before collective={statistics.median(times):.3f} samples={times}")
     for pos in range(steps):
         replay(pos)
     replay(0)  # reset after a live trajectory
@@ -94,6 +140,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--all-layers", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
     args = parser.parse_args()
@@ -105,7 +153,15 @@ def main():
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        exercise(dev, args.layer, args.steps, args.batch)
+        if args.all_layers:
+            from .layer import Weights
+
+            pattern = json.loads((Weights().path / "config.json").read_text())["hybrid_override_pattern"]
+            indices = [i for i, kind in enumerate(pattern) if kind == "M"]
+        else:
+            indices = [args.layer]
+        for index in indices:
+            exercise(dev, index, args.steps, args.batch, args.benchmark)
     finally:
         ttnn.close_mesh_device(dev)
 
