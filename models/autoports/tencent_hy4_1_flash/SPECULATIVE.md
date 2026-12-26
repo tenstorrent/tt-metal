@@ -512,7 +512,8 @@ each row has the same two K cores, so the K stages should be the same with one r
 - **K cores: 10.8 us, 0.32 ms a pass.** The query reaches the K core 3.6 us later than in the one-user step, and the core needs 17 us to o (scores of 8 units and exchange 10.4, output 6.6) instead of 4.5. The gate
   is done at 22.6, so nothing earlier than that helps. One row could have all the K cores. **4 rows, the setting with 3 drafts, already use all 8 cores that hold window code**: more cores a row need the window code on
   the other 8 K cores, which have only the sparse code now. Four cores a row: about 9.5 us to o, o at about 25.7, a gain of about 7.7 us or 0.23 ms.
-- **The way back: 9.9 us, and not only here.** Experts and sparse items end with the same steps. The experts' item is 10.0 us longer than the one-user step's, which is this and nothing else. Over all 88 items 0.87 ms, for one row.
+- **The way back: 9.9 us, and not only here.** Experts and sparse items end with the same steps. With one row the experts' item is 10.0 us longer than the one-user step's, the same size; that it is the same
+  cost is inferred, not stamped. Over all 88 items it would be 0.87 ms.
   4 rows need part of it: if it grew evenly with the rows, working on 4 instead of 8 would save 5.6 us an item, 0.5 ms. That share is a guess.
 - **Not explained: 19 us an item with 4 rows.** Layer 40 takes 75 us, the mean of the 30 is 94 and the median 105 at 2520 (one row: 76.7). 0.58 ms a pass. `parts` now prints the stages of every window item for both programs (62523344d03, queued).
 
