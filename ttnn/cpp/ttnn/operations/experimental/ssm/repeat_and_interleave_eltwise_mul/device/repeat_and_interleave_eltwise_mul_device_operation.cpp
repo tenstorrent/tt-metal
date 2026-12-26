@@ -13,6 +13,13 @@ using namespace tt::tt_metal;
 using namespace tt::constants;
 
 namespace ttnn::experimental::prim {
+namespace {
+Shape output_shape_for(const Tensor& a) {
+    const auto& shape = a.logical_shape();
+    return Shape{shape[0], shape[1], shape[2], TILE_WIDTH * HIDDEN_SIZE};
+}
+}  // namespace
+
 void RepeatAndInterleaveEltwiseMulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor_a = tensor_args.a;
@@ -69,6 +76,9 @@ void RepeatAndInterleaveEltwiseMulDeviceOperation::validate_on_program_cache_mis
     TT_FATAL((ashape[2] % TILE_HEIGHT == 0), "Num of users must be multiple of 32 for input a!");
     TT_FATAL((bshape[2] % TILE_HEIGHT == 0), "Num of users must be multiple of 32 for input b!");
     TT_FATAL((ashape[2] == bshape[2]), "Num of users must match in both of the input!");
+    TT_FATAL(
+        input_tensor_a.logical_shape()[2] == input_tensor_b.logical_shape()[2],
+        "Logical number of users must match in both inputs!");
     TT_FATAL((ashape[3] != bshape[3]), "Use eltwise mul for same size inputs!");
     TT_FATAL(
         (ashape[3] == TILE_WIDTH || ashape[3] == TILE_WIDTH * HIDDEN_SIZE), "Input a width must be 32 or 32*5120!");
@@ -76,7 +86,7 @@ void RepeatAndInterleaveEltwiseMulDeviceOperation::validate_on_program_cache_mis
         (bshape[3] == HIDDEN_SIZE || bshape[3] == TILE_WIDTH * HIDDEN_SIZE), "Input b width must be 32 or 32*5120!");
 
     if (preallocated_output_tensor.has_value()) {
-        const auto computed_output_shape = compute_output_specs(args, tensor_args).logical_shape();
+        const auto computed_output_shape = output_shape_for(input_tensor_a);
         const auto preallocated_output_shape = preallocated_output_tensor.value().logical_shape();
         TT_FATAL(
             preallocated_output_shape == computed_output_shape,
@@ -97,11 +107,8 @@ tt::tt_metal::TensorSpec RepeatAndInterleaveEltwiseMulDeviceOperation::compute_o
         return tensor_args.preallocated_output->tensor_spec();
     }
 
-    const auto& input_tensor_a = tensor_args.a;
-    const auto& shape_a = input_tensor_a.padded_shape();
-    Shape output_shape({shape_a[0], shape_a[1], shape_a[2], TILE_WIDTH * HIDDEN_SIZE});
     return tt::tt_metal::TensorSpec(
-        output_shape, TensorLayout(args.dtype, PageConfig(Layout::TILE), args.memory_config));
+        output_shape_for(tensor_args.a), TensorLayout(args.dtype, PageConfig(Layout::TILE), args.memory_config));
 }
 
 Tensor RepeatAndInterleaveEltwiseMulDeviceOperation::create_output_tensors(
