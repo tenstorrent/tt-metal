@@ -25,7 +25,7 @@ import ttnn
 
 from .. import gr_read, placement
 from .. import program as fp
-from .. import router_tail as rt
+from ..router_tail import sort_form as rt
 
 NAME = "router_tail_sc"
 KERNELS = {

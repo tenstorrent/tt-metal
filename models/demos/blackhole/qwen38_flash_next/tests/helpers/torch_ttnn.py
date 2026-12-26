@@ -726,15 +726,29 @@ def _rotary_embedding_hf(x, cos, sin, *, is_decode_mode, memory_config=None):
     return FakeTensor(results, x.dtype, x.layout)
 
 
-def _sparse_sdpa(q, kv, indices, v_dim, *, kv_format, scale, k_chunk_size, compute_kernel_config):
-    """Per head and query row: softmax(q . kv[idx] * scale) over the valid ids times kv[idx, :v_dim]."""
+def _sparse_sdpa(
+    q,
+    kv,
+    indices,
+    v_dim,
+    *,
+    kv_format,
+    scale,
+    k_chunk_size,
+    compute_kernel_config,
+    q_zero_prefix=0,
+    valid_tokens=0,
+    k_tilize_helpers=0,
+):
+    """Per head and query row: softmax(q . kv[idx] * scale) over the valid ids times kv[idx, :v_dim]; rows at or past
+    ``valid_tokens`` (when set) are zeros. ``k_tilize_helpers`` places work on other cores, the same results."""
 
     results = []
     for qs, kvs, ids in zip(q.torch_shards(), kv.torch_shards(), indices.torch_shards()):
         heads, rows = qs.shape[1], qs.shape[2]
         out = torch.zeros(1, heads, rows, v_dim, dtype=torch.float64)
         cache = kvs[0, 0].double()
-        for row in range(rows):
+        for row in range(valid_tokens or rows):
             valid = ids[0, 0, row]
             valid = valid[valid != qsa_module.MASKED_INDEX]
             if valid.numel() == 0:
@@ -798,6 +812,7 @@ def _ttnn(**ops) -> SimpleNamespace:
         WormholeComputeKernelConfig=lambda **fields: ("compute_kernel_config", tuple(sorted(fields.items()))),
         init_device_compute_kernel_config=lambda arch, **fields: ("compute", arch, tuple(sorted(fields.items()))),
         MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig=lambda **fields: ("dram_sharded", tuple(sorted(fields))),
+        MatmulMultiCoreReuseMultiCast1DProgramConfig=lambda **fields: ("mcast_1d", tuple(sorted(fields))),
         from_torch=_from_torch(),
         to_torch=lambda t, mesh_composer=None, **kwargs: t.torch_shards()[0].clone(),
         copy=copy,
@@ -1026,6 +1041,14 @@ def cat_shards(tensor: FakeTensor, dim: int = 3) -> torch.Tensor:
 
 def same_zero(left: torch.Tensor, right: torch.Tensor) -> bool:
     return torch.equal(left.float() + 0.0, right.float() + 0.0)  # -0.0 == +0.0 (the bf16 multiply-by-mask note)
+
+
+def ple_rows_close(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """A multi-row PLE form against the one-row one.  The rows form multiplies the norm weight in after the RMS op (the op
+    applies one weight row to every branch of a tile), so it rounds to bf16 once more: close, not the same bits."""
+
+    left, right = left.float(), right.float()
+    return left.shape == right.shape and float((left - right).norm()) <= 0.01 * float(right.norm()) + 1e-6
 
 
 def bits_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -1523,7 +1546,7 @@ class DraftWorld:
 
         return sharded(cat_shards(self.embed(token_row))[:, :, :1])
 
-    def mix(self, embedding_rows: FakeTensor, residual_rows: FakeTensor) -> FakeTensor:
+    def mix(self, embedding_rows: FakeTensor, residual_rows: FakeTensor, *, valid_rows=None, lanes=False) -> FakeTensor:
         rows = embedding_rows.shape[2]
         assert embedding_rows.shape == (1, 1, rows, DRAFT_WIDTH) and residual_rows.shape == (1, 4, rows, DRAFT_WIDTH)
         embedding = cat_shards(embedding_rows).float().repeat(1, 4, 1, 1)
@@ -1564,6 +1587,7 @@ class RowsMixer:
 
     def __init__(self, rows_form) -> None:
         self.rows = rows_form
+        self.span_read = None  # the spanned form's programs are device-only
 
     def __call__(self, *operands):
         return self.rows(*operands)

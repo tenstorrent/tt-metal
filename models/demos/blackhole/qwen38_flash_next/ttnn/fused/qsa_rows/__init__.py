@@ -109,6 +109,44 @@ def score_pages_composed(local_scores, blocks: int, live_rows=None):
     return paged
 
 
+def admits_bounded(local_scores, mask, bound, *, rows: int) -> bool:
+    """Whether :func:`score_blocks_rows_bounded` takes these operands (the mask's width in whole pages)."""
+
+    from .. import row_ccl
+
+    mshape = tuple(mask.shape)
+    return (
+        len(mshape) == 4
+        and mshape[2] >= rows
+        and mshape[3] % PAGE == 0
+        and mask.dtype == ttnn.bfloat16
+        and mask.layout == ttnn.ROW_MAJOR_LAYOUT
+        and row_ccl.admits_score_gather(local_scores, bound, rows=rows, pages=mshape[3] // PAGE)
+    )
+
+
+def score_blocks_rows_bounded(local_scores, mask, bound, *, rows: int):
+    """Program 1 bounded: rows 0 .. rows - 1 of the indexer's local scores (no slice), their first ceil(bound / 1024)
+    pages gathered over the line by row_ccl.score_gather, then merged and masked by ``qsa_block.score_merge``.
+
+    The first ``bound`` columns of the ``[1, 1, rows, blocks]`` result are bitwise :func:`score_blocks_rows`' on the
+    sliced rows (the same four device chunks in the same order); the columns past the last gathered page are not
+    meaningful, and the bounded top-k never reads them. ``mask`` is ``[1, 1, >= rows, blocks]``."""
+
+    from .. import row_ccl
+
+    if not admits_bounded(local_scores, mask, bound, rows=rows):
+        raise ValueError(
+            f"bounded score rows take the local scores [1, 1, >= {rows}, >= blocks], a bf16 ROW_MAJOR mask "
+            f"[1, 1, >= {rows}, k * {PAGE}] and a uint32 bound, got {tuple(local_scores.shape)} {tuple(mask.shape)}"
+        )
+    pages = int(mask.shape[3]) // PAGE
+    gathered = row_ccl.score_gather(local_scores, bound, rows=rows, pages=pages)
+    masked = qsa_block.score_merge(gathered, mask)
+    ttnn.deallocate(gathered)
+    return masked
+
+
 def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=None):
     """The unfused op chain: ``ttnn.all_reduce`` over the devices, then the mask add."""
 
@@ -130,17 +168,22 @@ def selection_rows(
     live_rows=None,
     page_table=None,
     page_size=0,
+    *,
+    real_rows: bool = False,
 ):
-    """Program 3: the verify tile's sparse-attention rows of token ids [1, 1, 32, 2080] uint32 from the top-k block ids
-    [1, 1, 32, 512] and the pass's keep / fill rows -- the decode ``qsa_selection_row`` program on the 32 rows (its
-    per-row integer chain: shift, repeat, offset add, sentinel concat, keep and, fill or, exact), with the module's
-    one-row ``sentinel_pad`` and the chunk constants' per-row ``block_offsets_rows`` [1, 1, 32, 2048].  With
+    """Program 3: the verify tile's sparse-attention token-id rows [1, 1, 32, 2080] uint32 from the top-k block ids.
+
+    The decode ``qsa_selection_row`` program on the 32 rows, with a one-row ``sentinel_pad`` and per-row
+    ``block_offsets_rows`` [1, 1, 32, 2048]. ``real_rows``: ``block_ids`` holds the R real rows [1, 1, R, 512] and
+    only those rows of the 32-row result are written (for a consumer that reads the R real rows only). With
     ``page_table`` / ``page_size`` the ids are mapped to pool rows through the table's row r for output row r."""
 
     shape = tuple(block_ids.shape)
-    if shape != (1, 1, fp.TILE, qsa_block.BLOCK_IDS):
+    rows = shape[2] if len(shape) == 4 else 0
+    if shape != (1, 1, rows, qsa_block.BLOCK_IDS) or not (1 <= rows <= fp.TILE if real_rows else rows == fp.TILE):
         raise ValueError(
-            f"the verify selection takes the 32-row block ids [1, 1, 32, {qsa_block.BLOCK_IDS}], got {shape}"
+            f"the verify selection takes the {'1..32' if real_rows else '32'}-row block ids "
+            f"[1, 1, rows, {qsa_block.BLOCK_IDS}], got {shape}"
         )
     return qsa_block.selection_row(
         block_ids,
@@ -151,6 +194,7 @@ def selection_rows(
         page_table=page_table,
         page_size=page_size,
         live_rows=live_rows,
+        out_rows=fp.TILE,
     )
 
 

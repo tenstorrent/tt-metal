@@ -28,6 +28,14 @@
 
 namespace ttnn::operations::experimental::indexer_score::program {
 
+namespace {
+
+uint32_t valid_end_address(const tensor_args_t& tensors) {
+    return tensors.has_valid_end_metadata() ? tensors.valid_end_tensor->mesh_buffer().address() : 0u;
+}
+
+}  // namespace
+
 // Banded-product schedule: the work space (group_count q-row-groups x band_count k-bands) tiles onto a
 // rows_used x cols_used core rectangle -- groups -> rows (q/w mcast along a row), bands -> columns (k
 // mcast down a column). One cell = one QC x up-to-KC work unit. See indexer_score_work_split.hpp.
@@ -159,6 +167,19 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
 
     const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
     make_indexer_cbs(make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, args.apply_relu, block_tiles, args.key_compression_ratio});
+    // On-device valid key end: the reader caps kv_len and hands it to compute and the writer through one mailbox
+    // each, allocated after every shared slot so the indices above stay put.
+    const bool has_valid_end = tensors.has_valid_end_metadata();
+    uint32_t cb_meta_derived = 0, cb_meta_writer = 0;
+    if (has_valid_end) {
+        for (uint32_t* slot : {&cb_meta_derived, &cb_meta_writer}) {
+            *slot = next_cb_index++;
+            tt::tt_metal::CreateCircularBuffer(
+                program,
+                core_ranges,
+                tt::tt_metal::CircularBufferConfig(64, {{*slot, tt::DataFormat::UInt32}}).set_page_size(*slot, 64));
+        }
+    }
 
     // Page-table mode: one L1 scratch CB holds the page-table window of the band being read. A band's tiles
     // touch at most ceil(KC / tpb) + 1 consecutive entries; the DRAM read starts on a 64 B boundary (16 entries),
@@ -223,9 +244,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(k.mesh_tensor()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(w.mesh_tensor()).append_to(reader_ct);  // q placeholder when synthesize_gate
-    for (int unused = 0; unused < 4; ++unused) {  // local K shard, chunk-start, cache-slot, real-token end
+    for (int unused = 0; unused < 3; ++unused) {                             // local K shard, chunk-start, cache-slot
         tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     }
+    // Valid key end (a q placeholder when absent).
+    tt::tt_metal::TensorAccessorArgs(has_valid_end ? tensors.valid_end_tensor->mesh_tensor() : q.mesh_tensor())
+        .append_to(reader_ct);
     // Page table (last positional accessor; the ring factory appends a q placeholder here).
     tt::tt_metal::TensorAccessorArgs(paged ? tensors.page_table->mesh_tensor() : q.mesh_tensor())
         .append_to(reader_ct);
@@ -258,6 +282,10 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     kernel_args.synthesize_gate = args.synthesize_gate;
     kernel_args.gate_scale_bits = gate_scale_bits;
     kernel_args.block_cyclic = block_cyclic_compile_args(args, Tt);
+    kernel_args.metadata_mode = has_valid_end ? indexer_metadata_kind::ValidEndOnly : indexer_metadata_kind::Off;
+    kernel_args.cb_meta_derived = cb_meta_derived;
+    kernel_args.cb_meta_writer = cb_meta_writer;
+    kernel_args.vend_rt_base = static_cast<uint32_t>(indexer_common::reader::ValidEnd);
     kernel_args.paged = paged ? 1u : 0u;
     kernel_args.paged_tpb_log2 = paged_tpb_log2;
     kernel_args.paged_pt_row_entries = pt_row_entries;
@@ -306,6 +334,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         k_batch_page_offset,
         kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
+    reader_values[indexer_common::reader::ValidEnd] = valid_end_address(tensors);
     if (paged) {
         reader_values[indexer_common::reader::PageTable] = tensors.page_table->mesh_buffer().address();
     }
@@ -384,6 +413,7 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         0u,
         k_batch_page_offset,
         kv_len_tiles};
+    reader_values[indexer_common::reader::ValidEnd] = valid_end_address(tensors);
     if (tensors.has_page_table()) {
         reader_values[indexer_common::reader::PageTable] = tensors.page_table->mesh_buffer().address();
     }

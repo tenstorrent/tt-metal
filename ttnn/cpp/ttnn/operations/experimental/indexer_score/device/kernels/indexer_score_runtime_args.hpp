@@ -36,6 +36,15 @@ enum : uint32_t { KvLength, ChunkStart, StraddleQ, StraddleJump, BlockMaxFrom, C
 }
 }  // namespace indexer_common
 
+// The metadata compile-time argument of compute and the writer: what the reader's mailbox carries.
+namespace indexer_metadata_kind {
+enum : uint32_t {
+    Off,
+    ChunkStart,    // all four causal values, derived from the on-device chunk start (fused ring)
+    ValidEndOnly,  // kv_len capped at the on-device valid key end; the causal values stay runtime args
+};
+}
+
 // The only per-core argument is the row-major core identity. Reader common
 // arguments append ring metadata (fused only), then physical X/Y multicast axes.
 namespace indexer_rt::reader {

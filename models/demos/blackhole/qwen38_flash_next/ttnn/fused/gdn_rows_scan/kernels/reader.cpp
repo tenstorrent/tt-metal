@@ -3,12 +3,18 @@
 //
 // Per (value head, state column block) item of the verify rows: the conv tiles with the three FIR slots assembled as
 // shifted windows of [history rows 0..2 | projection rows 0..31] in L1 (slot i, row j = window row j + i; rows
-// >= `rows` are padding, masked downstream), then the taps, z, a / b, dt_bias / neg_exp_A, state tiles, row masks and
-// per-row replicated gate tiles. Tile ids of the [1,1,32,4160] projection: q 4(h/3)+c, k 16+4(h/3)+c, v 32+4h+c, z
-// 80+4h+c, a 128, b 129; history tile ids are the q|k|v column tiles' (0..79); state tile (kt, vt) of head h at page
-// h*16 + kt*4 + vt. Compile-time args: 0 rows, 1 block_tiles (the builder's vbt); then TensorAccessorArgs of
-// projected, history, tap0..tap3, dtna, norm, state. Runtime args: 0 projected, 1 history, 2-5 taps, 6 dtna, 7 norm,
-// 8 state addresses, 9 items, then (head, block) pairs.
+// >= `rows` are padding, masked downstream), then the taps, the item's z columns, a / b, dt_bias / neg_exp_A, state
+// tiles and row masks. Tile ids of the [1,1,32,4160] projection: q 4(h/3)+c, k 16+4(h/3)+c, v 32+4h+c, z 80+4h+c, a
+// 128, b 129; history tile ids are the q|k|v column tiles' (0..79); state tile (kt, vt) of head h at page h*16 + kt*4 +
+// vt. Compile-time args: 0 rows, 1 block_tiles (the builder's vbt), 2 share_qk (the item convolves only its own q/k
+// tile); then TensorAccessorArgs of projected, history, tap0..tap3, dtna, norm, state. Runtime args: 0 projected, 1
+// history, 2-5 taps, 6 dtna, 7 norm, 8 state addresses, 9 items, then per item (head, block, own q/k tile 0..7 or 8 =
+// none). Define SCAN_DEFERRED (the commit-free form): the state and history accessors are the previous pass's prefix
+// states and candidate histories ([rows, 1, 32, 2560], slot a = the history after a + 1 rows); the slot read is the
+// fp32 accept count's (TensorAccessorArgs after the state's; its address is the runtime arg after the items). Each conv
+// tile's candidate histories of this pass (rows 0..2 = window rows a + 1 .. a + 3, the pick's history advance) are
+// written to every slot once the item's inputs are out. Every conv tile has one item (share_qk), and each item reads
+// its tiles' slot before it writes them.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -19,12 +25,14 @@
 
 namespace {
 constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
-constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_gall = 13, cb_beta = 18, cb_decay = 19;
+constexpr uint32_t cb_mask = 8;
+constexpr uint32_t scratch_cb = 32;  // the commit-free form's staging (reader only)
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
+constexpr uint32_t share_qk = get_compile_time_arg_val(2);
 // SCAN_HEADS and the projection tile offsets come from gdn_rows_scan/__init__.py (48 // TP_SIZE value heads per device)
-constexpr uint32_t value_heads = SCAN_HEADS, head_tiles = 4, qk_tiles = 2 * head_tiles,
-                   conv_tiles = qk_tiles + block_tiles;
+constexpr uint32_t value_heads = SCAN_HEADS, head_tiles = 4, qk_tiles = 2 * head_tiles, no_qk_tile = 8;
+constexpr uint32_t max_conv_tiles = share_qk ? 1 + block_tiles : qk_tiles + block_tiles;
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles, history_rows = 3;
 constexpr uint32_t k_tile0 = SCAN_K_TILE0, v_tile0 = SCAN_V_TILE0, z_tile0 = SCAN_Z_TILE0, a_tile = SCAN_A_TILE,
                    b_tile = SCAN_B_TILE;
@@ -40,21 +48,6 @@ void read_pages(uint32_t cb_id, const Accessor& tensor, const uint32_t* page_ids
     for (uint32_t t = 0; t < count; ++t) {
         noc.async_read(
             tensor, cb, tensor.get_aligned_page_size(), {.page_id = page_ids[t]}, {.offset_bytes = t * page_bytes});
-    }
-}
-
-// Fill one fp32 tile (1024 words) with `value`: RISC word stores, eight per iteration.
-inline void fill_tile_words(uint32_t l1_addr, uint32_t value) {
-    CoreLocalMem<volatile uint32_t> words(l1_addr);
-    for (uint32_t k = 0; k < fp32_tile_bytes / 4; k += 8) {
-        words[k] = value;
-        words[k + 1] = value;
-        words[k + 2] = value;
-        words[k + 3] = value;
-        words[k + 4] = value;
-        words[k + 5] = value;
-        words[k + 6] = value;
-        words[k + 7] = value;
     }
 }
 
@@ -167,7 +160,7 @@ void kernel_main() {
     const uint32_t state_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t items = get_arg_val<uint32_t>(arg++);
 
-    constexpr auto projected_args = TensorAccessorArgs<2>();
+    constexpr auto projected_args = TensorAccessorArgs<3>();
     constexpr auto history_args = TensorAccessorArgs<projected_args.next_compile_time_args_offset()>();
     constexpr auto tap0_args = TensorAccessorArgs<history_args.next_compile_time_args_offset()>();
     constexpr auto tap1_args = TensorAccessorArgs<tap0_args.next_compile_time_args_offset()>();
@@ -189,31 +182,53 @@ void kernel_main() {
 
     const Noc noc;
 
+#if defined(SCAN_DEFERRED)
+    static_assert(share_qk, "the commit-free form needs one item per conv tile");
+    constexpr uint32_t qkv_column_tiles = z_tile0;
+    constexpr auto accept_args = TensorAccessorArgs<state_args.next_compile_time_args_offset()>();
+    const auto accept = TensorAccessor(accept_args, get_arg_val<uint32_t>(arg + 3 * items));
+    CircularBuffer(scratch_cb).reserve_back(1);
+    const uint32_t scratch = (CircularBuffer(scratch_cb).get_write_ptr() + 63) & ~63u;
+    uint32_t accepted = 0;
     {
-        const uint32_t norm_pages[head_tiles] = {0, 1, 2, 3};
-        read_pages(cb_w, norm, norm_pages, head_tiles, bf16_tile_bytes);
-        noc.async_read_barrier();
-        CircularBuffer(cb_w).push_back(head_tiles);
-        // reduce scalers (fp32, whole tiles): 1.0 for sums, 1/128 for means
-        CircularBuffer(cb_scaler).reserve_back(2);
-        const uint32_t scaler_l1 = CircularBuffer(cb_scaler).get_write_ptr();
-        fused_rows::fill_words(scaler_l1, fp32_tile_bytes / 4, 0x3F800000u);
-        fused_rows::fill_words(scaler_l1 + fp32_tile_bytes, fp32_tile_bytes / 4, 0x3C000000u);
-        CircularBuffer(cb_scaler).push_back(2);
+        noc_async_read(accept.get_noc_addr(0), scratch, 64);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const float value = *reinterpret_cast<volatile tt_l1_ptr float*>(scratch);
+        accepted = value <= 0.0f ? 0u : static_cast<uint32_t>(value);
+        if (accepted >= rows) {
+            accepted = rows - 1;
+        }
     }
+    const uint32_t state_slot = accepted * value_heads * head_tiles * head_tiles;
+    const uint32_t history_slot = accepted * qkv_column_tiles;
+#else
+    constexpr uint32_t state_slot = 0, history_slot = 0;
+#endif
 
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t head = get_arg_val<uint32_t>(arg++);
         const uint32_t block = get_arg_val<uint32_t>(arg++);
+        const uint32_t own_qk = get_arg_val<uint32_t>(arg++);
         const uint32_t qk_head = head / 3;
 
-        uint32_t conv_pages[conv_tiles];
-        for (uint32_t c = 0; c < head_tiles; ++c) {
-            conv_pages[c] = qk_head * head_tiles + c;
-            conv_pages[head_tiles + c] = k_tile0 + qk_head * head_tiles + c;
+        // the item's own q/k tile (share_qk; if any) or all eight, then its v block
+        uint32_t conv_pages[max_conv_tiles];
+        uint32_t conv_tiles = 0;
+        if constexpr (share_qk) {
+            if (own_qk != no_qk_tile) {
+                conv_pages[conv_tiles++] =
+                    (own_qk < head_tiles ? 0 : k_tile0 - head_tiles) + qk_head * head_tiles + own_qk;
+            }
+        } else {
+            for (uint32_t c = 0; c < head_tiles; ++c) {
+                conv_pages[c] = qk_head * head_tiles + c;
+                conv_pages[head_tiles + c] = k_tile0 + qk_head * head_tiles + c;
+            }
+            conv_tiles = qk_tiles;
         }
         for (uint32_t c = 0; c < block_tiles; ++c) {
-            conv_pages[qk_tiles + c] = v_tile0 + head * head_tiles + block * block_tiles + c;
+            conv_pages[conv_tiles++] = v_tile0 + head * head_tiles + block * block_tiles + c;
         }
         // The conv inputs go out per output tile t (cb_s 3t.., cb_t 4t..) so the next tile's DRAM reads overlap this
         // tile's slot assembly. The L1 bases are taken once: the per-tile pushes below move the CBs' write pointers.
@@ -224,12 +239,22 @@ void kernel_main() {
             .projected = CircularBuffer(cb_p).get_write_ptr(),
             .slots = CircularBuffer(cb_s).get_write_ptr(),
             .taps = CircularBuffer(cb_t).get_write_ptr()};
-        read_conv_tile(conv_pages[0], conv_pages[0], 0, conv_l1, projected, history, tap0, tap1, tap2, tap3);
+        read_conv_tile(
+            conv_pages[0], history_slot + conv_pages[0], 0, conv_l1, projected, history, tap0, tap1, tap2, tap3);
         noc.async_read_barrier();
         for (uint32_t t = 0; t < conv_tiles; ++t) {
             if (t + 1 < conv_tiles) {
                 read_conv_tile(
-                    conv_pages[t + 1], conv_pages[t + 1], t + 1, conv_l1, projected, history, tap0, tap1, tap2, tap3);
+                    conv_pages[t + 1],
+                    history_slot + conv_pages[t + 1],
+                    t + 1,
+                    conv_l1,
+                    projected,
+                    history,
+                    tap0,
+                    tap1,
+                    tap2,
+                    tap3);
             }
             assemble_slots(conv_l1.projected + t * bf16_tile_bytes, conv_l1.slots + (3 * t) * bf16_tile_bytes);
             noc.async_read_barrier();  // group t + 1 and tile t's slots landed
@@ -237,12 +262,18 @@ void kernel_main() {
             CircularBuffer(cb_s).push_back(3);
             CircularBuffer(cb_t).push_back(4);
         }
-
-        uint32_t z_pages[head_tiles];
-        for (uint32_t c = 0; c < head_tiles; ++c) {
-            z_pages[c] = z_tile0 + head * head_tiles + c;
+        if (item == 0) {  // first needed by the gated norm: read after the first conv inputs
+            const uint32_t norm_pages[head_tiles] = {0, 1, 2, 3};
+            read_pages(cb_w, norm, norm_pages, head_tiles, bf16_tile_bytes);
+            noc.async_read_barrier();
+            CircularBuffer(cb_w).push_back(head_tiles);
         }
-        read_pages(cb_z, projected, z_pages, head_tiles, bf16_tile_bytes);
+
+        uint32_t z_pages[block_tiles];
+        for (uint32_t c = 0; c < block_tiles; ++c) {
+            z_pages[c] = z_tile0 + head * head_tiles + block * block_tiles + c;
+        }
+        read_pages(cb_z, projected, z_pages, block_tiles, bf16_tile_bytes);
         // the a and b tiles once: the compute's gates take every row of every head in one pass
         CircularBuffer(cb_ab).reserve_back(2);
         noc.async_read(
@@ -263,12 +294,12 @@ void kernel_main() {
         for (uint32_t kt = 0; kt < head_tiles; ++kt) {
             for (uint32_t c = 0; c < block_tiles; ++c) {
                 state_pages[kt * block_tiles + c] =
-                    head * head_tiles * head_tiles + kt * head_tiles + block * block_tiles + c;
+                    state_slot + head * head_tiles * head_tiles + kt * head_tiles + block * block_tiles + c;
             }
         }
         read_pages(cb_state, state, state_pages, block_state_tiles, fp32_tile_bytes);
         noc.async_read_barrier();
-        CircularBuffer(cb_z).push_back(head_tiles);
+        CircularBuffer(cb_z).push_back(block_tiles);
         CircularBuffer(cb_ab).push_back(2);
         CircularBuffer(cb_dtna).push_back(2);
         CircularBuffer(cb_state).push_back(block_state_tiles);
@@ -281,23 +312,26 @@ void kernel_main() {
             }
         }
         CircularBuffer(cb_mask).push_back(rows);
-        // The gates: each row's element of cb_gall (tile 0 beta, tile 1 decay) replicated into one full fp32 tile per
-        // row (exact 32-bit copies), pushed row by row so row 0 starts first.
-        {
-            CircularBuffer(cb_gall).wait_front(2);
-            const CoreLocalMem<volatile uint32_t> gates(CircularBuffer(cb_gall).get_read_ptr());
-            CircularBuffer(cb_beta).reserve_back(rows);
-            CircularBuffer(cb_decay).reserve_back(rows);
-            const uint32_t beta_l1 = CircularBuffer(cb_beta).get_write_ptr();
-            const uint32_t decay_l1 = CircularBuffer(cb_decay).get_write_ptr();
-            for (uint32_t r = 0; r < rows; ++r) {
-                const uint32_t element = fused_rows::face_element(r, head);
-                fill_tile_words(beta_l1 + r * fp32_tile_bytes, gates[element]);
-                fill_tile_words(decay_l1 + r * fp32_tile_bytes, gates[fp32_tile_bytes / 4 + element]);
-                CircularBuffer(cb_beta).push_back(1);
-                CircularBuffer(cb_decay).push_back(1);
+#if defined(SCAN_DEFERRED)
+        // slot 0 of conv tile t holds window rows 0..31 ([history rows 0..2 | projection rows]); candidate a's rows
+        // 0..2 are window rows a + 1 .. a + 3 (rows 3..31 of the candidate tiles stay zero from their allocation)
+        constexpr uint32_t run_bytes = history_rows * half_row_bytes, staged = 128;
+        for (uint32_t t = 0; t < conv_tiles; ++t) {
+            const uint32_t slot0 = conv_l1.slots + 3 * t * bf16_tile_bytes;
+            for (uint32_t a = 0; a < rows; ++a) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    local_copy(scratch + f * staged, slot0 + f * face_bytes + (a + 1) * half_row_bytes, run_bytes);
+                }
+                noc_async_read_barrier();
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc_async_write(
+                        scratch + f * staged,
+                        history.get_noc_addr(a * qkv_column_tiles + conv_pages[t], f * face_bytes),
+                        run_bytes);
+                }
+                noc_async_write_barrier();
             }
-            CircularBuffer(cb_gall).pop_front(2);
         }
+#endif
     }
 }

@@ -120,12 +120,15 @@ class Qwen38TTNNSamplerTailConstants:
     policy_row: Any  # fp32 ROW_MAJOR [1,1,1,16]: top_k, top_p, min_weight, greedy_flag, presence_penalty
     uniforms: Any  # fp32 ROW_MAJOR [1,1,1,16]: lane r = row r's draw
     weight_table: Any  # fp32 ROW_MAJOR [1,1,1,65536]
-    history: Any  # uint32 ROW_MAJOR [1,1,rows,HIST_WORDS], L1 height-sharded on core (0, 0)
+    history: Any  # uint32 ROW_MAJOR [1,1,rows,HIST_WORDS], L1 height-sharded on core (0, 0); None: no presence history
     guard: Any  # fp32 ROW_MAJOR [1,1,1,16]: lane 0 the rows' guard mask (bit r = row r)
     resident_temperature: float | None = None
     resident_policy: Any = None  # a Qwen38DeviceSamplerPolicy
     mesh_device: Any = field(default=None, repr=False)
     presence_on_device: bool = True
+    # write_uniform's host draws row: per-device 16-lane shards borrowing one torch row (None until the first write)
+    uniform_image: Any = field(default=None, repr=False)
+    uniform_lanes: Any = field(default=None, repr=False)
 
     HOST_WRITTEN = ("policy_row", "uniforms", "weight_table", "history")
 
@@ -140,8 +143,11 @@ class Qwen38TTNNSamplerTailConstants:
 
     @classmethod
     def build(
-        cls, mesh_device, mesh_contract: Qwen38MeshContract, *, rows: int = 1
+        cls, mesh_device, mesh_contract: Qwen38MeshContract, *, rows: int = 1, history: bool = True
     ) -> "Qwen38TTNNSamplerTailConstants":
+        """``history=False``: no presence history (its L1 shard is ``rows`` x 31 KB); for programs that read only the
+        policy, the uniforms and the table (``mtp_accept``), not for this sampler."""
+
         if not 1 <= rows <= MAX_ROWS:
             raise ValueError(f"sampler_tail serves 1..{MAX_ROWS} rows, got {rows}")
         replicate = _mapper(mesh_device)
@@ -163,19 +169,21 @@ class Qwen38TTNNSamplerTailConstants:
             policy_row=upload(_policy_row(greedy), ttnn.float32),
             uniforms=upload(torch.zeros(1, 1, 1, SCALAR_LANES, dtype=torch.float32), ttnn.float32),
             weight_table=upload(ds.weight_table(1.0), ttnn.float32),
-            history=upload(
-                history_image(rows, [[] for _ in range(rows)]), ttnn.uint32, cls.history_memory_config(rows)
-            ),
+            history=None
+            if not history
+            else upload(history_image(rows, [[] for _ in range(rows)]), ttnn.uint32, cls.history_memory_config(rows)),
             guard=upload(torch.zeros(1, 1, 1, SCALAR_LANES, dtype=torch.float32), ttnn.float32),
             resident_temperature=1.0,
             resident_policy=greedy,
             mesh_device=mesh_device,
+            presence_on_device=history,
         )
         result.validate(mesh_contract)
         return result
 
     def tensors(self) -> tuple[Any, ...]:
-        return (self.policy_row, self.uniforms, self.weight_table, self.history, self.guard)
+        tensors = (self.policy_row, self.uniforms, self.weight_table, self.history, self.guard)
+        return tuple(tensor for tensor in tensors if tensor is not None)
 
     def validate(self, mesh_contract: Qwen38MeshContract) -> None:
         expected = (
@@ -187,10 +195,14 @@ class Qwen38TTNNSamplerTailConstants:
         )
         for name, shape, dtype in expected:
             tensor = getattr(self, name)
+            if tensor is None and name == "history":
+                continue
             if _shape(tensor) != shape or tensor.dtype != dtype or tensor.layout != ttnn.ROW_MAJOR_LAYOUT:
                 raise RuntimeError(f"sampler_tail {name} must be {dtype} ROW_MAJOR {shape}, got {_metadata(tensor)}")
             if self.mesh_device.get_num_devices() > 1:
                 mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
+        if self.history is None:
+            return
         config = self.history.memory_config()
         if (
             not config.is_sharded()
@@ -199,9 +211,9 @@ class Qwen38TTNNSamplerTailConstants:
         ):
             raise RuntimeError(f"sampler_tail history must be one L1 shard on the program's core, got {config}")
 
-    def _write(self, name: str, host: torch.Tensor, dtype) -> None:
+    def _write(self, name: str, host: torch.Tensor, dtype, cq_id: int = 0) -> None:
         image = ttnn.from_torch(host, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=_mapper(self.mesh_device))
-        ttnn.copy_host_to_device_tensor(image, getattr(self, name))
+        ttnn.copy_host_to_device_tensor(image, getattr(self, name), **({"cq_id": cq_id} if cq_id else {}))
 
     def write_policy(self, policy) -> dict[str, Any]:
         """Request start: the policy row and, when the temperature changes, the table; returns what was written.
@@ -222,12 +234,28 @@ class Qwen38TTNNSamplerTailConstants:
             written["scalars"] = True
         return written
 
-    def write_uniform(self, uniform: float) -> None:
-        """One step's draw for the decode row (row 0)."""
+    def write_uniform(self, uniform: float, cq_id: int = 0) -> None:
+        """One step's draw for the decode row (row 0). On a mesh the draw goes into a persistent host row whose
+        per-device shards borrow its storage (a replicated from_torch copies the row at every call)."""
 
-        self.write_uniforms([uniform])
+        devices = self.mesh_device.get_num_devices() if self.mesh_device is not None else 1
+        if devices == 1:
+            self.write_uniforms([uniform], cq_id=cq_id)
+            return
+        if not 0 <= uniform < 1:
+            raise ValueError(f"uniform must lie in [0, 1), got {uniform!r}")
+        if self.uniform_image is None:
+            mesh_shape = tuple(int(value) for value in self.mesh_device.shape)
+            row = torch.zeros(1, 1, 1, mesh_shape[1] * SCALAR_LANES, dtype=torch.float32)
+            mapper = ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=mesh_shape, dims=(None, 3))
+            self.uniform_image = ttnn.from_torch(
+                row, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper
+            )
+            self.uniform_lanes = row.numpy().reshape(mesh_shape[1], SCALAR_LANES)
+        self.uniform_lanes[:, 0] = uniform
+        ttnn.copy_host_to_device_tensor(self.uniform_image, self.uniforms, **({"cq_id": cq_id} if cq_id else {}))
 
-    def write_uniforms(self, uniforms: list[float]) -> None:
+    def write_uniforms(self, uniforms: list[float], cq_id: int = 0) -> None:
         """The rows' draws (``n * 2**-24``, exact in fp32), lane r = row r."""
 
         if not 1 <= len(uniforms) <= self.rows:
@@ -237,7 +265,7 @@ class Qwen38TTNNSamplerTailConstants:
             if not 0 <= uniform < 1:
                 raise ValueError(f"uniform must lie in [0, 1), got {uniform!r}")
             row[0, 0, 0, r] = uniform
-        self._write("uniforms", row, ttnn.float32)
+        self._write("uniforms", row, ttnn.float32, cq_id=cq_id)
 
     def reset_history(self) -> None:
         """Request start: no token emitted yet, on every row."""
@@ -247,11 +275,14 @@ class Qwen38TTNNSamplerTailConstants:
     def rewrite_history(self, emitted: list[list[int]]) -> None:
         """The rows' emitted tokens as the host knows them (the two steps whose token is not the device's draw)."""
 
+        if self.history is None:
+            raise RuntimeError("these constants hold no presence history")
         self._write("history", history_image(self.rows, emitted), ttnn.uint32)
 
     def mark_corruptible(self) -> None:
         for name in (*self.HOST_WRITTEN, "guard"):  # the guard row: rewritten by every replay
-            acknowledge_corruptible(getattr(self, name))
+            if getattr(self, name) is not None:
+                acknowledge_corruptible(getattr(self, name))
 
     def release(self) -> None:
         for tensor in self.tensors():
@@ -275,6 +306,8 @@ def sampler_tail(row: Any, greedy_token_row: Any, constants: "Qwen38TTNNSamplerT
 
     if not isinstance(constants, Qwen38TTNNSamplerTailConstants):
         raise TypeError("sampler_tail needs Qwen38TTNNSamplerTailConstants (the composite takes its own)")
+    if constants.history is None:
+        raise ValueError("sampler_tail reads the presence history: build its constants with history=True")
     rows = _rows_of(row)
     if rows != constants.rows:
         raise ValueError(f"candidate rows {rows} vs the constants' {constants.rows} rows")

@@ -6,10 +6,10 @@
 The device sampler's law (``sampler_tail``: integer table weights, exact prefix sums, one fp32 multiply per decision,
 no division): row ``j`` accepts ``d_{j+1}`` iff ``fl32(u_j * S_j) < w_j(d_{j+1})`` (``S_j`` the row's kept total,
 ``w_j(d)`` the kept weight of ``d``, 0 when not kept; a tie rejects). The first rejection draws ``x*`` from that row
-with ``d`` skipped in the prefix sums, using the second uniform ``v``; with every draft accepted ``x*`` is the bonus
-row's draw with ``v``. The outputs are the split verify's decision buffers exactly as ``write_verify_decision`` writes
+with ``d`` skipped in the prefix sums, using the next uniform ``u_{j+1}``; with every draft accepted ``x*`` is the bonus
+row's draw with ``u_k``. The outputs are the split verify's decision buffers exactly as ``write_verify_decision`` writes
 them, plus a 16-lane statistics row. The host mirror is :func:`accept_reference`. The constants are the sampler
-tail's built with ``rows = k + 1``: the uniforms row holds ``[u_0 .. u_{k-1}, v]``.
+tail's built with ``rows = k + 1``: the uniforms row holds ``[u_0 .. u_k]``.
 """
 
 from __future__ import annotations
@@ -201,7 +201,7 @@ def accept_reference(
 ) -> AcceptReference:
     """The kernel's decision on the host.
 
-    ``candidate_rows`` fp32 ``[k + 1, 256]`` (per shard 32 values then 32 ids), ``uniforms`` ``[u_0 .. u_{k-1}, v]``
+    ``candidate_rows`` fp32 ``[k + 1, 256]`` (per shard 32 values then 32 ids), ``uniforms`` ``[u_0 .. u_k]``
     (multiples of ``2**-24``), ``sentinel`` the token the alignment lanes past ``a*`` hold."""
 
     k = len(drafts)
@@ -210,7 +210,7 @@ def accept_reference(
     if tuple(candidate_rows.shape) != (k + 1, ROW_LANES) or candidate_rows.dtype != torch.float32:
         raise ValueError(f"candidate rows must be fp32 [{k + 1}, {ROW_LANES}], got {tuple(candidate_rows.shape)}")
     if len(uniforms) != k + 1:
-        raise ValueError(f"{k} drafts take {k + 1} uniforms (u_0 .. u_{k - 1}, v), got {len(uniforms)}")
+        raise ValueError(f"{k} drafts take {k + 1} uniforms (u_0 .. u_k), got {len(uniforms)}")
     uniforms = [_check_uniform(u) for u in uniforms]
     if table is None:
         from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import weight_table
@@ -234,7 +234,7 @@ def accept_reference(
         if theta_j < float(_f32(w_d)):
             alignment[j] = int(draft)
             continue
-        token, theta = theta_draw(row, uniforms[k], skip=lane_d)
+        token, theta = theta_draw(row, uniforms[j + 1], skip=lane_d)
         alignment[j] = token
         return AcceptReference(
             j, token, tuple(alignment), tuple(weights), tuple(totals), guard_mask, True, theta, row.kept

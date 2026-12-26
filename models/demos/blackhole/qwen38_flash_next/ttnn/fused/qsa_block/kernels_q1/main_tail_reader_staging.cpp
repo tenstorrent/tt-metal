@@ -7,7 +7,8 @@
 // lane's packed row [v | k] (-0 -> +0 as the chain's SFPU one-hot select does).
 // Compile-time args: TensorAccessorArgs staging, v, kv_block_start, kv_row_hit.  Runtime args: 0 staging, 1 v, 2
 // kv_block_start, 3 kv_row_hit, 4 rows, 5 first tile of the value in v (0 for the separate projection shard; the v
-// window's first tile in the merged projection shard), 6 lane_first, 7 lane_count (this staging core's lanes).
+// window's first tile in the merged projection shard), 6 lane_first, 7 lane_count (this staging core's lanes), 8-11 the
+// key norm and key rope cores' NoC (x, y).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -16,6 +17,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "../kernels/main_tail_cbs.h"
+#include "../kernels/main_tail_started.h"
 #include "own_position.h"
 
 using namespace main_tail;
@@ -29,6 +31,9 @@ void kernel_main() {
     const uint32_t value_first_tile = get_arg_val<uint32_t>(5);
     const uint32_t lane_first = get_arg_val<uint32_t>(6);
     const uint32_t lane_count = get_arg_val<uint32_t>(7);
+    for (uint32_t k = 0; k < 2; ++k) {  // started: the key cores write into cb_pack
+        started_raise(get_arg_val<uint32_t>(8 + 2 * k), get_arg_val<uint32_t>(9 + 2 * k));
+    }
     constexpr auto staging_args = TensorAccessorArgs<0>();
     constexpr auto value_args = TensorAccessorArgs<staging_args.next_compile_time_args_offset()>();
     constexpr auto block_start_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
@@ -94,4 +99,5 @@ void kernel_main() {
     }
     key_rotated_handoff.set(0);
     key_normalized_handoff.set(0);
+    noc_async_atomic_barrier();  // the started raises
 }

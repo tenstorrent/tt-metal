@@ -413,6 +413,7 @@ def test_resolve_greedy_rows_on_device_matches_the_per_row_owner_rule_with_ties(
 def test_final_mixer_rows_are_bitwise_the_one_row_mixer_per_row(verify_fake, flat_views: bool) -> None:
     mixer = object.__new__(final_mixer_module.Qwen38TTNNFinalMixer)
     mixer.mesh_device = "mesh"
+    mixer._gr = None  # the composed chain, not the fused GR read
     mixer.mesh_contract = FakeContract()
     mixer.collective_topology = "linear"
     mixer.compute_config = "compute_config"
@@ -467,8 +468,8 @@ def test_verify_token_rows_pad_with_the_zero_embedding_token_and_readback_parses
 def test_moe_row_admission_and_flags_are_untouched(expect_error) -> None:
     assert moe_module.SUPPORTED_ROWS == (*range(1, 33), 128)
     assert moe_module.ROWS5_HARDWARE_PROVEN is True and moe_module.ROWS32_HARDWARE_PROVEN is True
-    # k = 5 runs the 6-row form (ROWS6_HARDWARE_PROVEN)
-    assert [mtp_v2.moe_rows_for(k + 1) for k in mtp_v2.SUPPORTED_DRAFTS] == [5, 5, 6]
+    # the verify MoE runs the k + 1 real rows
+    assert [mtp_v2.moe_rows_for(k + 1) for k in mtp_v2.SUPPORTED_DRAFTS] == [4, 5, 6]
     assert mtp_v2.SUPPORTED_DRAFTS == (3, 4, 5) and mtp_v2.DEFAULT_DRAFTS == 4
     # The 32-row form holds every k up to 31; the QSA verify path caps a pass at VERIFY_MAX_ROWS = 6 rows, so k = 5 is
     # the largest draft count the verify runs.
@@ -477,7 +478,7 @@ def test_moe_row_admission_and_flags_are_untouched(expect_error) -> None:
     with expect_error(ValueError):  # allow-pytest.raises: the row bound is a contract
         mtp_v2.moe_rows_for(33)
     # An explicit override (the runner's argument) is admitted for the instance it constructs, nothing else.
-    assert [mtp_v2.resolve_moe_rows(k + 1, None) for k in mtp_v2.SUPPORTED_DRAFTS] == [5, 5, 6]
+    assert [mtp_v2.resolve_moe_rows(k + 1, None) for k in mtp_v2.SUPPORTED_DRAFTS] == [4, 5, 6]
     assert mtp_v2.resolve_moe_rows(6, 6) == 6 and mtp_v2.resolve_moe_rows(4, 5) == 5
     source = inspect.getsource(mtp_v2._allocate_layer_verify_state)
     assert "admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,)," in source
@@ -521,7 +522,7 @@ def test_verify_body_creates_no_host_tensors_and_updates_the_position_last() -> 
     # sentinel).
     resolve = source_segment(MTP_V2_SOURCE, functions["_resolve_rows"])
     assert "ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE)" in resolve
-    assert "ttnn.concat([lanes, sentinel_tail], dim=3" in resolve and "if rows == CHUNK_ROWS:" in resolve
+    assert "ttnn.concat([lanes, sentinel_tail], dim=3" in resolve and "if rows != CHUNK_ROWS:" in resolve
     assert "rows=verify.rows, sentinel_tail=verify.accept_constants.sentinel_tail" in source
     alignment = source_segment(MTP_V2_SOURCE, functions["_forward_alignment"])
     assert "rows=verify.rows, sentinel_tail=constants.sentinel_tail" in alignment
@@ -532,7 +533,14 @@ def test_every_layer_commits_the_previous_pass_before_its_new_rows() -> None:
     functions = source_functions(MTP_V2_SOURCE)
     calls = ordered_calls(functions["_forward_layer_verify"])
     order = {name: calls.index(name) for name in calls}
-    assert order["layer.ple.commit_rows"] < order["layer.ple.inject_rows"]
+    # The PLE half (its commit in front of its injection) is shared with the spanned form and runs first in both.
+    ple_calls = ordered_calls(functions["_verify_ple"])
+    assert ple_calls.index("layer.ple.commit_rows") < ple_calls.index("layer.ple.inject_rows")
+    assert order["_verify_ple"] < order["layer.attention_gr.read_rows"]
+    spanned = ordered_calls(functions["_forward_layer_verify_spanned"])
+    assert spanned.index("_verify_ple") < spanned.index("attention.commit_rows")
+    assert spanned.index("attention.commit_rows") < spanned.index("attention.forward_rows_partial")
+    assert spanned.index("attention.commit_verify") < spanned.index("attention.forward_verify_generic")
     assert order["layer.attention.commit_rows"] < order["layer.attention.forward_rows"]
     assert order["layer.attention.commit_verify"] < order["layer.attention.forward_verify_generic"]
     assert (
@@ -546,15 +554,22 @@ def test_every_layer_commits_the_previous_pass_before_its_new_rows() -> None:
     assert "_deallocate(attention_owner, residual_owner" in source and "_deallocate(mlp_result.hidden_sharded" in source
     assert "_deallocate(attention_hidden" not in source and "_deallocate(moe_hidden" not in source
     # The verify body of the model runs the 48 layers then the alignment, and forward_verify is the only writer of P.
-    model_calls = ordered_calls(functions["forward_verify"])
-    assert model_calls.index("gdn_module.build_rows_selectors") < model_calls.index(
-        "qsa_module.derive_qsa_verify_inputs"
-    )
+    opening_calls = ordered_calls(functions["forward_verify_opening"])
     assert (
-        model_calls.index("_embed_rows")
-        < model_calls.index("_forward_layer_verify")
-        < model_calls.index("model.final_mixer.rows")
+        opening_calls.index("gdn_module.build_rows_selectors")
+        < opening_calls.index("_verify_position_inputs")
+        < opening_calls.index("_embed_rows")
+        < opening_calls.index("_forward_backbone_verify")
     )
+    model_calls = ordered_calls(functions["forward_verify"])
+    assert model_calls.index("forward_verify_opening") < model_calls.index("_forward_backbone_verify")
+    # The opening runs the layers in front of the PLE layer, the body the rest: every layer once.
+    assert "layers=range(PLE_CHECKPOINT_LAYER)," in source_segment(MTP_V2_SOURCE, functions["forward_verify_opening"])
+    assert "layers=range(PLE_CHECKPOINT_LAYER, BACKBONE_LAYERS)," in source_segment(
+        MTP_V2_SOURCE, functions["forward_verify"]
+    )
+    backbone_calls = ordered_calls(functions["_forward_backbone_verify"])
+    assert "_forward_layer_verify" in backbone_calls and "_forward_layer_verify_spanned" in backbone_calls
     assert model_calls.index("accept_rows") < model_calls.index("_forward_alignment")
 
 
@@ -580,12 +595,18 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_validate_rope_rows",
         "_validate_rope_rows",
         "_validate_verify_inputs",
+        "_flat_tp4",
         "_all_gather_hidden_rows",
         # the merged index|main projection (one matmul for the rows-fused path), then the index half of it
         "_project_merged_rows",
+        # the index chain as one program on the merged shard (the separate programs when it is off)
+        "_index_verify_rows",
         "_index_projection_rows",
         "_write_compressed_index_verify",
         "_score_blocks_chunk",
+        # the span's form: the attention rows program on the top-k blocks and the main tail's query
+        "_top_blocks",
+        "_main_tail_rows",
         "_materialize_rows_chunk",
         # the qsa_rows family: the fused main tail of the verify rows, then the attention on its query; the chain's
         # projection + KV write + attention stay as the fallback branch

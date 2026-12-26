@@ -17,6 +17,17 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+#ifdef GR_ROW0_SFPU
+// QWEN38_GR_ROW0: only row 0 of each tile carries data (gr_rows.h), so the SFPU ops run on faces 0 and 1 only
+#define GR_SFPU_VM VectorMode::R
+#else
+#define GR_SFPU_VM VectorMode::RC
+#endif
+#ifndef GR_SFPU_ITER
+// SFPU iterations per face (each covers 4 rows x 8 columns): 2 = rows 0-3, enough when only row 0 carries data
+#define GR_SFPU_ITER 8
+#endif
+
 void kernel_main() {
     constexpr uint32_t low_rank_tiles = get_compile_time_arg_val(0);
     constexpr uint32_t devices = get_compile_time_arg_val(1);
@@ -68,7 +79,11 @@ void kernel_main() {
         for (uint32_t t = 0; t < low_rank_tiles; ++t) {
             tile_regs_acquire();
             copy_tile(c_q, t, 0);
+#ifdef GR_ROW0_SFPU
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, false, calculate_silu, (false, GR_SFPU_ITER), 0, VectorMode::R));
+#else
             silu_tile<false>(0);
+#endif
             tile_regs_commit();
             lr.reserve_back(1);
             tile_regs_wait();
@@ -81,9 +96,20 @@ void kernel_main() {
             tile_regs_acquire();
             copy_tile(c_q, inject, 0);
             sigmoid_tile_init<false>();
-            sigmoid_tile<VectorMode::RC, false, false>(0);
+            sigmoid_tile<GR_SFPU_VM, false, false, GR_SFPU_ITER>(0);
             binop_with_scalar_tile_init();
-            mul_unary_tile<true>(0, 0x40000000u);
+#ifdef GR_ROW0_SFPU
+            MATH(SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                true,
+                calculate_binop_with_scalar,
+                (APPROX, MUL_UNARY, GR_SFPU_ITER, true),
+                0,
+                VectorMode::R,
+                0x40000000u));
+#else
+            mul_unary_tile<true>(0, 0x40000000u, GR_SFPU_VM);
+#endif
             tile_regs_commit();
             inj.reserve_back(1);
             tile_regs_wait();

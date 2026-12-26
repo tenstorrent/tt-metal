@@ -50,6 +50,7 @@ FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extr
         dst_tile_offset * tile_bytes;  // the CB sits at one address on every core that declares it
     MulticastEndpoint mcast;
     constexpr bool from_far_corner = noc_index != 0;  // NOC_1: start at the bottom-right corner
+    noc.async_write_barrier();
     noc.async_write_multicast(
         CoreLocalMem<uint32_t>(src_addr),
         mcast,

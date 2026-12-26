@@ -3,9 +3,10 @@
 
 """The MTP pass's device acceptance without a device: the switch, the admission table, the per-request protocol on
 fake constants (the policy at request start, ``k + 1`` uniforms from the request's stream before every verify
-launch), the statistics row's parsing and the ledger's counters, the pass record's fields, the gate's re-derivation
-of a recorded pass and of the session's dump, the extension's pass-loop contract, the chain-open construction and the
-fingerprint token."""
+launch; with the host stream the request's generator draws, rewound to the pass's consumption), the device law on
+the host draws against the host-decided pass, the statistics row's parsing and the ledger's counters, the pass
+record's fields, the gate's re-derivation of a recorded pass and of the session's dump, the extension's pass-loop
+contract, the chain-open construction and the fingerprint token."""
 
 from __future__ import annotations
 
@@ -27,7 +28,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import device_sampler as ds
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as ma
-from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import Qwen38SamplingParameters, UniformStream
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import (
+    EXPECTED_VOCAB_RANGES,
+    Qwen38SamplingParameters,
+    UniformStream,
+)
 
 K = 4
 
@@ -61,14 +66,17 @@ def _request(profile=Qwen38SamplingParameters.official_thinking, **fields):
 
 
 def _rows(seed: int) -> torch.Tensor:
-    """``k + 1`` candidate rows of bf16 values and distinct ids, per shard ``[values | ids]``."""
+    """``k + 1`` candidate rows as the device writes them: per shard ``[values | ids]``, bf16 values descending and
+    distinct ids of the shard's vocabulary slice."""
 
     g = torch.Generator().manual_seed(seed)
     rows = torch.zeros(K + 1, ma.ROW_LANES)
     for r in range(K + 1):
         packs = rows[r].reshape(4, 2, 32)
-        packs[:, 0] = (torch.randn(128, generator=g) * 3).to(torch.bfloat16).float().reshape(4, 32)
-        packs[:, 1] = torch.randperm(248320, generator=g)[:128].float().reshape(4, 32)
+        values = (torch.randn(4, 32, generator=g) * 3).to(torch.bfloat16).float()
+        packs[:, 0] = torch.sort(values, dim=-1, descending=True).values
+        for shard, (start, end) in enumerate(EXPECTED_VOCAB_RANGES):
+            packs[shard, 1] = (torch.randperm(end - start, generator=g)[:32] + start).float()
     return rows
 
 
@@ -79,9 +87,14 @@ def test_switch_parsing(expect_error):
     assert da.device_accept_switch({}) is False
     assert da.device_accept_switch({da.SWITCH: "0"}) is False
     assert da.device_accept_switch({da.SWITCH: "1"}) is True
+    assert da.device_accept_switch({da.SWITCH: "host"}) is True
+    assert da.device_accept_stream({da.SWITCH: "1"}) == da.STREAM_SPLITMIX
+    assert da.device_accept_stream({da.SWITCH: "host"}) == da.STREAM_HOST
+    assert da.device_accept_stream({}) is None
+    assert da.device_accept_stream({da.SWITCH: "0"}) is None
     with expect_error(ValueError, match=da.SWITCH):
         da.device_accept_switch({da.SWITCH: "yes"})
-    assert da.for_chain(None, None, drafts=4, environ={}) is None
+    assert da.for_chain(None, None, drafts=4, environ={da.SWITCH: "0"}) is None
     assert da.for_chain(None, None, drafts=None, environ={da.SWITCH: "1"}) is None
 
 
@@ -120,6 +133,71 @@ def test_request_protocol_on_fake_constants(expect_error):
     assert constants.corruptible and constants.released
     with expect_error(ValueError, match="1..4 drafts"):
         da.Qwen38DeviceAcceptance(5, FakeConstants(6))
+
+
+def test_host_stream_writes_the_generator_draws_and_settles_where_the_host_pass_leaves_them(expect_error):
+    constants = FakeConstants(rows=K + 1)
+    acceptance = da.Qwen38DeviceAcceptance(K, constants, da.STREAM_HOST)
+    request = _request()
+    acceptance.begin_request(request)
+    assert request.mtp_arithmetic == da.ARITHMETIC_DEVICE_HOST_DRAWS
+    reference = torch.Generator(device="cpu").manual_seed(request.parameters.seed)
+    draws = [float(torch.rand((), generator=reference, dtype=torch.float32)) for _ in range(40)]
+    hook = acceptance.before_verify(request)
+    consumed = 0
+    for accepted in (1, K, 0, 2, K, 3):  # a rejection consumes a* + 2 draws, a full acceptance k + 1
+        hook([7, 1, 2, 3, 4])
+        assert constants.uniforms[-1] == draws[consumed : consumed + K + 1]
+        with expect_error(RuntimeError, match="not settled"):
+            hook([7, 1, 2, 3, 4])
+        acceptance.settle(request, accepted)
+        consumed += min(accepted + 2, K + 1)
+        assert request.draw() == draws[consumed]  # the next host draw is the host-decided pass's next one
+        consumed += 1
+    assert request.uniforms == []  # the splitmix ledger stays empty
+    with expect_error(RuntimeError, match="without its uniforms"):
+        acceptance.settle(request, 0)
+
+
+def _host_pass(rows: torch.Tensor, drafts: list[int], parameters, uniforms: list[float]) -> tuple[int, int, int]:
+    """The host-decided pass (``accept_point_mass`` over ``candidate_distributions``) on a list of draws:
+    ``(a*, x*, draws consumed)``."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import Qwen38CandidateRows, candidate_distributions
+    from models.demos.blackhole.qwen38_flash_next.ttnn.speculative_sampling import accept_point_mass
+
+    distributions = candidate_distributions(
+        Qwen38CandidateRows.from_host_rows(rows), parameters, row_tokens=[1234, *drafts]
+    )
+    feed = iter(uniforms)
+    acceptance = accept_point_mass(distributions.row, drafts, lambda: next(feed))
+    return acceptance.accepted, acceptance.token, acceptance.draws
+
+
+def test_device_law_on_the_host_draws_decides_as_the_host_pass():
+    """The device law on the draws the host-decided pass would make: the same ``(a*, x*)`` and draw count except where
+    the table weights (logit steps of 1/1024) move a decision across its threshold."""
+
+    parameters = sampling_parameters(temperature=1.0, top_k=20, top_p=0.95, seed=5)
+    policy = ds.Qwen38DeviceSamplerPolicy.from_parameters(parameters)
+    table = ds.weight_table(policy.temperature)
+    g = torch.Generator().manual_seed(29)
+    passes, mismatches = 3000, 0
+    for index in range(passes):
+        rows = _rows(1000 + index)
+        rows.reshape(K + 1, 4, 2, 32)[:, :, 0] *= float(torch.rand((), generator=g)) * 2 + 0.5
+        kept = [ma.row_kept_set(*ds.candidate_row_lanes(rows[r]), policy, table) for r in range(K + 1)]
+        drafts = []
+        for j in range(K):  # mostly a likely kept token, sometimes the top one, sometimes one no row keeps
+            pick = int(torch.randint(0, 8, (), generator=g))
+            drafts.append(7 if pick == 7 else kept[j].ids[min(pick, kept[j].kept - 1)])
+        uniforms = [int(torch.randint(0, 1 << 24, (), generator=g)) * 2.0**-24 for _ in range(K + 1)]
+        device = ma.accept_reference(rows, drafts, policy, uniforms, table=table, sentinel=ZERO_EMBEDDING_TOKEN)
+        host = _host_pass(rows, drafts, parameters, uniforms)
+        device_draws = min(device.accepted + 2, K + 1)
+        mismatches += (device.accepted, device.token, device_draws) != host
+    print(f"host-draw device law: {mismatches} of {passes} passes differ from the host pass")
+    assert mismatches <= passes // 100
 
 
 # --- the statistics row, the pass record, the gate --------------------------------------------------------------------

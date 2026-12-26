@@ -36,6 +36,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_lanes, mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import LONG_CHUNK_ROWS
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import transient_l1
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPool, Qwen38TTNNLanePager
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import PLE_CHECKPOINT_LAYER
 
@@ -178,6 +179,10 @@ class Qwen38LanesSession:
             **({"pools": chain.pools, "mtp_pools": chain.mtp_paged_pools, "paging": chain.paging} if paged else {}),
         )
         self.draft = mtp_lanes.allocate_lane_draft_state(model, self.verify)
+        # the L1 the lanes' pass shares with the prefill: here while the lane programs compile and from their captures on
+        l1_free = lambda: int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
+        l1_before = l1_free()
+        self._transient_l1("allocate")
         self.buckets = mtp_lane_buckets_from_env(self.lanes, self.drafts, self.environ)
         self.width_sets = {}
         for width in self.buckets[:-1]:  # the narrow widths: views of the full state, per-width constants and MoE
@@ -297,9 +302,23 @@ class Qwen38LanesSession:
             self.lane_pages = {}
             self.synced_pages = None
             self.sync_page_tables()
+        ttnn.synchronize_device(mesh)
+        l1_lanes = l1_free()
+        self._transient_l1("release")
+        logger.info(
+            f"mtp lanes: free L1 per core {l1_before} B before, {l1_lanes} B in the pass, {l1_free()} B for the prefill"
+        )
         self.program_cache_entries["after_prepare"] = resident_decode.program_cache_count(mesh)
         self.dram["after_prepare"] = _dram_view(mesh)
         self.marker("after-lanes-prepare")
+
+    def _transient_l1(self, action: str) -> None:
+        """``allocate`` / ``release`` the buffers whose L1 the lanes' pass shares with the prefill
+        (``fused/transient_l1.py``), if it has any."""
+
+        shared = transient_l1.live(self.mesh)
+        if shared is not None:
+            getattr(shared, action)()
 
     def _write_warm_page_table(self, base: int) -> None:
         """Every lane's row = its own blocks 1..n (block 0 is the null block), n covering the warm imports and the eager
@@ -388,11 +407,12 @@ class Qwen38LanesSession:
         mesh, model = self.mesh, self.model
         self.marker("before-lanes-captures")
         ttnn.synchronize_device(mesh)
+        self._transient_l1("allocate")
         before = _dram_view(mesh)
         self.dram["before_captures"] = before
         guard = lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"lanes {label}")  # noqa: E731
         started = self.clock_ns()
-        verify_id, output = mtp_lanes.capture_verify_lanes(
+        (head_id, verify_id), output = mtp_lanes.capture_verify_lanes(
             model, self.verify, catch_up=False, land_accept=True, guard=guard
         )
         self.capture_ms["verify_first"] = (self.clock_ns() - started) / 1e6
@@ -402,7 +422,9 @@ class Qwen38LanesSession:
         started = self.clock_ns()
         draft_id = mtp_lanes.capture_draft_lanes(model, self.verify, self.draft, output, guard=guard)
         self.capture_ms["draft"] = (self.clock_ns() - started) / 1e6
-        self.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(verify_first=verify_id, commit=commit_id, draft=draft_id)
+        self.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(
+            verify_first=verify_id, commit=commit_id, draft=draft_id, verify_head=head_id
+        )
         self.output = output
         acknowledge_corruptible(output.readback)
         ttnn.synchronize_device(mesh)
@@ -412,11 +434,11 @@ class Qwen38LanesSession:
             self._capture_width(self.width_sets[width], guard)
         for key in sorted(self.context_sets, key=lambda key: (-key[0], key[1])):  # the widths descending, as above
             self._capture_context(self.context_sets[key], guard)
-        trace_ids = [*chain.trace_ids(), verify_id, commit_id, draft_id]
+        trace_ids = [*chain.trace_ids(), *self.traces.verify_ids, commit_id, draft_id]
         for width_set in self.width_sets.values():
-            trace_ids += [width_set.traces.verify_first, width_set.traces.commit, width_set.traces.draft]
+            trace_ids += [*width_set.traces.verify_ids, width_set.traces.commit, width_set.traces.draft]
         for context_set in self.context_sets.values():  # the commit is the base set's, already listed
-            trace_ids += [context_set.traces.verify_first, context_set.traces.draft]
+            trace_ids += [*context_set.traces.verify_ids, context_set.traces.draft]
         for trace_id in trace_ids:
             TraceAllocationTracker.verify_before_replay(mesh, trace_id)
         after = _dram_view(mesh)
@@ -432,6 +454,7 @@ class Qwen38LanesSession:
             self.verify,
             self.draft,
             self.traces,
+            output=self.output,
             replay=chain._replay,
             enqueue=chain._enqueue,
             next_tokens=self.eager_next_tokens,
@@ -447,7 +470,9 @@ class Qwen38LanesSession:
         mesh, model, width = self.mesh, self.model, width_set.width
         view, draft = width_set.verify, width_set.draft
         started = self.clock_ns()
-        verify_id, output = mtp_lanes.capture_verify_lanes(model, view, catch_up=False, land_accept=True, guard=guard)
+        (head_id, verify_id), output = mtp_lanes.capture_verify_lanes(
+            model, view, catch_up=False, land_accept=True, guard=guard
+        )
         self.capture_ms[f"w{width}_verify_first"] = (self.clock_ns() - started) / 1e6
         started = self.clock_ns()
         commit_id = mtp_lanes.capture_commit_lanes(model, view, guard=guard)
@@ -455,7 +480,9 @@ class Qwen38LanesSession:
         started = self.clock_ns()
         draft_id = mtp_lanes.capture_draft_lanes(model, view, draft, output, guard=guard)
         self.capture_ms[f"w{width}_draft"] = (self.clock_ns() - started) / 1e6
-        width_set.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(verify_first=verify_id, commit=commit_id, draft=draft_id)
+        width_set.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(
+            verify_first=verify_id, commit=commit_id, draft=draft_id, verify_head=head_id
+        )
         width_set.output = output
         acknowledge_corruptible(output.readback)
         ttnn.synchronize_device(mesh)
@@ -471,13 +498,15 @@ class Qwen38LanesSession:
         width, context = context_set.width, context_set.context
         verify, draft = context_set.verify, context_set.draft
         started = self.clock_ns()
-        verify_id, output = mtp_lanes.capture_verify_lanes(model, verify, catch_up=False, land_accept=True, guard=guard)
+        (head_id, verify_id), output = mtp_lanes.capture_verify_lanes(
+            model, verify, catch_up=False, land_accept=True, guard=guard
+        )
         self.capture_ms[f"w{width}_c{context}_verify_first"] = (self.clock_ns() - started) / 1e6
         started = self.clock_ns()
         draft_id = mtp_lanes.capture_draft_lanes(model, verify, draft, output, guard=guard)
         self.capture_ms[f"w{width}_c{context}_draft"] = (self.clock_ns() - started) / 1e6
         context_set.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(
-            verify_first=verify_id, commit=self._base_set_commit(width), draft=draft_id
+            verify_first=verify_id, commit=self._base_set_commit(width), draft=draft_id, verify_head=head_id
         )
         context_set.output = output
         acknowledge_corruptible(output.readback)
@@ -547,7 +576,7 @@ class Qwen38LanesSession:
     def _release_context_set(self, context_set) -> None:
         ttnn.synchronize_device(self.mesh)
         if context_set.traces is not None:
-            for trace_id in (context_set.traces.verify_first, context_set.traces.draft):
+            for trace_id in (*context_set.traces.verify_ids, context_set.traces.draft):
                 ttnn.release_trace(self.mesh, trace_id)
             context_set.traces = None
         if context_set.output is not None and context_set.output.active:
@@ -574,7 +603,7 @@ class Qwen38LanesSession:
     def _release_width_set(self, width_set) -> None:
         ttnn.synchronize_device(self.mesh)
         if width_set.traces is not None:
-            for trace_id in (width_set.traces.verify_first, width_set.traces.commit, width_set.traces.draft):
+            for trace_id in (*width_set.traces.verify_ids, width_set.traces.commit, width_set.traces.draft):
                 ttnn.release_trace(self.mesh, trace_id)
             width_set.traces = None
         if width_set.output is not None and width_set.output.active:
@@ -711,7 +740,13 @@ class Qwen38LanesSession:
             if self.tower is None:
                 raise Qwen38LanesSessionError("an image prompt reached the lanes without a resident tower")
             tower_started = self.clock_ns()
-            vision, vision_record = self.tower(ids, ticket.vision_positions, ticket.images)
+            ttnn.synchronize_device(self.mesh)
+            self._transient_l1("release")  # no pass is in flight: the tower's programs take their L1
+            try:
+                vision, vision_record = self.tower(ids, ticket.vision_positions, ticket.images)
+            finally:
+                ttnn.synchronize_device(self.mesh)
+                self._transient_l1("allocate")
             tower_seconds = (self.clock_ns() - tower_started) / 1e9
             if between is not None:
                 between("tower", len(ids), len(ids))
@@ -842,11 +877,15 @@ class Qwen38LanesSession:
     def step(self):
         return self.lane_chain.step()
 
-    def step_enqueue(self, defer_read: bool = True):
+    def step_enqueue(self, defer_read: bool = True, drafts_later: bool = False):
         """The launch half of :meth:`step`; :meth:`finish` lands the pass.  ``defer_read`` False: the pass row is read
-        blocking in :meth:`finish`, as :meth:`step` reads it."""
+        blocking in :meth:`finish`, as :meth:`step` reads it.  ``drafts_later``: :meth:`finish` lands the pass while its
+        draft still runs; :meth:`settle` waits for that."""
 
-        return self.lane_chain.step_enqueue(defer_read=defer_read)
+        return self.lane_chain.step_enqueue(defer_read=defer_read, drafts_later=drafts_later)
+
+    def settle(self) -> None:
+        self.lane_chain.settle()
 
     def finish(self, pending):
         return self.lane_chain.finish(pending)
@@ -871,7 +910,7 @@ class Qwen38LanesSession:
             self._release_width_set(width_set)
         self.width_sets = {}
         if self.traces is not None:
-            for trace_id in (self.traces.verify_first, self.traces.commit, self.traces.draft):
+            for trace_id in (*self.traces.verify_ids, self.traces.commit, self.traces.draft):
                 ttnn.release_trace(mesh, trace_id)
             self.traces = None
         if self.output is not None and self.output.active:
@@ -883,6 +922,7 @@ class Qwen38LanesSession:
         if self.verify is not None:
             mtp_lanes.release_lane_verify_state(self.model, self.verify)
             self.verify = None
+        self._transient_l1("release")
         for pager in (self.backbone_pager, self.alignment_pager):
             if pager is not None:
                 pager.release()

@@ -21,6 +21,8 @@ constexpr uint32_t cb_stg = 19, cb_ones = 20, cb_stgc = 21, cb_stgw = 22, cb_rm 
     cb_row = 30;                // cb_row: the one-row staging core's packed row
 constexpr uint32_t rope_semaphore_id = 0, key_rotated_semaphore_id = 1, key_normalized_semaphore_id = 2,
                    row_done_semaphore_id = 3;  // row_done_semaphore_id: the one-row staging core's split K build
+// Receivers raise "started" (main_tail_started.h) on each core that writes into their buffers once they run this
+// program: rope core -> its norm core; staging / KV core -> the key norm and key rope cores.
 constexpr uint32_t head_tiles = 8, rope_tiles = 2, pack_tiles = 16, query_row_bytes = 1024, head_row_bytes = 512;
 constexpr uint32_t query_heads = 32;
 #ifdef MAIN_TAIL_LOCAL_HEADS

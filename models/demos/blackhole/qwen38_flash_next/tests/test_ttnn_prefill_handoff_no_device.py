@@ -28,6 +28,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     hidden_sharded,
     make_gdn_module,
     make_ple_module,
+    ple_rows_close,
     residual_rows,
     run_gdn_steps,
     seed_gdn_state,
@@ -37,6 +38,13 @@ from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS
+
+
+@pytest.fixture(autouse=True)
+def _composed_gdn_half(monkeypatch):
+    """These tests drive the composed GDN decode chain on fakes; gdn_core (on by default) needs a real mesh."""
+    monkeypatch.setenv("QWEN38_FUSED_OFF", "gdn_core")
+
 
 TAIL_ROWS = (0, 1, 2, 8, 9, 31)
 PREFILL_CASES = [(tail, tail + 32 * chunks) for tail in TAIL_ROWS for chunks in range(3)]
@@ -161,7 +169,7 @@ def test_ple_chunks_tail_and_handoff_match_the_one_row_steps(rows_fake, tail: in
     rows_state.store_to_state(state_rows)
 
     for index, (slot, expected_slot) in enumerate(zip(state_rows.conv, state_step.conv)):
-        assert torch.equal(cat_shards(slot, 3), cat_shards(expected_slot, 3)), f"PLE slot {index}"
+        assert ple_rows_close(cat_shards(slot, 3), cat_shards(expected_slot, 3)), f"PLE slot {index}"
     if decoded + count == 0:
         assert state_rows.token_context is None and state_step.token_context is None
     else:
@@ -177,7 +185,7 @@ def test_ple_chunks_tail_and_handoff_match_the_one_row_steps(rows_fake, tail: in
         deltas.append(
             cat_shards(module.forward_prepared(residual_rows(next_residual), prepared, state).residual_delta, 3)
         )
-    assert torch.equal(deltas[0], deltas[1])
+    assert ple_rows_close(deltas[1], deltas[0])
 
 
 # --------------------------------------------------------------------------- QSA

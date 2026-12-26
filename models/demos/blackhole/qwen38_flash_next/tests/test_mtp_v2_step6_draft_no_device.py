@@ -35,6 +35,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     FakeTensor,
     RowsMixer,
     bf16_randn,
+    cat_shards,
     draft_body_model,
     draft_history,
     eager_draft_rows,
@@ -181,8 +182,17 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
         tile = replicated(torch.zeros(1, 1, 32, 64, dtype=torch.bfloat16), BF16)
         return SimpleNamespace(cos=tile, sin=tile, block_start_cos=tile, block_start_sin=tile, deallocate=lambda: None)
 
-    model = draft_body_model(world, contract, owner, None)
-    model.rope_table = SimpleNamespace(rows=rope_rows)
+    def rows_chunk(index_rows, block_start_rows):
+        lanes = index_rows.torch_shards()[0].reshape(-1).tolist()
+        world.rope_requests.append(lanes)
+        assert block_start_rows.torch_shards()[0].reshape(-1)[:8].tolist() == [
+            4 * (lanes[0] // 4) + 4 * i for i in range(8)
+        ]
+        tile = replicated(torch.zeros(1, 1, 32, 64, dtype=torch.bfloat16), BF16)
+        return SimpleNamespace(cos=tile, sin=tile, block_start_cos=tile, block_start_sin=tile, deallocate=lambda: None)
+
+    model = draft_body_model(world, contract, owner, rows_chunk)
+    model.rope_table.rows = rope_rows
     model._position_derive = None  # the unfused derive chain (the fused program is device-only)
     device_position = contracts_module.Qwen38TTNNDevicePosition(
         u32_scalar(position),
@@ -196,7 +206,7 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
     state = SimpleNamespace(position=device_position)
 
     def forward_decode_generic(residual_, generic_state, *, prepared_ple, rope, qsa_position):
-        """The MTP layer's 1-row decode body: the draft rows run it on the draft's private generic state."""
+        """The MTP layer's 1-row decode body: the private form's rows run it on the draft's own generic state."""
 
         assert isinstance(generic_state, _GenericState) and generic_state is not alignment.generic_state
         assert prepared_ple is None
@@ -212,19 +222,55 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
         fake.deallocate(residual_)
         return out
 
+    def forward_layer_verify(
+        layer_,
+        residual_,
+        generic_state,
+        layer_verify,
+        *,
+        prepared_ple_rows,
+        rope_rows,
+        qsa_verify,
+        qsa_chunk_constants,
+        selectors,
+    ):
+        """The MTP layer's 32-row verify form: the rows form's rows, padded."""
+
+        assert layer_ is layer and generic_state is alignment.generic_state and layer_verify.rows == 1
+        assert prepared_ple_rows is None and selectors is None and qsa_chunk_constants is chunk_constants
+        assert residual_.shape == (1, 4, 32, DRAFT_WIDTH) and residual_.dtype is BF16
+        assert torch.equal(
+            cat_shards(residual_)[:, :, 1:], torch.zeros(1, 4, 31, DRAFT_WIDTH * TP, dtype=torch.bfloat16)
+        )
+        world.positions.append(
+            {
+                "kv_block_start": int(qsa_verify.chunk.kv_block_start.torch_shards()[0].reshape(-1)[0]),
+                "block": int(qsa_verify.chunk.block_index_i32[0].torch_shards()[0].reshape(-1)[0]),
+                "remainder": int(qsa_verify.stage_keep.torch_shards()[0].float().sum()),
+            }
+        )
+        out = world.layer(residual_)
+        fake.deallocate(residual_)
+        return out
+
     layer.forward_decode_generic = forward_decode_generic
+    monkeypatch.setattr(mtp_v2.fused_kernels.draft_glue, "serves", lambda: False)  # device-only: the op chain runs
+    monkeypatch.setattr(mtp_v2, "_forward_layer_verify", forward_layer_verify)
     monkeypatch.setattr(mtp_v2, "_validate_verify_state", lambda model_, verify_: None)
     return model, verify, state
 
 
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
+@pytest.mark.parametrize("form", ("rows", "private"))
 @pytest.mark.parametrize("drafts", (3, 4, 5))
 @pytest.mark.parametrize("position,accepted", ((5, 0), (29, 2), (31, 1), (32, 3), (60, 0), (100, 2)))
-def test_forward_draft_matches_eager_rows_and_assembles_the_host_images(fake, monkeypatch, drafts, position, accepted):
+def test_forward_draft_matches_eager_rows_and_assembles_the_host_images(
+    fake, monkeypatch, form, drafts, position, accepted
+):
     accepted = min(accepted, drafts)
     world = DraftWorld()
     model, verify, state = _build(fake, monkeypatch, world, drafts=drafts, position=position, accepted=accepted)
-    draft = mtp_v2.allocate_draft_state(model, verify)
+    draft = mtp_v2.allocate_draft_state(model, verify, form=form)
     assert draft.qsa_constants.rows == 1 and draft.layer_state.moe is verify.alignment.layer.mlp
     assert draft.layer_state.moe_input.shape == (1, 1, 1, DRAFT_WIDTH) and draft.advance_selectors.rows == drafts + 1
     next_token, first_draft = 17, 41
@@ -258,18 +304,21 @@ def test_forward_draft_matches_eager_rows_and_assembles_the_host_images(fake, mo
     assert [entry["kv_block_start"] for entry in world.positions] == [(position + i) & ~31 for i in range(drafts - 1)]
     assert [entry["remainder"] for entry in world.positions] == [(position + i) % 32 for i in range(drafts - 1)]
     assert [lanes[0] for lanes in world.rope_requests] == [position + i for i in range(drafts - 1)]
-    assert all(lanes == [lanes[0]] * 32 for lanes in world.rope_requests)  # the 1-row body's index row: one P + row
-    # The alignment window is untouched; the draft history is window[a + 1 : a + 4] (``forward_draft_history``), and
-    # the 1-row body leaves it as it is: the rows advance the draft's private raw-key ring, not the history, so there
-    # is no ``commit_verify`` between rows.  The ring was handed off once from the history at P % 4 (the stub layer
-    # writes no raw keys, so it still holds the hand-off).
+    private = form == "private"
+    # the 1-row body's index row holds one P + row; the 32-row form's lanes count up from it
+    assert all(lanes == [lanes[0] + (not private) * i for i in range(32)] for lanes in world.rope_requests)
+    # The alignment window is untouched. The draft history starts as window[a + 1 : a + 4] (``forward_draft_history``):
+    # the rows form advances it once per row after the first (the stub layer writes no raw rows, so zeros shift in), the
+    # private form leaves it and advances its own raw-key ring, handed off once from the history at P % 4.
     assert torch.equal(alignment_qsa.raw_history.torch_shards()[0], history_before)
     assert torch.equal(alignment_qsa.raw_rows.torch_shards()[0], raw_rows_before)
-    expected_history = draft_history(history_before[0, 0], raw_rows_before[0, 0], accepted, 0)
+    advances = 0 if private else drafts - 2
+    expected_history = draft_history(history_before[0, 0], raw_rows_before[0, 0], accepted, advances)
     assert same_zero(draft.qsa_state.raw_history.torch_shards()[0][0, 0], expected_history)
-    select = qsa_module.verify_handoff_ring_select_rows(position).float().reshape(32, 32)
-    expected_ring = (select @ draft.qsa_state.raw_history.torch_shards()[0][0, 0].float()).to(torch.bfloat16)
-    assert same_zero(draft.generic_state.attention.raw_key_ring.torch_shards()[0][0, 0], expected_ring)
+    if private:
+        select = qsa_module.verify_handoff_ring_select_rows(position).float().reshape(32, 32)
+        expected_ring = (select @ draft.qsa_state.raw_history.torch_shards()[0][0, 0].float()).to(torch.bfloat16)
+        assert same_zero(draft.generic_state.attention.raw_key_ring.torch_shards()[0][0, 0], expected_ring)
     # The position scalar is untouched (the verify body owns P).
     assert state.position.read() == position
     mtp_v2.release_draft_state(model, verify, draft)
@@ -730,20 +779,20 @@ def test_pass_loop_with_the_early_rows_reader_splits_the_lookup_and_keeps_the_st
     early = [f"verify_{launch}", f"draft_{launch}", "early_readback", "ple_rows_early", "readback"]
     assert segments_seen == ["host_inputs", *early] + [commit, "ple_rows_late", *early] * (len(pattern) - 1)
     assert "ple_rows" not in chain.records[-1].segments_ns and "ple_rows_late" in chain.records[-1].segments_ns
-    # The reader serves the fused and the device-decided forms only; the split form keeps its order.
+    # The split form takes the reader too: the tail lands (a*, x*, d_1') before the draft.
     chain.verify.split = SimpleNamespace()  # the split form's buffers, as far as the chain's checks look
-    with expect_error(ValueError, match="not the split"):  # allow-pytest.raises: the form rule
-        mtp_v2.Qwen38TTNNMTPChain(
-            chain.model,
-            chain.verify,
-            chain.draft,
-            mtp_v2.Qwen38TTNNMTPTraces(verify_first=None, verify_head=1, verify_tail=5, draft=2, commit=3),
-            chain.verify_output,
-            replay=device.replay,
-            position=3,
-            head_output=SimpleNamespace(),
-            early_reader=reader,
-        )
+    split_chain = mtp_v2.Qwen38TTNNMTPChain(
+        chain.model,
+        chain.verify,
+        chain.draft,
+        mtp_v2.Qwen38TTNNMTPTraces(verify_first=None, verify_head=1, verify_tail=5, draft=2, commit=3),
+        chain.verify_output,
+        replay=device.replay,
+        position=3,
+        head_output=SimpleNamespace(),
+        early_reader=reader,
+    )
+    assert split_chain.early_reader is reader
     with expect_error(TypeError):  # allow-pytest.raises: the reader's type
         mtp_v2.Qwen38TTNNMTPChain(
             chain.model,
@@ -792,20 +841,25 @@ def test_draft_and_commit_bodies_create_no_host_tensors_and_move_ids_by_copy() -
     for called in ordered_calls(functions["forward_draft_history"]):
         assert not called.startswith(HOST_TENSOR_CALLS), called
     assert "if derive_history: forward_draft_history(model, verify, draft)" in draft
-    # The rows run on the draft's private generic state, handed off once at row 0 from the draft history and the cache
-    # block; no ``commit_verify`` between rows (the advance is the ring's, inside the 1-row body).
+    # The 1-row forms: handed off once (the private form at row 0, on the row's own position inputs), no
+    # ``commit_verify`` (the advance is the ring's, inside the 1-row body).
     assert "qsa.handoff_draft_state_device(" in draft and "draft.ring_select_stack" in draft
-    assert ".commit_verify(" not in draft
     assert order["forward_draft_history"] < order["_lane"] < order["_row_position_inputs"]
     assert order["_row_position_inputs"] < order["qsa.handoff_draft_state_device"] < order["_token_row_from_lane"]
-    # One real row per draft step: the 1-row embedding, mixers, the MTP layer's 1-row decode body (no 32-row pad and
-    # no row slice any more), LM head and resolve.
-    assert "_pad_rows" not in order and "ttnn.slice" not in order
+    assert draft.index("if generic_state is not None:") < draft.index("qsa.commit_verify(")
+    # The rows form: the history joins row by row.
+    assert "qsa.commit_verify(draft.qsa_state, draft.advance_selectors)" in draft
+    assert order["_lane"] < order["qsa.commit_verify"] < order["_token_row_from_lane"] < order["_pad_rows"]
+    # One real row per draft step: the 1-row embedding, mixers, LM head and resolve around the MTP layer's 1-row decode
+    # body, or its 32-row verify form on the padded row.
     assert (
         order["_token_row_from_lane"]
         < order["model.model_io.embedding.embed_device_token"]
         < order["alignment.input_mixer"]
         < order["alignment.layer.forward_decode_generic"]
+        < order["_pad_rows"]
+        < order["_forward_layer_verify"]
+        < order["ttnn.slice"]
         < order["alignment.final_mixer"]
         < order["lm_head"]
         < order["lm_head.greedy_candidates"]
@@ -857,11 +911,22 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
     finish_source = source_segment(MTP_V2_SOURCE, methods["_finish_pass"])
     assert (
         finish_source.index("launch(verify_trace)")
-        < finish_source.index("launch(self.traces.draft)")
-        < finish_source.index("read_pass_row(self.verify, self.draft)")
-        < finish_source.index("commit_verify_host(")
+        < finish_source.index("self._launch_draft(")
+        < finish_source.index("self._collect_pass(")
     )
-    assert "read_verify_output" not in finish_source and "read_verify_output" not in step_source
+    assert "launch(self.traces.draft)" in source_segment(MTP_V2_SOURCE, methods["_launch_draft"])
+    collect_source = source_segment(MTP_V2_SOURCE, methods["_collect_pass"])
+    # The pass launched ahead reads the PLE context the commit leaves, so it goes last.
+    assert (
+        collect_source.index("self._open_ahead(")
+        < collect_source.index("read_pass_row(")
+        < collect_source.index("commit_verify_host(")
+        < collect_source.index("self._launch_ahead(")
+    )
+    ahead_source = source_segment(MTP_V2_SOURCE, methods["_launch_ahead"])
+    assert ahead_source.index("write_verify_ple_rows") < ahead_source.index("self.enqueue(self.traces.verify_first)")
+    assert "read_verify_output" not in collect_source and "read_verify_output" not in finish_source
+    assert "read_verify_output" not in step_source
     # write_verify_inputs delegates the PLE rows; the token row and draft lanes are assembled on device.
     functions = source_functions(MTP_V2_SOURCE)
     inputs = source_segment(MTP_V2_SOURCE, functions["write_verify_inputs"])
@@ -886,3 +951,52 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
         "Qwen38TTNNDraftState",
     }
     assert exported <= set(mtp_v2.__all__)
+
+
+def test_row_push_reads_one_page_per_launch_and_checks_against_the_queue_read(monkeypatch, expect_error) -> None:
+    width = 10
+    sent: list[torch.Tensor] = []
+
+    class FakeSocket:
+        discards = 0
+
+        def read_tensor(self, page):
+            values = sent.pop(0)
+            page.zero_()
+            page[: values.numel()] = values
+
+        def discard_pending_pages(self):
+            FakeSocket.discards += 1
+
+    row = SimpleNamespace(
+        shape=(1, 1, 1, width),
+        dtype=mtp_v2.ttnn.float32,
+        layout=mtp_v2.ttnn.ROW_MAJOR_LAYOUT,
+        values=torch.arange(width, dtype=torch.float32),
+    )
+    queue_read = {"values": row.values}
+    monkeypatch.setattr(mtp_v2.ttnn.experimental, "send_async_d2h", lambda tensor, socket: sent.append(tensor.values))
+    monkeypatch.setattr(mtp_v2, "_read_coordinate0", lambda tensor: queue_read["values"].reshape(1, 1, 1, -1))
+    push = mtp_v2.Qwen38TTNNRowPush(FakeSocket(), torch.zeros(16), width)
+    assert push.check(row) and push.pending == 0 and not sent
+    with expect_error(RuntimeError, "no pushed row"):
+        push.read()
+    for _ in range(2):
+        push.push(row)
+        push.launched()
+    assert torch.equal(push.read(), row.values) and push.pending == 1
+    push.drain()
+    assert push.pending == 0 and not sent
+    queue_read["values"] = row.values + 1
+    assert not push.check(row)
+    push.close()
+    assert FakeSocket.discards == 1 and push.pending == 0
+
+
+def test_device_handoff_ring_select_table_rows_are_the_host_selects() -> None:
+    table = qsa_module.verify_handoff_ring_select_table()
+    assert tuple(table.shape) == (1, 1, 4, 32 * 32) and table.dtype == torch.bfloat16
+    for position in range(12):
+        row = table[0, 0, position % 4].reshape(1, 1, 32, 32)
+        assert torch.equal(row, qsa_module.verify_handoff_ring_select_rows(position)), position
+    assert mtp_v2.DRAFT_FORMS == ("rows", "decode", "private") and mtp_v2.DRAFT_FORM in mtp_v2.DRAFT_FORMS

@@ -496,6 +496,14 @@ void bind_sdpa(nb::module_& mod) {
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
+            q_zero_prefix (int): the leading q columns that are zero in every head (a multiple of 32, default 0);
+                QK^T skips them (the same scores for finite kv: their products are exact zeros). Not with SCALED_FP8.
+            valid_tokens (int): tokens at or past it get zero output rows without a gather (default 0: every token).
+            k_tilize_helpers (int): 1: an idle core per attended token gathers and tilizes its K chunks for the
+                attending core (when the grid has S + valid tokens cores); 2 or 4: also that many cores per token,
+                each for its share of the V columns (32-key chunks, q_zero_prefix covering V); + 8: two helpers per
+                token gathering alternate chunks (when the grid has one more core per valid token); default 0. The
+                same results.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
@@ -515,7 +523,10 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("q_zero_prefix") = 0,
+        nb::arg("valid_tokens") = 0,
+        nb::arg("k_tilize_helpers") = 0);
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

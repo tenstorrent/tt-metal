@@ -48,6 +48,7 @@ def _bare_moe() -> Qwen38TTNNMoE:
     instance._poisoned_error = None
     instance._poisoned_device_owners = []
     instance.collective_topology = object()
+    instance.split_routed = False
     return instance
 
 
@@ -100,7 +101,7 @@ def _install_forward_mocks(module, tensors, routing, events, monkeypatch) -> Non
         return tensors["routed_partial"]
 
     module._all_gather_hidden = mock.Mock(
-        side_effect=lambda hidden: events.append(("all-gather", hidden.name)) or tensors["full_hidden"]
+        side_effect=lambda hidden, tile_io=False: events.append(("all-gather", hidden.name)) or tensors["full_hidden"]
     )
     module._route = mock.Mock(side_effect=route)
     module._shared_partial = mock.Mock(

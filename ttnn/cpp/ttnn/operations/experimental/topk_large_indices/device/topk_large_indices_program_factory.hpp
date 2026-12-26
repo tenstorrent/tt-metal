@@ -67,6 +67,11 @@ struct TopkLargeIndicesProgramFactory {
         tensor_return_value_t& tensor_return_value);
 };
 
+// The k the LLK window is snapped from: k, or 1024 for a k <= 512 row of more than max_fused_chunks chunks of 512
+// when the caller asks for wide_rows_k1024 (the fused K' 1024 body with row-global stamps instead of Classic).
+// The output keeps k slots either way.
+uint32_t search_k(const operation_attributes_t& attrs, uint32_t input_last_dim);
+
 ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim);
 
 // Rows split across cores only when two cores per split row are free (all rows, or the rows left after whole

@@ -30,7 +30,7 @@ constexpr uint32_t packed_lanes =
     get_named_compile_time_arg_val("packed_lanes");  // 2: [value | id]; 16: the lanes' 64-byte rows
 constexpr uint32_t candidates =
     get_named_compile_time_arg_val("candidates");  // 0, or the sampling server's per-shard row
-static_assert(candidates == 0 || rows == 1, "the candidate row folds into the one-row merge");
+// candidates with several rows: row r's lists are pages r x cores .. r x cores + cores - 1, its row is page r
 #ifdef GT_CANDIDATE_ROW  // the host defines it with candidates > 0 (scan.cpp explains the guard)
 static_assert(candidates > 0, "GT_CANDIDATE_ROW needs candidates > 0");
 #else
@@ -50,6 +50,38 @@ union IdFp32 {
     float value;
     uint32_t word;
 };
+
+#ifdef GT_CANDIDATE_ROW
+constexpr uint32_t leaves = [] {
+    uint32_t n = 1;
+    while (n < cores) {
+        n <<= 1;
+    }
+    return n;
+}();
+static_assert(leaves <= 128, "the merge's winner tree takes at most 128 lists");
+static_assert(candidates < 256, "list entries are counted in a byte");
+
+// list c's head after `entry` taken entries: live while an entry is left and its id is not the scan's empty marker
+FORCE_INLINE void refresh_head(
+    CoreLocalMem<volatile uint32_t>& list_words, uint32_t c, uint32_t entry, uint8_t* live, uint32_t* head_key) {
+    live[c] = entry < candidates && list_words[c * 2 * candidates + candidates + entry] != 0xFFFFFFFFu;
+    if (live[c]) {
+        head_key[c] = key_of(list_words[c * 2 * candidates + entry]);
+    }
+}
+
+// the winner of two subtrees, left < right: the right one only with a strictly higher key, or when the left is spent
+FORCE_INLINE uint32_t better(uint32_t left, uint32_t right, const uint8_t* live, const uint32_t* head_key) {
+    if (!live[right]) {
+        return left;
+    }
+    if (!live[left]) {
+        return right;
+    }
+    return head_key[right] > head_key[left] ? right : left;
+}
+#endif
 
 void kernel_main() {
     constexpr auto pairs_args = TensorAccessorArgs<0>();
@@ -161,14 +193,6 @@ void kernel_main() {
             ((bf16_tile_bytes + rows * pairs_bytes + rows * packed_row_bytes + 128) + 63) & ~63u;
         constexpr uint32_t stage_start = stage_lists + cores * list_bytes;
         constexpr uint32_t stage_row = stage_start + 64;
-        for (uint32_t c = 0; c < cores; ++c) {
-            noc.async_read(
-                lists,
-                stage,
-                list_bytes,
-                {.page_id = c, .offset_bytes = 0},
-                {.offset_bytes = stage_lists + c * list_bytes});
-        }
         noc.async_read(
             start_tile, stage, 64, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = stage_start});  // element (0, 0)
         noc.async_read_barrier();
@@ -178,40 +202,60 @@ void kernel_main() {
         start.word = words[stage_start / 4];
         const uint32_t start_id =
             static_cast<uint32_t>(start.value);  // the shard's first global id (a multiple of the shard width)
-        uint32_t next_entry[cores];
-        for (uint32_t c = 0; c < cores; ++c) {
-            next_entry[c] = 0;
-        }
-        for (uint32_t i = 0; i < candidates; ++i) {
-            uint32_t best_core = cores, best_key = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t c = 0; c < cores; ++c) {
-                const uint32_t entry = next_entry[c];
-                if (entry == candidates || list_words[c * 2 * candidates + candidates + entry] == 0xFFFFFFFFu) {
+                noc.async_read(
+                    lists,
+                    stage,
+                    list_bytes,
+                    {.page_id = r * cores + c, .offset_bytes = 0},
+                    {.offset_bytes = stage_lists + c * list_bytes});
+            }
+            noc.async_read_barrier();
+            // winner tree over the lists' heads: a node holds the better of its children's winners (the higher key;
+            // on equal keys the left child, the lower core); an exhausted list never wins over a live one
+            uint8_t next_entry[leaves];
+            uint8_t live[leaves];
+            uint32_t head_key[leaves];
+            uint8_t winner[leaves];
+            for (uint32_t c = 0; c < leaves; ++c) {
+                next_entry[c] = 0;
+                live[c] = 0;
+                if (c < cores) {
+                    refresh_head(list_words, c, 0, live, head_key);
+                }
+            }
+            for (uint32_t node = leaves - 1; node > 0; --node) {
+                const uint32_t left = 2 * node < leaves ? winner[2 * node] : 2 * node - leaves;
+                const uint32_t right = 2 * node < leaves ? winner[2 * node + 1] : 2 * node + 1 - leaves;
+                winner[node] = better(left, right, live, head_key);
+            }
+            for (uint32_t i = 0; i < candidates; ++i) {
+                const uint32_t best_core = leaves > 1 ? winner[1] : 0;
+                IdFp32 global_id;
+                // no core has an entry left: fewer than `candidates` lanes in the shard, which cannot happen at the
+                // vocabulary's width
+                if (!live[best_core]) {
+                    out_row[i] = 0;
+                    global_id.value = 0.0f;
+                    out_row[candidates + i] = global_id.word;
                     continue;
                 }
-                const uint32_t key = key_of(list_words[c * 2 * candidates + entry]);
-                if (best_core == cores || key > best_key) {
-                    best_core = c;
-                    best_key = key;
+                const uint32_t entry = next_entry[best_core]++;
+                out_row[i] = list_words[best_core * 2 * candidates + entry];
+                global_id.value =
+                    static_cast<float>(list_words[best_core * 2 * candidates + candidates + entry] + start_id);
+                out_row[candidates + i] = global_id.word;
+                refresh_head(list_words, best_core, entry + 1, live, head_key);
+                for (uint32_t node = (leaves + best_core) >> 1; node > 0; node >>= 1) {
+                    const uint32_t left = 2 * node < leaves ? winner[2 * node] : 2 * node - leaves;
+                    const uint32_t right = 2 * node < leaves ? winner[2 * node + 1] : 2 * node + 1 - leaves;
+                    winner[node] = better(left, right, live, head_key);
                 }
             }
-            IdFp32 global_id;
-            // no core has an entry left: fewer than `candidates` lanes in the shard, which cannot happen at the
-            // vocabulary's width
-            if (best_core == cores) {
-                out_row[i] = 0;
-                global_id.value = 0.0f;
-                out_row[candidates + i] = global_id.word;
-                continue;
-            }
-            const uint32_t entry = next_entry[best_core]++;
-            out_row[i] = list_words[best_core * 2 * candidates + entry];
-            global_id.value =
-                static_cast<float>(list_words[best_core * 2 * candidates + candidates + entry] + start_id);
-            out_row[candidates + i] = global_id.word;
+            noc.async_write(stage, row, 8 * candidates, {.offset_bytes = stage_row}, {.page_id = r, .offset_bytes = 0});
+            noc.async_write_barrier();
         }
-        noc.async_write(stage, row, 8 * candidates, {.offset_bytes = stage_row}, {.page_id = 0, .offset_bytes = 0});
-        noc.async_write_barrier();
     }
 #endif
     stage.push_back(1);

@@ -16,6 +16,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "index_tail_cbs.h"
+#include "main_tail_started.h"
 #include "positions.h"
 
 using namespace index_tail;
@@ -85,6 +86,7 @@ void kernel_main() {
     const CoreLocalMem<volatile uint32_t> positions(CircularBuffer(cb_pos_w).get_write_ptr());
     tile_rows::read_positions(positions, block_start, row_hit, rows, CircularBuffer(cb_poscw).get_write_ptr());
 
+    started_wait(1);  // the rope core runs this program
     if (do_query) {
         CircularBuffer(cb_nq).wait_front(head_tiles);
         hand_off_rope_tiles(cb_nq, peer_x, peer_y, peer_in_q, peer_rot_q);

@@ -12,6 +12,7 @@ injection projections are row-parallel: their outputs are partial sums until the
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -33,12 +34,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     same_buffer,
+    slab_l1_memory_config,
+    slab_working_memory_config,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_matmul_configs,
     dram_sharded_row_tiles,
     dram_sharded_weight_memory_config,
-    prefill_linear,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
 
@@ -73,6 +75,9 @@ INJECTION_ROWS_SHAPE = (1, 1, CHUNK_ROWS, RESIDUAL_BRANCHES)
 PARTIAL_REDUCTION_ROWS_SHAPE = (1, 1, CHUNK_ROWS, PARTIAL_WIDTH)
 
 
+PARTIAL_DTYPE = ttnn.bfloat16  # the slab's low-rank partials on their way to the other devices
+
+
 def residual_rows_shape(rows: int) -> tuple[int, int, int, int]:
     """Branch-major residual rows of a chunk form (32 or 128 rows), of a prefill slab, or of 1..32 batched lanes."""
 
@@ -100,6 +105,22 @@ DEVICE_WEIGHTS = {
     "up": ((1, 1, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH), ttnn.bfloat16, 3),
 }
 MATMUL_WEIGHTS = ("down_inject", "up")
+# The matmul weights' storage dtype: QWEN38_GR_WEIGHT_DTYPE = bf8 (both; the default at TP=4) | bf16 (the default at TP=8)
+# | bf8-down (down_inject only) | bf8-up (up only). BF8 halves their DRAM bytes (2 x 0.98 MB per call); the kernels
+# unpack it like the other BF8 matmul weights. BF8 caches use their own file names, so BF16 caches stay valid.
+GR_WEIGHT_DTYPES = {
+    "bf16": {},
+    "bf8": {"down_inject": ttnn.bfloat8_b, "up": ttnn.bfloat8_b},
+    "bf8-down": {"down_inject": ttnn.bfloat8_b},
+    "bf8-up": {"up": ttnn.bfloat8_b},
+}
+
+
+def weight_dtype(name: str):
+    choice = os.environ.get("QWEN38_GR_WEIGHT_DTYPE", "bf8" if TP_SIZE == 4 else "bf16")
+    if choice not in GR_WEIGHT_DTYPES:
+        raise ValueError(f"QWEN38_GR_WEIGHT_DTYPE must be one of {sorted(GR_WEIGHT_DTYPES)}, got {choice!r}")
+    return GR_WEIGHT_DTYPES[choice].get(name, DEVICE_WEIGHTS[name][1])
 
 
 def gr_rows_shapes(rows_or_shape, *, label: str = "GR rows") -> dict[str, Any]:
@@ -276,6 +297,8 @@ class Qwen38TTNNGatedResidualWeights:
     # norm_scale with its one row repeated over the 32 tile rows, [1, 4, 32, local] fp32: the fused read's gamma
     # operand (its reader streams tiles as they are).
     norm_scale_rows: Any = None
+    # down_inject and up in ttnn/fused/gr_span's worker layout, bfp8 (None where that program does not serve)
+    span: Any = None
 
     @classmethod
     def from_checkpoint(
@@ -346,20 +369,34 @@ class Qwen38TTNNGatedResidualWeights:
             ttnn.DRAM_MEMORY_CONFIG,
         )
         # The matmul weights are DRAM width-sharded for the decode program.
+        down_dtype, up_dtype = weight_dtype("down_inject"), weight_dtype("up")
         down_inject = upload(
             prepared["down_inject"],
-            "down_inject_w384_dram_sharded",
-            ttnn.bfloat16,
+            "down_inject_w384_dram_sharded" + ("_bf8" if down_dtype == ttnn.bfloat8_b else ""),
+            down_dtype,
             hidden_input_mapper,
             dram_sharded_weight_memory_config(mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
         )
         up = upload(
             prepared["up"],
-            "up_k384_dram_sharded",
-            ttnn.bfloat16,
+            "up_k384_dram_sharded" + ("_bf8" if up_dtype == ttnn.bfloat8_b else ""),
+            up_dtype,
             hidden_output_mapper,
             dram_sharded_weight_memory_config(mesh_device, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH),
         )
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_span
+
+        span = None
+        if TP_SIZE == 4 and gr_span.wanted() and (down_dtype, up_dtype) == (ttnn.bfloat8_b, ttnn.bfloat8_b):
+            local = lambda name, dim: prepared[name][0, 0].chunk(TP_SIZE, dim=dim)
+            blocks = [gr_span.block_weights(d, u) for d, u in zip(local("down_inject", 0), local("up", 1))]
+            span = upload(
+                torch.stack(blocks).reshape(1, 1, -1, 32),
+                "span_bf8",
+                ttnn.bfloat8_b,
+                hidden_input_mapper,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
         replicated_anchor = ttnn.from_torch(
             torch.zeros((1, 1, 1, 1), dtype=torch.bfloat16),
             dtype=ttnn.bfloat16,
@@ -378,6 +415,7 @@ class Qwen38TTNNGatedResidualWeights:
             block=block,
             namespace=namespace,
             norm_scale_rows=norm_scale_rows,
+            span=span,
         )
         weights.validate(mesh_contract)
         return weights
@@ -385,6 +423,8 @@ class Qwen38TTNNGatedResidualWeights:
     def validate(self, mesh_contract: Qwen38MeshContract) -> None:
         for name, (expected_shape, expected_dtype, shard_dim) in DEVICE_WEIGHTS.items():
             tensor = getattr(self, name)
+            if name in MATMUL_WEIGHTS:
+                expected_dtype = weight_dtype(name)
             if _shape(tensor) != expected_shape or tensor.dtype != expected_dtype or tensor.layout != ttnn.TILE_LAYOUT:
                 raise RuntimeError(
                     f"GR {name} must be TILE {expected_dtype} with local shape {expected_shape}; "
@@ -415,6 +455,8 @@ class Qwen38TTNNGatedResidual:
 
     # The prefill slab's dense linears (ttnn/prefill_dense); the decode linears never read it.
     prefill_dense: Qwen38TTNNPrefillDense | None = None
+    # A slab's read and write run the fused programs of ttnn/fused/slab_gr; False: the composed chain (tests).
+    slab_fused = True
 
     def __init__(
         self,
@@ -477,7 +519,13 @@ class Qwen38TTNNGatedResidual:
                 # QWEN38_FUSED_OFF=gr_recip_last keeps gr_read's stock collectives.
                 name = "gr_recip_last"
                 fused_kernels.gr_fold.line_semaphores(mesh_device)
+                if fused_kernels.enabled("gr_head"):
+                    # one program, one in-kernel round per one-row read (opt-in); its landing buffer and arrival
+                    # counter must exist before any trace capture
+                    name = "gr_head"
+                    fused_kernels.gr_head.resources(mesh_device)
             self._read_fused = fused_kernels.kernel(name).fused
+            self._read_valid_rows = name == "gr_recip_last"  # its merged read takes the verify's valid rows
             self.read = functools.partial(self._read_fused, self)
         # gr_write (a default): write and write_rows (one tile row) resolve to ttnn/fused/gr_write the same way.
         self._write_fused = None
@@ -662,8 +710,9 @@ class Qwen38TTNNGatedResidual:
             )
         return normalized_ws
 
-    def read(self, residual) -> tuple[Any, Qwen38TTNNGatedResidualState]:
-        """Read the H-wide block input and retain the exact write state (the composed chain; see __init__)."""
+    def read(self, residual, prefetch=None) -> tuple[Any, Qwen38TTNNGatedResidualState]:
+        """Read the H-wide block input and retain the exact write state (the composed chain; see __init__).
+        ``prefetch``: the next program's weight prefetch, carried by the fused merged read only."""
 
         self._validate_residual(residual)
         # The flat (branch, local hidden) row, already scaled by 1/4, in the
@@ -791,26 +840,103 @@ class Qwen38TTNNGatedResidual:
     # become permutes at 32 rows and branch slices + concats at 128. The DRAM-sharded matmuls read one 32-row tile per
     # call, so at 128 rows the four row tiles run the same program and every row matches the 32-row result.
 
-    def _validate_rows(self, tensor, expected: tuple[int, ...], *, label: str) -> None:
-        if _shape(tensor) != expected or tensor.layout != ttnn.TILE_LAYOUT or tensor.dtype != ttnn.bfloat16:
+    def _validate_rows(self, tensor, expected: tuple[int, ...], *, label: str, dtypes=None) -> None:
+        dtypes = dtypes or (ttnn.bfloat16,)
+        if _shape(tensor) != expected or tensor.layout != ttnn.TILE_LAYOUT or tensor.dtype not in dtypes:
             raise ValueError(
-                f"{label} must be TILE BF16 {expected}, got {tensor.layout} {tensor.dtype} {_shape(tensor)}"
+                f"{label} must be TILE {'BF16' if len(dtypes) == 1 else 'BF16 or BFP8'} {expected}, got {tensor.layout} {tensor.dtype} {_shape(tensor)}"
             )
         self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
 
+    def _read_slab(self, residual_rows, rows: int, dtype) -> tuple[Any, Qwen38TTNNGatedResidualState]:
+        """:meth:`read_rows` for a slab on the fused programs of ``ttnn/fused/slab_gr`` and the two dense projections."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_gr
+
+        l1 = slab_working_memory_config(rows)
+        stats = slab_gr.stats(residual_rows)
+        gathered_stats = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=l1)
+        _deallocate(stats)
+        if slab_gr.supports_slices(self.mesh_device):
+            partial, normalized = slab_gr.down(
+                residual_rows,
+                gathered_stats,
+                self.weights.norm_scale_rows,
+                self.prefill_dense.copy(self.weights.down_inject),
+                epsilon=self.weights.epsilon,
+                memory_config=l1,
+            )
+            _deallocate(gathered_stats)
+            gathered = ttnn.all_gather(partial, dim=0, cluster_axis=TP_AXIS, memory_config=l1)
+            _deallocate(partial)
+            block_rows, injection = slab_gr.up(
+                gathered, normalized, self.prefill_dense.copy(self.weights.up), residual_rows, dtype=dtype
+            )
+            _deallocate(gathered, normalized)
+            self._validate_rows(block_rows, block_rows_shape(rows), label="GR slab block input", dtypes=(dtype,))
+            return block_rows, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=injection)
+        normalized = slab_gr.norm(
+            residual_rows,
+            gathered_stats,
+            self.weights.norm_scale_rows,
+            epsilon=self.weights.epsilon,
+            memory_config=l1,
+        )
+        _deallocate(gathered_stats)
+        partial = self.prefill_dense.linear(
+            normalized,
+            self.weights.down_inject,
+            self.prefill_dense.program_config(rows, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
+            compute_kernel_config=self.compute_config,
+            dtype=PARTIAL_DTYPE,
+            memory_config=l1,
+        )
+        self._mark_partial(partial, (1, 1, rows, PARTIAL_WIDTH))
+        gathered = ttnn.all_gather(partial, dim=0, cluster_axis=TP_AXIS, memory_config=l1)
+        _deallocate(partial)
+        low_rank, injection = slab_gr.low_rank(gathered)
+        _deallocate(gathered)
+        up = self.prefill_dense.linear(
+            low_rank,
+            self.weights.up,
+            self.prefill_dense.program_config(rows, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH),
+            compute_kernel_config=self.compute_config,
+            memory_config=slab_l1_memory_config(rows),
+        )
+        _deallocate(low_rank)
+        block_rows = slab_gr.gate(up, normalized)
+        _deallocate(up, normalized)
+        self._validate_rows(block_rows, block_rows_shape(rows), label="GR slab block input")
+        return block_rows, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=injection)
+
     def read_rows(
-        self, residual_rows, *, flat_views: bool = False, live_rows: int | None = None
+        self,
+        residual_rows,
+        *,
+        flat_views: bool = False,
+        live_rows: int | None = None,
+        valid_rows: int | None = None,
+        prefetch=None,
+        slab_dtype=None,
     ) -> tuple[Any, Qwen38TTNNGatedResidualState]:
         """:meth:`read` for the residual rows ``[1,4,rows,640]`` of a chunk -> block rows ``[1,1,rows,640]``.
 
         ``flat_views`` (at most 32 rows) walks branch-major <-> flat through ``ttnn.experimental.view`` (the same
         pages); the default permutes. Below 32 rows the fast_reduce_nc results report the padded tile as their rows
-        and the logical rows are restored.
+        and the logical rows are restored. ``valid_rows``: the leading rows that carry data (the fused read's row
+        forms then compute only those and zero the others); None: every row. ``live_rows``: the same promise to the
+        live-row read, taken where the valid-row forms do not serve. ``prefetch``: the next program's weight
+        prefetch, carried by the fused merged read of the valid rows only.  ``slab_dtype``: a slab's block rows, bf16 (the default) or bfp8
+        (half the time of their all-gather).
         """
 
         rows = _shape(residual_rows)[2]  # residual_rows_shape admits 1..32, 128 and the slab counts
         self._validate_rows(residual_rows, residual_rows_shape(rows), label="GR residual rows")
+        if is_slab_rows(rows) and self.slab_fused:
+            return self._read_slab(residual_rows, rows, slab_dtype or ttnn.bfloat16)
         if flat_views and getattr(self, "_read_fused", None) is not None:
+            if valid_rows is not None and getattr(self, "_read_valid_rows", False):
+                return self._read_fused(self, residual_rows, prefetch=prefetch, valid_rows=valid_rows)
             if live_rows is not None and getattr(self._read_fused, "supports_live_rows", False):
                 return self._read_fused(self, residual_rows, live_rows=live_rows)
             return self._read_fused(self, residual_rows)
@@ -910,7 +1036,7 @@ class Qwen38TTNNGatedResidual:
         partial_rows_padded = (1, 1, tile_rows, PARTIAL_WIDTH)
         if slab:
             # The slab: one 2D-multicast matmul over every row on an interleaved copy of the weight (fp32 out).
-            partial = prefill_linear(
+            partial = self.prefill_dense.linear(
                 normalized_ws,
                 self.weights.down_inject,
                 self.prefill_dense.program_config(rows, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
@@ -1019,7 +1145,7 @@ class Qwen38TTNNGatedResidual:
             _deallocate(up_ws)
         if slab:
             low_rank = ttnn.silu(reduced_bf16, memory_config=dram)
-            up_flat = prefill_linear(
+            up_flat = self.prefill_dense.linear(
                 low_rank,
                 self.weights.up,
                 self.prefill_dense.program_config(rows, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH),
@@ -1084,12 +1210,49 @@ class Qwen38TTNNGatedResidual:
             )
         return block_rows, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=injection)
 
-    def write_rows(self, block_rows, state: Qwen38TTNNGatedResidualState):
-        """:meth:`write` for the block rows of a chunk into its branch-major residual rows."""
+    def write_partial(self, partial, state: Qwen38TTNNGatedResidualState, *, slab_memory_config=None):
+        """:meth:`write_rows` of a slab from each device's ``[1, 1, rows, 2560]`` part of the block rows' sum: the parts go to the
+        devices that own the columns, which add them and write the residual, as one program (ttnn/fused/slab_scatter).
+        """
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_scatter
 
         rows = _shape(state.residual)[2]
-        self._validate_rows(block_rows, block_rows_shape(rows), label="GR block rows")
         self._validate_rows(state.residual, residual_rows_shape(rows), label="GR residual rows")
+        output = slab_scatter.write_partial(
+            state.residual, partial, state.injection, memory_config=slab_memory_config or slab_l1_memory_config(rows)
+        )
+        self._validate_rows(output, residual_rows_shape(rows), label="GR slab output")
+        return output
+
+    def write_rows(
+        self,
+        block_rows,
+        state: Qwen38TTNNGatedResidualState,
+        valid_rows: int | None = None,
+        *,
+        slab_memory_config=None,
+    ):
+        """:meth:`write` for the block rows of a chunk into its branch-major residual rows (the chain computes every
+        row; ``valid_rows`` serves the fused write's row forms). A slab's residual lives in L1 unless
+        ``slab_memory_config`` places it."""
+
+        rows = _shape(state.residual)[2]
+        fused_slab = is_slab_rows(rows) and self.slab_fused
+        dtypes = (ttnn.bfloat16, ttnn.bfloat8_b) if fused_slab else (ttnn.bfloat16,)
+        self._validate_rows(block_rows, block_rows_shape(rows), label="GR block rows", dtypes=dtypes)
+        self._validate_rows(state.residual, residual_rows_shape(rows), label="GR residual rows")
+        if fused_slab:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_gr
+
+            output = slab_gr.write(
+                state.residual,
+                block_rows,
+                state.injection,
+                memory_config=slab_memory_config or slab_l1_memory_config(rows),
+            )
+            self._validate_rows(output, residual_rows_shape(rows), label="GR slab output")
+            return output
         self.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
         if _shape(state.injection) != injection_rows_shape(rows):
             raise ValueError(

@@ -110,3 +110,101 @@ def test_qsa_tp(tp_harness, layer_index, pcc_thresholds):
         module.release_state(state)
         module.deallocate()
         weights.deallocate()
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_qsa_verify_handoff_device_position_matches_host(tp_harness):
+    """The MTP draft's in-trace hand-off (``handoff_verify_state_device``, P read on device) writes the same staging
+    tile and raw-key ring, bitwise, as the eager host-P hand-off, at positions across block and ring boundaries."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import replicate_tensor_2d_mesh_mapper
+
+    harness = tp_harness
+    layer_index = 47
+    weights = Qwen38TTNNQSAWeights.from_checkpoint(
+        harness.checkpoint,
+        harness.placement,
+        harness.mesh_device,
+        harness.contract,
+        harness.component_cache_root,
+        layer_index=layer_index,
+        tt_metal_sha=harness.tt_metal_sha,
+    )
+    module = Qwen38TTNNQSA(
+        harness.mesh_device,
+        harness.contract,
+        weights,
+        layer_index=layer_index,
+        rms_norm_eps=harness.config.rms_norm_eps,
+        max_context=harness.config.max_position_embeddings,
+        allocated_context=RESIDENT_DEFAULT_QSA_CACHE_CAPACITY,
+        collective_topology=harness.topology,
+    )
+    mesh, contract = harness.mesh_device, harness.contract
+    replicate = replicate_tensor_2d_mesh_mapper(mesh)
+    state = module.allocate_generic_state()
+    verify_state = module.allocate_verify_state()
+    constants = qsa_module.Qwen38TTNNQSAPositionConstants.build(
+        mesh, contract, RESIDENT_DEFAULT_QSA_CACHE_CAPACITY // COMPRESS_RATIO
+    )
+    lanes = qsa_module._upload_uint32(
+        mesh, contract, torch.arange(32).reshape(1, 1, 1, 32), layout=ttnn.ROW_MAJOR_LAYOUT
+    )
+    table = ttnn.from_torch(
+        qsa_module.verify_handoff_ring_select_table(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=replicate,
+    )
+    generator = torch.Generator().manual_seed(4100)
+    history = torch.zeros(1, 1, 32, qsa_module.INDEX_HEAD_DIM)
+    rows = COMPRESS_RATIO - 1
+    history[:, :, :rows] = torch.randn(1, 1, rows, qsa_module.INDEX_HEAD_DIM, generator=generator)
+    host_history = ttnn.from_torch(
+        history.to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=replicate,
+    )
+    ttnn.copy(host_history, verify_state.raw_history)
+
+    def read(tensor):
+        return torch.cat([ttnn.to_torch(t).to(torch.float32) for t in ttnn.get_device_tensors(tensor)], dim=1)
+
+    try:
+        for position in (5, 30, 31, 32, 33, 62, 101, 130, 131):
+            module.handoff_verify_state(state, verify_state, position=position)
+            want_staging, want_ring = read(state.kv_staging), read(state.raw_key_ring)
+            module.reset_generic_state_inplace(state)
+            scalar = qsa_module._upload_uint32(
+                mesh, contract, torch.full((1, 1, 1, 1), position), layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            module.handoff_verify_state_device(
+                state,
+                verify_state,
+                position_scalar=scalar,
+                constants=constants,
+                arange32_lanes=lanes,
+                ring_select_table=table,
+            )
+            got_staging, got_ring = read(state.kv_staging), read(state.raw_key_ring)
+            ttnn.deallocate(scalar)
+            assert torch.equal(got_staging, want_staging), f"P={position}: staging differs"
+            assert torch.equal(got_ring, want_ring), f"P={position}: raw-key ring differs"
+            logger.info(f"P={position}: device hand-off equals the host hand-off (staging and ring)")
+    finally:
+        for tensor in (lanes, table, host_history):
+            ttnn.deallocate(tensor)
+        constants.deallocate()
+        module.release_verify_state(verify_state)
+        module.release_generic_state(state)
+        module.deallocate()
+        weights.deallocate()

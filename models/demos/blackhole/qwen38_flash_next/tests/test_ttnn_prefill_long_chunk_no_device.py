@@ -241,7 +241,7 @@ def test_driver_runs_the_long_chunks_ahead_of_the_32_row_chunks_and_the_tail(dri
     head = 2 + (1 if long_chunks else 0)
     assert log[2:head] == ([("reset", "state", 128)] if long_chunks else [])
     assert log[head : head + len(expected_verify)] == expected_verify
-    body = log[head + len(expected_verify) : -3]
+    body = log[head + len(expected_verify) : -1]
     rows_written = [(entry[1], entry[2]) for entry in body if entry[0] == "prepare"]
     replays = [entry[1] for entry in body if entry[0] == "replay"]
     assert replays == [LONG_TRACE_ID] * long_chunks + [TRACE_ID] * len(accepts)
@@ -252,7 +252,7 @@ def test_driver_runs_the_long_chunks_ahead_of_the_32_row_chunks_and_the_tail(dri
     assert written[: len(real)] == real
     assert all(token == driver_module.CHUNK_PAD_TOKEN_ID for token in written[len(real) :])
     assert len(written) == 128 * long_chunks + 32 * len(accepts)
-    assert log[-3:] == [("synchronize",), ("finish", 32, start + count), ("synchronize",)]
+    assert log[-1] == ("finish", 32, start + count)
     # The accept scalar is written once, before the padded tail, on the 32-row state only.
     assert [entry for entry in log if entry[0] == "accepted"] == (
         [("accepted", 32, remaining % 32 - 1)] if remaining % 32 else []

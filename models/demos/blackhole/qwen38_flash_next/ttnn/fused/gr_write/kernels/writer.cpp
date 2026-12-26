@@ -12,8 +12,11 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "../../gr_read/kernels/gr_stamps.h"
+#include "../../gr_read/kernels/gr_rows.h"
 
 void kernel_main() {
+    GRS_BEGIN();
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t first_unit = get_arg_val<uint32_t>(1);
     const uint32_t units = get_arg_val<uint32_t>(2);
@@ -28,9 +31,16 @@ void kernel_main() {
     DataflowBuffer out_tile(cb_out);
     for (uint32_t u = first_unit; u < first_unit + units; ++u) {
         out_tile.wait_front(1);
+        GRS_MARK();
+#ifdef GR_ZERO_OUT
+        gr_rows::zero_pad_rows(out_tile.get_read_ptr(), tile_bytes);
+        noc_async_read_barrier();
+#endif
         noc.async_write(
             out_tile, out, tile_bytes, {.offset_bytes = 0}, {.page_id = hidden_tiles * (u % branches) + u / branches});
         noc.async_write_barrier();
         out_tile.pop_front(1);
     }
+    GRS_MARK();
+    GRS_FLUSH();
 }

@@ -34,12 +34,14 @@ from . import (
     UP_SPILL,
     _core_set,
     _expect,
+    _expect_weight,
     _mcast_reader,
     _mcast_writer,
     _reader,
     _rectangle,
     _stream,
     _tiles_wide,
+    _weight_cb,
     _writer,
 )
 
@@ -112,7 +114,7 @@ def low_rank_gate3(gathered_partials, normalized, up, *, matmul: str = "chain", 
         raise ValueError(f"GR gathered partials must be fp32 [{TP_SIZE}, 1, rows, {PARTIAL_WIDTH}], got {shape}")
     rows = shape[2]
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "GR normalized row")
-    _expect(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "GR up")
+    _expect_weight(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), "GR up")
     mesh = gathered_partials.device()
     live = out_rows is not None and out_rows != rows
     if live and not (2 <= rows <= MAX_LIVE_ROWS and rows < out_rows):
@@ -144,7 +146,7 @@ def low_rank_gate3(gathered_partials, normalized, up, *, matmul: str = "chain", 
         fp.cb_descriptor(16, BF16, bf16_page, t, p_set, shape_rows),
         fp.cb_descriptor(17, BF16, bf16_page, 1, inject_set, shape_rows),
         fp.cb_descriptor(8, BF16, bf16_page, PARTIAL_TILES, all_set, shape_rows),
-        fp.cb_descriptor(9, BF16, TILE_BF16, BRANCHES * PARTIAL_TILES, w_set),  # the up weight: whole tiles
+        _weight_cb(9, up, BRANCHES * PARTIAL_TILES, w_set),  # whole tiles
         fp.cb_descriptor(10, BF16, bf16_page, BRANCHES, w_set, shape_rows),
         fp.cb_descriptor(11, BF16, bf16_page, 1, w_set, shape_rows),
         fp.cb_descriptor(12, BF16, bf16_page, BRANCHES, w_set, shape_rows),

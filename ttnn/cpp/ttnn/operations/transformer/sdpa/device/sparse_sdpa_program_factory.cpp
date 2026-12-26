@@ -66,6 +66,7 @@ enum SparseCB : uint32_t {
     cb_recv_sum,
     cb_merge_ctrl,  // writer -> compute: the neighbour's semaphore value (SPLIT_PARTIAL_*)
     cb_stage,       // this core's staged KV rows
+    cb_zero_row,    // writer-only: one zero output row for the tokens past valid_tokens
     cb_count
 };
 
@@ -78,11 +79,12 @@ struct OpDims {
     // Fused FP8 dequant (one FPU pass for tilize x scale, see kernels/compute/sparse_sdpa_fused_dequant.hpp). The
     // attention-sink term is added to the row-sum unscaled, so the sink path keeps the two-pass dequant.
     bool fused_dequant;
-    uint32_t H;      // head count, from the tensor (any multiple of TILE_HEIGHT)
-    uint32_t S;      // query rows
-    uint32_t topk;   // indices per query row
-    uint32_t k_dim;  // head dim, from the tensor (e.g. 576)
-    uint32_t v_dim;  // V width (op arg; e.g. 512)
+    uint32_t H;             // head count, from the tensor (any multiple of TILE_HEIGHT)
+    uint32_t S;             // query rows
+    uint32_t valid_tokens;  // query rows [valid_tokens, S) get zero output rows
+    uint32_t topk;          // indices per query row
+    uint32_t k_dim;         // head dim, from the tensor (e.g. 576)
+    uint32_t v_dim;         // V width (op arg; e.g. 512)
     uint32_t k_chunk;
     uint32_t DHt;
     uint32_t vDHt;
@@ -106,6 +108,7 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .fused_dequant = scaled_kv && !use_attention_sink,
         .H = H,
         .S = t.q.logical_shape()[2],
+        .valid_tokens = attrs.valid_tokens == 0 ? t.q.logical_shape()[2] : attrs.valid_tokens,
         .topk = t.indices.logical_shape()[3],
         .k_dim = k_dim,
         .v_dim = attrs.v_dim,
@@ -120,6 +123,107 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     };
 }
 
+// K tilize helpers (kernels/sparse_sdpa_common.hpp k_helper): one idle core per attended token (cores past the S
+// one-token cores) gathers and tilizes its K chunks; the attending core only computes. Modes 2 and 4 also split the V
+// columns of each attended token over that many cores (32-key chunks, q's zero prefix covering V); a split that does
+// not fit falls back to the largest that does.
+struct HelperPlan {
+    bool on = false;
+    bool pull = false;  // the partners read their tiles from the helper (else the helper writes them)
+    bool pair = false;  // two helpers per attended token take alternate chunks (pull only)
+    uint32_t v_split = 1;
+    // A token's V parts 1.. and helpers are its aux cores: packed after the S token cores, or in the token's grid
+    // column on the rows past them so the tokens' tile pulls do not share NoC links (one rectangle, row-major cores).
+    uint32_t aux_base = 0;    // core index of token 0's aux slot 0
+    uint32_t aux_stride = 0;  // cores between a token's aux slots
+
+    uint32_t part_core(uint32_t token, uint32_t part) const {
+        return part == 0 ? token : aux_base + (part - 1) * aux_stride + token;
+    }
+    uint32_t helper_core(uint32_t token, uint32_t index) const { return part_core(token, v_split + index); }
+    // Chunks the K buffers hold, so that the gather, the tilize and the forward overlap.
+    uint32_t k_rm_chunks() const { return on ? 2 : 1; }
+    uint32_t k_in_chunks() const { return pull ? ::sparse_sdpa::k_helper::PULL_K_SLOTS : k_rm_chunks(); }
+};
+
+HelperPlan select_helpers(const SparseSDPAParams& attrs, const OpDims& d) {
+    namespace kh = ::sparse_sdpa::k_helper;
+    using ::sparse_sdpa::measurement_env;
+    const uint32_t flags = std::max(attrs.k_tilize_helpers, measurement_env("SPARSE_SDPA_TILIZE_HELPERS"));
+    const uint32_t mode = flags & (kh::PAIR_FLAG - 1);
+    const uint32_t num_cores = attrs.worker_core_grid.num_cores();
+    const uint32_t valid = d.valid_tokens;
+    HelperPlan plan;
+    plan.on = mode != 0 && !d.scaled_kv && d.S < num_cores && num_cores >= d.S + valid;
+    if (!plan.on) {
+        return plan;
+    }
+    plan.pull = measurement_env("SPARSE_SDPA_HELPER_PUSH") == 0;
+    if (d.Skt == 1 && attrs.q_zero_prefix >= d.v_dim) {
+        for (const uint32_t split : {2u, 4u}) {
+            if (mode >= split && d.vDHt % split == 0 && num_cores >= d.S + split * valid) {
+                plan.v_split = split;
+            }
+        }
+    }
+    plan.pair = (flags & kh::PAIR_FLAG) != 0 && plan.pull && num_cores >= d.S + (plan.v_split + 1) * valid;
+
+    const uint32_t aux_per_token = plan.v_split + (plan.pair ? 1u : 0u);
+    const auto& ranges = attrs.worker_core_grid.ranges();
+    const uint32_t grid_width = ranges.size() == 1 ? ranges.front().grid_size().x : 0u;
+    const uint32_t first_free_row = grid_width == 0 ? 0u : tt::div_up(d.S, grid_width) * grid_width;
+    const bool column_aux = grid_width != 0 && valid <= grid_width &&
+                            first_free_row + aux_per_token * grid_width <= num_cores &&
+                            measurement_env("SPARSE_SDPA_HELPER_PACKED") == 0;
+    plan.aux_base = column_aux ? first_free_row : d.S;
+    plan.aux_stride = column_aux ? grid_width : valid;
+    return plan;
+}
+
+// One core's part in the K tilize helpers; the other cores by index in the op's core order.
+struct CoreRole {
+    ::sparse_sdpa::k_helper::Role role = ::sparse_sdpa::k_helper::NONE;
+    uint32_t token = 0;
+    std::array<uint32_t, ::sparse_sdpa::k_helper::MAX_PARTNERS> partners{};  // fed: its helper; helper: the fed cores
+    uint32_t num_partners = 0;
+    uint32_t pair = 0;        // fed: the second helper of a pair
+    uint32_t pair_index = 0;  // helper: its index in the pair
+    uint32_t v_offset = 0;    // fed: first V tile of its output columns
+};
+
+std::vector<CoreRole> core_roles(const HelperPlan& plan, const OpDims& d, uint32_t num_cores) {
+    namespace kh = ::sparse_sdpa::k_helper;
+    std::vector<CoreRole> roles(num_cores);
+    for (uint32_t i = 0; i < num_cores; ++i) {
+        roles[i].partners.fill(i);  // unused slots: the core itself
+        roles[i].pair = i;
+    }
+    for (uint32_t token = 0; plan.on && token < d.valid_tokens; ++token) {
+        for (uint32_t part = 0; part < plan.v_split; ++part) {
+            CoreRole& fed = roles[plan.part_core(token, part)];
+            fed.role = kh::FED;
+            fed.token = token;
+            fed.partners[0] = plan.helper_core(token, 0);
+            fed.num_partners = 1;
+            fed.v_offset = part * (d.vDHt / plan.v_split);
+            if (plan.pair) {
+                fed.pair = plan.helper_core(token, 1);
+            }
+        }
+        for (uint32_t index = 0; index < (plan.pair ? kh::PAIR : 1u); ++index) {
+            CoreRole& helper = roles[plan.helper_core(token, index)];
+            helper.role = kh::HELPER;
+            helper.token = token;
+            helper.num_partners = plan.v_split;
+            helper.pair_index = index;
+            for (uint32_t part = 0; part < plan.v_split; ++part) {
+                helper.partners[part] = plan.part_core(token, part);
+            }
+        }
+    }
+    return roles;
+}
+
 // The CB list (fixed ids = SparseCB enum; descriptor insertion order is irrelevant). select_plan sizes each candidate
 // plan's L1 footprint from this same list.
 tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
@@ -130,6 +234,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     uint32_t stage_pages = 0) {
     tt::tt_metal::ProgramDescriptor::CBDescriptors cbs;
     const OpDims d = op_dims(attrs, t);
+    const HelperPlan helpers = select_helpers(attrs, d);
     const uint32_t Sqt = d.Sqt, Skt = d.Skt, DHt = d.DHt, vDHt = d.vDHt;
 
     constexpr tt::DataFormat bf = tt::DataFormat::Float16_b;
@@ -177,9 +282,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
             }},
         });
     } else {
-        cb(cb_k_rm, d.k_dim * t.kv.element_size(), d.k_chunk, d.kv_df);
+        cb(cb_k_rm, d.k_dim * t.kv.element_size(), d.k_chunk * helpers.k_rm_chunks(), d.kv_df);
     }
-    cb(cb_k_in, k_in_tile_bytes, Skt * k_in_width_tiles, k_in_df);
+    cb(cb_k_in, k_in_tile_bytes, Skt * k_in_width_tiles * helpers.k_in_chunks(), k_in_df);
     cb(cb_neginf, tile_bytes, 1, bf);
     cb(cb_mask_part, tile_bytes, 1, bf);
     cb(cb_scale, tile_bytes, 1, bf);
@@ -233,6 +338,10 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     if (stage_pages > 0) {
         cb(cb_stage, d.packed_page_bytes, stage_pages, d.kv_df);  // staging metadata, then the rows
     }
+    if (d.valid_tokens < d.S) {
+        // One BF16 output row plus the slack to start it at a DRAM-aligned L1 address.
+        cb(cb_zero_row, d.v_dim * sizeof(uint16_t) + ::sparse_sdpa::ZERO_ROW_ALIGNMENT, 1, bf);
+    }
     return cbs;
 }
 
@@ -274,9 +383,11 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     const uint32_t n_chunks = t.indices.logical_shape()[3] / attrs.k_chunk_size;
     const uint32_t num_cores = attrs.worker_core_grid.num_cores();
     // BF16 and plain FP8 KV: split-K only when every token gets two cores (2S <= cores); with more rows it was
-    // slower in most measured shapes.
-    const bool split_k_ok =
-        !t.attention_sink.has_value() && Sqt <= 4 && n_chunks > 1 && (attrs.has_scaled_kv() || 2 * S <= num_cores);
+    // slower in most measured shapes. Zero-row tokens and K tilize helpers keep whole tokens per core.
+    const OpDims dims = op_dims(attrs, t);
+    const bool whole_tokens = dims.valid_tokens < S || select_helpers(attrs, dims).on;
+    const bool split_k_ok = !whole_tokens && !t.attention_sink.has_value() && Sqt <= 4 && n_chunks > 1 &&
+                            (attrs.has_scaled_kv() || 2 * S <= num_cores);
     Plan plan{.split_k = split_k_ok && S > num_cores && (S % num_cores) != 0, .num_used = num_cores};
     // Small S (fewer query rows than cores, e.g. GLM chunk 1024/2048: 32/64 rows per chip on 96 cores): the
     // whole-token split leaves most cores idle at one token-time (~330 us, compute-bound). Deal the (token, chunk)
@@ -333,7 +444,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         !t.kv.memory_config().is_sharded() &&
         attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
         ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
-    const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
+    const uint32_t slot_bytes = dims.packed_page_bytes;
     const uint32_t run = ks::run_rows(bc, chunk_local, banks);
     const auto stage_align = stage_alignment(*t.q.device());
     const auto blocks_for = [&](uint32_t stage_pages) {
@@ -424,6 +535,26 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                 .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
         }
     }
+    // K tilize helpers (never with split-K or staging). FILLED: chunks a partner may take; FREE + k: chunks V part k
+    // released (on the helper); FREE + MAX_PARTNERS: chunks the second helper of a pair filled.
+    const HelperPlan helpers = select_helpers(attrs, d);
+    constexpr uint32_t sem_k_filled = 0;
+    constexpr uint32_t sem_k_free = 1;
+    if (helpers.on) {
+        for (uint32_t id = 0; id <= sem_k_free + ::sparse_sdpa::k_helper::MAX_PARTNERS; ++id) {
+            desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+                .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
+        }
+    }
+    const uint32_t qk_skip_tiles = attrs.q_zero_prefix / tt::constants::TILE_WIDTH;
+    const std::vector<uint32_t> helper_ct = {
+        static_cast<uint32_t>(helpers.on),
+        cb_k_in,
+        Skt * (d.scaled_kv ? vDHt : DHt),
+        sem_k_free,
+        sem_k_filled,
+        helpers.v_split,
+        qk_skip_tiles};
     // KV staging (kv_stage): staged rows sit in slots of the kv page stride (DRAM-aligned, like the source).
     const auto stage_align = stage_alignment(*device);
     const std::vector<uint32_t> stage_ct = {
@@ -469,6 +600,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
     reader_ct.push_back(dq_slab_group);
+    reader_ct.insert(reader_ct.end(), helper_ct.begin(), helper_ct.end());
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -503,6 +635,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          fused_dequant,
          q_elem_bytes});
     writer_ct.insert(writer_ct.end(), stage_ct.begin(), stage_ct.end());
+    writer_ct.push_back(cb_zero_row);
+    writer_ct.insert(writer_ct.end(), helper_ct.begin(), helper_ct.end());
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -588,7 +722,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb_merge_ctrl,
         fused_dequant,
         static_cast<uint32_t>(k_matmul_fidelity),
-        dq_slab_group};
+        dq_slab_group,
+        static_cast<uint32_t>(helpers.on),
+        helpers.v_split,
+        qk_skip_tiles};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");
@@ -626,6 +763,24 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             .dst_full_sync_en = dst_full_sync,
             .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
             .math_approx_mode = math_approx});
+    using ::sparse_sdpa::measurement_env;
+    if (helpers.on) {
+        // A helper's gather does not compete with compute for its RISCs: more reads in flight per NoC (trids 1..15).
+        const uint32_t ring = measurement_env("SPARSE_SDPA_HELPER_K_RING");
+        for (auto* kernel : {&reader_desc, &writer_desc}) {
+            kernel->defines.emplace_back("SPARSE_SDPA_K_RING", std::to_string(ring == 0 ? 8u : std::min(ring, 15u)));
+            if (helpers.pull) {
+                kernel->defines.emplace_back("SPARSE_SDPA_HELPER_PULL", "1");
+            }
+        }
+    }
+    // Measurement only (sparse_sdpa_compute.cpp): per-chunk phase zones and phase ablations.
+    if (measurement_env("SPARSE_SDPA_PHASE_ZONES") != 0) {
+        compute_desc.defines.emplace_back("SPARSE_SDPA_PHASE_ZONES", "1");
+    }
+    if (const uint32_t ablate = measurement_env("SPARSE_SDPA_ABLATE"); ablate != 0) {
+        compute_desc.defines.emplace_back("SPARSE_SDPA_ABLATE", std::to_string(ablate));
+    }
 
     // Indexed KV cache: the gather page ids are offset by cache_batch_idx * T to select the cache's batch
     // slot (0 when not indexed). The cache-hit override re-derives this from the current attrs/tensor T.
@@ -667,12 +822,28 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t base = S / num_cores;
     const uint32_t extra = S % num_cores;
     const uint64_t total_units = static_cast<uint64_t>(S) * n_chunks;
+    const std::vector<CoreRole> roles = core_roles(helpers, d, num_cores);
+    const auto noc_xy = [&](uint32_t index) {
+        const CoreCoord noc = device->worker_core_from_logical_core(cores[index]);
+        return std::array<uint32_t, 2>{static_cast<uint32_t>(noc.x), static_cast<uint32_t>(noc.y)};
+    };
     for (uint32_t i = 0; i < num_cores; ++i) {
         const auto& core = cores[i];
         uint32_t tok_start = i * base + std::min(i, extra);
         uint32_t tok_count = base + (i < extra ? 1u : 0u);
         uint32_t head_c0 = 0, tail_c1 = 0, prev_x = 0, prev_y = 0;
-        if (plan.split_k && i >= num_used) {
+        uint32_t pad_start = 0, pad_count = 0;
+        const CoreRole& role = roles[i];
+        if (role.role != ::sparse_sdpa::k_helper::NONE) {
+            tok_start = role.token;
+            tok_count = 1;
+        } else if (d.valid_tokens < S) {
+            // The valid tokens of [tok_start, tok_end) are attended, the rest get zero rows.
+            const uint32_t tok_end = tok_start + tok_count;
+            pad_start = std::clamp(d.valid_tokens, tok_start, tok_end);
+            pad_count = tok_end - pad_start;
+            tok_count = pad_start - tok_start;
+        } else if (plan.split_k && i >= num_used) {
             tok_start = 0;  // small-S split-K: cores past num_used stay idle (no segments)
             tok_count = 0;
         } else if (plan.split_k) {
@@ -696,9 +867,38 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                 prev_y = prev.y;
             }
         }
-        for (auto* kernel : {&reader_desc, &writer_desc, &compute_desc}) {
-            kernel->emplace_runtime_args(core, {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y, i});
+        // Argument order: split_rt_arg, then k_helper's reader_arg / writer_arg / compute_arg.
+        const std::vector<uint32_t> shared = {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y, i};
+        std::vector<uint32_t> reader_rt = shared, writer_rt = shared, compute_rt = shared;
+        const auto partner = noc_xy(role.partners[0]);
+        const auto pair = noc_xy(role.pair);
+        reader_rt.insert(
+            reader_rt.end(),
+            {role.role,
+             partner[0],
+             partner[1],
+             role.v_offset,
+             pair[0],
+             pair[1],
+             role.pair_index,
+             static_cast<uint32_t>(helpers.pair)});
+        writer_rt.insert(
+            writer_rt.end(),
+            {pad_start, pad_count, role.role, partner[0], partner[1], role.v_offset, role.num_partners});
+        for (uint32_t p = 1; p < role.partners.size(); ++p) {
+            const auto xy = noc_xy(role.partners[p]);
+            writer_rt.insert(writer_rt.end(), xy.begin(), xy.end());
         }
+        writer_rt.push_back(role.pair_index);
+        compute_rt.insert(compute_rt.end(), {role.role, role.v_offset});
+        TT_FATAL(
+            reader_rt.size() == ::sparse_sdpa::k_helper::reader_arg::END &&
+                writer_rt.size() == ::sparse_sdpa::k_helper::writer_arg::END &&
+                compute_rt.size() == ::sparse_sdpa::k_helper::compute_arg::END,
+            "sparse_sdpa runtime argument layout is out of sync");
+        reader_desc.runtime_args.emplace_back(core, std::move(reader_rt));
+        writer_desc.runtime_args.emplace_back(core, std::move(writer_rt));
+        compute_desc.runtime_args.emplace_back(core, std::move(compute_rt));
     }
 
     // KV staging: core 0's reader multicasts the staged block list with its count, then LIVE once every core's copy

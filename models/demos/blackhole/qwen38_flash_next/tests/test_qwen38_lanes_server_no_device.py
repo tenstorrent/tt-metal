@@ -311,21 +311,23 @@ def test_set_blocks_keeps_the_device_assembled_blocks_and_set_active_writes_on_c
 
 def test_lane_body_gr_read_is_the_single_streams_read_rows_call() -> None:
     """Both verify bodies read the residual through ``read_rows(residual, flat_views=True)``, the module's one fused
-    read."""
+    read (the single stream with its valid rows)."""
 
     lanes, single = inspect.getsource(mtp_lanes), inspect.getsource(mtp_v2)
-    # The single stream's bodies add ``live_rows=`` (the rows the verify pass carries) and may wrap the call.
+    # The single stream's bodies add ``live_rows=`` (the rows the verify pass carries), the valid rows and the prefetch.
     for call in (
         r"layer\.attention_gr\.read_rows\(\s*residual,\s*flat_views=True[,)]",
         r"layer\.mlp_gr\.read_rows\(\s*residual,\s*flat_views=True[,)]",
     ):
         assert re.search(call, lanes), call
         assert re.search(call, single), call
-    assert "live_rows=gr_live_rows" in single  # the single stream's reads carry the live rows
+    # the single stream's reads carry the live rows and the valid rows
+    assert single.count("live_rows=gr_live_rows") >= 2 and single.count("valid_rows=gr_rows") >= 2
     gr = inspect.getsource(gr_module)
     read_rows = gr[gr.index("    def read_rows(") :]
     assert 'if flat_views and getattr(self, "_read_fused", None) is not None:' in read_rows
     assert "return self._read_fused(self, residual_rows)" in read_rows
+    assert "return self._read_fused(self, residual_rows, prefetch=prefetch, valid_rows=valid_rows)" in read_rows
     init = gr[gr.index("        self._read_fused = None") : gr.index("        self._write_fused = None")]
     assert 'if fused_kernels.enabled("gr_recip_last"):' in init and 'name = "gr_recip_last"' in init
     # the lane GDN rows dispatch through the fold's registry step as the single stream's forward_rows does

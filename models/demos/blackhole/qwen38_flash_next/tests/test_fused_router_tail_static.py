@@ -1,27 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The router tail's two LLK copies without a device: ``kernels/topk_lanes.h`` and ``kernels/exp_live.h`` are LLK
-functions copied verbatim plus a mask, so each is regenerated here from the LLK source of this tree and compared, and
-the LLK facts the masks rely on are checked on the same sources; an LLK change fails here instead of diverging the
-served router silently."""
+"""The router tail's program wiring without a device: kernel compile-time names against the host table, declaration
+order inside kernel_main (the kernels build only through the device JIT), CB formats and the token-to-core plan."""
 
 from __future__ import annotations
 
 import re
 
+import pytest
+
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import router_tail as rt
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused.router_tail import sort_form
 
 
 def _code(text):
     return re.sub(r"\s+", "", re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S))
 
 
+def _kernels():
+    return {name: (fp.REPO_ROOT / path).read_text() for name, path in rt.KERNELS.items()}
+
+
 def test_masked_sort_is_the_llk_sort_with_a_pass_guard():
     # kernels/topk_lanes.h must contain the LLK's _bitonic_topk_phases_steps with
     # `if (pass_mask & (1u << (face * 2 + col)))` around each pass's phase loop, regenerated from this tree's LLK.
-    header = (fp.REPO_ROOT / rt.LANES_HEADER).read_text()
+    header = (fp.REPO_ROOT / sort_form.LANES_HEADER).read_text()
     llk = (
         (fp.REPO_ROOT / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h")
         .read_text()
@@ -68,7 +73,7 @@ def test_masked_sort_is_the_llk_sort_with_a_pass_guard():
 def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     # kernels/exp_live.h must contain the precise fp32-dest loop of the LLK's calculate_exponential with
     # `if ((pair_mask >> (d >> 1)) & 1u)` around the load / exp / store and the `dst_reg++` kept outside it.
-    header = (fp.REPO_ROOT / rt.EXP_LIVE_HEADER).read_text()
+    header = (fp.REPO_ROOT / sort_form.EXP_LIVE_HEADER).read_text()
     llk = (
         (fp.REPO_ROOT / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h")
         .read_text()
@@ -171,3 +176,37 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
         " (scale_dtype == ScaleDType::Fp32))"
     ) in _code(exp_api)
     assert "int iterations = 8" in exp_api  # 8 vectors per face
+
+
+def test_named_args_exist_and_are_declared_before_use():
+    host_names = {name for name, *_ in rt.CBS} | {"Wt", "top_k", "stage_pages", "logit_bytes", "sem_cand"}
+    for name, text in _kernels().items():
+        used = set(re.findall(r'get_named_compile_time_arg_val\("([a-z_A-Z0-9]+)"\)', text))
+        assert used <= host_names, (name, sorted(used - host_names))
+        code = _code(text)
+        code = code[code.index("voidkernel_main(){") :]
+        for constant in set(re.findall(r"constexpruint32_t([a-z_A-Z0-9]+)=get_named_compile_time_arg_val", code)):
+            declared = code.index(f"constexpruint32_t{constant}=")
+            uses = [m.start() for m in re.finditer(rf"(?<![A-Za-z0-9_]){constant}(?![A-Za-z0-9_])", code)]
+            assert not uses or min(uses) >= declared, (name, constant)
+
+
+def test_circular_buffers():
+    indices = [index for _name, index, _dtype, _pages in rt.CBS]
+    assert len(indices) == len(set(indices))
+    assert set(rt.UNPACK_TO_DEST_FP32) == {"cb_top", "cb_shift"}  # the shift subtraction runs on fp32 in DST
+    assert '#include "router_select.h"' in _kernels()["reader"] and (fp.REPO_ROOT / rt.SELECT_HEADER).is_file()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 5, 6, 10, 11, 20, 21, 32])
+def test_group_plan_covers_every_row_once_within_the_rectangle(rows):
+    plan = rt.group_plan(rows, 20)
+    assert sum(group for _mask, group in plan) <= 20
+    assert all(rt.WIDTH_TILES % group == 0 for _mask, group in plan)
+    combined = 0
+    for mask, group in plan:
+        assert mask and combined & mask == 0
+        assert group == 1 or bin(mask).count("1") == 1  # a group serves one row
+        combined |= mask
+    assert combined == (1 << rows) - 1
+    assert plan[0][1] == {1: 8, 2: 8, 3: 4, 5: 4, 6: 2, 10: 2}.get(rows, 1)

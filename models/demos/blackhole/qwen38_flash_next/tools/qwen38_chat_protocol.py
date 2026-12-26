@@ -351,8 +351,31 @@ def render_chat(
         ) from error
 
 
+# A pre-token boundary of the checkpoint's tokenizer whatever surrounds it: its split pattern takes a run of letters whole
+# and starts the next piece at the space, and neither its normalizer (NFC) nor an added token spans the two.
+_PIECE_END = re.compile(r"[a-z](?= [a-z])")
+_PIECE_CHARACTERS = 1024
+
+
+def _encoding_pieces(text: str) -> list[str]:
+    """``text`` cut at such boundaries into pieces of about ``_PIECE_CHARACTERS``: their ids concatenate to the text's."""
+
+    cuts = [0]
+    while len(text) - cuts[-1] > _PIECE_CHARACTERS:
+        end = _PIECE_END.search(text, cuts[-1] + _PIECE_CHARACTERS)
+        if end is None:
+            break
+        cuts.append(end.end())
+    return [text[start:end] for start, end in zip(cuts, [*cuts[1:], len(text)])]
+
+
 def encode_chat(tokenizer: Any, text: str) -> list[int]:
-    ids = [int(value) for value in tokenizer(text, add_special_tokens=False).input_ids]
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        ids = [int(value) for value in tokenizer(text, add_special_tokens=False).input_ids]
+    else:  # the pieces on the tokenizer's threads
+        pieces = backend.encode_batch_fast(_encoding_pieces(text), add_special_tokens=False)
+        ids = [value for piece in pieces for value in piece.ids]
     if not ids or min(ids) < 0 or max(ids) >= VOCAB_SIZE:
         raise Qwen38ChatFormatError(
             f"rendered chat has {len(ids)} ids, range {min(ids, default=None)}..{max(ids, default=None)}"

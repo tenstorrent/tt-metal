@@ -11,6 +11,15 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_device_tile_state(request, monkeypatch):
+    """No-device tests model the tile-order GDN state (their torch fakes and walks pin it): the slice-order default
+    (ttnn/gdn.py slice_state_enabled) is a device form, so they run with QWEN38_GDN_SLICE_STATE=0 unless it is set."""
+
+    if request.node.path.name.endswith("_no_device.py") and "QWEN38_GDN_SLICE_STATE" not in os.environ:
+        monkeypatch.setenv("QWEN38_GDN_SLICE_STATE", "0")
+
+
 @contextmanager
 def _expect_error(expected_exception, match=None):
     try:
@@ -157,12 +166,15 @@ def device_params(request):
 
     from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles
     from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import resolve_route
-    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, fabric_config
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, fabric_config, fabric_router_config
 
     params = dict(getattr(request, "param", {}))
+    if "device" in request.fixturenames:  # one chip: no mesh descriptor, fabric or route
+        return params
     profile = hardware_profiles.resolve_hardware_profile(hardware_profiles.mesh_device_profile_name("p150-x8"))
     hardware_profiles.export_mesh_graph_descriptor(profile)
     params["fabric_config"] = fabric_config()["config"]
+    params.setdefault("fabric_router_config", fabric_router_config())
     if tuple(profile.system_mesh_local_shape) != tuple(MESH_SHAPE):
         pytest.fail(
             f"hardware profile {profile.lane} has the physical mesh shape {tuple(profile.system_mesh_local_shape)}, "

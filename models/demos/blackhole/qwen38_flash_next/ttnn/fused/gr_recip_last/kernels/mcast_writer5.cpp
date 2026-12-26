@@ -41,6 +41,7 @@ FORCE_INLINE void u_phase(uint32_t rt, uint32_t chunk, uint32_t face) {
     const uint32_t dst_base = land.get_write_ptr() + block * tile_bytes;
     MulticastEndpoint mcast;
     constexpr bool from_far_corner = noc_index != 0;
+    noc.async_write_barrier();
     noc.async_write_multicast(
         CoreLocalMem<uint32_t>(src_addr),
         mcast,
@@ -92,6 +93,7 @@ FORCE_INLINE void u_phase(uint32_t rt, uint32_t chunk, uint32_t face) {
     const uint32_t dst_addr = land.get_write_ptr() + (block / NUM_TILES) * bytes;  // block = branch * NUM_TILES tiles
     MulticastEndpoint mcast;
     constexpr bool from_far_corner = noc_index != 0;
+    noc.async_write_barrier();
     noc.async_write_multicast(
         CoreLocalMem<uint32_t>(pack_addr),
         mcast,
@@ -140,6 +142,7 @@ FORCE_INLINE void recip_phase(const ExtraArgs& extra_args, uint32_t rt) {
 #ifdef QWEN38_FRONT_RECIP_ROWS
         // only column 0 of rows 0..ROWS-1 is read (face 0, 64 B per row): ROWS * 64 B per tile
         for (uint32_t t = 0; t < NUM_TILES; ++t) {
+            noc.async_write_barrier();
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(src_addr + t * tile_bytes),
                 mcast,
@@ -153,6 +156,7 @@ FORCE_INLINE void recip_phase(const ExtraArgs& extra_args, uint32_t rt) {
                  .addr = dst_addr + t * tile_bytes});
         }
 #else
+        noc.async_write_barrier();
         noc.async_write_multicast(
             CoreLocalMem<uint32_t>(src_addr),
             mcast,

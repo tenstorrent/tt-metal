@@ -46,6 +46,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     same_buffer,
+    slab_l1_memory_config,
     tensor_metadata,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
@@ -55,12 +56,15 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_matmul_configs,
     dram_sharded_row_tiles,
     dram_sharded_weight_memory_config,
-    prefill_linear,
     prefill_matmul_program_config,
+    qsa_out_pipeline,
+    qsa_proj_readers,
     validate_decode_dram_workers,
     validate_dram_sharded_weight,
+    weight_layout_tag,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mm_stream as fused_mm_stream
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_qsa
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense, slab_working_set_bytes
 
 # The slab scores and selects its blocks in row blocks of this many query rows: the score all-reduce's [4, rows,
@@ -90,7 +94,11 @@ COMPRESS_RATIO = 4
 LANE_CONTEXT_STEP = 32768
 TOKEN_BUDGET = 2048
 BLOCK_TOPK = TOKEN_BUDGET // COMPRESS_RATIO
+# topk_large_indices' fused K' 512 body takes rows of at most 32 chunks of 512; a wider row takes Classic.
+TOPK_FUSED_MAX_BLOCKS = 32 * 512
 
+# QWEN38_QSA_TAILS_ONE=0: the decode row's index and main tails stay two programs (qsa_block.index_tail, main_tail)
+TAILS_ONE_ENV = "QWEN38_QSA_TAILS_ONE"
 # The served fused decode path runs one token's five K = 2560 projections as one DRAM-sharded linear against a merged
 # weight: device d's columns are [index_q_d | index_k | qg_d | k_pair_d | v_pair_d] (index_k is the same on every
 # device), and the fused tails read their windows of the one L1 output shard by first tile.  The five separate
@@ -103,6 +111,10 @@ PROJECTION_COLUMNS = (
     ("v", HEAD_DIM),
 )
 PROJECTIONS_WIDTH = sum(width for _, width in PROJECTION_COLUMNS)  # 3840
+# K tiles per streamed block of the decode step's merged and output projections (decode_matmul in0_block_w; every
+# value is bitwise). The merged projection keeps 5 (in the model 10 ran 42.2 vs 37.8 µs per call)
+QSA_PROJ_K_BLOCK = int(os.environ.get("QWEN38_QSA_PROJ_K_BLOCK", "5"))
+QSA_OUT_K_BLOCK = 6
 PROJECTION_FIRST_TILE = {
     name: sum(width for _, width in PROJECTION_COLUMNS[:index]) // ttnn.TILE_SIZE
     for index, (name, _) in enumerate(PROJECTION_COLUMNS)
@@ -113,6 +125,8 @@ MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
 # The fused block-score gather moves the score row as pages of this many bf16 columns (2 KB): ttnn.all_gather's
 # kernel headers refuse a page of 65,536 bytes or more (the whole row is 65,536 bytes at a 131072-token context).
 SCORE_GATHER_PAGE = 1024
+SCORE_ROW_PAGE_LIMIT = 65536  # bytes: the largest all_gather page is one less
+SCORE_ROW_PAGES_ENV = "QWEN38_QSA_SCORE_ROW_PAGES"  # 0: the decode step gathers its score row as 2 KB pages
 CACHE_WRITE_ROWS = 32
 QSA_CACHE_CAPACITY_ALIGNMENT = COMPRESS_RATIO * CACHE_WRITE_ROWS
 MIN_QSA_CACHE_CAPACITY = max(QSA_CACHE_CAPACITY_ALIGNMENT, BLOCK_TOPK * COMPRESS_RATIO)
@@ -140,6 +154,54 @@ SLAB_SCORES_RS_MASK_VALUE = -(2.0**100)
 # What a hidden block's score gains in the slab's selection: added before the reduce-scatter's sum, or after the
 # all-reduce's.
 SLAB_SCORES_MASK_VALUE = SLAB_SCORES_RS_MASK_VALUE if SLAB_SCORES_RS_AG else INDEXER_MASK_VALUE
+TOPK_BOUND_ENV = "QWEN38_QSA_TOPK_BOUND"  # 0: the decode step scores and ranks the whole allocated block row
+# 0: the verify rows run the five separate projection linears (else the decode step's merged one, read by window)
+VERIFY_MERGED_ENV = "QWEN38_QSA_VERIFY_MERGED"
+# 0: the verify rows' sparse attention multiplies the sparse query's zero half too (else QK^T skips it)
+VERIFY_QSKIP_ENV = "QWEN38_QSA_VERIFY_QSKIP"
+# 0: the verify rows' masks and sparse rows by the op chain (else the lane rows of one fused position derive program)
+VERIFY_LANE_DERIVE_ENV = "QWEN38_QSA_VERIFY_LANE_DERIVE"
+# 0: the verify's block scores are gathered, merged and ranked on the whole 32-row tile (else on its R real rows only;
+# the padding rows then take row R - 1's block ids)
+VERIFY_REAL_ROWS_ENV = "QWEN38_QSA_VERIFY_REAL_ROWS"
+# 0: sparse_sdpa attends all 32 rows of the verify tile (else the R real rows; the padding rows get zeros)
+VERIFY_SDPA_REAL_ROWS_ENV = "QWEN38_QSA_VERIFY_SDPA_REAL_ROWS"
+# sparse_sdpa's k_tilize_helpers on the verify rows (0: each real row's core gathers and tilizes its own K chunks;
+# 1: an idle core per row does; 2 or 4: also that many cores per row, each for its share of the V columns; + 8: two
+# idle cores per row gather alternate chunks; the same results)
+VERIFY_SDPA_HELPERS_ENV = "QWEN38_QSA_VERIFY_SDPA_HELPERS"
+# last: the padding rows of the real-rows block ids copy row R - 1's ids (else they are padded with zero rows)
+VERIFY_PAD_IDS_ENV = "QWEN38_QSA_VERIFY_PAD_IDS"
+# 0: the verify selection program builds all 32 rows of the sparse ids from padded block ids (else, when sparse_sdpa
+# attends the R real rows only, it builds those R rows and leaves the others unwritten)
+VERIFY_SELECTION_REAL_ROWS_ENV = "QWEN38_QSA_VERIFY_SELECTION_REAL_ROWS"
+# 0: the verify's index query and pooled index keys take the partial RoPE as slice, rotary_embedding_hf, slice and concat
+# (else one program rotating the first 64 columns of the normalized tile in place, qsa_block.rope64_inplace)
+VERIFY_ROPE_INPLACE_ENV = "QWEN38_QSA_VERIFY_ROPE_INPLACE"
+# 0: the verify's local block scores are sliced to the tile's 32 rows, then to the R real rows (else to the R rows at once)
+VERIFY_SCORE_SLICE_ENV = "QWEN38_QSA_VERIFY_SCORE_SLICE"
+# 0: the verify's pooled index keys land in the compressed cache by a one-hot pick, a move and paged_update_cache per
+# block (else one data-movement program writes both rows, qsa_block.compressed_rows_write)
+VERIFY_COMPRESSED_WRITE_ENV = "QWEN38_QSA_VERIFY_COMPRESSED_WRITE"
+# 1: the verify's output partial is reduce-scattered by row_ccl's reduce-scatter of the R rows, summed in fp32 in rank
+# order and rounded once (else as fp32 by ttnn: move, typecast, reduce_scatter, typecast)
+VERIFY_ROW_RS_ENV = "QWEN38_QSA_VERIFY_ROW_RS"
+# 0: the verify's index chain (window moves, norms, RoPEs, raw copy, pooling, compressed rows) as separate programs
+# (else one program on a core pair, qsa_block.index_verify; needs the merged projection)
+VERIFY_INDEX_PROGRAM_ENV = "QWEN38_QSA_VERIFY_INDEX_PROGRAM"
+# 0: the verify inputs keep the chain KV write's staging inputs even when every consumer runs the fused rows form
+VERIFY_LEAN_DERIVE_ENV = "QWEN38_QSA_VERIFY_LEAN_DERIVE"
+LEAN_DERIVE_OMITS = ("kv_block_start_next", "kv_read_indices", "stage_keep", "stage_a_select", "stage_b_select")
+# 0: the lean derive's KV block start, block indices and pool select by ttnn ops instead of one program (verify_scalars)
+VERIFY_SCALARS_ENV = "QWEN38_QSA_VERIFY_SCALARS"
+# 0: the verify rows score and rank the whole allocated block row (else only the last row's complete blocks, the bound
+# verify_scalars derives)
+VERIFY_BOUND_ENV = "QWEN38_QSA_VERIFY_BOUND"
+# 0: the bounded verify score rows are sliced and all-gathered at the allocated width (else the indexer's rows go
+# straight to a line gather of the pages under the bound, row_ccl.score_gather)
+VERIFY_SCORE_GATHER_ENV = "QWEN38_QSA_VERIFY_SCORE_GATHER"
+# 0: the lane verify runs the separate ttnn ops (else the fused lane programs, ttnn/fused/qsa_lanes)
+LANES_ROWS_ENV = "QWEN38_QSA_LANES_ROWS"
 KV_ROW_MASK = CACHE_WRITE_ROWS - 1
 KV_BLOCK_START_MASK = 0xFFFFFFFF ^ KV_ROW_MASK
 ALL_ONES_U32 = 0xFFFFFFFF
@@ -540,6 +602,13 @@ def _index_q_per_device(index_q: torch.Tensor) -> torch.Tensor:
     return torch.stack(blocks, dim=0).reshape(TP_SIZE * INDEX_HEAD_DIM, HIDDEN_SIZE)
 
 
+def _merged_projection_readers(mesh_device) -> int:
+    """Readers per DRAM bank of the merged projection: ``qsa_proj_readers`` at TP=4, one at the other TP sizes (their
+    linear, fused.mm_stream, reads the one-reader bank shard)."""
+
+    return qsa_proj_readers(mesh_device) if TP_SIZE == 4 else 1
+
+
 def _merged_projections(
     qg: torch.Tensor, k: torch.Tensor, v: torch.Tensor, index_q: torch.Tensor, index_k: torch.Tensor
 ) -> torch.Tensor:
@@ -781,11 +850,15 @@ class Qwen38TTNNQSAWeights:
             dtype=weight_dtype,
         )
         # The served fused path's one-linear form of the five projections above: the same device blocks side by side.
+        proj_readers = _merged_projection_readers(mesh_device)
         projections_tt = upload(
             _merged_projections(qg, k, v, index_q, index_k),
-            "qsa_proj_dram_sharded",
+            "qsa_proj_dram_sharded"
+            + weight_layout_tag(mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_workers_per_dram_bank=proj_readers),
             output_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH),
+            dram_sharded_weight_memory_config(
+                mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_workers_per_dram_bank=proj_readers
+            ),
             dtype=weight_dtype,
         )
 
@@ -1030,6 +1103,8 @@ class Qwen38TTNNQSAPositionInputs:
     indexer_neg_mask: Any
     row_keep_bits: Any
     row_fill: Any
+    # uint32 [1,1,1,1] max(complete blocks, 1), the block top-k's on-device search length (fused derive only)
+    selection_bound: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
@@ -1042,7 +1117,25 @@ class Qwen38TTNNQSAPositionInputs:
             self.indexer_neg_mask,
             self.row_keep_bits,
             self.row_fill,
+            self.selection_bound,
         )
+
+
+_SCORE_GATHER_LOGGED = False
+
+
+def _log_score_gather() -> None:
+    global _SCORE_GATHER_LOGGED
+    _SCORE_GATHER_LOGGED = True
+    logger.info("QWEN38 score_gather on: verify score pages gathered under the selection bound")
+
+
+def _selection_bound(position: Qwen38TTNNQSAPositionInputs):
+    """The decode step's on-device block bound for the score and the top-k (both or neither), or None."""
+
+    if os.environ.get(TOPK_BOUND_ENV, "1") == "0":
+        return None
+    return position.selection_bound
 
 
 def derive_qsa_position_inputs(
@@ -1188,6 +1281,17 @@ def emulate_qsa_position_inputs(position: int, *, allocated_compressed_blocks: i
 # row-shaped ops on four tiles at once and the DRAM-sharded linears and the indexer once per tile.
 
 CHUNK_BLOCKS = CHUNK_ROWS // COMPRESS_RATIO
+
+
+# The slab constants only the composed block selection reads (Qwen38TTNNQSAChunkConstants.build, fused_slab)
+SLAB_COMPOSED_CONSTANTS = (
+    "row_index_slots",
+    "arange_slots_rows",
+    "all_ones_rows",
+    "block_offsets_rows",
+    "sentinel_pad_rows",
+    "arange_blocks_row",
+)
 
 
 def chunk_blocks(rows: int) -> int:
@@ -1410,6 +1514,10 @@ class Qwen38TTNNQSAChunkConstants:
     # every pad content: the block-shared attention kernel builds one block union per tile of queries, so a real row of the
     # boundary tile would otherwise see the pad rows' content-dependent selections through the union's chunking.
     pad_rows_col: Any = None
+    # The slab on the fused selection and attention (ttnn/fused/slab_qsa): the per-head score gates ``[1,1,rows / TP,4]``
+    # and rows / 4 as a UINT32 scalar; the masks and the sparse index rows of the composed form are not built. None: composed.
+    index_gates: Any = None
+    slab_blocks: Any = None
 
     @property
     def block_tiles(self) -> int:
@@ -1425,14 +1533,20 @@ class Qwen38TTNNQSAChunkConstants:
         allocated_compressed_blocks: int,
         *,
         rows: int = CHUNK_ROWS,
+        fused_slab: bool = False,
     ) -> "Qwen38TTNNQSAChunkConstants":
-        """A slab's hoist admission is taken here."""
+        """A slab's hoist admission is taken here; ``fused_slab`` builds the slab for the fused selection and attention
+        (unpaged caches only) and none of the composed form's row templates."""
 
         mesh_contract.validate_mesh(mesh_device)
         host = qsa_chunk_constant_rows(allocated_compressed_blocks, rows)
         slab = is_slab_rows(rows)
         blocks = int((host["arange_blocks_row"] if slab else host["row_index_blocks"]).shape[-1])
-        hoist_masks = slab_hoisted_mask_admission(mesh_device, rows, blocks) if slab else None
+        fused_slab = fused_slab and slab
+        hoist_masks = slab_hoisted_mask_admission(mesh_device, rows, blocks) if slab and not fused_slab else None
+        if fused_slab:
+            for name in SLAB_COMPOSED_CONSTANTS:
+                host.pop(name)
         uploaded: list[Any] = []
 
         def upload_uint32(name: str, layout=ttnn.ROW_MAJOR_LAYOUT):
@@ -1474,8 +1588,30 @@ class Qwen38TTNNQSAChunkConstants:
                     upload_bf16(host["row_selects"][block], f"QSA chunk row select {block}")
                     for block in range(0 if slab else chunk_blocks(rows))
                 ),
-                zero_value_half_rows=upload_bf16(
-                    torch.zeros(1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "QSA chunk zero value half rows"
+                zero_value_half_rows=(
+                    None
+                    if fused_slab
+                    else upload_bf16(
+                        torch.zeros(1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "QSA chunk zero value half rows"
+                    )
+                ),
+                index_gates=(
+                    upload_bf16(
+                        torch.full((1, 1, rows // TP_SIZE, INDEX_QUERY_HEADS), INDEX_HEAD_DIM**-0.5),
+                        "QSA slab index gates",
+                    )
+                    if fused_slab
+                    else None
+                ),
+                slab_blocks=(
+                    _upload_uint32(
+                        mesh_device,
+                        mesh_contract,
+                        torch.full((1, 1, 1, 1), rows // COMPRESS_RATIO),
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                    )
+                    if fused_slab
+                    else None
                 ),
                 arange_blocks_row=upload_uint32("arange_blocks_row", ttnn.TILE_LAYOUT),
                 row_index_col=upload_uint32("row_index_col"),
@@ -1497,6 +1633,8 @@ class Qwen38TTNNQSAChunkConstants:
                 tensor
                 for tensor in (
                     self.pad_rows_col,
+                    self.index_gates,
+                    self.slab_blocks,
                     self.arange32_lanes,
                     self.block_start_lanes,
                     self.row_index_blocks,
@@ -1542,9 +1680,13 @@ class Qwen38TTNNQSAChunkInputs:
     # The slab when its hoist is admitted: the causal block mask of every SLAB_SCORE_BLOCK_ROWS-row score block, BF16
     # ROW_MAJOR ``[1,1,512,blocks]``, derived once from ``complete_blocks_col`` and read by every QSA layer.
     block_masks: tuple[Any, ...] = ()
+    # The fused slab: P / 4 + rows / 4, the compressed blocks its queries rank (UINT32 ``[1,1,1,1]``); of the other inputs
+    # it carries ``kv_block_start`` and ``compressed_tile_i32`` only.
+    valid_blocks: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
+            self.valid_blocks,
             self.kv_block_start,
             *self.block_index_i32,
             self.indexer_neg_mask,
@@ -1554,6 +1696,33 @@ class Qwen38TTNNQSAChunkInputs:
             self.complete_blocks_col,
             *self.block_masks,
         )
+
+
+def _derive_fused_slab_inputs(
+    position_scalar, high27_mask, chunk: Qwen38TTNNQSAChunkConstants
+) -> Qwen38TTNNQSAChunkInputs:
+    """The fused slab's inputs: P, the compressed tiles' page table (as :func:`_derive_slab_tile_inputs`) and the ranked
+    block count; the programs of ttnn/fused/slab_qsa derive everything per row from P."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tile_index = ttnn.bitwise_right_shift(position_scalar, 7, memory_config=dram)
+    tile_indices = ttnn.add(chunk.page_offsets, tile_index, memory_config=dram)
+    compressed_tile_i32 = ttnn.reshape(
+        ttnn.typecast(tile_indices, ttnn.int32, memory_config=dram), (1, chunk.block_tiles)
+    )
+    complete = ttnn.bitwise_right_shift(position_scalar, 2, memory_config=dram)
+    valid_blocks = ttnn.add(complete, chunk.slab_blocks, memory_config=dram)
+    _deallocate(tile_index, tile_indices, complete)
+    return Qwen38TTNNQSAChunkInputs(
+        rows=chunk.rows,
+        kv_block_start=ttnn.bitwise_and(position_scalar, high27_mask, memory_config=dram),
+        block_index_i32=(),
+        indexer_neg_mask=None,
+        row_keep_bits=None,
+        row_fill=None,
+        compressed_tile_i32=compressed_tile_i32,
+        valid_blocks=valid_blocks,
+    )
 
 
 def _derive_slab_tile_inputs(position_scalar, chunk: Qwen38TTNNQSAChunkConstants):
@@ -1612,13 +1781,16 @@ def derive_qsa_chunk_inputs(
     chunk: Qwen38TTNNQSAChunkConstants,
     *,
     completed_blocks: int | None = None,
+    lane_rows: tuple[Any, Any, Any] | None = None,
+    position_scalars: tuple[Any, tuple[Any, ...]] | None = None,
 ) -> Qwen38TTNNQSAChunkInputs:
     """:func:`derive_qsa_position_inputs` for the rows of a chunk: the same exact UINT32 ops on the
     same-shape templates, with ``P`` the only broadcast operand (``pos = row_index + P``).  The staging
     and ring one-hots have no chunk form: the slab and the compressed blocks are written whole.
     ``completed_blocks`` is the number of compressed block indices derived (P // 4 + i): the chunk's (eight at 32
     rows, 32 at 128 rows: the default), or the two a verify pass can complete.  A slab's block masks are derived
-    here, once, when the chunk constants' hoist admission says so (``chunk.hoist_masks``)."""
+    here, once, when the chunk constants' hoist admission says so (``chunk.hoist_masks``). ``position_scalars`` (the
+    verify rows: ``kv_block_start`` and the block indices of position_derive.verify_scalars) replaces their ops."""
 
     _require_shape(position_scalar, (1, 1, 1, 1), "QSA position scalar")
     if position_scalar.dtype != ttnn.uint32 or position_scalar.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -1633,6 +1805,9 @@ def derive_qsa_chunk_inputs(
             f"the position constants for {constants.allocated_compressed_blocks}"
         )
 
+    if getattr(chunk, "slab_blocks", None) is not None:  # (the verify rows' constants have none)
+        return _derive_fused_slab_inputs(position_scalar, constants.high27_mask, chunk)
+
     # A prefill chunk derives its own block count (8 or 32) on its own templates; the verify rows (R <= 32, not a
     # chunk form) name theirs and read the 32-row chunk templates clamped to R rows.
     chunk_form = rows in CHUNK_ROW_COUNTS or is_slab_rows(rows)
@@ -1646,7 +1821,12 @@ def derive_qsa_chunk_inputs(
         or not 1 <= completed_blocks <= max_blocks
     ):
         raise ValueError(f"QSA chunk inputs derive 1..{max_blocks} block indices, got {completed_blocks!r}")
-    kv_block_start = ttnn.bitwise_and(position_scalar, constants.high27_mask, memory_config=dram)
+    if position_scalars is not None:
+        if chunk_form or len(position_scalars[1]) != completed_blocks:
+            raise ValueError(f"precomputed position scalars serve the verify rows' {completed_blocks} block indices")
+        kv_block_start = position_scalars[0]
+    else:
+        kv_block_start = ttnn.bitwise_and(position_scalar, constants.high27_mask, memory_config=dram)
     block_indices_i32 = []
     compressed_tile_i32 = None
     complete_blocks_col = None
@@ -1674,6 +1854,8 @@ def derive_qsa_chunk_inputs(
         tile_index = ttnn.bitwise_right_shift(position_scalar, 7, memory_config=dram)
         compressed_tile_i32 = ttnn.reshape(ttnn.typecast(tile_index, ttnn.int32, memory_config=dram), (1, 1))
         _deallocate(tile_index)
+    elif position_scalars is not None:
+        block_indices_i32 = list(position_scalars[1])
     else:
         block_index = ttnn.bitwise_right_shift(position_scalar, 2, memory_config=dram)
         for block in range(completed_blocks):
@@ -1686,7 +1868,10 @@ def derive_qsa_chunk_inputs(
     # Per row j: context = P + j + 1, complete = context // 4; blocks at or past complete are masked (the slab
     # masks per score block from complete_blocks_col instead).
     indexer_neg_mask = None
-    if not slab:
+    if lane_rows is not None:
+        # the rows' 1-row derivations at P + j, already made (verify rows: the fused lane derive)
+        indexer_neg_mask, row_keep_bits, row_fill = lane_rows
+    elif not slab:
         context_blocks = ttnn.add(chunk.row_index_blocks, position_scalar, memory_config=dram)
         context_blocks_plus = ttnn.add(context_blocks, 1, memory_config=dram)
         complete_blocks_rows = ttnn.bitwise_right_shift(context_blocks_plus, 2, memory_config=dram)
@@ -1696,45 +1881,46 @@ def derive_qsa_chunk_inputs(
         indexer_neg_mask = ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram)
         _deallocate(context_blocks, context_blocks_plus, complete_blocks_rows, valid_bits, valid, invalid)
 
-    # The sparse row per row j, as the 1-row chain on [1,1,32,2080] operands.
-    positions = ttnn.add(chunk.row_index_slots, position_scalar, memory_config=dram)
-    context_length = ttnn.add(positions, 1, memory_config=dram)
-    complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
-    selected_blocks = ttnn.minimum(complete_blocks, BLOCK_TOPK, memory_config=dram)
-    lo = ttnn.bitwise_left_shift(selected_blocks, 2, memory_config=dram)
-    tail_count = ttnn.bitwise_and(context_length, COMPRESS_RATIO - 1, memory_config=dram)
-    hi = ttnn.add(lo, tail_count, memory_config=dram)
-    before_lo = ttnn.lt(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
-    row_keep_bits = ttnn.multiply(before_lo, chunk.all_ones_rows, memory_config=dram)
-    skipped_blocks = ttnn.subtract(complete_blocks, selected_blocks, memory_config=dram)
-    tail_shift = ttnn.bitwise_left_shift(skipped_blocks, 2, memory_config=dram)
-    tail_ids = ttnn.add(chunk.arange_slots_rows, tail_shift, memory_config=dram)
-    from_lo = ttnn.ge(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
-    before_hi = ttnn.lt(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
-    tail_bits = ttnn.multiply(from_lo, before_hi, memory_config=dram)
-    row_tail_fill = ttnn.multiply(tail_ids, tail_bits, memory_config=dram)
-    from_hi = ttnn.ge(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
-    row_sentinel_bits = ttnn.multiply(from_hi, chunk.all_ones_rows, memory_config=dram)
-    row_fill = ttnn.bitwise_or(row_tail_fill, row_sentinel_bits, memory_config=dram)
-    _deallocate(
-        positions,
-        context_length,
-        complete_blocks,
-        selected_blocks,
-        lo,
-        tail_count,
-        hi,
-        before_lo,
-        skipped_blocks,
-        tail_shift,
-        tail_ids,
-        from_lo,
-        before_hi,
-        tail_bits,
-        row_tail_fill,
-        from_hi,
-        row_sentinel_bits,
-    )
+    if lane_rows is None:
+        # The sparse row per row j, as the 1-row chain on [1,1,32,2080] operands.
+        positions = ttnn.add(chunk.row_index_slots, position_scalar, memory_config=dram)
+        context_length = ttnn.add(positions, 1, memory_config=dram)
+        complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
+        selected_blocks = ttnn.minimum(complete_blocks, BLOCK_TOPK, memory_config=dram)
+        lo = ttnn.bitwise_left_shift(selected_blocks, 2, memory_config=dram)
+        tail_count = ttnn.bitwise_and(context_length, COMPRESS_RATIO - 1, memory_config=dram)
+        hi = ttnn.add(lo, tail_count, memory_config=dram)
+        before_lo = ttnn.lt(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
+        row_keep_bits = ttnn.multiply(before_lo, chunk.all_ones_rows, memory_config=dram)
+        skipped_blocks = ttnn.subtract(complete_blocks, selected_blocks, memory_config=dram)
+        tail_shift = ttnn.bitwise_left_shift(skipped_blocks, 2, memory_config=dram)
+        tail_ids = ttnn.add(chunk.arange_slots_rows, tail_shift, memory_config=dram)
+        from_lo = ttnn.ge(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
+        before_hi = ttnn.lt(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
+        tail_bits = ttnn.multiply(from_lo, before_hi, memory_config=dram)
+        row_tail_fill = ttnn.multiply(tail_ids, tail_bits, memory_config=dram)
+        from_hi = ttnn.ge(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
+        row_sentinel_bits = ttnn.multiply(from_hi, chunk.all_ones_rows, memory_config=dram)
+        row_fill = ttnn.bitwise_or(row_tail_fill, row_sentinel_bits, memory_config=dram)
+        _deallocate(
+            positions,
+            context_length,
+            complete_blocks,
+            selected_blocks,
+            lo,
+            tail_count,
+            hi,
+            before_lo,
+            skipped_blocks,
+            tail_shift,
+            tail_ids,
+            from_lo,
+            before_hi,
+            tail_bits,
+            row_tail_fill,
+            from_hi,
+            row_sentinel_bits,
+        )
     inputs = Qwen38TTNNQSAChunkInputs(
         rows=template_rows,
         kv_block_start=kv_block_start,
@@ -1832,6 +2018,24 @@ def emulate_qsa_chunk_inputs(
     return inputs
 
 
+def kept_tile_select(mesh_device, rows: int, tile: int, *, device: bool = True):
+    """``[1, 1, 32, rows]`` bf16: the exact 0/1 rows ``32 tile .. 32 tile + 31`` of a ``rows``-row kept buffer; a host tensor
+    with ``device=False``."""
+
+    if not 0 <= tile < rows // CHUNK_ROWS:
+        raise ValueError(f"kept tile {tile} of {rows} rows")
+    host = torch.zeros(1, 1, CHUNK_ROWS, rows, dtype=torch.bfloat16)
+    host[0, 0, :, tile * CHUNK_ROWS : (tile + 1) * CHUNK_ROWS] = torch.eye(CHUNK_ROWS, dtype=torch.bfloat16)
+    placed = dict(device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG) if device else {}
+    return ttnn.from_torch(
+        host,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+        **placed,
+    )
+
+
 def chunk_handoff_ring_select_rows(prefilled: int) -> torch.Tensor:
     """Host image of the BF16 ``[1,1,32,32]`` 0/1 select whose matmul with the last chunk's kept raw keys is the
     raw-key ring at ``P = prefilled``: row j < prefilled % 4 picks kept row (prefilled % 32) - (prefilled % 4) + j,
@@ -1878,6 +2082,16 @@ def verify_handoff_ring_select_rows(position: int) -> torch.Tensor:
     for row in range(open_rows):
         select[0, 0, row, RAW_HISTORY_ROWS - open_rows + row] = 1.0
     return select
+
+
+def verify_handoff_ring_select_table() -> torch.Tensor:
+    """Host image of the BF16 ``[1,1,4,1024]`` table whose row ``P % 4`` is :func:`verify_handoff_ring_select_rows`
+    flattened: the device hand-off looks it up with the device position's residue."""
+
+    return torch.cat(
+        [verify_handoff_ring_select_rows(residue).reshape(1, 1, 1, CHUNK_ROWS * CHUNK_ROWS) for residue in range(4)],
+        dim=2,
+    )
 
 
 # --------------------------------------------------------------------------- MTP v2 verify (R = k + 1 rows at any P)
@@ -1933,6 +2147,8 @@ def qsa_verify_constant_rows(rows: int, allocated_compressed_blocks: int) -> dic
         "arange32_row": lane.reshape(1, 1, 1, CHUNK_ROWS),
         "pool_select_stack": stack.reshape(1, 1, CHUNK_ROWS, CHUNK_ROWS * RAW_WINDOW_TILE_ROWS),
         "rows_u32": torch.tensor([[[[rows]]]], dtype=torch.int64),
+        "clamped_lanes_row": clamped.reshape(1, 1, 1, CHUNK_ROWS),
+        "zero_lanes_row": torch.zeros((1, 1, 1, CHUNK_ROWS), dtype=torch.int64),
     }
 
 
@@ -2495,6 +2711,11 @@ class Qwen38TTNNQSAVerifyConstants:
     pool_select_stack: Any
     select_compute_config: Any
     rows_u32: Any = None  # R as a UINT32 ROW_MAJOR [1,1,1,1] scalar: the fused verify rows form reads it on the core
+    # UINT32 ROW_MAJOR [1,1,1,32] min(j, R - 1) and zeros: the lane derive's position offsets, KV offsets and shifts
+    clamped_lanes_row: Any = None
+    zero_lanes_row: Any = None
+    # bf16 TILE [1,4,32,64]: block r = the pool select at P % 4 = r, made once by the pass derive's one-hot matmul
+    pool_selects: Any = None
 
     @property
     def allocated_compressed_blocks(self) -> int:
@@ -2537,6 +2758,14 @@ class Qwen38TTNNQSAVerifyConstants:
             uploaded.append(stack)
             _require_shape(stack, (1, 1, CHUNK_ROWS, CHUNK_ROWS * RAW_WINDOW_TILE_ROWS), "QSA verify pool select stack")
             mesh_contract.validate_tensor(stack, placement=TensorPlacement.REPLICATED)
+            select_compute_config = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+            pool_selects = _pool_selects(mesh_device, stack, select_compute_config)
+            uploaded.append(pool_selects)
             return cls(
                 rows=rows,
                 chunk=chunk,
@@ -2547,12 +2776,10 @@ class Qwen38TTNNQSAVerifyConstants:
                 arange32_row=upload_uint32("arange32_row", ttnn.TILE_LAYOUT),
                 pool_select_stack=stack,
                 rows_u32=upload_uint32("rows_u32", ttnn.ROW_MAJOR_LAYOUT),
-                select_compute_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.HiFi4,
-                    math_approx_mode=False,
-                    fp32_dest_acc_en=True,
-                    packer_l1_acc=False,
-                ),
+                clamped_lanes_row=upload_uint32("clamped_lanes_row", ttnn.ROW_MAJOR_LAYOUT),
+                zero_lanes_row=upload_uint32("zero_lanes_row", ttnn.ROW_MAJOR_LAYOUT),
+                select_compute_config=select_compute_config,
+                pool_selects=pool_selects,
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -2567,7 +2794,36 @@ class Qwen38TTNNQSAVerifyConstants:
             self.arange32_row,
             self.pool_select_stack,
             self.rows_u32,
+            self.clamped_lanes_row,
+            self.zero_lanes_row,
+            self.pool_selects,
         )
+
+
+def _pool_selects(mesh_device, stack, select_compute_config):
+    """The four pool selects (P % 4 = 0..3) as one bf16 TILE ``[1,4,32,64]``, each by the pass derive's own ops: the
+    exact 0/1 one-hot row times ``stack``, relayout to ``[1,1,32,64]``."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    selects = []
+    for remainder in range(COMPRESS_RATIO):
+        host = torch.zeros((1, 1, 1, CHUNK_ROWS), dtype=torch.bfloat16)
+        host[..., remainder] = 1.0
+        onehot = ttnn.from_torch(
+            host,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=dram,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+        )
+        select_flat = ttnn.matmul(onehot, stack, memory_config=dram, compute_kernel_config=select_compute_config)
+        selects.append(ttnn.reshape(select_flat, (1, 1, CHUNK_ROWS, RAW_WINDOW_TILE_ROWS)))
+        _deallocate(onehot, select_flat)
+    table = ttnn.concat(selects, dim=1, memory_config=dram)
+    _deallocate(*selects)
+    _require_shape(table, (1, COMPRESS_RATIO, CHUNK_ROWS, RAW_WINDOW_TILE_ROWS), "QSA verify pool selects")
+    return table
 
 
 @dataclass(frozen=True)
@@ -2592,17 +2848,83 @@ class Qwen38TTNNQSAVerifyInputs:
     single_row: bool = False
     position: Any = None
     rows_u32: Any = None
+    # The verify rows R (the token and its drafts); 0 when unknown
+    rows: int = 0
+    # The real rows R and their rows of the chunk's indexer mask [1, 1, R, blocks] (the real-rows score form), or None
+    real_rows: int | None = None
+    real_rows_mask: Any = None
+    # The lane derive's RoPE tiles (cos, sin, block-start cos, block-start sin; row j at P + min(j, R - 1)) when the
+    # caller asked for them; the caller takes them over
+    lane_rope: tuple[Any, Any, Any, Any] | None = None
+    # Without the chain KV write's staging inputs (LEAN_DERIVE_OMITS): every consumer runs the fused rows form
+    lean: bool = False
+    # The last row's complete blocks (uint32 [1,1,1,1]): the score's and the block top-k's search length, or None
+    selection_bound: Any = None
 
     def deallocate(self) -> None:
         self.chunk.deallocate()
         _deallocate(
+            self.selection_bound,
             self.kv_block_start_next,
             self.kv_read_row,
             self.stage_keep,
             self.stage_a_select,
             self.stage_b_select,
             self.pool_select,
+            self.real_rows_mask,
+            *(self.lane_rope or ()),
         )
+
+
+def _verify_lane_rows(
+    position_scalar, verify: Qwen38TTNNQSAVerifyConstants, rope_tables, rope_shift_row=None, live_rows=CHUNK_ROWS
+):
+    """The verify rows' indexer masks, keep bits and fills: row j is the 1-row derivation at P + min(j, R - 1), made by
+    the fused lane derive (position_derive_lanes). With ``rope_shift_row`` (every lane S) its RoPE tiles are kept and
+    returned as a fourth item (else None), its block-start rows those of the chunk's compressed blocks; its KV outputs are
+    released. Rows past ``live_rows`` of the masks, keep bits and fills are left unwritten."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import position_derive
+
+    position_row = ttnn.add(verify.clamped_lanes_row, position_scalar, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cos_table, sin_table = rope_tables
+    outs = position_derive.position_derive_lanes(
+        position_row,
+        verify.zero_lanes_row,
+        cos_table,
+        sin_table,
+        blocks=verify.allocated_compressed_blocks,
+        lanes=1,
+        rope_shift_row=verify.zero_lanes_row if rope_shift_row is None else rope_shift_row,
+        live_rows=live_rows,
+        chunk_blocks=rope_shift_row is not None,
+    )
+    kept = ["indexer_neg_mask", "row_keep_bits", "row_fill"]
+    rope_names = ["cos", "sin", "block_start_cos", "block_start_sin"]
+    if rope_shift_row is not None:
+        kept += rope_names
+    _deallocate(position_row, *(outs[name] for name in outs if name not in kept))
+    rope = tuple(outs[name] for name in rope_names) if rope_shift_row is not None else None
+    return outs["indexer_neg_mask"], outs["row_keep_bits"], outs["row_fill"], rope
+
+
+LIVE_ROWS_ENVS = (
+    VERIFY_REAL_ROWS_ENV,
+    VERIFY_SCORE_SLICE_ENV,
+    VERIFY_SELECTION_REAL_ROWS_ENV,
+    VERIFY_SDPA_REAL_ROWS_ENV,
+)
+
+
+def verify_derive_lean(modules) -> bool:
+    """Whether the verify inputs may omit the chain KV write's staging inputs (TP=4): every consuming QSA module runs
+    the fused rows form, which writes the KV rows on the core from P and R."""
+
+    return (
+        TP_SIZE == 4
+        and os.environ.get(VERIFY_LEAN_DERIVE_ENV, "1") != "0"
+        and all(getattr(module, "_rows_fused", None) is not None for module in modules)
+    )
 
 
 def derive_qsa_verify_inputs(
@@ -2611,54 +2933,105 @@ def derive_qsa_verify_inputs(
     verify: Qwen38TTNNQSAVerifyConstants,
     *,
     single_row: bool = False,
+    rope_tables: tuple[Any, Any] | None = None,
+    rope_shift_row=None,
+    lean: bool = False,
 ) -> Qwen38TTNNQSAVerifyInputs:
     """:func:`derive_qsa_chunk_inputs` on the clamped templates plus the two-block staging selects.
 
     Exact UINT32 ops on the replicated scalar ``P``; the only casts are the 0/1 selects to BF16 and the pool select
-    (one row of a 0.25-valued stack picked by a one-hot matmul). No value is read back to the host.
+    (one row of a 0.25-valued stack picked by a one-hot matmul). No value is read back to the host. With the model's
+    ``rope_tables`` (cos, sin) the per-row masks and sparse rows come from one fused lane derive at P + min(j, R - 1).
+    ``lean`` (see :func:`verify_derive_lean`) leaves out LEAN_DERIVE_OMITS.
     """
 
+    lane_rows = lane_rope = None
+    if rope_tables is not None and os.environ.get(VERIFY_LANE_DERIVE_ENV, "1") != "0":
+        # the fused rows forms read the R real rows of the masks and of the selection only
+        real = lean and verify.rows and all(os.environ.get(name, "1") != "0" for name in LIVE_ROWS_ENVS)
+        *masks, lane_rope = _verify_lane_rows(
+            position_scalar, verify, rope_tables, rope_shift_row, verify.rows if real else CHUNK_ROWS
+        )
+        lane_rows = tuple(masks)
+    scalars = pool_select_scalar = selection_bound = None
+    if lean and verify.pool_selects is not None and os.environ.get(VERIFY_SCALARS_ENV, "1") != "0":
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import position_derive
+
+        kv_block_start, block_indices, pool_select_scalar, selection_bound = position_derive.verify_scalars(
+            position_scalar,
+            verify.pool_selects,
+            count=1 if single_row else VERIFY_COMPLETED_BLOCKS,
+            rows=1 if single_row else verify.rows or VERIFY_MAX_ROWS,
+            blocks=verify.allocated_compressed_blocks,
+        )
+        scalars = (kv_block_start, block_indices)
+        if os.environ.get(VERIFY_BOUND_ENV, "1") == "0":
+            _deallocate(selection_bound)
+            selection_bound = None
     chunk = derive_qsa_chunk_inputs(
-        position_scalar, constants, verify, completed_blocks=1 if single_row else VERIFY_COMPLETED_BLOCKS
+        position_scalar,
+        constants,
+        verify,
+        completed_blocks=1 if single_row else VERIFY_COMPLETED_BLOCKS,
+        lane_rows=lane_rows,
+        position_scalars=scalars,
     )
     dram = ttnn.DRAM_MEMORY_CONFIG
     u32 = ttnn.uint32
-    allocated: list[Any] = []
+    allocated: list[Any] = [selection_bound]
     try:
-        kv_block_start_next = None
-        if not single_row:
+        kv_block_start_next = read_row = kv_read_indices = None
+        remainder = keep_bits = stage_keep = lane_key = a_bits = stage_a_select = None
+        stage_b_select = b_bits = None
+        if not single_row and not lean:
             kv_block_start_next = ttnn.add(chunk.kv_block_start, CACHE_WRITE_ROWS, memory_config=dram)
             allocated.append(kv_block_start_next)
-        # The rank-3 index row is a view of the rank-4 add result (a new tensor id over the same buffer, as the
-        # device-token embedding's index reshape): the rank-4 row stays alive as the owner and is the one released.
-        read_row = ttnn.add(verify.chunk.arange32_lanes, chunk.kv_block_start, memory_config=dram)
-        allocated.append(read_row)
-        kv_read_indices = ttnn.reshape(read_row, (1, 1, CACHE_WRITE_ROWS))
-
-        position_tiled = ttnn.to_layout(position_scalar, ttnn.TILE_LAYOUT, memory_config=dram)
-        remainder = ttnn.bitwise_and(position_tiled, KV_ROW_MASK, memory_config=dram)  # P % 32
-        keep_bits = ttnn.lt(constants.arange32_col, remainder, dtype=u32, memory_config=dram)
-        stage_keep = ttnn.typecast(keep_bits, ttnn.bfloat16, memory_config=dram)
-        allocated.append(stage_keep)
-        lane_key = ttnn.add(remainder, STAGE_LANE_BIAS, memory_config=dram)  # P % 32 + 32
-        a_bits = ttnn.eq(verify.stage_a_lanes, lane_key, dtype=u32, memory_config=dram)
-        stage_a_select = ttnn.typecast(a_bits, ttnn.bfloat16, memory_config=dram)
-        allocated.append(stage_a_select)
-        stage_b_select = b_bits = None
-        if not single_row:
-            b_bits = ttnn.eq(verify.stage_b_lanes, lane_key, dtype=u32, memory_config=dram)
-            stage_b_select = ttnn.typecast(b_bits, ttnn.bfloat16, memory_config=dram)
-            allocated.append(stage_b_select)
-        block_remainder = ttnn.bitwise_and(position_tiled, COMPRESS_RATIO - 1, memory_config=dram)  # P % 4
-        onehot_bits = ttnn.eq(verify.arange32_row, block_remainder, dtype=u32, memory_config=dram)
-        onehot = ttnn.typecast(onehot_bits, ttnn.bfloat16, memory_config=dram)
-        select_flat = ttnn.matmul(
-            onehot, verify.pool_select_stack, memory_config=dram, compute_kernel_config=verify.select_compute_config
-        )
-        _require_shape(select_flat, (1, 1, 1, CHUNK_ROWS * RAW_WINDOW_TILE_ROWS), "QSA verify pool select row")
-        # The last dim changes: a real relayout into a new buffer, not a view of select_flat.
-        pool_select = ttnn.reshape(select_flat, (1, 1, CHUNK_ROWS, RAW_WINDOW_TILE_ROWS))
+        if not lean:
+            # The rank-3 index row is a view of the rank-4 add result (a new tensor id over the same buffer, as the
+            # device-token embedding's index reshape): the rank-4 row stays alive as the owner and is the one released.
+            read_row = ttnn.add(verify.chunk.arange32_lanes, chunk.kv_block_start, memory_config=dram)
+            allocated.append(read_row)
+            kv_read_indices = ttnn.reshape(read_row, (1, 1, CACHE_WRITE_ROWS))
+        position_tiled = None
+        if pool_select_scalar is None:
+            position_tiled = ttnn.to_layout(position_scalar, ttnn.TILE_LAYOUT, memory_config=dram)
+        if not lean:
+            remainder = ttnn.bitwise_and(position_tiled, KV_ROW_MASK, memory_config=dram)  # P % 32
+            keep_bits = ttnn.lt(constants.arange32_col, remainder, dtype=u32, memory_config=dram)
+            stage_keep = ttnn.typecast(keep_bits, ttnn.bfloat16, memory_config=dram)
+            allocated.append(stage_keep)
+            lane_key = ttnn.add(remainder, STAGE_LANE_BIAS, memory_config=dram)  # P % 32 + 32
+            a_bits = ttnn.eq(verify.stage_a_lanes, lane_key, dtype=u32, memory_config=dram)
+            stage_a_select = ttnn.typecast(a_bits, ttnn.bfloat16, memory_config=dram)
+            allocated.append(stage_a_select)
+            if not single_row:
+                b_bits = ttnn.eq(verify.stage_b_lanes, lane_key, dtype=u32, memory_config=dram)
+                stage_b_select = ttnn.typecast(b_bits, ttnn.bfloat16, memory_config=dram)
+                allocated.append(stage_b_select)
+        block_remainder = onehot_bits = onehot = select_flat = None
+        if pool_select_scalar is not None:
+            pool_select = pool_select_scalar
+        else:
+            block_remainder = ttnn.bitwise_and(position_tiled, COMPRESS_RATIO - 1, memory_config=dram)  # P % 4
+            onehot_bits = ttnn.eq(verify.arange32_row, block_remainder, dtype=u32, memory_config=dram)
+            onehot = ttnn.typecast(onehot_bits, ttnn.bfloat16, memory_config=dram)
+            select_flat = ttnn.matmul(
+                onehot, verify.pool_select_stack, memory_config=dram, compute_kernel_config=verify.select_compute_config
+            )
+            _require_shape(select_flat, (1, 1, 1, CHUNK_ROWS * RAW_WINDOW_TILE_ROWS), "QSA verify pool select row")
+            # The last dim changes: a real relayout into a new buffer, not a view of select_flat.
+            pool_select = ttnn.reshape(select_flat, (1, 1, CHUNK_ROWS, RAW_WINDOW_TILE_ROWS))
         allocated.append(pool_select)
+        real_rows = real_rows_mask = None
+        if TP_SIZE == 4 and os.environ.get(VERIFY_REAL_ROWS_ENV, "1") != "0" and chunk.indexer_neg_mask is not None:
+            real_rows = verify.rows
+            real_rows_mask = ttnn.slice(
+                chunk.indexer_neg_mask,
+                (0, 0, 0, 0),
+                (1, 1, real_rows, verify.allocated_compressed_blocks),
+                memory_config=dram,
+            )
+            allocated.append(real_rows_mask)
         _deallocate(
             position_tiled,
             remainder,
@@ -2687,6 +3060,12 @@ def derive_qsa_verify_inputs(
         single_row=single_row,
         position=position_scalar,
         rows_u32=verify.rows_u32,
+        rows=verify.rows,
+        real_rows=real_rows,
+        real_rows_mask=real_rows_mask,
+        lane_rope=lane_rope,
+        lean=lean,
+        selection_bound=selection_bound,
     )
     for name, tensor, shape, dtype, layout in (
         ("kv_block_start_next", kv_block_start_next, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
@@ -2697,7 +3076,7 @@ def derive_qsa_verify_inputs(
         ("pool_select", pool_select, (1, 1, CHUNK_ROWS, RAW_WINDOW_TILE_ROWS), ttnn.bfloat16, ttnn.TILE_LAYOUT),
     ):
         if tensor is None:
-            if single_row and name in ("kv_block_start_next", "stage_b_select"):
+            if single_row and name in ("kv_block_start_next", "stage_b_select") or lean and name in LEAN_DERIVE_OMITS:
                 continue
             raise RuntimeError(f"QSA verify input {name} is missing")
         _require_shape(tensor, shape, f"QSA verify input {name}")
@@ -3151,6 +3530,18 @@ class Qwen38TTNNQSALaneVerifyInputs:
     single_row: bool = False
     # BF16 ROW_MAJOR [1,1,32,blocks], -2^100 hidden / 0.0 visible; built when the distributed verify top-k applies (_verify_dtopk_width)
     indexer_rs_mask: Any = None
+    # The pass's lane positions and active flags (UINT32 ROW_MAJOR [1,1,1,32]) for the fused lane programs: borrowed
+    # from the caller, never released here.
+    position_row: Any = None
+    active_row: Any = None
+
+    @classmethod
+    def rows_only(cls, lanes: int, position_row, active_row) -> "Qwen38TTNNQSALaneVerifyInputs":
+        """The inputs of a pass whose QSA layers all run the fused lane programs: the two borrowed rows."""
+
+        nothing = {name: None for name in cls.__dataclass_fields__}
+        nothing.update(block_index_i32=(), kv_row_start_lanes=(), kv_row_start_next_lanes=(), single_row=False)
+        return cls(**{**nothing, "lanes": lanes, "position_row": position_row, "active_row": active_row})
 
     def deallocate(self) -> None:
         _deallocate(
@@ -3412,6 +3803,8 @@ def derive_qsa_lane_verify_inputs(
         pool_select=pool_select,
         single_row=single_row,
         indexer_rs_mask=indexer_rs_mask,
+        position_row=position_row,
+        active_row=active_row,
     )
     for name, tensor, shape, dtype, layout in (
         ("indexer_neg_mask", indexer_neg_mask, (1, 1, MAX_LANES, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
@@ -3590,12 +3983,22 @@ class Qwen38TTNNQSA:
     _trim_score_pages = None  # the decode's slice + reshape before the score gather as one program
     _trim_reduce = None  # widen + output reduce + typecast as one program
     _trim_post_attention = None  # the 48-core post-attention program on the one-row decode
+    _tails_fused = None  # qsa_block.tails: the decode row's index and main tails as one program
+    _row_gather = None
+    _row_reduce_scatter = None
+    _qsa_attend = None
+    _qsa_attend_select = None
+    _qsa_attend_handles = None  # the resolved pair, kept while use_qsa_attend(False) captures the chain's regime
+    _wide_topk = False  # the decode top-k takes the K' 1024 fused body on rows past 32 chunks of 512 (use_wide_topk)
     _selection_row_fused = None
     _score_merge_fused = None
     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program
     # its admission predicate, bound with the handle (the fused module is a local import of __init__)
     _post_attention_rows_admits = None
     _rows_fused = None  # ttnn/fused/qsa_rows: the verify-form glue on the 32-row tile (qsa_rows, a default)
+    _rope64_inplace = None  # ttnn/fused/qsa_block.rope64_inplace, beside the qsa_rows family
+    _compressed_rows_write = None  # ttnn/fused/qsa_block.compressed_rows_write, beside the qsa_rows family
+    _index_verify = None  # ttnn/fused/qsa_block.index_verify, beside the qsa_rows family
     # the lanes' score-row windows: the chain here, ttnn/fused/qsa_block.lane_score_rows_of with qsa_score_merge
     _lane_score_rows_of = staticmethod(_lane_score_rows_of_composed)
     # The prefill slab's dense linears (ttnn/prefill_dense): the query-gate / K / V / output projections; the index
@@ -3639,6 +4042,7 @@ class Qwen38TTNNQSA:
         self.rms_norm_eps = rms_norm_eps
         self.max_context = MAX_CONTEXT
         self.allocated_context = allocated_context
+        self._score_sum_compiled = False
         self.allocated_compressed_blocks = allocated_context // COMPRESS_RATIO
         self.collective_topology = collective_topology or ttnn.Topology.Linear
         self._next_epoch = 1
@@ -3707,21 +4111,32 @@ class Qwen38TTNNQSA:
         _, self.index_program_config = dram_sharded_matmul_configs(
             mesh_device, HIDDEN_SIZE, INDEX_HEAD_DIM, num_cores=8
         )
-        # the served fused path's merged projection (_project_merged): one reader per bank whatever the builder's
-        # count (3840 columns are not in the two-reader table), 15 output tiles per storage core, no padding
+        # the served fused path's merged projection (_project_merged): qsa_proj_readers per bank whatever the
+        # builder's count; two readers pad the bank shard to 16 tiles (15 with one)
+        proj_readers = 1 if weights.projections is None else _merged_projection_readers(mesh_device)
         if weights.projections is not None:
             validate_dram_sharded_weight(
-                weights.projections, mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_workers_per_dram_bank=1
+                weights.projections, mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_workers_per_dram_bank=proj_readers
             )
+        # K blocks of 10 (merged projection, two readers) and 6 (output projection) tiles: fewer activation multicast
+        # rounds than the default 5 and 3, the same K order per output tile (fp32 dest and partials)
         _, self.proj_program_config = dram_sharded_matmul_configs(
-            mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_cores=8
+            mesh_device,
+            HIDDEN_SIZE,
+            PROJECTIONS_WIDTH,
+            num_cores=8,
+            num_workers_per_dram_bank=proj_readers,
+            in0_block_w=QSA_PROJ_K_BLOCK if proj_readers == 2 else None,
         )
+        out_pipeline = TP_SIZE == 4 and qsa_out_pipeline()
         self.out_act_memory_config, self.out_program_config = dram_sharded_matmul_configs(
             mesh_device,
             LOCAL_QUERY_WIDTH,
             HIDDEN_SIZE,
             num_cores=16 if TP_SIZE == 4 else 8,
             num_workers_per_dram_bank=workers,
+            pipeline=out_pipeline,
+            in0_block_w=QSA_OUT_K_BLOCK if TP_SIZE == 4 and not out_pipeline else None,
         )
 
         self.index_gate = ttnn.from_torch(
@@ -3769,6 +4184,26 @@ class Qwen38TTNNQSA:
             )
         if fused_kernels.enabled("qsa_widen_partial"):
             self._widen_partial_fused = fused_kernels.kernel("qsa_widen_partial").fused
+        if (
+            TP_SIZE == 4
+            and self._index_tail_fused is not None
+            and self._main_tail_fused is not None
+            and os.environ.get(TAILS_ONE_ENV, "1") != "0"
+        ):
+            self._tails_fused = fused_kernels.qsa_block.tails
+        # the decode row's hidden gather and output reduce-scatter as one-core in-kernel fabric programs (row_ccl)
+        self._row_gather = fused_kernels.row_ccl.resolve("row_gather", mesh_device)
+        self._row_reduce_scatter = fused_kernels.row_ccl.resolve("row_reduce_scatter", mesh_device)
+        # sparse attention + gated output as one flash-decode program over many cores (decode rows only)
+        if (
+            fused_kernels.enabled("qsa_attend")
+            and isinstance(mesh_device, ttnn.MeshDevice)
+            and fused_kernels.qsa_attend.fits(mesh_device)
+        ):
+            fused_kernels.qsa_attend.prepare(mesh_device)
+            self._qsa_attend = fused_kernels.qsa_attend.qsa_attend
+            self._qsa_attend_select = fused_kernels.qsa_attend.qsa_attend_select
+            self._qsa_attend_handles = (self._qsa_attend, self._qsa_attend_select)
         if fused_kernels.enabled("qsa_selection_row"):
             self._selection_row_fused = fused_kernels.kernel("qsa_selection_row").fused
         if fused_kernels.enabled("qsa_score_merge"):
@@ -3777,6 +4212,10 @@ class Qwen38TTNNQSA:
         if fused_kernels.enabled("qsa_rows"):
             # the verify-form rows family (forward_verify_generic's glue on the 32-row tile), program by program
             self._rows_fused = fused_kernels.qsa_rows
+            if TP_SIZE == 4:
+                self._rope64_inplace = fused_kernels.qsa_block.rope64_inplace
+                self._compressed_rows_write = fused_kernels.qsa_block.compressed_rows_write
+                self._index_verify = fused_kernels.qsa_block.index_verify
             self._post_attention_rows_admits = fused_kernels.qsa_rows.post_attention_rows_admits
             if fused_kernels.enabled(fused_kernels.qsa_rows.PA_NAME):
                 # program 5: the post-attention glue of the tile as one 48-core program
@@ -4446,13 +4885,16 @@ class Qwen38TTNNQSA:
         # The gather writes the eight-core activation shard the index and main
         # projections read; the tensor stays allocated through the layer (20 KB
         # per core), as the GDN and MoE gathers do.
-        from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+        if self._row_gather is not None:
+            full_hidden = self._row_gather(hidden_sharded, self.hidden_act_memory_config)
+        else:
+            from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 
-        full_hidden = fused_kernels.resolve_admitted("row_gather")(
-            hidden_sharded,
-            cluster_axis=TP_AXIS,
-            memory_config=self.hidden_act_memory_config,
-        )
+            full_hidden = fused_kernels.resolve_admitted("row_gather")(
+                hidden_sharded,
+                cluster_axis=TP_AXIS,
+                memory_config=self.hidden_act_memory_config,
+            )
         _require_shape(full_hidden, (1, 1, 1, HIDDEN_SIZE), "QSA hidden all-gather")
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         return full_hidden
@@ -5134,6 +5576,12 @@ class Qwen38TTNNQSA:
 
         return isinstance(state, Qwen38TTNNQSAGenericState) and state.paging is not None
 
+    def _flat_tp4(self, state) -> bool:
+        """The flat one-user state on four devices: the form the one-program tails, qsa_attend and the real-rows verify
+        programs serve. Paged states and other TP sizes keep the separate programs."""
+
+        return TP_SIZE == 4 and not self._generic_paged(state)
+
     def _paged_kwargs(self, state) -> dict:
         """The ``page_table`` / ``page_size`` keywords of the paged one-row decode ops (empty when flat)."""
 
@@ -5361,17 +5809,80 @@ class Qwen38TTNNQSA:
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
         return rotated
 
-    def _score_blocks_fused(self, index_query, state: Qwen38TTNNQSAGenericState, position: Qwen38TTNNQSAPositionInputs):
+    def _tails_step(self, full_hidden, cos, sin, block_start_cos, block_start_sin, state, position, projections):
+        """:meth:`_index_tail_step` and :meth:`_main_tail_step` on the merged shard as one program (qsa_block.tails):
+        the main tail does not depend on the index path, so it runs beside the index tail. Returns the rotated index
+        query and the sparse query."""
+
+        rotated, sparse_query = self._tails_fused(
+            (
+                projections,
+                projections,
+                position,
+                self.weights.index_q_norm,
+                self.weights.index_k_norm,
+                cos,
+                sin,
+                block_start_cos,
+                block_start_sin,
+                state.raw_key_ring,
+                state.compressed_index_cache,
+            ),
+            {"index_q_first": PROJECTION_FIRST_TILE["index_q"], "index_k_first": PROJECTION_FIRST_TILE["index_k"]},
+            (
+                projections,
+                projections,
+                projections,
+                position,
+                self.weights.q_norm,
+                self.weights.k_norm,
+                cos,
+                sin,
+                state.kv_staging,
+                state.packed_kv_cache,
+            ),
+            {
+                "lane_rows": 0,
+                "qg_first": PROJECTION_FIRST_TILE["qg"],
+                "k_first": PROJECTION_FIRST_TILE["k"],
+                "v_first": PROJECTION_FIRST_TILE["v"],
+            },
+        )
+        _require_shape(rotated, (1, 1, 1, INDEX_HEAD_DIM), "fused local index query")
+        _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
+        self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
+        _require_shape(sparse_query, (1, 32, 1, 2 * HEAD_DIM), "fused padded sparse QSA query")
+        _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
+        return rotated, sparse_query
+
+    def _score_blocks_fused(
+        self,
+        index_query,
+        state: Qwen38TTNNQSAGenericState,
+        position: Qwen38TTNNQSAPositionInputs,
+        *,
+        bound=None,
+        full_row: bool = False,
+    ):
         """:meth:`_score_blocks_generic` with the all-reduce split into its all-gather (the collective stays) and the
         fused merge (ttnn/fused/qsa_block.score_merge: the composite's moreh_sum order, then the mask add)."""
 
         tile_shape = ttnn.Shape((1, INDEX_QUERY_HEADS_PER_DEVICE, ttnn.TILE_SIZE, INDEX_HEAD_DIM))
         query_tile = ttnn.reshape(index_query, tile_shape, tile_shape)
         _retag_tensor(query_tile, reference=index_query, shard_dim=1)
-        # Hand the op the tensor the top-k reads as its valid length (kv_block_start), so scoring skips key work units
-        # wholly past the top-k search bound ((kv_block_start >> 5) + 1 tiles).
-        # The paged chain scores its row of the pool through cache_batch_idx, which the length-aware form rejects.
-        length_kwargs = {"valid_length_tensor": position.kv_block_start} if not self._generic_paged(state) else {}
+        # The score and the top-k that reads it stop at the same column. ``bound``: the first ceil32(bound) columns.
+        # ``full_row``: every column (the top-k is unbounded). Else kv_block_start, the length the selection row's top-k
+        # reads ((kv_block_start >> 5) + 1 tiles); the paged chain scores its row of the pool through cache_batch_idx,
+        # which both length-aware forms reject.
+        if bound is not None:
+            score_kwargs = {"valid_end_tensor": bound}
+        else:
+            score_kwargs = {
+                **self._paged_indexer_kwargs(state),
+                **({} if full_row or self._generic_paged(state) else {"valid_length_tensor": position.kv_block_start}),
+                **_idx_kc_kwargs(),
+                **_idx_rowwrite_kwargs(1),  # the row-0 slice / trim below reads row 0 only
+            }
         local_scores = ttnn.experimental.indexer_score_dsa(
             query_tile,
             state.compressed_index_cache,
@@ -5379,39 +5890,45 @@ class Qwen38TTNNQSA:
             chunk_start_idx=self.indexer_chunk_start,
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
-            **self._paged_indexer_kwargs(state),
-            **length_kwargs,
-            **_idx_kc_kwargs(),
-            **_idx_rowwrite_kwargs(1),  # the row-0 slice / trim below reads row 0 only
+            **score_kwargs,
         )
-        pages = self.allocated_compressed_blocks // SCORE_GATHER_PAGE
-        if self._trim_score_pages and self._trim_score_pages.admits(local_scores, self.allocated_compressed_blocks):
+        blocks = self.allocated_compressed_blocks
+        # ttnn.all_gather's kernels refuse a page of 65,536 bytes or more: a row under that is gathered as one page
+        # (device d's row at gathered page d), a longer one (a 131072-token context) as 2 KB pages (device d's page c
+        # at gathered page d * pages + c); the fused merge reads either
+        one_page = (
+            self._flat_tp4(state)
+            and blocks * 2 < SCORE_ROW_PAGE_LIMIT
+            and os.environ.get(SCORE_ROW_PAGES_ENV, "1") != "0"
+        )
+        pages, page_width = (1, blocks) if one_page else (blocks // SCORE_GATHER_PAGE, SCORE_GATHER_PAGE)
+        if not one_page and self._trim_score_pages and self._trim_score_pages.admits(local_scores, blocks):
             # the slice and the reshape below as ONE data-movement program (qsa_rows program 4, pure
             # 2 KB copies: the same bytes)
-            paged = self._trim_score_pages(local_scores, self.allocated_compressed_blocks)
+            paged = self._trim_score_pages(local_scores, blocks)
             _deallocate(local_scores)
             self.mesh_contract.mark_local_partial(
                 paged,
                 replicated_reference=state.compressed_index_cache,
-                expected_shape=(1, 1, pages, SCORE_GATHER_PAGE),
+                expected_shape=(1, 1, pages, page_width),
             )
         else:
             score_row = ttnn.slice(
                 local_scores,
                 (0, 0, 0, 0),
-                (1, 1, 1, self.allocated_compressed_blocks),
+                (1, 1, 1, blocks),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             _deallocate(local_scores)
             self.mesh_contract.mark_local_partial(
                 score_row,
                 replicated_reference=state.compressed_index_cache,
-                expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
+                expected_shape=(1, 1, 1, blocks),
             )
-            # the row as 2 KB pages: ttnn.all_gather's kernels refuse a page of 65,536 bytes or more (the whole row at a
-            # 131072-token context); device d's page c lands at gathered page d * pages + c, which the fused merge reads
-            paged = ttnn.reshape(score_row, (1, 1, pages, SCORE_GATHER_PAGE))
-            _deallocate(score_row)
+            paged = score_row
+            if not one_page:
+                paged = ttnn.reshape(score_row, (1, 1, pages, page_width))
+                _deallocate(score_row)
         gathered = ttnn.all_gather(
             paged,
             dim=2,
@@ -5419,7 +5936,7 @@ class Qwen38TTNNQSA:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         _deallocate(paged)
-        _require_shape(gathered, (1, 1, TP_SIZE * pages, SCORE_GATHER_PAGE), "gathered QSA block score pages")
+        _require_shape(gathered, (1, 1, TP_SIZE * pages, page_width), "gathered QSA block score pages")
         masked = self._score_merge_fused(gathered, position.indexer_neg_mask)
         _deallocate(gathered)
         # generic_op leaves the allocation's topology: stamp the placement the chain's add would have given it
@@ -5427,6 +5944,16 @@ class Qwen38TTNNQSA:
         self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
         _require_shape(masked, (1, 1, 1, self.allocated_compressed_blocks), "masked QSA block scores")
         return masked
+
+    def _top_blocks(self, masked_scores, bound):
+        """The top-k block ids of one masked score row, searched only over its first ``bound`` blocks when given (the
+        derive's max(complete blocks, 1)): every later block is masked, and the selection row keeps only the first
+        min(complete blocks, BLOCK_TOPK) ids."""
+
+        wide = {"wide_rows_k1024": True} if self._wide_topk else {}
+        if bound is None:
+            return ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **wide)
+        return ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, valid_length_tensor=bound, **wide)
 
     def _materialize_row_fused(
         self,
@@ -5553,6 +6080,24 @@ class Qwen38TTNNQSA:
         _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
         return sparse_query, qg_ws
 
+    def use_qsa_attend(self, enabled: bool) -> bool:
+        """Decode steps built after this call use qsa_attend (True) or the top-k row + sparse_sdpa chain (False).
+        Returns whether this layer resolved qsa_attend at all."""
+
+        if self._qsa_attend_handles is None:
+            return False
+        self._qsa_attend, self._qsa_attend_select = self._qsa_attend_handles if enabled else (None, None)
+        return True
+
+    def use_wide_topk(self, enabled: bool) -> bool:
+        """Decode steps built after this call search a row of more than 32 chunks of 512 blocks with the K' 1024 fused
+        top-k body (True) or the Classic body (False). Equal scores at the k boundary may select other blocks. Returns
+        whether it changes this layer's decode step: qsa_attend's selection on a row past 32 chunks of 512."""
+
+        applies = self._qsa_attend_handles is not None and self.allocated_compressed_blocks > TOPK_FUSED_MAX_BLOCKS
+        self._wide_topk = enabled and applies
+        return applies
+
     def _sparse_value_attention_fused(
         self, sparse_query, qg_ws, sparse_indices, state, *, qg_first: int = 0, rows: int = 1
     ):
@@ -5561,6 +6106,19 @@ class Qwen38TTNNQSA:
         is the first tile of the qg projection in ``qg_ws`` (its window of the merged shard, which this releases as the
         last consumer)."""
 
+        if isinstance(sparse_indices, tuple):
+            # the decode step's selection rows (block ids, offsets, sentinel, keep, fill): qsa_attend builds the row
+            attention_ws = self._qsa_attend_select(
+                sparse_query,
+                qg_ws,
+                *sparse_indices,
+                state.packed_kv_cache,
+                memory_config=self.out_act_memory_config,
+                qg_first=qg_first,
+            )
+            _deallocate(sparse_query, qg_ws)
+            _retag_tensor(attention_ws, reference=state.packed_kv_cache, shard_dim=3)
+            return attention_ws
         sparse_output = ttnn.transformer.sparse_sdpa(
             sparse_query,
             state.packed_kv_cache,
@@ -5604,6 +6162,21 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.projection_compute_config,
         )
         _deallocate(attention_ws)
+        if self._row_reduce_scatter is not None and rows == 1:
+            # one program sums the bf16 partials in fp32 and rounds once, in place of widen, fp32 RS and typecast
+            self.mesh_contract.mark_local_partial(
+                local_partial_ws, replicated_reference=full_hidden, expected_shape=(1, 1, 1, HIDDEN_SIZE)
+            )
+            output = self._row_reduce_scatter(local_partial_ws)
+            _deallocate(local_partial_ws)
+            self.mesh_contract.mark_collective_shard(
+                output,
+                replicated_reference=full_hidden,
+                shard_dim=3,
+                expected_local_shape=(1, 1, 1, HIDDEN_SIZE // TP_SIZE),
+            )
+            self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+            return output
         if self._trim_reduce is not None and rows == 1 and self._trim_reduce.admits(local_partial_ws):
             # the widen below, the fp32 reduce and the typecast to bf16 as ONE program (bitwise)
             output = self._trim_reduce(local_partial_ws, reference=full_hidden)
@@ -5888,19 +6461,42 @@ class Qwen38TTNNQSA:
 
         full_hidden = self._all_gather_hidden(hidden_sharded)
         merged = self._project_merged(full_hidden) if self.merged_projections else None
-        if self._index_tail_fused is not None:
+        early_query = None
+        flat_tp4 = self._flat_tp4(state)
+        if self._tails_fused is not None and merged is not None and flat_tp4:
+            index_query, early_query = self._tails_step(
+                full_hidden, cos, sin, block_start_cos, block_start_sin, state, position, merged
+            )
+        elif self._index_tail_fused is not None:
             index_query = self._index_tail_step(
                 full_hidden, cos, sin, block_start_cos, block_start_sin, state, position, projections=merged
             )
         else:
             index_query, raw_key = self._index_projection(full_hidden, cos, sin)
             self._write_compressed_index_generic(state, raw_key, position, block_start_cos, block_start_sin)
+        select_in_attend = self._qsa_attend is not None and self._main_tail_fused is not None and flat_tp4
+        # the score and the top-k stop at the complete blocks together (the top-k reads no unscored column)
+        bound = _selection_bound(position) if select_in_attend and self._score_merge_fused is not None else None
         if self._score_merge_fused is not None:
-            masked_scores = self._score_blocks_fused(index_query, state, position)
+            masked_scores = self._score_blocks_fused(
+                index_query, state, position, bound=bound, full_row=select_in_attend
+            )
         else:
             masked_scores = self._score_blocks_generic(index_query, state, position)
         _deallocate(index_query)
-        if self._selection_row_fused is not None:
+        if select_in_attend:
+            # the top-k block ids (top-512 selection); qsa_attend builds the selection row in its parts
+            block_ids = self._top_blocks(masked_scores, bound)
+            _deallocate(masked_scores)
+            _require_shape(block_ids, (1, 1, 1, BLOCK_TOPK), "top-k QSA block IDs")
+            sparse_indices = (
+                block_ids,
+                self.block_offsets,
+                self.sentinel_pad,
+                position.row_keep_bits,
+                position.row_fill,
+            )
+        elif self._selection_row_fused is not None:
             sparse_indices = self._materialize_row_fused(
                 masked_scores, position, **self._paged_kwargs(state), single_user=self._generic_paged(state)
             )
@@ -5908,9 +6504,12 @@ class Qwen38TTNNQSA:
             sparse_indices = self._materialize_row_generic(masked_scores, position, state)
 
         if self._main_tail_fused is not None:
-            sparse_query, qg_ws = self._main_tail_step(
-                full_hidden, cos, sin, state, position, projections=merged, **self._paged_kwargs(state)
-            )
+            if early_query is not None:
+                sparse_query, qg_ws = early_query, merged
+            else:
+                sparse_query, qg_ws = self._main_tail_step(
+                    full_hidden, cos, sin, state, position, projections=merged, **self._paged_kwargs(state)
+                )
             local_attention = self._sparse_value_attention_fused(
                 sparse_query,
                 qg_ws,
@@ -5918,7 +6517,10 @@ class Qwen38TTNNQSA:
                 state,
                 qg_first=0 if merged is None else PROJECTION_FIRST_TILE["qg"],
             )
-            _deallocate(sparse_indices)
+            if select_in_attend:
+                _deallocate(sparse_indices[0])
+            else:
+                _deallocate(sparse_indices)
             output = self._project_output_fused(local_attention, full_hidden)
         else:
             query, gate, key, value = self._main_projection(full_hidden, cos, sin)
@@ -5971,6 +6573,13 @@ class Qwen38TTNNQSA:
     def _validate_chunk_inputs(self, chunk: Qwen38TTNNQSAChunkInputs, *, completed_blocks: int | None = None) -> None:
         blocks = self.allocated_compressed_blocks
         rows = chunk.rows
+        if chunk.valid_blocks is not None:
+            for name, tensor in (("kv_block_start", chunk.kv_block_start), ("valid_blocks", chunk.valid_blocks)):
+                _require_shape(tensor, (1, 1, 1, 1), f"QSA slab input {name}")
+            _require_shape(
+                chunk.compressed_tile_i32, (1, chunk_blocks(rows) // CHUNK_ROWS), "QSA slab input compressed_tile_i32"
+            )
+            return
         # The 128-row chunk and the slab carry their page table (tile writes) instead of per-block indices.
         slab = is_slab_rows(rows)
         long = rows == LONG_CHUNK_ROWS or slab
@@ -6059,7 +6668,13 @@ class Qwen38TTNNQSA:
         # interleaved and moved into that shard one tile at a time by every DRAM-sharded linear.
         _require_shape(hidden_rows, (1, 1, rows, HIDDEN_SIZE // TP_SIZE), "QSA hidden rows")
         self.mesh_contract.validate_tensor(hidden_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gather_memory = self.hidden_act_memory_config if rows == CHUNK_ROWS else ttnn.DRAM_MEMORY_CONFIG
+        gather_memory = (
+            self.hidden_act_memory_config
+            if rows == CHUNK_ROWS
+            else slab_l1_memory_config(rows)
+            if constants.slab_blocks is not None
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
         if live_rows is not None and rows == CHUNK_ROWS and 2 < live_rows < CHUNK_ROWS:
             from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 
@@ -6103,7 +6718,7 @@ class Qwen38TTNNQSA:
         rows = _shape(full_hidden)[2]
         if is_slab_rows(rows):
             # The slab: one 2D-multicast matmul over every row on an interleaved copy of the weight.
-            return prefill_linear(
+            return self.prefill_dense.linear(
                 full_hidden,
                 weight,
                 self._slab_program_config(rows, _shape(weight)[2], _shape(weight)[3], exact=exact),
@@ -6136,37 +6751,41 @@ class Qwen38TTNNQSA:
         return projected
 
     def _index_projection_rows(
-        self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants, merged=None
+        self,
+        full_hidden,
+        hidden_tiles,
+        cos,
+        sin,
+        constants: Qwen38TTNNQSAChunkConstants,
+        *,
+        projections=None,
+        rope_inplace: bool = False,
     ):
-        """``merged`` (the verify rows): the merged projection's L1 shard of
-        :meth:`_project_merged_rows`, which stays alive for the main tail; the index query / raw key are its column
-        windows (interleaved DRAM, as :meth:`_linear_rows` returns them)."""
+        """``projections``: the merged projection's L1 shard of the verify tile; its index windows replace the two
+        index linears (the same K order per column). ``rope_inplace``: the partial RoPE as one in-place program."""
+
         rows = constants.rows
-        if merged is not None:
-            projected = ttnn.to_memory_config(merged, ttnn.DRAM_MEMORY_CONFIG)
-            windows = []
-            for name in ("index_q", "index_k"):
-                first = PROJECTION_FIRST_TILE[name] * ttnn.TILE_SIZE
-                windows.append(
-                    ttnn.slice(
-                        projected,
-                        (0, 0, 0, first),
-                        (1, 1, rows, first + INDEX_HEAD_DIM),
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                )
-            _deallocate(projected)
-            index_q, raw_key = windows
-            # the merged weight is a dim-3 shard whose index_k window is the same on every device
-            _retag_tensor(index_q, reference=full_hidden, shard_dim=3)
-            _retag_tensor(raw_key, reference=full_hidden, shard_dim=None)
-        else:
+        if projections is None:
             index_q = self._linear_rows(
                 full_hidden, self.weights.index_q, self.index_program_config, hidden_tiles, exact=True
             )
             raw_key = self._linear_rows(
                 full_hidden, self.weights.index_k, self.index_program_config, hidden_tiles, exact=True
             )
+        else:
+            projected = ttnn.to_memory_config(projections, ttnn.DRAM_MEMORY_CONFIG)
+            windows = []
+            for name, width in PROJECTION_COLUMNS[:2]:
+                first = PROJECTION_FIRST_TILE[name] * ttnn.TILE_SIZE
+                windows.append(
+                    ttnn.slice(
+                        projected, (0, 0, 0, first), (1, 1, rows, first + width), memory_config=ttnn.DRAM_MEMORY_CONFIG
+                    )
+                )
+            _deallocate(projected)
+            index_q, raw_key = windows
+            _retag_tensor(index_q, reference=full_hidden, shard_dim=3)
+            _retag_tensor(raw_key, reference=full_hidden, shard_dim=None)
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
         _require_shape(index_q, (1, 1, rows, INDEX_HEAD_DIM), "local index query rows")
@@ -6180,8 +6799,11 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.compute_config,
         )
         _deallocate(index_q)
-        rotated = apply_partial_rope_prefill(normalized, cos, sin, INDEX_QUERY_HEADS_PER_DEVICE, ROPE_DIM)
-        _deallocate(normalized)
+        if rope_inplace:
+            rotated = self._rope_inplace(normalized, cos, sin)
+        else:
+            rotated = apply_partial_rope_prefill(normalized, cos, sin, INDEX_QUERY_HEADS_PER_DEVICE, ROPE_DIM)
+            _deallocate(normalized)
         _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
         _require_shape(rotated, (1, 1, rows, INDEX_HEAD_DIM), "rotated index query rows")
@@ -6284,18 +6906,54 @@ class Qwen38TTNNQSA:
             _deallocate(row_sharded)
         _deallocate(rotated)
 
+    def _compile_score_sum(self, state: Qwen38TTNNQSAGenericState, rows: int) -> None:
+        """Run :meth:`_score_blocks_chunk`'s all-reduce once on zeros, before the chunk's tensors are in L1.  Its program keeps
+        semaphores in L1 for good: made below those tensors, they would stay under later programs' buffers."""
+
+        if self._score_sum_compiled:
+            return
+        shape = (1, 1, rows, self.allocated_compressed_blocks)
+        zeros = ttnn.zeros(
+            shape, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        self.mesh_contract.mark_local_partial(
+            zeros, replicated_reference=state.compressed_index_cache, expected_shape=shape
+        )
+        summed = ttnn.all_reduce(
+            zeros, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=self.collective_topology
+        )
+        _deallocate(zeros, summed)
+        self._score_sum_compiled = True
+
     def _score_blocks_chunk(
         self,
         index_query,
         state: Qwen38TTNNQSAGenericState,
         chunk: Qwen38TTNNQSAChunkInputs,
+        *,
         live_rows: int | None = None,
+        real_rows=None,
+        bound=None,
     ):
+        """``live_rows`` (the verify tile's R real rows): the fused merge gathers only those score rows and still
+        returns the whole tile. ``real_rows`` ``(R, mask [1, 1, R, blocks])`` (the verify tile): only the first R score
+        rows are gathered, merged and returned ``[1, 1, R, blocks]``; every row's score is its own, so these rows keep
+        their bits. ``bound`` (one tile of rows): only the first ceil32(bound) columns are scored; the rest of each row
+        is left unwritten for a top-k that searches the first ``bound`` columns."""
+        if bound is not None and chunk.rows != CHUNK_ROWS:
+            raise ValueError(f"a QSA score bound applies to one {CHUNK_ROWS}-row tile, got {chunk.rows} rows")
         # The query rows are scored one 32-row tile at a time (the indexer's query window is the cache's one
         # extra tile); the window past the last resident block ends at the cache's last row, so every
         # resident column is visible to every row and the per-row additive mask hides the blocks at or past
         # that row's complete-block count.  The long chunk concatenates its four score tiles.
         rows = chunk.rows
+        fused_rows = self._rows_fused is not None and rows == CHUNK_ROWS and chunk.indexer_neg_mask is not None
+        direct = fused_rows and real_rows is not None and os.environ.get(VERIFY_SCORE_SLICE_ENV, "1") != "0"
+        kept_rows = CHUNK_ROWS
+        if direct:
+            kept_rows = real_rows[0]
+        elif fused_rows and live_rows is not None:
+            kept_rows = min(live_rows, CHUNK_ROWS)
         score_tiles = []
         for start in range(0, rows, CHUNK_ROWS):
             query_tile = (
@@ -6316,24 +6974,33 @@ class Qwen38TTNNQSA:
                 compute_kernel_config=self.indexer_compute_config,
                 seq_shard_axes=[STAGING_AXIS],
                 **self._paged_indexer_kwargs(state),
+                valid_end_tensor=bound,
             )
             if rows != CHUNK_ROWS:
                 _deallocate(query_tile)
-            # the fused verify merge below gathers only the R live rows, so the slice keeps R
-            slice_rows = CHUNK_ROWS
             if (
-                live_rows is not None
-                and live_rows < CHUNK_ROWS
-                and self._rows_fused is not None
-                and rows == CHUNK_ROWS
-                and chunk.indexer_neg_mask is not None
+                direct
+                and bound is not None
+                and os.environ.get(VERIFY_SCORE_GATHER_ENV, "1") != "0"
+                and self._rows_fused.admits_bounded(local_scores, real_rows[1], bound, rows=kept_rows)
             ):
-                slice_rows = live_rows
+                # qsa_rows program 1 bounded: the R rows' pages under the bound gathered straight from the indexer's
+                # output, merged and masked (the columns past the last gathered page are never ranked)
+                masked = self._rows_fused.score_blocks_rows_bounded(local_scores, real_rows[1], bound, rows=kept_rows)
+                _deallocate(local_scores)
+                if not _SCORE_GATHER_LOGGED:
+                    _log_score_gather()
+                _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+                self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+                _require_shape(
+                    masked, (1, 1, kept_rows, self.allocated_compressed_blocks), "masked QSA verify block scores"
+                )
+                return masked
             score_tiles.append(
                 ttnn.slice(
                     local_scores,
                     (0, 0, 0, 0),
-                    (1, 1, slice_rows, self.allocated_compressed_blocks),
+                    (1, 1, kept_rows, self.allocated_compressed_blocks),
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
             )
@@ -6346,12 +7013,26 @@ class Qwen38TTNNQSA:
         self.mesh_contract.mark_local_partial(
             score_rows,
             replicated_reference=state.compressed_index_cache,
-            expected_shape=(1, 1, int(score_rows.shape[2]), self.allocated_compressed_blocks),
+            expected_shape=(1, 1, _shape(score_rows)[2], self.allocated_compressed_blocks),
         )
-        if self._rows_fused is not None and rows == CHUNK_ROWS and chunk.indexer_neg_mask is not None:
+        if fused_rows:
             # qsa_rows program 1: the all-reduce composite + mask add as one all-gather + the fused merge over the
             # tile's 32 rows at once (the rows past R take the chunk's mask as the chain gives it to them)
-            masked = self._rows_fused.score_blocks_rows(score_rows, chunk.indexer_neg_mask, cluster_axis=TP_AXIS)
+            mask = chunk.indexer_neg_mask
+            if direct:
+                rows, mask = real_rows
+            elif real_rows is not None:
+                rows, mask = real_rows
+                kept = ttnn.slice(
+                    score_rows,
+                    (0, 0, 0, 0),
+                    (1, 1, rows, self.allocated_compressed_blocks),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                kept.update_tensor_topology(score_rows.tensor_topology())
+                _deallocate(score_rows)
+                score_rows = kept
+            masked = self._rows_fused.score_blocks_rows(score_rows, mask, cluster_axis=TP_AXIS)
             _deallocate(score_rows)
             _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
             self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
@@ -6507,12 +7188,58 @@ class Qwen38TTNNQSA:
         masked_scores,
         chunk: Qwen38TTNNQSAChunkInputs,
         constants: Qwen38TTNNQSAChunkConstants,
+        *,
         live_rows: int | None = None,
         state=None,
+        attended_rows: int = 0,
+        bound=None,
     ):
+        """``attended_rows``: the rows sparse_sdpa reads (0: all of them); when they are the real rows of the block
+        ids, the selection builds only those rows. ``bound``: the top-k searches only the first ``bound`` blocks of each
+        row (:meth:`_score_blocks_chunk`'s)."""
+
         rows = chunk.rows
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK)
+        block_ids = self._top_blocks(masked_scores, bound)
         _deallocate(masked_scores)
+        real = _shape(block_ids)[2]
+        if (
+            self._rows_fused is not None
+            and rows == CHUNK_ROWS
+            and real < rows
+            and real == attended_rows
+            and os.environ.get(VERIFY_SELECTION_REAL_ROWS_ENV, "1") != "0"
+        ):
+            if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
+                raise RuntimeError(
+                    f"topk_large_indices must return UINT32 ROW_MAJOR block IDs, got {tensor_metadata(block_ids)}"
+                )
+            sparse_indices = self._rows_fused.selection_rows(
+                block_ids,
+                self.sentinel_pad,
+                constants.block_offsets_rows,
+                chunk.row_keep_bits,
+                chunk.row_fill,
+                real_rows=True,
+            )
+            _deallocate(block_ids)
+            _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA verify sparse indices")
+            _retag_tensor(sparse_indices, reference=self.sentinel_pad, shard_dim=None)
+            self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
+            return sparse_indices
+        if real != rows and os.environ.get(VERIFY_PAD_IDS_ENV, "zero") != "last":
+            # the real-rows score form: the padding rows select block 0 (finite, never committed)
+            padding = [(0, 0), (0, 0), (0, rows - real), (0, 0)]
+            full = ttnn.pad(block_ids, padding, 0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            _deallocate(block_ids)
+            block_ids = full
+        elif real != rows:
+            # the real-rows score form: the padding rows take row R - 1's ids (finite, never committed)
+            dram = ttnn.DRAM_MEMORY_CONFIG
+            last = ttnn.slice(block_ids, (0, 0, real - 1, 0), (1, 1, real, BLOCK_TOPK), memory_config=dram)
+            padding = ttnn.repeat(last, (1, 1, rows - real, 1), memory_config=dram)
+            full = ttnn.concat([block_ids, padding], dim=2, memory_config=dram)
+            _deallocate(last, padding, block_ids)
+            block_ids = full
         _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA chunk block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(
@@ -6698,6 +7425,9 @@ class Qwen38TTNNQSA:
         sparse_query=None,
         qg_ws=None,
         qg_first: int = 0,
+        skip_zero_query: bool = False,
+        valid_rows: int = 0,
+        k_helpers: int = 0,
     ):
         # q = [zeros(256) | Q(256)] per local head over the rows, untilized, 26 zero heads appended -- unless the fused
         # main tail of the verify rows built it (``sparse_query``; ``query`` is None then).
@@ -6726,6 +7456,8 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_query, (1, 32, rows, 2 * HEAD_DIM), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
+        # Every head's first HEAD_DIM query columns are zeros (the value half of the packed rows): with
+        # ``skip_zero_query`` QK^T skips them.
         sparse_output = ttnn.transformer.sparse_sdpa(
             sparse_query,
             state.packed_kv_cache,
@@ -6735,6 +7467,9 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
+            **({"q_zero_prefix": HEAD_DIM} if skip_zero_query else {}),
+            **({"valid_tokens": valid_rows} if valid_rows else {}),
+            **({"k_tilize_helpers": k_helpers} if k_helpers else {}),
         )
         _deallocate(sparse_query)
         if qg_ws is not None:
@@ -6781,12 +7516,20 @@ class Qwen38TTNNQSA:
         return local_flat
 
     def _project_output_rows(
-        self, local_attention, full_hidden, constants: Qwen38TTNNQSAChunkConstants, live_rows: int | None = None
+        self,
+        local_attention,
+        full_hidden,
+        constants: Qwen38TTNNQSAChunkConstants,
+        *,
+        live_rows: int | None = None,
+        valid_rows: int = 0,
     ):
-        """The out-projection and its fp32 reduce-scatter on the 32-row tile.  ``live_rows`` (the verify pass: R real rows):
+        """The out-projection and its fp32 reduce-scatter on the rows.  ``live_rows`` (the verify tile's R real rows):
         when the fused ``row_reduce`` admits the first R rows of the fp32 partial, they are the only rows that cross the
         fabric (the bf16 partial is sliced to R rows before the typecast) and the bf16 output is padded back to
-        the ``[1,1,32,320]`` tile with rows R..31 zeroed in place; otherwise the whole-tile reduce-scatter."""
+        the ``[1,1,32,640]`` tile with rows R..31 zeroed in place; otherwise the whole-tile reduce-scatter.
+        ``valid_rows`` (the same R): row_ccl reduce-scatters only those rows, summed in fp32 in rank order and rounded
+        once; the output tile's other rows are not written."""
 
         rows = constants.rows
         slab = is_slab_rows(rows)
@@ -6801,6 +7544,12 @@ class Qwen38TTNNQSA:
             if slab
             else dram_sharded_row_tiles(local_attention, self.out_act_memory_config)
         )
+        row_rs = (
+            valid_rows > 0
+            and rows == CHUNK_ROWS
+            and self._row_reduce_scatter is not None
+            and os.environ.get(VERIFY_ROW_RS_ENV, "0") == "1"
+        )
         partial_tiles = []
         for attention_ws in attention_tiles:
             local_partial_ws = ttnn.linear(
@@ -6811,10 +7560,24 @@ class Qwen38TTNNQSA:
                 compute_kernel_config=self.projection_compute_config,
             )
             _deallocate(attention_ws)
+            if row_rs:
+                self.mesh_contract.mark_local_partial(
+                    local_partial_ws, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN_SIZE)
+                )
+                output = self._row_reduce_scatter(local_partial_ws, rows=valid_rows, out_rows=rows, fp32_sum=True)
+                _deallocate(local_partial_ws)
+                self.mesh_contract.mark_collective_shard(
+                    output,
+                    replicated_reference=full_hidden,
+                    shard_dim=3,
+                    expected_local_shape=(1, 1, rows, HIDDEN_SIZE // TP_SIZE),
+                )
+                self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+                return output
             partial_tiles.append(ttnn.to_memory_config(local_partial_ws, ttnn.DRAM_MEMORY_CONFIG))
             _deallocate(local_partial_ws)
         if slab:
-            local_partial = prefill_linear(
+            local_partial = self.prefill_dense.linear(
                 local_attention,
                 self.weights.out,
                 self._slab_program_config(rows, LOCAL_QUERY_WIDTH, HIDDEN_SIZE),
@@ -6899,9 +7662,11 @@ class Qwen38TTNNQSA:
         block_start_sin,
         chunk: Qwen38TTNNQSAChunkInputs,
         constants: Qwen38TTNNQSAChunkConstants,
+        partial_output: bool = False,
     ):
         """Prefill the positions P .. P + rows - 1 of one chunk (P % 32 == 0); same op sequence for every chunk
-        of one row count.
+        of one row count.  ``partial_output`` (a slab) returns this device's part of the output's sum, ``[1, 1, rows, 2560]``,
+        for ``GR.write_partial``.
 
         ``state`` is mutated in place (the KV slab at rows P .. P + rows - 1, the rows / 4 compressed blocks
         from P/4; the staging tile and the raw-key ring are left to the eager hand-off, which reads the
@@ -6927,6 +7692,13 @@ class Qwen38TTNNQSA:
                 f"the layer has {self.allocated_compressed_blocks}"
             )
 
+        if chunk.valid_blocks is not None:
+            return self._forward_slab(
+                hidden_rows, state, chunk_state, cos, sin, block_start_cos, block_start_sin, chunk, constants,
+                partial_output=partial_output,
+            )  # fmt: skip
+        if rows == LONG_CHUNK_ROWS:
+            self._compile_score_sum(state, rows)
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
         hidden_tiles = self._hidden_row_tiles(full_hidden, constants)
         index_query, raw_key = self._index_projection_rows(full_hidden, hidden_tiles, cos, sin, constants)
@@ -6951,51 +7723,184 @@ class Qwen38TTNNQSA:
         _deallocate(full_hidden)
         return output
 
-    def copy_kept_tile(
-        self, source: Qwen38TTNNQSAChunkState, destination: Qwen38TTNNQSAChunkState, *, tile: int
-    ) -> None:
-        """Eager: the 32-row tile ``tile`` of a longer form's kept ``[v|k]`` slab and raw keys becomes the 32-row
-        state's kept rows, the ones :meth:`handoff_chunk_state` reads.  A prefill that ends inside a padded 128-row chunk or
-        slab hands over from the tile that holds its last real row (``tile = (real_rows - 1) // 32``).
+    def _slab_block_bits(self, index_query, state: Qwen38TTNNQSAGenericState, chunk, constants):
+        """The slab's selected compressed blocks as bits, ``[1,1,rows,blocks / 32]`` UINT32 ROW_MAJOR on every device.
 
-        One exact 0/1 matmul per buffer (HiFi4, fp32 accumulation) with a ``[32, rows]`` select uploaded for the call and
-        written into the destination: a program whose shapes never change with the tile, so a closed program-cache guard
-        sees no new program at the hand-off (a slice at a variable offset would be one)."""
+        The four index heads' query rows are gathered, each device scores a quarter of the slab's rows with all of them
+        (the head sum of the 1-row path in the scorer's DEST), cuts its scores causally, ranks them, and only the
+        selections cross the fabric again."""
+
+        dram, rows = ttnn.DRAM_MEMORY_CONFIG, constants.rows
+        heads = ttnn.all_gather(index_query, dim=1, cluster_axis=TP_AXIS, memory_config=dram)
+        _deallocate(index_query)
+        queries = ttnn.mesh_partition(heads, dim=2, cluster_axis=TP_AXIS, memory_config=dram)
+        _deallocate(heads)
+        _require_shape(queries, (1, INDEX_QUERY_HEADS, rows // TP_SIZE, INDEX_HEAD_DIM), "QSA slab index queries")
+        scores = ttnn.experimental.indexer_score_dsa(
+            queries,
+            state.compressed_index_cache,
+            constants.index_gates,
+            chunk_start_idx=self.indexer_chunk_start,  # every resident column visible: hide_future cuts them
+            compute_kernel_config=self.indexer_compute_config,
+            seq_shard_axes=[STAGING_AXIS],
+        )
+        _deallocate(queries)
+        slab_qsa.hide_future(scores, chunk.kv_block_start, slab_rows=rows)
+        ids = ttnn.experimental.topk_large_indices(scores, k=BLOCK_TOPK, valid_length_tensor=chunk.valid_blocks)
+        _deallocate(scores)
+        local_bits = slab_qsa.block_bits(ids, self.allocated_compressed_blocks)
+        _deallocate(ids)
+        bits = ttnn.all_gather(local_bits, dim=2, cluster_axis=TP_AXIS, memory_config=dram)
+        _deallocate(local_bits)
+        _require_shape(bits, (1, 1, rows, self.allocated_compressed_blocks // 32), "QSA slab block bits")
+        return bits
+
+    def write_slab_caches(
+        self,
+        hidden_rows,
+        state: Qwen38TTNNQSAGenericState,
+        chunk_state: Qwen38TTNNQSAChunkState,
+        *,
+        cos,
+        sin,
+        block_start_cos,
+        block_start_sin,
+        chunk: Qwen38TTNNQSAChunkInputs,
+        constants: Qwen38TTNNQSAChunkConstants,
+    ) -> None:
+        """The state :meth:`forward_chunk_generic` leaves for a slab (KV rows, compressed blocks, kept rows; a paged cache too)
+        without the attention, for a layer whose output rows nobody reads: the MTP layer's in a prefill."""
+
+        self._validate_generic_state(state)
+        self._validate_chunk_state(chunk_state)
+        if not is_slab_rows(constants.rows) or not constants.rows == chunk_state.rows == chunk.rows:
+            raise ValueError(
+                f"QSA slab constants ({constants.rows} rows), state ({chunk_state.rows}) and inputs ({chunk.rows}) disagree"
+            )
+        self._forward_slab(
+            hidden_rows, state, chunk_state, cos, sin, block_start_cos, block_start_sin, chunk, constants,
+            caches_only=True,
+        )  # fmt: skip
+
+    def _forward_slab(
+        self, hidden_rows, state, chunk_state, cos, sin, block_start_cos, block_start_sin, chunk, constants,
+        *, caches_only: bool = False, partial_output: bool = False,
+    ):  # fmt: skip
+        """:meth:`forward_chunk_generic` for a slab over an unpaged cache: one fused projection whose columns every
+        consumer reads, the block selection as bits and the shared-key attention (ttnn/fused/slab_qsa).
+        ``caches_only`` stops after the cache writes and returns None."""
+
+        dram, rows = ttnn.DRAM_MEMORY_CONFIG, constants.rows
+        full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
+        projection = self.prefill_dense.linear(
+            full_hidden,
+            self.weights.projections,
+            self._slab_program_config(rows, HIDDEN_SIZE, PROJECTIONS_WIDTH),
+            compute_kernel_config=self.projection_compute_config,
+        )
+        _deallocate(full_hidden)  # below only its topology is read
+
+        def columns(name: str, width: int, shard_dim: int | None):
+            first = PROJECTION_FIRST_TILE[name] * ttnn.TILE_SIZE
+            part = ttnn.slice(projection, (0, 0, 0, first), (1, 1, rows, first + width), memory_config=dram)
+            _retag_tensor(part, reference=full_hidden, shard_dim=shard_dim)
+            return part
+
+        def normalized_rotated(rows_in, weight, rope_cos, rope_sin, shard_dim: int):
+            normalized = ttnn.rms_norm(
+                rows_in,
+                epsilon=self.rms_norm_eps,
+                weight=weight,
+                memory_config=dram,
+                compute_kernel_config=self.compute_config,
+            )
+            _deallocate(rows_in)
+            rotated = apply_partial_rope_prefill(normalized, rope_cos, rope_sin, 1, ROPE_DIM)
+            _deallocate(normalized)
+            _retag_tensor(rotated, reference=full_hidden, shard_dim=shard_dim)
+            return rotated
+
+        if not caches_only:
+            index_query = normalized_rotated(
+                columns("index_q", INDEX_HEAD_DIM, 3), self.weights.index_q_norm, cos, sin, shard_dim=1
+            )
+        self._write_compressed_index_chunk(
+            state,
+            chunk_state,
+            columns("index_k", INDEX_HEAD_DIM, None),
+            block_start_cos,
+            block_start_sin,
+            chunk,
+            constants,
+        )
+        if not caches_only:
+            bits = self._slab_block_bits(index_query, state, chunk, constants)
+        key = normalized_rotated(columns("k", HEAD_DIM, 3), self.weights.k_norm, cos, sin, shard_dim=1)
+        self._write_packed_kv_chunk(state, chunk_state, key, columns("v", HEAD_DIM, 1), chunk)
+        if caches_only:
+            _deallocate(projection)
+            return None
+        attention = slab_qsa.attend(
+            projection,
+            PROJECTION_FIRST_TILE["qg"],
+            state.packed_kv_cache,
+            bits,
+            chunk.kv_block_start,
+            cos,
+            sin,
+            self.weights.q_norm,
+            epsilon=self.rms_norm_eps,
+        )
+        _deallocate(bits, projection)
+        if partial_output:
+            partial = self.prefill_dense.partial(
+                attention, self.weights.out, compute_kernel_config=self.projection_compute_config
+            )
+            _deallocate(attention)
+            return partial
+        output = self.prefill_dense.linear_reduce_scatter(
+            attention,
+            self.weights.out,
+            cluster_axis=TP_AXIS,
+            topology=self.collective_topology,
+            math_fidelity=self.projection_compute_config.math_fidelity,
+        )
+        _deallocate(attention)
+        self.mesh_contract.mark_collective_shard(
+            output,
+            replicated_reference=cos,
+            shard_dim=3,
+            expected_local_shape=(1, 1, rows, HIDDEN_SIZE // TP_SIZE),
+        )
+        return output
+
+    def copy_kept_tile(self, source: Qwen38TTNNQSAChunkState, destination: Qwen38TTNNQSAChunkState, *, select) -> None:
+        """One 32-row tile of a longer form's kept ``[v|k]`` slab and raw keys becomes the 32-row state's kept rows, the ones
+        :meth:`handoff_chunk_state` reads.  A prefill that ends inside a padded 128-row chunk or slab hands over from the
+        tile that holds its last real row: ``select`` is that tile's :func:`kept_tile_select`.
+
+        One exact 0/1 matmul per buffer (HiFi4, fp32 accumulation) written into the destination: a program whose shapes never
+        change with the tile, so a closed program-cache guard sees no new program at the hand-off (a slice at a variable
+        offset would be one)."""
 
         self._validate_chunk_state(source)
         self._validate_chunk_state(destination)
-        if destination.rows != CHUNK_ROWS or not 0 <= tile < source.rows // CHUNK_ROWS:
-            raise ValueError(
-                f"kept tile {tile} of a {source.rows}-row state goes to the {CHUNK_ROWS}-row state, "
-                f"got {destination.rows} rows"
+        if destination.rows != CHUNK_ROWS:
+            raise ValueError(f"a kept tile goes to the {CHUNK_ROWS}-row state, got {destination.rows} rows")
+        _require_shape(select, (1, 1, CHUNK_ROWS, source.rows), "QSA kept tile select")
+        for label, kept, target in (
+            ("kept KV slab", source.kept_kv, destination.kept_kv),
+            ("kept raw keys", source.kept_raw, destination.kept_raw),
+        ):
+            landed = ttnn.matmul(
+                select,
+                kept,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self.compute_config,
+                optional_output_tensor=target,
             )
-        host = torch.zeros(1, 1, CHUNK_ROWS, source.rows, dtype=torch.bfloat16)
-        for row in range(CHUNK_ROWS):
-            host[0, 0, row, tile * CHUNK_ROWS + row] = 1.0
-        select = ttnn.from_torch(
-            host,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
-        )
-        try:
-            for label, kept, target in (
-                ("kept KV slab", source.kept_kv, destination.kept_kv),
-                ("kept raw keys", source.kept_raw, destination.kept_raw),
-            ):
-                landed = ttnn.matmul(
-                    select,
-                    kept,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    compute_kernel_config=self.compute_config,
-                    optional_output_tensor=target,
-                )
-                if landed is not None and _tensor_key(landed) != _tensor_key(target):
-                    raise RuntimeError(f"QSA {label} tile hand-over was not in place")
-        finally:
-            _deallocate(select)
+            if landed is not None and _tensor_key(landed) != _tensor_key(target):
+                raise RuntimeError(f"QSA {label} tile hand-over was not in place")
 
     def handoff_chunk_state(
         self,
@@ -7077,7 +7982,10 @@ class Qwen38TTNNQSA:
 
     def _validate_verify_inputs(self, verify: Qwen38TTNNQSAVerifyInputs) -> None:
         self._validate_chunk_inputs(verify.chunk, completed_blocks=1 if verify.single_row else VERIFY_COMPLETED_BLOCKS)
-        if verify.single_row != (verify.kv_block_start_next is None) or verify.single_row != (
+        if verify.lean:
+            if any(getattr(verify, name) is not None for name in LEAN_DERIVE_OMITS):
+                raise RuntimeError(f"lean QSA verify inputs must omit {LEAN_DERIVE_OMITS}")
+        elif verify.single_row != (verify.kv_block_start_next is None) or verify.single_row != (
             verify.stage_b_select is None
         ):
             raise RuntimeError(
@@ -7308,6 +8216,70 @@ class Qwen38TTNNQSA:
             raise RuntimeError("QSA draft raw-key ring hand-off was not in place")
         _deallocate(position_tiled, remainder, onehot_bits, onehot, select_flat, ring_select)
 
+    def handoff_verify_state_device(
+        self,
+        state: Qwen38TTNNQSAGenericState,
+        verify_state: Qwen38TTNNQSAVerifyState,
+        *,
+        position_scalar,
+        constants: Qwen38TTNNQSAPositionConstants,
+        arange32_lanes,
+        ring_select_table,
+    ) -> None:
+        """:meth:`handoff_verify_state` at the device position ``P`` (trace safe): the staging tile takes the cache
+        block at ``P & ~31`` through device-derived indices, the raw-key ring the open block's raw keys out of
+        ``verify_state``'s raw history through the ``P % 4`` row of ``ring_select_table``
+        (:func:`verify_handoff_ring_select_table`). The MTP draft rows run the 1-row decode body on this state."""
+
+        self._validate_generic_state(state)
+        self._validate_verify_state(verify_state)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        kv_block_start = ttnn.bitwise_and(position_scalar, constants.high27_mask, memory_config=dram)
+        physical_start, owned_start = self._physical_block_row_start(state, kv_block_start)
+        lanes = ttnn.add(physical_start, arange32_lanes, memory_config=dram)
+        _deallocate(*owned_start)
+        read_indices = ttnn.reshape(lanes, (1, 1, CACHE_WRITE_ROWS))
+        looked_up = ttnn.embedding(
+            read_indices,
+            state.packed_kv_cache,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=dram,
+        )
+        resident = ttnn.unsqueeze_to_4D(looked_up) if len(looked_up.shape) == 3 else looked_up
+        _retag_tensor(resident, reference=state.packed_kv_cache, shard_dim=1)
+        _require_shape(resident, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "QSA device hand-off resident KV block rows")
+        staged = ttnn.copy(resident, state.kv_staging)
+        if staged is not None and _tensor_key(staged) != _tensor_key(state.kv_staging):
+            raise RuntimeError("QSA KV staging device hand-off was not in place")
+        _deallocate(resident, lanes, kv_block_start)
+        residue = ttnn.bitwise_and(position_scalar, COMPRESS_RATIO - 1, memory_config=dram)
+        residue_index = ttnn.reshape(residue, (1, 1, 1))
+        select_flat = ttnn.embedding(
+            residue_index, ring_select_table, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=dram
+        )
+        select_rows = ttnn.reshape(select_flat, (1, 1, CHUNK_ROWS, CHUNK_ROWS))
+        ring_select = ttnn.to_layout(select_rows, ttnn.TILE_LAYOUT, memory_config=dram)
+        _retag_tensor(ring_select, reference=verify_state.raw_history, shard_dim=None)
+        ring = ttnn.matmul(
+            ring_select,
+            verify_state.raw_history,
+            memory_config=dram,
+            compute_kernel_config=self.compute_config,
+            optional_output_tensor=state.raw_key_ring,
+        )
+        if ring is not None and _tensor_key(ring) != _tensor_key(state.raw_key_ring):
+            raise RuntimeError("QSA raw-key ring device hand-off was not in place")
+        _deallocate(residue, select_flat, ring_select)
+
+    def _rope_inplace(self, normalized, cos, sin):
+        """The partial RoPE of the normalized ``[1, 1, 32, 128]`` index tile, written into that tile."""
+
+        rotated = self._rope64_inplace(normalized, cos, sin)
+        if rotated.buffer_address() != normalized.buffer_address():
+            raise RuntimeError("the in-place index RoPE did not return its input tile")
+        return rotated
+
     def _raw_window_verify(self, verify_state: Qwen38TTNNQSAVerifyState, raw_rows):
         """``[raw history tile | raw rows tile]``: two whole tiles on dim 2 (the GDN FIR window layout)."""
 
@@ -7354,6 +8326,8 @@ class Qwen38TTNNQSA:
         block_start_sin,
         verify: Qwen38TTNNQSAVerifyInputs,
         constants: Qwen38TTNNQSAChunkConstants,
+        *,
+        rope_inplace: bool = False,
     ) -> None:
         kept = ttnn.copy(raw_key, verify_state.raw_rows)
         if kept is not None and _tensor_key(kept) != _tensor_key(verify_state.raw_rows):
@@ -7380,14 +8354,27 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.compute_config,
         )
         _deallocate(pooled)
-        rotated = apply_partial_rope_prefill(normalized, block_start_cos, block_start_sin, 1, ROPE_DIM)
-        _deallocate(normalized)
+        if rope_inplace:
+            rotated = self._rope_inplace(normalized, block_start_cos, block_start_sin)
+        else:
+            rotated = apply_partial_rope_prefill(normalized, block_start_cos, block_start_sin, 1, ROPE_DIM)
+            _deallocate(normalized)
         _retag_tensor(rotated, reference=state.compressed_index_cache, shard_dim=None)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.REPLICATED)
         _require_shape(rotated, (1, 1, CHUNK_ROWS, INDEX_HEAD_DIM), "rotated verify index keys")
+        # The blocks the pass can complete: P // 4 and P // 4 + 1, or P // 4 alone for a one-row pass.
+        if (
+            self._compressed_rows_write is not None
+            and self._flat_tp4(state)
+            and os.environ.get(VERIFY_COMPRESSED_WRITE_ENV, "1") != "0"
+        ):
+            result = self._compressed_rows_write(rotated, state.compressed_index_cache, verify.chunk.block_index_i32)
+            if result.buffer_address() != state.compressed_index_cache.buffer_address():
+                raise RuntimeError("compressed QSA verify index rows were not written in place")
+            _deallocate(rotated)
+            return
         one_row = ttnn.Shape((1, 1, 1, INDEX_HEAD_DIM))
         tile = ttnn.Shape((1, 1, CHUNK_ROWS, INDEX_HEAD_DIM))
-        # The blocks the pass can complete: P // 4 and P // 4 + 1, or P // 4 alone for a one-row pass.
         for block, block_index in enumerate(verify.chunk.block_index_i32):
             picked = ttnn.matmul(
                 constants.row_selects[block],
@@ -7425,6 +8412,33 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.projection_compute_config,
         )
 
+    def _index_verify_rows(
+        self, merged, full_hidden, state, verify_state, cos, sin, verify, block_start_cos, block_start_sin
+    ):
+        """:meth:`_index_projection_rows` on the merged shard and :meth:`_write_compressed_index_verify` as one program
+        (qsa_block.index_verify): returns the rotated index query rows."""
+
+        rotated = self._index_verify(
+            merged,
+            verify_state.raw_history,
+            verify_state.raw_rows,
+            verify.pool_select,
+            self.weights.index_q_norm,
+            self.weights.index_k_norm,
+            cos,
+            sin,
+            block_start_cos,
+            block_start_sin,
+            state.compressed_index_cache,
+            verify.chunk.block_index_i32,
+            index_q_first=PROJECTION_FIRST_TILE["index_q"],
+            index_k_first=PROJECTION_FIRST_TILE["index_k"],
+        )
+        _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
+        self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
+        _require_shape(rotated, (1, 1, CHUNK_ROWS, INDEX_HEAD_DIM), "rotated index query rows")
+        return rotated
+
     def _main_tail_rows_step(
         self,
         full_hidden,
@@ -7433,21 +8447,20 @@ class Qwen38TTNNQSA:
         state,
         verify: Qwen38TTNNQSAVerifyInputs,
         constants,
-        merged=None,
+        *,
+        projections=None,
         live_rows: int | None = None,
     ):
-        """The three main linears on the gathered tile (or the merged shard ``merged``), then the fused main tail of
-        the verify rows (ttnn/fused/qsa_rows main_tail_rows) in place of the chain: the decode program's norm / RoPE /
-        head-split / query kernels on the tile's 32 rows and the KV write of rows P .. P + R - 1 (P and R read on the
-        core). The gate keeps the chain's head slices of qg, which are faster here than the decode post-attention
-        program, unless program 5 (``qsa_rows_post_attention``) is on: then the qg shard itself is returned for it.
-        Returns the sparse query ``[1,32,32,512]`` ROW_MAJOR and the gate ``[1,6,32,256]`` TILE (or the qg shard)."""
+        """The three main linears on the gathered tile (or their windows of the merged shard ``projections``), then the
+        fused main tail of the verify rows (ttnn/fused/qsa_rows main_tail_rows) in place of the chain: the decode
+        program's norm / RoPE / head-split / query kernels on the tile's 32 rows and the KV write of rows P .. P + R - 1
+        (P and R read on the core). The gate keeps the chain's head slices of qg, which are faster here than the decode
+        post-attention program, unless program 5 (``qsa_rows_post_attention``) is on: then the qg shard itself is
+        returned for it. Returns the sparse query ``[1,32,32,512]`` ROW_MAJOR, the gate ``[1,6,32,256]`` TILE or None,
+        and the qg shard or None."""
 
         rows = constants.rows
-        if merged is not None:
-            qg_ws = k_ws = v_ws = merged
-            qg_first, k_first, v_first = (PROJECTION_FIRST_TILE[name] for name in ("qg", "k", "v"))
-        else:
+        if projections is None:
             qg_ws = ttnn.linear(
                 full_hidden,
                 self.weights.qg,
@@ -7469,7 +8482,31 @@ class Qwen38TTNNQSA:
                 program_config=self.kv_program_config,
                 compute_kernel_config=self.projection_compute_config,
             )
-            qg_first = k_first = v_first = 0
+            firsts = {}
+        else:
+            qg_ws = k_ws = v_ws = projections
+            firsts = {f"{name}_first": PROJECTION_FIRST_TILE[name] for name in ("qg", "k", "v")}
+        sparse_query = self._main_tail_rows(
+            full_hidden, cos, sin, state, verify, (qg_ws, k_ws, v_ws), live_rows=live_rows, **firsts
+        )
+        if projections is None:
+            _deallocate(k_ws, v_ws)
+        if self._post_attention_rows is not None:
+            # program 5 (qsa_rows_post_attention) reads the gate straight from the qg shard after sparse_sdpa: the
+            # shard travels as its own argument (never as the chain's gate), so only the verify tile can take it
+            return sparse_query, None, qg_ws
+        gate = self._gate_from_qg(qg_ws, rows, full_hidden, firsts.get("qg_first", 0))
+        return sparse_query, gate, None
+
+    def _main_tail_rows(self, full_hidden, cos, sin, state, verify, projections, *, live_rows=None, **firsts):
+        """The main tail's program (:meth:`_main_tail_rows_step`): the KV rows written, the sparse query returned.
+        ``projections``: the merged shard, or the qg, k and v shards."""
+
+        if isinstance(projections, tuple):
+            qg_ws, k_ws, v_ws = projections
+        else:
+            qg_ws = k_ws = v_ws = projections
+            firsts = {f"{name}_first": PROJECTION_FIRST_TILE[name] for name in ("qg", "k", "v")}
         sparse_query = self._rows_fused.main_tail_rows(
             qg_ws,
             k_ws,
@@ -7483,22 +8520,13 @@ class Qwen38TTNNQSA:
             rows=verify.rows_u32,
             single_row=verify.single_row,
             eps=self.rms_norm_eps,
-            qg_first=qg_first,
-            k_first=k_first,
-            v_first=v_first,
+            **firsts,
             live_rows=live_rows,
             **self._paged_kwargs(state),
         )
-        if merged is None:
-            _deallocate(k_ws, v_ws)
-        _require_shape(sparse_query, (1, 32, rows, 2 * HEAD_DIM), "fused padded sparse QSA query rows")
+        _require_shape(sparse_query, (1, 32, CHUNK_ROWS, 2 * HEAD_DIM), "fused padded sparse QSA query rows")
         _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
-        if self._post_attention_rows is not None:
-            # program 5 (qsa_rows_post_attention) reads the gate straight from the qg shard after sparse_sdpa: the
-            # shard travels as its own argument (never as the chain's gate), so only the verify tile can take it
-            return sparse_query, None, qg_ws, qg_first
-        gate = self._gate_from_qg(qg_ws, rows, full_hidden, qg_first)
-        return sparse_query, gate, None, qg_first
+        return sparse_query
 
     def _gate_from_qg(self, qg_ws, rows: int, reference, qg_first: int = 0):
         """The chain's gate ``[1, 6, rows, 256]`` from the qg projection's L1 shard: head h's second 256 columns of its
@@ -7621,6 +8649,8 @@ class Qwen38TTNNQSA:
         verify: Qwen38TTNNQSAVerifyInputs,
         constants: Qwen38TTNNQSAChunkConstants,
         live_rows: int | None = None,
+        full_hidden=None,
+        partial_only: bool = False,
     ):
         """The R rows P .. P + R - 1 of one verify pass on the 32-row tile at any P; same op sequence for every P.
 
@@ -7628,6 +8658,9 @@ class Qwen38TTNNQSA:
         across the current and next 32-row block, compressed blocks P // 4 and P // 4 + 1; only the current ones with
         ``verify.single_row``); ``verify_state.raw_rows`` takes this pass's raw keys and ``raw_history`` is read only
         (:meth:`commit_verify` commits it next pass). Returns the ``[1,1,32,640]`` BF16 TILE hidden-sharded rows.
+        ``full_hidden`` (consumed): the gathered ``[1,1,32,2560]`` rows in the decode linears' activation shard, instead of
+        ``hidden_rows``. ``partial_only``: returns the out-projection's local ``[1,1,32,2560]`` BF16 partial instead, or
+        row_ccl's packed partial (not the caller's to release) when ``qsa_rows_attend`` serves.
         """
 
         self._validate_generic_state(state)
@@ -7645,34 +8678,133 @@ class Qwen38TTNNQSA:
                 f"the layer has {self.allocated_compressed_blocks}"
             )
 
-        full_hidden = self._all_gather_hidden_rows(hidden_rows, constants, live_rows=live_rows)
-        # The verify rows are one 32-row tile: the gathered shard is every linear's input (no row tiles).
-        merged = None
-        if self._rows_fused is not None and verify.position is not None and self.merged_projections:
-            merged = self._project_merged_rows(full_hidden)
-        index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants, merged)
-        self._write_compressed_index_verify(
-            state, verify_state, raw_key, block_start_cos, block_start_sin, verify, constants
-        )
-        masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_rows=live_rows)
-        _deallocate(index_query)
-        sparse_indices = self._materialize_rows_chunk(
-            masked_scores, verify.chunk, constants, live_rows=live_rows, state=state
-        )
+        flat_tp4 = self._flat_tp4(state)
+        rows_form = self._rows_fused is not None and verify.position is not None
+        # On the flat TP=4 state the pass runs on the R real rows under the selection bound (``real_rows``, ``bound``);
+        # elsewhere on the first ``live_rows`` rows of the whole tile.
+        real_rows = bound = None
+        if flat_tp4:
+            live_rows, bound = None, verify.selection_bound
+            real_rows = None if verify.real_rows is None else (verify.real_rows, verify.real_rows_mask)
 
-        if self._rows_fused is not None and verify.position is not None:
-            sparse_query, gate, qg_ws, qg_first = self._main_tail_rows_step(
-                full_hidden, cos, sin, state, verify, constants, merged, live_rows=live_rows
-            )
-            local_attention = self._sparse_value_attention_rows(
-                None, gate, sparse_indices, state, constants, sparse_query=sparse_query, qg_ws=qg_ws, qg_first=qg_first
+        if full_hidden is None:
+            full_hidden = self._all_gather_hidden_rows(hidden_rows, constants, live_rows=live_rows)
+        else:
+            _require_shape(full_hidden, (1, 1, CHUNK_ROWS, HIDDEN_SIZE), "QSA verify gathered rows")
+            self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
+        # The verify rows are one 32-row tile: the gathered shard is every linear's input (no row tiles). The merged
+        # projection serves the fused rows form (main tail and post-attention read its windows; released by the
+        # post-attention program).
+        merged = None
+        if rows_form and self.weights.projections is not None and os.environ.get(VERIFY_MERGED_ENV, "1") != "0":
+            merged = self._project_merged_rows(full_hidden)
+        if (
+            merged is not None
+            and flat_tp4
+            and self._index_verify is not None
+            and os.environ.get(VERIFY_INDEX_PROGRAM_ENV, "1") != "0"
+        ):
+            index_query = self._index_verify_rows(
+                merged, full_hidden, state, verify_state, cos, sin, verify, block_start_cos, block_start_sin
             )
         else:
+            rope_inplace = (
+                flat_tp4 and self._rope64_inplace is not None and os.environ.get(VERIFY_ROPE_INPLACE_ENV, "1") != "0"
+            )
+            index_query, raw_key = self._index_projection_rows(
+                full_hidden, None, cos, sin, constants, projections=merged, rope_inplace=rope_inplace
+            )
+            self._write_compressed_index_verify(
+                state,
+                verify_state,
+                raw_key,
+                block_start_cos,
+                block_start_sin,
+                verify,
+                constants,
+                rope_inplace=rope_inplace,
+            )
+        masked_scores = self._score_blocks_chunk(
+            index_query, state, verify.chunk, live_rows=live_rows, real_rows=real_rows, bound=bound
+        )
+        _deallocate(index_query)
+        if partial_only and flat_tp4 and merged is not None and real_rows is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_rows_attend, row_ccl
+
+            if qsa_rows_attend.serves(self.mesh_device, verify.rows):
+                block_ids = self._top_blocks(masked_scores, bound)
+                _deallocate(masked_scores)
+                sparse_query = self._main_tail_rows(full_hidden, cos, sin, state, verify, merged, live_rows=live_rows)
+                packed = row_ccl.packed_partial(self.mesh_device)
+                qsa_rows_attend.run(
+                    sparse_query,
+                    block_ids,
+                    verify.position,
+                    state.packed_kv_cache,
+                    merged,
+                    PROJECTION_FIRST_TILE["qg"] + HEAD_DIM // ttnn.TILE_SIZE,
+                    self.weights.out,
+                    packed,
+                    rows=verify.rows,
+                )
+                _deallocate(sparse_query, block_ids, merged, full_hidden)
+                return packed
+        attend_real = flat_tp4 and rows_form and os.environ.get(VERIFY_SDPA_REAL_ROWS_ENV, "1") != "0"
+        attended_rows = verify.rows if attend_real else 0
+        sparse_indices = self._materialize_rows_chunk(
+            masked_scores,
+            verify.chunk,
+            constants,
+            live_rows=live_rows,
+            state=state,
+            attended_rows=attended_rows,
+            bound=bound,
+        )
+
+        if rows_form:
+            sparse_query, gate, qg_ws = self._main_tail_rows_step(
+                full_hidden, cos, sin, state, verify, constants, projections=merged, live_rows=live_rows
+            )
+            local_attention = self._sparse_value_attention_rows(
+                None,
+                gate,
+                sparse_indices,
+                state,
+                constants,
+                sparse_query=sparse_query,
+                qg_ws=qg_ws,
+                qg_first=0 if merged is None else PROJECTION_FIRST_TILE["qg"],
+                skip_zero_query=flat_tp4 and os.environ.get(VERIFY_QSKIP_ENV, "1") != "0",
+                valid_rows=attended_rows,
+                k_helpers=int(os.environ.get(VERIFY_SDPA_HELPERS_ENV, "4")) if flat_tp4 else 0,
+            )
+        else:
+            if verify.lean:
+                raise RuntimeError("lean QSA verify inputs reached the chain KV write (derive them with lean=False)")
             query, gate, key, value = self._main_projection_rows(full_hidden, None, cos, sin, constants)
             self._write_packed_kv_verify(state, key, value, verify)
             local_attention = self._sparse_value_attention_rows(query, gate, sparse_indices, state, constants)
         _deallocate(sparse_indices)
-        output = self._project_output_rows(local_attention, full_hidden, constants, live_rows=live_rows)
+        if partial_only:
+            in_shard = local_attention.memory_config() == self.out_act_memory_config
+            attention_ws = (
+                local_attention if in_shard else ttnn.to_memory_config(local_attention, self.out_act_memory_config)
+            )
+            partial = ttnn.linear(
+                attention_ws,
+                self.weights.out,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.out_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            _deallocate(attention_ws, full_hidden)
+            if not in_shard:
+                _deallocate(local_attention)
+            return partial
+        row_rs_rows = verify.rows if flat_tp4 and rows_form and not verify.single_row else 0
+        output = self._project_output_rows(
+            local_attention, full_hidden, constants, live_rows=live_rows, valid_rows=row_rs_rows
+        )
         _deallocate(full_hidden)
         return output
 
@@ -8844,9 +9976,15 @@ class Qwen38TTNNQSA:
         constants: Qwen38TTNNQSAChunkConstants,
         lane_constants: Qwen38TTNNQSALaneConstants,
         lane_verify: Qwen38TTNNQSALaneVerifyConstants,
+        projected=None,
+        project=None,
     ):
         """The R rows ``P_u .. P_u + R - 1`` of every lane in one lane-major 32-row tile; same op sequence for every
         position row.
+
+        ``projected``: the rows' merged projection (consumed; ``hidden_rows`` is then not read), ``project`` =
+        ``(gdn_rows_solve.LaneResources, packed, prediction or None)``: the out-projection's local partial goes to ``packed`` (``gr_span``'s
+        pages), which is returned. Both only where :meth:`lane_rows_fused` serves.
 
         ``state`` is mutated in place (an inactive lane's KV writes land in the scratch rows);
         ``verify_state.raw_rows`` takes the pass's raw keys per lane and ``raw_history`` is read only
@@ -8877,6 +10015,24 @@ class Qwen38TTNNQSA:
                 f"scratch rows; the redirect needs {2 * CACHE_WRITE_ROWS}"
             )
         self._lane_verify_context(state, constants, lane_constants, lane_verify)
+        if self._lanes_rows_admit(state, inputs, lane_verify):
+            return self._forward_verify_lanes_rows(
+                hidden_rows,
+                state,
+                verify_state,
+                cos,
+                sin,
+                block_start_cos,
+                block_start_sin,
+                inputs,
+                constants,
+                lane_constants,
+                lane_verify,
+                projected=projected,
+                project=project,
+            )
+        if projected is not None or project is not None:
+            raise RuntimeError("the QSA lane verify's partial form needs the fused lane programs")
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
         index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
@@ -8900,6 +10056,164 @@ class Qwen38TTNNQSA:
         _deallocate(sparse_indices)
         output = self._project_output_rows(local_attention, full_hidden, constants)
         _deallocate(full_hidden)
+        return output
+
+    def _lanes_rows_admit(self, state, inputs, lane_verify) -> bool:
+        return inputs.position_row is not None and self.lane_rows_fused(state, lane_verify)
+
+    def lane_rows_fused(self, state, lane_verify) -> bool:
+        """Whether the lane verify runs the fused lane programs (ttnn/fused/qsa_lanes): four devices, the flat caches,
+        the merged projection and the verify form's fused rows."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_lanes
+
+        return (
+            TP_SIZE == 4
+            and not state.pools_shared
+            and self._rows_fused is not None
+            and self.weights.projections is not None
+            and os.environ.get(LANES_ROWS_ENV, "1") != "0"
+            and qsa_lanes.admits(
+                lane_verify.lanes, lane_verify.rows, lane_verify.allocated_context // COMPRESS_RATIO, self.mesh_device
+            )
+        )
+
+    def _forward_verify_lanes_rows(
+        self,
+        hidden_rows,
+        state: Qwen38TTNNQSALaneState,
+        verify_state: Qwen38TTNNQSALaneVerifyState,
+        cos,
+        sin,
+        block_start_cos,
+        block_start_sin,
+        inputs: Qwen38TTNNQSALaneVerifyInputs,
+        constants: Qwen38TTNNQSAChunkConstants,
+        lane_constants: Qwen38TTNNQSALaneConstants,
+        lane_verify: Qwen38TTNNQSALaneVerifyConstants,
+        *,
+        projected=None,
+        project=None,
+    ):
+        """:meth:`forward_verify_lanes` on the merged projection and the fused lane programs."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lane_ccl, qsa_lanes, row_linear
+
+        lanes, rows = lane_verify.lanes, lane_verify.rows
+        live = lanes * rows if lane_ccl.serves(self.mesh_device, lanes * rows) else None
+        if (projected is not None or project is not None) and live is None:
+            raise RuntimeError("the QSA lane verify's partial form needs the lane collectives")
+        full_hidden, merged = None, projected
+        if merged is None and live is None:
+            full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
+            merged = self._project_merged_rows(full_hidden)
+        elif merged is None:
+            full_hidden = lane_ccl.gather(hidden_rows, live, ttnn.L1_MEMORY_CONFIG)
+            self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
+            fidelity = self.projection_compute_config.math_fidelity
+            merged = row_linear.linear(full_hidden, self.weights.projections, live, fidelity=fidelity)
+        blocks = lane_verify.allocated_context // COMPRESS_RATIO
+        lane_blocks = blocks + ttnn.TILE_SIZE
+        index_query, sparse_query = qsa_lanes.tails(
+            (
+                merged,
+                verify_state.raw_history,
+                verify_state.raw_rows,
+                self.weights.index_q_norm,
+                self.weights.index_k_norm,
+                cos,
+                sin,
+                block_start_cos,
+                block_start_sin,
+                state.compressed_index_cache_flat,
+                inputs.position_row,
+                inputs.active_row,
+            ),
+            dict(
+                lanes=lanes,
+                rows=rows,
+                lane_blocks=lane_blocks,
+                index_q_first=PROJECTION_FIRST_TILE["index_q"],
+                index_k_first=PROJECTION_FIRST_TILE["index_k"],
+            ),
+            (
+                merged,
+                inputs.position_row,
+                inputs.active_row,
+                self.weights.q_norm,
+                self.weights.k_norm,
+                cos,
+                sin,
+                state.packed_kv_cache,
+            ),
+            dict(
+                lanes=lanes,
+                rows=rows,
+                lane_rows=self.allocated_context,
+                qg_first=PROJECTION_FIRST_TILE["qg"],
+                k_first=PROJECTION_FIRST_TILE["k"],
+                v_first=PROJECTION_FIRST_TILE["v"],
+            ),
+        )
+        _retag_tensor(index_query, reference=state.packed_kv_cache, shard_dim=1)
+        _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
+        unions = qsa_lanes.select_blocks(
+            index_query,
+            state.compressed_index_cache_flat,
+            inputs.position_row,
+            lanes=lanes,
+            rows=rows,
+            blocks=blocks,
+            lane_blocks=lane_blocks,
+            cluster_axis=TP_AXIS,
+        )
+        _deallocate(index_query)
+        local_attention = qsa_lanes.attend(
+            sparse_query,
+            merged,
+            unions,
+            state.packed_kv_cache,
+            lanes=lanes,
+            rows=rows,
+            lane_rows=self.allocated_context,
+            qg_first=PROJECTION_FIRST_TILE["qg"],
+            memory_config=self.out_act_memory_config if live is None else ttnn.L1_MEMORY_CONFIG,
+            project=None if project is None else (project[0], self.weights.out, *project[1:]),
+        )
+        _deallocate(sparse_query, merged, unions)
+        if project is not None:
+            _deallocate(full_hidden)
+            return local_attention
+        _retag_tensor(local_attention, reference=state.packed_kv_cache, shard_dim=3)
+        if live is None:
+            output = self._project_output_rows(local_attention, full_hidden, constants)
+        else:
+            output = self._project_lane_output(local_attention, full_hidden, live)
+        _deallocate(full_hidden)
+        return output
+
+    def _project_lane_output(self, attention, full_hidden, rows: int):
+        """:meth:`_project_output_rows` of the lanes' ``rows`` rows (L1 interleaved, consumed) on ``fused.row_linear``, then
+        ``fused.lane_ccl``'s reduce-scatter: summed in fp32, rounded once; the tile's rows from 16 on are not written.
+        """
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lane_ccl, row_linear
+
+        fidelity = self.projection_compute_config.math_fidelity
+        partial = row_linear.linear(attention, self.weights.out, rows, fidelity=fidelity)
+        _deallocate(attention)
+        self.mesh_contract.mark_local_partial(
+            partial, replicated_reference=full_hidden, expected_shape=(1, 1, CHUNK_ROWS, HIDDEN_SIZE)
+        )
+        output = lane_ccl.reduce_scatter(partial, rows)
+        _deallocate(partial)
+        self.mesh_contract.mark_collective_shard(
+            output,
+            replicated_reference=full_hidden,
+            shard_dim=3,
+            expected_local_shape=(1, 1, CHUNK_ROWS, HIDDEN_SIZE // TP_SIZE),
+        )
+        self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         return output
 
     def _lane_verify_context(self, state, constants, lane_constants, lane_verify) -> int:

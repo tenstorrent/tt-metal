@@ -196,6 +196,9 @@ def test_chunk_constants_and_inputs_declare_the_device_fields() -> None:
         "hoist_masks",
         # The slab's padded-pass row mask (1 real row, 0 pad row); None for the chunk forms.
         "pad_rows_col",
+        # The fused slab's index gates and block count (ttnn/fused/slab_qsa); None for the composed forms.
+        "index_gates",
+        "slab_blocks",
     )
     # compressed_tile_i32: the 128-row chunk's / the slab's page table (None for the 32-row forms);
     # complete_blocks_col: the slab's mask column (None for the chunk forms); block_masks: the slab's hoisted
@@ -204,6 +207,7 @@ def test_chunk_constants_and_inputs_declare_the_device_fields() -> None:
         "compressed_tile_i32",
         "complete_blocks_col",
         "block_masks",
+        "valid_blocks",  # the fused slab's complete-block count
     )
     assert CHUNK_BLOCKS == 8 and CHUNK_ROWS == 32 and CHUNK_ROWS % COMPRESS_RATIO == 0
 

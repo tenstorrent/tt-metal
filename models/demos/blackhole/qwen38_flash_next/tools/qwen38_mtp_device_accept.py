@@ -3,12 +3,16 @@
 
 """The MTP pass's on-device point-mass acceptance as the sampling chain serves it.
 
-``QWEN38_MTP_DEVICE_ACCEPT=1`` lets an ``--mtp --sampling`` server decide its passes on the device: the third verify
-form runs ``fused/mtp_accept`` between the verify head and its tail under the device sampler's law (row ``j`` accepts
-``d_{j+1}`` iff ``fl32(u_j * S_j) < w_j(d_{j+1})``, a tie rejects; the first rejection and the bonus row draw with a
-second uniform).  Requests this admission refuses keep the host-decided split form (``accept_pass``).  A response
-names its arithmetic (``mtp_acceptance_arithmetic``) and the fingerprint carries ``-device-accept``: a seed reproduces
-one stream per arithmetic, never across them.
+With ``QWEN38_MTP_DEVICE_ACCEPT=host`` an ``--mtp --sampling`` server decides its passes on the device (unset or
+``0``: on the host): the third verify form runs ``fused/mtp_accept`` between the verify head and its tail under the device sampler's law (row
+``j`` accepts ``d_{j+1}`` iff ``fl32(u_j * S_j) < w_j(d_{j+1})``, a tie rejects; the first rejection and the bonus row
+draw with the next uniform), on the uniforms the host-decided pass would draw (the request's torch generator, rewound
+after each pass to the ``a* + 2`` or ``k + 1`` draws the pass consumed), so the stream is the host-decided one except
+where the table weights move a decision across its threshold. ``QWEN38_MTP_DEVICE_ACCEPT=1``: the uniforms from the
+request's splitmix64 stream instead. A server without the pass loop ignores the switch. Requests this admission
+refuses keep the host-decided split form (``accept_pass``). A response names its arithmetic
+(``mtp_acceptance_arithmetic``) and the fingerprint carries ``-device-accept``: a seed reproduces one stream per
+arithmetic, never across them.
 """
 
 from __future__ import annotations
@@ -27,20 +31,30 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import UniformStream
 
 SWITCH = "QWEN38_MTP_DEVICE_ACCEPT"
 ARITHMETIC_DEVICE = "device-theta"
+ARITHMETIC_DEVICE_HOST_DRAWS = "device-theta-host-draws"
+STREAM_SPLITMIX, STREAM_HOST = "splitmix", "host"
 ARITHMETIC_HOST = "host-fp32"
 # The constants are the sampler tail's (rows <= its MAX_ROWS) and the kernel holds k + 1 rows.
 ADMITTED_DRAFTS = min(mtp_accept.MAX_DRAFTS, sampler_tail.MAX_ROWS - 1)
 
 
 def device_accept_switch(environ: Mapping[str, str] = os.environ) -> bool:
-    """``QWEN38_MTP_DEVICE_ACCEPT``: ``1`` on, ``0`` or unset off, anything else refused."""
+    """``QWEN38_MTP_DEVICE_ACCEPT``: ``host`` or ``1`` on, unset or ``0`` off, anything else refused."""
+
+    return device_accept_stream(environ) is not None
+
+
+def device_accept_stream(environ: Mapping[str, str] = os.environ) -> str | None:
+    """The uniforms the device acceptance reads: ``host`` (``host``), ``splitmix`` (``1``), None (unset or ``0``)."""
 
     raw = environ.get(SWITCH, "").strip()
     if raw in ("", "0"):
-        return False
+        return None
     if raw == "1":
-        return True
-    raise ValueError(f"{SWITCH} must be 1 or 0, got {raw!r}")
+        return STREAM_SPLITMIX
+    if raw == STREAM_HOST:
+        return STREAM_HOST
+    raise ValueError(f"{SWITCH} must be 1, host or 0, got {raw!r}")
 
 
 def refusal(request: Any, drafts: int) -> str | None:
@@ -65,22 +79,30 @@ def refusal(request: Any, drafts: int) -> str | None:
 
 class Qwen38DeviceAcceptance:
     """The chain's device acceptance for one draft count: its constants and the per-request protocol (the policy at
-    request start, ``k + 1`` uniforms before every verify launch, from the request's splitmix64 stream)."""
+    request start, ``k + 1`` uniforms before every verify launch, from the request's splitmix64 stream or, with the host
+    stream, from its torch generator, which :meth:`settle` rewinds to the draws the pass consumed)."""
 
-    def __init__(self, drafts: int, constants: Any) -> None:
+    def __init__(self, drafts: int, constants: Any, stream: str = STREAM_SPLITMIX) -> None:
         if isinstance(drafts, bool) or type(drafts) is not int or not 1 <= drafts <= ADMITTED_DRAFTS:
             raise ValueError(f"device acceptance serves 1..{ADMITTED_DRAFTS} drafts, got {drafts!r}")
         for name in ("write_policy", "write_uniforms", "release", "mark_corruptible"):
             if not hasattr(constants, name):
                 raise TypeError(f"constants need {name} (the sampler tail's constants with rows = k + 1)")
+        if stream not in (STREAM_SPLITMIX, STREAM_HOST):
+            raise ValueError(f"stream must be {STREAM_SPLITMIX} or {STREAM_HOST}, got {stream!r}")
         self.drafts = drafts
         self.constants = constants
+        self.stream = stream
 
     @classmethod
-    def build(cls, mesh, mesh_contract, *, drafts: int) -> "Qwen38DeviceAcceptance":
+    def build(cls, mesh, mesh_contract, *, drafts: int, stream: str = STREAM_SPLITMIX) -> "Qwen38DeviceAcceptance":
         if drafts > ADMITTED_DRAFTS:
             raise ValueError(f"{SWITCH} serves k <= {ADMITTED_DRAFTS}, got --mtp {drafts}")
-        return cls(drafts, sampler_tail.Qwen38TTNNSamplerTailConstants.build(mesh, mesh_contract, rows=drafts + 1))
+        # mtp_accept reads no presence history (penalised requests stay on the host): no L1 history shard
+        constants = sampler_tail.Qwen38TTNNSamplerTailConstants.build(
+            mesh, mesh_contract, rows=drafts + 1, history=False
+        )
+        return cls(drafts, constants, stream)
 
     @property
     def rows(self) -> int:
@@ -101,6 +123,10 @@ class Qwen38DeviceAcceptance:
             raise ValueError("no device policy for an admitted request")
         self.constants.write_policy(policy)
         request.uniforms.clear()
+        request.device_draw_state = None
+        if self.stream == STREAM_HOST:
+            request.mtp_arithmetic = ARITHMETIC_DEVICE_HOST_DRAWS
+            return
         request.stream = UniformStream(request.parameters.seed)
         request.mtp_arithmetic = ARITHMETIC_DEVICE
 
@@ -113,9 +139,32 @@ class Qwen38DeviceAcceptance:
         def write(tokens: Sequence[int]) -> None:
             if len(tokens) != rows:
                 raise ValueError(f"a {self.drafts}-draft pass has {rows} verify tokens, got {len(tokens)}")
-            self.constants.write_uniforms([request.next_uniform() for _ in range(rows)])
+            if self.stream == STREAM_HOST:
+                if request.device_draw_state is not None:
+                    raise RuntimeError("the previous device-decided pass was not settled")
+                request.device_draw_state = request.generator.get_state()
+                request.device_draws = [request.draw() for _ in range(rows)]
+                self.constants.write_uniforms(request.device_draws)
+            else:
+                self.constants.write_uniforms([request.next_uniform() for _ in range(rows)])
 
         return write
+
+    def settle(self, request: Any, accepted: int) -> None:
+        """After a device-decided pass: with the host stream, the generator rewound and advanced by the draws the
+        pass consumed (``a* + 2``, or ``k + 1`` with every draft accepted), where the host-decided pass leaves it."""
+
+        if self.stream != STREAM_HOST:
+            return
+        state, request.device_draw_state = request.device_draw_state, None
+        if state is None:
+            raise RuntimeError("a device-decided pass settled without its uniforms")
+        consumed = min(int(accepted) + 2, self.rows)
+        if consumed == self.rows:
+            return  # every uniform written was consumed: the generator already stands there
+        request.generator.set_state(state)
+        for _ in range(consumed):
+            request.draw()
 
     def mark_corruptible(self) -> None:
         self.constants.mark_corruptible()
@@ -127,9 +176,10 @@ class Qwen38DeviceAcceptance:
 def for_chain(mesh, mesh_contract, *, drafts: int | None, environ: Mapping[str, str] = os.environ):
     """The chain's device acceptance under the switch, or ``None`` (switch off, or no MTP chain)."""
 
-    if drafts is None or not device_accept_switch(environ):
+    stream = device_accept_stream(environ)
+    if drafts is None or stream is None:
         return None
-    return Qwen38DeviceAcceptance.build(mesh, mesh_contract, drafts=drafts)
+    return Qwen38DeviceAcceptance.build(mesh, mesh_contract, drafts=drafts, stream=stream)
 
 
 # --- the gate's re-derivation ------------------------------------------------------------------------------------
@@ -225,6 +275,7 @@ def check_records(
 __all__ = [
     "ADMITTED_DRAFTS",
     "ARITHMETIC_DEVICE",
+    "ARITHMETIC_DEVICE_HOST_DRAWS",
     "ARITHMETIC_HOST",
     "SWITCH",
     "PassCheck",
@@ -232,6 +283,7 @@ __all__ = [
     "acceptance_probabilities",
     "check_pass",
     "check_records",
+    "device_accept_stream",
     "device_accept_switch",
     "evaluated_rows",
     "for_chain",

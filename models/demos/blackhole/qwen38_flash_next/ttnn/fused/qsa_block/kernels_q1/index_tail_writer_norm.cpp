@@ -22,6 +22,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "../kernels/index_tail_cbs.h"
+#include "../kernels/main_tail_started.h"
 #include "own_position.h"
 
 using namespace index_tail;
@@ -102,6 +103,7 @@ void kernel_main() {
             positions, block_start, row_hit, lane_first + i, CircularBuffer(cb_poscw).get_write_ptr());
     }
 
+    started_wait(1);  // the rope core runs this program
     if (do_query) {
         CircularBuffer(cb_nq).wait_front(head_tiles);
         hand_off_rope_tiles(cb_nq, peer_x, peer_y, peer_in_q, peer_rot_q);

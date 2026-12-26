@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import array
 import math
+import os
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass
@@ -20,6 +21,7 @@ from enum import Enum
 from numbers import Real
 from typing import Any
 
+import numpy as np
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
@@ -544,6 +546,12 @@ class Qwen38CandidateRow:
 
         return float(torch.logsumexp(self.values.double().reshape(-1), dim=0))
 
+    def top_logprobs(self, count: int) -> tuple[tuple[int, float], ...]:
+        """The ``count`` largest candidates as ``(id, log-probability over the read candidates)``, ties by id."""
+
+        ids, order = torch.sort(self.ids.reshape(-1))
+        return _top_logprobs(self.values.reshape(-1)[order], ids, count, self.log_normalizer)
+
     @property
     def shard_floor(self) -> torch.Tensor:
         """The largest of the shards' k-th values: every unread token's raw logit is at most this."""
@@ -703,6 +711,12 @@ def candidate_distribution(
 # row, so each row is bitwise the per-row result. ``sum`` (1-D and last-dim kernels differ) is taken per row.
 
 
+# 0: the pass's candidate rows are checked by torch ops instead of numpy (the same compares; numpy skips torch's per-op
+# overhead on these small tensors)
+NUMPY_ROW_CHECKS = os.environ.get("QWEN38_SAMPLING_NUMPY_CHECKS", "1") != "0"
+_SHARD_STARTS = np.array([start for start, _ in EXPECTED_VOCAB_RANGES], dtype=np.int64)
+
+
 @dataclass(frozen=True)
 class Qwen38CandidateRows:
     """The candidate rows of one verify pass parsed at once: row j is ``Qwen38CandidateRow(values[j], ids[j])`` (fp32
@@ -728,6 +742,8 @@ class Qwen38CandidateRows:
                 f"candidate rows must be fp32 [rows, {width}], got "
                 f"{getattr(rows, 'dtype', None)} {tuple(getattr(rows, 'shape', ()))}"
             )
+        if NUMPY_ROW_CHECKS:
+            return cls._from_host_rows_numpy(rows)
         if not bool(torch.all(torch.isfinite(rows))):
             raise ValueError("candidate rows contain NaN or infinity")
         k = SAMPLING_CANDIDATES_PER_DEVICE
@@ -746,6 +762,30 @@ class Qwen38CandidateRows:
         if bool(torch.any(values[..., 1:] > values[..., :-1])):
             raise ValueError("candidate values are not descending per shard")
         return cls(values, ids)
+
+    @classmethod
+    def _from_host_rows_numpy(cls, rows: torch.Tensor) -> "Qwen38CandidateRows":
+        """:meth:`from_host_rows`' checks and split in numpy (exact compares and casts: the same tensors and errors)."""
+
+        host = rows.numpy()
+        if not np.isfinite(host).all():
+            raise ValueError("candidate rows contain NaN or infinity")
+        k = SAMPLING_CANDIDATES_PER_DEVICE
+        packs = host.reshape(host.shape[0], TP_SIZE, 2, k)
+        values = np.ascontiguousarray(packs[:, :, 0])
+        ids_fp32 = packs[:, :, 1]
+        ids = ids_fp32.astype(np.int64)
+        if not np.array_equal(ids.astype(np.float32), ids_fp32):
+            raise ValueError("candidate ids are not integers")
+        starts = _SHARD_STARTS.reshape(1, TP_SIZE, 1)
+        if (ids < starts).any() or (ids >= starts + LOCAL_VOCAB_SIZE).any():
+            raise ValueError("candidate ids leave their shards")
+        ordered = np.sort(ids, axis=-1)
+        if (ordered[..., 1:] == ordered[..., :-1]).any():
+            raise ValueError("a shard's candidate ids repeat")
+        if (values[..., 1:] > values[..., :-1]).any():
+            raise ValueError("candidate values are not descending per shard")
+        return cls(torch.from_numpy(values), torch.from_numpy(ids))
 
     @property
     def rows(self) -> int:
@@ -786,17 +826,25 @@ class Qwen38CandidateDistributions:
 def _history_tensor(values: Sequence[int], *, label: str) -> torch.Tensor:
     """:func:`_normalize_one_history` for the long committed stream, vectorised; returns int64 ``[len]``.
 
-    Looser than the per-row check: any ``__index__`` object passes, and an int past 64 bits is a ``TypeError``."""
+    Looser than the per-row check: any ``__index__`` object passes, and an int past 64 bits is a ``TypeError``.
+    A 1-D int64 tensor (the pass loop's incrementally built history) is range-checked as is."""
 
-    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        raise TypeError(f"{label} must be a sequence of token IDs")
-    try:
-        packed = array.array("q", values)
-    except (TypeError, OverflowError) as error:
-        raise TypeError(f"{label} must contain only integer token IDs") from error
-    if not packed:
-        return torch.empty(0, dtype=torch.int64)
-    history = torch.frombuffer(packed, dtype=torch.int64)
+    if isinstance(values, torch.Tensor):
+        if values.dtype != torch.int64 or values.dim() != 1:
+            raise TypeError(f"{label} as a tensor must be 1-D int64, got {values.dtype} {tuple(values.shape)}")
+        if values.numel() == 0:
+            return values
+        history = values
+    else:
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise TypeError(f"{label} must be a sequence of token IDs")
+        try:
+            packed = array.array("q", values)
+        except (TypeError, OverflowError) as error:
+            raise TypeError(f"{label} must contain only integer token IDs") from error
+        if not packed:
+            return torch.empty(0, dtype=torch.int64)
+        history = torch.frombuffer(packed, dtype=torch.int64)
     low, high = torch.aminmax(history)
     if int(low) < 0 or int(high) >= VOCAB_SIZE:
         raise ValueError(f"{label} contains a token outside [0,{VOCAB_SIZE})")

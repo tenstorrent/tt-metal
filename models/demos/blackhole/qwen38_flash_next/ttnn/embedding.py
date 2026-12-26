@@ -59,6 +59,7 @@ from models.ttt_compat.tt.ccl import tt_all_reduce
 
 TP_AXIS = 1
 HIDDEN_SIZE = 2560
+EMBED_COLUMNS_ENV = "QWEN38_EMBED_COLUMNS"  # 0: the one-row decode embed runs the vocabulary-sharded owner select
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 VOCAB_SIZE = 248_320
 LOCAL_VOCAB_SIZE = VOCAB_SIZE // TP_SIZE
@@ -1081,6 +1082,11 @@ class Qwen38TTNNModelIOWeights:
     token_row: Qwen38TTNNTokenRowConstants
     # The LM-head chunks' dtype (QWEN38_DENSE_WEIGHT_DTYPE); the embedding gather table stays BF16.
     lm_head_dtype: Any = ttnn.bfloat16
+    # The bank-blocked LM head of the fused lm_head program (built only when that kernel is on, BF8).
+    lm_head_blocked: Any = None
+    # The decode embedding table column-sharded like the hidden state, plus a zero row at VOCAB_SIZE (the out-of-range
+    # sentinel): [VOCAB_SIZE + 1, 640] per device, the same BF16 values; None when QWEN38_EMBED_COLUMNS=0.
+    embedding_columns: Any = None
 
     @classmethod
     def from_checkpoint(
@@ -1177,6 +1183,57 @@ class Qwen38TTNNModelIOWeights:
             chunk_offset += chunk_size
         if chunk_offset != LOCAL_VOCAB_SIZE:
             raise AssertionError("LM-head chunks do not cover one exact vocabulary shard")
+        lm_head_blocked = None
+        from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+        if fused_kernels.enabled("lm_head") and lm_head_dtype == ttnn.bfloat8_b:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head as fused_lm_head
+
+            def build_blocked():
+                columns = [
+                    checkpoint.tensor_slice(LM_HEAD_NAME, (slice(start, start + LOCAL_VOCAB_SIZE), slice(None)))
+                    .transpose(0, 1)
+                    .contiguous()
+                    for start, _ in placement.vocab_ranges
+                ]
+                return fused_lm_head.blocked_host(columns)
+
+            lm_head_blocked = cache.load_or_create(
+                name=f"lm-head-bank-blocked-{lm_head_tag}-g{fused_lm_head.NC}x{fused_lm_head.GROUPS_PER_BANK}",
+                mesh_device=mesh_device,
+                host_factory=build_blocked,
+                mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+                dtype=lm_head_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=fused_lm_head.blocked_memory_config(mesh_device),
+                global_shape=(1, 1, fused_lm_head.BLOCK_ROWS, TP_SIZE * fused_lm_head.BLOCK_WIDTH),
+                local_shape=(1, 1, fused_lm_head.BLOCK_ROWS, fused_lm_head.BLOCK_WIDTH),
+                placement=TensorPlacement.VOCAB_SHARDED,
+                shard_dim=3,
+            )
+
+        embedding_columns = None
+        if os.environ.get(EMBED_COLUMNS_ENV, "1") == "1":
+
+            def build_columns():
+                table = checkpoint.tensor(EMBEDDING_NAME)
+                if table.dtype != torch.bfloat16 or tuple(table.shape) != (VOCAB_SIZE, HIDDEN_SIZE):
+                    raise RuntimeError("embedding checkpoint tensor changed during conversion")
+                return torch.cat([table, torch.zeros((1, HIDDEN_SIZE), dtype=torch.bfloat16)], dim=0).contiguous()
+
+            embedding_columns = cache.load_or_create(
+                name="embedding-columns-sentinel",
+                mesh_device=mesh_device,
+                host_factory=build_columns,
+                mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 1)),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                global_shape=(VOCAB_SIZE + 1, HIDDEN_SIZE),
+                local_shape=(VOCAB_SIZE + 1, LOCAL_HIDDEN_SIZE),
+                placement=TensorPlacement.HIDDEN_SHARDED,
+                shard_dim=1,
+            )
 
         replicated_anchor = ttnn.from_torch(
             torch.zeros((1, 1, 1, 1), dtype=torch.bfloat16),
@@ -1209,6 +1266,8 @@ class Qwen38TTNNModelIOWeights:
             vocab_ranges=tuple(tuple(pair) for pair in placement.vocab_ranges),
             token_row=Qwen38TTNNTokenRowConstants.build(mesh_device, mesh_contract),
             lm_head_dtype=lm_head_dtype,
+            lm_head_blocked=lm_head_blocked,
+            embedding_columns=embedding_columns,
         )
 
 
@@ -1258,6 +1317,8 @@ class Qwen38TTNNTokenEmbedding:
         # Pad every local vocabulary shard, not the global vocabulary.  The
         # inherited topology remains a dim-0 vocabulary shard.
         self.sentinel_weight = ttnn.pad(weights.embedding, [(1, 1), (0, 0)], value=0.0)
+        # the one-row device-token embed reads the column-sharded table when the weights carry it
+        self.decode_columns = getattr(weights, "embedding_columns", None)
         if _shape(self.sentinel_weight) != (LOCAL_VOCAB_SIZE + 2, HIDDEN_SIZE):
             raise RuntimeError(
                 f"sentinel embedding has local shape {_shape(self.sentinel_weight)}, "
@@ -1358,6 +1419,8 @@ class Qwen38TTNNTokenEmbedding:
 
         self._require_healthy()
         self.validate_token_row(token_row)
+        if getattr(self, "decode_columns", None) is not None:
+            return self.embed_device_token_columns(token_row)
         constants = self.weights.token_row
         shifted = ttnn.subtract(token_row, constants.vocab_localize_row, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         localized = ttnn.clamp(shifted, min=0.0, max=float(LOCAL_VOCAB_SIZE + 1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -1422,6 +1485,46 @@ class Qwen38TTNNTokenEmbedding:
             )
         return hidden
 
+    def embed_device_token_columns(self, token_row):
+        """:meth:`embed_device_token` on the column-sharded decode table: every device gathers its own 640 columns of
+        the token's row (tokens outside the vocabulary clamp to the zero row at VOCAB_SIZE), so no owner select runs.
+        Bitwise the owner-select result: that sum adds exact zeros to the owner's row."""
+
+        clamped = ttnn.clamp(token_row, min=0.0, max=float(VOCAB_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        token_indices = ttnn.typecast(clamped, ttnn.uint32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        row_major = ttnn.to_layout(token_indices, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(clamped, token_indices)
+        indices = ttnn.reshape(row_major, (1, 1, TILE_SIZE))
+        embedded = ttnn.embedding(
+            indices,
+            self.decode_columns,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        _deallocate(row_major)
+        if len(embedded.shape) == 3:
+            embedded = ttnn.unsqueeze_to_4D(embedded)
+        expected_padded = (1, 1, TILE_SIZE, LOCAL_HIDDEN_SIZE)
+        if (
+            _shape(embedded) != expected_padded
+            or _padded_shape(embedded) != expected_padded
+            or embedded.dtype != ttnn.bfloat16
+            or embedded.layout != ttnn.TILE_LAYOUT
+        ):
+            raise RuntimeError(f"column embedding must be BF16 TILE {expected_padded}, got {_metadata(embedded)}")
+        hidden = ttnn.reshape(embedded, ttnn.Shape((1, 1, 1, LOCAL_HIDDEN_SIZE)), ttnn.Shape(expected_padded))
+        topology = self.weights.replicated_anchor.tensor_topology()
+        hidden.update_tensor_topology(
+            ttnn.TensorTopology(
+                topology.distribution_shape(),
+                [ttnn.PlacementReplicate(), ttnn.PlacementShard(3)],
+                topology.mesh_coords(),
+            )
+        )
+        self.mesh_contract.validate_tensor(hidden, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        return hidden
+
     @staticmethod
     def host_token_rows(token_ids) -> torch.Tensor:
         """Host image of a token-rows tile (lane j = token j; ``[1,1,tiles,32]`` for 32 or 128 tokens) for
@@ -1429,9 +1532,8 @@ class Qwen38TTNNTokenEmbedding:
 
         token_ids = list(token_ids)
         tiles = chunk_row_tiles(len(token_ids))
-        for token_id in token_ids:
-            if isinstance(token_id, bool) or type(token_id) is not int or not 0 <= token_id < VOCAB_SIZE:
-                raise ValueError(f"token rows require exact integer tokens in [0,{VOCAB_SIZE}), got {token_id!r}")
+        if set(map(type, token_ids)) != {int} or not 0 <= min(token_ids) <= max(token_ids) < VOCAB_SIZE:
+            raise ValueError(f"token rows require exact integer tokens in [0,{VOCAB_SIZE})")
         return torch.tensor(token_ids, dtype=torch.float32).reshape(1, 1, tiles, TILE_SIZE)
 
     def validate_token_rows(self, token_rows, *, rows: int, label: str = "device token rows") -> None:
@@ -1687,6 +1789,9 @@ class Qwen38TTNNTokenEmbedding:
 class Qwen38TTNNLMHead:
     """Exact untied BF16 head with local-vocabulary output and sparse greedy readback."""
 
+    # greedy_tail binds (logits, constants, *, into) -> (token_row, candidate_rows) for several rows; None: the chain
+    greedy_rows_with_candidates = None
+
     def __init__(
         self,
         mesh_device,
@@ -1762,10 +1867,29 @@ class Qwen38TTNNLMHead:
             # candidate_row (a default): the sampling server's candidate row from the scan's shard row
             if fused_kernels.enabled(fused_greedy_tail.CANDIDATE_ROW):
                 self.sampling_candidates = functools.partial(fused_greedy_tail.sampling_candidates_fused, self)
+                # the MTP verify head: its greedy rows and candidate rows from the one candidate scan
+                if fused_greedy_tail.rows_candidates():
+                    self.greedy_rows_with_candidates = functools.partial(
+                        fused_greedy_tail.greedy_rows_with_candidates_fused, self
+                    )
         elif fused_kernels.enabled("candidate_row"):
             raise RuntimeError(
                 "candidate_row folds into greedy_tail's scan: QWEN38_FUSED_OFF=greedy_tail must take it off too"
             )
+        # lm_head (opt-in, BF8): the gather, vocabulary matmul and concat as one program on the bank-blocked weight; its
+        # buffers exist before any capture
+        self._logits = self._logits_chain
+        if fused_kernels.enabled("lm_head"):
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head as fused_lm_head
+
+            if weights.lm_head_blocked is not None:
+                self.fused_lm_head_resources = fused_lm_head.resources(mesh_device, weights.lm_head_blocked)
+                self._logits = functools.partial(fused_kernels.resolve_admitted("lm_head"), self)
+                if fused_kernels.enabled("lm_sample"):
+                    # lm_sample (a default): the LM head and a bound sampling chain's TAIL epilogue as one program
+                    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_sample as fused_lm_sample
+
+                    self.fused_lm_sample_resources = fused_lm_sample.Resources(mesh_device, weights.lm_head_blocked)
 
     def _mark_vocab_shard(self, tensor, *, rows: int) -> None:
         expected = (1, 1, rows, LOCAL_VOCAB_SIZE)
@@ -1781,7 +1905,9 @@ class Qwen38TTNNLMHead:
         )
         self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.VOCAB_SHARDED, shard_dim=3)
 
-    def __call__(self, hidden_shard) -> Qwen38ShardedLogits:
+    def __call__(self, hidden_shard, *, epilogue_position=None) -> Qwen38ShardedLogits:
+        """``epilogue_position`` (the plain decode body's device position): with a bound sampling chain the call runs
+        lm_sample, which also advances the position; ``advanced_position`` then says so."""
         shape = _shape(hidden_shard)
         if len(shape) != 4 or shape[:2] != (1, 1) or shape[2] <= 0 or shape[3] != LOCAL_HIDDEN_SIZE:
             raise ValueError(f"LM-head input must be global-B1 [1,1,rows,{LOCAL_HIDDEN_SIZE}], got {shape}")
@@ -1795,17 +1921,99 @@ class Qwen38TTNNLMHead:
             shard_dim=3,
         )
         rows = shape[2]
-        full_hidden = ttnn.all_gather(
-            hidden_shard,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
-        if _shape(full_hidden) != (1, 1, rows, HIDDEN_SIZE):
-            raise RuntimeError(f"LM-head hidden gather has shape {_shape(full_hidden)}, expected [1,1,{rows},2560]")
+        self.advanced_position = False
+        bound = getattr(self, "_sampling_bind", None)
+        if bound is not None and epilogue_position is not None and rows == 1 and self._logits is not self._logits_chain:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head as fused_lm_head
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_sample as fused_lm_sample
 
-        hidden_ws = ttnn.to_memory_config(full_hidden, self.hidden_act_memory_config)
+            if fused_lm_head.admits(self, hidden_shard):
+                logits, epilogue = fused_lm_sample.lm_sample(self, hidden_shard, *bound, epilogue_position.scalar)
+                self.advanced_position = True
+                result = self._sharded_logits(logits, rows)
+                self._drop_pending()
+                self._pending_epilogue = (result, epilogue)
+                return result
+        logits = self._logits(hidden_shard)
+        return self._sharded_logits(logits, rows)
+
+    def _sharded_logits(self, logits, rows: int) -> Qwen38ShardedLogits:
+        self._mark_vocab_shard(logits, rows=rows)
+        if logits.dtype != ttnn.bfloat16 or logits.layout != ttnn.TILE_LAYOUT:
+            raise RuntimeError("LM-head logits must be TILE BF16")
+        return Qwen38ShardedLogits(
+            tensor=logits,
+            vocab_ranges=self.weights.vocab_ranges,
+            global_shape=(1, 1, rows, VOCAB_SIZE),
+        )
+
+    def bind_sampling(self, extension, token_row_io) -> bool:
+        """Plain decode with a fused sampling chain: one-row LM-head calls also run the chain's TAIL epilogue in the
+        same program (lm_sample) and keep its outputs for ``take_epilogue``. Returns whether it bound."""
+
+        if getattr(self, "fused_lm_sample_resources", None) is None or getattr(extension, "fused_tail", None) is None:
+            return False
+        self._sampling_bind = (extension, token_row_io)
+        return True
+
+    def unbind_sampling(self) -> None:
+        """One-row LM-head calls run the LM head alone again."""
+
+        self._sampling_bind = None
+        self._drop_pending()
+
+    def take_epilogue(self, logits):
+        """The bound chain's epilogue outputs ``(candidates, row, greedy_row, token_row)`` of the LM-head call that
+        returned ``logits``, or None."""
+
+        pending = getattr(self, "_pending_epilogue", None)
+        if pending is None or pending[0] is not logits:
+            return None
+        self._pending_epilogue = None
+        return pending[1]
+
+    def _drop_pending(self) -> None:
+        pending = getattr(self, "_pending_epilogue", None)
+        self._pending_epilogue = None
+        if pending is not None:
+            candidates, row, greedy, token = pending[1]
+            _deallocate(candidates.local_values, candidates.local_indices, candidates.packed, row, greedy, token)
+
+    def greedy_rows(self, hidden_rows, rows: int):
+        """The FP32 ROW_MAJOR ``[1,1,1,32]`` row of the global greedy ids of the first ``rows`` rows of a 32-row hidden tile
+        (the other lanes ``ZERO_EMBEDDING_TOKEN``), or None where ``fused.lane_ccl`` does not serve the mesh: the head's
+        chunk matmuls on one gathered tile, then ``fused.vocab_argmax`` over the chunks where they landed."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lane_ccl, vocab_argmax
+
+        if _shape(hidden_rows)[2] != CHUNK_ROWS or not lane_ccl.serves(self.mesh_device, rows):
+            return None
+        hidden_ws = lane_ccl.gather(hidden_rows, rows, self.hidden_act_memory_config)
+        self.mesh_contract.validate_tensor(hidden_ws, placement=TensorPlacement.REPLICATED)
+        chunks = self._logits_chunks(hidden_ws)
+        _deallocate(hidden_ws)
+        local = vocab_argmax.local_argmax(chunks, rows)
+        _deallocate(*chunks)
+        return self.global_rows(local, rows)
+
+    def global_rows(self, local, rows: int):
+        """:meth:`greedy_rows`'s result from every device's own maxima (``fused.vocab_argmax.local_argmax``'s pages,
+        consumed)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import vocab_argmax
+
+        gathered = ttnn.all_gather(local, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(local)
+        starts = [start for start, _ in self.weights.vocab_ranges]
+        lanes = vocab_argmax.global_ids(gathered, rows, starts, lanes=CHUNK_ROWS, fill=ZERO_EMBEDDING_TOKEN)
+        _deallocate(gathered)
+        lanes.update_tensor_topology(self.weights.token_row.owner_tie_break.tensor_topology())
+        self.mesh_contract.validate_tensor(lanes, placement=TensorPlacement.REPLICATED)
+        return lanes
+
+    def _logits_chunks(self, hidden_ws) -> list:
+        """The vocabulary matmuls' DRAM outputs on the gathered hidden in their activation shard (not consumed)."""
+
         outputs = []
         for weight, program_config in zip(self.weights.lm_head_chunks, self.chunk_program_configs):
             chunk_ws = ttnn.linear(
@@ -1818,18 +2026,27 @@ class Qwen38TTNNLMHead:
             )
             outputs.append(ttnn.to_memory_config(chunk_ws, ttnn.DRAM_MEMORY_CONFIG))
             _deallocate(chunk_ws)
+        return outputs
+
+    def _logits_chain(self, hidden_shard):
+        rows = _shape(hidden_shard)[2]
+        full_hidden = ttnn.all_gather(
+            hidden_shard,
+            dim=3,
+            cluster_axis=TP_AXIS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
+        if _shape(full_hidden) != (1, 1, rows, HIDDEN_SIZE):
+            raise RuntimeError(f"LM-head hidden gather has shape {_shape(full_hidden)}, expected [1,1,{rows},2560]")
+
+        hidden_ws = ttnn.to_memory_config(full_hidden, self.hidden_act_memory_config)
+        outputs = self._logits_chunks(hidden_ws)
         _deallocate(hidden_ws, full_hidden)
         logits = outputs[0] if len(outputs) == 1 else ttnn.concat(outputs, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         if len(outputs) > 1:
             _deallocate(*outputs)
-        self._mark_vocab_shard(logits, rows=rows)
-        if logits.dtype != ttnn.bfloat16 or logits.layout != ttnn.TILE_LAYOUT:
-            raise RuntimeError("LM-head logits must be TILE BF16")
-        return Qwen38ShardedLogits(
-            tensor=logits,
-            vocab_ranges=self.weights.vocab_ranges,
-            global_shape=(1, 1, rows, VOCAB_SIZE),
-        )
+        return logits
 
     def _validate_logits(self, logits: Qwen38ShardedLogits) -> int:
         if not isinstance(logits, Qwen38ShardedLogits):

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import ttnn
 
-from ...contracts import TP_SIZE
+from ...contracts import TP_SIZE, decode_packet_bytes
 from .. import gr_fold, gr_read
 from .. import program as fp
 from . import (
@@ -39,6 +39,7 @@ from . import (
     CB_X2,
     CB_ZERO,
     DOWN_STREAMS,
+    MATMUL_FIDELITY,
     NAME,
     RECIP_READY,
     STATS_U_RECIP,
@@ -116,7 +117,7 @@ def recip_chunk_defines(rows: int) -> list[tuple[str, str]]:
 def fits(rows: int) -> bool:
     """Whether the packed stats (2 of 4 tiles per link) and partials (6 of 12) of ``rows`` valid rows are one fabric packet each."""
 
-    payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+    payload = decode_packet_bytes()
     return 1 <= rows <= MAX_ROWS and 6 * 2 * rows * 64 <= payload and 2 * 2 * rows * 32 <= payload
 
 
@@ -159,7 +160,7 @@ def _slot_bytes(tiles: int, rows: int, links: int) -> tuple[int, bool]:
     my_tiles = -(-tiles // links)
     pack_tile = 2 * rows * 64
     slot = -(-(my_tiles * pack_tile) // 16) * 16 + 16  # + the call token
-    return slot, my_tiles * pack_tile + 16 <= int(ttnn.get_tt_fabric_max_payload_size_bytes())
+    return slot, my_tiles * pack_tile + 16 <= decode_packet_bytes()
 
 
 DECODE_ROWS = (
@@ -351,7 +352,7 @@ def stats_recip_down_gather(
     gr_read._expect(
         norm_scale, (1, gr_read.BRANCHES, fp.TILE, gr_read.LOCAL_HIDDEN), gr_read.FP32, "GR norm_scale rows"
     )
-    gr_read._expect(down_inject, (1, 1, gr_read.FLAT_WIDTH, gr_read.PARTIAL_WIDTH), gr_read.BF16, "GR down_inject")
+    gr_read._expect_weight(down_inject, (1, 1, gr_read.FLAT_WIDTH, gr_read.PARTIAL_WIDTH), "GR down_inject")
     mesh = residual.device()
     transports = gr_fold.TRANSPORT["partials"]
     links = min(len(transports), gr_fold.line(mesh).links) if links is None else links
@@ -397,7 +398,7 @@ def stats_recip_down_gather(
         fp.cb_descriptor(CB_SSCRATCH, gr_read.BF16, T_BF16, B, ps_set),
         fp.cb_descriptor(CB_IN0, gr_read.BF16, T_BF16, FT, pw_set),  # the u row lands here (one address on every core)
         fp.cb_descriptor(CB_RECIP_W, gr_read.FP32, T_FP32, B, pw_set),  # the recip tiles land here
-        fp.cb_descriptor(CB_W, gr_read.BF16, T_BF16, FT, w_set),
+        gr_read._weight_cb(CB_W, down_inject, FT, w_set),
         fp.cb_descriptor(CB_INTERM, gr_read.FP32, T_FP32, B, w_set),
         fp.cb_descriptor(CB_PROD, gr_read.FP32, T_FP32, B, w_set),
         fp.cb_descriptor(CB_ZERO, gr_read.FP32, T_FP32, 1, w_set),
@@ -468,7 +469,8 @@ def stats_recip_down_gather(
     down = fp.compute_kernel(
         DOWN_STREAMS,
         w_set,
-        [FT, WEIGHT_BATCH, HT, CB_IN0, CB_W, CB_INTERM, CB_RECIP_W, CB_PROD, CB_ZERO, CB_OUT, B],
+        [FT, WEIGHT_BATCH, HT, CB_IN0, CB_W, CB_INTERM, CB_RECIP_W, CB_PROD, CB_ZERO, CB_OUT, B, 0],
+        fidelity=MATMUL_FIDELITY,
         fp32_dest=True,
     )
     p_go, p_scratch, p_done = gr_fold.PARTIALS_SEMAPHORES

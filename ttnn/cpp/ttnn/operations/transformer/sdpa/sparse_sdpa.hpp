@@ -75,6 +75,9 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    uint32_t q_zero_prefix = 0,
+    uint32_t valid_tokens = 0,
+    uint32_t k_tilize_helpers = 0);
 
 }  // namespace ttnn::transformer

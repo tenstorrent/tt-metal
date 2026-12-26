@@ -18,10 +18,11 @@ import torch
 
 import ttnn
 
+from ...contracts import TP_SIZE
 from .. import program as fp
 from .. import gdn_rows_wrap as wrap
 from .. import gdn_step
-from .. import gr_read
+from .. import gdn_in, gr_read, started
 from ..gdn_step import (
     A_COLUMN,
     B_COLUMN,
@@ -56,20 +57,94 @@ MAX_ROWS = 8
 # The lanes form: B lanes x R rows (R = k + 1 <= MAX_ROWS) lane-major in one tile (B * R <= 32), one (value head,
 # lane) item per core; prefix slot u * R + j is lane u after j + 1 rows.
 MAX_LANES = 8
-# The layer's verify segment with the fold on: the all-gather, the projection linear, its S2I, the qkv landing slice,
-# this program, the out-projection linear, the reduce-scatter; the commit: the pick, the history concat and its select
-# matmul.
-PROGRAMS_PER_LAYER = 7
-COMMIT_PROGRAMS_PER_LAYER = 3
+# The layer's verify segment with the fold on and its defaults: gdn_in_rows (gather, projection, qkv landing), this
+# program with the out-projection, the reduce-scatter; the commit: the pick with the history advance.
+PROGRAMS_PER_LAYER = 3
+COMMIT_PROGRAMS_PER_LAYER = 1
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
+
+# The out-projection inside the scan program (QWEN38_GDN_SCAN_OUT, default 1 at TP=4): 8 x OUT_WORKERS_PER_BANK cores next to
+# the DRAM banks (not the scan's) stream their columns of the [1536, 2560] BF8 weight from program start and run gdn_in's
+# fp32-dest matmul over the whole K once every scan item has written its gated columns: the DRAM-sharded linear's
+# arithmetic (one fp32 K sum, one bf16 rounding per output), so the partial is that linear's bits.
+OUT_ENV = "QWEN38_GDN_SCAN_OUT"
+OUT_WRITER = fp.kernel_source(NAME, "out_writer.cpp")
+OUT_WORKERS_PER_BANK = 5
+OUT_BANK_TILES = 10  # decode_matmul's two-reader layout of the 1536 x 2560 weight: 320 columns per bank
+OUT_NC, OUT_KB, OUT_DEPTH = 2, 8, 4
+OUT_K_TILES = VALUE_WIDTH // TILE
+OUT_TILES = 2560 // TILE
+CB_OUT_IN0, CB_OUT_W, CB_OUT_OUT = 0, 1, 16  # on the out-projection workers, which run none of the scan's kernels
+
+
+# The out-projection workers' weight stream starts this many us after their kernels (0: at once): it is off the
+# critical path and, issued at program start, queues ahead of the scan readers' first conv inputs.
+OUT_DELAY_ENV, OUT_DELAY_US = "QWEN38_GDN_SCAN_OUT_DELAY_US", 12
+# 1 (default): the out-projection workers zero their in0 tiles while the scan runs and read only rows 0..R-1 of each
+# gated tile (rows >= R are exact zeros); 0: whole tiles after the last gated write.
+OUT_ROWS_ENV = "QWEN38_GDN_SCAN_OUT_ROWS"
+# 1 (default): with the rows form and the row reduce-scatter on the valid rows, the out-projection workers also write
+# row_ccl's packed partial, which the reduce-scatter then reads one run per slice (as the MoE half's); 0: it packs the
+# L1 partial's rows itself.
+OUT_PACKED_ENV = "QWEN38_GDN_SCAN_OUT_PACKED"
+# 1 (default; TP=4 only): the commit-free form. The scan reads its state from prefix slot `accepted` of the previous pass and its FIR
+# history from that slot's candidate history, which the previous scan wrote for every slot; the commit runs no program.
+# The 1-row state is seeded into slot `accepted` when verify mode starts (``seed``) and materialized from it when it
+# ends (``materialize``).
+COMMIT_FREE_ENV = "QWEN38_GDN_COMMIT_FREE"
+CB_SCRATCH = 32  # the commit-free reader's accept-count and candidate-row staging
+
+
+def commit_free_on(environ=os.environ) -> bool:
+    return environ.get(COMMIT_FREE_ENV, "1") == "1" and SPLIT == 4 and TP_SIZE == 4
+
+
+def out_proj_on(environ=os.environ) -> bool:
+    return environ.get(OUT_ENV, "1" if TP_SIZE == 4 else "0") != "0"
+
+
+def out_delay_cycles(environ=os.environ) -> int:
+    return int(float(environ.get(OUT_DELAY_ENV, "") or OUT_DELAY_US) * 1350)
+
+
+def out_rows(rows: int, environ=os.environ) -> int:
+    return rows if environ.get(OUT_ROWS_ENV, "1") != "0" else 0
+
+
+def _out_workers(mesh, avoid, fewer: bool = False) -> list[tuple[tuple[int, int], int, int]]:
+    """(core, bank, index) for OUT_WORKERS_PER_BANK cores nearest each bank's optimal worker, none in ``avoid``. Where
+    the grid has too few cores left: an error, or with ``fewer`` the cores it has, spread evenly over the banks."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    cores = [(x, y) for y in range(int(grid.y)) for x in range(int(grid.x))]
+    assignment = mesh.get_optimal_dram_bank_to_logical_worker_assignment(
+        ttnn.NOC.RISCV_0_default, ttnn.MeshCoordinate(0, 0)
+    )
+    used = set(avoid)
+    banks, free = int(mesh.dram_grid_size().x), sum(c not in used for c in cores)
+    if free < banks * (1 if fewer else OUT_WORKERS_PER_BANK):
+        raise RuntimeError(f"{NAME}: {free} cores left for the out-projection of {banks} banks")
+    workers = []
+    for bank in range(banks):
+        count = min(OUT_WORKERS_PER_BANK, free // banks + (bank < free % banks))
+        origin = (int(assignment[bank].x), int(assignment[bank].y))
+        near = sorted(
+            (c for c in cores if c not in used),
+            key=lambda c: (abs(c[0] - origin[0]) + abs(c[1] - origin[1]), abs(c[1] - origin[1])),
+        )
+        for index, core in enumerate(near[:count]):
+            used.add(core)
+            workers.append((core, bank, index))
+    return workers
+
 
 # Circular buffers of the scan program (index, dtype, pages), the indices shared with the three kernels; the state
 # hand-off CB_SNEWC (30) / CB_OUTS (25) is one allocation under two indices (the compute reads the next row's state
 # back, the writer drains it), at twice the item's state tiles so a row's pack overlaps the previous state's drain.
 CB_STATE, CB_SNEW, CB_OUTS, CB_SNEWC, CB_OROWS, CB_OBF = 7, 24, 25, 30, 29, 31
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
-FP32_COPY_CBS = (5, 7, 18, 19, 21, 22, 30)
+FP32_COPY_CBS = (5, 7, 21, 22, 30)
 
 
 def dims_defines() -> list[tuple[str, str]]:
@@ -86,16 +161,17 @@ def dims_defines() -> list[tuple[str, str]]:
     ]
 
 
-def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
-    """The plain CBs of the scan program for ``rows`` real rows and ``vbt`` state column tiles per item."""
+def cb_table(rows: int, vbt: int, share_qk: bool = False) -> tuple[tuple[int, object, int], ...]:
+    """The plain CBs of the scan program for ``rows`` real rows and ``vbt`` state column tiles per item; ``share_qk``:
+    the item convolves at most one q/k tile and the writer assembles the key head's eight in cb_qkv."""
 
-    nt = 2 * HT + vbt  # conv tiles per item: q, k, the item's v tiles
+    nt = (1 if share_qk else 2 * HT) + vbt  # conv tiles per item: own q/k (or all eight), the item's v tiles
     st = HT * vbt  # state tiles per item
     return (
         (0, BF16, nt),  # P: the projection's q|k|v tiles (conv slot 3)
         (1, BF16, 3 * nt),  # S: the three shifted slots per tile
         (2, BF16, 4 * nt),  # T: the four taps per tile
-        (3, BF16, HT),  # Z
+        (3, BF16, vbt),  # Z: the item's columns
         (4, BF16, 2),  # AB: the a and b tiles (every row's gate scalars; the gates take all rows in one pass)
         (5, FP32, 2),  # DTNA
         (6, BF16, HT),  # W
@@ -103,21 +179,21 @@ def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
         (8, BF16, rows),  # MASK: one-hot row masks
         (9, FP32, 2),  # SCALER
         (10, BF16, 4),  # CONVSUM
-        (11, BF16, nt),  # QKV: silu(conv)
+        (11, BF16, 2 * HT),  # QKV: the key head's q and k tiles after conv + SiLU
         (12, BF16, HT),  # SQ / NRMW
-        (13, FP32, 2),  # GALL: beta_all / decay_all (compute -> reader, which replicates them per row)
+        (13, FP32, 2),  # GALL: beta_all / decay_all (each row's (row, head) element read as an fp32 scalar)
         (14, BF16, HT),  # UNIT / NRM
         (15, FP32, HT),  # QROW
         (16, FP32, HT),  # KROW
         (17, FP32, HT),  # KCOL
-        (18, FP32, rows),  # BETA: one tile per row
-        (19, FP32, rows),  # DECAY: one tile per row
+        (18, BF16, 1),  # QKOWN: the item's own q/k tile (compute -> writer, share_qk)
+        (19, BF16, vbt),  # V: the item's v tiles after conv + SiLU
         (20, FP32, st),  # SDEC
         (21, FP32, st),  # SDECC
         (22, FP32, HT),  # VREAD / SIG
         (23, FP32, HT),  # DELTAB / SQO
         (24, FP32, st),  # SNEW (the o matmul's operand)
-        (26, BF16, HT),  # OUTG
+        (26, BF16, vbt),  # OUTG: the item's gated columns
         (27, FP32, 1),  # RS
         (29, BF16, HT),  # OROWS: the assembled o rows (writer -> compute)
         (31, BF16, 2 * vbt),  # OBF: each row's o tiles (compute -> writer)
@@ -134,8 +210,29 @@ def _items(split: int) -> list[tuple[int, int]]:
     return [(head, vb) for head in range(HEADS) for vb in range(split)]
 
 
-def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, split: int | None = None):
-    """The scan program on explicit tensors (local shapes).
+def run(
+    projected,
+    history,
+    taps,
+    constants,
+    norm,
+    recurrent,
+    prefix,
+    out,
+    *,
+    split: int | None = None,
+    out_weight=None,
+    partial=None,
+    packed=None,
+    accepted=None,
+    cand=None,
+):
+    """The scan program on explicit tensors (local shapes). With ``out_weight`` (the 2-reader DRAM-sharded [1536, 2560]
+    BF8 out-projection) and ``partial`` ([1,1,32,2560] bf16 interleaved) the program also writes ``out @ out_weight``
+    into ``partial`` (the out-projection workers); with ``packed`` (``row_ccl.packed_partial``, rows form only) also its
+    valid rows as the row reduce-scatter's packed rows. With ``accepted`` and ``cand`` ([rows, 1, 32, 2560] bf16, the
+    commit-free form) the state and history are read from slot ``accepted`` of ``prefix`` and ``cand`` and every slot of
+    ``cand`` is rewritten.
 
     ``projected`` [1,1,32,4160] bf16 TILE (rows past the real ones finite); ``history`` [1,1,32,2560] bf16 (rows 0..2
     valid); ``taps`` 4 x [1,1,1,2560] bf16; ``constants`` from ``gdn_step.constant_tiles``; ``norm`` [1,1,1,128] bf16;
@@ -185,26 +282,139 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
                 for value in noc[(core_of[(head, other)].x, core_of[(head, other)].y)]
             ]
 
-    def writer_args(w):
-        return [value for item in items[w.start : w.start + w.count] for value in (*item, *peers_of.get(item, ()))]
+    # the q/k exchange: each of the key head's eight q/k tiles is convolved once (gdn_step.own_qk_tile) and sent to
+    # the key head's other eleven items (TP=4; at TP=8 every item convolves all eight)
+    share_qk = split > 1 and TP_SIZE == 4
+    group_of = {}
+    if share_qk:
+        group = HEADS // gdn_step.QK_HEADS
+        for head, vb in items:
+            group_of[(head, vb)] = [
+                value
+                for other_head in range(head // group * group, head // group * group + group)
+                for other in range(split)
+                if (other_head, other) != (head, vb)
+                for value in noc[(core_of[(other_head, other)].x, core_of[(other_head, other)].y)]
+            ]
 
-    reader_cta = [rows, vbt]
-    for tensor in (projected, history, *taps, constants, norm, recurrent):
+    def own(head, vb):
+        return gdn_step.own_qk_tile(head, vb, split)
+
+    def reader_args(w):
+        return [value for head, vb in items[w.start : w.start + w.count] for value in (head, vb, own(head, vb))]
+
+    def writer_args(w):
+        return [
+            value
+            for item in items[w.start : w.start + w.count]
+            for value in (*item, own(*item), *peers_of.get(item, ()), *group_of.get(item, ()))
+        ]
+
+    def compute_args(w):
+        return [value for head, vb in items[w.start : w.start + w.count] for value in (vb, own(head, vb), head, 0)]
+
+    deferred = cand is not None
+    if deferred:
+        if not share_qk or any(w.count != 1 for w in work):
+            raise ValueError(f"{NAME} commit-free form needs one item per core and one item per conv tile (split 4)")
+        if tuple(cand.shape) != (rows, 1, TILE, QKV_WIDTH) or cand.dtype != BF16:
+            raise ValueError(
+                f"{NAME} candidate histories must be [{rows}, 1, {TILE}, {QKV_WIDTH}] bf16, got {cand.shape}"
+            )
+    state_source, history_source = (prefix, cand) if deferred else (recurrent, history)
+    reader_cta = [rows, vbt, int(share_qk)]
+    for tensor in (projected, history_source, *taps, constants, norm, state_source):
         reader_cta.extend(fp.accessor_args(tensor))
+    if deferred:
+        reader_cta.extend(fp.accessor_args(accepted))
     reader_addrs = [
         projected.buffer_address(),
-        history.buffer_address(),
+        history_source.buffer_address(),
         *(t.buffer_address() for t in taps),
         constants.buffer_address(),
         norm.buffer_address(),
-        recurrent.buffer_address(),
+        state_source.buffer_address(),
     ]
-    writer_cta = [rows, vbt, *fp.accessor_args(prefix), *fp.accessor_args(out)]
-    writer_addrs = [prefix.buffer_address(), out.buffer_address()]
+    reader_tail = [accepted.buffer_address()] if deferred else []
+    writer_cta = [rows, vbt, int(share_qk), *fp.accessor_args(prefix), *fp.accessor_args(out)]
+    # the peers-started handshake (kernels/started.h): one key per program and core set, 11 raisers per waiter
+    started_addr, calls_addr = (
+        started.started_globals(mesh, ("gdn_rows_scan", tuple((w.core.x, w.core.y) for w in work)), cores)
+        if share_qk
+        else (0, 0)
+    )
+    writer_addrs = [prefix.buffer_address(), out.buffer_address(), started_addr, calls_addr]
     defines = [("INP_FLOAT32", "1"), *dims_defines()]
+    writer_defines = list(defines)
+    out_kernels, out_cbs = [], []
+    if out_weight is not None:
+        if len(work) != len(items) or any(w.count != 1 for w in work):
+            raise RuntimeError(f"{NAME} out-projection counts one raise per scan core: one item per core")
+        workers = _out_workers(mesh, [(w.core.x, w.core.y) for w in work])
+        w_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c, _, _ in workers])
+        count_addr, count_calls = started.started_globals(
+            mesh, ("gdn_rows_scan_out", tuple(c for c, _, _ in workers)), w_set
+        )
+        noc = gr_read.noc_map(mesh)
+        post = [count_addr, len(workers), *(v for c, _, _ in workers for v in noc[c])]
+        writer_addrs += post
+        writer_defines.append(("SCAN_OUT_POST", "1"))
+        per = OUT_BANK_TILES // OUT_WORKERS_PER_BANK
+        chunks = per // OUT_NC
+        bf8 = fp.TILE_BYTES[ttnn.bfloat8_b]
+        out_cbs = [
+            fp.cb_descriptor(CB_OUT_IN0, BF16, fp.TILE_BYTES[BF16], OUT_K_TILES, w_set),
+            fp.cb_descriptor(CB_OUT_W, ttnn.bfloat8_b, bf8, OUT_K_TILES * per, w_set),
+            fp.cb_descriptor(CB_OUT_OUT, BF16, fp.TILE_BYTES[BF16], 2 * OUT_NC, w_set),
+        ]
+        reader_ct = [CB_OUT_W, OUT_K_TILES, OUT_KB, chunks, OUT_NC, OUT_BANK_TILES, bf8, 1, gdn_in.NONE, gdn_in.NONE]
+        row_form = out_rows(rows)
+        if packed is not None and not row_form:
+            raise ValueError(f"{NAME} writes the packed rows only in the rows form ({OUT_ROWS_ENV}=1)")
+        writer_ct = [CB_OUT_IN0, CB_OUT_OUT, OUT_K_TILES, OUT_KB, chunks, OUT_NC, OUT_TILES, row_form]
+        writer_ct += [int(packed is not None), *fp.accessor_args(out), *fp.accessor_args(partial)]
+        writer_ct += fp.accessor_args(partial if packed is None else packed)
+        delay = out_delay_cycles()
+        out_kernels = [
+            fp.reader_kernel(
+                gdn_in.MM_READER,
+                w_set,
+                reader_ct,
+                [(ttnn.CoreCoord(*c), [out_weight.buffer_address(), b, i * per, 0, 0]) for c, b, i in workers],
+                defines=[("GDN_W_START_DELAY", str(delay))] if delay > 0 else (),
+                named={"start_semaphore": gdn_in.NONE, "blocked": 0, "depth": OUT_DEPTH},
+            ),
+            fp.compute_kernel(
+                gdn_in.MM_COMPUTE,
+                w_set,
+                [CB_OUT_IN0, CB_OUT_W, CB_OUT_OUT, OUT_K_TILES, OUT_KB, chunks, OUT_NC, 1],
+                fidelity=ttnn.MathFidelity.HiFi2,
+                fp32_dest=True,
+            ),
+            fp.writer_kernel(
+                OUT_WRITER,
+                w_set,
+                writer_ct,
+                [
+                    (
+                        ttnn.CoreCoord(*c),
+                        [
+                            out.buffer_address(),
+                            partial.buffer_address(),
+                            b * OUT_BANK_TILES + i * per,
+                            count_addr,
+                            count_calls,
+                            len(work),
+                            (partial if packed is None else packed).buffer_address(),
+                        ],
+                    )
+                    for c, b, i in workers
+                ],
+            ),
+        ]
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
-        for index, dtype, pages in cb_table(rows, vbt)
+        for index, dtype, pages in cb_table(rows, vbt, share_qk)
     ]
     cbs.append(
         ttnn.CBDescriptor(
@@ -216,38 +426,63 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
             ],
         )
     )
+    if deferred:
+        cbs.append(fp.cb_descriptor(CB_SCRATCH, BF16, 512, 1, cores))
     reader = fp.reader_kernel(
-        READER, cores, reader_cta, [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work], defines=defines
+        READER,
+        cores,
+        reader_cta,
+        [(w.core, [*reader_addrs, w.count, *reader_args(w), *reader_tail]) for w in work],
+        defines=defines + ([("SCAN_DEFERRED", "1")] if deferred else []),
     )
     writer = fp.writer_kernel(
-        WRITER, cores, writer_cta, [(w.core, [*writer_addrs, w.count, *writer_args(w)]) for w in work], defines=defines
+        WRITER,
+        cores,
+        writer_cta,
+        [(w.core, [*writer_addrs, w.count, *writer_args(w)]) for w in work],
+        defines=writer_defines,
     )
     compute = fp.compute_kernel(
         COMPUTE,
         cores,
-        [rows, vbt],
-        [(w.core, [w.count]) for w in work],
+        [rows, vbt, int(share_qk)],
+        [(w.core, [w.count, *compute_args(w)]) for w in work],
         defines=defines,
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
     )
     io = [projected, history, *taps, constants, norm, recurrent, prefix, out]
+    # the gated tile head-sharded on dim 3 as the wrap stamps it, the prefix states on the heads (dim 1) as the
+    # recurrent state is
+    outputs = [(out, 3), (prefix, 1)]
+    if deferred:
+        io = [accepted, *io, cand]
+        outputs.append((cand, 3))
+    if out_weight is not None:
+        io = [out_weight, *io, partial] + ([] if packed is None else [packed])
+        outputs.append((partial, None))  # a local partial sum of the replicated hidden row
     meta = fp.program_meta(
         NAME,
         "verify_rows",
-        # the gated tile head-sharded on dim 3 as the wrap stamps it, the prefix states on the heads (dim 1) as the
-        # recurrent state is
-        outputs=((out, 3), (prefix, 1)),
+        outputs=tuple(outputs),
     )
-    descriptor = fp.program_descriptor([reader, writer, compute], cbs, semaphores=[fp.semaphore_descriptor(0, cores)])
+    # semaphore 0: the o-rows exchange, 1: the q/k exchange
+    descriptor = fp.program_descriptor(
+        [reader, writer, compute, *out_kernels],
+        cbs + out_cbs,
+        semaphores=[fp.semaphore_descriptor(0, cores), fp.semaphore_descriptor(1, cores)],
+    )
     fp.run_program(io, descriptor, meta=meta)
     return out
 
 
-def run_pick(accepted, prefix, recurrent):
+def run_pick(accepted, prefix, recurrent, history=None, qkv=None, *, cand=None, reverse: bool = False):
     """The commit under the fold: ``recurrent[...] = prefix[accepted]`` for the pass's fp32 ``[1,1,1,1]`` device accept
-    count (``0 <= accepted < rows``; the kernel clamps), one data-movement program on 48 cores."""
+    count (``0 <= accepted < rows``; the kernel clamps), one data-movement program on 48 cores. With ``history`` and
+    ``qkv`` ([1,1,32,2560] bf16 tiles) it also advances the FIR history in place by ``accepted + 1`` rows, as the
+    chain's window concat and 0/1 selection matmul do. With ``cand`` (the commit-free form's candidate histories) the
+    history is slot ``accepted``'s candidate; ``reverse`` copies the other way (state and history into the slot)."""
 
     rows = int(prefix.shape[0])
     if tuple(accepted.shape) != (1, 1, 1, 1) or accepted.dtype != FP32:
@@ -272,15 +507,57 @@ def run_pick(accepted, prefix, recurrent):
         fp.cb_descriptor(0, FP32, fp.TILE_BYTES[FP32], 1, cores),
         fp.cb_descriptor(1, FP32, fp.TILE_BYTES[FP32], HT, cores),
     ]
+    tail = {w.core: [] for w in work}
+    defines = []
+    io = [accepted, prefix]
+    outputs = [(recurrent, 1)]  # the state slot written in place: head-sharded on dim 1, as allocated
+    if cand is not None:
+        if history is None or tuple(cand.shape) != (rows, 1, TILE, QKV_WIDTH) or cand.dtype != BF16:
+            raise ValueError(f"{NAME} pick from candidates needs the history and [{rows}, 1, {TILE}, {QKV_WIDTH}] bf16")
+        cta += [*fp.accessor_args(history), *fp.accessor_args(cand)]
+        defines.append(("PICK_CAND", "1"))
+        cbs.append(fp.cb_descriptor(2, BF16, fp.TILE_BYTES[BF16], 1, cores))
+        tiles = {w.core: [] for w in work}
+        for tile in range(QKV_WIDTH // TILE):
+            tiles[work[tile % len(work)].core].append(tile)
+        for w in work:
+            tail[w.core] = [history.buffer_address(), cand.buffer_address(), len(tiles[w.core]), *tiles[w.core]]
+    if reverse:
+        defines.append(("PICK_REVERSE", "1"))
+    if history is not None and cand is None:
+        for tensor in (history, qkv):
+            if tuple(tensor.shape) != (1, 1, TILE, QKV_WIDTH) or tensor.dtype != BF16 or tensor.is_sharded():
+                raise ValueError(f"{NAME} pick history / qkv must be [1, 1, {TILE}, {QKV_WIDTH}] bf16 interleaved")
+        if rows > 8:
+            raise ValueError(f"{NAME} pick advances the history for at most 8 rows, got {rows}")
+        cta += [*fp.accessor_args(history), *fp.accessor_args(qkv)]
+        defines.append(("PICK_HISTORY", "1"))
+        cbs.append(fp.cb_descriptor(2, BF16, fp.TILE_BYTES[BF16], 2, cores))
+        tiles = {w.core: [] for w in work}
+        for tile in range(QKV_WIDTH // TILE):
+            tiles[work[tile % len(work)].core].append(tile)
+        for w in work:
+            tail[w.core] = [history.buffer_address(), qkv.buffer_address(), len(tiles[w.core]), *tiles[w.core]]
+        io.append(qkv)
+        outputs.append((history, 3))
     kernel = fp.reader_kernel(
-        PICK, cores, cta, [(w.core, [*addrs, w.count, *pairs(w)]) for w in work], defines=dims_defines()
+        PICK,
+        cores,
+        cta,
+        [(w.core, [*addrs, w.count, *pairs(w), *tail[w.core]]) for w in work],
+        defines=dims_defines() + defines,
     )
+    if cand is not None:
+        outputs = [(prefix, 1), (cand, 3)] if reverse else [(recurrent, 1), (history, 3)]
+        io = [accepted, recurrent, history, prefix, cand] if reverse else [accepted, prefix, cand, history, recurrent]
+    else:
+        io += [history, recurrent] if history is not None else [recurrent]
     meta = fp.program_meta(
         NAME,
         "commit_pick",
-        outputs=((recurrent, 1),),  # the state slot written in place: head-sharded on dim 1, as allocated
+        outputs=tuple(outputs),
     )
-    fp.run_program([accepted, prefix, recurrent], fp.program_descriptor([kernel], cbs), meta=meta)
+    fp.run_program(io, fp.program_descriptor([kernel], cbs), meta=meta)
     return recurrent
 
 
@@ -383,8 +660,14 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
     compute = fp.compute_kernel(
         COMPUTE,
         cores,
-        [rows, vbt],
-        [(w.core, [w.count]) for w in work],
+        [rows, vbt, 0],
+        [
+            (
+                w.core,
+                [w.count, *[v for head, lane in items[w.start : w.start + w.count] for v in (0, 8, head, lane * rows)]],
+            )
+            for w in work
+        ],
         defines=defines,
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
@@ -458,10 +741,12 @@ class Buffers:
 
     ``constants`` are gdn_step's dt_bias / neg_exp_A tiles from the layer's own cache, not owned here."""
 
-    __slots__ = ("prefix", "constants", "gated_memory_config")
+    __slots__ = ("prefix", "constants", "gated_memory_config", "cand", "accepted")
 
-    def __init__(self, *, prefix, constants, gated_memory_config):
+    def __init__(self, *, prefix, constants, gated_memory_config, cand=None):
         self.prefix, self.constants, self.gated_memory_config = prefix, constants, gated_memory_config
+        self.cand = cand  # the commit-free form's candidate histories, else None
+        self.accepted = None  # the commit-free form's accept count (the verify's device scalar), set by seed
 
     @property
     def rows(self) -> int:
@@ -469,6 +754,8 @@ class Buffers:
 
     def deallocate(self) -> None:
         _release(self.prefix)
+        if self.cand is not None:
+            _release(self.cand)
 
 
 def qualifies(rows_state) -> bool:
@@ -493,10 +780,23 @@ def attach(gdn, rows_state, environ=None) -> Buffers | None:
     if not enabled(NAME, environ) or not qualifies(rows_state):
         return None
     mesh = gdn.mesh_device
+    from .. import gdn_rows_solve
+
+    if commit_free_on(environ) and gdn_rows_solve.serves(mesh, rows_state.constants.rows):
+        rows_state.scan_buffers = gdn_rows_solve.Buffers(gdn, rows_state, gdn_step._constants(gdn))
+        return rows_state.scan_buffers
     prefix = fp.allocate((rows_state.constants.rows, HEADS, HEAD_DIM, HEAD_DIM), FP32, ttnn.TILE_LAYOUT, mesh)
     fp.stamp_topology(prefix, rows_state.v, shard_dim=1)
+    cand = None
+    if commit_free_on(environ):
+        rows = rows_state.constants.rows
+        cand = ttnn.zeros((rows, 1, TILE, QKV_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        fp.stamp_topology(cand, rows_state.history, shard_dim=3)
     buffers = Buffers(
-        prefix=prefix, constants=gdn_step._constants(gdn), gated_memory_config=gdn.out_proj_act_memory_config
+        prefix=prefix,
+        constants=gdn_step._constants(gdn),
+        gated_memory_config=gdn.out_proj_act_memory_config,
+        cand=cand,
     )
     rows_state.scan_buffers = buffers
     return buffers
@@ -506,6 +806,12 @@ def buffers_of(rows_state) -> Buffers | None:
     """The fold's buffers of a rows state, or None when it runs the wrap or the chain."""
 
     return getattr(rows_state, "scan_buffers", None)
+
+
+def solves(buffers) -> bool:
+    """Whether the rows state's buffers are ``gdn_rows_solve``'s (the commit-free life cycle on its own record)."""
+
+    return getattr(buffers, "solve", False)
 
 
 class LaneBuffers:
@@ -605,10 +911,53 @@ def rows_body_scan(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
 
     if lane_buffers_of(rows_state) is not None:
         return rows_body_scan_lanes(gdn, full_hidden, rows_state, state)
-    buffers = buffers_of(rows_state)
     projected = gdn._project_rows_linear(full_hidden, rows_state)
     gdn._land_rows_qkv(projected, rows_state)
+    return scan_and_project(gdn, projected, full_hidden, rows_state, state, full_tile=full_tile)
+
+
+def scan_and_project(
+    gdn,
+    projected,
+    full_hidden,
+    rows_state,
+    state,
+    *,
+    full_tile: bool = False,
+    release_reference: bool = True,
+    defer: bool = False,
+):
+    """The scan program on the landed projection (released here), then the out-projection; ``full_hidden`` is the
+    collectives' replicated reference, released when ``release_reference``. ``defer``: the output is None, the local
+    partial's valid rows are left in ``row_ccl.packed_partial`` for the next program's reduce-scatter."""
+
+    buffers = buffers_of(rows_state)
+    if solves(buffers):
+        from .. import gdn_rows_solve, row_ccl
+
+        packed = row_ccl.packed_partial(gdn.mesh_device)
+        gdn_rows_solve.run(projected, buffers, gdn.weights.out, packed)
+        _release(projected)
+        if defer:
+            return None, None
+        partial = fp.allocate(
+            (1, 1, TILE, OUT_TILES * TILE), BF16, ttnn.TILE_LAYOUT, gdn.mesh_device, ttnn.L1_MEMORY_CONFIG
+        )
+        output = gdn._reduce_scatter_tile(partial, full_hidden, valid_rows=buffers.rows, packed=packed)
+        if release_reference:
+            _release(full_hidden)
+        return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), None
     gated = fp.allocate((1, 1, TILE, VALUE_WIDTH), BF16, ttnn.TILE_LAYOUT, gdn.mesh_device, buffers.gated_memory_config)
+    fold_out = out_proj_on() and _out_proj_admits(gdn)
+    partial = (
+        fp.allocate((1, 1, TILE, OUT_TILES * TILE), BF16, ttnn.TILE_LAYOUT, gdn.mesh_device, ttnn.L1_MEMORY_CONFIG)
+        if fold_out
+        else None
+    )
+    valid_rows = rows_state.constants.rows if rows_state.output_rows_only else None
+    packed = _packed_partial(gdn, valid_rows) if fold_out else None
+    if getattr(buffers, "cand", None) is not None and buffers.accepted is None:
+        raise RuntimeError(f"the {NAME} commit-free form reads slot `accepted`: seed the rows state first")
     run(
         projected,
         rows_state.history,
@@ -618,12 +967,61 @@ def rows_body_scan(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
         state.recurrent,
         buffers.prefix,
         gated,
+        out_weight=gdn.weights.out if fold_out else None,
+        partial=partial,
+        packed=packed,
+        accepted=getattr(buffers, "accepted", None),
+        cand=getattr(buffers, "cand", None),
     )
     _release(projected)
     # the gated tile and the prefix states carry their placements from the launch (the program meta's outputs)
-    output = gdn._out_proj_tile(gated, full_hidden)  # consumes the gated tile
-    _release(full_hidden)
+    if defer:
+        if packed is None:
+            raise RuntimeError(f"{NAME}: the out-projection does not write the packed partial of this rows state")
+        _release(gated, partial)
+        return None, None
+    if fold_out:
+        _release(gated)
+        # consumes the partial
+        output = gdn._reduce_scatter_tile(partial, full_hidden, valid_rows=valid_rows, packed=packed)
+    else:
+        output = gdn._out_proj_tile(gated, full_hidden, valid_rows=valid_rows)  # consumes the gated tile
+    if release_reference:
+        _release(full_hidden)
     return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), None
+
+
+def _packed_partial(gdn, valid_rows):
+    """row_ccl's packed partial when the out-projection workers write it: the rows form, the row reduce-scatter on
+    ``valid_rows`` (2 .. row_ccl.ROWS_MAX: whole 64 B DRAM runs), packed inputs on; else None."""
+
+    from .. import row_ccl
+
+    if (
+        valid_rows is None
+        or not 2 <= valid_rows <= row_ccl.ROWS_MAX
+        or not out_rows(valid_rows)
+        or not row_ccl.packed_input()
+        or os.environ.get(OUT_PACKED_ENV, "1") == "0"
+    ):
+        return None
+    return row_ccl.packed_partial(gdn.mesh_device)
+
+
+def _out_proj_admits(gdn) -> bool:
+    """The out-projection workers' weight contract: the 2-reader DRAM-sharded BF8 [1536, 2560] on 8 banks."""
+
+    weights = gdn.weights
+    mesh = gdn.mesh_device
+    try:
+        return (
+            weights.projection_dtype == ttnn.bfloat8_b
+            and weights.decode_dram_workers_per_bank == 2
+            and int(mesh.dram_grid_size().x) == 8
+            and callable(getattr(weights.out, "buffer_address", None))
+        )
+    except (AttributeError, TypeError):
+        return False
 
 
 def rows_body_fallback(gdn, full_hidden, rows_state, state, *, full_tile: bool = False):
@@ -657,21 +1055,66 @@ def admits(gdn, full_hidden, rows_state, state, *, full_tile: bool = False) -> b
         return False
 
 
-def commit(gdn, rows_state, buffers, state, selectors) -> None:
-    """The commit under the fold: prefix slot ``accepted`` into ``state.recurrent`` by the pick program.  The accept
-    count is the pass's device scalar the selectors were built from."""
+def pick_history_on(environ=os.environ) -> bool:
+    """The pick advances the FIR history too (QWEN38_GDN_PICK_HISTORY, default 1 at TP=4); 0: the window concat and the
+    selection matmul after it."""
+
+    return environ.get("QWEN38_GDN_PICK_HISTORY", "1" if TP_SIZE == 4 else "0") != "0"
+
+
+def commit(gdn, rows_state, buffers, state, selectors, *, history: bool = False) -> None:
+    """The commit under the fold: prefix slot ``accepted`` into ``state.recurrent`` by the pick program, and with
+    ``history`` the FIR history advance in the same program.  The accept count is the pass's device scalar the
+    selectors were built from."""
 
     accepted = getattr(selectors, "accepted", None)
     if accepted is None:
         raise RuntimeError(
             f"the {NAME} commit needs the pass's accept count on its selectors (build_rows_selectors sets it)"
         )
-    run_pick(accepted, buffers.prefix, state.recurrent)
+    if getattr(buffers, "cand", None) is not None:
+        # the commit-free form: the next scan reads slot `accepted` itself
+        if buffers.accepted is not None and buffers.accepted.buffer_address() != accepted.buffer_address():
+            raise RuntimeError(f"the {NAME} commit-free form reads one accept count, got a second one")
+        buffers.accepted = accepted
+        return
+    if history:
+        run_pick(accepted, buffers.prefix, state.recurrent, rows_state.history, rows_state.qkv)
+    else:
+        run_pick(accepted, buffers.prefix, state.recurrent)
+
+
+def seed(rows_state, buffers, state, accepted) -> None:
+    """The commit-free form's start: the committed state and history into slot ``accepted`` (the device scalar the
+    passes then rewrite), which the next scan reads."""
+
+    if solves(buffers):
+        from .. import gdn_rows_solve
+
+        gdn_rows_solve.seed(rows_state, buffers, state, accepted)
+        return
+    buffers.accepted = accepted
+    run_pick(accepted, buffers.prefix, state.recurrent, rows_state.history, cand=buffers.cand, reverse=True)
+
+
+def materialize(rows_state, buffers, state) -> None:
+    """The commit-free form's end: slot ``accepted`` into ``state.recurrent`` and the history (the pick)."""
+
+    if solves(buffers):
+        from .. import gdn_rows_solve
+
+        gdn_rows_solve.materialize(rows_state, buffers, state)
+        return
+    if buffers.accepted is None:
+        raise RuntimeError(f"the {NAME} commit-free form was never seeded")
+    run_pick(buffers.accepted, buffers.prefix, state.recurrent, rows_state.history, cand=buffers.cand)
 
 
 def commit_all_rows(buffers, state) -> None:
     """Every row committed (``commit_rows_full`` under the fold): prefix slot ``rows - 1`` into ``state.recurrent``."""
 
+    if getattr(buffers, "cand", None) is not None:
+        raise NotImplementedError(f"the {NAME} commit-free form commits through the accept count only")
     rows = buffers.rows
     landed = ttnn.slice(
         buffers.prefix, (rows - 1, 0, 0, 0), (rows, HEADS, HEAD_DIM, HEAD_DIM), output_tensor=state.recurrent

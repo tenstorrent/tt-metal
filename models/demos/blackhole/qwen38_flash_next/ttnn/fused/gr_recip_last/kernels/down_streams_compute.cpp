@@ -11,7 +11,10 @@
 // CBs (compile-time): 3 in0 u row (bf16, k_tiles), 4 in1 weight column (bf16, k_tiles, pushed block_tiles at a time),
 // 5 interm (fp32, branches), 6 recip (fp32, branches), 7 products (fp32, branches), 8 zero (fp32, 1), 9 out (fp32, 1).
 // Compile-time args: 0 k_tiles, 1 block_tiles (weight tiles per push, divides k_tiles), 2 branch_k_tiles (K tiles per
-// branch), 3-9 the CBs, 10 branches.
+// branch), 3-9 the CBs, 10 branches, 11 raw (1: stop after step 1; the per-branch partials P_b stay in the interm CB
+// for the writer, which ships them unscaled: ttnn/fused/gr_head applies the rsqrt after the cross-chip gather, and
+// gr_recip_last's branch split sends them to its combine cores; 2: no step 1, the interm CB's P_b are other cores'
+// step 1, landed by the reader: steps 2 and 3 only).
 
 #include <cstdint>
 
@@ -25,6 +28,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "down_phase.h"
 
 void kernel_main() {
     constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
@@ -38,40 +42,27 @@ void kernel_main() {
     constexpr uint32_t c_zero = get_compile_time_arg_val(8);
     constexpr uint32_t c_out = get_compile_time_arg_val(9);
     constexpr uint32_t branches = get_compile_time_arg_val(10);
+    constexpr uint32_t raw = get_compile_time_arg_val(11);
     static_assert(
         k_tiles % block_tiles == 0 && k_tiles == branches * branch_k_tiles && branches <= 8,
         "K tiles split into one stream of branch_k_tiles per branch, pushed block_tiles at a time");
 
-    compute_kernel_hw_startup<SrcOrder::Reverse>(c_in0, c_in1, c_interm);
-    matmul_block_init(c_in0, c_in1, 0, 1, 1, 1);
-    DataflowBuffer in0(c_in0);
-    DataflowBuffer in1(c_in1);
+    if constexpr (raw == 2) {
+        compute_kernel_hw_startup(c_interm, c_recip, c_prod);
+    } else {
+        compute_kernel_hw_startup<SrcOrder::Reverse>(c_in0, c_in1, c_interm);
+    }
     DataflowBuffer interm(c_interm);
     DataflowBuffer recip(c_recip);
     DataflowBuffer prod(c_prod);
     DataflowBuffer zero(c_zero);
     DataflowBuffer out(c_out);
 
-    {
-        in0.wait_front(k_tiles);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < k_tiles; k += block_tiles) {
-            in1.wait_front(block_tiles);
-            for (uint32_t kk = 0; kk < block_tiles; ++kk) {
-                matmul_block(c_in0, c_in1, k + kk, kk, (k + kk) / branch_k_tiles, 0, 1, 1, 1);
-            }
-            in1.pop_front(block_tiles);
-        }
-        tile_regs_commit();
-        interm.reserve_back(branches);
-        tile_regs_wait();
-        pack_reconfig_data_format(c_interm);
-        for (uint32_t b = 0; b < branches; ++b) {
-            pack_tile(b, c_interm);
-        }
-        tile_regs_release();
-        interm.push_back(branches);
-        in0.pop_front(k_tiles);
+    if constexpr (raw != 2) {
+        gr_down_phase<k_tiles, block_tiles, branch_k_tiles, c_in0, c_in1, c_interm, branches>();
+    }
+    if constexpr (raw == 1) {
+        return;
     }
     {
         recip.wait_front(branches);

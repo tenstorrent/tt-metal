@@ -37,6 +37,18 @@ constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(sparse_sdpa::compute_c
 
 namespace ckl = compute_kernel_lib;
 
+// Measurement only: SPARSE_SDPA_PHASE_ZONES adds per-chunk profiler zones; SPARSE_SDPA_ABLATE skips phases (bit 0
+// K tilize, 1 Q@K^T, 2 probs@V, 3 SALAD combine; not for scaled KV): timing, not results.
+#ifdef SPARSE_SDPA_PHASE_ZONES
+#define SDPA_PHASE_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define SDPA_PHASE_ZONE(name)
+#endif
+#ifndef SPARSE_SDPA_ABLATE
+#define SPARSE_SDPA_ABLATE 0
+#endif
+constexpr uint32_t sdpa_ablate = SPARSE_SDPA_ABLATE;
+
 // In place: score tiles [col, col + cols) of rows [row, row + rows) += row-broadcast of the persistent mask tile.
 // The caller holds scores_cb (hold_wr_ptr) and has every operand's format on BF16 already.
 // Only a token's last chunk is masked: cold (see normalize_rows_untilize).
@@ -212,10 +224,17 @@ __attribute__((flatten)) void blocked_matmul_and_pack_at(
 
 // Accumulate Q times one transposed K field. Consecutive keys are field_width
 // tiles apart in K, while successive rows of Q always use its full row stride.
+// The field's first `skip` columns are left out (zero in Q).
 // q and k are template arguments for the same reason as in blocked_matmul_and_pack_at.
 template <MathFidelity fidelity, uint32_t q, uint32_t k, uint32_t keys, uint32_t rows, uint32_t cols>
 void qk_field(
-    uint32_t scores, uint32_t q_stride, uint32_t q_col, uint32_t field_width, uint32_t row_base, uint32_t group_rows) {
+    uint32_t scores,
+    uint32_t q_stride,
+    uint32_t q_col,
+    uint32_t field_width,
+    uint32_t row_base,
+    uint32_t group_rows,
+    uint32_t skip = 0) {
     mm_no_mop_init_short_fidelity<fidelity>(q, k, true, cols, rows, q_stride);
     if constexpr (cols > 1) {
         matmul_set_in1_column_stride(k, field_width);
@@ -223,7 +242,15 @@ void qk_field(
     for (uint32_t row = row_base; row < row_base + group_rows; row += rows) {
         for (uint32_t key = 0; key < keys; key += cols) {
             blocked_matmul_and_pack_at<fidelity, true, q, k, 1, keys>(
-                scores, row * q_stride + q_col, key * field_width, row, key, cols, rows, field_width, q_stride);
+                scores,
+                row * q_stride + q_col + skip,
+                key * field_width + skip,
+                row,
+                key,
+                cols,
+                rows,
+                field_width - skip,
+                q_stride);
         }
     }
     if constexpr (cols > 1) {
@@ -480,6 +507,11 @@ void kernel_main() {
     constexpr uint32_t qsb =
         get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QUERY_SUBBLOCK);  // query tile-rows per DST group
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::PACKED_ROW_BYTES);
+    constexpr bool k_helpers = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::K_HELPERS) != 0;
+    // q's leading zero tiles along the head dim: QK^T starts after them (their products are exact zeros)
+    constexpr uint32_t qk_skip_tiles = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QK_SKIP_TILES);
+    // This core's output columns: V tiles [v_offset, v_offset + vDHt_out).
+    constexpr uint32_t vDHt_out = vDHt / get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::V_SPLIT);
     constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;  // total query tile-rows (32 heads each)
     constexpr uint32_t q_groups = Sqt / qsb;                  // DST-bound work runs in this many query-row passes
     static_assert(!split_k || qsb == Sqt, "split-K merges all query rows in one DST group");
@@ -497,7 +529,7 @@ void kernel_main() {
     constexpr uint32_t key_cols_per_group = column_batch_width(Skt, std::min(dst_size / qsb, max_pack_width));
     // For three query rows in half-DEST, batching one row of V columns uses all four slots.
     constexpr uint32_t pv_rows = dst_size % qsb == 0 ? qsb : 1;
-    constexpr uint32_t pv_cols = column_batch_width(vDHt, std::min(dst_size / pv_rows, max_pack_width));
+    constexpr uint32_t pv_cols = column_batch_width(vDHt_out, std::min(dst_size / pv_rows, max_pack_width));
 
     // CB wrappers for the fixed (non-ping-pong) buffers' lifecycle verbs.
     CircularBuffer q_in_cb(cb_q_in), k_in_cb(cb_k_in), qk_cb(cb_qk_im), scale_cb(cb_scale), ctrl_cb(cb_ctrl);
@@ -513,6 +545,28 @@ void kernel_main() {
     hw_startup<cb_q_rm, cb_q_in>();
 
     scale_cb.wait_front(1);  // persistent reduce scaler; the streaming reduce assumes it is ready
+
+    bool fed = false;
+    uint32_t v_offset = 0;
+    if constexpr (k_helpers) {
+        const uint32_t role = get_arg_val<uint32_t>(sparse_sdpa::k_helper::compute_arg::ROLE);
+        fed = role == sparse_sdpa::k_helper::FED;
+        v_offset = get_arg_val<uint32_t>(sparse_sdpa::k_helper::compute_arg::V_OFFSET);
+        if (role == sparse_sdpa::k_helper::HELPER) {
+            // Tilize the partners' K chunks; the writer forwards them.
+            for (uint32_t tok = 0; tok < tok_count; ++tok) {
+                ctrl_cb.wait_front(1);
+                const uint32_t chunks = ckernel::read_tile_value(
+                    cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::ACTIVE_CHUNKS);
+                ctrl_cb.pop_front(1);
+                for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+                    compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
+                        /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
+                }
+            }
+            return;
+        }
+    }
 
     for (uint32_t seg = 0; seg < n_segs; ++seg) {
         // Per-segment control from the reader: num_active_chunks (all-sentinel chunks are skipped; 0 for an empty
@@ -631,7 +685,15 @@ void kernel_main() {
                     sdpa_cb_pop_front_out_of_line(cb_k_rm, dq_slab_group * tt::constants::TILE_HEIGHT);
                 }
                 sdpa_cb_push_back_out_of_line(cb_k_in, Skt * k_in_row_tiles);
+            } else if (fed) {
+                // the reader pushed this chunk's tiles from a helper core
+            } else if constexpr (sdpa_ablate & 1) {
+                k_rm_cb.wait_front(Skt * tt::constants::TILE_HEIGHT);
+                k_rm_cb.pop_front(Skt * tt::constants::TILE_HEIGHT);
+                k_in_cb.reserve_back(Skt * DHt);
+                k_in_cb.push_back(Skt * DHt);
             } else {
+                SDPA_PHASE_ZONE("sdpa-tilize");
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
                     /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
@@ -643,7 +705,12 @@ void kernel_main() {
             // K tilize also leaves the packer on its last output: cb_k_in (bfp8 for fp8 K), or the BF16 RoPE tiles for
             // scaled KV. Restore bf16 once per chunk for the downstream packs (cb_qk_im/max/sum/out share its
             // geometry); configure_pack_width in the qg loop refreshes only the MOP.
-            pack_reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im);
+            // Without a K tilize here the packer's last output varies.
+            if (fed || (sdpa_ablate & 1)) {
+                pack_reconfig_data_format(cb_qk_im);
+            } else {
+                pack_reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im);
+            }
 
             const bool is_first = (chunk == 0);
             const bool is_last = (chunk == num_active_chunks - 1);
@@ -653,7 +720,7 @@ void kernel_main() {
             // pack at absolute row offsets; reduce/corr reserve+push per band).
             qk_cb.reserve_back(Sqt * KT_stride);
             sum_cur.reserve_back(Sqt);
-            out_cur.reserve_back(Sqt * vDHt);
+            out_cur.reserve_back(Sqt * vDHt_out);
             k_in_cb.wait_front(Skt * k_in_row_tiles);  // shared by every query group (QK + PV)
             if constexpr (scaled_kv) {
                 rope_tile_cb.wait_front(Skt * rope_DHt);
@@ -680,6 +747,7 @@ void kernel_main() {
 
                 // ===== Phase 1: Q@Kᵀ -> cb_qk_im band, mask, running row-max =====
                 {
+                    SDPA_PHASE_ZONE("sdpa-qk");
                     // QK reads K into srcA and Q into srcB. The first group follows reconfig_full_operand above; a
                     // later group follows the previous group's BF16 intermediates.
                     if constexpr (q_groups > 1) {
@@ -709,15 +777,17 @@ void kernel_main() {
                         qk_field<rope_fidelity, cb_q_in, cb_k_rope_tile, Skt, qk_rows, qk_cols>(
                             cb_qk_im, DHt, vDHt, rope_DHt, row_base, qsb);
                         pack_reconfig_l1_acc(0);
-                    } else {
+                    } else if constexpr (!(sdpa_ablate & 2)) {
                         configure_row_pack_width(cb_qk_im, 1);
-                        qk_field<k_fidelity, cb_q_in, cb_k_in, Skt, qsb, 1>(cb_qk_im, DHt, 0, DHt, row_base, qsb);
+                        qk_field<k_fidelity, cb_q_in, cb_k_in, Skt, qsb, 1>(
+                            cb_qk_im, DHt, 0, DHt, row_base, qsb, qk_skip_tiles);
                     }
                     // Publish the band to UNPACK while holding wr_ptr (for the in-place mask/sub_exp).
                     cb_push_back_hold_wr_ptr(cb_qk_im, qsb * KT_stride);
                 }
 
                 {
+                    SDPA_PHASE_ZONE("sdpa-softmax");
                     // QK left srcA on K (its RoPE tiles for scaled KV), srcB on Q. The mask/reduce/sub_exp read
                     // cb_qk_im (srcA) + bf16 scalers (srcB); restore both to bf16.
                     reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
@@ -766,7 +836,8 @@ void kernel_main() {
                 }
 
                 // ===== Phase 2: probs@V -> out_cur band =====
-                {
+                if constexpr (!(sdpa_ablate & 4)) {
+                    SDPA_PHASE_ZONE("sdpa-pv");
                     qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.
@@ -775,17 +846,17 @@ void kernel_main() {
                         cb_qk_im, cb_k_in, /*transpose=*/false, pv_cols, pv_rows, Skt);
                     configure_row_pack_width(out_cur.get_cb_id(), pv_cols);
                     for (uint32_t row = 0; row < qsb; row += pv_rows) {
-                        for (uint32_t vd = 0; vd < vDHt; vd += pv_cols) {
+                        for (uint32_t vd = 0; vd < vDHt_out; vd += pv_cols) {
                             blocked_matmul_and_pack_at<
                                 k_fidelity,
                                 false,
                                 cb_qk_im,
                                 cb_k_in,
                                 /*in1_stride=*/k_in_row_tiles,
-                                /*out_num_cols=*/vDHt>(
+                                /*out_num_cols=*/vDHt_out>(
                                 out_cur.get_cb_id(),
                                 /*in0_index_start=*/(row_base + row) * Skt,
-                                /*in1_index_start=*/vd,
+                                /*in1_index_start=*/v_offset + vd,
                                 /*output_row=*/row_base + row,
                                 /*out_col_offset=*/vd,
                                 /*subblock_w=*/pv_cols,
@@ -801,10 +872,15 @@ void kernel_main() {
                 }
 
                 // ===== SALAD flash combine (skip on the first chunk) =====
-                if (!is_first) {
+                if (!is_first && (sdpa_ablate & 8)) {
+                    sum_prev.wait_front(Sqt);
+                    out_prev.wait_front(qsb * vDHt_out);
+                    sdpa_cb_pop_front_out_of_line(out_prev.get_cb_id(), qsb * vDHt_out);
+                } else if (!is_first) {
+                    SDPA_PHASE_ZONE("sdpa-salad");
                     // cur += prev * exp((prev_max - cur_max) * scale). out_prev is consumed front-first per group
                     // (popped below); sum_prev is indexed cumulatively by qg.
-                    rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
+                    rescale_term<qsb, vDHt_out, max_pack_width, scale_fp32>(
                         max_prev.get_cb_id(),
                         max_cur.get_cb_id(),
                         cb_corr,
@@ -815,7 +891,7 @@ void kernel_main() {
                         qg,
                         /*accumulate=*/true);
                     // This band consumed the previous output.
-                    sdpa_cb_pop_front_out_of_line(out_prev.get_cb_id(), qsb * vDHt);
+                    sdpa_cb_pop_front_out_of_line(out_prev.get_cb_id(), qsb * vDHt_out);
                 }
             }  // query groups
 
@@ -831,7 +907,7 @@ void kernel_main() {
 
             // Publish cur.sum / cur.out (running state for the next chunk, or the final result).
             sdpa_cb_push_back_out_of_line(sum_cur.get_cb_id(), Sqt);
-            sdpa_cb_push_back_out_of_line(out_cur.get_cb_id(), Sqt * vDHt);
+            sdpa_cb_push_back_out_of_line(out_cur.get_cb_id(), Sqt * vDHt_out);
 
             if (is_last && split_head) {
                 // split-K HEAD: the writer sends the unnormalized state from these buffers to core i-1 (which merges
@@ -841,7 +917,7 @@ void kernel_main() {
                 sdpa_cb_push_back_out_of_line(cb_head_ready, 1);
                 head_ack.wait_front(1);
                 sdpa_cb_pop_front_out_of_line(cb_head_ack, 1);
-                sdpa_cb_pop_front_out_of_line(out_cur.get_cb_id(), Sqt * vDHt);
+                sdpa_cb_pop_front_out_of_line(out_cur.get_cb_id(), Sqt * vDHt_out);
                 sdpa_cb_pop_front_out_of_line(sum_cur.get_cb_id(), Sqt);
                 sdpa_cb_pop_front_out_of_line(max_cur.get_cb_id(), Sqt);
             } else if (is_last) {
@@ -852,7 +928,7 @@ void kernel_main() {
                 if (split_tail && merge_split_tail<
                                       Sqt,
                                       qsb,
-                                      vDHt,
+                                      vDHt_out,
                                       max_pack_width,
                                       scale_fp32,
                                       cb_merge_ctrl,
@@ -867,7 +943,7 @@ void kernel_main() {
                 if constexpr (use_attention_sink) {
                     normalize_row_streaming<
                         /*profiling_enabled=*/false,
-                        vDHt,
+                        vDHt_out,
                         dst_size,
                         cb_col_identity,
                         cb_recip_scratch,
@@ -878,7 +954,7 @@ void kernel_main() {
                         sink_per_row>(fin_sum, fin_out, Sqt, max_cur.get_cb_id());
                 } else {
                     // Normalized rows go straight from DEST to row-major cb_out_rm (no cb_out_im untilize pass).
-                    normalize_rows_untilize<vDHt, dst_size, cb_col_identity, cb_recip_scratch, cb_out_rm>(
+                    normalize_rows_untilize<vDHt_out, dst_size, cb_col_identity, cb_recip_scratch, cb_out_rm>(
                         fin_sum, fin_out, Sqt);
                 }
                 sdpa_cb_pop_front_out_of_line(max_cur.get_cb_id(), Sqt);  // running max no longer needed
@@ -902,7 +978,7 @@ void kernel_main() {
         // Only the attention-sink normalization produces tiled output.
         if constexpr (use_attention_sink) {
             if (!split_head) {
-                compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);
+                compute_kernel_lib::untilize<vDHt_out, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);
             }
         }
     }

@@ -320,13 +320,24 @@ void py_module_types(nb::module_& mod) {
             [](tt::tt_metal::distributed::D2HSocket& self) { return self.has_data(); },
             "Whether the host-side FIFO holds at least one unread page.")
         .def(
-            nb::init<
-                const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
-                const tt::tt_metal::distributed::MeshCoreCoord&,
-                uint32_t>(),
+            "__init__",
+            [](tt::tt_metal::distributed::D2HSocket* self,
+               const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
+               const tt::tt_metal::distributed::MeshCoreCoord& sender_core,
+               uint32_t fifo_size,
+               bool in_process) {
+                using ProcessScope = tt::tt_metal::distributed::D2HSocket::ProcessScope;
+                new (self) tt::tt_metal::distributed::D2HSocket(
+                    mesh_device,
+                    sender_core,
+                    fifo_size,
+                    in_process ? ProcessScope::InProcess : ProcessScope::CrossProcess);
+            },
             nb::arg("mesh_device"),
             nb::arg("sender_core"),
             nb::arg("fifo_size"),
+            nb::kw_only(),
+            nb::arg("in_process") = false,
             R"doc(
                 Construct a D2HSocket for streaming data from a device core to host.
 
@@ -334,6 +345,8 @@ void py_module_types(nb::module_& mod) {
                     mesh_device (MeshDevice): The mesh device containing the sender core.
                     sender_core (MeshCoreCoord): The source core coordinate that sends data.
                     fifo_size (int): Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
+                    in_process (bool): Back the FIFO with process-private memory instead of named shared
+                        memory; no other process can connect to the socket.
             )doc")
         .def(
             nb::init<

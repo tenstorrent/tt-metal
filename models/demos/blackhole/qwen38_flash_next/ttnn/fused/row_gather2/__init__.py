@@ -24,7 +24,7 @@ import sys
 
 import ttnn
 
-from ...contracts import TP_SIZE
+from ...contracts import TP_SIZE, decode_packet_bytes
 from .. import gr_fold
 from .. import program as fp
 from ..registry import BITWISE
@@ -104,7 +104,7 @@ def admits_rows(hidden, *, cluster_axis=1, live_rows=None) -> bool:
             and (gr_fold.line(hidden.device()) is not None)
         ):
             return False
-        return _geometry(hidden, live)[2] <= int(ttnn.get_tt_fabric_max_payload_size_bytes())
+        return _geometry(hidden, live)[2] <= decode_packet_bytes()
     except Exception:
         return False
 
@@ -127,7 +127,7 @@ def admits(hidden, *, cluster_axis=1, memory_config=None, live_rows=None) -> boo
             and hidden.layout == ttnn.TILE_LAYOUT
             and tuple(int(v) for v in hidden.device().shape) == (1, TP_SIZE)
             and (gr_fold.line(hidden.device()) is not None)
-            and _tiles(hidden) * 2 * CHUNK_PITCH <= int(ttnn.get_tt_fabric_max_payload_size_bytes())
+            and _tiles(hidden) * 2 * CHUNK_PITCH <= decode_packet_bytes()
         )
     except Exception:
         return False

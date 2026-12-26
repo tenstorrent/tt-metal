@@ -937,6 +937,25 @@ void kernel_main() {
         cb_len_c.push_back(1);
         cb_len_w.push_back(1);
     }
+    if constexpr (!fused_ring_enabled && metadata_mode) {
+        // Classic path: only the valid key end is on device. Cap kv_len at ceil32(valid_end) and hand it to compute
+        // and the writer (indexer_metadata_kind::ValidEndOnly); the causal values stay their runtime arguments.
+        CircularBuffer cb_derived(cb_meta_derived);
+        cb_derived.reserve_back(1);
+        const uint32_t derived_l1 = cb_derived.get_write_ptr();
+        const uint32_t valid_end = trace_metadata::read_metadata_scalar_u32(
+            noc, vend_args, get_common_arg_val<uint32_t>(vend_rt_base), derived_l1);
+        const uint32_t valid_end_tiles = (valid_end + 31) / 32;
+        if (valid_end_tiles < kv_len_tiles) {
+            kv_len_tiles = valid_end_tiles;
+        }
+        const IndexerScoreMetadataBounds bounds{
+            .kv_len_tiles = kv_len_tiles, .chunk_start_tiles = 0, .straddle_q_tile = 0, .straddle_jump_tiles = 0};
+        publish_bounds(cb_derived, bounds);
+        CircularBuffer cb_wmeta(cb_meta_writer);
+        cb_wmeta.reserve_back(1);
+        publish_bounds(cb_wmeta, bounds);
+    }
 
     if constexpr (fused_ring_enabled) {
         // Ring/dir/semaphore fields are common arguments in the compact fused layout.

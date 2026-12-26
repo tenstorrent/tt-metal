@@ -152,19 +152,39 @@ def accessor_args(tensor) -> list[int]:
 
 
 def cb_descriptor(
-    index: int, dtype, page_bytes: int, pages: int, cores: ttnn.CoreRangeSet, tile_rows: int | None = None
+    index: int,
+    dtype,
+    page_bytes: int,
+    pages: int,
+    cores: ttnn.CoreRangeSet,
+    tile_rows: int | None = None,
+    tile: tuple[int, int] | None = None,
 ) -> ttnn.CBDescriptor:
-    """``tile_rows`` (default None = the 32 x 32 tile): the tile height of a narrow tile, 1 for the 1 x 32 tiles whose
-    ``page_bytes`` is 64 (BF16) or 128 (FP32): the two valid-row chunks of row 0, face 0 then face 1."""
+    """``tile`` = (height, width) of the CB's tiles when not 32 x 32; ``tile_rows`` = the height of a 32-wide tile, 1
+    for the 1 x 32 tiles whose ``page_bytes`` is 64 (BF16) or 128 (FP32): the two valid-row chunks of row 0, face 0 then
+    face 1."""
 
-    tile = {} if tile_rows is None else {"tile": ttnn.TileDescriptor(tile_rows, TILE)}
+    if tile_rows is not None:
+        tile = (tile_rows, TILE)
+    tile_kwargs = {} if tile is None else {"tile": ttnn.TileDescriptor(*tile)}
     return ttnn.CBDescriptor(
         total_size=pages * page_bytes,
         core_ranges=cores,
         format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes, **tile)
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes, **tile_kwargs)
         ],
     )
+
+
+def cb_on_tensor(index: int, tensor, dtype, page_bytes: int, pages: int, cores, tile=None) -> ttnn.CBDescriptor:
+    """:func:`cb_descriptor` whose storage is ``tensor``'s L1 shard on every core of ``cores``."""
+
+    descriptor = ttnn.cb_descriptor_from_sharded_tensor(index, tensor)
+    fresh = cb_descriptor(index, dtype, page_bytes, pages, cores, tile=tile)
+    descriptor.total_size = pages * page_bytes
+    descriptor.core_ranges = cores
+    descriptor.format_descriptors = fresh.format_descriptors
+    return descriptor
 
 
 def _named(named_compile_time_args) -> list[tuple[str, int]]:
@@ -193,6 +213,17 @@ def reader_kernel(source, cores, compile_time_args, runtime_args, defines=(), na
 
 def writer_kernel(source, cores, compile_time_args, runtime_args, defines=(), named=()) -> ttnn.KernelDescriptor:
     return _kernel(source, cores, compile_time_args, runtime_args, defines, ttnn.WriterConfigDescriptor(), named)
+
+
+def data_kernel(source, cores, compile_time_args, runtime_args, defines=(), named=(), *, processor: int, noc: int):
+    """A data-movement kernel on RISCV_<processor> (0 BRISC, 1 NCRISC) and NoC ``noc``; a core's two kernels take different
+    NoCs."""
+
+    config = ttnn.DataMovementConfigDescriptor(
+        processor=ttnn.DataMovementProcessor.RISCV_1 if processor else ttnn.DataMovementProcessor.RISCV_0,
+        noc=ttnn.NOC.NOC_1 if noc else ttnn.NOC.NOC_0,
+    )
+    return _kernel(source, cores, compile_time_args, runtime_args, defines, config, named)
 
 
 def compute_kernel(
@@ -228,6 +259,18 @@ def compute_kernel(
         )
         config.unpack_to_dest_mode = vector(modes) if vector else modes
     return _kernel(source, cores, compile_time_args, runtime_args, defines, config, named)
+
+
+def spread_rows(mesh, count: int) -> list:
+    """``count`` cores as whole rows of the compute grid, the rows spread over its height. Cores that read the same pages
+    should not stand side by side, but a program is dispatched per core range: 64 single cores take 40 us to launch."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    width, height = int(grid.x), int(grid.y)
+    rows = -(-count // width)
+    if rows > height:
+        raise ValueError(f"{count} cores do not fit a {width} x {height} grid")
+    return [ttnn.CoreCoord(x, i * height // rows) for i in range(rows) for x in range(width)][:count]
 
 
 def semaphore_descriptor(id: int, cores: ttnn.CoreRangeSet, initial: int = 0) -> ttnn.SemaphoreDescriptor:

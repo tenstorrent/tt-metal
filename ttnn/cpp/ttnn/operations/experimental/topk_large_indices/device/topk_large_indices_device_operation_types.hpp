@@ -50,6 +50,10 @@ struct operation_attributes_t {
     // Two-level programs (block_max_tensor) run two-level for a search length at least this large, single-level
     // below it (runtime, not hashed). An empty search always runs two-level.
     uint32_t two_level_cutover{0};
+    // A k <= 512 row of more than 32 chunks of 512 takes the fused K' 1024 body (row-global stamps, row split)
+    // instead of Classic. Same values selected; equal scores at the k boundary may resolve to other indices.
+    // Included in the program hash.
+    bool wide_rows_k1024{false};
 };
 
 struct tensor_args_t {

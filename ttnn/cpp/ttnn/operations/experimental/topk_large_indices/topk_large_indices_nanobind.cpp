@@ -89,6 +89,9 @@ void bind_topk_large_indices(nb::module_& mod) {
             two_level_cutover: optional int (default 0), with block_max_tensor: rows whose search length is below it
                 run single-level. Decided on device, so a traced replay follows it. An empty row always runs
                 two-level, which returns sentinels.
+            wide_rows_k1024: rows of more than 32 chunks of 512 at k <= 512 take the fused K' 1024 body
+                (row-global stamps, row split) instead of the Classic body (default False). The same values
+                are selected; equal scores at the k boundary may resolve to other indices.
         )doc",
         &ttnn::experimental::topk_large_indices,
         nb::arg("input_tensor"),
@@ -102,7 +105,8 @@ void bind_topk_large_indices(nb::module_& mod) {
         nb::arg("valid_end_tensor") = nb::none(),
         nb::arg("dram_read_noc") = nb::none(),
         nb::arg("block_max_tensor") = nb::none(),
-        nb::arg("two_level_cutover") = 0);
+        nb::arg("two_level_cutover") = 0,
+        nb::arg("wide_rows_k1024") = false);
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

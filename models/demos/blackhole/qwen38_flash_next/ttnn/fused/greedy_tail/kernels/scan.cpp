@@ -12,7 +12,8 @@
 // tile group g; the merge compares the groups in increasing id order, so the result is bitwise the all-rows scan's.
 // Named compile-time args: cb_stage, lanes_per_tile, rows, candidates, lane_split.  Compile-time args:
 // TensorAccessorArgs(logits), (pairs), (lists when candidates > 0).  Runtime args: 0 logits addr, 1 pairs addr,
-// 2 first tile, 3 tile count, 4 core index (the tile group), 5 lists addr (candidates > 0), 6 row (lane_split).
+// 2 first tile, 3 tile count, 4 core index (the tile group), 5 lists addr (candidates > 0), 6 row (lane_split),
+// 7 the list's page (lane_split with candidates: row r's tile group g at page r x groups + g).
 
 #include <cstdint>
 
@@ -28,9 +29,8 @@ constexpr uint32_t lanes_per_tile = get_named_compile_time_arg_val("lanes_per_ti
 constexpr uint32_t rows = get_named_compile_time_arg_val("rows");
 constexpr uint32_t candidates = get_named_compile_time_arg_val("candidates");
 constexpr uint32_t lane_split = get_named_compile_time_arg_val("lane_split");
-static_assert(
-    lane_split == 0 || (rows > 1 && candidates == 0), "lane_split is the lanes' form (rows > 1, no candidate row)");
-static_assert(candidates == 0 || rows == 1, "the candidate row folds into the one-row scan");
+static_assert(lane_split == 0 || rows > 1, "lane_split is the lanes' form (rows > 1)");
+static_assert(candidates == 0 || rows == 1 || lane_split, "candidate rows of several rows take the lane split");
 // GT_CANDIDATE_ROW (the host defines it with candidates > 0) compiles the list branch: a discarded `if constexpr`
 // branch is still checked in this non-template function, and its TensorAccessorArgs index is out of range without
 // the lists tensor.
@@ -166,7 +166,11 @@ void kernel_main() {
             noc.async_write(
                 stage, pairs, 16, {.offset_bytes = out_offset}, {.page_id = row, .offset_bytes = 16 * core});
             noc.async_write(
-                stage, lists, list_bytes, {.offset_bytes = list_offset}, {.page_id = core, .offset_bytes = 0});
+                stage,
+                lists,
+                list_bytes,
+                {.offset_bytes = list_offset},
+                {.page_id = lane_split ? get_arg_val<uint32_t>(7) : core, .offset_bytes = 0});
         }
 #endif
         noc.async_write_barrier();

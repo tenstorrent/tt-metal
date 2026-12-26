@@ -11,6 +11,8 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
+#include "gr_stamps.h"
+#include "gr_rows.h"
 
 #ifdef GR_LIVE_ROWS
 // Verify rows (GR_LIVE_ROWS valid rows of the 32-row tile): the rows past them are overwritten with zeros in the L1
@@ -52,6 +54,13 @@ FORCE_INLINE void write_stream(const Args& args, uint32_t cb_id, uint32_t first_
             zero_dead_rows(stream_cb.get_read_ptr() + t * tile_bytes);
         }
 #endif
+        GRS_MARK();
+#ifdef GR_ZERO_OUT
+        for (uint32_t t = 0; t < batch; ++t) {
+            gr_rows::zero_pad_rows(stream_cb.get_read_ptr() + t * tile_bytes, tile_bytes);
+        }
+        noc_async_read_barrier();
+#endif
         for (uint32_t t = 0; t < batch; ++t) {
             noc.async_write(
                 stream_cb,
@@ -66,6 +75,7 @@ FORCE_INLINE void write_stream(const Args& args, uint32_t cb_id, uint32_t first_
 }
 
 void kernel_main() {
+    GRS_BEGIN();
     constexpr auto args0 = TensorAccessorArgs<accessor_args_base>();
     constexpr auto args1 = TensorAccessorArgs<args0.next_compile_time_args_offset()>();
     constexpr auto args2 = TensorAccessorArgs<args1.next_compile_time_args_offset()>();
@@ -78,4 +88,6 @@ void kernel_main() {
             write_stream(args2, get_compile_time_arg_val(3), 2 * stream_runtime_args);
         }
     }
+    GRS_MARK();
+    GRS_FLUSH();
 }

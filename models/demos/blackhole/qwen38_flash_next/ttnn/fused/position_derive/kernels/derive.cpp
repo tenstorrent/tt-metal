@@ -6,12 +6,13 @@
 // boundary stores, and one NoC write per output page.  No compute kernel.  Row ranges copied over the NoC are cut at
 // the 64-byte DRAM read granularity; the remainder lanes are stored by the RISC.
 // Named compile-time args: blocks, slots, block_topk, kv_row_mask, ring_mask, kv_block_start_mask, lane_block_mask,
-// all_ones, one_bf16, rope_dim, cb_stage.  Compile-time args: TensorAccessorArgs for the 22 tensors below, chained
-// from 0.  Runtime args: 0 P, 1 bf16 templates [zeros | mask], 2 uint32 templates [zeros | ones], 3 tile templates
-// [zero tile, ones-column tile], 4 cos table, 5 sin table, 6 kv_block_start, 7 kv_row_hit, 8 kv_row_keep, 9 ring_hit,
-// 10 ring_keep, 11 block_index_i32, 12 indexer_neg_mask, 13 row_keep_bits, 14 row_fill, 15 index_row,
-// 16 block_start_row, 17 cos, 18 sin, 19 block-start cos, 20 block-start sin, 21 the rotary shift S (uint32
-// [1,1,1,1]; the RoPE table rows read are P - S and (P & ~3) - S, S <= P by the host's check) (buffer addresses).
+// all_ones, one_bf16, rope_dim, cb_stage, mask_window_bytes.  Compile-time args: TensorAccessorArgs for the 22 tensors
+// below, chained from 0.  Runtime args: 0 P, 1 bf16 templates [zeros | mask], 2 uint32 templates [zeros | ones], 3 tile
+// templates [zero tile, ones-column tile], 4 cos table, 5 sin table, 6 kv_block_start, 7 kv_row_hit, 8 kv_row_keep, 9
+// ring_hit, 10 ring_keep, 11 block_index_i32, 12 indexer_neg_mask, 13 row_keep_bits, 14 row_fill, 15 index_row, 16
+// block_start_row, 17 cos, 18 sin, 19 block-start cos, 20 block-start sin, 21 the rotary shift S (uint32 [1,1,1,1]; the
+// RoPE table rows read are P - S and (P & ~3) - S, S <= P by the host's check), 22 the selection bound max(complete
+// blocks, 1) (uint32 [1,1,1,1], the block top-k's on-device search length) (buffer addresses).
 
 #include <cstdint>
 
@@ -42,7 +43,11 @@ constexpr uint32_t u32_row_bytes = slots * 4;
 constexpr uint32_t rope_row_bytes = rope_dim * 2;
 // staging layout (bytes from the reserved block)
 constexpr uint32_t stage_bf16 = 0;
-constexpr uint32_t stage_u32 = stage_bf16 + bf16_row_bytes;
+// the indexer mask row is staged in windows of this many bytes (the host's MASK_WINDOW_BYTES, at most the row)
+constexpr uint32_t mask_window_bytes = get_named_compile_time_arg_val("mask_window_bytes");
+static_assert(mask_window_bytes > 0 && mask_window_bytes <= bf16_row_bytes);
+static_assert(mask_window_bytes == bf16_row_bytes || mask_window_bytes % 64 == 0);
+constexpr uint32_t stage_u32 = stage_bf16 + mask_window_bytes;
 constexpr uint32_t stage_tiles = stage_u32 + ((u32_row_bytes + 63) & ~63u);
 constexpr uint32_t stage_rope = stage_tiles + 2 * bf16_tile_bytes;
 constexpr uint32_t stage_index = stage_rope + 4 * rope_row_bytes;
@@ -99,6 +104,7 @@ void kernel_main() {
     constexpr auto block_start_cos_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
     constexpr auto block_start_sin_args = TensorAccessorArgs<block_start_cos_args.next_compile_time_args_offset()>();
     constexpr auto shift_args = TensorAccessorArgs<block_start_sin_args.next_compile_time_args_offset()>();
+    constexpr auto selection_bound_args = TensorAccessorArgs<shift_args.next_compile_time_args_offset()>();
 
     const auto position_in = TensorAccessor(position_args, get_arg_val<uint32_t>(0));
     const auto bf16_templates = TensorAccessor(bf16_templates_args, get_arg_val<uint32_t>(1));
@@ -122,6 +128,7 @@ void kernel_main() {
     const auto block_start_cos_out = TensorAccessor(block_start_cos_args, get_arg_val<uint32_t>(19));
     const auto block_start_sin_out = TensorAccessor(block_start_sin_args, get_arg_val<uint32_t>(20));
     const auto shift_in = TensorAccessor(shift_args, get_arg_val<uint32_t>(21));
+    const auto selection_bound_out = TensorAccessor(selection_bound_args, get_arg_val<uint32_t>(22));
 
     const Noc noc;
     DataflowBuffer stage(cb_stage);
@@ -131,10 +138,9 @@ void kernel_main() {
     CoreLocalMem<volatile uint16_t> halves(base);
 
     {
-        // P, the rotary shift S and the whole template rows / tiles in one batch of reads
+        // P, the rotary shift S and the template tiles in one batch of reads
         read_bytes(position_in, stage, dram_read_grain, 0, 0, stage_scalars);
         read_bytes(shift_in, stage, dram_read_grain, 0, 0, stage_shift);
-        read_bytes(bf16_templates, stage, bf16_row_bytes, 0, bf16_row_bytes, stage_bf16);         // the MASK half
         read_bytes(tile_templates, stage, bf16_tile_bytes, 0, 0, stage_tiles);                    // zero tile
         read_bytes(tile_templates, stage, bf16_tile_bytes, 1, 0, stage_tiles + bf16_tile_bytes);  // ones-column tile
         noc.async_read_barrier();
@@ -159,12 +165,14 @@ void kernel_main() {
         // scalars and index rows
         words[stage_scalars / 4 + 4] = position & kv_block_start_mask;
         words[stage_scalars / 4 + 8] = position >> 2;
+        words[stage_scalars / 4 + 12] = complete_blocks != 0 ? complete_blocks : 1;
         for (uint32_t lane = 0; lane < 32; ++lane) {
             words[stage_index / 4 + lane] = position;
             words[stage_index / 4 + 32 + lane] = block_start;
         }
         write_bytes(stage, kv_block_start_out, 4, stage_scalars + 16, 0, 0);
         write_bytes(stage, block_index_out, 4, stage_scalars + 32, 0, 0);
+        write_bytes(stage, selection_bound_out, 4, stage_scalars + 48, 0, 0);
         write_bytes(stage, index_row_out, 128, stage_index, 0, 0);
         write_bytes(stage, block_start_row_out, 128, stage_index + 128, 0, 0);
 
@@ -172,9 +180,26 @@ void kernel_main() {
         {
             const uint32_t zero_bytes = complete_blocks * 2;
             const uint32_t bulk = zero_bytes & ~(dram_read_grain - 1);
-            read_bytes(bf16_templates, stage, bulk, 0, 0, stage_bf16);
-            for (uint32_t lane = bulk / 2; lane < complete_blocks; ++lane) {
-                halves[stage_bf16 / 2 + lane] = 0;
+            for (uint32_t start = 0; start < bf16_row_bytes; start += mask_window_bytes) {
+                const uint32_t end =
+                    start + mask_window_bytes < bf16_row_bytes ? start + mask_window_bytes : bf16_row_bytes;
+                const uint32_t zero_end = bulk < end ? bulk : end;
+                const uint32_t mask_start = zero_end > start ? zero_end : start;
+                read_bytes(bf16_templates, stage, zero_end > start ? zero_end - start : 0, 0, start, stage_bf16);
+                read_bytes(
+                    bf16_templates,
+                    stage,
+                    end - mask_start,
+                    0,
+                    bf16_row_bytes + mask_start,
+                    stage_bf16 + mask_start - start);
+                noc.async_read_barrier();
+                const uint32_t zero_stop = zero_bytes < end ? zero_bytes : end;
+                for (uint32_t b = mask_start; b < zero_stop; b += 2) {
+                    halves[(stage_bf16 + b - start) / 2] = 0;
+                }
+                write_bytes(stage, indexer_neg_mask_out, end - start, stage_bf16, 0, start);
+                noc.async_write_barrier();  // the window is reused by the next part of the row
             }
         }
         // the four one-hots: tile lane (row, 0) is 16-bit word (row >> 4) * 512 + (row & 15) * 16
@@ -182,8 +207,6 @@ void kernel_main() {
         const uint32_t ring_lane = (ring_row >> 4) * 512 + (ring_row & 15) * 16;
         CoreLocalMem<volatile uint16_t> zero_tile = halves + stage_tiles / 2;
         CoreLocalMem<volatile uint16_t> ones_tile = halves + (stage_tiles + bf16_tile_bytes) / 2;
-        noc.async_read_barrier();  // the zero-lane bulk read landed before the mask row is written
-        write_bytes(stage, indexer_neg_mask_out, bf16_row_bytes, stage_bf16, 0, 0);
         zero_tile[kv_lane] = one_bf16;
         write_bytes(stage, kv_row_hit_out, bf16_tile_bytes, stage_tiles, 0, 0);
         ones_tile[kv_lane] = 0;

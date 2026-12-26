@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""``router_tail``: the MoE router tail as one program.  fp32 logits ``[1, 1, rows, 512]`` (TILE, DRAM) -> ROW_MAJOR
-bf16 scores and uint16 indices ``[1, 1, rows, top_k]`` (DRAM); the chain ``softmax(numeric_stable) -> topk(k, largest,
-sorted) -> sum -> div -> typecast(bf16) -> to_layout(ROW_MAJOR) x2 -> typecast(uint16)`` of ``Qwen38TTNNMoE._route``.
+"""``router_tail``: the MoE router tail as one program.  fp32 or bf16 logits ``[1, 1, rows, 512]`` (TILE, DRAM) ->
+ROW_MAJOR bf16 scores and uint16 indices ``[1, 1, rows, top_k]`` (any memory layout): the routing of
+``Qwen38TTNNMoE._route``, softmax -> top-k -> renormalize over the top k.
 
-``rows`` 1..32, one tile. The compute kernel issues each replaced op's instruction sequence on CBs of that op's data
-format and unpack mode, so the values and the top-k tie order are the chain's (BITWISE). The top-k LLK sorts a tile's
-32 token columns in four independent passes of eight tokens (``kernels/topk_lanes.h``); there is one core per pass
-that holds a live token, and each core runs only its pass of every sort and writes only its tokens. Each core's sort
-is the 1-row form's comparator tree (``router_tail_sc``): four folds of the row's tiles, then their merge.
+``rows`` 1..32, one tile. Each token row gets a group of cores of the placement rectangle (``GROUPS``: 8 for one row,
+down to 1 past 10 rows, round robin past 20); core ``slot`` of a group scans 16 / group of the 16 logit tiles for their
+top_k with a scalar scan (``kernels/router_select.h``: descending, equal values by ascending expert, NaN first, as
+torch's stable sort), the helpers send their lists to the group's leader, which merges them; the leader's compute takes
+softmax over those k logits, which is the chain's softmax over all experts renormalized over the top k. Not bitwise against the chain: the selection order of equal logits is defined
+here and the weights skip the 512-wide sum, so the model's accept rule is tier 2 (end to end within tolerance).
+
+TP=4 runs this scan; at other TP sizes the calls go to the bitwise sort form (``sort_form.py``).
 """
 
 from __future__ import annotations
@@ -18,9 +21,10 @@ import torch
 
 import ttnn
 
+from ...contracts import TP_SIZE
 from .. import placement
 from .. import program as fp
-from ..registry import BITWISE, FusedKernel, GateSpec, register
+from ..registry import COMPONENT, FusedKernel, GateSpec, register
 
 NAME = "router_tail"
 EXPERTS = 512
@@ -28,46 +32,30 @@ WIDTH_TILES = EXPERTS // fp.TILE
 TOP_K = 10
 STAGE_PAGES = 4  # 8 KB of bf16 tile pages for the writer's two 2 KB row stages plus alignment
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_router_tail.cpp") for name in ("reader", "compute", "writer")}
-LANES_HEADER = fp.kernel_source(NAME, "topk_lanes.h")
-EXP_LIVE_HEADER = fp.kernel_source(NAME, "exp_live.h")
-# The rectangle the top-k asks placement.free_rectangle for; the lane form takes its first row, so the top-k lands on
-# the same cores standalone and hosted by the MoE dense composite.
+SELECT_HEADER = fp.kernel_source(NAME, "router_select.h")
+# The rectangle the top-k asks placement.free_rectangle for; its cores in row-major order take the token rows, so the
+# top-k lands on the same cores standalone and hosted by the MoE dense composite.
 RECTANGLE = (4, 5)
-PASSES = 4  # the LLK local sort's (face, col) passes; pass p = bit p of the compute kernel's pass_mask
-# The eight token rows each sort pass covers: pass (face, col) = rows of face `face` with row parity `col`; from a
-# device measurement. The four sets partition the tile; a change here moves rows between cores, not the arithmetic.
-PASS_TOKENS: tuple[frozenset[int], ...] = tuple(
-    frozenset(range(16 * face + col, 16 * face + 16, 2)) for face in range(2) for col in range(2)
-)
+# Cores per token row by row count: a scan of 512 / group values per core against a merge of group x top_k candidates.
+GROUPS = (8, 4, 2, 1)
 
-# Circular buffers: (name, index, dtype, pages); names are the kernels' named compile-time args. The CBs of
-# UNPACK_TO_DEST_FP32 unpack straight into the 32-bit dest as the chain's ops do; other fp32 CBs unpack to SrcA/B.
+# Circular buffers: (name, index, dtype, pages); names are the kernels' named compile-time args. cb_in0 takes the logits'
+# dtype; the CBs of UNPACK_TO_DEST_FP32 unpack straight into the 32-bit dest (the shift subtraction is exact in fp32).
 CBS = (
-    ("cb_in0", 0, ttnn.float32, WIDTH_TILES),
-    ("cb_max_scaler", 1, ttnn.float32, 1),
-    ("cb_sum_scaler", 2, ttnn.float32, 1),
-    ("cb_norm_scaler", 3, ttnn.float32, 1),
-    ("cb_max", 4, ttnn.float32, 1),
-    ("cb_exps", 5, ttnn.float32, WIDTH_TILES),
-    ("cb_recip", 6, ttnn.float32, 1),
-    ("cb_probs", 7, ttnn.float32, WIDTH_TILES),
-    ("cb_index", 8, ttnn.uint32, WIDTH_TILES),
-    ("cb_vals_t", 9, ttnn.float32, 1),
-    ("cb_idx_t", 10, ttnn.uint32, 1),
-    ("cb_vals", 11, ttnn.float32, 1),  # [token, k] values; the reader zeroes the padding in place -> the sum's input
-    ("cb_vals_ready", 12, ttnn.uint16, 1),  # token: the reader finished the zero fill
-    ("cb_pad_div", 13, ttnn.float32, 1),  # [token, k] values for the division
-    ("cb_sums", 14, ttnn.float32, 1),  # row sums; the reader broadcasts column 0 in place -> the division's rhs
-    ("cb_sums_ready", 15, ttnn.uint16, 1),  # token: the reader finished the broadcast
-    ("cb_scores", 16, ttnn.bfloat16, 1),
-    ("cb_stage", 17, ttnn.bfloat16, STAGE_PAGES),  # writer staging: 2 x 32 rows x 64 B, 64-B aligned inside
+    ("cb_in0", 0, ttnn.float32, WIDTH_TILES),  # the reader's staging of the logits row tiles
+    ("cb_sum_scaler", 1, ttnn.float32, 1),
+    ("cb_top", 2, ttnn.float32, 1),  # row r: the top_k logits, then -1e30
+    ("cb_shift", 3, ttnn.float32, 1),  # row r: the largest logit in every column
+    ("cb_exps", 4, ttnn.float32, 1),
+    ("cb_recip", 5, ttnn.float32, 1),
+    ("cb_idx_t", 6, ttnn.uint32, 1),  # [k, token] experts
+    ("cb_scores", 7, ttnn.bfloat16, 1),  # [token, k] weights
+    ("cb_stage", 8, ttnn.bfloat16, STAGE_PAGES),  # writer staging: 2 x 32 rows x 64 B, 64-B aligned inside
+    ("cb_cand", 9, ttnn.uint32, 1),  # the group's top_k lists (values, experts) by slot, at one address on every core
 )
-TOKEN_CBS = ("cb_vals_ready", "cb_sums_ready")
-TOKEN_PAGE_BYTES = 32
-UNPACK_TO_DEST_FP32 = ("cb_probs", "cb_vals_t", "cb_vals", "cb_pad_div", "cb_sums")
+UNPACK_TO_DEST_FP32 = ("cb_top", "cb_shift")
 CB_INDEX = {name: index for name, index, _dtype, _pages in CBS}
-READER_ARGS = ("logits_addr", "index_addr", "tile_row", "rows_in_tile", "token_mask")
-COMPUTE_ARGS = ("pass_mask", "token_mask")
+READER_ARGS = ("logits_addr", "tile_row", "rows_in_tile", "token_mask")
 WRITER_ARGS = ("scores_addr", "indices_addr", "tile_row", "rows_in_tile", "token_mask")
 
 
@@ -91,163 +79,132 @@ def _rows_of(logits) -> int:
     return rows
 
 
-_INDEX_TEMPLATES: dict[int, object] = {}
+def router_tail_prepare(mesh) -> None:
+    """The placement's and the NoC map's device reads, memoized per mesh (call before trace capture)."""
+
+    from .. import gr_read
+    from . import sort_form
+
+    if TP_SIZE != 4:
+        sort_form.router_tail_prepare(mesh)
+        return
+    placement.free_rectangle(mesh, *RECTANGLE)
+    gr_read.noc_map(mesh)
 
 
-def router_tail_prepare(mesh):
-    """The pre-transposed index tiles the top-k sorts alongside the values: tile ``w`` holds ``w*32+k`` in row ``k``.
+def group_plan(rows: int, cores: int) -> list[tuple[int, int]]:
+    """``(token_mask, group)`` per leader, in core order: one row per group of ``group`` cores (the largest of
+    ``GROUPS`` that fits ``rows`` groups in ``cores``), else group 1 with row t on core t % cores."""
 
-    One uint32 TILE tensor ``[1, 1, 32, 512]`` in DRAM, allocated once per mesh (call before trace capture)."""
-
-    key = id(mesh)
-    if key not in _INDEX_TEMPLATES:
-        placement.free_rectangle(mesh, *RECTANGLE)  # the placement's device reads, memoized before any capture
-        k = torch.arange(fp.TILE, dtype=torch.int32).reshape(fp.TILE, 1)
-        tile_base = (torch.arange(EXPERTS, dtype=torch.int32) // fp.TILE * fp.TILE).reshape(1, EXPERTS)
-        template = (tile_base + k).reshape(1, 1, fp.TILE, EXPERTS)
-        _INDEX_TEMPLATES[key] = ttnn.from_torch(
-            template, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-    return _INDEX_TEMPLATES[key]
-
-
-PAR_FOLDS = 4
-PAR_CBS = (("cb_mk", 18, ttnn.float32), ("cb_mi", 19, ttnn.uint32))  # scratch pages of the fold results
-
-
-def lanes_plan(rows: int, pass_tokens=None) -> list[tuple[int, int]]:
-    """``(pass_mask, token_mask)`` per core for ``rows`` live tokens: one core per sort pass holding a live token."""
-
-    pass_tokens = PASS_TOKENS if pass_tokens is None else pass_tokens
     if not 1 <= rows <= fp.TILE:
-        raise ValueError(f"router tail lanes: rows must be 1..{fp.TILE}, got {rows}")
-    plan = []
-    for p, tokens in enumerate(pass_tokens):
-        owned = [t for t in range(rows) if t in tokens]
-        if owned:
-            plan.append((1 << p, sum(1 << t for t in owned)))
-    return plan
+        raise ValueError(f"router tail: rows must be 1..{fp.TILE}, got {rows}")
+    group = next(g for g in GROUPS if g * rows <= cores or g == 1)
+    if group > 1:
+        return [(1 << t, group) for t in range(rows)]
+    masks = [0] * min(rows, cores)
+    for t in range(rows):
+        masks[t % cores] |= 1 << t
+    return [(mask, 1) for mask in masks]
 
 
-def _core_plan(rows: int) -> list[tuple[int, int, int]]:
-    """``(tile_row, pass_mask, token_mask)`` per core of the one tile."""
-
-    return [(0, pass_mask, token_mask) for pass_mask, token_mask in lanes_plan(rows)]
-
-
-def lane_cores(rectangle: "ttnn.CoreRange", count: int) -> list["ttnn.CoreCoord"]:
-    """The ``count`` lane cores of the form: the first ``count`` cores of the rectangle's first row."""
-
-    width = rectangle.end.x - rectangle.start.x + 1
-    if not 1 <= count <= width:
-        raise ValueError(f"router tail needs {count} lane cores, the rectangle is {width} wide")
-    return [ttnn.CoreCoord(rectangle.start.x + i, rectangle.start.y) for i in range(count)]
+def rectangle_cores(rectangle: "ttnn.CoreRange") -> list["ttnn.CoreCoord"]:
+    return [
+        ttnn.CoreCoord(x, y)
+        for y in range(rectangle.start.y, rectangle.end.y + 1)
+        for x in range(rectangle.start.x, rectangle.end.x + 1)
+    ]
 
 
 def program_parts(
-    logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
+    logits, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
 ) -> tuple[list, list, list]:
-    """``(kernels, cbs, semaphores)`` of the top-k program on the lane cores of ``rectangle``, for a hosting program.
+    """``(kernels, cbs, semaphores)`` of the top-k program on ``rectangle``'s cores, for a hosting program.
 
-    The standalone program is ``fp.program_descriptor(*program_parts(...))``; ``sem_base`` is unused (no semaphores)."""
+    The standalone program is ``fp.program_descriptor(*program_parts(...))``; ``sem_base`` is the group semaphore's id.
+    """
 
-    plan = _core_plan(rows)
+    from .. import gr_read
+
     if rectangle is None:
         rectangle = placement.free_rectangle(logits.device(), *RECTANGLE)
-    cores = lane_cores(rectangle, len(plan))
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    noc = gr_read.noc_map(logits.device())
+    available = rectangle_cores(rectangle)
+    rows_in_tile = min(fp.TILE, rows)
+    # reader runtime args per core: logits, tile row, rows, token mask, first tile, tiles, group, slot, leader NoC x, y
+    reader_args, leaders, leader_masks, at = [], [], [], 0
+    for mask, group in group_plan(rows, len(available)):
+        members = available[at : at + group]
+        at += group
+        lx, ly = noc[(members[0].x, members[0].y)]
+        tiles = WIDTH_TILES // group
+        for slot, core in enumerate(members):
+            reader_args.append(
+                (core, [logits.buffer_address(), 0, rows_in_tile, mask, slot * tiles, tiles, group, slot, lx, ly])
+            )
+        leaders.append(members[0])
+        leader_masks.append(mask)
+    cores = [core for core, _args in reader_args]
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
+    leader_grid = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in leaders])
     named = [(name, index) for name, index, _dtype, _pages in CBS] + [
         ("Wt", WIDTH_TILES),
         ("top_k", top_k),
         ("stage_pages", STAGE_PAGES),
+        ("logit_bytes", fp.ELEMENT_BYTES[logits.dtype]),
+        ("sem_cand", sem_base),
     ]
     cbs = [
         fp.cb_descriptor(
             index,
             logits.dtype if name == "cb_in0" else dtype,
-            TOKEN_PAGE_BYTES if name in TOKEN_CBS else fp.TILE_BYTES[logits.dtype if name == "cb_in0" else dtype],
+            fp.TILE_BYTES[logits.dtype if name == "cb_in0" else dtype],
             pages,
             grid,
         )
         for name, index, dtype, pages in CBS
     ]
-    # the lane form's sort is the 1-row form's fold / merge comparator tree: the fold results' scratch pages, one per
-    # fold (keys fp32, indices uint32 like cb_index)
-    cbs += [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], PAR_FOLDS, grid) for _n, index, dtype in PAR_CBS]
-    named += [(name, index) for name, index, _dtype in PAR_CBS]
-
-    def per_core(args_of):
-        return [
-            (core, args_of(tile_row, min(fp.TILE, rows - tile_row * fp.TILE), pass_mask, token_mask))
-            for core, (tile_row, pass_mask, token_mask) in zip(cores, plan)
-        ]
-
     compute_config = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=False
     )
     modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer of the runtime (64)
     for name in UNPACK_TO_DEST_FP32:
         modes[CB_INDEX[name]] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    modes[PAR_CBS[0][1]] = ttnn.UnpackToDestMode.UnpackToDestFp32  # the keys' reload copy is exact fp32
     compute_config.unpack_to_dest_mode = modes
 
-    def kernel(source, compile_time_args, runtime_args, config):
+    def kernel(source, compile_time_args, runtime_args, config, core_ranges):
         return ttnn.KernelDescriptor(
             kernel_source=source,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=grid,
+            core_ranges=core_ranges,
             compile_time_args=[int(a) for a in compile_time_args],
             named_compile_time_args=named,
             runtime_args=runtime_args,
             config=config,
         )
 
-    reader = kernel(
-        KERNELS["reader"],
-        fp.accessor_args(logits) + fp.accessor_args(index_template),
-        per_core(lambda t, r, _p, m: [logits.buffer_address(), index_template.buffer_address(), t, r, m]),
-        ttnn.ReaderConfigDescriptor(),
-    )
+    reader = kernel(KERNELS["reader"], fp.accessor_args(logits), reader_args, ttnn.ReaderConfigDescriptor(), grid)
     writer = kernel(
         KERNELS["writer"],
         fp.accessor_args(scores) + fp.accessor_args(indices),
-        per_core(lambda t, r, _p, m: [scores.buffer_address(), indices.buffer_address(), t, r, m]),
+        [
+            (core, [scores.buffer_address(), indices.buffer_address(), 0, rows_in_tile, mask])
+            for core, mask in zip(leaders, leader_masks)
+        ],
         ttnn.WriterConfigDescriptor(),
+        leader_grid,
     )
-    compute = kernel(KERNELS["compute"], [], per_core(lambda _t, _r, p, m: [p, m]), compute_config)
-    compute.defines = [("FRT_PAR", "1")]  # the lane form's sort is the 1-row form's fold / merge comparator tree
-    del sem_base  # no program-local semaphores in this form
-    return [reader, writer, compute], cbs, []
+    compute = kernel(KERNELS["compute"], [], [(core, []) for core in leaders], compute_config, leader_grid)
+    return [reader, writer, compute], cbs, [fp.semaphore_descriptor(sem_base, grid)]
 
 
-def router_tail_program(
-    logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None
-) -> "ttnn.ProgramDescriptor":
-    kernels, cbs, semaphores = program_parts(
-        logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=rectangle
-    )
+def router_tail_program(logits, scores, indices, *, rows: int, top_k: int, rectangle=None) -> "ttnn.ProgramDescriptor":
+    kernels, cbs, semaphores = program_parts(logits, scores, indices, rows=rows, top_k=top_k, rectangle=rectangle)
     return fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores)
 
 
-def router_tail(logits, *, top_k: int = TOP_K, compute_kernel_config=None, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """``(scores, indices)`` ROW_MAJOR bf16 / uint16 ``[1, 1, rows, top_k]``; the chain's compute config is pinned.
-
-    ``logits`` may be the fp32 tiles or the router linear's bf16 L1 shard: a bf16 value is exact in the 19-bit source
-    registers the softmax unpacks fp32 into."""
-
-    rows = _rows_of(logits)
-    mesh = logits.device()
-    scores = fp.allocate((1, 1, rows, top_k), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-    indices = fp.allocate((1, 1, rows, top_k), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-    return router_tail_into(logits, scores, indices, top_k=top_k)
-
-
-def router_tail_into(logits, scores, indices, *, top_k: int = TOP_K):
-    """``router_tail`` into pre-allocated ROW_MAJOR ``scores`` (bf16) and ``indices`` (uint16) in any memory layout."""
-
-    rows = _rows_of(logits)
+def _check_outputs(scores, indices, rows: int, top_k: int) -> None:
     if not 1 <= top_k <= 16:
-        raise ValueError(f"router tail top_k must be 1..16 (one face of the sorted tile), got {top_k}")
+        raise ValueError(f"router tail top_k must be 1..16 (one face of the [k, token] tile), got {top_k}")
     for name, tensor, dtype in (("scores", scores, ttnn.bfloat16), ("indices", indices, ttnn.uint16)):
         shape = tuple(int(v) for v in tensor.shape)
         if (
@@ -259,10 +216,31 @@ def router_tail_into(logits, scores, indices, *, top_k: int = TOP_K):
             raise ValueError(
                 f"router tail {name} output must be ROW_MAJOR {dtype} [.., {rows}, {top_k}], got {list(shape)} {tensor.dtype}"
             )
-    index_template = router_tail_prepare(logits.device())
+
+
+def router_tail(logits, *, top_k: int = TOP_K, compute_kernel_config=None, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """``(scores, indices)`` ROW_MAJOR bf16 / uint16 ``[1, 1, rows, top_k]``."""
+
+    rows = _rows_of(logits)
+    mesh = logits.device()
+    scores = fp.allocate((1, 1, rows, top_k), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+    indices = fp.allocate((1, 1, rows, top_k), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+    return router_tail_into(logits, scores, indices, top_k=top_k)
+
+
+def router_tail_into(logits, scores, indices, *, top_k: int = TOP_K):
+    """``router_tail`` into pre-allocated ROW_MAJOR ``scores`` (bf16) and ``indices`` (uint16) in any memory layout."""
+
+    from . import sort_form
+
+    rows = _rows_of(logits)
+    if TP_SIZE != 4:
+        return sort_form.router_tail_into(logits, scores, indices, top_k=top_k)
+    _check_outputs(scores, indices, rows, top_k)
+    router_tail_prepare(logits.device())
     fp.run_program(
-        [logits, index_template, scores, indices],
-        router_tail_program(logits, index_template, scores, indices, rows=rows, top_k=top_k),
+        [logits, scores, indices],
+        router_tail_program(logits, scores, indices, rows=rows, top_k=top_k),
     )
     return scores, indices
 
@@ -329,9 +307,11 @@ register(
     FusedKernel(
         name=NAME,
         replaces="softmax, topk, fill padding, sum, div, typecast bf16, to_layout x2, typecast uint16 (the 12-program router tail per layer)",
-        tolerance=BITWISE,
+        tolerance=COMPONENT,
         fused=router_tail,
         composed=router_tail_composed,
+        component_proof="the selected experts equal a stable descending sort of the logits and the weights the softmax "
+        "over them, against the CPU on bf16 and fp32 logits (tests/test_router_tail_device.py); the model's tier-2 gate",
         gate=GateSpec(inputs=_gate_inputs, output=routing_table, reference=_gate_reference, layers=tuple(range(48))),
     )
 )

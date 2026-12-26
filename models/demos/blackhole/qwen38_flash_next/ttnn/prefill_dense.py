@@ -44,6 +44,8 @@ def weight_dtype_name(dtype) -> str:
     return WEIGHT_DTYPE_NAMES[dtype]
 
 
+HIDDEN_SIZE = 2560
+
 # The DRAM the builder keeps free beyond the resident prefill weights and the context-scaled state (the traces, the
 # slab state, the transients inside a layer).
 DRAM_MARGIN_BYTES = 512 << 20
@@ -77,7 +79,9 @@ KV_COLUMNS = (("k", 0, QSA_HEAD_DIM), ("v", QSA_HEAD_DIM, QSA_HEAD_DIM))
 SHARED_COLUMNS = (
     ("shared_gate", 0, MOE_LOCAL_INTERMEDIATE),
     ("shared_up", MOE_LOCAL_INTERMEDIATE, MOE_LOCAL_INTERMEDIATE),
+    ("shared_scalar_gate", 2 * MOE_LOCAL_INTERMEDIATE, ttnn.TILE_SIZE),  # its one column, then zeros
 )
+SHARED_WIDTH = 2 * MOE_LOCAL_INTERMEDIATE + ttnn.TILE_SIZE
 MODULES = ("gr", "gdn", "qsa", "moe")
 LAYER_COUNTS = {"gr": 96, "gdn": 36, "qsa": 12, "moe": 48}
 
@@ -118,7 +122,7 @@ class ResidentSpec:
 
 
 def resident_plan(module: str, weight_dtype: str = "bf16") -> tuple[ResidentSpec, ...]:
-    """The resident prefill weights of ``module``: the fused [k | v] (QSA) and [gate | up] (MoE) siblings in
+    """The resident prefill weights of ``module``: the fused [k | v] (QSA) and [gate | up | scalar gate] (MoE) siblings in
     ``weight_dtype``, so the fused linear reads the same tiles; none for the gated residual and the GDN."""
 
     if module not in MODULES:
@@ -128,7 +132,7 @@ def resident_plan(module: str, weight_dtype: str = "bf16") -> tuple[ResidentSpec
     if module == "qsa":
         return (ResidentSpec("kv", HIDDEN, 2 * QSA_HEAD_DIM, 3, weight_dtype, KV_COLUMNS),)
     if module == "moe":
-        return (ResidentSpec("shared_gate_up", HIDDEN, 2 * MOE_LOCAL_INTERMEDIATE, 3, weight_dtype, SHARED_COLUMNS),)
+        return (ResidentSpec("shared_gate_up_scalar", HIDDEN, SHARED_WIDTH, 3, weight_dtype, SHARED_COLUMNS),)
     return ()
 
 
@@ -141,6 +145,10 @@ def plan_bytes_per_device(weight_dtypes: Mapping[str, str] | None = None) -> int
         LAYER_COUNTS[module] * sum(spec.bytes for spec in resident_plan(module, weight_dtypes.get(module, "bf16")))
         for module in MODULES
     )
+
+
+MOST_BLOCK_TILES, MOST_ACTIVATION_TILES = 64, 128  # output and activation tiles of one core's block: they fit L1 beside
+# the kernel-config ring gdn_core grows and the decode programs' persistent buffers
 
 
 def wide_prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
@@ -169,16 +177,26 @@ def wide_prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
         return prefill_matmul_program_config(mesh_device, rows, k, n)
     _key, running, per_core_n, subblock = best
     grid_rows = min(int(grid.y), m_tiles)
+    per_core_m = math.ceil(m_tiles / grid_rows)
+    split = {}
+    in0_block_w = decode_matmul._largest_divisor(k_tiles, 8)
+    # output blocks of a part of the rows: the partials and the activation blocks of one fit L1
+    blocks = math.ceil(max(per_core_n / MOST_BLOCK_TILES, in0_block_w / MOST_ACTIVATION_TILES) * per_core_m)
+    if blocks > 1:
+        out_block_h = math.ceil(per_core_m / blocks)
+        per_core_m = blocks * out_block_h
+        split = dict(out_block_h=out_block_h, out_block_w=per_core_n)
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=(running, grid_rows),
-        in0_block_w=decode_matmul._largest_divisor(k_tiles, 8),
+        in0_block_w=in0_block_w,
         out_subblock_h=1,
         out_subblock_w=subblock,
-        per_core_M=math.ceil(m_tiles / grid_rows),
+        per_core_M=per_core_m,
         per_core_N=per_core_n,
         transpose_mcast=False,
         fused_activation=None,
         fuse_batch=False,
+        **split,
     )
 
 
@@ -227,6 +245,8 @@ class Qwen38TTNNPrefillDense:
         self.mesh_device = mesh_device
         self.weights = Qwen38TTNNPrefillDenseWeights()
         self._program_configs: dict[tuple[int, int, int], Any] = {}
+        self._compute_configs: dict[Any, Any] = {}
+        self._copies: dict[int, Any] = {}  # tensor id of a DRAM-width-sharded decode weight -> its interleaved copy
 
     @classmethod
     def resolve(cls, given: "Qwen38TTNNPrefillDense | None", mesh_device) -> "Qwen38TTNNPrefillDense":
@@ -251,6 +271,115 @@ class Qwen38TTNNPrefillDense:
 
         return self.weights.tensor(name) if name in self.weights else None
 
+    def compute_config(self, config):
+        """``config`` for a whole-slab matmul: the partials accumulate in L1 instead of going back through DEST, and HiFi3 for
+        HiFi4 (the fourth phase multiplies two mantissa tails, below the bf16 result)."""
+
+        fidelity = config.math_fidelity
+        fidelity = ttnn.MathFidelity.HiFi3 if fidelity == ttnn.MathFidelity.HiFi4 else fidelity
+        if fidelity not in self._compute_configs:
+            self._compute_configs[fidelity] = ttnn.init_device_compute_kernel_config(
+                self.mesh_device.arch(),
+                math_fidelity=fidelity,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+        return self._compute_configs[fidelity]
+
+    def attach_copies(self, *weights) -> None:
+        """Keep an interleaved copy of each decode weight (the same tiles) for :meth:`linear`, before any trace capture."""
+
+        for weight in weights:
+            if weight.tensor_id not in self._copies:
+                self._copies[weight.tensor_id] = ttnn.to_memory_config(weight, ttnn.DRAM_MEMORY_CONFIG)
+
+    def copy(self, weight):
+        """The interleaved copy of a decode weight that :meth:`attach_copies` keeps, for the programs that read it themselves."""
+
+        return self._copies[weight.tensor_id]
+
+    def _matmul(
+        self, activation, weight, program_config, config, *, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    ):
+        """``activation @ weight``, both interleaved: the 2D multicast of ``program_config``, or without one ``minimal_matmul``, which
+        streams small blocks through the whole grid: a quarter less time over many input columns, for the same sums."""
+
+        if program_config is not None:
+            return ttnn.linear(
+                activation,
+                weight,
+                memory_config=memory_config,
+                program_config=program_config,
+                compute_kernel_config=self.compute_config(config),
+                dtype=dtype,
+            )
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        return ttnn.experimental.minimal_matmul(
+            input_tensor=activation,
+            weight_tensor=weight,
+            config=ttnn.MinimalMatmulConfig(
+                M_block_size=8,
+                K_block_size=8,
+                N_block_size=4,
+                subblock_h=2,
+                subblock_w=2,
+                compute_with_storage_grid_size=grid,
+            ),
+            compute_kernel_config=self.compute_config(config),
+            memory_config=memory_config,
+            dtype=dtype,
+        )
+
+    def linear(self, activation, weight, program_config, *, compute_kernel_config, dtype=None, memory_config=None):
+        """One slab linear on the interleaved copy of ``weight``: the resident one, else one made for the call.  The output
+        is interleaved in ``memory_config`` (DRAM unless given), bf16 unless ``dtype`` says otherwise."""
+
+        memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
+        dtype = dtype or ttnn.bfloat16  # not the activation's: a slab's gathered rows are bfp8
+        copy = self._copies.get(weight.tensor_id)
+        if copy is None:
+            return decode_matmul.prefill_linear(
+                activation,
+                weight,
+                program_config,
+                compute_kernel_config=compute_kernel_config,
+                dtype=dtype,
+                memory_config=memory_config,
+            )
+        if int(copy.shape[-2]) >= HIDDEN_SIZE:
+            program_config = None
+        return self._matmul(
+            activation, copy, program_config, compute_kernel_config, dtype=dtype, memory_config=memory_config
+        )
+
+    def partial(self, activation, weight, *, compute_kernel_config):
+        """``activation @ weight`` on each device's K shard in bf16, for ttnn/fused/slab_scatter to send and sum."""
+
+        return self._matmul(activation, self._copies[weight.tensor_id], None, compute_kernel_config)
+
+    def linear_reduce_scatter(
+        self, activation, weight, *, cluster_axis: int, topology, math_fidelity, memory_config=None, output_tensor=None
+    ):
+        """``activation @ weight`` on each device's K shard and the sum over the devices scattered over the output width, as
+        one program: each output block leaves for the next device as soon as its partial is done.  Reads the resident copy
+        of ``weight``."""
+
+        copy = self._copies[weight.tensor_id]
+        k, n = int(copy.shape[-2]), int(copy.shape[-1])
+        return ttnn.experimental.matmul_reduce_scatter_prefill(
+            activation,
+            ttnn.reshape(copy, (k, n)),  # a view: the op takes a rank-2 weight
+            cluster_axis=cluster_axis,
+            scatter_dim=-1,
+            topology=topology,
+            compute_kernel_config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=math_fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True
+            ),
+            memory_config=memory_config,
+            output_tensor=output_tensor,
+        )
+
     def attach(self, weights: Qwen38TTNNPrefillDenseWeights) -> None:
         for name, entry in weights.items():
             if name in self.weights:
@@ -265,13 +394,8 @@ class Qwen38TTNNPrefillDense:
         weight, spec = self.weights.tensor(name), self.weights.spec(name)
         if not spec.columns:
             raise ValueError(f"prefill dense weight {name!r} is not a fused sibling")
-        return ttnn.linear(
-            activation,
-            weight,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            program_config=self.program_config(rows, spec.k, spec.n),
-            compute_kernel_config=compute_kernel_config,
-        )
+        program_config = self.program_config(rows, spec.k, spec.n) if spec.k < HIDDEN_SIZE else None
+        return self._matmul(activation, weight, program_config, compute_kernel_config)
 
     def retag_sharded(self, *parts, reference, shard_dim: int) -> None:
         """Mesh metadata of a fused sibling's column slices: ``reference``'s distribution and coordinates, sharded on
@@ -289,6 +413,29 @@ class Qwen38TTNNPrefillDense:
 
     def deallocate(self) -> None:
         self.weights.deallocate()
+        for weight in list(self._copies):
+            ttnn.deallocate(self._copies.pop(weight))
+
+
+# The decode weights a slab reads through an interleaved copy, per layer type: (K tiles, N tiles, dtype tag of the module,
+# or "bf16" for the weights that stay bf16)
+SLAB_COPIES = {
+    "gdn": ((80, 130, "gdn"), (48, 80, "gdn")),
+    "qsa": ((80, 120, "qsa"), (48, 80, "qsa")),
+    "gr": ((80, 12, "bf16"), (12, 80, "bf16")),
+    "moe": ((80, 16, "bf16"), (5, 80, "moe")),
+}
+
+
+def slab_copy_bytes_per_device(weight_dtypes: Mapping[str, str]) -> int:
+    """Bytes of the resident interleaved copies of the 48 layers per device; ``weight_dtypes`` names the modules'
+    dense weight formats."""
+
+    return sum(
+        LAYER_COUNTS[module] * k * n * TILE_BYTES[weight_dtypes.get(source, source)]
+        for module, copies in SLAB_COPIES.items()
+        for k, n, source in copies
+    )
 
 
 def admit_prefill_dense_dram(
@@ -387,21 +534,15 @@ def _host_blocks(module: str, checkpoint, placement, *, layer_index: int) -> dic
     if module == "moe":
         from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
         from models.demos.blackhole.qwen38_flash_next.ttnn import moe
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused.shared_expert import concat_shared_weights
 
         source = Qwen38MoEWeights(checkpoint, placement, layer_index=layer_index)
         # The shared expert's intermediate is zero-padded to SHARED_PADDED_INTERMEDIATE (identity at TP=4), so every
         # device holds MOE_LOCAL_INTERMEDIATE columns at any TP.
         gate = moe.pad_shared_intermediate(source.shared_gate_proj.transpose(0, 1), 1)
         up = moe.pad_shared_intermediate(source.shared_up_proj.transpose(0, 1), 1)
-        local = MOE_LOCAL_INTERMEDIATE
-        gate_up = torch.cat(
-            [
-                torch.cat([gate[:, d * local : (d + 1) * local], up[:, d * local : (d + 1) * local]], dim=1)
-                for d in range(MESH_SHAPE[1])
-            ],
-            dim=1,
-        )
-        return {"shared_gate_up": gate_up.reshape(1, 1, HIDDEN, MESH_SHAPE[1] * 2 * local)}
+        block = concat_shared_weights(gate, up, source.shared_scalar_gate.transpose(0, 1))
+        return {"shared_gate_up_scalar": block.reshape(1, 1, HIDDEN, MESH_SHAPE[1] * SHARED_WIDTH)}
     raise ValueError(f"prefill dense fused siblings belong to the QSA and the MoE, got {module!r}")
 
 

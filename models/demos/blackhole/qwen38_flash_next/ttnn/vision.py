@@ -100,10 +100,11 @@ class _Weights:
 
 
 def sdpa_chunk_size(rows: int) -> int:
-    """The largest power of two that divides ``rows``, capped at 256 for long rows and 64 below 2048 (the prefill
-    attention's empirical chunks); ``rows`` is a tile multiple so the result is at least 32."""
+    """The largest power of two that divides ``rows``, capped at 128 for long rows and 64 below 2048 (256 does not
+    fit L1 beside the kernel-config ring ``gdn_core`` grows); ``rows`` is a tile multiple so the result is at least 32.
+    """
 
-    chunk = 256 if rows >= 2048 else 64
+    chunk = 128 if rows >= 2048 else 64
     while rows % chunk:
         chunk //= 2
     return chunk

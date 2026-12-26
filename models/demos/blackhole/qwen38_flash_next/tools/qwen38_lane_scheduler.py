@@ -407,6 +407,9 @@ class Qwen38LaneScheduler:
         self.lanes_progressed_at: float = clock()
         self.last_pass_seconds: float | None = None
         self.pass_seconds: collections.deque[float] = collections.deque(maxlen=200)
+        # The last pass's tokens the request threads have not got yet: they go out right after the next pass is
+        # launched (or at once when none follows), so detokenizing and sending run beside the device, not before it.
+        self.undelivered: list[tuple[Qwen38LaneTicket, Qwen38LaneStreamStep]] = []
 
     # -- the handler threads' side -----------------------------------------------------------
 
@@ -481,6 +484,7 @@ class Qwen38LaneScheduler:
     # -- the driver thread --------------------------------------------------------------------
 
     def _finish(self, ticket: Qwen38LaneTicket, finish: str, *, detail: str | None = None) -> None:
+        self._flush()  # the end follows the request's last tokens
         ticket.finish, ticket.finish_detail = finish, detail
         ticket.finished_at = self.clock()
         if ticket.lane is not None and self.active[ticket.lane] is ticket:
@@ -494,11 +498,19 @@ class Qwen38LaneScheduler:
             ticket.committed += 1
             ticket.tokens.put((token, finish))
 
+    def _flush(self) -> None:
+        """The tokens held back by the last pass to their request threads."""
+
+        held, self.undelivered = self.undelivered, []
+        for ticket, step in held:
+            self._deliver(ticket, step)
+
     def _admit(self, device, ticket: Qwen38LaneTicket, lane: int, boundary: _Boundary) -> None:
         """One admission into ``lane``: the device's prefill / evict / import in segments, the decoding lanes' pass
         between two segments once the admission work since their last pass reached the stall budget, then the
         stream's start and the boundary's writes for the new lane."""
 
+        self._settle(device)
         started = self.clock()
         ticket.queue_wait = started - ticket.submitted
         ticket.lane = lane
@@ -519,6 +531,7 @@ class Qwen38LaneScheduler:
             if budget is None or self.active_count == 0 or now - self.lanes_progressed_at < budget:
                 return 0.0
             self._pass(device, boundary)
+            self._settle(device)
             ticket.interleaved_passes += 1
             self.interleaved_passes += 1
             after = self.clock()
@@ -570,17 +583,33 @@ class Qwen38LaneScheduler:
         if was_idle:
             self.lanes_progressed_at = self.clock()  # the first decoding lane's wait starts here
 
+    @staticmethod
+    def _settle(device) -> None:
+        """Wait for the drafts of the last pass (:meth:`_pass` lands it ahead of them): the admission work's clocks count
+        none of them."""
+
+        settle = getattr(device, "settle", None)
+        if settle is not None:
+            settle()
+
     def _pass(self, device, boundary: _Boundary) -> None:
-        """One pass for the active lanes: the boundary's pending writes, the active mask, the pass, then every
-        active lane's stream over its committed ids (the deliveries, the ends, the overrides and next blocks the
-        following boundary writes)."""
+        """One pass for the active lanes: the boundary's pending writes, the active mask, the pass (the previous pass's
+        tokens delivered while it runs), then every active lane's stream over its committed ids (the ends, the
+        overrides and next blocks the following boundary writes; its tokens wait for the next launch)."""
 
         if boundary.writes:
             device.write_counts(list(boundary.counts))
             device.set_blocks(boundary.blocks)
         device.set_active(list(boundary.mask))
         started = self.clock()
-        record = device.step()
+        enqueue = getattr(device, "step_enqueue", None)
+        if enqueue is None:
+            self._flush()
+            record = device.step()
+        else:
+            pending = enqueue(drafts_later=True) if hasattr(device, "settle") else enqueue()
+            self._flush()
+            record = device.finish(pending)
         now = self.clock()
         self.passes += 1
         self.last_pass_seconds = now - started
@@ -597,7 +626,7 @@ class Qwen38LaneScheduler:
             if ticket.first_pass_at is None:
                 ticket.first_pass_at = now
             step = ticket.stream.after_pass(record.committed[lane], record.argmaxes[lane], record.positions[lane])
-            self._deliver(ticket, step)
+            self.undelivered.append((ticket, step))
             if step.committed_rows is not None:
                 boundary.counts[lane] = step.committed_rows - 1
                 device.override_commit(lane, record, step.committed_rows)
@@ -630,6 +659,8 @@ class Qwen38LaneScheduler:
                 with self.lock:
                     if self.stopping:
                         break
+                    if self.waiting or self.active_count == 0:
+                        self._flush()  # an admission, or no pass, follows: nothing to hide the delivery behind
                     if not self.waiting and self.active_count == 0:
                         if not forever:
                             break

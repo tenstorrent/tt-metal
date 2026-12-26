@@ -40,6 +40,8 @@ On an ``--mtp --sampling`` server the MTP pass loop asks :func:`accept_pass` for
 
 from __future__ import annotations
 
+import os
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Real
@@ -50,6 +52,7 @@ import torch
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_mtp_meter
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_protocol import THINK_END_ID
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_mtp_device_accept import ARITHMETIC_HOST
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_mtp_device_accept import SWITCH as DEVICE_ACCEPT_SWITCH
@@ -280,6 +283,10 @@ class Qwen38SamplingChainExtension:
         else:
             self.sampler = Qwen38TTNNDeviceSamplerConstants.build(mesh, lm_head.mesh_contract)
         self.presence_on_device = device_sampler and fused_sampler
+        # lm_tail (a default): the whole epilogue as one program; its buffers exist before any capture
+        self.fused_tail = None
+        if self.sampler is not None and fused_sampler and self.candidate_row and fused.enabled(fused.lm_tail.NAME):
+            self.fused_tail = fused.lm_tail.Tail(lm_head, mesh, self.constants, self.sampler)
         self.trace_logits: list[Qwen38ShardedLogits] = []  # TAIL residue r's logits (trace-stable), for the fallback
         self.trace_rows: list[Any] = []
         # the greedy TAIL set's logits (a device-sampler chain captures it beside the sampler set, no candidate row or
@@ -324,11 +331,14 @@ class Qwen38SamplingChainExtension:
         row, greedy_tail's ``copy_into`` is a compile-time argument), the candidate row into the readback buffer, and
         with the device sampler the sampler on the row and the resolve's own row, its token row (greedy or sampled, by
         the flag) copied into the resident row.  Returns ``(candidates, row, greedy_row, token_row)``; without the
-        sampler the token row is the greedy row.  With a ttsampler the sampler set runs ``_ttsampler_epilogue`` instead.  ``greedy_only`` (the greedy TAIL set of a device-sampler chain) stops after
-        the resolve exactly like ``SKIP_CANDIDATE_ROW`` without a sampler."""
+        sampler the token row is the greedy row.  With a ttsampler the sampler set runs ``_ttsampler_epilogue`` instead.
+        ``greedy_only`` (the greedy TAIL set of a device-sampler chain) stops after the resolve exactly like
+        ``SKIP_CANDIDATE_ROW`` without a sampler."""
 
         if self.ttsampler is not None and not greedy_only:
             return None, None, None, self._ttsampler_epilogue(logits, token_row_io)
+        if self.fused_tail is not None and not greedy_only and self.fused_tail.admits(logits):
+            return self.fused_tail(logits, token_row_io)
         if self.candidate_row:
             candidates = self.lm_head.greedy_candidates(logits, candidate_row=self.constants)
         else:
@@ -349,9 +359,13 @@ class Qwen38SamplingChainExtension:
 
         if trace_output.logits is None:
             raise RuntimeError("TAIL capture returned no logits")
-        candidates, row, greedy_row, trace_token_row = self._epilogue(
-            trace_output.logits, token_row_io, greedy_only=greedy_only
-        )
+        fused = self.lm_head.take_epilogue(trace_output.logits)  # lm_sample: the LM head's program already ran it
+        if fused is not None:
+            candidates, row, greedy_row, trace_token_row = fused
+        else:
+            candidates, row, greedy_row, trace_token_row = self._epilogue(
+                trace_output.logits, token_row_io, greedy_only=greedy_only
+            )
         if greedy_only:
             self.greedy_trace_logits.append(trace_output.logits)
             return candidates, trace_token_row
@@ -392,12 +406,14 @@ class Qwen38SamplingChainExtension:
         if self.trace_rows[-1] is not None:  # None: greedy tail, no candidate row
             acknowledge_corruptible(self.trace_rows[-1])
 
-    def warm(self, logits: Qwen38ShardedLogits, token_row_io: Any, *, label: str) -> dict[str, Any]:
+    def warm(
+        self, logits: Qwen38ShardedLogits, token_row_io: Any, *, label: str, greedy_set: bool = False
+    ) -> dict[str, Any]:
         """The capture's epilogue run eagerly (its programs compile here) and the fallback gather; the row must equal
         torch.topk of the gather.
 
         With the device sampler each token must equal the host reference on the read row, and the resident row holds
-        the warm step's resolved token again on exit.
+        the warm step's resolved token again on exit. ``greedy_set`` also runs the greedy TAIL set's epilogue.
         """
 
         full = self._gather(logits)
@@ -455,6 +471,10 @@ class Qwen38SamplingChainExtension:
                     f"{label}: the resident token row holds {resident} after the warm passes, not {greedy}"
                 )
             agreement["device_sampler"] = checks
+        if greedy_set:
+            candidates, _, greedy_row, _ = self._epilogue(logits, token_row_io, greedy_only=True)
+            for tensor in (greedy_row, candidates.local_indices, candidates.local_values):
+                ttnn.deallocate(tensor)
         if ttsampler is not None:
             # last, after the greedy passes: the sampler set's epilogue compiles here and leaves the resident row on
             # the greedy token
@@ -519,6 +539,11 @@ class Qwen38SamplingChainExtension:
         if why is not None:
             return why, None
         return None, device_accept.before_verify(request)
+
+    def settle_device_pass(self, request: "Qwen38SamplingRequest", accepted: int) -> None:
+        """After a device-decided pass: the request's draws where the host-decided pass leaves them."""
+
+        self.device_accept.settle(request, accepted)
 
     def device_policy_of(self, request: "Qwen38SamplingRequest") -> Qwen38DeviceSamplerPolicy | None:
         """The request's device policy on this chain's sampler (the presence penalty only where the sampler keeps
@@ -630,6 +655,10 @@ class Qwen38SamplingStepClocks:
 
 
 ACCEPTANCE_HISTOGRAM_BINS = 10
+# 0: the pass decision builds the committed history even when no penalty reads it (the candidate processors read the
+# history only through the penalties)
+LEAN_DECISION = os.environ.get("QWEN38_MTP_LEAN_DECISION", "1") != "0"
+_NO_HISTORY = torch.empty(0, dtype=torch.int64)
 
 
 @dataclass
@@ -716,6 +745,10 @@ class Qwen38SamplingRequest:
     mtp_drafting: str | None = None
     mtp: Qwen38SampledDraftingStats = field(default_factory=Qwen38SampledDraftingStats)
     mtp_arithmetic: str | None = None  # the pass decisions' law realisation: host-fp32 or device-theta
+    # The device-decided pass with the host stream: the generator's state before its uniforms, until it is settled.
+    device_draw_state: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
+    device_draws: list[float] = field(default_factory=list, init=False, repr=False, compare=False)  # the last pass's
+    history_cache: tuple[list[int], torch.Tensor] | None = field(default=None, init=False, repr=False, compare=False)
     prompt_tokens: int = 0  # the device loop's history starts after these (set at its entry)
 
     def __post_init__(self) -> None:
@@ -845,6 +878,21 @@ def drafting_admission(mtp: Any, request: Qwen38SamplingRequest | None, *, devic
     return None
 
 
+def _committed_history(request: Qwen38SamplingRequest, committed: list[int]) -> torch.Tensor:
+    """``committed`` as int64, extended from the request's cache: within a request the list only grows (append /
+    extend), so another list object or a shorter one rebuilds it."""
+
+    cache = getattr(request, "history_cache", None)
+    if cache is None or cache[0] is not committed or cache[1].numel() > len(committed):
+        history = torch.tensor(committed, dtype=torch.int64)
+    else:
+        history = cache[1]
+        if history.numel() < len(committed):
+            history = torch.cat([history, torch.tensor(committed[history.numel() :], dtype=torch.int64)])
+    request.history_cache = (committed, history)
+    return history
+
+
 def accept_pass(
     session: Any,
     request: Qwen38SamplingRequest,
@@ -864,12 +912,18 @@ def accept_pass(
         raise ValueError(f"{tuple(head.candidate_rows.shape)} candidate rows for a {rows}-row pass")
     pass_tokens = [int(token) for token in tokens]
     committed = session.committed
+    clock = time.perf_counter_ns if qwen38_mtp_meter.ACTIVE else None
+    started = clock() if clock else 0
+    if LEAN_DECISION and not request.parameters.penalizes:
+        history, history_prompt = _NO_HISTORY, 0  # no penalty: the processors never read the history
+    else:
+        history, history_prompt = _committed_history(request, committed), prompt_tokens
     distributions = candidate_distributions(
         Qwen38CandidateRows.from_host_rows(head.candidate_rows),
         request.parameters,
-        token_history=committed,
+        token_history=history,
         row_tokens=pass_tokens,
-        prompt_tokens=prompt_tokens,
+        prompt_tokens=history_prompt,
     )
     fallbacks = 0
     full_rows: torch.Tensor | None = None
@@ -889,8 +943,28 @@ def accept_pass(
                 prompt_tokens=prompt_tokens,
             )
 
+    distributed = clock() if clock else 0
     acceptance = accept_point_mass(distribution, pass_tokens[1:], request.draw)
+    if clock:
+        accepted_ns = clock()
+        qwen38_mtp_meter.SUBSEGMENTS["decision_distributions"] = distributed - started
+        qwen38_mtp_meter.SUBSEGMENTS["decision_accept"] = accepted_ns - distributed
     request.mtp.record(acceptance, fallbacks)
+    if clock:
+        maxima = []
+        for row in range(len(acceptance.acceptance_probabilities)):
+            try:
+                maxima.append(float(distributions.row(row).probabilities.max()))
+            except Exception:  # noqa: BLE001 - a fallback row: its full-vocabulary distribution is not kept
+                maxima.append(None)
+        qwen38_mtp_meter.record_acceptance(
+            len(committed),
+            acceptance.accepted,
+            acceptance.acceptance_probabilities,
+            maxima,
+            pass_tokens[1:],
+            head.argmaxes,
+        )
     if request.mtp_arithmetic is None:
         request.mtp_arithmetic = ARITHMETIC_HOST
     alignment = pass_tokens[1 : acceptance.accepted + 1] + [acceptance.token]
@@ -913,7 +987,7 @@ def sample_next_token(session: Any, request: Qwen38SamplingRequest, *, prompt_to
     """The pass loop's row-0 token: sampled from the candidate row the last TAIL wrote (blocking: completes it), as
     the 1-row sampled step would at this position; appended to ``request.samples``."""
 
-    tail_residue = (len(session.committed) - 1) % RESIDUE_CLASSES
+    tail_residue = session.chain.trace_slot(len(session.committed) - 1)
     row = session.sampling.read_candidate_row()
     sample = choose_token(session, row, request, tail_residue=tail_residue, prompt_tokens=prompt_tokens)
     request.samples.append(sample)
@@ -968,7 +1042,7 @@ def generate_sampled(
             if produced == max_new_tokens:
                 return
             continue
-        tail_residue = (len(session.committed) - 1) % RESIDUE_CLASSES  # TAIL(t-1) ran one committed token ago
+        tail_residue = session.chain.trace_slot(len(session.committed) - 1)  # TAIL(t-1) ran one committed token ago
         if produced + 1 == max_new_tokens:
             row = session.sampling.read_candidate_row()  # completes TAIL(t-1)
             sample = choose_token(session, row, request, tail_residue=tail_residue, prompt_tokens=prompt_tokens)
@@ -977,7 +1051,7 @@ def generate_sampled(
             session.row_token = sample.token_id
             yield sample.token_id, "length"
             return
-        residue = len(session.committed) % RESIDUE_CLASSES
+        residue = session.chain.trace_slot(len(session.committed))
         row = session.sampling.read_candidate_row()  # completes TAIL(t-1)
         clocks.row_available_ns.append(now())
         sample = choose_token(session, row, request, tail_residue=tail_residue, prompt_tokens=prompt_tokens)
@@ -1043,7 +1117,7 @@ def generate_sampled_on_device(
     def fall_back() -> int:
         """The guarded row's token over the full logits of the TAIL that chose it, in the row and the history."""
 
-        tail_residue = (len(session.committed) - 1) % RESIDUE_CLASSES
+        tail_residue = session.chain.trace_slot(len(session.committed) - 1)
         token_id = sample_tail_logits(
             session, request, tail_residue=tail_residue, prompt_tokens=request.prompt_tokens
         ).token_id
@@ -1068,6 +1142,9 @@ def generate_sampled_on_device(
     produced = 0
     reasoning_tokens = 0
     thinking_open = think_budget is not None
+    pushed = getattr(chain, "token_socket", None) is not None
+    if pushed:
+        chain.drain_pushed_tokens()  # the pages of TAILs before the first token's
     while True:
         reason = None if should_stop is None else should_stop()
         if reason is not None:
@@ -1096,23 +1173,36 @@ def generate_sampled_on_device(
             session.row_token = token_id
             yield token_id, "length"
             return
-        residue = len(session.committed) % RESIDUE_CLASSES
-        pending = chain.read_token_row_nonblocking()
-        pending_guard = session.sampling.read_guard_nonblocking() if check_guard else None
-        event = chain.record_event()
+        residue = session.chain.trace_slot(len(session.committed))
+        push_step = pushed and produced > 0  # x_0's row may hold the host's rewrite, not TAIL's draw
+        if check_guard or not push_step:
+            pending = chain.read_token_row_nonblocking()
+            pending_guard = session.sampling.read_guard_nonblocking() if check_guard else None
+            event = chain.record_event()
         if check_guard:
             chain.event_synchronize(event)  # the guard decides the token before HEAD(t) consumes it
             guard = session.sampling.read_guard(pending_guard)
             device_token = chain.pending_value(pending)
+            if push_step and chain.pop_pushed_token() != device_token:
+                raise RuntimeError(f"pushed token differs from the token row {device_token} at step {produced}")
             token_id = fall_back() if guard else device_token
             clocks.token_available_ns.append(now())
         chain.execute_head(residue, sampled=sampled)
-        sampler.write_uniform(request.next_uniform())  # behind HEAD(t), before TAIL(t)
+        tail_cq = getattr(chain, "tail_writes_cq", 0) if push_step and not check_guard else 0
+        if not tail_cq:
+            sampler.write_uniform(request.next_uniform())  # behind HEAD(t), before TAIL(t)
         clocks.head_enqueued_ns.append(now())
         if not check_guard:
-            chain.event_synchronize(event)
             guard = False
-            token_id = device_token = chain.pending_value(pending)
+            if push_step:
+                # TAIL(t-1)'s own push: no read or event in the queue between TAIL(t-1) and HEAD(t)
+                token_id = device_token = chain.pop_pushed_token()
+                if tail_cq:
+                    # TAIL(t-1)'s lm_sample has read the last draw: the next one goes to the write queue
+                    sampler.write_uniform(request.next_uniform(), cq_id=tail_cq)
+            else:
+                chain.event_synchronize(event)
+                token_id = device_token = chain.pending_value(pending)
             clocks.token_available_ns.append(now())
         if verify_each_step and produced > 0:
             check = device_sampler_reference_of(session, request, -2)
@@ -1126,9 +1216,17 @@ def generate_sampled_on_device(
         if thinking_open:
             thinking_open = token_id != THINK_END_ID
             reasoning_tokens += 1
-        session.ple_context = chain.refresh_ple_row(token_id, session.ple_context)
+        _ple_start = now()
+        if tail_cq:
+            session.ple_context = chain.refresh_ple_row(token_id, session.ple_context, cq_id=tail_cq)
+            chain.fence_tail_writes(tail_cq)
+        else:
+            session.ple_context = chain.refresh_ple_row(token_id, session.ple_context)
+        _MEAS_PLE_NS.append(now() - _ple_start)
         chain.execute_tail(residue, sampled=sampled)
         clocks.tail_enqueued_ns.append(now())
+        if MEAS_HOSTCLOCKS and len(clocks.tail_enqueued_ns) % 64 == 0:
+            _report_hostclocks(clocks)
         session.committed.append(token_id)
         request.samples.append(None)
         if token_id >= tokenizer_size or token_id in stop_ids:
@@ -1136,6 +1234,47 @@ def generate_sampled_on_device(
             yield token_id, "error" if token_id >= tokenizer_size else "stop"
             return
         yield token_id, None
+
+
+MEAS_HOSTCLOCKS = __import__("os").environ.get("QWEN38_MEAS_HOSTCLOCKS") == "1"
+_MEAS_PLE_NS: list[int] = []
+# per PLE row refresh (qwen38_chat_session.Qwen38TracedChain.refresh_ple_row): ns of the lookup, host row, copy enqueue
+MEAS_PLE_SPLIT_NS: list[tuple[int, int, int]] = []
+
+
+def _report_hostclocks(clocks) -> None:
+    """QWEN38_MEAS_HOSTCLOCKS=1: host µs of the last 64 sampled steps to stderr, head enqueued -> token known (the
+    wait for TAIL(t-1)), token known -> TAIL(t) enqueued (PLE row refresh + replay call) and the refresh alone."""
+
+    import statistics
+    import sys
+
+    n = 64
+    head, token, tail = (x[-n:] for x in (clocks.head_enqueued_ns, clocks.token_available_ns, clocks.tail_enqueued_ns))
+    wait = sorted((t - h) / 1e3 for h, t in zip(head, token))
+    host = sorted((a - t) / 1e3 for t, a in zip(token, tail))
+    period = sorted((b - a) / 1e3 for a, b in zip(tail[:-1], tail[1:]))
+    q = lambda v, f: v[int(f * (len(v) - 1))]
+    print(
+        f"RESULT HOSTCLOCKS n={n} head->token median {statistics.median(wait):.1f} us; token->tail median "
+        f"{statistics.median(host):.1f} p10 {q(host, 0.1):.1f} p90 {q(host, 0.9):.1f} max {host[-1]:.1f} us; "
+        f"tail->tail median {statistics.median(period):.1f} us; PLE row refresh median "
+        f"{statistics.median(_MEAS_PLE_NS[-n:]) / 1e3:.1f} us{_ple_split(n)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _ple_split(n: int) -> str:
+    """The refresh's three parts (QWEN38_MEAS_HOSTCLOCKS, MEAS_PLE_SPLIT_NS), medians in µs."""
+
+    import statistics
+
+    split = MEAS_PLE_SPLIT_NS[-n:]
+    if not split:
+        return ""
+    lookup, host_row, copy = (statistics.median(part[i] for part in split) / 1e3 for i in range(3))
+    return f" (lookup {lookup:.1f}, host row {host_row:.1f}, copy enqueue {copy:.1f})"
 
 
 def device_sampler_reference_of(session: Any, request: Qwen38SamplingRequest, draw_index: int) -> Qwen38DeviceSample:
@@ -1159,7 +1298,7 @@ def compare_candidate_rows_with_full_gathers(
 
     records = []
     for token in tokens:
-        residue = len(session.committed) % RESIDUE_CLASSES
+        residue = session.chain.trace_slot(len(session.committed))
         forced_step(token)
         row = session.sampling.read_candidate_row()  # blocking: completes this TAIL
         full = session.sampling.read_full_logits(residue, sampled=True)

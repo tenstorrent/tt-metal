@@ -33,6 +33,16 @@ struct SparseSDPAParams {
     // Output placement: interleaved, in DRAM (default) or L1.
     tt::tt_metal::MemoryConfig output_mem_config{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
+    // Leading q columns that are zero in every head (a multiple of TILE_WIDTH): QK^T starts after them. With finite
+    // kv in those columns their products are exact zeros, so the scores are the same bits.
+    uint32_t q_zero_prefix = 0;
+    // Tokens [valid_tokens, S) write zero output rows without a gather or compute (0: every token is valid).
+    uint32_t valid_tokens = 0;
+    // 1: an idle core per attended token gathers and tilizes its K chunks into the attending core (needs S + valid
+    // tokens cores and one token per core; otherwise ignored); 2 or 4: also that many cores per token, each for its
+    // share of the V columns (32-key chunks with q_zero_prefix covering V; else the largest split that fits). The
+    // same results.
+    uint32_t k_tilize_helpers = 0;
 };
 
 struct SparseSDPAInputs {

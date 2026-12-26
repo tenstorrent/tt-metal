@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 
 
 def _dram_bank_count(mesh_device) -> int:
@@ -28,17 +29,22 @@ def _dram_bank_count(mesh_device) -> int:
 
 
 # Readers per DRAM bank for the projections in ``TWO_WORKER_PROJECTIONS`` (Blackhole admits two; bitwise equal to one).
-# A bank's shard holds whole tiles per reader, which widens only the GDN input projection (544 -> 576 columns per bank).
+# A bank's shard holds whole tiles per reader, which widens the GDN input projection (544 -> 576 columns per bank) and
+# the QSA merged projection (480 -> 512).
 DEFAULT_WORKERS_PER_DRAM_BANK = 2
 WORKERS_PER_DRAM_BANK = (1, 2)
 # (K, N) -> activation storage cores of the decode linears that run two readers per bank: the GDN input (2560 x 4160)
-# and output (1536 x 2560) projections, the QSA query-gate (2560 x 3072) and output (1536 x 2560) projections, the
-# two LM-head chunk widths (2560 x 8192 and 7040).  The K/V/index projections, the router, the gated-residual linears
-# and the shared expert keep one reader.
+# and output (1536 x 2560) projections, the QSA query-gate (2560 x 3072), merged (2560 x 3840, see qsa_proj_readers) and
+# output (1536 x 2560) projections, the two LM-head chunk widths (2560 x 8192 and 7040), and the PLE key and value
+# projections (2560 x 2560 and 2560 x 640, BF16).  The K/V/index projections, the router, the gated-residual linears and the shared expert keep one
+# reader.
 TWO_WORKER_PROJECTIONS: dict[tuple[int, int], int] = {
     (2560, 4160): 8,
+    (2560, 2560): 8,
+    (2560, 640): 8,
     (1536, 2560): 16,
     (2560, 3072): 8,
+    (2560, 3840): 8,
     (2560, 8192): 40,
     (2560, 7040): 40,
     (2560, 2112): 8,
@@ -48,9 +54,39 @@ TWO_WORKER_PROJECTIONS: dict[tuple[int, int], int] = {
 }
 # Decode linears, by (K, N), that run tt-metal's multi-core DRAM-sharded pipeline (``use_multicore_pipeline``) on
 # PIPELINE_WORKERS_PER_DRAM_BANK cores per bank: the LM-head chunks and the final mixer's up projection. The per-layer
-# projections keep the single-reader program, because on the pipeline their served greedy streams change.
+# projections keep the single-reader program, because on the pipeline their served greedy streams change (the QSA
+# decode step's merged projection: QSA_PROJ_PIPELINE_ENV=1 opts in).
 PIPELINE_WORKERS_PER_DRAM_BANK = 3
 PIPELINE_PROJECTIONS: frozenset[tuple[int, int]] = frozenset({(2560, 8192), (2560, 7040), (320, 2560)})
+QSA_MERGED_PROJECTION = (2560, 3840)
+QSA_PROJ_PIPELINE_ENV = "QWEN38_QSA_PROJ_PIPELINE"
+# QSA_OUT_PIPELINE_ENV=1: the QSA output projection (K = 1536, N = 2560) runs the pipeline (the GDN chain's same shape
+# does not)
+QSA_OUT_PIPELINE_ENV = "QWEN38_QSA_OUT_PIPELINE"
+
+
+def qsa_out_pipeline(environ: Mapping[str, str] = os.environ) -> bool:
+    return environ.get(QSA_OUT_PIPELINE_ENV, "0") == "1"
+
+
+# QSA_PROJ_READERS_ENV=1: the QSA decode step's merged projection keeps one reader per bank (its 480-column bank shard)
+QSA_PROJ_READERS_ENV = "QWEN38_QSA_PROJ_READERS"
+
+
+def qsa_proj_readers(mesh_device, environ: Mapping[str, str] = os.environ) -> int:
+    """Readers per DRAM bank of the QSA merged projection: two where the mesh admits them (each reader the full K of
+    half the bank's columns, so the same K order per output tile as one reader), one with QSA_PROJ_READERS_ENV=1 or
+    the multi-core pipeline."""
+
+    if environ.get(QSA_PROJ_READERS_ENV, "2") == "1" or QSA_MERGED_PROJECTION in pipeline_projections(environ):
+        return 1
+    return qualify_decode_dram_workers(mesh_device, 2)[0]
+
+
+def pipeline_projections(environ: Mapping[str, str] = os.environ) -> frozenset[tuple[int, int]]:
+    if environ.get(QSA_PROJ_PIPELINE_ENV, "0") != "1":
+        return PIPELINE_PROJECTIONS
+    return PIPELINE_PROJECTIONS | {QSA_MERGED_PROJECTION}
 
 
 def validate_decode_dram_workers(value) -> int:
@@ -61,7 +97,7 @@ def validate_decode_dram_workers(value) -> int:
 
 # ``bf8`` (default) | ``bf16`` | ``bf4``: the dtype of the resident dense decode matmul weights (GDN, QSA, shared
 # expert, LM head, final mixer, MTP fc); ``QWEN38_DENSE_WEIGHT_DTYPE_<M>`` overrides one module. Those matmuls run
-# HiFi4 / HiFi2 / LoFi for BF16 / BFP8 / BFP4 with fp32 accumulation. The embedding, router, norms, GDN conv taps /
+# HiFi4 / HiFi2 / LoFi for BF16 / BFP8 / BFP4 with fp32 accumulation. The embedding, norms, GDN conv taps /
 # dt_bias / A_log, PLE tables and GR mixers stay BF16 (the fused gr_read uses BF16 circular buffers). Converted
 # tensorbins carry the dtype tag in their name, so caches of different dtypes never collide.
 DENSE_DTYPE_ENV = "QWEN38_DENSE_WEIGHT_DTYPE"
@@ -141,7 +177,6 @@ class DenseWeightPlan:
             },
             "kept_bf16": [
                 "embedding table",
-                "router mlp.gate",
                 "norms",
                 "gdn conv taps / dt_bias / A_log",
                 "ple",
@@ -281,7 +316,8 @@ def validate_dram_sharded_weight(tensor, mesh_device, k: int, n: int, *, num_wor
 
 # Wider in0_block_w for the TP=8 decode projections, keyed by the
 # per-device (K, N).  x24 single-device sweep: bitwise equal to the narrow block on 4 seeds, same activation cores and
-# readers; x31 end to end at TP=8 B=1: -0.79 ms per token, tokens unchanged.
+# readers; x31 end to end at TP=8 B=1: -0.79 ms per token, tokens unchanged.  Other TP sizes share some of the shapes
+# and keep the narrow block.
 MM_WIDE_BLOCKS: dict[tuple[int, int], int] = {
     (2560, 2112): 10,  # GDN in-proj qkvzab
     (768, 2560): 6,  # GDN / QSA out-proj
@@ -294,11 +330,23 @@ MM_WIDE_BLOCKS: dict[tuple[int, int], int] = {
 }
 
 
-def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, num_workers_per_dram_bank: int = 1):
+def dram_sharded_matmul_configs(
+    mesh_device,
+    k: int,
+    n: int,
+    *,
+    num_cores: int,
+    num_workers_per_dram_bank: int = 1,
+    pipeline: bool = False,
+    in0_block_w: int | None = None,
+):
     """Activation memory config plus program config for one decode linear.
 
     ``num_cores`` is the L1 storage grid of the width-sharded activation; it only needs to split ``k`` into whole tiles
     per core. ``per_core_N`` is the activation grid's share of ``n`` with one reader, the bank's tiles with two.
+    ``pipeline`` selects the multi-core pipeline for this call (as ``pipeline_projections`` does by shape).
+    ``in0_block_w``: K tiles per streamed block (default: the largest divisor up to 8 of the K tiles per storage core;
+    at TP=8 the shapes of ``MM_WIDE_BLOCKS`` always take their entry).
     """
 
     tiles = bank_tiles(mesh_device, k, n, num_workers_per_dram_bank)
@@ -320,12 +368,14 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
     if k % (ttnn.TILE_SIZE * num_cores):
         raise ValueError(f"K={k} does not split into whole tiles over {num_cores} storage cores")
     k_tiles_per_core = k // (ttnn.TILE_SIZE * num_cores)
-    in0_block_w = next(width for width in range(8, 0, -1) if k_tiles_per_core % width == 0)
-    if (k, n) in MM_WIDE_BLOCKS:
-        wide = MM_WIDE_BLOCKS[(k, n)]
-        if (k // ttnn.TILE_SIZE) % wide:
-            raise ValueError(f"wide in0_block_w {wide} does not divide the {k // ttnn.TILE_SIZE} K tiles of K={k}")
-        in0_block_w = wide
+    if TP_SIZE == 8 and (k, n) in MM_WIDE_BLOCKS:
+        in0_block_w = MM_WIDE_BLOCKS[(k, n)]
+        if (k // ttnn.TILE_SIZE) % in0_block_w:
+            raise ValueError(
+                f"wide in0_block_w {in0_block_w} does not divide the {k // ttnn.TILE_SIZE} K tiles of K={k}"
+            )
+    elif in0_block_w is None:
+        in0_block_w = next(width for width in range(8, 0, -1) if k_tiles_per_core % width == 0)
     activation_memory_config = ttnn.create_sharded_memory_config(
         (ttnn.TILE_SIZE, k // num_cores),
         storage_grid,
@@ -333,7 +383,7 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
         ttnn.ShardOrientation.ROW_MAJOR,
         use_height_and_width_as_shard_shape=True,
     )
-    if (k, n) in PIPELINE_PROJECTIONS:
+    if pipeline or (k, n) in pipeline_projections():
         workers = {"num_workers_per_dram_bank": PIPELINE_WORKERS_PER_DRAM_BANK, "use_multicore_pipeline": True}
     else:
         # one reader leaves the field at its default (1)
@@ -384,7 +434,7 @@ def prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
     )
 
 
-def prefill_linear(activation, weight, program_config, *, compute_kernel_config, dtype=None):
+def prefill_linear(activation, weight, program_config, *, compute_kernel_config, dtype=None, memory_config=None):
     """One prefill-slab linear on an interleaved copy of the resident DRAM-width-sharded ``weight``, released after.
 
     The 2D-multicast program admits a sharded in1 but reads it wrong, hence the copy."""
@@ -394,7 +444,7 @@ def prefill_linear(activation, weight, program_config, *, compute_kernel_config,
         return ttnn.linear(
             activation,
             weight_interleaved,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
             program_config=program_config,
             compute_kernel_config=compute_kernel_config,
             dtype=dtype,

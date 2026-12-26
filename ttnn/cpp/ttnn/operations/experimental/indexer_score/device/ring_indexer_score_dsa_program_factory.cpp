@@ -396,7 +396,7 @@ ProgramDescriptor build_ring_program_descriptor(
     kernel_args.rank_mapping_mesh_rows = rank_mapping.mesh_rows;
     kernel_args.rank_mapping_mesh_cols = rank_mapping.mesh_cols;
     kernel_args.partial_readiness = partial_readiness_enabled;
-    kernel_args.metadata_mode = has_meta;
+    kernel_args.metadata_mode = has_meta ? indexer_metadata_kind::ChunkStart : indexer_metadata_kind::Off;
     kernel_args.meta_rt_base = indexer_common::reader::ChunkMetadata;
     if (has_meta) {
         kernel_args.cb_meta_derived = cb_meta_derived;

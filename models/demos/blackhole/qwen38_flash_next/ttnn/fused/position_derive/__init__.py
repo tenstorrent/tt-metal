@@ -12,6 +12,8 @@ and the RoPE tiles hold the table row in row 0 only; every consumer reads only c
 
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from .. import program as fp
@@ -26,6 +28,18 @@ LANE_COLUMNS = 8  # lane u's core: column u % 8, core row u // 8
 CB_STAGE = 0
 STAGE_PAGE_BYTES = 2048
 STAGE_PAGES = 24  # >= the kernel's STAGE_BYTES (bf16 row 16 KB + uint32 row 8.3 KB + 2 tiles + rows + scalars)
+# The kernels stage the indexer mask row in windows of this many bytes, so the stage fits STAGE_PAGES at any allocation.
+# QWEN38_DERIVE_MASK_WINDOW=0: one window of the whole row (past 16 KB it overruns the stage CB).
+MASK_WINDOW_BYTES = 16384
+
+
+def _mask_window_bytes(blocks: int) -> int:
+    whole_row = 2 * blocks
+    if os.environ.get("QWEN38_DERIVE_MASK_WINDOW", "1") == "0":
+        return whole_row
+    return min(whole_row, MASK_WINDOW_BYTES)
+
+
 ONE_BF16 = 0x3F80
 RUNTIME_ARGS = (
     "position",
@@ -50,6 +64,7 @@ RUNTIME_ARGS = (
     "block_start_cos",
     "block_start_sin",
     "rope_shift",  # the last input: appended so the output addresses keep their argument numbers
+    "selection_bound",  # max(complete blocks, 1): the block top-k's on-device search length
 )
 QSA_OUTPUTS = RUNTIME_ARGS[6:15]
 OUTPUT_ARGS = RUNTIME_ARGS[6:21]
@@ -150,6 +165,7 @@ def outputs(mesh, blocks: int, memory_config=ttnn.DRAM_MEMORY_CONFIG) -> dict:
         "sin": ((1, 1, 1, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_cos": ((1, 1, 1, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_sin": ((1, 1, 1, ROPE_DIM), ttnn.bfloat16, tile),
+        "selection_bound": ((1, 1, 1, 1), ttnn.uint32, rm),
     }
     return {
         name: fp.allocate(shape, dtype, layout, mesh, memory_config) for name, (shape, dtype, layout) in spec.items()
@@ -159,8 +175,9 @@ def outputs(mesh, blocks: int, memory_config=ttnn.DRAM_MEMORY_CONFIG) -> dict:
 def position_derive(
     position, cos_table, sin_table, *, blocks: int, rope_shift, memory_config=ttnn.DRAM_MEMORY_CONFIG
 ) -> dict:
-    """All fifteen position-derived tensors of one decode step, by name (``OUTPUT_ARGS``); ``rope_shift`` is the
-    uint32 ``[1,1,1,1]`` rotary shift the four RoPE table reads subtract from ``P`` and ``P & ~3``."""
+    """All sixteen position-derived tensors of one decode step, by name (``OUTPUT_ARGS`` and ``selection_bound``);
+    ``rope_shift`` is the uint32 ``[1,1,1,1]`` rotary shift the four RoPE table reads subtract from ``P`` and
+    ``P & ~3``."""
 
     qsa, contracts = _qsa(), _contracts()
     _expect(position, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "position")
@@ -174,7 +191,7 @@ def position_derive(
     tensors = (
         [position, bf16_tpl, u32_tpl, tile_tpl, cos_table, sin_table]
         + [outs[name] for name in OUTPUT_ARGS]
-        + [rope_shift]
+        + [rope_shift, outs["selection_bound"]]
     )
     core = ttnn.CoreCoord(0, 0)
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
@@ -190,6 +207,7 @@ def position_derive(
         "one_bf16": ONE_BF16,
         "rope_dim": ROPE_DIM,
         "cb_stage": CB_STAGE,
+        "mask_window_bytes": _mask_window_bytes(blocks),
     }
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     reader = fp.reader_kernel(KERNEL, grid, compile_args, [(core, [t.buffer_address() for t in tensors])], named=named)
@@ -236,12 +254,17 @@ def position_derive_lanes(
     lanes: int,
     rope_shift_row,
     memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    live_rows: int = TILE,
+    chunk_blocks: bool = False,
 ) -> dict:
     """The lane body's position-derived tensors from the uint32 position row ``[1,1,1,32]``, one core per lane row.
 
     Row u of every row tensor is the 1-row derive at P_u, with lane u's KV region start ``lane_offsets[u]`` in the
     fill's tail ids; the RoPE tiles hold row u at P_u - S_u and the block-start RoPE tiles at (P_u & ~3) - S_u.
-    Returned by name (``LANES_OUTPUT_ARGS``)."""
+    Returned by name (``LANES_OUTPUT_ARGS``). ``live_rows``: only so many rows of the indexer mask, the keep bits and the
+    fill are written (each lane fetches 64 KB of template rows from the same banks for them). ``chunk_blocks``: the
+    block-start RoPE row u is (P_0 & ~3) + 4 min(u, 1) - S_u: the compressed blocks a verify pass completes, at most two.
+    """
 
     qsa, contracts = _qsa(), _contracts()
     lanes = contracts.require_lane_count(lanes, label="position derive lanes")
@@ -278,13 +301,17 @@ def position_derive_lanes(
         "one_bf16": ONE_BF16,
         "rope_dim": ROPE_DIM,
         "cb_stage": CB_STAGE,
+        "mask_window_bytes": _mask_window_bytes(blocks),
     }
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     reader = fp.reader_kernel(
         LANES_KERNEL,
         grid_set,
         compile_args,
-        [(core, [t.buffer_address() for t in tensors] + [u, lanes]) for u, core in enumerate(cores)],
+        [
+            (core, [t.buffer_address() for t in tensors] + [u, lanes, live_rows, int(chunk_blocks)])
+            for u, core in enumerate(cores)
+        ],
         named=named,
     )
     cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, LANES_STAGE_PAGES, grid_set)]
@@ -434,7 +461,9 @@ def derive_fused(model, state):
     ttnn.deallocate(outs["index_row"])
     ttnn.deallocate(outs["block_start_row"])
     rope = Qwen38TTNNRoPEInputs(None, outs["cos"], outs["sin"], outs["block_start_cos"], outs["block_start_sin"])
-    return rope, qsa.Qwen38TTNNQSAPositionInputs(**{name: outs[name] for name in QSA_OUTPUTS})
+    return rope, qsa.Qwen38TTNNQSAPositionInputs(
+        **{name: outs[name] for name in QSA_OUTPUTS}, selection_bound=outs["selection_bound"]
+    )
 
 
 def derive_composed(model, state):
@@ -461,3 +490,49 @@ register(
         gate=None,  # the device test against emulate_qsa_position_inputs is the component gate
     )
 )
+
+
+# ------------------------------------------------------------------------------------------ the verify position scalars
+VERIFY_SCALARS_KERNEL = fp.kernel_source(NAME, "verify_scalars.cpp")
+SELECT_VARIANTS = 4  # P % 4
+
+
+def verify_scalars(position_scalar, selects, *, count: int, rows: int, blocks: int):
+    """``derive_qsa_verify_inputs``' position scalars as one program on one core: the KV block start ``P & ~31``
+    (uint32 ``[1,1,1,1]``), the ``count`` compressed block indices ``P / 4 + i`` (int32 ``[1]``), the pool select
+    (bf16 TILE ``[1,1,32,64]``: block ``P % 4`` of ``selects``, the four selects made once by the derive's own one-hot
+    matmul) and the selection bound ``min(max((P + rows) / 4, 1), blocks)`` (uint32 ``[1,1,1,1]``: the last verify
+    row's complete blocks). Returns ``(kv_block_start, block_indices, pool_select, selection_bound)``."""
+
+    qsa = _qsa()
+    if count not in (1, 2):
+        raise ValueError(f"a verify pass completes one or two compressed blocks, got {count}")
+    width = qsa.RAW_WINDOW_TILE_ROWS
+    _expect(position_scalar, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "position scalar")
+    _expect(selects, (1, SELECT_VARIANTS, TILE, width), ttnn.bfloat16, ttnn.TILE_LAYOUT, "pool selects")
+    mesh = position_scalar.device()
+    rm = ttnn.ROW_MAJOR_LAYOUT
+    kv_block_start = fp.allocate((1, 1, 1, 1), ttnn.uint32, rm, mesh)
+    indices = tuple(fp.allocate((1,), ttnn.int32, rm, mesh) for _ in range(count))
+    pool_select = fp.allocate((1, 1, TILE, width), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    selection_bound = fp.allocate((1, 1, 1, 1), ttnn.uint32, rm, mesh)
+    select_tiles = width // TILE
+    core = ttnn.CoreCoord(0, 0)
+    one = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+    tensors = [position_scalar, selects, kv_block_start, indices[0], indices[-1], pool_select, selection_bound]
+    reader = fp.reader_kernel(
+        VERIFY_SCALARS_KERNEL,
+        one,
+        [count, qsa.KV_BLOCK_START_MASK, select_tiles, CB_STAGE, rows, blocks]
+        + sum((fp.accessor_args(t) for t in tensors), []),
+        [(core, [t.buffer_address() for t in tensors])],
+    )
+    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, select_tiles * STAGE_PAGE_BYTES + 128, 1, one)]
+    outputs = (kv_block_start, *indices, pool_select, selection_bound)
+    meta = fp.program_meta(NAME, "verify_scalars", outputs=tuple((t, position_scalar) for t in outputs))
+    fp.run_program(
+        [position_scalar, selects, *outputs],
+        fp.program_descriptor([reader], cbs=cbs),
+        meta=meta,
+    )
+    return kv_block_start, indices, pool_select, selection_bound

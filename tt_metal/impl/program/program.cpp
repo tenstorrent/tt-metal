@@ -492,6 +492,29 @@ std::optional<std::string> ensure_kernel_binaries(
     }
     return build_env.build_env.get_out_kernel_root_path();
 }
+
+// TT_METAL_CB_SLACK_LOG: log every new process-wide minimum of (lowest occupied L1 address - static CB region end).
+void note_cb_slack(uint64_t program_id, uint64_t region_end, uint64_t lowest_address) {
+    static const bool enabled = std::getenv("TT_METAL_CB_SLACK_LOG") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    static std::atomic<int64_t> min_slack{std::numeric_limits<int64_t>::max()};
+    const int64_t slack = static_cast<int64_t>(lowest_address) - static_cast<int64_t>(region_end);
+    int64_t current = min_slack.load();
+    while (slack < current) {
+        if (min_slack.compare_exchange_weak(current, slack)) {
+            log_info(
+                tt::LogMetal,
+                "CB_SLACK min {} B: program {} static CB region ends at {}, lowest L1 buffer at {}",
+                slack,
+                program_id,
+                region_end,
+                lowest_address);
+            return;
+        }
+    }
+}
 }  // namespace
 
 namespace experimental {
@@ -2843,6 +2866,9 @@ void detail::ProgramImpl::validate_circular_buffer_region(const IDevice* device)
                 }
             }
         }
+        if (lowest_address.has_value()) {
+            note_cb_slack(this->id, cb_region_end, lowest_address.value());
+        }
         if (lowest_address.has_value() and lowest_address.value() < cb_region_end) {
             TT_THROW(
                 "Statically allocated circular buffers in program {} clash with L1 buffers on core range {}. L1 buffer "
@@ -3769,6 +3795,9 @@ void detail::ProgramImpl::compile_and_allocate(IDevice* device, bool force_slow_
             }
             const auto lowest_address =
                 device->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(device));
+            if (lowest_address.has_value()) {
+                note_cb_slack(this->id, this->simple_l1_validation_region_end_, *lowest_address);
+            }
             if (!lowest_address.has_value() || *lowest_address >= this->simple_l1_validation_region_end_) {
                 return;
             }

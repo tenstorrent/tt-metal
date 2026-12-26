@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -531,12 +532,12 @@ def _reference_payload(resident, hashed):
 
 
 @pytest.mark.parametrize("parts_per_file", (1, 2))
-def test_resident_batch_proves_each_touched_file_once_and_reads_each_distinct_row_once(
+def test_resident_batch_proves_each_touched_file_once_and_gathers_the_reference_rows(
     tmp_path, monkeypatch, parts_per_file
 ):
-    """Synchronous mode (``defer_proofs=False``, the default): one MTP pass's rows through ``_read_rows``: one ``fstat``
-    per touched shard file before and after the batch, one WILLNEED per distinct row before any row is read, then one
-    ``pread`` each; the bytes are the per-part checked reads' bytes in request order, duplicates included."""
+    """Synchronous mode (``defer_proofs=False``, the default): a pass's rows gathered from the shard maps: one ``fstat`` per
+    touched shard file before and after the batch, no read call; the bytes are the per-part checked reads' bytes in request
+    order, duplicates included, and the same split into per-device targets."""
 
     checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=parts_per_file)
     host = _synthetic_host_embedding(checkpoint)
@@ -556,15 +557,17 @@ def test_resident_batch_proves_each_touched_file_once_and_reads_each_distinct_ro
     assert bytes(payload) == expected
     assert len(contexts) == len(tokens) + 1 and contexts[0] is None
     assert log.count("fstat") == 2 * len(files), log.calls
-    assert log.count("posix_fadvise") == len(distinct) and log.count("pread") == len(distinct)
+    assert log.count("posix_fadvise") == log.count("pread") == 0, log.calls
     kinds = [name for name, _ in log.calls]
-    first_pread, last_fadvise = kinds.index("pread"), len(kinds) - 1 - kinds[::-1].index("posix_fadvise")
-    assert last_fadvise < first_pread, "every WILLNEED is issued before the first pread"
-    assert kinds[: len(files)] == ["fstat"] * len(files) and kinds[-len(files) :] == ["fstat"] * len(files)
+    assert kinds == ["fstat"] * (2 * len(files))
     # The proof is per file: every touched file's descriptor is proved, none twice per side.
     proved = [descriptor for name, descriptor in log.calls if name == "fstat"]
     assert len(set(proved[: len(files)])) == len(files) and proved[: len(files)] == proved[len(files) :]
     assert not resident._outstanding  # nothing is left to prove: the payload was returned proven
+    words = resident._row_bytes // 8
+    targets = [np.zeros((len(tokens), 4, words), dtype=np.int64) for _ in range(4)]
+    assert resident.lookup_tokens_into(tokens, None, targets) == contexts
+    assert np.concatenate(targets, axis=1).tobytes() == expected
     resident.close()
 
 
@@ -603,6 +606,44 @@ def test_deferred_batch_is_the_same_bytes_with_the_after_proof_outstanding_until
     assert log.count("fstat") == len(files) and not resident._outstanding
     payload_again, _ = resident.lookup_tokens(tokens, None)
     assert bytes(payload_again) == expected
+    resident.close()
+
+
+@pytest.mark.parametrize("parts_per_file", (1, 2))
+def test_lookup_token_into_writes_the_checked_rows_and_proofs_follow_once_per_file(
+    expect_error, tmp_path, monkeypatch, parts_per_file
+) -> None:
+    """The decode step's in-place form: the same bytes and contexts as ``lookup_token`` with no syscall, then
+    ``prove_parts`` proves every shard file once and refuses a rewritten one."""
+
+    checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=parts_per_file)
+    host = _synthetic_host_embedding(checkpoint)
+    resident = Qwen38ResidentPLELookup(host)
+    files = len({reader.shard for reader in resident.readers})
+    out = memoryview(bytearray(16 * HEAD_DIM * 2))
+    generator = torch.Generator().manual_seed(11)
+    tokens = torch.randint(0, 1000, (300,), generator=generator)
+    tokens[::17] = EOS
+    context = in_place_context = None
+    for token in tokens.tolist():
+        payload, context = resident.lookup_token(token, context)
+        log = _SyscallLog(monkeypatch)
+        in_place_context = resident.lookup_token_into(token, in_place_context, out)
+        assert log.calls == []
+        assert out == payload and in_place_context == context
+        resident.prove_parts("after")
+        assert log.count("fstat") == files and len(log.calls) == files, log.calls
+        monkeypatch.undo()
+    with expect_error(ValueError, match="must hold"):
+        resident.lookup_token_into(3, None, out[:-2])
+    with expect_error(ValueError, match="exact integers"):
+        resident.lookup_token_into(1000, None, out)
+    time.sleep(0.05)
+    with open(tmp_path / "part-0.safetensors", "r+b") as stream:
+        stream.seek(8)
+        stream.write(b"!")
+    with expect_error(RuntimeError, match="identity drifted after"):
+        resident.prove_parts("after")
     resident.close()
 
 

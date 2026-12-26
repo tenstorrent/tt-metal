@@ -92,10 +92,11 @@ class FakeMesh:
 
 @pytest.fixture
 def fake(monkeypatch):
-    # The fake ttnn runs the op chains only, so the six QSA programs (on by default) are switched off.
+    # The fake ttnn runs the op chains only, so the fused programs a QSA layer uses (on by default) are switched off.
     monkeypatch.setenv(
         "QWEN38_FUSED_OFF",
-        "qsa_index_tail,qsa_main_tail,qsa_post_attention,qsa_widen_partial,qsa_selection_row,qsa_score_merge",
+        "qsa_index_tail,qsa_main_tail,qsa_post_attention,qsa_widen_partial,qsa_selection_row,qsa_score_merge,"
+        "qsa_attend,row_gather,row_reduce_scatter",
     )
     use_tile_padding(monkeypatch)
     fake = make_qsa_ttnn()
@@ -336,7 +337,7 @@ def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect
     bodies = []
     for mask in range(1 << len(names)):
         off = [name for bit, name in enumerate(names) if mask >> bit & 1]
-        monkeypatch.setenv("QWEN38_FUSED_OFF", ",".join(off))
+        monkeypatch.setenv("QWEN38_FUSED_OFF", ",".join([*off, "qsa_attend", "row_gather", "row_reduce_scatter"]))
         if "qsa_main_tail" in off and "qsa_post_attention" not in off:
             with expect_error(ValueError, match="enable qsa_main_tail too"):  # allow-pytest.raises: the refusal
                 Qwen38TTNNQSA(

@@ -67,6 +67,16 @@ constexpr sparse_sdpa::kv_stage::Alignment stage_align{
     get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_L1_ALIGNMENT),
     get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_DRAM_ALIGNMENT)};
 constexpr uint32_t stage_block_shift = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_BLOCK_SHIFT);
+constexpr uint32_t cb_zero_row = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_ZERO_ROW);
+// K tilize helpers (sparse_sdpa::k_helper).
+namespace helper = sparse_sdpa::k_helper;
+constexpr bool k_helpers = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::K_HELPERS) != 0;
+constexpr uint32_t cb_k_in = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_K_IN);
+constexpr uint32_t k_in_chunk_tiles = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::K_IN_CHUNK_TILES);
+constexpr uint32_t sem_k_free = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::SEM_K_FREE);
+constexpr uint32_t sem_k_filled = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::SEM_K_FILLED);
+constexpr uint32_t v_split = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::V_SPLIT);
+constexpr uint32_t qk_skip_tiles = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::QK_SKIP_TILES);
 static_assert(
     stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
 constexpr auto out_args = TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
@@ -108,6 +118,115 @@ __attribute__((cold, noinline)) void stage_kv(Stage& stage, const Kv& kv, uint32
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ks::WRITER_SEMAPHORE_ID)), 1);
     }
     stage.rows = staged << stage_block_shift;
+}
+
+// A helper core's writer: gathers its half of each K chunk and forwards the tilized chunks into the attending cores'
+// cb_k_in slots of the same address. One partner gets the whole chunk; with a V split (one key tile per chunk) each
+// gets its V tiles and the QK tiles.
+template <typename Kv>
+void forward_k_chunks(
+    Noc& noc, const Kv& kv, volatile tt_l1_ptr uint32_t* idx_ptr, uint32_t tok_count, uint32_t kv_page_offset) {
+    namespace gather = sparse_sdpa::gather_request;
+    experimental::CB kreq_cb(cb_kreq), kack_cb(cb_kack);
+    const uint32_t partners = get_arg_val<uint32_t>(helper::writer_arg::PARTNERS);
+    // the second helper of a pair signals its partner on the partner's second filled semaphore
+    const uint32_t filled_id =
+        get_arg_val<uint32_t>(helper::writer_arg::PAIR_INDEX) != 0 ? sem_k_free + helper::MAX_PARTNERS : sem_k_filled;
+    uint64_t partner[helper::MAX_PARTNERS] = {};  // NoC address 0 of each
+    for (uint32_t p = 0; p < partners; ++p) {
+        const uint32_t xy = p == 0 ? helper::writer_arg::PARTNER_X : helper::writer_arg::MORE_PARTNERS_XY + 2 * (p - 1);
+        partner[p] = get_noc_addr(get_arg_val<uint32_t>(xy), get_arg_val<uint32_t>(xy + 1), 0);
+    }
+    // one free semaphore per partner: a partner running ahead cannot release a slot another has not read
+    const auto wait_free = [&](uint32_t count) {
+        for (uint32_t p = 0; p < partners; ++p) {
+            sparse_sdpa::wait_sem_at_least(get_semaphore(sem_k_free + p), count);
+        }
+    };
+    const auto signal_filled = [&]() {
+        for (uint32_t p = 0; p < partners; ++p) {
+            sparse_sdpa::inc_remote_sem(partner[p], filled_id);
+        }
+    };
+    // this RISC's half of a chunk's K gather, then its ack
+    const auto gather_half = [&]() {
+        kreq_cb.wait_front(1);
+        const auto* request = reinterpret_cast<volatile tt_l1_ptr gather::Message*>(kreq_cb.get_read_ptr());
+        const gather::Kind kind = request->kind;
+        const uint32_t base = request->base;
+        const uint32_t dst_l1 = request->dst_l1;
+        const uint32_t split = request->split;
+        kreq_cb.pop_front(1);
+        if (kind != gather::EMPTY_HEAD) {
+            sparse_sdpa::trid_ring_gather<
+                block_cyclic,
+                bc_chunk_local,
+                bc_sp,
+                bc_shard_stride_gap,
+                bc_slab_stride_gap,
+                sparse_sdpa::tuning::K_TRID_RING>(
+                noc, kv, dst_l1, idx_ptr, base, 0, split, k_dim * kv_elem_bytes, kv_page_offset);
+            kack_cb.reserve_back(1);
+            kack_cb.push_back(1);
+        }
+        return kind;
+    };
+    uint32_t forwarded = 0;
+#ifdef SPARSE_SDPA_HELPER_PULL
+    uint32_t popped = 0;
+    // The partners read the chunk from its slot: signal it, and release the previous chunk once all of them have read
+    // it (the K buffer holds PULL_K_SLOTS chunks, so the next tilize and gather go on meanwhile).
+    const auto release_chunk = [&]() {
+        wait_free(++popped);
+        cb_pop_front(cb_k_in, k_in_chunk_tiles);
+    };
+    const auto forward_chunk = [&]() {
+        ++forwarded;
+        cb_wait_front(cb_k_in, (forwarded - popped) * k_in_chunk_tiles);
+        signal_filled();
+        if (forwarded - popped > 1) {
+            release_chunk();
+        }
+    };
+#else
+    const uint32_t tile_bytes = get_tile_size(cb_k_in);
+    constexpr uint32_t v_local_tiles = vDHt / v_split;
+    const auto forward_chunk = [&]() {
+        cb_wait_front(cb_k_in, k_in_chunk_tiles);
+        wait_free(++forwarded);
+        const uint32_t tiles_l1 = get_read_ptr(cb_k_in);
+        if (partners == 1) {
+            noc_async_write(tiles_l1, partner[0] | tiles_l1, k_in_chunk_tiles * tile_bytes);
+        } else {
+            const uint32_t qk_l1 = tiles_l1 + qk_skip_tiles * tile_bytes;
+            for (uint32_t p = 0; p < partners; ++p) {
+                const uint32_t v_l1 = tiles_l1 + p * v_local_tiles * tile_bytes;
+                noc_async_write(v_l1, partner[p] | v_l1, v_local_tiles * tile_bytes);
+                noc_async_write(qk_l1, partner[p] | qk_l1, (k_in_chunk_tiles - qk_skip_tiles) * tile_bytes);
+            }
+        }
+        noc_async_write_barrier();
+        signal_filled();
+        cb_pop_front(cb_k_in, k_in_chunk_tiles);
+    };
+#endif
+    for (uint32_t t = 0; t < tok_count; ++t) {
+        // gather one chunk ahead of the forward so the next chunk's rows arrive while this one is tilized
+        gather::Kind kind = gather_half();
+        while (kind == gather::K) {
+            kind = gather_half();
+            forward_chunk();
+        }
+        if (kind == gather::LAST_K) {
+            forward_chunk();
+        }
+    }
+#ifdef SPARSE_SDPA_HELPER_PULL
+    while (popped < forwarded) {
+        release_chunk();
+    }
+#endif
+    noc_async_atomic_barrier();
 }
 
 void kernel_main() {
@@ -229,6 +348,21 @@ void kernel_main() {
         stage_kv(stage, kv, kv_batch_page_offset);
     }
 
+    bool fed = false;
+    uint32_t out_col_bytes = 0;  // a V-split core writes its share of each output row at its column offset
+    if constexpr (k_helpers) {
+        const uint32_t role = get_arg_val<uint32_t>(helper::writer_arg::ROLE);
+        if (role == helper::HELPER) {
+            forward_k_chunks(noc, kv, idx_ptr, tok_count, kv_batch_page_offset);
+            return;
+        }
+        fed = role == helper::FED;
+        out_col_bytes =
+            get_arg_val<uint32_t>(helper::writer_arg::V_OFFSET) * tt::constants::TILE_WIDTH * out_elem_bytes;
+    }
+    constexpr uint32_t out_row_bytes = row_bytes / v_split;
+    constexpr uint32_t out_block_tiles = vDHt / v_split;
+
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
     const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
     for (uint32_t seg = 0; seg < n_segs; ++seg) {
@@ -237,10 +371,11 @@ void kernel_main() {
         const uint32_t tok = is_head ? tok_start - 1 : tok_start + f;
         const bool is_tail = !is_head && f >= tok_count;
         // Serve the first Q fetch, then each K group through the final group of this segment.
-        // Gather rows [0,split) on the writer's NoC into the reader-reserved destination, then ack.
+        // Gather rows [0,split) on the writer's NoC into the reader-reserved destination, then ack. A fed core's reader
+        // sends no requests.
         namespace gather = sparse_sdpa::gather_request;
-        gather::Kind kind;
-        do {
+        gather::Kind kind = fed ? gather::LAST_K : gather::K;
+        while (kind != gather::LAST_K) {
             kreq_cb.wait_front(1);
             const auto* request = reinterpret_cast<volatile tt_l1_ptr gather::Message*>(kreq_cb.get_read_ptr());
             kind = request->kind;
@@ -288,7 +423,7 @@ void kernel_main() {
             }
             kack_cb.reserve_back(1);
             kack_cb.push_back(1);
-        } while (kind != gather::LAST_K);
+        }
         if constexpr (split_k) {
             if (is_head) {
                 // Ship this HEAD's unnormalized state to core i-1 (which owns the token's first chunks).
@@ -334,14 +469,36 @@ void kernel_main() {
         }
         // Compute untilizes [H, V_DIM] one 32-head block at a time, and cb_out_rm holds one block.
         for (uint32_t h0 = 0; h0 < H; h0 += tt::constants::TILE_HEIGHT) {
-            out_cb.wait_front(vDHt);
+            out_cb.wait_front(out_block_tiles);
             for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
-                // row r of the block (head h0 + r) at CB read-ptr byte offset r*row_bytes; DRAM page = h*S + tok.
+                // row r of the block (head h0 + r) at CB read-ptr byte offset r*out_row_bytes; DRAM page = h*S + tok.
                 noc.async_write(
-                    out_cb, out, row_bytes, {.offset_bytes = r * row_bytes}, {.page_id = (h0 + r) * S + tok});
+                    out_cb,
+                    out,
+                    out_row_bytes,
+                    {.offset_bytes = r * out_row_bytes},
+                    {.page_id = (h0 + r) * S + tok, .offset_bytes = out_col_bytes});
             }
             noc.async_write_barrier();
-            out_cb.pop_front(vDHt);
+            out_cb.pop_front(out_block_tiles);
         }
+    }
+
+    const uint32_t pad_start = get_arg_val<uint32_t>(helper::writer_arg::PAD_START);
+    const uint32_t pad_count = get_arg_val<uint32_t>(helper::writer_arg::PAD_COUNT);
+    if (pad_count > 0) {
+        // Tokens past valid_tokens: zero rows for every head, from one zeroed DRAM-aligned row.
+        experimental::CB zero_cb(cb_zero_row);
+        zero_cb.reserve_back(1);
+        constexpr uint32_t alignment = sparse_sdpa::ZERO_ROW_ALIGNMENT;
+        const uint32_t slack = (alignment - zero_cb.get_write_ptr() % alignment) % alignment;
+        noc.async_write_zeros(zero_cb, row_bytes, {.offset_bytes = slack});
+        noc.write_zeros_l1_barrier();
+        for (uint32_t tok = pad_start; tok < pad_start + pad_count; ++tok) {
+            for (uint32_t h = 0; h < H; ++h) {
+                noc.async_write(zero_cb, out, row_bytes, {.offset_bytes = slack}, {.page_id = h * S + tok});
+            }
+        }
+        noc.async_write_barrier();
     }
 }

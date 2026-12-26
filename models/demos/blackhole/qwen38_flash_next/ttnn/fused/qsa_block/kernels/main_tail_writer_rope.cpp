@@ -14,6 +14,7 @@
 #include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "main_tail_cbs.h"
+#include "main_tail_started.h"
 
 using namespace main_tail;
 
@@ -52,6 +53,7 @@ void kernel_main() {
         }
         noc.async_write_barrier();
     } else {
+        started_wait(staging_cores);  // every staging core runs this program
         for (uint32_t s = 0; s < staging_cores; ++s) {
             const uint32_t staging_x = get_arg_val<uint32_t>(4 + 2 * s), staging_y = get_arg_val<uint32_t>(5 + 2 * s);
             noc.async_write(

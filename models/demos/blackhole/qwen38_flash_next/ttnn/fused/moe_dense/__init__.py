@@ -31,10 +31,10 @@ import ttnn
 
 from .. import gr_read, moe_experts, placement
 from .. import program as fp
-from .. import router_tail as rt
 from .. import router_tail_sc as rt_sc
 from .. import shared_expert as se
 from .. import untilize_rows as ur
+from ..router_tail import sort_form as rt
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 from ...decode_matmul import DENSE_MATH_FIDELITY_NAMES
 

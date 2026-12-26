@@ -17,6 +17,7 @@
 //   connection.
 
 #include "transport_phase.h"
+#include "../../gr_read/kernels/gr_stamps.h"
 
 constexpr uint32_t go_semaphore_id = get_compile_time_arg_val(0);
 constexpr uint32_t line_devices = get_compile_time_arg_val(1);
@@ -35,16 +36,28 @@ constexpr uint32_t partials_source = get_compile_time_arg_val(13);
 constexpr uint32_t partials_scratch_semaphore_id = get_compile_time_arg_val(14);
 constexpr uint32_t partials_page_tile_stride = get_compile_time_arg_val(15);
 constexpr uint32_t partials_page_rank_stride = get_compile_time_arg_val(16);
+#ifdef GR_ROW0_FABRIC
+constexpr uint32_t stats_rows = 1;  // row 0 of faces 0 and 1 per tile (gr_rows.h), one packet each
+constexpr uint32_t partials_rows = 1;
+constexpr uint32_t stats_row_mode = 2;
+constexpr uint32_t partials_row_mode = 2;
+#else
 constexpr uint32_t stats_rows = get_compile_time_arg_val(17);  // valid rows of a tile (32 = send whole tiles)
 constexpr uint32_t partials_rows = get_compile_time_arg_val(18);
 constexpr uint32_t stats_row_mode =
     get_compile_time_arg_val(19);  // 0 whole tile, 1 span packet, 2 chunk packets, 3 packed
 constexpr uint32_t partials_row_mode = get_compile_time_arg_val(20);
+#endif
 constexpr uint32_t stats_pack_cb = get_compile_time_arg_val(21);  // modes 3, 4: landing slots + staging (L1 raw buffer)
 constexpr uint32_t partials_pack_cb = get_compile_time_arg_val(22);
 constexpr uint32_t stats_slot_bytes = get_compile_time_arg_val(23);
 constexpr uint32_t partials_slot_bytes = get_compile_time_arg_val(24);
 constexpr uint32_t accessor_args_base = 25;
+#ifdef GR_PACKED_PARTIALS
+constexpr bool partials_packed = true;  // the partials phase row-packed by its producers (transport_phase.h)
+#else
+constexpr bool partials_packed = false;
+#endif
 constexpr uint32_t stats_first_arg = 3;
 constexpr bool no_barrier = stats_row_mode == 4;  // row mode 4 = packed without the barrier (transport_phase.h)
 static_assert(no_barrier == (partials_row_mode == 4), "both phases run without the barrier, or neither");
@@ -64,6 +77,7 @@ constexpr uint32_t tail_arg() {
 }
 
 void kernel_main() {
+    GRS_BEGIN();
     const uint32_t rank = get_arg_val<uint32_t>(0);
     const uint32_t delay_before_arrive = get_arg_val<uint32_t>(1);
     const uint32_t delay_after_reset = get_arg_val<uint32_t>(2);
@@ -82,6 +96,7 @@ void kernel_main() {
     constexpr uint32_t partials_land_addr = tail_arg<no_barrier, tail + 3>();
     LineSender line;
     line.open<line_devices>(rank, connection_arg);
+    GRS_MARK();
     if (delay_before_arrive != 0) {
         riscv_wait(delay_before_arrive);
     }
@@ -129,8 +144,11 @@ void kernel_main() {
             partials_pack_cb,
             partials_slot_bytes,
             partials_land_addr,
-            partials_data1_addr>(line, partials_gathered_args, partials_local_args, partials_first_arg, 0);
+            partials_data1_addr,
+            partials_packed>(line, partials_gathered_args, partials_local_args, partials_first_arg, 0);
     }
     const Noc noc;
     noc.async_full_barrier();
+    GRS_MARK();
+    GRS_FLUSH();
 }

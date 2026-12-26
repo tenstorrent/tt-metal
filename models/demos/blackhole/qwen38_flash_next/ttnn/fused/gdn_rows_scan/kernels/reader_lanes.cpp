@@ -22,7 +22,7 @@
 
 namespace {
 constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
-constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_gall = 13, cb_beta = 18, cb_decay = 19;
+constexpr uint32_t cb_mask = 8;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t lanes = get_compile_time_arg_val(2);
@@ -47,21 +47,6 @@ void read_pages(uint32_t cb_id, const Accessor& tensor, const uint32_t* page_ids
     for (uint32_t t = 0; t < count; ++t) {
         noc.async_read(
             tensor, cb, tensor.get_aligned_page_size(), {.page_id = page_ids[t]}, {.offset_bytes = t * page_bytes});
-    }
-}
-
-// Fill one fp32 tile (1024 words) with `value`: RISC word stores, eight per iteration.
-inline void fill_tile_words(uint32_t l1_addr, uint32_t value) {
-    CoreLocalMem<volatile uint32_t> words(l1_addr);
-    for (uint32_t k = 0; k < fp32_tile_bytes / 4; k += 8) {
-        words[k] = value;
-        words[k + 1] = value;
-        words[k + 2] = value;
-        words[k + 3] = value;
-        words[k + 4] = value;
-        words[k + 5] = value;
-        words[k + 6] = value;
-        words[k + 7] = value;
     }
 }
 
@@ -225,12 +210,6 @@ void kernel_main() {
         read_pages(cb_w, norm, norm_pages, head_tiles, bf16_tile_bytes);
         noc.async_read_barrier();
         CircularBuffer(cb_w).push_back(head_tiles);
-        // reduce scalers (fp32, whole tiles): 1.0 for sums, 1/128 for means
-        CircularBuffer(cb_scaler).reserve_back(2);
-        const uint32_t scaler_l1 = CircularBuffer(cb_scaler).get_write_ptr();
-        fused_rows::fill_words(scaler_l1, fp32_tile_bytes / 4, 0x3F800000u);
-        fused_rows::fill_words(scaler_l1 + fp32_tile_bytes, fp32_tile_bytes / 4, 0x3C000000u);
-        CircularBuffer(cb_scaler).push_back(2);
     }
 
     for (uint32_t item = 0; item < items; ++item) {
@@ -327,23 +306,5 @@ void kernel_main() {
             }
         }
         CircularBuffer(cb_mask).push_back(rows);
-        // The gates: each lane row's element of cb_gall (tile 0 beta, tile 1 decay) replicated into one full fp32 tile
-        // per row (exact 32-bit copies), pushed row by row so row 0 starts first.
-        {
-            CircularBuffer(cb_gall).wait_front(2);
-            const CoreLocalMem<volatile uint32_t> gates(CircularBuffer(cb_gall).get_read_ptr());
-            CircularBuffer(cb_beta).reserve_back(rows);
-            CircularBuffer(cb_decay).reserve_back(rows);
-            const uint32_t beta_l1 = CircularBuffer(cb_beta).get_write_ptr();
-            const uint32_t decay_l1 = CircularBuffer(cb_decay).get_write_ptr();
-            for (uint32_t r = 0; r < rows; ++r) {
-                const uint32_t element = fused_rows::face_element(row0 + r, head);
-                fill_tile_words(beta_l1 + r * fp32_tile_bytes, gates[element]);
-                fill_tile_words(decay_l1 + r * fp32_tile_bytes, gates[fp32_tile_bytes / 4 + element]);
-                CircularBuffer(cb_beta).push_back(1);
-                CircularBuffer(cb_decay).push_back(1);
-            }
-            CircularBuffer(cb_gall).pop_front(2);
-        }
     }
 }

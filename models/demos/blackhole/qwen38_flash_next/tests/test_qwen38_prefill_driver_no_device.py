@@ -79,7 +79,7 @@ def test_run_sequences_alignment_chunks_tail_and_handoff(harness, start: int, co
             expected.append(("prepare", 32, padded[index + 1], context))
         if (index + 1) % 4 == 0:
             expected += [("record", index // 4), ("wait", index // 4)]
-    expected += [("synchronize",), ("finish", CHUNK_ROWS, start + count), ("synchronize",)]
+    expected += [("finish", CHUNK_ROWS, start + count)]  # queued behind the last chunk
     assert log[len(forced) :] == expected
     assert timing.verify_ms is not None and timing.handoff_ms >= 0.0
     assert timing.traced is True and timing.gdn_step_anchor is False
@@ -100,7 +100,7 @@ def test_eager_chunks_pass_the_gdn_step_anchor_per_chunk_and_skip_the_trace_veri
     chunks = [entry for entry in harness.log if entry[0] in ("eager", "replay", "verify")]
     assert chunks == [("eager", 32, anchor, None)] * 4
     synchronizes = [entry for entry in harness.log if entry[0] == "synchronize"]
-    assert len(synchronizes) == 3  # the seed and the two around the hand-off; the non-blocking chunks add none
+    assert len(synchronizes) == 1  # the seed; the non-blocking chunks and the hand-off add none
     # The blocking (timed) form synchronizes after every eager chunk so the wall is the chunk's.
     harness.log.clear()
     timed = prefill.run(list(range(64)), start_position=0, ple_context=None, time_each_chunk=True)
@@ -110,8 +110,6 @@ def test_eager_chunks_pass_the_gdn_step_anchor_per_chunk_and_skip_the_trace_veri
         "eager",
         "synchronize",
         "eager",
-        "synchronize",
-        "synchronize",
         "synchronize",
     ]
     # The traced form carries the flag its capture had (the chain passes its own); a replay never takes it per chunk.
@@ -208,20 +206,20 @@ def test_driver_source_pins() -> None:
 
     source = inspect.getsource(driver_module)
     assert source.count("ttnn._ttnn_execute_trace(") == 1 and "ttnn.execute_trace(" not in source
-    assert source.count("TraceAllocationTracker.verify_before_replay(self.mesh, trace_id)") == 1
+    assert source.count("TraceAllocationTracker.verify_before_replay(self.mesh, part_id)") == 1
     run = inspect.getsource(Qwen38ChunkPrefill.run)
     order = (
         "self.forced_step(token, ple_context)",
         "ttnn.synchronize_device(self.mesh)",
         "self.model.reset_chunk_state_inplace(self.state, self.chunk_state)",
         "verify_before_replay",
-        "pending = self._prepare(plan, starts, 0, ple_context, position, positions, features, feature_cursor)",
+        "plan, starts, 0, ple_context, position, positions, features, feature_cursor, ple_later=head_first",
         "self.model.write_chunk_accepted(self.chunk_state, accepted)",
         "prepared, prepare_ns, feature_cursor = pending",
-        "ple_context = prepared.contexts[real_rows]",
         "self.model.upload_chunk_inputs(chunk_state, prepared)",
+        "ple_context = prepared.contexts[real_rows]",
         "self._run_chunk(blocking=True, kind=kind)",
-        "self._run_chunk(blocking=False, kind=kind)",
+        "self._run_chunk(blocking=False, kind=kind, **(",
         "pending = self._prepare(\n                    plan, starts, index + 1, ple_context, position, positions, features, feature_cursor\n                )",
         "ttnn.event_synchronize(ttnn.record_event(self.mesh, cq_id=0))",
         "between_chunks(row_offset, len(remaining))",
@@ -236,30 +234,30 @@ def test_driver_source_pins() -> None:
     prepare = inspect.getsource(Qwen38ChunkPrefill._prepare)
     assert (
         "prepared = self.model.prepare_chunk_inputs(" in prepare
-        and "positions=chunk_positions, features=chunk_features" in prepare
+        and "positions=chunk_positions,\n            features=chunk_features," in prepare
     )
     assert "chunk_features, feature_cursor = vision_splice.split_features(rows, features, feature_cursor)" in prepare
-    assert "rows = rows + [self.pad_token_id] * (self._form_rows(kind) - len(rows))" in prepare
+    assert "rows = self._padded(rows, kind)" in prepare
     # The host half (the lookup and the packing) is timed apart from the copies' enqueue and the slab's event wait.
     assert run.index("slab_prepare_ms.append(prepare_ns / 1_000_000)") < run.index(
         "slab_upload_ms.append((replay_started_ns - upload_started_ns)"
     )
     assert "slab_wait_ms.append((time.perf_counter_ns() - wait_started_ns)" in run
     # A slab waits for the previous slab's event once its own replay is queued (the host runs one slab ahead).
-    assert run.index("self._run_chunk(blocking=False, kind=kind)") < run.index("ttnn.event_synchronize(slab_event)")
+    assert run.index("self._run_chunk(blocking=False, kind=kind, **(") < run.index("ttnn.event_synchronize(slab_event)")
     assert run.index("ttnn.event_synchronize(slab_event)") < run.index(
         "slab_event = ttnn.record_event(self.mesh, cq_id=0)"
     )
     assert run.count("ttnn.record_event(") == 2 and run.count("ttnn.event_synchronize(") == 2
     chunk = inspect.getsource(Qwen38ChunkPrefill._run_chunk)
-    assert "ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)" in chunk
+    assert "ttnn._ttnn_execute_trace(self.mesh, part_id, cq_id=0, blocking=blocking)" in chunk
     assert (
         "self.model.forward_prefill_chunk_generic(\n"
         "            chunk_state, self.state, gdn_step_anchor=self.gdn_step_anchor and short, mtp=self._extension(kind)\n"
         "        )"
     ) in chunk
     extension = inspect.getsource(Qwen38ChunkPrefill._extension)
-    assert 'return {"short": self.mtp, "long": self.long_mtp, "slab": self.long_mtp}[kind]' in extension
+    assert 'return {"short": self.mtp, "long": self.long_mtp, "slab": self.long_mtp, "wide": None}[kind]' in extension
     assert 'short = kind == "short"' in chunk
     assert CHUNK_PAD_TOKEN_ID == 0 and driver_module.CHUNK_EVENT_INTERVAL == 4
 

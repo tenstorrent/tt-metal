@@ -15,6 +15,7 @@
 #include "api/tensor/noc_traits.h"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 #include "index_tail_cbs.h"
+#include "main_tail_started.h"
 
 using namespace index_tail;
 
@@ -40,6 +41,7 @@ void kernel_main() {
     // this core's query / key hand-off counters, and the norm core's (the peer's) room counter
     Semaphore<> query_handoff(query_semaphore_id), key_handoff(key_semaphore_id), rope_ready(ready_semaphore_id);
 
+    started_raise(peer_x, peer_y);
     generate_bcast_col_scalar(CircularBuffer(cb_scalar), 0xBF800000u);
     if (do_query) {
         CircularBuffer(cb_cos).reserve_back(rope_tiles);

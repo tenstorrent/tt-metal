@@ -846,6 +846,12 @@ LANE_BODY = (
     "forward_verify_lanes",
     "forward_commit_lanes",
     "_forward_layer_verify_lanes",
+    "_forward_layer_lanes_spanned",
+    "_lane_layer_forward",
+    "_lane_span",
+    "_lane_final_rows",
+    "_inject_lane_ple",
+    "_embed_lane_ids",
     "_forward_alignment_lanes",
     "accept_rows_lanes",
     "_select_lane_residual_rows",
@@ -920,8 +926,15 @@ def test_lane_bodies_create_no_host_tensors_loop_over_no_lane_and_advance_the_po
         "ttnn.gather(lanes_row, 3, gather_index" in alignment
         and "_select_lane_residual_rows(verify, residual)" in alignment
     )
-    for body in (source, alignment):
-        assert "rows=verify.lanes * verify.rows, sentinel_tail=verify.constants.sentinel_tail" in body
+    argmaxes = source_segment(MTP_LANES_SOURCE, functions["_alignment_argmax_lanes"])
+    for body in (source, argmaxes):
+        assert (
+            "total = verify.lanes * verify.rows" in body
+            or ", total = verify.alignment, verify.lanes * verify.rows" in body
+        )
+        assert "_row_form_rows(verify), total, verify.constants.sentinel_tail" in body
+    final = ordered_calls(functions["_lane_final_ids"])
+    assert final.index("_lane_final_rows") < final.index("_resolve_rows")
     # The QSA lane verify redirects an inactive lane's KV writes: the state needs the scratch rows.
     assert "kv_scratch_rows=kv_scratch_rows(layer.attention.allocated_context)" in source_segment(
         MTP_LANES_SOURCE, functions["_allocate_layer_lane_state"]
@@ -932,7 +945,9 @@ def test_every_lane_layer_commits_the_previous_pass_before_its_new_rows() -> Non
     functions = source_functions(MTP_LANES_SOURCE)
     calls = ordered_calls(functions["_forward_layer_verify_lanes"])
     order = {name: calls.index(name) for name in calls}
-    assert order["layer.ple.commit_rows_lanes"] < order["layer.ple.inject_rows_lanes"]
+    assert order["_inject_lane_ple"] < order["layer.attention_gr.read_rows"]
+    ple = ordered_calls(functions["_inject_lane_ple"])
+    assert ple.index("layer.ple.commit_rows_lanes") < ple.index("layer.ple.inject_rows_lanes")
     assert order["layer.attention.commit_rows_lanes"] < order["layer.attention.forward_rows_lanes"]
     assert order["layer.attention.commit_verify_lanes"] < order["layer.attention.forward_verify_lanes"]
     assert (
@@ -952,8 +967,8 @@ def test_every_lane_layer_commits_the_previous_pass_before_its_new_rows() -> Non
     )
     assert (
         model_calls.index("_embed_rows")
-        < model_calls.index("_forward_layer_verify_lanes")
-        < model_calls.index("model.final_mixer.rows")
+        < model_calls.index("_lane_layer_forward")
+        < model_calls.index("_lane_final_ids")
     )
     assert (
         model_calls.index("accept_rows_lanes")
@@ -1172,7 +1187,7 @@ def test_ple_lane_import_lands_the_nine_slots_and_the_context_in_one_lane(fake, 
 
 def test_batched_ple_lane_lookup_is_the_per_lane_lookup_in_one_read(expect_error, monkeypatch) -> None:
     """``lookup_tokens_lanes`` chains every lane from its own context and reads every row in one batch, equal to the
-    per-lane ``lookup_tokens`` payloads back to back."""
+    one-lane payloads back to back."""
 
     lookup = object.__new__(ple_module.Qwen38ResidentPLELookup)
     lookup.vocab_size, lookup.eos_token_id = 1000, 2
@@ -1198,9 +1213,9 @@ def test_batched_ple_lane_lookup_is_the_per_lane_lookup_in_one_read(expect_error
     assert len(reads) == 1  # one read for every lane
     expected = bytearray()
     for tokens, context in zip(tokens_by_lane, contexts):
-        part, chain = lookup.lookup_tokens(tokens, context)
+        part, chains = lookup.lookup_tokens_lanes([tokens], [context])
         expected += part
-        assert lane_contexts[tokens_by_lane.index(tokens)] == chain
+        assert lane_contexts[tokens_by_lane.index(tokens)] == chains[0]
     assert bytes(payload) == bytes(expected)
     with expect_error(ValueError):
         lookup.lookup_tokens_lanes(tokens_by_lane, contexts[:2])
@@ -1312,7 +1327,9 @@ def test_forward_draft_lanes_is_the_eager_row_chain_per_lane_and_assembles_the_n
     alignment_layer_state = mtp_lanes.Qwen38TTNNMTPLaneLayerState(
         layer.namespace, 0, attention_state, alignment_rows, None, SimpleNamespace(rows=lanes * rows), None
     )
-    final_mixer = SimpleNamespace(rows=lambda residual_rows, flat_views=False: world.final(residual_rows))
+    final_mixer = SimpleNamespace(
+        rows=lambda residual_rows, flat_views=False, valid_rows=None: world.final(residual_rows)
+    )
     alignment = mtp_lanes.Qwen38TTNNMTPLaneAlignment(
         layer,
         RowsMixer(world.mix),
@@ -1479,7 +1496,7 @@ def test_lane_chain_steps_commit_then_ple_rows_then_verify_and_draft_and_reads_o
         mtp_lanes, "read_lane_pass_row", lambda verify_, draft_: (calls.append("readback"), (readback, assembled))[1]
     )
     monkeypatch.setattr(
-        mtp_lanes, "write_lane_ple_rows", lambda model_, verify_, tokens: calls.append(f"ple_rows:{tokens[0][0]}")
+        mtp_lanes, "write_lane_ple_rows", lambda model_, verify_, tokens, **_: calls.append(f"ple_rows:{tokens[0][0]}")
     )
     monkeypatch.setattr(
         mtp_lanes, "write_lane_verify_inputs", lambda model_, verify_, tokens: calls.append("host_inputs")
@@ -1547,11 +1564,11 @@ def test_lane_draft_body_moves_ids_by_copy_and_orders_history_rows_and_assembly(
         "forward_draft_history_lanes(model, verify, draft)",
         "qsa.commit_verify_lanes(draft.qsa_state, draft.advance_selectors)",
         "single_row=True,",
+        "_embed_lane_ids(model, token_lanes_row, lanes)",
         "embed_device_token_rows(token_tile)",
-        "alignment.input_mixer.rows(embedding_rows, roots)",
-        "_forward_layer_verify_lanes(alignment.layer, mixed, draft.layer_state, draft,",
-        "alignment.final_mixer.rows(residual, flat_views=True)",
-        "_resolve_rows(model, hidden, rows=lanes, sentinel_tail=draft.sentinel_tail)",
+        "alignment.input_mixer.rows(embedding_rows, roots, valid_rows=lanes, lanes=True)",
+        "_lane_layer_forward(alignment.layer, mixed, draft.layer_state, draft,",
+        "_lane_final_ids(model, residual, alignment.final_mixer, lanes, lanes, draft.sentinel_tail",
         '_land(pass_row, draft.pass_row, label="assembled lane pass row")',
         '_land(token_tile, verify.token_row, label="assembled lane verify token row")',
         '_land(draft_lanes, verify.draft_lanes, label="assembled lane draft lanes")',
@@ -1746,7 +1763,7 @@ def test_lane_chain_active_mask_parks_and_admits_lanes_exactly(expect_error, mon
     stub = _lane_chain_stub(monkeypatch)
     calls: list = []
     monkeypatch.setattr(mtp_lanes, "read_lane_pass_row", lambda verify_, draft_: (stub.readback, stub.assembled))
-    monkeypatch.setattr(mtp_lanes, "write_lane_ple_rows", lambda model_, verify_, tokens: None)
+    monkeypatch.setattr(mtp_lanes, "write_lane_ple_rows", lambda model_, verify_, tokens, **_: None)
     monkeypatch.setattr(
         mtp_lanes,
         "write_lane_active",

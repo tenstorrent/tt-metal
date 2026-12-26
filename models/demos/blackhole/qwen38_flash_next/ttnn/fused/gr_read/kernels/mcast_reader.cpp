@@ -14,6 +14,8 @@
 #include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "gr_stamps.h"
+#include "gr_rows.h"
 
 constexpr uint32_t receive_cb = get_compile_time_arg_val(0);
 constexpr uint32_t receive_tiles = get_compile_time_arg_val(1);
@@ -59,6 +61,7 @@ FORCE_INLINE void read_stream(const Args& args, uint32_t cb_id, uint32_t first_a
 }
 
 void kernel_main() {
+    GRS_BEGIN();
     DataflowBuffer received(receive_cb);
     Semaphore<> landed(semaphore_id);
     received.reserve_back(receive_tiles);
@@ -69,6 +72,13 @@ void kernel_main() {
     {
         constexpr auto args0 = TensorAccessorArgs<accessor_args_base>();
         constexpr auto args1 = TensorAccessorArgs<args0.next_compile_time_args_offset()>();
+#ifdef GR_GATE_SEM
+        // the streams start once other cores of this program raised GR_GATE_SEM GR_GATE_COUNT times (a stream's
+        // pages are theirs; the wait also keeps these reads off the DRAM while the program's first reads run)
+        Semaphore<> streams_go(GR_GATE_SEM);
+        streams_go.wait(GR_GATE_COUNT);
+        streams_go.set(0);
+#endif
         if constexpr (num_streams > 0) {
             read_stream(args0, get_compile_time_arg_val(5), 0);
         }
@@ -76,8 +86,16 @@ void kernel_main() {
             read_stream(args1, get_compile_time_arg_val(6), stream_runtime_args);
         }
     }
+    GRS_MARK();
     {
         landed.wait(senders);
+#ifdef GR_U_STAGE_CB
+        // the senders' packed rows (gr_rows.h) into row 0 of the tiles
+        gr_rows::scatter(
+            get_write_ptr(GR_U_STAGE_CB), received.get_write_ptr(), receive_tiles, get_tile_size(receive_cb));
+#endif
         received.push_back(receive_tiles);
     }
+    GRS_MARK();
+    GRS_FLUSH();
 }

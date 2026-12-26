@@ -38,6 +38,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     make_gdn_module,
     make_ple_module,
     ordered_calls,
+    ple_rows_close,
     residual_rows,
     run_gdn_steps,
     seed_gdn_state,
@@ -52,6 +53,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_wrap
+
+
+@pytest.fixture(autouse=True)
+def _composed_gdn_half(monkeypatch):
+    """These tests drive the composed GDN decode chain on fakes; gdn_core (on by default) needs a real mesh."""
+    monkeypatch.setenv("QWEN38_FUSED_OFF", "gdn_core")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 GDN_SOURCE = ROOT / "ttnn" / "gdn.py"
@@ -488,11 +496,14 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
     def walk(node, prefix: str = "self.") -> list[str]:
         return [call.removeprefix(prefix) for call in ordered_calls(node) if call.startswith(prefix + "_")]
 
-    # forward_rows gathers and hands the body to the resolved rows form; the composed body is walked below.
+    # forward_rows runs gdn_in_rows and the fold where they admit the call, else gathers and hands the body to the
+    # resolved rows form; the composed body is walked below.
     assert walk(methods["forward_rows"]) == [
         "_validate_state",
         "_validate_rows_state",
+        "_rows_in_admits",
         "_all_gather_rows",
+        "_rows_body_slab",
         "_rows_body",
     ]
     assert walk(ast.parse(inspect.getsource(gdn_rows_wrap.rows_body_composed)), "gdn.") == [
@@ -523,7 +534,7 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
     assert walk(methods["_advance_history_rows"]) == ["_conv_window_rows", "_select_rows"]
     # the conv, recurrent inputs, recurrent step and gate run inside the resolved gdn_step chain (ttnn/fused/gdn_step)
     forward = methods["forward_decode"]
-    assert walk(forward) == ["_validate_state", "_all_gather_hidden", "_project", "_gdn_step", "_out_project"]
+    assert walk(forward) == ["_validate_state", "_gdn_core", "_gdn_in", "_gdn_step", "_out_project"]
     assert "rows" not in source_segment(GDN_SOURCE, forward)
 
 
@@ -560,17 +571,18 @@ def test_ple_rows_equal_sequential_prepared_steps_and_commit_selects_the_history
     delta_rows = cat_shards(result.residual_delta, 3)
     assert delta_rows.shape == (1, rows, 4, 2560)
     for row in range(rows):
-        assert torch.equal(delta_rows[:, row : row + 1], deltas[row]), row
+        assert ple_rows_close(delta_rows[:, row : row + 1], deltas[row]), row
 
     constants = gdn_module.Qwen38TTNNGDNRowsConstants.allocate("mesh", module.mesh_contract, rows=rows)
     module.commit_rows(rows_state, gdn_rows_selectors(accepted, constants))
     module.commit_rows_host(rows_state, prepared_rows, accepted)
-    assert torch.equal(cat_shards(rows_state.history, 3), histories[accepted])
+    committed = cat_shards(rows_state.history, 3)
+    assert ple_rows_close(committed, histories[accepted])
     assert rows_state.token_context == contexts[accepted + 1]
     # Round trip to the nine-slot form.
     back = module.allocate_state()
     rows_state.store_to_state(back)
-    assert torch.equal(torch.cat([cat_shards(slot, 3) for slot in back.conv], dim=1), histories[accepted])
+    assert torch.equal(torch.cat([cat_shards(slot, 3) for slot in back.conv], dim=1), committed)
     assert back.token_context.tolist() == [list(contexts[accepted + 1])]
 
 

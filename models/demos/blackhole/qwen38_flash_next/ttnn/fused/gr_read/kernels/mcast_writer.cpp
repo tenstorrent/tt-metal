@@ -21,9 +21,11 @@ constexpr uint32_t semaphore_id = get_compile_time_arg_val(5);
 constexpr uint32_t accessor_args_base = 6;
 
 void kernel_main() {
+    GRS_BEGIN();
     constexpr auto tiles_args = TensorAccessorArgs<accessor_args_base>();
     constexpr auto extra_args = TensorAccessorArgs<tiles_args.next_compile_time_args_offset()>();
     {
         mcast_phase<src_cb, dst_cb, num_tiles, write_tiles, extra_cb, semaphore_id>(tiles_args, extra_args, 0);
     }
+    GRS_FLUSH();
 }

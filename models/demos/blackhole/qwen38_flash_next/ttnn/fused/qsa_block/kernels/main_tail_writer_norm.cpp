@@ -7,7 +7,8 @@
 // key (role 1) hands its tiles 2..7 to every staging core instead.
 // Compile-time args: 0 role, then TensorAccessorArgs query.
 // Runtime args: 0 query address, 1 rows, 2 head, 3 rope core x, 4 rope core y, 5 staging core count, then the staging
-// cores' (x, y) pairs (QSA_LIVE, query heads: arg 6 the live lane count).
+// cores' (x, y) pairs (QSA_LIVE, query heads: arg 6 the live lane count).  QSA_LIVE_ONLY: the query's reader takes the
+// second half of the live lanes' rows of the local heads, so none of the zeros is written.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -16,6 +17,7 @@
 #include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "main_tail_cbs.h"
+#include "main_tail_started.h"
 
 using namespace main_tail;
 
@@ -32,6 +34,8 @@ void kernel_main() {
     const Noc noc;
     Semaphore<> rope_handoff(rope_semaphore_id), key_normalized_handoff(key_normalized_semaphore_id);
 
+    // the rope core (and, for the key, every staging core) runs this program before any write into its buffers
+    started_wait(role == 0 ? 1 : 1 + staging_cores);
     CircularBuffer(cb_n).wait_front(head_tiles);
     {
         // the rope core's cb_in / cb_rot sit at the same L1 addresses as here (declared on both, unused on this core)
@@ -67,6 +71,9 @@ void kernel_main() {
             const uint32_t page = head * rows + lane;
 #ifdef QSA_LIVE
             if (lane >= live_lanes) {
+#ifdef QSA_LIVE_ONLY
+                break;
+#endif
                 noc.async_write(
                     CircularBuffer(cb_zero), query, query_row_bytes, {}, {.page_id = page, .offset_bytes = 0});
                 for (uint32_t zero_head = head + local_heads; zero_head < query_heads; zero_head += local_heads) {
@@ -80,7 +87,9 @@ void kernel_main() {
                 continue;
             }
 #endif
+#ifndef QSA_LIVE_ONLY
             noc.async_write(CircularBuffer(cb_zero), query, head_row_bytes, {}, {.page_id = page, .offset_bytes = 0});
+#endif
             for (uint32_t c = rope_tiles; c < head_tiles; ++c) {
                 for (uint32_t half = 0; half < 2; ++half) {
                     noc.async_write(
@@ -92,6 +101,7 @@ void kernel_main() {
                          .offset_bytes = head_row_bytes + c * 2 * half_row_bytes + half * half_row_bytes});
                 }
             }
+#ifndef QSA_LIVE_ONLY
             for (uint32_t zero_head = head + local_heads; zero_head < query_heads; zero_head += local_heads) {
                 noc.async_write(
                     CircularBuffer(cb_zero),
@@ -100,6 +110,7 @@ void kernel_main() {
                     {},
                     {.page_id = zero_head * rows + lane, .offset_bytes = 0});
             }
+#endif
         }
         noc.async_write_barrier();
     } else {

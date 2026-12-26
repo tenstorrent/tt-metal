@@ -88,6 +88,8 @@ def image_spans(token_ids: Sequence[int], *, image_token_id: int = IMAGE_TOKEN_I
 def image_lanes(token_ids: Sequence[int], *, image_token_id: int = IMAGE_TOKEN_ID) -> list[int]:
     """The lanes (row indices) of a chunk's token ids that are image pads, in order."""
 
+    if image_token_id not in token_ids:
+        return []
     return [lane for lane, token in enumerate(token_ids) if int(token) == image_token_id]
 
 

@@ -22,8 +22,8 @@ from typing import Any
 
 import ttnn
 
-from ...contracts import TP_SIZE
-from .. import gr_read
+from ...contracts import TP_SIZE, decode_packet_bytes
+from .. import gr_read, gr_stamps
 from .. import program as fp
 
 NAME = "gr_fold"
@@ -196,7 +196,7 @@ def _row_mode(t, links, mode=None):
     face, row = tile_bytes // 4, tile_bytes // 64
     packed = 2 * t.rows * row if t.rows <= 16 else 2 * face + 2 * (t.rows - 16) * row
     my_tiles = -(-t.tiles // links)
-    if my_tiles * packed > int(ttnn.get_tt_fabric_max_payload_size_bytes()):
+    if my_tiles * packed > decode_packet_bytes():
         return 1, 0
     return 3, -(-(my_tiles * packed) // 16) * 16
 
@@ -211,7 +211,16 @@ def ring_route() -> bool:
 
 
 def transport_mesh_program(
-    mesh, transports, *, semaphores, cbs, kernels=lambda rank: [], links: int = 1, ring: bool | None = None
+    mesh,
+    transports,
+    *,
+    semaphores,
+    cbs,
+    kernels=lambda rank: [],
+    links: int = 1,
+    ring: bool | None = None,
+    stamp_cores=None,
+    transport_defines=(),
 ) -> "ttnn.MeshProgramDescriptor":
     """One ProgramDescriptor per mesh coordinate: ``kernels(rank)`` plus each link's transport reader (NCRISC,
     backward) and writer (BRISC, forward).
@@ -221,7 +230,8 @@ def transport_mesh_program(
     phases. ``ring`` (default ``ring_route()``) adds the wrap connections and the ring ranges
     (``QWEN38_RING_ROUTE``). The program's own ``semaphores`` (fixed ids) precede the connection semaphores
     ``setup_fabric_connection`` adds (backward, then forward), so ids are stable across builds; that call mutates the
-    descriptor and returns the runtime args, so the transport kernels are built twice."""
+    descriptor and returns the runtime args, so the transport kernels are built twice. ``stamp_cores``: the program's
+    cores, for the GR read's stage stamps (``gr_stamps``); ``transport_defines``: the transport kernels' defines."""
 
     geometry = line(mesh)
     if not 1 <= len(transports) <= 2:
@@ -261,6 +271,7 @@ def transport_mesh_program(
                 )
             )
     ring = ring_route() if ring is None else ring
+    defines = [*transport_defines, *([("QWEN38_RING_ROUTE", "1")] if ring else [])]
     mesh_program = ttnn.MeshProgramDescriptor()
     for rank, (coordinate, node) in enumerate(geometry.ranks()):
         before, after = (first.delays or {}).get(rank, (0, 0))
@@ -305,7 +316,7 @@ def transport_mesh_program(
                     ttnn.CoreRangeSet([ttnn.CoreRange(cores[i], cores[i])]),
                     compile_args[i],
                     [(cores[i], base + list(per_link_args[i]))],
-                    defines=[("QWEN38_RING_ROUTE", "1")] if ring else (),
+                    defines=defines,
                 )
                 for i in range(links)
             ]
@@ -333,9 +344,15 @@ def transport_mesh_program(
             )
             for i in range(links)
         ]
+        program_kernels = others + transport(fp.reader_kernel, backward) + transport(fp.writer_kernel, forward)
+        program_cbs = list(cbs)
+        if stamp_cores is not None:
+            program_kernels, program_cbs = gr_stamps.instrument(
+                mesh, "read_a", program_kernels, program_cbs, stamp_cores
+            )
         mesh_program[ttnn.MeshCoordinateRange(coordinate, coordinate)] = ttnn.ProgramDescriptor(
-            kernels=others + transport(fp.reader_kernel, backward) + transport(fp.writer_kernel, forward),
+            kernels=program_kernels,
             semaphores=list(seed.semaphores),
-            cbs=list(cbs),
+            cbs=program_cbs,
         )
     return mesh_program

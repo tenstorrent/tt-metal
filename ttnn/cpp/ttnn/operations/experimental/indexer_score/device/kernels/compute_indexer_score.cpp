@@ -37,7 +37,8 @@ constexpr uint32_t shard_key_stripes = get_named_compile_time_arg_val("key_strip
 constexpr uint32_t shard_physical_sp = get_named_compile_time_arg_val("physical_sp");
 // Metadata-derived causal values arrive through a reader-produced mailbox because compute cannot issue
 // NoC reads.
-constexpr bool chunk_start_from_metadata = get_named_compile_time_arg_val("metadata_mode") != 0;
+constexpr uint32_t metadata_kind = get_named_compile_time_arg_val("metadata_mode");
+constexpr bool chunk_start_from_metadata = metadata_kind != indexer_metadata_kind::Off;
 constexpr uint32_t cb_meta_derived = get_named_compile_time_arg_val("cb_meta_derived");
 
 // ---------------------------------------------------------------------------------------------------
@@ -372,9 +373,11 @@ void kernel_main() {
         cb_derived.wait_front(1);
         const auto word = [](uint32_t i) { return ckernel::read_tile_value(cb_meta_derived, 0, i); };
         bounds.kv_len_tiles = word(indexer_score_kv_len_tiles_word);
-        bounds.chunk_start_tiles = word(indexer_score_chunk_start_tiles_word);
-        bounds.straddle_q_tile = word(indexer_score_straddle_q_tile_word);
-        bounds.straddle_jump_tiles = word(indexer_score_straddle_jump_tiles_word);
+        if constexpr (metadata_kind == indexer_metadata_kind::ChunkStart) {
+            bounds.chunk_start_tiles = word(indexer_score_chunk_start_tiles_word);
+            bounds.straddle_q_tile = word(indexer_score_straddle_q_tile_word);
+            bounds.straddle_jump_tiles = word(indexer_score_straddle_jump_tiles_word);
+        }
         cb_derived.pop_front(1);
     }
     // Length-aware lanes: per-lane live-tile bounds published by the reader. Read before the zero-work return so the

@@ -342,14 +342,14 @@ class Qwen38TTNNDeviceSamplerConstants:
                 raise RuntimeError(f"{name} must be {dtype} {layout} {shape}, got {_metadata(tensor)}")
             mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
 
-    def _write(self, name: str, host: torch.Tensor, dtype, layout=None) -> None:
+    def _write(self, name: str, host: torch.Tensor, dtype, layout=None, cq_id: int = 0) -> None:
         image = ttnn.from_torch(
             host,
             dtype=dtype,
             layout=ttnn.TILE_LAYOUT if layout is None else layout,
             mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
         )
-        ttnn.copy_host_to_device_tensor(image, getattr(self, name))
+        ttnn.copy_host_to_device_tensor(image, getattr(self, name), **({"cq_id": cq_id} if cq_id else {}))
 
     def write_policy(self, policy: Qwen38DeviceSamplerPolicy) -> dict[str, Any]:
         """Request start: the scalars, the top-k mask and (when the temperature changes) the table; eager writes,
@@ -376,12 +376,12 @@ class Qwen38TTNNDeviceSamplerConstants:
             written["scalars"] = False
         return written
 
-    def write_uniform(self, uniform: float) -> None:
+    def write_uniform(self, uniform: float, cq_id: int = 0) -> None:
         """One step's draw (``n * 2**-24``, exact in fp32) into the persistent scalar."""
 
         if not 0 <= uniform < 1:
             raise ValueError(f"uniform must lie in [0, 1), got {uniform!r}")
-        self._write("uniform", torch.full(SCALAR_SHAPE, uniform, dtype=torch.float32), ttnn.float32)
+        self._write("uniform", torch.full(SCALAR_SHAPE, uniform, dtype=torch.float32), ttnn.float32, cq_id=cq_id)
 
     def mark_corruptible(self) -> None:
         for name in self.HOST_WRITTEN:

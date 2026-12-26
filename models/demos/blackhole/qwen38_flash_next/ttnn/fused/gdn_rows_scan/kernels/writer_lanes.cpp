@@ -17,7 +17,7 @@
 #include "../../kernels/row_mask.h"
 
 namespace {
-constexpr uint32_t cb_outs = 25, cb_outg = 26, cb_orows = 29, cb_obf = 31;
+constexpr uint32_t cb_scaler = 9, cb_outs = 25, cb_outg = 26, cb_orows = 29, cb_obf = 31;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t lanes = get_compile_time_arg_val(2);
@@ -75,6 +75,17 @@ void kernel_main() {
     const auto prefix = TensorAccessor(prefix_args, prefix_addr);
     const auto out = TensorAccessor(out_args, out_addr);
     const Noc noc;
+
+    {
+        // reduce scalers (fp32, whole tiles): 1.0 for sums, 1/128 for means
+        CircularBuffer(cb_scaler).reserve_back(2);
+        CoreLocalMem<volatile uint32_t> words(CircularBuffer(cb_scaler).get_write_ptr());
+        for (uint32_t k = 0; k < 1024; ++k) {
+            words[k] = 0x3F800000u;
+            words[1024 + k] = 0x3C000000u;
+        }
+        CircularBuffer(cb_scaler).push_back(2);
+    }
 
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t head = get_arg_val<uint32_t>(arg++);

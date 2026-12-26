@@ -591,7 +591,7 @@ class FakePLEStage:
         self.fake_ttnn, self.mesh_shape, self.model, self.blocks = fake_ttnn, mesh_shape, model, {}
 
     def write(self, offset, rows) -> None:
-        self.blocks[offset] = rows
+        self.blocks = {start: block for start, block in self.blocks.items() if start < offset} | {offset: rows}
 
     @property
     def host(self):
@@ -609,7 +609,12 @@ class FakePLEStage:
 def install_fake_ple_stage(monkeypatch, fake_ttnn) -> None:
     from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 
-    monkeypatch.setattr(mtp_v2, "_ple_stage", lambda model, verify: FakePLEStage(fake_ttnn, mtp_v2.MESH_SHAPE, model))
+    stages = {}  # one per verify state, as the module keeps them: the early rows stay staged for the late ones
+
+    def stage(model, verify):
+        return stages.setdefault(id(verify), FakePLEStage(fake_ttnn, mtp_v2.MESH_SHAPE, model))
+
+    monkeypatch.setattr(mtp_v2, "_ple_stage", stage)
 
 
 class FakeContract:

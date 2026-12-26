@@ -111,6 +111,20 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const auto& idx = t.indices;
 
     TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "sparse_sdpa is Blackhole-only");
+    TT_FATAL(
+        attrs.q_zero_prefix % tt::constants::TILE_WIDTH == 0 && attrs.q_zero_prefix < q.logical_shape()[3],
+        "sparse_sdpa q_zero_prefix {} must be a multiple of {} below the head dim {}",
+        attrs.q_zero_prefix,
+        tt::constants::TILE_WIDTH,
+        q.logical_shape()[3]);
+    TT_FATAL(
+        attrs.q_zero_prefix == 0 || !attrs.has_scaled_kv(),
+        "sparse_sdpa q_zero_prefix is not supported with SCALED_FP8");
+    TT_FATAL(
+        attrs.valid_tokens <= q.logical_shape()[2],
+        "sparse_sdpa valid_tokens {} exceeds the {} query tokens",
+        attrs.valid_tokens,
+        q.logical_shape()[2]);
 
     // dtypes. q and kv may each be bf16 or fp8_e4m3 — fp8 halves that input's K/Q-gather bytes; the reader
     // gathers it row-major and compute tilizes fp8 -> bfp8_b cb_*_in (near-lossless, also halves the L1).
@@ -265,6 +279,15 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         attrs.kv_format,
         attrs.k_chunk_size,
         attrs.compute_kernel_config,
+        attrs.q_zero_prefix,
+        attrs.valid_tokens,
+        attrs.k_tilize_helpers,
+        ::sparse_sdpa::measurement_env("SPARSE_SDPA_PHASE_ZONES"),
+        ::sparse_sdpa::measurement_env("SPARSE_SDPA_ABLATE"),
+        ::sparse_sdpa::measurement_env("SPARSE_SDPA_TILIZE_HELPERS"),
+        ::sparse_sdpa::measurement_env("SPARSE_SDPA_HELPER_K_RING"),
+        ::sparse_sdpa::measurement_env("SPARSE_SDPA_HELPER_PUSH"),
+        ::sparse_sdpa::measurement_env("SPARSE_SDPA_HELPER_PACKED"),
         t.q.logical_shape(),
         t.q.dtype(),
         // q's buffer type: its TensorAccessor compile-time args differ between DRAM and L1.
@@ -313,7 +336,10 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    uint32_t q_zero_prefix,
+    uint32_t valid_tokens,
+    uint32_t k_tilize_helpers) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -331,6 +357,9 @@ Tensor sparse_sdpa(
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
+            .q_zero_prefix = q_zero_prefix,
+            .valid_tokens = valid_tokens,
+            .k_tilize_helpers = k_tilize_helpers,
         },
         OperationType::tensor_args_t{
             .q = q,

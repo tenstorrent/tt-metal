@@ -14,6 +14,16 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
 #include "ttnn/distributed/types.hpp"
+#include <cstdint>
+#include <cstdlib>
+
+namespace sparse_sdpa {
+// Measurement-only switches read from the environment (0 when unset); part of the program hash.
+inline uint32_t measurement_env(const char* name) {
+    const char* value = std::getenv(name);
+    return value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
+}
+}  // namespace sparse_sdpa
 
 namespace ttnn::prim {
 
@@ -73,6 +83,9 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt,
     const std::optional<Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    uint32_t q_zero_prefix = 0,
+    uint32_t valid_tokens = 0,
+    uint32_t k_tilize_helpers = 0);
 
 }  // namespace ttnn::prim

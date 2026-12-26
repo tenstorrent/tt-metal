@@ -20,6 +20,8 @@ constexpr uint32_t cb_rsin = 24, cb_out_q = 25, cb_in_k = 26, cb_rot_k = 27, cb_
 constexpr uint32_t cb_raw = 31, cb_pos_r = 32, cb_pos_w = 33, cb_poscr = 34,
                    cb_poscw = 35;  // cb_posc*: the read_positions scratch
 constexpr uint32_t query_semaphore_id = 0, key_semaphore_id = 1, ready_semaphore_id = 2;
+// The rope core raises "started" (main_tail_started.h) on its norm core once it runs this program; the norm core waits
+// for it before the query hand-off writes into the rope core's buffers.
 constexpr uint32_t head_tiles = 4, rope_tiles = 2;
 using tile_rows::chunk_offset;
 using tile_rows::copy_tile_row;

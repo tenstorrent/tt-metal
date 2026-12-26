@@ -104,6 +104,17 @@ static_assert(
 constexpr uint32_t stage_block_shift = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_BLOCK_SHIFT);
 constexpr uint32_t gather_slabs = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::GATHER_SLABS);
 
+// K tilize helpers (sparse_sdpa::k_helper).
+namespace helper = sparse_sdpa::k_helper;
+constexpr bool k_helpers = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::K_HELPERS) != 0;
+constexpr uint32_t cb_k_in = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_K_IN);
+constexpr uint32_t k_in_chunk_tiles = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::K_IN_CHUNK_TILES);
+constexpr uint32_t sem_k_free = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::SEM_K_FREE);
+constexpr uint32_t sem_k_filled = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::SEM_K_FILLED);
+constexpr uint32_t v_split = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::V_SPLIT);
+constexpr uint32_t qk_skip_tiles = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::QK_SKIP_TILES);
+constexpr uint32_t v_local_tiles = latent_width / tt::constants::TILE_WIDTH / v_split;
+
 // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
 // spans both the compile-time AND common-runtime arg streams. Thread both offsets through all three.
 constexpr auto q_args = TensorAccessorArgs<sparse_sdpa::reader_ct_arg::END, sparse_sdpa::reader_common_arg::END>();
@@ -285,6 +296,66 @@ struct KGather {
     }
 };
 
+// A fed core's K: each chunk's tiles come from the token's helper, or alternately from its helper pair, into cb_k_in.
+struct HelperFeed {
+    struct Source {
+        uint64_t core = 0;        // the helper's NoC address 0
+        uint32_t filled_sem = 0;  // chunks it has filled for this core
+    };
+    experimental::CB k_in_cb{cb_k_in};
+    Source source[helper::PAIR];
+    uint32_t sources = 1;
+    uint32_t v_offset = 0;
+    uint32_t free_id = 0;  // the helper's semaphore of the chunks this core's V part has released
+    uint32_t ring_base = 0;
+    uint32_t fed = 0;  // chunks received
+
+    void init() {
+        const auto core = [](uint32_t xy_arg) {
+            return get_noc_addr(get_arg_val<uint32_t>(xy_arg), get_arg_val<uint32_t>(xy_arg + 1), 0);
+        };
+        source[0].core = core(helper::reader_arg::PARTNER_X);
+        source[0].filled_sem = get_semaphore(sem_k_filled);
+        source[1].core = core(helper::reader_arg::PAIR_X);
+        source[1].filled_sem = get_semaphore(sem_k_free + helper::MAX_PARTNERS);
+        sources = get_arg_val<uint32_t>(helper::reader_arg::PAIRED) != 0 ? helper::PAIR : 1;
+        v_offset = get_arg_val<uint32_t>(helper::reader_arg::V_OFFSET);
+        free_id = sem_k_free + v_offset / v_local_tiles;
+        ring_base = k_in_cb.get_write_ptr();
+    }
+
+    void next_chunk() {
+        k_in_cb.reserve_back(k_in_chunk_tiles);
+        const Source& src = source[fed % sources];
+        const uint32_t src_chunk = fed / sources;
+        ++fed;
+#ifdef SPARSE_SDPA_HELPER_PULL
+        // Read this core's V tiles and the QK tiles from the helper's ring slot, then release it to the helper.
+        const uint32_t tile_bytes = get_tile_size(cb_k_in);
+        const uint32_t dst_l1 = k_in_cb.get_write_ptr();
+        const uint64_t src_noc =
+            src.core | (ring_base + (src_chunk % helper::PULL_K_SLOTS) * k_in_chunk_tiles * tile_bytes);
+        sparse_sdpa::wait_sem_at_least(src.filled_sem, src_chunk + 1);
+        if constexpr (v_split == 1) {
+            noc_async_read(src_noc, dst_l1, k_in_chunk_tiles * tile_bytes);
+        } else {
+            const uint32_t v_bytes = v_offset * tile_bytes;
+            const uint32_t qk_bytes = qk_skip_tiles * tile_bytes;
+            noc_async_read(src_noc + v_bytes, dst_l1 + v_bytes, v_local_tiles * tile_bytes);
+            noc_async_read(src_noc + qk_bytes, dst_l1 + qk_bytes, (k_in_chunk_tiles - qk_skip_tiles) * tile_bytes);
+        }
+        noc_async_read_barrier();
+        k_in_cb.push_back(k_in_chunk_tiles);
+        sparse_sdpa::inc_remote_sem(src.core, free_id);
+#else
+        // The helper writes this chunk's tiles into the slot reserved here.
+        sparse_sdpa::inc_remote_sem(src.core, free_id);
+        sparse_sdpa::wait_sem_at_least(src.filled_sem, src_chunk + 1);
+        k_in_cb.push_back(k_in_chunk_tiles);
+#endif
+    }
+};
+
 void kernel_main() {
     const uint32_t q_addr = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::Q_ADDRESS);
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ADDRESS);
@@ -327,6 +398,17 @@ void kernel_main() {
     const KGather<decltype(kv)> k_gather{
         noc, kv, stage, k_cb, scale_bcast_cb, kreq_cb, kack_cb, idx_ptr, kv_batch_page_offset};
 
+    const uint32_t role = k_helpers ? get_arg_val<uint32_t>(helper::reader_arg::ROLE) : helper::NONE;
+    const bool is_helper = role == helper::HELPER;
+    HelperFeed helper_feed;
+    if constexpr (k_helpers) {
+        helper_feed.init();
+    }
+    // A helper of a pair takes every PAIR-th chunk of its token.
+    const bool pair_helper = is_helper && get_arg_val<uint32_t>(helper::reader_arg::PAIRED) != 0;
+    const uint32_t chunk_first = pair_helper ? get_arg_val<uint32_t>(helper::reader_arg::PAIR_INDEX) : 0;
+    const uint32_t chunk_step = pair_helper ? helper::PAIR : 1;
+
     // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
     const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
@@ -337,7 +419,7 @@ void kernel_main() {
             tok = tok_start - 1, c_lo = head_c0, c_hi = n_chunks, kind = sparse_sdpa::seg_kind::HEAD;
         } else {
             const uint32_t f = seg - head_segs;
-            tok = tok_start + f, c_lo = 0;
+            tok = tok_start + f, c_lo = chunk_first;
             c_hi = f < tok_count ? n_chunks : tail_c1;
             kind = f < tok_count ? sparse_sdpa::seg_kind::FULL : sparse_sdpa::seg_kind::TAIL;
         }
@@ -349,7 +431,8 @@ void kernel_main() {
         const uint32_t nv = count_valid_keys<topk>(idx_ptr);
         const uint32_t n_active = (nv + k_chunk - 1) / k_chunk;  // whole-token active chunk count
         const uint32_t seg_hi = c_hi < n_active ? c_hi : n_active;
-        const uint32_t n_seg = seg_hi > c_lo ? seg_hi - c_lo : 0u;  // only a HEAD segment can be empty
+        // Only a HEAD segment or a pair helper's token can be empty.
+        const uint32_t n_seg = seg_hi > c_lo ? (seg_hi - c_lo + chunk_step - 1) / chunk_step : 0u;
 
         // hand the active chunk count + valid-key count to compute (it can't issue DRAM reads to derive
         // them). nv lets compute place the boundary mask (which key tiles of the last chunk to -inf).
@@ -364,7 +447,7 @@ void kernel_main() {
         ctrl_cb.push_back(1);
 
         if (n_seg == 0) {
-            // Empty HEAD: tell the writer (it signals core i-1 that there is nothing to merge).
+            // Tell the writer: an empty HEAD signals core i-1 that there is nothing to merge, a helper skips the token.
             send_gather_request(kreq_cb, {.kind = gather::EMPTY_HEAD});
             continue;
         }
@@ -377,11 +460,13 @@ void kernel_main() {
         // cb_q_rm holds one block). Q is [1,H,S,576] row-major: row (h,tok) = page h*S+tok. For the core's first Q,
         // which every core fetches at once and compute waits on, the writer reads rows [16, 32) of each block on its
         // NoC (a Q request through cb_kreq) while this reads rows [0, 16). Later tokens' Q is read here alone, ahead
-        // of compute: the writer serves a request only after writing the previous token's output.
-        const bool split_q = first_q;
+        // of compute: the writer serves a request only after writing the previous token's output. A fed core's writer
+        // serves no requests, and a helper needs no Q.
+        const bool split_q = first_q && role == helper::NONE;
         first_q = false;
         const uint32_t q_rows_here = split_q ? tt::constants::TILE_HEIGHT / 2 : tt::constants::TILE_HEIGHT;
-        for (uint32_t h0 = 0; h0 < H; h0 += tt::constants::TILE_HEIGHT) {
+        const uint32_t q_heads = is_helper ? 0 : H;
+        for (uint32_t h0 = 0; h0 < q_heads; h0 += tt::constants::TILE_HEIGHT) {
             q_cb.reserve_back(tt::constants::TILE_HEIGHT);
             if (split_q) {
                 send_gather_request(kreq_cb, {.kind = gather::Q, .base = h0, .dst_l1 = q_cb.get_write_ptr()});
@@ -404,7 +489,7 @@ void kernel_main() {
                 }
             }
         }
-        for (uint32_t chunk = c_lo; chunk < seg_hi; ++chunk) {
+        for (uint32_t chunk = c_lo; chunk < seg_hi; chunk += chunk_step) {
             const uint32_t base = chunk * k_chunk;
             const uint32_t valid = (nv - base) < k_chunk ? (nv - base) : k_chunk;  // (0, k_chunk]
 
@@ -418,6 +503,8 @@ void kernel_main() {
                      row_tile += gather_slabs) {
                     k_gather.group(chunk, row_tile, false, nv, seg_hi);
                 }
+            } else if (role == helper::FED) {
+                helper_feed.next_chunk();
             } else {
                 // K chunk rows -> cb_k_rm: read the `valid` real keys, zero-fill the sentinel suffix.
                 k_cb.reserve_back(k_chunk);
@@ -430,7 +517,7 @@ void kernel_main() {
                 const uint32_t half = valid >> 1;
                 send_gather_request(
                     kreq_cb,
-                    {.kind = chunk == seg_hi - 1 ? gather::LAST_K : gather::K,
+                    {.kind = chunk + chunk_step >= seg_hi ? gather::LAST_K : gather::K,
                      .base = base,
                      .dst_l1 = k_write_ptr,
                      .split = half});
@@ -457,7 +544,7 @@ void kernel_main() {
             // `valid` (tile valid/32) needs cols >= valid%32 set to -inf; the tiles after it are fully
             // masked (compute bcast-adds the persistent cb_neginf there). Build the single partial-boundary
             // tile here only when the boundary lands mid-tile; row 0 only (compute adds it row-broadcast).
-            if (chunk == n_active - 1 && (valid % tt::constants::TILE_WIDTH) != 0) {
+            if (!is_helper && chunk == n_active - 1 && (valid % tt::constants::TILE_WIDTH) != 0) {
                 mask_part_cb.reserve_back(1);
                 {
                     const uint32_t first_masked_col = valid % tt::constants::TILE_WIDTH;
@@ -477,7 +564,7 @@ void kernel_main() {
             }
         }
     }
-    if constexpr (staging) {
-        noc_async_atomic_barrier();  // the SAMPLES / STAGED counts on core 0
+    if constexpr (staging || k_helpers) {
+        noc_async_atomic_barrier();  // the SAMPLES / STAGED counts on core 0, the helpers' free semaphores
     }
 }

@@ -11,11 +11,13 @@ only, so one chip can run the four device slices in turn with host gathers betwe
 
 from __future__ import annotations
 
+import os
 import struct
 
 import ttnn
 
 from ...contracts import TP_SIZE
+from .. import gr_stamps
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
@@ -59,6 +61,56 @@ DOWN_SPILL, UP_SPILL = 8, 6
 CONST_SCALER, CONST_COL_SCALAR, CONST_ZERO = 1, 2, 3
 
 
+# QWEN38_GR_ROW0 (default 1; 0 = whole tiles), one-row reads and writes on the 4-chip line only: only row 0 of each
+# tile moves (kernels/gr_rows.h): gr_recip_last's norm cores read row 0 of the residual, gamma and gathered-stats
+# tiles, its transports carry row-0 pieces, low_rank_gate reads row 0 of the gathered partials, runs its SFPU ops on faces 0-1 and zeroes
+# rows 1-31 of the block and injection it writes, and gr_write reads row 0 and zeroes rows 1-31 of its output.
+ROW0_ENV = "QWEN38_GR_ROW0"
+# 1: gr_recip_last's front too (measured slower: its row-0 reads and fabric pieces); default 0 = whole-tile front
+ROW0_FRONT_ENV = "QWEN38_GR_ROW0_FRONT"
+UP_BATCH_ENV = "QWEN38_GR_UP_BATCH"  # 1 (default): the gate cores' 48 up weight tiles under one read barrier
+SFPU_ROWS_ENV = "QWEN38_GR_SFPU_ROWS"  # 4 (default): the row-0 SFPU ops on rows 0-3 of faces 0-1 only; 16: whole faces
+# QWEN38_GR_READ_BATCH (default 1): the small activation streams (gathered partials here, the residual and gamma rows
+# in gr_recip_last's front) read under one barrier per stream instead of one per 4 tiles (latency-bound reads)
+READ_BATCH_ENV = "QWEN38_GR_READ_BATCH"
+
+
+def read_batch_on() -> bool:
+    return os.environ.get(READ_BATCH_ENV, "1") == "1"
+
+
+def row0_on(rows: int, front: bool = False) -> bool:
+    on = TP_SIZE == 4 and rows == 1 and os.environ.get(ROW0_ENV, "1") == "1"
+    return on and (not front or os.environ.get(ROW0_FRONT_ENV, "") == "1")
+
+
+# The MTP verify names the rows of its 32-row tile that carry data (``valid_rows``): up to ROWS_MAX of them take the
+# row forms (faces 0 and 1 of the tile).
+ROWS_MAX = TILE // 2
+
+
+def row_forms_on(rows: int, valid_rows: int | None = None) -> bool:
+    """The row forms for a ``rows``-row tensor, or for its explicit ``valid_rows``."""
+
+    if valid_rows is None:
+        return row0_on(rows)
+    return TP_SIZE == 4 and os.environ.get(ROW0_ENV, "1") == "1" and 1 <= valid_rows <= ROWS_MAX
+
+
+def rows_defines(rows: int) -> list[tuple[str, str]]:
+    """kernels/gr_rows.h's valid row count (the kernels default to one row)."""
+
+    return [] if rows == 1 else [("GR_ROWS", str(rows))]
+
+
+def sfpu_iter_defines(rows: int = 1) -> list[tuple[str, str]]:
+    """The SFPU iteration count per face for ``rows`` valid rows (one iteration covers 4 rows x 8 columns)."""
+
+    if os.environ.get(SFPU_ROWS_ENV, "4") != "4":
+        return []
+    return [("GR_SFPU_ITER", str(2 * -(-rows // 4)))]
+
+
 def _bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
@@ -91,6 +143,22 @@ def _expect(tensor, shape: tuple[int, ...], dtype, label: str) -> None:
         raise ValueError(
             f"{label} must be TILE {dtype} {shape}, got {tensor.layout} {tensor.dtype} {tuple(tensor.shape)}"
         )
+
+
+WEIGHT_DTYPES = (BF16, ttnn.bfloat8_b)  # the GR matmul weights' storage (ttnn/gr.py weight_dtype)
+
+
+def _expect_weight(tensor, shape: tuple[int, ...], label: str) -> None:
+    if tuple(tensor.shape) != shape or tensor.dtype not in WEIGHT_DTYPES or tensor.layout != ttnn.TILE_LAYOUT:
+        raise ValueError(
+            f"{label} must be TILE bf16 or bfloat8_b {shape}, got {tensor.layout} {tensor.dtype} {tuple(tensor.shape)}"
+        )
+
+
+def _weight_cb(index: int, tensor, pages: int, cores) -> "ttnn.CBDescriptor":
+    """A CB holding ``pages`` tiles of a GR matmul weight in its storage format (bf16 or bfloat8_b)."""
+
+    return fp.cb_descriptor(index, tensor.dtype, fp.TILE_BYTES[tensor.dtype], pages, cores)
 
 
 def _tiles_wide(tensor) -> int:
@@ -217,16 +285,18 @@ def noc_map(mesh) -> dict[tuple[int, int], tuple[int, int]]:
     return _NOC_MAPS[key]
 
 
-def _rectangle(mesh, width: int, height: int, *, rows_above: int):
-    """Consumers on the logical rectangle [0, width) x [0, height) and producers on row ``height`` (x < rows_above)."""
+def _rectangle(mesh, width: int, height: int, *, rows_above: int, y0: int = 0):
+    """Consumers on the logical rectangle [0, width) x [y0, y0 + height) and producers on row ``y0 + height``
+    (x < rows_above)."""
 
     grid = mesh.compute_with_storage_grid_size()
-    if grid.x < max(width, rows_above) or grid.y < height + 1:
+    if grid.x < max(width, rows_above) or grid.y < y0 + height + 1:
         raise RuntimeError(
-            f"compute grid {grid.x}x{grid.y} cannot hold {width}x{height} consumers and {rows_above} producers"
+            f"compute grid {grid.x}x{grid.y} cannot hold {width}x{height} consumers and {rows_above} producers "
+            f"from row {y0}"
         )
-    consumers = [ttnn.CoreCoord(x, y) for x in range(width) for y in range(height)]
-    producers = [ttnn.CoreCoord(x, height) for x in range(rows_above)]
+    consumers = [ttnn.CoreCoord(x, y) for x in range(width) for y in range(y0, y0 + height)]
+    producers = [ttnn.CoreCoord(x, y0 + height) for x in range(rows_above)]
     noc = noc_map(mesh)
     xs = sorted({noc[(c.x, c.y)][0] for c in consumers})
     ys = sorted({noc[(c.x, c.y)][1] for c in consumers})
@@ -305,7 +375,7 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
     rows = residual_rows(residual)
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "GR gathered stats")
     _expect(norm_scale, (1, BRANCHES, TILE, LOCAL_HIDDEN), FP32, "GR norm_scale rows")
-    _expect(down_inject, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), BF16, "GR down_inject")
+    _expect_weight(down_inject, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), "GR down_inject")
     mesh = residual.device()
     normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
@@ -323,7 +393,7 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
         fp.cb_descriptor(7, BF16, TILE_BF16, HIDDEN_TILES, p_set),
         fp.cb_descriptor(16, BF16, TILE_BF16, HIDDEN_TILES, p_set),
         fp.cb_descriptor(8, BF16, TILE_BF16, FLAT_TILES, all_set),
-        fp.cb_descriptor(9, BF16, TILE_BF16, FLAT_TILES, w_set),
+        _weight_cb(9, down_inject, FLAT_TILES, w_set),
         fp.cb_descriptor(10, FP32, TILE_FP32, 1, w_set),
         fp.cb_descriptor(17, FP32, TILE_FP32, 1, w_set),
     ]
@@ -382,31 +452,102 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
     return normalized, partial
 
 
-def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = None):
+def low_rank_gate(
+    gathered_partials, normalized, up, *, fast: bool = False, valid_rows: int | None = None, out_rows: int | None = None
+):
     """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the gate cores' CB
     while those cores prefetch their weight columns and normalized tiles; the injection tile comes from row core 3.
+
+    ``fast`` (the COMPONENT-class read, ``gr_recip_last``): the up matmul at HiFi2 without the chain's mid-K spill.
     ``out_rows`` (rows <= 16 only, ``gate3``): the live-row form returns the 32-row tiles with the dead rows zero."""
 
-    shape = tuple(gathered_partials.shape)
-    if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
-        raise ValueError(f"GR gathered partials must be fp32 [{TP_SIZE}, 1, rows, {PARTIAL_WIDTH}], got {shape}")
-    rows = shape[2]
-    _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "GR normalized row")
-    _expect(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "GR up")
-    if rows <= 16:  # gate3.py: bit-identical valid rows, rows <= 16 only
+    if not fast and _low_rank_rows(gathered_partials, normalized) <= 16:  # gate3.py: bit-identical valid rows
         from . import gate3
 
         return gate3.low_rank_gate3(gathered_partials, normalized, up, out_rows=out_rows)
     mesh = gathered_partials.device()
+    rows = _low_rank_rows(gathered_partials, normalized)
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
+    kernels, cbs, all_set, _lowrank, _gates = low_rank_gate_parts(
+        gathered_partials, normalized, up, block, injection, fast=fast, valid_rows=valid_rows
+    )
+    meta = fp.program_meta(
+        NAME,
+        "low_rank_gate",
+        outputs=((block, 3), (injection, None)),
+    )
+    fp.run_program(
+        [gathered_partials, normalized, up, block, injection],
+        fp.program_descriptor(
+            *gr_stamps.instrument(mesh, "read_b", kernels, cbs, all_set),
+            semaphores=[fp.semaphore_descriptor(0, all_set)],
+        ),
+        meta=meta,
+    )
+    return block, injection
+
+
+def _low_rank_rows(gathered_partials, normalized) -> int:
+    shape = tuple(gathered_partials.shape)
+    # the packed form of gr_recip_last (QWEN38_GR_PACK_PARTIALS): row-major [1, 1, 4 * links, tiles / links * 32 * v]
+    # for v valid rows; the rows are the normalized rows'
+    packed_links = shape[2] // TP_SIZE if gathered_partials.layout == ttnn.ROW_MAJOR_LAYOUT else 0
+    if packed_links:
+        width = PARTIAL_TILES // packed_links * TILE
+        if (
+            shape[:3] != (1, 1, TP_SIZE * packed_links)
+            or shape[3] % width
+            or not 1 <= shape[3] // width <= ROWS_MAX
+            or gathered_partials.dtype != FP32
+        ):
+            raise ValueError(
+                f"GR packed partials must be fp32 row-major [1, 1, 4 * links, 384 / links * v], got {shape}"
+            )
+        rows = int(normalized.shape[2])
+    elif len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
+        raise ValueError(f"GR gathered partials must be fp32 [{TP_SIZE}, 1, rows, {PARTIAL_WIDTH}], got {shape}")
+    else:
+        rows = shape[2]
+    return rows
+
+
+def low_rank_gate_parts(
+    gathered_partials,
+    normalized,
+    up,
+    block,
+    injection,
+    *,
+    fast,
+    y0=0,
+    partials_gate=None,
+    normalized_gate=None,
+    mcast_sem=0,
+    valid_rows=None,
+):
+    """low_rank_gate's kernels and CBs on the GATE_WIDTH x GATE_HEIGHT gate rectangle from row ``y0`` and the low-rank
+    row under it: ``(kernels, cbs, all cores, low-rank cores, gate cores)``. ``valid_rows``: the rows that carry data (default all).
+    Inside another program: ``partials_gate`` = (semaphore id, count) the low-rank cores' partials read waits for;
+    ``normalized_gate`` = (semaphore id, count) the gate cores' normalized and up weight reads wait for; ``mcast_sem`` =
+    the low-rank row multicast's semaphore id."""
+
+    shape = tuple(gathered_partials.shape)
+    packed_links = shape[2] // TP_SIZE if gathered_partials.layout == ttnn.ROW_MAJOR_LAYOUT else 0
+    rows = _low_rank_rows(gathered_partials, normalized)
+    valid = rows if valid_rows is None else valid_rows
+    _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "GR normalized row")
+    _expect_weight(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), "GR up")
+    mesh = gathered_partials.device()
     t = LOW_RANK_TILES_PER_CORE
     n_producers = PARTIAL_TILES // t
+    partials_batch = t * TP_SIZE if read_batch_on() else TP_SIZE
     inject_core, inject_local = divmod(INJECT_TILE, t)
     n_tiles = _tiles_wide(up)
     # GATE_WIDTH wide (5 x 4 at TP4, 5 x 2 at TP8), not 10 wide: a multicast needs one NoC rectangle and the harvested
     # p150's contiguous virtual column span is 7 wide; the runtime args depend only on the consumers' order (x-major).
-    workers, producers, rect = _rectangle(mesh, GATE_WIDTH, GATE_HEIGHT, rows_above=n_producers)
+    workers, producers, rect = _rectangle(mesh, GATE_WIDTH, GATE_HEIGHT, rows_above=n_producers, y0=y0)
+    up_batch = BRANCHES * PARTIAL_TILES if os.environ.get(UP_BATCH_ENV, "1") == "1" else PARTIAL_TILES
     plain = [c for i, c in enumerate(producers) if i != inject_core]
     inject = [producers[inject_core]]
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
@@ -418,7 +559,7 @@ def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = N
         fp.cb_descriptor(16, BF16, TILE_BF16, t, p_set),
         fp.cb_descriptor(17, BF16, TILE_BF16, 1, inject_set),
         fp.cb_descriptor(8, BF16, TILE_BF16, PARTIAL_TILES, all_set),
-        fp.cb_descriptor(9, BF16, TILE_BF16, BRANCHES * PARTIAL_TILES, w_set),
+        _weight_cb(9, up, BRANCHES * PARTIAL_TILES, w_set),
         fp.cb_descriptor(10, BF16, TILE_BF16, BRANCHES, w_set),
         fp.cb_descriptor(11, BF16, TILE_BF16, 1, w_set),
         fp.cb_descriptor(12, BF16, TILE_BF16, BRANCHES, w_set),
@@ -432,9 +573,10 @@ def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = N
         [(gathered_partials, 0)],
         [(CONST_ZERO, 1)],
         [
-            (core, ([_stream(gathered_partials, t, TP_SIZE, c * t, PARTIAL_TILES, 1, TP_SIZE)], [0]))
+            (core, ([_stream(gathered_partials, t, TP_SIZE, c * t, PARTIAL_TILES, 1, partials_batch)], [0]))
             for c, core in enumerate(producers)
         ],
+        gate=None if partials_gate is None else (0, *partials_gate),
     )
     computes = [
         fp.compute_kernel(LOWRANK, plain_set, [t, TP_SIZE, t, 16, 17], fp32_dest=True),
@@ -448,6 +590,7 @@ def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = N
             dst_cb=8,
             tiles=t,
             extra=(injection, NONE_CB),
+            sem=mcast_sem,
         ),
         _mcast_writer(
             inject_set,
@@ -456,6 +599,7 @@ def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = N
             dst_cb=8,
             tiles=t,
             extra=(injection, 17),
+            sem=mcast_sem,
         ),
     ]
     receiver = _mcast_reader(
@@ -466,7 +610,7 @@ def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = N
                 core,
                 [
                     _stream(normalized, 1, BRANCHES, j, HIDDEN_TILES, 0, BRANCHES),
-                    _stream(up, BRANCHES, PARTIAL_TILES, j, n_tiles, HIDDEN_TILES, PARTIAL_TILES),
+                    _stream(up, BRANCHES, PARTIAL_TILES, j, n_tiles, HIDDEN_TILES, up_batch),
                 ],
             )
             for j, core in enumerate(workers)
@@ -475,37 +619,44 @@ def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = N
         recv_tiles=PARTIAL_TILES,
         senders=n_producers,
         zero_cb=11,
+        sem=mcast_sem,
     )
     gate_k = fp.compute_kernel(
         GATE,
         w_set,
-        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, UP_SPILL, 15],
+        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, PARTIAL_TILES if fast else UP_SPILL, 15],
+        fidelity=ttnn.MathFidelity.HiFi2 if fast else ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=(10, 12, 13),
     )
+    if normalized_gate is not None:
+        receiver.defines = list(receiver.defines) + [
+            ("GR_GATE_SEM", str(normalized_gate[0])),
+            ("GR_GATE_COUNT", str(normalized_gate[1])),
+        ]
     writer = _writer(w_set, [(block, 18)], [(core, [(1, j, 1, 1)]) for j, core in enumerate(workers)])
-    meta = fp.program_meta(
-        NAME,
-        "low_rank_gate",
-        outputs=((block, 3), (injection, None)),
-    )
-    fp.run_program(
-        [gathered_partials, normalized, up, block, injection],
-        fp.program_descriptor(
-            [reader, *computes, *senders, receiver, gate_k, writer],
-            cbs=cbs,
-            semaphores=[fp.semaphore_descriptor(0, all_set)],
-        ),
-        meta=meta,
-    )
-    return block, injection
+    if packed_links:
+        reader.defines = list(reader.defines) + [
+            ("GR_PACKED_RANK_TILES", str(PARTIAL_TILES)),
+            ("GR_PACKED_LINKS", str(packed_links)),
+        ]
+    if fast and row_forms_on(rows, valid_rows):
+        reader.defines = list(reader.defines) + [("GR_ROW0_STREAMS", "1")] + rows_defines(valid)
+        for k in (writer, *senders):
+            k.defines = list(k.defines) + [("GR_ZERO_OUT", "1")] + rows_defines(valid)
+        for k in (*computes, gate_k):
+            k.defines = list(k.defines) + [("GR_ROW0_SFPU", "1")] + sfpu_iter_defines(valid)
+    elif packed_links and valid != 1:
+        raise ValueError(f"packed partials of {valid} rows need the row forms")
+    return [reader, *computes, *senders, receiver, gate_k, writer], cbs, all_set, producers, workers
 
 
-def gr_read_fused(module, residual, *, read_front=None, live_rows: int | None = None):
+def gr_read_fused(module, residual, *, read_front=None, fast=False, prefetch=None, live_rows: int | None = None):
     """The model-level read: the fused programs around the chain's two collectives; returns (block input, state).
 
     ``read_front(residual, gamma_rows, down_inject)``, if given, replaces everything before ``low_rank_gate`` and
-    returns ``(normalized, gathered_partials)``. ``live_rows`` (the verify's k + 1 live rows of its 32-row residual
+    returns ``(normalized, gathered_partials)``. ``prefetch`` is ignored (gr_recip_last's merged read carries it).
+    ``live_rows`` (the verify's k + 1 live rows of its 32-row residual
     tile; ``read_front`` forms and the gate v3 only) runs the programs with that many rows over the same tile pages
     (``read_front(..., live_rows=rows)``); the block and injection come back as the 32-row tiles with dead rows zero."""
 
@@ -554,10 +705,7 @@ def gr_read_fused(module, residual, *, read_front=None, live_rows: int | None = 
             num_buffers_per_channel=2,
         )
         ttnn.deallocate(partial)
-    if out_rows is None:
-        block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up)
-    else:
-        block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, out_rows=out_rows)
+    block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, fast=fast, out_rows=out_rows)
     ttnn.deallocate(gathered_partials)
     ttnn.deallocate(normalized)
     module.mesh_contract.validate_tensor(block, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)

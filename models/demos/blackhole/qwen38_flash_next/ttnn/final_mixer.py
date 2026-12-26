@@ -151,6 +151,56 @@ def _prepare(source: Qwen38FinalMixerWeights) -> dict[str, torch.Tensor]:
     }
 
 
+def _gr_layout(prepared, upload, weight_dtype, input_mapper, output_mapper, mesh_device) -> dict[str, Any]:
+    """The final_mixer_gr weights (empty when the kernel is off): the GR read's 384-wide partial row layout."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+    if not fused_kernels.enabled("final_mixer_gr"):
+        return {}
+    width = fused_kernels.gr_read.PARTIAL_WIDTH
+    down = prepared["down"]
+    up = prepared["up"]
+    down_gr = torch.cat([down, torch.zeros(*down.shape[:3], width - RESIDUAL_RANK, dtype=down.dtype)], dim=3)
+    up_gr = torch.cat([up, torch.zeros(1, 1, width - RESIDUAL_RANK, up.shape[3], dtype=up.dtype)], dim=2)
+    tag = "bf16" if weight_dtype == ttnn.bfloat16 else dense_dtype_tag(weight_dtype)
+    gr_span, span = fused_kernels.gr_span, None
+    if TP_SIZE == 4 and gr_span.wanted() and weight_dtype == ttnn.bfloat8_b:
+        local = zip(down_gr[0, 0].chunk(TP_SIZE, dim=0), up_gr[0, 0].chunk(TP_SIZE, dim=1))
+        blocks = torch.stack([gr_span.block_weights(down_, up_) for down_, up_ in local])
+        span = upload(
+            blocks.reshape(1, 1, -1, ttnn.TILE_SIZE),
+            f"gr-span.{tag}",
+            weight_dtype,
+            input_mapper,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+    return dict(
+        span=span,
+        gr_norm_scale_rows=upload(
+            prepared["norm_scale"].expand(-1, -1, ttnn.TILE_SIZE, -1),
+            "gr-norm-scale-rows-q-bm.fp32",
+            ttnn.float32,
+            output_mapper,
+            ttnn.DRAM_MEMORY_CONFIG,
+        ),
+        gr_down_inject=upload(
+            down_gr,
+            f"gr-down-w{width}-dram-sharded.{tag}",
+            weight_dtype,
+            input_mapper,
+            dram_sharded_weight_memory_config(mesh_device, FLAT_LOCAL_WIDTH, width),
+        ),
+        gr_up=upload(
+            up_gr,
+            f"gr-up-k{width}-dram-sharded.{tag}",
+            weight_dtype,
+            output_mapper,
+            dram_sharded_weight_memory_config(mesh_device, width, FLAT_LOCAL_WIDTH),
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class Qwen38TTNNFinalMixerWeights:
     norm_scale: Any
@@ -159,6 +209,14 @@ class Qwen38TTNNFinalMixerWeights:
     replicated_anchor: Any
     namespace: Literal["backbone", "mtp"]
     weight_dtype: Any = ttnn.bfloat16  # the down / up matmul weights' dtype (QWEN38_DENSE_WEIGHT_DTYPE)
+    # final_mixer_gr: the same weights in the GR read's layout (down with 64 zero columns -> the 384-column partial row,
+    # up with 64 zero K rows, gamma repeated over the tile rows), so the fused GR read programs run the final mixer
+    gr_norm_scale_rows: Any = None
+    gr_down_inject: Any = None
+    gr_up: Any = None
+    # the same weights in gr_span's worker layout, bfp8 (None where that program does not serve): the read runs in the
+    # program of the MoE half in front of it
+    span: Any = None
 
     @classmethod
     def from_checkpoint(
@@ -233,6 +291,7 @@ class Qwen38TTNNFinalMixerWeights:
             ),
             namespace=namespace,
             weight_dtype=weight_dtype,
+            **_gr_layout(prepared, upload, weight_dtype, hidden_input_mapper, hidden_output_mapper, mesh_device),
         )
         result.validate(mesh_contract)
         return result
@@ -301,6 +360,42 @@ class Qwen38TTNNFinalMixer:
         # The gamma multiply runs on the flat row (the GR pattern); this view
         # shares the resident weight's buffer.
         self.norm_scale_flat = ttnn.experimental.view(weights.norm_scale, FLAT_LOCAL_SHAPE)
+        # final_mixer_gr (a default): the one-row call runs on the fused GR read (gr_recip_last's front + low_rank_gate,
+        # two programs) with the weights in its layout; its line semaphores exist before any capture.
+        self._gr = None
+        self.gr_refusal = None
+        if weights.gr_down_inject is not None:
+            from types import SimpleNamespace
+
+            from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+            try:
+                fused_kernels.gr_fold.line(mesh_device)  # the fused GR read's transports need the TP line
+            except (RuntimeError, ValueError) as error:
+                self.gr_refusal = str(error)  # e.g. a ring mesh opened without the line descriptor: keep the chain
+        if weights.gr_down_inject is not None and self.gr_refusal is None:
+            fused_kernels.gr_fold.line_semaphores(mesh_device)
+            # gr_head (when on): the whole read as one program with one round, as the GR modules run it
+            self._gr_read = fused_kernels.gr_recip_last.gr_read_recip_last
+            if fused_kernels.enabled("gr_head"):
+                fused_kernels.gr_head.resources(mesh_device)
+                self._gr_read = fused_kernels.gr_head.gr_head
+            self._gr = SimpleNamespace(
+                weights=SimpleNamespace(
+                    norm_scale_rows=weights.gr_norm_scale_rows, down_inject=weights.gr_down_inject, up=weights.gr_up
+                ),
+                mesh_contract=mesh_contract,
+                collective_topology=self.collective_topology,
+                tt_ccl=None,
+            )
+        # the read as gr_span takes it (a GR module's weights), None where that program does not serve
+        self.span_read = None
+        if weights.span is not None and self.gr_refusal is None:
+            self.span_read = SimpleNamespace(
+                weights=SimpleNamespace(
+                    span=weights.span, norm_scale_rows=weights.gr_norm_scale_rows, epsilon=RMS_NORM_EPS
+                )
+            )
 
     def _normalize(self, residual):
         stats = ttnn.rms_norm_pre_all_gather(
@@ -351,6 +446,10 @@ class Qwen38TTNNFinalMixer:
         if _shape(residual) != RESIDUAL_LOCAL_SHAPE or residual.dtype != ttnn.bfloat16:
             raise ValueError(f"final mixer input must be TILE BF16 {RESIDUAL_LOCAL_SHAPE}")
         self.mesh_contract.validate_tensor(residual, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        if self._gr is not None and not residual.is_sharded():
+            output, state = self._gr_read(self._gr, residual)
+            _deallocate(state.injection)  # the zero columns' gate: unused
+            return output
         # The flat row in the down matmul's activation layout; the gate
         # multiply reads the same shard at the end.
         normalized_ws = self._normalize(residual)
@@ -437,9 +536,11 @@ class Qwen38TTNNFinalMixer:
             )
         self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
 
-    def rows(self, residual_rows, *, flat_views: bool = False):
+    def rows(self, residual_rows, *, flat_views: bool = False, valid_rows: int | None = None):
         """``__call__`` over ``rows`` branch-major residual rows ``[1,4,rows,640]`` (1..32, row u = lane u) ->
-        ``[1,1,rows,640]``, row for row; the zero-copy views become real permutes unless ``flat_views``."""
+        ``[1,1,rows,640]``, row for row; the zero-copy views become real permutes unless ``flat_views``.
+        ``valid_rows`` (of a 32-row tile): only these leading rows carry data, the fused GR read's row forms take them
+        and leave the others zero."""
 
         shape = _shape(residual_rows)
         if len(shape) != 4:
@@ -450,6 +551,13 @@ class Qwen38TTNNFinalMixer:
         flat_padded = (1, 1, ttnn.TILE_SIZE, FLAT_LOCAL_WIDTH)
         block_shape = (1, 1, rows, LOCAL_HIDDEN_SIZE)
         self._validate_rows(residual_rows, residual_shape, label="final mixer residual rows")
+        if valid_rows is not None and rows == ttnn.TILE_SIZE and self._gr is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read, gr_recip_last
+
+            if gr_read.row_forms_on(rows, valid_rows):
+                output, state = gr_recip_last.gr_read_recip_last(self._gr, residual_rows, valid_rows=valid_rows)
+                _deallocate(state.injection)  # the zero columns' gate: unused
+                return output
         dram = ttnn.DRAM_MEMORY_CONFIG
         stats = ttnn.rms_norm_pre_all_gather(
             residual_rows, dtype=ttnn.bfloat16, memory_config=dram, compute_kernel_config=self.compute_config

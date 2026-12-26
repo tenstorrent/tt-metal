@@ -142,6 +142,17 @@ class Qwen38TPHarness:
         the call and released after it (the device component gate's configuration), so no preload of all 48 layers.
         """
 
+        builder = self.build_builder()
+        if builder.bf4_cache.verify_layer("backbone", layer_index) is None:
+            pytest.skip(
+                f"BF4 expert layer {layer_index} is not in the cache under {self.caches / 'bf4-experts'}; "
+                "the chat server converts it on its first start"
+            )
+        return builder, builder.build_backbone_layer(layer_index)
+
+    def build_builder(self):
+        """``build_layer``'s provenance-bound builder alone (streamed experts); skips without QWEN38_CACHE_ROOT."""
+
         if self.caches is None:
             pytest.skip(
                 "QWEN38_CACHE_ROOT/TT_CACHE_PATH unset: the routed experts need the BF4 expert cache under caches/bf4-experts"
@@ -168,12 +179,7 @@ class Qwen38TPHarness:
             expert_residency="streamed",
             qsa_cache_capacity=prepared.qsa_cache_capacity,
         )
-        if builder.bf4_cache.verify_layer("backbone", layer_index) is None:
-            pytest.skip(
-                f"BF4 expert layer {layer_index} is not in the cache under {self.caches / 'bf4-experts'}; "
-                "the chat server converts it on its first start"
-            )
-        return builder, builder.build_backbone_layer(layer_index)
+        return builder
 
 
 # Transfers and checks of the fused-kernel device tests (test_*_device.py).

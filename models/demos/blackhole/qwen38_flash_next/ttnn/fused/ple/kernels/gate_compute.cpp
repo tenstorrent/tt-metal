@@ -8,7 +8,8 @@
 // (fp32, 1; waited, ignored), 4 sum (fp32, 1), 5 scale tile (fp32, 1), 6 gate copy (fp32, 1), 7 coefficient (fp32, 1),
 // 8 broadcast (fp32, 1), 9 value branches (bf16, local_tiles), 16 gated (bf16, local_tiles).  Compile-time args:
 // 0 global_tiles (the builder's GLOBAL_TILES, 80), 1 local_tiles (LOCAL_TILES, 20), 2 debug (1: also pack the sum and
-// coefficient tiles to CBs 17 / 18 for the writer).
+// coefficient tiles to CBs 17 / 18 for the writer), 3 products_in (1: CB 2 arrives from the reader, step 1 is skipped),
+// 4 row SFPU (1: steps 2-4 run their SFPU ops on tile rows 0-3, the branch rows, only).
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -22,48 +23,139 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 
+// rows: the SFPU ops on the branch rows only (faces 0-1, 2 iterations of 4 rows x 8 columns), else whole tiles
+template <bool rows>
+ALWI void gate_mul(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+    constexpr int iterations = rows ? 2 : 8;
+    constexpr VectorMode vector_mode = rows ? VectorMode::R : VectorMode::RC;
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary_mul,
+        (APPROX, ckernel::BinaryOp::MUL, iterations, DST_ACCUM_MODE),
+        idst0,
+        idst1,
+        odst,
+        vector_mode)));
+}
+
+// one fold step of the products' sum on the branch rows (the reduce helper's SFPU fold is add_binary_tile)
+ALWI void fold_add_rows(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary,
+        (APPROX, ckernel::BinaryOp::ADD, 2, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+        idst0,
+        idst1,
+        odst,
+        VectorMode::R)));
+}
+
+template <bool rows>
+ALWI void gate_magnitude(uint32_t magnitude, uint32_t clamp_min_bits, uint32_t clamp_max_bits) {
+    constexpr int iterations = rows ? 2 : 8;
+    constexpr VectorMode vector_mode = rows ? VectorMode::R : VectorMode::RC;
+    abs_tile_init();
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX, iterations), magnitude, vector_mode));
+    clamp_tile_init();
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_clamp,
+        (APPROX, iterations),
+        magnitude,
+        vector_mode,
+        clamp_min_bits,
+        clamp_max_bits));
+    sqrt_tile_init();
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sqrt,
+        (APPROX, iterations, DST_ACCUM_MODE, false),
+        magnitude,
+        vector_mode));
+}
+
 void kernel_main() {
     constexpr uint32_t global_tiles = get_compile_time_arg_val(0);
     constexpr uint32_t local_tiles = get_compile_time_arg_val(1);
     constexpr uint32_t debug = get_compile_time_arg_val(2);
+    constexpr uint32_t products_in = get_compile_time_arg_val(3);  // 1: the reader fills CB 2 (products_compute.cpp)
+    constexpr bool row_sfpu = get_compile_time_arg_val(4) == 1;
+    constexpr int sfpu_iter = row_sfpu ? 2 : 8;
+    constexpr VectorMode sfpu_vm = row_sfpu ? VectorMode::R : VectorMode::RC;
+    constexpr uint32_t norm_batch = 8;  // gate_reader.cpp's push batch; divides global_tiles
     constexpr uint32_t cb_key = 0, cb_query = 1, cb_products = 2, cb_scaler = 3, cb_sum = 4, cb_scale = 5, cb_gate = 6,
                        cb_coefficient = 7, cb_broadcast = 8, cb_value = 9, cb_out = 16, cb_debug_sum = 17,
                        cb_debug_coefficient = 18;
     constexpr uint32_t clamp_min_bits = 0x358637bdu;  // 1e-6f
     constexpr uint32_t clamp_max_bits = 0x7f7fffffu;  // FLT_MAX
-    compute_kernel_hw_startup(cb_key, cb_query, cb_products);
+    if constexpr (products_in) {
+        compute_kernel_hw_startup(cb_products, cb_scaler, cb_sum);
+    } else {
+        compute_kernel_hw_startup(cb_key, cb_query, cb_products);
+    }
     DataflowBuffer key(cb_key), query(cb_query), products(cb_products), scaler(cb_scaler), sum(cb_sum), scale(cb_scale),
         gate(cb_gate), coefficient(cb_coefficient), broadcast(cb_broadcast), value(cb_value), out(cb_out);
 
-    {
-        // 1. products: fp32(key) * fp32(query), packed fp32
-        key.wait_front(global_tiles);
-        query.wait_front(global_tiles);
+    if constexpr (!products_in) {
+        // 1. products: fp32(key) * fp32(query), packed fp32, per batch of norm_batch tiles as the reader pushes them
         reconfig_data_format(cb_key, cb_query);
         pack_reconfig_data_format(cb_products);
         copy_init(cb_key);
         mul_binary_tile_init();
-        for (uint32_t t = 0; t < global_tiles; ++t) {
-            tile_regs_acquire();
-            reconfig_data_format_srca(cb_query, cb_key);
-            copy_init(cb_key);
-            copy_tile(cb_key, t, 0);
-            reconfig_data_format_srca(cb_key, cb_query);
-            copy_init(cb_query);
-            copy_tile(cb_query, t, 1);
-            mul_binary_tile(0, 1, 0);
-            tile_regs_commit();
-            products.reserve_back(1);
-            tile_regs_wait();
-            pack_tile(0, cb_products);
-            tile_regs_release();
-            products.push_back(1);
+        for (uint32_t b = 0; b < global_tiles; b += norm_batch) {
+            key.wait_front(norm_batch);
+            query.wait_front(norm_batch);
+            for (uint32_t t = 0; t < norm_batch; ++t) {
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_query, cb_key);
+                copy_init(cb_key);
+                copy_tile(cb_key, t, 0);
+                reconfig_data_format_srca(cb_key, cb_query);
+                copy_init(cb_query);
+                copy_tile(cb_query, t, 1);
+                mul_binary_tile(0, 1, 0);
+                tile_regs_commit();
+                products.reserve_back(1);
+                tile_regs_wait();
+                pack_tile(0, cb_products);
+                tile_regs_release();
+                products.push_back(1);
+            }
+            key.pop_front(norm_batch);
+            query.pop_front(norm_batch);
         }
-        key.pop_front(global_tiles);
-        query.pop_front(global_tiles);
     }
 
-    {
+    if constexpr (row_sfpu) {
+        // 2. the reduce helper's accurate fp32 SFPU path with its fold on the branch rows
+        reconfig_data_format(cb_products, cb_scaler);
+        copy_init(cb_products);
+        scaler.wait_front(1);
+        PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(cb_sum)));
+        products.wait_front(global_tiles);
+        tile_regs_acquire();
+        add_binary_tile_init();
+        copy_tile(cb_products, 0, 0);
+        for (uint32_t t = 1; t < global_tiles; ++t) {
+            copy_tile(cb_products, t, 1);
+            fold_add_rows(0, 1, 0);
+        }
+        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0, 1, 1);
+        sum.reserve_back(1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_sum);
+        tile_regs_release();
+        sum.push_back(1);
+        products.pop_front(global_tiles);
+        PACK((llk_pack_reduce_mask_clear()));
+        scaler.pop_front(1);
+    } else {
         // 2. the chain's ttnn.sum over W: the accurate fp32 SFPU fold (the helper waits on the scaler, pops the input)
         compute_kernel_lib::reduce<
             PoolType::SUM,
@@ -94,7 +186,7 @@ void kernel_main() {
         copy_init(cb_scale);
         copy_tile(cb_scale, 0, 1);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);  // gate (fp32)
+        gate_mul<row_sfpu>(0, 1, 0);  // gate (fp32)
         tile_regs_commit();
         gate.reserve_back(1);
         tile_regs_wait();
@@ -118,19 +210,14 @@ void kernel_main() {
         tile_regs_acquire();
         copy_init(cb_gate);
         copy_tile(cb_gate, 0, 0);  // magnitude chain on dst 0
-        abs_tile_init();
-        abs_tile(0);
-        clamp_tile_init();
-        clamp_tile(0, clamp_min_bits, clamp_max_bits);
-        sqrt_tile_init();
-        sqrt_tile<false>(0);
+        gate_magnitude<row_sfpu>(0, clamp_min_bits, clamp_max_bits);  // |gate|, clamp, sqrt
         copy_tile(cb_gate, 0, 1);  // direction on dst 1
         sign_tile_init();
-        sign_tile(1);
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sign, (APPROX, sfpu_iter), 1, sfpu_vm, 1));
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);  // transformed
+        gate_mul<row_sfpu>(0, 1, 0);  // transformed
         sigmoid_tile_init<0u>();
-        sigmoid_tile<VectorMode::RC, 0u>(0);  // coefficient
+        sigmoid_tile<sfpu_vm, 0u, DST_ACCUM_MODE, sfpu_iter>(0);  // coefficient
         tile_regs_commit();
         coefficient.reserve_back(1);
         tile_regs_wait();
@@ -176,7 +263,7 @@ void kernel_main() {
             copy_init(cb_broadcast);
             copy_tile(cb_broadcast, 0, 1);
             mul_binary_tile_init();
-            mul_binary_tile(0, 1, 0);
+            gate_mul<row_sfpu>(0, 1, 0);
             tile_regs_commit();
             out.reserve_back(1);
             tile_regs_wait();

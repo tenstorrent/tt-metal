@@ -7,9 +7,10 @@
 // Rows 0 .. k-1 are the verify rows facing drafts d_1 .. d_k, row k the bonus row.  Row j accepts d_{j+1} iff
 // fl32(u_j * S_j) < w_j(d_{j+1}) with S_j the kept total of row j and w_j(d) the kept weight of d (0 when d is not
 // kept; a tie rejects).  At the first rejection x* is drawn from row j without d (its weight skipped in the prefix
-// sums) with the second uniform v; with every draft accepted x* is drawn from the bonus row with v.  Outputs are the
-// split verify's decision buffers as write_verify_decision writes them (accept tile, accept index, next token, the
-// alignment lanes [d_1 .. d_a*, x*, sentinel ...]) and a statistics row.
+// sums) with the next uniform u_{j+1}; with every draft accepted x* is drawn from the bonus row with u_k (the host
+// sampler's draw order: a pass consumes u_0 .. u_{a*+1}, or u_0 .. u_k).  Outputs are the split verify's decision
+// buffers as write_verify_decision writes them (accept tile, accept index, next token, the alignment lanes
+// [d_1 .. d_a*, x*, sentinel ...]) and a statistics row.
 // Named compile-time args: cb_stage, rows (k + 1), lanes (128), table_size.  Compile-time args: TensorAccessorArgs of
 // candidate_rows, draft_row, policy, uniforms, table, accept_tile, accept_index, next_token, alignment, stats.  Runtime
 // args: the ten addresses in that order.
@@ -348,7 +349,7 @@ void kernel_main() {
                 continue;
             }
             accepted = j;
-            token = draw(uniform_words[drafts], draft_lane, total_kept - draft_weight, kept, words, theta_bits);
+            token = draw(uniform_words[j + 1], draft_lane, total_kept - draft_weight, kept, words, theta_bits);
             resampled = 1;
             decided_kept = kept;
             break;

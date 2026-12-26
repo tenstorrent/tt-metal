@@ -16,9 +16,15 @@
 #include "../../gr_read/kernels/mcast_phase.h"
 
 constexpr uint32_t gate_semaphore_id = get_compile_time_arg_val(18);
+#ifdef GR_U_ROW0
+constexpr bool u_row0 = true;  // the u row as row-0 pieces (the workers zero rows 1-31)
+#else
+constexpr bool u_row0 = false;
+#endif
 constexpr uint32_t accessor_args_base = 19;
 
 void kernel_main() {
+    GRS_BEGIN();
     constexpr auto stats_tiles_args = TensorAccessorArgs<accessor_args_base>();
     constexpr auto stats_extra_args = TensorAccessorArgs<stats_tiles_args.next_compile_time_args_offset()>();
     constexpr auto u_row_tiles_args = TensorAccessorArgs<stats_extra_args.next_compile_time_args_offset()>();
@@ -47,7 +53,8 @@ void kernel_main() {
             get_compile_time_arg_val(8),
             get_compile_time_arg_val(9),
             get_compile_time_arg_val(10),
-            get_compile_time_arg_val(11)>(u_row_tiles_args, u_row_extra_args, 13);
+            get_compile_time_arg_val(11),
+            u_row0>(u_row_tiles_args, u_row_extra_args, 13);
     }
     {
         mcast_phase<
@@ -58,4 +65,18 @@ void kernel_main() {
             get_compile_time_arg_val(16),
             get_compile_time_arg_val(17)>(recip_tiles_args, recip_extra_args, 26);
     }
+#ifdef GR_NOTIFY_SEM
+    // the normalized' row is written (the recip phase's extra stream ends with a write barrier): raise
+    // GR_NOTIFY_SEM once on each listed core (runtime args 41 count, then NoC x, y pairs)
+    {
+        const Noc noc;
+        Semaphore<> written(GR_NOTIFY_SEM);
+        const uint32_t count = get_arg_val<uint32_t>(41);
+        for (uint32_t c = 0; c < count; ++c) {
+            written.up(noc, get_arg_val<uint32_t>(42 + 2 * c), get_arg_val<uint32_t>(43 + 2 * c), 1);
+        }
+        noc.async_atomic_barrier();
+    }
+#endif
+    GRS_FLUSH();
 }

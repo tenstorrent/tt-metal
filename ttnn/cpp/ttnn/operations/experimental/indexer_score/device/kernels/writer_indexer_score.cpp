@@ -27,7 +27,8 @@ constexpr uint32_t shard_chunk_local = get_named_compile_time_arg_val("block_cyc
 constexpr uint32_t shard_key_stripes = get_named_compile_time_arg_val("key_stripes");
 constexpr uint32_t shard_physical_sp = get_named_compile_time_arg_val("physical_sp");
 // Trace-safe metadata: the reader publishes the derived bounds to cb_meta_writer.
-constexpr bool chunk_start_from_metadata = get_named_compile_time_arg_val("metadata_mode") != 0;
+constexpr uint32_t metadata_kind = get_named_compile_time_arg_val("metadata_mode");
+constexpr bool chunk_start_from_metadata = metadata_kind != indexer_metadata_kind::Off;
 constexpr uint32_t cb_meta_writer = get_named_compile_time_arg_val("cb_meta_writer");
 constexpr auto out_args = TensorAccessorArgs<num_common_ct_args>();
 
@@ -400,9 +401,11 @@ void kernel_main() {
         invalidate_l1_cache();
         const auto bounds = CoreLocalMem<volatile IndexerScoreMetadataBounds>(wmeta.get_read_ptr());
         kv_len_tiles = bounds->kv_len_tiles;
-        chunk_start_tiles = bounds->chunk_start_tiles;
-        straddle_q_tiles = bounds->straddle_q_tile;
-        straddle_jump_tiles_rt = bounds->straddle_jump_tiles;
+        if constexpr (metadata_kind == indexer_metadata_kind::ChunkStart) {
+            chunk_start_tiles = bounds->chunk_start_tiles;
+            straddle_q_tiles = bounds->straddle_q_tile;
+            straddle_jump_tiles_rt = bounds->straddle_jump_tiles;
+        }
         wmeta.pop_front(1);
     }
     const uint32_t chunk_start_keys = chunk_start_tiles * tt::constants::TILE_WIDTH;

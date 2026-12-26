@@ -122,7 +122,9 @@ ttnn::Tensor indexer_score_dsa(
     uint32_t valid_length_lane_rows = 0,
     // Row-write: 0 = write all 32 rows per key tile; c > 0 = only c consumed rows per tile (see
     // operation_attributes_t::consumed_rows). With valid_length_lane_rows it may be used without valid_length_tensor.
-    uint32_t consumed_rows = 0);
+    uint32_t consumed_rows = 0,
+    // Classic factory: 1-element UINT32 DRAM tensor read on-device; caps kv_len at ceil32(valid_end).
+    std::optional<ttnn::Tensor> valid_end_tensor = std::nullopt);
 
 // MiniMax-M3 MSA (ttnn.experimental.indexer_score_msa):
 //   score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale

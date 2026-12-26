@@ -8,11 +8,16 @@
 
 // Performance knobs of the sparse SDPA reader / writer and their KV staging (kv_stage in sparse_sdpa_common.hpp).
 // Tuned on GLM-5.3 captures on Blackhole (160 queries x 2048 picks per chip, 80 cores, k_chunk 256).
+// The factory sets it on helper cores' programs (see k_helper in sparse_sdpa_common.hpp).
+#ifndef SPARSE_SDPA_K_RING
+#define SPARSE_SDPA_K_RING 4
+#endif
+
 namespace sparse_sdpa::tuning {
 
 // K gather: reads in flight per data-movement RISC (transaction-id ring, at most 15).
-constexpr uint32_t K_TRID_RING = 4;         // unscaled KV: raw tiled rows favor a shallow ring
-constexpr uint32_t SCALED_K_TRID_RING = 8;  // scaled FP8 KV: smaller rows, scale expansion to overlap
+constexpr uint32_t K_TRID_RING = SPARSE_SDPA_K_RING;  // unscaled KV: raw tiled rows favor a shallow ring
+constexpr uint32_t SCALED_K_TRID_RING = 8;            // scaled FP8 KV: smaller rows, scale expansion to overlap
 // Landed rows whose scales the staged gather expands per fence (the fence drains the RISC's earlier stores).
 constexpr uint32_t LANDED_BATCH = 8;
 

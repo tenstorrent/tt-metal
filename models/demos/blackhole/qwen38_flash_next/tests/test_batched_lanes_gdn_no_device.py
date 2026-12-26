@@ -38,6 +38,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     make_ple_module,
     ordered_calls,
     patch_ttnn,
+    ple_rows_close,
     residual_rows,
     use_tile_padding,
 )
@@ -58,7 +59,15 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import (
     Qwen38TTNNFinalMixer,
     Qwen38TTNNFinalMixerWeights,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_in as gdn_in_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_step as gdn_step_module
+
+
+@pytest.fixture(autouse=True)
+def _composed_gdn_half(monkeypatch):
+    """These tests drive the composed GDN decode chain on fakes; gdn_core (on by default) needs a real mesh."""
+    monkeypatch.setenv("QWEN38_FUSED_OFF", "gdn_core")
+
 
 STEPS = 12
 ADMISSION_STEP = 8  # phase 0 again: a fresh lane (position 0) joins at a step of its residue class
@@ -71,7 +80,7 @@ HOST_IO = ("ttnn.from_torch", "ttnn.to_torch", "ttnn.copy_host_to_device_tensor"
 
 @pytest.fixture
 def fake(monkeypatch):
-    monkeypatch.setenv("QWEN38_FUSED_OFF", "ple")  # the fused PLE lane body serves by default; the fake runs the chain
+    monkeypatch.setenv("QWEN38_FUSED_OFF", "ple,gdn_core")  # both serve by default; the fake runs the chain
     fake_ttnn = make_gdn_lanes_ttnn()
     patch_ttnn(monkeypatch, fake_ttnn, gdn_module, ple_module)
     return fake_ttnn
@@ -212,7 +221,8 @@ def test_gdn_lane_state_layout_and_lane_reset_keep_the_other_lanes_bitwise(fake,
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("lanes", [1, 3])
 def test_ple_lanes_equal_the_one_row_path_per_lane_with_independent_contexts(fake, expect_error, lanes: int) -> None:
-    """Lane u is the 1-row path on its own stream, bitwise (at B = 1 a same-shape reshape is a view)."""
+    """Lane u is the 1-row path on its own stream up to the rows norm's rounding (at B = 1 a
+    same-shape reshape is a view)."""
 
     module = make_ple_module()
     steps = 3
@@ -239,13 +249,13 @@ def test_ple_lanes_equal_the_one_row_path_per_lane_with_independent_contexts(fak
         delta_lanes = cat_shards(module.forward_prepared_lanes(residual_rows(residual[step]), prepared, lanes_state), 3)
         assert delta_lanes.shape == (1, lanes, 4, 2560)
         for lane in range(lanes):
-            assert bits_equal(delta_lanes[:, lane : lane + 1], deltas[step][lane]), (step, lane)
+            assert ple_rows_close(delta_lanes[:, lane : lane + 1], deltas[step][lane]), (step, lane)
         assert lanes_state.token_contexts == tuple(contexts[step]), step
         prepared.release()
     for index in range(ple_module.CONV_STATE_LENGTH):
         lane_slots = cat_shards(lanes_state.conv[index], 3)
         for lane, state in enumerate(states):
-            assert bits_equal(lane_slots[:, lane : lane + 1], cat_shards(state.conv[index], 3)), (index, lane)
+            assert ple_rows_close(lane_slots[:, lane : lane + 1], cat_shards(state.conv[index], 3)), (index, lane)
     if lanes == 1:
         return
     # The streams differ, so the per-lane comparison is not vacuous.
@@ -320,6 +330,7 @@ def test_final_mixer_rows_equal_the_one_row_mixer_row_for_row(monkeypatch, rows:
     module.mesh_device = "mesh"
     module.mesh_contract = FakeContract()
     module.weights = weights
+    module._gr = None  # the composed chain, not the fused GR read
     module.collective_topology = "linear"
     module.compute_config = "compute"
     module.weight_compute_config = "weight_compute"  # the down / up linears (decode_matmul fidelity)
@@ -357,7 +368,10 @@ def test_gdn_lanes_body_is_the_one_row_walk_with_the_lanes_suffix_and_the_one_ro
     lanes = [name for name in _self_walk(cls.forward_decode_lanes) if name.startswith("_")]
     # The 1-row body resolves its projection -> gated-output step through the fused registry; the composed chain is
     # the walk the lane stages mirror.
-    assert one_row == ["_validate_state", "_all_gather_hidden", "_project", "_gdn_step", "_out_project"]
+    assert one_row == ["_validate_state", "_gdn_core", "_gdn_in", "_gdn_step", "_out_project"]
+    # the gather + projection resolves through the registry too (gdn_in, opt-in); its composed form is the chain's walk
+    gather = [name for name in _self_walk(gdn_in_module.gdn_in_composed, receiver="gdn") if name.startswith("_")]
+    assert gather == ["_all_gather_hidden", "_project"]
     chain = [name for name in _self_walk(gdn_step_module.gdn_step_composed, receiver="gdn") if name.startswith("_")]
     # source order: the gate wraps the recurrence on one line (``gdn._gate(gdn._recurrent_decode(...), z)``)
     assert chain == ["_split_projection", "_causal_conv_decode", "_make_recurrent_inputs", "_gate", "_recurrent_decode"]

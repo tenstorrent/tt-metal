@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// The verify rows' GDN recurrence: gdn_step's compute body in a row loop over one (value head, state column block)
-// item. Conv + SiLU and both l2 norms run once over the 32-row tile, the gates of all rows in one pass, and the state
-// carries row to row in L1. Rounding points, LLK calls, DST accumulation order and CB discipline match gdn_step call
-// for call, so the loop is bitwise `rows` sequential gdn_step calls.
+// The verify rows' GDN recurrence in a row loop over one (value head, state column block) item. Conv + SiLU and both
+// l2 norms run once over the 32-row tile, the gates of all rows in one pass (read per row as fp32 scalars), and the
+// state carries row to row in L1. The rounding points, LLK calls and DST accumulation order are the 1-row step's
+// before its scalar-folded norms, so the form is bitwise its earlier self.
+// With share_qk the item convolves only its own q/k tile (if any) and the writer assembles the key head's eight q/k
+// tiles in cb_qkv from the twelve cores that share it; the gated norm finishes only the item's columns.
 // Compile-time args: 0 rows (real rows of the tile), 1 block_tiles (the builder's vbt: state column tiles per item,
-// 4 = whole head, 1 = one of four blocks).  Runtime args: 0 items on this core.
+// 4 = whole head, 1 = one of four blocks), 2 share_qk.  Runtime args: 0 items on this core, then per item (block,
+// own q/k tile 0..7 or 8 = none, head, first tile row).
 
 #include <cstdint>
 
@@ -14,6 +17,7 @@
 #define REDUCE_DIM (ReduceDim::REDUCE_ROW)
 
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/compute/pack.h"
@@ -36,7 +40,7 @@ using namespace ckernel;
 namespace {
 constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
 constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_convsum = 10, cb_qkv = 11, cb_sq = 12, cb_gall = 13, cb_unit = 14;
-constexpr uint32_t cb_qrow = 15, cb_krow = 16, cb_kcol = 17, cb_beta = 18, cb_decay = 19, cb_sdec = 20, cb_sdecc = 21;
+constexpr uint32_t cb_qrow = 15, cb_krow = 16, cb_kcol = 17, cb_qkown = 18, cb_v = 19, cb_sdec = 20, cb_sdecc = 21;
 constexpr uint32_t cb_vread = 22, cb_deltab = 23, cb_snew = 24, cb_outs = 25, cb_outg = 26, cb_rs = 27;
 constexpr uint32_t cb_orows = 29, cb_snewc = 30, cb_obf = 31;
 // The gated norm reuses recurrence buffers of the same format and depth. cb_obf (each row's o) is not aliased with
@@ -45,19 +49,26 @@ constexpr uint32_t cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo 
 
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
+constexpr uint32_t share_qk = get_compile_time_arg_val(2);
+constexpr uint32_t no_qk_tile = 8;
 constexpr uint32_t head_tiles = 4;                                // 128 / 32
 constexpr uint32_t qk_tiles = 2 * head_tiles;                     // the q and k tiles of the item's key head
-constexpr uint32_t conv_tiles = qk_tiles + block_tiles;           // conv tiles per item: q, k, the item's v tiles
+// conv tiles per item: the item's own q/k tile (share_qk, if any) or all eight, then its v tiles
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles;  // state tiles per item
 constexpr uint32_t eps_bits = 0x358637BD;                         // 1e-6f: l2 norm eps and RMS_NORM_EPS
 constexpr uint32_t qk_scale_bits = 0x3DB504F3;                    // 128^-0.5
 constexpr uint32_t one_bits = 0x3F800000, twenty_bits = 0x41A00000;
 static_assert(rows >= 1 && rows <= 32, "rows of one tile");
+
+// Element (row, col) of a 32x32 tile in face order.
+constexpr uint32_t row_element(uint32_t row, uint32_t col) {
+    return ((row >> 4) * 2 + (col >> 4)) * 256 + (row & 15) * 16 + (col & 15);
+}
 static_assert(block_tiles == 4 || block_tiles == 1, "a whole head or one of four column blocks");
 
 // conv[t] = silu(bf16(sum_i slot_i[t] * tap_i[t])) for the item's `conv_tiles` tiles; taps broadcast row 0.  The reader
 // pushes the inputs per tile (cb_s tile-major: tile t's slots at 3t + i; cb_t: its taps at 4t + i).
-ALWI void conv_silu() {
+ALWI void conv_silu(uint32_t conv_tiles, uint32_t qk_conv, uint32_t qk_cb) {
     for (uint32_t t = 0; t < conv_tiles; ++t) {
         CircularBuffer(cb_p).wait_front(t + 1);
         CircularBuffer(cb_s).wait_front(3 * (t + 1));
@@ -88,10 +99,11 @@ ALWI void conv_silu() {
         silu_tile(0);
         tile_regs_commit();
         tile_regs_wait();
-        CircularBuffer(cb_qkv).reserve_back(1);
-        pack_reconfig_data_format(cb_qkv);
-        pack_tile(0, cb_qkv);
-        CircularBuffer(cb_qkv).push_back(1);
+        const uint32_t out_cb = t < qk_conv ? qk_cb : cb_v;
+        CircularBuffer(out_cb).reserve_back(1);
+        pack_reconfig_data_format(out_cb);
+        pack_tile(0, out_cb);
+        CircularBuffer(out_cb).push_back(1);
         tile_regs_release();
         CircularBuffer(cb_convsum).pop_front(1);
     }
@@ -211,7 +223,7 @@ ALWI void k_columns() {
 
 // beta_all = bf16(sigmoid(b)) and decay_all = exp(neg_exp_A * softplus(a + dt_bias)) over every element of the a / b
 // tiles (cb_ab: tile 0 = a, tile 1 = b; element (row, head)) in one SFPU pass each. The ops are lane-wise, so each
-// element is bitwise gdn_step's value for that row; the reader replicates it into full fp32 tiles (cb_beta / cb_decay).
+// element is bitwise gdn_step's value for that row; the row loop reads its (row, head) element as an fp32 scalar.
 // dt_bias / neg_exp_A stay full tiles: an fp32 broadcast through the source registers would truncate them.
 ALWI void gates_all() {
     CircularBuffer(cb_ab).wait_front(2);
@@ -269,24 +281,22 @@ ALWI void gates_all() {
 // One row: S' = S * decay; v_read = k S'; delta_b = ((v - v_read) * M_row) * beta; S_new = S' + k^T delta_b;
 // o = (q S_new) * 128^-0.5.  The state comes from cb_state on the first row and from the previous row's cb_snewc
 // afterwards; the consumed state is handed to the writer through the cb_outs alias (prefix state row).
-ALWI void recurrence(uint32_t row, bool first) {
+ALWI void recurrence(uint32_t row, bool first, uint32_t beta_bits, uint32_t decay_bits) {
     const uint32_t src = first ? cb_state : cb_snewc;
     CircularBuffer(src).wait_front(block_state_tiles);
 
     reconfig_data_format_srca(src);
     copy_init(src);
-    mul_binary_tile_init();
+    binop_with_scalar_tile_init();
     pack_reconfig_data_format(cb_sdec);
     CircularBuffer(cb_sdec).reserve_back(block_state_tiles);
     CircularBuffer(cb_sdecc).reserve_back(block_state_tiles);
     for (uint32_t t = 0; t < block_state_tiles; t += 2) {
         tile_regs_acquire();
         copy_tile(src, t, 0);
-        copy_tile(cb_decay, row, 1);
-        mul_binary_tile(0, 1, 0);
+        mul_unary_tile(0, decay_bits);
         copy_tile(src, t + 1, 2);
-        copy_tile(cb_decay, row, 3);
-        mul_binary_tile(2, 3, 2);
+        mul_unary_tile(2, decay_bits);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_sdec);
@@ -328,9 +338,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_deltab).reserve_back(block_tiles);
     for (uint32_t j = 0; j < block_tiles; ++j) {
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_qkv);
-        copy_init(cb_qkv);
-        copy_tile(cb_qkv, j, 0);
+        reconfig_data_format_srca(cb_v);
+        copy_init(cb_v);
+        copy_tile(cb_v, j, 0);
         reconfig_data_format_srca(cb_vread);
         copy_init(cb_vread);
         copy_tile(cb_vread, j, 1);
@@ -341,10 +351,8 @@ ALWI void recurrence(uint32_t row, bool first) {
         copy_tile(cb_mask, row, 1);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
-        reconfig_data_format_srca(cb_beta);
-        copy_init(cb_beta);
-        copy_tile(cb_beta, row, 1);
-        mul_binary_tile(0, 1, 0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, beta_bits);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_deltab);
@@ -412,11 +420,13 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_snew).pop_front(block_state_tiles);
 }
 
-// gated = bf16(bf16(w * bf16(o * rsqrt(mean(o^2) + eps))) * sigmoid(z)) on the head's four assembled o-row tiles.
-ALWI void gated_norm() {
+// gated = bf16(bf16(w * bf16(o * rsqrt(mean(o^2) + eps))) * sigmoid(z)): the mean over the head's four o tiles, the
+// rest on the item's column tiles (block * block_tiles + c).
+ALWI void gated_norm(uint32_t block) {
+    const uint32_t col0 = block * block_tiles;
     CircularBuffer(cb_orows).wait_front(head_tiles);
     CircularBuffer(cb_w).wait_front(head_tiles);
-    CircularBuffer(cb_z).wait_front(head_tiles);
+    CircularBuffer(cb_z).wait_front(block_tiles);
 
     reconfig_data_format(cb_orows, cb_orows);
     mul_init(cb_orows, cb_orows);
@@ -459,134 +469,144 @@ ALWI void gated_norm() {
     reconfig_data_format(cb_orows, cb_rs);
     mul_bcast_cols_init(cb_orows, cb_rs);
     pack_reconfig_data_format(cb_nrm);
-    CircularBuffer(cb_nrm).reserve_back(head_tiles);
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+    CircularBuffer(cb_nrm).reserve_back(block_tiles);
+    for (uint32_t c = 0; c < block_tiles; ++c) {
         tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_orows, cb_rs, j, 0, 0);
+        mul_tiles_bcast_cols(cb_orows, cb_rs, col0 + c, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_nrm);
         tile_regs_release();
     }
-    CircularBuffer(cb_nrm).push_back(head_tiles);
+    CircularBuffer(cb_nrm).push_back(block_tiles);
     CircularBuffer(cb_rs).pop_front(1);
     CircularBuffer(cb_orows).pop_front(head_tiles);
 
-    CircularBuffer(cb_nrm).wait_front(head_tiles);
+    CircularBuffer(cb_nrm).wait_front(block_tiles);
     reconfig_data_format(cb_nrm, cb_w);
     mul_bcast_rows_init(cb_nrm, cb_w);
     pack_reconfig_data_format(cb_nrmw);
-    CircularBuffer(cb_nrmw).reserve_back(head_tiles);
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+    CircularBuffer(cb_nrmw).reserve_back(block_tiles);
+    for (uint32_t c = 0; c < block_tiles; ++c) {
         tile_regs_acquire();
-        mul_tiles_bcast_rows(cb_nrm, cb_w, j, j, 0);
+        mul_tiles_bcast_rows(cb_nrm, cb_w, c, col0 + c, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_nrmw);
         tile_regs_release();
     }
-    CircularBuffer(cb_nrmw).push_back(head_tiles);
-    CircularBuffer(cb_nrm).pop_front(head_tiles);
+    CircularBuffer(cb_nrmw).push_back(block_tiles);
+    CircularBuffer(cb_nrm).pop_front(block_tiles);
 
     reconfig_data_format_srca(cb_z);
     copy_init(cb_z);
     sigmoid_tile_init<false>();
     pack_reconfig_data_format(cb_sig);
-    CircularBuffer(cb_sig).reserve_back(head_tiles);
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+    CircularBuffer(cb_sig).reserve_back(block_tiles);
+    for (uint32_t c = 0; c < block_tiles; ++c) {
         tile_regs_acquire();
-        copy_tile(cb_z, j, 0);
+        copy_tile(cb_z, c, 0);
         sigmoid_tile<VectorMode::RC, false>(0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_sig);
         tile_regs_release();
     }
-    CircularBuffer(cb_sig).push_back(head_tiles);
-    CircularBuffer(cb_z).pop_front(head_tiles);
+    CircularBuffer(cb_sig).push_back(block_tiles);
+    CircularBuffer(cb_z).pop_front(block_tiles);
 
-    CircularBuffer(cb_nrmw).wait_front(head_tiles);
-    CircularBuffer(cb_sig).wait_front(head_tiles);
+    CircularBuffer(cb_nrmw).wait_front(block_tiles);
+    CircularBuffer(cb_sig).wait_front(block_tiles);
     pack_reconfig_data_format(cb_outg);
-    CircularBuffer(cb_outg).reserve_back(head_tiles);
+    CircularBuffer(cb_outg).reserve_back(block_tiles);
     mul_binary_tile_init();
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+    for (uint32_t c = 0; c < block_tiles; ++c) {
         tile_regs_acquire();
         reconfig_data_format_srca(cb_nrmw);
         copy_init(cb_nrmw);
-        copy_tile(cb_nrmw, j, 0);
+        copy_tile(cb_nrmw, c, 0);
         reconfig_data_format_srca(cb_sig);
         copy_init(cb_sig);
-        copy_tile(cb_sig, j, 1);
+        copy_tile(cb_sig, c, 1);
         mul_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_outg);
         tile_regs_release();
     }
-    CircularBuffer(cb_outg).push_back(head_tiles);
-    CircularBuffer(cb_nrmw).pop_front(head_tiles);
-    CircularBuffer(cb_sig).pop_front(head_tiles);
+    CircularBuffer(cb_outg).push_back(block_tiles);
+    CircularBuffer(cb_nrmw).pop_front(block_tiles);
+    CircularBuffer(cb_sig).pop_front(block_tiles);
 }
 }  // namespace
 
 void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_s, cb_t, cb_convsum);
-    CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
 
     for (uint32_t item = 0; item < items; ++item) {
+        const uint32_t block = get_arg_val<uint32_t>(1 + 4 * item);
+        const uint32_t own_qk = get_arg_val<uint32_t>(2 + 4 * item);
+        const uint32_t head = get_arg_val<uint32_t>(3 + 4 * item);
+        const uint32_t row0 = get_arg_val<uint32_t>(4 + 4 * item);  // the item's first tile row (lanes form: lane * R)
+        const uint32_t qk_conv = share_qk ? (own_qk == no_qk_tile ? 0 : 1) : qk_tiles;
+        const uint32_t conv_tiles = qk_conv + block_tiles;
         {
             CircularBuffer(cb_p).wait_front(1);  // the first tile's group; the conv waits for the rest tile by tile
             CircularBuffer(cb_s).wait_front(3);
             CircularBuffer(cb_t).wait_front(4);
         }
         {
-            conv_silu();
+            conv_silu(conv_tiles, qk_conv, share_qk ? cb_qkown : cb_qkv);
         }
         CircularBuffer(cb_p).pop_front(conv_tiles);
         CircularBuffer(cb_s).pop_front(3 * conv_tiles);
         CircularBuffer(cb_t).pop_front(4 * conv_tiles);
 
-        CircularBuffer(cb_qkv).wait_front(qk_tiles);
+        if (item == 0) {
+            CircularBuffer(cb_scaler).wait_front(2);  // writer-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
+        }
+        {
+            gates_all();  // needs only a / b: runs while the q/k tiles are exchanged
+        }
+        CircularBuffer(cb_ab).pop_front(2);
+        CircularBuffer(cb_dtna).pop_front(2);
+        CircularBuffer(cb_qkv).wait_front(qk_tiles);  // assembled by the writer (share_qk) or convolved here
         {
             l2_norm(0, cb_qrow);
             l2_norm(head_tiles, cb_krow);
         }
-        CircularBuffer(cb_qkv).pop_front(qk_tiles);  // the item's v tiles are the front for every row
-        {
-            gates_all();
-        }
-        CircularBuffer(cb_ab).pop_front(2);
-        CircularBuffer(cb_dtna).pop_front(2);
-        CircularBuffer(cb_qkv).wait_front(block_tiles);
+        CircularBuffer(cb_qkv).pop_front(qk_tiles);
+        CircularBuffer(cb_v).wait_front(block_tiles);
         CircularBuffer(cb_qrow).wait_front(head_tiles);
         {
             k_columns();
         }
         CircularBuffer(cb_kcol).wait_front(head_tiles);
         CircularBuffer(cb_mask).wait_front(rows);
+        CircularBuffer(cb_gall).wait_front(2);
 
         for (uint32_t row = 0; row < rows; ++row) {
-            CircularBuffer(cb_beta).wait_front(row + 1);  // the reader replicates the gate tiles row by row
-            CircularBuffer(cb_decay).wait_front(row + 1);
+            // the row's gates: element (row, head) of cb_gall's beta / decay tiles, as fp32 scalars
+            const uint32_t element = row_element(row0 + row, head);
+            const uint32_t beta_bits = read_tile_value(cb_gall, 0, element);
+            const uint32_t decay_bits = read_tile_value(cb_gall, 1, element);
             {
-                recurrence(row, row == 0);
+                recurrence(row, row == 0, beta_bits, decay_bits);
             }
         }
+        CircularBuffer(cb_gall).pop_front(2);
         // the state after every row: to the writer (prefix state rows-1)
         CircularBuffer(cb_snewc).wait_front(block_state_tiles);
         CircularBuffer(cb_snewc).pop_front(block_state_tiles);
         CircularBuffer(cb_outs).push_back(block_state_tiles);
         {
-            gated_norm();
+            gated_norm(block);
         }
-        CircularBuffer(cb_qkv).pop_front(block_tiles);
+        CircularBuffer(cb_v).pop_front(block_tiles);
         CircularBuffer(cb_qrow).pop_front(head_tiles);
         CircularBuffer(cb_krow).pop_front(head_tiles);
         CircularBuffer(cb_kcol).pop_front(head_tiles);
         CircularBuffer(cb_mask).pop_front(rows);
-        CircularBuffer(cb_beta).pop_front(rows);
-        CircularBuffer(cb_decay).pop_front(rows);
     }
 }

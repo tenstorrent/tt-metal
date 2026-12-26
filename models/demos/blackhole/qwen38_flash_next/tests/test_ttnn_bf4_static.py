@@ -1092,7 +1092,7 @@ def test_legacy_slots_keyed_by_the_revision_or_the_worker_coordinates_are_adopte
     adopted_document = json.loads(adopted.manifest_path.read_text(encoding="utf-8"))
     assert adopted_document["format_version"] == 3
     assert adopted_document["identity_key"] == identity.key
-    assert adopted_document["identity"] == bf4_module._json_normalized(asdict(identity))
+    assert adopted_document["identity"] == bf4_module._json_normalized(identity.document())
     assert sorted(adopted_document["layers"]) == ["backbone:0", "backbone:5"]
     assert adopted_document["created_utc"] == document["created_utc"]
     assert adopted.verify_layer("backbone", 0) == record0

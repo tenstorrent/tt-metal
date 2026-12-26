@@ -58,6 +58,7 @@ TALE_OF_TWO_CITIES = REPO_ROOT / "models" / "ttt_compat" / "tests" / "tale-of-tw
 CORPUS_ID = "Q38-REF-v1"
 MANIFEST_NAME = "corpus-q38-ref-v1.json"
 ITEMS_NAME = "corpus-q38-ref-v1.jsonl"
+ACCEPTANCE_TOP_LOGPROBS = 5  # the device's top-k per token that the chat server keeps in acceptance.json
 MANIFEST_SCHEMA = "qwen38-reference-corpus/v1"
 REFERENCE_SCHEMA = "qwen38-reference-logits/v1"
 AGREEMENT_RECORDS_SCHEMA = "qwen38-agreement-records/v1"

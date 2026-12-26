@@ -15,6 +15,7 @@ import functools
 import mmap
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -41,8 +42,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     is_slab_rows,
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
+    slab_l1_memory_config,
+    slab_working_memory_config,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+    dram_sharded_matmul_configs,
+    dram_sharded_weight_memory_config,
+    qualify_decode_dram_workers,
+    validate_dram_sharded_weight,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_ple
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNRowsSelectors, Qwen38TTNNRowsSelectorsLanes
+from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import wide_prefill_matmul_program_config
 
 TP_AXIS = 1
 HIDDEN_SIZE = 2560
@@ -55,7 +66,22 @@ CONV_KERNEL_SIZE = 4
 CONV_DILATION = NGRAM_SIZE
 CONV_STATE_LENGTH = (CONV_KERNEL_SIZE - 1) * CONV_DILATION
 RMS_NORM_EPS = 1.0e-6
+# Table reads of at least this many distinct rows (prompt batches) fault with read-around; smaller reads without.
+PLE_READ_AROUND_MIN_ROWS = 1024
+# Smaller reads first ask for every row's page at once (MADV_WILLNEED), so cold rows read from disk concurrently
+# instead of one fault at a time (QWEN38_PLE_PAGE_IN=0: fault each row in turn).
+PLE_PAGE_IN = os.environ.get("QWEN38_PLE_PAGE_IN", "1") != "0"
+FEW_TOKENS = 5  # up to a verify pass's rows: see _lookup_few
 RESIDUAL_LOCAL_SHAPE = (1, 1, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE)
+# At TP=4 the one-row decode projections stream DRAM-sharded copies of the key and value weights
+# (QWEN38_PLE_DRAM_SHARDED=0: the interleaved weights, as the rows path).
+PLE_DRAM_SHARDED_ENV = "QWEN38_PLE_DRAM_SHARDED"
+KEY_DECODE_WORKERS_PER_BANK = 2
+DECODE_ACTIVATION_CORES = 8
+
+
+def _key_decode_workers(mesh_device) -> int:
+    return qualify_decode_dram_workers(mesh_device, KEY_DECODE_WORKERS_PER_BANK)[0]
 
 
 def _shape(tensor) -> tuple[int, ...]:
@@ -167,6 +193,8 @@ class Qwen38TTNNPLEWeights:
     conv_taps: tuple[Any, Any, Any, Any]
     replicated_anchor: Any
     layer_index: int
+    key_decode: Any = None
+    value_decode: Any = None
 
     @classmethod
     def from_checkpoint(
@@ -196,11 +224,38 @@ class Qwen38TTNNPLEWeights:
                 cache_file_name=cache / name,
             )
 
-        key = upload(_prepare_key_weight(source.key), "key.bf16")
-        value = upload(
-            source.value.transpose(0, 1).reshape(1, 1, EMBEDDING_WIDTH, HIDDEN_SIZE),
-            "value.bf16",
-        )
+        key_host = _prepare_key_weight(source.key)
+        value_host = source.value.transpose(0, 1).reshape(1, 1, EMBEDDING_WIDTH, HIDDEN_SIZE)
+        key = upload(key_host, "key.bf16")
+        value = upload(value_host, "value.bf16")
+        key_decode = value_decode = None
+        if TP_SIZE == 4 and os.environ.get(PLE_DRAM_SHARDED_ENV, "1") != "0":
+            key_workers = _key_decode_workers(mesh_device)
+            key_decode = ttnn.as_tensor(
+                key_host.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=dram_sharded_weight_memory_config(
+                    mesh_device,
+                    EMBEDDING_WIDTH,
+                    RESIDUAL_WIDTH // TP_SIZE,
+                    num_workers_per_dram_bank=key_workers,
+                ),
+                mesh_mapper=output_mapper,
+                cache_file_name=cache / f"key_dram_sharded_w{key_workers}.bf16",
+            )
+            value_decode = ttnn.as_tensor(
+                value_host.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=dram_sharded_weight_memory_config(
+                    mesh_device, EMBEDDING_WIDTH, LOCAL_HIDDEN_SIZE, num_workers_per_dram_bank=key_workers
+                ),
+                mesh_mapper=output_mapper,
+                cache_file_name=cache / f"value_dram_sharded_w{key_workers}.bf16",
+            )
         # Qwen4ExpTextRMSNorm is zero-centred: the checkpoint stores the
         # additive offset while TTNN rms_norm consumes the effective scale.
         norm_key = upload(
@@ -231,7 +286,18 @@ class Qwen38TTNNPLEWeights:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
         )
-        result = cls(key, value, norm_key, norm_query, norm_conv, conv_taps, replicated_anchor, source.layer_idx)
+        result = cls(
+            key,
+            value,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv_taps,
+            replicated_anchor,
+            source.layer_idx,
+            key_decode=key_decode,
+            value_decode=value_decode,
+        )
         result.validate(mesh_contract)
         return result
 
@@ -259,6 +325,24 @@ class Qwen38TTNNPLEWeights:
             raise RuntimeError("PLE replicated anchor must be [1,1,1,1]")
         if self.layer_index != 1:
             raise RuntimeError(f"PLE checkpoint layer must be zero-based 1, got {self.layer_index}")
+        if (self.key_decode is None) != (self.value_decode is None):
+            raise RuntimeError("PLE decode key and value copies must both be present or both absent")
+        if self.key_decode is not None:
+            mesh_device = self.key.device()
+            validate_dram_sharded_weight(
+                self.key_decode,
+                mesh_device,
+                EMBEDDING_WIDTH,
+                RESIDUAL_WIDTH // TP_SIZE,
+                num_workers_per_dram_bank=_key_decode_workers(mesh_device),
+            )
+            validate_dram_sharded_weight(
+                self.value_decode,
+                mesh_device,
+                EMBEDDING_WIDTH,
+                LOCAL_HIDDEN_SIZE,
+                num_workers_per_dram_bank=_key_decode_workers(mesh_device),
+            )
 
     def deallocate(self) -> None:
         _deallocate(
@@ -269,6 +353,8 @@ class Qwen38TTNNPLEWeights:
             self.norm_conv,
             *self.conv_taps,
             self.replicated_anchor,
+            self.key_decode,
+            self.value_decode,
         )
 
 
@@ -425,22 +511,15 @@ class Qwen38TTNNPLERowsState:
     owns_history: bool = (
         True  # False: ``history`` is another rows state's history buffer (the long chunk shares the 32-row one)
     )
-    # The slab's padded-pass carry (``slab_blocks`` > 0): the slab runs its PLE one 128-row block at a time, each block
-    # overwriting ``normalized`` and ``history``, so the nine history rows before the first pad row may sit in an earlier
-    # block.  ``snapshot`` ``[1, 9 + 128, 4, 640]`` keeps the ``[history | normalized]`` window of the block that holds the
-    # last real row: block b's pass takes ``snapshot <- snapshot * keep[b] + window * take[b]`` with the host-written BF16
-    # scalars ``keep`` / ``take`` (exact: x * 1.0 + y * 0.0), and the eager hand-off reads its rows out.
-    snapshot: Any = None
-    snapshot_keep: tuple[Any, ...] = ()
-    snapshot_take: tuple[Any, ...] = ()
+    slab: "Qwen38TTNNPLESlabBuffers | None" = None  # the slab pass's own buffers (its rows state is this 128-row one)
 
     @classmethod
     def allocate(
-        cls, mesh_device, mesh_contract: Qwen38MeshContract, *, rows: int, history=None, slab_blocks: int = 0
+        cls, mesh_device, mesh_contract: Qwen38MeshContract, *, rows: int, history=None, slab=None
     ) -> "Qwen38TTNNPLERowsState":
         """``history`` hands over another rows state's history buffer: the two row forms then carry one history
-        (and one host context, kept by the caller) and need no sync between them.  ``slab_blocks`` (the 128-row state a
-        slab runs per block): the padded-pass snapshot and its per-block scalars."""
+        (and one host context, kept by the caller) and need no sync between them.  ``slab``: the buffers of a slab that
+        carries this history (owned by this state)."""
 
         mesh_contract.validate_mesh(mesh_device)
         if not 1 <= rows <= 32 and rows != LONG_CHUNK_ROWS and not is_slab_rows(rows):
@@ -460,42 +539,11 @@ class Qwen38TTNNPLERowsState:
         owns_history = history is None
         if owns_history:
             history = upload_zero(CONV_STATE_LENGTH)
-        extra: list[Any] = []
         try:
-            snapshot, keep, take = None, (), ()
-            if slab_blocks:
-                snapshot = upload_zero(CONV_STATE_LENGTH + rows)
-                extra.append(snapshot)
-
-                def scalar(value: float):
-                    tensor = ttnn.from_torch(
-                        torch.full((1, 1, 1, 1), value, dtype=torch.bfloat16),
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=mesh_device,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
-                    )
-                    extra.append(tensor)
-                    return tensor
-
-                last = slab_blocks - 1  # the full pass's flags: the last block holds the last row
-                keep = tuple(scalar(0.0 if block == last else 1.0) for block in range(slab_blocks))
-                take = tuple(scalar(1.0 if block == last else 0.0) for block in range(slab_blocks))
-            state = cls(
-                rows,
-                history,
-                upload_zero(rows),
-                mesh_contract,
-                owns_history=owns_history,
-                snapshot=snapshot,
-                snapshot_keep=keep,
-                snapshot_take=take,
-            )
+            state = cls(rows, history, upload_zero(rows), mesh_contract, owns_history=owns_history, slab=slab)
             state.validate()
             return state
         except BaseException:
-            _deallocate(*extra)
             if owns_history:
                 _deallocate(history)
             raise
@@ -511,12 +559,6 @@ class Qwen38TTNNPLERowsState:
             self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         if _tensor_key(self.history) == _tensor_key(self.normalized):
             raise RuntimeError("PLE rows history and normalized rows must be distinct buffers")
-        if self.snapshot is not None:
-            expected = _rows_residual_shape(CONV_STATE_LENGTH + self.rows)
-            if _shape(self.snapshot) != expected or self.snapshot.dtype != ttnn.bfloat16:
-                raise RuntimeError(f"PLE rows snapshot must be BF16 {expected}, got {_shape(self.snapshot)}")
-            if len(self.snapshot_keep) != len(self.snapshot_take) or not self.snapshot_keep:
-                raise RuntimeError("PLE rows snapshot needs one keep and one take scalar per slab block")
         if self.token_context is not None and (
             len(self.token_context) != NGRAM_SIZE - 1
             or any(isinstance(value, bool) or type(value) is not int for value in self.token_context)
@@ -558,7 +600,67 @@ class Qwen38TTNNPLERowsState:
         _deallocate(
             *((self.history,) if self.owns_history else ()),
             self.normalized,
-            *(() if self.snapshot is None else (self.snapshot, *self.snapshot_keep, *self.snapshot_take)),
+            *(() if self.slab is None else self.slab.tensors()),
+        )
+
+
+@dataclass(frozen=True)
+class Qwen38TTNNPLESlabBuffers:
+    """The slab pass's constants on branch-major tiles (one weight row repeated over 32) and its normalized rows, which a
+    padded pass's hand-off reads."""
+
+    rows: int
+    dot_scale: Any  # [1, 4, 32, 640]: the key norm's scale times the query norm's
+    conv_scale: Any  # [1, 4, 32, 640]: the convolution norm's scale
+    taps: Any  # [1, 16, 32, 640]: tap by branch
+    load_history: Any  # [1, 4, 32, 9]: rows 0..8 to rows 23..31, the place of the nine rows before a tile
+    store_history: Any  # [1, 4, 32, 32]: back
+    normalized: Any  # [1, 4, rows, 640]
+
+    def tensors(self) -> tuple[Any, ...]:
+        return (
+            self.dot_scale,
+            self.conv_scale,
+            self.taps,
+            self.load_history,
+            self.store_history,
+            self.normalized,
+        )
+
+    @classmethod
+    def allocate(cls, mesh_device, weights: "Qwen38TTNNPLEWeights", rows: int) -> "Qwen38TTNNPLESlabBuffers":
+        def host(tensor) -> torch.Tensor:  # [4, 2560]: the devices' columns side by side
+            return torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(tensor)], dim=-1).reshape(
+                RESIDUAL_BRANCHES, HIDDEN_SIZE
+            )
+
+        def upload(value: torch.Tensor, mapper):
+            return ttnn.from_torch(
+                value.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=mapper,
+            )
+
+        sharded = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3))
+        repeated = lambda value: upload(value.reshape(1, -1, 1, HIDDEN_SIZE).expand(-1, -1, 32, -1), sharded)
+        shift = torch.zeros(32, CONV_STATE_LENGTH)
+        for index in range(CONV_STATE_LENGTH):
+            shift[32 - CONV_STATE_LENGTH + index, index] = 1.0
+        select = lambda value: upload(
+            value.reshape(1, 1, *value.shape).expand(-1, RESIDUAL_BRANCHES, -1, -1),
+            replicate_tensor_2d_mesh_mapper(mesh_device),
+        )
+        return cls(
+            rows,
+            repeated(host(weights.norm_key) * host(weights.norm_query)),
+            repeated(host(weights.norm_conv)),
+            repeated(torch.cat([host(tap) for tap in weights.conv_taps])),
+            select(shift),
+            select(torch.cat([shift.t(), torch.zeros(32 - CONV_STATE_LENGTH, 32)])),
+            upload(torch.zeros(1, RESIDUAL_BRANCHES, rows, HIDDEN_SIZE), sharded),
         )
 
 
@@ -864,6 +966,11 @@ def ngram_token_ids_decode_step(
     return ids, (c1, token_id)
 
 
+HOST_ROW_SLOTS = 3  # host buffers of a pass's rows: one being filled, one queued, one that the device may still read
+HEAD_WORDS = 40  # int64 words of a table row
+GATHER_THREADS = 8  # threads of a pass's table gather (Qwen38ResidentPLELookup._gather_batch)
+
+
 class Qwen38ResidentPLELookup:
     """``Qwen38HostPLEEmbedding.lookup`` over one persistent descriptor per table part.
 
@@ -888,12 +995,15 @@ class Qwen38ResidentPLELookup:
         self._outstanding: dict[str, Any] = {}  # shard file -> reader, for ``defer_proofs`` reads not yet proved
         self._proof_failed = False
         self._proof_lists: list[list] = []  # caller ``proofs`` lists a read appended to
+        self._gather_pool: ThreadPoolExecutor | None = None
+        self._flat: tuple[np.ndarray, np.ndarray] | None = None  # (_flat_rows)
         self.readers = tuple(
             Qwen38CheckpointRowReader(host_embedding.checkpoint, name) for name in host_embedding.table_names
         )
         for reader in self.readers:
             if reader.rows != host_embedding.rows_per_shard or reader.row_shape != (host_embedding.embedding_head_dim,):
                 raise RuntimeError(f"PLE table part {reader.name} disagrees with the host table geometry")
+        self._maps: list[mmap.mmap] | None = None
         spec = host_embedding.spec
         if spec.ngram_size != NGRAM_SIZE or spec.layer_multipliers.numel() != NGRAM_SIZE:
             raise RuntimeError(f"PLE decode-step hash requires n-gram size {NGRAM_SIZE}, got {spec.ngram_size}")
@@ -946,32 +1056,65 @@ class Qwen38ResidentPLELookup:
                     "before the next read; a failed proof leaves them outstanding"
                 )
 
+    def _part_maps(self) -> list[mmap.mmap]:
+        """The map of each part's shard file (:meth:`_mmap_tables`), advised for random access on first use: a cold row
+        reads its page, not the ~128 KB around it."""
+
+        if self._maps is None:
+            self._mmap_tables()
+            self._advise_maps("MADV_RANDOM")
+            self._maps = [self._mm_maps[reader.shard] for reader in self.readers]
+        return self._maps
+
+    def _advise_maps(self, advice: str) -> None:
+        value = getattr(mmap, advice, None)
+        if value is not None:
+            for shard_map in self._mm_maps.values():
+                shard_map.madvise(value)
+
+    def _page_in(self, maps: Sequence[mmap.mmap], indices) -> None:
+        """Starts the reads of every row's page of ``indices`` before any row is sliced."""
+
+        rows_per_shard = self.host_embedding.rows_per_shard
+        readers = self.readers
+        for index in indices:
+            part = index // rows_per_shard
+            offset = readers[part]._offset(index % rows_per_shard)
+            start = offset - offset % mmap.PAGESIZE
+            maps[part].madvise(mmap.MADV_WILLNEED, start, offset + readers[part].row_bytes - start)
+
     def _read_rows(self, hashed: Sequence[int]) -> bytearray:
         """The rows ``hashed`` in request order as one contiguous BF16 payload.
 
-        ``defer_proofs=False``: one identity proof per touched shard file before and after the batch, every distinct row
-        advised (WILLNEED) before any is read, one ``pread`` per distinct row; same bytes in the same order as the
-        per-part calls.  ``defer_proofs=True``: gathered from the shard mmaps; a file's first touch proves its identity
-        and the proof after the reads is left outstanding for :meth:`prove_touched`."""
+        ``defer_proofs=False``: one identity proof per touched shard file before and after the batch, each distinct row
+        sliced once from its shard's map; same bytes in the same order as the per-part checked calls.
+        ``defer_proofs=True``: a file's first touch proves its identity and the proof after the reads is left
+        outstanding for :meth:`prove_touched`."""
 
         self._require_proofs_run()
         if self.defer_proofs:
             return self._gather_mmap(np.asarray(hashed, dtype=np.int64), fast=True)
         rows_per_shard = self.host_embedding.rows_per_shard
         readers = self.readers
-        rows_by_part: dict[int, list[int]] = {}
-        for index in dict.fromkeys(hashed):
-            rows_by_part.setdefault(index // rows_per_shard, []).append(index % rows_per_shard)
-        proving = {readers[part].shard: readers[part] for part in rows_by_part}
+        distinct = dict.fromkeys(hashed)
+        proving = {readers[index // rows_per_shard].shard: readers[index // rows_per_shard] for index in distinct}
         for reader in proving.values():
             reader.prove_identity("before")
-        for part, rows in rows_by_part.items():
-            readers[part].advise_proven(rows)
+        maps = self._part_maps()
+        read_around = len(distinct) >= PLE_READ_AROUND_MIN_ROWS
+        if read_around:
+            self._advise_maps("MADV_NORMAL")
+        elif PLE_PAGE_IN:
+            self._page_in(maps, distinct)
         payload_by_index: dict[int, bytes] = {}
-        for part, rows in rows_by_part.items():
-            base = part * rows_per_shard
-            for row, payload in zip(rows, readers[part].read_rows_proven(rows)):
-                payload_by_index[base + row] = payload
+        try:
+            for index in distinct:
+                part = index // rows_per_shard
+                offset = readers[part]._offset(index % rows_per_shard)
+                payload_by_index[index] = maps[part][offset : offset + readers[part].row_bytes]
+        finally:
+            if read_around:
+                self._advise_maps("MADV_RANDOM")
         for reader in proving.values():
             reader.prove_identity("after")
         return bytearray().join(payload_by_index[index] for index in hashed)
@@ -1043,8 +1186,6 @@ class Qwen38ResidentPLELookup:
             return 0.0
         self._mm_populated = True
         self._mmap_tables()
-        from concurrent.futures import ThreadPoolExecutor
-
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
         libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         libc.madvise.restype = ctypes.c_int
@@ -1128,7 +1269,11 @@ class Qwen38ResidentPLELookup:
 
         eos = self.eos_token_id
         x = np.asarray(tokens, dtype=np.int64)
-        c = np.array([(eos, eos) if ctx is None else ctx for ctx in contexts], dtype=np.int64).reshape(-1, 2)
+        c = (
+            contexts
+            if isinstance(contexts, np.ndarray)
+            else np.array([(eos, eos) if ctx is None else ctx for ctx in contexts], dtype=np.int64).reshape(-1, 2)
+        )
         c0, c1 = c[:, 0], c[:, 1]
         m = self.multipliers
         bigram = (x * m[0]) ^ (c1 * m[1])
@@ -1159,41 +1304,198 @@ class Qwen38ResidentPLELookup:
             proofs[0].prove_identity("after")
             proofs.pop(0)
 
+    def lookup_token_into(self, token_id: int, context: tuple[int, int] | None, out: memoryview) -> tuple[int, int]:
+        """:meth:`lookup_token` written into ``out`` (5,120 B) without identity proofs; the caller calls
+        :meth:`prove_parts` before it uses anything computed from the rows. Returns the next ``(c1, x)`` context."""
+
+        for value in (token_id, *(() if context is None else context)):
+            if isinstance(value, bool) or type(value) is not int or not 0 <= value < self.vocab_size:
+                raise ValueError(
+                    f"PLE decode-step tokens must be exact integers in [0,{self.vocab_size}), got {value!r}"
+                )
+        ids, next_context = ngram_token_ids_decode_step(
+            token_id,
+            context,
+            eos_token_id=self.eos_token_id,
+            multipliers=self.multipliers,
+            head_vocab_sizes=self.head_vocab_sizes,
+            head_offsets=self.head_offsets,
+        )
+        self._require_proofs_run()
+        rows_per_shard = self.host_embedding.rows_per_shard
+        readers = self.readers
+        maps = self._part_maps()
+        row_bytes = readers[0].row_bytes
+        if len(out) != len(ids) * row_bytes:
+            raise ValueError(f"PLE decode-step output must hold {len(ids) * row_bytes} B, got {len(out)}")
+        if PLE_PAGE_IN:
+            self._page_in(maps, ids)
+        for slot, index in enumerate(ids):
+            part = index // rows_per_shard
+            offset = readers[part]._offset(index % rows_per_shard)
+            out[slot * row_bytes : (slot + 1) * row_bytes] = maps[part][offset : offset + row_bytes]
+        return next_context
+
+    def prove_parts(self, when: str) -> None:
+        """One identity proof per table shard file: after a :meth:`lookup_token_into` batch, before the next."""
+
+        for reader in {reader.shard: reader for reader in self.readers}.values():
+            reader.prove_identity(when)
+
     def lookup_tokens(
         self, tokens: Sequence[int], context: tuple[int, int] | None
     ) -> tuple[bytearray, tuple[tuple[int, int] | None, ...]]:
         """:meth:`lookup_token` over a token stream in one read: the contexts chained as the steps chain them
         (``contexts[c]`` after c tokens), every row in one ``_read_rows`` batch; same bytes as the per-token calls."""
 
-        for value in (*tokens, *(() if context is None else context)):
-            if isinstance(value, bool) or type(value) is not int or not 0 <= value < self.vocab_size:
-                raise ValueError(f"PLE tokens must be exact integers in [0,{self.vocab_size}), got {value!r}")
-        hashed: list[int] = []
-        contexts: list[tuple[int, int] | None] = [context]
+        self._require_tokens(tokens, context)
+        if self.defer_proofs and len(tokens) <= FEW_TOKENS:
+            return self._lookup_few(tokens, context)
+        hashed, contexts = self._hash_tokens_np(tokens, context)
+        payload = bytearray(self._row_bytes * len(hashed))
+        self._gather_batch(
+            hashed.reshape(len(tokens), -1),
+            [np.frombuffer(payload, dtype=np.int64).reshape(len(tokens), -1, self._row_bytes // 8)],
+        )
+        return payload, contexts
+
+    def _lookup_few(self, tokens: Sequence[int], context: tuple[int, int] | None):
+        """:meth:`lookup_tokens` for the few rows of a verify pass, which the device waits for: hashed in Python integers
+        and gathered at once (a third of the array form's time at this size)."""
+
+        self._require_proofs_run()
+        table, _ = self._flat_rows()
+        first, shards = self._part_places
+        words, rows_per_shard, eos = table.shape[1], self.host_embedding.rows_per_shard, self.eos_token_id
+        m0, m1, m2 = self.multipliers
+        heads = tuple(zip(self.head_vocab_sizes, self.head_offsets))
+        half = len(heads) // 2
+        c0, c1 = (eos, eos) if context is None else context
+        places, parts, contexts = [], [], [context]
         for token in tokens:
-            ids, context = ngram_token_ids_decode_step(
-                token,
-                context,
-                eos_token_id=self.eos_token_id,
-                multipliers=self.multipliers,
-                head_vocab_sizes=self.head_vocab_sizes,
-                head_offsets=self.head_offsets,
-            )
-            hashed += ids
-            contexts.append(context)
-        return self._read_rows(hashed), tuple(contexts)
+            bigram = (token * m0) ^ (c1 * m1)
+            trigram = bigram ^ ((eos if c1 == eos else c0) * m2)
+            for mixed, block in ((bigram, heads[:half]), (trigram, heads[half:])):
+                for size, offset in block:
+                    part, row = divmod(mixed % size + offset, rows_per_shard)
+                    parts.append(part)
+                    places.append(first[part] + row * words)
+            c0, c1 = c1, token
+            contexts.append((c0, c1))
+        proving = {shards[part]: self.readers[part] for part in parts}
+        for shard, reader in proving.items():
+            if shard not in self._proven:
+                reader.prove_identity("before")
+        payload = bytearray(table[places].tobytes())
+        self._proven.update(proving)
+        self._outstanding.update(proving)  # the proofs after the reads: run by prove_touched
+        return payload, tuple(contexts)
+
+    def _require_tokens(self, tokens: Sequence[int], context: tuple[int, int] | None) -> None:
+        values = [*tokens, *(() if context is None else context)]
+        if set(map(type, values)) - {int} or (values and not 0 <= min(values) <= max(values) < self.vocab_size):
+            raise ValueError(f"PLE tokens must be exact integers in [0,{self.vocab_size})")
+
+    def _hash_tokens_np(self, tokens: Sequence[int], context: tuple[int, int] | None):
+        """:func:`ngram_token_ids_decode_step` over a token stream in numpy: token i's context is the two tokens before it
+        (``context`` ahead of the first).  Returns the ids ``[tokens * heads]`` and the len(tokens) + 1 contexts."""
+
+        eos = self.eos_token_id
+        stream = [*((eos, eos) if context is None else context), *tokens]
+        hashed, _next = self._hash_lanes_np(tokens, np.asarray([stream[:-2], stream[1:-1]], dtype=np.int64).T)
+        return hashed, (context, *zip(stream[1:-1], stream[2:]))
+
+    def _flat_rows(self) -> tuple[np.ndarray, np.ndarray]:
+        """The table rows as one array over the shard maps' address range: ``(rows, first)`` with row ``r`` of part ``p`` =
+        ``rows[first[p] + r * row words]`` (int64 words).  Overlapping strides, so one gather serves every part; the
+        addresses between the maps are never indexed (every index is a row of a part)."""
+
+        if self._flat is None:
+            tables = self._mmap_tables()
+            addresses = np.array([table.ctypes.data for table in tables], dtype=np.int64)
+            base, words = int(addresses.min()), self._row_bytes // 8
+            if ((addresses - base) % 8).any() or self._row_bytes % 8:
+                raise RuntimeError("the PLE table parts are not aligned to 8 bytes of each other")
+            count = (int(addresses.max()) - base + tables[0].nbytes) // 8 - words + 1
+
+            class Rows:
+                __array_interface__ = dict(
+                    version=3, typestr="<i8", shape=(count, words), strides=(8, 8), data=(base, True)
+                )
+
+            self._flat = np.asarray(Rows()), (addresses - base) // 8
+            self._part_places = self._flat[1].tolist(), [reader.shard for reader in self.readers]
+        return self._flat
+
+    def _gather_batch(self, ids: np.ndarray, targets: Sequence[np.ndarray]) -> None:
+        """The rows ``ids`` ``[tokens, heads]`` into ``targets``: target t (int64 ``[tokens, heads / len(targets), row words]``)
+        takes the t-th run of heads.  The same bytes under the same identity proofs as :meth:`_read_rows`, gathered on a few
+        threads (the copies run without the interpreter lock)."""
+
+        self._require_proofs_run()
+        parts, rows = np.divmod(ids, self.host_embedding.rows_per_shard)
+        touched = np.flatnonzero(np.bincount(parts.reshape(-1), minlength=len(self.readers))).tolist()
+        readers = self.readers
+        proving = {readers[part].shard: readers[part] for part in touched}
+        for shard, reader in proving.items():
+            if not self.defer_proofs or shard not in self._proven:
+                reader.prove_identity("before")
+        table, first = self._flat_rows()
+        places = first[parts] + rows * table.shape[1]
+        heads = ids.shape[1] // len(targets)
+
+        def gather(start: int, end: int) -> None:
+            for index, target in enumerate(targets):
+                target[start:end] = table[places[start:end, index * heads : (index + 1) * heads]]
+
+        if len(ids) < GATHER_THREADS:  # a decode pass's rows: the copies cost less than the thread hand-offs
+            gather(0, len(ids))
+        else:
+            read_around = self._maps is not None and ids.size >= PLE_READ_AROUND_MIN_ROWS
+            if read_around:
+                self._advise_maps("MADV_NORMAL")
+            if self._gather_pool is None:
+                self._gather_pool = ThreadPoolExecutor(max_workers=GATHER_THREADS, thread_name_prefix="ple-gather")
+            cuts = [i * len(ids) // GATHER_THREADS for i in range(GATHER_THREADS + 1)]
+            list(self._gather_pool.map(gather, cuts[:-1], cuts[1:]))
+            if read_around:
+                self._advise_maps("MADV_RANDOM")
+        if self.defer_proofs:
+            self._proven.update(proving)
+            self._outstanding.update(proving)  # the proofs after the reads: run by prove_touched
+        else:
+            for reader in proving.values():
+                reader.prove_identity("after")
+
+    def lookup_tokens_into(
+        self, tokens: Sequence[int], context: tuple[int, int] | None, targets: Sequence[np.ndarray]
+    ) -> tuple[tuple[int, int] | None, ...]:
+        """:meth:`lookup_tokens` with the rows written into ``targets`` (:meth:`_gather_batch`); returns the contexts."""
+
+        self._require_tokens(tokens, context)
+        hashed, contexts = self._hash_tokens_np(tokens, context)
+        self._gather_batch(hashed.reshape(len(tokens), -1), targets)
+        return contexts
 
     def lookup_tokens_lanes(
-        self, tokens_by_lane: Sequence[Sequence[int]], contexts: Sequence[tuple[int, int] | None]
+        self,
+        tokens_by_lane: Sequence[Sequence[int]],
+        contexts: Sequence[tuple[int, int] | None],
+        proofs: list | None = None,
     ) -> tuple[bytearray, tuple[tuple[tuple[int, int] | None, ...], ...]]:
         """:meth:`lookup_tokens` over B lanes in ONE read: lane u's tokens chained from ``contexts[u]``, every lane's
         rows in one ``_read_rows`` batch (lane-major payload: lane u's rows follow lane u - 1's) and per lane its
-        R + 1 contexts (the MTP lanes' per-pass PLE input)."""
+        R + 1 contexts (the MTP lanes' per-pass PLE input).  With ``proofs`` (a list) the same rows are hashed and
+        gathered in numpy and the identity proofs after the read are appended to it instead of run
+        (:meth:`_read_token_rows`'s argument); the caller runs them (:meth:`prove_deferred`) before it trusts the rows.
+        """
 
         if len(tokens_by_lane) != len(contexts) or not tokens_by_lane:
             raise ValueError(
                 f"PLE lane rows need one context per lane: got {len(tokens_by_lane)} lanes, {len(contexts)} contexts"
             )
+        if proofs is not None:
+            return self._lookup_lanes_deferred(tokens_by_lane, contexts, proofs)
         hashed: list[int] = []
         lane_contexts = []
         for lane, (tokens, context) in enumerate(zip(tokens_by_lane, contexts)):
@@ -1216,6 +1518,29 @@ class Qwen38ResidentPLELookup:
                 chain.append(context)
             lane_contexts.append(tuple(chain))
         return self._read_rows(hashed), tuple(lane_contexts)
+
+    def _lookup_lanes_deferred(self, tokens_by_lane, contexts, proofs: list):
+        self._require_proofs_run()
+        eos = self.eos_token_id
+        flat_tokens: list[int] = []
+        flat_contexts: list[tuple[int, int]] = []
+        lane_contexts = []
+        for tokens, context in zip(tokens_by_lane, contexts):
+            self._require_tokens(tokens, context)
+            stream = [*((eos, eos) if context is None else context), *tokens]
+            chain = list(zip(stream, stream[1:]))  # chain[i] = the two tokens before token i; one more after the last
+            flat_tokens += tokens
+            flat_contexts += chain[:-1]
+            lane_contexts.append((context, *chain[1:]))
+        ids, _next = self._hash_lanes_np(flat_tokens, np.asarray(flat_contexts, dtype=np.int64))
+        parts, rows = np.divmod(ids, self.host_embedding.rows_per_shard)
+        table, first = self._flat_rows()
+        payload = bytearray(table[first[parts] + rows * table.shape[1]].data.cast("B"))
+        touched = np.flatnonzero(np.bincount(parts, minlength=len(self.readers))).tolist()
+        proofs.extend({self.readers[part].shard: self.readers[part] for part in touched}.values())
+        if not any(known is proofs for known in self._proof_lists):
+            self._proof_lists.append(proofs)
+        return payload, tuple(lane_contexts)
 
     def lookup_lanes(
         self,
@@ -1248,6 +1573,11 @@ class Qwen38ResidentPLELookup:
 
     def close(self) -> None:
         self._closed = True
+        if self._gather_pool is not None:
+            self._gather_pool.shutdown()
+            self._gather_pool = None
+        self._maps = self._mm_tables = self._flat = None  # the maps close with the last array over them
+        self._mm_maps = {}
         for reader in self.readers:
             reader.close()
 
@@ -1257,6 +1587,12 @@ class Qwen38TTNNPLE:
 
     _fused_forward_prepared = None  # the ple kernel (a default) binds ttnn/fused/ple per instance
     _fused_forward_prepared_lanes = None  # its lane form (forward_prepared_lanes on the B row-blocks)
+    _fused_forward_prepared_rows = None  # its rows form (forward_prepared_rows, the verify rows)
+    _fused_rows_admits = None
+    decode_activation_memory_config = None  # set when the weights carry the DRAM-sharded decode copies
+
+    _ahead_pool: ThreadPoolExecutor | None = None  # (look_up_ahead)
+    _rows_ahead: tuple[Any, Any, Any] | None = None
 
     def __init__(
         self,
@@ -1285,15 +1621,41 @@ class Qwen38TTNNPLE:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
+        self.slab_compute_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi3,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        if weights.key_decode is not None:
+            self.decode_activation_memory_config, self.key_decode_program_config = dram_sharded_matmul_configs(
+                mesh_device,
+                EMBEDDING_WIDTH,
+                RESIDUAL_WIDTH // TP_SIZE,
+                num_cores=DECODE_ACTIVATION_CORES,
+                num_workers_per_dram_bank=_key_decode_workers(mesh_device),
+            )
+            value_activation, self.value_decode_program_config = dram_sharded_matmul_configs(
+                mesh_device,
+                EMBEDDING_WIDTH,
+                LOCAL_HIDDEN_SIZE,
+                num_cores=DECODE_ACTIVATION_CORES,
+                num_workers_per_dram_bank=_key_decode_workers(mesh_device),
+            )
+            if value_activation != self.decode_activation_memory_config:
+                raise RuntimeError("PLE decode key and value linears must read one activation layout")
         # The ple kernel (a default) binds the fused device body (ttnn/fused/ple) here; forward_prepared's chain stays.
         from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import edge_trim
 
-        if edge_trim.on("ple_kv"):
+        if edge_trim.on("ple_kv") and weights.key_decode is None:
             edge_trim.build_kv(self)  # the merged key | value weight, before any trace capture
         if fused_kernels.enabled("ple"):
             self._fused_forward_prepared = functools.partial(fused_kernels.kernel("ple").fused, self)
             self._fused_forward_prepared_lanes = functools.partial(fused_kernels.ple.ple_lanes_fused, self)
+            self._fused_forward_prepared_rows = functools.partial(fused_kernels.ple.ple_rows_fused, self)
+            self._fused_rows_admits = fused_kernels.ple.rows_fused_admits
 
     def allocate_state(self) -> Qwen38TTNNPLEState:
         return Qwen38TTNNPLEState.allocate(self.mesh_device, self.mesh_contract)
@@ -1372,15 +1734,40 @@ class Qwen38TTNNPLE:
         self._validate_prepared_row(tensor, label="PLE upload")
         return tensor
 
+    def _linear_dram_sharded(self, full_embedding, weight, program_config):
+        projected_ws = ttnn.linear(
+            full_embedding,
+            weight,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=program_config,
+            compute_kernel_config=self.compute_config,
+        )
+        projected = ttnn.to_memory_config(projected_ws, ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(projected_ws)
+        return projected
+
     def _project(self, embedding_tile):
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import edge_trim
 
-        full_embedding = edge_trim.hidden_gather(embedding_tile, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        sharded = self.decode_activation_memory_config is not None
+        if sharded:
+            full_embedding = ttnn.all_gather(
+                embedding_tile, dim=3, cluster_axis=TP_AXIS, memory_config=self.decode_activation_memory_config
+            )
+        else:
+            full_embedding = edge_trim.hidden_gather(embedding_tile, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(embedding_tile)
         self.mesh_contract.validate_tensor(full_embedding, placement=TensorPlacement.REPLICATED)
         if _shape(full_embedding) != (1, 1, 1, EMBEDDING_WIDTH):
             raise RuntimeError("PLE embedding all-gather did not reconstruct width 2560")
-        if edge_trim.on("ple_kv"):  # key | value as one DRAM-sharded matmul
+        if sharded:
+            key_flat = self._linear_dram_sharded(
+                full_embedding, self.weights.key_decode, self.key_decode_program_config
+            )
+            value = self._linear_dram_sharded(
+                full_embedding, self.weights.value_decode, self.value_decode_program_config
+            )
+        elif edge_trim.on("ple_kv"):  # key | value as one DRAM-sharded matmul
             key_flat, value = edge_trim.ple_kv(self, full_embedding)
         else:
             key_flat = ttnn.linear(
@@ -1584,12 +1971,14 @@ class Qwen38TTNNPLE:
     # ``forward_prepared_rows`` runs the 1-row device PLE on token-major ``[1,rows,4,640]``. The dilated conv reads the
     # window ``[9 history rows | rows new rows]`` with four slices (taps at offsets 0, 3, 6, 9); ``commit_rows``
     # selects the next history ``window[c : c + 9]``, ``c = accepted + 1``, by an exact one-hot multiply/add. The
-    # [1,1,4,640] per-branch norm weight is reused for every token (assumes rms_norm_post_all_gather applies it per
-    # tile row).
+    # [1,1,4,640] per-branch norm weight is reused for every token.
 
-    def allocate_rows_state(self, rows: int, *, history=None, slab_blocks: int = 0) -> Qwen38TTNNPLERowsState:
+    def allocate_rows_state(self, rows: int, *, history=None, slab_rows: int = 0) -> Qwen38TTNNPLERowsState:
+        """``slab_rows``: also the buffers of a slab of that many rows (:meth:`inject_slab`) carrying this history."""
+
+        slab = Qwen38TTNNPLESlabBuffers.allocate(self.mesh_device, self.weights, slab_rows) if slab_rows else None
         return Qwen38TTNNPLERowsState.allocate(
-            self.mesh_device, self.mesh_contract, rows=rows, history=history, slab_blocks=slab_blocks
+            self.mesh_device, self.mesh_contract, rows=rows, history=history, slab=slab
         )
 
     def _validate_rows_residual(self, tensor, rows: int, *, label: str) -> None:
@@ -1608,24 +1997,87 @@ class Qwen38TTNNPLE:
 
         if len(tokens) == 0:
             raise ValueError("PLE rows need at least one token")
-        payload, contexts = self.resident_lookup.lookup_tokens([int(token) for token in tokens], context)
-        owned = payload if isinstance(payload, bytearray) else bytearray(payload)
-        host = torch.frombuffer(owned, dtype=torch.bfloat16).reshape(1, 1, len(tokens), EMBEDDING_WIDTH)
+        tokens = [int(token) for token in tokens]
+        payload, contexts = self.resident_lookup.lookup_tokens(tokens, context)
+        host = torch.frombuffer(payload, dtype=torch.bfloat16).reshape(1, 1, len(tokens), EMBEDDING_WIDTH)
         return host, contexts
 
+    def host_row_shards(
+        self, tokens: Sequence[int], context: tuple[int, int] | None
+    ) -> tuple[Any, tuple[tuple[int, int] | None, ...]]:
+        """:meth:`host_rows` as the host tensor of a pass's upload (ROW_MAJOR BF16 ``[1, 1, rows, 2560 / devices]`` per device),
+        gathered into the devices' own rows.  Its memory is one of ``HOST_ROW_SLOTS`` that take turns: it holds until as
+        many later calls with this row count."""
+
+        tokens = list(tokens)
+        ahead, self._rows_ahead = self._rows_ahead, None
+        if ahead is not None:
+            contexts = ahead[1].result()  # one lookup at a time
+            if ahead[0] == (tokens, context):
+                return ahead[2], contexts
+        targets, host = self._host_row_slot(len(tokens))
+        return host, self.resident_lookup.lookup_tokens_into(tokens, context, targets)
+
+    def allocate_host_rows(self, rows: int) -> None:
+        """The buffers of :meth:`host_row_shards` for a pass's row count, before its first request."""
+
+        for _ in range(HOST_ROW_SLOTS):
+            self._host_row_slot(rows)
+
+    def _host_row_slot(self, rows: int) -> tuple[list[np.ndarray], Any]:
+        slots = self.__dict__.setdefault("_host_row_slots", {}).setdefault(rows, [])
+        if len(slots) < HOST_ROW_SLOTS:
+            memory = torch.zeros(TP_SIZE, 1, rows, LOCAL_HIDDEN_SIZE, dtype=torch.bfloat16)
+            memory[-1, 0, -1, -1] = 1.0
+            host = ttnn.from_torch(
+                memory,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 0)),
+            )
+            memory[-1, 0, -1, -1] = 2.0
+            if float(ttnn.to_torch(ttnn.get_device_tensors(host)[-1])[0, 0, -1, -1]) != 2.0:
+                raise RuntimeError("the PLE rows' host tensor does not share its memory")
+            # each device's rows were one contiguous block to be shared; what they are is a shard of the hidden width
+            topology = host.tensor_topology()
+            placements = [ttnn.PlacementReplicate(), ttnn.PlacementShard(3)]
+            host.update_tensor_topology(
+                ttnn.TensorTopology(topology.distribution_shape(), placements, topology.mesh_coords())
+            )
+            words = memory.view(torch.int16).numpy().view(np.int64)
+            slots.append(([words[device, 0].reshape(rows, -1, HEAD_WORDS) for device in range(TP_SIZE)], host))
+        else:
+            slots.append(slots.pop(0))
+        return slots[-1]
+
+    def look_up_ahead(self, tokens: Sequence[int], context: tuple[int, int] | None) -> None:
+        """Start the table reads of the next :meth:`host_row_shards` call on a thread; a call with other arguments ignores
+        them."""
+
+        tokens = list(tokens)
+        if self._ahead_pool is None:
+            self._ahead_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-ahead")
+        targets, host = self._host_row_slot(len(tokens))
+        job = self._ahead_pool.submit(self.resident_lookup.lookup_tokens_into, tokens, context, targets)
+        self._rows_ahead = (tokens, context), job, host
+
     def host_rows_lanes(
-        self, tokens_by_lane: Sequence[Sequence[int]], contexts: Sequence[tuple[int, int] | None]
+        self,
+        tokens_by_lane: Sequence[Sequence[int]],
+        contexts: Sequence[tuple[int, int] | None],
+        proofs: list | None = None,
     ) -> tuple[torch.Tensor, tuple[tuple[tuple[int, int] | None, ...], ...]]:
         """:meth:`host_rows` for B lanes in one table read: the lane-major ``[1,1,B*R,2560]`` rows (lane u's R rows at
-        ``u*R``, looked up from lane u's own context) and per lane its R + 1 contexts."""
+        ``u*R``, looked up from lane u's own context) and per lane its R + 1 contexts.  ``proofs``: see
+        :meth:`Qwen38ResidentPLELookup.lookup_tokens_lanes`."""
 
         if not tokens_by_lane or any(len(tokens) == 0 for tokens in tokens_by_lane):
             raise ValueError("PLE lane rows need at least one token per lane")
         payload, lane_contexts = self.resident_lookup.lookup_tokens_lanes(
-            [[int(token) for token in tokens] for tokens in tokens_by_lane], contexts
+            [[int(token) for token in tokens] for tokens in tokens_by_lane], contexts, proofs
         )
         rows = sum(len(tokens) for tokens in tokens_by_lane)
-        host = torch.frombuffer(bytearray(payload), dtype=torch.bfloat16).reshape(1, 1, rows, EMBEDDING_WIDTH)
+        host = torch.frombuffer(payload, dtype=torch.bfloat16).reshape(1, 1, rows, EMBEDDING_WIDTH)
         return host, lane_contexts
 
     def _validate_prepared_rows(self, tensor, rows: int, *, label: str) -> None:
@@ -1676,16 +2128,18 @@ class Qwen38TTNNPLE:
         gathered = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(stats)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-        normalized = ttnn.rms_norm_post_all_gather(
+        # The op applies one weight row to every row of a tile; ``weight`` has one per branch (tile rows 0..3).
+        unit = ttnn.rms_norm_post_all_gather(
             tensor,
             gathered,
             epsilon=RMS_NORM_EPS,
-            weight=weight,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16,
         )
         _deallocate(gathered)
+        normalized = ttnn.multiply(unit, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(unit)
         self._validate_rows_residual(normalized, rows, label="PLE rows group-norm output")
         return normalized
 
@@ -1731,10 +2185,32 @@ class Qwen38TTNNPLE:
             )
         return key, value
 
-    def _gate_rows(self, key, query, value, rows: int):
+    def _gate_dot_sharded(self, key_norm, query_norm, rows: int):
+        """The key-query products of the token rows ``[1, rows, 4, 640]`` summed over the hidden width in fp32: each device
+        sums its own columns and the four partial sums cross the line, not the operands (consumed)."""
+
         dram = ttnn.DRAM_MEMORY_CONFIG
-        key_norm = self._distributed_group_norm_rows(key, self.weights.norm_key, rows)
-        query_norm = self._distributed_group_norm_rows(query, self.weights.norm_query, rows)
+        key_fp32 = ttnn.typecast(key_norm, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+        query_fp32 = ttnn.typecast(query_norm, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+        _deallocate(key_norm, query_norm)
+        products = ttnn.multiply(key_fp32, query_fp32, memory_config=ttnn.L1_MEMORY_CONFIG)
+        _deallocate(key_fp32, query_fp32)
+        partial = ttnn.sum(products, dim=3, keepdim=True, memory_config=dram, compute_kernel_config=self.compute_config)
+        _deallocate(products)
+        gathered = ttnn.all_gather(partial, dim=0, cluster_axis=TP_AXIS, memory_config=dram)
+        _deallocate(partial)
+        total = ttnn.experimental.fast_reduce_nc(
+            gathered, dims=[0], output=None, compute_kernel_config=self.compute_config, memory_config=dram
+        )
+        _deallocate(gathered)
+        if _shape(total) != (1, rows, RESIDUAL_BRANCHES, 1):
+            total = ttnn.reshape(total, (1, rows, RESIDUAL_BRANCHES, 1), total.padded_shape)
+        return total
+
+    def _gate_dot_gathered(self, key_norm, query_norm, rows: int):
+        """The same products over the gathered operands (consumed), summed in one reduce."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
         key_global = ttnn.all_gather(key_norm, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
         query_global = ttnn.all_gather(query_norm, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
         _deallocate(key_norm, query_norm)
@@ -1752,6 +2228,18 @@ class Qwen38TTNNPLE:
             products, dim=3, keepdim=True, memory_config=dram, compute_kernel_config=self.compute_config
         )
         _deallocate(products)
+        return unscaled_gate
+
+    def _gate_rows(self, key, query, value, rows: int, *, sharded_dot: bool = False):
+        """``sharded_dot`` (the lanes pass): the dot product by :meth:`_gate_dot_sharded`, the same sum in another order."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        key_norm = self._distributed_group_norm_rows(key, self.weights.norm_key, rows)
+        query_norm = self._distributed_group_norm_rows(query, self.weights.norm_query, rows)
+        if sharded_dot:
+            unscaled_gate = self._gate_dot_sharded(key_norm, query_norm, rows)
+        else:
+            unscaled_gate = self._gate_dot_gathered(key_norm, query_norm, rows)
         gate = ttnn.multiply(unscaled_gate, HIDDEN_SIZE**-0.5, memory_config=dram)
         _deallocate(unscaled_gate)
         self.mesh_contract.validate_tensor(gate, placement=TensorPlacement.REPLICATED)
@@ -1814,6 +2302,8 @@ class Qwen38TTNNPLE:
         rows from ``rows_state.token_context`` and commits ``prepared.contexts[accepted + 1]`` afterwards.
         """
 
+        if self._fused_forward_prepared_rows is not None and self._fused_rows_admits(rows_state.rows):
+            return self._fused_forward_prepared_rows(residual_rows, prepared, rows_state)
         rows_state.validate()
         rows = rows_state.rows
         self._validate_rows_residual(residual_rows, rows, label="PLE rows residual input")
@@ -1969,6 +2459,10 @@ class Qwen38TTNNPLE:
         self._validate_rows_residual(residual_rows, total, label="PLE lane rows residual input")
         if not isinstance(prepared, Qwen38TTNNPLERowsPreparedInput) or not prepared.active:
             raise TypeError("PLE lane rows input must be a live Qwen38TTNNPLERowsPreparedInput")
+        if self._fused_forward_prepared_rows is not None and self._fused_rows_admits(total):
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple as fused_ple
+
+            return fused_ple.ple_lane_rows_fused(self, residual_rows, prepared, lanes_state)
         self._validate_prepared_rows(prepared.embedding_rows, total, label="prepared PLE lane rows")
         embedding_tile = ttnn.to_layout(
             prepared.embedding_rows, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -1978,7 +2472,7 @@ class Qwen38TTNNPLE:
         if _shape(embedding_tile) != (1, 1, total, LOCAL_HIDDEN_SIZE) or embedding_tile.layout != ttnn.TILE_LAYOUT:
             raise RuntimeError(f"PLE lane rows tilize produced {embedding_tile.layout} {_shape(embedding_tile)}")
         key, value = self._project_rows(embedding_tile, total)
-        gated = self._gate_rows(key, residual_rows, value, total)
+        gated = self._gate_rows(key, residual_rows, value, total, sharded_dot=True)
         _deallocate(key)
         normalized = self._distributed_group_norm_rows(gated, self.weights.norm_conv, total)
         # [1, B*R, 4, 640] -> [B, R, 4, 640]: whole token tiles in the same order, the same pages (a view).
@@ -2069,51 +2563,105 @@ class Qwen38TTNNPLE:
         _copy_inplace(history, rows_state.history, label="PLE rows history")
         _deallocate(history)
 
-    def snapshot_window(
-        self, rows_state: Qwen38TTNNPLERowsState, block: int, *, snapshot=None, keep=None, take=None
-    ) -> None:
-        """The slab's padded-pass carry: ``snapshot <- snapshot * keep[block] + [history | normalized] * take[block]``
-        (called after the block's injection, before its history commit).  The host-written scalars are 1.0 / 0.0 in an
-        exact multiply and add, so only the block that holds the last real row lands in the snapshot, bit for bit.
+    def inject_slab(self, residual_rows, prepared: Qwen38TTNNPLERowsPreparedInput, rows_state: Qwen38TTNNPLERowsState):
+        """:meth:`inject_rows` and :meth:`commit_rows_full` for a slab's branch-major rows ``[1, 4, T, 640]`` in one pass on
+        the programs of ``ttnn/fused/slab_ple``; the input is consumed."""
 
-        A multi-user pack passes one user's own ``snapshot`` buffer and its host-written ``keep`` / ``take`` scalar
-        tuples (indexed by the 128-row block of the whole pack); the defaults are the rows state's."""
-
+        slab, dram = rows_state.slab, ttnn.DRAM_MEMORY_CONFIG
+        rows = slab.rows
+        large, l1 = slab_l1_memory_config(rows), slab_working_memory_config(rows)
+        expected = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
+        if _shape(residual_rows) != expected or residual_rows.dtype != ttnn.bfloat16:
+            raise ValueError(
+                f"slab residual must be BF16 {expected}, got {_shape(residual_rows)} {residual_rows.dtype}"
+            )
         rows_state.validate()
+        self._validate_prepared_rows(prepared.embedding_rows, rows, label="prepared PLE slab rows")
+        embedding = ttnn.to_layout(prepared.embedding_rows, ttnn.TILE_LAYOUT, memory_config=dram)
+        embedding.update_tensor_topology(prepared.embedding_rows.tensor_topology())
+        full_embedding = ttnn.all_gather(embedding, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        _deallocate(embedding)
+
+        def project(weight, width: int):
+            projected = ttnn.linear(
+                full_embedding,
+                weight,
+                memory_config=dram,
+                program_config=wide_prefill_matmul_program_config(self.mesh_device, rows, EMBEDDING_WIDTH, width),
+                compute_kernel_config=self.slab_compute_config,
+            )
+            self.mesh_contract.validate_tensor(projected, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+            return projected
+
+        key = project(self.weights.key, RESIDUAL_WIDTH // TP_SIZE)
+        value = project(self.weights.value, LOCAL_HIDDEN_SIZE)
+        _deallocate(full_embedding)
+        statistics = slab_ple.statistics(key, residual_rows, value, slab.dot_scale)
+        _deallocate(key)
+        gathered = ttnn.all_gather(statistics, dim=3, cluster_axis=TP_AXIS, memory_config=l1)
+        _deallocate(statistics)
+        # In DRAM: with the residual in and out, a short slab would hold four of these in L1, within a KB of all a server with lanes has.
+        gated, normalized = slab_ple.gated_rows(
+            gathered, value, slab.conv_scale, epsilon=RMS_NORM_EPS, memory_config=dram
+        )
+        _deallocate(gathered, value)
+        # The nine rows before the slab, token-major in ``history``, as rows 23..31 of one branch-major tile row.
+        history = ttnn.permute(rows_state.history, (0, 2, 1, 3), memory_config=dram)
+        tail = ttnn.matmul(slab.load_history, history, memory_config=dram, compute_kernel_config=self.compute_config)
+        _deallocate(history)
+        injected = slab_ple.convolved_rows(residual_rows, gated, normalized, tail, slab.taps, memory_config=large)
+        _deallocate(residual_rows, gated, tail)
+        last = ttnn.slice(
+            normalized, (0, 0, rows - 32, 0), (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE), memory_config=dram
+        )
+        kept = ttnn.matmul(slab.store_history, last, memory_config=dram, compute_kernel_config=self.compute_config)
+        _deallocate(last)
+        self._store_history(kept, rows_state)
+        _copy_inplace(normalized, slab.normalized, label="PLE slab normalized rows")
+        _deallocate(normalized)
+        self.mesh_contract.validate_tensor(injected, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        return injected
+
+    def _store_history(self, kept, rows_state: Qwen38TTNNPLERowsState) -> None:
+        """``history`` <- rows 0..8 of the branch-major tile row ``kept`` (consumed)."""
+
         dram = ttnn.DRAM_MEMORY_CONFIG
-        snapshot = rows_state.snapshot if snapshot is None else snapshot
-        keep = rows_state.snapshot_keep if keep is None else keep
-        take = rows_state.snapshot_take if take is None else take
-        window = self._conv_window_rows(rows_state)
-        kept = ttnn.multiply(snapshot, keep[block], memory_config=dram)
-        taken = ttnn.multiply(window, take[block], memory_config=dram)
-        _deallocate(window)
-        landed = ttnn.add(kept, taken, output_tensor=snapshot, fast_and_approximate_mode=False)
-        if landed is not None and _tensor_key(landed) != _tensor_key(snapshot):
-            raise RuntimeError("PLE rows snapshot did not land in its persistent buffer")
-        _deallocate(kept, taken)
+        token_major = ttnn.permute(kept, (0, 2, 1, 3), memory_config=dram)  # [1, 32, 4, 640]
+        _deallocate(kept)
+        history = ttnn.slice(
+            token_major,
+            (0, 0, 0, 0),
+            (1, CONV_STATE_LENGTH, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE),
+            memory_config=dram,
+        )
+        _deallocate(token_major)
+        history.update_tensor_topology(rows_state.history.tensor_topology())
+        self._validate_rows_residual(history, CONV_STATE_LENGTH, label="PLE rows kept history")
+        _copy_inplace(history, rows_state.history, label="PLE rows history")
+        _deallocate(history)
 
     def commit_padded_history(self, rows_state: Qwen38TTNNPLERowsState, real_rows: int) -> None:
         """Eager hand-off after a padded 128-row chunk or slab with ``real_rows >= 9`` real rows: ``history`` <- the nine
         normalized rows before the first pad row (the history the pass's own full commit left holds its last nine rows,
-        pad included).  The 128-row chunk reads them out of ``normalized``; the slab out of the snapshot window of the block
-        that holds the last real row (window rows ``o + 1 .. o + 9`` for the last real row at offset ``o`` of its block).
+        pad included).
 
-        The rows are picked by one exact 0/1 matmul (the tokens permuted last, a ``[W, 32]`` select uploaded for the call:
-        a program whose shapes never change, so a closed program-cache guard sees no new program); the select's column k
-        holds a one at the window row of history row k."""
+        The rows are picked by one exact 0/1 matmul (a select uploaded for the call: a program whose shapes never change, so
+        a closed program-cache guard sees no new program): from the slab's branch-major rows, or from the 128-row
+        chunk's token-major ``normalized`` with the tokens permuted last."""
 
         rows_state.validate()
         if not CONV_STATE_LENGTH <= real_rows:
             raise ValueError(f"a padded PLE history needs at least {CONV_STATE_LENGTH} real rows, got {real_rows}")
-        if rows_state.snapshot is None:
-            source, first = rows_state.normalized, real_rows - CONV_STATE_LENGTH
+        first = real_rows - CONV_STATE_LENGTH
+        if rows_state.slab is not None:
+            host = torch.zeros(1, RESIDUAL_BRANCHES, 32, rows_state.slab.rows, dtype=torch.bfloat16)
+            for index in range(CONV_STATE_LENGTH):
+                host[0, :, index, first + index] = 1.0
         else:
-            source, first = rows_state.snapshot, (real_rows - 1) % rows_state.rows + 1
-        window_rows = _shape(source)[1]
-        host = torch.zeros(1, 1, window_rows, 32, dtype=torch.bfloat16)
-        for index in range(CONV_STATE_LENGTH):
-            host[0, 0, first + index, index] = 1.0
+            source = rows_state.normalized
+            host = torch.zeros(1, 1, _shape(source)[1], 32, dtype=torch.bfloat16)
+            for index in range(CONV_STATE_LENGTH):
+                host[0, 0, first + index, index] = 1.0
         select = ttnn.from_torch(
             host,
             dtype=ttnn.bfloat16,
@@ -2124,6 +2672,12 @@ class Qwen38TTNNPLE:
         )
         dram = ttnn.DRAM_MEMORY_CONFIG
         try:
+            if rows_state.slab is not None:
+                kept = ttnn.matmul(
+                    select, rows_state.slab.normalized, memory_config=dram, compute_kernel_config=self.compute_config
+                )
+                self._store_history(kept, rows_state)
+                return
             tokens_last = ttnn.permute(source, (0, 2, 3, 1), memory_config=dram)  # [1, 4, 640, W]
             picked = ttnn.matmul(
                 tokens_last, select, memory_config=dram, compute_kernel_config=self.compute_config

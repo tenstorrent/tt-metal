@@ -200,6 +200,12 @@ bool two_level_supported(uint32_t k, uint32_t input_last_dim) {
            input_last_dim >= two_level_min_width && input_last_dim <= two_level_max_width;
 }
 
+uint32_t search_k(const operation_attributes_t& attrs, uint32_t input_last_dim) {
+    const uint32_t k512 = to_uint32(LlkTargetK::K512);
+    const bool long_k512_row = tt::div_up(input_last_dim, k512) > max_fused_chunks;
+    return attrs.wide_rows_k1024 && attrs.k <= k512 && long_k512_row ? to_uint32(LlkTargetK::K1024) : attrs.k;
+}
+
 ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim) {
     const uint32_t llk_k = to_uint32(snap_to_llk_target_k(k));
 
@@ -328,7 +334,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const uint32_t input_width = input.logical_shape()[-1];
     const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
     const bool two_level = tensor_args.block_max_tensor.has_value();
-    const auto llk_target_k = snap_to_llk_target_k(k);
+    const uint32_t snap_k = search_k(operation_attributes, input_width);
+    const auto llk_target_k = snap_to_llk_target_k(snap_k);
     const uint32_t llk_k = to_uint32(llk_target_k);
     const uint32_t tiles_per_sequence = (llk_k + tt::constants::TILE_HW - 1) / tt::constants::TILE_HW;
 
@@ -398,7 +405,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     // A row of one chunk cannot be halved, so its program carries no transfer code (multi_chunk_rows and
     // row_split_possible are both in the program hash).
     const uint32_t row_split =
-        row_split_enabled(k, num_rows, input_width, static_cast<uint32_t>(cores.size())) ? 1u : 0u;
+        row_split_enabled(snap_k, num_rows, input_width, static_cast<uint32_t>(cores.size())) ? 1u : 0u;
     uint32_t credit_semaphore_id = 0;
     uint32_t data_semaphore_id = 0;
     if (row_split) {
@@ -508,16 +515,16 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .compile_args = reader_compile_args,
             .named_compile_args = {{"row_split", row_split}}});
 
-    const auto body_mode = compute_body_mode(k, input_width);
-    const bool rows_are_multi_chunk = multi_chunk_rows(k, input_width);
+    const auto body_mode = compute_body_mode(snap_k, input_width);
+    const bool rows_are_multi_chunk = multi_chunk_rows(snap_k, input_width);
     // A two-level program runs its stages on the whole-row split body, so it always carries it.
     const bool whole_rows_split =
-        two_level || split_whole_rows(k, num_rows, input_width, static_cast<uint32_t>(cores.size()));
+        two_level || split_whole_rows(snap_k, num_rows, input_width, static_cast<uint32_t>(cores.size()));
     // The K' 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
     // threads: two sequences of raw 32-bit words, packed out of Dst and unpacked back. Whole rows and
     // block-aligned halves both take it, but only past one segment -- a shorter row never touches the CB. A two-level
     // program, whose stages are one segment, parks a split row's fused halves in it instead.
-    const bool has_acc = llk_k == to_uint32(LlkTargetK::K2048) && whole_rows_split && long_rows(k, input_width);
+    const bool has_acc = llk_k == to_uint32(LlkTargetK::K2048) && whole_rows_split && long_rows(snap_k, input_width);
     if (has_acc) {
         // Same shape as a survivor: two sequences of raw 32-bit words.
         const auto acc_cb_config =
@@ -549,7 +556,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .named_compile_args = {
                 {"row_split", row_split},
                 {"split_whole_rows", whole_rows_split ? 1u : 0u},
-                {"long_rows", long_rows(k, input_width) ? 1u : 0u}}});
+                {"long_rows", long_rows(snap_k, input_width) ? 1u : 0u}}});
 
     std::vector<uint32_t> writer_compile_args = {
         cb_indices,

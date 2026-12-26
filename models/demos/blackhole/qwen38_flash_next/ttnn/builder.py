@@ -28,6 +28,7 @@ from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, LAYER
 from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZES
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+    PLACEMENT_EXPERT_SPLIT,
     BF4CacheIdentity,
     BF4CleanupError,
     BF4LayerRecord,
@@ -65,6 +66,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     validate_terminal_architecture,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer, Qwen38TTNNFinalMixerWeights
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_scatter
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidual, Qwen38TTNNGatedResidualWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNDecoderLayer, Qwen38TTNNLayerNamespace
@@ -73,6 +75,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
     Qwen38TTNNMoE,
     Qwen38TTNNMoESyncPolicy,
     Qwen38TTNNMoEWeights,
+    resolve_moe_placement,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.mtp import Qwen38TTNNMTPInput, Qwen38TTNNMTPInputWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.ple import Qwen38TTNNPLE, Qwen38TTNNPLEWeights
@@ -81,6 +84,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import (
     admit_prefill_dense_dram,
     build_prefill_dense_weights,
     plan_bytes_per_device,
+    slab_copy_bytes_per_device,
     slab_working_set_bytes,
     weight_dtype_name,
 )
@@ -830,17 +834,20 @@ class Qwen38TTNNBuilder:
         component_cache_root = cache_roots.component_weights / live_identity.key
         routed_cache_root = cache_roots.routed_bf4
         io_cache_root = cache_roots.model_io / live_identity.key
-        bf4_identity = BF4CacheIdentity(
+        moe_placement = resolve_moe_placement()
+        bf4_fields = dict(
             checkpoint_revision=provenance.checkpoint_revision,
             checkpoint_config_sha256=provenance.checkpoint_config_sha256,
             checkpoint_file_manifest_sha256=provenance.checkpoint_file_manifest_sha256,
             checkpoint_hash_manifest_sha256=provenance.checkpoint_hash_manifest_sha256,
-            converter_sources=bf4_converter_source_identity(),
+            converter_sources=bf4_converter_source_identity(moe_placement),
             mesh_shape=tuple(mesh_contract.mesh_shape),
             physical_ids=mesh_contract.physical_ids,
-            ring_size=len(ring_order),
-            dram_bank_ring_order=ring_order,
         )
+        if moe_placement == PLACEMENT_EXPERT_SPLIT:
+            bf4_identity = BF4CacheIdentity.expert_split(**bf4_fields, banks=int(mesh_device.dram_grid_size().x))
+        else:
+            bf4_identity = BF4CacheIdentity(**bf4_fields, ring_size=len(ring_order), dram_bank_ring_order=ring_order)
         bf4_cache = Qwen38BF4Cache(routed_cache_root, bf4_identity, mesh_contract)
         io_identity = Qwen38IOCacheIdentity(
             checkpoint_revision=provenance.checkpoint_revision,
@@ -965,7 +972,7 @@ class Qwen38TTNNBuilder:
         namespace: Namespace,
         layer_index: int,
     ) -> BF4LayerRecord:
-        expected_ranges = tuple(tuple(pair) for pair in self.placement.expert_ranges)
+        expected_ranges = self.bf4_cache.expected_expert_ranges
         if (record.namespace, record.layer_index) != (namespace, layer_index):
             raise RuntimeError(
                 f"BF4 record identity {(record.namespace, record.layer_index)} differs from "
@@ -973,8 +980,10 @@ class Qwen38TTNNBuilder:
             )
         if record.expert_ranges != expected_ranges:
             raise RuntimeError(f"BF4 record expert ownership {record.expert_ranges} != {expected_ranges}")
-        if record.ring_size != self.identity.ring_size:
-            raise RuntimeError(f"BF4 record ring size {record.ring_size} differs from live {self.identity.ring_size}")
+        if record.ring_size != self.bf4_cache.identity.ring_size:
+            raise RuntimeError(
+                f"BF4 record ring size {record.ring_size} differs from the cache's {self.bf4_cache.identity.ring_size}"
+            )
         return record
 
     def stage_bf4_layer(
@@ -1110,17 +1119,27 @@ class Qwen38TTNNBuilder:
             "qsa": weight_dtype_name(self.dense_weight_plan.dtype("qsa")),
             "moe": weight_dtype_name(self.dense_weight_plan.dtype("shared_expert")),
         }
+        copy_dtypes = {**weight_dtypes, "gdn": weight_dtype_name(self.dense_weight_plan.dtype("gdn"))}
         self.prefill_dense_admission = admit_prefill_dense_dram(
             self.mesh_device,
-            plan_bytes=plan_bytes_per_device(weight_dtypes),
+            plan_bytes=plan_bytes_per_device(weight_dtypes) + slab_copy_bytes_per_device(copy_dtypes),
             context_state_bytes=context.context_state_bytes_per_device,
             slab_working_set=slab_working_set_bytes(self.prefill_slab_rows),
         )
+        slab_scatter.prepare(self.mesh_device)
         for layer in layers:
             # the fused siblings live in the QSA attention and the MoE; the GDN and the gated residuals hold none
             owners = ((layer.mlp, "moe"),)
             if not isinstance(layer.attention, Qwen38TTNNGDN):
                 owners = ((layer.attention, "qsa"),) + owners
+            for mixer in (layer.attention_gr, layer.mlp_gr):
+                mixer.prefill_dense.attach_copies(mixer.weights.down_inject, mixer.weights.up)
+            moe = layer.mlp.weights
+            layer.mlp.prefill_dense.attach_copies(moe.router, moe.shared_down)
+            attention = layer.attention.weights
+            layer.attention.prefill_dense.attach_copies(
+                attention.qkvzab if isinstance(layer.attention, Qwen38TTNNGDN) else attention.projections, attention.out
+            )
             for module, kind in owners:
                 module.prefill_dense.attach(
                     build_prefill_dense_weights(
@@ -1135,6 +1154,15 @@ class Qwen38TTNNBuilder:
                         weight_dtype=weight_dtypes[kind],
                     )
                 )
+
+    def _attach_mtp_prefill_copies(self, layer: Qwen38TTNNDecoderLayer) -> None:
+        """The interleaved weight copies the MTP layer's cache writes read in a prefill slab (``write_slab_caches``)."""
+
+        if self.prefill_slab_rows is None:
+            return
+        mixer = layer.attention_gr
+        mixer.prefill_dense.attach_copies(mixer.weights.down_inject, mixer.weights.up)
+        layer.attention.prefill_dense.attach_copies(layer.attention.weights.projections)
 
     def _build_moe(self, *, namespace: Namespace, layer_index: int) -> Qwen38TTNNMoE:
         weights = Qwen38TTNNMoEWeights.from_checkpoint(
@@ -1456,6 +1484,7 @@ class Qwen38TTNNBuilder:
                 if not isinstance(self.expert_streamer, Qwen38BF4ResidentSet):
                     raise RuntimeError("resident builder did not retain the exact BF4 resident owner")
                 self.expert_streamer.preload_mtp()
+            self._attach_mtp_prefill_copies(decoder_layer)
             result = Qwen38TTNNMTPComponents(
                 identity=self.identity,
                 input_mixer=input_mixer,

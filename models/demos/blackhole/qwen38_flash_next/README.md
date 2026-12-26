@@ -3,10 +3,13 @@
 Qwen3.8-Flash-Next (hybrid GDN / QSA attention, 512 routed experts, MTP layer, vision tower) on four Blackhole
 devices as one 1x4 mesh. Routed experts run in BF4, dense weights in BF8, and the PLE n-gram table stays in the
 checkpoint and is read by the host. The port is by Samuel Jett ([sjettTT](https://github.com/sjettTT)); see
-[PROVENANCE.md](PROVENANCE.md). It runs on tt-metal main and calls only public operations.
+[PROVENANCE.md](PROVENANCE.md). It needs the ttnn operation changes in this branch (`generic_op`, `sparse_sdpa`,
+`indexer_score`, `topk_large_indices`), so build this checkout rather than an older tt-metal.
 
 Validated configurations: the standalone server on four devices, one request at a time with a 32,768-token
-allocation (32,704 usable tokens), served with `--mtp 4` MTP drafting; and the TP=8 model on one 8-chip Blackhole
+allocation (32,704 usable tokens), served with `--mtp 4` MTP drafting; the standalone server on a QuietBox 2 with
+`--mtp 3`, with one, two and four users (`--lanes 2` / `--lanes 4`) at 65,536 tokens each and with one and two users at
+131,072; and the TP=8 model on one 8-chip Blackhole
 group (`MESH_DEVICE=P150x8`) through `demo/text_demo.py` (batch 1 and 8 lanes, with and without MTP) and the vLLM
 adapter. The standalone server also has image input and concurrent lanes; their coverage is separate.
 
@@ -16,7 +19,7 @@ adapter. The standalone server also has image input and concurrent lanes; their 
 |---|---|---|
 | `tt-quietbox` | QuietBox, 4x p150b, opened as a 1x4 line through `tools/qb_p150_x4_1x4_line_mesh_graph_descriptor.textproto` | validated |
 | `p150-line` | 4x p150 in one host on an ethernet line; the route is derived at start | supported |
-| `qb2` | QuietBox 2 (2x p300c), or a 4x p300 host with `--instance 0\|1` | untested |
+| `qb2` | QuietBox 2 (2x p300c), or a 4x p300 host with `--instance 0\|1` | validated on a QuietBox 2 |
 
 ## Build and checkpoint
 
@@ -74,8 +77,9 @@ Main flags (`run_qwen38_chat_server.sh --help` lists all of them):
 | `--allocated-context N` | 32768 (default), 65536, 131072 or 262144 |
 | `--acceptance`, `--require-json-96` | replay the CPU greedy records at start; refuse to serve unless `json` matches 96/96 |
 | `--prepare-only [--bf4-stage-limit N]` | build the BF4 expert cache, at most N layers per run |
-| `--mtp K` | MTP drafting with K = 3, 4 or 5 drafts; `--mtp 4` is the serving form (off by default) |
-| `--prefill-slab ROWS` | prefill in slabs ahead of the 128-row chunks; where `moe_compute` refuses the slab in one call (as on main), each layer routes it in 128-token calls |
+| `--mtp K` | MTP drafting with K = 3, 4 or 5 drafts; off by default; `--mtp 3` is the fastest form measured on a QuietBox 2 |
+| `--prefill-slab ROWS` | prefill in slabs ahead of the 128-row chunks (2048 also captures 8192-row slabs); see docs/PREFILL.md |
+| `--lanes B` | serve B requests at once (needs `--mtp`; greedy only, with `--no-sampling`); see docs/SERVER.md |
 | `--no-sampling` | greedy requests only (the default server samples when a request asks for it) |
 | `--stall-seconds N` | exit 1 after N seconds without device progress (default 300; 0 disables) |
 | `--host ADDR --port N` | listen address; use `--host 127.0.0.1` for a local endpoint |

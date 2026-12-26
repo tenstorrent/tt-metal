@@ -11,6 +11,9 @@
 // with inject: its four block tiles b * 20 + first go to CB 19).  Runtime args: the sixteen buffer addresses in that
 // order, 16 the first tile of this core's column block, 17 the first tap tile of the block (the column within the
 // lane's 20-tile row-block: the taps are one [1,1,4,640] per tap for every lane; the 1-row form passes the same as 16).
+// WINDOW (define; the verify rows' conv, no shift): runtime args 18-20 are the first tiles of conv[0], conv[3],
+// conv[6], each of them the history's or this pass's normalized rows, so row j reads window rows j, j + 3, j + 6 of
+// [history | normalized] and normalized row j at 16.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -89,15 +92,23 @@ void kernel_main() {
     constexpr auto residual_args = TensorAccessorArgs<conv8_args.next_compile_time_args_offset()>();
     const uint32_t first = get_arg_val<uint32_t>(16);
     const uint32_t tap_first = get_arg_val<uint32_t>(17);
+#ifdef WINDOW
+    static_assert(!shift && !inject, "the window form reads fixed history rows");
+    const uint32_t conv0_first = get_arg_val<uint32_t>(18);
+    const uint32_t conv3_first = get_arg_val<uint32_t>(19);
+    const uint32_t conv6_first = get_arg_val<uint32_t>(20);
+#else
+    const uint32_t conv0_first = first, conv3_first = first, conv6_first = first;
+#endif
     const Noc noc;
     const auto conv0 = TensorAccessor(conv0_args, get_arg_val<uint32_t>(0));
     const auto conv3 = TensorAccessor(conv3_args, get_arg_val<uint32_t>(1));
     const auto conv6 = TensorAccessor(conv6_args, get_arg_val<uint32_t>(2));
     const auto normalized = TensorAccessor(normalized_args, get_arg_val<uint32_t>(3));
     {
-        stream(conv0, 0, first);
-        stream(conv3, 1, first);
-        stream(conv6, 2, first);
+        stream(conv0, 0, conv0_first);
+        stream(conv3, 1, conv3_first);
+        stream(conv6, 2, conv6_first);
         stream(normalized, 3, first);
         stream(TensorAccessor(tap0_args, get_arg_val<uint32_t>(4)), 4, tap_first);
         stream(TensorAccessor(tap1_args, get_arg_val<uint32_t>(5)), 5, tap_first);

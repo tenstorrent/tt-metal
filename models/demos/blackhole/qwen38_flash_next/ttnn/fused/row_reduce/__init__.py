@@ -24,7 +24,7 @@ import sys
 
 import ttnn
 
-from ...contracts import TP_SIZE
+from ...contracts import TP_SIZE, decode_packet_bytes
 from .. import gr_fold
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
@@ -79,7 +79,7 @@ def _payload() -> int:
     row (5,120 B), 3 for two rows or one fp32 row (10,240 B); one packet with a payload >= that (fabric_router_config).
     """
 
-    return int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 16 * 16
+    return decode_packet_bytes() // 16 * 16
 
 
 TRANSPORT2_KERNEL = fp.kernel_source(NAME, "transport2.cpp")

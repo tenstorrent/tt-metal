@@ -97,6 +97,9 @@ class SamplingFakeChain:
         self.log.append(f"write:{token_id}")
         self.row = token_id
 
+    def trace_slot(self, rows: int) -> int:
+        return rows % 4
+
     def execute_head(self, residue: int, sampled: bool = False) -> None:
         self.log.append(f"head:{residue}")
         self.inputs.append(self.row)

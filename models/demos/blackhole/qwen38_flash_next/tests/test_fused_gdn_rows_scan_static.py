@@ -45,20 +45,21 @@ def test_cb_indices_agree_between_kernels_and_python():
         assert compute[name] == index, name
     for name, index in writer.items():
         assert compute[name] == index, name
-    for rows, vbt in ((5, 4), (2, 1), (8, 4)):
-        table = module.cb_table(rows, vbt)
+    for rows, vbt, share in ((5, 4, False), (2, 1, True), (8, 4, False), (8, 1, True)):
+        table = module.cb_table(rows, vbt, share)
         declared = {index for index, _, _ in table} | {module.CB_SNEWC, module.CB_OUTS}
         assert len(declared) == len(table) + 2 and max(declared) <= 31
         used = set(compute.values())
         assert used <= declared, sorted(used - declared)
         # the depths that follow the item: the conv tiles, the state tiles, one a/b pair and one mask per row
         pages = {index: pages for index, _, pages in table}
-        assert pages[0] == 8 + vbt and pages[1] == 3 * (8 + vbt) and pages[2] == 4 * (8 + vbt) and pages[11] == 8 + vbt
+        conv = (1 if share else 8) + vbt  # the own q/k tile (share) or all eight, then the v block
+        assert pages[0] == conv and pages[1] == 3 * conv and pages[2] == 4 * conv and pages[11] == 8
         assert pages[7] == pages[20] == pages[21] == pages[24] == 4 * vbt
         assert pages[4] == 2 and pages[8] == rows and pages[31] == 2 * vbt  # the a / b tiles once, one mask per row
-        assert pages[18] == rows and pages[19] == rows  # one beta / decay tile per row, replicated by the reader
+        assert pages[18] == 1 and pages[19] == vbt and pages[3] == pages[26] == vbt  # own q/k, v, z, gated: the block
         dtypes = {index: dtype for index, dtype, _ in table}
-        assert pages[13] == 2 and dtypes[13] == ttnn.float32  # beta_all / decay_all (compute -> reader)
+        assert pages[13] == 2 and dtypes[13] == ttnn.float32  # beta_all / decay_all, read per row as scalars
     assert (
         compute["CB_SNEWC"] == module.CB_SNEWC == 30
         and compute["CB_OUTS"] == module.CB_OUTS == 25
@@ -70,7 +71,7 @@ def test_cb_indices_agree_between_kernels_and_python():
     assert compute["CB_OBF"] != compute["CB_CONVSUM"]
     # exact fp32 copies: the CBs the compute consumes with copy_tile; matmul / reduce / bcast operands stay Default
     assert set(module.FP32_COPY_CBS) == {
-        compute[n] for n in ("CB_STATE", "CB_DTNA", "CB_BETA", "CB_DECAY", "CB_SDECC", "CB_VREAD", "CB_SNEWC")
+        compute[n] for n in ("CB_STATE", "CB_DTNA", "CB_SDECC", "CB_VREAD", "CB_SNEWC")
     }
     assert not set(module.FP32_COPY_CBS) & {
         compute[n] for n in ("CB_QROW", "CB_KROW", "CB_KCOL", "CB_SDEC", "CB_DELTAB", "CB_SNEW", "CB_SCALER", "CB_RS")
@@ -79,27 +80,26 @@ def test_cb_indices_agree_between_kernels_and_python():
     text = (KERNELS / "compute.cpp").read_text()
     assert "pack_tile(j, cb_snew);" in text and "pack_tile(j, cb_snewc);" in text
     assert "matmul_tiles(cb_qrow, cb_snew" in text and "copy_tile(src, t, 0)" in text
-    # the gates: one whole-tile SFPU pass per gate (no per-row scalar chain), the results to the reader as fp32 tiles,
-    # which fans each row's element out into the full tiles the recurrence multiplies (exact 32-bit copies)
+    # the gates: one whole-tile SFPU pass per gate, then each row's (row, head) element read back as an fp32 scalar
+    # for the recurrence's scalar multiplies (no replicated gate tiles, no reader round trip)
     assert "gates_all();" in text and "gate_scalars" not in text and "unary_bcast" not in text
     assert (
         "copy_tile(cb_ab, 1, 0);" in text
         and "copy_tile(cb_ab, 0, 0);" in text
         and "CircularBuffer(cb_gall).push_back(2);" in text
     )
-    assert (
-        "CircularBuffer(cb_beta).wait_front(row + 1);" in text
-        and "CircularBuffer(cb_decay).wait_front(row + 1);" in text
-    )
+    assert "read_tile_value(cb_gall, 0, element)" in text and "read_tile_value(cb_gall, 1, element)" in text
+    assert "mul_unary_tile(0, beta_bits);" in text and "mul_unary_tile(0, decay_bits);" in text
+    assert "cb_beta" not in text and "cb_decay" not in text
     reader_text = (KERNELS / "reader.cpp").read_text()
-    assert "CircularBuffer(cb_gall).wait_front(2);" in reader_text and "fill_tile_words(" in reader_text
-    assert "fused_rows::face_element(r, head)" in reader_text and "CircularBuffer(cb_ab).push_back(2);" in reader_text
-    assert reader["CB_GALL"] == compute["CB_GALL"] == 13 and reader["CB_BETA"] == 18 and reader["CB_DECAY"] == 19
+    assert "cb_gall" not in reader_text and "fill_tile_words(" not in reader_text
+    assert "CircularBuffer(cb_ab).push_back(2);" in reader_text
+    assert compute["CB_GALL"] == 13 and compute["CB_QKOWN"] == 18 and compute["CB_V"] == 19
 
 
 def test_per_core_l1_of_the_largest_form_fits():
-    for rows, vbt in ((module.MAX_ROWS, 4), (5, 4), (5, 1)):
-        table = module.cb_table(rows, vbt)
+    for rows, vbt, share in ((module.MAX_ROWS, 4, False), (5, 4, False), (5, 1, True), (module.MAX_ROWS, 1, True)):
+        table = module.cb_table(rows, vbt, share)
         total = (
             sum(pages * fp.TILE_BYTES[dtype] for _, dtype, pages in table) + 2 * 4 * vbt * fp.TILE_BYTES[ttnn.float32]
         )
@@ -108,19 +108,32 @@ def test_per_core_l1_of_the_largest_form_fits():
 
 def test_kernel_argument_layouts():
     reader = (KERNELS / "reader.cpp").read_text()
-    assert reader.count("TensorAccessorArgs<") == 9  # projected, history, 4 taps, dtna, norm, state
-    assert reader.count("get_arg_val<uint32_t>(arg++)") == 10 + 2  # 9 addresses, items, then (head, vb)
-    assert "TensorAccessorArgs<2>" in reader and "get_compile_time_arg_val(0)" in reader
+    # projected, history, 4 taps, dtna, norm, state; the commit-free form's accept count
+    assert reader.count("TensorAccessorArgs<") == 9 + 1
+    assert "get_arg_val<uint32_t>(arg + 3 * items)" in reader  # the accept count's address after the items
+    assert reader.count("get_arg_val<uint32_t>(arg++)") == 10 + 3  # 9 addresses, items, then (head, vb, own q/k)
+    assert "TensorAccessorArgs<3>" in reader and "get_compile_time_arg_val(2)" in reader  # after rows, vbt, share_qk
     writer = (KERNELS / "writer.cpp").read_text()
-    assert writer.count("TensorAccessorArgs<") == 2 and "TensorAccessorArgs<2>" in writer  # prefix, out
-    assert writer.count("get_arg_val<uint32_t>(arg++)") == 2 + 1 + 2 + 2  # addresses, items, (head, vb), peers' (x, y)
-    assert "exchange.wait_min(peers)" in writer and "exchange_semaphore_id = 0" in writer
+    assert writer.count("TensorAccessorArgs<") == 2 and "TensorAccessorArgs<3>" in writer  # prefix, out
+    # addresses, the out-projection workers' count and number, items, (head, vb, own q/k), the head's peers' (x, y),
+    # the key head's group's (x, y)
+    assert writer.count("get_arg_val<uint32_t>(arg++)") == 4 + 2 + 1 + 3 + 2 + 2
+    assert "exchange.wait_min(peers)" in writer and "exchange_semaphore_id = 0, qk_semaphore_id = 1" in writer
+    assert "qk_arrivals.wait_min(qk_tiles)" in writer
+    # no write into a peer's CB before every core of the key head's group has started this program (program overlap);
+    # the o-rows exchange runs after the q/k exchange on the same cores, so it needs no second wait
+    assert "started.h" in writer and "peers_started.begin_and_wait(qk_group - 1)" in writer
+    assert writer.index("peers_started.begin_and_wait(qk_group - 1)") < writer.index(".noc_x = group_x[p]")
+    assert writer.index("peers_started.begin_and_wait(qk_group - 1)") < writer.index(".noc_x = peer_x[p]")
     pick = (KERNELS / "pick.cpp").read_text()
-    assert pick.count("TensorAccessorArgs<") == 3 and "TensorAccessorArgs<1>" in pick  # accepted, prefix, recurrent
-    assert pick.count("get_arg_val<uint32_t>(arg++)") == 4 + 2
+    # accepted, prefix, recurrent; history, qkv (PICK_HISTORY) or history, candidates (PICK_CAND)
+    assert pick.count("TensorAccessorArgs<") == 3 + 2 + 2 and "TensorAccessorArgs<1>" in pick
+    # addresses, items, (head, col); history and qkv (or candidate) addresses, tiles, tile ids, once per form
+    assert pick.count("get_arg_val<uint32_t>(arg++)") == 4 + 2 + 4 + 4
     compute = (KERNELS / "compute.cpp").read_text()
     assert "get_arg_val<uint32_t>(0)" in compute
-    assert "get_compile_time_arg_val(0)" in compute and "get_compile_time_arg_val(1)" in compute
+    assert all(f"get_compile_time_arg_val({i})" in compute for i in range(3))
+    assert "get_arg_val<uint32_t>(4 + 4 * item)" in compute  # per item (block, own q/k, head, first tile row)
     # the pick converts the fp32 accept count to a slot index on the RISC and clamps it to the rows
     assert "CoreLocalMem<volatile float>" in pick and "accepted >= rows" in pick
     # the row helpers are the shared header's
@@ -132,12 +145,14 @@ def test_kernel_argument_layouts():
 
 def test_the_builder_passes_the_rows_and_the_split_as_compile_time_args():
     source = inspect.getsource(module.run)
-    assert "reader_cta = [rows, vbt]" in source and "writer_cta = [rows, vbt," in source and "[rows, vbt]," in source
+    assert "reader_cta = [rows, vbt, int(share_qk)]" in source and "writer_cta = [rows, vbt, int(share_qk)," in source
+    assert "[rows, vbt, int(share_qk)]," in source and "share_qk = split > 1" in source
     assert "gr_read.noc_map(mesh)" in source and "fp.semaphore_descriptor(0, cores)" in source
+    assert "fp.semaphore_descriptor(1, cores)" in source and "gdn_step.own_qk_tile(head, vb, split)" in source
     assert "unpack_to_dest_fp32=FP32_COPY_CBS" in source and "fidelity=ttnn.MathFidelity.HiFi4" in source
     assert "fp32_dest=True" in source and 'fp.program_meta(\n        NAME,\n        "verify_rows",' in source
     assert module.SPLIT in (1, 4) and module.HT % module.SPLIT == 0
-    assert module.MAX_ROWS == 8 and module.PROGRAMS_PER_LAYER == 7 and module.COMMIT_PROGRAMS_PER_LAYER == 3
+    assert module.MAX_ROWS == 8 and module.PROGRAMS_PER_LAYER == 3 and module.COMMIT_PROGRAMS_PER_LAYER == 1
     pick = inspect.getsource(module.run_pick)
     assert (
         'fp.program_meta(\n        NAME,\n        "commit_pick",' in pick
@@ -217,23 +232,32 @@ def test_qualifies_is_the_verify_form_with_up_to_max_rows():
     assert not module.qualifies(SimpleNamespace())
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="the TP=4 rows buffers")
 def test_attach_needs_the_form_and_honours_the_off_switch(monkeypatch):
     allocated = []
     monkeypatch.setattr(
         fp, "allocate", lambda shape, dtype, layout, mesh, *a: allocated.append((shape, dtype)) or _Fake(shape, dtype)
     )
     monkeypatch.setattr(fp, "stamp_topology", lambda tensor, reference, shard_dim=None: tensor)
+    monkeypatch.setattr(
+        ttnn, "zeros", lambda shape, dtype, *a: allocated.append((shape, dtype)) or _Fake(shape, dtype), raising=False
+    )
     monkeypatch.setattr(gdn_step, "_constants", lambda gdn: "dt-na-tiles")
     gdn = SimpleNamespace(mesh_device="mesh", out_proj_act_memory_config="out-proj-shard")
     # off (QWEN38_FUSED_OFF names the fold): nothing allocated; the default with a form past MAX_ROWS: refused
     assert module.attach(gdn, _RowsState(), {fused.OFF_ENV: NAME}) is None and allocated == []
     assert module.attach(gdn, _RowsState(rows=9), {}) is None and allocated == []
     state = _RowsState(rows=5)
-    buffers = module.attach(gdn, state, {})  # the default: no switch needed
+    buffers = module.attach(gdn, state, {})  # the default: no switch needed (the commit-free form)
     assert buffers is module.buffers_of(state) is state.scan_buffers
-    assert allocated == [((5, HEADS, HEAD_DIM, HEAD_DIM), ttnn.float32)]
+    prefix = ((5, HEADS, HEAD_DIM, HEAD_DIM), ttnn.float32)
+    assert allocated == [prefix, ((5, 1, TILE, module.QKV_WIDTH), ttnn.bfloat16)] and buffers.cand is not None
     assert buffers.rows == 5 and buffers.constants == "dt-na-tiles" and buffers.gated_memory_config == "out-proj-shard"
     assert module.buffers_of(_RowsState()) is None
+    # the pick form (QWEN38_GDN_COMMIT_FREE=0): the prefix states only
+    allocated.clear()
+    pick = module.attach(gdn, _RowsState(rows=5), {module.COMMIT_FREE_ENV: "0"})
+    assert allocated == [prefix] and pick.cand is None
 
 
 def test_admits_is_the_fused_bodys_input_contract():
@@ -288,7 +312,7 @@ def test_the_commit_under_the_fold_is_the_pick_and_the_history_advance():
     commit = methods["commit_rows"]
     fold = commit[commit.index("scan = fused.gdn_rows_scan.buffers_of(rows_state)") :]
     fold = fold[: fold.index("if step_committed_rows:")]
-    assert "fused.gdn_rows_scan.commit(self, rows_state, scan, state, selectors)" in fold
+    assert "fused.gdn_rows_scan.commit(self, rows_state, scan, state, selectors, history=history)" in fold
     assert "self._advance_history_rows(rows_state, selectors)" in fold and "state.validate()" in fold
     assert "raise ValueError" in fold and "step_on_full_rejection" in fold  # the 1-row anchors are refused
     assert "_chunk_rows" not in fold  # no masked re-run
@@ -296,7 +320,7 @@ def test_the_commit_under_the_fold_is_the_pick_and_the_history_advance():
     assert "if final_state is None and scan is not None:" in full
     assert "fused.gdn_rows_scan.commit_all_rows(scan, state)" in full
     # the fused body returns no final state: the rows result says so
-    assert ", None\n" in inspect.getsource(module.rows_body_scan)
+    assert ", None\n" in inspect.getsource(module.scan_and_project)
     assert "under the verify-rows fold" in GDN_SOURCE
     # the selectors carry the accept count the pick reads
     assert "accepted=accepted" in inspect.getsource(gdn_module.build_rows_selectors)
@@ -306,14 +330,16 @@ def test_the_commit_under_the_fold_is_the_pick_and_the_history_advance():
 def test_the_fused_body_is_the_wraps_frame_around_one_program():
     calls = [
         ast.unparse(node.func)
+        for function in (module.rows_body_scan, module.scan_and_project)
         for node in sorted(
-            (n for n in ast.walk(ast.parse(inspect.getsource(module.rows_body_scan))) if isinstance(n, ast.Call)),
+            (n for n in ast.walk(ast.parse(inspect.getsource(function))) if isinstance(n, ast.Call)),
             key=lambda n: (n.lineno, n.col_offset),
         )
     ]
     assert [c for c in calls if c.startswith("gdn._")] == [
         "gdn._project_rows_linear",
         "gdn._land_rows_qkv",
+        "gdn._reduce_scatter_tile",
         "gdn._out_proj_tile",
         "gdn._rows_output_tile",
     ]
@@ -376,7 +402,7 @@ def test_lanes_form_shares_the_compute_kernel_and_leaves_the_single_form_untouch
 
     for source in ("reader.cpp", "writer.cpp", "pick.cpp", "compute.cpp"):
         text = (KERNELS / source).read_text()
-        assert "lanes" not in text and "lane *" not in text and "row0" not in text, source
+        assert "lanes" not in text.replace("(lanes form: lane * R)", "") and "lane_" not in text, source
     assert "lanes" not in inspect.getsource(module.run) and "lanes" not in inspect.getsource(module.run_pick)
     for source in ("reader_lanes.cpp", "writer_lanes.cpp", "pick_lanes.cpp"):
         assert (KERNELS / source).is_file(), source
@@ -385,7 +411,8 @@ def test_lanes_form_shares_the_compute_kernel_and_leaves_the_single_form_untouch
     lanes_run = inspect.getsource(module.run_lanes)
     assert "COMPUTE," in lanes_run and "READER_LANES," in lanes_run and "WRITER_LANES," in lanes_run
     assert "reader_cta = [rows, vbt, lanes]" in lanes_run and "writer_cta = [rows, vbt, lanes," in lanes_run
-    assert "[rows, vbt]," in lanes_run and "vbt = HT" in lanes_run  # the compute's args: R rows, the whole head
+    # the compute's args: R rows, the whole head, no q/k sharing; per item block 0, no own tile, head, lane * R
+    assert "[rows, vbt, 0]," in lanes_run and "vbt = HT" in lanes_run and "(0, 8, head, lane * rows)" in lanes_run
     assert "unpack_to_dest_fp32=FP32_COPY_CBS" in lanes_run and "fp32_dest=True" in lanes_run
     assert "fp.semaphore_descriptor" not in lanes_run  # no cross-core exchange: one core owns one lane of one head
     assert 'fp.program_meta(\n        NAME,\n        "verify_rows_lanes",' in lanes_run
@@ -409,7 +436,7 @@ def test_lanes_kernel_argument_layouts_and_the_finiteness_rule():
     assert "(lane * value_heads + head) * head_tiles * head_tiles + kt * head_tiles + c" in reader
     assert "history_page0 + conv_pages[t + 1]" in reader
     assert "one_hot_row_bf16(mask_l1 + r * bf16_tile_bytes, row0 + r)" in reader
-    assert "fused_rows::face_element(row0 + r, head)" in reader
+    assert "cb_gall" not in reader and "cb_beta" not in reader  # the compute reads row row0 + r's gates itself
     # the per-lane patch after the assembly's barrier, RISC word copies, no-op for lane 0
     assert "patch_lane_rows(conv_l1.slots + (3 * t) * bf16_tile_bytes, row0)" in reader and "if (lane > 0)" in reader
     assert reader.index("noc.async_read_barrier();  // group t + 1") < reader.index("patch_lane_rows(conv_l1")
@@ -503,7 +530,7 @@ def test_attach_lanes_needs_the_form_and_honours_the_shared_off_switch(monkeypat
     assert module.lane_buffers_of(_LaneRowsState()) is None
     # the single form's buffers are not the lanes form's and vice versa
     single = _RowsState()
-    module.attach(gdn, single, {})
+    module.attach(gdn, single, {module.COMMIT_FREE_ENV: "0"})
     assert module.lane_buffers_of(single) is None and module.buffers_of(state) is state.scan_buffers
 
 

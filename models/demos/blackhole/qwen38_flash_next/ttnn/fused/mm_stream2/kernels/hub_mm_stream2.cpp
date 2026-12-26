@@ -34,6 +34,7 @@ void kernel_main() {
         const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
         const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
         const uint32_t n = get_arg_val<uint32_t>(a + 4);
+        noc_async_write_barrier();
         noc_async_write_multicast(
             stage.get_write_ptr(), get_noc_multicast_addr(x0, y0, x1, y1, x_base), kt * 64, n, true);
         noc_semaphore_set_multicast(out_sem_addr, get_noc_multicast_addr(x0, y0, x1, y1, out_sem_addr), n);

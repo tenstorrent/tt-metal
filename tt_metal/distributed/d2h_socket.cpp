@@ -99,12 +99,33 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer(
 
     void* aligned_ptr = nullptr;
     if (process_scope_ == ProcessScope::InProcess) {
-        void* p = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        // Without an IOMMU the driver pins only physically contiguous pages: a FIFO over one page is backed by one
+        // transparent huge page (TT_METAL_D2H_SOCKET_HUGEPAGE=0 keeps the plain mapping).
+        const char* hugepage_switch = std::getenv("TT_METAL_D2H_SOCKET_HUGEPAGE");
+        const bool contiguous = alloc_size > page_size &&
+                                !(hugepage_switch != nullptr && std::strcmp(hugepage_switch, "0") == 0) &&
+                                !mesh_device->impl().metal_env().get_cluster().is_iommu_enabled();
+        constexpr size_t huge_page_size = size_t{2} << 20;
+        if (contiguous) {
+            alloc_size = align(alloc_size, huge_page_size);
+        }
+        const size_t map_size = contiguous ? alloc_size + huge_page_size : alloc_size;
+        void* p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         TT_FATAL(
-            p != MAP_FAILED,
-            "Anonymous mmap failed for D2H socket buffer ({} B): {}",
-            alloc_size,
-            std::strerror(errno));
+            p != MAP_FAILED, "Anonymous mmap failed for D2H socket buffer ({} B): {}", map_size, std::strerror(errno));
+        if (contiguous) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+            const uintptr_t start = align(base, huge_page_size);
+            if (start > base) {
+                munmap(p, start - base);
+            }
+            const size_t tail = base + map_size - (start + alloc_size);
+            if (tail > 0) {
+                munmap(reinterpret_cast<void*>(start + alloc_size), tail);
+            }
+            p = reinterpret_cast<void*>(start);
+            madvise(p, alloc_size, MADV_HUGEPAGE);
+        }
         // Before pinning, which fixes the pages in place: a FIFO on another NUMA node reads at half the bandwidth.
         // Worker senders keep the default placement.
         if (sender_core_type_ != HalProgrammableCoreType::TENSIX) {
@@ -115,6 +136,9 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer(
                 alloc_size,
                 static_cast<int>(mesh_device->impl().metal_env().get_cluster().get_numa_node_for_device(
                     internal::get_device(*mesh_device, sender_core_.device_coord)->id())));
+        }
+        if (contiguous) {
+            std::memset(p, 0, alloc_size);  // faults the huge page in before the pin
         }
         aligned_ptr = p;
         host_buffer_ = std::shared_ptr<uint32_t[]>(

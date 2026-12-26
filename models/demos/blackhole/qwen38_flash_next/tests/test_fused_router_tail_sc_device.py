@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sort-core router top-k (router_tail_sc) versus today's router_tail on the TP=8 mesh: bit-for-bit scores (bf16 bits)
+"""Sort-core router top-k (router_tail_sc) versus router_tail's one-core sort form on the TP=8 mesh: bit-for-bit scores (bf16 bits)
 and indices (all ten slots in order) on many random bf16-exact logit rows, tie-heavy ones included, eager and from a
 replayed trace; and the traced per-call time of both (slope of a 12-call and a 4-call trace).
 
@@ -18,7 +18,8 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.demo import text_demo as demo
 from models.demos.blackhole.qwen38_flash_next.demo.text_demo import device_params  # noqa: F401
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import router_tail, router_tail_sc
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import router_tail_sc
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused.router_tail import sort_form
 
 pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="needs the TP=8 mesh")
 ROWS_PER_KIND = int(os.environ.get("X36_ROWS", "100"))
@@ -155,7 +156,7 @@ def test_sort_core_is_bitwise_todays_router_tail(mesh_device):
             logits = _upload(mesh, values)
             today = _outputs(mesh)
             sort_core = _outputs(mesh)
-            router_tail.router_tail_into(logits, *today)
+            sort_form.router_tail_into(logits, *today)
             router_tail_sc.router_tail_sc_into(logits, *sort_core)
             ts, ti = (_device0(t) for t in today)
             ss, si = (_device0(t) for t in sort_core)
@@ -181,7 +182,7 @@ def test_sort_core_is_bitwise_todays_router_tail(mesh_device):
     logits = _upload(mesh, _rows("normal2", 1, generator)[0])
     today = _outputs(mesh)
     sort_core = _outputs(mesh)
-    router_tail.router_tail_into(logits, *today)
+    sort_form.router_tail_into(logits, *today)
     router_tail_sc.router_tail_sc_into(logits, *sort_core)
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
     router_tail_sc.router_tail_sc_into(logits, *sort_core)
@@ -194,7 +195,7 @@ def test_sort_core_is_bitwise_todays_router_tail(mesh_device):
                 values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
             )
             ttnn.copy_host_to_device_tensor(host, logits)
-            router_tail.router_tail_into(logits, *today)
+            sort_form.router_tail_into(logits, *today)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             trace_total += 1
             trace_equal += int(
@@ -204,7 +205,7 @@ def test_sort_core_is_bitwise_todays_router_tail(mesh_device):
     finally:
         ttnn.release_trace(mesh, trace)
 
-    us_today, us_today_12 = _traced_us(mesh, lambda: router_tail.router_tail_into(logits, *today))
+    us_today, us_today_12 = _traced_us(mesh, lambda: sort_form.router_tail_into(logits, *today))
     us_sc, us_sc_12 = _traced_us(mesh, lambda: router_tail_sc.router_tail_sc_into(logits, *sort_core))
     result = {
         "table": table,

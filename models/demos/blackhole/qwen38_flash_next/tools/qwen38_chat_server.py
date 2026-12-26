@@ -34,6 +34,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_mtp_meter
+
+qwen38_mtp_meter.set_devprof_environment()  # measurement only; before ttnn reads the profiler variables
 import ttnn
 from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import (
@@ -42,7 +45,7 @@ from models.demos.blackhole.qwen38_flash_next.chat import (
     VOCAB_SIZE,
     Qwen38OfficialChatTemplate,
 )
-from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles
+from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, qwen38_accept_study
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_protocol as protocol
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_reference_corpus as reference_corpus
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
@@ -69,6 +72,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     MTP_GDN_ANCHORS,
     PREFILL_MODES,
     RESIDENT_POST_BUILD_BYTES_PER_BANK_UPPER_BOUND,
+    TAIL_WRITES_CQ1,
     Qwen38ChatChainError,
     Qwen38ChatSession,
     construct_chain,
@@ -87,7 +91,6 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import
     Qwen38LaneTicket,
     lane_geometry,
 )
-from models.demos.blackhole.qwen38_flash_next.tools.qwen38_mtp_device_accept import SWITCH as DEVICE_ACCEPT_SWITCH
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_mtp_device_accept import device_accept_switch
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
@@ -1717,15 +1720,23 @@ def replay_acceptance(
     ``handoff_split`` tokens: the pass loop then the 1-row loop, and the 1-row
     loop then the pass loop, each half continuing the other's device state, so
     both mode switches must reproduce the CPU stream to count as exact.
+    On a chain with the candidate row, a 1-row loop record also keeps the device's top
+    ``ACCEPTANCE_TOP_LOGPROBS`` (id, log-probability over the read candidates) per token, which the
+    reference corpus tool's ``gate`` compares between two runs; an MTP pass loop record keeps none.
     """
 
+    top = reference_corpus.ACCEPTANCE_TOP_LOGPROBS
     results = []
     for record in records:
         expected = record["generated_token_ids"][:continuation]
         session.reset()
-        completion = session.complete(record["prompt_token_ids"], len(expected), stop_ids=())
+        rows = None if session.sampling is None else []
+        completion = session.complete(record["prompt_token_ids"], len(expected), stop_ids=(), candidate_rows=rows)
         actual = completion.token_ids
         divergence = _divergence(actual, expected)
+        top_logprobs = None
+        if rows:
+            top_logprobs = [None if row is None else [list(pair) for pair in row.top_logprobs(top)] for row in rows]
         result = {
             "prompt": record["prompt"],
             "prompt_tokens": len(record["prompt_token_ids"]),
@@ -1735,6 +1746,7 @@ def replay_acceptance(
             "first_token_device": actual[0] if actual else None,
             "first_token_cpu": expected[0],
             "device_token_ids": actual,
+            "device_top_logprobs": top_logprobs,
             "cpu_token_ids": expected,
             "prefill_seconds": completion.prefill_seconds,
             "prefill_mode": completion.prefill_mode,
@@ -1747,7 +1759,7 @@ def replay_acceptance(
             "mtp": completion.mtp,
         }
         results.append(result)
-        _log("acceptance_prompt", **{key: value for key, value in result.items() if not key.endswith("_ids")})
+        _log("acceptance_prompt", **{k: v for k, v in result.items() if not k.endswith(("_ids", "_logprobs"))})
     gate = next((result for result in results if result["prompt"] == ACCEPTANCE_GATE_PROMPT), None)
     gate_pass = gate is not None and gate["divergence_index"] is None and gate["compared_tokens"] == continuation
     if require_gate and not gate_pass:
@@ -2377,8 +2389,10 @@ def main() -> int:
     # --mtp --sampling captures the split verify beside the fused one: sampled requests draft through it by exact
     # speculative sampling, greedy requests keep the fused verify.
     mtp_sampled = args.mtp is not None and bool(args.sampling)
+    if qwen38_mtp_meter.devprof_requested():
+        _log("mtp-devprof", profiling=qwen38_mtp_meter.admit_devprof(args.mtp is not None))
     profiler = tuple(name for name in PROFILER_VARIABLES if os.environ.get(name) is not None)
-    if profiler:
+    if profiler and not qwen38_mtp_meter.devprof_requested():
         raise SystemExit(f"profiler instrumentation is set: {profiler}")
     runtime = runtime_admission.admit_runtime(args)
     _log("runtime", **runtime)
@@ -2398,15 +2412,14 @@ def main() -> int:
     resident_context = Qwen38ResidentContext(args.allocated_context)
     # The MTP admission decides on the live allocator at the chain's open; the table estimate below is the no-device
     # fallback, logged for the record and never a refusal before the mesh opens.
-    # The device acceptance (default off) also captures the device-decided sampled form beside the split verify.
-    mtp_device_accept = device_accept_switch()
-    if mtp_device_accept and not mtp_sampled:
-        raise SystemExit(f"{DEVICE_ACCEPT_SWITCH}=1 needs the split verify (--mtp and --sampling)")
+    # The device acceptance (QWEN38_MTP_DEVICE_ACCEPT=0: off) also captures the device-decided sampled form.
+    mtp_device_accept = device_accept_switch() and mtp_sampled  # a server without the split verify ignores it
     # With --mtp the mesh opens a second command queue: the fused and device-decided pass loops read the verify lanes
     # there while the draft runs, so the next pass's PLE rows 0-1 are looked up under the draft.
     mtp_ple_early = args.mtp is not None
     if lanes_switch is not None:
         mtp_ple_early = False  # the lanes run the one-queue form: the second queue's early read has no lanes form
+    tail_writes_cq1 = args.mtp is None and lanes_switch is None and TAIL_WRITES_CQ1
     # The open captures these forms; its gate evaluates the same configuration.
     forms = mtp_verify_forms(mtp_sampled, mtp_device_accept)
     mtp_admission_table = (
@@ -2573,7 +2586,7 @@ def main() -> int:
     cleanup_errors: list[str] = []
     try:
         mesh, report["topology"] = open_partition_b_mesh(
-            marker, hardware_profile, command_queues=2 if mtp_ple_early else 1
+            marker, hardware_profile, command_queues=2 if mtp_ple_early or tail_writes_cq1 else 1
         )
         fabric_enabled = True
         if args.prepare_only:
@@ -2686,6 +2699,7 @@ def main() -> int:
             mtp_sampled=mtp_sampled,
             mtp_device_accept=mtp_device_accept,
             mtp_ple_early=mtp_ple_early,
+            tail_writes_cq1=tail_writes_cq1,
             warm_hook=warm_hook,
         )
         if chain.allocated_context != resident_context.allocated_context:
@@ -2785,6 +2799,10 @@ def main() -> int:
                 json.dumps(report["acceptance"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
             marker("after-chat-acceptance-replay")
+        if qwen38_accept_study.requested():
+            marker("before-chat-accept-study")
+            qwen38_accept_study.run(session)  # measurement only
+            marker("after-chat-accept-study")
         if lanes_session is not None:
             # The three lane traces after the chain's, the tracker over every trace, then the HARD gate: the lanes'
             # measured growth (states at the hook, traces now) against the admission's estimate.

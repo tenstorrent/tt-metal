@@ -11,10 +11,12 @@ to the ``reshape / permute -> multiply -> add`` chain of ``Qwen38TTNNGatedResidu
 from __future__ import annotations
 
 import functools
+import os
 
 import ttnn
 
 from ...contracts import MESH_SHAPE, TP_SIZE
+from .. import gr_read, gr_stamps
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 
@@ -30,6 +32,8 @@ CB_PAGES = 2
 CB_INDEX = dict(CBS)
 NAMED = dict(CBS, hidden_tiles=HIDDEN_TILES, branches=BRANCHES)
 READER_ARGS = ("block_addr", "residual_addr", "injection_addr", "first_unit", "units")
+# 1 (default): one-row writes read only face 0 of the injection tile (80 cores contend for its one DRAM page)
+INJECT_FACE0_ENV = "QWEN38_GR_WRITE_INJECT_FACE0"
 WRITER_ARGS = ("out_addr", "first_unit", "units")
 COMPUTE_ARGS = ("units",)
 
@@ -56,7 +60,9 @@ def rows_of(block_output, residual, injection) -> int:
     return rows
 
 
-def gr_write_program(block_output, residual, injection, output, *, cores: int) -> "ttnn.ProgramDescriptor":
+def gr_write_program(
+    block_output, residual, injection, output, *, cores: int, rows: int = 0, valid_rows: int | None = None
+) -> "ttnn.ProgramDescriptor":
     work = fp.split_work(UNITS, residual.device(), cores=cores)
     grid = fp.core_rectangle(work, residual.device())
     cbs = [fp.cb_descriptor(index, ttnn.bfloat16, fp.TILE_BYTES[ttnn.bfloat16], CB_PAGES, grid) for _name, index in CBS]
@@ -89,11 +95,20 @@ def gr_write_program(block_output, residual, injection, output, *, cores: int) -
     compute = fp.compute_kernel(
         KERNELS["compute"], grid, [], [(w.core, [w.count]) for w in work], named=NAMED, fp32_dest=False
     )
-    return fp.program_descriptor([reader, writer, compute], cbs=cbs)
+    if gr_read.row_forms_on(rows, valid_rows):
+        valid = gr_read.rows_defines(rows if valid_rows is None else valid_rows)
+        reader.defines = list(reader.defines) + [("GR_ROW0_READ", "1")] + valid
+        if os.environ.get(INJECT_FACE0_ENV, "1") == "1":
+            reader.defines = list(reader.defines) + [("GR_INJECT_FACE0", "1")]
+        writer.defines = list(writer.defines) + [("GR_ZERO_OUT", "1")] + valid
+        compute.defines = list(compute.defines) + gr_read.sfpu_iter_defines(rows if valid_rows is None else valid_rows)
+    return fp.program_descriptor(
+        *gr_stamps.instrument(residual.device(), "write", [reader, writer, compute], cbs, grid)
+    )
 
 
-def gr_write(block_output, residual, injection, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """The new residual ``[1, 4, rows, 640]`` bf16 TILE."""
+def gr_write(block_output, residual, injection, *, memory_config=ttnn.DRAM_MEMORY_CONFIG, valid_rows=None):
+    """The new residual ``[1, 4, rows, 640]`` bf16 TILE; with ``valid_rows`` (row forms) its other rows are zero."""
 
     rows = rows_of(block_output, residual, injection)
     mesh = residual.device()
@@ -102,7 +117,7 @@ def gr_write(block_output, residual, injection, *, memory_config=ttnn.DRAM_MEMOR
     cores = min(UNITS, grid.x * grid.y)
     fp.run_program(
         [block_output, residual, injection, output],
-        gr_write_program(block_output, residual, injection, output, cores=cores),
+        gr_write_program(block_output, residual, injection, output, cores=cores, rows=rows, valid_rows=valid_rows),
     )
     output.update_tensor_topology(residual.tensor_topology())  # generic_op leaves the allocation's placement
     return output
@@ -131,20 +146,22 @@ def write_fused(module, block_output, state):
     module._validate_block(block_output)
     module._validate_residual(state.residual)
     module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
+    gr_stamps.block = getattr(module.weights, "block", "attn")
     output = gr_write(block_output, state.residual, state.injection)
     module._validate_residual(output)
     return output
 
 
-def write_rows_fused(module, block_rows, state):
-    """``Qwen38TTNNGatedResidual.write_rows`` on the fused program for one tile row; more rows keep the chain."""
+def write_rows_fused(module, block_rows, state, valid_rows=None, **options):
+    """``Qwen38TTNNGatedResidual.write_rows`` on the fused program for one tile row; more rows keep the chain.
+    ``valid_rows``: see gr_write."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
 
     if int(state.residual.shape[2]) > fp.TILE:
-        return type(module).write_rows(module, block_rows, state)
+        return type(module).write_rows(module, block_rows, state, **options)
     module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
-    output = gr_write(block_rows, state.residual, state.injection)
+    output = gr_write(block_rows, state.residual, state.injection, valid_rows=valid_rows)
     module.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
     return output
 

@@ -214,6 +214,19 @@ def ple_host_row(row_mapper: Any, payload: bytearray) -> tuple[Any, torch.Tensor
     return ttnn.from_torch(row, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=row_mapper), row
 
 
+def persistent_ple_host_row(row_mapper: Any) -> tuple[Any, memoryview]:
+    """A ROW_MAJOR bf16 host mesh tensor over one persistent zero row, width-sharded four ways, and a 5,120 B writable
+    view of the row's storage. The unpadded single-dimension shards borrow that storage, so bytes written into the view
+    are what copy_host_to_device_tensor sends (the warm steps check it on the device)."""
+
+    row = torch.zeros((1, 1, 1, PLE_EMBEDDING_WIDTH), dtype=torch.bfloat16)
+    host_row = ttnn.from_torch(row, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=row_mapper)
+    view = memoryview(row.view(torch.uint8).numpy()).cast("B")
+    if len(view) != PLE_EMBEDDING_UPLOAD_BYTES:
+        raise ResidentDecodeError(f"persistent PLE row holds {len(view)} B, expected {PLE_EMBEDDING_UPLOAD_BYTES}")
+    return host_row, view
+
+
 def host_token_row(value: float) -> torch.Tensor:
     """Host image of a token row: FP32 [1,1,1,32] with ``value`` at column 0 and zeros elsewhere."""
 

@@ -58,6 +58,27 @@ def fabric_config() -> dict:
     return config
 
 
+# Bytes of a fabric packet's payload (4352 by default): the prefill slab's gathers and reduce-scatters move tens of MB, and take a
+# fifth to a quarter less time with these; 12 KB and more gain nothing over 8.
+FABRIC_PAYLOAD_BYTES = 8192
+DECODE_PACKET_BYTES = 4352
+
+
+def decode_packet_bytes() -> int:
+    """The largest packet the decode programs' own exchanges send.  Their forms and persistent buffers follow it, so a larger fabric
+    payload changes neither them nor the L1 they leave to the prefill."""
+
+    return min(DECODE_PACKET_BYTES, int(ttnn.get_tt_fabric_max_payload_size_bytes()))
+
+
+def fabric_router_config():
+    """The router configuration of :func:`fabric_config`'s fabric."""
+
+    router = ttnn.FabricRouterConfig()
+    router.max_packet_payload_size_bytes = FABRIC_PAYLOAD_BYTES
+    return router
+
+
 POSITION_SCALAR_SHAPE = (1, 1, 1, 1)
 POSITION_INDEX_ROW_SHAPE = (1, 1, 1, ttnn.TILE_SIZE)
 # P & ~3 lane mask.  Kept in a tensor: values >= 2**31 must not take the scalar
@@ -71,13 +92,12 @@ CHUNK_ROWS = ttnn.TILE_SIZE
 LONG_CHUNK_ROWS = 4 * ttnn.TILE_SIZE
 CHUNK_ROW_COUNTS = (CHUNK_ROWS, LONG_CHUNK_ROWS)
 # Rows of one prefill slab (the opt-in layer-major form): the row contract takes a multiple of the long chunk in
-# 256 .. 2048, and the MoE refuses all but multiples of its one-call form's 512-row reduce block (the slab probe is
-# built in that form). The 2048-row cap is L1: at 4096 rows the first dense matmul's static circular buffers exceed
-# a core's L1.
+# 256 .. 8192 (the longest one measured), and the MoE takes the multiples of 512.
 SLAB_ROW_STEP = LONG_CHUNK_ROWS
 MIN_SLAB_ROWS = 2 * LONG_CHUNK_ROWS
-MAX_SLAB_ROWS = 16 * LONG_CHUNK_ROWS
+MAX_SLAB_ROWS = 64 * LONG_CHUNK_ROWS
 DEFAULT_SLAB_ROWS = 16 * LONG_CHUNK_ROWS  # the vLLM adapter's default slab
+WIDE_SLAB_ROWS = 4 * DEFAULT_SLAB_ROWS  # the second slab form of a chain with the default slab
 SLAB_ROWS_RULE = (
     f"a multiple of {SLAB_ROW_STEP} in {MIN_SLAB_ROWS}..{MAX_SLAB_ROWS} (the MoE serves the multiples of 512; "
     f"{MAX_SLAB_ROWS} rows is the largest slab measured to serve)"
@@ -96,6 +116,20 @@ def is_slab_rows(rows) -> bool:
         and MIN_SLAB_ROWS <= rows <= MAX_SLAB_ROWS
         and rows % SLAB_ROW_STEP == 0
     )
+
+
+def slab_l1_memory_config(rows: int):
+    """L1 for the whole-hidden tensors a slab keeps through its larger programs, up to 2048 rows (about 90 KB a core each);
+    DRAM for longer slabs."""
+
+    return ttnn.L1_MEMORY_CONFIG if rows <= DEFAULT_SLAB_ROWS else ttnn.DRAM_MEMORY_CONFIG
+
+
+def slab_working_memory_config(rows: int):
+    """L1 for the tensors between two programs of a slab up to 4096 rows (about 180 KB a core for the largest); DRAM for
+    longer slabs."""
+
+    return ttnn.L1_MEMORY_CONFIG if rows <= 2 * DEFAULT_SLAB_ROWS else ttnn.DRAM_MEMORY_CONFIG
 
 
 class Qwen38SlabRefused(ValueError):

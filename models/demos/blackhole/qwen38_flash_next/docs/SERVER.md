@@ -93,6 +93,11 @@ admission whole). Lanes do not reuse prompt prefixes. Responses carry `qwen38.la
 counts. At start the server checks the lanes' DRAM admission, the measured growth of the lane traces and the
 start-up gate ([NUMERICS.md](NUMERICS.md)).
 
+With lanes, repeating a greedy prompt can give different text. The routed-expert program for the lanes pass
+(`ttnn/fused/expert_rows`) splits its work by a prediction from earlier passes, and its partial sums are BF16, so the
+rounding depends on what ran before. Every selected expert is still added exactly once. A server without `--lanes`
+does not use this program. `QWEN38_EXPERT_ROWS=0 QWEN38_LANES_SPAN=0` turns it off.
+
 ## MTP: `--mtp K`
 
 The chain also holds the MTP layer and its verify, draft and commit traces. Greedy requests draft through the fused

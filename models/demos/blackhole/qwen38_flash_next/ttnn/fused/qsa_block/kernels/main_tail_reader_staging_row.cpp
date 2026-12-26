@@ -5,7 +5,8 @@
 // key's rotated tiles 8, 9 and normalized tiles 10..15 arrive from the key cores), then the new row [v | k] as one
 // ROW_MAJOR 1 KB row in cb_row with the values canonicalized as the SFPU one-hot select of the default path stores them
 // (see ``canonical``).  Neither the staging tiles nor the positions are read here: the writer reads the position and
-// places the row. Compile-time args: TensorAccessorArgs v.  Runtime args: 0 v, 1 first tile of the value in v, 2 lane.
+// places the row. Compile-time args: TensorAccessorArgs v.  Runtime args: 0 v, 1 first tile of the value in v, 2 lane,
+// 3-6 the key norm and key rope cores' NoC (x, y).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -15,6 +16,7 @@
 #include "api/tensor/noc_traits.h"
 #include "main_tail_cbs.h"
 #include "main_tail_row.h"
+#include "main_tail_started.h"
 
 using namespace main_tail;
 
@@ -22,6 +24,9 @@ void kernel_main() {
     const uint32_t value_addr = get_arg_val<uint32_t>(0);
     const uint32_t value_first_tile = get_arg_val<uint32_t>(1);
     const uint32_t lane = get_arg_val<uint32_t>(2);
+    for (uint32_t k = 0; k < 2; ++k) {  // started: the key cores write into cb_pack
+        started_raise(get_arg_val<uint32_t>(3 + 2 * k), get_arg_val<uint32_t>(4 + 2 * k));
+    }
     constexpr auto value_args = TensorAccessorArgs<0>();
     const auto value = TensorAccessor(value_args, value_addr);
     const Noc noc;
@@ -53,4 +58,5 @@ void kernel_main() {
     row_done.set(0);
     key_rotated_handoff.set(0);
     key_normalized_handoff.set(0);
+    noc_async_atomic_barrier();  // the started raises
 }

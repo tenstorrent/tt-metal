@@ -42,7 +42,20 @@ void kernel_main() {
         reconfig_data_format_srca(cb_coef);
         unary_bcast_init<BroadcastType::COL>(cb_coef);
         unary_bcast<BroadcastType::COL>(cb_coef, 0, dst_coef);
+#ifdef GR_SFPU_ITER
+        // only row 0 carries data: faces 0 and 1, GR_SFPU_ITER iterations of 4 rows each
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_binary_mul,
+            (APPROX, ckernel::BinaryOp::MUL, GR_SFPU_ITER, DST_ACCUM_MODE),
+            dst_upd,
+            dst_coef,
+            dst_upd,
+            VectorMode::R)));
+#else
         mul_binary_tile(dst_upd, dst_coef, dst_upd);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(dst_upd, cb_upd);

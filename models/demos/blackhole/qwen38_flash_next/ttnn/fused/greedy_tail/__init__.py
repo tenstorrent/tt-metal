@@ -129,8 +129,9 @@ def greedy_candidates(
     """``(local_values bf16 TILE [1,1,rows,1], local_indices uint32 [1,1,rows], packed fp32 ROW_MAJOR
     [1,1,rows,packed_lanes])`` of the ``rows`` valid rows; row r's lane of the value tile is (r, 0).
 
-    With ``candidates`` (rows = 1) the same programs also return the shard's candidate row, fp32 ROW_MAJOR
-    ``[1,1,1,2 * candidates]`` = [values | global ids], the ids rebased by ``vocab_start``."""
+    With ``candidates`` the same programs also return the shard's candidate rows, fp32 ROW_MAJOR
+    ``[1,1,rows,2 * candidates]`` = [values | global ids] per row, the ids rebased by ``vocab_start`` (more than one
+    row takes the lane split)."""
 
     rows = _rows_of(logits)
     if not 1 <= rows <= TILE:
@@ -139,8 +140,6 @@ def greedy_candidates(
         raise ValueError(f"packed_lanes must be {PACKED_LANES} or {PACKED_LANES_ROWS}, got {packed_lanes}")
     if candidates not in (0, CANDIDATES):
         raise ValueError(f"candidates is 0 or {CANDIDATES}, got {candidates}")
-    if candidates and rows != 1:
-        raise ValueError("the candidate row folds into the one-row scan (the decode step)")
     if candidates and vocab_start is None:
         raise ValueError("the candidate row needs the shard's vocab-start tile")
     mesh = logits.device()
@@ -148,6 +147,8 @@ def greedy_candidates(
     zero_bf16, _zero_fp32 = prepare(mesh)
     grid = mesh.compute_with_storage_grid_size()
     split = rows > 1 and lane_split()
+    if candidates and rows != 1 and not split:
+        raise ValueError("candidate rows of several rows take the lane split (QWEN38_FUSED_GREEDY_TAIL_LANE_SPLIT)")
     if split:
         # (row, tile group) items in linear core order: core r * G + g takes row r, tile group g
         groups = max(1, min(LANE_SPLIT_CORES // rows, tiles, grid.x * grid.y // rows))
@@ -169,11 +170,14 @@ def greedy_candidates(
     pairs_lanes = -(-4 * pairs_per_row // 16) * 16  # 16 bytes per pair, the row padded to the 64-byte DRAM read grain
     pairs = fp.allocate((1, 1, rows, pairs_lanes), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     lists = row = None
+    # the scan's staging: 128 bytes per tile (its two grains), the pair, the candidate list
+    scan_bytes = ((128 * max(w.count for w in work) + 15) & ~15) + 16 + 8 * candidates
     if candidates:
-        if 128 * max(w.count for w in work) + 16 + 8 * candidates > 2048 * SCAN_STAGE_PAGES:
+        if rows == 1 and scan_bytes > 2048 * SCAN_STAGE_PAGES:
             raise ValueError("the scan's staging cannot hold its tiles' face rows, the pair and the candidate list")
+        # one list per scan core: (row, tile group) item i at page i with the lane split
         lists = fp.allocate((1, 1, len(work), 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-        row = fp.allocate((1, 1, 1, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+        row = fp.allocate((1, 1, rows, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     scan_tensors = [logits, pairs] + ([lists] if candidates else [])
     defines = [("GT_CANDIDATE_ROW", "1")] if candidates else []  # the kernels' list / row branches (see scan.cpp)
     scan = fp.reader_kernel(
@@ -185,7 +189,7 @@ def greedy_candidates(
                 w.core,
                 [logits.buffer_address(), pairs.buffer_address(), w.start, w.count, item_group[i]]
                 + ([lists.buffer_address()] if candidates else [0])
-                + ([item_row[i]] if split else []),
+                + ([item_row[i], i] if split else []),
             )
             for i, w in enumerate(work)
         ],
@@ -201,9 +205,7 @@ def greedy_candidates(
     if rows == 1:
         scan_pages = SCAN_STAGE_PAGES
     elif split:
-        scan_pages = -(
-            -(128 * max(w.count for w in work) + 16) // 2048
-        )  # 128 bytes per tile (its two grains) + the pair
+        scan_pages = -(-scan_bytes // 2048)
     else:
         scan_pages = max(w.count for w in work) + 1  # one 2 KB slot per tile + the pairs
     fp.run_program(
@@ -483,6 +485,8 @@ def sampling_candidates_fused(lm_head, logits, constants, *, into=None, candidat
     row, copied into ``into`` (``constants.readback_row`` by default). Callers without the scan's row take the chain."""
 
     embedding = _embedding()
+    if candidates is None and rows_candidates() and lm_head._validate_logits(logits) > 1:
+        return _sampling_candidates_rows(lm_head, logits, constants, into=into)
     if candidates is None or getattr(candidates, "shard_row", None) is None:
         return type(lm_head).sampling_candidates(lm_head, logits, constants, into=into)
     rows = lm_head._validate_logits(logits)
@@ -506,6 +510,92 @@ def sampling_candidates_fused(lm_head, logits, constants, *, into=None, candidat
     lm_head.mesh_contract.validate_tensor(row, placement=embedding.TensorPlacement.REPLICATED)
     ttnn.copy(row, target)
     return row
+
+
+def rows_candidates(environ=None) -> bool:
+    """The candidate rows of several logit rows (the MTP verify's) from the lane-split scan and merge; ties at a shard's
+    floor may keep other ids than ttnn.topk, which no distribution reads
+    (``QWEN38_FUSED_GREEDY_TAIL_ROWS_CANDIDATES=0``: the chain's per-shard ttnn.topk)."""
+    import os
+
+    environ = os.environ if environ is None else environ
+    return environ.get("QWEN38_FUSED_GREEDY_TAIL_ROWS_CANDIDATES", "1") != "0" and lane_split(environ)
+
+
+def _sampling_candidates_rows(lm_head, logits, constants, *, into=None):
+    """``sampling_candidates`` for ``rows`` > 1 logit rows: each row's shard candidates from the lane-split scan and
+    merge, then the chain's one all_gather into the replicated ``[1, 1, rows, 256]`` row, copied into ``into``."""
+
+    rows = lm_head._validate_logits(logits)
+    constants.validate(lm_head.mesh_contract)
+    values, indices, packed, row = greedy_candidates(
+        logits.tensor,
+        packed_lanes=PACKED_LANES_ROWS,
+        candidates=CANDIDATES,
+        vocab_start=constants.shard_vocab_start,
+    )
+    for tensor in (values, indices, packed):
+        ttnn.deallocate(tensor)
+    return _gather_candidate_rows(lm_head, row, rows, constants.readback_row if into is None else into)
+
+
+def _gather_candidate_rows(lm_head, row, rows, target):
+    """The shard candidate rows ``[1, 1, rows, 2 * CANDIDATES]`` gathered into the replicated ``[1, 1, rows, 256]``
+    rows and copied into ``target``."""
+
+    embedding = _embedding()
+    lm_head.mesh_contract.mark_local_partial(
+        row, replicated_reference=lm_head.weights.replicated_anchor, expected_shape=(1, 1, rows, 2 * CANDIDATES)
+    )
+    gathered = ttnn.all_gather(row, dim=3, cluster_axis=embedding.TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(row)
+    expected = (1, 1, rows, embedding.SAMPLING_CANDIDATE_ROW_SHAPE[3])
+    shape = tuple(int(v) for v in gathered.shape)
+    if shape != expected or gathered.dtype != ttnn.float32 or gathered.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise RuntimeError(
+            f"the gathered candidate rows must be fp32 ROW_MAJOR {expected}, got {gathered.dtype} {shape}"
+        )
+    lm_head.mesh_contract.validate_tensor(gathered, placement=embedding.TensorPlacement.REPLICATED)
+    ttnn.copy(gathered, target)
+    return gathered
+
+
+def greedy_rows_with_candidates_fused(lm_head, logits, constants, *, into=None):
+    """The greedy token row and the sampling candidate rows of ``rows`` > 1 logit rows (the MTP verify head's) from
+    one lane-split scan and merge: the merge's packed rows through one gather and the resolve program (the lanes'
+    resolve), the candidate rows as :func:`_sampling_candidates_rows`. Returns ``(token_row, candidate_rows)``: fp32
+    TILE ``[1,1,1,32]`` (lane r = row r's global id, other lanes 0.0) and the gathered ``[1,1,rows,256]`` rows, copied
+    into ``into`` (``constants.readback_row`` by default)."""
+
+    embedding = _embedding()
+    rows = lm_head._validate_logits(logits)
+    if rows < 2:
+        raise ValueError(f"the greedy rows with candidates take more than one row, got {rows}")
+    if lm_head.collective_topology != ttnn.Topology.Linear:
+        raise RuntimeError("on-device greedy resolve requires Linear topology")
+    constants.validate(lm_head.mesh_contract)
+    values, indices, packed, row = greedy_candidates(
+        logits.tensor,
+        packed_lanes=PACKED_LANES_ROWS,
+        candidates=CANDIDATES,
+        vocab_start=constants.shard_vocab_start,
+    )
+    for tensor in (values, indices):
+        ttnn.deallocate(tensor)
+    lm_head.mesh_contract.mark_local_partial(
+        packed, replicated_reference=lm_head.weights.replicated_anchor, expected_shape=(1, 1, rows, PACKED_LANES_ROWS)
+    )
+    gathered_packed = ttnn.all_gather(
+        packed, dim=3, cluster_axis=embedding.TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    ttnn.deallocate(packed)
+    lm_head.mesh_contract.validate_tensor(gathered_packed, placement=embedding.TensorPlacement.REPLICATED)
+    token_constants = lm_head.weights.token_row
+    token_row = resolve(gathered_packed, token_constants.owner_tie_break, token_constants.lm_head_vocab_starts)
+    ttnn.deallocate(gathered_packed)
+    lm_head.mesh_contract.validate_tensor(token_row, placement=embedding.TensorPlacement.REPLICATED)
+    candidate_rows = _gather_candidate_rows(lm_head, row, rows, constants.readback_row if into is None else into)
+    return token_row, candidate_rows
 
 
 def sampling_candidates_chain(lm_head, logits, constants, *, into=None, candidates=None):

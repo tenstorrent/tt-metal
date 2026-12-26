@@ -58,11 +58,16 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
+#include "../../gr_read/kernels/gr_stamps.h"
 
 using namespace tt::tt_fabric::linear::experimental;
 
 constexpr uint32_t phase_runtime_args = 6;  // before the consumers' coordinates
 constexpr uint32_t PHASE_RT_ARGS = phase_runtime_args;  // the name the kernels ported from the PR use
+#ifndef GR_ROWS
+#define GR_ROWS 1
+#endif
+constexpr uint32_t packed_rows = GR_ROWS;  // valid rows per tile in the row-packed form
 
 // This RISC's connection along the line: BRISC forward (the ranks above), NCRISC backward (the ranks below).
 // The 1D fabric sender (WorkerToFabricEdmSender, PacketHeaderPool, fabric_multicast_noc_*) has no Device 2.0
@@ -143,6 +148,7 @@ template <
     uint32_t slot_bytes = 0,
     uint32_t land_addr = 0,
     uint32_t data1_addr = 0,
+    bool row_packed = false,
     typename OutArgs,
     typename LocalArgs>
 FORCE_INLINE void transport_phase(
@@ -180,6 +186,7 @@ FORCE_INLINE void transport_phase(
     constexpr bool trim = row_mode != 0 && rows < 32;
     constexpr uint32_t face_rows = 16;
     constexpr bool packed = trim && (row_mode == 3 || row_mode == 4);
+    static_assert(!(row_packed && trim), "a phase is row-packed by its producers or row-trimmed here, not both");
     constexpr uint32_t chunks = !trim ? 1 : (row_mode == 1 ? 1 : (rows <= face_rows ? 2 : 3));
     constexpr uint32_t packets = packed ? 1 : chunks;
     const uint32_t face_bytes = tile_bytes / 4;
@@ -227,6 +234,7 @@ FORCE_INLINE void transport_phase(
     if (delay_after_reset != 0) {
         riscv_wait(delay_after_reset);
     }
+    GRS_MARK();
     go.set(1);
     uint32_t scratch_addr;
     if constexpr (source == 0) {
@@ -236,6 +244,7 @@ FORCE_INLINE void transport_phase(
         scratch_ready.wait_min(carried_tiles);
         scratch_addr = scratch.get_write_ptr();
     }
+    GRS_MARK();
 #else
     uint32_t scratch_addr;
     if constexpr (source == 0) {
@@ -262,11 +271,33 @@ FORCE_INLINE void transport_phase(
     }
     go.wait(1);
     go.set(0);
+    GRS_MARK();
     if constexpr (source != 0) {
         scratch_ready.wait_min(carried_tiles);
     }
+    GRS_MARK();
 #endif
 
+    // row_packed: the producers wrote only the valid rows of their tiles, 2 x packed_rows x (tile_bytes / 64) bytes
+    // each, packed in carry order; they go out as one packet (more past GR_PACKET_BYTES) into row (rank * tile_step +
+    // first_tile) of the row-major gathered tensor
+#ifdef GR_PACKET_BYTES
+    constexpr uint32_t packet_bytes = GR_PACKET_BYTES;
+#else
+    constexpr uint32_t packet_bytes = 4096;
+#endif
+    // the partials are fp32: 128 bytes per tile row
+    constexpr uint32_t row_packed_bytes = carried_tiles * packed_rows * 128;
+    constexpr uint32_t row_packets = (row_packed_bytes + packet_bytes - 1) / packet_bytes;
+#ifdef GR_PACKED_L1
+    // packed into L1: the scratch holds one row per rank (the producers wrote this rank's), and this rank's row goes
+    // to the same slot of the peers' copies of this core
+    constexpr bool row_packed_l1 = row_packed;
+    [[maybe_unused]] const uint32_t packed_row = rank * carried_tiles * packed_rows * (tile_bytes / 32);
+#else
+    constexpr bool row_packed_l1 = false;
+    [[maybe_unused]] const uint32_t packed_row = 0;
+#endif
     if constexpr (packed) {
         if (line.has_peers) {
 #if defined(COMPILE_FOR_BRISC)
@@ -300,6 +331,24 @@ FORCE_INLINE void transport_phase(
                 1,
                 line.range);
         }
+    } else if constexpr (row_packed) {
+        if (line.has_peers) {
+            const uint64_t packed_dst = row_packed_l1
+                                            ? safe_get_noc_addr(my_x[0], my_y[0], scratch_addr + packed_row, 0)
+                                            : out.get_noc_addr(rank * tile_step + first_tile, 0, 0);
+            for (uint32_t sent = 0; sent < row_packed_bytes; sent += packet_bytes) {
+                noc.async_writes_flushed();
+                const uint32_t left = row_packed_bytes - sent;
+                fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                    &line.connection,
+                    line.header,
+                    scratch_addr + packed_row + sent,
+                    left < packet_bytes ? left : packet_bytes,
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{packed_dst + sent, data_noc_addr, 1, true},
+                    1,
+                    line.range);
+            }
+        }
     } else if (line.has_peers) {
         for (uint32_t i = 0; i < carried_tiles; ++i) {
             const uint32_t page = (first_tile + i * tile_step) * page_tile_stride + rank * page_rank_stride;
@@ -318,12 +367,18 @@ FORCE_INLINE void transport_phase(
             }
         }
     }
+    GRS_MARK();
     if constexpr (close_connection) {
         line.close();
     }
 #if defined(COMPILE_FOR_BRISC)
     // `data` is a GlobalSemaphore word (see above).
-    noc_semaphore_wait_min(data, (line_devices - 1) * (packed ? 1 : carried_tiles * packets));  // FACT 3: every packet
+    // FACT 3: every packet of every peer
+    noc_semaphore_wait_min(
+        data,
+        (line_devices - 1) * (row_packed ? row_packets
+                              : packed   ? 1
+                                         : carried_tiles * packets));
     noc_semaphore_set(data, 0);
     if constexpr (packed) {  // unpack every source slot into the destination pages, then release the consumers
         for (uint32_t r = 0; r < line_devices; ++r) {
@@ -344,15 +399,21 @@ FORCE_INLINE void transport_phase(
         }
         noc.async_write_barrier();
     }
-    for (uint32_t c = 0; c < consumers; ++c) {  // the gathered pages are complete: release this program's consumers
-        Semaphore<> ready(consumer_semaphore_id);
-        ready.up(
-            noc,
-            get_arg_val<uint32_t>(first_arg + phase_runtime_args + 2 * c),
-            get_arg_val<uint32_t>(first_arg + phase_runtime_args + 1 + 2 * c),
-            1);
+    GRS_MARK();
+    auto release_consumers = [&]() {  // the gathered pages are complete: release this program's consumers
+        for (uint32_t c = 0; c < consumers; ++c) {
+            Semaphore<> ready(consumer_semaphore_id);
+            ready.up(
+                noc,
+                get_arg_val<uint32_t>(first_arg + phase_runtime_args + 2 * c),
+                get_arg_val<uint32_t>(first_arg + phase_runtime_args + 1 + 2 * c),
+                1);
+        }
+        noc.async_atomic_barrier();
+    };
+    if constexpr (!row_packed) {
+        release_consumers();
     }
-    noc.async_atomic_barrier();
     if constexpr (source == 0) {
         scratch.pop_front(carried_tiles);
     } else {
@@ -363,7 +424,21 @@ FORCE_INLINE void transport_phase(
     if constexpr (no_barrier) {
         *call_counter = *call_counter + 1;  // after NCRISC's read (its done.set(1) follows it): the next call's parity
     }
+    if constexpr (row_packed) {
+        release_consumers();  // after `done`: NCRISC's own-row write has landed
+    }
 #else
+    if constexpr (row_packed && !row_packed_l1) {
+        // the device's own row, after this RISC's packets: one write from the packed scratch, complete before
+        // `done` lets BRISC release the consumers
+        noc.async_write(
+            CoreLocalMem<uint32_t>(scratch_addr),
+            out,
+            carried_tiles * packed_rows * (tile_bytes / 32),
+            {},
+            {.page_id = rank * tile_step + first_tile});
+        noc.async_write_barrier();
+    }
     if constexpr (source != 0) {
         done.set(1);
     }

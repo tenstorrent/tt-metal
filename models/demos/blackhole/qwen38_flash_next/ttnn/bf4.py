@@ -3,6 +3,14 @@
 
 """BF4_B conversion, cache qualification, and upload for routed experts.
 
+Two placements exist (``BF4CacheIdentity.placement``).  ``expert-parallel``: 512/TP
+whole experts per device in ``moe_compute``'s ring-packed layout.  ``expert-split``:
+every expert on every device, device ``d`` holding gate/up columns
+``[160d, 160d + 160)`` and the matching 160 down rows, bank-blocked: each (expert,
+gate/up column, K quarter) is one contiguous 20-tile run and each (expert, down
+column) one 5-tile run in one DRAM bank (``split_local_shape``), read whole by the
+fused MoE half's routed phase; it depends on the DRAM bank count, not the ring order.
+
 The fused ``moe_compute`` kernel consumes a ring-specific packed layout, not a
 plain BF4 quantization of checkpoint matrices.  Cache identity therefore binds
 the checkpoint, the converter's sources (this module, the ``moe_compute`` layout
@@ -117,6 +125,84 @@ CONVERTER_SOURCES = (
     REPO_ROOT / "tt_metal/impl/data_format/blockfloat_common.cpp",
 )
 ADMISSION_EXPERT = 511  # the last routed expert: the last mesh shard, the last block of every ring bank
+PLACEMENT_EXPERT_PARALLEL = "expert-parallel"
+PLACEMENT_EXPERT_SPLIT = "expert-split"
+PLACEMENTS = (PLACEMENT_EXPERT_PARALLEL, PLACEMENT_EXPERT_SPLIT)
+SPLIT_PACKER = "ttnn.from_torch"
+# 2 = bank-blocked: every (expert, gate/up column, K quarter) is one contiguous 20-tile run in one DRAM bank, and every
+# (expert, down column) one contiguous 5-tile run (split_routed's gathered routed phase reads whole runs; 1 was the
+# interleaved [1, 512, 2560, 320] / [1, 512, 160, 2560] layout of sparse_matmul's indexed mode).
+SPLIT_LAYOUT_VERSION = 2
+SPLIT_DEVICES = 4
+SPLIT_LOCAL_INTERMEDIATE = 640 // SPLIT_DEVICES  # 160 gate, up and down rows per device and expert
+SPLIT_GU_COLUMNS = 2 * SPLIT_LOCAL_INTERMEDIATE // 32  # 10 tile columns per device: gate 0-4, up 5-9
+SPLIT_GU_K_TILES = 2560 // 32
+SPLIT_RUN_TILES = 20  # a gate/up run: one K quarter of one column
+SPLIT_GU_PIECES = SPLIT_GU_COLUMNS * (SPLIT_GU_K_TILES // SPLIT_RUN_TILES)  # 40 runs per expert and device
+SPLIT_D_K_TILES = SPLIT_LOCAL_INTERMEDIATE // 32  # 5: a down run, one output column's K tiles
+SPLIT_D_COLUMNS = 2560 // 32  # 80
+SPLIT_SHARD_DIMS = {"w0_w1": 3, "w2": 3}
+# The split layout's bytes depend on the host BFP4 packers only, not on the moe_compute layout packer.
+SPLIT_CONVERTER_SOURCES = tuple(
+    path for path in CONVERTER_SOURCES if path != Path(moe_compute_utils.__file__).resolve()
+)
+
+
+def split_runs_per_bank(banks: int) -> dict[str, int]:
+    """Bank rows per expert: gate/up piece q = 4c + p sits in bank q % banks, row q // banks; down column m in bank
+    m % banks, row m // banks."""
+
+    if banks not in BLACKHOLE_RING_SIZES:
+        raise ValueError(f"split layout needs a Blackhole DRAM bank count {BLACKHOLE_RING_SIZES}, got {banks}")
+    return {"w0_w1": -(-SPLIT_GU_PIECES // banks), "w2": -(-SPLIT_D_COLUMNS // banks)}
+
+
+def split_local_shape(name: str, banks: int) -> tuple[int, ...]:
+    """One device's split tensor: rows (expert, bank row, 32), columns (bank, run tile, 32), DRAM width-sharded so
+    bank b holds columns [b * run width, (b + 1) * run width)."""
+
+    run = SPLIT_RUN_TILES if name == "w0_w1" else SPLIT_D_K_TILES
+    return (1, 1, 512 * split_runs_per_bank(banks)[name] * 32, banks * run * 32)
+
+
+def split_slot_shape(name: str, banks: int) -> tuple[int, ...]:
+    shape = list(split_local_shape(name, banks))
+    shape[SPLIT_SHARD_DIMS[name]] *= SPLIT_DEVICES
+    return tuple(shape)
+
+
+def split_bank_memory_config(name: str, banks: int):
+    """The DRAM width-sharded config of one device's split tensor (one bank shard per DRAM bank)."""
+
+    _, _, rows, cols = split_local_shape(name, banks)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
+    shard = ttnn.ShardSpec(grid, (rows, cols // banks), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard)
+
+
+def bank_block_gate_up(gate_up: torch.Tensor, banks: int) -> torch.Tensor:
+    """``[E, 2560, 320]`` (one device's [gate | up] columns) -> ``[E * rows * 32, banks * 20 * 32]``."""
+
+    experts = gate_up.shape[0]
+    rows = split_runs_per_bank(banks)["w0_w1"]
+    tiles = gate_up.reshape(experts, SPLIT_GU_K_TILES, 32, SPLIT_GU_COLUMNS, 32).permute(0, 1, 3, 2, 4)
+    out = torch.zeros(banks, experts, rows, SPLIT_RUN_TILES, 32, 32, dtype=gate_up.dtype)
+    for q in range(SPLIT_GU_PIECES):
+        c, p = divmod(q, SPLIT_GU_K_TILES // SPLIT_RUN_TILES)
+        out[q % banks, :, q // banks] = tiles[:, SPLIT_RUN_TILES * p : SPLIT_RUN_TILES * (p + 1), c]
+    return out.permute(1, 2, 4, 0, 3, 5).reshape(experts * rows * 32, banks * SPLIT_RUN_TILES * 32)
+
+
+def bank_block_down(down: torch.Tensor, banks: int) -> torch.Tensor:
+    """``[E, 160, 2560]`` (one device's down rows) -> ``[E * rows * 32, banks * 5 * 32]``."""
+
+    experts = down.shape[0]
+    rows = split_runs_per_bank(banks)["w2"]
+    tiles = down.reshape(experts, SPLIT_D_K_TILES, 32, SPLIT_D_COLUMNS, 32).permute(0, 1, 3, 2, 4)
+    out = torch.zeros(banks, experts, rows, SPLIT_D_K_TILES, 32, 32, dtype=down.dtype)
+    for m in range(SPLIT_D_COLUMNS):
+        out[m % banks, :, m // banks] = tiles[:, :, m]
+    return out.permute(1, 2, 4, 0, 3, 5).reshape(experts * rows * 32, banks * SPLIT_D_K_TILES * 32)
 
 
 def validate_bf4_layer_request(namespace: str, layer_index: int) -> None:
@@ -131,11 +217,13 @@ def validate_bf4_layer_request(namespace: str, layer_index: int) -> None:
         raise ValueError(f"{namespace} layer index must be in [0,{layer_count}), got {layer_index}")
 
 
-def bf4_converter_source_identity() -> tuple[tuple[str, str], ...]:
-    """``(repository-relative path, sha256)`` of every converter source, in path order."""
+def bf4_converter_source_identity(placement: str = PLACEMENT_EXPERT_PARALLEL) -> tuple[tuple[str, str], ...]:
+    """``(repository-relative path, sha256)`` of every converter source of ``placement``, in path order."""
 
+    if placement not in PLACEMENTS:
+        raise ValueError(f"unknown BF4 placement {placement!r}")
     identity = []
-    for path in CONVERTER_SOURCES:
+    for path in SPLIT_CONVERTER_SOURCES if placement == PLACEMENT_EXPERT_SPLIT else CONVERTER_SOURCES:
         try:
             relative = path.relative_to(REPO_ROOT).as_posix()
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -633,6 +721,35 @@ class BF4CacheIdentity:
     packer: str = PACKER
     format_version: int = FORMAT_VERSION
     layout_version: int = LAYOUT_VERSION
+    placement: str = PLACEMENT_EXPERT_PARALLEL
+
+    @classmethod
+    def expert_split(cls, *, banks: int, **fields) -> "BF4CacheIdentity":
+        """The ``expert-split`` identity: every expert on every device, bank-blocked over the device's ``banks`` DRAM
+        banks (``ring_size`` holds the bank count; no ring order)."""
+
+        return cls(
+            **fields,
+            ring_size=banks,
+            dram_bank_ring_order=(),
+            experts_per_device=512,
+            packer=SPLIT_PACKER,
+            layout_version=SPLIT_LAYOUT_VERSION,
+            placement=PLACEMENT_EXPERT_SPLIT,
+        )
+
+    @property
+    def split(self) -> bool:
+        return self.placement == PLACEMENT_EXPERT_SPLIT
+
+    def document(self) -> dict[str, Any]:
+        """The identity as the manifest stores and the key hashes it; the expert-parallel form omits ``placement``,
+        so its slots keep their keys."""
+
+        document = asdict(self)
+        if not self.split:
+            del document["placement"]
+        return document
 
     def __post_init__(self) -> None:
         string_fields = (
@@ -642,6 +759,7 @@ class BF4CacheIdentity:
             "checkpoint_hash_manifest_sha256",
             "dtype",
             "packer",
+            "placement",
         )
         if any(type(getattr(self, name)) is not str for name in string_fields):
             raise ValueError("BF4 cache identity string fields must be exact strings")
@@ -700,28 +818,39 @@ class BF4CacheIdentity:
             or any(device_id < 0 for device_id in self.physical_ids)
         ):
             raise ValueError(f"BF4 cache requires {TP_SIZE} distinct physical IDs, got {self.physical_ids}")
-        if self.ring_size not in BLACKHOLE_RING_SIZES:
-            raise ValueError(f"Blackhole ring size must be one of {BLACKHOLE_RING_SIZES}, got {self.ring_size}")
-        if sorted(self.dram_bank_ring_order) != list(range(self.ring_size)):
-            raise ValueError("BF4 cache identity must list every live DRAM bank once in ring order")
+        if self.placement not in PLACEMENTS:
+            raise ValueError(f"BF4 cache placement must be one of {PLACEMENTS}, got {self.placement!r}")
+        if self.split:
+            if TP_SIZE != SPLIT_DEVICES:
+                raise ValueError(f"the expert-split BF4 layout is cut for {SPLIT_DEVICES} devices, got {TP_SIZE}")
+            if self.ring_size not in BLACKHOLE_RING_SIZES or self.dram_bank_ring_order != ():
+                raise ValueError(
+                    f"the expert-split BF4 layout takes the DRAM bank count {BLACKHOLE_RING_SIZES} as ring size and "
+                    "no ring order"
+                )
+        else:
+            if self.ring_size not in BLACKHOLE_RING_SIZES:
+                raise ValueError(f"Blackhole ring size must be one of {BLACKHOLE_RING_SIZES}, got {self.ring_size}")
+            if sorted(self.dram_bank_ring_order) != list(range(self.ring_size)):
+                raise ValueError("BF4 cache identity must list every live DRAM bank once in ring order")
         if (self.hidden_size, self.intermediate_size, self.routed_experts, self.experts_per_device) != (
             2560,
             640,
             ROUTED_EXPERTS,
-            EXPERTS_PER_DEVICE,
+            ROUTED_EXPERTS if self.split else EXPERTS_PER_DEVICE,
         ):
             raise ValueError("BF4 cache identity does not match the pinned Qwen3.8-Flash-Next routed shape")
         if (self.dtype, self.packer, self.format_version, self.layout_version) != (
             DTYPE,
-            PACKER,
+            SPLIT_PACKER if self.split else PACKER,
             FORMAT_VERSION,
-            LAYOUT_VERSION,
+            SPLIT_LAYOUT_VERSION if self.split else LAYOUT_VERSION,
         ):
             raise ValueError("BF4 cache encoding identity differs from the released packer contract")
 
     @property
     def key(self) -> str:
-        encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
+        encoded = json.dumps(self.document(), sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(encoded).hexdigest()
 
 
@@ -779,10 +908,29 @@ def canonical_packed_shapes(*, ring_size: int) -> dict[str, tuple[int, ...]]:
     return {name: (ring_size, 1, ROUTED_EXPERTS, *dims[name], 4 * ttnn.TILE_SIZE) for name in ("w0_w1", "w2")}
 
 
-def packed_bf4_bytes_per_device(*, ring_size: int, experts_per_device: int = EXPERTS_PER_DEVICE) -> tuple[int, int]:
-    """Exact packed W0/W1 and W2 BF4 payload bytes for one device (``experts_per_device`` experts of the canonical
-    slot shape; a BF4 tile is 576 bytes): the pre-allocation memory gate before any checkpoint tensor is read."""
+def canonical_slot_shapes(*, placement: str, ring_size: int) -> dict[str, tuple[int, ...]]:
+    """The global shapes one four-device cache slot serializes, by placement."""
 
+    if placement == PLACEMENT_EXPERT_SPLIT:
+        return {name: split_slot_shape(name, ring_size) for name in ("w0_w1", "w2")}
+    if placement != PLACEMENT_EXPERT_PARALLEL:
+        raise ValueError(f"unknown BF4 placement {placement!r}")
+    return canonical_packed_shapes(ring_size=ring_size)
+
+
+def packed_bf4_bytes_per_device(
+    *, ring_size: int, experts_per_device: int | None = None, placement: str = PLACEMENT_EXPERT_PARALLEL
+) -> tuple[int, int]:
+    """Exact packed W0/W1 and W2 BF4 payload bytes for one device (``experts_per_device`` experts of the canonical
+    slot shape, by default all a device holds; a BF4 tile is 576 bytes): the pre-allocation memory gate before any
+    checkpoint tensor is read.  The split placement holds a quarter of every expert on every device."""
+
+    if placement == PLACEMENT_EXPERT_SPLIT:
+        experts = 512 if experts_per_device is None else experts_per_device
+        return tuple(
+            _packed_payload_bytes(split_local_shape(name, ring_size)) // 512 * experts for name in ("w0_w1", "w2")
+        )
+    experts_per_device = EXPERTS_PER_DEVICE if experts_per_device is None else experts_per_device
     shapes = canonical_packed_shapes(ring_size=ring_size)
     w0_w1, w2 = (
         _packed_payload_bytes((*shapes[name][:2], experts_per_device, *shapes[name][3:])) for name in ("w0_w1", "w2")
@@ -795,7 +943,7 @@ def _packed_payload_bytes(logical_shape: tuple[int, ...]) -> int:
 
     if (
         type(logical_shape) is not tuple
-        or len(logical_shape) != 6
+        or len(logical_shape) not in (4, 6)
         or any(type(item) is not int or item <= 0 for item in logical_shape)
     ):
         raise RuntimeError(f"BF4 artifact logical shape is invalid: {logical_shape!r}")
@@ -886,6 +1034,70 @@ def _prepare_routed_layer_host_tensors(
     return torch_w01, torch_w2
 
 
+def split_gate_up_columns(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """``[..., 2560, 4 x 320]``: per device ``d`` the block ``[gate[..., 160d:160d+160] | up[..., 160d:160d+160]]``
+    of ``[..., 2560, 640]`` gate and up (a width shard over four devices hands each device its block)."""
+
+    if gate.shape != up.shape or gate.shape[-1] != 640:
+        raise ValueError(f"gate and up must be [..., 640] alike, got {tuple(gate.shape)} {tuple(up.shape)}")
+    lead = gate.shape[:-1]
+    blocks = torch.stack(
+        (
+            gate.reshape(*lead, SPLIT_DEVICES, SPLIT_LOCAL_INTERMEDIATE),
+            up.reshape(*lead, SPLIT_DEVICES, SPLIT_LOCAL_INTERMEDIATE),
+        ),
+        dim=-2,
+    )
+    return blocks.reshape(*lead, SPLIT_DEVICES * 2 * SPLIT_LOCAL_INTERMEDIATE)
+
+
+def split_device_blocks(gate_up: torch.Tensor, down: torch.Tensor, device: int, banks: int):
+    """One device's bank-blocked ``(w0_w1, w2)`` of experts in checkpoint orientation: ``gate_up`` ``[E, 2560, 1280]``
+    (gate 0-639 | up 640-1279), ``down`` ``[E, 640, 2560]``."""
+
+    lo, hi = device * SPLIT_LOCAL_INTERMEDIATE, (device + 1) * SPLIT_LOCAL_INTERMEDIATE
+    local = torch.cat((gate_up[..., lo:hi], gate_up[..., 640 + lo : 640 + hi]), dim=-1)
+    return bank_block_gate_up(local, banks), bank_block_down(down[:, lo:hi, :], banks)
+
+
+def _prepare_split_layer_host_tensors(weights: Qwen38MoEWeights, banks: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """One layer's split slot tensors (``split_slot_shape``: the four devices' bank-blocked blocks side by side on
+    dim 3), filled one 128-expert checkpoint shard at a time."""
+
+    torch_w01 = torch.empty(split_slot_shape("w0_w1", banks), dtype=torch.bfloat16)
+    torch_w2 = torch.empty(split_slot_shape("w2", banks), dtype=torch.bfloat16)
+    rows = split_runs_per_bank(banks)
+    gu_width, d_width = split_local_shape("w0_w1", banks)[3], split_local_shape("w2", banks)[3]
+    for index, (start, end) in enumerate(weights.expert_ranges):
+        shard = weights.routed_device_shard(index)
+        if tuple(shard.expert_range) != (start, end):
+            raise RuntimeError(
+                f"checkpoint routed shard {index} owns {tuple(shard.expert_range)}, expected {(start, end)}"
+            )
+        for device in range(SPLIT_DEVICES):
+            w01, w2 = split_device_blocks(shard.gate_up[0], shard.down[0], device, banks)
+            torch_w01[
+                0, 0, start * rows["w0_w1"] * 32 : end * rows["w0_w1"] * 32, device * gu_width : (device + 1) * gu_width
+            ].copy_(w01)
+            torch_w2[
+                0, 0, start * rows["w2"] * 32 : end * rows["w2"] * 32, device * d_width : (device + 1) * d_width
+            ].copy_(w2)
+        del shard
+    return torch_w01, torch_w2
+
+
+def _split_expert_byte_ranges(
+    name: str, expert: int, banks: int, devices: int = SPLIT_DEVICES
+) -> tuple[tuple[int, int], ...]:
+    """``(offset, size)`` of one expert's tiles in a split tensorbin payload, one run per device: the payload is the
+    mesh shards in coordinate order, each a row-major tiled ``split_local_shape(name, banks)`` tensor whose leading
+    rows are the expert's bank rows (all banks side by side)."""
+
+    _, _, rows, cols = split_local_shape(name, banks)
+    run = (rows // 512 // ttnn.TILE_SIZE) * (cols // ttnn.TILE_SIZE) * BF4_TILE_BYTES
+    return tuple((device * 512 * run + expert * run, run) for device in range(devices))
+
+
 def _expert_byte_ranges(
     logical_shape: tuple[int, ...],
     expert: int,
@@ -917,8 +1129,10 @@ def _fresh_expert_bf4_bytes(
     expert: int,
     ring_size: int,
     scratch: Path,
+    split: bool = False,
 ) -> dict[str, bytes]:
-    """Pack one routed expert exactly as the layer conversion does (``E = 1``): the packed tile bytes per tensor."""
+    """Pack one routed expert exactly as the layer conversion does (``E = 1``): the packed tile bytes per tensor
+    (split: each device's block packed alone, in device order)."""
 
     if namespace == "backbone":
         weights = Qwen38MoEWeights(checkpoint, placement, layer_index=layer_index)
@@ -927,28 +1141,46 @@ def _fresh_expert_bf4_bytes(
     routed = weights.expert(expert)
     gate_up = routed.gate_up.transpose(0, 1)[None, None].contiguous()
     down = routed.down.transpose(0, 1)[None, None].contiguous()
-    w01_map, w2_map = ring_shard_maps(2560, 640, ring_size)
     gate, up = torch.split(gate_up, 640, dim=-1)
-    prepared = {
-        "w0_w1": prepare_w0_w1_tensor_for_moe_compute(gate, up, 1, 1, 2560, 640, w01_map),
-        "w2": prepare_w2_tensor_for_moe_compute(down, 1, 1, 640, 2560, w2_map, w01_map),
-    }
+    if split:
+        # gate_up [1, 1, 2560, 1280], down [1, 1, 640, 2560]; ring_size is the bank count
+        blocks = [split_device_blocks(gate_up[0], down[0], d, ring_size) for d in range(SPLIT_DEVICES)]
+        prepared = {"w0_w1": [b[0][None, None] for b in blocks], "w2": [b[1][None, None] for b in blocks]}
+    else:
+        w01_map, w2_map = ring_shard_maps(2560, 640, ring_size)
+        prepared = {
+            "w0_w1": [prepare_w0_w1_tensor_for_moe_compute(gate, up, 1, 1, 2560, 640, w01_map)],
+            "w2": [prepare_w2_tensor_for_moe_compute(down, 1, 1, 640, 2560, w2_map, w01_map)],
+        }
     packed = {}
-    for name, host_tensor in prepared.items():
-        path = scratch / f"{name}.tensorbin"
-        ttnn.dump_tensor(path, ttnn.from_torch(host_tensor, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT))
-        raw = path.read_bytes()
-        header_size = int.from_bytes(raw[:TENSORBIN_HEADER_PREFIX_BYTES], byteorder="little", signed=False)
-        packed[name] = raw[TENSORBIN_HEADER_PREFIX_BYTES + header_size :]
+    for name, host_tensors in prepared.items():
+        parts = []
+        for index, host_tensor in enumerate(host_tensors):
+            path = scratch / f"{name}-{index}.tensorbin"
+            ttnn.dump_tensor(
+                path, ttnn.from_torch(host_tensor.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+            )
+            raw = path.read_bytes()
+            header_size = int.from_bytes(raw[:TENSORBIN_HEADER_PREFIX_BYTES], byteorder="little", signed=False)
+            parts.append(raw[TENSORBIN_HEADER_PREFIX_BYTES + header_size :])
+        packed[name] = b"".join(parts)
     return packed
 
 
-def packed_bf4_model_bytes_per_device(*, ring_size: int, moe_layers: int = 49) -> int:
+def packed_bf4_model_bytes_per_device(
+    *, ring_size: int, moe_layers: int = 49, placement: str = PLACEMENT_EXPERT_PARALLEL
+) -> int:
     """Packed routed bytes for 48 backbone layers plus the one MTP layer."""
 
     if moe_layers != 49:
         raise ValueError(f"the exact target contains 49 MoE layers, got {moe_layers}")
-    return sum(packed_bf4_bytes_per_device(ring_size=ring_size)) * moe_layers
+    return sum(packed_bf4_bytes_per_device(ring_size=ring_size, placement=placement)) * moe_layers
+
+
+@dataclass(frozen=True)
+class _SplitMemoryConfigs:
+    w0_w1: Any
+    w2: Any
 
 
 class Qwen38BF4Cache:
@@ -970,8 +1202,67 @@ class Qwen38BF4Cache:
             tuple[str, int],
             tuple[BF4LayerRecord, tuple[tuple[int, int, int, int, int], ...]],
         ] = {}
-        if not self.manifest_path.exists():
+        if not self.manifest_path.exists() and not identity.split:
             self._adopt_legacy_slot(Path(root).resolve())
+
+    @property
+    def expected_expert_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Each device's expert range: its own experts, or (split) a quarter of all 512."""
+
+        devices = len(self.identity.physical_ids)
+        if self.identity.split:
+            return ((0, self.identity.routed_experts),) * devices
+        width = self.identity.experts_per_device
+        return tuple((device * width, (device + 1) * width) for device in range(devices))
+
+    def slot_shapes(self) -> dict[str, tuple[int, ...]]:
+        return canonical_slot_shapes(placement=self.identity.placement, ring_size=self.identity.ring_size)
+
+    def weight_memory_configs(self, mesh_device):
+        """The memory configs a loaded layer must carry: ``moe_compute``'s ring shards, or (split) one bank shard per
+        DRAM bank."""
+
+        if self.identity.split:
+            banks = self.identity.ring_size
+            return _SplitMemoryConfigs(split_bank_memory_config("w0_w1", banks), split_bank_memory_config("w2", banks))
+        return ttnn.experimental.get_weight_mem_configs(
+            mesh_device,
+            num_layers=1,
+            experts_per_device=EXPERTS_PER_DEVICE,
+            hidden_size=2560,
+            intermediate_size=640,
+            has_bias=False,
+        )
+
+    def _validate_placement(self, tt_w01: Any, tt_w2: Any) -> None:
+        if self.identity.split:
+            for name, tensor in (("w0_w1", tt_w01), ("w2", tt_w2)):
+                self.mesh_contract.validate_tensor(
+                    tensor, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=SPLIT_SHARD_DIMS[name]
+                )
+        else:
+            self.mesh_contract.validate_tensor(tt_w01, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
+            self.mesh_contract.validate_tensor(tt_w2, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
+        if tt_w01.dtype != ttnn.bfloat4_b or tt_w2.dtype != ttnn.bfloat4_b:
+            raise RuntimeError("routed expert cache did not load as BFLOAT4_B")
+
+    def _require_live_ring(self, mesh_device) -> None:
+        """The expert-parallel layout is ring specific: the live ring must be the identity's; the split layout is bank
+        specific: the live DRAM bank count must be the identity's."""
+
+        if self.identity.split:
+            banks = int(mesh_device.dram_grid_size().x)
+            if banks != self.identity.ring_size:
+                raise RuntimeError(
+                    f"live DRAM bank count {banks} differs from the split cache's {self.identity.ring_size}"
+                )
+            return
+        live_ring_order = qualify_live_bf4_ring(mesh_device)
+        if len(live_ring_order) != self.identity.ring_size or live_ring_order != self.identity.dram_bank_ring_order:
+            raise RuntimeError(
+                "live Blackhole DRAM ring does not match the BF4 cache identity: "
+                f"live={live_ring_order} cache={self.identity.dram_bank_ring_order}"
+            )
 
     def _adopt_legacy_slot(self, cache_root: Path) -> None:
         """Move a sibling slot that holds this identity's bytes under this identity's key.
@@ -984,7 +1275,7 @@ class Qwen38BF4Cache:
         checks the bytes at every start, so a slot converted by different code is still refused.
         """
 
-        expected = _json_normalized(asdict(self.identity))
+        expected = _json_normalized(self.identity.document())
         del expected["dram_bank_ring_order"], expected["format_version"]
         this_module = CONVERTER_SOURCES[0].relative_to(REPO_ROOT).as_posix()
         packers = [source for source in expected.pop("converter_sources") if source[0] != this_module]
@@ -1035,7 +1326,7 @@ class Qwen38BF4Cache:
             if self.manifest_path.exists() or not manifest_path.exists():
                 return
             document["format_version"] = FORMAT_VERSION
-            document["identity"] = _json_normalized(asdict(self.identity))
+            document["identity"] = _json_normalized(self.identity.document())
             document["identity_key"] = self.identity.key
             document["updated_utc"] = _utc_now()
             _atomic_json(manifest_path, document)
@@ -1066,13 +1357,7 @@ class Qwen38BF4Cache:
                 f"BF4 layer record identity {(record.namespace, record.layer_index)} differs from "
                 f"requested {(namespace, layer_index)}"
             )
-        expected_ranges = tuple(
-            (
-                device_index * self.identity.experts_per_device,
-                (device_index + 1) * self.identity.experts_per_device,
-            )
-            for device_index in range(len(self.identity.physical_ids))
-        )
+        expected_ranges = self.expected_expert_ranges
         if (
             any(type(value) is not int for pair in record.expert_ranges for value in pair)
             or record.expert_ranges != expected_ranges
@@ -1085,13 +1370,14 @@ class Qwen38BF4Cache:
                 f"BF4 layer ring size {record.ring_size!r} differs from cache identity {self.identity.ring_size}"
             )
 
-        canonical_shapes = canonical_packed_shapes(ring_size=self.identity.ring_size)
+        canonical_shapes = self.slot_shapes()
         packed_per_device = dict(
             zip(
                 ("w0_w1", "w2"),
                 packed_bf4_bytes_per_device(
                     ring_size=self.identity.ring_size,
                     experts_per_device=self.identity.experts_per_device,
+                    placement=self.identity.placement,
                 ),
             )
         )
@@ -1140,10 +1426,13 @@ class Qwen38BF4Cache:
         """A mesh tensor's shape is the coordinate-local shard: the slot's experts (dim 2) split over the mesh
         columns, EXPERTS_PER_DEVICE per device; the rest of the canonical slot shape is per device already."""
 
-        canonical_shapes = canonical_packed_shapes(ring_size=self.identity.ring_size)
+        canonical_shapes = self.slot_shapes()
         for name, tensor in (("w0_w1", tt_w01), ("w2", tt_w2)):
             slot_shape = canonical_shapes[name]
-            expected = (*slot_shape[:2], self.identity.experts_per_device, *slot_shape[3:])
+            if self.identity.split:
+                expected = split_local_shape(name, self.identity.ring_size)
+            else:
+                expected = (*slot_shape[:2], self.identity.experts_per_device, *slot_shape[3:])
             loaded_shape = _native_integer_shape(tensor.shape, label=f"{label} {name} loaded")
             if loaded_shape != expected:
                 raise RuntimeError(
@@ -1170,7 +1459,7 @@ class Qwen38BF4Cache:
             raise RuntimeError("BF4 cache manifest top-level schema is invalid")
         if type(document.get("format_version")) is not int or document["format_version"] != FORMAT_VERSION:
             raise RuntimeError("BF4 cache manifest format is invalid")
-        expected_identity = _json_normalized(asdict(self.identity))
+        expected_identity = _json_normalized(self.identity.document())
         if not _same_exact_typed_tree(document.get("identity"), expected_identity):
             raise RuntimeError("BF4 cache manifest identity does not match this run")
         if type(document.get("identity_key")) is not str or document["identity_key"] != self.identity.key:
@@ -1193,7 +1482,7 @@ class Qwen38BF4Cache:
             document = {
                 "format_version": FORMAT_VERSION,
                 "identity_key": self.identity.key,
-                "identity": _json_normalized(asdict(self.identity)),
+                "identity": _json_normalized(self.identity.document()),
                 "created_utc": _utc_now(),
                 "created_host": socket.gethostname(),
                 "layers": {},
@@ -1300,10 +1589,7 @@ class Qwen38BF4Cache:
                 self._validate_mesh_shapes(tt_w01, tt_w2, label="BF4 cache")
                 if tt_w01.memory_config() != memory_configs.w0_w1 or tt_w2.memory_config() != memory_configs.w2:
                     raise RuntimeError("BF4 cache memory configuration differs from the live Blackhole ring")
-                self.mesh_contract.validate_tensor(tt_w01, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-                self.mesh_contract.validate_tensor(tt_w2, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-                if tt_w01.dtype != ttnn.bfloat4_b or tt_w2.dtype != ttnn.bfloat4_b:
-                    raise RuntimeError("routed expert cache did not load as BFLOAT4_B")
+                self._validate_placement(tt_w01, tt_w2)
         except BaseException as error:
             _raise_if_cleanup_failed(
                 (tt_w01, tt_w2),
@@ -1354,21 +1640,17 @@ class Qwen38BF4Cache:
         self.mesh_contract.validate_mesh(mesh_device)
         if tuple(mesh_device.shape) != self.identity.mesh_shape:
             raise RuntimeError("mesh shape changed after BF4 cache construction")
-        live_ring_order = qualify_live_bf4_ring(mesh_device)
-        if len(live_ring_order) != self.identity.ring_size:
-            raise RuntimeError(
-                f"live ring has {len(live_ring_order)} banks, cache identity requires {self.identity.ring_size}"
-            )
-        if live_ring_order != self.identity.dram_bank_ring_order:
-            raise RuntimeError(
-                "live DRAM bank ring order differs from the cache identity: "
-                f"live={live_ring_order} cache={self.identity.dram_bank_ring_order}"
-            )
+        self._require_live_ring(mesh_device)
         existing = self.verify_layer(namespace, layer_index)
         w01_base = self._base(namespace, layer_index, "w0_w1")
         w2_base = self._base(namespace, layer_index, "w2")
         w01_path, w2_path = _tensorbin_path(w01_base), _tensorbin_path(w2_base)
-        expected_ranges = tuple(tuple(pair) for pair in placement.expert_ranges)
+        checkpoint_ranges = tuple(tuple(pair) for pair in placement.expert_ranges)
+        expected_ranges = self.expected_expert_ranges
+        if not self.identity.split and checkpoint_ranges != expected_ranges:
+            raise RuntimeError(
+                f"checkpoint expert placement {checkpoint_ranges} differs from the cache's {expected_ranges}"
+            )
         if existing is None and (w01_path.exists() or w2_path.exists()):
             raise RuntimeError(
                 "refusing to adopt unmanifested BF4 artifact(s); classify and remove only the task-owned "
@@ -1380,27 +1662,30 @@ class Qwen38BF4Cache:
             if existing.ring_size != self.identity.ring_size:
                 raise RuntimeError("cached MoE ring size differs from the live cache identity")
 
-        mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 2))
-        memory_configs = ttnn.experimental.get_weight_mem_configs(
-            mesh_device,
-            num_layers=1,
-            experts_per_device=EXPERTS_PER_DEVICE,
-            hidden_size=2560,
-            intermediate_size=640,
-            has_bias=False,
-        )
+        if self.identity.split:
+            mappers = {
+                name: ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, dim))
+                for name, dim in SPLIT_SHARD_DIMS.items()
+            }
+        else:
+            mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 2))
+            mappers = {"w0_w1": mapper, "w2": mapper}
+        memory_configs = self.weight_memory_configs(mesh_device)
 
         if existing is None:
             if namespace == "backbone":
                 weights = Qwen38MoEWeights(checkpoint, placement, layer_index=layer_index)
             else:
                 weights = Qwen38MoEWeights(checkpoint, placement, mtp_layer_index=layer_index)
-            if tuple(weights.expert_ranges) != expected_ranges:
+            if tuple(weights.expert_ranges) != checkpoint_ranges:
                 raise RuntimeError("MoE expert ownership changed during conversion")
-            torch_w01, torch_w2 = _prepare_routed_layer_host_tensors(
-                weights,
-                ring_size=self.identity.ring_size,
-            )
+            if self.identity.split:
+                torch_w01, torch_w2 = _prepare_split_layer_host_tensors(weights, self.identity.ring_size)
+            else:
+                torch_w01, torch_w2 = _prepare_routed_layer_host_tensors(
+                    weights,
+                    ring_size=self.identity.ring_size,
+                )
             w01_base.parent.mkdir(parents=True, exist_ok=True)
             tt_w01 = None
             tt_w2 = None
@@ -1415,7 +1700,7 @@ class Qwen38BF4Cache:
                         layout=ttnn.TILE_LAYOUT,
                         device=mesh_device,
                         memory_config=memory_configs.w0_w1,
-                        mesh_mapper=mapper,
+                        mesh_mapper=mappers["w0_w1"],
                         cache_file_name=temporary_w01_base,
                     )
                     del torch_w01
@@ -1425,7 +1710,7 @@ class Qwen38BF4Cache:
                         layout=ttnn.TILE_LAYOUT,
                         device=mesh_device,
                         memory_config=memory_configs.w2,
-                        mesh_mapper=mapper,
+                        mesh_mapper=mappers["w2"],
                         cache_file_name=temporary_w2_base,
                     )
                     del torch_w2
@@ -1437,7 +1722,7 @@ class Qwen38BF4Cache:
                     # mesh tensor presents one coordinate's shard.  Both are checked while the files are still
                     # temporary, so a refused record publishes nothing.
                     self._validate_mesh_shapes(tt_w01, tt_w2, label="BF4 conversion")
-                    canonical_shapes = canonical_packed_shapes(ring_size=self.identity.ring_size)
+                    canonical_shapes = self.slot_shapes()
                     record = BF4LayerRecord(
                         namespace=namespace,
                         layer_index=layer_index,
@@ -1467,10 +1752,7 @@ class Qwen38BF4Cache:
                 verified = self.verify_layer(namespace, layer_index)
                 if verified is None:
                     raise RuntimeError("published BF4 layer is absent from its manifest")
-                self.mesh_contract.validate_tensor(tt_w01, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-                self.mesh_contract.validate_tensor(tt_w2, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-                if tt_w01.dtype != ttnn.bfloat4_b or tt_w2.dtype != ttnn.bfloat4_b:
-                    raise RuntimeError("routed expert cache did not load as BFLOAT4_B")
+                self._validate_placement(tt_w01, tt_w2)
             except BaseException as error:
                 _raise_if_cleanup_failed(
                     (tt_w01, tt_w2),
@@ -1521,10 +1803,17 @@ class Qwen38BF4Cache:
                 expert=expert,
                 ring_size=self.identity.ring_size,
                 scratch=Path(scratch),
+                **({"split": True} if self.identity.split else {}),
             )
         compared = 0
+        run_label = "device" if self.identity.split else "ring bank"
         for artifact, path in zip((record.w0_w1, record.w2), paths):
-            ranges = _expert_byte_ranges(artifact.logical_shape, expert, self.identity.physical_ids)
+            if self.identity.split:
+                ranges = _split_expert_byte_ranges(
+                    artifact.name, expert, self.identity.ring_size, len(self.identity.physical_ids)
+                )
+            else:
+                ranges = _expert_byte_ranges(artifact.logical_shape, expert, self.identity.physical_ids)
             if len(fresh[artifact.name]) != len(ranges) * ranges[0][1]:
                 raise RuntimeError(
                     f"fresh {artifact.name} packing of expert {expert} is {len(fresh[artifact.name])} bytes, "
@@ -1544,9 +1833,9 @@ class Qwen38BF4Cache:
                         first = next(index for index in range(size) if cached[index] != expected[index])
                         raise RuntimeError(
                             f"BF4 cache {self.root} was not produced by this runtime's converter: {namespace} layer "
-                            f"{layer_index} expert {expert} ({artifact.name}, ring bank {ring_bank}) differs from a fresh "
-                            f"conversion of the checkpoint at byte {first} of {size}; move the slot aside or delete it "
-                            "and the next start reconverts"
+                            f"{layer_index} expert {expert} ({artifact.name}, {run_label} {ring_bank}) differs from a "
+                            f"fresh conversion of the checkpoint at byte {first} of {size}; move the slot aside or "
+                            "delete it and the next start reconverts"
                         )
                     compared += size
             finally:
@@ -1564,26 +1853,14 @@ class Qwen38BF4Cache:
 
         self._validate_layer_request(namespace, layer_index)
         self.mesh_contract.validate_mesh(mesh_device)
-        live_ring_order = qualify_live_bf4_ring(mesh_device)
-        if len(live_ring_order) != self.identity.ring_size or live_ring_order != self.identity.dram_bank_ring_order:
-            raise RuntimeError(
-                "live Blackhole DRAM ring does not match the BF4 cache identity: "
-                f"live={live_ring_order} cache={self.identity.dram_bank_ring_order}"
-            )
+        self._require_live_ring(mesh_device)
         record = self.verify_layer(namespace, layer_index)
         if record is None:
             raise RuntimeError(f"BF4 cache is missing {namespace} layer {layer_index}")
         if record.ring_size != self.identity.ring_size:
             raise RuntimeError("BF4 layer ring size differs from the cache identity")
         w01_path, w2_path = self._validate_record(record, namespace=namespace, layer_index=layer_index)
-        memory_configs = ttnn.experimental.get_weight_mem_configs(
-            mesh_device,
-            num_layers=1,
-            experts_per_device=EXPERTS_PER_DEVICE,
-            hidden_size=2560,
-            intermediate_size=640,
-            has_bias=False,
-        )
+        memory_configs = self.weight_memory_configs(mesh_device)
         return self._load_verified_tensors(
             mesh_device,
             record=record,

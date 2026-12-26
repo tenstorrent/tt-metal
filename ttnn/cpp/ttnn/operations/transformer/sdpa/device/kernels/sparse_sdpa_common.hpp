@@ -36,6 +36,8 @@ constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
 constexpr uint32_t PACKED_FIELD_ADDRESS_UNIT_BYTES = 16;
 constexpr uint32_t CB_PAGE_ALIGNMENT = 16;
 constexpr uint32_t CB_DOUBLE_BUFFER_DEPTH = 2;
+// L1 slack of the writer's zero row: the row starts at a DRAM-aligned address inside it.
+constexpr uint32_t ZERO_ROW_ALIGNMENT = 64;
 
 // Fused dequant (scaled FP8 KV, no attention sink): compute tilizes the FP8 latent and multiplies it by the
 // per-row scale in one FPU pass. The FPU needs both sources in one exponent family, and FP8 unpacks as FP16, so
@@ -127,6 +129,52 @@ constexpr uint32_t TAIL = 2;
 namespace split_rt_arg {
 enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_NOC_Y, STAGE_CORE_INDEX, END };
 }
+
+// K tilize helpers: an idle core gathers and tilizes a token's K chunks and writes them into the attending cores'
+// cb_k_in (same L1 address: the rings advance one chunk at a time from the program start). With a V split two or four
+// cores attend a token, each for its share of the V columns (the same scores, their own output columns). Never with
+// split-K or a scaled KV.
+namespace k_helper {
+enum Role : uint32_t { NONE = 0, FED = 1, HELPER = 2 };
+constexpr uint32_t MAX_PARTNERS = 4;
+// Helper pair (k_tilize_helpers + PAIR_FLAG, pull only): two helpers per token take alternate chunks; the second one
+// signals the partners on their second filled semaphore.
+constexpr uint32_t PAIR = 2;
+constexpr uint32_t PAIR_FLAG = 8;
+// K tile chunks in a pulled helper's and its partner's cb_k_in
+constexpr uint32_t PULL_K_SLOTS = 3;
+// Per-core runtime args after split_rt_arg's.
+namespace reader_arg {
+enum : uint32_t {
+    ROLE = split_rt_arg::END,
+    PARTNER_X,
+    PARTNER_Y,
+    V_OFFSET,
+    PAIR_X,  // fed: the second helper of a helper pair
+    PAIR_Y,
+    PAIR_INDEX,  // helper: its index in the pair (chunks index, index + PAIR, ...)
+    PAIRED,      // 1: the token's chunks alternate over a helper pair
+    END,
+};
+}  // namespace reader_arg
+namespace writer_arg {
+enum : uint32_t {
+    PAD_START = split_rt_arg::END,  // tokens [PAD_START, PAD_START + PAD_COUNT) write zero rows
+    PAD_COUNT,
+    ROLE,
+    PARTNER_X,
+    PARTNER_Y,
+    V_OFFSET,
+    PARTNERS,
+    MORE_PARTNERS_XY,  // (x, y) of the helper's partners 1 .. MAX_PARTNERS - 1
+    PAIR_INDEX = MORE_PARTNERS_XY + 2 * (MAX_PARTNERS - 1),
+    END,
+};
+}  // namespace writer_arg
+namespace compute_arg {
+enum : uint32_t { ROLE = split_rt_arg::END, V_OFFSET, END };
+}  // namespace compute_arg
+}  // namespace k_helper
 
 // KV staging (scaled FP8 KV). Most picks of a call repeat: a GLM-5.3 layer reads 160 x 2048 picks per chip from
 // 10K-110K distinct rows. Before attention the op copies the hottest blocks of the picks' logical rows into
@@ -271,6 +319,13 @@ enum : uint32_t {
     STAGE_DRAM_ALIGNMENT,
     STAGE_BLOCK_SHIFT,  // kv_stage::block_shift of the cache
     GATHER_SLABS,       // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
+    K_HELPERS,          // 1: K tilize helpers (see k_helper)
+    CB_K_IN,
+    K_IN_CHUNK_TILES,
+    SEM_K_FREE,
+    SEM_K_FILLED,
+    V_SPLIT,        // cores per attended token, each for 1/V_SPLIT of the V columns
+    QK_SKIP_TILES,  // q's leading zero tiles along the head dim: QK^T starts after them
     END,
 };
 }  // namespace reader_ct_arg
@@ -319,6 +374,14 @@ enum : uint32_t {
     STAGE_L1_ALIGNMENT,
     STAGE_DRAM_ALIGNMENT,
     STAGE_BLOCK_SHIFT,
+    CB_ZERO_ROW,
+    K_HELPERS,
+    CB_K_IN,
+    K_IN_CHUNK_TILES,
+    SEM_K_FREE,
+    SEM_K_FILLED,
+    V_SPLIT,
+    QK_SKIP_TILES,
     END,
 };
 }  // namespace writer_ct_arg
@@ -370,6 +433,9 @@ enum : uint32_t {
     FUSED_DEQUANT,
     K_MATMUL_FIDELITY,  // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
     DQ_SLAB_GROUP,      // fused dequant: 32-row K slabs reconstructed per init (divides the chunk's slabs)
+    K_HELPERS,
+    V_SPLIT,
+    QK_SKIP_TILES,
     END,
 };
 }  // namespace compute_ct_arg

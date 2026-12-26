@@ -363,6 +363,9 @@ class _FakeChain:
         self.full_reads += 1
         return self.full_rows
 
+    def trace_slot(self, rows: int) -> int:
+        return rows % 4
+
 
 def _accept_pass_per_row(session, request, prompt_tokens, tokens, head) -> mtp_v2.Qwen38TTNNVerifyDecision:
     """The per-row ``accept_pass``: the reference law of the pass decision."""

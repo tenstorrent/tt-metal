@@ -13,6 +13,7 @@ activation is all-gathered before each linear.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, NoReturn, Sequence
@@ -35,6 +36,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
+    is_slab_rows,
     same_buffer,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
@@ -45,6 +47,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_weight_memory_config,
     validate_dram_sharded_weight,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_mix
+from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import wide_prefill_matmul_program_config
 
 # The 1-row mixer (__call__, the MTP draft rows) runs fc_embedding and fc_hidden as
 # stock DRAM-sharded matmuls on a second, bank-sharded copy of the two weights (cache files named *.dram-sharded-bank<N>,
@@ -53,6 +57,10 @@ MIXER_STORAGE_CORES = 5  # activation L1 storage cores of the mixer matmuls (K =
 
 
 TP_AXIS = 1
+# The fc linears' TP=4 program: "1d20" (in0 multicast to 20 cores, one output tile column each; fp32 dest without L1
+# accumulation keeps every output tile's K order, so ttnn's own choice gives the same bits) or "default"; K tiles per block
+MTP_INPUT_MM = os.environ.get("QWEN38_MTP_INPUT_MM", "1d20")
+MTP_INPUT_MM_K = int(os.environ.get("QWEN38_MTP_INPUT_MM_K", "10"))
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -319,6 +327,7 @@ class Qwen38TTNNMTPInputWeights:
     projection_dtype: Any = ttnn.bfloat16  # fc_embedding / fc_hidden dtype (QWEN38_DENSE_WEIGHT_DTYPE)
     fc_embedding_ws: Any | None = None  # bank-sharded copies for the 1-row path
     fc_hidden_ws: Any | None = None
+    fused: Any | None = None  # fused.mtp_mix.Mixer: both matrices again in its workers' layout
     _released: bool = field(default=False, init=False, repr=False)
 
     @classmethod
@@ -383,12 +392,15 @@ class Qwen38TTNNMTPInputWeights:
             return tensor
 
         try:
-            sharded = dict(
-                fc_embedding_ws=upload_sharded(
-                    prepared["fc_embedding"], f"fc-embedding.{projection_tag}", projection_dtype
-                ),
-                fc_hidden_ws=upload_sharded(prepared["fc_hidden"], f"fc-hidden.{projection_tag}", projection_dtype),
-            )
+            # TP=4 runs every projection on the interleaved weights (``_linear``)
+            sharded = {}
+            if TP_SIZE != 4:
+                sharded = dict(
+                    fc_embedding_ws=upload_sharded(
+                        prepared["fc_embedding"], f"fc-embedding.{projection_tag}", projection_dtype
+                    ),
+                    fc_hidden_ws=upload_sharded(prepared["fc_hidden"], f"fc-hidden.{projection_tag}", projection_dtype),
+                )
             result = cls(
                 **sharded,
                 embedding_norm_scale=upload(
@@ -401,6 +413,19 @@ class Qwen38TTNNMTPInputWeights:
                 cache_directory=cache,
                 projection_dtype=projection_dtype,
             )
+            if mtp_mix.serves(mesh_device, projection_dtype):
+                blocks = [
+                    mtp_mix.block_weights(h, e)
+                    for h, e in zip(*(prepared[n][0, 0].chunk(TP_SIZE, dim=1) for n in ("fc_hidden", "fc_embedding")))
+                ]
+                stacked = torch.stack(blocks, dim=1).reshape(1, 1, -1, TP_SIZE * ttnn.TILE_SIZE)
+                result.fused = mtp_mix.Mixer(
+                    mesh_device,
+                    upload(stacked, f"fc-blocks.{projection_tag}", projection_dtype),
+                    prepared["hidden_norm_scale"],
+                    prepared["embedding_norm_scale"],
+                    RMS_NORM_EPS,
+                )
             result.validate(mesh_contract)
         except BaseException as error:
             _cleanup_after_failure(uploads, label="partially uploaded MTP input weights", primary=error)
@@ -443,6 +468,10 @@ class Qwen38TTNNMTPInputWeights:
             self.fc_embedding_ws,
             self.fc_hidden_ws,
         ]
+        if self.fused is not None:
+            slots += [self.fused.weights]
+            self.fused.deallocate()
+            self.fused = None
         try:
             _release_slots(slots, label="MTP input weights")
         finally:
@@ -453,6 +482,7 @@ class Qwen38TTNNMTPInputWeights:
                 self.fc_hidden,
                 self.fc_embedding_ws,
                 self.fc_hidden_ws,
+                *_,
             ) = slots
             self._released = all(tensor is None for tensor in slots)
 
@@ -462,6 +492,8 @@ class Qwen38TTNNMTPInput:
 
     Stateless; owns the resident weights until :meth:`deallocate`.
     """
+
+    hidden_scale_branches: Any | None = None  # the hidden scale of the one-tile rows form, set at construction
 
     def __init__(
         self,
@@ -494,9 +526,17 @@ class Qwen38TTNNMTPInput:
             packer_l1_acc=False,
         )
 
+        # The hidden scale with a tile row per branch, for the one-tile rows form (_normalize_residual_tile).
+        self.hidden_scale_branches = ttnn.reshape(
+            weights.hidden_norm_scale, (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
+        )
+
     def deallocate(self) -> None:
         """Release the four mixer-owned resident tensors."""
 
+        if self.hidden_scale_branches is not None:
+            ttnn.deallocate(self.hidden_scale_branches)
+            self.hidden_scale_branches = None
         self.weights.deallocate()
 
     def _validate_input(self, tensor, *, label: str, shape: tuple[int, ...]) -> None:
@@ -670,6 +710,12 @@ class Qwen38TTNNMTPInput:
             raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
         self._validate_input(input_embedding, label="embedding", shape=EMBEDDING_LOCAL_SHAPE)
         self._validate_input(hidden_residual, label="hidden residual", shape=RESIDUAL_LOCAL_SHAPE)
+        if mtp_mix.admits(self.weights.fused, 1, 1):
+            return self.weights.fused(input_embedding, hidden_residual)
+        return self.composed(input_embedding, hidden_residual)
+
+    def composed(self, input_embedding, hidden_residual):
+        """The one-row mixer as its chain of programs."""
 
         temporaries: list[Any | None] = []
         output = None
@@ -707,21 +753,9 @@ class Qwen38TTNNMTPInput:
                 output = self.project_dram_sharded(full_embedding, full_hidden, temporaries)
                 _release_slots(temporaries, label="MTP input fusion temporaries")
                 return output
-            projected_embedding = ttnn.linear(
-                full_embedding,
-                self.weights.fc_embedding,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=self.projection_compute_config,
-            )
+            projected_embedding = self._linear(full_embedding, self.weights.fc_embedding)
             temporaries.append(projected_embedding)
-            projected_hidden = ttnn.linear(
-                full_hidden,
-                self.weights.fc_hidden,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=self.projection_compute_config,
-            )
+            projected_hidden = self._linear(full_hidden, self.weights.fc_hidden)
             temporaries.append(projected_hidden)
             self._validate_input(projected_embedding, label="projected embedding", shape=EMBEDDING_LOCAL_SHAPE)
             self._validate_input(projected_hidden, label="projected hidden", shape=RESIDUAL_LOCAL_SHAPE)
@@ -752,11 +786,13 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([output], label="MTP input fusion output", primary=error)
         return output
 
-    def rows(self, input_embedding_rows, hidden_residual_rows):
-        """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`).
+    def rows(self, input_embedding_rows, hidden_residual_rows, *, valid_rows: int | None = None, lanes: bool = False):
+        """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`); ``valid_rows``: only the first
+        ``valid_rows`` of 32 count (the others may come back zero). ``lanes``: called from inside the lanes pass.
 
         ``input_embedding_rows`` ``[1,1,rows,640]`` and branch-major ``hidden_residual_rows`` ``[1,4,rows,640]`` give
-        ``[1,4,rows,640]``. Row j depends only on row j, so every row matches the 32-row form bitwise.
+        ``[1,4,rows,640]``. Row j depends only on row j. The two row counts normalize the hidden half in different
+        programs (:meth:`_normalize_residual_tile`, :meth:`_normalize_residual_rows`): equal up to one bf16 rounding.
         """
 
         if self.weights.released:
@@ -771,29 +807,17 @@ class Qwen38TTNNMTPInput:
         flat_shape = (1, 1, rows, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)
         self._validate_input(input_embedding_rows, label="embedding rows", shape=embedding_shape)
         self._validate_input(hidden_residual_rows, label="hidden residual rows", shape=residual_shape)
+        if mtp_mix.admits(self.weights.fused, rows, valid_rows, lanes):
+            return self.weights.fused(input_embedding_rows, hidden_residual_rows, lanes=lanes)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         normalized_embedding = self._normalize(
             input_embedding_rows, self.weights.embedding_norm_scale, label="embedding rows", local_shape=embedding_shape
         )
-        token_rows = ttnn.permute(hidden_residual_rows, (0, 2, 1, 3), memory_config=dram)
-        flat_rows = ttnn.reshape(token_rows, flat_shape)
-        if not same_buffer(flat_rows, token_rows):  # never free a view's source
-            ttnn.deallocate(token_rows)
-        self.mesh_contract.validate_tensor(flat_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        # The flattened scale broadcasts over the token rows (one [1,1,1,2560] row).
-        normalized_flat = self._normalize(
-            flat_rows,
-            ttnn.reshape(self.weights.hidden_norm_scale, (1, 1, 1, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)),
-            label="hidden residual rows",
-            local_shape=flat_shape,
-        )
-        ttnn.deallocate(flat_rows)
-        normalized_tokens = ttnn.reshape(normalized_flat, (1, rows, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE))
-        if not same_buffer(normalized_tokens, normalized_flat):
-            ttnn.deallocate(normalized_flat)
-        normalized_hidden = ttnn.permute(normalized_tokens, (0, 2, 1, 3), memory_config=dram)
-        ttnn.deallocate(normalized_tokens)
+        if rows == ttnn.TILE_SIZE and self.hidden_scale_branches is not None:
+            normalized_hidden = self._normalize_residual_tile(hidden_residual_rows)
+        else:
+            normalized_hidden = self._normalize_residual_rows(hidden_residual_rows)
         self._validate_input(normalized_hidden, label="normalized hidden rows", shape=residual_shape)
 
         full_embedding = self._all_gather(
@@ -822,6 +846,141 @@ class Qwen38TTNNMTPInput:
         ttnn.deallocate(broadcast_embedding)
         self._validate_input(output, label="fused output rows", shape=residual_shape)
         return output
+
+    def slab_rows(self, input_embedding_rows, hidden_residual_rows):
+        """:meth:`rows` for the rows of a prefill slab: every row in one program per step, the branches kept apart."""
+
+        if self.weights.released:
+            raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
+        rows = _shape(input_embedding_rows)[2]
+        if not is_slab_rows(rows):
+            raise ValueError(f"the slab form takes a slab's rows, got embedding rows {_shape(input_embedding_rows)}")
+        embedding_shape = (1, 1, rows, LOCAL_HIDDEN_SIZE)
+        residual_shape = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
+        self._validate_input(input_embedding_rows, label="embedding rows", shape=embedding_shape)
+        self._validate_input(hidden_residual_rows, label="hidden residual rows", shape=residual_shape)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+
+        def project(normalized, weight, *, label: str, output_shape):
+            shape = (*output_shape[:3], HIDDEN_SIZE)
+            full = self._all_gather(normalized, label=label, global_shape=shape)
+            ttnn.deallocate(normalized)
+            token_rows = shape[1] * shape[2]
+            projected = ttnn.linear(
+                ttnn.reshape(full, (1, 1, token_rows, HIDDEN_SIZE)),  # a view: the branches' tiles follow each other
+                weight,
+                memory_config=dram,
+                dtype=ttnn.bfloat16,
+                program_config=wide_prefill_matmul_program_config(
+                    self.mesh_device, token_rows, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE
+                ),
+                compute_kernel_config=self.projection_compute_config,
+            )
+            ttnn.deallocate(full)
+            projected = ttnn.reshape(projected, output_shape)
+            self._validate_input(projected, label=f"projected {label}", shape=output_shape)
+            return projected
+
+        embedding = project(
+            self._normalize(
+                input_embedding_rows,
+                self.weights.embedding_norm_scale,
+                label="embedding rows",
+                local_shape=embedding_shape,
+            ),
+            self.weights.fc_embedding,
+            label="embedding rows",
+            output_shape=embedding_shape,
+        )
+        # The RMS runs over the four branches of all devices: every branch is normalized by the mean of the branches' statistics.
+        stats = ttnn.rms_norm_pre_all_gather(
+            hidden_residual_rows, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=self.compute_config
+        )
+        stats = ttnn.reshape(stats, (1, RESIDUAL_BRANCHES, rows, RMS_STATS_WIDTH_PER_DEVICE))
+        self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        gathered = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        ttnn.deallocate(stats)
+        mean = ttnn.mean(gathered, dim=1, keepdim=True, memory_config=dram, compute_kernel_config=self.compute_config)
+        ttnn.deallocate(gathered)
+        every_branch = ttnn.repeat(mean, (1, RESIDUAL_BRANCHES, 1, 1), memory_config=dram)
+        ttnn.deallocate(mean)
+        unit = ttnn.rms_norm_post_all_gather(
+            hidden_residual_rows,
+            every_branch,
+            epsilon=self.weights.epsilon,
+            memory_config=dram,
+            compute_kernel_config=self.compute_config,
+            dtype=ttnn.bfloat16,
+        )
+        ttnn.deallocate(every_branch)
+        normalized = ttnn.multiply(unit, self.hidden_scale_branches, dtype=ttnn.bfloat16, memory_config=dram)
+        ttnn.deallocate(unit)
+        hidden = project(normalized, self.weights.fc_hidden, label="hidden residual rows", output_shape=residual_shape)
+        output = ttnn.add(hidden, embedding, memory_config=dram)  # the embedding broadcasts over the branches
+        ttnn.deallocate(hidden)
+        ttnn.deallocate(embedding)
+        self._validate_input(output, label="fused output rows", shape=residual_shape)
+        return output
+
+    def _normalize_residual_rows(self, hidden_residual_rows):
+        """The hidden half's RMS norm over the flattened branches of ``[1,4,rows,640]`` rows, any row count."""
+
+        rows = _shape(hidden_residual_rows)[2]
+        flat_shape = (1, 1, rows, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        token_rows = ttnn.permute(hidden_residual_rows, (0, 2, 1, 3), memory_config=dram)
+        flat_rows = ttnn.reshape(token_rows, flat_shape)
+        if not same_buffer(flat_rows, token_rows):  # never free a view's source
+            ttnn.deallocate(token_rows)
+        self.mesh_contract.validate_tensor(flat_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        # The flattened scale broadcasts over the token rows (one [1,1,1,2560] row).
+        normalized_flat = self._normalize(
+            flat_rows,
+            ttnn.reshape(self.weights.hidden_norm_scale, (1, 1, 1, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)),
+            label="hidden residual rows",
+            local_shape=flat_shape,
+        )
+        ttnn.deallocate(flat_rows)
+        normalized_tokens = ttnn.reshape(normalized_flat, (1, rows, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE))
+        if not same_buffer(normalized_tokens, normalized_flat):
+            ttnn.deallocate(normalized_flat)
+        normalized_hidden = ttnn.permute(normalized_tokens, (0, 2, 1, 3), memory_config=dram)
+        ttnn.deallocate(normalized_tokens)
+        return normalized_hidden
+
+    def _normalize_residual_tile(self, hidden_residual_rows):
+        """:meth:`_normalize_residual_rows` for one row tile with the branches kept apart, a core per branch: every
+        branch is normalized by the statistics of all four branches on all devices, then scaled."""
+
+        rows = ttnn.TILE_SIZE
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        stats = ttnn.rms_norm_pre_all_gather(
+            hidden_residual_rows,
+            dtype=ttnn.float32,
+            memory_config=dram,
+            compute_kernel_config=self.compute_config,
+        )
+        stats = ttnn.reshape(stats, (1, RESIDUAL_BRANCHES, rows, RMS_STATS_WIDTH_PER_DEVICE))
+        self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        gathered = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        ttnn.deallocate(stats)
+        self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
+        # the branch-major pages read as one row: the 4 x 4 statistics tiles of a token row side by side
+        flat = ttnn.experimental.view(gathered, (1, 1, rows, RESIDUAL_BRANCHES * RMS_STATS_GLOBAL_WIDTH))
+        every_branch = ttnn.repeat(flat, (1, RESIDUAL_BRANCHES, 1, 1), memory_config=dram)
+        ttnn.deallocate(gathered)
+        unit = ttnn.rms_norm_post_all_gather(
+            hidden_residual_rows,
+            every_branch,
+            epsilon=self.weights.epsilon,
+            memory_config=dram,
+            compute_kernel_config=self.compute_config,
+            dtype=ttnn.bfloat16,
+        )
+        ttnn.deallocate(every_branch)
+        normalized = ttnn.multiply(unit, self.hidden_scale_branches, dtype=ttnn.bfloat16, memory_config=dram)
+        ttnn.deallocate(unit)
+        return normalized
 
     def _project_rows_sharded(self, gathered, weight_ws):
         """:meth:`_project_rows` at 32 rows on the bank-sharded copy: one stock DRAM-sharded
@@ -861,6 +1020,39 @@ class Qwen38TTNNMTPInput:
             ttnn.deallocate(tensor)
         return output
 
+    def _linear(self, activation, weight):
+        """``activation`` ``[1, B, rows, 2560]`` (rows <= 32) by an fc weight ``[2560, 640]`` per device, BF16 DRAM."""
+
+        program_config = None
+        if TP_SIZE == 4 and MTP_INPUT_MM == "1d20":
+            shape = _shape(activation)
+            m_tiles = shape[1] * -(-shape[2] // ttnn.TILE_SIZE)
+            n_tiles = LOCAL_HIDDEN_SIZE // ttnn.TILE_SIZE
+            program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=(n_tiles // 2, 2),
+                in0_block_w=MTP_INPUT_MM_K,
+                out_subblock_h=1,
+                out_subblock_w=1,
+                out_block_h=m_tiles,
+                out_block_w=1,
+                per_core_M=m_tiles,
+                per_core_N=1,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        elif MTP_INPUT_MM not in ("default", "1d20"):
+            raise ValueError(f"QWEN38_MTP_INPUT_MM must be default or 1d20, got {MTP_INPUT_MM!r}")
+        kwargs = {} if program_config is None else {"program_config": program_config}
+        return ttnn.linear(
+            activation,
+            weight,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=self.projection_compute_config,
+            **kwargs,
+        )
+
     def _project_rows(self, gathered, weight, *, rows: int, weight_ws=None):
         """``ttnn.linear`` of ``[1,B,rows,2560]`` rows by ``weight``, one call per 32-row tile.
 
@@ -871,13 +1063,7 @@ class Qwen38TTNNMTPInput:
             return self._project_rows_sharded(gathered, weight_ws)
 
         def project(tile):
-            return ttnn.linear(
-                tile,
-                weight,
-                memory_config=dram,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=self.projection_compute_config,
-            )
+            return self._linear(tile, weight)
 
         if rows == ttnn.TILE_SIZE:
             return project(gathered)

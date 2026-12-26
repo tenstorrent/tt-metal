@@ -16,6 +16,8 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "gr_stamps.h"
+#include "gr_rows.h"
 
 #ifdef GR_LIVE_ROWS
 // Verify rows (GR_LIVE_ROWS valid rows of the 32-row tile): the rows past them are overwritten with zeros in the L1
@@ -42,6 +44,7 @@ template <
     uint32_t write_tiles,
     uint32_t extra_cb,
     uint32_t semaphore_id,
+    bool row0 = false,
     typename TilesArgs,
     typename ExtraArgs>
 FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extra_args, uint32_t first_arg) {
@@ -51,7 +54,12 @@ FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extr
     const uint32_t x1 = get_arg_val<uint32_t>(first_arg + 3);
     const uint32_t y1 = get_arg_val<uint32_t>(first_arg + 4);
     const uint32_t num_dests = (x1 - x0 + 1) * (y1 - y0 + 1);
+#ifdef GR_MCAST_DST_TILE
+    // the destination CB's tile size: the u row's 16 x 32 tiles sit in 16 x 32-sized source pages
+    const uint32_t tile_bytes = get_tile_size(dst_cb);
+#else
     const uint32_t tile_bytes = get_tile_size(src_cb);
+#endif
 
     const Noc noc;
     DataflowBuffer src(src_cb);
@@ -59,21 +67,97 @@ FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extr
     Semaphore<> landed(semaphore_id);
 
     src.wait_front(num_tiles);
+    GRS_MARK();
     const uint32_t src_addr = src.get_read_ptr();
+    const uint32_t dst_addr =
+        dst.get_write_ptr() +
+        dst_tile_offset * tile_bytes;  // the CB sits at one address on every core that declares it
+    MulticastEndpoint consumers;
     constexpr bool from_far_corner = noc_index != 0;  // NOC_1: start at the bottom-right corner
-    noc.async_write_multicast(
-        CoreLocalMem<uint32_t>(src_addr),
-        dst,
-        num_tiles * tile_bytes,
-        num_dests,
-        {},
-        {.noc_x_start = from_far_corner ? x1 : x0,
-         .noc_y_start = from_far_corner ? y1 : y0,
-         .noc_x_end = from_far_corner ? x0 : x1,
-         .noc_y_end = from_far_corner ? y0 : y1,
-         // The CB sits at one address on every core that declares it.
-         .offset_bytes = dst_tile_offset * tile_bytes});
+    [[maybe_unused]] auto multicast = [&](uint32_t offset, uint32_t bytes) {
+        noc.async_write_barrier();
+        noc.async_write_multicast(
+            CoreLocalMem<uint32_t>(src_addr + offset),
+            consumers,
+            bytes,
+            num_dests,
+            {},
+            {.noc_x_start = from_far_corner ? x1 : x0,
+             .noc_y_start = from_far_corner ? y1 : y0,
+             .noc_x_end = from_far_corner ? x0 : x1,
+             .noc_y_end = from_far_corner ? y0 : y1,
+             .addr = dst_addr + offset});
+    };
+    if constexpr (row0) {
+#ifdef GR_U_STAGE_CB
+        // only row 0 of each tile carries data: packed into the stage CB (2 pieces per tile), one multicast into the
+        // receivers' stage CB at the tile offset's packed position; the receivers scatter it into their tiles
+        const uint32_t packed = 2 * gr_rows::row_bytes(tile_bytes);
+        const uint32_t stage = get_write_ptr(GR_U_STAGE_CB);
+        gr_rows::compact(src_addr, stage, num_tiles, tile_bytes);
+        noc.async_write_barrier();
+        noc.async_write_multicast(
+            CoreLocalMem<uint32_t>(stage),
+            consumers,
+            num_tiles * packed,
+            num_dests,
+            {},
+            {.noc_x_start = from_far_corner ? x1 : x0,
+             .noc_y_start = from_far_corner ? y1 : y0,
+             .noc_x_end = from_far_corner ? x0 : x1,
+             .noc_y_end = from_far_corner ? y0 : y1,
+             .addr = stage + dst_tile_offset * packed});
+#else
+        // only row 0 of each tile carries data: its two pieces, row 0 of faces 0 and 1
+        const uint32_t face_bytes = tile_bytes / 4;
+        const uint32_t row_bytes = face_bytes / 16;
+        for (uint32_t t = 0; t < num_tiles; ++t) {
+            multicast(t * tile_bytes, row_bytes);
+            multicast(t * tile_bytes + face_bytes, row_bytes);
+        }
+#endif
+    } else {
+#ifdef GR_PACKED_DST
+        // only the valid rows carry data: their two pieces land packed, 2 x row bytes per tile, at the tile offset's
+        // packed position (the packed partials of gr_fold's transport)
+        static_assert(num_tiles == 1, "packed destinations take one tile per producer");
+        const uint32_t face_bytes = tile_bytes / 4;
+        const uint32_t row_bytes = gr_rows::row_bytes(tile_bytes);
+        const uint32_t packed_dst = dst.get_write_ptr() + dst_tile_offset * 2 * row_bytes;
+#ifdef GR_PACKED_UNICAST
+        // one destination core: two unicast writes (a small multicast costs ~3 unicasts)
+        for (uint32_t p = 0; p < 2; ++p) {
+            noc_async_write(src_addr + p * face_bytes, get_noc_addr(x0, y0, packed_dst + p * row_bytes), row_bytes);
+        }
+#else
+        for (uint32_t p = 0; p < 2; ++p) {
+            noc.async_write_barrier();
+            noc.async_write_multicast(
+                CoreLocalMem<uint32_t>(src_addr + p * face_bytes),
+                consumers,
+                row_bytes,
+                num_dests,
+                {},
+                {.noc_x_start = from_far_corner ? x1 : x0,
+                 .noc_y_start = from_far_corner ? y1 : y0,
+                 .noc_x_end = from_far_corner ? x0 : x1,
+                 .noc_y_end = from_far_corner ? y0 : y1,
+                 .addr = packed_dst + p * row_bytes});
+        }
+#endif
+#else
+#ifdef GR_SINGLE_UNICAST
+        if (num_dests == 1) {  // one destination core: a unicast write (a small multicast costs ~3 unicasts)
+            noc_async_write(src_addr, get_noc_addr(x0, y0, dst_addr), num_tiles * tile_bytes);
+        } else
+#endif
+        {
+            multicast(0, num_tiles * tile_bytes);
+        }
+#endif
+    }
     noc.async_write_barrier();
+    GRS_MARK();
     for (uint32_t x = x0; x <= x1; ++x) {
         for (uint32_t y = y0; y <= y1; ++y) {
             landed.up(noc, x, y, 1);
@@ -104,6 +188,12 @@ FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extr
                 zero_dead_rows(extra_stream.get_read_ptr() + t * extra_bytes);
             }
 #endif
+#ifdef GR_ZERO_OUT
+            for (uint32_t t = 0; t < batch; ++t) {
+                gr_rows::zero_pad_rows(extra_stream.get_read_ptr() + t * extra_bytes, extra_bytes);
+            }
+            noc_async_read_barrier();
+#endif
             for (uint32_t t = 0; t < batch; ++t) {
                 noc.async_write(
                     extra_stream,
@@ -117,4 +207,5 @@ FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extr
         }
     }
     noc.async_atomic_barrier();
+    GRS_MARK();
 }

@@ -617,3 +617,16 @@ def test_a_thinking_turns_reference_render_never_extends_the_committed_ids_on_th
     echoed = protocol.normalize_messages([*messages, assembler.message(), {"role": "tool", "content": "result"}])
     full_with_reasoning = protocol.render_prompt(tokenizer, echoed, tools, **FLAGS)
     assert (full_with_reasoning[: len(committed)] == committed) is reference_agrees
+
+
+def test_the_encoding_pieces_concatenate_to_the_text_and_end_between_words(monkeypatch) -> None:
+    """The prompt is encoded in pieces on several threads: cut only between a letter and a space before a letter."""
+
+    monkeypatch.setattr(protocol, "_PIECE_CHARACTERS", 40)
+    text = "one two  three\n\nfour's 5 six <|im_end|> naive seven eight nine ten " * 9
+    pieces = protocol._encoding_pieces(text)
+    assert "".join(pieces) == text and len(pieces) > 5
+    for left, right in zip(pieces, pieces[1:]):
+        assert left[-1].isalpha() and right[0] == " " and right[1].isalpha()
+    assert protocol._encoding_pieces("x" * 200) == ["x" * 200]  # nowhere to cut
+    assert protocol._encoding_pieces("") == [""]

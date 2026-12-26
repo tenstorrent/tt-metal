@@ -442,10 +442,14 @@ void validate_valid_end_metadata(const operation_attributes_t& attrs, const tens
     if (!t.has_valid_end_metadata()) {
         return;
     }
-    TT_FATAL(
-        attrs.has_fused_ring(),
-        "indexer_score: valid_end_tensor is supported only on the fused ring path "
-        "(ring_indexer_score_dsa); the classic factory has no on-device metadata read");
+    if (!attrs.has_fused_ring()) {
+        // Classic path: the reader caps the runtime kv_len at ceil32(valid_end) on device; no chunk-start derivation.
+        TT_FATAL(
+            !t.has_chunk_start_metadata() && !attrs.has_block_cyclic() && attrs.block_size == 0,
+            "indexer_score: on the classic path valid_end_tensor caps a contiguous, unpooled key prefix only");
+        validate_scalar_metadata_tensor(*t.valid_end_tensor, t.q, "valid_end_tensor");
+        return;
+    }
     TT_FATAL(
         t.has_chunk_start_metadata(),
         "indexer_score: valid_end_tensor requires chunk_start_idx_tensor -- it only CAPS the bound the "
@@ -1424,7 +1428,8 @@ ttnn::Tensor indexer_score_dsa(
     bool paged_wide,
     const std::optional<ttnn::Tensor>& valid_length_tensor,
     uint32_t valid_length_lane_rows,
-    uint32_t consumed_rows) {
+    uint32_t consumed_rows,
+    std::optional<ttnn::Tensor> valid_end_tensor) {
     // DSA/GLM: relu, learned per-head gates, one head-summed plane, no pooling. Reads its real weights tensor.
     return launch_indexer_score(
         q,
@@ -1449,7 +1454,7 @@ ttnn::Tensor indexer_score_dsa(
         /*k_local=*/std::nullopt,
         /*fused_ring=*/std::nullopt,
         /*chunk_start_idx_tensor=*/std::nullopt,
-        /*valid_end_tensor=*/std::nullopt,
+        std::move(valid_end_tensor),
         /*cache_batch_idx_tensor=*/std::nullopt,
         /*index_cache_num_layers=*/1,
         /*index_cache_layer_idx=*/0,

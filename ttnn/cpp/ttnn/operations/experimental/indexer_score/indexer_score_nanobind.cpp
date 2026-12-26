@@ -132,6 +132,10 @@ void bind_indexer_score(nb::module_& mod) {
                 / 32) when valid_length_lane_rows != 0 (wide lanes form), else rows 0..c-1. All other rows of the
                 output are left UNWRITTEN; only for callers that read just those rows. Classic factory only.
 
+            valid_end_tensor: optional 1-element UINT32 row-major DRAM tensor read on-device (trace-safe): caps the
+                scored key prefix at ceil32(valid_end) rows on top of kv_len; columns past it are not written.
+                Contiguous, unpooled k only.
+
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
         &ttnn::experimental::indexer_score_dsa,
@@ -155,7 +159,8 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("paged_wide") = false,
         nb::arg("valid_length_tensor") = std::nullopt,
         nb::arg("valid_length_lane_rows") = 0,
-        nb::arg("consumed_rows") = 0);
+        nb::arg("consumed_rows") = 0,
+        nb::arg("valid_end_tensor") = nb::none());
 
     ttnn::bind_function<"indexer_score_msa", "ttnn.experimental.">(
         mod,

@@ -4,11 +4,10 @@
 """qsa_rows program 2, ``main_tail_rows``: the verify tile's main tail as one program.
 
 The decode ``qsa_block.main_tail`` program with its KV stage replaced (``qsa_block.KVStage``); the norm, RoPE and
-query kernels are per tile row, so they run unchanged on the tile's 32 rows. The KV core reads the current block back,
-scatters row j < R of the packed tiles into slot (P + j) & 31 of that block or of the next block's zero rows, zeroes
-the current block's rows past them, and writes both blocks, the same rows the op chain rewrites. A placed -0 is
-canonicalized to +0 as in the chain; a kept -0 in the resident block stays -0 here where the chain reads +0
-(numerically inert). Rows past R are stale and never read for the KV write.
+query kernels are per tile row, so they run unchanged on the tile's 32 rows. The KV core writes row j < R of the packed
+tiles to cache row P + j and touches no other row: the rows below P and past P + R - 1 keep their content, where the op
+chain rewrites both blocks and zeroes the rows past them (no sparse row names those before they are rewritten). A placed
+-0 is canonicalized to +0 as in the chain. Rows past R are stale and never read for the KV write.
 """
 
 from __future__ import annotations
@@ -49,8 +48,8 @@ def _expect_rows_tile(tensor, width: int, label: str) -> None:
 def kv_stage(
     position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, core=None, page_table=None, page_size: int = 0
 ) -> qsa_block.KVStage:
-    """The verify rows' KV stage on one core: reads the current block back, scatters the R packed rows, writes the
-    current and (unless ``single_row``) the next block.  ``position`` is the pass's uint32 ROW_MAJOR [1, 1, 1, 1] scalar
+    """The verify rows' KV stage on one core: writes the R packed rows into the current and (unless ``single_row``) the
+    next block.  ``position`` is the pass's uint32 ROW_MAJOR [1, 1, 1, 1] scalar
     P (the tile's first position; the block start P & ~31 is derived on the core), ``rows`` the same form's row count R
     (the verify form's constant k + 1, the commit form's accepted count a*: one program for both; read on the core,
     clamped to 32); ``kv_cache`` the packed KV cache [1, 1, C, 512] bf16 ROW_MAJOR.
@@ -116,9 +115,11 @@ def kv_stage(
                             rows.buffer_address(),
                             v_first,
                             int(single_row),
+                            *ctx["key_xy"],
                         ],
                     )
                 ],
+                named=ctx["started"],
             ),
             fp.writer_kernel(
                 ROWS_KV_WRITER,
@@ -159,10 +160,10 @@ def main_tail_rows(
     page_size: int = 0,
 ):
     """The verify tile's main tail: ``qg_ws`` / ``k_ws`` / ``v_ws`` the projections as 32-row TILE row tiles (rows
-    past R stale), ``position`` / ``rows`` uint32 ROW_MAJOR [1, 1, 1, 1] = P / R (device scalars), the norm weights [1, 1, 1, 256], the RoPE tables
-    [1, 1, 32, 64] (row j at P + j), the packed KV cache [1, 1, C, 512] ROW_MAJOR updated in place (the block at
-    P & ~31 and, unless ``single_row``, the next block).  With ``page_table`` / ``page_size`` the cache is the page pool
-    (see :func:`kv_stage`).  Returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR."""
+    past R stale), ``position`` / ``rows`` uint32 ROW_MAJOR [1, 1, 1, 1] = P / R (device scalars), the norm weights
+    [1, 1, 1, 256], the RoPE tables [1, 1, 32, 64] (row j at P + j), the packed KV cache [1, 1, C, 512] ROW_MAJOR
+    updated in place (rows P .. P + R - 1).  With ``page_table`` / ``page_size`` the cache is the page pool (see
+    :func:`kv_stage`).  Returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR."""
 
     for tensor, width, label in (
         (qg_ws, 2 * LOCAL_HEADS * HEAD_DIM, "qg"),

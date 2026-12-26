@@ -17,7 +17,7 @@ import time
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NoReturn
 
 import torch
@@ -47,6 +47,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     require_rope_shift,
+    same_buffer,
     tensor_metadata,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
@@ -751,6 +752,9 @@ class Qwen38TTNNTextModelGenericState:
     # PAGED chain: the one page table ``[1,1,32,max_blocks]`` shared by every QSA layer (None: flat caches).
     paging: qsa_module.Qwen38LanePaging | None = None
     page_table: Any = None
+    # The residual of a chunked prefill's last row (each chunk pass writes the row its ``last_row_select`` picks): the
+    # final mixer and the LM head turn it into the first token.  Part of the prompt-end snapshot.
+    last_row: Any = None
 
 
 @dataclass
@@ -786,11 +790,13 @@ class Qwen38TTNNTextModelChunkState:
     _owner: object = field(repr=False, compare=False)
     rows: int = CHUNK_ROWS
     local_combine_output: Any | None = None
-    # Beside a base state, one moe_compute call's tokens: the rows, or 128 for a slab whose one call the op refuses.
+    # Beside a base state: the tokens one routed program takes.
     routed_tokens_per_call: int | None = None
     # The generic state's device position: a caller that writes a chunk's inputs without the rows' positions (the
     # eager tools) gets the plain rows from a readback of ``P``; the prefill driver passes the positions instead.
     position: Any = None
+    # Host-written ``[1, 4, 1, rows]`` one-hot rows: the row whose residual the pass leaves in the generic state's ``last_row``.
+    last_row_select: Any = None
 
 
 @dataclass(frozen=True)
@@ -825,6 +831,21 @@ class Qwen38TTNNTextModelGenericSnapshot:
     position: int = 0
     captured: bool = False
     rope_shift: int = 0  # the sequence's rotary shift at the snapshot (restored with the position)
+
+
+@dataclass
+class Qwen38TTNNRequestTraces:
+    """The device ops around a request's prefill as traces (:meth:`Qwen38TTNNTextModel.capture_request_traces`)."""
+
+    reset: Any  # the generic state to position zero and the chunk states seeded from it
+    # by slab rows, then prefilled % 4: a prefill that ends inside a tile of a padded slab of that form
+    hand_off: dict[int, tuple[Any, ...]]
+    snapshot: Any  # the prompt-end snapshot
+    kept_selects: dict[int, Any]  # by slab rows, [1, 1, 32, slab rows]: the slab tile that holds the last real row
+    ring_select: Any  # [1, 1, 32, 32]: the raw-key ring select of prefilled % 32
+
+    def trace_ids(self) -> list[Any]:
+        return [self.reset, *(trace for form in self.hand_off.values() for trace in form), self.snapshot]
 
 
 @dataclass(frozen=True)
@@ -1193,6 +1214,9 @@ class Qwen38TTNNTextModel:
         self.allocated_context = qsa_capacities[0]
         self.semantic_max_context = MAX_CONTEXT
         self.rope = Qwen38TTNNRoPE(mesh_device, mesh_contract, config)
+        self.last_row_compute_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+        )
         # Position-generic constants (resident RoPE tables, QSA position
         # constants): built on the first allocate_generic_state, kept for the
         # model lifetime so every captured address stays valid.
@@ -1215,6 +1239,8 @@ class Qwen38TTNNTextModel:
         # ids of the chunk states whose pad inputs hold the full-pass values (set by ``write_chunk_pad(None)``, dropped by
         # a partial write and at release): the next full-pass write is skipped
         self._chunk_pad_full: set[int] = set()
+        self._plain_rope_hosts: dict[tuple[int, int], tuple[Any, ...]] = {}  # by (rows, first position)
+        self.request_traces: Qwen38TTNNRequestTraces | None = None
         self._ring_select_tensors: tuple[Any, ...] | None = None  # the 32 hand-off ring selects (``_ring_selects``)
         self._ring_select_users = 0  # live 32-row chunk states: the selects are released with the last one
         self._poisoned_error: Qwen38TTNNModelPoisonedError | None = None
@@ -1982,6 +2008,7 @@ class Qwen38TTNNTextModel:
         position = Qwen38TTNNDevicePosition.allocate(self.mesh_device, self.mesh_contract, position=0)
         allocated: list[Qwen38TTNNDecoderLayerGenericState] = []
         page_table = None
+        last_row = None
         try:
             if paging is not None:
                 page_table = ttnn.from_torch(
@@ -1997,9 +2024,15 @@ class Qwen38TTNNTextModel:
                 if paging is not None and layer.layer_type is Qwen38TTNNLayerType.QSA:
                     allocated.append(layer.allocate_generic_state(paging, pools[index], page_table))
                 else:
-                    allocated.append(layer.allocate_generic_state())
+                    # a paged chain's GDN states are read by the lane import and the pool blocks: tile order
+                    slice_order = None if paging is None else False
+                    allocated.append(layer.allocate_generic_state(slice_order=slice_order))
+            last_row = self._upload_zeros(
+                (1, RESIDUAL_BRANCHES, 1, HIDDEN_SIZE),
+                ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+            )
             result = Qwen38TTNNTextModelGenericState(
-                position, tuple(allocated), self._state_owner, paging=paging, page_table=page_table
+                position, tuple(allocated), self._state_owner, paging=paging, page_table=page_table, last_row=last_row
             )
             self._validate_generic_state(result)
             return result
@@ -2014,10 +2047,47 @@ class Qwen38TTNNTextModel:
             actions.append(("device position", position.deallocate))
             if page_table is not None:
                 actions.append(("chain page table", lambda: ttnn.deallocate(page_table)))
+            if last_row is not None:
+                actions.append(("last prefill row", lambda: ttnn.deallocate(last_row)))
             cause = _cleanup_failure_cause("generic text-model state allocation", actions, error)
             if cause is not error:
                 self._mark_poisoned("allocate_generic_state cleanup", 0, cause)
             raise
+
+    def _upload_zeros(self, shape: tuple[int, ...], mapper):
+        return ttnn.from_torch(
+            torch.zeros(shape, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mapper,
+        )
+
+    def use_qsa_attend(self, enabled: bool) -> bool:
+        """Every QSA layer's decode attention: qsa_attend (True) or the chain (False), for the steps built next (the
+        trace regimes of the context-length switch). Returns whether any layer has qsa_attend."""
+
+        return any(
+            [
+                layer.attention.use_qsa_attend(enabled)
+                for layer in self.layers
+                if layer.layer_type is Qwen38TTNNLayerType.QSA
+            ]
+        )
+
+    def use_wide_topk(self, enabled: bool) -> bool:
+        """Every QSA layer's decode top-k: the K' 1024 fused body on rows past 32 chunks of 512 (True) or Classic
+        (False), for the steps built next (a trace regime of the context-length switch). Returns whether any layer
+        applies it."""
+
+        return any(
+            [
+                layer.attention.use_wide_topk(enabled)
+                for layer in self.layers
+                if layer.layer_type is Qwen38TTNNLayerType.QSA
+            ]
+        )
 
     def reset_generic_state_inplace(self, state: Qwen38TTNNTextModelGenericState) -> None:
         """Position 0 and position-zero buffer contents at every captured address (the whole prologue)."""
@@ -2088,6 +2158,8 @@ class Qwen38TTNNTextModel:
         actions.append(("device position", state.position.deallocate))
         if state.page_table is not None:
             actions.append(("chain page table", lambda: ttnn.deallocate(state.page_table)))
+        if state.last_row is not None:
+            actions.append(("last prefill row", lambda: ttnn.deallocate(state.last_row)))
         try:
             _run_cleanup_actions("generic text-model state", actions)
         except BaseException as error:
@@ -2124,6 +2196,8 @@ class Qwen38TTNNTextModel:
                 pairs.extend(
                     (f"{name} PLE conv[{slot}]", tensor, None) for slot, tensor in enumerate(layer_state.ple.conv)
                 )
+        if state.last_row is not None:
+            pairs.append(("last prefill row", state.last_row, None))
         allocated: list[Any] = []
         try:
             for index, (label, source, _) in enumerate(pairs):
@@ -2150,8 +2224,11 @@ class Qwen38TTNNTextModel:
         if isinstance(position, bool) or type(position) is not int or not 0 <= position <= self.allocated_context:
             raise ValueError(f"snapshot position must be an int in [0,{self.allocated_context}], got {position!r}")
         try:
-            for label, source, target in snapshot.pairs:
-                _copy_inplace(source, target, label=f"{label} snapshot capture")
+            if self.request_traces is not None:
+                self._replay_request_trace(self.request_traces.snapshot)
+            else:
+                for label, source, target in snapshot.pairs:
+                    _copy_inplace(source, target, label=f"{label} snapshot capture")
         except BaseException as error:
             self._mark_poisoned("capture_generic_snapshot", 0, error)
         snapshot.position = position
@@ -2332,10 +2409,19 @@ class Qwen38TTNNTextModel:
             if not retain_mtp_inputs:
                 _deallocate_unique(residual)
             self._validate_hidden(hidden, label="terminal hyper-connection output")
-            logits = self.model_io.lm_head(hidden) if return_logits else None
+            lm_head = self.model_io.lm_head
+            # lm_sample: with a bound sampling chain the LM head's program also runs the epilogue and P += 1
+            fold = return_logits and not retain_mtp_inputs and getattr(lm_head, "_sampling_bind", None) is not None
+            if not return_logits:
+                logits = None
+            elif fold:
+                logits = lm_head(hidden, epilogue_position=state.position)
+            else:
+                logits = lm_head(hidden)
             _deallocate_unique(hidden)
             retained = (residual, rope, qsa_position) if retain_mtp_inputs else (None, None, None)
-            state.position.advance()
+            if not (fold and lm_head.advanced_position):
+                state.position.advance()
             return Qwen38TTNNGenericDecodeOutput(
                 logits, residual=retained[0], rope=retained[1], qsa_position=retained[2]
             )
@@ -2483,7 +2569,7 @@ class Qwen38TTNNTextModel:
             raise RuntimeError(
                 f"chunk accept scalar must be FP32 [1,1,1,1], got {tensor_metadata(chunk_state.accepted)}"
             )
-        if (chunk_state.local_combine_output is None) != (rows == CHUNK_ROWS):
+        if (chunk_state.local_combine_output is None) != (rows != LONG_CHUNK_ROWS):
             raise RuntimeError(
                 f"the {rows}-row chunk state's shared MoE combine buffer is {chunk_state.local_combine_output}"
             )
@@ -2594,10 +2680,8 @@ class Qwen38TTNNTextModel:
         """Allocate the chunk constants and every layer's chunk buffers (before the decode captures).
 
         ``rows`` picks the form; the 128-row form and a slab need ``base``, the 32-row chunk state of the same
-        generic state, whose per-layer GDN and PLE histories they share (one shared MoE combine buffer for the 48
-        layers).  A slab's 36 GDN layers share one set of pass buffers (the first GDN layer's rows state owns them).
-        A slab routes its experts in one moe_compute call per layer where the op takes its rows in one call (asked
-        before any slab state, on layer 0's experts), else in 128-row blocks.
+        generic state, whose per-layer GDN and PLE histories they share (the 128-row form's 48 layers one MoE combine
+        buffer).  A slab's 36 GDN layers share one set of pass buffers (the first GDN layer's rows state owns them).
         """
 
         self._validate_generic_state(state)
@@ -2625,17 +2709,19 @@ class Qwen38TTNNTextModel:
         ple_rows = None
         rope_rows = None
         feature_rows = None
+        last_row_select = None
         allocated: list[Qwen38TTNNDecoderLayerChunkState] = []
         try:
             qsa_chunk_constants = qsa_module.Qwen38TTNNQSAChunkConstants.build(
-                self.mesh_device, self.mesh_contract, qsa.allocated_compressed_blocks, rows=rows
+                self.mesh_device,
+                self.mesh_contract,
+                qsa.allocated_compressed_blocks,
+                rows=rows,
+                fused_slab=state.paging is None,  # the fused slab attention reads an unpaged cache
             )
             if base is not None:
-                # The shared combine buffer holds one moe_compute call's rows: the whole 128-row chunk, a slab's rows
-                # in one call, or a 128-row block of a slab whose one call the op refuses.
                 routed_tokens = moe_module.routed_tokens_per_call_for(rows)
-                if is_slab_rows(rows) and not self.layers[0].admit_slab_call(rows):
-                    routed_tokens = LONG_CHUNK_ROWS
+            if rows == LONG_CHUNK_ROWS:  # one moe_compute call's rows; a slab's experts are a program of their own
                 local_combine_output = moe_module.allocate_local_combine_output(
                     self.mesh_device, self.mesh_contract, routed_tokens
                 )
@@ -2667,7 +2753,11 @@ class Qwen38TTNNTextModel:
                 raise RuntimeError("checkpoint layer 1 PLE owner/rows state is unavailable")
             ple_rows = ple_layer.ple.prepare_rows_input([0] * rows, ple_rows_state, rows=rows)
             rope_rows = self._allocate_chunk_rope_rows(rows, qsa_chunk_constants.block_tiles)
+            ple_layer.ple.allocate_host_rows(rows)
             feature_rows = self._allocate_chunk_feature_rows(rows)
+            last_row_select = self._upload_zeros(
+                (1, RESIDUAL_BRANCHES, 1, rows), replicate_tensor_2d_mesh_mapper(self.mesh_device)
+            )
             result = Qwen38TTNNTextModelChunkState(
                 rows_constants=rows_constants,
                 qsa_chunk_constants=qsa_chunk_constants,
@@ -2682,6 +2772,7 @@ class Qwen38TTNNTextModel:
                 local_combine_output=local_combine_output,
                 routed_tokens_per_call=routed_tokens,
                 position=state.position,
+                last_row_select=last_row_select,
             )
             self._validate_chunk_state(result)
             if rows == CHUNK_ROWS:
@@ -2705,6 +2796,7 @@ class Qwen38TTNNTextModel:
                 actions.append(("chunk PLE rows", ple_rows.release))
             for label, tensor in (
                 ("chunk accept scalar", accepted),
+                ("chunk last-row select", last_row_select),
                 ("chunk token row", token_row),
                 ("chunk MoE combine buffer", local_combine_output),
             ):
@@ -2740,6 +2832,8 @@ class Qwen38TTNNTextModel:
         if chunk_state.accepted is not None:
             actions.append(("chunk accept scalar", lambda: ttnn.deallocate(chunk_state.accepted)))
         actions.append(("chunk token row", lambda: ttnn.deallocate(chunk_state.token_row)))
+        if chunk_state.last_row_select is not None:
+            actions.append(("chunk last-row select", lambda: ttnn.deallocate(chunk_state.last_row_select)))
         if chunk_state.local_combine_output is not None:
             actions.append(("chunk MoE combine buffer", lambda: ttnn.deallocate(chunk_state.local_combine_output)))
         actions.append(("QSA chunk constants", chunk_state.qsa_chunk_constants.deallocate))
@@ -2785,9 +2879,24 @@ class Qwen38TTNNTextModel:
         )
         ttnn.copy_host_to_device_tensor(host, chunk_state.accepted)
 
+    def write_chunk_last_row(self, chunk_state: Qwen38TTNNTextModelChunkState, row: int) -> None:
+        """Host write (outside any trace) of the row whose residual the next pass leaves in the state's ``last_row``."""
+
+        if not 0 <= row < chunk_state.rows:
+            raise ValueError(f"row {row} of a {chunk_state.rows}-row pass")
+        select = torch.zeros(1, RESIDUAL_BRANCHES, 1, chunk_state.rows, dtype=torch.bfloat16)
+        select[..., row] = 1.0
+        host = ttnn.from_torch(
+            select,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(host, chunk_state.last_row_select)
+
     def write_chunk_pad(self, chunk_state: Qwen38TTNNTextModelChunkState, real_rows: int | None) -> None:
         """Host writes of the padded-pass inputs of a 128-row chunk or a slab (outside any trace): the GDN row masks and
-        history select (``gdn.pad_input_images``) and, for a slab, the PLE snapshot's per-block scalars, for a pass whose
+        history select (``gdn.pad_input_images``) and, for a slab, the QSA's pad rows, for a pass whose
         first ``real_rows`` rows are real and the rest padding; ``None`` (or every row) is the full pass.  The 32-row
         form pads through :meth:`write_chunk_accepted`.  One trace serves every real-row count: only these inputs change.
         """
@@ -2821,9 +2930,8 @@ class Qwen38TTNNTextModel:
             ttnn.copy_host_to_device_tensor(tensor, target)
 
         write(images["row_mask"], ttnn.float32, pad.row_mask)
-        write(images["history_select"], ttnn.bfloat16, pad.history_select)
-        if pad.row_mask_c is not None:
-            write(images["row_mask_c"], ttnn.float32, pad.row_mask_c)
+        if pad.history_select is not None:
+            write(images["history_select"], ttnn.bfloat16, pad.history_select)
         qsa_pad = chunk_state.qsa_chunk_constants.pad_rows_col
         if qsa_pad is not None:
             keep = torch.zeros(1, 1, rows, 1, dtype=torch.int64)
@@ -2835,16 +2943,6 @@ class Qwen38TTNNTextModel:
                 mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
             )
             ttnn.copy_host_to_device_tensor(tensor, qsa_pad)
-        ple = chunk_state.layers[PLE_CHECKPOINT_LAYER].ple
-        if ple is not None and ple.snapshot is not None:
-            blocks = len(ple.snapshot_keep)
-            target = blocks - 1 if real_rows is None else (real_rows - 1) // LONG_CHUNK_ROWS
-            for block in range(blocks):
-                flag = 1.0 if block == target else 0.0
-                write(
-                    torch.full((1, 1, 1, 1), 1.0 - flag, dtype=torch.bfloat16), ttnn.bfloat16, ple.snapshot_keep[block]
-                )
-                write(torch.full((1, 1, 1, 1), flag, dtype=torch.bfloat16), ttnn.bfloat16, ple.snapshot_take[block])
         if full:
             self._chunk_pad_full.add(id(chunk_state))
 
@@ -2863,6 +2961,11 @@ class Qwen38TTNNTextModel:
             )
         if self.rope_table is None:
             raise RuntimeError("generic constants are missing; allocate the generic state through this owner")
+        # Text rows are a constant of (rows, first position): built once.
+        first = int(positions[0, 0])
+        plain = first % rows == 0 and torch.equal(positions, torch.arange(first, first + rows).expand(3, -1))
+        if plain and (rows, first) in self._plain_rope_hosts:
+            return self._plain_rope_hosts[rows, first]
         cos, sin = self.rope_table.host_rows_for(positions)
         block_cos, block_sin = self.rope_table.host_rows_for(positions[:, ::QSA_COMPRESS_RATIO])
         block_rows = chunk_state.qsa_chunk_constants.block_tiles * ttnn.TILE_SIZE
@@ -2880,7 +2983,14 @@ class Qwen38TTNNTextModel:
                     mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
                 )
             )
+        if plain:
+            self._plain_rope_hosts[rows, first] = tuple(hosts)
         return tuple(hosts)
+
+    def look_up_ahead(self, token_ids: Sequence[int]) -> None:
+        """Start the n-gram reads of the next :meth:`prepare_chunk_inputs` (these rows, no context) on a thread."""
+
+        self.layers[PLE_CHECKPOINT_LAYER].ple.look_up_ahead(token_ids, None)
 
     def prepare_chunk_inputs(
         self,
@@ -2891,19 +3001,21 @@ class Qwen38TTNNTextModel:
         positions: torch.Tensor | None = None,
         features: torch.Tensor | None = None,
         start_position: int | None = None,
+        ple_later: bool = False,
     ) -> Qwen38TTNNChunkHostInputs:
         """The host half of one chunk's input write (no device call), as host tensors shaped for the chunk state.
 
         The token-rows image (zero sentinel at image pads), the n-gram rows looked up from ``ple_context``, the RoPE
         rows of ``positions`` (int64 ``[3, rows]``; None: plain text positions from ``start_position`` or the device
-        ``P``) and the feature rows of the chunk's image pads (``features`` in pad order).
+        ``P``) and the feature rows of the chunk's image pads (``features`` in pad order).  ``ple_later`` leaves the n-gram
+        rows and the contexts to :meth:`add_chunk_ple_rows`.
         """
 
         self._validate_chunk_state(chunk_state)
         ple = self.layers[PLE_CHECKPOINT_LAYER].ple
         if ple is None:
             raise RuntimeError("checkpoint layer 1 PLE owner is unavailable")
-        token_ids = [int(token) for token in token_ids]
+        token_ids = list(token_ids)
         if len(token_ids) != chunk_state.rows:
             raise ValueError(
                 f"the {chunk_state.rows}-row chunk takes {chunk_state.rows} token ids, got {len(token_ids)}"
@@ -2916,13 +3028,7 @@ class Qwen38TTNNTextModel:
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
         )
-        rows, contexts = ple.host_rows(token_ids, ple_context)
-        embedding_rows = ttnn.from_torch(
-            rows.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
-        )
+        embedding_rows, contexts = (None, ()) if ple_later else ple.host_row_shards(token_ids, ple_context)
         if positions is None:
             if start_position is None:
                 if chunk_state.position is None:
@@ -2936,6 +3042,15 @@ class Qwen38TTNNTextModel:
         feature_rows = None if feature_image is None else self.host_chunk_feature_rows(feature_image)
         return Qwen38TTNNChunkHostInputs(token_rows, embedding_rows, contexts, rope_rows, feature_rows, len(lanes))
 
+    def add_chunk_ple_rows(
+        self, prepared: Qwen38TTNNChunkHostInputs, chunk_state: Qwen38TTNNTextModelChunkState, token_ids, ple_context
+    ) -> Qwen38TTNNChunkHostInputs:
+        """The n-gram rows of inputs prepared and uploaded with ``ple_later``: looked up and copied, behind a replayed head."""
+
+        rows, contexts = self.layers[PLE_CHECKPOINT_LAYER].ple.host_row_shards(token_ids, ple_context)
+        ttnn.copy_host_to_device_tensor(rows, chunk_state.ple_rows.embedding_rows)
+        return replace(prepared, embedding_rows=rows, contexts=contexts)
+
     def upload_chunk_inputs(
         self, chunk_state: Qwen38TTNNTextModelChunkState, prepared: Qwen38TTNNChunkHostInputs
     ) -> None:
@@ -2945,14 +3060,15 @@ class Qwen38TTNNTextModel:
         replay before they land)."""
 
         self._validate_chunk_state(chunk_state)
-        if len(prepared.contexts) != chunk_state.rows + 1:
+        if prepared.embedding_rows is not None and len(prepared.contexts) != chunk_state.rows + 1:
             raise ValueError(
                 f"prepared inputs of {len(prepared.contexts) - 1} rows vs the {chunk_state.rows}-row chunk state"
             )
         if len(prepared.rope_rows) != 4:
             raise ValueError("prepared chunk inputs carry no RoPE rows (prepare_chunk_inputs makes them)")
         ttnn.copy_host_to_device_tensor(prepared.token_rows, chunk_state.token_row)
-        ttnn.copy_host_to_device_tensor(prepared.embedding_rows, chunk_state.ple_rows.embedding_rows)
+        if prepared.embedding_rows is not None:
+            ttnn.copy_host_to_device_tensor(prepared.embedding_rows, chunk_state.ple_rows.embedding_rows)
         rope = chunk_state.rope_rows
         for host, target in zip(prepared.rope_rows, (rope.cos, rope.sin, rope.block_start_cos, rope.block_start_sin)):
             ttnn.copy_host_to_device_tensor(host, target)
@@ -3000,6 +3116,7 @@ class Qwen38TTNNTextModel:
         *,
         gdn_step_anchor: bool = False,
         mtp=None,
+        before_ple: Callable[[], None] | None = None,
     ) -> None:
         """One chunk: selectors (32-row form), RoPE rows and QSA chunk inputs from the device position, the rows-lane
         embedding, 48 layers in place, ``P += rows``. No final mixer or LM head: the first decode replay after the
@@ -3007,11 +3124,10 @@ class Qwen38TTNNTextModel:
         re-anchor; ``mtp`` runs the MTP layer's rows on the layer-47 residual rows. Any failure poisons this owner."""
 
         slab_mtp = mtp is not None and is_slab_rows(chunk_state.rows)
-        if slab_mtp and not (mtp.rows == LONG_CHUNK_ROWS and mtp.slab_rows == chunk_state.rows):
+        if slab_mtp and not (mtp.rows == LONG_CHUNK_ROWS and chunk_state.rows in mtp.slab_rows):
             raise ValueError(
-                f"a {chunk_state.rows}-row slab with MTP drafting runs the {LONG_CHUNK_ROWS}-row twin's slab form "
-                f"(allocated with slab_rows={chunk_state.rows}), got a {mtp.rows}-row extension with slab_rows="
-                f"{mtp.slab_rows}"
+                f"a {chunk_state.rows}-row slab with MTP drafting runs the {LONG_CHUNK_ROWS}-row twin's slab form of "
+                f"that many rows, got a {mtp.rows}-row extension with slab_rows={mtp.slab_rows}"
             )
         if mtp is not None and not slab_mtp and mtp.rows != chunk_state.rows:
             raise ValueError(
@@ -3042,6 +3158,8 @@ class Qwen38TTNNTextModel:
                 chunk_state.token_row, feature_rows=chunk_state.feature_rows.tensor
             )
             for layer_index in range(BACKBONE_LAYERS):
+                if layer_index == PLE_CHECKPOINT_LAYER and before_ple is not None:
+                    before_ple()
                 layer = self.layers[layer_index]
                 residual = layer.forward_chunk_generic(
                     residual,
@@ -3056,9 +3174,13 @@ class Qwen38TTNNTextModel:
                 )
                 processed_layers += 1
             if slab_mtp:
-                # The 128-row twin over the slab's layer-47 residual, slice by slice (mtp_v2: the slab form), its
-                # RoPE rows cut from the slab's host-written rows.
-                mtp.forward_slab_rows(self, residual, rope_rows=rope, position_scalar=state.position.scalar)
+                mtp.forward_slab_rows(
+                    self,
+                    residual,
+                    rope_rows=rope,
+                    qsa_chunk=qsa_chunk,
+                    qsa_chunk_constants=chunk_state.qsa_chunk_constants,
+                )
             elif mtp is not None:
                 mtp.forward_chunk_rows(
                     self,
@@ -3068,6 +3190,16 @@ class Qwen38TTNNTextModel:
                     qsa_chunk_constants=chunk_state.qsa_chunk_constants,
                     selectors=selectors,
                 )
+            if state.last_row is not None:
+                picked = ttnn.matmul(  # an exact 0/1 row, in place in the persistent buffer
+                    chunk_state.last_row_select,
+                    residual,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    compute_kernel_config=self.last_row_compute_config,
+                    optional_output_tensor=state.last_row,
+                )
+                if not same_buffer(picked, state.last_row):
+                    raise RuntimeError("the chunk's last row was not written in place")
             _deallocate_unique(residual)
             qsa_chunk.deallocate()  # the RoPE rows are the chunk state's persistent buffers: not released here
             if selectors is not None:
@@ -3075,6 +3207,29 @@ class Qwen38TTNNTextModel:
             state.position.advance_by(rows)
         except BaseException as error:
             self._mark_poisoned("forward_prefill_chunk_generic", processed_layers, error)
+
+    def first_token(self, state: Qwen38TTNNTextModelGenericState, token_row) -> tuple[Any, Any]:
+        """The greedy token after a chunked prefill's last row, into the persistent ``token_row``: the decode TAIL's final
+        mixer, LM head and resolve on ``state.last_row``.  Returns the candidates and the resolve's own row."""
+
+        hidden = self.final_mixer(state.last_row)
+        lm_head = self.model_io.lm_head
+        logits = lm_head(hidden)
+        _deallocate_unique(hidden)
+        candidates = lm_head.greedy_candidates(logits)
+        own_row = lm_head.resolve_greedy_on_device(candidates, into=token_row)
+        _deallocate_unique(logits.tensor)
+        return candidates, own_row
+
+    def capture_first_token(self, state, token_row, *, guard, cq_id: int = 0) -> tuple[int, tuple[Any, Any]]:
+        """:meth:`first_token` as a trace: its id and the outputs it keeps."""
+
+        with corruptible_allocation_scope(self.mesh_device):
+            trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
+            with guard("first token capture"):
+                outputs = self.first_token(state, token_row)
+            ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
+        return trace_id, outputs
 
     def capture_prefill_chunk(
         self,
@@ -3085,18 +3240,31 @@ class Qwen38TTNNTextModel:
         cq_id: int = 0,
         gdn_step_anchor: bool = False,
         mtp=None,
-    ) -> int:
-        """Capture the chunk body once (after the decode captures, on the same generic state); returns the trace id.
+        split: bool = False,
+    ) -> Any:
+        """Capture the chunk body once (after the decode captures, on the same generic state); returns the trace id, or with
+        ``split`` the ids of its head (the layers before the first PLE read) and its tail, replayed one after the other.
 
         Same discipline as :meth:`capture_decode_generic`; ``gdn_step_anchor`` is baked into the trace.
         """
 
         with corruptible_allocation_scope(self.mesh_device):
-            trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
+            trace_ids = [ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)]
+
+            def next_part() -> None:
+                ttnn.end_trace_capture(self.mesh_device, trace_ids[-1], cq_id=cq_id)
+                trace_ids.append(ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id))
+
             with guard("prefill chunk capture"):
-                self.forward_prefill_chunk_generic(chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp)
-            ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
-        return trace_id
+                self.forward_prefill_chunk_generic(
+                    chunk_state,
+                    state,
+                    gdn_step_anchor=gdn_step_anchor,
+                    mtp=mtp,
+                    before_ple=next_part if split else None,
+                )
+            ttnn.end_trace_capture(self.mesh_device, trace_ids[-1], cq_id=cq_id)
+        return tuple(trace_ids) if split else trace_ids[0]
 
     def _ring_selects(self) -> tuple[Any, ...]:
         """The hand-off's QSA raw-key ring selects (``qsa_module.chunk_handoff_ring_select_rows``: the select depends only
@@ -3161,9 +3329,26 @@ class Qwen38TTNNTextModel:
             if tail_state.rows == CHUNK_ROWS or tail_state.rows_constants.pad is None:
                 raise ValueError(f"a padded tail is a 128-row chunk or a slab, got {tail_state.rows} rows")
         try:
+            traces = self.request_traces
+            if (
+                traces is not None
+                and tail is not None
+                and tail_state.rows in traces.hand_off
+                and tail_rows % CHUNK_ROWS
+            ):
+                self._replay_hand_off(traces, state, chunk_state, tail_state, tail_rows, prefilled, rope_shift)
+                return
             if tail is not None:
-                for layer, layer_chunk, tail_chunk in zip(self.layers, chunk_state.layers, tail_state.layers):
-                    layer.hand_off_padded_tail(layer_chunk, tail_chunk, real_rows=tail_rows)
+                kept_select = qsa_module.kept_tile_select(
+                    self.mesh_device, tail_state.rows, (tail_rows - 1) // CHUNK_ROWS
+                )
+                try:
+                    for layer, layer_chunk, tail_chunk in zip(self.layers, chunk_state.layers, tail_state.layers):
+                        layer.hand_off_padded_tail(
+                            layer_chunk, tail_chunk, real_rows=tail_rows, kept_select=kept_select
+                        )
+                finally:
+                    _deallocate_unique(kept_select)
                 self.write_chunk_pad(tail_state, None)
             ring_select = self._ring_selects()[prefilled % CHUNK_ROWS]
             state.position.reset(prefilled, rope_shift)
@@ -3174,6 +3359,128 @@ class Qwen38TTNNTextModel:
             self.write_chunk_accepted(chunk_state, CHUNK_ROWS - 1)
         except BaseException as error:
             self._mark_poisoned("finish_prefill", 0, error)
+
+    # The fixed-address device ops around a prefill (several hundred small copies) dispatched one by one cost the host tens
+    # of milliseconds per request; as traces they cost a replay.
+
+    def allocate_request_selects(self, slab_forms: Sequence[int]) -> tuple[dict[int, Any], Any]:
+        """The persistent selects of the traced hand-off from each slab form, before any capture."""
+
+        ring = ttnn.clone(self._ring_selects()[0], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return {rows: qsa_module.kept_tile_select(self.mesh_device, rows, 0) for rows in slab_forms}, ring
+
+    def capture_request_traces(
+        self,
+        state: Qwen38TTNNTextModelGenericState,
+        chunk_state: Qwen38TTNNTextModelChunkState,
+        longer_states: Sequence[Qwen38TTNNTextModelChunkState],
+        snapshot: Qwen38TTNNTextModelGenericSnapshot,
+        selects: tuple[dict[int, Any], Any],
+        *,
+        guard: Callable[[str], AbstractContextManager[Any]],
+        cq_id: int = 0,
+    ) -> Qwen38TTNNRequestTraces:
+        """Capture the reset, the padded slabs' hand-offs per ring phase and the snapshot copies; ``longer_states``: every
+        other form's.  Nothing executes; the host phases are left at position zero."""
+
+        self._validate_generic_state(state)
+        self._validate_generic_snapshot(snapshot)
+        kept_selects, ring_select = selects
+
+        def record(label: str, body: Callable[[], None]) -> Any:
+            with corruptible_allocation_scope(self.mesh_device):
+                trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
+                with guard(label):
+                    body()
+                ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
+            return trace_id
+
+        def reset() -> None:
+            for layer, layer_state in zip(self.layers, state.layers):
+                layer.reset_generic_state_inplace(layer_state)
+            for chunks in (chunk_state, *longer_states):
+                for layer, layer_state, layer_chunk in zip(self.layers, state.layers, chunks.layers):
+                    layer.reset_chunk_state_inplace(layer_chunk, layer_state)
+
+        def hand_off(slab_state: Qwen38TTNNTextModelChunkState, phase: int) -> None:
+            for layer, layer_state, layer_chunk, layer_slab in zip(
+                self.layers, state.layers, chunk_state.layers, slab_state.layers
+            ):
+                layer.hand_off_slab_attention(
+                    layer_chunk,
+                    layer_state,
+                    layer_slab,
+                    conv_phase=phase,
+                    kept_select=kept_selects[slab_state.rows],
+                    ring_select=ring_select,
+                )
+
+        def copy_snapshot() -> None:
+            for label, source, target in snapshot.pairs:
+                _copy_inplace(source, target, label=f"{label} snapshot capture")
+
+        self.request_traces = Qwen38TTNNRequestTraces(
+            reset=record("request reset capture", reset),
+            hand_off={
+                slab.rows: tuple(
+                    record(f"hand-off phase {phase} capture", lambda slab=slab, phase=phase: hand_off(slab, phase))
+                    for phase in range(gdn_module.CONV_KERNEL_SIZE)
+                )
+                for slab in longer_states
+                if slab.rows in kept_selects
+            },
+            snapshot=record("prompt snapshot capture", copy_snapshot),
+            kept_selects=kept_selects,
+            ring_select=ring_select,
+        )
+        self._set_conv_phases(state, 0)
+        return self.request_traces
+
+    @staticmethod
+    def _set_conv_phases(state: Qwen38TTNNTextModelGenericState, phase: int) -> None:
+        for layer_state in state.layers:
+            if hasattr(layer_state.attention, "conv_phase"):
+                layer_state.attention.conv_phase = phase
+
+    def _replay_request_trace(self, trace_id: Any) -> None:
+        ttnn._ttnn_execute_trace(self.mesh_device, trace_id, cq_id=0, blocking=False)
+
+    def replay_request_reset(self, state: Qwen38TTNNTextModelGenericState) -> None:
+        """:meth:`reset_generic_state_inplace` and the captured chunk states' :meth:`reset_chunk_state_inplace`.  The capture
+        validated the state's buffers and fixed their addresses."""
+
+        if state._owner is not self._state_owner:
+            raise ValueError("the generic state was not allocated by this model owner")
+        try:
+            state.position.reset(0, 0)
+            self._replay_request_trace(self.request_traces.reset)
+            self._set_conv_phases(state, 0)
+            state.layers[PLE_CHECKPOINT_LAYER].ple.token_context = None
+        except BaseException as error:
+            self._mark_poisoned("replay_request_reset", 0, error)
+
+    def _replay_hand_off(self, traces, state, chunk_state, slab_state, real_rows, prefilled, rope_shift) -> None:
+        select = qsa_module.kept_tile_select(
+            self.mesh_device, slab_state.rows, (real_rows - 1) // CHUNK_ROWS, device=False
+        )
+        ttnn.copy_host_to_device_tensor(select, traces.kept_selects[slab_state.rows])
+        ring = ttnn.from_torch(
+            qsa_module.chunk_handoff_ring_select_rows(prefilled),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(ring, traces.ring_select)
+        phase = prefilled % gdn_module.CONV_KERNEL_SIZE
+        self._replay_request_trace(traces.hand_off[slab_state.rows][phase])
+        self._set_conv_phases(state, phase)
+        index = PLE_CHECKPOINT_LAYER
+        self.layers[index].hand_off_slab_ple(
+            chunk_state.layers[index], state.layers[index], slab_state.layers[index], real_rows=real_rows
+        )
+        self.write_chunk_pad(slab_state, None)
+        state.position.reset(prefilled, rope_shift)
+        self.write_chunk_accepted(chunk_state, CHUNK_ROWS - 1)
 
     # ------------------------------------------------------------------ lanes (batched decode, B = 1..32)
     # forward_decode_lanes is forward_decode_generic over B lanes. One trace per GDN ring residue serves the step:
@@ -3653,6 +3960,8 @@ class Qwen38TTNNTextModel:
 
         self._validate_generic_state(state)
         gdn_states = [s.attention for s in state.layers if isinstance(s.attention, gdn_module.Qwen38TTNNGDNState)]
+        if any(s.recurrent_slice is not None for s in gdn_states):
+            raise RuntimeError("lanes read the GDN states in tile order: QWEN38_GDN_SLICE_STATE=1 cannot serve them")
         qsa_states = [
             s.attention for s in state.layers if isinstance(s.attention, qsa_module.Qwen38TTNNQSAGenericState)
         ]

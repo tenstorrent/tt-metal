@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // main_tail, rope core reader: the -1 scalar tile, the cos/sin tiles, then the hand-off from its norm core.
-// Compile-time args: TensorAccessorArgs cos, sin.  Runtime args: 0 cos, 1 sin addresses.
+// Compile-time args: TensorAccessorArgs cos, sin.  Runtime args: 0 cos, 1 sin addresses, 2-3 the norm core's NoC (x,
+// y).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -11,6 +12,7 @@
 #include "api/tensor/noc_traits.h"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 #include "main_tail_cbs.h"
+#include "main_tail_started.h"
 
 using namespace main_tail;
 
@@ -23,6 +25,7 @@ void kernel_main() {
     const auto sin = TensorAccessor(sin_args, sin_addr);
     const Noc noc;
     Semaphore<> rope_handoff(rope_semaphore_id);
+    started_raise(get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3));
 
     {
         generate_bcast_col_scalar(CircularBuffer(cb_scalar), 0xBF800000u);
@@ -55,4 +58,5 @@ void kernel_main() {
         CircularBuffer(cb_rot).push_back(rope_tiles);
         rope_handoff.set(0);
     }
+    noc_async_atomic_barrier();  // the started raise
 }

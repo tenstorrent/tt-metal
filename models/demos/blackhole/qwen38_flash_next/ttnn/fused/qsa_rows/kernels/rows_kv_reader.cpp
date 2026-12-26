@@ -1,19 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// main_tail_rows, the KV core's reader (one core): the verify chain's packed KV write on the 32-row tile at R real
-// rows. The value tiles (8) come from the v projection window, the key's rotated tiles (8, 9) and normalized tiles
-// (10..15) from the key cores (main_tail's writer_rope / writer_norm, role 1, into cb_pack with the key-rotated /
-// key-normalized semaphores). The current cache block (the 32 row-major rows at P & ~31) is read back, row j < R with
-// (P + j) in that block replaces row (P + j) & 31 with the packed row [v_j | k_j] (tile row j of the 16 pack tiles, -0
-// -> +0 as the chain's one-hot placement leaves it), its rows past P % 32 + R - 1 are zeroed as the chain leaves them,
-// the 32 rows go to the writer (cb_block); then, unless single_row, the NEXT block: 32 zero rows with the rows crossing
-// the block edge placed at their slots (cb_next) -- the chain writes that block every pass (stage_b_select @ packed).
-// Rows past R (the tile's stale rows) are never read. The row count R is read from a uint32 [1, 1, 1, 1] page as well
-// (the verify form's constant k + 1, the commit form's accepted count a*: one program for both), clamped to 32.
-// Compile-time args: TensorAccessorArgs cache, v, position, rows. Runtime args: 0 cache, 1 v, 2 position, 3 rows
-// addresses, 4 first tile of the value in v, 5 single_row. No read-back: only the rows this pass places are built and
-// handed to the writer (the reader never reads the cache, so it takes no page table under PAGED).
+// main_tail_rows, the KV core's reader (one core): the packed KV rows of the 32-row tile's R real rows. The value tiles
+// (8) come from the v projection window, the key's rotated tiles (8, 9) and normalized tiles (10..15) from the key
+// cores (into cb_pack, each hand-off counted on its semaphore). Row j < R becomes the packed row [v_j | k_j] (-0 -> +0)
+// of position P + j: in cb_block for the block at P & ~31, in cb_next for the rows crossing the block edge (none with
+// single_row). Only these rows are handed to the writer; the cache is not read, so PAGED needs no page table here. Rows
+// past R are never read; R is read from a uint32 [1, 1, 1, 1] page and clamped to 32.
+// Compile-time args: TensorAccessorArgs cache, v, position, rows.  Runtime args: 0 cache, 1 v, 2 position, 3 rows
+// addresses, 4 first tile of the value in v, 5 single_row, 6-9 the key norm and key rope cores' NoC (x, y).
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -21,6 +16,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "../../qsa_block/kernels/main_tail_cbs.h"
+#include "../../qsa_block/kernels/main_tail_started.h"
 #include "rows_kv_cbs.h"
 using namespace main_tail;
 using namespace rows_kv;
@@ -42,6 +38,9 @@ void kernel_main() {
     const auto rows_page = TensorAccessor(rows_args, rows_addr);
     const Noc noc;
     Semaphore<> key_rotated_handoff(key_rotated_semaphore_id), key_normalized_handoff(key_normalized_semaphore_id);
+    for (uint32_t k = 0; k < 2; ++k) {  // started: the key cores write into cb_pack
+        started_raise(get_arg_val<uint32_t>(6 + 2 * k), get_arg_val<uint32_t>(7 + 2 * k));
+    }
 
     // the tile's first position P and the row count R (uint32 [1, 1, 1, 1] each) and the value tiles into pack slots
     // 0..7
@@ -114,4 +113,5 @@ void kernel_main() {
     CircularBuffer(cb_next).push_back(block_pages);
     key_rotated_handoff.set(0);
     key_normalized_handoff.set(0);
+    noc_async_atomic_barrier();  // the started raises
 }

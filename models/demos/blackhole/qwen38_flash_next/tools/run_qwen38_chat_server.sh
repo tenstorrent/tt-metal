@@ -8,7 +8,7 @@
 #   --profile p150-line     4x p150 in one host as an ethernet line, ttnn's default descriptor; the route is
 #                           derived at start
 #   --profile qb2           p300-based box (QuietBox 2, or a 4x p300 host with --instance 0|1) -- UNTESTED, see README
-#   --devices A,B,C,D       run p150-line on these four KMD device nodes (four chips of a larger host); a container
+#   --devices A,B,C,D       run p150-line (or tt-quietbox, for a ring) on these four KMD device nodes (four chips of a larger host); a container
 #                           that presents exactly four nodes runs p150-line on them without it
 #   --checkpoint DIR        the ModelScope checkpoint directory (tools/download_checkpoint.py)
 #   --cache-root DIR        the converted weights, the BF4 expert cache, the model I/O cache, the JIT cache and the run
@@ -42,6 +42,7 @@
 #                           teacher-force the reference corpus Q38-REF-v1 through the chain before READY and write
 #                           the agreement records, the device column and its score against F (needs the sampled
 #                           server; see tools/qwen38_reference_corpus.py)
+#   --agreement-verify [--agreement-verify-accept N,N,..]: score the MTP verify rows instead (needs --mtp)
 #   QWEN38_DENSE_WEIGHT_DTYPE=bf8|bf16|bf4 (environment; default bf8): the resident dense matmul
 #                           weights' dtype (ttnn/decode_matmul.py); the launcher passes it through and prints it
 #
@@ -62,13 +63,13 @@ readonly SERVER="$HERE/qwen38_chat_server.py"
 readonly DEVICE_ROOT=/dev/tenstorrent
 
 die() { printf 'run_qwen38_chat_server: %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp= port=8000 host=0.0.0.0 long_chunks=
 prefill_slab=
 acceptance= acceptance_prompts= require_json_96= acceptance_only= prepare_only= bf4_stage_limit=
 serve_seconds= python= validate_only= prefill_mode=chunked sampling=1 stall_seconds=300 lanes= lanes_stall_budget=
-agreement_reference= agreement_parts= agreement_items= agreement_full_logits=
+agreement_reference= agreement_parts= agreement_items= agreement_full_logits= agreement_verify= agreement_verify_accept=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --profile) profile=${2-}; shift 2 ;;
@@ -100,6 +101,8 @@ while [[ $# -gt 0 ]]; do
         --agreement-parts) agreement_parts=${2-}; shift 2 ;;
         --agreement-items) agreement_items=${2-}; shift 2 ;;
         --agreement-full-logits) agreement_full_logits=${2-}; shift 2 ;;
+        --agreement-verify) agreement_verify=1; shift ;;
+        --agreement-verify-accept) agreement_verify_accept=${2-}; shift 2 ;;
         -h|--help) usage ;;
         *) die "unknown argument $1 (see --help)" ;;
     esac
@@ -124,8 +127,9 @@ python=${python:-$REPO_ROOT/python_env/bin/python}
 
 case "$profile" in
     tt-quietbox)
-        [[ "$instance" == 0 && -z "$devices" ]] || die "--instance and --devices do not apply to --profile tt-quietbox"
-        hardware_profile=tt-quietbox visible_devices=0,1,2,3
+        [[ "$instance" == 0 ]] || die "--instance applies to --profile qb2"
+        # --devices: four chips of a larger host that form an ethernet ring
+        hardware_profile=tt-quietbox visible_devices=${devices:-0,1,2,3}
         descriptor="$HERE/qb_p150_x4_1x4_line_mesh_graph_descriptor.textproto" ;;
     p150-line)
         [[ "$instance" == 0 ]] || die "--instance applies to --profile qb2"
@@ -170,7 +174,7 @@ export TT_METAL_HOME="$REPO_ROOT"
 export TT_VISIBLE_DEVICES="$visible_devices"
 [[ -z "$descriptor" ]] || export TT_MESH_GRAPH_DESC_PATH="$descriptor"
 export TT_METAL_TRACE_ALLOC_TRACKING=1
-export TT_METAL_CACHE="$cache_root/jit-cache"
+export TT_METAL_CACHE="${QWEN38_JIT_CACHE_DIR:-$cache_root/jit-cache}"
 export TT_METAL_LOGS_PATH="$run_dir/metal-logs"
 export TMPDIR="$run_dir/tmp"
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
@@ -191,6 +195,8 @@ args=(
     --host "$host" --port "$port"
 )
 [[ -z "$devices" ]] || args+=(--device-nodes "$devices")
+# measurement only: a device-profile session (the profiler variables set) serves through the MTP chain
+[[ -n "$mtp" || -z "${QWEN38_MEAS_PROFILE_MTP:-}" || -z "${TT_METAL_DEVICE_PROFILER:-}" ]] || mtp=$QWEN38_MEAS_PROFILE_MTP
 if [[ -n "$mtp" ]]; then
     [[ "$mtp" == 3 || "$mtp" == 4 || "$mtp" == 5 ]] || die "--mtp takes 3, 4 or 5, got $mtp"
     args+=(--mtp "$mtp")
@@ -204,6 +210,15 @@ fi
 [[ -z "$sampling" ]] || args+=(--sampling)
 [[ "$stall_seconds" == 0 ]] || args+=(--stall-seconds "$stall_seconds")
 [[ -z "$lanes" ]] || args+=(--lanes "$lanes")
+if [[ -n "$lanes" ]]; then
+    # The single-lane chain beside the lanes only checks them: its fast programs' persistent L1 (a stage on every core)
+    # does not fit beside the lanes' own and the 2048-row prefill slab.
+    single=gr_span,greedy_rows,gdn_rows_solve,mtp_mix,draft_glue,qsa_rows_attend
+    export QWEN38_FUSED_OFF="${QWEN38_FUSED_OFF:+$QWEN38_FUSED_OFF,}$single"
+    export QWEN38_GDN_IN_ROWS_STRIPS="${QWEN38_GDN_IN_ROWS_STRIPS:-core}"
+    # two users of four rows: their pass runs its layer boundaries on gr_span's eight-row form
+    if [[ -n "$mtp" ]] && (( lanes * (mtp + 1) == 8 )); then export QWEN38_LANES_SPAN="${QWEN38_LANES_SPAN:-1}"; fi
+fi
 [[ -z "$lanes_stall_budget" ]] || args+=(--lanes-stall-budget "$lanes_stall_budget")
 [[ -z "$acceptance" ]] || args+=(--acceptance-prompts "$HERE/acceptance/greedy-prompts.jsonl")
 [[ -z "$acceptance_prompts" ]] || args+=(--acceptance-prompts "$acceptance_prompts")
@@ -219,6 +234,8 @@ if [[ -n "$agreement_reference" ]]; then
     if [[ -n "$agreement_parts" ]]; then read -r -a agreement_part_list <<<"$agreement_parts"; args+=(--agreement-parts "${agreement_part_list[@]}"); fi
     if [[ -n "$agreement_items" ]]; then read -r -a agreement_item_list <<<"$agreement_items"; args+=(--agreement-items "${agreement_item_list[@]}"); fi
     [[ -z "$agreement_full_logits" ]] || args+=(--agreement-full-logits "$agreement_full_logits")
+    [[ -z "$agreement_verify" ]] || args+=(--agreement-verify)
+    [[ -z "$agreement_verify_accept" ]] || args+=(--agreement-verify-accept "$agreement_verify_accept")
 else
     [[ -z "$agreement_parts$agreement_items$agreement_full_logits" ]] || die "--agreement-parts, --agreement-items and --agreement-full-logits need --agreement-reference"
 fi

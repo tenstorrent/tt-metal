@@ -148,3 +148,73 @@ def test_gdn_step_against_oracle_arithmetic(mesh_device, rows, record_property):
         finally:
             for tensor in owned:
                 ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("rows", [1, 2])
+def test_gdn_step_column_blocks_bitwise(mesh_device, rows):
+    """The four-block split against the whole-head item: ring slot, state and gated output bit for bit over steps."""
+
+    out_config, _ = dram_sharded_matmul_configs(mesh_device, gs.VALUE_WIDTH, HIDDEN, num_cores=16)
+    state_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 1))
+    rng = torch.Generator().manual_seed(913)
+    owned = []
+
+    def upload_owned(host, dtype, *, shard_dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        owned.append(upload(mesh_device, host, dtype, memory_config=memory_config, shard_dim=shard_dim))
+        return owned[-1]
+
+    def bf16(*shape, scale=0.2):
+        return (torch.randn(shape, generator=rng) * scale).to(torch.bfloat16)
+
+    try:
+        taps = [upload_owned(bf16(DIES, gs.QKV_WIDTH).reshape(1, 1, 1, -1), ttnn.bfloat16) for _ in range(4)]
+        dt_bias = upload_owned((torch.randn(DIES, gs.HEADS, generator=rng) * 0.2).reshape(1, 1, 1, -1), ttnn.float32)
+        neg_exp_a = upload_owned(
+            (-torch.exp(torch.randn(DIES, gs.HEADS, generator=rng) * 0.2)).reshape(1, 1, 1, -1), ttnn.float32
+        )
+        constants = gs.constant_tiles(mesh_device, dt_bias, neg_exp_a)
+        owned.append(constants)
+        norm_host = (1.0 + torch.randn(gs.HEAD_DIM, generator=rng) * 0.1).to(torch.bfloat16)
+        norm = upload_owned(norm_host.reshape(1, 1, 1, -1), ttnn.bfloat16, shard_dim=None)
+        state_host = torch.randn(rows, DIES * gs.HEADS, gs.HEAD_DIM, gs.HEAD_DIM, generator=rng) * 0.05
+        image = ttnn.from_torch(state_host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=state_mapper)
+        recurrent = upload_owned(state_host, ttnn.float32, shard_dim=1)
+        slot_hosts = [bf16(1, 1, rows, DIES * gs.QKV_WIDTH) for _ in range(4)]
+        slots = [upload_owned(host, ttnn.bfloat16) for host in slot_hosts]
+        slot_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3))
+        slot_images = [
+            ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=slot_mapper)
+            for host in slot_hosts
+        ]
+        out = fp.allocate((1, 1, rows, gs.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, out_config)
+        owned.append(out)
+        projections = [
+            upload_owned(
+                bf16(rows, DIES, gs.PROJECTION_WIDTH).reshape(1, 1, rows, -1),
+                ttnn.bfloat16,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            for _ in range(3)
+        ]
+
+        def steps(split):
+            ttnn.copy_host_to_device_tensor(image, recurrent)
+            for slot, slot_image in zip(slots, slot_images):
+                ttnn.copy_host_to_device_tensor(slot_image, slot)
+            results = []
+            for step, projected in enumerate(projections):
+                window = [slots[(step + index) % 4] for index in range(4)]
+                gs.run(projected, window[:3], window[3], taps, constants, norm, recurrent, out, split=split)
+                results.append([download_shards(tensor) for tensor in (window[3], recurrent, out)])
+            return results
+
+        whole, split = steps(1), steps(gs.SPLIT)
+        for step, (a, b) in enumerate(zip(whole, split)):
+            for name, x, y in zip(("ring slot", "state", "gated output"), a, b):
+                for die, (xd, yd) in enumerate(zip(x, y)):
+                    assert torch.equal(xd, yd), f"rows {rows}, step {step}, {name}, die {die}"
+    finally:
+        for tensor in owned:
+            ttnn.deallocate(tensor)

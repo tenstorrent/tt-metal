@@ -39,8 +39,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     TensorPlacement,
     is_slab_rows,
     require_lane_count,
+    slab_working_memory_config,
     tensor_metadata,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_scatter
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import (
     CONV_KERNEL_SIZE,
     Qwen38TTNNGDN,
@@ -617,12 +619,15 @@ class Qwen38TTNNDecoderLayer:
             actions.append(("PLE state", state.ple.deallocate))
         _run_cleanup_actions("decoder-layer state", actions)
 
-    def allocate_generic_state(self, paging=None, pools=None, page_table=None) -> Qwen38TTNNDecoderLayerGenericState:
+    def allocate_generic_state(
+        self, paging=None, pools=None, page_table=None, *, slice_order: bool | None = None
+    ) -> Qwen38TTNNDecoderLayerGenericState:
         """Allocate the fixed-address state of the position-generic body (``paging`` / ``pools`` / ``page_table``:
-        the shared paged caches of an attention layer, see ``Qwen38TTNNQSA.allocate_generic_state``)."""
+        the shared paged caches of an attention layer, see ``Qwen38TTNNQSA.allocate_generic_state``; ``slice_order``:
+        a GDN layer's, see ``Qwen38TTNNGDN.allocate_state``)."""
 
         if isinstance(self.attention, Qwen38TTNNGDN):
-            attention = self.attention.allocate_state()
+            attention = self.attention.allocate_state(slice_order=slice_order)
         else:
             attention = self.attention.allocate_generic_state(paging, pools, page_table)
         ple = None
@@ -942,7 +947,8 @@ class Qwen38TTNNDecoderLayer:
         observe("after-ple")
 
         observe("before-attention-gr-read")
-        attention_input, attention_gr_state = self.attention_gr.read(residual)
+        prefetch = self.attention.decode_prefetch() if isinstance(self.attention, Qwen38TTNNGDN) else None
+        attention_input, attention_gr_state = self.attention_gr.read(residual, prefetch=prefetch)
         observe("after-attention-gr-read")
         self._validate_block(attention_input, label="attention GR read")
         if isinstance(self.attention, Qwen38TTNNGDN):
@@ -1020,7 +1026,8 @@ class Qwen38TTNNDecoderLayer:
         observe("after-ple")
 
         observe("before-attention-gr-read")
-        attention_input, attention_gr_state = self.attention_gr.read(residual)
+        prefetch = self.attention.decode_prefetch() if isinstance(self.attention, Qwen38TTNNGDN) else None
+        attention_input, attention_gr_state = self.attention_gr.read(residual, prefetch=prefetch)
         observe("after-attention-gr-read")
         self._validate_block(attention_input, label="attention GR read")
         if isinstance(self.attention, Qwen38TTNNGDN):
@@ -1154,8 +1161,11 @@ class Qwen38TTNNDecoderLayer:
 
     def _validate_block_rows(self, hidden, *, label: str, rows: int = CHUNK_ROWS) -> None:
         expected = block_rows_shape(rows)
-        if _shape(hidden) != expected or hidden.dtype != ttnn.bfloat16 or hidden.layout != ttnn.TILE_LAYOUT:
-            raise RuntimeError(f"{label} must be BF16 TILE {list(expected)}, got {tensor_metadata(hidden)}")
+        dtypes = (ttnn.bfloat16, ttnn.bfloat8_b) if is_slab_rows(rows) else (ttnn.bfloat16,)  # a slab moves bfp8 rows
+        if _shape(hidden) != expected or hidden.dtype not in dtypes or hidden.layout != ttnn.TILE_LAYOUT:
+            raise RuntimeError(
+                f"{label} must be BF16{' or BFP8' if len(dtypes) > 1 else ''} TILE {list(expected)}, got {tensor_metadata(hidden)}"
+            )
         self.mesh_contract.validate_tensor(hidden, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
 
     def _validate_chunk_state(self, state: Qwen38TTNNDecoderLayerChunkState) -> None:
@@ -1181,7 +1191,7 @@ class Qwen38TTNNDecoderLayer:
             raise ValueError(f"chunk attention state holds {attention_rows} rows, the chunk state {state.rows}")
         if (self.ple is None) != (state.ple is None):
             raise ValueError("PLE rows state must be present exactly on the PLE layer")
-        # A slab's PLE runs the 128-row pass per block: its rows state holds 128 rows.
+        # A slab's PLE has its own buffers beside a 128-row rows state.
         ple_rows = LONG_CHUNK_ROWS if is_slab_rows(state.rows) else state.rows
         if state.ple is not None and state.ple.rows != ple_rows:
             raise ValueError(f"PLE rows state holds {state.ple.rows} rows, the chunk state needs {ple_rows}")
@@ -1205,12 +1215,12 @@ class Qwen38TTNNDecoderLayer:
         """
 
         rows = constants.rows
-        if rows != CHUNK_ROWS and (base is None or base.rows != CHUNK_ROWS or local_combine_output is None):
-            raise ValueError(
-                f"the {rows}-row chunk state needs the layer's 32-row chunk state and the shared combine buffer"
-            )
-        if rows == CHUNK_ROWS and (base is not None or local_combine_output is not None):
-            raise ValueError("the 32-row chunk state owns its histories and combine buffer")
+        if rows != CHUNK_ROWS and (base is None or base.rows != CHUNK_ROWS):
+            raise ValueError(f"the {rows}-row chunk state needs the layer's 32-row chunk state")
+        if (local_combine_output is None) != (rows != LONG_CHUNK_ROWS):
+            raise ValueError(f"the {LONG_CHUNK_ROWS}-row chunk state, and no other, takes the shared combine buffer")
+        if rows == CHUNK_ROWS and base is not None:
+            raise ValueError("the 32-row chunk state owns its histories")
         if gdn_body is not None and (not is_slab_rows(rows) or not isinstance(self.attention, Qwen38TTNNGDN)):
             raise ValueError("a shared GDN rows body is a slab GDN layer's option")
         if isinstance(self.attention, Qwen38TTNNGDN):
@@ -1226,7 +1236,7 @@ class Qwen38TTNNDecoderLayer:
                 ple = self.ple.allocate_rows_state(
                     LONG_CHUNK_ROWS if is_slab_rows(rows) else rows,
                     history=None if base is None else base.ple.history,
-                    slab_blocks=rows // LONG_CHUNK_ROWS if is_slab_rows(rows) else 0,
+                    slab_rows=rows if is_slab_rows(rows) else 0,
                 )
             moe = self._chunk_moe(
                 rows, local_combine_output=local_combine_output, routed_tokens_per_call=routed_tokens_per_call
@@ -1258,24 +1268,6 @@ class Qwen38TTNNDecoderLayer:
             admitted_rows=SUPPORTED_ROWS + ((rows,) if is_slab_rows(rows) else ()),
             prefill_dense=self.mlp.prefill_dense,  # the layer's policy and resident prefill weights, shared
         )
-
-    def admit_slab_call(self, rows: int) -> bool:
-        """Whether moe_compute takes a slab's rows in one call (``Qwen38TTNNMoE.admit_slab_call``), asked of a
-        one-call slab MoE instance over this layer's weights and experts, before any slab state exists; the probe
-        instance and its combine buffer are released before the answer returns. A failed release raises
-        ``Qwen38TTNNLayerCleanupError`` naming the answer, or carrying the admission's own error as ``primary``."""
-
-        probe = self._chunk_moe(rows, local_combine_output=None, routed_tokens_per_call=None)  # owns its buffer
-        release = [("slab admission probe MoE buffers", probe.release_owned_buffers)]
-        try:
-            with self.expert_streamer.layer(self.layer_index, namespace=self.namespace.value) as packed_experts:
-                admitted = probe.admit_slab_call(*packed_experts)
-        except BaseException as error:
-            _run_cleanup_actions(f"layer {self.layer_index} slab call admission", release, primary=error)
-            raise
-        answer = "takes" if admitted else "refuses"
-        _run_cleanup_actions(f"layer {self.layer_index} slab call admission (moe_compute {answer} the call)", release)
-        return admitted
 
     def _release_chunk_attention_state(self, attention_state) -> None:
         if isinstance(self.attention, Qwen38TTNNGDN):
@@ -1320,38 +1312,6 @@ class Qwen38TTNNDecoderLayer:
         if state.ple is not None and state.rows == CHUNK_ROWS:
             state.ple.load_from_state(generic_state.ple)
 
-    def _inject_ple_slab(self, residual_rows, prepared: Qwen38TTNNPLERowsPreparedInput, rows_state):
-        """The slab's PLE: the 128-row chunk pass (inject + full commit, bitwise the long chunk) per 128-row block of
-        the residual rows and the prepared rows, the injected blocks concatenated.  The PLE's gate keeps token-major
-        ``[rows, 4, 2560]`` fp32 intermediates whose branch dim pads to a tile: at 2048 rows they would be 670 MB."""
-
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        rows = _shape(residual_rows)[2]
-        blocks = []
-        for start in range(0, rows, LONG_CHUNK_ROWS):
-            residual_block = ttnn.slice(
-                residual_rows,
-                (0, 0, start, 0),
-                (1, RESIDUAL_BRANCHES, start + LONG_CHUNK_ROWS, LOCAL_HIDDEN_SIZE),
-                memory_config=dram,
-            )
-            rows_block = ttnn.slice(
-                prepared.embedding_rows,
-                (0, 0, start, 0),
-                (1, 1, start + LONG_CHUNK_ROWS, LOCAL_HIDDEN_SIZE),
-                memory_config=dram,
-            )
-            rows_block.update_tensor_topology(prepared.embedding_rows.tensor_topology())
-            block_prepared = Qwen38TTNNPLERowsPreparedInput(rows_block, (), ())
-            blocks.append(self.ple.inject_rows(residual_block, block_prepared, rows_state))
-            self.ple.snapshot_window(rows_state, start // LONG_CHUNK_ROWS)  # the padded pass's carry (see the state)
-            self.ple.commit_rows_full(rows_state)
-            block_prepared.release()
-        _deallocate_unique(residual_rows)
-        residual = ttnn.concat(blocks, dim=2, memory_config=dram)
-        _deallocate_unique(*blocks)
-        return residual
-
     def forward_chunk_generic(
         self,
         residual_rows,
@@ -1386,7 +1346,7 @@ class Qwen38TTNNDecoderLayer:
                 raise ValueError("the PLE layer's chunk needs its prepared persistent PLE rows")
             generic_state.ple.token_context = None
             if is_slab_rows(rows):
-                residual = self._inject_ple_slab(residual_rows, prepared_ple_rows, chunk_state.ple)
+                residual = self.ple.inject_slab(residual_rows, prepared_ple_rows, chunk_state.ple)
             else:
                 residual = self.ple.inject_rows(residual_rows, prepared_ple_rows, chunk_state.ple)
                 if selectors is None:
@@ -1399,10 +1359,22 @@ class Qwen38TTNNDecoderLayer:
             residual = residual_rows
         self._validate_residual_rows(residual, label="chunk PLE-injected residual rows", rows=rows)
 
-        attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
+        # A slab's blocks return each device's part of their output: its scatter, sum and residual write are one program.
+        slab = is_slab_rows(rows)
+        partial = slab and slab_scatter.serves(self.attention_gr.mesh_device)
+        # A slab's attention takes bfp8 rows, gathered in half the time.  The MoE does not: rounded so, near ties of its router change
+        # experts and the next tokens' distributions move measurably (docs/PREFILL.md).
+        attention_input, attention_gr_state = self.attention_gr.read_rows(
+            residual, **({"slab_dtype": ttnn.bfloat8_b} if slab else {})
+        )
         self._validate_block_rows(attention_input, label="chunk attention GR read", rows=rows)
         if isinstance(self.attention, Qwen38TTNNGDN):
-            result = self.attention.forward_rows(attention_input, generic_state.attention, chunk_state.attention)
+            result = self.attention.forward_rows(
+                attention_input,
+                generic_state.attention,
+                chunk_state.attention,
+                **({"partial_output": True} if partial else {}),
+            )
             if selectors is None:
                 self.attention.commit_rows_full(generic_state.attention, chunk_state.attention, result.final_state)
             else:
@@ -1411,7 +1383,7 @@ class Qwen38TTNNDecoderLayer:
                 )
                 _deallocate_unique(result.final_state)
             attention_hidden = result.hidden_rows  # the persistent rows output: never deallocated here
-            persistent_hidden = True
+            persistent_hidden = not partial
         else:
             if rope_rows is None or qsa_chunk is None or qsa_chunk_constants is None:
                 raise ValueError("chunk QSA needs the RoPE rows, the chunk inputs and the chunk constants")
@@ -1425,12 +1397,20 @@ class Qwen38TTNNDecoderLayer:
                 block_start_sin=rope_rows.block_start_sin,
                 chunk=qsa_chunk,
                 constants=qsa_chunk_constants,
+                **({"partial_output": True} if partial else {}),
             )
             persistent_hidden = False
         _deallocate_unique(attention_input)
-        self._validate_block_rows(attention_hidden, label="chunk attention output", rows=rows)
+        if not partial:
+            self._validate_block_rows(attention_hidden, label="chunk attention output", rows=rows)
 
-        residual = self.attention_gr.write_rows(attention_hidden, attention_gr_state)
+        # A slab's residual stays in L1 through the MoE; past it, a slab longer than 2048 rows needs that L1 for its projections.
+        write = self.attention_gr.write_partial if partial else self.attention_gr.write_rows
+        residual = write(
+            attention_hidden,
+            attention_gr_state,
+            **({"slab_memory_config": slab_working_memory_config(rows)} if slab else {}),
+        )
         _deallocate_unique(
             None if persistent_hidden else attention_hidden,
             attention_gr_state.residual,
@@ -1443,14 +1423,55 @@ class Qwen38TTNNDecoderLayer:
         with self.expert_streamer.layer(self.layer_index, namespace=self.namespace.value) as packed_experts:
             if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
                 raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")
-            mlp_result = chunk_state.moe.forward(mlp_input, packed_experts[0], packed_experts[1])
+            mlp_result = chunk_state.moe.forward(
+                mlp_input, packed_experts[0], packed_experts[1], **({"partial_output": True} if partial else {})
+            )
         _deallocate_unique(mlp_input)
-        self._validate_block_rows(mlp_result.hidden_sharded, label="chunk routed/shared MoE output", rows=rows)
+        if not partial:
+            self._validate_block_rows(mlp_result.hidden_sharded, label="chunk routed/shared MoE output", rows=rows)
 
-        residual = self.mlp_gr.write_rows(mlp_result.hidden_sharded, mlp_gr_state)
+        # The slab attention of a QSA layer (after layer 47: the MTP layer's) needs the L1 its input residual would take.
+        before_qsa = self.namespace is Qwen38TTNNLayerNamespace.BACKBONE and (
+            self.layer_index + 1 == BACKBONE_LAYERS
+            or _expected_layer_type(self.namespace, self.layer_index + 1) is Qwen38TTNNLayerType.QSA
+        )
+        write = self.mlp_gr.write_partial if partial else self.mlp_gr.write_rows
+        residual = write(
+            mlp_result.hidden_sharded,
+            mlp_gr_state,
+            **({"slab_memory_config": ttnn.DRAM_MEMORY_CONFIG} if before_qsa and slab else {}),
+        )
         _deallocate_unique(mlp_result.hidden_sharded, mlp_gr_state.residual, mlp_gr_state.injection)
         self._validate_residual_rows(residual, label="chunk decoder-layer output residual rows", rows=rows)
         return residual
+
+    def write_slab_caches(
+        self, residual_rows, generic_state, attention_state, *, rope_rows, qsa_chunk, qsa_chunk_constants
+    ) -> None:
+        """The state :meth:`forward_chunk_generic` leaves for a slab of a QSA layer whose output residual nobody reads (the MTP
+        layer in a prefill): the attention's gated-residual read and its cache writes.  The attention, the MoE and the
+        residual writes change no state, so they do not run.  ``attention_state``: the attention's chunk state of the
+        slab's rows; the input rows are consumed."""
+
+        rows = attention_state.rows
+        self._validate_residual_rows(residual_rows, label="slab residual rows", rows=rows)
+        self._validate_generic_state(generic_state)
+        if not isinstance(self.attention, Qwen38TTNNQSA) or self.ple is not None:
+            raise ValueError("only a QSA layer without a PLE has a state that needs no layer output")
+        hidden, gr_state = self.attention_gr.read_rows(residual_rows)
+        _deallocate_unique(gr_state.residual, gr_state.injection)
+        self.attention.write_slab_caches(
+            hidden,
+            generic_state.attention,
+            attention_state,
+            cos=rope_rows.cos,
+            sin=rope_rows.sin,
+            block_start_cos=rope_rows.block_start_cos,
+            block_start_sin=rope_rows.block_start_sin,
+            chunk=qsa_chunk,
+            constants=qsa_chunk_constants,
+        )
+        _deallocate_unique(hidden)
 
     def hand_off_padded_tail(
         self,
@@ -1458,11 +1479,13 @@ class Qwen38TTNNDecoderLayer:
         tail: Qwen38TTNNDecoderLayerChunkState,
         *,
         real_rows: int,
+        kept_select=None,
     ) -> None:
         """Eager, before :meth:`finish_chunk_state_inplace`, after a prefill whose last pass was a padded 128-row chunk or
         slab (``tail``) with ``real_rows`` real rows: the carries the hand-off reads from the 32-row state take the
         real rows' values.  A QSA layer's kept ``[v|k]`` slab and raw keys: the 32-row tile that holds the last real row
-        (rows past it are the padded rows' values, which the next replay rewrites or never gathers); skipped when the
+        (rows past it are the padded rows' values, which the next replay rewrites or never gathers), picked by
+        ``kept_select`` (``qsa.kept_tile_select``); skipped when the
         real rows end on a tile boundary (the hand-off then reads no kept row).  The PLE layer's history: the nine rows
         before the first pad row.  A GDN layer's conv history and recurrent state are already the real rows' (the pass
         committed them through its pad inputs); nothing to do."""
@@ -1474,9 +1497,46 @@ class Qwen38TTNNDecoderLayer:
         if not 1 <= real_rows < tail.rows:
             raise ValueError(f"a padded {tail.rows}-row pass holds 1..{tail.rows - 1} real rows, got {real_rows}")
         if isinstance(self.attention, Qwen38TTNNQSA) and real_rows % CHUNK_ROWS:
-            self.attention.copy_kept_tile(tail.attention, state.attention, tile=(real_rows - 1) // CHUNK_ROWS)
+            self.attention.copy_kept_tile(tail.attention, state.attention, select=kept_select)
         if self.ple is not None:
             self.ple.commit_padded_history(tail.ple, real_rows)
+
+    def hand_off_slab_attention(
+        self,
+        state: Qwen38TTNNDecoderLayerChunkState,
+        generic_state: Qwen38TTNNDecoderLayerGenericState,
+        slab: Qwen38TTNNDecoderLayerChunkState,
+        *,
+        conv_phase: int,
+        kept_select,
+        ring_select,
+    ) -> None:
+        """The device ops of :meth:`hand_off_padded_tail` and :meth:`finish_chunk_state_inplace` but the PLE's, for a prefill
+        that ends inside a tile of a padded slab: fixed addresses, so one trace per ``conv_phase`` (prefilled % 4) serves
+        every length; the selects hold the length's rows."""
+
+        if isinstance(self.attention, Qwen38TTNNGDN):
+            generic_state.attention.conv_phase = conv_phase
+            self.attention.sync_state_from_rows_history(state.attention, generic_state.attention)
+        else:
+            self.attention.copy_kept_tile(slab.attention, state.attention, select=kept_select)
+            self.attention.handoff_chunk_state(
+                generic_state.attention, state.attention, ring_select=ring_select, open_block=True
+            )
+
+    def hand_off_slab_ple(
+        self,
+        state: Qwen38TTNNDecoderLayerChunkState,
+        generic_state: Qwen38TTNNDecoderLayerGenericState,
+        slab: Qwen38TTNNDecoderLayerChunkState,
+        *,
+        real_rows: int,
+    ) -> None:
+        """The PLE's part of the same hand-off (eager)."""
+
+        self.ple.commit_padded_history(slab.ple, real_rows)
+        state.ple.store_to_state(generic_state.ple)
+        generic_state.ple.token_context = None
 
     def finish_chunk_state_inplace(
         self,
@@ -1801,7 +1861,13 @@ class Qwen38TTNNDecoderLayer:
         _deallocate_unique(attention_input)
         self._validate_rows(attention_hidden, block_shape, label="lane attention output")
 
-        residual = self.attention_gr.write_rows(attention_hidden, attention_gr_state)
+        # A slab's residual stays in L1 through the MoE; past it, a slab longer than 2048 rows needs that L1 for its projections.
+        slab = is_slab_rows(rows)
+        residual = self.attention_gr.write_rows(
+            attention_hidden,
+            attention_gr_state,
+            **({"slab_memory_config": slab_working_memory_config(rows)} if slab else {}),
+        )
         _deallocate_unique(
             None if persistent_hidden else attention_hidden,
             attention_gr_state.residual,

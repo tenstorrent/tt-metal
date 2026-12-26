@@ -75,9 +75,11 @@ class FakeMTPChain(SamplingFakeChain):
     allocated_context = 32_768
     chunk_trace_id = 1  # the chunked mode is available; prompts below CHUNK_PREFILL_MIN_ROWS take the forced path
 
-    def __init__(self, *, sampled: bool = True, room: int = 10_000, eos_at: int | None = None) -> None:
+    def __init__(
+        self, *, sampled: bool = True, room: int = 10_000, eos_at: int | None = None, launch_ahead: bool = False
+    ) -> None:
         super().__init__([], eos_at=eos_at)  # inputs: the HEAD steps and the committed pass rows
-        self.room = room
+        self.room, self.launch_ahead = room, launch_ahead
         self.sampling = SamplingFakeExtension(self)
         self.mtp = _chain_mtp(sampled=sampled)
         self.decide = None
@@ -151,22 +153,41 @@ class FakeMTPChain(SamplingFakeChain):
             decision=decision,
         )
 
-    def mtp_enter(self, first_token: int, ple_context, *, decide=None) -> mtp_v2.Qwen38TTNNMTPPassRecord:
+    def mtp_enter(self, first_token: int, ple_context, *, decide=None, goes_on=None) -> mtp_v2.Qwen38TTNNMTPPassRecord:
         if self.mtp.chain is not None:
             raise session_module.Qwen38ChatChainError("the MTP pass loop is already active")
         if decide is not None and not self.mtp.sampled:
             raise session_module.Qwen38ChatChainError("a host decision needs the split verify")
         self.decide = decide  # None: the fused traces (no host decision); a callable: the split traces
+        self.goes_on, self.ahead = goes_on, None
         self.mtp.chain = self
         self.log.append("enter")
-        return self.mtp.record(self._pass([first_token] + [session_module.MTP_BOOTSTRAP_DRAFT_TOKEN] * K))
+        return self._collect(self._pass([first_token] + [session_module.MTP_BOOTSTRAP_DRAFT_TOKEN] * K))
 
-    def mtp_step(self) -> mtp_v2.Qwen38TTNNMTPPassRecord:
-        if self.mtp.chain is None:
-            raise session_module.Qwen38ChatChainError("the MTP pass loop is not active")
+    @property
+    def in_flight(self) -> bool:
+        return self.ahead is not None
+
+    def _collect(self, record) -> mtp_v2.Qwen38TTNNMTPPassRecord:
+        if self.launch_ahead and self.goes_on is not None:
+            committed = record.argmaxes[: record.accepted + 1]
+            if self.mtp_pass_fits(len(self.inputs) + record.accepted + 1) and self.goes_on(committed):
+                self.log.append("ahead")
+                self.ahead = self._next_pass()
+        return self.mtp.record(record)
+
+    def _next_pass(self) -> mtp_v2.Qwen38TTNNMTPPassRecord:
         self.inputs.extend(self.pending_rows)  # the commit trace: the previous pass's accepted rows
         self.pending_rows = []
-        return self.mtp.record(self._pass(self.next_tokens))
+        return self._pass(self.next_tokens)
+
+    def mtp_step(self, *, last: bool = False) -> mtp_v2.Qwen38TTNNMTPPassRecord:
+        if self.mtp.chain is None:
+            raise session_module.Qwen38ChatChainError("the MTP pass loop is not active")
+        if last:
+            self.goes_on = None
+        record, self.ahead = self.ahead, None
+        return self._collect(self._next_pass() if record is None else record)
 
     def mtp_leave(self, *, position: int, committed_rows: int):
         self.inputs.extend(self.pending_rows[:committed_rows])
@@ -249,6 +270,36 @@ def test_greedy_request_on_the_sampled_capable_chain_runs_the_fused_verify_and_g
     assert session.committed == PROMPT + completion.token_ids[:-1] and chain.inputs == session.committed
     assert chain.row == completion.token_ids[-1]  # length: the last token unconsumed in the row
     assert not any(entry == "read_row" for entry in chain.log)  # the greedy loop never reads the candidate row
+
+
+def test_passes_launched_ahead_give_the_same_request_and_launch_nothing_past_its_end() -> None:
+    for count in (1, 2, 5, 9, 10, 17, 23):
+        for fields in ({}, {"eos_at": 17}):
+            (session, chain), (ahead_session, ahead_chain) = _session(**fields), _session(launch_ahead=True, **fields)
+            expected = session.complete(PROMPT, count)
+            completion = ahead_session.complete(PROMPT, count)
+            assert completion.token_ids == expected.token_ids and completion.finish_reason == expected.finish_reason
+            assert completion.mtp["passes"] == expected.mtp["passes"] and ahead_chain.passes == chain.passes
+            assert ahead_session.committed == session.committed == ahead_chain.inputs and ahead_chain.row == chain.row
+            assert ahead_chain.log.count("ahead") == max(chain.passes - 1, 0)
+
+
+def test_a_request_stopped_with_a_pass_in_flight_leaves_a_state_that_serves_on() -> None:
+    for polls in (1, 2, 4, 7, 11, 16):
+        session, chain = _session(launch_ahead=True)
+        left = iter(range(polls))
+        completion = session.complete(
+            PROMPT, 40, stop_ids=(), should_stop=lambda: None if next(left, None) is not None else "disconnected"
+        )
+        stream = _greedy_stream(PROMPT, 40)
+        assert completion.finish_reason == "disconnected"
+        assert completion.token_ids == stream[: len(completion.token_ids)]
+        # the device holds the tokens of the passes it ran, a prefix of the greedy stream, and the next one in the row
+        held = len(session.committed) - len(PROMPT)
+        assert session.committed == chain.inputs == PROMPT + stream[:held] and chain.row == stream[held]
+        assert chain.mtp.chain is None and not session.poisoned
+        again = session.complete(PROMPT, 9, stop_ids=())
+        assert again.token_ids == stream[:9]
 
 
 def test_greedy_request_on_a_switch_off_chain_cannot_take_a_host_decision(expect_error) -> None:

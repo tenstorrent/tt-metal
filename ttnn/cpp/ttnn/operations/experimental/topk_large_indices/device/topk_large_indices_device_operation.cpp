@@ -251,6 +251,7 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
     const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
     const uint32_t input_last_dim = input.logical_shape()[-1];
     const uint32_t num_cores = attrs.resolved_worker_core_grid.num_cores();
+    const uint32_t snap_k = program::search_k(attrs, input_last_dim);
     const auto base = tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
         // Metadata presence changes the reader/compute binaries (extra CBs + accessor args + the on-device
         // derivation) and the offset is baked in as a compile arg, so both must be hashed. The per-chunk
@@ -270,12 +271,13 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         input.layout(),
         input.memory_config().memory_layout(),
         input.memory_config().buffer_type(),
-        static_cast<uint32_t>(program::compute_body_mode(attrs.k, input_last_dim)),
+        snap_k,
+        static_cast<uint32_t>(program::compute_body_mode(snap_k, input_last_dim)),
         // The row count and width enter the key only through these classes of program.
-        program::multi_chunk_rows(attrs.k, input_last_dim),
-        program::split_whole_rows(attrs.k, num_rows, input_last_dim, num_cores),
-        program::row_split_enabled(attrs.k, num_rows, input_last_dim, num_cores),
-        program::long_rows(attrs.k, input_last_dim));
+        program::multi_chunk_rows(snap_k, input_last_dim),
+        program::split_whole_rows(snap_k, num_rows, input_last_dim, num_cores),
+        program::row_split_enabled(snap_k, num_rows, input_last_dim, num_cores),
+        program::long_rows(snap_k, input_last_dim));
     if (!tensor_args.block_max_tensor.has_value()) {
         return base;
     }
@@ -318,7 +320,8 @@ TopkLargeIndicesDeviceOperation::invoke(
     const std::optional<Tensor>& valid_end_tensor,
     std::optional<tt::tt_metal::NOC> dram_read_noc,
     const std::optional<Tensor>& block_max_tensor,
-    uint32_t two_level_cutover) {
+    uint32_t two_level_cutover,
+    bool wide_rows_k1024) {
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "topk_large_indices input must have a device");
@@ -357,7 +360,8 @@ TopkLargeIndicesDeviceOperation::invoke(
             .valid_length = valid_length,
             .valid_length_offset = valid_length_offset,
             .dram_read_noc = resolved_dram_read_noc,
-            .two_level_cutover = two_level_cutover},
+            .two_level_cutover = two_level_cutover,
+            .wide_rows_k1024 = wide_rows_k1024},
         tensor_args_t{
             .input_tensor = input_tensor,
             .valid_length_tensor = valid_length_tensor,
@@ -380,7 +384,8 @@ Tensor topk_large_indices(
     const std::optional<Tensor>& valid_end_tensor,
     std::optional<tt::tt_metal::NOC> dram_read_noc,
     const std::optional<Tensor>& block_max_tensor,
-    uint32_t two_level_cutover) {
+    uint32_t two_level_cutover,
+    bool wide_rows_k1024) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
             input_tensor,
@@ -393,7 +398,8 @@ Tensor topk_large_indices(
             valid_end_tensor,
             dram_read_noc,
             block_max_tensor,
-            two_level_cutover);
+            two_level_cutover,
+            wide_rows_k1024);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);

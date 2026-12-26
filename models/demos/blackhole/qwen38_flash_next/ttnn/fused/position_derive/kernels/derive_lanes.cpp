@@ -8,13 +8,15 @@
 // and the kv_block_start row (P & ~31) of all 32 lanes.  The same NoC-assembled templates as derive.cpp (rows cut at
 // the 64-byte DRAM read grain, boundary lanes stored by the RISC); no compute kernel.
 // Named compile-time args: blocks, slots, block_topk, kv_row_mask, ring_mask, kv_block_start_mask, lane_block_mask,
-// all_ones, one_bf16, rope_dim, cb_stage.  Compile-time args: TensorAccessorArgs for the 19 tensors below, chained
-// from 0.  Runtime args: 0 position row, 1 lane offsets row (u * C for the active lanes), 2 bf16 templates [zeros |
-// mask], 3 uint32 templates [zeros | ones], 4 tile templates [zero tile, ones-column tile], 5 cos table, 6 sin table,
-// 7 kv_block_start row, 8 kv_row_hit tiles, 9 indexer_neg_mask rows, 10 row_keep_bits rows, 11 row_fill rows,
-// 12 index_row, 13 block_start_row, 14 cos tiles, 15 sin tiles, 16 block-start cos tiles, 17 block-start sin tiles,
-// 18 the rotary shift row (lane u's S_u; the RoPE table rows read are P_u - S_u and (P_u & ~3) - S_u, S_u <= P_u by
-// the host's check) (buffer addresses), 19 lane, 20 lane count (lanes with a kv_row_hit tile).
+// all_ones, one_bf16, rope_dim, cb_stage, mask_window_bytes.  Compile-time args: TensorAccessorArgs for the 19 tensors
+// below, chained from 0.  Runtime args: 0 position row, 1 lane offsets row (u * C for the active lanes), 2 bf16
+// templates [zeros | mask], 3 uint32 templates [zeros | ones], 4 tile templates [zero tile, ones-column tile], 5 cos
+// table, 6 sin table, 7 kv_block_start row, 8 kv_row_hit tiles, 9 indexer_neg_mask rows, 10 row_keep_bits rows, 11
+// row_fill rows, 12 index_row, 13 block_start_row, 14 cos tiles, 15 sin tiles, 16 block-start cos tiles, 17 block-start
+// sin tiles, 18 the rotary shift row (lane u's S_u; the RoPE table rows read are P_u - S_u and (P_u & ~3) - S_u, S_u <=
+// P_u by the host's check) (buffer addresses), 19 lane, 20 lane count (lanes with a kv_row_hit tile), 21 the live lanes
+// (the later lanes' mask, keep-bits and fill rows are not written), 22 the block-start RoPE rows of one chunk: row u at
+// (P_0 & ~3) + 4 min(u, 1) instead of P_u & ~3 (a pass completes at most two blocks).
 
 #include <cstdint>
 
@@ -47,7 +49,11 @@ constexpr uint32_t u32_row_bytes = slots * 4;
 constexpr uint32_t rope_row_bytes = rope_dim * 2;
 // staging layout (bytes from the reserved block)
 constexpr uint32_t stage_bf16 = 0;
-constexpr uint32_t stage_u32 = stage_bf16 + bf16_row_bytes;
+// the indexer mask row is staged in windows of this many bytes (the host's MASK_WINDOW_BYTES, at most the row)
+constexpr uint32_t mask_window_bytes = get_named_compile_time_arg_val("mask_window_bytes");
+static_assert(mask_window_bytes > 0 && mask_window_bytes <= bf16_row_bytes);
+static_assert(mask_window_bytes == bf16_row_bytes || mask_window_bytes % 64 == 0);
+constexpr uint32_t stage_u32 = stage_bf16 + mask_window_bytes;
 constexpr uint32_t stage_tile = stage_u32 + ((u32_row_bytes + 63) & ~63u);
 constexpr uint32_t stage_rope = stage_tile + bf16_tile_bytes;
 constexpr uint32_t stage_rows =
@@ -127,6 +133,7 @@ void kernel_main() {
     const auto shift_in = TensorAccessor(shift_args, get_arg_val<uint32_t>(18));
     const uint32_t lane = get_arg_val<uint32_t>(19);
     const uint32_t lane_count = get_arg_val<uint32_t>(20);
+    const bool live = lane < get_arg_val<uint32_t>(21), chunk_blocks = get_arg_val<uint32_t>(22) != 0;
 
     const Noc noc;
     DataflowBuffer stage(cb_stage);
@@ -139,11 +146,10 @@ void kernel_main() {
                        stage_kv_block_start_row = stage_rows + 512, stage_shift_row = stage_rows + 640;
 
     {
-        // the position row, the offsets row, the shift row and the whole template rows / tile in one batch of reads
+        // the position row, the offsets row, the shift row and the zero tile in one batch of reads
         read_bytes(position_in, stage, 128, 0, 0, stage_position_row);
         read_bytes(offsets_in, stage, 128, 0, 0, stage_offsets_row);
         read_bytes(shift_in, stage, 128, 0, 0, stage_shift_row);
-        read_bytes(bf16_templates, stage, bf16_row_bytes, 0, bf16_row_bytes, stage_bf16);  // the MASK half
         read_bytes(tile_templates, stage, bf16_tile_bytes, 0, 0, stage_tile);              // zero tile
         noc.async_read_barrier();
     }
@@ -161,7 +167,8 @@ void kernel_main() {
     // the RoPE table rows of this lane: P_u - S_u and (P_u & ~3) - S_u
     const uint32_t shift = words[stage_shift_row / 4 + lane];
     const uint32_t rope_position = position - shift;
-    const uint32_t rope_block_start = block_start - shift;
+    const uint32_t rope_block_start =
+        (chunk_blocks ? (words[stage_position_row / 4] & lane_block_mask) + (lane != 0 ? 4 : 0) : block_start) - shift;
 
     {
         if (lane == 0) {  // the three 32-lane rows of the whole position row
@@ -177,16 +184,31 @@ void kernel_main() {
         }
 
         // indexer_neg_mask row: MASK everywhere, +0.0 for blocks below complete_blocks (matches 0 * MASK = +0.0)
-        {
+        if (live) {
             const uint32_t zero_bytes = complete_blocks * 2;
             const uint32_t bulk = zero_bytes & ~(dram_read_grain - 1);
-            read_bytes(bf16_templates, stage, bulk, 0, 0, stage_bf16);
-            noc.async_read_barrier();
-            for (uint32_t k = bulk / 2; k < complete_blocks; ++k) {
-                halves[stage_bf16 / 2 + k] = 0;
+            for (uint32_t start = 0; start < bf16_row_bytes; start += mask_window_bytes) {
+                const uint32_t end =
+                    start + mask_window_bytes < bf16_row_bytes ? start + mask_window_bytes : bf16_row_bytes;
+                const uint32_t zero_end = bulk < end ? bulk : end;
+                const uint32_t mask_start = zero_end > start ? zero_end : start;
+                read_bytes(bf16_templates, stage, zero_end > start ? zero_end - start : 0, 0, start, stage_bf16);
+                read_bytes(
+                    bf16_templates,
+                    stage,
+                    end - mask_start,
+                    0,
+                    bf16_row_bytes + mask_start,
+                    stage_bf16 + mask_start - start);
+                noc.async_read_barrier();
+                const uint32_t zero_stop = zero_bytes < end ? zero_bytes : end;
+                for (uint32_t b = mask_start; b < zero_stop; b += 2) {
+                    halves[(stage_bf16 + b - start) / 2] = 0;
+                }
+                write_bytes(stage, indexer_neg_mask_out, end - start, stage_bf16, lane, start);
+                noc.async_write_barrier();  // the window is reused by the next part of the row
             }
         }
-        write_bytes(stage, indexer_neg_mask_out, bf16_row_bytes, stage_bf16, lane, 0);
         // kv_row_hit tile of this lane (lanes with a tile): the zero tile with lane (kv_row, 0) = 1.0
         if (lane < lane_count) {
             const uint32_t kv_lane = (kv_row >> 4) * 512 + (kv_row & 15) * 16;
@@ -195,9 +217,9 @@ void kernel_main() {
         }
 
         // row_keep_bits row: zeros, all_ones below low
-        read_bytes(u32_templates, stage, u32_row_bytes, 0, 0, stage_u32);
-        noc.async_read_barrier();
-        {
+        if (live) {
+            read_bytes(u32_templates, stage, u32_row_bytes, 0, 0, stage_u32);
+            noc.async_read_barrier();
             const uint32_t bulk = (low * 4) & ~(dram_read_grain - 1);
             read_bytes(u32_templates, stage, bulk, 0, u32_row_bytes, stage_u32);
             noc.async_read_barrier();
@@ -206,13 +228,12 @@ void kernel_main() {
             }
         }
         noc.async_write_barrier();  // the mask row and the hit tile are out before their staging is reused
-        write_bytes(stage, row_keep_bits_out, u32_row_bytes, stage_u32, lane, 0);
-        noc.async_write_barrier();
-
         // row_fill row: all_ones from high, slot + offset + tail_shift on [low, high), zeros below low
-        read_bytes(u32_templates, stage, u32_row_bytes, 0, u32_row_bytes, stage_u32);
-        noc.async_read_barrier();
-        {
+        if (live) {
+            write_bytes(stage, row_keep_bits_out, u32_row_bytes, stage_u32, lane, 0);
+            noc.async_write_barrier();
+            read_bytes(u32_templates, stage, u32_row_bytes, 0, u32_row_bytes, stage_u32);
+            noc.async_read_barrier();
             const uint32_t bulk = (high * 4) & ~(dram_read_grain - 1);
             read_bytes(u32_templates, stage, bulk, 0, 0, stage_u32);
             noc.async_read_barrier();
@@ -222,8 +243,8 @@ void kernel_main() {
             for (uint32_t k = low; k < high; ++k) {
                 words[stage_u32 / 4 + k] = k + offset + tail_shift;
             }
+            write_bytes(stage, row_fill_out, u32_row_bytes, stage_u32, lane, 0);
         }
-        write_bytes(stage, row_fill_out, u32_row_bytes, stage_u32, lane, 0);
 
         // RoPE rows: table rows P_u - S_u and (P_u & ~3) - S_u into row `lane` of the two output tiles (faces
         // (lane >> 4) * 2 and + 1)
