@@ -1,4 +1,4 @@
-Current item — intermediate prompt defaults and B16 routing | 2026-12-26T05:41:08Z | Next — teacher-forced Pro trajectory comparisons | B1 32768 DRAM 59.93%
+Current item — B16 gate defaults and paired Pro replay | 2026-12-26T05:41:58Z | Next — select B1 gather and larger prompt schedules | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -922,3 +922,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * faafdd55e47 T1024, 37.01 s device job. E1/E8 medians (ms) 4.2224/4.4464 baseline, 4.0515/4.2783 contiguous copies, 4.0899/4.2016 retained up columns and 3.9303/4.0425 with both. Single-row repeat stress 3.6634/3.6560 to 2.3701/2.3665. Every result on all four ranks agreed with eight T128 calls before and after tracing. Expected 2.3 + 6.03 ms saving over the 23 layers, E1/E8 extrapolation 8.00 ms after overlap. Select both when a full column fits and recheck the complete model.
 
 * 396eb18106c, 134.06 s including SDPA and full warmup with the device sampler. T256 and T512 passed all 22 full-model cases against T128 grouping, for both cold and 128-token restores, including three following decode rows at each of 256, 257, 383, 384, 512, 545, 700, 768, 1023, 1536 and 1792. Every logit matched. At 256 cold and restored 101.00/120.19 to 81.98/77.04 ms. At 512, 213.19/198.02 to 129.66/112.51. At 768, 281.75/286.41 to 185.39/200.67. Faster in 21 cases, with a single cold 384 sample up from 142.58 to 144.12 ms. Use both intermediate groups, then remeasure on served turns.
+
+* 954eff2c053, 38.01 s for 24 expert calls (23 plus first repeat for alternating mailboxes). Full B16 with 4:3 direct reads 16.3249 ms. Prior default 6:4 direct 16.8009. Horizontal relay 16.3752, plus centralized publication 15.9301, with four-way selection instead 16.3856, both 15.9371, both and active rows 15.9198. This last choice improved five nonzero rows from 10.1935 to 9.2295 ms, and all zeros from 4.6376 to 3.5901. All seven routes through the program agreed exactly on every active row, every layer and every rank for the full, sparse and zero inputs. Keep relay, centralized publication, four-way selection and active-row math. Projected savings for 23 expert layers 0.844 ms at full B16 vs 0.38–0.61 expected.

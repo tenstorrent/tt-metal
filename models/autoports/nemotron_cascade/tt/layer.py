@@ -69,7 +69,7 @@ def run(
     route_union=False,
     union_wave=None,
     trim_union=None,
-    union_gate=0,
+    union_gate=None,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
@@ -159,8 +159,13 @@ def run(
         dense_tiles = 3 if long_prompt and buffer_wave and not ablation else 0
     if retain_down is None:
         retain_down = 2 if long_prompt else 0
+    # A horizontal relay keeps the two data networks on distinct rows.
+    # Four gate selectors feed a single publication on the 16-user path.
+    paired_union = batch == 16 and union_wave == 2 and split == 4
+    if union_gate is None:
+        union_gate = 3 if paired_union else 0
     if decode_ring is None:
-        decode_ring = batch == 16 and mode in ("MAMBA", "ATTENTION") and not split
+        decode_ring = paired_union or (batch == 16 and mode in ("MAMBA", "ATTENTION") and not split)
     if batch_router is None:
         batch_router = prompt_groups and route_pipeline and not partial_layout
     if parallel_bucket is None:
@@ -299,7 +304,7 @@ def run(
     if fp32_output:
         defines.append(("FP32_OUTPUT", "1"))
     if active_math is None:
-        active_math = batch == 1
+        active_math = batch == 1 or paired_union
     if active_math and batch <= 16 and mode != "PROJECTION_ONLY":
         defines.append(("ACTIVE_MATH", "1"))
     if ids is not None:
