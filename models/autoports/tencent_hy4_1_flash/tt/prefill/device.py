@@ -77,3 +77,50 @@ def shuffle_program(st, table, pages, ctl, scratch):
         return p
 
     return per_chip(build)
+
+
+HS = (8, 9, 10, 11, 12, 13)  # handshakes: one small page each
+
+
+def bcbs(cores):
+    """boundary: format-only buffers and handshakes, outside the shared block (13 KB per core)"""
+    f = lambda i, d: ttnn.CBDescriptor(total_size=ttnn.Tile((32, 32)).get_tile_size(d), core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=ttnn.Tile((32, 32)).get_tile_size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
+    h = lambda i: ttnn.CBDescriptor(total_size=32, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
+    return [f(0, ttnn.float32), f(1, ttnn.bfloat16), f(2, ttnn.bfloat16), f(3, ttnn.float32), f(4, ttnn.bfloat16)] + [h(i) for i in HS]
+
+
+def boundary_map(R, res, scratch):
+    """offsets of the boundary's regions: the residual at `res`, everything else from `scratch` on; -> (defines, end)"""
+    g, n = S.groups(R)
+    d, at = dict(BN=n, BM=len(g[0]), B_RES=res), scratch
+    for name, size in (("B_S", 7 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048), ("B_PART", 4 * n * 2048), ("B_WN", 2 * n * 4096), ("B_F", 4 * n * 2048), ("B_V", 4 * n * 2048), ("B_OS", n * 4096), ("B_X", n * 4096), ("B_K", 4096), ("B_OUT", n * 2048)):
+        d[name], at = at, at + size
+    return d, at
+
+
+def compute(fid, full=False, dst32=()):
+    c = ttnn.ComputeConfigDescriptor(math_fidelity=getattr(ttnn.MathFidelity, fid), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=full)
+    if dst32:
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in dst32:
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+    return c
+
+
+def boundary_program(st, R, defs, ctl, consts, index):
+    """consts: DRAM pages of boundary_constants, index: which boundary"""
+    g, n = S.groups(R)
+    xy = {i: noc(st.m, GRID[i]) for q in g for i in q}
+    members = {GRID[i]: (j, q) for q in g for j, i in enumerate(q)}
+    roots = [GRID[q[0]] for q in g]
+    rest = [c for c in members if c not in roots]
+    d = [*defs.items(), ("B_CTL", ctl)]
+    msg = {c: [j] + [xy[i][0] | xy[i][1] << 8 for i in q] for c, (j, q) in members.items()}
+    common, ks = [st.l1.buffer_address(), consts.buffer_address(), index], []
+    for cores, extra in ((roots, [("ROOT", 1)]), (rest, [])):
+        c = crs(cores)
+        ks += [kernel("p_b_dm.cpp", c, dm(0, 1), {x: msg[x] for x in cores}, common, d + extra),
+               kernel("p_b_rd.cpp", c, dm(1, 0), {x: [members[x][0] * n] for x in cores}, common, d + extra),
+               kernel("p_b_c.cpp", c, compute("HiFi4", True, (0,)), {}, common, d + extra)]  # fmt: skip
+    return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members))))
