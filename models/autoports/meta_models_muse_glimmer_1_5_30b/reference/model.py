@@ -231,7 +231,7 @@ def attn_block(x, w, layer, q0=0, past=None, tap=None, blk=2048, kv_transform=No
     if tap is not None:
         tap.update(attn_norm=x_norm, q=q, k=k, v=v)
     if kv_transform is not None:
-        k, v = kv_transform(k), kv_transform(v)
+        k, v = kv_transform("k", k), kv_transform("v", v)
     k0 = q0
     if past is not None:
         k, v, k0 = torch.cat((past[0], k), 1), torch.cat((past[1], v), 1), past[2]

@@ -10,7 +10,27 @@ bf16 into and out of every matmul, everything else fp32. KL(fp32 || quantized) i
 | **bfp8 everywhere** (baseline) | 0.0023 | 0.0062 | 98.68 |
 | bfp4 everywhere, plain rounding | 0.186 | 0.907 | 88.19 |
 
+One group at bfp4 (plain rounding), everything else bfp8:
+
+| bfp4 group | share of weight bytes read per step at bfp8 | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| q, k, v, attention gate | 11% | 0.0736 | 0.327 | 92.51 |
+| o | 5% | 0.0459 | 0.172 | 94.82 |
+| mlp gate + up | 52% | 0.0578 | 0.277 | 93.14 |
+| mlp down | 26% | 0.0452 | 0.184 | 93.64 |
+| lm_head | 5% | 0.0061 | 0.0267 | 97.55 |
+
+KV cache, weights bfp8 (table above: bf16 cache):
+
+| KV cache | KL mean | KL p95 | top-1 % |
+|---|---|---|---|
+| bfp8 (blocks along the head dimension) | 0.0050 | 0.0111 | 98.41 |
+| bfp4 | 0.142 | 0.680 | 89.60 |
+
+**Reading so far: bfp8 for every weight.** No tensor group survives plain bfp4: the cheapest, lm_head, has 4.3x the p95 of the
+bfp8 baseline, the layer groups 28x to 53x. A bfp8 KV cache costs 1.8x in p95: keep it bf16 if the DRAM time allows.
+
 Weight error (relative L2): bfp8 0.75%, bfp4 11.6% in all tensors and layers sampled; block direction (W or W^T) changes it
-by about 1% of itself; choosing the exponent by squared error instead of the maximum gives bfp4 11.0%. The weights have no
+by 1-2% of itself, except k and v of layer 51 (11.7% and 12.2% along outputs, 14.5% and 15.0% along inputs); choosing the exponent by squared error instead of the maximum gives bfp4 11.0%. The weights have no
 outlier structure that a cheap rescaling could exploit. Error feedback (GPTQ, `gptq.py`) cuts the *output* error of bfp4
 on held-out text 1.4x (up), 1.9x (q), 2.6x (o); its result is an ordinary bfp4 tensor (same speed).

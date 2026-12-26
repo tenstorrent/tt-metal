@@ -50,7 +50,7 @@ def gptq(w, U, bits=3, blk=128, mse=False):
             if j + 1 < b - a:
                 X[j + 1 :].sub_(torch.outer(R[a + j, a + j + 1 : b], E[j]))
         if b < n:
-            W[b:] -= R[a:b, b:].T @ E
+            W[b:] -= ref.matmul_t(R[a:b, b:].T, E.T)
     return Q.T.contiguous()
 
 
@@ -88,7 +88,9 @@ def main():
     p = argparse.ArgumentParser(description="Write bfp4 GPTQ weights for every layer and lm_head (bf16 files)")
     p.add_argument("--out", default=str(WORK / "gptq_bf4"))
     p.add_argument("--damp", type=float, default=0.1)
+    p.add_argument("--tensors", default=",".join(INPUT_OF) + ",lm_head")
     a = p.parse_args()
+    want = a.tensors.split(",")
     torch.set_num_threads(8)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -99,6 +101,8 @@ def main():
     for i in range(ref.CFG.n_layers + 1):
         t0 = time.time()
         if i == ref.CFG.n_layers:
+            if "lm_head" not in want:
+                break
             nw = W.final_norm()
             X = torch.cat([ref.rms(x, ref.CFG.eps) * nw for x in xs])
             q = gptq(W.lm_head(), inv_chol(X.T @ X, a.damp), mse=True)
@@ -109,11 +113,13 @@ def main():
         for j, x in enumerate(xs):
             tap = {}
             xs[j], _ = ref.decoder_layer(x, w, i, tap=tap)
-            for key in set(INPUT_OF.values()):
-                h = tap[key].T @ tap[key]
+            for key in {INPUT_OF[s] for s in want if s in INPUT_OF}:
+                h = ref.matmul_t(tap[key].T, tap[key].T)
                 H[key] = H[key].add_(h) if key in H else h
         t1, U, res = time.time(), {}, {}
         for s, key in INPUT_OF.items():
+            if s not in want:
+                continue
             if key not in U:
                 U = {key: inv_chol(H.pop(key), a.damp)}
             res[s] = gptq(w[s], U[key], mse=True).bfloat16()

@@ -9,7 +9,7 @@ spec: comma list of tensor:format, applied left to right. tensor: q k v attn_gat
 format: bf8 | bf4 | fp, optional suffixes: /in = blocks of 16 along input features (HF row), default along output
   features (what ttnn stores for x @ W with W = HF weight transposed); /mse = per-block exponent by squared error;
   bf4/gptq = error-feedback rounding, see gptq.py.
-kv:bf8 | kv:bf4 quantizes the KV cache (blocks along the head dimension).
+kv:bf8 | kv:bf4 (or kcache:, vcache:) quantizes the KV cache (blocks along the head dimension).
 Results are appended to work/ref/quant_results.jsonl.
 """
 
@@ -44,13 +44,13 @@ def parse_layers(s):
 
 
 def parse(spec):
-    """-> (f(layer, tensor) -> format or None, kv format or None)"""
-    rules, kv = [], None
+    """-> (f(layer, tensor) -> format or None, {k, v: cache format})"""
+    rules, kv = [], {}
     for item in filter(None, spec.split(",")):
         names, fmt = item.split(":")
         names, _, layers = names.partition("@")
-        if names == "kv":
-            kv = fmt
+        if names in ("kv", "kcache", "vcache"):
+            kv |= {c: fmt for c in ("k", "v") if names in ("kv", c + "cache")}
             continue
         rules.append((GROUPS.get(names, (names,)), parse_layers(layers) if layers else None, fmt))
 
@@ -79,7 +79,7 @@ def quantize(w, fmt, layer=None, tensor=None):
 def evaluate(spec, texts, refs, W, dtype):
     pick, kv = parse(spec)
     cast = (lambda w: w.bfloat16()) if dtype == "bf16" else (lambda w: w)
-    kvf = (lambda x: quantize(x, kv + "/in")) if kv else None
+    kvf = (lambda c, x: quantize(x, kv[c] + "/in") if c in kv else x) if kv else None
     tf = lambda layer, s, w: cast(quantize(w, pick(layer, s), layer, s))
     hs = ref.run_layerwise([t["ids"] for t in texts], W, transform=tf, kv_transform=kvf)
     nw, head = W.final_norm(), cast(quantize(W.lm_head(), pick(-1, "lm_head"), -1, "lm_head"))
