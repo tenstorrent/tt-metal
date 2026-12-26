@@ -12,8 +12,9 @@ Work in progress; the gates table goes here.
 **API test that failed on b2:** `test_penalties[presence_penalty-1.2-repeat_trap]`, "no effect: every seed's output is identical". The reply
 is one sentence repeated ("The cat sat on the mat."). On b1 3 of 5 seeds left it, all at character 2935, the other 2 did not.
 The reply sits on a knife edge: at position 543 fp32 prefers " cat" by 1.44 logits, the device took " mat" for every seed; on the CPU,
-full-precision weights with only the matmul activations rounded to bf16 move that same difference to +6.52, bfp8 weights to -1.90
-(reference/reply_set.py). KL over the whole reply: device 0.0080, bf16 simulation 0.0083. So neither the sampler nor a kernel is at fault,
+full-precision weights with only the matmul activations rounded to bf16 move that same difference to +6.52, the formats we serve (bfp8
+weights and KV) to +4.20, and at the other such place, position 634, from -1.33 to +4.12: the simulation picks the words the device picked
+(reference/reply_set.py). KL over the whole reply: device 0.0080, simulation of our formats 0.0087, of bf16 activations alone 0.0083. So neither the sampler nor a kernel is at fault,
 and whether any seed leaves the loop is decided by rounding. The parameter itself works: the other two presence tests pass on both builds.
 Class: the test asks more than the API promises on this text. It still counts as failed for b2, and is measured again on the final build.
 
