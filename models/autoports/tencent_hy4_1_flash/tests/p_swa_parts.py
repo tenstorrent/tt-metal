@@ -32,6 +32,7 @@ lat = np.concatenate([mat(f16(u("lat")[v]).reshape(20, 1024)[:16], 1, 16) for v 
 latw = g.stage(layer, "latent")[start - P * 32 : end].numpy().astype(np.float64)
 print("parked latents", rel(lat, latw))
 gate = f16(u("gate")).reshape(R, 16, 8, 1024)
+gate = np.stack([gate[r, (np.arange(16) + r) & 15] for r in range(R)])  # gate_page() of p_k.hpp
 gm = np.concatenate([mat(gate[r].reshape(128, 1024), 1, 128) for r in range(R)])[:n]
 print("parked gates", rel(gm, g.stage(layer, "attn_gate")[start:end].numpy().reshape(n, -1)[:, :4096]))
 W = decode(swa.weights(Source(), layer)[0].reshape(-1, swa.T8), "bfp8", 32)[0].reshape(16, 480, 32, 32)

@@ -16,7 +16,7 @@ constexpr uint32_t QROW = 6 * T16 + 2 * T32, KROW = 6 * T8, VROW = 8 * T16, PROW
 enum : uint32_t {
     C_BAR = 0x00, C_RAWQ = 0x10, C_RAWK = 0x20 /* and 0x30 */, C_WR = 0x40, C_GR = 0x50, C_KV = 0x60,  // counts
     F_BAR = 0x80, F_W = 0x90, F_G = 0xA0, L_PROD = 0xB0, L_OUT = 0xC0, L_A = 0xD0,                    // flags
-    F_SRC = 0xE0, F_SRC2 = 0xF0, L_IN = 0x4C /* constants, rope and prior row are here */, L_GATES = 0x5C /* the core's gates are in DRAM */, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CHUNK = 0x500 /* start, end, slot, ring: from the chunk page, the last word of the line says that they are here */, CTL = 0x600
+    F_SRC = 0xE0, F_SRC2 = 0xF0, L_IN = 0x4C /* constants, rope and prior row are here */, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CHUNK = 0x500 /* start, end, slot, ring: from the chunk page, the last word of the line says that they are here */, CTL = 0x600
 };
 // TILECOLS: per output column of this core's input block: kind (0 gate, 1 q_a, 2 kv_a) << 8 | tile index
 enum : uint32_t { A_B, A_W, A_CONST, A_ROPE, A_RING, A_QA, A_LAT, A_KR, A_G, A_O, A_CHUNK, A_RINGPAGE, A_CPAGE, A_WPAGE };  // A_RINGPAGE: the layer's first page, rings of 32 pages follow. A_CPAGE: the layer's 7 pages of constants: weights of the norms (q 4, k 2), sink terms
@@ -25,6 +25,10 @@ enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6,
                   H_TASK = 7, H_DONE = 8, H_GATE = 9, H_W = 10, H_QA = 11, H_LAT = 12, H_PROD = 13, H_KV = 14, H_KR = 15, H_G = 16, H_OUT = 17, H_L1 = 18 };
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 constexpr uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+// pages of the parked gates (16 heads per tile row) and of the first pass's values (8): the heads turn with the row, or all rows of a core,
+// and of a head, would lie in the same bank
+inline uint32_t gate_page(uint32_t row, uint32_t h) { return row * 16 + ((h + row) & 15); }
+inline uint32_t value_page(uint32_t row, uint32_t h) { return row * 8 + ((h + row) & 7); }
 struct Span { uint32_t a, b; uint32_t n() const { return b - a; } };
 inline Span span(uint32_t i, uint32_t each, uint32_t all) { return {umin(i * each, all), umin(i * each + each, all)}; }
 struct Me {

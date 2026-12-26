@@ -300,10 +300,10 @@ void kernel_main() {
             }
             cb_pop_front(H_QA, 1);
         }
+        cb_pop_front(H_W, 1);  // the weights of K and V may come; meanwhile the gates that are left
+        if (p == 0) stamp(4);
         while (gate.step());
         if (p == 0) stamp(2);
-        cb_pop_front(H_W, 1);
-        if (p == 0) stamp(4);
         cb_wait_front(H_W, 1);
         for (uint32_t i = 0; i < kv.n(); ++i) {
             WAITED(UNPACK, 11, cb_wait_front(H_LAT, 1));

@@ -88,7 +88,7 @@ void kernel_main() {
         auto homes = [&]() {  // two passes: the first pass's values from DRAM to their place
             wait_ge(B + F_BAR, 3);
             if (me.y < 8) {
-                for (uint32_t r = 0; r < me.rows(); ++r) noc_async_read(page(get_common_arg_val<uint32_t>(A_O), OPAGE, (me.row0() + r) * 8 + me.y), B + P_HOME + r * OPAGE, OPAGE);
+                for (uint32_t r = 0; r < me.rows(); ++r) noc_async_read(page(get_common_arg_val<uint32_t>(A_O), OPAGE, value_page(me.row0() + r, me.y)), B + P_HOME + r * OPAGE, OPAGE);
             }
         };
         if (!me.works(p)) {
@@ -117,8 +117,7 @@ void kernel_main() {
             noc_async_read_barrier();
             push(H_QA);
         }
-        cb_reserve_back(H_W, 1);  // q is done, and the gates: K and V may come where they were
-        wait_ge(B + L_GATES, 1);
+        cb_reserve_back(H_W, 1);  // q is done
         if (p == 0) stamp(4);
         weights(w + WQ_PAGES, WKV_PAGES, B + P_WKV);
         if (p == 0) stamp(8);
@@ -149,7 +148,7 @@ void kernel_main() {
         if (p == 0) stamp(6);
         for (uint32_t i = 0; i < a.n(); ++i) {
             cb_reserve_back(H_G, 1);
-            noc_async_read(page(GT, OPAGE, (a.a + i) * 16 + me.head(p)), B + P_GATE + (i & 1) * OPAGE, OPAGE);
+            noc_async_read(page(GT, OPAGE, gate_page(a.a + i, me.head(p))), B + P_GATE + (i & 1) * OPAGE, OPAGE);
             noc_async_read_barrier();
             push(H_G);
             if (PASSES == 2 && p == 0 && i == umin(1, a.n() - 1)) weights(w + 8 * HEAD_PAGES + PK_LATE, WQ_PAGES - PK_LATE, B + P_WQ + PK_LATE * WPAGE);  // of the next pass

@@ -70,13 +70,12 @@ void kernel_main() {
             const uint32_t t = W32(B + TILECOLS)[c];
             if (t >> 8) continue;
             cb_wait_front(H_GATE, 1);
-            noc_async_write(B + P_GN + (n++ % GSLOTS) * T16, page(GT, OPAGE, (me.row0() + r) * 16 + (t >> 3), (t & 7) * T16), T16);
+            noc_async_write(B + P_GN + (n++ % GSLOTS) * T16, page(GT, OPAGE, gate_page(me.row0() + r, t >> 3), (t & 7) * T16), T16);
             noc_async_writes_flushed();
             cb_pop_front(H_GATE, 1);
         }
     }
     noc_async_write_barrier();
-    W32(B + L_GATES)[0] = 1;
     enter();
     gather();
     stamp(2);
@@ -91,6 +90,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < k.n(); ++i) {
             const uint32_t v = k.a + i, s = B + P_PROD + (i % PRODS) * PROW;
             cb_wait_front(H_PROD, 1);
+            wait_ge(B + F_BAR, 2);  // K and V come where the raw gates were
             for (uint32_t pass = 0; pass < 2; ++pass) {
                 for (uint32_t c = 0; c < G; ++c) {
                     const Span q = span(c, ATT, R);
@@ -118,7 +118,7 @@ void kernel_main() {
             const uint32_t r = a.a + i, h = me.head(p), s = B + P_OUT + (i & 1) * OPAGE;
             cb_wait_front(H_OUT, 1);
             if (p + 1 < PASSES) {
-                noc_async_write(s, page(get_common_arg_val<uint32_t>(A_O), OPAGE, r * 8 + h), OPAGE);
+                noc_async_write(s, page(get_common_arg_val<uint32_t>(A_O), OPAGE, value_page(r, h)), OPAGE);
             } else {  // o_proj's input: head h on grid row h % 10, block h / 10 of [rows of the column][8 tiles]
                 const uint32_t x = r / PER, block = h / 10 * span(x, PER, R).n() + r % PER;
                 noc_async_write(s, at(h % 10 * 11 + x, B + P_HOME + block * OPAGE), OPAGE);

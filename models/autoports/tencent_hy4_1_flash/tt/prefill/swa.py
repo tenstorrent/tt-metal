@@ -33,7 +33,7 @@ def l1_map(R, cols, base):
         return at
 
     r0, SL, home = 4096, att + 16, 2 * per * OPAGE
-    a = lay(r0, [("P_IN", per * cols * T32), ("P_GN", 16 * T16)])  # the raw gates stay until the queries are done, where K and V come then
+    a = lay(r0, [("P_IN", per * cols * T32), ("P_GN", 16 * T16)])  # the raw gates stay until all gates are parked, then K and V come there
     # 1. norms; a core has rows of q_a or of latents, not both
     e0 = lay(a, [("P_QRAW", 2 * 18 * T32), ("P_QN", QPAGE + LPAGE + KRPAGE), ("P_NW", 7 * T32), ("P_ACC", T32), ("P_ZERO", T32), ("P_CHUNK", 64)])
     d.update(P_KRAW=d["P_QRAW"], P_LN=d["P_QN"], P_PRIOR=d["P_QN"] + QPAGE, P_ROPE=d["P_QN"] + 2 * (LPAGE + KRPAGE))
