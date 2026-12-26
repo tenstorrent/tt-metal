@@ -11,12 +11,12 @@ then also until the host has answered the last feed (6cf56eb5ccf), "all": both w
 2. A chunk behind decode steps, then decode again: rings, pool and tokens bit for bit against a run in which everything had ended
    before each switch.
 3. The cost of a switch. 4. One chip 5 ms behind.
-Passes if "all" is always equal and the rows were late. What the older ways do is printed; the last case, plain with a chip behind, is
-expected to stop."""
+Passes if "all" is always equal and the rows were late. What the older ways do is printed; "chips" with late rows (it stopped the boards on
+2026-12-26, behind a chunk with a wrong token) and plain with a chip behind come last: they may stop."""
 import ctypes, os, shutil, subprocess, sys, tempfile, threading, time
 
 os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "20")  # a stop becomes an exception
-import numpy as np, ttnn
+import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import kernel, mesh
@@ -191,10 +191,16 @@ def main(sizes):
         # 2. chunks and tokens
         def state():
             ttnn.synchronize_device(m)
-            return [np.stack([ttnn.to_torch(x).numpy() for x in ttnn.get_device_tensors(t)]) for t in (one.d.ring, *one.d.pool[:3])]
+            return [np.stack([ttnn.to_torch(x).numpy() for x in ttnn.get_device_tensors(t)]) for t in parts]
+
+        # everything that is compared holds zeros before a case: what other cases wrote there is no difference
+        parts = (one.d.ring, *one.d.pool[:3])
+        zeros = [ttnn.from_torch(torch.zeros_like(torch.cat([ttnn.to_torch(x) for x in ttnn.get_device_tensors(t)])), dtype=t.dtype, layout=t.layout, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0)) for t in parts]
 
         def chunk(T, name, how, late=None, hold=0):
             quiet()
+            for z, t in zip(zeros, parts):
+                ttnn.copy_host_to_device_tensor(z, t)
             steps(name, 20, late is not None)
             if late is None:
                 quiet()
@@ -233,7 +239,7 @@ def main(sizes):
             d = diff(r, chunk(*k, "all"))
             say(f"quiet run again, {k}: {'equal' if not any(d) else f'DIFFERENT {d}'}")
             bad += [("quiet", k)] if any(d) else []
-        for how in ("all", "behind", "chips"):
+        def provoke(how):
             for (T, n), r in ref.items():
                 wrong, log = [], []
                 for late in (0.5, 1, 2, 4):
@@ -253,6 +259,9 @@ def main(sizes):
                 say(f"late rows, {how}: {q[0]} -> {q[1]}: {2 - len(wrong)} of 2 equal; feeds open before {[x[1] for x in log]}, behind the load {[x[2] for x in log]}")
                 if how == "all" and wrong:
                     bad.append(("late", q))
+
+        for how in ("all", "behind"):
+            provoke(how)
 
         # 3. cost of a switch when nothing is under way
         for a, b in (("one", "prefill"), ("one", other)):
@@ -284,12 +293,14 @@ def main(sizes):
             say(f"chip 2 5 ms behind, all, {q[0]} -> {q[1]}: {'equal' if same else 'DIFFERENT'}")
             bad += [] if same else [("behind", q)]
         say("FAIL" if bad else "PASS", bad, "(what follows is the old way, expected to stop)")
+        k = "late rows, chips"
         try:
+            provoke("chips")
             for k, r in ref.items():
                 d = diff(r, chunk(*k, "plain", hold=5))
                 say(f"chip 2 5 ms behind, plain, {k}: did not stop, {'equal' if not any(d) else f'different {d}'}")
         except Exception as e:
-            say(f"chip 2 5 ms behind, plain, {k}: stopped: {type(e).__name__} {str(e)[:300]}")
+            say(f"{k}: stopped: {type(e).__name__} {str(e)[:300]}")
             os._exit(1 if bad else 130)  # the devices cannot be closed; djob resets them
         one.close()
     sys.exit(bool(bad))
