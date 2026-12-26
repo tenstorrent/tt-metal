@@ -246,6 +246,9 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Open
 
+- **Defect in 0c4763cf7d0 with drafts on (HY41_SPEC), found by reading at 19:51Z, fix under way:** a reply that reaches position 1,048,573 makes the drafter read 64 bytes past the slot's page table into L1 where weights lie
+  (sparse layer 0's latent norm, pooled-key matrices); from then on other requests' tokens can be wrong as well, until the program is loaded again. Not possible with `--max-model-len` below 1,048,576. No session has come
+  near it (longest prompt 131,072). Fix: rounds stop at 1,048,572, the last tokens come from single rows of the pass. Needed before release: a test that fails without it, and one on the boards at the table's end.
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
   is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
 - 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
