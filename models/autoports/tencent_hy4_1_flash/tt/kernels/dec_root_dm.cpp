@@ -41,6 +41,7 @@ void kernel_main() {
         const uint32_t kind = e[T_KIND];
         if (kind != HEAD) ex += kind == START ? 0 : kind == ENG ? 5 : kind == MOE ? 3 : 1;
         if (kind == START) {  // the token's row of the embedding table, to all owners
+            stamp(B, DM0, it, 8);
             invalidate_l1_cache();
             volatile tt_l1_ptr uint32_t *h = L(B + HDR), *mb = L(get_common_arg_val<uint32_t>(A_MBOX));
             if (mb[MB_RELOAD] != h[H_RELOAD]) {
@@ -66,6 +67,7 @@ void kernel_main() {
             take(H_STATS);
             bcast(HDR, HDR, 64 + 1024, S_H, it + 1);
             bcast(X, X, 6144, S_X, it + 1);
+            stamp(B, DM0, it, 9);
         } else if (kind == HEAD) {  // best of the chip, then of the four chips
             wait_for(B + S_BW, WS * ++heads);
             invalidate_l1_cache();

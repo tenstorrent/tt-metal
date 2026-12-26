@@ -93,6 +93,7 @@ def main(eng):  # reads of the L1 buffer are 0.5 GB: few of them
         z = S([r.root], 0, it - n_it, 0)[0]  # the token of the step before
         us = lambda v: np.round((np.asarray(v) - z) / 1350, 1).tolist()
         print("RES us after the last token was known: head's input at W", us(S(r.W, 2, it, 0).min()), "| head's products done, first and last core", us([S(r.W, 2, it, 1).min(), S(r.W, 2, it, 1).max()]), "| next token", us(S([r.root], 0, it, 0)[0]))
+        print("RES   lanes closing", us(S(r.lanes, 0, it - n_it, 9)), "closed", us(S(r.lanes, 0, it - n_it, 10)), "| next step: root starts", us(S([r.root], 0, it - n_it + 1, 8)), "lanes open", us(S(r.lanes, 0, it - n_it + 1, 8)), "embedding out", us(S([r.root], 0, it - n_it + 1, 9)), "root: sums here, summed, scalars, sent", [us(S([r.root], 0, it - n_it + 1, k)[0]) for k in (3, 4, 5, 6, 7)])
         bad |= d.stuck_report()
         if eng:
             got = [u.token(u.feed - i) for i in range(8)]

@@ -15,6 +15,7 @@ void kernel_main() {
     fr::Dir r, l;
     r.open(a);
     l.open(a);
+    stamp(B, DM0, item0, 8);
     auto exchange = [&](uint32_t n, uint32_t slot) {
         wait_for(B + S_O, own += n);
         fr::to_all(r, l, B + LS + (ex % GENS * 4 + chip) * PKT, n * slot, my_x[noc_index], my_y[noc_index], B + S_FAB + 16 * chip, me == 0);
@@ -106,8 +107,10 @@ void kernel_main() {
     }
 #if SEND
     noc_async_writes_flushed();
+    stamp(B, DM0, item0 + items - 1, 9);
     r.close();
     l.close();
+    stamp(B, DM0, item0 + items - 1, 10);
 #endif
     noc_async_full_barrier();
     cnt.save(items);
