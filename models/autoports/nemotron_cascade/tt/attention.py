@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Cascade paged decode attention, integrated in the decoder's three kernels.
+
+The QKV projection is tiled [32, 1280] with 8 local Q heads and one
+replicated K/V head on each rank. The checkpoint has no position rotation.
+Only 128-token pages are supported. Unallocated cache rows are never used.
+"""
+
+import ttnn
+
+
+def cbs():
+    # CB 10..12 carry the position, head-major query, and writer metadata.
+    # 13/14 double-buffer one 128x128 K/V per worker. 15 is the tail mask.
+    bf = {10: 1, 11: 4, 12: 1, 13: 32, 14: 32, 15: 4, 28: 4, 29: 1, 30: 17, 31: 1}
+    # 16: scores, 17..19: accumulated max/sum/output, 20..22: new state,
+    # 23..25: child state, 26/27: the two online correction factors.
+    fp = {16: 4, 17: 1, 18: 1, 19: 4, 20: 1, 21: 1, 22: 4, 23: 1, 24: 1, 25: 4, 26: 1, 27: 1}
+    return {i: (n, ttnn.bfloat16) for i, n in bf.items()} | {i: (n, ttnn.float32) for i, n in fp.items()}
+
+
+def unpack_modes():
+    # The FPU consumes exp(scores) for P @ V. Score math uses explicit FP32
+    # loads, as in sdpa_decode. All online-state operands must keep 32 bits.
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for cb in range(17, 28):
+        modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    return modes
+
+
+def prepare(mesh, pages, block):
+    if block != 128 or pages <= 0:
+        raise ValueError("Cascade requires a non-empty pool with block_size=128")
+    return [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([pages, block, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for _ in range(2)
+    ]

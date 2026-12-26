@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "attention_common.hpp"
+
+namespace cascade_attention {
+inline void clear_tiles(uint32_t base, uint32_t count) {
+    constexpr uint32_t step = MEM_ZEROS_SIZE;
+    for (uint32_t i = 0; i < count * 2048; i += step) {
+        const uint32_t left = count * 2048 - i;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), base + i, left < step ? left : step);
+    }
+}
+
+inline void append(uint32_t src, uint32_t addr, uint32_t row, uint32_t pos, uint32_t page) {
+    const InterleavedAddrGen<true> cache = {.bank_base_address = addr, .page_size = 2048};
+    for (uint32_t t = 0; t < 4; ++t) {
+        const auto tile = page * 16 + (pos % 128) / 32 * 4 + t;
+        for (uint32_t half = 0; half < 2; ++half) {
+            noc_async_write(
+                src + t * 2048 + half_row(row, half), cache.get_noc_addr(tile, half_row(pos % 32, half)), 32);
+        }
+    }
+}
+
+inline void receive(uint32_t child) {
+    cb_reserve_back(23, 1);
+    cb_reserve_back(24, 1);
+    cb_reserve_back(25, 4);
+    // The three source CBs each contain exactly one full state, so their
+    // read pointers always wrap back to their base even after a merge.
+    noc_async_read(peer_addr(child, get_read_ptr(17)), get_write_ptr(23), 4096);
+    noc_async_read(peer_addr(child, get_read_ptr(18)), get_write_ptr(24), 4096);
+    noc_async_read(peer_addr(child, get_read_ptr(19)), get_write_ptr(25), 4 * 4096);
+    noc_async_read_barrier();
+    cb_push_back(23, 1);
+    cb_push_back(24, 1);
+    cb_push_back(25, 4);
+}
+}  // namespace cascade_attention
+
+inline void mixer(uint32_t core) {
+    using namespace cascade_attention;
+    const uint32_t row = core / group, lane = core % group;
+    cb_reserve_back(5, 32);
+    cb_wait_front(12, 1);
+    auto* info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(12));
+    const uint32_t pos = info[0], last_page = info[1];
+    cb_pop_front(12, 1);
+    const uint32_t pages = pages_for(pos), n = workers(pages);
+    const uint32_t ready = get_write_ptr(31);
+    for (uint32_t i = 0; i < 6; ++i) {
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready + i * 32), 0);
+    }
+    const auto dst = get_write_ptr(5);
+    clear_tiles(dst, 32);
+    if (lane < n) {
+        cb_reserve_back(11, 4);
+        const auto q = get_write_ptr(11);
+        clear_tiles(q, 4);
+        noc_async_read_barrier();
+        const auto packed = get_read_ptr(4);
+        for (uint32_t h = 0; h < 8; ++h) {
+            for (uint32_t t = 0; t < 4; ++t) {
+                for (uint32_t half = 0; half < 2; ++half) {
+                    noc_async_read(
+                        get_noc_addr(packed + (h * 4 + t) * 2048 + half_row(row, half)),
+                        q + t * 2048 + half_row(h, half),
+                        32);
+                }
+            }
+        }
+        if (lane == (pages - 1) % group) {
+            append(packed + 32 * 2048, get_arg_val<uint32_t>(16), row, pos, last_page);
+            append(packed + 36 * 2048, get_arg_val<uint32_t>(17), row, pos, last_page);
+            noc_async_write_barrier();
+        }
+        noc_async_read_barrier();
+        cb_push_back(11, 4);
+    }
+    noc_async_read_barrier();
+    // Fence the local flag resets and destination clears before any remote
+    // notifications. Each child publishes only once and then keeps its
+    // state live in L1 through the closing multicast barrier.
+    barrier(core);
+    if (lane < n) {
+        for (uint32_t stride = 1, level = 0; stride < n; stride *= 2, ++level) {
+            const uint32_t signal = ready + level * 32;
+            if (lane & stride) {
+                cb_wait_front(29, 1);
+                noc_semaphore_inc(peer_addr(core - stride, signal), 1);
+                cb_pop_front(29, 1);
+                break;
+            }
+            if (lane + stride < n) {
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
+                receive(core + stride);
+            }
+        }
+        if (lane == 0) {
+            cb_wait_front(28, 4);
+            const uint32_t src = get_read_ptr(28);
+            for (uint32_t h = 0; h < 8; ++h) {
+                for (uint32_t t = 0; t < 4; ++t) {
+                    for (uint32_t half = 0; half < 2; ++half) {
+                        exchange(
+                            core,
+                            src + t * 2048 + half_row(h, half),
+                            dst + (h * 4 + t) * 2048 + half_row(row, half),
+                            32);
+                    }
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(28, 4);
+        }
+    }
+    barrier(core);
+    cb_push_back(5, 32);
+}
