@@ -23,7 +23,7 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     sfpi::vFloat out = val;
     // Skipped lanes pass `val` through, already the answer for +/-0 and +inf. Non-finite needs
     // excluding because the +inf seed (~5.2e-20) squares to a denormal, SFPMAD flushes it to +0,
-    // and 0 * -inf = NaN: sqrt_custom(+inf) was NaN and consumers inherited it (erfinv(+/-1)).
+    // and 0 * -inf = NaN: sqrt_custom(+inf) was NaN and consumers inherited it.
     //
     // NaN lanes still evaluate `val != 0.0f`, whose result is unspecified (VectorUnit.md), but
     // is_finite(NaN) is false and `&&` is a monotone AND, so they pass through regardless.
@@ -41,8 +41,8 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     v_endif;
 
     // IEEE sqrt(-inf) = NaN, where the pass-through above yields -inf. Opt-in because it is not
-    // free (always-on costs erfinv ~1.13x) and no production consumer can reach a -inf; only the
-    // test-only calculate_sqrt_custom wrapper turns it on.
+    // free and no production consumer (asin, acos) can reach a -inf; only the test-only
+    // calculate_sqrt_custom wrapper turns it on.
     //
     // Exact bit pattern, and a literal +qNaN: `val < 0.0f` would claim -0.0 too (SFPSETCC reads
     // the sign bit) and a sign-carrying NaN would be negative, which a bf16 pack makes -inf.
