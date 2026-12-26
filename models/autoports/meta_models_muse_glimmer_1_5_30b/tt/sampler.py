@@ -27,7 +27,8 @@ class Sampler:
     owners: one core per row; hub: one core. All of these cores are distinct. face_rows: rows of a tile (16 or 8)."""
 
     def __init__(self, mesh, *, logits_cores, tiles, first_id, vocab_chip, vocab, owners, hub, face_rows=16,
-                 softcap=SOFTCAP):  # fmt: skip
+                 softcap=SOFTCAP, share=None):  # fmt: skip
+        """share: a Sampler of at least as many rows on the same cores, whose data buffers this one uses too (never two at once)"""
         assert len({*logits_cores, *owners, hub}) == len(logits_cores) + len(owners) + 1, "cores overlap"
         assert max(tiles) <= 64 and vocab % 32 == 0 and list(first_id) == sorted(first_id)
         self.mesh, self.rows, self.softcap = mesh, len(owners), softcap
@@ -35,9 +36,11 @@ class Sampler:
         self.owners, self.hub, self.face = list(owners), hub, face_rows * 64
         self.vocab_chip, self.vocab = vocab_chip, vocab
         n = len(self.cores)
-        self.scan_mem = self._l1(self.cores, DATA + self.rows * MAXIMA)
-        self.owner_mem = self._l1(self.owners, DATA + n * MAXIMA + 128 * MAX_TOP_K + 5 * LIST)
-        self.hub_mem = self._l1([hub], DATA + 2 * 4 * self.rows * LIST)
+        self.scan_mem, self.owner_mem, self.hub_mem = (self._l1(c, DATA) for c in (self.cores, self.owners, [hub]))  # control words
+        self.data = share.data if share else [
+            self._l1(self.cores, self.rows * MAXIMA), self._l1(self.owners, n * MAXIMA + 128 * MAX_TOP_K + 5 * LIST),
+            self._l1([hub], 2 * 4 * self.rows * LIST)]  # fmt: skip
+        assert not share or (share.cores == self.cores and share.owners[: self.rows] == self.owners and share.hub == hub)
         self.params = self._l1(self.owners, 32)
         self.positions = self._l1(self.owners, 16, fill=-1)
         self.tokens = self._l1([hub], 64)
@@ -86,10 +89,12 @@ class Sampler:
         node = lambda i: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, i % chips))  # noqa: E731
         kernel = lambda name, cores, args, config: ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=str(KERNELS / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self._grid(cores), compile_time_args=[], runtime_args=args, config=config,
+            core_ranges=self._grid(cores), compile_time_args=[], runtime_args=args, config=config, defines=places,
         )  # fmt: skip
         scan, owner, hub = (t.buffer_address() for t in (self.scan_mem, self.owner_mem, self.hub_mem))
-        owner_values = owner + DATA + len(self.cores) * MAXIMA
+        scan_data, owner_data, hub_data = (t.buffer_address() for t in self.data)
+        places = [("SCAN_DATA", f"{scan_data}u"), ("OWNER_DATA", f"{owner_data}u"), ("HUB_DATA", f"{hub_data}u")]
+        owner_values = owner_data + len(self.cores) * MAXIMA
         owner_lists = owner_values + 128 * MAX_TOP_K + LIST
         mesh_program = ttnn.MeshProgramDescriptor()
         for c in range(chips):
@@ -101,14 +106,14 @@ class Sampler:
                 args = [scan, logits, valid[i], self.rows, self.face]
                 for rt in scan_args[1:]:
                     rt[x][y] = args
-                scan_args[0][x][y] = [*args, owner + DATA + place * MAXIMA, owner, *sum((xy(o) for o in self.owners), [])]
+                scan_args[0][x][y] = [*args, owner_data + place * MAXIMA, owner, *sum((xy(o) for o in self.owners), [])]
             sources = sum((xy(self.cores[i]) + [valid[i], c * self.vocab_chip + self.first_id[i]] for i in used), [])
-            owner_args, places = ttnn.RuntimeArgs(), self._shard_order(self.owners)
-            assert sorted(places) == list(range(self.rows))
+            owner_args, order = ttnn.RuntimeArgs(), self._shard_order(self.owners)
+            assert sorted(order) == list(range(self.rows))
             for r, (x, y) in enumerate(self.owners):
                 owner_args[x][y] = [
                     owner, r, logits, self.face, self.params.buffer_address(), self.positions.buffer_address(),
-                    *xy(self.hub), hub, hub + DATA + (c * self.rows + r) * LIST, 4 * self.rows * LIST,
+                    *xy(self.hub), hub, hub_data + (c * self.rows + r) * LIST, 4 * self.rows * LIST,
                     self.tokens.buffer_address() + 4 * r, len(used), owner_values, *sources,
                 ]  # fmt: skip
             helper_args = [ttnn.RuntimeArgs() for _ in range(2)]

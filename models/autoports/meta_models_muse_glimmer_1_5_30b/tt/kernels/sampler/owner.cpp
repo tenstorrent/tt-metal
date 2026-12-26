@@ -24,7 +24,7 @@ void kernel_main() {
     const uint32_t values = get_arg_val<uint32_t>(13);  // scratch after the maxima: values, own list, the four lists
     const uint32_t source = get_arg_addr(14);  // per logits core: x, y, tiles, first id; ascending ids
     const auto src = [&](uint32_t s, uint32_t i) { return at(source)[4 * s + i]; };
-    const uint32_t maxima = scratch + DATA, own = values + K * 128, lists = own + LIST;
+    const uint32_t maxima = OWNER_DATA, own = values + K * 128, lists = own + LIST;
 
     const Cached cached;
     Params par;

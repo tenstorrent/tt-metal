@@ -29,7 +29,7 @@ if __name__ == "__main__":
             kv.append(KV.allocate(mesh, n, data))
         pw = lambda n: torch.stack([ck.layer(l, k) for l in range(n) for k in ("post_attention_layernorm", "post_feedforward_layernorm")])
         for nl, hd in ((1, None), (2, None), (4, None), (4, head)):
-            dec = D.Decode(mesh, w[:nl], pw(nl), kv=kv[:nl], embed=emb, head=hd, rows=rows, valid=rows, max_blocks=1024)
+            dec = D.Decode(mesh, w[:nl], pw(nl), kv=kv[:nl], embed=emb, head=hd, rows=rows, valid=rows, max_blocks=1024, keep_x=True)
             dec.set_table(perm)
             for rep in range(2):
                 dec.set_pos(P); dec.set_tokens(ids[P].tolist()); dec.run(); ttnn.synchronize_device(mesh)

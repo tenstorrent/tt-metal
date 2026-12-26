@@ -22,7 +22,6 @@ PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
 SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
 PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two helpers compute (HA, HB of common.hpp)
 WIDE = 16  # activation slices from this one on go to every core
-L1_CBS = 1263 * 1024  # L1 for circular buffers below the persistent buffers of the generator's programs
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
 FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54, 59, 60)
@@ -75,7 +74,7 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
@@ -103,7 +102,8 @@ class Decode:
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
         self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 32, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens
-        self.x = l1_sharded(mesh, self.st, torch.zeros(1, 26, rows, 256), ttnn.float32, self.tile)
+        # the residual: a tensor only where the host fills it (set_x)
+        self.x = l1_sharded(mesh, self.st, torch.zeros(1, 26, rows, 256), ttnn.float32, self.tile) if keep_x or (embed is None and x_from is None) else None
         s = torch.zeros(2 * rows, 32, dtype=torch.int32)
         for t in range(2):
             s[t * rows : t * rows + valid, :26] = -1
@@ -115,7 +115,7 @@ class Decode:
             w[:, 0, 0] = (1 + post_w).reshape(-1, 32)
         dram = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         self.w = ttnn.from_torch(w.reshape(1, 1, -1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile, **dram)
-        self.io = [self.x, self.w, self.sums]
+        self.io = [self.w, self.sums] + ([self.x] if self.x is not None else [])
         if self.halves & 1:
             self.pt_w = -(-max_blocks // SDPA // 16) * 16  # table entries per user and SDPA core
             self.table = ttnn.from_torch(torch.zeros(1, 1, SDPA, valid * self.pt_w, dtype=torch.int32), dtype=ttnn.uint32,
@@ -133,12 +133,15 @@ class Decode:
         self.state, self.tok = one(-1), one(0)  # positions: advanced by the program
         self.token_src = tokens or (HUBS[1], self.tok.buffer_address())
         self.base = None  # L1 address of the first CB, known after the first launch
-        self.launches, self.mpd = 0, None
+        self.launches, self.mpd, self.room = 0, None, None
 
     # ---------------------------------------------------------------- descriptors
     def _cbs(self):
         """(descriptors, {CB: offset from CB LAND}); a CB starts at the highest end of the earlier ones on any of its cores"""
         t16, t32, n = self.rows * 64, self.rows * 128, self.valid
+        if self.room is None:  # L1 below the persistent buffers: build every program's buffers before the first program
+            self.room = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank // 64 * 64
+            self.room = min(self.room, 1290 * 1024)
         td, tq = ttnn.TileDescriptor(self.tile), ttnn.TileDescriptor(self.tile16)
         a, m, h = (L.TILE_BYTES[d] for d in self.dtypes)
         fd = lambda i, f, page, tile=None: ttnn.CBFormatDescriptor(buffer_index=i, data_format=f, page_size=page, **({"tile": tile} if tile else {}))  # noqa: E731,E501
@@ -161,7 +164,7 @@ class Decode:
         maxb = min(8, self.kv_ring)
 
         def ring(cores):  # the weight ring takes what is left
-            room = L1_CBS - max(end[c] for c in cores)
+            room = self.room - max(end[c] for c in cores)
             self.ring = min(room, (self.ring_kb or 1 << 20) * 1024) // RING_UNIT * RING_UNIT
             cb(self.ring, cores, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))  # fmt: skip
 
@@ -171,6 +174,8 @@ class Decode:
                 tok(i, st)
             if self.x_from is not None:
                 f32(27, 8, st)
+            if self.x is None:
+                f32(5, 8, st)
             if self.embed:
                 act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
 
@@ -227,11 +232,10 @@ class Decode:
             sdpa(strip), hring(1)
             kvring(strip), kvring([c for c in sd if c in helpers[1]]), kvring([c for c in sd if c not in sc and c not in helpers[1]])
             ring(st)
-        assert max(end.values()) <= L1_CBS, max(end.values())
-        x = ttnn.cb_descriptor_from_sharded_tensor(5, self.x)
+        assert max(end.values()) <= self.room, (max(end.values()), self.room)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
-        return out + [x, s], off
+        return out + [s] + ([ttnn.cb_descriptor_from_sharded_tensor(5, self.x)] if self.x is not None else []), off
 
     def _program(self, chip: int):
         mesh, st = self.mesh, self.st

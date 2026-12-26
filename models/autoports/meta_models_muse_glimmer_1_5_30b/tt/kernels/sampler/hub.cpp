@@ -45,7 +45,7 @@ void kernel_main() {
         d[i].h->to_chip_multicast(MulticastRoutingCommandHeader{1, static_cast<uint8_t>(i == 0 ? 2 : 1)});
     }
     invalidate_l1_cache();
-    const uint32_t run = *at(scratch + SEQ) + 1, bytes = rows * LIST, packets = scratch + DATA + (run & 1) * 4 * bytes;
+    const uint32_t run = *at(scratch + SEQ) + 1, bytes = rows * LIST, packets = HUB_DATA + (run & 1) * 4 * bytes;
     *at(scratch + SEQ) = run;
 
     wait_for(scratch + ARRIVED, rows);

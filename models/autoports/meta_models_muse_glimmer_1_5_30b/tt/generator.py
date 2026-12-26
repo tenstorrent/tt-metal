@@ -44,11 +44,11 @@ def load_weights(mesh, ck, layers=L.LAYERS) -> dict:
                 head=L.upload(mesh, lambda: L.head_tensor(ck), DTYPE, f"{c}/head"), embed=D.embed_tensors(mesh, ck))  # fmt: skip
 
 
-def make_sampler(mesh, rows: int) -> Sampler:
+def make_sampler(mesh, rows: int, share=None) -> Sampler:
     st = D.place()["streams"]
     return Sampler(mesh, logits_cores=[st[s] for s in range(L.STREAMS)], tiles=[L.head_cols(s) for s in range(L.STREAMS)],
                    first_id=[32 * L.head_first_col(s) for s in range(L.STREAMS)], vocab_chip=L.VOCAB_CHIP, vocab=L.VOCAB,
-                   owners=D.PREP[:rows], hub=SAMPLER_HUB, face_rows=rows)  # fmt: skip
+                   owners=D.PREP[:rows], hub=SAMPLER_HUB, face_rows=rows, share=share)  # fmt: skip
 
 
 @dataclass
@@ -63,9 +63,9 @@ class Output:
 class Lane:
     """a decode program (or the bare head, for prefill's last token) with its sampler and traces"""
 
-    def __init__(self, mesh, rows: int, **kw):
+    def __init__(self, mesh, rows: int, share=None, **kw):
         self.mesh, self.rows = mesh, rows
-        self.sampler = make_sampler(mesh, rows)
+        self.sampler = make_sampler(mesh, rows, share)
         hub = (SAMPLER_HUB, self.sampler.tokens.buffer_address())
         self.dec = D.Decode(mesh, rows=rows, valid=rows, tokens=hub, **kw)
         self.table = None  # host copy of the device's page table
@@ -104,6 +104,7 @@ class Lane:
         ttnn.synchronize_device(self.mesh)
 
     def capture(self):
+        logger.info("Muse decode lane {} rows: {} KB for buffers, weight ring {} KB", self.rows, self.dec.room >> 10, self.dec.ring >> 10)
         self.load([0] * self.rows, [-1] * self.rows)
         for sampled in (True, False):
             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
@@ -152,8 +153,11 @@ class Generator:
         self.last = ttnn.from_torch(torch.zeros(1, 1, 1, L.H), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                     memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
         kw = dict(**self.w, kv=self.kv, max_blocks=table_width)
-        self.lanes = {r: Lane(mesh, r, **kw) for r in self.decode_batch_sizes if r <= self.max_batch}
-        self.head = Lane(mesh, 1, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
+        self.lanes = {}
+        for r in sorted(self.decode_batch_sizes, reverse=True):  # the largest one's sampler buffers serve them all
+            if r <= self.max_batch:
+                self.lanes[r] = Lane(mesh, r, self.lanes[self.max_batch].sampler if self.lanes else None, **kw)
+        self.head = Lane(mesh, 1, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
         self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len)
         self.current = None  # the lane that holds the live rows
         ttnn.synchronize_device(mesh)

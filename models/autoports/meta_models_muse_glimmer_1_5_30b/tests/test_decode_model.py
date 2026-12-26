@@ -19,7 +19,7 @@ def load(mesh, ck, layers=52, blocks=256):
 
 
 def free(dec):
-    for t in (dec.sync, dec.pos, dec.x, dec.sums, dec.state, dec.tok):
+    for t in (dec.sync, dec.pos, dec.sums, dec.state, dec.tok):
         ttnn.deallocate(t)
 
 

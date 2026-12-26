@@ -15,7 +15,7 @@ void kernel_main() {
     const uint32_t scratch = get_arg_val<uint32_t>(0), logits = get_arg_val<uint32_t>(1), tiles = get_arg_val<uint32_t>(2);
     const uint32_t rows = get_arg_val<uint32_t>(3), face = get_arg_val<uint32_t>(4);
     const Cached cached;
-    scan(logits, tiles, rows, face, scratch + DATA, PART, PARTS);
+    scan(logits, tiles, rows, face, SCAN_DATA, PART, PARTS);
 #ifndef COMPILE_FOR_BRISC
     *at(scratch + DONE + 16 * PART) = 1;
 #else
@@ -30,7 +30,7 @@ void kernel_main() {
     }
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t x = get_arg_val<uint32_t>(7 + 2 * r), y = get_arg_val<uint32_t>(8 + 2 * r);
-        noc_async_write(scratch + DATA + MAXIMA * r, get_noc_addr(x, y, to), (4 * tiles + 15) & ~15u);
+        noc_async_write(SCAN_DATA + MAXIMA * r, get_noc_addr(x, y, to), (4 * tiles + 15) & ~15u);
     }
     noc_async_writes_flushed();  // an increment leaves by another command buffer and would overtake a write
     for (uint32_t r = 0; r < rows; r++) {

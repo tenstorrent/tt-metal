@@ -19,7 +19,7 @@ constexpr uint32_t DONE = 128;   // logits core, owner: + 16 i: RISC i finished 
 constexpr uint32_t GO = 208;     // owner: + 16 i: RISC i may start: 1 + candidates to weigh
 constexpr uint32_t TIMES = 288;  // hub: cycles from start to rows in / exchanged / tokens in / end; owner: see there
 constexpr uint32_t PARTS = 5;
-constexpr uint32_t DATA = 512;
+constexpr uint32_t DATA = 512;  // bytes of the control words; the data are elsewhere (defines SCAN_DATA, OWNER_DATA, HUB_DATA)
 
 constexpr uint32_t MAXIMA = 256;                 // bytes of one row's tile maxima from one core (64 tiles)
 constexpr uint32_t LIST = K * sizeof(Cand);      // bytes of one row's candidates from one chip
