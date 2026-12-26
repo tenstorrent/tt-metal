@@ -19,35 +19,52 @@ namespace ttnn::operations::data_movement::detail {
 void bind_tosa_scatter(nb::module_& mod) {
     const auto* doc =
         R"doc(
-            Scatters the source tensor's values along a given dimension according
-            to the index tensor.
+            Writes the rows of `src` into a copy of `input` along its second dimension. For every batch ``n`` and index
+            ``w``, the output row ``output[n, index[n, w], :]`` is the source row ``src[n, w, :]``; the other rows keep the
+            input's values. If `input` or `index` has no elements, returns `input` itself, without copying it or applying
+            `memory_config`.
 
-            Parameters:
-                * `input` (Tensor): The input tensor to scatter values onto. Must be of rank 3.
-                * `index` (Tensor): The tensor specifying indices where values from the source tensor must go to. Must be of rank 2.
-                * `src` (Tensor): The tensor containing the source values to be scattered onto input. Must be of rank 3.
+            Args:
+                input (ttnn.Tensor): the values to write into, in ``[N, K, C]`` format, on device.
+                index (ttnn.Tensor): the output row each row of `src` goes to, in ``[N, W]`` format, on device, with the input's N. Each index value must be in ``[0, K)`` and appear at most once in each batch.
+                src (ttnn.Tensor): the rows to write, in ``[N, W, C]`` format, on device, with the input's dtype, N and C.
 
-            Keyword Arguments:
-                * `memory_config` (MemoryConfig, optional): Specifies the memory configuration for the output tensor. Defaults to `None`.
+            Keyword Args:
+                memory_config (ttnn.MemoryConfig, optional): memory configuration for the output tensor. Defaults to `None`, which uses the input's memory configuration.
 
-            Example:
+            Returns:
+                ttnn.Tensor: the output, in ``[N, K, C]`` format, with the input's dtype and layout.
 
-            .. code-block:: python
+            Note:
+                Supported dtypes and layouts for input and source tensor values:
 
-                import ttnn
-                import torch
+                .. list-table::
+                    :header-rows: 1
 
-                input_torch = torch.randn([10,20,30,20,10], dtype=torch.float32)
-                index_torch = torch.randint(0, 10, [10,20,30,20,5], dtype=torch.int64)
-                source_torch = torch.randn([10,20,30,20,10], dtype=input_torch.dtype)
+                    * - Dtypes
+                      - Layouts
+                    * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16
+                      - TILE, ROW_MAJOR
+                    * - UINT8
+                      - ROW_MAJOR
 
-                device = ttnn.open_device(device_id=0)
-                # input tensors must be interleaved and on device
-                input_ttnn = ttnn.from_torch(input_torch, dtype=ttnn.float32, device=device, layout=ttnn.Layout.TILE)
-                index_ttnn = ttnn.from_torch(index_torch, dtype=ttnn.int32, device=device, layout=ttnn.Layout.TILE)
-                source_ttnn = ttnn.from_torch(source_torch, dtype=ttnn.float32, device=device, layout=ttnn.Layout.TILE)
+                Supported dtypes and layouts for index tensor values:
 
-                output = ttnn.tosa_scatter(input_ttnn, index_ttnn, source_ttnn)
+                .. list-table::
+                    :header-rows: 1
+
+                    * - Dtypes
+                      - Layouts
+                    * - INT32, UINT32, UINT16
+                      - TILE, ROW_MAJOR
+                    * - UINT8
+                      - ROW_MAJOR
+
+                ``BFLOAT16`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``.
+                Input and source tensors in TILE layout must use 32x32 tiles.
+
+            Memory Support:
+                - Interleaved: DRAM and L1
         )doc";
 
     ttnn::bind_function<"tosa_scatter">(
