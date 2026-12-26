@@ -1,5 +1,5 @@
-// Prefill: DRAM work for a data movement core that has nothing to do during a shuffle (a lane core: once it has sent everything).
-//   SIDE_PARK 1: this core's residual and post weights to DRAM, 2: back (chunks whose MLP needs their place)
+// Prefill: DRAM work for a data movement core that has nothing to do during a shuffle or a glue program (a lane core: once it has sent everything).
+//   SIDE_PARK 1: this core's residual and post weights to DRAM, 2: back (chunks whose MLP needs their place); pages PK_FROM .. PK_TO - 1 of them
 //   SIDE_CONSTS: norms and F of this core's hidden tiles, the root's constants, for the boundary that follows (tt/prefill/constants.py)
 // Common arguments from SIDE_ARGS on: DRAM address of the parked residual, of the constants, which boundary.
 // w: the core's place among those that have a residual (0xff: none) | its first hidden tile << 8 | root << 16
@@ -21,7 +21,7 @@ inline void side_work(uint32_t B, uint32_t w) {
 #endif
 #ifdef SIDE_PARK
     const uint32_t park = get_common_arg_val<uint32_t>(SIDE_ARGS);
-    for (uint32_t i = 0; i < PK_PAGES; ++i) {
+    for (uint32_t i = PK_FROM; i < PK_TO; ++i) {
         const uint32_t a = B + PK_AT + i * 16384, n = i + 1 < PK_PAGES ? 16384 : PK_BYTES - i * 16384;
         if (SIDE_PARK == 1) noc_async_write(a, side_page(park, me * PK_PAGES + i), n);
         else noc_async_read(side_page(park, me * PK_PAGES + i), a, n);

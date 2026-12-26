@@ -80,7 +80,7 @@ def main(layer, T, text, repeats, parts=False):
 
         t0 = time.perf_counter()
         park = F.Park(f) if fm.parked else None
-        progs = [*O.programs(wt), *e1.programs(consts, 0, images, park=park), *(M.programs(wt, down, off["expert_base"]) if layer else M.programs(wt, down)), *e2.programs(consts, 1, unpark=park)]
+        progs = [*O.programs(wt), *e1.programs(consts, 0, images, park=None if layer else park), *(M.programs(wt, down, off["expert_base"], park=park) if layer else M.programs(wt, down)), *e2.programs(consts, 1, unpark=None if layer else park)]
         print(f"RES {len(progs)} programs described in {(time.perf_counter() - t0) * 1e3:.0f} ms", flush=True)
         for rep in range(repeats):
             if rep:  # the counters only ever count up
