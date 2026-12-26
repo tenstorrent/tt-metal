@@ -5,6 +5,8 @@
 #include "reduce_op_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/reduction/generic/device/reduce_op.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -62,7 +64,6 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
     uint32_t src0_single_tile_size = tt::tile_size(src0_cb_data_format);
     tt::DataFormat scaler_cb_data_format =
         src0_cb_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    uint32_t scaler_single_tile_size = tt::tile_size(scaler_cb_data_format);
     tt::DataFormat dst_cb_data_format = datatype_to_dataformat_converter(output.dtype());
     uint32_t dst_single_tile_size = tt::tile_size(dst_cb_data_format);
 
@@ -90,7 +91,7 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
 
     // ---- Resource names ----
     const DFBSpecName IN{"in"};          // legacy c_0
-    const DFBSpecName SCALER{"scaler"};  // legacy c_2
+    const ScratchpadSpecName SCALER{"scaler"};  // the reduce scaler row: the compute kernel writes and reads it
     const DFBSpecName OUT{"out"};        // legacy c_3
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
@@ -104,11 +105,13 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
         .entry_size = src0_single_tile_size,
         .num_entries = 2,
         .data_format_metadata = src0_cb_data_format};
-    DataflowBufferSpec scaler_dfb{
+    // A [1,32] tile: all the column / scalar reduce reads of a scaler (Quasar its first face, Blackhole one of its
+    // two faces per data face).
+    ScratchpadSpec scaler_pad{
         .unique_id = SCALER,
-        .entry_size = scaler_single_tile_size,
-        .num_entries = 1,
-        .data_format_metadata = scaler_cb_data_format};
+        .size_per_node = tt::constants::TILE_WIDTH * tt::datum_size(scaler_cb_data_format),
+        .data_format_metadata = scaler_cb_data_format,
+        .tile_format_metadata = tt::tt_metal::Tile({1, tt::constants::TILE_WIDTH})};
     DataflowBufferSpec out_dfb{
         .unique_id = OUT,
         .entry_size = dst_single_tile_size,
@@ -138,13 +141,10 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
         .unique_id = READER,
         .source = kdir / "dataflow/reader_unary_transpose_wh_universal_input_cols_partitioned_metal2.cpp",
         .compiler_options = {.defines = reader_defines},
-        .dfb_bindings =
-            {DFBBinding{.dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = DFBEndpointType::PRODUCER},
-             DFBBinding{
-                 .dfb_spec_name = SCALER, .accessor_name = "scaler", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
-        .compile_time_args =
-            {{"Ht", Ht}, {"Wt", Wt}, {"HtWt", HtWt}, {"scaler_bits", scaler_bits}, {"use_welford", 0u}},
+        .compile_time_args = {{"Ht", Ht}, {"Wt", Wt}, {"HtWt", HtWt}, {"use_welford", 0u}},
         .runtime_arg_schema = {.runtime_arg_names = {"col_start_tile_id", "curr_col_in_batch", "num_cols"}},
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
@@ -166,11 +166,14 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
             .compiler_options = {.defines = compute_defines},
             .dfb_bindings =
                 {DFBBinding{.dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
-                 DFBBinding{
-                     .dfb_spec_name = SCALER, .accessor_name = "scaler", .endpoint_type = DFBEndpointType::CONSUMER},
                  DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SCALER, .accessor_name = "scaler"}},
             .compile_time_args =
-                {{"Ht", Ht}, {"Wt", compute_Wt}, {"NC", 1u}, {"post_mul_scaler_bits", post_mul_scaler_bits}},
+                {{"Ht", Ht},
+                 {"Wt", compute_Wt},
+                 {"NC", 1u},
+                 {"scaler_bits", scaler_bits},
+                 {"post_mul_scaler_bits", post_mul_scaler_bits}},
             .hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
                 .math_fidelity = math_fidelity,
                 .math_approx_mode = false,
@@ -248,7 +251,8 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
     ProgramSpec spec{
         .name = "reduce_multi_core_h",
         .kernels = std::move(kernels),
-        .dataflow_buffers = {in_dfb, scaler_dfb, out_dfb},
+        .dataflow_buffers = {in_dfb, out_dfb},
+        .scratchpads = {scaler_pad},
         .tensor_parameters = {input_param, output_param},
         .work_units = std::move(work_units),
     };

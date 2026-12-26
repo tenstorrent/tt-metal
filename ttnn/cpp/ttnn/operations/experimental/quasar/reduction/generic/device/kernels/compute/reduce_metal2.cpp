@@ -8,7 +8,9 @@
 // REDUCE_COL: NC * Wt output tiles in groups of at most GROUP columns (one Dest section). The reader sends a group row
 // by row (Ht rows of the group's tiles); tile i of every row accumulates into Dest[i].
 // REDUCE_SCALAR: NC output tiles, each from Ht * Wt tiles accumulated into Dest[0].
-// Each data tile is reduced with the one scaler tile; the outputs are packed one tile per `out` entry.
+// Each data tile is reduced with the one scaler row; the outputs are packed one tile per `out` entry.
+// The scaler is a scratchpad only this kernel touches: a [1,32] tile (one row), all the column and scalar reduce read
+// of a scaler. The unpack thread writes it before the first reduce.
 
 #include <cstdint>
 
@@ -20,6 +22,7 @@
 #include "api/compute/experimental/2_0/sfpu.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "experimental/kernel_args.h"
 
@@ -27,7 +30,7 @@ namespace ex = ckernel::experimental;
 
 void kernel_main() {
     using In = LLKOperandFrom<dfb::in>;
-    using Sc = LLKOperandFrom<dfb::scaler>;
+    using Sc = LLKOperandFrom<scratch::scaler>;
     using Out = LLKOperandFrom<dfb::out>;
     constexpr std::uint32_t Ht = get_arg(args::Ht);
     constexpr std::uint32_t Wt = get_arg(args::Wt);
@@ -41,13 +44,20 @@ void kernel_main() {
     constexpr std::uint32_t GROUP = is_col ? compute_kernel_lib::DEST_AUTO_LIMIT : 1;
 
     DataflowBuffer in(dfb::in);
-    DataflowBuffer scaler(dfb::scaler);
     DataflowBuffer out(dfb::out);
-    ckernel::compute_kernel_hw_startup(in.template front<In>(), scaler.template front<Sc>(), out.template back<Out>());
+    Scratchpad<std::uint32_t> scaler_pad(scratch::scaler);
+#ifdef UCK_CHLKC_UNPACK
+    // 32 bf16 values, two per word store (a store to L1 is slow). Every engine's unpack thread writes the same
+    // values, so the order does not matter.
+    for (std::uint32_t i = 0; i < 32 / 2; ++i) {
+        scaler_pad[i] = (get_arg(args::scaler_bits) >> 16) * 0x10001u;
+    }
+    asm volatile("fence" ::: "memory");  // the stores land before the unpacker reads them
+#endif
+    const Sc scaler = scaler_pad.operand<Sc>();
+    ckernel::compute_kernel_hw_startup(in.template front<In>(), scaler, out.template back<Out>());
 
-    scaler.wait_front(1);
-    ex::reduce_init<REDUCE_OP, REDUCE_DIM>(
-        in.template front<In>(), scaler.template front<Sc>(), out.template back<Out>());
+    ex::reduce_init<REDUCE_OP, REDUCE_DIM>(in.template front<In>(), scaler, out.template back<Out>());
 #ifdef REDUCE_POST_MUL
     using PostMul = ckernel::op::BinopWithScalar<ckernel::sfpu::MUL>;
     ex::sfpu_dest_init<PostMul, Out::descriptor.shape>();
@@ -59,8 +69,7 @@ void kernel_main() {
         for (std::uint32_t t = 0; t < tiles_per_out; ++t) {
             for (std::uint32_t i = 0; i < n; ++i) {
                 in.wait_front(1);
-                ex::reduce_tile<REDUCE_OP, REDUCE_DIM>(
-                    in.template front<In>(), scaler.template front<Sc>(), 0, 0, i);
+                ex::reduce_tile<REDUCE_OP, REDUCE_DIM>(in.template front<In>(), scaler, 0, 0, i);
                 in.pop_front(1);
             }
         }
@@ -81,5 +90,4 @@ void kernel_main() {
         ckernel::tile_regs_release();
     }
     ex::reduce_uninit();
-    scaler.pop_front(1);  // the reduces above are the unpacks between its wait and this pop
 }
