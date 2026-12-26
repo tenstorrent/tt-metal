@@ -113,9 +113,14 @@ on scoring times measured with made-up keys. n1_lengths repeats a text at 131K a
 | Order | Remedy | Expected per 2048 chunk, ms | Bits | State |
 |---|---|---|---|---|
 | 0 | probes: clocks inside the scoring; really chosen groups of a full chunk of long32k | - | - | approved |
-| 1 | choice: skip entries below the lowest of the chips' 128th best | 1-2 at 2048-4096, 7 from 32K | same sets | to be written |
-| 2 | scores: a histogram bounds the cut, one cut at the end, a second portion under way | 13 at 32K, 39 at 131K, 159 near 1M | same sets | only if the probe confirms the cause |
+| 1 | choice: skip entries below the lowest of the chips' 128th best | 1.6 at 2048-4096, 7 from 32K | same sets | written, reviewed, on pf-next; not run |
+| 2 | scores: a histogram bounds the cut, one cut at the end, a second portion under way | 6-9 at 32K, 20-35 at 131K, 80-167 near 1M (first said 13, 39, 159; at 32K more scores have to be copied than assumed) | same sets | designed, host checks pass (branch dsa-a, c3e1c4f41bb), reviewed; no kernel yet |
 | 3 | fixed cost per pass: weights kept in L1 over the four passes | 5 past 2048, 2.3 at 0 | same | after 2 |
+
+Rule for 2, fixed before the probe (p_dsaclk): built only if the clocks give, per pass of 512 tokens, at least 100 us at 32K and 450 us at
+131K if scoring and selecting overlap, and at least 50 and 250 us if they do not. The probe counts only if its parts add up within 2 % and
+its time at 131K lies within 15 % of the 1376 us measured before. 2 comes before 3 because a suffix of up to 512 tokens is a single pass:
+it gains from 2, not from 3.
 
 ### Chunks that start at any 256 edge (p_edge, served build 6589ac86be5)
 
