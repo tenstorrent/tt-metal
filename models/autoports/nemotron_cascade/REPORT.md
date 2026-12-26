@@ -1,4 +1,4 @@
-Current item — compile and verify single-page independent row lists | 2026-12-26T18:59:47Z | Next — QKV and precision comparisons | B1 32768 DRAM 66.17%
+Current item — QKV and precision comparisons | 2026-12-26T19:03:38Z | Next — combined serving candidate | B1 32768 DRAM 66.17%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 17:03:25 UTC
+### Accounting through 2026-12-26 19:03:38 UTC
 
-$798.9655 API-equivalent · 1,543,120,378 tokens
+$836.4170 API-equivalent · 1,619,302,701 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -222,7 +222,17 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | 128-token expert grouping by distinct rows | 3364569 | 3336634 | 0 | 9489 | 3374058 | 1.9377 | 0.0345 |
 | verify physical floors on 65950df9335 | 3916867 | 3855358 | 0 | 3885 | 3920752 | 2.1896 | 0.0442 |
 | QKV read overlap at B1 | 11588628 | 11477597 | 0 | 28736 | 11617364 | 6.6287 | 0.2100 |
-| Total (elapsed) | 1540576928 | 1529983499 | 0 | 2543450 | 1543120378 | 798.9655 | 15.3914 |
+| joint T1024 transports and served traffic | 8343867 | 8285151 | 0 | 15802 | 8359669 | 4.4159 | 0.0596 |
+| overlap expert input transfers with compute | 2517739 | 2505971 | 0 | 5965 | 2523704 | 1.3351 | 0.0297 |
+| record and verify serving settings | 2746149 | 2732269 | 0 | 4246 | 2750395 | 1.3738 | 0.0403 |
+| verify served traffic and stream timing | 6109456 | 6077072 | 0 | 9905 | 6119361 | 3.0861 | 0.1205 |
+| integrate paired placement, sampler and TP trials | 10678043 | 10634058 | 0 | 13337 | 10691380 | 5.1390 | 0.1417 |
+| measure combined BF16 candidate and expert precision | 3436963 | 3424394 | 0 | 4783 | 3441746 | 1.6616 | 0.0243 |
+| GPQA Diamond on 65950df9335 | 26575869 | 26477709 | 0 | 30849 | 26606718 | 12.6103 | 1.5124 |
+| Diamond error analysis and prompt grouping | 3202616 | 3191016 | 0 | 3632 | 3206248 | 1.5145 | 0.0110 |
+| compile and verify single-page independent row lists | 12262388 | 12188233 | 0 | 18815 | 12281203 | 6.2211 | 0.0642 |
+| QKV and precision comparisons | 201806 | 200543 | 0 | 93 | 201899 | 0.0940 | -0.0000 |
+| Total (elapsed) | 1616651824 | 1605699915 | 0 | 2650877 | 1619302701 | 836.4170 | 17.3953 |
 
 <!-- cost end -->
 
@@ -1378,3 +1388,9 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * f0d5b1d131a, 71.022 s all exact. T128 E1/8/51 ms originally 1.63272/1.52793/1.60900, no extra up/down local waits 1.62806/1.52117/1.60556. Projected .114 ms. T1024 E1/8/22/43/51 originally 3.23975/3.30929/3.17492/3.20850/3.21535, both local completions 3.14155/3.20675/3.07697/3.10459/3.12656. ~2.26 ms model gain vs 1.28 expected, promising enough for inclusion in the next integrated prompts. Preserve both product retirement barriers.
 * 7d83c6734a6 failed to compile at 18:58:56, 9.003 s. The new single-page independent packing had a four-block layout in the dataflow program but the compute variant only supported 8/16/32. No alternative output was produced. TT_THROW triggered allocation and open-device checks, reset and the 60 s delay in job.py. Estimate .09 h to introduce an explicit single-page mode in both compute and dataflow with additional shape requirements. Run the original eight lengths and homogeneous comparison unmodified.
+
+### Diamond follow-up protocol and precision comparison
+
+The 65536-token cap was a harness choice. [The card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md) omits the cap. [NVIDIA's Cascade 2 paper, Appendix A, p. 21](https://arxiv.org/pdf/2603.19220#page=21) uses 128K on GPQA at the same temperature and top-p. This is a predecessor and leaves uncertainty about the exact setup. Given this evidence and nine truncations, use 131072 output IDs per question on the next protocol, seven clients to allow the full budget and the prompt per client. Apply to all 198 and the matching ten-task subset on the final system. No selection by score, no change to the answers, permutations, task list, parsing, seeds or checks. The earlier 152/198 remains a miss. Estimate 2.4–3.4 h. Older queued short controls use 65536.
+
+At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed text for the four-ID repetition at index 16164 of #95 and the reasoning close at 54002 of #31. Estimate 1.5–2.5 h plus .13 h adapter. Reconstructed text roundtrips. Token count differs by one on #95, so use as a diagnostic on the specified IDs, with no claim of reproducing the original random draws. Record raw IDs going forward. The U+2028 separator noted above was in question 143's input. Its prompt digest matched.

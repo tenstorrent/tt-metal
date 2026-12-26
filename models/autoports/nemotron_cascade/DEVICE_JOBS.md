@@ -1,6 +1,6 @@
 # Device jobs
 
-293 completed wrappers, 37 nonzero exits, 3 reset notices, 14.6965 h inside the job command.
+303 completed wrappers, 39 nonzero exits, 4 reset notices, 16.6785 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -303,4 +303,14 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-164526 | 65950df9335 | tt.context_sweep | 0.06557 | 0 | — |
 | 20261226-164922 | db4ecd5fea7 | evals.serve_eval | 0.21533 | 0 | — |
 | 20261226-170218 | 2942d830be5 | tt.test_long_group | 0.00917 | 0 | — |
-| 20261226-170251 | 845e86d6bb7 | tt.test_attention_prefill, tt.profile_attention_prefill, tt.test_attention_poly, tt.test_attention_exponential | — | — | — |
+| 20261226-170251 | 845e86d6bb7 | tt.test_attention_prefill, tt.profile_attention_prefill, tt.test_attention_poly, tt.test_attention_exponential | 0.02473 | 1 | — |
+| 20261226-170420 | d8af9ab2355 | serving.validate | 0.21892 | 0 | — |
+| 20261226-171728 | 2469fe42a4a | tt.test_joint_decode | 0.05668 | 0 | — |
+| 20261226-172053 | 32447b0de75 | tt.test_prompt_projection, tt.test_mamba | 0.03945 | 0 | — |
+| 20261226-172315 | 7e453b5b89d | tt.test_union_tp | 0.03362 | 0 | — |
+| 20261226-172516 | 7e453b5b89d | tt.context_sweep | 0.04417 | 0 | — |
+| 20261226-172756 | 65950df9335 | evals.serve_eval | 1.49502 | 0 | — |
+| 20261226-185738 | f0d5b1d131a | tt.test_shared_tail, tt.test_long_group | 0.01973 | 0 | — |
+| 20261226-185849 | 7d83c6734a6 | tt.test_shared_tail | 0.00250 | 1 | reset notice |
+| 20261226-190041 | 16ceb039dc5 | tt.test_packed | 0.04723 | 0 | — |
+| 20261226-190332 | 7fd98f9d714 | tt.test_qkv_split | — | — | — |
