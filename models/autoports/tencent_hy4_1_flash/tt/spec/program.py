@@ -11,7 +11,7 @@ import torch
 import ttnn
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
-from models.autoports.tencent_hy4_1_flash.tt.decode.program import APRON, BURST, DENSE, DSA, ENG, GRID, HEAD, KD, MOE, START, SWA, Hc, S, crs, rope_table
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import APRON, BURST, DENSE, DSA, ENG, GRID, HEAD, KD, MOE, START, SWA, Hc, S, crs, no_cut, rope_table
 from models.autoports.tencent_hy4_1_flash.tt.spec import dfly_weights as DW
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
@@ -264,8 +264,10 @@ class Program:
             if n and runs and runs[-1]["last"] == i - 1 and runs[-1]["layer"] == l and runs[-1]["skip"] + runs[-1]["n"] == skip:
                 runs[-1]["n"] += n
                 runs[-1]["last"] = i
+                runs[-1]["ends"].append(runs[-1]["n"])
             elif n:
-                runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n))
+                runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n, ends=[n]))
+        self.runs = runs
         by, lasts = {x["first"]: x for x in runs}, {x["last"] for x in runs}
         # the drafter: one extent from the fusion to the last MLP, the target's LM head, the chain
         at = {self.nv + DRAFTER.index(k): k for k in ((FUSE, 0), (FHEAD, 0), (FCHAIN, 0))}
@@ -438,6 +440,8 @@ class Program:
 
     def run(self, n=None, defs=()):
         """the pass. n: only the first items. defs: other kernels from the same sources, over the same L1 image"""
+        if n is not None:
+            no_cut(self.runs, n, self.slots[0])
         self._go(self.nv if n is None else n, defs, False)
 
     def draft(self):

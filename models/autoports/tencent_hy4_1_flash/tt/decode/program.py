@@ -144,6 +144,15 @@ def half_layers(layers, start=False, head=False):
     return out + ([(HEAD, L.HEAD)] if head else [])
 
 
+def no_cut(runs, items, slots):
+    """for a program cut short after so many items. The weights of a layer's consecutive items are read as one stretch, booked on the first of them (runs), into a ring of
+    `slots` bursts: if the program ends inside it and the rest does not fit, the readers wait for ever"""
+    for x in runs:
+        if x["first"] < items <= x["last"]:
+            rest = -(-x["n"] // BURST) - x["ends"][items - 1 - x["first"]] // BURST
+            assert rest <= slots, f"a program of {items} items ends inside layer {x['layer']}: {rest} bursts of its weights would never be taken and the ring holds {slots}, so it would hang; end with a layer: {x['last'] + 1} items"
+
+
 class Decode:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
@@ -276,11 +285,13 @@ class Decode:
             if n and runs and runs[-1]["last"] == i - 1 and runs[-1]["layer"] == l and runs[-1]["skip"] + runs[-1]["n"] == skip:
                 runs[-1]["n"] += n
                 runs[-1]["last"] = i
+                runs[-1]["ends"].append(runs[-1]["n"])
             elif n:
-                runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n))
+                runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n, ends=[n]))
             self.rows = getattr(self, "rows", []) + [[kind, i, sub]]
         by = {x["first"]: x for x in runs}
         lasts = {x["last"] for x in runs}
+        self.runs = runs
         for i, (kind, l) in enumerate(self.items):
             x = by.get(i)
             for rd in range(4):
@@ -424,6 +435,7 @@ class Decode:
         return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
 
     def program(self, chip, items):
+        no_cut(self.runs, items % len(self.items), self.slots[0])
         r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
         B = self.l1.buffer_address()
         page = self.host_page if chip == 0 else 0

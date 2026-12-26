@@ -57,19 +57,19 @@ def contexts(u, n):
 
 
 def breakdown(u, last3, pos):
-    """us per item of one step on chip 0, from the root core's stamps; a core keeps the last four items, so prefixes are run"""
+    """us per item of one step on chip 0, from the root core's stamps; a core keeps the last four items, so prefixes are run. They end with a layer: tt/decode/program.py no_cut()"""
     d, items = u.d, u.d.items
     end = np.zeros(len(items))
-    for k in list(range(4, len(items), 3)) + [len(items)]:
+    for k in [i + 1 for i in range(2, len(items)) if i + 1 == len(items) or items[i + 1][1] != items[i][1]]:
         u.d.arena.now = None  # the image again: all counts from zero
         u.force(last3, pos)
         d.run(k)
         mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)[d.ix[d.r.root]].astype(np.int64).astype(np.uint32)
         print(f"breakdown: {k} of {len(items)} items", flush=True)
         at = lambda i, j: int(mem[(M.STAMPS + (i % 4) * 64) // 4 + j])
-        done = [at(i, 0 if items[i][0] == HEAD else 7) for i in range(k - 4, k)]
-        for i in range(1, 4):
-            end[k - 4 + i] = (done[i] - done[i - 1] & 0xFFFFFFFF) / 1350
+        done = [at(i, 0 if items[i][0] == HEAD else 7) for i in range(max(0, k - 4), k)]
+        for i in range(1, len(done)):
+            end[max(0, k - 4) + i] = (done[i] - done[i - 1] & 0xFFFFFFFF) / 1350
     names = ("SWA", "DSA", "MOE", "DENSE", "START", "ENG", "HEAD")
     for kind in range(7):
         v = [(l, e) for (k, l), e in zip(items, end) if k == kind and e]
