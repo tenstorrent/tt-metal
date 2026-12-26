@@ -69,12 +69,6 @@ def run(g, R, first, blocks, ids, traced):
             print(f"OUT   cycle {c}: {n} tokens; drafts {drafts}; stage B alone {alone}", flush=True)
             for r in (24 - R, R):
                 print(f"OUT     the {r}-row lane started there: {begin(g, r, text[-1], len(text) - 1, blocks, traced)}", flush=True)
-            if c == 0:
-                try8 = lambda name: print(f"OUT     8 rows {name}: {begin(g, 8, text[-1], len(text) - 1, blocks, traced)}", flush=True)  # noqa: E731,B023
-                k = cache(g, blocks, 8960, 9088); n0 = len(text) - 1 - 8960
-                print(f"OUT     largest |k|, |v| per layer before the anchor {[[round(float(x[:n0].norm(dim=-1).max()), 1) for x in l] for l in k]}, from it on {[[round(float(x[n0:].norm(dim=-1).max()), 1) for x in l] for l in k]}", flush=True)
-                try8("again"); fill(g, ids[:300], SPARE); try8("after a prefill elsewhere"); scrub(g, [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])], seed=0); try8("after zeros")
-                fill(g, text + [text[-1]] * (len(blocks) * 128 - len(text)), blocks); try8("after a prefill of the text and more tokens, here")
     return text, hist, differ
 
 
@@ -88,30 +82,37 @@ def scrub(g, cores, lo=0, hi=None, seed=12345):
 
 
 def probe(g, ids, text, b, c):
-    """what has to run before stage B of 8 rows for its drafts to be wrong"""
-    s, d = N + 16, g.spec_by_rows[8].drafter.block; roles = dict(stream=d.st, hub=D.HUBS, prep=DR.PREP, sdpa=d.sd, rope=[DR.ROPE], owner=d.owners, walk=[DR.WALK]); every = [x for r in roles.values() for x in r]
+    """which program with live rows makes the next stage B of 8 rows wrong, and what then differs in its first half layer"""
+    lane, s = g.spec_by_rows[8], N; dr = lane.drafter; full = dr.block
+    half = DR.Draft(full.mesh, full.w, stages="B", layers=1, halves=1, **{k: getattr(full, k) for k in ("taps", "pos", "state", "table", "table_width", "kv", "record", "tokens", "embed_rows", "rows", "shared", "fidelity", "dtypes")})
     clean = lambda: fill(g, ids[:300], c)  # noqa: E731
-    right = lambda R=8: next((i for i, (x, y) in enumerate(zip(begin(g, R, text[s], s, b, False), text[s + 1 :])) if x != y), R - 1)  # noqa: E731
-    def after(name, *steps):
-        clean(); [f() for f in steps]; r = [right(), right(16), right()]; clean(); r.append(right()); print(f"OUT   after {name}: 8 rows {r[0]} right, 16 rows {r[1]}, 8 rows again {r[2]}, after a prefill {r[3]}", flush=True); return r[0]
-    def idle(R):
-        lane = g.spec_by_rows[R]; lane.load([0] * R, [-1] * R); return lane
-    dec = lambda R: lambda: idle(R).dec.run()  # noqa: E731
-    after("a prefill"); after("decode 16", dec(16)); after("decode 8", dec(8))
-    after("sampler 16", lambda: g.spec_by_rows[16].sampler.run(g.spec_by_rows[16].program)); after("decode 16, zeros", dec(16), lambda: scrub(g, every, seed=0)); after("zeros", lambda: scrub(g, every, seed=0))
-    after("noise", lambda: scrub(g, every))
+    def reset():  # another number of layers counts differently: all counters from zero
+        ttnn.synchronize_device(g.mesh); sh = full.shared; D.l1_sharded(g.mesh, sh.cores, torch.zeros(1, len(sh.cores), 1, 976 + 192 * sh.marks, dtype=torch.int32), ttnn.uint32, into=sh.sync)
+        D.l1_sharded(g.mesh, [D.HUBS[0]], torch.zeros(1, 1, 1, 1024, dtype=torch.int32) - 1, ttnn.uint32, into=sh.sums)
+    def right(R=8, s=N): return next((i for i, (x, y) in enumerate(zip(begin(g, R, text[s], s, b, False), text[s + 1 :])) if x != y), R - 1)
+    dec, sam, acc, ab = lane.dec.run, lambda: lane.sampler.run(lane.program), lane.accept.run, dr.run
+    steps = {"decode": [dec], "sampler": [sam], "accept": [acc], "A + B": [ab], "decode, sampler": [dec, sam], "decode, sampler, accept": [dec, sam, acc], "all": [dec, sam, acc, ab]}; broken = None
+    for name, fs in steps.items():
+        clean(); r0 = right(); [f() for f in fs]; r = right(); print(f"OUT   {name} with live rows: {r0} right before, {r} after", flush=True)
+        if r < 7 and not broken:
+            broken = fs; every = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
+            for what, f in (("again", lambda: None), ("zeros", lambda: scrub(g, every, seed=0)), ("noise", lambda: scrub(g, every)), ("16 rows", lambda: right(16)), ("a prefill", clean)): f(); print(f"OUT     then {what}: {right()} right", flush=True)
+            for at in (5, 40, 300, 2000, 2100, 4000, 8100):
+                clean(); right(8, at); [f() for f in fs]; print(f"OUT     with its rows at {at}: {right()} right", flush=True)
+    if not broken: return
+    roles = dict(stream=full.st, hub=D.HUBS, prep=DR.PREP, sdpa=full.sd, rope=[DR.ROPE]); snap = {}
+    for k in ("right", "wrong"):
+        clean(); right(); [f() for f in broken] if k == "wrong" else None; reset(); dr.block = half
+        try: right()
+        finally: dr.block = full
+        snap[k] = {r: half.peek(cores, 0, DR.UNITS[r] * 512) for r, cores in roles.items()}; reset()
     for r, cores in roles.items():
-        if after(f"noise in {r}", lambda: scrub(g, cores)) == 7: continue
-        lo, hi = 0, d.room // 64 * 64
-        while hi - lo > 64:  # the noise that matters
-            mid = (lo + hi) // 128 * 64; clean(); scrub(g, cores, lo, mid)
-            if right() < 7: hi = mid
-            else:
-                clean(); scrub(g, cores, mid, hi)
-                if right() == 7: print("OUT     no single place"); break
-                lo = mid
-        print(f"OUT     {r}: bytes {lo} .. {hi} of the arena, units {lo / 512} .. {hi / 512}", flush=True)
-    for r, cores in roles.items(): after(f"decode 16, zeros in {r}", dec(16), lambda: scrub(g, cores, seed=0))
+        x, y = (snap[k][r].reshape(4, len(cores), DR.UNITS[r], -1) for k in ("right", "wrong")); d = (x != y).any(-1); units = d.any(0).any(0).nonzero().flatten().tolist(); runs = []
+        for u in units:
+            if runs and runs[-1][1] == u - 1: runs[-1][1] = u
+            else: runs.append([u, u])
+        print(f"OUT     {r}: units that differ {runs[:60]}; chips {d.any(1).any(1).tolist()}, cores {d.any(0).any(1).nonzero().flatten().tolist()}", flush=True)
+    if os.environ.get("DUMP"): torch.save(snap, os.environ["DUMP"] + "/snap.pt")
 
 
 if __name__ == "__main__":
@@ -128,6 +129,7 @@ if __name__ == "__main__":
                 if MORE:  # the last cycle's A + B once more, now after a program of the drafter
                     lane = g.spec_by_rows[R]; rec = record(lane); lo = len(text) - 1 - hist[-1]; again(lane, rec, lane.drafter.run); twice = cache(g, a, lo, len(text) - 1)
                 fill(g, text, b)
+                if MORE and R == 16: probe(g, ids, text, b, SPARE); mean[8] = 0; break
                 want = cache(g, b, N, len(text) - 1)
                 print(f"OUT {R} rows, {'traced' if traced else 'untraced'}: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
                 off = compare(f"{R} rows, context the cycles stored", got, want); ok &= off < 0.1
