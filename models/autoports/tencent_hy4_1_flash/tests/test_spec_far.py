@@ -19,6 +19,7 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   exact:    with text: in the last sparse layer the 511 best groups, chosen on the host from the scores that the device computed (lower group first among equals), against the
             device's lists: every row of the 64 positions in passes of 4 rows, and every 8th position of the one-user program. HY41_SPEC_FIRST=1: save and against take the
             lists of the first five sparse layers; the first one's input does not depend on the window HY41_SPEC_YLO, so its groups must not either
+  rows:     with text and save=F: what the window layers keep of the 64 positions (a direct function of each layer's input), pass and one-user program, to F_rows_P.npz
   most=P:   with text: no length beyond P
   save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
@@ -27,6 +28,7 @@ import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
+from models.autoports.tencent_hy4_1_flash.tests.test_long import Reader
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
 from models.autoports.tencent_hy4_1_flash.tt.spec.program import SB
@@ -312,6 +314,13 @@ def main(what):
                 compare("text", P, ids[P:], 3)
                 if save:
                     np.savez(save, **kept)
+                if "rows" in what:
+                    ring = Reader(b)
+                    passes(ids[P:], P, 3, [4])
+                    mine = ring.ring(3, P + N, N)
+                    ordinary(ids[P:], P, 3)
+                    np.savez(f"{save[:-4]}_rows_{P}.npz", layers=np.array(u.d.swa), before=ring.ring(2, P, 8), **{"pass": mine, "one": ring.ring(3, P + N, N)})
+                    print(f"RES       text {P}: rows of the window layers saved [{time.time() - t0:.0f} s]", flush=True)
                 if "exact" in what:
                     exact("text", P, ids[P:], 3)
                 print(f"RES       text {P}: {share[0] - before[0]} of {share[1] - before[1]} batches in parts", flush=True)
