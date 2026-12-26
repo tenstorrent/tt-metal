@@ -254,6 +254,9 @@ asked for. The branch's garbage-first test passed (1226_*_p_dsabfr_b, chunks of 
 5.01 -> 4.90 s, 131,072 tokens 24.46 -> 23.96 s. Uneven edges (1226_*_p_dsaedge3, 8 sequences of chunks of 2048, 512 and 128, one of them with a single token behind 2048, up to position 4,096): 0 words differ; it passed two
 minutes after the merge, which should have waited for it.
 
+Soaks up to 0c4763cf7d0 took their pages from the first 4,096 of a pool of that size; the server's pool has 6,144, so group numbers of more than 16 bits had been used only in the server. From a3e5333907b on the soak takes
+its pages from all over the server's pool.
+
 ## Changes outside the model folder
 
 None in tt-metal (`git diff bringup-base` shows only this folder) and none in vllm-tt-plugin.
@@ -319,10 +322,10 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   22:57:31, so the tests had about 30 s, too few for the last case. The same order again, with that case four times (1226_231535_spec): PASS; rows on both sides of 2,048 in one batch and 400 tokens by rounds across it the
   same as single rows, every list 512 groups also with more than 128 equal scores (a count "instead of 512" in the first log was the test's mistake), no wait gave up. No soak has crossed 2,048 by rounds yet; the next one
   counts the crossings and fails at 0.
-- **Open, 23:18Z, drafter's pass: with the first search window of the scores moved (a test switch, not the default) other groups are chosen** (1226_232021_spec: 1,156 and 1,143 of 1,280 lists of layers 25 to 41 at 8,192 and
-  32,768; logits differ in 64 of 64 positions). The usual window gives the same bits in every run (1226_232019_spec, 8,192 to 131,072). Not known: whether the choice itself differs or only the order in earlier layers, and
-  which of the two is exact; the moved one is closer to the one-user program on this text (KL 0.009 against 0.040, 0.043 against 0.068, 64 positions). Being decided at the first sparse layer against the exact choice. The
-  drafter stays off until then.
+- **Open, 23:18Z, drafter's pass: with the first search window of the scores moved (a test switch, not the default) the logits differ** (1226_232021_spec, 64 of 64 positions at 8,192 and 32,768; the usual window gives the same
+  bits in every run). The choice with the usual window is exact: in the last sparse layer the 511 best of the device's own scores, 0 of 128 lists wrong in the pass, 0 of 16 in the one-user program (1226_233848_spec, judged
+  again on the host: the test's own judgement, 58 of 64 wrong, was an overflow of 16-bit page numbers in the test; one planted wrong group was found in 144 of 144 lists). 0 of 12,144 cuts on real text lay outside the usual
+  window. Being checked: the choice with the moved window, and why the order of a list moves some positions as much as it does (at 8,197 a token has 0.96, 0.99 or 0.13).
 - **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
   has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
   cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
