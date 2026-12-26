@@ -113,6 +113,16 @@ log 1226_164659_own32k_decode). Inside the bounds everywhere, and closer to fp32
 It is one text. Behind a prefilled prompt and with 16 users: queued. Free run at 36,864: 6.36 ms per step.
 **Not known yet:** accuracy at 131,072; the fp32 reference for 640 own tokens behind 130,432 (own_131k) is running.
 
+### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
+
+16 prompts (documents cut at arbitrary places), 300 forced steps each: in 80 of 4,800 steps the verify pass or the 16-user program is more than KL 1 from the one-user program, up to 27.
+- fp32 on three of them, 900 steps: our weight formats alone, computed on the CPU, are above KL 1 at 25 steps, the one-user program at 27, the pass at 30; 20 and 22 of them are the same steps (about 1 by
+  chance). Top-1 94.0 / 93.7 / 93.9 %.
+- Every one of the 80 steps repeats bit for bit in each program. The state counts more than the program (mean KL 2.4 between states, 0.7 between programs), no program's state is the odd one, and the
+  jumps stay without any prefill. All 1,280 engram rows checked are right (1226_164920_spec).
+- On real text of the model (own_swe32k, 17,509 positions) the largest single KL is 0.93.
+- Not compared with fp32: such prompts past 2,048 tokens, where the jumps are six times as frequent. Details: SPECULATIVE.md.
+
 ## 5. Evals
 
 | Eval | Result | 95 % interval (Wilson) | Wall time | Steps sampled on the host | Build |
@@ -206,11 +216,6 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Open
 
-- **Large single-step differences behind prefilled prompts (found 16:40Z): precision, as far as measured.** 16 prompts (documents cut at arbitrary places), 300 forced steps each: in 80 of 4,800 steps the
-  verify pass or the 16-user program is more than KL 1 from the one-user program, up to 27. Every one of them repeats bit for bit in each program (1226_164407_spec), and the one-user program moves as much
-  when only the state under it was written another way. fp32 on the three short prompts, 900 steps: our weight formats alone, computed on the CPU, are above KL 1 at 25 steps, the one-user program
-  at 27 and the pass at 30, 20 and 22 of them the same steps (about 1 by chance); top-1 94.0 / 93.7 / 93.9 %. On real text of the model (own_swe32k, 17,509 positions) the largest single KL is 0.93. Not compared
-  with fp32: such prompts past 2,048 tokens, where the jumps are six times as frequent. The verify pass runs over own_swe32k before the drafter's default changes.
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
   is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
 - 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
