@@ -5,7 +5,7 @@
   python tests/test_spec.py 0-41 long32k far=32512 ram [stages]     pass times at this position, and KL there
   python tests/test_spec.py 0-41 own_quantum,mixed4k groups ram     from 2048 on: groups that the pass and the one-user program choose, and their logits' error
   python tests/test_spec.py 0-41 mixed4k parts ram                  every item of the one-user step and of passes of 1, 2 and 4 rows, us, at 80 and 2520
-                                                                   [starts=20]: behind it so many starts as in a server, both programs' first runs and traces
+                                                                   [starts=20]: before it so many starts as in a server, both programs' first runs and traces
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
   python tests/test_spec.py 0-41 own ram      the served model's own four texts to their end, 4 and 5 rows a pass as served, against the serving bounds. The KL by
                                               position goes to <work>/spec/own_pass.npz; tests/spec_pair.py pairs it with the one-user program's (no boards)
@@ -91,9 +91,9 @@ def main(layers, texts, a):
             from models.autoports.tencent_hy4_1_flash.tests.test_dfly import dump
 
             try:
-                parts(one, v, texts[0])
                 for x in [int(x[7:]) for x in a if x.startswith("starts=")]:
                     starts(one, v, texts[0], x)
+                parts(one, v, texts[0])
             except Exception as e:
                 print("RES WRONG", repr(e)[:300], flush=True)
                 dump(one.d.l1.buffer_address())
@@ -426,9 +426,9 @@ def parts(one, v, name):
             p, d, A = (one, one.d, M) if rows == 0 else (v, v.d, SM)
             it = d.items if rows == 0 else d.items[: d.nv]
             put = (lambda: one.force(tok[pos : pos + 3], pos, 1)) if rows == 0 else (lambda: v.block(tok[pos : pos + rows + 2], pos, 0))
-            took, n = np.zeros(len(it) - 1), 4
-            while True:
-                n = min(n, len(it))
+            took = np.zeros(len(it) - 1)
+            # a program cut short has to end with a layer: the readers deliver a layer's weights as one stretch, and wait for ever if its later items never take theirs
+            for n in [i + 1 for i in range(2, len(it)) if i + 1 == len(it) or it[i + 1][1] != it[i][1]]:
                 v.d.arena.now = None  # all counts from zero
                 print(f"at {pos}, {rows} rows (0: one user): first {n} of {len(it)} items, the last one of kind {it[n - 1][0]}", flush=True)
                 put()
@@ -436,11 +436,8 @@ def parts(one, v, name):
                 (one if rows == 0 else v.one).feed += n == len(it)  # with the head the host has got a token, and served the number after it
                 ttnn.synchronize_device(m)
                 mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
-                t = [int(min((mem[d.ix[x], (A.STAMPS + 512 + (i % 4) * 64) // 4].astype(np.int64) for x in d.r.W), key=int)) for i in range(n - 4, n)]
-                took[n - 4 : n - 1] = [((y - x) % 2**32) / 1350 for x, y in zip(t, t[1:])]
-                if n == len(it):
-                    break
-                n += 3
+                t = [int(min((mem[d.ix[x], (A.STAMPS + 512 + (i % 4) * 64) // 4].astype(np.int64) for x in d.r.W), key=int)) for i in range(max(0, n - 4), n)]
+                took[max(0, n - 4) : n - 1] = [((y - x) % 2**32) / 1350 for x, y in zip(t, t[1:])]
             v.d.arena.now = None
             put()
             p.step()
@@ -463,8 +460,9 @@ def starts(one, v, name, times):
     for i in range(times):
         ttnn.synchronize_device(m)
         v.close()
-        ttnn.release_trace(m, one.trace)
-        one.trace = None
+        if one.trace is not None:
+            ttnn.release_trace(m, one.trace)
+            one.trace = None
         m.clear_program_cache()
         v.d.arena.now = None
         got = []
