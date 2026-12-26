@@ -1,4 +1,4 @@
-Current item — reduce long prompt expert input traffic with row multicasts | 2026-12-26T06:04:28Z | Next — SWE fp32 audit and B16 padding | B1 32768 DRAM 59.93%
+Current item — omit inactive routes in padded decode and verify HTTP logits against fp32 | 2026-12-26T06:05:45Z | Next — review compact B1 input reads and router overlap | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -950,3 +950,6 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 
 * 2ac43adec84 calibrated expert BFP8, 137.04 s device job, rejected. Short 122/128 (.9531), mean/p95 .011103/.021136, fails all three. Agent 475/479, .012856/.021110, worst bucket .185187 vs .085 ceiling. Long 353/358, .001216/.001087 passes. Cropped SWE 474/488, .003682/.012322. Resumed cases match. Use the original BF16 expert weights. Even the 11 lowest local errors do not ensure the model preserves token margins. No speed credit or served trial for this precision.
 * Short-row multicast estimate 0.35 h. E1 T1024, b067d65e298 baseline 2181488 cycles to publish inputs in 54 waves including weight stalls. In one wave each of 84 producers sends 6×15×2048 B. Even injection alone costs 4.27 µs at 32 B/cycle and 1350 MHz. Two multicast rectangles per expert reduce this to 0.57 µs, the receivers still require 3.98 µs. If two of the 30 µs per wave were spent issuing packets or waiting on routes that can be shortened, the end-to-end gain is 2.48 ms per 1024. Check routed and dense repeated cases against independent T128 calls on all ranks.
+
+* 8d5a33885e8, padded B16 test, 20.00 s job time. Across all 23 E layers and one extra to close TP ping-pong, all active results exact in shuffled slots. Full 16 took 15.9127→15.8931 ms. At 15, 8, 5, 2, 1 and 0 active rows, saved 0.9111, 1.1519, 1.4458, 1.6200, 1.6442 and 1.4921 ms respectively, close to 1.39 ms peak read time for the six extra slices plus wave overhead. Use in B16 with real decode metadata. Verify complete model on active rows and repeat staggered serving.
+* d6654d01b53 adapter SWE replay took 103.02 s. Compare the whole prompt with the matching HTTP request and full precision CPU golden, including every supplied reply token. Expected time 0.1 h to add a reusable check. Compare the separately cropped 2011-token case only with its own reference.
