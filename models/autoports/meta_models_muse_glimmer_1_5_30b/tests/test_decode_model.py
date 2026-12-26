@@ -71,7 +71,7 @@ def timing(mesh, m, rows_list, blocks):
             for _ in range(n):
                 ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh); ms = (time.time() - t0) / n * 1e3
-            wb = (len(m["weights"]) * 4624 + 208 * 1600) * 1088
+            wb = (len(m["weights"]) * 118976 + 208 * 1578.5) * 1088  # bytes a chip must read, without padding
             g = sum(L.is_global(l) for l in range(len(m["weights"]))); s = len(m["weights"]) - g
             kb = rows * 34816 * (g * -(-ctx // 128) + s * min(17, -(-ctx // 128)))
             fl = (wb + kb) / 512e9 * 1e3

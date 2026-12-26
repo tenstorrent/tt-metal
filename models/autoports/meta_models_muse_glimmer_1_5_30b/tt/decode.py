@@ -79,11 +79,11 @@ class Decode:
         address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window, self.kv_ring = fidelity, dtypes, window, kv_ring
-        self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0])
+        self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
         self.ring = ring_kb * 1024 // RING_UNIT * RING_UNIT
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
-        assert len(post_w) == self.norms
+        assert not weights or len(post_w) == self.norms
         p = place()
         self.st = [p["streams"][s] for s in range(L.STREAMS)]
         self.strips = p["strips"]
@@ -93,7 +93,7 @@ class Decode:
         self.cores = [(x, y) for x in range(GRID[0]) for y in range(GRID[1])]
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
-        self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 16, dtype=torch.int32), ttnn.uint32)
+        self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 32, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens
         self.x = l1_sharded(mesh, self.st, torch.zeros(1, 26, rows, 256), ttnn.float32, self.tile)
         s = torch.zeros(2 * rows, 32, dtype=torch.int32)
         for t in range(2):
@@ -101,8 +101,9 @@ class Decode:
         # row-major words in tile order: faces of 16 columns
         f = s.reshape(2, rows, 2, 16).permute(0, 2, 1, 3).reshape(1, 1, 1, -1)
         self.sums = l1_sharded(mesh, [HUBS[0]], f, ttnn.uint32)
-        w = torch.zeros(self.norms * 208, 1, rows, 32)
-        w[:, 0, 0] = (1 + post_w).reshape(-1, 32)
+        w = torch.ones(max(self.norms, 1) * 208, 1, rows, 32)
+        if self.norms:
+            w[:, 0, 0] = (1 + post_w).reshape(-1, 32)
         dram = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         self.w = ttnn.from_torch(w.reshape(1, 1, -1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile, **dram)
         self.io = [self.x, self.w, self.sums]
@@ -180,7 +181,7 @@ class Decode:
         xy = lambda cores: [q for c in cores for q in (v(c).x, v(c).y)]  # noqa: E731
         sync = self.sync.buffer_address()
         cbs, off = self._cbs()
-        parts = [t for t in "AM" if t in self.weights[0]]
+        parts = [t for t in "AM" if self.weights and t in self.weights[0]]
         tb = dict(zip("AMH", (L.TILE_BYTES[d] for d in self.dtypes)))
         lens = {t: [L.stream_len(t, s) for s in range(L.STREAMS)] for t in parts}
         if self.head is not None:
