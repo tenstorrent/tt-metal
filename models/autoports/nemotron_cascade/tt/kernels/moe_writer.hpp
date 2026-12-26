@@ -89,6 +89,12 @@ inline void trailing_weights(uint32_t core, const volatile tt_l1_ptr uint32_t* i
     const auto first = ids[core / 15] * 1260 + core % 15;
     for (uint32_t k = 48; k < 84; k += 6) {
         cb_reserve_back(53, 6);
+#ifdef DECODE_CUT
+        if (get_arg_val<uint32_t>(19) & 4) {
+            cb_push_back(53, 6);
+            continue;
+        }
+#endif
         for (uint32_t j = 0; j < 6; j++) {
             noc_async_read_page(first + (k + j) * 15, up, get_write_ptr(53) + expert_up_bytes * j);
         }
@@ -139,7 +145,10 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
     if (gate_worker < 4) {
         cb_wait_front(10, 1);
 #ifdef SPLIT_GATE
-        gate_candidates(gate_worker);
+#ifdef DECODE_CUT
+        if (!(get_arg_val<uint32_t>(19) & 48))
+#endif
+            gate_candidates(gate_worker);
 #else
         noc_async_write(get_read_ptr(10), peer_addr(0, get_write_ptr(12) + 4096 * gate_worker), 4096);
 #endif
@@ -158,7 +167,17 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             barrier(core);
         }
         if (core == 0) {
-            select_experts(row, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9));
+#ifdef DECODE_CUT
+            // A skipped gather must never affect a DRAM address.
+            if (get_arg_val<uint32_t>(19) & 48) {
+                auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9));
+                for (uint32_t j = 0; j < 8; j++) {
+                    out[j] = j < 6 ? j * 21 : j + 122;
+                    out[8 + j] = 0x3f80;
+                }
+            } else
+#endif
+                select_experts(row, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9));
             exchange(core, get_write_ptr(9), get_write_ptr(14), 64);
         }
         barrier(core);

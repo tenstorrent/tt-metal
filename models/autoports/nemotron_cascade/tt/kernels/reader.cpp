@@ -6,6 +6,16 @@ template <uint32_t Bytes = 2048>
 inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_t stride = 1) {
     const InterleavedAddrGen<true> src = {.bank_base_address = addr, .page_size = Bytes};
     cb_reserve_back(cb, n);
+#ifdef DECODE_CUT
+    // Only the probe passes argument 19. For omitted reads, advance
+    // the same FIFO so that outstanding credits and pops are unchanged.
+    const auto cut = get_arg_val<uint32_t>(19);
+    const bool up = addr == get_arg_val<uint32_t>(16);
+    if ((up && (cut & (tile >= 128 * 1260 ? 1u : 4u))) || (cb == 51 && (cut & 2)) || (cb == 15 && (cut & 8))) {
+        cb_push_back(cb, n);
+        return;
+    }
+#endif
 #ifdef ABLATE_EXPERT
     const auto mask = get_arg_val<uint32_t>(19);
     if (((mask & (1 | 16)) && addr == get_arg_val<uint32_t>(16)) ||

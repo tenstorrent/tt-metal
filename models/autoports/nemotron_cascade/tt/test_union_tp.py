@@ -16,7 +16,7 @@ from .model import host_tensor, load_layer
 from .sampler import Sampler
 
 
-def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False):
+def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False, diagnose=False):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -61,7 +61,9 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
     traces = []
 
     def step(cfg, profile=False):
-        if shared:
+        if diagnose:
+            tuning = dict(decode_cut=cfg)
+        elif shared:
             tuning = dict(union_shared=cfg, omit_padding=True, metadata=metadata)
         elif transport:
             tuning = {}
@@ -82,7 +84,7 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
                 collective=variants[cfg] if transport else collective,
                 site=j % 2,
                 **tuning,
-                timing=clock if profile and j == 23 else None,
+                timing=clock if (profile and j == 23) or (diagnose and cfg is not None) else None,
                 **layer,
             )
 
@@ -116,6 +118,39 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
 
     try:
         set_inputs(batch)
+        if diagnose:
+            # Compare uncut kernels to the deployment program on every
+            # rank, then only time the runs with operations removed.
+            step(None)
+            ref = read()
+            for cut in (0, 1, 2, 3, 4, 8, 12, 15, 16, 32, 64, 76, 111, 0):
+                step(cut)
+                if not cut:
+                    torch.testing.assert_close(read(), ref, rtol=0, atol=0)
+                ttnn.synchronize_device(mesh)
+                trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+                try:
+                    step(cut)
+                finally:
+                    ttnn.end_trace_capture(mesh, trace, cq_id=0)
+                try:
+                    samples = []
+                    for _ in range(21):
+                        start = time.perf_counter()
+                        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+                        samples.append((time.perf_counter() - start) * 1000)
+                    if not cut:
+                        torch.testing.assert_close(read(), ref, rtol=0, atol=0)
+                    stamps = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(clock)])
+                    ticks = [
+                        int(((stamps[:, :84, i] - stamps[:, :84, i - 1]) % 2**32).median()) for i in range(1, 10)
+                    ]
+                    print(
+                        "decode cut", cut, "ms", round(statistics.median(samples[1:]), 5), "cycles", ticks, flush=True
+                    )
+                finally:
+                    ttnn.release_trace(mesh, trace)
+            return
         for cfg in cases:
             print("TP compile", cfg, flush=True)
             step(cfg, True)
@@ -179,7 +214,10 @@ if __name__ == "__main__":
     parser.add_argument("--transport", action="store_true")
     parser.add_argument("--depth", action="store_true")
     parser.add_argument("--shared", action="store_true")
+    parser.add_argument("--diagnose", action="store_true")
     args = parser.parse_args()
+    if args.diagnose and (args.batch != 1 or args.padding or args.transport or args.depth or args.shared):
+        parser.error("Decode diagnostics require --batch 1 and no other options")
     if args.shared:
         if args.transport or args.batch == 1 or args.depth:
             parser.error("Shared-slice study needs batched decode and default transport")
@@ -197,6 +235,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch, args.padding, args.transport, args.depth, args.shared)
+        test(dev, args.batch, args.padding, args.transport, args.depth, args.shared, args.diagnose)
     finally:
         ttnn.close_mesh_device(dev)
