@@ -106,7 +106,15 @@ def main(first, last, T, text):
                 report("residual behind the MLP", l, residual(x(), f, R), g.resid_in(l + 1)[:T].numpy())
             to = l if l == first and seen.get(l) == 1 else l + 1  # whose attention input a shuffle brings
             if name == "shuffle in" and to in stages and (to == l or seen[l] >= last) and to <= ls[-1]:
-                report("attention input", to, bf16_rows(x(), S.mm_home(R, 6, c.A[c.kind(to)].home), 96, [0]), g.stage(to, "attn_in")[:T].float().numpy())
+                y, at, want = x(), S.mm_home(R, 6, c.A[c.kind(to)].home), g.stage(to, "attn_in")[:T].float().numpy()
+                got = [bf16_rows(y, at, 96, [h]) for h in range(4)]
+                report("attention input", to, got[0], want)
+                off = [np.sqrt((((v - want) ** 2).reshape(R, 32, 96, 32).sum((1, 3)) / (want**2).reshape(R, 32, 96, 32).sum((1, 3)))) for v in got]
+                for h in range(4):  # tiles that are wrong, by tile row; a packet carries two
+                    for r in range(R):
+                        w = np.flatnonzero(off[h][r] > 0.05)
+                        if len(w):
+                            print(f"RES   chip {h} tile row {r}: {len(w)} wrong tiles {w.tolist()}", flush=True)
             if l not in stages:
                 return
             A, O = c.A[k].m, c.O[k]
