@@ -270,3 +270,62 @@ Estimated 0.16 h for both CPU cases, actual 183.60 and 719.18 s
 the maximum-context reference already running. Started 05:26:59 UTC
 on 2026-12-26, completed 05:42:10. Extraction, validation and
 documentation used about 0.05 active agent-hours.
+
+## τ³ first-token diagnostics
+
+These controls investigate the source of unusually short or repeated
+responses. They are independent of the acceptance fixtures. The
+80cb7bfd1ff `evals/tau_cpu.py` extractor reconstructed the prompts
+from the d6654d01b53 relay, selecting two empty responses, two
+ordinary responses and the capped task 8 response. Every native prompt
+length agrees with API usage. Raw IDs were absent from these requests.
+The restored variants include the preceding reasoning on the same
+side. No reasoning text is printed.
+
+All entries are CPU FP32 from the original weights. Run the 52 blocks
+one layer at a time on the six user prompts or four agent prompts, with
+separate sequence state per input. Project exactly the last row of
+each prompt. The probabilities use the full, unfiltered softmax. EOS
+probability sums IDs 2 and 11. The rank is that of the more likely
+stop ID. Rows are zero-based in the relay's JSONL.
+
+| Row | Speaker / observation | Native → restored IDs | Top ID and probability, native → restored | EOS rank | EOS probability |
+|---:|---|---|---|---|---|
+| 5 | user, normal | 596 → 633 | 1267 .47022 → 1784 .99951 | 4 → 1359 | .058882 → 9.93e-10 |
+| 10 | user, empty | 577 → 719 | 1784 .30961 → 1784 .99991 | 2 → 2719 | .223761 → 2.73e-11 |
+| 14 | agent, normal | 6350 → 6590 | 13 .97761 → 1073 .62042 | 10 → 62 | 1.02e-5 → 5.15e-8 |
+| 103 | agent, empty | 15117 → 15514 | 11 .47533 → 1784 .56007 | 1 → 22 | .475333 → 7.79e-6 |
+| 617 | user, cap | 4579 → 4808 | 1784 .42451 → 1784 .66409 | 72 → 549 | 3.88e-6 → 3.23e-8 |
+
+User case 10 at temperature zero would continue in FP32, with a
+0.32476 logit advantage over ID 11. Agent case 103 puts ID 11 first
+with a 0.65701 logit margin. Restoring earlier reasoning suppresses
+that behavior for each empty case. These are five selected turns
+and cannot establish an aggregate rate.
+
+Reproduce at checkout root with the same `W` and `D` as above. The
+relay and all derived IDs remain in private temporary files.
+
+```bash
+umask 077
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 OPENBLAS_NUM_THREADS=1
+M=models/autoports/nemotron_cascade
+Q=/tmp/cascade-20261226-evals/cpu_tau.jsonl
+L=/tmp/nemotron-cascade-qb2/20261226-060709-d6654d01b53
+python "$M/evals/tau_cpu.py" "$L" "$Q"
+for side in user agent; do
+  nice -n 19 python "$M/reference/tau_prefill.py" "$W" "$Q" "$D/tau-$side.pt" --side "$side"
+done
+nice -n 19 python "$M/reference/tau_prefill.py" "$W" "$Q" "$D/tau-suffix.pt" --suffix
+python -m models.autoports.nemotron_cascade.reference.tau_compare prepare "$Q" "$D"
+```
+
+Run times with three low-priority threads and a 96 GiB virtual memory
+limit alongside the million-token job were 669.14 s for user prompts
+(bb220050476) and 2311.26 s for agent prompts (db2f9759948), 0.83 h
+total against an estimate of 0.95 h. The first script version scored
+only prefill or the final suffix, the second adds two earlier windows.
+The live suffix run used elapsed wall time from its log's creation and
+modification timestamps. The repetition index had overwritten the
+start time used by the printed timer, with no effect on model inputs,
+windows or logits. Active scripting and verification took 0.07 h.

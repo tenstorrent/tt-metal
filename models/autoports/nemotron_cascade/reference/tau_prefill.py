@@ -83,7 +83,7 @@ def summarize(logits, tokens, suffix, eos):
 
 @torch.inference_mode()
 def probe(weights, path, output, side=None, suffix=False):
-    start = time.monotonic()
+    started_at = time.monotonic()
     eos = json.loads((weights / "generation_config.json").read_text())["eos_token_id"]
     eos = [eos] if isinstance(eos, int) else list(eos)
     model = Checkpoint(weights)
@@ -131,7 +131,7 @@ def probe(weights, path, output, side=None, suffix=False):
             if not all(torch.isfinite(part).all() for part in x.split(8192)):
                 raise ArithmeticError(f"Nonfinite values at layer {i}")
         del layer
-        print(f"Layer {i} {kind} elapsed={time.monotonic()-start:.2f}s", flush=True)
+        print(f"Layer {i} {kind} elapsed={time.monotonic()-started_at:.2f}s", flush=True)
     # The last prompt ID predicts the first reply ID. For suffixes,
     # score only inputs whose next token is in the final 128 IDs.
     if suffix:
@@ -154,7 +154,7 @@ def probe(weights, path, output, side=None, suffix=False):
     if not suffix:
         by_digest = {key: value["prompt"] for key, value in by_digest.items()}
     torch.save(dict(labels=labels, logits=by_digest, eos=eos, ranges=ranges), output)
-    print(f"Done elapsed={time.monotonic()-start:.2f}s", flush=True)
+    print(f"Done elapsed={time.monotonic()-started_at:.2f}s", flush=True)
 
 
 def main():
