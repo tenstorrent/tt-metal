@@ -738,6 +738,20 @@ int main() {
 
                 wait_ncrisc_trisc();
 
+                // A non-posted multicast adds one to its transaction ID's count and each destination's ack takes one
+                // off, so it leaves the count nonzero with nothing in flight. Every RISC has finished here, so clear
+                // all IDs and the next kernel starts from zero. In dedicated NOC mode the kernels waited for their
+                // write acks before returning; in dynamic mode wait for them here, or a late ack wraps the count.
+                if (noc_mode == DM_DYNAMIC_NOC) {
+                    invalidate_l1_cache();
+                    for (int noc = 0; noc < NUM_NOCS; noc++) {
+                        while (!ncrisc_dynamic_noc_nonposted_writes_flushed(noc));
+                    }
+                }
+                for (int noc = 0; noc < NUM_NOCS; noc++) {
+                    noc_clear_outstanding_req_cnt(noc, NOC_CLEAR_OUTSTANDING_REQ_MASK);
+                }
+
                 // BRISC stops and reads perf counters after TRISCs finish (BRISC has NOC access for DRAM push).
                 StopPerfCounters();
                 ReadPerfCounters(enables);
