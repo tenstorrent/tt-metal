@@ -37,8 +37,10 @@ from helpers.param_config import (
     parametrize,
     quasar_sfpu_dest_acc_modes,
     quasar_sfpu_fpu_route_variants,
+    quasar_sfpu_variant_axes,
     resolve_quasar_sfpu_variant,
     runtime,
+    select_quasar_sfpu_variant,
     unique_quasar_sfpu_formats,
 )
 from helpers.perf.blaze import compile_only
@@ -2823,21 +2825,26 @@ def _dest_depth_variants(mathop) -> List[QuasarSfpuVariant]:
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.Abs, MathOperation.Square],
-    format_variant=_dest_depth_variants,
+    **quasar_sfpu_variant_axes(_dest_depth_variants),
     dest_sync=list(DEST_SYNC_MODES),
     input_dimensions=runtime(
-        lambda format_variant, dest_sync: generate_dest_depth_input_dimensions(
-            format_variant.dest_acc, dest_sync
+        lambda dest_acc, dest_sync: generate_dest_depth_input_dimensions(
+            dest_acc, dest_sync
         )
     ),
 )
 def test_eltwise_unary_sfpu_dest_depth_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     dest_sync,
     input_dimensions,
 ):
     """4 and 8 full Dest sections per run through the FPU and unpack-to-Dest paths."""
+    format_variant = select_quasar_sfpu_variant(
+        _dest_depth_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3108,19 +3115,24 @@ def _max_min_sign_magnitude_modes(mathop):
 @pytest.mark.quasar
 @parametrize(
     mathop=UNARY_MAX_MIN_OPS,
-    format_variant=_max_min_variants_for_mathop,
+    **quasar_sfpu_variant_axes(_max_min_variants_for_mathop),
     max_min_scalar=_max_min_scalars_for_mathop,
     max_min_sign_magnitude=_max_min_sign_magnitude_modes,
     input_dimensions=runtime([[64, 64]]),
 )
 def test_unary_max_min_scalar_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     max_min_scalar,
     max_min_sign_magnitude,
     input_dimensions,
 ):
     """Unary max/min against a test-selected scalar, including negative scalars."""
+    format_variant = select_quasar_sfpu_variant(
+        _max_min_variants_for_mathop(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3287,18 +3299,23 @@ def float_edge_variants(mathop) -> List[QuasarSfpuVariant]:
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.Heaviside],
-    format_variant=float_edge_variants(MathOperation.Heaviside),
+    **quasar_sfpu_variant_axes(float_edge_variants(MathOperation.Heaviside)),
     input_dimensions=runtime(list(TENSOR_DIMS[:1])),
 )
 def test_eltwise_unary_sfpu_heaviside_edges_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     input_dimensions,
 ):
     """Heaviside, bit-exact, on both zeros, denormals, infinities and NaN of either sign.
 
     See prepare_heaviside_inputs for the stimulus and heaviside_expected for the model.
     """
+    format_variant = select_quasar_sfpu_variant(
+        float_edge_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3313,12 +3330,14 @@ def test_eltwise_unary_sfpu_heaviside_edges_quasar(
 @pytest.mark.quasar
 @parametrize(
     mathop=list(FLOAT_CLASS_PREDICATES),
-    format_variant=float_edge_variants,
+    **quasar_sfpu_variant_axes(float_edge_variants),
     input_dimensions=runtime(list(TENSOR_DIMS)),
 )
 def test_eltwise_unary_sfpu_float_class_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     input_dimensions,
 ):
     """isinf, isposinf, isneginf, isnan and isfinite, exact, on the bits either side of each bound.
@@ -3326,6 +3345,9 @@ def test_eltwise_unary_sfpu_float_class_quasar(
     See prepare_float_class_inputs for the stimulus. One and four tiles: the kernel steps Dest from
     its predicated store, so a missed step shows as rows shifted in every later face and tile.
     """
+    format_variant = select_quasar_sfpu_variant(
+        float_edge_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3354,19 +3376,24 @@ def _power_iterative_variants() -> List[QuasarSfpuVariant]:
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_power_iterative_variants(),
+    **quasar_sfpu_variant_axes(_power_iterative_variants()),
     exponent=POWER_ITERATIVE_EXPONENTS,
     runtime_exponent=[False, True],
     input_dimensions=runtime(list(TENSOR_DIMS[:1])),
 )
 def test_eltwise_unary_sfpu_power_iterative_quasar(
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     exponent,
     runtime_exponent,
     input_dimensions,
 ):
     """power_iterative, bit-exact against power_iterative_expected, for constant and runtime
     exponents on both Dest widths."""
+    format_variant = select_quasar_sfpu_variant(
+        _power_iterative_variants(), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3383,18 +3410,23 @@ def test_eltwise_unary_sfpu_power_iterative_quasar(
 @pytest.mark.quasar
 @parametrize(
     mathop=COMP_OPS,
-    format_variant=float_edge_variants,
+    **quasar_sfpu_variant_axes(float_edge_variants),
     input_dimensions=runtime(list(TENSOR_DIMS[:1])),
 )
 def test_eltwise_unary_sfpu_zero_comp_edges_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     input_dimensions,
 ):
     """The six comparisons to zero, exact, on both zeros, denormals, infinities and NaNs of either sign.
 
     See prepare_zero_comp_edge_inputs for the stimulus and zero_comp_expected for the model.
     """
+    format_variant = select_quasar_sfpu_variant(
+        float_edge_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3410,12 +3442,14 @@ def test_eltwise_unary_sfpu_zero_comp_edges_quasar(
 @pytest.mark.quasar
 @parametrize(
     mathop=list(INVERSE_TRIG_OPS),
-    format_variant=float_edge_variants,
+    **quasar_sfpu_variant_axes(float_edge_variants),
     input_dimensions=runtime(list(TENSOR_DIMS[:1])),
 )
 def test_eltwise_unary_sfpu_inverse_trig_edges_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     input_dimensions,
 ):
     """atan, asin and acos on signed zeros, infinities and NaNs, +/-1, the reduction boundaries
@@ -3425,6 +3459,9 @@ def test_eltwise_unary_sfpu_inverse_trig_edges_quasar(
     bound. The 16-bit Dest route rounds the fp32 body's result once; the 32-bit Dest routes are
     its controls.
     """
+    format_variant = select_quasar_sfpu_variant(
+        float_edge_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3440,18 +3477,23 @@ def test_eltwise_unary_sfpu_inverse_trig_edges_quasar(
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.Sigmoid, MathOperation.Silu],
-    format_variant=float_edge_variants,
+    **quasar_sfpu_variant_axes(float_edge_variants),
     input_dimensions=runtime(list(TENSOR_DIMS[:1])),
 )
 def test_eltwise_unary_sfpu_sigmoid_edges_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     input_dimensions,
 ):
     """sigmoid and silu on zeros of both signs, infinities, NaNs of either sign and the exp overflow range.
 
     See prepare_sigmoid_edge_inputs for the stimulus and assert_sigmoid_edge_result for the bound.
     """
+    format_variant = select_quasar_sfpu_variant(
+        float_edge_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3467,18 +3509,23 @@ def test_eltwise_unary_sfpu_sigmoid_edges_quasar(
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.Signbit],
-    format_variant=signbit_fpu_route_variants(),
+    **quasar_sfpu_variant_axes(signbit_fpu_route_variants()),
     input_dimensions=runtime(list(TENSOR_DIMS[:1])),
 )
 def test_eltwise_unary_sfpu_signbit_fpu_route_quasar(
     mathop,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     input_dimensions,
 ):
     """Signbit through the FPU datacopy routes the resolver never picks.
 
     They only check the datacopy keeps the sign bit, so they run at one dest-sync / size
     point instead of the full matrix. See signbit_fpu_route_variants."""
+    format_variant = select_quasar_sfpu_variant(
+        signbit_fpu_route_variants(), formats, dest_acc, unpack_to_dest
+    )
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,
         format_variant.dest_acc,
@@ -3736,20 +3783,29 @@ def prepare_overwrite_inputs(
     return torch.cat(faces)
 
 
-@pytest.mark.quasar
-@parametrize(
-    mathop=list(OVERWRITE_OPS),
-    format_variant=lambda mathop: [
+def _overwrite_variants(mathop) -> List[QuasarSfpuVariant]:
+    return [
         variant
         for variant in generate_quasar_sfpu_format_variants(
             mathop, SFPU_UNARY_FORMATS, full_format_route_sweep=True
         )
         if variant.uses_fpu or variant.unpack_dst == variant.formats.input_format
-    ],
+    ]
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=list(OVERWRITE_OPS),
+    **quasar_sfpu_variant_axes(_overwrite_variants),
     input_dimensions=runtime(list(TENSOR_DIMS)),
 )
-def test_eltwise_unary_sfpu_overwrite_quasar(mathop, format_variant, input_dimensions):
+def test_eltwise_unary_sfpu_overwrite_quasar(
+    mathop, formats, dest_acc, unpack_to_dest, input_dimensions
+):
     """hardshrink and threshold, exact, on one and four tiles; see prepare_overwrite_inputs."""
+    format_variant = select_quasar_sfpu_variant(
+        _overwrite_variants(mathop), formats, dest_acc, unpack_to_dest
+    )
     formats = format_variant.formats
     tile_count = (
         input_dimensions[0]
@@ -3935,10 +3991,13 @@ def _tiled_prod_expected(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.TiledProd],
-    format_variant=tiled_prod_variants(),
+    **quasar_sfpu_variant_axes(tiled_prod_variants()),
 )
-def test_tiled_prod_bit_exact_quasar(mathop, format_variant):
+def test_tiled_prod_bit_exact_quasar(mathop, formats, dest_acc, unpack_to_dest):
     """tiled_prod, bit-exact, on four tiles; each tile also guards the one before it."""
+    format_variant = select_quasar_sfpu_variant(
+        tiled_prod_variants(), formats, dest_acc, unpack_to_dest
+    )
     formats = format_variant.formats
     src_A = _tiled_prod_stimulus(formats.input_format)
     src_B = torch.zeros_like(src_A)
@@ -4050,21 +4109,21 @@ def _reshuffle_mask_buffer(mask: List[int]) -> torch.Tensor:
     return buffer
 
 
+_RESHUFFLE_VARIANTS = generate_quasar_sfpu_format_variants(
+    MathOperation.ReshuffleRows, SFPU_UNARY_FORMATS
+)
+
+
 @pytest.mark.quasar
 @parametrize(
-    reshuffle_variant_mask=[
-        (variant, runtime(mask_name))
-        for variant in generate_quasar_sfpu_format_variants(
-            MathOperation.ReshuffleRows, SFPU_UNARY_FORMATS
-        )
-        for mask_name in RESHUFFLE_MASKS
-    ],
+    **quasar_sfpu_variant_axes(_RESHUFFLE_VARIANTS),
+    mask_name=runtime(list(RESHUFFLE_MASKS)),
 )
-def test_reshuffle_rows_quasar(reshuffle_variant_mask):
+def test_reshuffle_rows_quasar(formats, dest_acc, unpack_to_dest, mask_name):
     """Accumulators must match exactly and input tiles must come back unchanged."""
-    format_variant, mask_name = reshuffle_variant_mask[0]
-    formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
+    format_variant = select_quasar_sfpu_variant(
+        _RESHUFFLE_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     mask = RESHUFFLE_MASKS[mask_name]
     input_dimensions = RESHUFFLE_DIMS
 
@@ -4814,19 +4873,21 @@ def _check_row_pair_masks_vary(name, dropped):
     )
 
 
+_DROPOUT_VARIANTS = generate_quasar_sfpu_format_variants(
+    MathOperation.Dropout, DROPOUT_DETECTOR_FORMATS
+)
+
+
 @pytest.mark.quasar
 @parametrize(
-    dropout_variant=[
-        (MathOperation.Dropout, variant)
-        for variant in generate_quasar_sfpu_format_variants(
-            MathOperation.Dropout, DROPOUT_DETECTOR_FORMATS
-        )
-    ],
+    mathop=[MathOperation.Dropout],
+    **quasar_sfpu_variant_axes(_DROPOUT_VARIANTS),
 )
-def test_dropout_reseed_quasar(dropout_variant):
+def test_dropout_reseed_quasar(mathop, formats, dest_acc, unpack_to_dest):
     """Seeds A, A, B at p = 1/2: masks look random, the same seed repeats the mask, a different one changes it."""
-    _, variant = dropout_variant[0]
-    formats = variant.formats
+    variant = select_quasar_sfpu_variant(
+        _DROPOUT_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
 
     src_A, tile_cnt, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,

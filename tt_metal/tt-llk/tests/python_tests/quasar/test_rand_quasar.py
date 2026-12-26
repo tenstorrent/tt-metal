@@ -18,12 +18,15 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import (
+    QUASAR_SFPU_VARIANT_AXES,
     QuasarSfpuVariant,
     flat_axes,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_fields,
     runtime,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -320,12 +323,27 @@ def _run_rand(configuration, format_variant: QuasarSfpuVariant, element_count: i
     return values
 
 
-RAND_FLAT_NAMES = ("case", "format_variant", "dest_sync", "input_dimensions")
+RAND_FLAT_NAMES = ("case", *QUASAR_SFPU_VARIANT_AXES, "dest_sync", "input_dimensions")
+_RAND_COMBINATIONS = generate_rand_combinations()
+_RAND_VARIANTS = [variant for _, variant, *_ in _RAND_COMBINATIONS]
 
 
 @pytest.mark.quasar
-@parametrize(**flat_axes(RAND_FLAT_NAMES, generate_rand_combinations()))
-def test_rand_quasar(case, format_variant, dest_sync, input_dimensions):
+@parametrize(
+    **flat_axes(
+        RAND_FLAT_NAMES,
+        [
+            (case, *quasar_sfpu_variant_fields(variant), *rest)
+            for case, variant, *rest in _RAND_COMBINATIONS
+        ],
+    )
+)
+def test_rand_quasar(
+    case, formats, dest_acc, unpack_to_dest, dest_sync, input_dimensions
+):
+    format_variant = select_quasar_sfpu_variant(
+        _RAND_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     configuration = _rand_config(case, format_variant, dest_sync, input_dimensions)
     values = _run_rand(
         configuration, format_variant, input_dimensions[0] * input_dimensions[1]
