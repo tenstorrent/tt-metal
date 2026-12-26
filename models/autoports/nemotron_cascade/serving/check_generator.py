@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 
 from ..tt.generator import build_generator
+from ..tt.generator_vllm import CascadeForCausalLM
 from .measure import SERVED, probe_cases
 
 
@@ -57,7 +58,8 @@ def main():
     try:
         generator = build_generator(mesh, None, 16, 1048576)
         try:
-            generator.allocate_cache(8208, 128)
+            pages = CascadeForCausalLM.get_max_tokens_all_users() // 128 + CascadeForCausalLM.MAX_USERS
+            generator.allocate_cache(pages, 128)
             generator.prepare_traces((1,), sample=False)
             check(generator, probe_cases(), first["rows"])
         finally:

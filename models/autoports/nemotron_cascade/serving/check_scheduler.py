@@ -28,6 +28,10 @@ if __name__ == "__main__":
     from vllm.v1.structured_output import StructuredOutputManager
     from vllm_tt_plugin.scheduler import TTScheduler
 
+    from ..tt.generator_vllm import CascadeForCausalLM
+
+    physical_pages = CascadeForCausalLM.get_max_tokens_all_users() // 128 + CascadeForCausalLM.MAX_USERS
+
     def scheduler(interleave):
         root = Path(os.environ.get("TT_METAL_HOME") or Path(__file__).resolve().parents[4])
         default = (
@@ -62,11 +66,11 @@ if __name__ == "__main__":
         # The CPU platform turns async off. Restore the TT scheduler's live settings.
         v.scheduler_config.async_scheduling = True
         cache.kv_cache_layout = KVCacheLayout.LBNHC.name
-        cache.num_gpu_blocks = 8208
+        cache.num_gpu_blocks = physical_pages
         cache.mamba_cache_mode = "none"
         cache.mamba_block_size = 1048576
         pages = KVCacheConfig(
-            num_blocks=8208,
+            num_blocks=physical_pages,
             kv_cache_tensors=[],
             kv_cache_groups=[
                 KVCacheGroupSpec(
@@ -83,12 +87,12 @@ if __name__ == "__main__":
             structured_output_manager=StructuredOutputManager(v),
         )
 
-    def request(i, prompt, limit):
+    def request(i, prompt, limit, shared=False):
         params = SamplingParams(max_tokens=limit, ignore_eos=True)
         params.update_from_generation_config({}, eos_token_id=2)
         return Request(
             request_id=str(i),
-            prompt_token_ids=[1000 + i] * prompt,
+            prompt_token_ids=[1000 if shared else 1000 + i] * prompt,
             sampling_params=params,
             pooling_params=None,
             block_hasher=get_request_block_hasher(128, sha256),
@@ -217,3 +221,8 @@ if __name__ == "__main__":
         for length, batch, limit in ((131072, 16, 128), (1048448, 16, 128), (1048575, 1, 1)):
             sweep(scheduler(4), length, batch, limit)
             sweep(scheduler(3), length, batch, limit)
+
+    if "--capacity" in sys.argv:
+        from .check_capacity import check_capacity
+
+        check_capacity(scheduler, request, physical_pages)

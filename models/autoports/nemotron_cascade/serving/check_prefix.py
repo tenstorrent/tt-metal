@@ -49,6 +49,26 @@ def main():
     assert cache.clip(c, 384) == 128
     assert cache.clip(a, 448) == 256
     assert cache.stats() == {"saves": 4, "hits": 1, "restored_tokens": 256}
+    # Full pool with all 16 requests clipped before the next batch runs.
+    # More than one batch of new saves must not disturb their hot entries.
+    cache = PromptCache(16, 128)
+    model = State()
+    rows = [torch.arange(385) + i * 512 for i in range(160)]
+    for i, row in enumerate(rows[:128]):
+        submit(row, 385, 0, 385, i % 16)
+    for row in rows[:16]:
+        assert cache.clip(row, 384) == 384
+    for i, row in enumerate(rows[128:]):
+        submit(row, 385, 0, 385, i % 16)
+    for row in rows[16:48]:
+        assert cache.clip(row, 384) == 0
+    for i, row in enumerate(rows[:16]):
+        assert cache.clip(row, 383) == 0
+        altered = row.clone()
+        altered[383] += 1
+        assert cache.clip(altered, 384) == 0
+        submit(row, 385, 384, 385, i)
+    assert cache.stats() == {"saves": 160, "hits": 16, "restored_tokens": 16 * 384}
     print("Aligned prefix restore, clipping, slot recycling, eviction and generated tail exclusion passed")
 
 

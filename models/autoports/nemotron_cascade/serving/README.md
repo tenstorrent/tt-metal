@@ -725,3 +725,47 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   128-token group if proposal 2 pays. Schedule 0 remains the control.
   Test `--sender-sweep` for all three schedules and the original
   paired helper, at T128 and T1024. Strict comparison for each.
+
+### Prefix eviction and maximum-length concurrency
+
+* 05:39:04–05:45:53. Estimated 0.16 h, measured 0.114 h for CPU
+  scheduler simulation, headroom sizing and regression tests. Each
+  128-token KV page costs 6 × 2 × 128 × 128 × 2 B across the six
+  attention layers on one chip. The per-request limit remains
+  1,048,576 tokens. Reserve a full context plus two private blocks
+  per user, one to replay the final aligned prompt page and one to
+  decode, and the scheduler's sentinel block. The adapter reports
+  1,050,752 tokens. The plugin adds 16 output blocks. This gives
+  8,225 physical pages, 8,224 usable, up by 6.375 MiB per chip.
+  Per-request tables still have 8,192 columns.
+* The 8,208-page control on d6654d01b53 admitted nine at a time in
+  the CPU simulation of 16 identical 1,048,448 + 128 prompts, with
+  one preemption and restore. An extra 16 pages resolved this case
+  but left one preemption when a 3,899 + 127 request followed a
+  1,048,448 + 128 request. Explicitly counting the null block
+  supplied the one remaining page needed in that test. At 8,225,
+  16 identical 1,048,448 + 128 requests completed without preemption,
+  peak 16, 15 snapshot hits cold and 16 after priming, 1,159 steps
+  cold or 1,283 including priming. The primed 1,048,575 + 1 case
+  reached eight concurrent requests and took 1,026 steps. Distinct
+  1,048,448 + 128 requests run serially, 18,416 steps for 16 users.
+* Run `python -m models.autoports.nemotron_cascade.serving.check_scheduler
+  --capacity --sweep` and `serving.check_prefix` in the same package.
+  TT scheduler and prefix clipping are real, device progress and
+  recurrence are simulated on CPU. The nine seeded schedules insert
+  a distinct 1,048,448 + 128 request after 16 random lengths, then
+  another 16 staggered arrivals. The scheduler reserves room for
+  the entire input before admitting the request at the queue head.
+  If admission fails, the TT scheduler falls back to decoding.
+  Once admitted, a 1,024-token chunk can run between three decode
+  steps. The long request waited 2,543–8,155 scheduling steps for
+  15 or 16 earlier clients to finish. No later request overtook
+  it. All 297 requests completed without preemption. These finite
+  scenarios do not exclude preemption on other mixes, especially
+  where active decoders grow after admission.
+* Prefix keys match complete int32 token histories, bounded by
+  vLLM's available attention hit. A failed clip yields zero and a
+  cold, scheduled prefill. The full LRU regression filled 128 slots,
+  clipped 16 entries, published 32 different snapshots, verified
+  eviction of exactly the cold keys tested, then restored the 16
+  protected positions after their live rows had been overwritten.

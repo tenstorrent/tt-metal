@@ -61,7 +61,10 @@ class CascadeForCausalLM:
 
     @classmethod
     def get_max_tokens_all_users(cls, **kwargs):
-        return cls.MAX_CONTEXT
+        # The plugin adds one output page per user. Retain one more
+        # private prompt page per user (the final page must be replayed)
+        # and vLLM's sentinel block 0, outside the full context budget.
+        return cls.MAX_CONTEXT + 128 * (cls.MAX_USERS + 1)
 
     def __init__(self, generator):
         self.generator = generator
