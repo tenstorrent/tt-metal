@@ -101,7 +101,8 @@ class Rig:
 def attention(rig, dr, g, ctx, hidden):
     """every step of layer 0's attention half, from what the launch leaves in L1"""
     G, n = len(rig.where), rig.n; w = lambda name: g["layer0." + name].float(); flat = lambda t: t.reshape(16, -1)
-    print(f"OUT   norm: {err(hidden(dr.tiles(rig.st, 499, 8, False)), flat(w('attn_norm')))}")
+    rms = lambda t: t / (t.square().mean(-1, keepdim=True) + 1e-5).sqrt()  # noqa: E731
+    print(f"OUT   norm: {err(rms(hidden(dr.tiles(rig.st, 499, 8, False))), rms(flat(w('attn_norm'))))}")
     d = dr.tiles(rig.st, 508, 2, False)[0].reshape(26, 16, 2, 2, 16).permute(1, 3, 2, 0, 4).reshape(16, 2, 2, 416); ref = w("attn_delta").reshape(16, 2, 2, 416)  # [row, side, tap, group]
     print("OUT   conv kernels [side][tap]:", [[err(d[:, s, t][r], ref[:, s, t][r]) for t, r in ((0, slice(None)), (1, [r for r in range(16) if r % n]))] for s in range(2)])
     print(f"OUT   conv 0 out: {err(dr.tiles(rig.st[3:4], 0, 208, False)[0, 0], flat(w('attn_conv_in')))}")
