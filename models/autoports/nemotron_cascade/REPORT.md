@@ -1,4 +1,4 @@
-Current item — GPQA-10 and SWE-bench Pro short tasks on c6f141e3fee | 2026-12-26T23:06:42Z | Next — exact combined and HTTP teacher replays | B1 32768 DRAM 67.00%
+Current item — compare prompt schedules and replay the compressed server over HTTP | 2026-12-26T23:27:43Z | Next — integrated validation before maximum context | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -6,10 +6,10 @@ Interim results. All release gates remain missed until demonstrated on a single 
 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
-| API parameter suite | 22/22 | 22/22, 365.68 s | Met in trial, final check pending | 65950df9335 |
-| DRAM, B1 at 32768 | ≥50% | 65.56% real prefix, 5.0632 ms | Met in trial, final check pending | 65950df9335 |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 212.91 tokens/s | Met in trial, final check pending | 65950df9335 |
-| Served first token, same point | ≤56 ms | 44.436 ms | Met in trial, final check pending | 65950df9335 |
+| API parameter suite | 22/22 | 22/22, 406.55 s | Met in trial, final check pending | c6f141e3fee |
+| DRAM, B1 at 32768 | ≥50% | 67.00% real prefix, 4.6724 ms | Met in trial, final check pending | 24bf08ffbbd |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 229.64 tokens/s | Met in trial, final check pending | c6f141e3fee |
+| Served first token, same point | ≤56 ms | 43.612 ms | Met in trial, final check pending | c6f141e3fee |
 | GPQA Diamond | ≥159/198 | 152/198, 76.77% | Missed | 65950df9335 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
@@ -1626,3 +1626,13 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 20261226-230622-c6f141e3fee. Server and harness both c6f141e3fee. GPQA-10 from the frozen list with 131072 cap and 7 concurrent requests, Pro short from the original two pinned tasks, same API and weight settings as in 20261226-223628. Estimate .45–.70 h total. No selection by short scores.
 * 9aa1e408a00 20261226-225913 confirmed fixed-peak attention over the full 16K prefix, 1220722688 KV bytes and model logits exact. 34 joined tails including 255/511/1023 beyond 16K produced 22282240 identical logits, all five full-cache checks passed, also snapshot restore, packed prompts and sampling. One 16K pair 2.0292→2.0358 s. Enable ae77756d18c for the extended context run, based on exactness and the measured single-layer improvements at 131072 and 1048576.
+
+* 20261226-230622-c6f141e3fee. Clean 951.210 s. Both suites independently audited and regraded by gates.validate_suite. No preemptions or prompt replays. All 1959 GPQA prompt IDs equal to stock, all 148074 generated IDs decoded and usage checked, no caps or repeated endings. One ordinary incorrect choice after 49541 IDs. Both local Pro patches clean. 101 commands matched executed trajectories, flagged URL was an XML namespace. OpenLibrary 59/59 checks and Vuls 60/60. 2340608/2429306 Pro prompt tokens served from cache. These two tests use the frozen short lists, with no extrapolation to the gates.
+
+| Short test | Score | Wilson 95% | Card | Eval wall s | Mean TTFT ms | Active t/s/user | Active total t/s | Total t/s with waits | Host steps |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| Diamond | 9/10 | 59.58–98.21% | 84.8% | 383.820 | 242.31 | 104.166 | 386.349 | 385.790 | 0/49544 |
+| Pro | 2/2 | 34.24–100% | 59.4% | 290.951 | 194.61 | 220.488 | 220.432 | 91.885 | 0/26734 |
+
+* First use of qualify.sh on 3c78af28823. Adapter, all 104 layer and active row checks passed in 279.048 s. All 508559360 logit values exactly equal to dc8a1160b03. Short 124/128 .0074504/.0169680, agent 470/479 .0154208/.0195590 and long 354/358 .0024776/.0007621. Recorded B1 step floors from loaded weights 2.93457 ms at 128, 2.95838 at 4096, 3.13041 at 32768, 3.72023 at 131072, 9.22526 at 1048576. This is a combined adapter trial. Include following fixed-peak and link changes before the next serving trial.
+* 578de16505f placement benchmark 14.004 s. The test accidentally used a scalar routing order as the attention row index after the Mamba checks. This sent one residual row where the benchmark required 128, PCC .909. The isolated test now distinguishes the routing setting from the permutation and guards the residual shape before upload. Repeat at 292d50393cf.
