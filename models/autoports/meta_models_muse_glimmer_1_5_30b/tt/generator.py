@@ -25,7 +25,7 @@ from . import kv as KV
 from . import layout as L
 from .device import FABRIC
 from .prefill import Prefill, draft_weights
-from .sampler import Sampler
+from .sampler import Pair, Sampler
 from .sampling_ref import RowParams
 from .spec import MASK_TOKEN, Accept
 
@@ -48,9 +48,10 @@ def load_weights(mesh, ck, layers=L.LAYERS) -> dict:
 
 def make_sampler(mesh, rows: int, share=None) -> Sampler:
     st = D.place()["streams"]
-    return Sampler(mesh, logits_cores=[st[s] for s in range(L.STREAMS)], tiles=[L.head_cols(s) for s in range(L.STREAMS)],
-                   first_id=[32 * L.head_first_col(s) for s in range(L.STREAMS)], vocab_chip=L.VOCAB_CHIP, vocab=L.VOCAB,
-                   owners=D.PREP[:rows], hub=SAMPLER_HUB, face_rows=rows, share=share)  # fmt: skip
+    kw = dict(logits_cores=[st[s] for s in range(L.STREAMS)], tiles=[L.head_cols(s) for s in range(L.STREAMS)],
+              first_id=[32 * L.head_first_col(s) for s in range(L.STREAMS)], vocab_chip=L.VOCAB_CHIP, vocab=L.VOCAB,
+              owners=D.PREP[:rows], hub=SAMPLER_HUB, share=share)  # fmt: skip
+    return Pair(**kw) if rows > 16 else Sampler(mesh, face_rows=rows, **kw)
 
 
 @dataclass
@@ -74,7 +75,7 @@ class Lane:
         self.trace = {}
 
     def load(self, tokens, positions, leaders=None):
-        t = np.zeros((1, 1, 1, 16), np.int32)
+        t = np.zeros((1, 1, 1, self.dec.places), np.int32)
         t[..., : self.rows] = tokens
         t = ttnn.from_torch(torch.from_numpy(t), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
@@ -132,11 +133,11 @@ class Lane:
 
 
 class SpecLane(Lane):
-    """16 or 8 rows in groups: one trace verifies a block of tokens per request, draws, accepts and drafts the next block (DESIGN.md,
+    """32, 16 or 8 rows in groups: one trace verifies a block of tokens per request, draws, accepts and drafts the next block (DESIGN.md,
     Speculative decoding). Its host side is tt/speculator.py."""
 
-    def __init__(self, mesh, rows, share, make_drafter=None, **kw):
-        super().__init__(mesh, rows, share, groups=True, taps=make_drafter is not None, **kw)
+    def __init__(self, mesh, rows, share, make_drafter=None, taps=True, **kw):
+        super().__init__(mesh, rows, share, groups=True, taps=taps if make_drafter else False, **kw)
         self.accept = Accept(mesh, self.dec, self.sampler, SAMPLER_HUB)
         self.drafter = make_drafter(self) if make_drafter else None
 
@@ -178,12 +179,12 @@ class SpecLane(Lane):
     def start(self, tokens, positions, leaders, starts, table, params):
         self.set_table(table)
         self.sampler.set_params([RowParams.make(*(p or (0.0, 1, 1.0, 0))) for p in params])
-        rec = torch.zeros(1, 1, 1, 128, dtype=torch.int32)
-        n = self.rows  # the record's fields keep 16 places
-        rec[..., 32:48], rec[..., 32 : 32 + n], rec[..., 48:64] = -1, torch.from_numpy(positions), MASK_TOKEN
+        n, p = self.rows, self.dec.places  # of the record's fields (tt/spec.py)
+        rec = torch.zeros(1, 1, 1, 8 * p, dtype=torch.int32)
+        rec[..., 2 * p : 3 * p], rec[..., 2 * p : 2 * p + n], rec[..., 3 * p : 4 * p] = -1, torch.from_numpy(positions), MASK_TOKEN
         at = torch.from_numpy(np.flatnonzero((leaders == np.arange(n)) & (positions >= 0)))
-        rec[..., 48 + at] = torch.from_numpy(tokens)[at]
-        self.load(rec[0, 0, 0, 48 : 48 + n].numpy(), positions, leaders)
+        rec[..., 3 * p + at] = torch.from_numpy(tokens)[at]
+        self.load(rec[0, 0, 0, 3 * p : 3 * p + n].numpy(), positions, leaders)
         D.l1_sharded(self.mesh, [SAMPLER_HUB], rec, ttnn.uint32, into=self.accept.record)
         if self.drafter:
             self.drafter.set_starts(starts)
@@ -193,23 +194,26 @@ class SpecLane(Lane):
         tid, out = self.trace["cycle"]
         ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
         host = out.cpu(blocking=False)
-        return Output(host, ttnn.record_event(self.mesh, 0), False, 64)
+        return Output(host, ttnn.record_event(self.mesh, 0), False, 4 * self.dec.places)
 
 
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = L.BLOCK
     fabric_config = FABRIC
-    # speculation: rows of a lane -> (request groups it can hold, ms per cycle at a position of the longest one, measured: DESIGN.md)
-    spec_lanes = {16: ((1, 2, 4), ((4096, 20.1), (32768, 20.6), (131072, 25.0), (1048576, 56.0))),
-                  8: ((1, 2), ((4096, 17.8), (32768, 17.9), (131072, 20.0), (1048576, 36.0)))}  # fmt: skip
+    # speculation: rows of a lane -> request groups it can hold -> ms per cycle with the longest one at a position (tests/test_lanes.py)
+    at = lambda *ms: tuple(zip((4096, 32768, 131072, 1044480), ms))  # noqa: E731
+    spec_lanes = {32: {8: at(27.1, 28.4, 35.4, 97.8), 16: at(27.9, 30.7, 43.6, 156.8)},
+                  16: dict.fromkeys((1, 2, 4), at(19.2, 20.0, 23.5, 55.0)) | {8: at(19.5, 21.1, 27.5, 84.4)},
+                  8: dict.fromkeys((1, 2), at(17.3, 17.7, 19.6, 35.4))}  # fmt: skip
+    del at
 
     @classmethod
     def build(cls, hf_config, mesh_device, *, max_batch, max_seq_len):
         self = cls()
         t0 = time.monotonic()
         self.mesh, self.max_batch, self.max_seq_len = mesh_device, max_batch, max_seq_len
-        self.spec_lanes = {r: cls.spec_lanes[r] for r in map(int, os.environ.get("MUSE_SPEC_LANES", "16,8").split(","))}
+        self.spec_lanes = {r: cls.spec_lanes[r] for r in map(int, os.environ.get("MUSE_SPEC_LANES", "32,16,8").split(","))}
         self.ck = L.Checkpoint()
         self.w = load_weights(mesh_device, self.ck)
         ttnn.synchronize_device(mesh_device)
@@ -244,7 +248,8 @@ class Generator:
                                                 embed_rows=self.w["embed"][0], head=head,
                                                 dtypes=("bfp8", "bfp4", "bfp4"), fidelity="LoFi")  # fmt: skip
             for r in self.spec_lanes:
-                self.spec_by_rows[r] = SpecLane(mesh, r, self.lanes[self.max_batch].sampler, drafter, **kw)
+                like = dict(like=self.lanes[16].dec) if r > 16 else dict(taps=self.spec_by_rows[16].dec.taps) if r < 16 and 16 in self.spec_by_rows else {}
+                self.spec_by_rows[r] = SpecLane(mesh, r, self.lanes[self.max_batch].sampler, drafter, **like, **kw)
             self.spec = self.spec_by_rows[max(self.spec_by_rows)]
         self.head = Lane(mesh, 1, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
         self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len, draft=context)

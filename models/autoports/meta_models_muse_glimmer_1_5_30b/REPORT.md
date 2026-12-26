@@ -48,7 +48,7 @@ Class: the test asks more than the API promises on this text. It still counts as
 21.9 / 21.6 / 21.6 ms per step, so 4.28 / 5.02 / 6.73 ms per token and user against 14.2 / ~15 / ~15 of plain decoding.
 
 **5 to 8 users (8c24fca0156, after b8):** 8 groups of 2 rows with one draft each. Expected 85 tokens/s per user against 65 plain, from the acceptance; measured on the same prompts 1.82 tokens per cycle of 19.8 ms, 10.9 ms per token: 92 tokens/s per user. Bit-equal
-to plain decoding (DESIGN.md). Estimated 1 h, took 0.4 h. Switched off again the same hour, before any build served it: with 8 long requests the drafter puts more KV blocks on a core than it has room for (found by reading the code; the 8-user case of tests/test_spec_deep.py then hung the boards, 16:05Z, and the job runner reset them).
+to plain decoding (DESIGN.md). Estimated 1 h, took 0.4 h. Off again the same hour, before any build served it: with 8 long requests the drafter put more KV blocks on a core than it has room for (found by reading the code; the 8-user case of tests/test_spec_deep.py hung the boards, 16:05Z). On again with a placement that bounds them (DRAFT.md).
 
 ## Long evals
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
@@ -301,14 +301,14 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 |---|---|---|
 | precision | weights and KV bfp8, matmuls HiFi3 in decode and prefill attention, HiFi2 in prefill's feed-forward, sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
 | users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 263K so far |
-| speculation | on: DFlash-2 drafter, up to 4 users at a time; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
+| speculation | on: DFlash-2 drafter, for up to 16 users; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
 | sampling | on the device, top_k up to 64 (the card's 1.0 / 0.95 / 64) | no step of the sweep or of the evals was sampled on the host |
 | thinking | on, at the card's `xhigh`; only a request can turn it off | the default prompt is unchanged token for token |
 | prefix cache | on | 98.9 % of DeepSWE's prompt tokens came from it |
 
 ## Known limits
 - 8 to 16 users at the full context at once do not fit: the KV pool holds 1048576 tokens in all.
-- Above 4 users decoding is plain: 16 rows is the widest decode program.
+- With 9 to 16 users each gets one draft per cycle, so speculation gains less than with fewer users, and least at short contexts.
 - Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (about 50 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
   keep their seeds, but a draw made on the host may pick another token than the device's draw would.
 - A reply that ends by itself (not by `max_tokens`) may leave one speculation cycle running, up to 20 ms, before the next prompt starts.

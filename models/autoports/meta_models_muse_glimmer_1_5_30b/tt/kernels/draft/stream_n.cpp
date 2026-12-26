@@ -139,7 +139,7 @@ void send_context(uint32_t n) {
         if (!d::stored(r)) {
             continue;
         }
-        const uint32_t i = d::sdpa_of(d::leader(r), d::vpos(r) / d::BLOCK);
+        const uint32_t g = d::leader(r), i = d::sdpa_of(d::context(g), g, d::vpos(r) / d::BLOCK);
         if (done >> i & 1) {
             continue;
         }
@@ -170,8 +170,16 @@ void kernel_main() {
     d::mark(0);
     d::await_inputs(n);
     if constexpr (STAGE_A) {  // this chip's quarter of every tap: tiles 2 c, 2 c + 1 of my 8
+        if constexpr (TAPS32) {  // tiles of 32 rows: mine are two of their faces
+            const auto s = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), taps, 16 * d::TB16);
+            for (uint32_t i = 0; i < d::TC; ++i) {
+                noc_async_read(s.get_noc_addr(i / 2 * d::STREAMS + me) + (2 * CHIP + i % 2) * 2 * d::TB16 + ROW0 * 64, d::addr(me * d::TC + i), d::TB16);
+            }
+            noc_async_read_barrier();
+        }
         for (uint32_t t = 0; t < 5; ++t) {
-            noc_async_write(taps + (t * 8 + 2 * CHIP) * d::TB16, get_noc_addr(col_x, col_y, d::addr(me * d::TC + 2 * t)), 2 * d::TB16);
+            const uint32_t to = d::addr(me * d::TC + 2 * t);
+            noc_async_write(TAPS32 ? to : taps + (t * 8 + 2 * CHIP) * d::TB16, get_noc_addr(col_x, col_y, to), 2 * d::TB16);
         }
         d::flag(col_x, col_y, d::F_ACT + me, ++n_act);
     }
@@ -275,6 +283,9 @@ void kernel_main() {
                 const uint32_t x = get_arg_val<uint32_t>(owner_xy + 2 * r), y = get_arg_val<uint32_t>(owner_xy + 2 * r + 1);
                 noc_async_write(src + 64 * r, get_noc_addr(x, y, d::addr(0) + d::OWN_MX + (c * d::STREAMS + me) * 64), 64);
                 d::flag(x, y, d::F_MX + me, before * blocks + c + 1);
+            }
+            if (c + 2 < blocks) {
+                d::push(d::T_EV);  // the buffer is free again
             }
         }
         d::mark(45);

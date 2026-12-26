@@ -293,8 +293,44 @@ adds about 2.4. Same bits as one-row steps at all positions tried, up to 1M (tes
 | plain, 8 rows | 15.4 | 17.1 | 22.7 | 79.9 |
 | with one draft | 10.9 | 12.0 | 16.3 | 52.8 |
 
-Off again since 2026-12-26T16:00Z: the drafter's SDPA cores have room for the blocks of 4 groups (MAXG), and nothing checked it; 8 requests of 2048 tokens or more put up to 8 on one core. Texts stay
-right as long as only drafts are hit, so no text test shows it. More than 8 users decode plainly: 16 rows is the widest program.
+Off from 16:00Z on 2026-12-26 until the drafter had room for the blocks of 8 long contexts (DRAFT.md, Context K, V; tests/test_draft_groups.py, because texts stay right when only drafts are wrong).
+
+**32 rows: 16 groups of 2 (9 to 16 users), 8 groups of 4 (5 to 8 users). Bound on paper, 2026-12-26.** From the measured timeline of the 16-row program without speculation at 4K (5e8010d65c4: 16.59 ms, a full-attention layer 294.7 us;
+8 rows 15.44 ms):
+
+| | 16 rows, measured | 32 rows, expected | why |
+|---|---|---|---|
+| layer, us | 295 | ~395 | twice the activation bytes on the NoC and the links, twice the tiles in the FPU; the weights' DRAM time does not grow |
+| verify, 52 layers and head, ms | 16.6 without sampler | ~21 | |
+| sampler, acceptance | ~1 | ~1.1 | two samplers of 16 rows |
+| drafter | 2.4 | ~4.6 | two launches of 16 rows |
+| cycle at 4K | 19.8 | **~27 (25 to 29)** | limit to keep it: 27; break-even with 16 plain rows at 1.82 tokens per cycle: 30 |
+
+So the bound does not exclude 27 ms and does not promise it: built. Hours for the bound: at most 1 estimated, 0.3 taken.
+
+Measured, 2026-12-26 17:50Z (tests/test_lanes.py: whole cycles with the drafter, every request sampled, blocks of its own, all at the same position):
+
+| ms per cycle | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| 32 rows, 16 groups of 2 | 27.9 | 30.7 | 43.6 | 156.8 |
+| limit to keep it | 28 | 32 | 45 | - |
+| 32 rows, 8 groups of 4 | 27.1 | 28.4 | 35.4 | 97.8 |
+| 16 rows, 8 groups of 2 | 19.5 | 21.1 | 27.5 | 84.4 |
+| 16 rows, 1 to 4 groups | 19.2 | 20.0 | 23.5 | 55.0 |
+
+Taken. Per token and user, from 1.82 tokens per cycle with 2 rows and 2.9 with 4, not from served text: 9 to 16 users 15.3 / 16.9 / 23.9 ms at 4K / 32K / 131K against 16.6 / 20.1 / 31.3 of plain decoding;
+5 to 8 users 9.3 / 9.8 / 12.2 / 33.7 with 4 rows against 10.7 / 11.6 / 15.1 / 46.4 with 2 rows. The host chooses the lane with the times of its number of groups (generator.py, spec_lanes). With 9 to 16 users
+at 4K the margin is thin: the plain times are from before the root's change, which takes about 0.6 ms from them too, so there the lane gains about 4 %, and below about 1.74 tokens per cycle it loses
+(tests/test_speculator.py saw 1.62 with 16 users and short prompts, where a cycle takes 25.2 ms). From 32K on it gains clearly.
+
+Tests: tests/test_verify.py 32 (every row the bits of a one-row step, to 1M), tests/test_draft_groups.py 40 32:16 32:8 (drafts and residuals of a request as alone), tests/test_spec_deep.py (24 cases of 1 to 16 users,
+all texts the plain ones; 1.80 to 1.91 tokens per cycle with 10 and 16 users, 3.13 to 3.48 with 5 and 8). The lanes of 1 to 16 rows give the same logits and texts as before, 16 plain rows in 15.9 ms instead of 16.5 (the root, below).
+
+Against the bound, at 4K: the verify without sampler takes 22.0 ms (21 expected), a full-attention layer 381 us (395 expected); about 2.2 ms are outside the layers (0.6 assumed). What stood in the way: the helpers read their activations at the wrong
+place (NaN in every row), and the norms' root polled and cleared 832 words per norm: looking at the last row only saves 1.4 ms with 32 rows and 0.3 with 16. L1: buffers of different phases share space, two users per prep core,
+the taps go to DRAM, the weight ring is 554 KB instead of 755. About 1.5 hours for the build, between the drafter's fixes; no estimate was written down before.
+Left: one drafter launch for 32 rows in place of two (about 2.3 ms; it needs a layout with twice the activations on the stream cores, 1.2 MB as it stands), and the prep cores computing Q, K, V of both users before the gates
+(estimated 0.15 ms).
 
 Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
 rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read

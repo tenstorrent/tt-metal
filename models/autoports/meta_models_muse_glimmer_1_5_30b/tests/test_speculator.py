@@ -26,7 +26,7 @@ if __name__ == "__main__":
                     print(f"OUT DIFF prompt {q['n']} at {at} of {len(x)}, temperature {q['t']}, host {q['host']}", flush=True)
             ok &= bad == 0
             print(f"OUT trial {t}: {len(done)} requests, {bad} differ; {m.stats.c}", flush=True)
-        for users in (1, 2, 4):
+        for users in (1, 2, 4, 8, 16):
             p = Plugin(m, 350); random.seed(users); random.choice = lambda x: x[0]
             for i in range(users):
                 p.add(words(300, i), i, 1.0, limit=10**6)

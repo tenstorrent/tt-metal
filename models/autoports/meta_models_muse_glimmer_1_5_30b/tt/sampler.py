@@ -27,13 +27,15 @@ class Sampler:
     owners: one core per row; hub: one core. All of these cores are distinct. face_rows: rows of a tile (16 or 8)."""
 
     def __init__(self, mesh, *, logits_cores, tiles, first_id, vocab_chip, vocab, owners, hub, face_rows=16,
-                 softcap=SOFTCAP, share=None):  # fmt: skip
-        """share: a Sampler of at least as many rows on the same cores, whose data buffers this one uses too (never two at once)"""
+                 softcap=SOFTCAP, share=None, tile_rows=None, places=16):  # fmt: skip
+        """share: a Sampler of at least as many rows on the same cores, whose data buffers this one uses too (never two at once);
+        tile_rows: of a tile of four faces, the rows of a face pair are the sampler's; places: words of `tokens`"""
         assert len({*logits_cores, *owners, hub}) == len(logits_cores) + len(owners) + 1, "cores overlap"
         assert max(tiles) <= 64 and vocab % 32 == 0 and list(first_id) == sorted(first_id)
         self.mesh, self.rows, self.softcap = mesh, len(owners), softcap
         self.cores, self.tiles, self.first_id = list(logits_cores), list(tiles), list(first_id)
         self.owners, self.hub, self.face = list(owners), hub, face_rows * 64
+        self.stride = 128 * (tile_rows or face_rows)
         self.vocab_chip, self.vocab = vocab_chip, vocab
         n = len(self.cores)
         self.scan_mem, self.owner_mem, self.hub_mem = (self._l1(c, DATA) for c in (self.cores, self.owners, [hub]))  # control words
@@ -43,7 +45,7 @@ class Sampler:
         assert not share or (share.cores == self.cores and share.owners[: self.rows] == self.owners and share.hub == hub)
         self.params = self._l1(self.owners, 32)
         self.positions = self._l1(self.owners, 16, fill=-1)
-        self.tokens = self._l1([hub], 64)
+        self.tokens = self._l1([hub], 4 * places)
 
     @staticmethod
     def _grid(cores):
@@ -82,8 +84,9 @@ class Sampler:
         p[:, 0] = positions
         self._write(self.positions, p)
 
-    def program(self, logits: int):
-        """logits: L1 address of the logits on every logits core -> the mesh program."""
+    def program(self, logits: int, tokens: int | None = None):
+        """logits: L1 address of the logits on every logits core; tokens: of the first row's token, another place than `tokens` -> the mesh program."""
+        tokens = self.tokens.buffer_address() if tokens is None else tokens
         xy = lambda c: (lambda v: [v.x, v.y])(self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c)))  # noqa: E731
         chips = self.mesh.get_num_devices()
         node = lambda i: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, i % chips))  # noqa: E731
@@ -93,7 +96,7 @@ class Sampler:
         )  # fmt: skip
         scan, owner, hub = (t.buffer_address() for t in (self.scan_mem, self.owner_mem, self.hub_mem))
         scan_data, owner_data, hub_data = (t.buffer_address() for t in self.data)
-        places = [("SCAN_DATA", f"{scan_data}u"), ("OWNER_DATA", f"{owner_data}u"), ("HUB_DATA", f"{hub_data}u")]
+        places = [("SCAN_DATA", f"{scan_data}u"), ("OWNER_DATA", f"{owner_data}u"), ("HUB_DATA", f"{hub_data}u"), ("TILE_BYTES", f"{self.stride}u")]
         owner_values = owner_data + len(self.cores) * MAXIMA
         owner_lists = owner_values + 128 * MAX_TOP_K + LIST
         mesh_program = ttnn.MeshProgramDescriptor()
@@ -114,7 +117,7 @@ class Sampler:
                 owner_args[x][y] = [
                     owner, r, logits, self.face, self.params.buffer_address(), self.positions.buffer_address(),
                     *xy(self.hub), hub, hub_data + (c * self.rows + r) * LIST, 4 * self.rows * LIST,
-                    self.tokens.buffer_address() + 4 * r, len(used), owner_values, *sources,
+                    tokens + 4 * r, len(used), owner_values, *sources,
                 ]  # fmt: skip
             helper_args = [ttnn.RuntimeArgs() for _ in range(2)]
             for rt in helper_args:
@@ -149,4 +152,29 @@ class Sampler:
     def run(self, program):
         """Queue one step (traceable) -> the tokens tensor: replicated uint32 [1, 1, 1, 16], a word per row."""
         ttnn.generic_op([self.params, self.tokens], program)
+        return self.tokens
+
+
+class Pair:
+    """32 rows in tiles of 32: two samplers of 16, one after the other, over the same data buffers. The second one's logits start behind the
+    tiles' first two faces, its tokens behind the first one's."""
+
+    def __init__(self, share: Sampler, **kw):
+        self.halves = [Sampler(share.mesh, share=share, face_rows=16, tile_rows=32, places=32 >> i, **kw) for i in range(2)]
+        self.tokens = self.halves[0].tokens
+
+    def set_params(self, params):
+        for i, h in enumerate(self.halves):
+            h.set_params(params[16 * i : 16 * i + 16])
+
+    def set_positions(self, positions):
+        for i, h in enumerate(self.halves):
+            h.set_positions(positions[16 * i : 16 * i + 16])
+
+    def program(self, logits: int):
+        return [h.program(logits + 2048 * i, self.tokens.buffer_address() + 64 * i) for i, h in enumerate(self.halves)]
+
+    def run(self, programs):
+        for h, p in zip(self.halves, programs):
+            ttnn.generic_op([h.params, self.tokens], p)
         return self.tokens

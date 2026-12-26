@@ -21,7 +21,7 @@
 
 namespace {
 uint32_t me, sync, n_ar;
-constexpr VectorMode TOP = VectorMode::R;  // faces 0 and 1: all rows of a ROWS <= 16 tile
+constexpr VectorMode TOP = d::TWO ? VectorMode::RC : VectorMode::R;  // all rows of a tile: faces 0 and 1 hold 16
 
 FORCE_INLINE void mark(uint32_t i) {
     PACK((reinterpret_cast<volatile uint32_t*>(sync + d::MARKS)[128 + i] = (uint32_t)ckernel::read_wall_clock()));
@@ -33,6 +33,13 @@ FORCE_INLINE void token(uint32_t t) {
 FORCE_INLINE void take(uint32_t t) {
     cb_wait_front(t, 1);
     cb_pop_front(t, 1);
+}
+// pops all n tiles of a buffer that is always filled from its base on, also where the CB is larger (32 rows: ACT_F, ACT_O in ACT_H)
+FORCE_INLINE void pop_all(uint32_t cb, uint32_t n) {
+    cb_pop_front(cb, n);
+    if constexpr (d::TWO) {
+        UNPACK((get_local_cb_interface(cb).fifo_rd_ptr = get_local_cb_interface(cb).fifo_limit - get_local_cb_interface(cb).fifo_size));
+    }
 }
 // K x C weight tiles from the ring times K activation tiles of `in`, C columns left in DEST (acquired, not committed)
 template <uint32_t WCB, uint32_t U, uint32_t K, uint32_t C>
@@ -209,7 +216,7 @@ void residual(bool emit, int32_t tap = -1) {
             pack_tile(i, d::X);
         }
         cb_push_back(d::X, 4);
-        if (TAPS && tap >= 0) {
+        if (TAPS == 1 && tap >= 0) {
             pack_at(d::TAP, d::HC * tap + 4 * b, 4);
         }
         if (emit) {
@@ -238,12 +245,12 @@ void ffn() {
             matmul<WCB, U, 4 * HA, d::FC>(d::ACT_H, 4 * d::OWN);
             tile_regs_commit();
             tile_regs_wait();
-            pack_at(d::GH, m * d::FC, d::FC);
+            pack_at(d::GH, d::GH_AT + m * d::FC, d::FC);
             tile_regs_release();
             matmul<WCB, U, 4 * HB, d::FC>(d::ACT_H, 4 * (d::OWN + HA));
             tile_regs_commit();
             tile_regs_wait();
-            pack_at(d::GH, (2 + m) * d::FC, d::FC);
+            pack_at(d::GH, d::GH_AT + (2 + m) * d::FC, d::FC);
             tile_regs_release();
         }
     }
@@ -267,7 +274,7 @@ void ffn() {
         add_binary_tile_init();
         for (uint32_t h = 0; h < 2; ++h) {
             for (uint32_t i = 0; i < 6; ++i) {
-                copy_tile(d::GH, 12 * h + (i < 3 ? 0 : d::FC) + 3 * b + i % 3, 7);
+                copy_tile(d::GH, d::GH_AT + 12 * h + (i < 3 ? 0 : d::FC) + 3 * b + i % 3, 7);
                 add_binary_tile(i, 7, i, TOP);
             }
         }
@@ -293,7 +300,7 @@ void ffn() {
     tile_regs_wait();
     pack_at(d::LAND, (n_ar & 1) * 32 + CHIP * 8, d::HC);
     tile_regs_release();
-    cb_pop_front(d::ACT_F, d::FT);
+    pop_all(d::ACT_F, d::FT);
     token(d::T_PART);
     mark(3);
 }
@@ -322,7 +329,7 @@ void attention() {
     tile_regs_wait();
     pack_at(d::LAND, (n_ar & 1) * 32 + CHIP * 8, d::HC);
     tile_regs_release();
-    cb_pop_front(d::ACT_O, 32);
+    pop_all(d::ACT_O, 32);
     token(d::T_PART);
     mark(12);
 }

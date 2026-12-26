@@ -21,7 +21,7 @@ void kernel_main() {
                 matmul_block_init(d::A16, d::KV, 1, 4, 1, 4);
                 tile_regs_acquire();
                 for (uint32_t t = 0; t < 4; ++t) {
-                    matmul_block(d::A16, d::KV, q + t, (4 * l + b) * 32 + 4 * t, 0, 1, 4, 1, 4);
+                    matmul_block(d::A16, d::KV, q + t, d::slot(l, b) * 32 + 4 * t, 0, 1, 4, 1, 4);
                 }
                 exp_tile_init<false>();
                 for (uint32_t t = 0; t < 4; ++t) {
@@ -45,7 +45,7 @@ void kernel_main() {
             matmul_block_init(d::A16, d::KV, 0, 4, 1, 4);
             for (uint32_t b = 0; b < nb; ++b) {
                 for (uint32_t t = 0; t < 4; ++t) {
-                    matmul_block(d::A16, d::KV, d::S_E + 4 * b + t, (4 * l + b) * 32 + 16 + 4 * t, 0, 0, 4, 1, 4);
+                    matmul_block(d::A16, d::KV, d::S_E + 4 * b + t, d::slot(l, b) * 32 + 16 + 4 * t, 0, 0, 4, 1, 4);
                 }
             }
             reconfig_full_operand(d::A16, d::A16);

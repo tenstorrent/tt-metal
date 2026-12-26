@@ -22,6 +22,7 @@ constexpr uint32_t PARTS = 5;
 constexpr uint32_t DATA = 512;  // bytes of the control words; the data are elsewhere (defines SCAN_DATA, OWNER_DATA, HUB_DATA)
 
 constexpr uint32_t MAXIMA = 256;                 // bytes of one row's tile maxima from one core (64 tiles)
+// TILE_BYTES (define): bytes from a tile of logits to the next; a row's two halves are `face` bytes apart
 constexpr uint32_t LIST = K * sizeof(Cand);      // bytes of one row's candidates from one chip
 
 // The RISCs' small L1 cache is off by default: a word of L1 costs ~24 cycles without it. Write-through, not coherent:
@@ -54,7 +55,7 @@ inline void scan(uint32_t logits, uint32_t tiles, uint32_t rows, uint32_t face, 
     uint32_t i = n * part / parts, row = i / tiles, t = i % tiles;
     bool negative = false;
     for (; i < end; i++) {
-        const uint32_t v = logits + 2 * face * t + 64 * row;
+        const uint32_t v = logits + TILE_BYTES * t + 64 * row;
         *reinterpret_cast<int32_t*>(out + MAXIMA * row + 4 * t) =
             tile_row_max(reinterpret_cast<const int32_t*>(v), reinterpret_cast<const int32_t*>(v + face), negative);
         if (++t == tiles) {

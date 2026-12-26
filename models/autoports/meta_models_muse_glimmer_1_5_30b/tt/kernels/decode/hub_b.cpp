@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // Fabric hub BRISC: one ethernet link in both directions. For every all-reduce it forwards the partials of its 13 stream
-// cores, one packet each, to the same stream core on the three other chips (`up` chips one way, `dn` the other).
+// cores, one packet each (32 rows: two, of 8 KB), to the same stream core on the three other chips (`up` chips one way, `dn` the other).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -58,7 +58,7 @@ void kernel_main() {
     }
     d::wait_ge(d::word(sync, d::F_READY), 3 * launch);
     const uint32_t in = get_write_ptr(d::HUBIN), land = get_write_ptr(d::LAND);
-    constexpr uint32_t BYTES = 8 * d::TB16;
+    constexpr uint32_t BYTES = 8 * d::TB16, PACKETS = d::TWO ? 2 : 1, LEN = BYTES / PACKETS;
     for (uint32_t it = 0; it < n_ar; ++it) {
         const uint32_t gen = g & 1;
         ++g;
@@ -72,15 +72,17 @@ void kernel_main() {
                 todo &= ~(1u << p);
                 const uint32_t src = in + (gen * NP + p) * BYTES;
                 const uint32_t px = get_arg_val<uint32_t>(xy + 2 * p), py = get_arg_val<uint32_t>(xy + 2 * p + 1);
-                for (auto& q : dirs) {
+                for (uint32_t k = 0; k < 2 * PACKETS; ++k) {
+                    auto& q = dirs[k % 2];
+                    const uint32_t o = k / 2 * LEN;
                     auto* h = header(q);
                     h->to_noc_fused_unicast_write_atomic_inc(
                         NocUnicastAtomicIncFusedCommandHeader{
-                            safe_get_noc_addr(px, py, dst, 0),
+                            safe_get_noc_addr(px, py, dst + o, 0),
                             safe_get_noc_addr(px, py, sync + 16 * (d::F_LAND + CHIP), 0), 1, true},
-                        BYTES);
+                        LEN);
                     q.conn.wait_for_empty_write_slot();
-                    q.conn.send_payload_without_header_non_blocking_from_address(src, BYTES);
+                    q.conn.send_payload_without_header_non_blocking_from_address(src + o, LEN);
                     q.conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(h), sizeof(Hdr));
                 }
             }

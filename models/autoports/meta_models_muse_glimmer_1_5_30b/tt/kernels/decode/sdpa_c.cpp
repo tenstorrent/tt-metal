@@ -193,6 +193,9 @@ void help(uint32_t n, uint32_t k0) {
         tile_regs_release();
     }
     cb_push_back(d::HP, 12);
+    if constexpr (d::TWO) {  // HP lies in R1, which is larger: always from its base
+        PACK((get_local_cb_interface(d::HP).fifo_wr_ptr = get_local_cb_interface(d::HP).fifo_limit - get_local_cb_interface(d::HP).fifo_size));
+    }
     pack_to(d::E);
 }
 }  // namespace
@@ -224,7 +227,7 @@ void kernel_main() {
             take(d::T_R1);
             tile_regs_acquire();
             copy_from(d::R1);
-            strips::reduce(d::R1, u / 8 * 8, d::R1_S, u / 8, members);
+            strips::reduce(d::R1, d::R1_AT + u / 8 * 8, d::R1_S, d::S1_AT + u / 8, members);
             pack_sums(d::R1_OUT, 0, 7);
         }
         if (helps) {

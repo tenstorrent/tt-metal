@@ -38,7 +38,7 @@ def compare(name, a, b):
 
 
 def record(lane):
-    ttnn.synchronize_device(lane.mesh); return ttnn.to_torch(ttnn.get_device_tensors(lane.accept.record)[0]).reshape(-1)[:64].numpy().copy()
+    ttnn.synchronize_device(lane.mesh); return ttnn.to_torch(ttnn.get_device_tensors(lane.accept.record)[0]).reshape(-1)[: 4 * lane.dec.places].numpy().copy()
 
 
 def again(lane, rec, launch):

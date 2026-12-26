@@ -8,12 +8,15 @@
 namespace {
 uint32_t sync, me, col_x, col_y, hub_noc_x, hub_noc_y, hub_slot, root_x, root_y, sum_addr, w_addr;
 uint32_t n_act, n_inv, n_ar, n_sum, n_att, prep_xy;
+constexpr uint32_t PACKETS = d::TWO ? 2 : 1;  // of a partial (hub_b.cpp)
+// where cb starts; its pointers may stand elsewhere (stream_c.cpp, pop_all)
+FORCE_INLINE uint32_t base_of(uint32_t cb) { return get_local_cb_interface(cb).fifo_limit - get_local_cb_interface(cb).fifo_size; }
 // my tiles [me * c, (me + 1) * c) of cb, announced by token t, to the collector
 void exchange(uint32_t cb, uint32_t t, uint32_t c, uint32_t mark) {
     cb_wait_front(t, 1);
     cb_pop_front(t, 1);
     d::mark(sync, mark);
-    const uint32_t base = get_write_ptr(cb);  // the CB holds exactly one set of tiles: always its base
+    const uint32_t base = base_of(cb);
     noc_async_write(base + me * c * d::TB16, get_noc_addr(col_x, col_y, A_COL + me * c * d::TB16),
                     c * d::TB16);
     ++n_act;
@@ -35,14 +38,13 @@ void send_sums() {
     cb_wait_front(d::S, 1);
     invalidate_l1_cache();
     const uint32_t src = get_read_ptr(d::S);
-    const uint32_t col = me < 16 ? me * 4 : ROWS * 64 + (me - 16) * 4;  // face 0 or 1
-    const uint32_t dst = sum_addr + (n_sum & 1) * d::TB32 + col;
+    const uint32_t dst = sum_addr + (n_sum & 1) * d::TB32 + me % 16 * 4;
     for (uint32_t r = 0; r < NV; ++r) {
-        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + 64 * r);
+        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + d::in_tile(r, 0, 4));
         uint32_t v = p[0];
         v = v == d::EMPTY ? 0x7FC00000 : v;
         p[4 + (me & 3)] = v;  // a free place of the row with the target's offset in 16 B
-        noc_async_write(src + 64 * r + 16 + 4 * (me & 3), get_noc_addr(root_x, root_y, dst + 64 * r), 4);
+        noc_async_write(src + d::in_tile(r, 0, 4) + 16 + 4 * (me & 3), get_noc_addr(root_x, root_y, dst + d::in_tile(r, me / 16, 4)), 4);
     }
     noc_async_writes_flushed();
     cb_pop_front(d::S, 1);
@@ -70,7 +72,7 @@ void all_reduce(uint32_t mark) {
                     get_noc_addr(hub_noc_x, hub_noc_y, sync + 16 * (d::F_PROD + hub_slot)), 4);
     for (uint32_t c = 0; c < 4; ++c) {
         if (c != CHIP) {
-            d::wait_ge(d::word(sync, d::F_LAND + c), n_ar);
+            d::wait_ge(d::word(sync, d::F_LAND + c), n_ar * PACKETS);
         }
     }
     d::mark(sync, mark + 1);
@@ -78,16 +80,17 @@ void all_reduce(uint32_t mark) {
     cb_push_back(d::T_LAND, 1);
 }
 void read_w(uint32_t norm) {
-    const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), w_addr, d::TB32);
+    constexpr uint32_t len = d::FR * 128;  // only row 0 counts: 32 rows take the tiles of 16
+    const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), w_addr, len);
     cb_reserve_back(d::W, d::HC);
     uint32_t p = get_write_ptr(d::W);
     for (uint32_t i = 0; i < d::HC; ++i, p += d::TB32) {
-        noc_async_read(t.get_noc_addr((norm * d::STREAMS + me) * d::HC + i), p, d::TB32);
+        noc_async_read(t.get_noc_addr((norm * d::STREAMS + me) * d::HC + i), p, len);
     }
     noc_async_read_barrier();
     cb_push_back(d::W, d::HC);
 }
-// row u of my three q | g | k | v columns to prep core u: 32 numbers = 2 faces x 64 B per column
+// row u of my three q | g | k | v columns to prep core u % 16: 32 numbers = 2 faces x 64 B per column
 void send_qkvg() {
     if (me < 24) {
         cb_wait_front(d::QKV, 3);
@@ -101,11 +104,13 @@ void send_qkvg() {
                 const uint32_t tile = (c < 32 || (c >= 64 && c < 68) ? 0 : c < 64 ? 4 : 8) + c % 4;
                 const uint32_t row = c < 64 ? c / 4 % 8 : c < 68 ? 8 : 0;
                 for (uint32_t h = 0; h < 2; ++h) {
-                    noc_async_write(src + i * d::TB32 + h * ROWS * 64 + u * 64,
-                                    get_noc_addr(x, y, A_P_IN + tile * d::T32 + h * 1024 + row * 64), 64);
+                    noc_async_write(src + i * d::TB32 + d::in_tile(u, h, 4),
+                                    get_noc_addr(x, y, A_P_IN + ((d::TWO ? u / 16 * 12 : 0) + tile) * d::T32 + h * 1024 + row * 64), 64);
                 }
             }
-            noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, reinterpret_cast<uint32_t>(f)), 4);
+            if (!d::TWO || u >= 16) {  // the core's last row
+                noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, reinterpret_cast<uint32_t>(f)), 4);
+            }
         }
         noc_async_writes_flushed();
         cb_pop_front(d::QKV, 3);
@@ -118,7 +123,7 @@ void embed(uint32_t rows_addr, uint32_t scale_addr) {
     const auto ts = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), scale_addr, 64);
     cb_reserve_back(d::EMB, d::HC);
     cb_reserve_back(d::SCL, 1);
-    const uint32_t tmp = get_write_ptr(d::EROW), out = get_write_ptr(d::EMB), scl = get_write_ptr(d::SCL);
+    const uint32_t tmp = get_write_ptr(d::EROW) + d::EROW_AT, out = get_write_ptr(d::EMB), scl = get_write_ptr(d::SCL);
     for (uint32_t u = 0; u < NV; ++u) {
         const uint32_t t = d::token_of(u);
         noc_async_read(te.get_noc_addr(t) + me * 512, tmp + 576 * u, 512);
@@ -128,9 +133,9 @@ void embed(uint32_t rows_addr, uint32_t scale_addr) {
     invalidate_l1_cache();
     for (uint32_t u = 0; u < NV; ++u) {
         for (uint32_t i = 0; i < 2 * d::HC; ++i) {  // 16 values: a row of one face
-            noc_async_read(get_noc_addr(tmp + 576 * u + 32 * i), out + i / 2 * d::TB16 + i % 2 * ROWS * 32 + 32 * u, 32);
+            noc_async_read(get_noc_addr(tmp + 576 * u + 32 * i), out + i / 2 * d::TB16 + d::in_tile(u, i % 2, 2), 32);
         }
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scl)[16 * u] =
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scl + d::in_tile(u, 0, 4)) =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp + 576 * u + 512)[d::token_of(u) & 15];
     }
     noc_async_read_barrier();
@@ -162,6 +167,7 @@ void kernel_main() {
     w_addr = get_arg_val<uint32_t>(a++);
     prep_xy = a;
     a += 2 * NV;
+    const uint32_t taps = TAPS == 2 ? get_arg_val<uint32_t>(a++) : 0;
     const uint32_t rows_addr = get_arg_val<uint32_t>(a++), scale_addr = get_arg_val<uint32_t>(a++);
     *d::word(sync, d::F_BASE) = A_LAND;
     d::check(d::INV, A_INV);
@@ -183,6 +189,11 @@ void kernel_main() {
         d::mark_layer(l);
         if constexpr (HALVES & 1) {
             exchange(d::ACT_H, d::T_H, d::HC, 11);
+            if (const int32_t tap = l ? d::tap_of(l - 1) : -1; TAPS == 2 && tap >= 0) {  // the slice is the residual after layer l - 1
+                const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), taps, d::HC * d::TB16);
+                noc_async_write(A_ACT_H + me * d::HC * d::TB16, t.get_noc_addr(tap * d::STREAMS + me), d::HC * d::TB16);
+                noc_async_writes_flushed();  // its place is used again
+            }
             send_sums();
             collect(d::ACT_H, d::HC, 12);
             read_w(half++);

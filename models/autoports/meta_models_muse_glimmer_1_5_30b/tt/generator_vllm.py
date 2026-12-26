@@ -155,7 +155,7 @@ class MuseGlimmerForCausalLM:
         spec_serves_logit_bias_min_p=True,  # such a request takes no drafts and is sampled on the host
         supports_async_spec_decode=True,
     )
-    SPEC_K = ((1, 15), (2, 7), (4, 3))  # drafts by users: 16 rows in all; more users decode plainly
+    SPEC_K = ((1, 15), (2, 7), (8, 3), (16, 1))  # drafts by users: 16 rows in all, from 5 users on 32
 
     # vLLM inspects this protocol before the TT loader takes over; nothing calls it.
     def embed_input_ids(self, input_ids):

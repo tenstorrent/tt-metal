@@ -309,6 +309,9 @@ void head() {
         c::put(d::F32, d::YT, 8);
         tile_regs_release();
         c::fence();
+        if (k >= 2) {
+            c::take(d::T_EV);  // the maxima of block k - 2, in the same buffer, have been sent
+        }
         for (uint32_t b = 0; b < 2; ++b) {
             tile_regs_acquire();
             inverse(4);
