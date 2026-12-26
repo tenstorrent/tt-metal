@@ -228,6 +228,22 @@ purpose ends in an exception after 31.9 s. Memory per chip 684 MB with traces.
 Not shown by this: the same soak was not run on the old counter, so its rate of hangs is unknown; 76 s is short against hours of serving; the 16
 users sat at position 50, long contexts in all slots are the next soak.
 
+## Prefill at 128, 512 and 2048 tokens, qualified (2026-12-26 09:05Z, jobs p_q_* on 8c3ef958bc6)
+
+| Check | Result |
+|---|---|
+| Decode from one restored state, 21 times 52 steps, prompts of 2049 and 2460 tokens | logits and all state equal (before 88d229b476c: 8 of 8 different at 2049) |
+| Six-layer chains at 128 / 512 / 2048 | 13.1 / 19.9 / 51.7 ms; residual error 4.06e-2 / 4.08e-2 / 3.85e-2; repeats bit-equal; no wrong expert sum |
+| Choice of experts and their weights, 36 cases (layers 2, 5, 11, four texts, three sizes) | 0 wrong; at 128 two of the texts are the same |
+| A sum falsified on purpose | exception after 30.2 s |
+| Soak: 600 chunks (195 / 205 / 200 of the sizes) in 348 s, 1- and 16-user steps between | no stop; 32 checks of logits, the slot's state, the 16 users' tokens and all other state equal |
+| KL of prefilled against forced decode, six prompts | 0.0006 to 0.0041; against fp32 at most 0.0023 above forced decode |
+
+Memory per chip 816 MB with traces. Splitting: the chunks of a prompt are chosen by measured time (87 / 138 / 350 ms), so 641 tokens are 512 + 128
+and not one chunk of 2048 (346 ms against 224); 1025 to 2048 tokens are one chunk (350 ms against 414 to 552 before).
+Known gap: in the soak each prompt met the same kind of garbage every time; 2049 and 2460 are covered with both kinds by the first check, 129 and 2048
+not yet (corrected test queued).
+
 ## Second 16-user sparse version, 42 layers to 4096 positions (6cf56eb5ccf, log 1226_062535_step16)
 
 PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
