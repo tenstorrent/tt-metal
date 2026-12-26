@@ -62,11 +62,22 @@ def main(eng):  # reads of the L1 buffer are 0.5 GB: few of them
         u.step()  # compiles
         print("RES submitted")
         bad = d.stuck_report()
-        print("RES first step done")
-        u.capture()
-        print("RES traced")
-        for i in range(1, STEPS):
+        print("RES first step done", flush=True)
+        for i in range(1, STEPS):  # two untraced steps, the trace, then growing runs: a stuck step is reported, not repeated
+            if i == 3:
+                u.capture()
+                print("RES traced", flush=True)
             u.step()
+            if not bad and i in (1, 2, 3, 6, STEPS - 1):
+                bad = d.stuck_report()
+                if bad:
+                    r, mem = d.r, d.read()[0]
+                    w = lambda c, off, n: mem[d.ix[c], off // 4 :][:n].tolist()
+                    print(f"RES stuck in step {i + 1}: header {w(r.root, M.HDR, 10)}, token {w(r.root, M.TOK, 1)}, line {[hex(v) for v in w(r.root, M.LINE, 2)]}, feed flags root {w(r.root, M.EVR, 2)} W {w(r.W[0], M.EVR + 28672, 2)}, items {w(r.root, M.STATE, 8)}")
+                    if u.loop:
+                        print("RES host loop: served", u.loop.served, "failed", u.loop.failed)
+                    u.close()
+                    sys.exit(1)
         steps = d.last(M.HIST, 1024)[1 : STEPS + 1].tolist()
         lg = d.read_logits()
         hdr = d.last(M.HDR, 16 + 256)
