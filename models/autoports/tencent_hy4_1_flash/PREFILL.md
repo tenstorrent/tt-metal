@@ -264,6 +264,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
 | P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 for 128 tokens (02:36-03:34); then 3.5 (03:34-07:06, much of it waiting for the boards) for the stop, the clearing bug, 512 tokens and the soak | about 48 ms estimated at 128, target 200 | 87.1 ms at 128 tokens, 138.9 at 512, correct (ee330d86fab) |
 | P6c defect past 2048, qualification of 128/512/2048, order of work by gap, long prompts on paper, multicast audit | - (not planned) | 2.5 so far (07:06-09:35, about 1 of it waiting for the boards) | - | three sizes qualified (8c3ef958bc6); the defect was decode's; one stage of prefill rewritten for the multicast rule, not run yet |
+| P6d the multicast rule in every stage, merge and qualification of X (6ccbcdf5d03), then pf-next (bf8 outputs, no list exchange up to 2048, shorter choice), reviews of the sparse attention's next steps | - (not planned) | 2.2 so far (09:35-11:50, 0.7 of it with the boards at the server or at other jobs) | X: 13.06 / 19.91 / 51.73 ms for six layers before, no expectation for the sum written down; pf-next: in its section | X: 9.41 / 14.42 / 37.85 ms, same bits, qualified; pf-next: not run yet |
 
 ## Measured (layer 2, mixed4k, all 4 chips; slowest core and chip; no fabric traffic beside it)
 
@@ -745,7 +746,11 @@ choice only and printed PASS at 512 on the old build. It now compares the weight
   still loading, the count is lost (a stop); if it is still in decode, it falls into decode's L1. By reading, never seen; the host
   now waits for all chips behind the load (73fad0f51f3).
 - The host's engram thread answers a decode step's token with rows in L1 after the step has ended, where the chunk behind it may
-  already work. By reading, not seen; the barrier belongs into tt/decode/arena.py.
+  already work. By reading, not seen; the barrier belongs into tt/decode/arena.py. Since then provoked and fixed: section on tests/test_p_switch.py.
+- Flags that old data can equal (audit of pf-next e0b6c027fbe by reading, 26.12.; list: tt/kernels/flags.md, branch flag-tags): no hole
+  found in prefill. It rests on two assumptions to keep. (1) `Frame.image` cuts trailing zeros, so its `least` has to cover the counters
+  behind the last word that is not zero. (2) The L1 check (tests/p_l1.py) knows regions, not single words: a flag that shares its place
+  with data of the same stage is not seen by it.
 
 ### The experts stage stopped now and then: a wrong answer from an atomic
 
