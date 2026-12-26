@@ -681,11 +681,13 @@ class Mlp:
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
     def _glue2(self, key, score, rows):
-        f, X, at = self.f, self.X, crs(self.workers[:NI])
-        p = self._rows("G_PUSH", rows, self.u)
-        ks = [*p.kernels,
-              kernel("p_g_topk.cpp", at, dm(1, 0), {c: [i] for i, c in enumerate(self.workers[:NI])}, [f.B() + X, key - X, score - X], self.xdefs.items()),
-              kernel("p_g_zero.cpp", crs(self.readers), dm(1, 0), {}, [f.B() + X + self.xdefs["PINB"] + 32 * 3072, 128])]  # fmt: skip
+        """untilized expert inputs to their tokens' home cores; the 16 experts of every token to the index cores"""
+        f, X, on = self.f, self.X, GRID[: self.f.R]
+        top = f.fit("top 16", -(-f.T // NHOME) * 4096, 4, 4) - X
+        p, d = self._rows("G_PUSH", rows, self.u), [*self.xdefs.items(), ("G_TOP", top)]
+        ks = [p.kernels[0], kernel("p_g_top.cpp", FULL, dm(1, 0), {c: [i, c in self.readers] for i, c in enumerate(GRID)}, [f.B() + X, self.xdefs["PINB"] + 32 * 3072, key - X, score - X], d)]
+        for rows, cores in ((True, on), (False, GRID[self.f.R :])):
+            ks.append(kernel("p_g_top_c.cpp", crs(cores), compute("HiFi4"), {c: [GRID.index(c)] for c in cores}, [f.B() + X], d + [("G_ROWS", 1)] * rows))
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=list(p.cbs))
 
     def experts(self, weights, base):
