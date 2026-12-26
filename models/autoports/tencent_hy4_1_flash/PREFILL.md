@@ -689,6 +689,32 @@ hours of running, 16 users with long contexts.
 
 DRAM per chip: 672 MB, and 11.9 MB of traces. The wait for all chips behind the L1 load costs 8.4 us per switch (medians of 200).
 
+### Changes of program with late engram rows or a late chip (tests/test_p_switch.py, p_fswi4, 06b40684040, 26.12. 11:32)
+
+One user, 16 users and prefill share L1. The switching code tested is that of build 6ccbcdf5d03 (arena.py, backend.py, prefill.py and
+both decode programs unchanged). Three layers (0, 1, 2), chunks of 512 and 2048 tokens. "All" is what the build does: both waits, for the
+chips and for the host's last engram rows, in front of the copy, the chips again behind it.
+
+| Check, order "all" | Result |
+|---|---|
+| L1 image against DRAM behind a change: one -> 16, one -> prefill, 16 -> one, 16 -> prefill | 0 words differ, no flag left, all four |
+| Chunk behind a decode step, rows held back 0.5, 1, 2, 4 ms: state and tokens against a quiet run | 16 of 16 equal |
+| One user <-> 16 users, rows held back 0.5 and 2 ms | 4 of 4 equal |
+| Chip 2 held back by 5 ms, all six cases, one run each | equal |
+
+Cost of a change when nothing is under way, medians of 50, us (largest in brackets):
+
+| Change | "chips": without the wait for the rows | "all" |
+|---|---|---|
+| one user -> prefill | 78 (923) | 118 (1025) |
+| prefill -> one user | 374 (689) | 410 (641) |
+| one user -> 16 users | 505 (974) | 509 (771) |
+| 16 users -> one user | 394 (546) | 404 (2011) |
+
+The old order "chips", provoked last on purpose: 2048 tokens behind a one-user step were wrong in 2 of 4 runs, exactly the two in which
+the rows were still open behind the load. In the next runs, 2048 tokens behind a 16-user step, the boards stopped (exit code 130, reset by
+djob). The wrong chunks are the defect fixed in ee330d86fab; what stopped the boards is not shown.
+
 ### Glue 2 cleared the experts' inboxes while its scores still lay there (fixed in 7d3d05222f9)
 
 `p_g_zero.cpp` cleared the trailers of the experts' inboxes in the same program in which `p_g_topk.cpp` still read keys and scores
