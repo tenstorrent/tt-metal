@@ -104,8 +104,9 @@ A model provider makes the model in two steps, so a bad request fails before a d
   and checks it against the mesh (`MeshPlan`: its tensor-parallel size, say), and returns a `ModelProvider`: its
   `tokenizer`, the `base_model` name checkpoints record, whether it `exports_hf`.
 - `provider.build()` runs on the open device and returns a `BuiltModel`: the model that trains (a `LoraModel` with
-  LoRA), the base model, and its `hf_spec` (which the `peft` and `hf` formats need; without one a run saves `tt`
-  checkpoints).
+  LoRA), the base model, its `hf_spec` (which the `peft` and `hf` formats need; without one a run saves `tt`
+  checkpoints), optional `hf_source_dir`, and optional `loaded` (`ttml.formats.hf.LoadResult` so `ttml.jobs.verify`
+  can verify every parameter was loaded).
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over
@@ -314,21 +315,54 @@ All of them run `memory_efficient` (gradient checkpointing).
 
 ## Bringing up a model
 
-A HuggingFace model of a type ttml doesn't build yet:
+A bring-up makes a model ttml.jobs trains, and a training server offers, from a package of its own. It delivers,
+registered from its plug-in (see [Plug-ins](#plug-ins)):
 
-1. Write the ttml model and define `@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec` using
-   declarative `ttml.formats.WeightRule` and `TensorTransform` descriptors. `Llama.hf_spec` and `Qwen3.hf_spec` are
-   examples.
-2. Check the checkpoint on the host with `ttml.formats.hf.check(directory, MyModel.hf_spec(cfg))` (or
-   `ttml.models.check_hf` for built-in architectures): every tensor is there, with the shape the config implies.
-3. Load it with `ttml.formats.hf.load(model, directory)` (or `ttml.models.from_hf` for built-in architectures) and
-   compare its logits with `transformers`'.
-4. Register a model provider via `ttml.jobs.register_model_provider("<name>", ...)` from a plug-in, then fine-tune it:
-   `python -m ttml.jobs recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT adapters and HF models
-   from the same spec), resume and the training server come with it.
-5. Register the trainable model (`ttml.jobs.register_trainable_model`) and a preset (`ttml.jobs.register_preset`) for
-   each kind of hardware and method it trains on, from the plug-in, with the limits it was run at: a training server
-   deployed on that hardware offers it.
+1. **The model** on ttml modules: per-projection LoRA on fused layers (so adapters map to HF names), tensor-parallel
+   layers if it splits, blocks `fully_shard` can wrap, and `runner_type` support.
+2. **Its HF translation**: define `@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec` on the model
+   class using declarative `ttml.formats.WeightRule` and `TensorTransform` descriptors.
+   That single spec drives the load, the HF and PEFT exports, and the dcp layout checks: it is what makes a trained
+   model servable. `Llama.hf_spec` and `Qwen3.hf_spec` are examples.
+3. **Trainable model and presets**: register the trainable model (`ttml.jobs.register_trainable_model`) with the
+   `hf_config` that covers local copies of the model, and register a preset (`ttml.jobs.register_preset`) for each kind
+   of hardware and method it trains on with the limits they were run at
+   ([Trainable models and presets](#trainable-models-and-presets)).
+4. **Components of its own**, if any: a model provider, datasets, a loss, an optimizer.
+
+`ttml.jobs.verify` verifies a package on a checkpoint of its model:
+
+```bash
+python -m ttml.jobs.verify <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device --check-reuse
+```
+
+Pass `--model-provider <name>` (or `--preset <name>`, which supplies the preset's `device` and
+`components` settings for multi-chip or external-provider models). With no device: the plug-ins load; the model
+provider takes the checkpoint; the spec reads every tensor of the checkpoint (one nothing reads would be dropped from
+every export); the tensor-parallel split of each preset that uses one; each preset covering the model applies to a job,
+and its `hf_config` is the checkpoint's (without `--model-name`, the presets are the ones whose `hf_config` the
+checkpoint has). With `--device`, on one chip (or the mesh of `--preset`):
+
+- the model builds with every parameter loaded;
+- its logits match `transformers'` (when `transformers` has the architecture);
+- its HF export gives back the checkpoint bit for bit (a checkpoint shipped in float32 or float16 comes back rounded to
+  the bfloat16 the model holds);
+- a PEFT adapter exported from it loads back into it (skipped on FSDP presets);
+- with that adapter, its logits match `peft`'s on the `transformers` model (when `peft` is installed): an adapter PEFT
+  reads as another projection, or at another scale, round-trips but fails here.
+
+With `--check-reuse`, two back-to-back `TrainingJob` runs execute on one instance (one aborted mid-step, one finishing
+a step) with `ttml.core.distributed.release_metal_env()` between them, verifying the provider leaks no device state in
+a long-lived training server worker.
+
+`--logits-tolerance` (0.03) bounds both logits checks. The `transformers` model is held in float32 in host memory: 4
+bytes a parameter. A bring-up's own CI then runs each of its presets at its limits on its hardware, as
+`tests/e2e/test_training_presets.py` does for the built-in ones.
+
+How its trained models get served: a full fine-tune's `tt` checkpoints export to HuggingFace directories on the host
+(`python -m ttml.jobs.export`, see [Checkpoints](#checkpoints)); a LoRA run's `peft` adapters merge into the base
+model. A training server prepares either for inference from one endpoint. Inference itself needs the architecture on
+the inference side: an inference bring-up.
 
 ## The run
 
