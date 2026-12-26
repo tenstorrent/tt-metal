@@ -26,6 +26,7 @@ constexpr uint32_t S_KROT = 144, S_KQ = 160, S_KTOK = 176, S_KWIN = 192;        
 // sparse layers, one job per user: S_QF hub: users' query factors here (cleared by the hub); S_DO W: chips' sums, 4 a job; S_GO W and
 // window K cores: jobs that all 24 K cores have finished; S_KJ K core 0: the cores' reports of that, two a core
 constexpr uint32_t S_QF = 240, S_DO = 240, S_GO = 256, S_KJ = 272;
+constexpr uint32_t S_NONE = 0x240;  // every core: takes a multicast's flag that nobody waits for (never S_SRC itself: the hub's own copy of it comes late)
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }

@@ -1,0 +1,138 @@
+"""The whole 16-user decode step beside the one-user step whose state it shares. Rows read golden texts token by token from position 0
+(forced), in slots of their own; copies of a text start some steps later in other rows, one row is never in use, and rows end at
+different times.
+
+  python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
+  python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
+                                               step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
+import sys, time
+import numpy as np, ttnn
+from models.autoports.tencent_hy4_1_flash.ref import metrics
+from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
+from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
+from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
+from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
+from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
+
+TEXTS = ("reason", "code", "agentic", "mixed4k")
+UNUSED = 5
+ok = True
+
+
+def check(name, good, note=""):
+    global ok
+    ok &= bool(good)
+    print(f"RES {name}: {'ok' if good else 'WRONG'} {note}", flush=True)
+
+
+def stuck(d, what):
+    """prints the waits of the 16-user program that gave up"""
+    seen = {}
+    for ch, role, who, name, want, had in d.stuck(d.read()):
+        seen.setdefault((role.rstrip("0123456789"), who, name, want, had), []).append(f"{ch}:{role}")
+    for k, cs in sorted(seen.items(), key=str)[:40]:
+        print(f"RES   {k}: {len(cs)} cores {cs[:5]}")
+    check(f"{what}: no wait gave up", not seen)
+    return bool(seen)
+
+
+def main(layers, n, ram):
+    whole = layers == list(range(42))
+    ck, g = Checkpoint(), [Golden(t) for t in TEXTS]
+    tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    text, start = np.arange(16) % 4, np.arange(16) // 4 * 3  # rows 4-15: copies, 3, 6, 9 steps later
+    size = np.array([0 if u == UNUSED else min(n, len(g[text[u]].tokens)) - 4 * (u % 3) for u in range(16)])
+    slot = np.random.default_rng(1).permutation(16)
+    hist = [np.r_[120002, 120002, g[t].tokens] for t in text]
+    at = [scored(g[t], n) for t in range(4)]
+    need = np.where(size > 0, (size + 511) // 256 + 1, 0)  # blocks of 256 tokens, with room for the free run
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        t0 = time.time()
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=int(need.sum()) + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        free = np.random.default_rng(2).permutation(np.arange(1, need.sum() + 1))
+        for u in range(16):
+            if need[u]:
+                one.d.write_table(int(slot[u]), 0, free[: need[u]])
+                free = free[need[u] :]
+        print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
+
+        def force(k):
+            p = np.where((k >= start) & (k - start < size), k - start, -1)
+            six.force([hist[u][p[u] : p[u] + 3] if p[u] >= 0 else [PAD_ID] * 3 for u in range(16)], p.tolist(), slot.tolist(), [GREEDY] * 16)
+            return p
+
+        keep, got, t0 = [set(a[0].tolist()) for a in at], [{} for _ in range(16)], time.time()
+        for k in range(int((start + size).max())):
+            p = force(k)
+            f = six.step()
+            if k < 2 and stuck(six.d, f"step {k}"):
+                return one, six
+            if any(p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63) for u in range(16)):
+                x = six.read_logits()
+                for u in range(16):
+                    if p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63):
+                        got[u][int(p[u])] = x[u] if u < 4 or p[u] not in got[u % 4] else bool((x[u].view(np.uint32) == got[u % 4][int(p[u])].view(np.uint32)).all())
+            if k == 1:
+                six.capture()
+            if k % 256 == 255:
+                print(f"RES step {k + 1}, {time.time() - t0:.1f} s", flush=True)
+        ttnn.synchronize_device(m)
+        print(f"RES forced {k + 1} steps in {time.time() - t0:.1f} s")
+        if stuck(six.d, "forced steps"):
+            return one, six
+        same = [v for u in range(4, 16) for v in got[u].values()]
+        check("copies in other rows and slots, later steps: logits bit for bit", len(same) and all(v is True for v in same), f"{sum(v is True for v in same)} of {len(same)} rows")
+        fin = [np.isfinite(v).all() and np.abs(v).max() > 0 for u in range(4) for v in got[u].values()]
+        check("logits finite and not all zero", all(fin))
+        if whole:
+            for t in range(4):
+                pos, rows = at[t]
+                q = pos < size[t]
+                if q.any():
+                    kl, top1 = metrics.compare(np.asarray(g[t].logits()[rows[q]]), np.stack([got[t][int(v)] for v in pos[q]]))
+                    for name, s in metrics.buckets(kl, top1, pos[q], [0, 512, 1024, 2048, 4096]):
+                        print("RES", TEXTS[t], name, s, flush=True)
+        # free run of all rows but the unused one, each from its own end
+        last = [(hist[u][size[u] - 1 : size[u] + 2] if size[u] else [PAD_ID] * 3) for u in range(16)]
+        pos = [int(s) - 1 for s in size]
+        six.force(last, pos, slot.tolist(), [GREEDY] * 16)
+        steps = 100
+        f0 = six.step()
+        t0 = time.perf_counter()
+        for _ in range(steps):
+            f = six.step()
+        ttnn.synchronize_device(m)
+        print(f"RES free run: {(time.perf_counter() - t0) / steps * 1e3:.3f} ms per step")
+        run = np.stack([six.tokens(f0 + i) for i in range(steps + 1 - 12, steps + 1)]).T
+        print("RES its last tokens, rows 0-3", run[:4].tolist())
+        check("the unused row has no token, all others have", (run[UNUSED] == 0x1FFFF).all() and (np.delete(run, UNUSED, 0) < 120832).all())
+        if stuck(six.d, "free run"):
+            return one, six
+        # the one-user program goes on with a row's state, then the 16 again
+        first = {}
+        for u in (0, 2):
+            one.force(last[u], pos[u], int(slot[u]))
+            t = one.token(one.step())
+            first[u] = t
+        if one.d.stuck_report():
+            check("one user after 16", False)
+            return one, six
+        six.force(last, pos, slot.tolist(), [GREEDY] * 16)
+        t = six.tokens(six.step())
+        check("next token from both programs after changes of bucket", all(first[u] == t[u] for u in first), f"{first} {t[[0, 2]].tolist()}")
+        stuck(six.d, "after the changes")
+        return one, six
+
+
+if __name__ == "__main__":
+    a, b = (int(v) for v in sys.argv[1].split("-"))
+    main(list(range(a, b + 1)), int(sys.argv[2]), "ram" in sys.argv)
+    print("RES", "PASS" if ok else "FAIL")
+    sys.exit(not ok)

@@ -148,7 +148,7 @@ void kernel_main() {
             if (kind == DSA) {  // the W cores norm the query themselves: scores of the index need it before they are compared
                 wait_for(B + S_QF, U);
                 *L(B + S_QF) = 0;
-                bcast(QF, 1024, S_SRC, 0);  // arrives before the query, whose count tells of both; its own flag goes to a word nobody reads
+                bcast(QF, 1024, S_NONE, 0);  // arrives before the query, whose count tells of both
             }
             bcast(Q, 32 * H16, S_Q, att);
             stamp(B, DM0, it, 0);

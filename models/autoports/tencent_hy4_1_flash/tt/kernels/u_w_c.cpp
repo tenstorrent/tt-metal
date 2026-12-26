@@ -379,6 +379,7 @@ void kernel_main() {
                 ready();
                 wait_sem(S_Q, att + 1);
                 STAMP_U(2);
+                pack_reconfig_data_format<true>(CIN);
                 for (uint32_t j = 0; j < 32; j += 3) {  // the query times 1 / rms
                     const uint32_t m = 32 - j < 3 ? 32 - j : 3;
                     tile_regs_acquire();

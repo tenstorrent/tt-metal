@@ -111,3 +111,21 @@ Reading popular experts before the ids are known: popularity taken from three te
 popular are needed, for any N from 32 to 128 (layers 1, 2, 5, 11; the union of the step before: 0.45-0.57). It could fill what
 is left of the gap at half efficiency, needs ring space, and keeps batch invariance if the order of an expert's sum is a fixed
 permutation. Not built: shorter latencies gain twice as much per us.
+
+## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
+A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
+part of it. So a user lies on 1-3 cores, only they get its query (unicast) and send a histogram, and no multicast is needed. User core u
+sums and cuts for user u; one packet per user and chip for the histogram (504 buckets of 1/32, counts in 16 bits: 1 KB), one for the candidates
+of the cut's bucket. Messages end with a word made of the item's number, so there are no counters to keep. More than 2304 batches on a chip (2.36M
+tokens over all users): passes, in row order.
+
+Floor per chip in us, 16 users of the same length (paper):
+
+| Tokens per user | 4K | 32K | 128K |
+|---|---|---|---|
+| keys from DRAM (136 B per group, 512 GB/s) | 1.1 | 8.7 | 34.8 |
+| scores: 16 half-tile products at HiFi4 (256 cycles) + relu, weights, buckets on the SFPU (~200 cycles) per batch; 3 / 22 / 86 batches on the fullest core | 1.0 | 7.4 | 29 |
+| query to the cores 0.4, histograms to the user core and summed 0.5, exchange 1.8, sum and cut 0.5, cut to the cores 0.2, lists back 1.0 | 4.4 | 4.4 | 4.4 |
+| = list of the certain groups (latents can be read from here on) | 5.5 | 13.1 | 39 |
+| candidates: exchange 1.8, choice 0.8 | 2.6 | 2.6 | 2.6 |
+| = final list | 8.1 | 15.7 | 42 |
