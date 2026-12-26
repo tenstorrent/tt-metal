@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
-from relay import relay
+from relay import read_replay, relay
 
 
 def msg(role, content, **rest):
@@ -39,30 +39,34 @@ class Fixture(BaseHTTPRequestHandler):
             if agent
             else msg("assistant", "answer", reasoning="user history")
         )
-        self.send_json(
-            dict(
-                id="reply",
-                choices=[dict(message=result, finish_reason="tool_calls" if agent else "stop")],
-                usage=dict(prompt_tokens=1, completion_tokens=1),
-            )
+        response = dict(
+            id="reply",
+            choices=[dict(message=result, finish_reason="tool_calls" if agent else "stop")],
+            usage=dict(prompt_tokens=2, completion_tokens=1),
         )
+        if payload.get("return_token_ids"):
+            response["prompt_token_ids"] = [2, len(payload["messages"])]
+            response["choices"][0]["token_ids"] = [11]
+        self.send_json(response)
 
 
-def main():
+def check(capture):
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.received = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with relay(server.server_port, "fixture", Path(home), tau_history=True) as url, httpx.Client(
-                trust_env=False
-            ) as client:
+            with relay(
+                server.server_port, "fixture", Path(home), tau_history=True, capture_ids=capture
+            ) as url, httpx.Client(trust_env=False) as client:
 
                 def send(i, history, temp=1.0):
-                    msg = dict(messages=history, temperature=temp, model="fixture")
-                    client.post(f"{url}/{i}/v1/chat/completions", json=msg).raise_for_status()
+                    msg = dict(messages=history, temperature=temp, model="fixture", seed=941997)
+                    response = client.post(f"{url}/{i}/v1/chat/completions", json=msg).raise_for_status().json()
+                    assert "prompt_token_ids" not in response and "token_ids" not in response["choices"][0]
                     payload = server.received[-1]
                     assert "chat_template_kwargs" not in payload
+                    assert payload["seed"] == msg["seed"] and payload.get("return_token_ids", False) == capture
                     return [m.get("reasoning") for m in payload["messages"] if m.get("reasoning")]
 
                 a = [msg("system", "<instructions>"), msg("assistant", "welcome"), msg("user", "question")]
@@ -89,6 +93,11 @@ def main():
                 assert not send(1, u)
                 assert not send(1, [u[0], msg("user", "changed")] + u2[2:])
                 assert not send(1, u2)
+            if capture:
+                samples = list(read_replay(Path(home) / "replies.jsonl"))
+                assert len(samples) == len(server.received)
+                for (row, prompt, output), sent in zip(samples, server.received, strict=True):
+                    assert prompt == [2, len(sent["messages"])] and output == [11] and row["request"] == sent
             print("Exact reasoning retention and persona, task, session, function, argument-history isolation passed")
         finally:
             server.shutdown()
@@ -96,4 +105,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    check(False)
+    check(True)

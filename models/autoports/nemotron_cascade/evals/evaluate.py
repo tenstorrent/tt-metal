@@ -174,7 +174,7 @@ def run(args):
         args.port,
         args.model,
         args.out,
-        capture_ids=args.suite == "swe2",
+        capture_ids=args.suite in ("swe2", "tau"),
         cancel_disconnected=args.suite == "terminal",
         tau_history=args.suite == "tau",
     ) as url:

@@ -17,9 +17,17 @@ def select(folder, checkpoint, indices):
     eos = json.loads((checkpoint / "generation_config.json").read_text())["eos_token_id"]
     history = History()
     seen = {}
+    previous = {}
     with (folder / "tau/replies.jsonl").open() as rows:
         for index, row in enumerate(map(json.loads, rows)):
             task, request = row["task"], row["request"]
+            if "token_ids" in row:
+                n = row["prompt_prefix_length"]
+                prior = previous.get(task, [])
+                assert 0 <= n <= len(prior)
+                previous[task] = prior[:n] + row["prompt_suffix_ids"]
+                assert len(previous[task]) == row["usage"]["prompt_tokens"]
+                assert len(row["token_ids"]) == row["usage"]["completion_tokens"]
             side = persona(request)
             if task == "probe" or not side:
                 continue
@@ -53,6 +61,17 @@ def select(folder, checkpoint, indices):
                 eos=eos,
                 completion_tokens=length,
             )
+            if "token_ids" in row:
+                assert previous[task] == native
+                seen[index]["generated_ids"] = row["token_ids"]
+                seen[index]["exact_ids"] = True
+            elif kind == "empty" and answer.get("reasoning"):
+                # For non-streaming requests only the decoded reasoning is
+                # available. Retain the complete retokenization for a second
+                # diagnostic immediately before the observed terminal stop.
+                ids = tokenizer.encode(answer["reasoning"], add_special_tokens=False)
+                assert len(ids) == length - 1
+                seen[index]["generated_ids"] = ids
             print(task, side, kind, index, target, length, "restored", count)
             if len(seen) == len(indices):
                 break
