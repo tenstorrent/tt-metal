@@ -2,7 +2,7 @@
 
   python tests/test_p_prompt.py text:prompt:more[:edge],... [sizes]   [loud] [stress=N] [noforce] [served]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
-edge: the first chunk ends there (a multiple of 256), so that the next one starts at that edge as behind a cached prefix, where a chunk
+edge: a chunk ends there (a multiple of 256), so that the next one starts at that edge as behind a cached prefix, where a chunk
 of 2048 overwrites rows of the sliding windows that it still needs; without it all chunks start at multiples of the largest size.
 
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with.
@@ -95,7 +95,7 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     def first(text, n, edge):
         ids, at = texts[names.index(text)], 0
         while at < n - 1:
-            k = min(edge if edge and at == 0 else sizes[-1], n - 1 - at)
+            k = min(sizes[-1], (edge if at < edge else n - 1) - at)
             p.chunk(0, ids[at : at + k + 2], at, k)
             at += k
         u.force(ids[n - 1 : n + 2], n - 1)
@@ -234,7 +234,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
     def fill():
         at = 0
         while at < n - 1:
-            k = min(edge if edge and at == 0 else sizes[-1], n - 1 - at)
+            k = min(sizes[-1], (edge if at < edge else n - 1) - at)
             p.chunk(0, ids[at : at + k + 2], at, k)
             at += k
 
@@ -294,7 +294,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
     u.force(ids[n - 1 : n + 2], n - 1)
     tok = u.token(u.step())
     first = (time.perf_counter() - t0) * 1e3
-    print(f"RES SUMMARY {text} prompt {n}{f', first chunk to {edge}' if edge else ''}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
+    print(f"RES SUMMARY {text} prompt {n}{f', a chunk starts at {edge}' if edge else ''}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
     if not forced:
         return bad + ["not finite"] * (not np.isfinite(a).all())  # the distance to the golden is only shown: no forced run to judge it by
     vf, vg, fg = kl.values()
