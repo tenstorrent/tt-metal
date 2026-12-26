@@ -35,6 +35,12 @@ class Prompt:
             self.partials = upload(mesh, torch.zeros(4, length, 2688), True)
         self.bulk = Prompt(model, 1024) if length == 32 and model.bulk else None
         self.wide = Prompt(model, 128) if length == 32 and model.grouped else None
+        self.intermediate = ()
+        if self.bulk and self.wide:
+            policy = os.environ.get("CASCADE_INTERMEDIATE", "0")
+            if policy not in ("0", "256", "512", "both"):
+                raise ValueError("Unknown CASCADE_INTERMEDIATE setting")
+            self.intermediate = tuple(Prompt(model, n) for n in (512, 256) if policy in ("both", str(n)))
 
     def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0):
         m = self.model
@@ -127,6 +133,8 @@ class Prompt:
     def warmup(self):
         if self.bulk is not None:
             self.bulk.warmup()
+        for group in self.intermediate:
+            group.warmup()
         if self.wide is not None:
             self.wide.warmup()
         m = self.model
@@ -172,7 +180,7 @@ class Prompt:
             ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
             index = (n - 1) % 32
             return m.read(32)[index] if readout is None else readout(index)
-        for group in (self.bulk, self.wide):
+        for group in (self.bulk, *self.intermediate, self.wide):
             if group is None or n < group.length or pos % 128:
                 continue
             size = group.length

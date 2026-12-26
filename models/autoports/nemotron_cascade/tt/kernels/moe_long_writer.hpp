@@ -5,17 +5,18 @@
 
 namespace prompt_moe {
 #ifdef PARALLEL_BUCKET
-// Each of sixteen workers receives 64 rows in token order. Exchange
+// Each histogram worker receives 64 rows in token order. Exchange
 // histograms before assigning disjoint per-expert output ranges. This
 // preserves the original order of every (token, gate) record while
-// distributing the 6144 routed writes. The two unit-weight shared
+// distributing the routed writes. The two unit-weight shared
 // slices consume the same dense token list.
 inline void parallel_bucket(uint32_t core, uint32_t addr) {
     auto plan = words(addr);
     const auto decisions = words(get_write_ptr(16));
     const auto scratch = get_write_ptr(2);
     auto histograms = words(scratch);
-    if (core < 16) {
+    constexpr uint32_t workers = blocks / 2;
+    if (core < workers) {
         const auto local = scratch + core * 512;
         clear(local, 512);
         auto bins = words(local);
@@ -25,12 +26,12 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
                 bins[row[j]]++;
             }
         }
-        for (uint32_t i = 1; i < 16; ++i) {
-            noc_async_write(local, peer_addr((core + i) % 16, local), 512);
+        for (uint32_t i = 1; i < workers; ++i) {
+            noc_async_write(local, peer_addr((core + i) % workers, local), 512);
         }
     }
     barrier(core);
-    if (core < 16) {
+    if (core < workers) {
         auto cursor = histograms + 16 * 128;
         uint32_t base = 512, count = 0;
 #ifdef STAGE_TIMES
@@ -42,7 +43,7 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
                 n += histograms[128 * i + e];
             }
             cursor[e] = base + n;
-            for (uint32_t i = core; i < 16; i++) {
+            for (uint32_t i = core; i < workers; i++) {
                 n += histograms[128 * i + e];
             }
             if (core == 0) {
@@ -61,7 +62,7 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
             words(get_write_ptr(36))[22] = touched;
 #endif
             for (uint32_t e = 128; e < 130; e++) {
-                for (uint32_t i = 0; i < 1024; i += 32) {
+                for (uint32_t i = 0; i < blocks * 32; i += 32) {
                     plan[++count] = (e << 24) | (32 << 16) | (base + i);
                 }
             }
@@ -87,7 +88,7 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
     }
     barrier(core);
     if (core == 0) {
-        exchange(0, addr, addr, 7680 * 4);
+        exchange(0, addr, addr, (512 + 7 * blocks * 32) * 4);
         noc_async_write_barrier();
     }
 }
@@ -101,7 +102,7 @@ inline void bucket(uint32_t addr) {
     auto decisions = words(get_write_ptr(16));
     auto ends = words(get_write_ptr(2));
     clear(get_write_ptr(2), 144 * 4);
-    for (uint32_t t = 0; t < 1024; t++) {
+    for (uint32_t t = 0; t < blocks * 32; t++) {
         auto row = decisions + 16 * t;
         for (uint32_t j = 0; j < 8; j++) {
             ends[row[j]]++;
@@ -125,7 +126,7 @@ inline void bucket(uint32_t addr) {
         }
         base += n;
     }
-    for (uint32_t t = 0; t < 1024; t++) {
+    for (uint32_t t = 0; t < blocks * 32; t++) {
         auto row = decisions + 16 * t;
         for (uint32_t j = 0; j < 8; j++) {
             const uint32_t e = row[j], end = ends[e];
@@ -135,7 +136,7 @@ inline void bucket(uint32_t addr) {
     }
     plan[0] = count;
     // Every worker needs exactly the same gather and scatter order.
-    exchange(0, addr, addr, 8704 * 4);
+    exchange(0, addr, addr, (512 + 8 * blocks * 32) * 4);
     noc_async_write_barrier();
 }
 
@@ -220,8 +221,8 @@ inline void long_writer(uint32_t core) {
     }
 #endif
     if (core < 84) {
-        cb_reserve_back(16, 32);
-        clear(get_write_ptr(16), 32 * 4096);
+        cb_reserve_back(16, blocks);
+        clear(get_write_ptr(16), blocks * 4096);
     }
     barrier(core);
     stamp(2);
@@ -374,9 +375,9 @@ inline void long_writer(uint32_t core) {
     }
     stamp(4);
     if (core < 84) {
-        cb_push_back(16, 32);
+        cb_push_back(16, blocks);
         const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
-        for (uint32_t i = 0; i < 32; i++) {
+        for (uint32_t i = 0; i < blocks; i++) {
             cb_wait_front(6, 1);
             noc_async_write_page(i * 84 + core, dst, get_read_ptr(6));
             noc_async_write_barrier();

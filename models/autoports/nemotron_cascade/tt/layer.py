@@ -142,7 +142,7 @@ def run(
         specs[51] = (30, ttnn.bfloat16)
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
-    long_prompt = prompt_groups and x.shape[-2] == 1024
+    long_prompt = prompt_groups and x.shape[-2] > 128
     if retain_down is None:
         retain_down = 2 if long_prompt else 0
     if decode_ring is None:
@@ -160,7 +160,7 @@ def run(
             if split is None:
                 split = 4 if read_noc0 else 0
     if prompt_groups:
-        assert x.shape[-2] in (128, 1024)
+        assert x.shape[-2] in (128, 256, 512, 1024)
         assert mode == "MOE" and batch == 32 and not route_union and collective is None
         bf = {2: 90, 5: 90, 14: 18, 17: 4, 18: 1, 21: 1, 22: 1, 50: 4}
         if buffer_wave:
@@ -168,10 +168,11 @@ def run(
             bf[15] = 90
         fp = {16: 4, 19: 1, 20: 1}
         if long_prompt:
-            bf.update({6: 2, 15: 30, 17: 1, 50: 32})
+            blocks = x.shape[-2] // 32
+            bf.update({6: 2, 15: 30, 17: 1, 50: blocks})
             if local_moves & 2:
                 bf[22] = 6
-            fp[16] = 32
+            fp[16] = blocks
             if retain_down == 2:
                 fp[19] = 2
                 fp[20] = 2
@@ -368,7 +369,7 @@ def run(
         if ablation is not None:
             defines.append(("ABLATE_EXPERT", "1"))
         if long_prompt:
-            defines.append(("LONG_PROMPT", "1"))
+            defines.append(("LONG_PROMPT", str(blocks)))
         if push_wave:
             defines.append(("PUSH_WAVE", "1"))
         if pair_shared:

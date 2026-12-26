@@ -20,22 +20,25 @@ def test(mesh):
         m.allocate_cache(8208, 128)
         m.warmup(1, sample=True)
         m.prompt.warmup()
-        for p in (m.prompt, m.prompt.wide, m.prompt.bulk):
+        for p in (m.prompt, m.prompt.wide, m.prompt.bulk, *m.prompt.intermediate):
             p.trace(False)
             p.trace(True)
         m._trace(1, True, True)
         group = m.prompt.bulk
+        middle = m.prompt.intermediate
         for i in range(5):
             start = time.perf_counter()
             saved = m.prompt.prefill(tokens[:1024], 0, 2, table, save=18, save_at=896)
             print("T1024 saved ms", 1000 * (time.perf_counter() - start), flush=True)
         m.prompt.bulk = None
+        m.prompt.intermediate = ()
         for i in range(3):
             start = time.perf_counter()
             ref = m.prefill(tokens[:1024], 0, 2, table)
             print("eight T128 ms", 1000 * (time.perf_counter() - start), flush=True)
         torch.testing.assert_close(saved, ref, atol=0, rtol=0)
         m.prompt.bulk = group
+        m.prompt.intermediate = middle
         resume = m.prompt.prefill(tokens[896:], 896, 7, table, restore=18)
         cold = m.prefill(tokens, 0, 1, table)
         torch.testing.assert_close(resume, cold, atol=0, rtol=0)

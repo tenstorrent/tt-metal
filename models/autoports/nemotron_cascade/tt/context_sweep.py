@@ -65,11 +65,11 @@ def prepare(m, batches, append_guard, timeline=None):
     instrument(False)
     for b in batches:
         m._trace(b, True)
-    for p in (m.prompt, m.prompt.wide, m.prompt.bulk):
+    for p in (m.prompt, m.prompt.wide, m.prompt.bulk, *m.prompt.intermediate):
         if p:
             p.trace(False)
             p.trace(True)
-            if timeline and p.length > 32:
+            if timeline and p.length in (128, 1024):
                 m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), True)
     return routes
 

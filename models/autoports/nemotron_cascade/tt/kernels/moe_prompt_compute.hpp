@@ -3,7 +3,8 @@
 #pragma once
 inline void prompt_compute(uint32_t core) {
 #ifdef LONG_PROMPT
-    constexpr uint32_t blocks = 32;
+    constexpr uint32_t blocks = LONG_PROMPT;
+    static_assert(blocks == 8 || blocks == 16 || blocks == 32);
 #else
     constexpr uint32_t blocks = 4;
 #endif
