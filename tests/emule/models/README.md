@@ -28,6 +28,7 @@ These are exercised by the tt-emule runner scripts
 export TT_METAL_DIR=$(git rev-parse --show-toplevel)   # this tt-metal checkout
 HF_MODEL=unsloth/Llama-3.2-1B-Instruct MESH_DEVICE=N150 \
 TT_METAL_EMULE_MODE=1 TT_METAL_SLOW_DISPATCH_MODE=1 \
+TT_METAL_MOCK_CLUSTER_DESC_PATH=$TT_METAL_DIR/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/wormhole_N150.yaml \
 PYTHONPATH=$TT_METAL_DIR/ttnn:$TT_METAL_DIR \
   pytest -v $TT_METAL_DIR/tests/emule/models/test_tt_transformers_text_demo.py::test_demo_text \
   -k "performance-ci-token-matching"
@@ -35,6 +36,8 @@ PYTHONPATH=$TT_METAL_DIR/ttnn:$TT_METAL_DIR \
 
 Or via the tt-emule runner (recommended — sets all env + curated entries):
 `TT_METAL_DIR=$TT_METAL_DIR bash tt-emule/scripts/run_e2e_models_wormhole.sh`.
+Emulated mode requires `TT_METAL_MOCK_CLUSTER_DESC_PATH`; the local command above
+points it at the Wormhole N150 cluster descriptor, as `tests/emule/CMakeLists.txt` does.
 
 ## Adding a model
 
