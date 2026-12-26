@@ -15,7 +15,7 @@ Building the example can be done by adding a ``--build-programming-examples`` fl
 .. code-block:: bash
 
     export TT_METAL_HOME=</path/to/tt-metal>
-    ./build_metal.sh
+    ./build_metal.sh --build-programming-examples
     ./build/programming_examples/metal_example_eltwise_sfpu
 
 Program setup
