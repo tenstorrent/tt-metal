@@ -275,7 +275,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal: a request beside 15 others gave the same tokens and probabilities 4 of 4 times in all 14 cases
   (`serve/checks/repeat_busy.py`, 0c4763cf7d0). `pair.py` prints `batch_repeats: false` in 10 of 13 cases and must not be read as that: its second run starts at a cached prefix, in other chunks.
 - One running request with `logprobs` has the whole batch sampled on the host: 16 users then get 150-190 tok/s together instead of 580-660.
-- Drafter: 3 drafts and at most two users in turns; more rows per pass (HY41_SPEC=4) have never run on the boards and are refused at the start. The pass's batch tags wrap after about 230 h of
+- Drafter: 3 drafts and at most two users in turns; 4 drafts have run only in `tests/test_dfly.py` (30 streams with 2 to 4 drafts, all tokens those of single rows), not in the soak or a server, and are refused at the start. The pass's batch tags wrap after about 230 h of
   uninterrupted rounds without a change of programs; the comparisons are written for it, no test has run that long.
 - Blackhole's path-reservation fault for overlapping multicasts: avoided in prefill; in decode two lanes still overlap, argued harmless (tt/kernels/multicasts.md).
 
