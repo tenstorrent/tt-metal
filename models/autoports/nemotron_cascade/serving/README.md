@@ -1397,3 +1397,12 @@ generator, actual 0.376 h device shared with the main run ledger.
   +100. These both force the general radix fallback, taking the four
   times from 387.56/407.25/452.72/775.52 to 595.70/646.89/647.51/
   910.47 µs. Test an exact out-of-band tie shortcut before choosing.
+* 13:55:39–13:57:36 UTC, estimate 0.06 h including hardware, actual
+  0.033 h through CPU, overlapping B2 defaults. If the maximum lies
+  outside both counted bands, count exact ties separately. Each adds
+  one unit of Q40, and those ties can satisfy the required mass without
+  another full scan. For a tied peak this should avoid ~150–250 µs
+  of general fallback at B4+ while preserving the same stable IDs.
+  Differential tests passed 4,096/4,096 including 718 fallbacks,
+  2,950 counted and 428 greedy/singleton, plus all 272 agentic and
+  boundary FP64 comparisons. Eleven SFPI builds passed.

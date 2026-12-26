@@ -16,7 +16,8 @@ inline void counted_threshold(uint32_t core, volatile Scratch* s, int32_t max_q,
         s->counts[i] = 0;
     }
     uint64_t middle = 0;
-    uint32_t outside = 0;
+    const uint32_t peak = s->result.key;
+    uint32_t outside = 0, peak_ties = 0;
     for (uint32_t i = 0; i < N; ++i) {
         const uint32_t key = s->keys[i];
         const uint32_t idx = key - (key & 32768 ? 0xba80 : 0x3d80);
@@ -25,7 +26,11 @@ inline void counted_threshold(uint32_t core, volatile Scratch* s, int32_t max_q,
             s->counts[bin] = s->counts[bin] + 1;
         } else {
             outside |= (key < 0x3d80 || key >= 0xc280);
-            middle += weight(key, max_q, scale, s->lut);
+            if (key == peak) {
+                ++peak_ties;
+            } else {
+                middle += weight(key, max_q, scale, s->lut);
+            }
         }
     }
     for (uint32_t i = 0; i < 64; ++i) {
@@ -48,15 +53,20 @@ inline void counted_threshold(uint32_t core, volatile Scratch* s, int32_t max_q,
     }
 
     s->here.mass = mass;
-    s->here.tied = middle;
+    // Each exact maximum always contributes one unit of Q40,
+    // including when the maximum itself lies outside the two bands.
+    s->here.tied = middle + (uint64_t(peak_ties) << 40);
     s->here.count = outside;
+    s->here.token = peak_ties;
     send_root(core, s);
     if (!core) {
         uint64_t total = 0, gap = 0;
+        uint32_t multiplicity = 0;
         for (uint32_t j = 0; j < 64; ++j) {
             total += s->peers[j].mass;
             gap += s->peers[j].tied;
             outside |= s->peers[j].count;
+            multiplicity += s->peers[j].token;
         }
         uint64_t need = threshold(total + gap, p);
         s->result.key = 0;  // General radix path
@@ -66,6 +76,10 @@ inline void counted_threshold(uint32_t core, volatile Scratch* s, int32_t max_q,
             s->result.key = 65536;
         }
 #endif
+        if (!s->result.key && need <= (uint64_t(multiplicity) << 40)) {
+            s->result.key = peak;
+            s->result.mass = need;
+        }
         if (!outside && !s->result.key) {
             for (int j = 63; j >= 0; --j) {
                 if (j == 31) {

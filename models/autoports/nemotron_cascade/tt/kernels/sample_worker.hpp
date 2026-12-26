@@ -247,6 +247,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     bool near_peak = true;
 #endif
 #ifdef COUNT_KEYS
+    const uint32_t peak_key = s->result.key;
     counted_threshold(core, s, max_q, scale, p);
     if (s->result.key == 65536) {
         if (!core) {
@@ -409,7 +410,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             uint32_t key = s->keys[i];
 #ifdef COUNT_KEYS
             if (counted && key >= prefix) {
-                s->weight[i] = score(key);
+                s->weight[i] = key == peak_key ? (uint64_t(1) << 40) : score(key);
             }
 #endif
             if (key > prefix) {
