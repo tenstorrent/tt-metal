@@ -332,6 +332,9 @@ Known limit, seen in this session: one running request with `logprobs` has the w
 (93 ms per step) instead of 580-660. The repeat check beside 15 others did that to the SWE tasks and the calibration text from about 13:13 to 13:26Z; I stopped it
 without a result and it runs alone in the next session, on both ways (token chosen by the device, and with log probabilities).
 
+Verify pass of the drafter (not served yet), all four own_* texts, passes of 4 and 5 consecutive rows in turn (log 1226_132957_spec, 4d95dc01f84): KL 0.0169, top-1
+95.69 over 11,188 positions; below 2048 0.0177 / 95.77, from 2048 on 0.0158 / 95.57: inside the bounds, and as the two served programs (0.0167 / 95.64 and 0.0169 / 95.69).
+
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
 (relative error against fp32, worst user):
