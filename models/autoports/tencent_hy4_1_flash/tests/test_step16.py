@@ -81,7 +81,7 @@ def main(layers, n, ram):
                 return one, six
             if any(p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63) for u in range(16)):
                 x = six.read_logits()
-                for u in range(0, 16, 4):
+                for u in range(16):
                     if 0 <= p[u] < 8:
                         raw[u][int(p[u])] = x[u]
                 for u in range(16):
@@ -95,13 +95,16 @@ def main(layers, n, ram):
         print(f"RES forced {k + 1} steps in {time.time() - t0:.1f} s")
         if stuck(six.d, "forced steps"):
             return one, six
-        if n < 50:  # what the one-user program makes of the first text, in the slot nobody uses
-            for q in range(min(n, 8)):
-                one.force(hist[0][q : q + 3], q, int(slot[UNUSED]))
-                one.step()
-                ttnn.synchronize_device(m)
-                x = one.d.read_logits()
-                print(f"RES   position {q}: difference to the one-user program, rows 0, 4, 8, 12", [float(f"{rel(raw[u][q], x):.1e}") if q in raw[u] else None for u in (0, 4, 8, 12)])
+        if n < 50:  # what the one-user program makes of the texts, in the slot nobody uses
+            for t in range(4):
+                ref = []
+                for q in range(min(n, 8)):
+                    one.force(hist[t][q : q + 3], q, int(slot[UNUSED]))
+                    one.step()
+                    ttnn.synchronize_device(m)
+                    ref.append(one.d.read_logits())
+                for u in range(t, 16, 4):
+                    print(f"RES   row {u:2d} text {t}: difference to the one-user program by position", [float(f"{rel(raw[u][q], ref[q]):.0e}") if q in raw[u] else None for q in range(len(ref))])
         same = [v for u in range(4, 16) for v in got[u].values()]
         check("copies in other rows and slots, later steps: logits bit for bit", len(same) and all(v == 0.0 for v in same), f"{sum(v == 0.0 for v in same)} of {len(same)} rows")
         if any(v != 0.0 for v in same):
