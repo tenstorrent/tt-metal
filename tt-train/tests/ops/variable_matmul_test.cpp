@@ -246,6 +246,54 @@ float subregion_max_abs_error(
     }
     return err;
 }
+
+// Runs InputAndOutputRow on a range of 20 tile-rows that ends where the parent buffer ends, with a hint of
+// `expected_M_tiles` tile-rows, and compares it with minimal_matmul on the sliced input. N is 2 tiles, so a hint of
+// 2 keeps the grid as it is and a hint of 3 transposes it.
+void expect_rows_above_expected_m_tiles_match_minimal(uint32_t expected_M_tiles) {
+    const uint32_t M_parent = 704, K = 128, N = 64;
+    auto* device = &ttml::autograd::ctx().get_device();
+
+    auto input = create_random_device_tensor(M_parent, K, device, /*seed=*/246U);
+    auto weight = create_random_device_tensor(K, N, device, /*seed=*/247U);
+    auto parent_out = create_random_device_tensor(M_parent, N, device, /*seed=*/248U);
+    const auto parent_orig_vec = ttml::core::to_vector<float>(parent_out);
+
+    // start_index=1 → rows [64, 704) → actual_M = 640.
+    const std::vector<uint32_t> offsets_host = {0U, 64U, 704U};
+    auto offsets = make_offsets(offsets_host, device);
+    constexpr uint32_t kStart = 1U;
+    constexpr uint32_t m_lo = 64U;
+    constexpr uint32_t m_hi = 704U;
+
+    ttml::metal::variable_matmul_into_rows(
+        /*input_tensor=*/input,
+        /*weight_tensor=*/weight,
+        /*config=*/kConfig,
+        /*offsets_tensor=*/offsets,
+        /*output_tensor=*/parent_out,
+        /*offsets_start_index=*/kStart,
+        /*expected_M_tiles=*/expected_M_tiles,
+        /*transpose_a=*/false,
+        /*transpose_b=*/false);
+
+    auto input_slice = ttnn::slice(
+        input,
+        ttsl::SmallVector<uint32_t>{0U, 0U, m_lo, 0U},
+        ttsl::SmallVector<uint32_t>{1U, 1U, m_hi, K},
+        ttsl::SmallVector<uint32_t>{1U, 1U, 1U, 1U});
+    const auto ref_vec = ttml::core::to_vector<float>(minimal_matmul_hifi4(input_slice, weight, kConfig));
+    const auto written_vec = ttml::core::to_vector<float>(parent_out);
+
+    EXPECT_EQ(subregion_max_abs_error(written_vec, ref_vec, m_lo, m_hi - m_lo, N), 0.0F)
+        << "variable(InputAndOutputRow, expected_M_tiles=" << expected_M_tiles << ") vs minimal not bit-exact";
+
+    float untouched_err = 0.0F;
+    for (uint32_t i = 0; i < m_lo * N; ++i) {
+        untouched_err = std::max(untouched_err, std::abs(written_vec[i] - parent_orig_vec[i]));
+    }
+    EXPECT_EQ(untouched_err, 0.0F) << "expected_M_tiles=" << expected_M_tiles << " changed rows before the range";
+}
 }  // namespace
 
 TEST_F(VariableMatmulTest, MinimalParity_OnDeviceInputAndOutputRow) {
@@ -354,6 +402,18 @@ TEST_F(VariableMatmulTest, InputAndOutputRow_DefaultExpectedMTiles_ReadsCorrectR
         }
     }
     EXPECT_EQ(untouched_err, 0.0F) << "variable(InputAndOutputRow, expected_M_tiles=0) corrupted untouched rows";
+}
+
+// expected_M_tiles only picks the grid's orientation, and the rows come from offsets: a range of 20 tile-rows runs
+// with a hint of 2. The dataflow kernels check the range against the parent buffer, not against the hint; only the
+// watcher shows which, so this case is in CI's watcher job.
+TEST_F(VariableMatmulTest, InputAndOutputRow_MoreRowsThanExpectedMTiles) {
+    expect_rows_above_expected_m_tiles_match_minimal(/*expected_M_tiles=*/2U);
+}
+
+// The same range with a hint of 3, which transposes the core grid.
+TEST_F(VariableMatmulTest, InputAndOutputRow_MoreRowsThanExpectedMTiles_TransposedGrid) {
+    expect_rows_above_expected_m_tiles_match_minimal(/*expected_M_tiles=*/3U);
 }
 
 TEST_F(VariableMatmulTest, MinimalParity_OnDeviceInputAndOutputRow_TransposeB) {
