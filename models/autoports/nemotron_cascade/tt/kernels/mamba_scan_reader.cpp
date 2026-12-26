@@ -11,7 +11,7 @@ void kernel_main() {
     if (core > 48) {
         return;
     }
-    mixer(core);  // Existing decoder state, immutable constants and three history rows.
+    mixer<true>(core);  // Existing decoder state, immutable constants and three history rows.
     uint32_t history = 0, slot = 0, tail = 32;
     if (core < 48) {
         cb_wait_front(24, 2);
@@ -75,6 +75,11 @@ void kernel_main() {
     }
     if (core < 48) {
         noc_async_write_page(slot * 48 + core, hist, history);
+        const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_read_ptr(24));
+        const int32_t save = meta[4];
+        if (save > 0) {
+            noc_async_write_page(static_cast<uint32_t>(save) * 48 + core, hist, history);
+        }
         noc_async_write_barrier();
         cb_pop_front(24, 2);
     }

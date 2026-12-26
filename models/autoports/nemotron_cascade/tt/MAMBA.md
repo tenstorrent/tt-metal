@@ -71,3 +71,26 @@ shared projection changes affect all reported whole-program times.
   the original f8289c03ce7 631.987 us. Direct pulls at 752e4ea084e
   measured 145.890 us. T256 improved 1245.859 to 270.911 us. Layer
   zero mixer relative errors were unchanged at 0.003653 and 0.003777.
+* Striped state update, estimate 0.25 h, implementation 0.04 h
+  (02:15:29 to 02:17:49), device validation waited for the shared
+  queue until 02:21:44. The unchanged sequential recurrence took
+  174430 cycles at B16 after the first state update. Splitting 16
+  users over three sets of 32 workers yields 6, 5 and 5 users,
+  targeting about 100k cycles saved. The 261d172ecd6 staggered
+  32-step test measured 71994 cycles for the same stage. The full
+  mixer fell from 221154 to 128022 cycles, including the extra
+  synchronization, with traced layer time 370.828 microseconds
+  before TP. Unrelated shared projection changes also affected
+  the whole-program time.
+* Tail prompt support, estimate 0.25 h, implementation 0.04 h
+  (02:19:32 to 02:21:23), validated 02:22:59. A prompt remainder
+  could require up to 31 full decode launches. One masked 32-row
+  block bounds the mixer portion near 40 microseconds at all
+  remainders. The final metadata field at offset two denotes the
+  number of live rows. Only these rows update the carried state and
+  the convolution history. The test at 7581b8c92c3 passed layer zero
+  against fp32 at lengths 1, 2, 3, 7, 15, 16, 17, 30, 31, 32, 33, 34,
+  47, 49, 63 and 128. Two different paddings gave bit-identical active
+  rows and final caches. Prompt SSD reassociates the recurrence, so
+  a serial decode and a blocked prefill of the same tokens may
+  differ in low bits. Stable partition boundaries matter for reuse.

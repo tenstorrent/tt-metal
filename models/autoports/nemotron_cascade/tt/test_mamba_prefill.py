@@ -10,7 +10,7 @@ import torch
 
 
 @torch.inference_mode()
-def exercise(mesh, index, length, benchmark):
+def exercise(mesh, index, length, benchmark, prefix=False):
     from transformers import DynamicCache
 
     import ttnn
@@ -82,6 +82,41 @@ def exercise(mesh, index, length, benchmark):
         assert torch.equal(got_history, download(aux[2]).reshape_as(history))
         assert torch.equal(got_state, download(aux[3]).reshape_as(state))
         print("Trailing-row invariance verified", flush=True)
+    if prefix:
+        if length <= 32:
+            raise ValueError("Prefix replay requires at least 33 valid tokens")
+        # Live slot zero, one reserved slot and one saved prefix.
+        saved = mamba.prepare(mesh, w, 3)
+        split = 128 if length > 128 else 32
+
+        def part(begin, end, restore=-1, save=-1):
+            n = end - begin
+            labels = torch.zeros(1, 32, dtype=torch.int32)
+            labels[0, :5] = torch.tensor([0, begin, 0 if end < capacity else length % 32, restore, save])
+            tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            start = upload(mesh, projected[:, begin:end], True)
+            result = upload(mesh, torch.zeros(4, n, 1024), True)
+            mamba_prefill.run(mesh, start, result, saved, tags, n)
+            return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
+
+        first = part(0, split, save=3)
+        assert torch.equal(first, actual[:split])
+        snapshots = []
+        for cache in saved[2:]:
+            slots = download(cache).reshape(4, 4, -1)
+            assert torch.equal(slots[:, 1], slots[:, 3])
+            assert not slots[:, 2].any()
+            snapshots.append(slots[:, 3].clone())
+        # Overwrite the live slot, then resume from a different DRAM row.
+        assert torch.equal(part(0, capacity, restore=3)[:length], actual)
+        resumed = part(split, capacity, restore=3)
+        assert torch.equal(resumed[: length - split], actual[split:])
+        for cache, final, snap in zip(saved[2:], (got_history, got_state), snapshots, strict=True):
+            slots = download(cache).reshape(4, 4, -1)
+            assert torch.equal(slots[:, 1], final.reshape(4, 2, -1)[:, 1])
+            assert torch.equal(slots[:, 3], snap)
+            assert not slots[:, 0].any() and not slots[:, 2].any()
+        print(f"Prefix restore at {split} exactly agrees with cold prefill", flush=True)
     if benchmark:
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         try:
@@ -107,6 +142,7 @@ def main():
     p.add_argument("--length", nargs="+", type=int, default=[128, 256])
     p.add_argument("--layer", nargs="+", type=int, default=[0])
     p.add_argument("--benchmark", action="store_true")
+    p.add_argument("--prefix", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
     dev = ttnn.open_mesh_device(
@@ -118,7 +154,7 @@ def main():
     try:
         for i in args.layer:
             for n in args.length:
-                exercise(dev, i, n, args.benchmark)
+                exercise(dev, i, n, args.benchmark, args.prefix)
     finally:
         ttnn.close_mesh_device(dev)
 

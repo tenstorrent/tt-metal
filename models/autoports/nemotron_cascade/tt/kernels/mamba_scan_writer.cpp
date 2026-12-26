@@ -77,9 +77,15 @@ void kernel_main() {
     }
     if (core < 32) {
         cb_wait_front(11, 4);
-        const uint32_t slot = 1 + *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24));
+        const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(24));
+        const uint32_t slot = 1 + meta[0];
+        const int32_t save = meta[4];
         for (uint32_t i = 0; i < 4; ++i) {
-            noc_async_write_page((slot * 32 + core) * 4 + i, state, get_read_ptr(11) + i * 4096);
+            const uint32_t src = get_read_ptr(11) + i * 4096;
+            noc_async_write_page((slot * 32 + core) * 4 + i, state, src);
+            if (save > 0) {
+                noc_async_write_page((static_cast<uint32_t>(save) * 32 + core) * 4 + i, state, src);
+            }
         }
         noc_async_write_barrier();
         cb_pop_front(11, 4);
