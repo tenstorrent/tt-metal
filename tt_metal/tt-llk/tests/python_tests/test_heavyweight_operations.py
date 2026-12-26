@@ -11,6 +11,7 @@ harness programs or the golden computes on values the kernel never saw.
 import dataclasses
 import inspect
 import itertools
+import math
 import warnings
 
 import helpers.data_format_inference as data_format_inference
@@ -57,6 +58,7 @@ from helpers.golden_generator.heavyweight.operations import (
     SfpuSpec,
     SnakeBeta,
     Square,
+    Swiglu,
     Typecast,
     Where,
     get_golden,
@@ -2172,6 +2174,79 @@ def test_addcdiv_is_refused_on_an_integer_dest():
         ValueError, match="addcdiv on a Int32 Dest"
     ):  # allow-pytest.raises: host-only test
         Addcdiv(2.0).apply(None, [], DataFormat.Int32, None)
+
+
+def _swiglu(gate, up, fmt, model):
+    """Gate and up unpacked to Dest tiles 0 and 1, swiglu, and tile 2 packed."""
+    return (
+        get_golden(SfpuSpec(Swiglu()), QUASAR)
+        .run(
+            [gate, up],
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .flatten()
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_swiglu_clamps_gate_above_and_up_on_both_sides(model):
+    """A gate past 7 acts as 7, so the result is (clip(up) + 1) * 7 *
+    sigmoid(1.702 * 7). Up is clipped to -7 below as well, and up = -1 gives
+    exactly zero."""
+    gate = torch.full((TILE,), 7.0)
+    gate[1::2] = float("inf")
+    up = torch.full((TILE,), 50.0)
+    up[2] = -float("inf")
+    up[3] = -1.0
+    out = _swiglu(gate, up, DataFormat.Float32, model)
+    sigmoid = 1 / (1 + math.exp(-1.702 * 7))
+    assert out[0].item() == out[1].item() == pytest.approx(56 * sigmoid, rel=1e-6)
+    assert out[2].item() == pytest.approx(-42 * sigmoid, rel=1e-6)
+    assert out[3].item() == 0.0
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_swiglu_gate_takes_two_roundings_through_the_clamp(model):
+    """The gate comes back as 7 - (7 - gate) in fp32, so one below half an
+    ulp of 7 is lost and the result is zero."""
+    up = torch.ones(TILE)
+    out = _swiglu(torch.full((TILE,), 2.0**-24), up, DataFormat.Float32, model)
+    assert out[0].item() == 0.0
+    out = _swiglu(torch.full((TILE,), 2.0**-20), up, DataFormat.Float32, model)
+    assert out[0].item() == pytest.approx(2.0**-20, rel=1e-3)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_swiglu_truncates_into_a_float16_b_dest(model):
+    """The result is stored with no rounding, so the bf16 keeps the top 16
+    bits of the fp32."""
+    gate = torch.full((TILE,), 1.5).to(torch.bfloat16)
+    up = torch.full((TILE,), 0.25).to(torch.bfloat16)
+    wide = _swiglu(gate, up, DataFormat.Float32, model)[0]
+    narrow = _swiglu(gate, up, DataFormat.Float16_b, model)[0]
+    bits = wide.view(torch.int32) & ~0xFFFF
+    assert narrow.to(torch.float32).item() == bits.view(torch.float32).item()
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+def test_swiglu_models_agree(fmt):
+    generator = torch.Generator().manual_seed(11)
+    gate, up = (
+        (torch.rand(TILE, generator=generator) * 20 - 10).to(format_dict[fmt])
+        for _ in range(2)
+    )
+    special = torch.tensor([float("inf"), -float("inf"), float("nan"), 0.0, -0.0])
+    gate[: special.numel()] = special.to(gate.dtype)
+    up[5 : 5 + special.numel()] = special.to(up.dtype)
+    granular = _swiglu(gate, up, fmt, SfpuModel.Granular)
+    simplified = _swiglu(gate, up, fmt, SfpuModel.Simplified)
+    assert torch.equal(granular.isnan(), simplified.isnan())
+    keep = ~granular.isnan()
+    assert torch.equal(granular[keep], simplified[keep])
 
 
 def _binary_sfpu(op, operands, fmt, model, out=None, dest_format=None, **kwargs):

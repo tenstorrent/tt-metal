@@ -14,6 +14,7 @@ They pin the rules as documented. Agreement with silicon is established end to e
 the tests that use the golden.
 """
 
+import math
 import warnings
 
 import pytest
@@ -47,6 +48,7 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import
     IaddMod1,
     MadMod1,
     Mod0,
+    NonlinearMod1,
     RoundingMode,
     SetccMod1,
     SfpuReg,
@@ -1651,6 +1653,50 @@ def test_sfpshft_takes_a_signed_immediate():
     vu.lreg[0] = 64
     vu.sfpshft(0xFFE, 0, 0, ShftMod1.ARG_IMM)
     assert _lane0(vu) == 16
+
+
+_INF = float("inf")
+
+
+@pytest.mark.parametrize(
+    "mod1, value, expected",
+    [
+        (NonlinearMod1.RELU, -3.0, 0.0),
+        (NonlinearMod1.RELU, 3.0, 3.0),
+        (NonlinearMod1.RECIP, 4.0, 0.25),
+        (NonlinearMod1.RECIP, -0.0, -_INF),
+        (NonlinearMod1.RECIP, 2.0**-130, _INF),
+        (NonlinearMod1.RECIP, -_INF, -0.0),
+        (NonlinearMod1.RECIP, 2.0**126, 0.0),
+        (NonlinearMod1.EXP, 0.0, 1.0),
+        (NonlinearMod1.EXP, 2.0**-11, 1.0),
+        (NonlinearMod1.EXP, 128.0, _INF),
+        (NonlinearMod1.EXP, -128.0, 0.0),
+        (NonlinearMod1.EXP, -100.0, 0.0),
+        (NonlinearMod1.EXP, -_INF, 0.0),
+    ],
+)
+def test_sfpnonlinear_edges(mod1, value, expected):
+    """The ranges where the estimators give a fixed result, and a result below
+    the normal range, which is zero."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = value
+    vu.sfpnonlinear(0, 1, mod1)
+    out = _lane0(vu, 1)
+    assert out == expected and math.copysign(1, out) == math.copysign(1, expected)
+
+
+@pytest.mark.parametrize("mod1", [NonlinearMod1.RECIP, NonlinearMod1.EXP])
+def test_sfpnonlinear_takes_the_estimate_as_exact(mod1):
+    """In range, the reciprocal and the exponential are rounded once to fp32.
+    A NaN passes."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = 3.0
+    vu.lreg[0][0, 1] = float("nan")
+    vu.sfpnonlinear(0, 1, mod1)
+    exact = 1 / 3 if mod1 == NonlinearMod1.RECIP else math.exp(3.0)
+    assert _lane0(vu, 1) == torch.tensor(exact, dtype=torch.float32).item()
+    assert math.isnan(vu.lreg[1][0, 1].item())
 
 
 def _srcs_unit(srcs_format, slices=2):

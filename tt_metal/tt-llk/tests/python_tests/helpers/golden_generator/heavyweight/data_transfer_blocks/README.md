@@ -995,7 +995,7 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 | `sfpshft` | The word of LReg[VD] shifted by LReg[VC] or a signed immediate, left for a positive amount and right for a negative one, logical or arithmetic. 32 places or more leave 0, or -1 for an arithmetic shift of a negative. Not the immediate shift of LReg[VC] |
 | `sfpcast` | Every deterministic mode |
 | `sfpstochrnd` | All three flavours, to nearest even or toward zero, except to FP16A |
-| `sfpnonlinear` | ReLU only |
+| `sfpnonlinear` | ReLU, which turns -0.0 into 0 and passes a NaN. The reciprocal and the exponential rounded once to fp32, with the ranges where the estimators give a fixed result: a zero or denormal has an infinite reciprocal, an infinity or a magnitude of 2¹²⁶ or more a zero one, and e to a magnitude below 2⁻¹⁰ is 1.0, to 128 or more infinite, and to -128 or less zero. The tables the hardware reads them from are not modelled. Not SQRT, TANH or NEG_RECIP |
 
 The precision rules:
 

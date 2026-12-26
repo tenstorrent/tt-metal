@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 
 Layering, each knowing strictly less about the hardware than the one below:
@@ -853,8 +853,19 @@ The reciprocal is the correctly rounded fp32 one and the sine is torch's,
 where the kernels run Newton steps and a range-reduced polynomial. Both land a
 few fp32 ulps away, which the test's Float32 ulp budgets take.
 
-`Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv`, `SnakeBeta` and `BinarySfpu`
-are each a `MultiDestOp`: `inputs` Dest tiles in, `out_tile` out.
+`Swiglu()` runs `_calculate_swiglu_`, the GPT-OSS form
+(clip(up, -7, 7) + 1) * g * sigmoid(1.702 * g) with g = min(gate, 7), from
+gate in Dest tile 0 and up in tile 1 into tile 2. Its 17 instructions per pair
+of rows go through the Vector Unit in the kernel's order. The clamps are
+SFPNONLINEAR ReLUs between SFPMADs, so the gate comes back as 7 - (7 - gate)
+rounded twice to fp32, and one below half an ulp of 7 is lost. The sigmoid is
+the SFPNONLINEAR reciprocal of 1 + the SFPNONLINEAR exponential, both taken as
+exact. The hardware reads them from tables with 7 and 12 mantissa bits, so on
+a Float32 Dest nearly every datum is a few ulps off, which the tolerance
+takes. The store has no rounding before it, so a 16-bit Dest truncates.
+
+`Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv`, `SnakeBeta`, `Swiglu` and
+`BinarySfpu` are each a `MultiDestOp`: `inputs` Dest tiles in, `out_tile` out.
 `operand_dest_format(k, dest_format)` is the format operand k lands in, and
 `dest_format_after(dest_format)` the format the pack reads once the op has run.
 
