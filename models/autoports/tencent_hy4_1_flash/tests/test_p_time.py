@@ -10,7 +10,7 @@ MLP = ["matmul 1", "glue 1", "shuffle 1", "glue 2", "experts", "sums to bf16", "
 
 
 def names(T):
-    return ["o_proj", "o_proj to bf16", *EDGE, *["park"] * (T > 1024), *MLP, *["unpark"] * (T > 1024), *EDGE]
+    return ["o_proj", "o_proj to bf16", *EDGE, *MLP, *EDGE]
 
 
 def run(cases):

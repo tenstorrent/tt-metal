@@ -1,6 +1,9 @@
 // Prefill, shuffle, lane core: sends the ring's runs over its link in its direction.
 #include "p_fab.hpp"
 #include "p_s.hpp"
+#ifdef SIDE_ARGS
+#include "p_side.hpp"
+#endif
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0), C = B + get_common_arg_val<uint32_t>(1), S = B + get_common_arg_val<uint32_t>(2), pages = get_common_arg_val<uint32_t>(4);
     size_t a = 1;
@@ -37,5 +40,8 @@ void kernel_main() {
     W32(C + S_TAIL)[0] = n;
     W32(C + S_STAMP)[5] = get_timestamp_32b();
     f.close();
+#ifdef SIDE_ARGS
+    side_work(B, get_arg_val<uint32_t>(0));
+#endif
     noc_async_full_barrier();
 }

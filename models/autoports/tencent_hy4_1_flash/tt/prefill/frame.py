@@ -244,20 +244,19 @@ class Frame:
 
 
 class Park:
-    """moves the residual to DRAM and back around an MLP that needs its place"""
+    """the residual's place in DRAM while an MLP needs its place in L1; the shuffles around the MLP move it on the side"""
 
     def __init__(self, f):
         g, n = S.groups(f.R)
         at, self.bytes = f.pp, f.res + 4 * n * 4096 - f.pp
         self.f, self.pages = f, -(-self.bytes // PAGE)
         assert not f.parked and at % 64 == 0
-        self.at, self.cores = at, [GRID[i] for q in g for i in q]
-        self.t = dram(f.m, np.zeros((4, len(self.cores) * self.pages, PAGE), np.uint8), PAGE)
+        self.at = at
+        self.t = dram(f.m, np.zeros((4, sum(map(len, g)) * self.pages, PAGE), np.uint8), PAGE)
 
-    def program(self, park):
-        c = crs(self.cores)
-        k = kernel("p_park.cpp", c, dm(0, 1) if park else dm(1, 0), {x: [i] for i, x in enumerate(self.cores)}, [self.f.B(), self.t.buffer_address()], [("PK_PAGES", self.pages), ("PK_AT", self.at), ("PK_BYTES", self.bytes)] + [("PARK", 1)] * park)
-        return ("park" if park else "unpark", ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]), [self.t, self.f.st.l1])
+    def side(self, park):
+        """for a shuffle (p_side.hpp): defines, DRAM tensor"""
+        return [("SIDE_PARK", 1 if park else 2), ("PK_PAGES", self.pages), ("PK_AT", self.at), ("PK_BYTES", self.bytes)], self.t
 
 
 START = 84  # boundary_table's entry in front of layer 0; 85 + i: behind the i-th engram layer
@@ -292,24 +291,39 @@ class Edge:
             f.region(f"scratch {t + 2}", self.scratch, pages * PAGE + 16 * 4096, t + 2, t + 2)
         rest = dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
         for k, v in rest.items():
-            d[k] = f.fit(f"{k} {t}", v, t + 1, t + 2 if k == "B_OUT" else t + 1)
+            early = out_at and k in ("B_WN", "B_F", "B_K")  # constants: the shuffle before the boundary brings them
+            d[k] = f.fit(f"{k} {t}", v, t if early else t + 1, t + 2 if k == "B_OUT" else t + 1)
         if out_at:
             self.tab1, pages, where = f.table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)))
             at = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t}", at, pages * PAGE + 16 * 4096, t, t)
-            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at, where=where)
+            self.out = self.tab1, pages, CTL, at, (), where
         if home:
             self.tab2, self.pages2, self.where2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
             assert self.scratch + self.pages2 * PAGE + 16 * 4096 <= f.top
 
-    def programs(self, consts, index, images=()):
-        """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]"""
+    def _side(self, defs=(), park=None, consts=None, index=0):
+        """side work of a shuffle: see p_side.hpp"""
+        g, n = S.groups(self.f.R)
+        words = {i: q * len(c) + j | j * n << 8 | (j == 0) << 16 for q, c in enumerate(g) for j, i in enumerate(c)}
+        return list(defs), [t.buffer_address() if t is not None else 0 for t in (park, consts)] + [index], words
+
+    def programs(self, consts, index, images=(), park=None, unpark=None):
+        """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]; park, unpark: a Park whose residual the last
+        shuffle takes to DRAM, the first one brings back"""
         for _, w, at in images:  # the shuffle reads B_OUT while they arrive: their places have to be known when this edge is laid out
             assert any(o <= at and at + image_bytes(w) <= o + b for o, b in self.loads), f"image at {at:#x} was not announced"
         f, l1 = self.f, self.f.st.l1
-        out = ([("shuffle out", self.out, [self.tab1, l1])] if self.tab1 is not None else []) + [("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index), [consts, l1])]
+        out, early = [], self.tab1 is not None
+        if early:
+            d, t = unpark.side(False) if unpark else ([], None)
+            side = self._side([("SIDE_CONSTS", 1), *((k, self.d[k]) for k in ("BN", "B_WN", "B_F", "B_K")), *d], t, consts, index)
+            out.append(("shuffle out", shuffle_program(f.st, *self.out, side), [self.tab1, consts, *([t] if unpark else []), l1]))
+        out.append(("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index, early), [consts, l1]))
         if self.tab2 is not None:
-            out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images, self.where2), [self.tab2, *(i[0] for i in images), l1]))
+            d, t = park.side(True) if park else ([], None)
+            side = self._side(d, t) if park else None
+            out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images, self.where2, side), [self.tab2, *(i[0] for i in images), *([t] if park else []), l1]))
         return out
 
 
