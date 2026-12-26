@@ -57,8 +57,13 @@ def _get_unary_golden_table():
             return torch.nn.functional.hardsigmoid(x.to(torch.float32)).view(x.dtype)
         return torch.nn.functional.hardswish(x)
 
+    def torch_abs(x):
+        if integer_golden.is_unsigned_dtype(x.dtype):
+            return x.clone()
+        return torch.abs(x)
+
     name_to_golden_function = {
-        "abs": torch.abs,
+        "abs": torch_abs,
         "atan": torch.atan,
         "cos": torch.cos,
         "erfinv": torch.erfinv,

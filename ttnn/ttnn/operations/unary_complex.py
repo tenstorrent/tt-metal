@@ -57,15 +57,6 @@ ttnn.attach_golden_function(ttnn.is_real, golden_function=_golden_function)
 def _golden_function(input_tensor_a, *args, **kwargs):
     import torch
 
-    return torch.abs(input_tensor_a)
-
-
-ttnn.attach_golden_function(ttnn.abs, golden_function=_golden_function)
-
-
-def _golden_function(input_tensor_a, *args, **kwargs):
-    import torch
-
     return torch.conj(input_tensor_a)
 
 
