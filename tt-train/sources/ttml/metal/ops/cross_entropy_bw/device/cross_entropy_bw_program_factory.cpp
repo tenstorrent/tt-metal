@@ -264,6 +264,13 @@ tt::tt_metal::ProgramDescriptor CrossEntropyBackwardProgramFactory::create_descr
     // 4) Create compute kernels for cross_entropy_bw
     // -------------------------------------------------------------------------
 
+    // The exp sums are read only into DST (copy, column broadcast), so they stay fp32 and never go through
+    // SrcA/SrcB.
+    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
+        NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+    unpack_to_dest_mode[kExpSumBeforeReductionCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[KExpSumAfterReductionCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+
     // Group 1 compile-time arguments
     std::vector<uint32_t> compute_group_1_args = {
         num_rows_per_core_group_1,  // per_core_block_cnt
@@ -272,7 +279,12 @@ tt::tt_metal::ProgramDescriptor CrossEntropyBackwardProgramFactory::create_descr
         scaler_bits};
 
     program.kernels.push_back(make_compute_kernel_descriptor(
-        core_group_1, compute_group_1_args, defines, kComputeKernelPath, /*fp32_dest_acc_en=*/true));
+        core_group_1,
+        compute_group_1_args,
+        defines,
+        kComputeKernelPath,
+        /*fp32_dest_acc_en=*/true,
+        unpack_to_dest_mode));
 
     // Group 2 (if present) compile-time arguments
     if (!core_group_2.ranges().empty()) {
@@ -283,7 +295,12 @@ tt::tt_metal::ProgramDescriptor CrossEntropyBackwardProgramFactory::create_descr
             scaler_bits};
 
         program.kernels.push_back(make_compute_kernel_descriptor(
-            core_group_2, compute_group_2_args, defines, kComputeKernelPath, /*fp32_dest_acc_en=*/true));
+            core_group_2,
+            compute_group_2_args,
+            defines,
+            kComputeKernelPath,
+            /*fp32_dest_acc_en=*/true,
+            unpack_to_dest_mode));
     }
 
     // -------------------------------------------------------------------------
