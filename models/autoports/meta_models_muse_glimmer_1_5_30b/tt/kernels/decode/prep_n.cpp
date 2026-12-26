@@ -77,8 +77,10 @@ void kernel_main() {
         cb_wait_front(d::P_KV, 8);
         d::mark(SYNC, 5);
         invalidate_l1_cache();
-        const uint32_t out = A_Q + U * 5 * d::T16, kv = get_read_ptr(d::P_KV), rec = out + 4 * d::T16;
-        noc_async_read(get_noc_addr(get_read_ptr(d::P_Q)), out, 4 * d::T16);
+        const uint32_t out = A_Q + U * 5 * d::H16, kv = get_read_ptr(d::P_KV), rec = out + 4 * d::H16;
+        for (uint32_t f = 0; f < 8; ++f) {  // rows 0-7 of every face
+            noc_async_read(get_noc_addr(get_read_ptr(d::P_Q)) + f * d::T16 / 2, out + f * d::H16 / 2, d::H16 / 2);
+        }
         for (uint32_t t = 0; t < 8; ++t) {
             const uint32_t row = t < 4 ? 8 : 0;
             for (uint32_t f = 0; f < 2; ++f) {
@@ -91,7 +93,7 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        noc_async_write_multicast(out, all | out, 4 * d::T16 + 272, 109);
+        noc_async_write_multicast(out, all | out, 4 * d::H16 + 272, 109);
         *d::word(SYNC, d::F_Q + U) = n;
         const uint32_t fq = SYNC + 16 * (d::F_Q + U);
         noc_semaphore_set_multicast(fq, all | fq, 109);

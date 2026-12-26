@@ -30,7 +30,7 @@ constexpr uint32_t RING = 18, WA = 19, WM = 20, WH = 25;
 constexpr uint32_t COL = 21;  // hubs: the collector's copy of the slices, 208 x bf16
 constexpr uint32_t ACT_O = 22;  // 32 x bf16: gated attention output (this chip's 8 heads)
 constexpr uint32_t QKV = 23;    // streams 0-23: 3 x fp32, columns of q | g | k | v
-// every core: per user 5 x 16-row bf16 tiles: q heads (rows 0-7) x 4, then the new K, V row (16 exponents, 16 x 16 B)
+// every core: per user 5 x 8-row bf16 tiles: q heads x 4, then the new K, V row (16 exponents, 16 x 16 B)
 constexpr uint32_t Q = 24;
 constexpr uint32_t LOGITS = 26;  // up to 64 x fp32 where ACT_F was: raw logits (before the softcap) of the step
 constexpr uint32_t EMB = 27, SCL = 28;  // embedding rows, 8 x bf16, and their 1 / rms, fp32 column 0
@@ -40,14 +40,14 @@ constexpr uint32_t P_IN = 30;    // 12 x fp32: q heads (rows 0-7) + k (row 8) x 
 constexpr uint32_t P_ROPE = 31;  // cos, cos, sin, sin of the user's position
 constexpr uint32_t P_TAB = 32;   // cos A x 2, sin A x 2, cos B x 2, sin B x 2 (position = 1024 A + B)
 constexpr uint32_t P_NRM = 33, P_SCALE = 34, P_Q = 35, P_KV = 36, P_G = 37, P_INVX = 38;
-constexpr uint32_t P_R2 = 39;    // [8 groups][5] x fp32
+constexpr uint32_t P_R2 = 39;    // [8 groups][5] x fp32, 8 rows
 constexpr uint32_t P_OUT = 40, T_PIN = 41, T_R2 = 42;
-// SDPA cores, 16-row tiles
+// SDPA cores, tiles of 8 rows (a row per head)
 constexpr uint32_t KRING = 45, KV = 46;  // KV blocks: 64-B units / bfp8 tiles
 constexpr uint32_t E = 47;               // exp(scores), bf16
-constexpr uint32_t EACC = 48, R_OUT = 49, MASK = 50, T_Q = 51, T_R1 = 52, R1_OUT = 53;
+constexpr uint32_t EACC = 48, R_OUT = 49, T_Q = 51, T_R1 = 52, R1_OUT = 53;
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members][5] x fp32
-constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block (and its mask pushed)
+constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
 // which of the drafter's inputs the residual after layer l is, -1: none
@@ -61,6 +61,7 @@ constexpr uint32_t GH = 60, T_GH = 61;   // stream cores: the partial sums of pa
 constexpr uint32_t T_AH = 62;            // helpers: the FFN's activations have landed
 constexpr uint32_t KGRP = 52, OWN = KGRP - HA - HB, WIDE = 16;  // groups of gate (up); slices from WIDE on go to every core
 constexpr uint32_t T16 = 1024, T32 = 2048;  // bytes of a 16-row tile
+constexpr uint32_t H16 = 512, H32 = 1024;   // bytes of an 8-row tile
 constexpr uint32_t SDPA = 64, BLOCK = 128, WINDOW = 2048, KVB = 34816;  // SDPA cores, tokens and bytes of a KV block
 
 struct Range {  // KV blocks lo..hi that a token at pos attends to in this layer

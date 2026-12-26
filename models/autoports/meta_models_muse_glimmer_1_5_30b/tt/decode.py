@@ -24,7 +24,7 @@ PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two
 WIDE = 16  # activation slices from this one on go to every core
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
-FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54, 59, 60)
+FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 53, 54, 59, 60)
 
 
 def crs(cores):
@@ -103,6 +103,7 @@ class Decode:
         self.helpers = [strip[: L.STREAMS], [c for c in self.sd if c not in self.strip_cores][: L.STREAMS]]
         self.cores = [(x, y) for x in range(GRID[0]) for y in range(GRID[1])]
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
+        self.tile8 = ttnn.Tile((8, 32))  # attention of one user: a row per head
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
         self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 48, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens, 16 group leaders
         # the residual: a tensor only where the host fills it (set_x)
@@ -146,7 +147,7 @@ class Decode:
         t16, t32, n = self.rows * 64, self.rows * 128, self.valid
         if self.room is None:  # L1 below the persistent buffers: build every program's buffers before the first program
             self.room = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank // 64 * 64
-        td, tq = ttnn.TileDescriptor(self.tile), ttnn.TileDescriptor(self.tile16)
+        td, tq, te = (ttnn.TileDescriptor(t) for t in (self.tile, self.tile16, self.tile8))
         a, m, h = (L.TILE_BYTES[d] for d in self.dtypes)
         fd = lambda i, f, page, tile=None: ttnn.CBFormatDescriptor(buffer_index=i, data_format=f, page_size=page, **({"tile": tile} if tile else {}))  # noqa: E731,E501
         st, hub, h0, sc, pc, sd = self.st, HUBS, [HUBS[0]], self.strip_cores, PREP, self.sd
@@ -164,6 +165,8 @@ class Decode:
         f32 = lambda i, k, cores: cb(k * t32, cores, fd(i, ttnn.float32, t32, td))  # noqa: E731
         q16 = lambda i, k, cores: cb(k * 1024, cores, fd(i, ttnn.bfloat16, 1024, tq))  # noqa: E731
         q32 = lambda i, k, cores: cb(k * 2048, cores, fd(i, ttnn.float32, 2048, tq))  # noqa: E731
+        e16 = lambda i, k, cores: cb(k * 512, cores, fd(i, ttnn.bfloat16, 512, te))  # noqa: E731
+        e32 = lambda i, k, cores: cb(k * 1024, cores, fd(i, ttnn.float32, 1024, te))  # noqa: E731
         tok = lambda i, cores, k=4: cb(16 * k, cores, fd(i, ttnn.uint8, 16))  # noqa: E731
         maxb = self.maxb
 
@@ -184,16 +187,17 @@ class Decode:
                 act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
 
         def prep():
-            for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1), (39, 40)):
+            for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1)):
                 q32(i, k, pc)
+            e32(39, 40, pc)
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
         def sdpa(cores):
-            q16(47, 4 * maxb, cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
+            e16(47, 4 * maxb, cores), e32(49, 5, cores), e32(53, 5, cores)
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
             cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
             if not self.groups:
-                q32(48, 5, cores)
+                e32(48, 5, cores)
 
         kvring = lambda cores: cb(self.kv_ring * KVB, cores, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))  # noqa: E731
 
@@ -201,18 +205,18 @@ class Decode:
             if self.groups:
                 for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
                     if cores:
-                        q32(48, 5 * 4, cores)
+                        e32(48, 5 * 4, cores)
 
         act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
         if self.halves & 1:
-            q16(24, 5 * n, self.cores)
+            e16(24, 5 * n, self.cores)
         # the gated FFN activations; after the last layer the logits
         act_f = lambda cores: cb(156 * t16, cores, fd(3, ttnn.bfloat16, t16, td), fd(26, ttnn.float32, t32, td))  # noqa: E731
         if not self.help:
             act(4, 208, hub), act(21, 208, hub), act(2, 208, sc), act_f(sc), act(22, 32, sc)
             private(), tok(16, h0), f32(17, 1, h0)
             if self.halves & 1:
-                prep(), q32(54, -(-n // 8) * 40, sd), sdpa(sd), kvring(sd), sums()
+                prep(), e32(54, -(-n // 8) * 40, sd), sdpa(sd), kvring(sd), sums()
             ring(st)
         else:
             # The helpers' weights take what the landing buffers leave: buffers of one kind of core lie beside those of the others,
@@ -223,7 +227,7 @@ class Decode:
             rest = [c for c in self.cores if c not in sc]
             pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
             hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
-            q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc)
+            e32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc)
             inner = [c for c in sd if c not in sc]
             if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
                 sdpa(inner)

@@ -47,7 +47,10 @@ FORCE_INLINE void begin_pack() {
     tile_regs_commit();
     tile_regs_wait();
 }
-// all inputs are fp32 tiles of one shape
+FORCE_INLINE void copy_from(uint32_t cb) {  // all inputs are fp32, of 16 rows; the reduced sums of 8
+    reconfig_full_operand_srca(cb);
+    copy_init(cb);
+}
 FORCE_INLINE void put(uint32_t cb, uint32_t from, uint32_t at) { pack_tile<true>(from, cb, at); }
 }  // namespace
 void kernel_main() {
@@ -174,6 +177,7 @@ void kernel_main() {
 
         take(d::T_R2);
         cb_wait_front(d::P_G, 4);
+        copy_from(d::P_R2);
         const d::Range r = d::range(l, d::position(get_arg_val<uint32_t>(0)));
         tile_regs_acquire();
         bool first = true;
@@ -186,11 +190,13 @@ void kernel_main() {
             for (uint32_t t = 0; any && t < 5; ++t) {
                 copy_tile(d::P_R2, 5 * g + t, first ? t : 5);
                 if (!first) {
-                    add(t, 5, t);
+                    add_binary_tile_init();
+                    add_binary_tile<DstRoundingMode::Default, DST_ACCUM_MODE, 4>(t, 5, t, TOP);
                 }
             }
             first = first && !any;
         }
+        copy_from(d::P_G);
         recip_tile_init();
         recip_tile(4, TOP);  // column 0: 1 / sum of exp
         for (uint32_t i = 0; i < 4; ++i) {
