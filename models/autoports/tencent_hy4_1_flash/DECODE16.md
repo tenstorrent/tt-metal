@@ -354,6 +354,7 @@ code changed too in 3bb4a6dbce4 (shared functions, for room in the kernel config
 | HY41_SUM=1 | -0.281 | -0.403 | -0.311 | -0.437 | 1226_151549 | default (asked for: 0.15) |
 | HY41_SUM=2 | -0.393 | -0.508 | -0.539 | -0.582 | 1226_151553 | removed: 0.11, 0.11, 0.23, 0.15 beyond SUM=1, asked for: 0.2 |
 | rings 30,24 | +0.017 | +0.004 | +0.016 | -0.005 | 1226_151556 | no gain; equal checksums, so this is also how far two runs differ |
+| rings 22,32 | +0.115 | +0.159 | +0.105 | +0.077 | 1226_151600 | slower; 38,16 stays |
 
 HY41_ROT=4 costs more than its limit of 0.1 ms per step at 1M (0.139). The limit named no length, so it is not kept there. The main session accepted that knowingly on 2026-12-26: 16
 users at 1M at once do not fit in the pool, ROT=4 and SUM=1 together are expected to be faster than before at 1M too (sum of the two rows; the combination itself is still to be timed),
