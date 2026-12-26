@@ -35,7 +35,7 @@ void kernel_main() {
             *W(a + 1024) = seq;
             if constexpr (SPREAD) {
                 st[6] = get_timestamp_32b();  // exponentials packed
-                to_groups(kcore, me, a, SLOT, 0, 2);
+                to_groups(kcore, me, a, SLOT, 0, 3);
             }
             cb_pop_front(SIG_B, 1);
         }

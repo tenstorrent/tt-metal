@@ -31,6 +31,21 @@ struct Tx {
         NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
         ++n;
     }
+    // the same bytes to the same address on several cores
+    FORCE_INLINE void begin(uint32_t len, uint32_t src, uint32_t dst) {
+        begin(len);
+        for (uint32_t b : BUF) {
+            NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_TARG_ADDR_LO, src);
+            NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_RET_ADDR_LO, dst);
+        }
+    }
+    FORCE_INLINE void send(uint32_t core) {
+        const uint32_t b = BUF[n & 1];
+        while (!noc_cmd_buf_ready(noc_index, b));
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_RET_ADDR_COORDINATE, core);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+        ++n;
+    }
     FORCE_INLINE void end() {
         noc_nonposted_writes_num_issued[noc_index] += n;
         noc_nonposted_writes_acked[noc_index] += n;
@@ -57,17 +72,17 @@ inline void clear_q_tile(uint32_t a) {
 // each core receives from a different sender
 inline void to_others(const uint32_t* core, uint32_t me, uint32_t a, uint32_t len, uint32_t j0, uint32_t j1) {
     Tx tx;
-    tx.begin(len);
-    for (uint32_t j = j0; j < j1; ++j) tx.send(core[(me - j) & (K - 1)], a, a);
+    tx.begin(len, a, a);
+    for (uint32_t j = j0; j < j1; ++j) tx.send(core[(me - j) & (K - 1)]);
     tx.end();
 }
 // The exponentials tile at `a` to the other cores of core groups g0..g1-1 before mine: a group of 4 cores sums the tiles
 // from its own first core on, so tile k is wanted first by the group of core k, then by the one before it, ...
 inline void to_groups(const uint32_t* core, uint32_t me, uint32_t a, uint32_t len, uint32_t g0, uint32_t g1) {
     Tx tx;
-    tx.begin(len);
+    tx.begin(len, a, a);
     for (uint32_t g = g0; g < g1; ++g) {
-        for (uint32_t j = g == 0; j < 4; ++j) tx.send(core[((me - 4 * g) & 12) + ((me + j) & 3)], a, a);
+        for (uint32_t j = g == 0; j < 4; ++j) tx.send(core[((me - 4 * g) & 12) + ((me + j) & 3)]);
     }
     tx.end();
 }

@@ -175,7 +175,6 @@ void kernel_main() {
             PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (P + (c0 + i) * SLOT) >> 4));
             pack_tile<true>(0, CB_OUT, 0);
             cb_push_back(SIG_B, 1);
-            if constexpr (SPREAD) cb_push_back(SIG_A, 1);
             PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (base + OFF_SUM + i * 1024) >> 4));
             pack_tile<true>(1, CB_OUT, 0);
             cb_push_back(SIG_A, 1);
