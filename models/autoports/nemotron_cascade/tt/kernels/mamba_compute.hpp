@@ -30,6 +30,25 @@ inline void cascade_add_square() {
         sfpi::dst_reg++;
     }
 }
+#ifdef SCAN_NORM_GROUP
+// Load three successive columns once per SFPU invocation, in the
+// baseline accumulation order. Each intermediate remains FP32.
+template <int iterations>
+inline void cascade_add_three_squares() {
+#pragma GCC unroll 4
+    for (int i = 0; i < iterations; ++i) {
+        const sfpi::vFloat x = sfpi::dst_reg[32];
+        const sfpi::vFloat y = sfpi::dst_reg[64];
+        const sfpi::vFloat z = sfpi::dst_reg[96];
+        const sfpi::vFloat sum = sfpi::dst_reg[0];
+        const sfpi::vFloat a = sum + x * x;
+        const sfpi::vFloat b = a + y * y;
+        sfpi::dst_reg[0] = b + z * z;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
 // Tiles 0..3 hold S, x, B and C. Keep the rounded products
 // separate from the sum to preserve the same FP32 rounding points.
 template <int iterations>
@@ -338,10 +357,19 @@ inline void group_norm(uint32_t core) {
     mul_binary_tile_init();
     mul_binary_tile<true, bands>(0, 0, 0, vectors);
     binop_with_scalar_tile_init();
+#ifdef SCAN_NORM_GROUP
+    for (uint32_t i = 1; i < 16; i += 3) {
+        copy_tile(21, base + i, 1);
+        copy_tile(21, base + i + 1, 2);
+        copy_tile(21, base + i + 2, 3);
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_add_three_squares, (bands), 0, vectors));
+    }
+#else
     for (uint32_t i = 1; i < 16; ++i) {
         copy_tile(21, base + i, 1);
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_add_square, (bands), 0, vectors));
     }
+#endif
     fixed_row_sum<live_rows>();
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0x3b000000, VectorMode::C);  // 1/512

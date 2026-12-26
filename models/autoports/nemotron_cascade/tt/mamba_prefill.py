@@ -32,6 +32,7 @@ def run(
     lookahead=False,
     wide_carry=False,
     gather_pipeline=False,
+    fold_norm=False,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -127,6 +128,7 @@ def run(
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
                 + ([("WIDE_CARRY", "1")] if wide_carry else [])
                 + ([("GATHER_PIPELINE", "1")] if gather_pipeline else [])
+                + ([("SCAN_NORM_GROUP", "1")] if fold_norm else [])
                 + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
                 + ([("COUNTED_SCAN", "1")] if length == 128 else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),
