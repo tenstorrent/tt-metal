@@ -55,7 +55,17 @@ def _params(temperature, top_p, seeds):
 
 
 class Sampler:
-    def __init__(self, mesh, *, shard_vocab=True, profile=False, fast_peak=False, owner_only=False, bank_lut=False):
+    def __init__(
+        self,
+        mesh,
+        *,
+        shard_vocab=True,
+        profile=False,
+        fast_peak=False,
+        owner_only=False,
+        bank_lut=False,
+        histogram="multicast",
+    ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
         self.mesh = mesh
@@ -64,6 +74,9 @@ class Sampler:
         self.all_cores = self.workers.merge(_grid(10, 0, 10, 1))
         self.coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i)) for i in range(8)]
         self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
+        if histogram not in ("multicast", "scatter", "fused"):
+            raise ValueError("Invalid histogram mode")
+        self.histogram = histogram
         self.owner_only = owner_only
         self.bank_lut = bank_lut
         width = 256 if owner_only else 1024
@@ -164,6 +177,10 @@ class Sampler:
             defines.append(("OWNER_ONLY", "1"))
         if self.bank_lut:
             defines.append(("BANK_LUT", "1"))
+        if self.histogram != "multicast":
+            defines.append(("SCATTER_BINS", "1"))
+        if self.histogram == "fused":
+            defines.append(("FUSE_HISTOGRAM", "1"))
         worker = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "sample_worker.hpp"),
             core_ranges=self.workers,
@@ -245,9 +262,24 @@ def profile_steps(sampler, batch):
     )
 
 
-def probe(mesh, repeat=False, shard_vocab=True, profile=False, fast_peak=False, owner_only=False, bank_lut=False):
+def probe(
+    mesh,
+    repeat=False,
+    shard_vocab=True,
+    profile=False,
+    fast_peak=False,
+    owner_only=False,
+    bank_lut=False,
+    histogram="multicast",
+):
     sampler = Sampler(
-        mesh, shard_vocab=shard_vocab, profile=profile, fast_peak=fast_peak, owner_only=owner_only, bank_lut=bank_lut
+        mesh,
+        shard_vocab=shard_vocab,
+        profile=profile,
+        fast_peak=fast_peak,
+        owner_only=owner_only,
+        bank_lut=bank_lut,
+        histogram=histogram,
     )
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
@@ -419,6 +451,7 @@ if __name__ == "__main__":
     parser.add_argument("--fast-peak", action="store_true")
     parser.add_argument("--owner-only", action="store_true")
     parser.add_argument("--bank-lut", action="store_true")
+    parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="multicast")
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -436,6 +469,7 @@ if __name__ == "__main__":
             fast_peak=opts.fast_peak,
             owner_only=opts.owner_only,
             bank_lut=opts.bank_lut,
+            histogram=opts.histogram,
         )
         print("Identical seed, position, and logits across every active row")
         probe(
@@ -446,6 +480,7 @@ if __name__ == "__main__":
             fast_peak=opts.fast_peak,
             owner_only=opts.owner_only,
             bank_lut=opts.bank_lut,
+            histogram=opts.histogram,
         )
     finally:
         ttnn.close_mesh_device(mesh)

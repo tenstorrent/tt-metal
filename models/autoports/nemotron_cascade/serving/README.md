@@ -294,3 +294,32 @@ retained even when later checks succeed.
 * 03:26:04, E B1 after the helper read change, 72b9be2ee74 critical rank
   publish/wait/peer reads/add and store 523/1,881/1,593/1,580 cycles. Reads
   1.18 µs vs 2.67 µs at 61f136bc244, a 1.49 µs reduction.
+* 03:28:33–03:30:35, 72748bd7944 live attempt. Four-chip worker programs
+  104–110 failed compilation during decode warmup. Static CB end 1,197,056
+  overlapped a sampler inbox at 1,138,496. The runner reset the chips.
+  44713fc3bc2 aliases non-overlapping attention input and QKV lifetimes.
+  91fe79db28d reserves sampler L1 before any sampled forward, including
+  direct trace creation. CPU order mock passed both sampled and logits-only
+  paths. Estimate 0.05 h, actual 0.034 h attempt plus 0.016 h reservation fix.
+* 03:32:31–03:33:20, 0.014 h CPU scheduler study (estimate 0.05 h).
+  With 16 simultaneous 128-output requests, the 1:12 policy used B16 for
+  115 steps and B8 for 24 at P128. P4096 used 434 B3, 317 B2 and 96 B1
+  steps. At P32768 and P131072 the next user's prefill outlasted all 128
+  outputs, giving 2,032 B1 steps. No preemptions. The simulated 1:5 policy
+  increased P4096 peak active requests from 4 to 8. These are schedule
+  counts only. The live benchmark retains client-side timestamps.
+* 03:33:27–03:33:49, b92fb278f3f, 0.006 h device time after a 0.109 h queue.
+  Total elapsed since shortcut, owner and LUT work began, 0.216 h. All
+  activity, reload, slot, padding, seed, rank and tie checks passed. Exact
+  uniform p=1/131072 and one extra Q24 unit selected 0 and 1 respectively.
+  Singleton on rank 3 stayed exact for 100 replays, 210.96 µs vs 408.89 µs
+  with a larger nucleus, in line with the 182 µs estimate. B1 greedy 51.44 µs
+  and repeat 44.10 vs 60.16/59.66. B16 greedy 278.60/278.55 vs 338.89/343.34.
+  Stochastic B16 2,577.84/2,447.68 µs vs profiled 2,490.73/2,629.22,
+  no consistent gain. All-padding 124.49 µs vs 180.18.
+* 03:34:10, estimate 0.16 h. B1 root histogram multicast 114,209/109,169/
+  117,112 cycles, 252.2 µs at 1,350 MHz. Four B16 rows per rank make this
+  ~950 µs. Route each 8-byte bin only to its actual reducing worker, retaining
+  alignment and the integer summation order. Expect 165–220 µs B1. Also
+  fold the first histogram into exponentiation to save one pass over scores.
+  The fresh loop could save a portion of 24,940/90,650 cycles for B1/B16.

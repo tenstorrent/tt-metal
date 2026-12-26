@@ -156,10 +156,12 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         return;
     }
     const int32_t max_q = q16(s->result.key);
+#ifndef FUSE_HISTOGRAM
     for (uint32_t i = 0; i < N; ++i) {
         s->weight[i] = weight(s->keys[i], max_q, scale, s->lut);
     }
 
+#endif
     mark(s, 6);
     // Find the nucleus boundary in three radix passes (6,5,5). Every worker
     // owns one histogram column and independently sums it over all 64 ranges.
@@ -171,15 +173,36 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         for (uint32_t i = 0; i < bins; ++i) {
             s->hist[i] = 0;
         }
-        for (uint32_t i = 0; i < N; ++i) {
-            uint32_t key = s->keys[i];
-            if ((key & mask) == prefix) {
-                const uint32_t bin = (key >> shift) & (bins - 1);
-                s->hist[bin] += s->weight[i];
+#ifdef FUSE_HISTOGRAM
+        if (!pass) {
+            for (uint32_t i = 0; i < N; ++i) {
+                const uint32_t key = s->keys[i];
+                const uint64_t w = weight(key, max_q, scale, s->lut);
+                s->weight[i] = w;
+                s->hist[key >> 10] += w;
+            }
+        } else
+#endif
+        {
+            for (uint32_t i = 0; i < N; ++i) {
+                uint32_t key = s->keys[i];
+                if ((key & mask) == prefix) {
+                    const uint32_t bin = (key >> shift) & (bins - 1);
+                    s->hist[bin] += s->weight[i];
+                }
             }
         }
         mark(s, 7 + pass * 4);
+#ifdef SCATTER_BINS
+        // Each column has exactly one consumer. Rotate the issue order and
+        // preserve the low address bits on both ends of each 8-byte write.
+        for (uint32_t i = 0; i < bins; ++i) {
+            const uint32_t bin = (i + core) & (bins - 1);
+            noc_async_write(addr(&s->hist[bin]), peer(bin, addr(&s->merged[core][bin])), 8);
+        }
+#else
         noc_async_write_multicast_loopback_src(addr(s->hist), multicast(addr(s->merged[core])), bins * 8, 64);
+#endif
         barrier(core);
         mark(s, 8 + pass * 4);
         uint64_t local = 0;
