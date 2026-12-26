@@ -28,7 +28,7 @@ if __name__ == "__main__":
     from vllm.v1.structured_output import StructuredOutputManager
     from vllm_tt_plugin.scheduler import TTScheduler
 
-    def scheduler():
+    def scheduler(interleave):
         root = Path(os.environ.get("TT_METAL_HOME") or Path(__file__).resolve().parents[4])
         default = (
             root.parent
@@ -41,20 +41,23 @@ if __name__ == "__main__":
         model.max_model_len = 1048576
         settings = SchedulerConfig(
             max_num_seqs=16,
-            max_num_batched_tokens=4096,
+            max_num_batched_tokens=1024 if interleave else 4096,
             max_model_len=1048576,
             enable_chunked_prefill=True,
             async_scheduling=True,
             is_encoder_decoder=False,
         )
         cache = CacheConfig(block_size=128, enable_prefix_caching=True)
+        policy = {"prefill_chunk_alignment": 128}
+        if interleave:
+            policy.update(decode_interleave_prefill_steps=1, decode_interleave_decode_steps=12)
         v = VllmConfig(
             model_config=model,
             scheduler_config=settings,
             cache_config=cache,
             parallel_config=ParallelConfig(),
             device_config=DeviceConfig(device="cpu"),
-            additional_config={"tt": {"prefill_chunk_alignment": 128}},
+            additional_config={"tt": policy},
         )
         # The CPU platform turns async off. Restore the TT scheduler's live settings.
         v.scheduler_config.async_scheduling = True
@@ -91,7 +94,7 @@ if __name__ == "__main__":
             block_hasher=get_request_block_hasher(128, sha256),
         )
 
-    def probe(s, mode):
+    def probe(s, mode, interleave):
         init_none_hash(sha256)
         for i in range(16):
             s.add_request(request(i, 128, 512 if i == 0 and mode == "stagger" else 1024))
@@ -99,8 +102,12 @@ if __name__ == "__main__":
         prefill = []
         late_decodes = []
         interrupted = 0
-        for t in range(1400):
-            if t == 1:
+        # With a 1024-token budget the 16 initial prompts arrive in two groups
+        # of eight. The second group starts after the first 12 decode steps.
+        arrival = 15 if interleave else 1
+        abort = 20 if interleave else 5
+        for t in range(1800):
+            if t == arrival:
                 s.add_request(request(16, 32768, 128))
             out = s.schedule()
             step = out.num_scheduled_tokens
@@ -123,28 +130,38 @@ if __name__ == "__main__":
                 prompt_logprobs_dict={},
                 pooler_output=[],
             )
-            if mode == "cancel" and t == 5:
+            if mode == "cancel" and t == abort:
                 assert "8" in rows
                 s.finish_requests(["8"], RequestStatus.FINISHED_ABORTED)
                 interrupted += 1
             s.update_from_output(out, result)
-            if t == 1:
+            if t == arrival:
                 print(mode, "arrival", len(rows), "waiting", len(s.waiting), "active", len(s.running))
             if not s.running and not s.waiting:
                 break
         else:
             raise AssertionError("No scheduler progress")
-        expected_start = {"full": 1024, "stagger": 512, "cancel": 6}[mode]
+        starts = (
+            {"full": 1025, "stagger": 513, "cancel": 21} if interleave else {"full": 1024, "stagger": 512, "cancel": 6}
+        )
+        expected_start = starts[mode]
         assert peak == 16
         assert prefill[0][0] == expected_start
-        assert [n for _, n in prefill] == [4096] * 8
-        assert late_decodes == ([] if mode == "full" else [expected_start + i for i in (2, 5, 8)])
+        if interleave:
+            assert [n for _, n in prefill] == [1024] * 32
+            # In the equal-length control the second group finishes after
+            # 12 more steps. The staggered cases keep all 15 remaining rows.
+            bursts = 1 if mode == "full" else 31
+            assert late_decodes == [expected_start + k * 13 + i for k in range(bursts) for i in range(1, 13)]
+        else:
+            assert [n for _, n in prefill] == [4096] * 8
+            assert late_decodes == ([] if mode == "full" else [expected_start + i for i in (2, 5, 8)])
         print(
             mode,
             "prefill",
-            prefill,
+            len(prefill),
             "interleaved",
-            late_decodes,
+            len(late_decodes),
             "peak",
             peak,
             "steps",
@@ -153,8 +170,11 @@ if __name__ == "__main__":
             interrupted,
         )
 
-    for mode in ("full", "stagger", "cancel"):
-        s = scheduler()
-        assert s.max_num_running_reqs == s.max_num_active_reqs == 16
-        assert s.scheduler_config.async_scheduling and s.scheduler_config.max_num_batched_tokens == 4096
-        probe(s, mode)
+    for interleave in (False, True):
+        print("Policy", "1 prefill, 12 decode" if interleave else "plugin default")
+        for mode in ("full", "stagger", "cancel"):
+            s = scheduler(interleave)
+            assert s.max_num_running_reqs == s.max_num_active_reqs == 16
+            assert s.scheduler_config.async_scheduling
+            assert s.scheduler_config.max_num_batched_tokens == (1024 if interleave else 4096)
+            probe(s, mode, interleave)

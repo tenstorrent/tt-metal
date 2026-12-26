@@ -215,3 +215,25 @@ retained even when later checks succeed.
   tiny rank exchanges (1,120 bytes per sender before replication, down from
   65,536) imply a 200–300 µs target, saving 350–450 µs. Test all four owner
   ranks on a uniform distribution with the nucleus boundary inside a tie.
+* 03:04:33, estimate 0.10 h, B1 TP helper read optimization 6bebca19eaf.
+  Reserve CB34 early. Copy the local rank's two active 32-byte faces while the
+  helper is sending, then read each of the three remote 64-byte pairs together
+  and scatter faces locally before the unchanged FP32 rank-ordered sum.
+* 03:05:53, verified the C++ sharded rank selector over 100,000 randomized
+  masses and tie counts against one 128-bit CDF draw using a CPU mock exchange.
+  The precise test used `target = (uint128(total) * random) >> 32`, the same
+  tie truncation and arithmetic ordering on every rank.
+* 03:06:18–03:08:55, scheduling experiment, estimate 0.12 h, actual 0.044 h.
+  A 4,096-token chunk occupies around 5.1–6.0 s at the first grouped prefill's
+  160–187 ms per 128. With the plugin's default 2:1 prefill/decode interleave,
+  a decoder could see roughly 0.08 tokens/s during a 32k prefill. A threshold
+  alone was ignored for a single visible prompt by vLLM's scheduler. Set the
+  budget to 1,024 tokens and interleave 12 decode steps after each prefill.
+  At 54 ms B16 this predicts 5.6–6.2 tokens/s with a longer incoming TTFT.
+  The CPU schedule test still verifies the old policy. Under the candidate,
+  sixteen 128-token prompts start in two groups of eight. User 17 waits until a
+  slot frees. The equal control allows 12 more decode steps as group two exits.
+  Staggered and cancelled runs both permit 372 decoder steps while prefill is
+  pending, in 31 bursts of 12. All six CPU checks had zero preemptions.
+  The no-argument serving launcher now selects asynchronous decode with prefix
+  caching and device sampling. Host-only sampling remains a diagnostic option.
