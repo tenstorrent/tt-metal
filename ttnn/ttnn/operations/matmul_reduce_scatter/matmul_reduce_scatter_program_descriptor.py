@@ -686,7 +686,7 @@ def create_mesh_program_descriptor(mesh, a, w, out, plan, *, cluster_axis, ring,
                 ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True),
                 rect,
                 plan.gx,
-                ttnn.McastFixedSenderConfig(sender_index=0),
+                ttnn.McastFixedSenderConfig(sender_index=0, placement=ttnn.McastSenderPlacement.Staggered),
                 ttnn.McastCoreOrder.RowMajor,
             )
             mc_w = ttnn.Mcast(
@@ -694,7 +694,8 @@ def create_mesh_program_descriptor(mesh, a, w, out, plan, *, cluster_axis, ring,
                 ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True),
                 rect,
                 plan.gy,
-                ttnn.McastFixedSenderConfig(sender_index=0),
+                # staggered with index 1: column x's sender is row (x + 1) % gy, never the A sender of its row (Perf 2)
+                ttnn.McastFixedSenderConfig(sender_index=1 % plan.gy, placement=ttnn.McastSenderPlacement.Staggered),
                 ttnn.McastCoreOrder.ColumnMajor,
             )
             mc_a.attach(program, "a", [reader], SEM_MCAST_FIRST)

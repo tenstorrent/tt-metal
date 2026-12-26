@@ -4,8 +4,9 @@
 // matmul_reduce_scatter — matmul-core reader (NCRISC, NoC0): load_operands.
 //
 // Per round, per matmul (step order), per K-block of kb tiles: one A block (bm x kb, row stride kb) and one W block
-// (kb x bn, row stride bn). The first core of each grid row reads the row's A block from DRAM and multicasts it
-// along the row; the first core of each grid column reads its W block and multicasts it down the column (kernel_lib
+// (kb x bn, row stride bn). One core of each grid row reads the row's A block from DRAM and multicasts it
+// along the row; one core of each grid column reads its W block and multicasts it down the column (staggered so no
+// core does both; kernel_lib
 // Mcast, handshake). Every core pushes NOMINAL-size blocks (tiles past the slice edge are left unread: they only
 // feed outputs that are never stored or summed), so every core's CB write pointer agrees with its sender's.
 // Resident operand (A for column stripes / W for row bands, when it fits): read and multicast for the round's first
@@ -69,8 +70,11 @@ void kernel_main() {
     auto a_rx = mc_a.optional_receiver(noc);
     auto w_tx = mc_w.optional_sender(noc);
     auto w_rx = mc_w.optional_receiver(noc);
-    const bool a_sender = cx == 0;
-    const bool w_sender = cy == 0;
+    // Staggered senders (Perf 2, first_send_latency; host: McastFixedSenderConfig placement=Staggered, A index 0,
+    // W index 1): row y's A sender is column y % gx, column x's W sender is row (x + 1) % gy, so no core reads both A
+    // and W (core (0, 0) used to, doubling its DRAM reads on the first matmul and gating every row / column multicast).
+    const bool a_sender = cx == (cy % gx);
+    const bool w_sender = cy == ((cx + 1) % gy);
 
     for (uint32_t rm = 0; rm < Rm; ++rm) {
         for (uint32_t rn = 0; rn < Rn; ++rn) {

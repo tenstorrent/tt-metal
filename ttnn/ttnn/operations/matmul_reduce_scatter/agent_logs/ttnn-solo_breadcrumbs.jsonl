@@ -1,3 +1,4 @@
 {"event":"stage","stage":"design","status":"end","note":"L1-landing relay, stock chain, 110-core 2D split, calculator rank1 276us","ts":"2026-12-26T00:45:09+00:00"}
 {"event":"stage","stage":"build","status":"end","note":"acceptance 12/12 (dev+non-dev); fp32 and bf16 outputs bit-exact vs stock on 4 model cases","ts":"2026-12-26T01:18:04+00:00"}
 {"event":"perf_measurement","round":1,"k1792":"318.5->279.2 fastest","k640":"256.2->255.2","graduated":["relay_cut_through","port_pull_pipeline"],"null":["matmul_floor"],"ts":"2026-12-26T02:54:13+00:00"}
+{"event":"perf_measurement","round":2,"k1792":"279.2->271.9 fastest","k640":"255.2->251.7","graduated":["first_send_latency (staggered senders)"],"null":["full_packets","w_read_spread"],"ts":"2026-12-26T03:25:25+00:00"}

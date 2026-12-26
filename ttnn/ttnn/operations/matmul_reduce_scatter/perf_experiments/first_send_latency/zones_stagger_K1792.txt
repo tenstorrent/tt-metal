@@ -1,0 +1,12 @@
+== dev 0: first c_mm end min 32.3 med 32.5 max 32.9 (slowest (1, 9)); first c_mm dur mean 32.0, 2nd 25.6; first rd_mm end max 24.8 ((1, 2))
+   core (5, 5): c_mm1 [0.5,32.5] rd_mm1 end 24.5
+   port first stage ready: [(35.3, (15, 2)), (35.4, (15, 3))]
+== dev 1: first c_mm end min 32.9 med 33.1 max 33.5 (slowest (1, 11)); first c_mm dur mean 32.7, 2nd 25.6; first rd_mm end max 25.5 ((1, 2))
+   core (5, 5): c_mm1 [0.5,33.1] rd_mm1 end 25.1
+   port first stage ready: [(87.6, (15, 2)), (87.6, (15, 3)), (138.8, (15, 4)), (139.0, (15, 5))]
+== dev 2: first c_mm end min 33.5 med 33.7 max 34.0 (slowest (1, 2)); first c_mm dur mean 33.2, 2nd 25.6; first rd_mm end max 25.9 ((1, 2))
+   core (5, 5): c_mm1 [0.5,33.7] rd_mm1 end 25.6
+   port first stage ready: [(88.0, (15, 5)), (88.2, (15, 4)), (132.8, (15, 3)), (134.1, (15, 2))]
+== dev 3: first c_mm end min 33.6 med 33.8 max 34.1 (slowest (1, 8)); first c_mm dur mean 33.3, 2nd 25.6; first rd_mm end max 26.0 ((1, 2))
+   core (5, 5): c_mm1 [0.5,33.8] rd_mm1 end 25.8
+   port first stage ready: [(36.4, (14, 5)), (36.6, (14, 4))]

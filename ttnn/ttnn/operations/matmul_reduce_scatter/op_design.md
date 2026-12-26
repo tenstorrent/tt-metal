@@ -48,6 +48,7 @@
 | Speed of light (fp32 wire) | 85 0xx (matmul) / eth 72 090 at 50 GB/s | feature_spec `sol_terms_fp32_wire`; matmul 84 954 (HiFi4, 110 cores) binds |
 | Roofline, link at measured rate | ≈ 235 000 | end chip's outgoing link carries the 3 fp32 slices it starts: 3 × 640×1408×4 B = 10.81 MB over 2 links × 23 GB/s (prompt: links measured 22.5–24 GB/s/direction on this Galaxy). No design can avoid this: P_0's contribution to slices 1..3 must cross link 0→1, and the add semantics need fp32 (tf32-significant) operands. |
 | Calculator estimate (rank 1) | 275 952 | `pipeline_spec.py pipeline_spec.json --sweep` (below) |
+| Measured (final, after Perf 2) | 271 897 fastest / 284 864 slowest (K=1792); 251 652 / 258 659 (K=640) | same protocol |
 | Measured (Phase 0) | 320 230 fastest / 333 342 slowest (K=1792); 256 208 / 262 871 (K=640) | perf_focus_measure.py, ccl_perf protocol, fp32 out, 5×500 calls. Stage zones: matmul 117 µs (SOL 85), end-chip link active ~222 µs at ~24 GB/s/link + 52 µs idle waiting for staged data |
 
 Calculator record:

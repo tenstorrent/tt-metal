@@ -1,0 +1,81 @@
+--- ../../kernels/matmul_reduce_scatter_reader.cpp	2026-12-26 00:53:37.218815472 +0000
++++ kernels_remap/matmul_reduce_scatter_reader.cpp	2026-12-26 03:09:24.514067997 +0000
+@@ -12,6 +12,11 @@
+ // matmul only; later matmuls of the round re-push the same slots credit-only (the CB holds exactly nkb blocks, so the
+ // FIFO wraps onto the data the first matmul left there).
+ //
++// w_read_spread / bank-run remap experiment: a core's bn piece columns are mapped so they sit in ONE DRAM bank at
++// consecutive bank offsets (slice-local cols blk*NB*bn + i + NB*c, c = 0..bn-1, for the first floor(Ns / (NB*bn))
++// groups of NB pieces; the rest keep the contiguous mapping). Every W K row of the piece is then a single
++// bn*w_tile-byte contiguous read (one request, one DRAM page run) instead of bn scattered single-tile reads.
++// The writer stores tile (r, c) at the same mapped column (mrs::mrs_colmap), so the output is unchanged bit for bit.
+ // Raw-API note: the DRAM read of a line's block is a TensorAccessor loop (no helper reads a 2D tile block with a
+ // clipped edge); the multicast is the kernel_lib McastArgs pipe.
+
+@@ -19,7 +24,7 @@
+ #include "api/dataflow/dataflow_api.h"
+ #include "api/dataflow/noc.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/w_read_spread/kernels_remap/matmul_reduce_scatter_common.hpp"
+
+ using namespace dataflow_kernel_lib;
+
+@@ -101,7 +106,12 @@
+                             }
+                         }
+                     }
+-                    if (w_read) {
++                    if (w_read && c_in < mrs::mrs_colmap_q(Ns, bn)) {
++                        const uint32_t g = (scatter_m ? 0 : j * Ns) + mrs::mrs_colmap(c_in, 0, bn);
++                        for (uint32_t k = 0; k < kb; ++k) {
++                            noc_async_read(w_acc.get_noc_addr((b * kb + k) * Nt + g), w_wp + k * bn * w_tile, bn * w_tile);
++                        }
++                    } else if (w_read) {
+                         for (uint32_t k = 0; k < kb; ++k) {
+                             const uint32_t base = (b * kb + k) * Nt + col0;
+                             for (uint32_t c = 0; c < cols; ++c) {
+--- ../../kernels/matmul_reduce_scatter_writer.cpp	2026-12-26 01:50:46.090653735 +0000
++++ kernels_remap/matmul_reduce_scatter_writer.cpp	2026-12-26 03:09:24.516068019 +0000
+@@ -22,7 +22,7 @@
+
+ #include <cstdint>
+ #include "api/dataflow/dataflow_api.h"
+-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/w_read_spread/kernels_remap/matmul_reduce_scatter_common.hpp"
+
+ void kernel_main() {
+     constexpr uint32_t bm = get_compile_time_arg_val(2);
+@@ -140,7 +140,7 @@
+             uint32_t r, c;
+             mrs::piece_tile_rc(i, sb_h, sb_w, bn, r, c);
+             if (r_in + r < Ms && c_in + c < Ns) {
+-                noc_async_write(rp + i * o_tile, out_acc.get_noc_addr((r_in + r) * No + c_in + c), o_tile);
++                noc_async_write(rp + i * o_tile, out_acc.get_noc_addr((r_in + r) * No + mrs::mrs_colmap_any(c_in, c, bn, Ns)), o_tile);
+             }
+         }
+         noc_async_write_barrier();
+--- ../../kernels/matmul_reduce_scatter_common.hpp	2026-12-26 01:19:48.113915059 +0000
++++ kernels_remap/matmul_reduce_scatter_common.hpp	2026-12-26 03:09:15.521966794 +0000
+@@ -73,4 +73,21 @@
+     c = (sb % nsb_n) * sb_w + within % sb_w;
+ }
+
++// bank-run column remap (w_read_spread experiment). NB = DRAM banks.
++#ifndef NUM_DRAM_BANKS
++#define NUM_DRAM_BANKS 8
++#endif
++inline uint32_t mrs_colmap_q(uint32_t Ns, uint32_t bn) {
++    const uint32_t g = NUM_DRAM_BANKS * bn;
++    return (Ns / g) * g;
++}
++// c_in: nominal piece start (multiple of bn) inside [0, q); returns the slice-local column of piece tile c.
++inline uint32_t mrs_colmap(uint32_t c_in, uint32_t c, uint32_t bn) {
++    const uint32_t g = NUM_DRAM_BANKS * bn;
++    const uint32_t blk = c_in / g, i = (c_in % g) / bn;
++    return blk * g + i + NUM_DRAM_BANKS * c;
++}
++inline uint32_t mrs_colmap_any(uint32_t c_in, uint32_t c, uint32_t bn, uint32_t Ns) {
++    return c_in < mrs_colmap_q(Ns, bn) ? mrs_colmap(c_in, c, bn) : c_in + c;
++}
+ }  // namespace mrs

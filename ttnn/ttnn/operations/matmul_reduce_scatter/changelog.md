@@ -108,3 +108,29 @@ K=640 **255.2 / 262.3** (`generated/solo_perf/r2_ref/`).
 
 Ranked headroom on the fastest chip: (1) end-chip link time ~227–231 µs — per-packet efficiency (TRANSPORT);
 (2) end-chip start latency 41 / 19 µs (OVERLAP); (3) W supply → matmul → start latency and middle-chip MMs.
+
+**Portfolio** (3 ideas, one perf-part-optimizer each):
+
+| Idea | Kind | Verdict | Measured | Domain |
+|---|---|---|---|---|
+| first_send_latency: staggered multicast senders (A row y → column y % gx, W column x → row (x+1) % gy), so no core reads both A and W | OVERLAP | **WIN** | K=1792 270.9 / 286.1 (−8.4 / −7.2); K=640 251.2 / 259.0 (−4.0 / −3.3); end-chip start 43 → 35–36 µs (K=1792), 21 → 17–18 µs (K=640); first matmul 40 → 32 µs. Also measured: 2 rounds (bn=2) +46 / +54 µs (small pieces cost the link more); KB_MAX 7 worse | everywhere (gx or gy = 1 degenerates to the old single sender) |
+| full_packets: 14.4 KB packets scattered across core boundaries | TRANSPORT | NULL | isolated stream at the op's load, 2 links: 12/12/8 KB packets 23.84 GB/s/link, full 14.4 KB 24.02 (−0.74%, ~1.7 µs); 8 KB 23.31; 4 KB 14.31 (packet-rate bound). The link is byte-rate bound above ~8 KB packets; not built into the op | — |
+| w_read_spread: W reads spread over 2–4 cores per column / one contiguous request per K row (bank remap) | compute DM | NULL | c_mm flat (113–118 µs vs 117); remap in-op K=1792 −0.4 (noise), K=640 slowest +1.1 (reject). Reads cost ~17–20 µs at kb=28 but neither more readers nor fewer requests helps: a per-K-block latency (DRAM round trip + barrier + handshake), not bandwidth | — |
+
+**Graduated**: staggered senders as the only path (reader flags + host `McastSenderPlacement.Staggered`); the old
+fixed-corner senders deleted.
+
+**Whole op after Perf 2**: K=1792 **271.9 µs fastest / 284.9 µs slowest** (−7.3 / −8.5 vs the round's reference,
+`ccl_perf compare`: win); K=640 **251.7 / 258.7** (−3.5 / −3.6: win). From Phase 0: K=1792 320.2 → 271.9 fastest
+(−15%), 333.3 → 284.9 slowest; K=640 256.2 → 251.7. vs SOL (fp32 wire, sol_terms_fp32_wire): K=1792 271.9 / 85.0 =
+3.2× (measured − SOL = 187 µs); the end chips are now ~35 µs of start latency + ~227 µs of link time at the measured
+~23.8 GB/s per link (rated 50: the eth term at the measured rate is ~227 µs, which the isolated full_packets bench
+confirms as this box's transport floor for 10.81 MB over 2 links). Stock in the model: 493 µs (K=1792) / 441 µs (K=640).
+
+**Golden** (final, `generated/solo_golden/matmul_reduce_scatter/final`): 478 supported_pass, 0 xfail_expected,
+0 xpass_drift, 0 xfail_wrong_mode, 2 supported_fail = the FABRIC_1D_RING mesh-open setup errors (box limitation);
+3 regression tests pass. Acceptance 12/12 incl. bit-exact (fp32 and bf16 outputs). Guard set: both model cases
+improved; the change only moves which core reads/multicasts, every path shares it.
+
+### Helper bypasses — none
+(The staggered senders use the kernel_lib Mcast helper's own `McastSenderPlacement.Staggered`.)

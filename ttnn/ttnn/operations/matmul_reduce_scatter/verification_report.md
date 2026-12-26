@@ -53,3 +53,30 @@ Bit-exact vs stock: 0 differing elements on every chip for both model cases and 
   a guard there would let the whole directory run on a 4x1 box.
 - Pieces at slice edges travel whole (padded tiles are computed and sent but never stored): free on the model shapes,
   wasted link bytes on ragged golden shapes.
+
+## Final state (after Refinement 1 and Perf 1–2)
+
+| Category (`generated/solo_golden/matmul_reduce_scatter/final`) | Count |
+|---|---|
+| supported_pass | 478 |
+| xfail_expected | 0 (every TARGET value is in SUPPORTED) |
+| xpass_drift / xfail_wrong_mode | 0 / 0 |
+| supported_fail | 2 — the FABRIC_1D_RING setup errors (the box opens only a 2x1 mesh under 1D ring) |
+| regression tests | 3 passed |
+
+Bit-exact vs stock after the perf rounds: acceptance `test_bit_exact_vs_stock` (2 model cases + 2 more seeds, fp32 and
+bf16 outputs) 0 differing elements on every chip; `perf_focus_measure.py` re-checks `torch.equal` vs stock before every
+timing.
+
+| Perf (ccl_perf protocol, 1×4 FABRIC_2D, fp32 out) | fastest | slowest |
+|---|---|---|
+| K=1792, Phase 0 | 320.2 µs | 333.3 µs |
+| K=1792, final | **271.9 µs** | **284.9 µs** |
+| K=640, Phase 0 | 256.2 µs | 262.9 µs |
+| K=640, final | **251.7 µs** | **258.7 µs** |
+| stock in the model (linear + reduce_scatter, slowest chip) | 493.3 µs (K=1792) | 440.7 µs (K=640) |
+
+What is left: the end chips' outgoing links carry 10.81 MB of fp32 per call and run at ~23.8 GB/s per link (the isolated
+stream bench reaches 24.0 at best), ~227 µs; plus ~35 µs (K=1792) / ~17 µs (K=640) before the first piece is staged.
+Only fewer bytes (impossible with fp32-exact partials, short of a 24-bit tf32-significant wire packing done on the RISCs)
+or a faster router / more links would move the transport term.
