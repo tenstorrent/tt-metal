@@ -2272,6 +2272,8 @@ FORCE_INLINE void noc_inline_dw_write(
  * The destination nodes can only be Tensix cores + L1 memory address. The destination L1 memory address must be
  * the same on all destination nodes. This API does not support DRAM addresses.
  *
+ * Not available on Quasar: use an L1-sourced multicast write such as \a noc_async_write_multicast instead.
+ *
  * Return value: None
  *
  * | Argument                                 | Description                                                | Type     | Valid Range                                | Required |
@@ -2280,15 +2282,12 @@ FORCE_INLINE void noc_inline_dw_write(
  * | val                                      | The value to be written                                    | uint32_t | Any uint32_t value                         | True     |
  * | be                                       | Byte-enable                                                | uint8_t  | 0x1-0xF                                    | False    |
  * | noc                                      | NOC to use for the transaction                             | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
- * | vc                                       | Virtual channel to use for the transaction                 | uint8_t  | 0-3 (Multicast VCs)                        | False    |
- * | customized_src_addr                      | Custom source address for storing the value to be written  | uint32_t | Any uint32_t value                         | False    |
- * |                                          | (required when `flush` is false)                           |          |                                            |          |
+ * | vc                                       | Virtual channel to use for the transaction                 | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC)| False    |
+ * | customized_src_addr                      | Custom source address for storing the value to be written (required when `flush` is false) | uint32_t | Any uint32_t value                         | False    |
  * | num_dest                                 | Number of destinations in the multicast rectangle          | uint32_t | 1..(number of cores - 1)                   | False    |
  * | dst_type            (template parameter) | Whether the write is targeting L1 or a Stream Register     | InlineWriteDst | DEFAULT, L1, REG                 | False    |
  * | posted              (template parameter) | Whether the call is posted (i.e. ack requirement)          | bool     | true or false                              | False    |
- * | flush               (template parameter) | Whether to flush the NOC transaction before issuing the    | bool     | true or false                              | False    |
- * |                                          | write (`false` callers must prevent races on the caller    |          |                                            |          |
- * |                                          | side)                                                      |          |                                            |          |
+ * | flush               (template parameter) | Whether to flush the NOC transaction before issuing the write (`false` callers must prevent races on the caller side) | bool     | true or false                              | False    |
  *
  * When `flush` is disabled the caller is responsible for providing a valid `customized_src_addr` scratch location and
  * ensuring no outstanding inline write uses that address before issuing another write.
