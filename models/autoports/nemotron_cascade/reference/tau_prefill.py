@@ -38,6 +38,18 @@ def cases(path, side, suffix):
                 yield i, form, sample[form], sample
 
 
+def repetition(ids):
+    # Find the nearest earlier occurrence of the final 128 IDs. Walk
+    # backwards to the first ID of uninterrupted equality at this lag.
+    lag = next((i for i in range(1, len(ids) - 127) if ids[-128:] == ids[-128 - i : -i]), None)
+    if lag is None:
+        return None, None
+    start = len(ids) - 128
+    while start > lag and ids[start - 1] == ids[start - 1 - lag]:
+        start -= 1
+    return lag, start
+
+
 def summarize(logits, tokens, suffix, eos):
     probs = logits.softmax(-1)
     top = logits.argmax(-1)
@@ -66,7 +78,6 @@ def summarize(logits, tokens, suffix, eos):
         p_actual_min=float(likelihood.min()),
         p_eos_mean=float(stop.mean()),
         p_eos_max=float(stop.max()),
-        repeated_period=next((lag for lag in range(1, 129) if torch.equal(actual, tokens[-128 - lag : -lag])), None),
     )
 
 
@@ -78,7 +89,8 @@ def probe(weights, path, output, side=None, suffix=False):
     model = Checkpoint(weights)
     inputs = {}
     labels = {}
-    for i, form, ids, sample in cases(path, side, suffix):
+    ranges = {}
+    for _, form, ids, sample in cases(path, side, suffix):
         if sample["eos"] != eos:
             raise ValueError("EOS mismatch with checkpoint")
         tokens = torch.tensor(ids, dtype=torch.int64)
@@ -95,6 +107,16 @@ def probe(weights, path, output, side=None, suffix=False):
             length=len(ids),
             digest=digest,
         )
+        if suffix:
+            native = sample["prompt_tokens"]
+            lag, start = repetition(sample["generated_ids"])
+            label.update(lag=lag, repeat_from=start)
+            windows = {"ending": len(ids) - 128}
+            if start is not None:
+                windows.update(first=native + start - lag, repeated=native + start)
+            ranges[digest] = windows
+        else:
+            ranges[digest] = {"prompt": len(ids)}
         labels.setdefault(digest, []).append(label)
     if not inputs:
         raise ValueError("No matching diagnostics")
@@ -112,15 +134,26 @@ def probe(weights, path, output, side=None, suffix=False):
         print(f"Layer {i} {kind} elapsed={time.monotonic()-start:.2f}s", flush=True)
     # The last prompt ID predicts the first reply ID. For suffixes,
     # score only inputs whose next token is in the final 128 IDs.
-    logits = model.logits(torch.cat([x[-129:-1] if suffix else x[-1:] for x in hidden.values()]))
+    if suffix:
+        selected = torch.cat([x[pos - 1 : pos + 127] for key, x in hidden.items() for pos in ranges[key].values()])
+    else:
+        selected = torch.cat([x[-1:] for x in hidden.values()])
+    logits = model.logits(selected)
     if not torch.isfinite(logits).all():
         raise ArithmeticError("Nonfinite logits")
-    by_digest = dict(zip(inputs, logits.chunk(len(inputs)), strict=True))
-    for key, z in by_digest.items():
-        metrics = summarize(z, inputs[key], suffix, eos)
-        for label in labels[key]:
-            print(json.dumps(dict(**label, **metrics)), flush=True)
-    torch.save(dict(labels=labels, logits=by_digest, eos=eos), output)
+    by_digest = {}
+    blocks = iter(logits.split(128 if suffix else 1))
+    for key, windows in ranges.items():
+        by_digest[key] = {}
+        for window, pos in windows.items():
+            z = next(blocks)
+            by_digest[key][window] = z
+            metrics = summarize(z, inputs[key][pos : pos + 128], suffix, eos)
+            for label in labels[key]:
+                print(json.dumps(dict(**label, window=window, begin=pos, **metrics)), flush=True)
+    if not suffix:
+        by_digest = {key: value["prompt"] for key, value in by_digest.items()}
+    torch.save(dict(labels=labels, logits=by_digest, eos=eos, ranges=ranges), output)
     print(f"Done elapsed={time.monotonic()-start:.2f}s", flush=True)
 
 
