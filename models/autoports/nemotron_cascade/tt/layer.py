@@ -360,6 +360,8 @@ def run(
     modes[7] = modes[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if prompt_groups:
         modes[16] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if batch_router:
+            modes[57] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if route_union or prompt_groups:
         modes[19] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if fp32_input:
