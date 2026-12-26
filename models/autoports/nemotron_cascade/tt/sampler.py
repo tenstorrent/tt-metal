@@ -83,6 +83,7 @@ class Sampler:
         self.histogram = histogram
         self.parallel_rows = parallel_rows
         self.row_lut = os.getenv("CASCADE_SAMPLER_ROW_LUT", "1") == "1" if row_lut is None else row_lut
+        self.near_peak = os.getenv("CASCADE_NEAR_PEAK", "0") == "1"
         self.narrow = os.getenv("CASCADE_NARROW_SAMPLER", "1") == "1"
         self.owner_only = owner_only
         self.bank_lut = bank_lut
@@ -239,6 +240,8 @@ class Sampler:
             defines.append(("SCATTER_BINS", "1"))
         if self.histogram == "fused":
             defines.append(("FUSE_HISTOGRAM", "1"))
+            if self.near_peak and batch >= 4 and not sharded:
+                defines.append(("NEAR_PEAK", "1"))
         if self.row_lut and batch in (4, 6, 8, 16):
             defines.append(("ROW_LUT", "1"))
         if parallel:
@@ -617,6 +620,75 @@ def probe(
         print("B1 all padding skipped")
 
 
+def benchmark_rows(mesh, path):
+    """Compare real agentic distributions and exact near/far threshold boundaries."""
+    sampler = Sampler(mesh)
+    pool = torch.load(path, mmap=True, weights_only=True)["logits"].reshape(-1, 131072)
+    if pool.shape[0] < 256:
+        raise ValueError("Provide at least 256 FP32 logits rows")
+    selected = pool[torch.linspace(0, len(pool) - 1, 256).long()].bfloat16().reshape(16, 16, 131072)
+    # Adjacent sides of the near-peak boundary, positive and negative.
+    # Every worker except the peak owner has 2,048 tied lower keys.
+    edge = torch.empty((16, 131072), dtype=torch.bfloat16)
+    for i, values in enumerate(edge):
+        sign = 1 if i % 4 < 2 else -1
+        gap = (62 + i % 2) / 128
+        values.fill_(1.75 - gap if sign > 0 else -1.25 - gap)
+        values[((i // 4 + i) % 4) * 32768 + i * 89] = 1.75 if sign > 0 else -1.25
+    timings = {b: [] for b in (4, 6, 8, 16)}
+    ids = ttnn.to_device(_host(mesh, torch.zeros(1, 16, dtype=torch.int32)), mesh)
+    state = torch.stack((torch.arange(16), torch.arange(16) + 97), dim=1).int().reshape(1, -1)
+    meta = ttnn.to_device(_host(mesh, state), mesh)
+    seeds = [(1 << 60) + i * 981 for i in range(16)]
+    sampler.set_params([1.0] * 16, [0.95] * 16, seeds)
+    repeat = 12
+    for index, rows in enumerate([edge, *selected]):
+        scores = torch.zeros(4, 32, 32768, dtype=torch.bfloat16)
+        scores[:, :16] = rows.view(16, 4, 32768).transpose(0, 1)
+        logits = ttnn.from_torch(
+            scores,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            device=mesh,
+        )
+        expected = torch.tensor([oracle(row, 1.0, 0.95, seeds[i], 97 + i + repeat - 1) for i, row in enumerate(rows)])
+        for batch in timings:
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            sampler.run(logits, ids, meta, batch)
+            ttnn.synchronize_device(mesh)
+            trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                sampler.run(logits, ids, meta, batch)
+            finally:
+                ttnn.end_trace_capture(mesh, trace, cq_id=0)
+            ttnn.synchronize_device(mesh)
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            ttnn.synchronize_device(mesh)
+            start = time.perf_counter()
+            for _ in range(repeat):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            elapsed = 1e6 * (time.perf_counter() - start) / repeat
+            ttnn.release_trace(mesh, trace)
+            if index:
+                timings[batch].append(elapsed)
+            target = state.clone()
+            target[0, 1 : batch * 2 : 2] += repeat
+            for result, positions in zip(ttnn.get_device_tensors(ids), ttnn.get_device_tensors(meta), strict=True):
+                torch.testing.assert_close(
+                    ttnn.to_torch(result).flatten()[:batch].long(), expected[:batch], atol=0, rtol=0
+                )
+                torch.testing.assert_close(ttnn.to_torch(positions), target, atol=0, rtol=0)
+        if not index:
+            print("Exact positive and negative BF16 threshold at 62/63 keys below max, every rank")
+        del logits
+    for batch, times in timings.items():
+        print(
+            f"Agentic B{batch} mean us={statistics.mean(times):.2f} median us={statistics.median(times):.2f} times",
+            [round(t, 2) for t in times],
+        )
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -630,6 +702,7 @@ if __name__ == "__main__":
     parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--row-lut", action=argparse.BooleanOptionalAction)
     parser.add_argument("--small-batches", action="store_true")
+    parser.add_argument("--agent-logits", type=Path)
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -666,5 +739,7 @@ if __name__ == "__main__":
             row_lut=opts.row_lut,
             small_batches=opts.small_batches,
         )
+        if opts.agent_logits is not None:
+            benchmark_rows(mesh, opts.agent_logits)
     finally:
         ttnn.close_mesh_device(mesh)

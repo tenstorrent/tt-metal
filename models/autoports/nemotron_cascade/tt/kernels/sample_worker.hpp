@@ -3,6 +3,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "sample_math.hpp"
 
+#if defined(NEAR_PEAK) && (!defined(FUSE_HISTOGRAM) || defined(SHARD_VOCAB))
+#error "Near-peak selection requires one full row per rank and fused weights"
+#endif
+
 namespace cascade_sample {
 #ifdef SHARD_VOCAB
 constexpr uint32_t N = 512;
@@ -219,19 +223,37 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     // owns one histogram column and independently sums it over all 64 ranges.
     uint32_t prefix = 0, mask = 0;
     uint64_t need = 0;
-    for (uint32_t pass = 0; pass < 3; ++pass) {
+    uint64_t mass = 0;
+    uint32_t ties = 0;
+#ifdef NEAR_PEAK
+    // First try exact bins for the peak and the 62 preceding BF16
+    // keys. Bin zero holds all remaining mass, in its correct order
+    // below bin 1. If it contains the boundary, repeat the ordinary
+    // three radix passes on all keys using the cached Q40 weights.
+    const uint32_t base = s->result.key > 63 ? s->result.key - 63 : 0;
+    bool near_peak = true;
+#endif
+    for (uint32_t pass = 0; pass < 3;) {
         const uint32_t shift = 10 - pass * 5;
         const uint32_t bins = pass == 0 ? 64 : 32;
         for (uint32_t i = 0; i < bins; ++i) {
             s->hist[i] = 0;
         }
 #ifdef FUSE_HISTOGRAM
+#ifdef NEAR_PEAK
+        if (near_peak) {
+#else
         if (!pass) {
+#endif
             for (uint32_t i = 0; i < N; ++i) {
                 const uint32_t key = s->keys[i];
                 const uint64_t w = score(key);
                 s->weight[i] = w;
+#ifdef NEAR_PEAK
+                s->hist[key > base ? key - base : 0] += w;
+#else
                 s->hist[key >> 10] += w;
+#endif
             }
         } else
 #endif
@@ -309,18 +331,54 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             return;
         }
 #endif
+#ifdef NEAR_PEAK
+        if (near_peak) {
+            const uint32_t bin = s->result.key >> 10;
+            if (!bin) {
+                near_peak = false;
+                continue;
+            }
+            prefix = base + bin;
+            // Owner-only rows leave each local histogram intact. The
+            // selected bin has strictly positive global mass. Divide
+            // its local mass by one Q40 weight to recover the exact
+            // local tie count without rescanning all 2,048 entries.
+            for (uint32_t i = bin + 1; i < bins; ++i) {
+                mass += s->hist[i];
+            }
+            const uint64_t tied = s->hist[bin];
+            if (tied) {
+                const uint64_t w = score(prefix);
+                for (uint32_t bit = N; bit; bit >>= 1) {
+                    if (uint64_t(ties | bit) * w <= tied) {
+                        ties |= bit;
+                    }
+                }
+            }
+#ifdef SAMPLE_PROFILE
+            for (uint32_t i = 11; i <= 18; ++i) {
+                mark(s, i);
+            }
+#endif
+            break;
+        }
+#endif
         prefix = s->result.key;
         mask |= (bins - 1) << shift;
+        ++pass;
     }
-    uint64_t mass = 0;
-    uint32_t ties = 0;
-    for (uint32_t i = 0; i < N; ++i) {
-        uint32_t key = s->keys[i];
-        if (key > prefix) {
-            mass += s->weight[i];
-        }
-        if (key == prefix) {
-            ++ties;
+#ifdef NEAR_PEAK
+    if (!near_peak)
+#endif
+    {
+        for (uint32_t i = 0; i < N; ++i) {
+            uint32_t key = s->keys[i];
+            if (key > prefix) {
+                mass += s->weight[i];
+            }
+            if (key == prefix) {
+                ++ties;
+            }
         }
     }
     mark(s, 19);

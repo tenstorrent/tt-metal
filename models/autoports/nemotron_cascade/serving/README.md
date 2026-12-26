@@ -1293,3 +1293,34 @@ every decode step in every phase. After server teardown an independent
 cold, logits-only generator matched all 26,720 HTTP IDs one at a time.
 Exit 0 at 13:33:32 UTC, wall 1,352.296 s. Estimate 0.4 h including
 generator, actual 0.376 h device shared with the main run ledger.
+
+### Exact first-pass threshold trial
+
+* 13:34–13:39 UTC, estimate 0.18 h including hardware, actual 0.089 h
+  host through preflight. `CASCADE_NEAR_PEAK=1` opts in on B4 and
+  larger owner ranks. A 64-bin first pass covers the peak BF16 key
+  and 62 adjacent lower keys. Any lower scores stay together in bin
+  zero. If this bin contains the nucleus boundary, recompute the
+  ordinary three radix passes on every key with cached Q40 weights.
+  Otherwise, summing upper local bins gives the strictly higher mass,
+  and dividing the boundary mass by its Q40 weight gives the exact
+  tie count. Both paths use unchanged ID ordering and random draws.
+* At card settings 97/128 short, 253/256 long and 252/256 agentic
+  uniformly spaced reference rows have their threshold inside these
+  63 keys. Of these, 29/238/221 already use the singleton exit. On
+  the remaining rows bypassing two reductions and one full local
+  count scan could save 70–100 µs per draw based on 2964e051829.
+  At 12% active non-singleton coverage on agentic rows that is at
+  most ~35–50 µs/step if six independent rows reach the same barrier.
+  The probability of a non-singleton and no fallback across the six
+  is (252/256)^6 − (221/256)^6 ≈ 50%. Actual gains depend also on
+  the new histogram cost. The standalone test now takes
+  `--agent-logits /tmp/cascade-reference/agent.pt`, with timings
+  for 16 batches per width and exact checks on both sides of the
+  boundary for positive and negative logits.
+* A CPU simulation executed the compiled source of both versions
+  of row_sample over 64 worker coroutines, scattering the actual
+  packets and barriers in memory. All 4,096 randomized outputs
+  matched, including 716 fallbacks. All 272 agentic and boundary
+  rows also matched the FP64 oracle at the last replay position.
+  Seven worker SFPI builds passed for 4, 6, 8 and 16 users.
