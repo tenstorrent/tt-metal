@@ -61,6 +61,37 @@ inline void cascade_state_output() {
         sfpi::dst_reg++;
     }
 }
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 256)
+// Four carried tiles, one accumulated output, one dx vector, B and C.
+// Explicit product stores keep the FP32 multiply and add rounding points.
+template <int tile>
+inline void cascade_accumulate_state(uint32_t decay) {
+    constexpr int offset = 32 * tile;
+    const sfpi::vFloat keep = Converter::as_float(decay);
+#pragma GCC unroll 2
+    for (int i = 0; i < 8; ++i) {
+        const sfpi::vFloat old = sfpi::dst_reg[offset];
+        const sfpi::vFloat dx = sfpi::dst_reg[160];
+        const sfpi::vFloat b = sfpi::dst_reg[192];
+        const sfpi::vFloat c = sfpi::dst_reg[224];
+        sfpi::dst_reg[offset] = old * keep;
+        sfpi::dst_reg[192] = dx * b;
+        const sfpi::vFloat retained = sfpi::dst_reg[offset];
+        const sfpi::vFloat added = sfpi::dst_reg[192];
+        const sfpi::vFloat next = retained + added;
+        sfpi::dst_reg[offset] = next;
+        sfpi::dst_reg[224] = next * c;
+        const sfpi::vFloat term = sfpi::dst_reg[224];
+        if constexpr (tile == 1) {
+            sfpi::dst_reg[0] = term;
+        } else {
+            const sfpi::vFloat sum = sfpi::dst_reg[0];
+            sfpi::dst_reg[0] = sum + term;
+        }
+        sfpi::dst_reg++;
+    }
+}
+#endif
 }  // namespace ckernel::sfpu
 #endif
 
@@ -169,6 +200,15 @@ inline void reduce_row() {
     sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
 }
 
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 256)
+template <int tile>
+inline void add_state_column(uint32_t decay) {
+    unary_bcast<BroadcastType::ROW>(18, 1 + tile, 6);
+    unary_bcast<BroadcastType::ROW>(18, 5 + tile, 7);
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_accumulate_state, (tile), 0, VectorMode::RC, decay));
+}
+#endif
+
 inline void step(uint32_t core, uint32_t user) {
     // Each worker owns [32 channels,128 states] from a single head.
     // Tile 0 = x column, tile 1 = gate column, tiles 2..5 = B rows, 6..9 = C rows.
@@ -179,6 +219,51 @@ inline void step(uint32_t core, uint32_t user) {
     const uint32_t decay = read_tile_value(17, 1, offset);
     const uint32_t skip = read_tile_value(13, 6, 0) << 16;
     cb_reserve_back(11, 4);
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 256)
+    // Full Dst holds eight FP32 tiles. Accumulate S*C in tile zero
+    // instead of writing four intermediates to L1 and rereading them.
+    tile_regs_acquire();
+    copy_from(10, 0, 1);
+    for (uint32_t i = 1; i < 4; ++i) {
+        copy_tile(10, i, i + 1);
+    }
+    reconfig_data_format_srca(18);
+    unary_bcast_init<BroadcastType::COL>(18);
+    unary_bcast<BroadcastType::COL>(18, 0, 5);
+    unary_bcast_uninit<BroadcastType::COL>(18);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(5, dt);
+    unary_bcast_init<BroadcastType::ROW>(18);
+    add_state_column<1>(decay);
+    add_state_column<2>(decay);
+    add_state_column<3>(decay);
+    add_state_column<4>(decay);
+    unary_bcast_uninit<BroadcastType::ROW>(18);
+    reduce_row();
+    copy_from(18, 0, 5);
+    copy_tile(18, 1, 6);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(5, skip, VectorMode::C);
+    add_binary_tile_init();
+    add_binary_tile(0, 5, 0, VectorMode::C);
+    silu_tile_init();
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_silu, (true, 8), 6, VectorMode::C));
+    mul_binary_tile_init();
+    mul_binary_tile(0, 6, 0, VectorMode::C);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(11);
+    for (uint32_t i = 0; i < 4; ++i) {
+        pack_tile(i + 1, 11);
+    }
+    cb_push_back(11, 4);
+    cb_reserve_back(20, 1);
+    pack_reconfig_data_format(20);
+    pack_tile(0, 20);
+    tile_regs_release();
+    cb_push_back(20, 1);
+    cb_pop_front(10, 4);
+#else
     cb_reserve_back(19, 4);
     pack_reconfig_data_format(11);
     for (uint32_t i = 0; i < 4; ++i) {
@@ -242,6 +327,7 @@ inline void step(uint32_t core, uint32_t user) {
     mul_binary_tile(0, 2, 0, VectorMode::C);
     output(20);
     cb_pop_front(19, 4);
+#endif
     cb_pop_front(18, 10);
 }
 

@@ -219,10 +219,10 @@ def main():
         metavar="MASK",
         default=[None],
         help="Bit mask. 1 fuses state terms. B1 2 multicasts, 4 unicasts. Add 8 per 12 writer K tiles (up to 36). "
-        "32 prepares history on reader, 64 broadcasts timestep, 128 relays B16 outputs.",
+        "32 prepares history on reader, 64 broadcasts timestep, 128 relays B16 outputs, 256 uses full Dst.",
     )
     args = parser.parse_args()
-    if any(probe is not None and (not 0 <= probe < 256 or (probe & 7) >= 6) for probe in args.probe):
+    if any(probe is not None and (not 0 <= probe < 512 or (probe & 7) >= 6) for probe in args.probe):
         parser.error("Invalid mixer probe mask")
     if args.also_stagger and (args.all_layers or args.batch != 1 or args.steps < 32 or not args.against):
         parser.error("Paired replay expects a single B1 layer and a baseline with at least 32 steps")

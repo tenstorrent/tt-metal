@@ -384,6 +384,7 @@ def run(
         "compute": ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
+            dst_full_sync_en=bool(mamba_probe and mamba_probe & 256),
             math_approx_mode=False,
         ),
     }
