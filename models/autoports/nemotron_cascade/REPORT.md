@@ -1,4 +1,4 @@
-Current item — record and verify serving settings | 2026-12-26T17:08:46Z | Next — verify served traffic through 131072 | B1 32768 DRAM 65.56%
+Current item — verify served traffic and stream timing | 2026-12-26T17:11:11Z | Next — integrate sampler and TP trials | B1 32768 DRAM 65.56%
 
 ## Release gates
 
@@ -1351,3 +1351,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * T1024 input scatter estimate .38 h. E1, 54 waves, all first exchanges 1456897 cycles (20.0 µs/wave), all up waits 404665 (5.55 µs/wave). Each source sends 18×2048 B to half-row owners before the four local hops. A 32 B/cycle sender spends at least 1,152 cycles on this first phase, then all cores wait for a grid barrier. Stage each worker's incoming 17 or fewer tiles in the retired 12 FP32 tile RMS buffer while up or down runs, using the product retirement barrier to also cover this scatter. The first local copy of 17 tiles overlaps four hops. Aim to hide 1.5–2.5 µs/wave, ~2–3 ms per 1024. No added L1 storage. Compare five layers, two token distributions, marked and unmarked output on every chip.
 
 * ea4a751e02a queued both early-scatter schedules. For a check of the final build and settings, estimate .15 h. Save the effective vLLM switches and model adapter at server startup and explicitly check for model overrides, separately from result measurements. The profiler counters need to be the same for served speed and evaluations. Checkpoint, chat options, token cap, mesh and server class will come from the actual launch. No work in the request path.
+
+* 78dbfde33a9. The CPU-only argument test parsed the exact launch command and rejected a deliberate model override. All future gate launches require identical server arguments, class, mesh and event counters. The check keeps the original pass marks.
+* Served timing verification estimate .12 h. In the running 131072-token trial, HTTP delivered 128 IDs at 112 distinct times, with 620.1 ms in the apparent decode interval vs 751.8 ms at the server. This would overstate generation speed if interpreted as device performance. Preserve the raw HTTP client gate definition. Report engine counters alongside every point, counting duplicate ID timestamps, and total throughput over client wall time including prefill.

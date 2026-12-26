@@ -113,6 +113,57 @@ def mixed(path):
     )
 
 
+def engine_rates(cases):
+    """Expose the effect of SSE coalescing without changing client time measurements."""
+    groups = [("128x128", cases[1:6])] + [(t["name"], [t]) for t in cases[6:] if "error" not in t]
+    rows = []
+    for name, trials in groups:
+        clients = [row for t in trials for row in t["rows"]]
+        n = len(clients)
+        count = sum(len(c["tokens"]) - 1 for c in clients)
+        duplicates = sum(len(c["times"]) - len(set(c["times"])) for c in clients)
+        user_s = sum(c["times"][-1] - c["times"][0] for c in clients)
+        wall_s = sum(t["wall_s"] for t in trials)
+        assert sum(t["time_to_first_token_seconds_count"] for t in trials) == n
+        ttft = 1000 * sum(t["time_to_first_token_seconds_sum"] for t in trials) / n
+        first = 1000 * sum(c["times"][0] - c["start"] for c in clients) / n
+        server_s = sum(t["request_decode_time_seconds_sum"] for t in trials)
+        if count:
+            assert sum(t["request_decode_time_seconds_count"] for t in trials) == n and server_s > 0
+        rows.append(
+            (
+                name,
+                f(ttft),
+                f(first - ttft),
+                f(server_s * 1000 / n),
+                f(user_s * 1000 / n),
+                f(count / server_s if count else None),
+                f((count + n) / wall_s),
+                duplicates,
+            )
+        )
+    table(
+        [
+            "Offered wave",
+            "vLLM TTFT ms",
+            "Extra to client ms",
+            "vLLM decode ms",
+            "HTTP decode ms",
+            "vLLM t/s/user",
+            "Total incl. prefill t/s",
+            "Coalesced IDs",
+        ],
+        rows,
+    )
+    print(
+        "\nvLLM times are request means from the server histograms. Its per-user rate divides all "
+        "inter-token intervals by summed request decode time. Total including prefill uses all output "
+        "tokens and elapsed client wall time. Coalesced IDs share a receive timestamp with a previous "
+        "ID on the same stream. Delayed delivery of early tokens can shorten the observed client decode "
+        "interval and inflate rates based on it. A dash indicates no measurable interval."
+    )
+
+
 def grid(path, storage, mhz, log=None):
     mode = path.stem
     if mode not in ("point", "sweep", "quick-sweep"):
@@ -188,6 +239,7 @@ def grid(path, storage, mhz, log=None):
         "\nTotal includes idle intervals between decode streams. Active total excludes those intervals. "
         "The 128/128 row pools five independent requests and their individual decode durations."
     )
+    engine_rates(cases)
     if not log:
         print("\n128/128 weight floor assumes all experts pending the measured route replay.")
     else:
