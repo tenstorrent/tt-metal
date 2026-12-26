@@ -44,10 +44,8 @@ void kernel_main() {
     // Generate tiles that compute kernel needs BEFORE reader starts pushing data
     // This allows reader to start DRAM reads immediately while writer generates these tiles
     constexpr uint32_t cb_reduction_scaler = tt::CBIndex::c_5;
-    constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;
 
     generate_tile_with_bfloat16_value(cb_reduction_scaler, BF16_ONE_BITS);  // tile with 1.0 for reduction
-    generate_matmul_row_reduce_tile(cb_matmul_reduce);                      // tile for matmul row reduce
 
 #ifdef CAUSAL_MASK
     // Emit *pre-transformed* mask tiles so the compute kernel can stamp them directly

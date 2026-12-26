@@ -45,9 +45,9 @@ constexpr uint32_t kRowKindCycle = 8U;
 
 struct MergeInputs {
     xt::xarray<float> accum;          // (B, H, S, D)
-    xt::xarray<float> running_lse;    // (B, H, S, 1)
+    xt::xarray<float> running_lse;    // (B, H, S, 32), lse in every column
     xt::xarray<float> step_output;    // (B, H, S, D), bf16-representable
-    xt::xarray<float> intermediates;  // (B, H, S, 32), lse in column 0
+    xt::xarray<float> intermediates;  // (B, H, S, 32), lse in every column, as sdpa_fw writes it
 };
 
 struct DeviceMergeInputs {
@@ -70,26 +70,22 @@ MergeInputs make_inputs(uint32_t B, uint32_t H, uint32_t S, uint32_t D, uint32_t
     const std::array<size_t, 4> full_shape{B, H, S, D};
     const std::array<size_t, 4> lse_shape{B, H, S, 1};
     const std::array<size_t, 4> inter_shape{B, H, S, kIntermediatesWidth};
-    MergeInputs in{
-        .accum = make_uniform_xarray<float>(full_shape, -1.0F, 1.0F, seed),
-        .running_lse = make_uniform_xarray<float>(lse_shape, -5.0F, 15.0F, seed + 1U),
-        .step_output = make_uniform_xarray<float>(full_shape, -1.0F, 1.0F, seed + 2U),
-        // Columns 1..31 are padding the merge must ignore; fill them with large junk.
-        .intermediates = make_uniform_xarray<float>(inter_shape, -1.0e6F, 1.0e6F, seed + 3U),
-    };
+    xt::xarray<float> accum = make_uniform_xarray<float>(full_shape, -1.0F, 1.0F, seed);
+    xt::xarray<float> running_lse = make_uniform_xarray<float>(lse_shape, -5.0F, 15.0F, seed + 1U);
+    xt::xarray<float> intermediates_lse = xt::zeros<float>(lse_shape);
     const auto step_lse = make_uniform_xarray<float>(lse_shape, -5.0F, 15.0F, seed + 4U);
     const auto large = make_uniform_xarray<float>(lse_shape, 100.0F, 200.0F, seed + 5U);
     for (uint32_t b = 0; b < B; ++b) {
         for (uint32_t h = 0; h < H; ++h) {
             for (uint32_t s = 0; s < S; ++s) {
-                float& running = in.running_lse(b, h, s, 0);
-                float& step = in.intermediates(b, h, s, 0);
+                float& running = running_lse(b, h, s, 0);
+                float& step = intermediates_lse(b, h, s, 0);
                 step = step_lse(b, h, s, 0);
                 switch (s % kRowKindCycle) {
                     case kFirstMerge:
                         running = kNegInf;
                         for (uint32_t d = 0; d < D; ++d) {
-                            in.accum(b, h, s, d) = 0.0F;
+                            accum(b, h, s, d) = 0.0F;
                         }
                         break;
                     case kSkippedStep: step = kNegInf; break;
@@ -104,7 +100,12 @@ MergeInputs make_inputs(uint32_t B, uint32_t H, uint32_t S, uint32_t D, uint32_t
             }
         }
     }
-    return in;
+    return MergeInputs{
+        .accum = accum,
+        .running_lse = xt::broadcast(running_lse, inter_shape),
+        .step_output = make_uniform_xarray<float>(full_shape, -1.0F, 1.0F, seed + 2U),
+        .intermediates = xt::broadcast(intermediates_lse, inter_shape),
+    };
 }
 
 // Uploads the inputs, the step output as BFLOAT16, and replaces the host step output with the
@@ -121,7 +122,7 @@ DeviceMergeInputs upload(MergeInputs& in) {
 }
 
 // The inputs of one ring step, already on device: a random bf16 step output and intermediates
-// whose column 0 is step_lse (columns 1..31 junk). step_output holds the bf16 values the device has.
+// holding step_lse in every column. step_output holds the bf16 values the device has.
 struct RingStepInputs {
     xt::xarray<float> step_output;  // (B, H, S, D)
     ttnn::Tensor dev_step_output;
@@ -133,8 +134,7 @@ RingStepInputs make_ring_step_inputs(const xt::xarray<float>& step_lse, uint32_t
     const auto& lse_shape = step_lse.shape();
     const std::array<size_t, 4> full_shape{lse_shape[0], lse_shape[1], lse_shape[2], D};
     const std::array<size_t, 4> inter_shape{lse_shape[0], lse_shape[1], lse_shape[2], kIntermediatesWidth};
-    auto intermediates = make_uniform_xarray<float>(inter_shape, -1.0e6F, 1.0e6F, seed + 1U);
-    xt::view(intermediates, xt::all(), xt::all(), xt::all(), xt::range(0, 1)) = step_lse;
+    const xt::xarray<float> intermediates = xt::broadcast(step_lse, inter_shape);
 
     RingStepInputs in;
     in.dev_step_output = to_device_bf16(make_uniform_xarray<float>(full_shape, -1.0F, 1.0F, seed));
@@ -183,6 +183,13 @@ MergeResult reference_merge(const MergeInputs& in) {
     return ref;
 }
 
+// Column 0 of a (B, H, S, 32) lse, after checking every column holds the same value.
+xt::xarray<float> lse_column0(const xt::xarray<float>& lse) {
+    const xt::xarray<float> column0 = xt::view(lse, xt::all(), xt::all(), xt::all(), xt::range(0, 1));
+    EXPECT_TRUE(xt::all(xt::equal(lse, column0))) << "lse columns 1..31 differ from column 0";
+    return column0;
+}
+
 struct ErrorStats {
     double max_abs = 0.0;
     double max_rel = 0.0;  // |a - e| / max(|e|, 1)
@@ -221,9 +228,8 @@ double accum_error_over_bound(const xt::xarray<float>& actual, const MergeResult
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
             for (size_t s = 0; s < S; ++s) {
-                const double bound =
-                    scale * (1.0e-6 + 4.0 * std::numeric_limits<float>::epsilon() *
-                                          std::max(1.0, std::abs(ref.lse(b, h, s, 0))));
+                const double bound = scale * (1.0e-6 + 4.0 * std::numeric_limits<float>::epsilon() *
+                                                           std::max(1.0, std::abs(ref.lse(b, h, s, 0))));
                 for (size_t d = 0; d < D; ++d) {
                     worst = std::max(worst, std::abs(actual(b, h, s, d) - ref.accum(b, h, s, d)) / bound);
                 }
@@ -298,12 +304,12 @@ TEST_P(RingAttentionMergeTest, SingleMergeMatchesReference) {
     ASSERT_EQ(dev.accum.dtype(), ttnn::DataType::FLOAT32);
     ASSERT_EQ(dev.running_lse.dtype(), ttnn::DataType::FLOAT32);
     ASSERT_EQ(dev.accum.logical_shape(), ttnn::Shape({B, H, S, D}));
-    ASSERT_EQ(dev.running_lse.logical_shape(), ttnn::Shape({B, H, S, 1U}));
+    ASSERT_EQ(dev.running_lse.logical_shape(), ttnn::Shape({B, H, S, kIntermediatesWidth}));
 
     const auto accum = ttml::core::to_xtensor<float>(dev.accum);
     const auto lse = ttml::core::to_xtensor<float>(dev.running_lse);
     const ErrorStats accum_err = compare(accum, ref.accum);
-    const ErrorStats lse_err = compare(lse, ref.lse);
+    const ErrorStats lse_err = compare(lse_column0(lse), ref.lse);
     const double accum_over_bound = accum_error_over_bound(accum, ref);
     fmt::print(
         "[merge] accum max_abs {:.3e} max_rel {:.3e} (error/bound {:.2f}) | lse max_abs {:.3e} max_rel {:.3e}\n",
@@ -408,7 +414,8 @@ TEST_P(RingAttentionMergeTest, RingOfMergesMatchesDirectCombination) {
     const std::array<size_t, 4> lse_shape{B, H, S, 1};
 
     ttnn::Tensor accum = to_device_fp32(xt::zeros<float>(full_shape));
-    ttnn::Tensor running_lse = to_device_fp32(xt::xarray<float>(xt::ones<float>(lse_shape) * kNegInf));
+    ttnn::Tensor running_lse = to_device_fp32(
+        xt::xarray<float>(xt::ones<float>(std::array<size_t, 4>{B, H, S, kIntermediatesWidth}) * kNegInf));
 
     std::vector<xt::xarray<float>> step_outputs;
     std::vector<xt::xarray<float>> step_lses;
@@ -453,7 +460,7 @@ TEST_P(RingAttentionMergeTest, RingOfMergesMatchesDirectCombination) {
     }
 
     const ErrorStats accum_err = compare(ttml::core::to_xtensor<float>(accum), ref_accum);
-    const ErrorStats lse_err = compare(ttml::core::to_xtensor<float>(running_lse), ref_lse);
+    const ErrorStats lse_err = compare(lse_column0(ttml::core::to_xtensor<float>(running_lse)), ref_lse);
     fmt::print(
         "[ring of {} merges] accum max_abs {:.3e} max_rel {:.3e} | lse max_abs {:.3e} max_rel {:.3e}\n",
         kSteps,

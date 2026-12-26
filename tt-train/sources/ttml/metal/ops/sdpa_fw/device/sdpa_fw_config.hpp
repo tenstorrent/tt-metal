@@ -66,8 +66,7 @@ constexpr auto kKeyCbIndex = tt::CBIndex::c_1;
 constexpr auto kValueCbIndex = tt::CBIndex::c_2;
 constexpr auto kAttnMaskCbIndex = tt::CBIndex::c_3;      // causal: two on-chip tiles; arbitrary: one step's mask tiles
 constexpr auto kIntermediateCbIndex = tt::CBIndex::c_4;  // lse, one fp32 tile per row
-constexpr auto kReductionScalerCbIndex = tt::CBIndex::c_5;   // the ones tile of the row reductions
-constexpr auto kMatMulReduceCbIndex = tt::CBIndex::c_6;      // the ones-column tile of the matmul row reduce, lse mask
+constexpr auto kReductionScalerCbIndex = tt::CBIndex::c_5;   // the ones tile of the row max reduction
 constexpr auto kAttentionWeightsCbIndex = tt::CBIndex::c_7;  // one step's scores, rewritten in place by softmax
 // Online-softmax state, one tile per item row; prev/cur swap roles every K step.
 constexpr auto kPrevMaxValueCbIndex = tt::CBIndex::c_8;
@@ -79,7 +78,7 @@ constexpr auto kPrevMmOutCbIndex = tt::CBIndex::c_13;  // running P @ V accumula
 constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;
 constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
 constexpr auto kGateCbIndex = tt::CBIndex::c_16;
-constexpr uint32_t kNumSDPAForwardCbs = 17U;
+constexpr uint32_t kNumSDPAForwardCbs = 16U;
 
 // Circular-buffer depths in tiles; 0 = the CB is not created.
 struct SDPAForwardCbTiles {
@@ -94,7 +93,6 @@ struct SDPAForwardCbTiles {
     uint32_t mm_out;  // each of prev/cur
     uint32_t output;
     uint32_t reduction_scaler;
-    uint32_t matmul_reduce;
 };
 
 SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks);
