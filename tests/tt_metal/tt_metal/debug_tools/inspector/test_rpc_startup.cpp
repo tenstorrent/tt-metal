@@ -5,11 +5,31 @@
 #include <capnp/rpc-twoparty.h>
 #include <gtest/gtest.h>
 #include <impl/debug/inspector/rpc_server_controller.hpp>
+#include <cstdlib>
+#include <future>
 #include <string>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+namespace tt::tt_metal::inspector {
+
+struct RpcServerControllerTestAccess {
+    static void leave_exited_worker(RpcServerController& controller) {
+        // Model the state after the server loop exits on an error: the server is no longer running,
+        // but the controller still owns its thread handle. Wait for thread exit without joining it.
+        std::promise<void> exited;
+        auto finished = exited.get_future();
+        controller.is_running = true;
+        controller.server_thread = std::thread([&controller, exited = std::move(exited)]() mutable {
+            controller.is_running = false;
+            exited.set_value_at_thread_exit();
+        });
+        finished.get();
+    }
+};
+
+}  // namespace tt::tt_metal::inspector
 
 class InspectorFixture : public ::testing::Test {
   protected:
@@ -104,4 +124,33 @@ TEST_F(InspectorFixture, StartTwoServersOnDifferentPorts) {
     auto address2 = find_free_port_address();
     EXPECT_NO_THROW(start(controller2, address2));
     EXPECT_NO_THROW(try_connect(address2));
+}
+
+TEST_F(InspectorFixture, DestructionAfterWorkerExits) {
+    EXPECT_EXIT(
+        {
+            {
+                tt::tt_metal::inspector::RpcServerController controller;
+                tt::tt_metal::inspector::RpcServerControllerTestAccess::leave_exited_worker(controller);
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+TEST_F(InspectorFixture, RestartAfterWorkerExits) {
+    EXPECT_EXIT(
+        {
+            {
+                tt::tt_metal::inspector::RpcServerController controller;
+                tt::tt_metal::inspector::RpcServerControllerTestAccess::leave_exited_worker(controller);
+                const auto address = find_free_port_address();
+                start(controller, address);
+                try_connect(address);
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
 }
