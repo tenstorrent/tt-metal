@@ -27,7 +27,8 @@ def _ring(collective, kernels, cbs, groups):
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
     mesh = collective.mesh
-    all_cores = _workers().merge(_grid(10, 0, 10, 3))
+    pairs = pool.prompt_pairs
+    all_cores = _workers().merge(_grid(10, 0, 10, 9 if pairs else 3))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 6, 7, 8)]
     base = pool.buf.buffer_address()
     gate = ttnn.get_global_semaphore_address(pool.sem)
@@ -41,11 +42,14 @@ def _ring(collective, kernels, cbs, groups):
             row[10] = base
             row[11], row[12] = coords[:2]
             row[13] = rank
-            row[15], row[16] = coords[2:]
+            row[15], row[16] = coords[2:4]
+            if pairs:
+                for index, coord in enumerate(coords[4:]):
+                    row[25 + index] = coord
         corners = list(rt[0][0])[6:8]
         for helper, core in enumerate(pool.helpers):
             link = helper % 2
-            sender = helper < 2
+            sender = helper >= 8 if pairs else helper < 2
             args = ttnn.RuntimeArgs()
             args[core.x][core.y] = [
                 base + rank * collective.payload,
@@ -55,11 +59,13 @@ def _ring(collective, kernels, cbs, groups):
                 link,
                 *corners,
             ]
+            if pairs:
+                args[core.x][core.y].extend([base, coords[link + 4], coords[link + 6], helper])
             kernel = ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "prompt_sender.cpp"),
                 core_ranges=_grid(core.x, core.y, core.x, core.y),
                 compile_time_args=[collective.chunk],
-                defines=[("SENDER", str(int(sender))), ("GROUPS", str(groups))],
+                defines=[("SENDER", str(int(sender))), ("GROUPS", str(groups)), ("PAIRED", str(int(pairs)))],
                 runtime_args=args,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
@@ -145,6 +151,9 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         if multicast == "striped":
             flags.append(("STRIPED", "1"))
     args = [x, weight, extra, timing, output, xy(0), xy(9)] + [0] * 6 + [ids, 0, 0] + (embeddings or [])
+    if post and collective.pool.prompt_pairs:
+        flags.append(("PAIRED", "1"))
+        args.extend([0] * (30 - len(args)))
     address = [a.buffer_address() if isinstance(a, ttnn.Tensor) else a or 0 for a in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):

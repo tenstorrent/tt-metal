@@ -47,7 +47,7 @@ def exercise(mesh, args):
     torch.manual_seed(1435)
     weights = Weights()
     gold = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
-    collective = Collective(mesh, 32, CollectivePool(mesh))
+    collective = Collective(mesh, 32, CollectivePool(mesh, prompt_pairs=args.paired))
     sampler = Sampler(mesh)
     print(
         f"Helper and sampler allocation {collective.pool.buf.buffer_address()} {sampler.recv.buffer_address()}",
@@ -210,6 +210,7 @@ if __name__ == "__main__":
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
     parser.add_argument("--sweep", action="store_true")
+    parser.add_argument("--paired", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

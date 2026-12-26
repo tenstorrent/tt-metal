@@ -32,7 +32,12 @@ void kernel_main() {
         noc_async_write_barrier();
     };
 #if SENDER
+#if PAIRED
+    const uint32_t destinations[] = {even, get_arg_val<uint32_t>(8), odd, get_arg_val<uint32_t>(9)};
+    size_t arg = 11;
+#else
     size_t arg = 7;
+#endif
     auto fabric = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
     PacketHeaderPool::reset();
@@ -45,10 +50,18 @@ void kernel_main() {
     }
     fabric.open_finish();
     for (uint32_t row = 0; row < 4 * GROUPS; ++row) {
+#if PAIRED
+        const uint32_t xy = destinations[row % 4];
+        const uint32_t source = get_arg_val<uint32_t>(7) + (row % 2) * payload;
+#else
         const uint32_t xy = row % 2 ? odd : even;
+        const uint32_t source = buffer;
+#endif
         const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, recv, 0);
-        noc_semaphore_wait(local, 42);
-        noc_semaphore_set(local, 0);
+        if (!PAIRED || row % 2 == 0) {
+            noc_semaphore_wait(local, 42);
+            noc_semaphore_set(local, 0);
+        }
         for (uint32_t c = 0; c < chunks; ++c) {
             const uint32_t h = c % depth;
             const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
@@ -65,27 +78,37 @@ void kernel_main() {
             backward[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
             auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* header) {
                 conn.wait_for_empty_write_slot();
-                conn.send_payload_without_header_non_blocking_from_address(buffer + chunk * c, size);
+                conn.send_payload_without_header_non_blocking_from_address(source + chunk * c, size);
                 conn.send_payload_flush_non_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
             };
             send(fabric.get_forward_connection(), forward[h]);
             send(fabric.get_backward_connection(), backward[h]);
         }
         noc_async_writes_flushed();
+#if PAIRED
+        // Each receiver announces arrival only after its local payload
+        // has been sent. This protects both the source and ready slots.
+        noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(6)), 1);
+#else
         if (row % 2) {
             noc_semaphore_inc(get_noc_addr(odd & 255, odd >> 8, get_semaphore(6)), 1);
         } else {
             announce(7);
         }
+#endif
     }
     fabric.close();
 #else
-    for (uint32_t i = 0; i < 2 * GROUPS; ++i) {
+    for (uint32_t i = 0; i < (PAIRED ? 1 : 2) * GROUPS; ++i) {
         // Wait for local send completion as well as the three remote
         // payloads before letting the workers reuse the outgoing slot.
         noc_semaphore_wait(local, 1);
         noc_semaphore_set(local, 0);
+#if PAIRED
+        announce(get_arg_val<uint32_t>(10) < 4 ? 7 : 2);
+#else
         announce(2);
+#endif
     }
 #endif
 }

@@ -36,12 +36,15 @@ def _cb(index, count, fp32=False):
 class CollectivePool:
     """The two alternating receive sites occupy disjoint pairs of x=10 helpers."""
 
-    def __init__(self, mesh, rows=32):
+    def __init__(self, mesh, rows=32, prompt_pairs=False):
         self.mesh = mesh
         self.rows = rows
-        self.helpers = [ttnn.CoreCoord(10, y) for y in range(4)]
+        self.prompt_pairs = prompt_pairs
+        # The first four helpers retain their decode addresses and roles.
+        count = 10 if prompt_pairs else 4
+        self.helpers = [ttnn.CoreCoord(10, y) for y in range(count)]
         self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
-        grid = _grid(10, 0, 10, 3)
+        grid = _grid(10, 0, 10, count - 1)
         pages = (4 * 42 * 64 * rows + 2047) // 2048
         memory = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
@@ -49,7 +52,11 @@ class CollectivePool:
             ttnn.ShardSpec(grid, (32, 32 * pages), ttnn.ShardOrientation.ROW_MAJOR),
         )
         self.buf = ttnn.empty(
-            [1, 1, 32, 4 * pages * 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=memory
+            [1, 1, 32, count * pages * 32],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=memory,
         )
         self.sem = ttnn.create_global_semaphore(mesh, grid, 0)
 

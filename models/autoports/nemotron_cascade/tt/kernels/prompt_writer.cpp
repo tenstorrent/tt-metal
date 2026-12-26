@@ -177,6 +177,38 @@ inline void gather(uint32_t core) {
 #ifdef POST
 inline uint64_t helper(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 255, xy >> 8, addr); }
 
+#ifdef PAIRED
+// Two independent receiver sites per pair, one for each 32-token row.
+// The local partial stays on CB6 until its peers have arrived.
+inline void exchange_pair(uint32_t core, uint32_t pair) {
+    constexpr uint32_t payload = 42 * 2048;
+    const uint32_t link = core / 42;
+    const uint32_t sender = get_arg_val<uint32_t>(29 + link);
+    const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * 2048;
+    const uint32_t rank = get_arg_val<uint32_t>(13);
+    cb_wait_front(6, 2);
+    for (uint32_t r = 0; r < 2; ++r) {
+        noc_async_write(get_read_ptr(6) + r * 2048, helper(sender, slots + r * payload), 2048);
+    }
+    noc_async_write_barrier();
+    noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+    for (uint32_t r = 0; r < 2; ++r) {
+        auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore((r ? 2 : 7) + link));
+        noc_semaphore_wait(ready, 1);
+        noc_semaphore_set(ready, 0);
+        const uint32_t worker = r ? 25 + pair * 2 : 11 + pair * 4;
+        const uint32_t receiver = get_arg_val<uint32_t>(worker + link);
+        cb_reserve_back(34, 4);
+        for (uint32_t peer = 0; peer < 4; ++peer) {
+            const auto source = peer == rank ? get_noc_addr(get_read_ptr(6)) : helper(receiver, slots + peer * payload);
+            noc_async_read(source, get_write_ptr(34) + peer * 2048, 2048);
+        }
+        noc_async_read_barrier();
+        cb_pop_front(6, 1);
+        cb_push_back(34, 4);
+    }
+}
+#else
 inline void exchange_row(uint32_t core, uint32_t row) {
     // All outgoing packets originate at the even helper pair. The
     // alternation only changes where remote receive slots reside.
@@ -203,6 +235,7 @@ inline void exchange_row(uint32_t core, uint32_t row) {
     cb_push_back(34, 4);
 }
 #endif
+#endif
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
@@ -217,10 +250,17 @@ void kernel_main() {
         }
         cb_wait_front(6, 4);
         stamp(6);
+#ifdef PAIRED
+        for (uint32_t pair = 0; pair < 2; ++pair) {
+            exchange_pair(core, pair);
+            stamp(8 + 2 * pair);
+        }
+#else
         for (uint32_t row = 0; row < 4; ++row) {
             exchange_row(core, row);
             stamp(7 + row);
         }
+#endif
 #else
         normalize(core);
         gather<50, 84>(core);
