@@ -1,0 +1,139 @@
+// K core, data movement A: reads the window ahead, puts the new token into it and into DRAM, sends the partial sums of the
+// exponentials, sends o to the first W core of every head.
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/k_dm.h"
+
+static uint32_t base, ring;
+inline uint64_t page(uint32_t p, uint32_t off) { return get_noc_addr_from_bank_id<true>(p & 7, ring + (p >> 3) * UNIT + off); }
+inline uint32_t face_row(uint32_t t, uint32_t f, uint32_t r) { return t * LT + (r >> 4) * 1024 + f * 512 + (r & 15) * 32; }
+
+inline void zero_unit(uint32_t dst) {
+    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t o = 0; o < 4096; o += MEM_ZEROS_SIZE) noc_async_read(z, dst + o, MEM_ZEROS_SIZE);
+    noc_async_read_barrier();
+    for (uint32_t o = 4096; o < UNIT; o += 4096) noc_async_read(get_noc_addr(dst), dst + o, 4096);
+    noc_async_read_barrier();
+}
+
+// issue the reads of window unit i for position p; unit of p: the older page (or zeros), merged later
+inline void read_unit(uint32_t i, uint32_t p, uint32_t first, uint32_t dst) {
+    const uint32_t back = ((p >> 5) - i) & 15;
+    int32_t a = (int32_t)(p >> 5) - (int32_t)(back ? back : 16);
+    if (a >= 0) {
+        noc_async_read(page(first + (a & 31), 0), dst, UNIT);
+    } else {
+        zero_unit(dst);
+    }
+}
+// rows of the unit of p that are already of the current page
+inline void merge_unit(uint32_t p, uint32_t first, uint32_t dst) {
+    const uint32_t r = p & 31, pg = first + ((p >> 5) & 31);
+    if (r == 0) return;
+    for (uint32_t t = 0; t < NQ; ++t) {
+        for (uint32_t f = 0; f < 2; ++f) {
+            noc_async_read(page(pg, t * LT + f * 512), dst + t * LT + f * 512, (r < 16 ? r : 16) * 32);
+            if (r > 16) noc_async_read(page(pg, t * LT + 1024 + f * 512), dst + t * LT + 1024 + f * 512, (r - 16) * 32);
+        }
+    }
+}
+
+void kernel_main() {
+    const uint32_t me = get_arg_val<uint32_t>(0);
+    base = get_common_arg_val<uint32_t>(A_BASE);
+    ring = get_common_arg_val<uint32_t>(A_RING);
+    const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O), res = get_common_arg_val<uint32_t>(A_RES);
+    const uint32_t L = base + OFF_L, D = base + OFF_D, T = base + OFF_T, SUM = base + OFF_SUM;
+    const uint32_t user = SPREAD ? 0 : me;
+    uint32_t act = 0;  // layers with an active row so far
+    for (uint32_t s = 0; s < NSEQ; ++s) {
+        const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
+        volatile tt_l1_ptr uint32_t* st = W(res + s * 64);
+        const uint32_t first = W(e)[0] + W(e)[4 + 2 * user] * 32, kv = W(e)[1], dst = W(e)[2];
+        const int32_t pos = (int32_t)W(e)[5 + 2 * user];
+        if (pos < 0) {
+            for (uint32_t h = 0; h < H; ++h) noc_semaphore_inc(at(wxy(h, 0), cnt_o), 1);
+            continue;
+        }
+        act++;
+        const uint32_t p = pos, ip = (p >> 5) & 15, r = p & 31, pg = first + ((p >> 5) & 31);
+        // the window, 16 units at window slot p % 512
+        for (uint32_t k = 0; k < UNITS; ++k) {
+            const uint32_t i = (me + k) & 15;
+            read_unit(i, p, first, SPREAD ? L : L + i * UNIT);
+        }
+        noc_async_read_barrier();
+        const bool mine = !SPREAD || ip == me;
+        const uint32_t lp = SPREAD ? L : L + ip * UNIT;
+        if (mine) {
+            merge_unit(p, first, lp);
+            noc_async_read_barrier();
+        }
+        if constexpr (SPREAD) {  // latent column block d of my positions to core d
+            for (uint32_t d = 0; d < K; ++d) {
+                const uint64_t c = at(kxy(d), 0);
+                noc_async_write_one_packet(L + d * LT, c + D + me * LT, LT);
+                noc_semaphore_inc(c + base + CNT_D, 1);
+            }
+            wait_count(base + CNT_D, act * K);
+        }
+        st[0] = get_timestamp_32b();  // window in L1
+        // the new token: 40 pieces of 16 values, into the window here and into the ring in DRAM
+        wait_count(base + CNT_KV, seq);
+        if (mine) {
+            for (uint32_t t = 0; t < NQ; ++t) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    const uint32_t src = kv + t * 64 + f * 32, o = face_row(t, f, r);
+                    noc_async_write_one_packet(src, get_noc_addr(lp + o), 32);
+                    noc_async_write_one_packet(src, page(pg, o), 32);
+                }
+            }
+        }
+        if constexpr (SPREAD) {
+            for (uint32_t f = 0; f < 2; ++f) noc_async_write_one_packet(kv + me * 64 + f * 32, get_noc_addr(D + ip * LT + face_row(0, f, r)), 32);
+        }
+        noc_async_write_barrier();
+        *W(base + WIN) = seq;
+        st[1] = get_timestamp_32b();  // window complete
+        if constexpr (SPREAD) {
+            if (me < 4) {  // rotary q tiles, gathered on cores 0-3
+                const uint32_t a = base + OFF_Q + (16 + me) * SLOT;
+                wait_count(base + CNT_ROT, seq * H);
+                *W(a + 1024) = seq;
+                to_all(me, a, SLOT);
+            }
+        }
+        // partial sums of the exponentials (one row of 16 heads as bf16 high, one low, per window unit)
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < UNITS; ++i) {
+            cb_wait_front(SIG_A, 1);
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint32_t* v = W(SUM + i * 1024);
+            const uint32_t row = SPREAD ? me : i, a = T + (row >> 3) * 512 + (row & 7) * 64;
+            volatile tt_l1_ptr uint32_t* o = W(a);
+            for (uint32_t h = 0; h < H; h += 2) {
+                const uint32_t x = v[h * 8], y = v[h * 8 + 8];  // low half: high part, high half: low part
+                o[h >> 1] = (x & 0xffff) | (y << 16);
+                o[8 + (h >> 1)] = (x >> 16) | (y & 0xffff0000);
+                bad += ((x & 0x7f80) == 0x7f80) + ((y & 0x7f80) == 0x7f80);
+            }
+            cb_pop_front(SIG_A, 1);
+            if constexpr (SPREAD) {
+                for (uint32_t j = 0; j < K; ++j) {
+                    const uint64_t c = at(kxy((me - j) & (K - 1)), 0);
+                    if (j) noc_async_write_one_packet(a, c + a, 64);
+                    noc_semaphore_inc(c + base + CNT_T, 1);
+                }
+            }
+        }
+        if constexpr (!SPREAD) *W(base + CNT_T) = act * K;
+        if (bad) *W(base + BAD) += bad;
+        st[2] = get_timestamp_32b();  // sums sent
+        for (uint32_t d = 0; d < OUT_TILES; d += CT) {
+            cb_wait_front(SIG_A, 1);
+            send_out(0, base, dst, cnt_o, SPREAD ? me : d, CT, user, SPREAD ? 0 : d, d + CT == OUT_TILES);
+            cb_pop_front(SIG_A, 1);
+        }
+        st[3] = get_timestamp_32b();  // o sent
+        noc_async_write_barrier();
+    }
+    noc_async_full_barrier();
+}

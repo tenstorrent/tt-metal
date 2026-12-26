@@ -1,0 +1,201 @@
+// K core, compute. Scores S = Q . L^T / 16 of 16 heads x 32 positions, exp, their partial sums; then o = P . L over the
+// window, divided by 1 (the sink) + the sum of all exponentials. Everything in L1 is bf16; DEST and the SFPU are fp32.
+// Positions before the start of the text are zeros in the window: they add exp(0) = 1 each, which the divisor takes off.
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/cb_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/sfpu_row_sum.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/k_common.h"
+
+inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+inline volatile uint32_t* W(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
+inline void wait_eq(uint32_t a, uint32_t v) {
+    do {
+        ckernel::invalidate_data_cache();
+    } while (*W(a) != v);
+}
+inline void set_rd(uint32_t cb, uint32_t a) { get_local_cb_interface(cb).fifo_rd_ptr = a >> 4; }
+
+#ifdef TRISC_MATH
+#include "ckernel_sfpu_exp.h"
+sfpi_inline sfpi::vFloat row_sum(sfpi::vFloat v) {  // every lane: the sum of its row's 8 lanes
+    v = v + sfpi::subvec_shflror1(v);
+    sfpi::vFloat t = sfpi::subvec_shflror1(v);
+    t = sfpi::subvec_shflror1(t);
+    v = v + t;
+    t = sfpi::subvec_shflror1(v);
+    t = sfpi::subvec_shflror1(t);
+    t = sfpi::subvec_shflror1(t);
+    t = sfpi::subvec_shflror1(t);
+    return v + t;
+}
+sfpi_inline sfpi::vFloat exp16(sfpi::vFloat x) {  // exp(x / 16) rounded to bf16 (exp_21f)
+    sfpi::vFloat z = x * sfpi::vConstFloatPrgm0 + 127.f;
+    z = sfpi::clamp(z, 0.0f, 255.0f);
+    z = sfpi::as<sfpi::vFloat>(ckernel::sfpu::_float_to_int32_for_exp_21f_(z));
+    sfpi::vInt e = sfpi::exexp(z, sfpi::ExponentMode::Biased);
+    sfpi::vMag m = sfpi::exman(z);
+    sfpi::vFloat f = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
+    f = (f * sfpi::vConstFloatPrgm2 + sfpi::vConstFloatPrgm1) * f + ckernel::sfpu::EXP_21F_C0;
+    return sfpi::convert<sfpi::vFloat16b>(sfpi::setexp(f, e), sfpi::RoundMode::Nearest);
+}
+template <uint32_t G>
+inline void exp_sum_band() {  // rows 4G..4G+3 of tile 0; the sums as bf16 high (column 0) and low (column 1) of tile 1
+    sfpi::vFloat y = exp16(sfpi::dst_reg[2 * G]);
+    sfpi::dst_reg[2 * G] = y;
+    sfpi::vFloat v = y;
+    y = exp16(sfpi::dst_reg[2 * G + 1]);
+    sfpi::dst_reg[2 * G + 1] = y;
+    v = v + y;
+    y = exp16(sfpi::dst_reg[2 * G + 8]);
+    sfpi::dst_reg[2 * G + 8] = y;
+    v = v + y;
+    y = exp16(sfpi::dst_reg[2 * G + 9]);
+    sfpi::dst_reg[2 * G + 9] = y;
+    v = row_sum(v + y);
+    sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(v, sfpi::RoundMode::Nearest);
+    sfpi::dst_reg[32 + 2 * G] = hi;
+    sfpi::dst_reg[33 + 2 * G] = v - hi;
+}
+inline void exp_sum() {
+    exp_sum_band<0>();
+    exp_sum_band<1>();
+    exp_sum_band<2>();
+    exp_sum_band<3>();
+}
+template <uint32_t V>
+inline void recip_band(float bias) {  // 1 / (bias + sum of the row), left in the row's first vector
+    sfpi::vFloat a = sfpi::dst_reg[V], b = sfpi::dst_reg[V + 1];
+    a = a + b;
+    b = sfpi::dst_reg[V + 8];
+    a = a + b;
+    b = sfpi::dst_reg[V + 9];
+    a = row_sum(a + b) + bias;
+    sfpi::vFloat y = sfpi::approx_recip(a);
+    y = y * (2.0f - a * y);
+    y = y * (2.0f - a * y);
+    sfpi::dst_reg[V] = y;
+}
+template <uint32_t TILE>
+inline void recip_all(float bias) {  // reciprocals of tile TILE's 16 rows to LREG4-7, which nothing else here uses
+    constexpr uint32_t V = 32 * TILE;
+    recip_band<V>(bias);
+    recip_band<V + 2>(bias);
+    recip_band<V + 4>(bias);
+    recip_band<V + 6>(bias);
+    TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::FP32, ADDR_MOD_7, 2 * V);
+    TTI_SFPLOAD(p_sfpu::LREG5, InstrModLoadStore::FP32, ADDR_MOD_7, 2 * V + 4);
+    TTI_SFPLOAD(p_sfpu::LREG6, InstrModLoadStore::FP32, ADDR_MOD_7, 2 * V + 8);
+    TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::FP32, ADDR_MOD_7, 2 * V + 12);
+}
+inline void scale(uint32_t n) {  // tiles 0..n-1 times the reciprocals, two vectors interleaved
+    for (uint32_t t = 0; t < n; ++t) {
+        for (uint32_t f = 0; f < 2; ++f) {
+            const uint32_t a = t * 64 + f * 16;
+#define K_BAND(R, O)                                                              \
+    TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, a + O);        \
+    TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, a + O + 2);    \
+    TTI_SFPMUL(p_sfpu::LREG0, R, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);             \
+    TTI_SFPMUL(p_sfpu::LREG1, R, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);             \
+    TTI_SFPNOP;                                                                   \
+    TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, a + O);       \
+    TT_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, a + O + 2);
+            K_BAND(p_sfpu::LREG4, 0)
+            K_BAND(p_sfpu::LREG5, 4)
+            K_BAND(p_sfpu::LREG6, 8)
+            K_BAND(p_sfpu::LREG7, 12)
+        }
+    }
+}
+#endif
+
+void kernel_main() {
+    const uint32_t me = get_arg_val<uint32_t>(0), base = get_common_arg_val<uint32_t>(A_BASE);
+    [[maybe_unused]] const uint32_t res = get_common_arg_val<uint32_t>(A_RES);
+    const uint32_t Q = base + OFF_Q, P = base + OFF_P, L = base + OFF_L, user = SPREAD ? 0 : me, c0 = SPREAD ? me : 0;
+    // (q tile, window tile): the rotary pairs first, q_rot arrives before qv
+    constexpr uint32_t NROT = ROT_LO ? 6 : 2;
+    constexpr uint8_t RQ[6] = {16, 17, 18, 19, 16, 17}, RL[6] = {16, 17, 16, 17, 18, 19};
+    compute_kernel_hw_startup<SrcOrder::Reverse>(CB_IN0, CB_IN1, CB_OUT);
+    sfpu_row_sum_init();
+    MATH((sfpi::vConstFloatPrgm0 = ckernel::sfpu::EXP_21F_ONE_LN2 / 16));
+    MATH((sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_21F_C1));
+    MATH((sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2));
+    [[maybe_unused]] uint32_t act = 0;
+    for (uint32_t s = 0; s < NSEQ; ++s) {
+        const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
+        const int32_t pos = (int32_t)W(e)[5 + 2 * user];
+        if (pos < 0) continue;
+        act++;
+        [[maybe_unused]] const float bias = (float)(pos >= 511 ? 1 : pos - 510);  // 1 - (positions that do not exist)
+        matmul_block_init(CB_IN0, CB_IN1, 1, 1, 1, 1);
+        UNPACK((wait_eq(base + WIN, seq)));
+        for (uint32_t i = 0; i < UNITS; ++i) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < NROT + 16; ++j) {
+                const uint32_t q = j < NROT ? RQ[j] : (c0 + j - NROT) & 15, l = j < NROT ? RL[j] : q;
+                UNPACK((wait_eq(Q + q * SLOT + 1024, seq)));
+                UNPACK((set_rd(CB_IN0, Q + q * SLOT)));
+                UNPACK((set_rd(CB_IN1, L + i * UNIT + l * LT)));
+                matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 1, 1, 1, 1);
+                if (i == 0 && j == NROT) UNPACK((W(res + s * 64)[10] = now()));
+            }
+            if (i == 0) UNPACK((W(res + s * 64)[11] = now()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(exp_sum, 0, VectorMode::None)));
+            tile_regs_commit();
+            tile_regs_wait();
+            PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (P + (c0 + i) * SLOT) >> 4));
+            pack_tile<true>(0, CB_OUT, 0);
+            cb_push_back(SIG_B, 1);
+            PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (base + OFF_SUM + i * 1024) >> 4));
+            pack_tile<true>(1, CB_OUT, 0);
+            cb_push_back(SIG_A, 1);
+            tile_regs_release();
+        }
+        if constexpr (!SPREAD) {
+            tile_regs_acquire();
+            copy_init(CB_IN1, 0, 1);
+            UNPACK((wait_eq(base + CNT_T, act * K)));
+            UNPACK((set_rd(CB_IN1, base + OFF_T)));
+            copy_tile(CB_IN1, 0, 0);
+            MATH((_llk_math_eltwise_unary_sfpu_params_(recip_all<0>, 0, VectorMode::None, bias)));
+            tile_regs_commit();
+            tile_regs_wait();
+            tile_regs_release();
+        }
+        matmul_block_init(CB_IN0, CB_IN1, 0, CT, 1, 1);
+        for (uint32_t d = 0; d < OUT_TILES; d += CT) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < 16; ++j) {
+                const uint32_t k = (c0 + j) & 15;
+                UNPACK((wait_eq(P + k * SLOT + 1024, seq)));
+                UNPACK((set_rd(CB_IN0, P + k * SLOT)));
+                UNPACK((set_rd(CB_IN1, SPREAD ? base + OFF_D + k * LT : L + k * UNIT + d * LT)));
+                matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 0, CT, 1, 1);
+            }
+            if (d == 0) UNPACK((W(res + s * 64)[12] = now()));
+            if constexpr (SPREAD) {
+                copy_init(CB_IN1, 0, 1);
+                UNPACK((wait_eq(base + CNT_T, act * K)));
+                UNPACK((W(res + s * 64)[13] = now()));
+                UNPACK((set_rd(CB_IN1, base + OFF_T)));
+                copy_tile(CB_IN1, 0, 1);
+                MATH((_llk_math_eltwise_unary_sfpu_params_(recip_all<1>, 0, VectorMode::None, bias)));
+            }
+            MATH((_llk_math_eltwise_unary_sfpu_params_(scale, 0, VectorMode::None, CT)));
+            tile_regs_commit();
+            tile_regs_wait();
+            PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (base + OFF_O + d * 1024) >> 4));
+            for (uint32_t t = 0; t < CT; ++t) pack_tile<true>(t, CB_OUT, t);
+            cb_push_back(SIG_A, 1);
+            cb_push_back(SIG_B, 1);
+            tile_regs_release();
+        }
+    }
+}

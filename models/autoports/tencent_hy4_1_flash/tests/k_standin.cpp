@@ -1,0 +1,61 @@
+// Stand-in for a W core in test_k_attention: delivers q (qv at an agreed time, q_rot LEAD cycles earlier) to the K cores
+// and waits for o. Also announces the token rows, which the test has already put on the K cores.
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/k_dm.h"
+
+inline void until(uint32_t t) {
+    while ((int32_t)(get_timestamp_32b() - t) < 0) {
+    }
+}
+
+void kernel_main() {
+    constexpr uint32_t PERIOD = get_compile_time_arg_val(8), LEAD = get_compile_time_arg_val(9);
+    const uint32_t w = get_arg_val<uint32_t>(0), h = w >> 1, part = w & 1;
+    const uint32_t kb = get_common_arg_val<uint32_t>(A_BASE), qin = get_common_arg_val<uint32_t>(A_TABLE), cnt_o = get_common_arg_val<uint32_t>(A_CNT_O);
+    const uint32_t res = get_common_arg_val<uint32_t>(A_RES), Q = kb + OFF_Q;  // res: word 0 id, word 1 start time, then 4 per layer
+    *W(res) = w;
+    if (w == 0) {
+        *W(res + 8) = (get_timestamp_32b() + 400000) | 1;
+        for (uint32_t i = 0; i < 32; ++i) noc_async_write_one_packet(res + 8, at(wxy(i >> 1, i & 1), res + 4), 4);
+        noc_async_write_barrier();
+    }
+    uint32_t T;
+    do {
+        invalidate_l1_cache();
+        T = *W(res + 4);
+    } while (T == 0);
+    // tile t of q ([B x 32] at `src`) to slot q of the K cores: a user's row goes to the core that gathers it
+    auto send = [&](uint32_t src, uint32_t q, uint32_t c, uint32_t u) {
+        noc_async_write_one_packet_set_state(at(kxy(c), 0), 32);
+        const uint32_t s = src + u * 32, d = Q + q * SLOT + h * 32;
+        noc_async_write_one_packet_with_state(s, d);
+        noc_async_write_one_packet_with_state(s + B * 32, d + 512);
+    };
+    for (uint32_t s = 0; s < NSEQ; ++s) {
+        const uint32_t t0 = T + s * PERIOD, src = qin + s * 12 * B * 64;
+        volatile tt_l1_ptr uint32_t* st = W(res + 16 + s * 16);
+        if (w < K) noc_semaphore_inc(at(kxy(w), kb + CNT_KV), 1);
+        if (part) {
+            until(t0 - LEAD);
+            for (uint32_t u = 0; u < B; ++u) {
+                for (uint32_t t = 0; t < 4; ++t) {
+                    send(src + (8 + t) * B * 64, 16 + t, SPREAD ? t : u, u);
+                    if (SPREAD || t == 3) noc_semaphore_inc(at(kxy(SPREAD ? t : u), kb + CNT_ROT), 1);
+                }
+            }
+        }
+        until(t0);
+        st[0] = get_timestamp_32b();
+        for (uint32_t u = 0; u < B; ++u) {
+            for (uint32_t t = 0; t < 8; ++t) {
+                const uint32_t q = 8 * part + t, c = SPREAD ? q : u;
+                send(src + t * B * 64, q, c, u);
+                if (SPREAD || t == 7) noc_semaphore_inc(at(kxy(c), kb + CNT_Q), 1);
+            }
+        }
+        st[1] = get_timestamp_32b();
+        wait_count(cnt_o, (s + 1) * K);
+        st[2] = get_timestamp_32b();
+        st[3] = t0;
+    }
+    noc_async_full_barrier();
+}

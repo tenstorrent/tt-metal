@@ -1,0 +1,49 @@
+// K core, data movement B: exchanges the query tiles and the exponentials between the K cores (bucket 1), announces them to
+// the unpacker, sends o to the second W core of every head.
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/k_dm.h"
+
+void kernel_main() {
+    const uint32_t me = get_arg_val<uint32_t>(0), base = get_common_arg_val<uint32_t>(A_BASE);
+    const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O), res = get_common_arg_val<uint32_t>(A_RES);
+    const uint32_t Q = base + OFF_Q, P = base + OFF_P, user = SPREAD ? 0 : me;
+    for (uint32_t s = 0; s < NSEQ; ++s) {
+        const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4, dst = W(e)[2];
+        volatile tt_l1_ptr uint32_t* st = W(res + s * 64);
+        if ((int32_t)W(e)[5 + 2 * user] < 0) {
+            for (uint32_t h = 0; h < H; ++h) noc_semaphore_inc(at(wxy(h, 1), cnt_o), 1);
+            continue;
+        }
+        if constexpr (SPREAD) {
+            wait_count(base + CNT_Q, seq * H);
+            st[4] = get_timestamp_32b();  // my q tile gathered
+            *W(Q + me * SLOT + 1024) = seq;
+            to_all(me, Q + me * SLOT, SLOT);
+            st[5] = get_timestamp_32b();
+        } else {
+            wait_count(base + CNT_ROT, seq * H);
+            wait_count(base + CNT_Q, seq * 2 * H);
+            st[4] = get_timestamp_32b();
+            for (uint32_t t = 0; t < NQ; ++t) *W(Q + t * SLOT + 1024) = seq;
+        }
+        for (uint32_t i = 0; i < UNITS; ++i) {
+            const uint32_t a = P + (SPREAD ? me : i) * SLOT;
+            cb_wait_front(SIG_B, 1);
+            *W(a + 1024) = seq;
+            if constexpr (SPREAD) {
+                st[6] = get_timestamp_32b();  // exponentials packed
+                to_all(me, a, SLOT);
+            }
+            cb_pop_front(SIG_B, 1);
+        }
+        st[7] = get_timestamp_32b();  // exponentials sent
+        for (uint32_t d = 0; d < OUT_TILES; d += CT) {
+            cb_wait_front(SIG_B, 1);
+            if (d == 0) st[8] = get_timestamp_32b();  // first o tiles packed
+            send_out(1, base, dst, cnt_o, SPREAD ? me : d, CT, user, SPREAD ? 0 : d, d + CT == OUT_TILES);
+            cb_pop_front(SIG_B, 1);
+        }
+        st[9] = get_timestamp_32b();
+        noc_async_write_barrier();
+    }
+    noc_async_full_barrier();
+}
