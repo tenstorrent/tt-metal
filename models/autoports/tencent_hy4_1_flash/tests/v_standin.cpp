@@ -30,6 +30,7 @@ void kernel_main() {
         W(r)[2] = clock();
         for (uint32_t i = 0; i < 4 + 4 + PRIOR + 1; ++i) W(r + 16)[i] = W(B + HDR2)[i];
         for (uint32_t i = 0; i < 12; ++i) W(res + 64 + 2176 * 16 + it * 48)[i] = W(B + UST + (J.seq & 3) * 64)[i];
+        W(B + 0x30)[0] = J.seq;
     });
     noc_async_full_barrier();
 }

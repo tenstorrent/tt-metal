@@ -72,8 +72,13 @@ o to next input): **about 530 us per item**, 6.4 ms per step for 12.
 - scores: every (user, key block) on 24 cores, about 0.1 us per block (estimated: 9 us at 32K);
 - cut: user core u is the histogram core of user u; one exchange carries all 16 histograms, so 16 users take the rounds of one
   (16 us from scores to list for one user);
-- attention: 2048 tokens over 4 chips are 512 per chip, the size of a window. The window kernels `u_k_*` run it, with a list of groups
-  instead of a ring slot, and numerators and divisors apart. 32 heads instead of 16, so two cores per user: K core u and user core u;
+- attention: 2048 tokens over 4 chips are about 512 per chip, 16 units of 32 tokens. A group's latents lie in DRAM as 36 pieces of 128 B
+  (4 tokens x 16 values), so a user's share is 4,600 transactions: more than one core can issue in time (at about 15 cycles each on two RISCs 26 us).
+  So two cores per user, K core u and user core u, that split the *units* (even, odd), not the heads: each reads half the latents, 13 us. Products:
+  18 tiles per unit for the scores and 16 for the output, 544 tile products per user at HiFi3 = 20 us on one core, 10 us on two. Numerator and
+  divisor of both cores go to the W cores as parts of their own (8 instead of 4 per user), added there in fixed order;
+- the list of a chip can be longer than 512 tokens (group g lies on chip g % 4, nothing balances it): units are taken in rounds of 8 per core, and
+  the output accumulates over the rounds in L1 as fp32, so the worst case (all 512 groups on one chip) is slow but correct;
 - a user's units are added in ascending order on one core, so the result does not depend on rows.
 Time, estimated: query 20, scores 9, lists 16-20, latents and attention 30, exchange 8, tail 62: **about 150 us per item** at 32K, 4.6 ms per
 step less than the first version. The tail is shared with the window layers.

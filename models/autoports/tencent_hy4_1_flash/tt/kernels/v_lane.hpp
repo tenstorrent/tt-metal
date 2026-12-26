@@ -13,12 +13,17 @@ void item(const Job& J, uint32_t me, fr::Dir& r, fr::Dir& l) {
     [[maybe_unused]] const uint32_t t0 = clock();
     for (uint32_t i = 0; todo; i = (i + 1) % (U / 2)) {
         if (!(todo >> i & 1)) continue;
-        const uint32_t s = i * 2 + (sent[i] & 1), src = L + LSLOT + s * 1024;
-        volatile tt_l1_ptr uint32_t* d = W(L + LDESC + s * 16);
+        const uint32_t k = sent[i] & 1, t = tag(J.seq, sent[i]);
+        volatile tt_l1_ptr uint32_t* d = W(L + LDESC + i * 64 + k * 16);
+        uint32_t src = L + LSLOT + (i * 2 + k) * 1024;
         invalidate_l1_cache();
-        if (d[3] != tag(J.seq, sent[i])) {
-            if (V_GIVE_UP(t0, (uint32_t)(d + 3), tag(J.seq, sent[i]))) return;
-            continue;
+        if (d[3] != t) {
+            d = W(L + LDESC + i * 64 + 32);
+            src = L + LCAND + i * AXS;
+            if (d[3] != t) {
+                if (V_GIVE_UP(t0, L + LDESC + i * 64 + 44, t)) return;
+                continue;
+            }
         }
         const uint32_t dst = d[0], len = d[1], xy = arg(A_UXY + 2 * i + me), x = xy & 0xFF, y = xy >> 8;
         if (d[2]) todo &= ~(1u << i);

@@ -28,7 +28,7 @@ U, PRIOR, GAP = 16, 511, 20 * 1350
 def _map():
     env = {}
     for f in ("d_map.h", "v_map.h"):
-        src = re.sub(r"//.*", "", open(KD + f).read())
+        src = re.sub(r"//.*|dsa::", "", open(KD + f).read())
         for body in re.findall(r"constexpr uint32_t ([^;(]*);", src) + re.findall(r"enum Arg : uint32_t \{([^}]*)\}", src)[: f == "v_map.h"]:
             last = -1
             for part in body.split(","):
@@ -128,9 +128,10 @@ class People:
         return np.concatenate([np.ascontiguousarray(t).reshape(-1).view(np.uint32), (self.hw[i] / 2).view(np.uint32)])  # half: relu(x) = (x + |x|) / 2
 
 
-def main():
-    torch.set_num_threads(4)
-    layer, T, mode, reps = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "plain", int(sys.argv[4]) if len(sys.argv) > 4 else 1
+R = 64 + 16 * (2176 + 48)  # results on a user core
+
+
+def prepare(layer, T, mode="plain", reps=1):
     rng = np.random.default_rng(3)
     full = [T - 1 - 37 * i for i in range(16)] if T > 4096 else [4095, 4094, 4001, 3900, 3777, 3500, 3333, 3111, 2999, 2800, 2600, 2400, 2300, 2100, 2049, 2048]
     others = [T // 2 + 3, T // 2 + 700, 2047, 1500, 257, 12, 3, 0]
@@ -139,7 +140,7 @@ def main():
     alone, mixed = list(none), [17, -1, 19, 0, 20, -1, 21, 22, 16, 23, -1, 18, 5, -1, 20, -1]
     alone[7] = 0
     seats = [list(range(16)), [(u + 5) % 16 for u in range(16)], alone, mixed] + [list(range(16))] * reps  # person in every row
-    N, KC, UC, LC = len(seats), *cores()
+    N = len(seats)
     assert N <= 16
     pos = np.array([[P.pos[s] if s >= 0 else -1 for s in row] for row in seats])
     tab = np.zeros((N, 32), np.uint32)
@@ -152,7 +153,14 @@ def main():
                 qs[u, i] = P.query(s)
     pts = np.zeros((4, len(P.pos), M.PTPAGE // 2), np.uint16)
     pts[:, :, : P.pt.shape[1]] = P.pt
-    R = 64 + 16 * (2176 + 48)
+    return P, seats, pos, tab, qs, pts
+
+
+def main():
+    torch.set_num_threads(4)
+    a = sys.argv[1:]
+    P, seats, pos, tab, qs, pts = prepare(int(a[0]), int(a[1]), *a[2:3], *[int(x) for x in a[3:4]])
+    N, KC, UC, LC = len(seats), *cores()
     NP, NO, FP = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor.SourceType.FILE_PATH
     with mesh("FABRIC_1D_RING") as m:
         dram = lambda a: ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(a).view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))

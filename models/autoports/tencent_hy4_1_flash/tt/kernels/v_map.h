@@ -32,10 +32,12 @@ constexpr uint32_t WQ = 4096;                                               // i
 static_assert(LO + 16 + PRIOR * 4 + CAP * 8 <= ADR && KRING % 64 == 0 && Q % 16 == 0);
 // user cores, from A_VU. In: UQ (4 tiles), UW (16 fp32), then V_IN = seq
 constexpr uint32_t V_IN = 0, C_L1 = 0x10, C_L2 = 0x20, PTB = 0x40, UCUT = 0xC0, CMD = 0xE0, UST = 0x100, HDR2 = 0x2E0, HDR1 = 0x2F0, LST = 0x300, UQ = 0xB40, UW = 0x1F60,
-                   HIN = 0x1FC0, SELS = 3088, SELN = 15, SEL = HIN, HX = 0xD4C0, HTOT = HX + 0x2000, AXS = 544, AX = HTOT + 1024, VU_SIZE = 0x10400;
+                   HIN = 0x1FC0, SELS = 3088, SELN = 15, SEL = HIN, HX = 0xD4C0, HTOT = HX + 0x2000, AXS = 528, AX = HTOT + 1024, VU_SIZE = 0x10400;
 static_assert(SEL + SELN * SELS <= HX && HIN + K * 1024 <= HX && AX + 4 * AXS <= VU_SIZE && LST + 4 * (PRIOR + 1) <= UQ && 16 + PRIOR * 4 + CAP * 8 <= SELS);
-// lanes, from A_VL, users u with u % 2 == lane: descriptors [u / 2][2]: to, bytes, last of the item, tag; slots [u / 2][2]
-constexpr uint32_t LDESC = 0, LSLOT = 0x100, VL_SIZE = LSLOT + 16 * 1024;
+// lanes, from A_VL, users u with u % 2 == lane: descriptors [u / 2][4]: to, bytes, last of the item, tag; slots [u / 2][2] for the
+// histograms of even and odd rounds and [u / 2] for the candidates. With these three a slot is free when its next packet comes:
+// what the other chips sent in between shows that they had the one before
+constexpr uint32_t LDESC = 0, LSLOT = 0x200, LCAND = LSLOT + 16 * 1024, VL_SIZE = LCAND + 8 * AXS;
 // CBs of the K cores (numbers as in d_map.h): formats F32, Q, KEY, S; KR key pages, VSB bucket tiles. User core: formats VINT, VINTO, signal VR
 #ifndef V_CBS
 #define V_CBS

@@ -48,13 +48,13 @@ struct User {
     }
     // a packet for this user's core on the other chips, to the place it has here
     void to_chips(uint32_t src, uint32_t len, bool last) {
-        const uint32_t L = arg(A_VL), i = (me >> 1) * 2 + (sent & 1);
+        const uint32_t L = arg(A_VL), i = me >> 1, k = last ? 2 : sent & 1;
         volatile tt_l1_ptr uint32_t* d = W(B + UCUT);  // free: its last use has left
-        put(src, at(lane, L + LSLOT + i * 1024), len);
+        put(src, at(lane, last ? L + LCAND + i * AXS : L + LSLOT + (i * 2 + k) * 1024), len);
         noc_async_writes_flushed();
         d[0] = src, d[1] = len, d[2] = last, d[3] = tag(seq, sent++);
         (void)d[3];
-        put(B + UCUT, at(lane, L + LDESC + i * 16), 16);
+        put(B + UCUT, at(lane, L + LDESC + (i * 4 + k) * 16), 16);
         noc_async_writes_flushed();
     }
     void cut_to(uint32_t r) const { put(B + UCUT, at(xy[r], arg(A_VB) + CUT + me * 32), 32); }
@@ -92,7 +92,8 @@ struct User {
             }
             const bool first = round == 0, open = first && (b == 0 || b == BINS - 1);
             const uint32_t from = first && b == 0 ? 0 : lo + (b << sh);
-            if (!(first && b == BINS - 1)) hi = lo + ((b + 1) << sh);
+            const uint32_t end = lo + ((b + 1) << sh);  // the last bucket of a window can reach beyond it
+            if (!(first && b == BINS - 1) && end < hi) hi = end;
             need -= above;
             cand = x;
             lo = from;
