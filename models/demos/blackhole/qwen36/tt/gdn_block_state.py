@@ -186,6 +186,7 @@ class GdnBlockState:
                 f"{list(model._attention_layer_indices)}"
             )
         kv_by_slot = {e[2]: kv_caches[n] for n, (_, e) in enumerate(attn)}
+        slot_index_by_tensor_idx = {e[2]: n for n, (_, e) in enumerate(attn)}
         if len(kv_by_slot) != len(attn):
             raise ValueError("two attention layers share a layer slot; each needs its own K and V buffers")
         gdn = getattr(ttnn.experimental, "gdn", None)
@@ -212,6 +213,7 @@ class GdnBlockState:
         rep = ttnn.ReplicateTensorToMesh(self.mesh)
         null_index = self.layout.index_host([0] * self.bmax, self.num_blocks)
         self.layers = {}  # GDN layer index -> TPGatedDeltaNet
+        self.layer_slot = {}  # GDN layer index -> index in self.kv_caches
         views = {}  # layer slot -> (float32 view of K, float32 view of V or None, bfloat16 history view of V)
         for i, entry in enumerate(per_layer_specs):
             if not is_mamba_entry(entry):
@@ -252,6 +254,7 @@ class GdnBlockState:
                 ),
             )
             self.layers[i] = dn
+            self.layer_slot[i] = slot_index_by_tensor_idx[slot]
         unbound = [i for i, layer in enumerate(model.layers) if not layer.is_full_attention and i not in self.layers]
         if unbound:
             raise ValueError(f"GDN layers {unbound} have no MambaSpec entry in allocate_kv_cache_per_layer")
