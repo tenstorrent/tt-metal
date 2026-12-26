@@ -142,6 +142,7 @@ def one_text(one, v, text, layers, span, a):
         if len(runs) == 2:
             same = (runs[0] == runs[1]).all(1)
             check("one-user program, the text twice: the same logits bit for bit", same.all(), f"{same.sum()} of {n}")
+            print(f"RES   not the same at positions {(span[0] + np.flatnonzero(~same)).tolist()}, KL there by position {[(int(span[0] + i), round(float(k), 3)) for i, k in enumerate(metrics.compare(runs[0], runs[1])[0]) if k > 1e-2]}", flush=True)
         close("against the one-user program", ref, got)
         kl = np.asarray(metrics.compare(got, ref)[0])
         if len(layers) == 42:
@@ -226,6 +227,7 @@ def by_layer(one, v, g, tok, span, at, ref, got):
                         lst = b + 16 if w == 0 else S.DBLK + S.LST
                         ids |= {(inv.get(int(y) >> 4, -9999) * 16 + (int(y) & 15)) * 4 + c for y in x[lst // 4 :][: int(x[b // 4])]}
                 out[w, i, l] = s, ids
+                print(f"layers: {('pass', 'one user')[w]}, position {p}, up to layer {l}", flush=True)  # every end is a program of its own to build
             force()
             (v if w == 0 else one).step()
             if i in at:
