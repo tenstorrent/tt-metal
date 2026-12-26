@@ -25,6 +25,7 @@ void check_tiled_device(const Tensor& tensor, const char* name, std::initializer
         "sigmoid_gated_rms_norm: {} must be an allocated device tensor",
         name);
     TT_FATAL(tensor.layout() == Layout::TILE, "sigmoid_gated_rms_norm: {} must use TILE layout", name);
+    kda_factory_detail::check_standard_32x32_tile(tensor, "sigmoid_gated_rms_norm", name);
     TT_FATAL(!tensor.is_sharded(), "sigmoid_gated_rms_norm: {} must use interleaved memory", name);
     TT_FATAL(
         std::find(dtypes.begin(), dtypes.end(), tensor.dtype()) != dtypes.end(),
@@ -43,8 +44,13 @@ SigmoidGatedRmsNormOperation::program_factory_t SigmoidGatedRmsNormOperation::se
 // A cache hit matches every attribute and tensor spec the miss validated: only the buffers can differ.
 void SigmoidGatedRmsNormOperation::validate_on_program_cache_hit(
     const operation_attributes_t&, const tensor_args_t& in) {
-    kda_factory_detail::check_allocated_on_device(
-        in.input, {{&in.input, "input"}, {&in.gate, "gate"}, {&in.weight, "weight"}}, "sigmoid_gated_rms_norm");
+    const auto refs = {
+        std::pair<const Tensor*, std::string_view>{&in.input, "input"},
+        std::pair<const Tensor*, std::string_view>{&in.gate, "gate"},
+        std::pair<const Tensor*, std::string_view>{&in.weight, "weight"},
+    };
+    kda_factory_detail::check_allocated_on_device(in.input, refs, "sigmoid_gated_rms_norm");
+    kda_factory_detail::check_distinct_buffers(refs, "sigmoid_gated_rms_norm");
 }
 
 void SigmoidGatedRmsNormOperation::validate_on_program_cache_miss(
@@ -98,6 +104,19 @@ void SigmoidGatedRmsNormOperation::validate_on_program_cache_miss(
     TT_FATAL(
         attrs.value_dim > 0 && attrs.value_dim % tt::constants::TILE_WIDTH == 0,
         "sigmoid_gated_rms_norm: value_dim must be positive and tile aligned");
+    kda_factory_detail::check_unpadded_shape(in.input, "sigmoid_gated_rms_norm", "input");
+    TT_FATAL(
+        in.gate.padded_shape()[0] == attrs.batch && in.gate.padded_shape()[1] == attrs.sequence,
+        "sigmoid_gated_rms_norm: gate must not carry padding along batch or sequence (logical {}, padded {})",
+        gate_shape,
+        in.gate.padded_shape());
+    TT_FATAL(
+        in.weight.buffer()->num_pages() == attrs.value_dim / tt::constants::TILE_WIDTH,
+        "sigmoid_gated_rms_norm: weight must occupy {} tiles (got {})",
+        attrs.value_dim / tt::constants::TILE_WIDTH,
+        in.weight.buffer()->num_pages());
+    kda_factory_detail::check_distinct_buffers(
+        {{&in.input, "input"}, {&in.gate, "gate"}, {&in.weight, "weight"}}, "sigmoid_gated_rms_norm");
 }
 
 SigmoidGatedRmsNormOperation::spec_return_value_t SigmoidGatedRmsNormOperation::compute_output_specs(
