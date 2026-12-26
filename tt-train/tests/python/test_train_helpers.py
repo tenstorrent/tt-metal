@@ -28,6 +28,7 @@ for _name in ("train", "callbacks"):
         del sys.modules[_name]
 
 from callbacks import EpochCallback  # noqa: E402
+from ttml.common.utils import build_mesh  # noqa: E402
 from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
     DeviceConfig,
@@ -37,6 +38,7 @@ from train import (  # noqa: E402
     init_context_parallel,
     resolve_data_parallel_axes,
     resolve_effective_max_steps,
+    resolve_moe_axis,
     resolve_warmup_steps,
 )
 
@@ -206,3 +208,54 @@ def test_build_collate_takes_the_cp_collate_under_cp():
     collate, data_parallel_size = build_collate(_mesh(cp=2), _config(), device_cfg, seq_len=64)
     assert collate.func is causal_lm_cp_collate_fn
     assert data_parallel_size == 1
+
+
+# ── resolve_moe_axis ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("device_config", "message"),
+    [
+        ({"enable_ddp": True, "mesh_shape": [2, 1], "moe_axis": 0}, "data-parallel 'dp'"),
+        ({"enable_fsdp": True, "mesh_shape": [2, 1], "moe_axis": 0}, "data-parallel 'fsdp'"),
+    ],
+)
+def test_moe_axis_on_a_data_parallel_axis_is_rejected(device_config, message, expect_error):
+    cfg = DeviceConfig({"device_config": device_config})
+    mesh = build_mesh(cfg)
+    with expect_error(ValueError, message):
+        resolve_moe_axis(cfg, mesh)
+
+
+def test_moe_axis_on_a_placeholder_axis_is_renamed_to_moe_ep():
+    cfg = DeviceConfig({"device_config": {"mesh_shape": [2, 1], "moe_axis": 0}})
+    mesh, axis = resolve_moe_axis(cfg, build_mesh(cfg))
+    assert axis == "moe_ep"
+    assert tuple(mesh.axis_names) == ("moe_ep", "_1")
+
+
+def test_moe_axis_keeps_an_existing_axis_name():
+    cfg = DeviceConfig({"device_config": {"mesh_shape": [2, 1], "enable_tp": True, "moe_axis": 0}})
+    mesh, axis = resolve_moe_axis(cfg, build_mesh(cfg))
+    assert axis == "tp"
+    assert tuple(mesh.axis_names) == ("tp", "_1")
+
+
+def test_moe_axis_on_a_size_one_data_parallel_axis_is_kept():
+    cfg = DeviceConfig({"device_config": {"mesh_shape": [1, 1], "enable_ddp": True, "moe_axis": 0}})
+    _, axis = resolve_moe_axis(cfg, build_mesh(cfg))
+    assert axis == "dp"
+
+
+def test_moe_axis_disabled_returns_none():
+    cfg = DeviceConfig({"device_config": {"mesh_shape": [1, 1]}})
+    mesh = build_mesh(cfg)
+    resolved_mesh, axis = resolve_moe_axis(cfg, mesh)
+    assert axis is None
+    assert resolved_mesh is mesh
+
+
+def test_moe_axis_out_of_range_is_rejected(expect_error):
+    cfg = DeviceConfig({"device_config": {"mesh_shape": [2, 1], "moe_axis": 2}})
+    with expect_error(ValueError, "out of range"):
+        resolve_moe_axis(cfg, build_mesh(cfg))

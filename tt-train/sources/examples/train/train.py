@@ -835,6 +835,40 @@ def run_inference(args: argparse.Namespace, seed: int) -> None:
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 
+def resolve_moe_axis(device_cfg, mesh):
+    """Resolve the MoE expert-parallel axis and reject a data-parallel one.
+
+    ``device_cfg.moe_axis`` is an index into ``mesh_shape``. A placeholder axis
+    is renamed to ``"moe_ep"``; an axis that already carries a name keeps it.
+    A data-parallel axis (``dp`` or ``fsdp``, size above 1) is rejected:
+    SparseMoEEP shards the experts across this axis, and DP and EP on one axis
+    would leave the experts' gradients unscaled relative to the replicated
+    parameters.
+
+    Returns ``(mesh, axis_name)`` where ``axis_name`` is ``None`` when
+    ``moe_axis`` is -1.
+    """
+    moe_ax = device_cfg.moe_axis
+    if moe_ax == -1:
+        return mesh, None
+    shape = tuple(int(s) for s in device_cfg.mesh_shape)
+    if not (0 <= moe_ax < len(shape)):
+        raise ValueError(f"device_config.moe_axis ({moe_ax}) is out of range for mesh_shape of length {len(shape)}")
+    names = list(mesh.axis_names)
+    logical = names[moe_ax]
+    if logical in resolve_data_parallel_axes(mesh)[0]:
+        raise ValueError(
+            f"device_config.moe_axis ({moe_ax}) selects the data-parallel {logical!r} axis; sparse_ep "
+            "experts cannot be sharded on the same axis as data parallelism. Use a dedicated mesh axis "
+            "or disable enable_ddp/enable_fsdp."
+        )
+    if logical.startswith("_"):
+        names[moe_ax] = "moe_ep"
+        mesh = ttml.Mesh(mesh.shape, tuple(names))
+        return mesh, "moe_ep"
+    return mesh, logical
+
+
 def main() -> None:
     """Entry point: parse args, load configs + CLI overrides, open device mesh, dispatch to inference or training."""
     args = parse_args()
@@ -890,30 +924,18 @@ def main() -> None:
     mesh = build_mesh(device_cfg)
 
     # Optional MoE-only expert-parallel axis (DeepSeek). device_cfg.moe_axis is an index
-    # into mesh_shape; rename that mesh axis to "moe_ep" (unless it already carries a
-    # parallelism name) and record it on the DeepSeek spec so SparseMoEEP partitions experts
-    # across it. When enable_tp is true, MoE uses the "tp" axis and this is ignored.
-    moe_ax = device_cfg.moe_axis
-    resolved_moe_axis: str | None = None
-    if moe_ax != -1:
-        shape = tuple(int(s) for s in device_cfg.mesh_shape)
-        if not (0 <= moe_ax < len(shape)):
-            raise ValueError(f"device_config.moe_axis ({moe_ax}) is out of range for mesh_shape of length {len(shape)}")
-        names = list(mesh.axis_names)
-        logical = names[moe_ax]
-        if logical.startswith("_"):
-            names[moe_ax] = "moe_ep"
-            mesh = ttml.Mesh(mesh.shape, tuple(names))
-            resolved_moe_axis = "moe_ep"
-        else:
-            resolved_moe_axis = logical
+    # into mesh_shape; resolve_moe_axis renames a placeholder axis to "moe_ep" (unless it
+    # already carries a parallelism name), rejects a data-parallel axis, and returns the
+    # name recorded on the DeepSeek spec so SparseMoEEP partitions experts across it. When
+    # enable_tp is true, MoE uses the "tp" axis and this is ignored.
+    mesh, resolved_moe_axis = resolve_moe_axis(device_cfg, mesh)
 
     # Record the resolved MoE axis on the DeepSeek spec so sparse_ep partitions experts
     # across it. No-op for non-DeepSeek models.
     if model_cfg.model_type == "deepseek":
         model_cfg.spec.moe_axis_name = resolved_moe_axis
 
-    if device_cfg.enable_ddp or device_cfg.enable_tp or device_cfg.enable_cp or moe_ax != -1:
+    if device_cfg.enable_ddp or device_cfg.enable_tp or device_cfg.enable_cp or resolved_moe_axis is not None:
         print(f"Mesh: shape={mesh.shape}, axis_names={mesh.axis_names}")
     ttml.open_device_mesh(mesh, tuple(device_cfg.device_ids) if device_cfg.device_ids else None)
     ttml.autograd.AutoContext.get_instance().get_device()
