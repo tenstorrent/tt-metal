@@ -37,7 +37,7 @@ Class: the test asks more than the API promises on this text. It still counts as
 | DeepSWE v1.1, 20 tasks | b7 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.03 h (estimated 4.6 h at 20 tok/s) | 297 with 4 agents, tool time included | 0 of 133548 |
 
 DeepSWE on b7: 1669 requests, no garbled reply, loop, cut-off or special token; no agent timeout, no harness error, no preemption; 98.9 % of 188.8 M prompt tokens from the prefix cache; the largest
-context was 323,862 tokens (median 146,142), beyond the 131K where accuracy is measured so far. Speculation gave 2.9 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
+context was 323,862 tokens (median 146,142), beyond the 131K where accuracy is measured so far. Speculation gave 3.0 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
 connection that failed within 5 ms while the server answered others, probably an idle connection closed as it was reused; the retry succeeded. By language: Go 5/6, TypeScript 5/6, Python 4/6, Rust 1/1, JavaScript 0/1.
 Differences from the card's setup: 20 of 113 tasks, one attempt each; the rest in evals/EVALS.md.
 
