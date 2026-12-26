@@ -429,10 +429,14 @@ def from_torch(
 
 def _golden_function(tensor, dtype=None, *, torch_rank=None, **kwargs):
     if torch_rank is not None:
+        if torch_rank < 0:
+            raise RuntimeError("ttnn: Unable to squeeze to desired rank!")
         while len(tensor.shape) > torch_rank:
             if tensor.shape[0] != 1:
                 raise RuntimeError("ttnn: Unable to squeeze to desired rank!")
             tensor = tensor.squeeze(0)
+        if len(tensor.shape) != torch_rank:
+            raise RuntimeError("ttnn: Unable to squeeze to desired rank!")
     return tensor.to(dtype) if dtype is not None else tensor
 
 
@@ -483,10 +487,14 @@ def to_torch(
     tensor = tensor.to_torch(mesh_composer=mesh_composer)
 
     if torch_rank is not None:
+        if torch_rank < 0:
+            raise RuntimeError("ttnn: Unable to squeeze to desired rank!")
         while len(tensor.shape) > torch_rank:
             if tensor.shape[0] != 1:
                 raise RuntimeError("ttnn: Unable to squeeze to desired rank!")
             tensor = tensor.squeeze(0)
+        if len(tensor.shape) != torch_rank:
+            raise RuntimeError("ttnn: Unable to squeeze to desired rank!")
 
     torch_tensor = tensor
 
