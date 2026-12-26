@@ -1,4 +1,4 @@
-Current item — prompt local row transfers | 2026-12-26T04:15:29Z | Next — joined latency and accuracy | B1 32768 DRAM 57.92%
+Current item — adapter precision qualification | 2026-12-26T04:16:17Z | Next — joined latency and session checks | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -346,3 +346,16 @@ Mean marker interval 0.901 µs.
 
 * 0e2092eba29 reducing the RMS payload from four to two faces or the 32 individual column-zero values took 2.517/2.485 ms at T128 and 9.618/9.416 ms at T1024 vs 2.476 and 9.306 baseline. Additional packet costs exceeded the traffic savings. Drop both.
 * Prompt row transfers estimate 0.25 h. On 4a44cfa2e4e eliminating local movement saved 0.151/0.589 ms per expert layer at 128/1024. Cache the same-worker and packet size registers during row transfers. At T1024 give six separate tiles to the six up transfers then stagger their destinations, eliminating per-tile flushes. If one quarter of the local movement cost can be recovered this saves ~0.87/3.39 ms per prompt.
+
+### Accuracy requirements for speed changes
+
+Use the original BF16 weights and FP32 residuals on e4345295df4 as the best-precision control. Freeze the following bounds in reference/bounds.py before evaluating compressed-weight replays. This estimates 0.15 h for each replay with the short, agent and long fixtures and an additional 0.5 h for the maximum. Round control KL ceilings up modestly, keep top-1 within one percentage point of controls and require every restored vocabulary row to match its cold run. Long positions must stay within two points of short top-1. These tests supplement per-layer and served checks.
+
+| Fixture | Minimum top-1 | Maximum mean KL | Maximum p95 KL |
+|---|---:|---:|---:|
+| Short | 96% | .010 | .020 |
+| Agent | 97.5% | .016 | .020 |
+| 32768 | 97.5% | .004 | .002 |
+| 1048576 | 96% | .016 | .020 |
+
+An additional per-bucket p95 ceiling of .085 applies, based on the worst control bucket .082106, including predictions within the assistant role marker. See reference/README.md for CPU rounding controls.
