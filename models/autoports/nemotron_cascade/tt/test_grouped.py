@@ -147,7 +147,8 @@ if __name__ == "__main__":
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-buffer", action="store_true")
-    p.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
+    p.add_argument("--split", type=int, default=0, choices=[0, 1, 2, 3, 4, 5, 50, 60, 70])
+    p.add_argument("--network-sweep", action="store_true")
     p.add_argument("--push", action="store_true")
     p.add_argument("--pair", action="store_true")
     p.add_argument("--buffer", action="store_true")
@@ -163,8 +164,13 @@ if __name__ == "__main__":
         weights = Weights()
         data = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
         for index in options.layers:
-            test(dev, weights, data, index, options.buffer)
-            if options.compare_buffer:
-                test(dev, weights, data, index, True)
+            networks = [(options.lines, options.split)]
+            if options.network_sweep:
+                networks = [(4, 1), (4, 2), (4, 3), (6, 2), (6, 3), (8, 4), (8, 5)]
+            for options.lines, options.split in networks:
+                print("network", options.lines, options.split, flush=True)
+                test(dev, weights, data, index, options.buffer)
+                if options.compare_buffer:
+                    test(dev, weights, data, index, True)
     finally:
         ttnn.close_mesh_device(dev)

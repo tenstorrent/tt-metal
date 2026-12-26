@@ -284,8 +284,9 @@ def run(
             defines.append(("SPARSE_EXCHANGE", str(sparse_exchange)))
         if line_exchange:
             assert push_wave and line_exchange in (3, 4, 5, 6, 7, 8)
-            if line_exchange >= 6:
-                assert not split
+            if line_exchange >= 6 and split:
+                # A ring must have one direction from end to end.
+                assert split in ((4, 5) if line_exchange == 8 else (2, 3))
             defines.append(("LINE_EXCHANGE", str(line_exchange)))
         if whole_experts is None:
             whole_experts = pair_shared and not long_prompt
@@ -354,7 +355,13 @@ def run(
         # Each core still has a dedicated read NoC. Keep the paired BRISC
         # on the opposite NoC so the read and write counters stay private.
         assert read_noc0
-        writers = [1 if (i % 7 < 4 if split == 1 else i < split) else 3 for i in range(100)]
+        if split in (2, 3, 4, 5):
+            assert prompt_groups
+            lanes = range(10)
+            on_zero = {0, 2, 4, 5, 7, 9} if split in (2, 4) else set(lanes[::2])
+            writers = [1 if (i % 10 if split < 4 else i // 10) in on_zero else 3 for i in range(100)]
+        else:
+            writers = [1 if (i % 7 < 4 if split == 1 else i < split) else 3 for i in range(100)]
         kernels = []
         for side in [0, 1]:
             subset = ttnn.RuntimeArgs()

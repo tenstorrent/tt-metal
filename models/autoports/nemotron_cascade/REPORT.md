@@ -1,4 +1,4 @@
-Current item — decode gather barriers | 2026-12-26T04:20:19Z | Next — assess grouped overlap and live speed | B1 32768 DRAM 57.92%
+Current item — align activation rings with DRAM networks | 2026-12-26T04:21:56Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -367,3 +367,6 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 
 * 48fb555de5c joined partial prompt. All 24 batch-one suffix cases at positions 0 and 128 (session restore) gave zero maximum error over all logits at the final prompt token and three following decode steps. At the observed crossover of 33 rows, cold 56.07→48.27 ms and restored 58.88→48.94. At 127 rows cold 137.96→73.03 and restored 137.89→73.53. Enable from 33 through 127 for page-aligned suffixes. CASCADE_TAIL_MIN=128 selects the separate T32 calls for control comparisons.
 * B1 gather retirement estimate 0.2 h. CB50 keeps one normalized column throughout the program and B1 expert CB6 keeps both up outputs at different offsets from the final down result. Drop the post-read grid rendezvous on these immutable tiles. At 0.8–1.5 µs per barrier, an upper estimate of 60–114 µs per step. Keep the local read completion and every barrier protecting aliased or recycled storage.
+
+* CPU check of merging shared experts into the remaining whole-expert waves, 0.05 h estimated. A row can only receive shared contributions when every routed contribution is complete. Filling complete 32-token cohorts reduced 28.391 to 27.565 waves at 118.522 slices on average. At 16 rows minimum, waves fell to 26.739 but slices rose to 120.348. The complete groups can save ~0.6 ms across the stack before counting the additional scheduling pass.
+* Mixed network relay estimate 0.25 h. The 4:3 read pattern helped T128 expert projection by 428 µs but cannot forward using the local NoC direction along a ring since it changes with worker. Keep whole columns or rows on one network, either 6:4 or 5:5. At 133 slices the DRAM floor is 1.34 ms vs E1 1.77 ms, so recovering one fifth of the gap saves ~2 ms for T128.
