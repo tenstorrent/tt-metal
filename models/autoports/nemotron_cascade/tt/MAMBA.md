@@ -1326,3 +1326,35 @@ writes on either RISC or share by user or worker, while
 timing state and down-weight arrivals. Target 4–8k cycles
 of the remaining wait, 0.068–0.136 ms per B16 step.
 Estimate 0.18 h, active 0.05 h.
+
+#### Pipelining consecutive scan blocks
+
+84651e16921 ran in 242.04 s after 0.42 h queued. Measure
+`tt.test_mamba_prefill --layer 2 --length 31 128 1024
+--compare-release 0 8 9 10 11 --benchmark`, then layer 0
+with `--length 128 256 512 1024 --prefix --counted`.
+All variants passed all FP32 and exact comparisons, including
+the saved history and recurrent state. Trace medians in µs.
+
+| Layer | Tokens | Control | B/C | C | B/C and dt | C and dt |
+|---|---:|---:|---:|---:|---:|---:|
+|2|31|24.804|24.788|24.955|24.867|24.801|
+|2|128|58.342|58.056|57.395|57.028|57.224|
+|2|1024|372.815|360.255|362.944|360.086|361.054|
+|0|128|58.420|57.172|57.623|57.050|57.314|
+|0|256|103.381|100.534|101.124|100.133|100.603|
+|0|512|193.157|187.408|188.408|186.613|187.428|
+|0|1024|373.261|361.233|362.915|360.217|361.137|
+
+Case 10, B/C and dt together, projects a 9.60 ms gain over the
+23 recurrent layers and 32 chunks in a 32,768-token prompt.
+Layer 0 T1024 final setup took 5,719 → 5,009 cycles. Compare
+also sending the next X during the current readout, alternating
+two destinations for readout and scaled B. This makes the
+first barrier redundant after the initial block. The previous
+readout barrier then publishes all four inputs for the scan,
+protects the completed readout and witnesses the last use of
+the prior X, B and C in CB15. Cases 12 and 13 delay or overlap
+dt vector preparation relative to completing the prior carry.
+Target 1–3k cycles of the remaining 5k per block or 17–52 ms
+at 32,768. Estimate 0.17 h, active 0.05 h.

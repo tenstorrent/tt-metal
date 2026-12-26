@@ -173,11 +173,17 @@ void kernel_main() {
         }
 #endif
 #ifdef EARLY_X
-        if (channel < 32) {
-            // Deliver X into the same alternating CB15 window as
-            // B and C. The channel worker's own CB15 stays at base.
-            const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + channel) * 2048;
+        const auto send_x = [&](uint32_t row) {
+            // The channel worker's own CB15 stays at its base.
+            const uint32_t dst = get_write_ptr(15) + ((row & 1) * 48 + channel) * 2048;
             noc_async_write(get_read_ptr(14), peer_addr(channel, dst), 2048);
+        };
+        if (channel < 32
+#ifdef PIPE_SCAN
+            && b == 0
+#endif
+        ) {
+            send_x(b);
         }
 #endif
 #ifdef PUSH_SCAN_BC
@@ -214,7 +220,14 @@ void kernel_main() {
 #endif
         }
         stamp(9);
-        barrier(core);
+#ifdef PIPE_SCAN
+        // After startup the previous readout barrier also publishes
+        // all of X, B, C and dt for this iteration.
+        if (b == 0)
+#endif
+        {
+            barrier(core);
+        }
         stamp(2);
 #ifdef EARLY_BC
         // B, C and dt are fully replicated by this barrier. Let the
@@ -223,10 +236,10 @@ void kernel_main() {
             cb_pop_front(14, 1);
 #ifdef ADVANCE_BC
             if (advanced && b + 1 < blocks) {
-                // The first barrier observed completion of carry b-1.
-                // Its CB15 half can receive b+1 during the readout of b.
-                // The second barrier protects the current delivery, and
-                // the next first barrier releases its CB14 source.
+                // With shared decay, the readout and scaled B of b-1
+                // were the final consumers of its CB15 half. The prior
+                // readout barrier observed both, so it is safe to send
+                // b+1 while the other half is in use by b.
                 cb_wait_front(14, 1);
                 send_bc(b + 1);
             }
@@ -244,6 +257,12 @@ void kernel_main() {
 #ifdef EARLY_X
         if (channel < 32) {
             cb_pop_front(14, 1);
+#ifdef PIPE_SCAN
+            if (b + 1 < blocks) {
+                cb_wait_front(14, 1);
+                send_x(b + 1);
+            }
+#endif
         }
 #endif
 #ifdef EARLY_GATE
@@ -375,9 +394,9 @@ void kernel_main() {
 #endif
         if (core < 32) {
 #ifdef SHARE_SCAN_DECAY
-            // EARLY_DECAY alternates CB26 halves on both helper
-            // and state workers. Otherwise the previous carry had
-            // already retired at the first barrier.
+            // EARLY_DECAY and PIPE_SCAN alternate CB26 halves on
+            // helpers and state workers. Otherwise the previous carry
+            // retired before this iteration's startup barrier.
             cb_reserve_back(26, 4);
 #if SHARE_SCAN_DECAY == 2
             cb_reserve_back(33, 1);
@@ -419,7 +438,11 @@ void kernel_main() {
 #else
                 const uint32_t peer = (channel & 16) + lane;
 #endif
-                noc_async_read(peer_addr(peer, get_read_ptr(20)), get_write_ptr(21) + peer * 2048, 2048);
+                uint32_t address = get_read_ptr(20);
+#ifdef PIPE_SCAN
+                address += (b % 2) * 2048;
+#endif
+                noc_async_read(peer_addr(peer, address), get_write_ptr(21) + peer * 2048, 2048);
             }
             noc_async_read_barrier();
             cb_push_back(21, 32);
@@ -435,9 +458,9 @@ void kernel_main() {
 #ifndef PREFIX_BROADCAST
         barrier(core);
 #endif
-        // The following block cannot overwrite CB20 before every worker
-        // finishes reading this block. Its scan waits for CB15 after the
-        // next grid barrier. No subsequent scan runs in the final block.
+        // Reuse requires all CB20 gathers to finish. PIPE_SCAN alternates
+        // two tiles, so the following readout barrier protects this
+        // generation. Other schedules synchronize before the next scan.
         if (core < 32) {
             cb_pop_front(20, 1);
             stamp(7);

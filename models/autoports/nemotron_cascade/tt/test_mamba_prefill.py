@@ -329,7 +329,7 @@ def main():
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-pair-carry", action="store_true")
-    p.add_argument("--compare-release", type=int, choices=range(12), nargs="+", default=[])
+    p.add_argument("--compare-release", type=int, choices=range(14), nargs="+", default=[])
     p.add_argument("--compare-overlap", type=int, choices=(0, 1, 2, 3), nargs="+", default=[])
     p.add_argument("--compare-decay", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--compare-broadcast", action="store_true")

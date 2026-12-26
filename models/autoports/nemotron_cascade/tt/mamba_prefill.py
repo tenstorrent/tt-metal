@@ -104,15 +104,18 @@ def run(
     if scan_overlap and not (scan_overlap in (1, 2, 3) and share_decay == 2 and pair_carry and defer_write):
         raise ValueError("Scan overlap requires shared decay matrix, paired carry and deferred writes")
     if scan_release and not (
-        scan_release in range(1, 8) and share_decay == 2 and defer_write and lookahead and push_bc == 1
+        scan_release in range(1, 10) and share_decay == 2 and defer_write and lookahead and push_bc == 1
     ):
         raise ValueError("Early convolution release requires shared scan and producer-side B/C delivery")
-    if scan_release & 4 and scan_overlap:
+    pipeline = scan_release >= 8
+    if scan_release >= 4 and scan_overlap:
         raise ValueError("Sending the next B and C requires the first barrier to witness all previous carries")
     fp, bf = scan_buffers(length, compact)
     if scan_release >= 6:
         fp[17] *= 2
-    if scan_overlap & 1:
+    if pipeline:
+        bf[20] *= 2
+    if scan_overlap & 1 or pipeline:
         bf[26] *= 2
     if scan_overlap & 2:
         fp.update({37: 2, 38: 1})
@@ -192,11 +195,12 @@ def run(
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
                 + ([("PAIR_CARRY", "1")] if pair_carry else [])
-                + ([("EARLY_DECAY", "1")] if scan_overlap & 1 else [])
+                + ([("EARLY_DECAY", "1")] if scan_overlap & 1 or scan_release == 9 else [])
+                + ([("PIPE_SCAN", "1")] if pipeline else [])
                 + ([("EARLY_GATE", "1")] if scan_overlap & 2 else [])
-                + ([("EARLY_BC", "1")] if scan_release & 5 else [])
-                + ([("EARLY_X", "1")] if scan_release in (2, 3) else [])
-                + ([("ADVANCE_BC", "40" if scan_release & 1 else "32")] if scan_release & 4 else [])
+                + ([("EARLY_BC", "1")] if scan_release & 5 or pipeline else [])
+                + ([("EARLY_X", "1")] if scan_release in (2, 3) or pipeline else [])
+                + ([("ADVANCE_BC", "40" if scan_release in (5, 7) else "32")] if scan_release >= 4 else [])
                 + ([("ADVANCE_DT", "1")] if scan_release >= 6 else [])
                 + ([("SHARE_SCAN_DECAY", str(share_decay))] if share_decay else [])
                 + ([("WIDE_CARRY", "1")] if wide_carry else [])
