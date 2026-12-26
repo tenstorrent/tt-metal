@@ -161,7 +161,8 @@ def main():
         adapter_type = cached_type if args.cached else CascadeForCausalLM
         print(f"Replay adapter {adapter_type.__name__}", flush=True)
         adapter = adapter_type.initialize_vllm_model(cfg, mesh, 16, 1048576)
-        cache = adapter.allocate_kv_cache((8193, 1, 128, 128), None, 6)
+        pages = adapter_type.get_max_tokens_all_users() // 128 + 16
+        cache = adapter.allocate_kv_cache((pages, 1, 128, 128), None, 6)
         adapter.generator.prepare_traces([1], sample=False)
         for path in args.trajectories:
             golden = torch.load(path, mmap=True, weights_only=True)

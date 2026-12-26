@@ -97,8 +97,9 @@ class Timeline:
             forward()
         assert next(stamps, None) is None
 
-    def warmup(self, model):
-        for p in (model.prompt.bulk, model.prompt.wide):
+    def warmup(self, model, suffixes=False):
+        extra = model.prompt.intermediate if suffixes else ()
+        for p in (model.prompt.bulk, model.prompt.wide, *extra):
             self.with_expert_counts(p.warmup)
         self.index = 0
         self.tick()
@@ -171,7 +172,7 @@ class Timeline:
 
     def prompt(self, m, tokens, start, restore, expected):
         size = len(tokens)
-        group = m.prompt.bulk if size == 1024 else m.prompt.wide
+        group = next(g for g in (m.prompt.bulk, m.prompt.wide, *m.prompt.intermediate) if g.length == size)
         group.inputs(tokens, start, 0, restore=restore)
         ttnn.execute_trace(self.mesh, m.traces["timed", size], cq_id=0, blocking=True)
         torch.testing.assert_close(m.read(32)[-1], expected, rtol=0, atol=0)
@@ -183,15 +184,15 @@ class Timeline:
         totals = []
         for data in self.expert_clocks:
             ranks = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(data)])
-            # T1024 has one independent tile per record. T128 shares
+            # T256 and up have one independent tile per record. T128 shares
             # token rows and records the number of slices separately.
-            count = 20 if size == 1024 else 21
-            for key in (count, 22, 23, 24) if size == 1024 else (count, 22):
+            count = 20 if size > 128 else 21
+            for key in (count, 22, 23, 24) if size > 128 else (count, 22):
                 assert ranks[:, 0, key].unique().numel() == 1
             ids.append(int(ranks[0, 0, 22]))
             slices.append(int(ranks[0, 0, count]))
-            up_slices.append(int(ranks[0, 0, 24]) if size == 1024 else slices[-1])
-            down_slices.append(int(ranks[0, 0, 23]) if size == 1024 else slices[-1])
+            up_slices.append(int(ranks[0, 0, 24]) if size > 128 else slices[-1])
+            down_slices.append(int(ranks[0, 0, 23]) if size > 128 else slices[-1])
             totals.append((ranks[:, :84, 1:6] - ranks[:, :84, :5]) % 2**32)
         assert all(6 <= n <= 128 and w >= n + 2 for n, w in zip(ids, slices))
         assert all(u + 2 <= d <= n for u, d, n in zip(ids, down_slices, slices, strict=True))

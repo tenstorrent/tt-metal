@@ -24,10 +24,11 @@ from .sweep import counts, weight_tiles
 from .timeline import Timeline
 
 
-def prepare(m, batches, append_guard, timeline=None):
+def prepare(m, batches, append_guard, timeline=None, suffixes=False):
     # Physical 0..8191 hold the prompt, 8192..8207 are used *only* for
     # appending in the probe. 8208..8223 allow distinct final input pages.
-    m.allocate_cache(8224, 128)
+    # Reserve one additional physical page to match the server pool.
+    m.allocate_cache(8225, 128)
     routes = []
     for layer in m.layers:
         if layer["mode"] == "ATTENTION":
@@ -55,7 +56,7 @@ def prepare(m, batches, append_guard, timeline=None):
             m.warmup(b)
     m.prompt.warmup()
     if timeline:
-        timeline.warmup(m)
+        timeline.warmup(m, suffixes)
     for b in batches:
         if timeline:
             m.traces["route", b] = timeline.capture(lambda batch=b: m._forward(batch), False)
@@ -69,7 +70,7 @@ def prepare(m, batches, append_guard, timeline=None):
         if p:
             p.trace(False)
             p.trace(True)
-            if timeline and p.length in (128, 1024):
+            if timeline and (p.length in (128, 1024) or (suffixes and p.length in (256, 512))):
                 m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), True)
     return routes
 
@@ -175,6 +176,42 @@ def replay_point(m, timeline, path, table):
     )
 
 
+def suffix_sweep(m, tokens, table, context, restore, timeline):
+    storage = weight_tiles(m)
+    for width in (256, 512, 1024):
+        ids = tokens[context : context + width]
+        assert len(ids) == width
+        samples = []
+        for trial in range(3):
+            ttnn.synchronize_device(m.mesh)
+            begin = time.perf_counter()
+            logits = m.prompt.prefill(ids, context, 0, table, restore=restore)
+            samples.append(time.perf_counter() - begin)
+            if not trial:
+                expected = logits.clone()
+            torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+        record = timeline.prompt(m, ids, context, restore, expected)
+        compulsory, issued = prompt_bytes(record, storage)
+        embed = width * decode(1, context, [6] * 23, **storage)["embedding"]
+        fpu = sum(prefill(width, context).values()) * 64 / (110 * timeline.mhz * 1e6)
+        seconds = statistics.median(samples)
+        print(
+            json.dumps(
+                dict(
+                    context=context,
+                    restored_width=width,
+                    samples=samples,
+                    seconds=seconds,
+                    fpu_seconds=fpu,
+                    dram_seconds=(compulsory + embed) / DRAM,
+                    packed_seconds=(issued + embed) / DRAM,
+                    util=max(fpu, (compulsory + embed) / DRAM) / seconds,
+                )
+            ),
+            flush=True,
+        )
+
+
 def whole_prompts(m, tokens, table, expected, timeline):
     """Time cold prompts with one vocabulary read. Separately sum every marked program.
 
@@ -251,7 +288,9 @@ def run(mesh, options):
         if timeline:
             assert m.bulk and m.grouped
         print(json.dumps(dict(mhz=options.mhz, storage=weight_tiles(m), breakdown=bool(timeline))), flush=True)
-        routes = prepare(m, options.batch, options.length == 1048576, timeline)
+        if options.suffixes:
+            assert {p.length for p in m.prompt.intermediate} == {256, 512}
+        routes = prepare(m, options.batch, options.length == 1048576, timeline, options.suffixes)
         base = torch.arange(8192, dtype=torch.int32)
         timings = []
         for _ in range(6):
@@ -309,7 +348,15 @@ def run(mesh, options):
                     branch(m, tokens, end, batch, routes, options.reps, timeline)
                 # Restore the original session without including the probes
                 # or the redundant last page in prefill latency.
-                restored = m.prompt.prefill(tokens[end - 128 : end], end - 128, 0, base, restore=18)
+                tail = tokens[end - 128 : end]
+                if options.suffixes and end == 1048576:
+                    # Slot 19 was saved at the start of the final bulk chunk.
+                    suffix_sweep(m, tokens, base, end - 1024, 19, timeline)
+                elif options.suffixes:
+                    checkpoint = m.prompt.prefill(tail, end - 128, 0, base, restore=18, save=20, save_at=end)
+                    torch.testing.assert_close(last, checkpoint, atol=0, rtol=0)
+                    suffix_sweep(m, tokens, base, end, 20, timeline)
+                restored = m.prompt.prefill(tail, end - 128, 0, base, restore=18)
                 torch.testing.assert_close(last, restored, atol=0, rtol=0)
         if options.whole:
             whole_prompts(m, tokens[: options.length], base, expected, timeline)
@@ -325,11 +372,12 @@ if __name__ == "__main__":
     p.add_argument("--mhz", type=float, required=True)
     p.add_argument("--breakdown", action="store_true")
     p.add_argument("--point", help="Replay the five measured server prompts from this point.jsonl")
+    p.add_argument("--suffixes", action="store_true", help="Time restored 256/512/1024 suffixes with physical KV")
     p.add_argument("--whole", action="store_true", help="Repeat cold prompts, time every program and check every chunk")
     p.add_argument("--detail", action="store_true", help="Include writer milestones for all decode layers")
     p.add_argument("--reps", type=int, default=5)
     options = p.parse_args()
-    if options.point or options.whole:
+    if options.point or options.whole or options.suffixes:
         options.breakdown = True
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
