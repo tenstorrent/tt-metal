@@ -135,7 +135,9 @@ def main():
 
         if os.getenv("M3_FORCE_LOAD_WEIGHTS") != "1" and (
             os.getenv("M3_WEIGHTS_FROM_CACHE") == "1"
-            or weight_cache_is_complete(cache, hf_config, hf_config.num_hidden_layers, expert_dtype)
+            or weight_cache_is_complete(
+                cache, hf_config, hf_config.num_hidden_layers, expert_dtype, num_devices=mesh.get_num_devices()
+            )
         ):
             print("[sp-gen] tilized weight cache complete -> cache-only (skip ~869GB source read)", flush=True)
             state_dict = {}

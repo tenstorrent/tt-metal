@@ -46,6 +46,8 @@ def weight_cache_is_complete(
     first_layer_idx: int = 0,
     is_first_rank: bool = True,
     is_last_rank: bool = True,
+    *,
+    num_devices: int = 32,
 ) -> bool:
     """True iff the tilized cache at ``weight_cache_path`` holds every tensor the model builds for THIS
     instance's slice (so the caller may pass an empty state_dict and skip the bf16 source read).
@@ -54,6 +56,8 @@ def weight_cache_is_complete(
     global). A pipeline rank builds the embedding only on the first rank and the final norm + LM head only
     on the last, so those top-level tensors are required only for the rank that loads them. All defaults =>
     single-rank (embed + all layers 0..num_layers-1 + norm + LM head), unchanged.
+
+    Expert weights are sharded across num_devices (32 on a full Galaxy).
 
     Conservative: a missing file returns False (the caller then loads weights normally — slow but
     correct). A populated cache returns True quickly (one directory walk)."""
@@ -71,8 +75,10 @@ def weight_cache_is_complete(
     # One walk: collect every cached file as a path relative to the cache root.
     rels = set()
     for dirpath, _, files in os.walk(root):
-        rel_dir = os.path.relpath(dirpath, root)
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
         for fn in files:
+            if not fn.endswith(".tensorbin"):
+                continue  # A killed writer leaves a .tensorbin.<pid>.<uuid>.tmp file behind.
             rels.add(fn if rel_dir == "." else f"{rel_dir}/{fn}")
 
     def has(prefix: str) -> bool:
@@ -85,6 +91,7 @@ def weight_cache_is_complete(
     from models.demos.minimax_m3.tt.parallel_embedding import cache_name_for, embed_shard_2d
 
     required = []
+    required_experts = []
     if is_first_rank:
         required.append(cache_name_for(embed_shard_2d()))
     if is_last_rank:
@@ -102,26 +109,32 @@ def weight_cache_is_complete(
             f"{base}/self_attn/k_norm",
         ]
         if is_sparse_attention_layer(hf_config, L):
-            required += [f"{base}/self_attn/index_q_proj", f"{base}/self_attn/index_k_proj"]
+            required += [
+                f"{base}/self_attn/{name}" for name in ("index_q_proj", "index_k_proj", "index_q_norm", "index_k_norm")
+            ]
         if is_dense_mlp_layer(hf_config, L):
             required += [f"{base}/mlp/gate_proj", f"{base}/mlp/up_proj", f"{base}/mlp/down_proj"]
         else:
-            # MoE: top-level router + shared expert, plus the DeepSeek-style EP-MoE's own gate +
-            # per-local-expert routed weights (dtype-specific).
             required += [
                 f"{base}/mlp/router/weight",
                 f"{base}/mlp/router/{ROUTER_BIAS_CACHE_NAME}",
-                f"{base}/mlp/shared_expert/gate_proj",
-            ]
-            required += [
                 f"{base}/mlp/experts_ep/layer_0.gate.weight",
-                f"{base}/mlp/experts_ep/layer_0.routed_expert.local_0_gate_dtype_{edt}",
+            ]
+            projections = ("gate", "up", "down")
+            required += [f"{base}/mlp/shared_expert/{proj}_proj" for proj in projections]
+            routed = f"{base}/mlp/experts_ep/layer_0.routed_expert"
+            required_experts += [
+                f"{routed}.local_{idx}_{proj}_dtype_{edt}_layout_TILE.tensorbin"
+                for idx in range(hf_config.num_local_experts // num_devices)
+                for proj in projections
             ]
 
     missing = [p for p in required if not has(p)]
+    missing += [p for p in required_experts if p not in rels]
     if missing:
         logger.info(
-            f"[weight-cache] cache at {root} INCOMPLETE: {len(missing)} of {len(required)} entries missing "
+            f"[weight-cache] cache at {root} INCOMPLETE: {len(missing)} of "
+            f"{len(required) + len(required_experts)} entries missing "
             f"(e.g. {missing[:3]}); will load weights from source."
         )
         return False
