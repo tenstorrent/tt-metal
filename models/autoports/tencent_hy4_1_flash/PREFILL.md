@@ -573,8 +573,9 @@ Now: the profile above (ee330d86fab). Not in the lines: engram 10.0, parking 6.8
 Expected from the branch: p_flay5's times of layer 2 against this profile, times 41 layers. Its whole layer gained more, 1.84 ms or
 75 ms for 41 layers, so 252 to 262 ms are expected for the chunk.
 Floors: tools/prefill_floor.py; for the choice of experts two instructions per key on 330 threads (5 us a layer). The sparse attention's
-floor is P5's, with the links: 0.46 ms a layer at position 0 and 0.79 from 2048 on (8.7 ms for 11 layers), DRAM not counted; the 1.5 and
-3.0 ms that stood here first were the FPU alone. Alone it takes 6.7 to 6.9 ms a layer at 2048-4095.
+floor is P5's, with the links: 0.46 ms a layer at position 0 (5.1 ms for 11 layers) and 0.79 from 2048 on (8.7 ms), DRAM not counted; the
+1.5 and 3.0 ms that stood here first were the FPU alone, for all 11 layers (0.14 and 0.27 a layer). The "about 1050" and "about 1300" us in
+the table of results are first estimates for the same chunks; 0.46 and 0.79 replace them. Alone it takes 6.7 to 6.9 ms a layer at 2048-4095.
 
 ### Experts at 2048 tokens: more room for the output does not help (p_finb1, probe 877e393d075, 26.12. 09:56)
 
