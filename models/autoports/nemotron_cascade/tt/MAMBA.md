@@ -178,6 +178,35 @@ shared projection changes affect all reported whole-program times.
   Output relative L2 errors versus FP32 were 0.003653 and 0.003985.
   The decoder retained its own NoC selection.
 
+* SFPU product fusion and row fanout, estimate 0.2 h, 0.09 h to
+  implement and cross-compile, tested at f54f6f82a67. Four recurrent
+  tiles took 5342 cycles at B1, with an arithmetic lower bound around
+  1408 cycles. Fusing the two independent products followed by their
+  rounded sum and output multiplication saved 939 cycles against a
+  1500–2500-cycle estimate. B1 before TP changed 69.672 → 68.812 µs.
+  B16 recurrence fell from 5268 + 40710 cycles to 4336 + 35876, but
+  whole-layer time varied from 134.591 to 136.203 µs. Replacing the
+  two B1 gathers, up to 6500 cycles recoverable, with full-grid
+  multicast increased B1 to 211.640 µs and explicit unicast to
+  73.410 µs. Every trajectory had identical partial outputs, history
+  and state. Keep peer gathers.
+* Compact SSD probe, estimate 0.15 h, 0.05 h active. Replacing a
+  sparse 81-column staging buffer with two live columns allows a
+  double-buffered input and three lagged copies while saving 77
+  tiles. Pack the causal mask in pairs and reuse the carry exponential
+  across two state tiles. Estimated T128 saving 19 µs from mask
+  setup, convolution staging and exponentials. At f54f6f82a67 with
+  NoC1, full T128 changed 135.675 → 121.488 µs and T1024 changed
+  937.893 → 869.143 µs, all outputs and persistent tensors exact.
+  The final block through convolution dropped 4314 → 2632 cycles.
+* Counted SSD, estimate 0.15 h and 0.05 h to implement, c6156cac860.
+  When metadata[6] is 1 for a 128-row prompt, metadata[2] is the
+  total count of live rows. Every writer reads the same count for
+  the two grid barriers and the reader publishes a matching loop
+  bound to compute. The last live block uses the original per-row
+  mask. This avoids up to three blocks of work while retaining the
+  state and snapshot format. Ignore padded output rows.
+
 ## Four-tile prompt projections
 
 Estimate 0.75 h, started 02:34:40. For T128 read each column of
@@ -259,3 +288,71 @@ At 1f5953ecc9b the defaults select NoC0 unicast from 84 input
 producers and NoC0 striped multicast from 32 output producers.
 The two attention output striped choices differed by 2.1 µs,
 within run variation.
+
+* Paired TP experiment, estimated 0.25 h, 0.09 h active. The four
+  row exchanges measured about 29k cycles each, and reducing the
+  number of synchronization rounds to two targeted 1–2 ms across
+  all layers at T128. Keep two fabric senders and give each row
+  its own pair of receivers. The x=10 column uses 10 instead of
+  four helpers, preserving the maximum 344064 bytes per core.
+  At f54f6f82a67, T1024 with embeddings and FP32 residuals gave
+  1066.240 and 671.600 µs for Mamba and attention input, 1079.791
+  and 1076.189 µs for their outputs and 580.744 µs for direct
+  MoE TP reduction. The earlier 5252ae1d168 trial used a different
+  activation gather. Its directly comparable MoE reduction took
+  711.658 µs. Direct reduction agreed with the FP32 rank sum
+  on every row and the projection inputs matched B32 exactly.
+
+## Expert matrix archive
+
+Each projection of each expert layer has one local TTNN TensorBin file
+per effective data type. Both routed and shared experts are included.
+The first load uses the original checkpoint to build sharded weights and
+publishes the complete directory by rename. A warm load maps the four
+local shards directly and uploads the same packed tiles to the mesh.
+Mutable caches, activations, traces and sampler state are never stored.
+
+The default location is `/tmp/cascade-reference/weights`. To relocate it,
+set `CASCADE_WEIGHT_CACHE` to a private local directory before starting
+the process. Set the variable to `0` to bypass both reads and writes.
+A BF16 up or down set occupies 30.86 GB across all 23 layers. Its
+BFP8_B counterpart needs 16.40 GB. Both precisions for both matrices
+take 94.52 GB. The archive never removes entries. It declines another
+write if less than 12 GiB remains on disk.
+
+The directory key includes the snapshot revision, checkpoint index
+digest, source shard file identities and modification times, TT stack
+source and patched base revisions, serializer and schema digest, TP4
+mesh and packing version. File names identify layer, projection and
+precision. A stamp binds each serialized tensor to its location, size,
+inode and nanosecond timestamps. It detects file replacement or ordinary
+modification, including an equal-size mutation in the CPU check. This
+assumes a trusted local filesystem. The stamp does not checksum the full
+payload. Increment `PACK_VERSION` for any change to the physical expert
+representation. Unavailable or stale cache entries fall back to the
+checkpoint, with a diagnostic for a rejected entry.
+
+The single-layer experiment at f54f6f82a67 used `tt.test_weight_cache
+--precision up down`. It serialized the actual converted sharded tensors
+on the host before uploading. The first timed read followed fsync and
+a file-local best-effort POSIX cache eviction hint. Warm times are
+medians of three following reads. All four chip tensors matched after
+the first and fourth read, for every entry.
+
+| Projection | Precision | Assemble + convert + upload s | Write + fsync s | First read + upload s | Warm read + upload s |
+|---|---|---:|---:|---:|---:|
+| up | BF16 | 1.1870 | 0.5254 | 0.3385 | 0.0784 |
+| up | BFP8_B | 1.1897 | 0.3090 | 0.1652 | 0.0421 |
+| down | BF16 | 1.2850 | 0.5161 | 0.3464 | 0.0785 |
+| down | BFP8_B | 0.7940 | 0.3104 | 0.1646 | 0.0419 |
+
+The measured 16.9 GB/s memory-resident upload rate puts the 47.26 GB
+mixed-precision set at a 2.80 s floor. At 23 times the single-layer
+measurement, filling the archive once adds about 19 s and repeat
+startup avoids about 54 s of expert conversion. This extrapolation
+excludes all other model initialization. Estimate 0.25 h, measured
+0.08 h active work on the probe and 0.06 h production integration
+(8f1c53fc747), apart from the shared device and commit queues.
+`tt.test_weight_cache --persistent` checks the full production path
+against freshly packed values, then removes the expert coefficients
+from the in-memory fixture to require a hit on the second lookup.
