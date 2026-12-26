@@ -4,6 +4,9 @@ Page p of bank b of an interleaved buffer is at buffer address + p * 16 KB in th
 bank b in order. Per bank: the static streams of readers 0-3, then (page aligned) the 512 experts, 124416 B each.
 
   python -m models.autoports.tencent_hy4_1_flash.tt.weights.image 2 5 0     build these layers (host only)
+
+HY41_EXPERTS=<recipe> takes the experts' stored values from <work>/gptq/<recipe> (ref/gptq.py: same format and size, better
+rounding) instead of rounding the checkpoint; such images have a directory of their own. Unset: plain rounding.
 """
 import glob, hashlib, json, os, struct, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +19,8 @@ from .wpack import pack, pack_many
 PAGE = 16384
 SNAP = glob.glob("/home/ttuser/bringup-hy41-opus56/hf/hub/models--tencent--Hy4.1-flash/snapshots/*/")[0]
 CACHE = "/home/ttuser/bringup-hy41-opus56/work/weights"
+CODES = "/home/ttuser/bringup-hy41-opus56/work/gptq"
+RECIPE = os.environ.get("HY41_EXPERTS", "")
 THREADS = 6
 
 
@@ -67,13 +72,45 @@ def offsets(layer, dense="bfp8", experts="bfp4"):
     return dict(streams=streams, expert_base=base, expert_bytes=size, pages=-(-(base + (L.NE * size if size else 0)) // PAGE))
 
 
-def path(layer, dense="bfp8", experts="bfp4"):
+def rounded(layer, recipe):
+    """The routed experts of a recipe, [gate_up, down], each uint16 (bf16 bits) [512, out, in]: bfp4 packs them without any error.
+    File: [512, in, out / 16, 9] for gate_up, then for down; 9 bytes = the block's exponent, then 16 nibbles (sign, magnitude)."""
+    shapes = [(L.NE, L.INT, 2 * L.INT // 16, 9), (L.NE, L.INT, L.INT // 16, 9)]
+    m, n = np.memmap(f"{CODES}/{recipe}/layer_{layer:02d}.codes", np.uint8, "r"), int(np.prod(shapes[0]))
+    assert len(m) == n + int(np.prod(shapes[1])), (layer, recipe, len(m))
+    mag = np.arange(8, dtype=np.float32) * np.exp2(np.arange(256, dtype=np.float32) - 129)[:, None]
+    mag[0] = 0
+    table = (np.concatenate([mag, -mag], 1).view(np.uint32) >> 16).astype(np.uint16).reshape(-1)
+    out = [np.empty((s[0], 16 * s[2], s[1]), np.uint16) for s in shapes]
+
+    def one(e):
+        for c, o in zip((m[:n].reshape(shapes[0]), m[n:].reshape(shapes[1])), out):
+            b = np.array(c[e]).transpose(1, 0, 2)  # [block, in, 9]
+            for k in range(16):
+                o[e, k::16] = table[(b[..., 0].astype(np.int32) << 4) | (b[..., 1 + k // 2] >> 4 * (k & 1) & 15)]
+
+    with ThreadPoolExecutor(THREADS) as ex:
+        list(ex.map(one, range(L.NE)))
+    return out
+
+
+def experts_of(src, layer, fmt="bfp4", recipe=None):
+    """What the image's experts are packed from: per segment of L.expert the matrices [512, out, in]"""
+    recipe = RECIPE if recipe is None else recipe
+    if recipe:
+        assert fmt == "bfp4", fmt
+        return rounded(layer, recipe)
+    return [src(s.tensor[0]) for s in L.expert(layer, 0, 0, fmt)]
+
+
+def path(layer, dense="bfp8", experts="bfp4", recipe=None):
+    recipe = RECIPE if recipe is None else recipe
     h = hashlib.sha256(b"".join(open(os.path.join(os.path.dirname(__file__), f), "rb").read() for f in ("layout.py", "wpack.cpp")))
-    return f"{CACHE}/{h.hexdigest()[:10]}_{dense}_{experts}/layer_{layer:02d}.bin"
+    return f"{CACHE}/{h.hexdigest()[:10]}_{dense}_{experts}{recipe and "_" + recipe}/layer_{layer:02d}.bin"
 
 
-def build(layer, dense="bfp8", experts="bfp4"):
-    p = path(layer, dense, experts)
+def build(layer, dense="bfp8", experts="bfp4", recipe=None):
+    p = path(layer, dense, experts, recipe)
     if os.path.exists(p):
         return p
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -81,7 +118,7 @@ def build(layer, dense="bfp8", experts="bfp4"):
     for s in L.static(layer, 0, 0, 0, dense):
         matrix(src, s, cache)
     out = np.memmap(tmp, np.uint8, "w+", shape=(L.CHIPS, off["pages"], L.BANKS, PAGE))
-    ex = [src(s.tensor[0]) for s in L.expert(layer, 0, 0, experts)] if 0 < layer < L.HEAD else []
+    ex = experts_of(src, layer, experts, recipe) if 0 < layer < L.HEAD else []
 
     def bank(cb):
         c, b = cb
@@ -105,9 +142,9 @@ def build(layer, dense="bfp8", experts="bfp4"):
     return p
 
 
-def load(layer, dense="bfp8", experts="bfp4"):
+def load(layer, dense="bfp8", experts="bfp4", recipe=None):
     off = offsets(layer, dense, experts)
-    return np.memmap(build(layer, dense, experts), np.uint8, "r", shape=(L.CHIPS, off["pages"], L.BANKS, PAGE)), off
+    return np.memmap(build(layer, dense, experts, recipe), np.uint8, "r", shape=(L.CHIPS, off["pages"], L.BANKS, PAGE)), off
 
 
 if __name__ == "__main__":

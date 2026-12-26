@@ -150,7 +150,7 @@ unmasked. `own_texts.py prompt own_131k` has written `<work>/own/own_131k_prompt
   (5.2 M query-key pairs/s measured on 131072 keys; 72% to 100% of the 103 G pairs, 72% is the share at 32K). On all 8 cores, idle: 4 to 5 h.
   Peak RSS about 31 GB: 8.0 / 9.9 / 13.7 GB at 1.6K / 12K / 33K tokens lie on a line. Disk: 3 GB, and 6.4 GB for the state while it runs.
 
-## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_texts.py`): gate missed, not in use
+## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_prompts.py`): second try, in progress
 Gate: relative error of `moe_sum` on the golden stages at most 0.6x of plain bfp4. Error at the assistant's (hand-written) tokens:
 
 | Layer | Plain bfp4 | GPTQ | Ratio | Ratio per text, all tokens: reason / code / agentic / mixed4k |
@@ -166,10 +166,52 @@ changed after it on held-out calibration sequences of layer 2, so layer 2 is not
 - No useful gain: coordinate descent after the sweep, scaling hidden units or inputs to fit the exponents, reordering outputs, fitting down to
   the rounded gate_up, statistics of tokens routed to other experts.
 
-Another try, calibrated on the served model's replies and judged by the KL of the whole model, needs:
-- Replies as token files, about 50-80K tokens, none of them from the texts used for the KL. They go to `<work>/calib/NN/` with a
-  `sources.json` as `calib_texts.py` writes it (importer to be written), after moving the present `<work>/calib` away.
-- `gptq.py calib` 1-1.5 h for 75K tokens (extrapolated), `gptq.py run` about 1.2 h (1.0 h of sweeps: 0.17 s per expert measured on 32 experts of
-  layer 5 at 8 threads beside the server, times 41 x 512), `quant_sim.py --variants A,G` about 0.5 h (estimate). Together about 3 h at 8 threads.
-- Disk: about 83 GB of codes, about 14 GB of calibration data; then about 91 GB for new layer images. `run` and variant G have never been run,
-  and `tt/weights/image.py` cannot read the codes yet.
+### Second try: what it is worth (bound of 2026-12-26, before any weights were built)
+Where the KL of 0.0169 comes from, simulated on own_phys + own_bio (3234 of the model's own tokens), `quant_sim.py`:
+
+| Weights | KL mean | top-1 |
+|---|---|---|
+| A: as on the boards (dense bfp8, experts bfp4) | 0.0186 | 95.8 % |
+| E: only the experts bfp4, everything else fp32 | 0.0183 | 96.2 % |
+| C: everything bfp8 | 0.0019 | 98.9 % |
+
+So the bfp4 experts carry nearly the whole error and bfp8 plus the router about 0.002: better bfp4 values are the only thing worth fitting.
+
+Energy of the experts' output error against plain bfp4 (`gptq.py bound`, every 8th expert, the model's own tokens of held-out sequences;
+KL goes about with this energy):
+
+| Layer | calibrated on 34K tokens of served replies | on 77K tokens of other text (`<work>/calib`) | both |
+|---|---|---|---|
+| 2 | 0.370 | 0.475 | 0.365 |
+| 5 | 0.487 | 0.672 | 0.480 |
+| 11 | 0.374 | - | - |
+
+Per text, calibrated on the replies: 0.32 to 0.49, except own_bio on layer 5 (0.713). Text of the same kind as the test text is worth more than
+three times as much other text. Expected KL therefore about 0.0169 - 0.015 x (1 - 0.41) = **about 0.008**, above the 0.003 that would have
+stopped the work. Layers above 11 are not in the table yet, and calibration and test text came from the same eval here, which the shipped
+weights will not.
+
+### Calibration text: generated, never an eval's text (`calib_prompts.py`)
+No text of an eval we report may be fitted on, GPQA replies included, so the calibration text is generated: 80 prompts written here (34
+science and maths questions with long reasoning, 12 code, 8 agent conversations over this repository's files at the base commit, 12 general
+knowledge over the MMLU categories, 10 in German, Chinese, Spanish and French, 4 with thinking off), answered by the served build itself at the
+card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the four), 16 at a time.
+- `calib_prompts.py check` searches every eval text on this machine and every golden text for a shared 8-word run: 18485 files, 6.06 M runs,
+  none shared. Three agent prompts and one doc range had to be changed for that: they read files that `long32k` also contains.
+- `serve` asks `/v1/completions` on the rendered prompt's ids, so the ids are the served ones with no second tokenisation, and it probes the
+  server with one 8-token request first. It is resumable per prompt (`<dir>/replies/<id>/`); `finish` numbers them for `gptq.py calib` and
+  appends the own_* goldens flagged `held_out`, so `calib_data` never fits on them while `bound` can still measure on them.
+- 18046 prompt tokens, at most 184800 generated, about 150K expected: about 5 minutes of a 16-user server at 600 tokens/s.
+- Tested end to end against a stand-in server (80 prompts, resume, a deleted sequence restored); never yet against the real build.
+
+### What is left to do
+- Answer the prompts on a served build, then `gptq.py calib` (1-1.5 h for 75K tokens), `run` (about 1.2 h), `quant_sim.py --variants A,G` on
+  own_* and on the hand-written texts (about 0.5 h). Gate: the KL mean over the four own_* texts must fall and no text may get worse.
+- Then the layer images: `HY41_EXPERTS=<recipe>` makes `tt/weights/image.py` take the experts' values from `<work>/gptq/<recipe>` instead of
+  rounding the checkpoint (same format, same size, no cost at run time) and gives the image cache a directory of its own, so the present
+  `<work>/weights/8fff61eb29_bfp8_bfp4` stays untouched. `tests/test_image.py` then compares every sampled tile against the recipe's values
+  exactly, not within the rounding error. Off by default; it becomes the default only after own_*, long32k and the hand-written texts have been
+  measured on the boards with it.
+- Disk: about 83 GB of codes, 12 GB of calibration data, about 91 GB for the new images.
+- The run on the GPQA replies (`<work>/calib_own`, layers 1-41) is a test of the pipeline and measures the ratio at high layers only. Its codes
+  must never be shipped: own_* and the replies both come from GPQA Diamond, which is reported in full.
