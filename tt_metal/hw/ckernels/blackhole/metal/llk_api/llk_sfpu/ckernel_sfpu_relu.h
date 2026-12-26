@@ -12,6 +12,7 @@
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 
 using namespace sfpi;
 
@@ -21,8 +22,86 @@ namespace sfpu {
 template <typename T>
 constexpr bool is_supported_relu_type_v = std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>;
 
+#ifndef DISABLE_SFPLOADMACRO
+// leaky_relu and prelu (x < 0 ? x * slope : x) with one SFPLOADMACRO per row.
+//
+// Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+//
+// t | Load | Simple             | MAD                | Round | Store |
+// - | ---- | ------------------ | ------------------ | ----- | ----- |
+// 0 | [a]  |                    |                    |       |       |
+// 1 |      | flags = (0 > a)    |                    |       |       |
+// 2 |      | flags = all lanes  | [a] = slope * [a]  |       |       |
+// 0 | [b]  |                    |                    |       |       |
+// 1 | ...  |                    |                    |       | [a]   |
+//
+// The row is the compare, the predicated multiply and the store that the sfpi form
+//   v_if(v < 0.0f) { v = v * slope; } v_endif; dst_reg[0] = v;
+// compiles to. The SFPLOAD, the SFPMUL and the SFPSTORE are folded into the SFPLOADMACRO, and its ADDR_MOD_6
+// advances Dest, so the row needs no counter instruction.
+//
+// The MAD and store sub-units count instructions (Misc bits 9 and 11). The SFPMUL executes one slot after the SFPGT
+// that follows the SFPLOADMACRO, so it runs under the lane flags the SFPGT set, and the SFPENCC behind it restores
+// the flags no earlier than the cycle that SFPMUL executes in. The store executes one slot after the third
+// instruction behind its SFPLOADMACRO, which is the SFPLOADMACRO of the next row: the product has been written by
+// then and all lanes are enabled again. Rows alternate LREG0 and LREG1, because the store of a row reads its
+// register after the load of the next row. The SFPNOP behind the loop is the third instruction for the last row.
+//
+// _lrelu_loadmacro_init_ programs the macro; lrelu_init / prelu_init call it. It must run on this thread before
+// this function, and any other SFPLOADMACRO kernel initialised in between replaces the program.
+inline void _lrelu_loadmacro_init_() {
+    // Macro 0: the MAD sub-unit runs template 0 with the loaded register as the second factor and as destination,
+    // one slot after the instruction that follows the SFPLOADMACRO; the store sub-unit stores the loaded register
+    // one slot after the third instruction that follows it.
+    {
+        constexpr uint simple_bits = 0;
+        constexpr uint mad_bits = 0x80 | 0x00 | (1 << 3) | 4;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x00 | 0x00 | (3 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+    }
+
+    // Misc: {
+    //   StoreMod0: DEFAULT,
+    //   UsesLoadMod0ForStore: {1},
+    //   UnitDelayKind: MAD and store sub-units count instructions (bits 9 and 11)
+    // }
+    TTI_SFPCONFIG(0xA10, 8, 1);
+
+    // InstructionTemplate[0]: [a] = LREG2 * [a] + 0.
+    TTI_SFPMUL(p_sfpu::LREG2, 0, p_sfpu::LCONST_0, 12, 0);
+
+    // Four SFPU instructions (the template write and these three) follow the sequence and Misc writes before the
+    // first SFPLOADMACRO can be issued, whatever the caller issues next.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+}
+
+inline void _lrelu_loadmacro_(const int iterations, const std::uint32_t slope) {
+    sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
+    sfpi::l_reg[sfpi::LRegs::LReg1].in_use();
+    sfpi::l_reg[sfpi::LRegs::LReg2].in_use();
+    _sfpu_load_imm32_(p_sfpu::LREG2, slope);  // template 0 reads the slope from LREG2
+#pragma GCC unroll 32
+    for (int d = 0; d < iterations; d++) {
+        const int a = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
+        TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, a >> 2);
+        TT_SFPGT(0, a, p_sfpu::LCONST_0, 1);  // lane flag = (0 > a), the compare `v < 0.0f` compiles to
+        TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+    }
+    TTI_SFPNOP;
+}
+#endif
+
 template <bool APPROXIMATION_MODE>
 inline void _calculate_lrelu_(const int iterations, std::uint32_t slope) {
+#ifndef DISABLE_SFPLOADMACRO
+    _lrelu_loadmacro_(iterations, slope);
+#else
     const sfpi::vFloat slope_v = Converter::as_float(slope);
 #pragma GCC unroll 8
     for (int d = 0; d < iterations; d++) {
@@ -32,6 +111,7 @@ inline void _calculate_lrelu_(const int iterations, std::uint32_t slope) {
         sfpi::dst_reg[0] = v;
         sfpi::dst_reg++;
     }
+#endif
 }
 
 // relu_max(x) = max(min(x, threshold), 0): two SFPSWAP min/max folds in place of two predicated
@@ -371,7 +451,12 @@ inline void relu_max(uint uint_threshold) {
     }
 }
 
-inline void lrelu_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
+inline void lrelu_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+#ifndef DISABLE_SFPLOADMACRO
+    _lrelu_loadmacro_init_();
+#endif
+}
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_lrelu(uint slope) {
