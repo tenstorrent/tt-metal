@@ -32,8 +32,7 @@
 // tile-rows. The item walks K/V in steps of Sk_chunk_t tiles; per step it does QK^T, online softmax and
 // P@V for all its rows.
 
-constexpr uint32_t block_size =
-    get_compile_time_arg_val(0);  // output tiles per DST pass, element-wise loops (rescale, finalize)
+constexpr uint32_t block_size = get_compile_time_arg_val(0);        // output tiles per DST pass in the finalize
 constexpr uint32_t qWt = get_compile_time_arg_val(1);               // num tile in inner dim in query/key (d_qk/TILE_W)
 constexpr uint32_t vWt = get_compile_time_arg_val(2);               // num tile in inner dim in value (d_v/TILE_W)
 constexpr uint32_t Ht = get_compile_time_arg_val(3);                // query seq len / TILE_H
@@ -60,15 +59,14 @@ constexpr uint32_t out_tiles = rows * vWt;                // output / accumulato
 constexpr uint32_t k_tiles = Sk_chunk_t * qWt;            // K tiles of one step
 constexpr uint32_t v_tiles = Sk_chunk_t * vWt;            // V tiles of one step
 
-// DST holds sm_block_size tiles per pass. The matmul blocks fill it; the element-wise blocks (the rescale
-// of the accumulator, the finalize) leave one slot for the broadcast factor (alpha, 1/sum) they multiply
-// by, or it would land on a live tile without any error.
+// DST holds sm_block_size tiles per pass. The matmul blocks fill it; the finalize leaves one slot for the
+// broadcast factor (1/sum) it multiplies by, or it would land on a live tile without any error. The rescale
+// of the accumulator and the running sum in matmul_qk_by_v sizes its own passes from sm_block_size.
 static_assert(rows % qk_block_h == 0U && Sk_chunk_t % qk_block_w == 0U, "QK^T block must tile the scores");
 static_assert(qk_block_h * qk_block_w <= sm_block_size, "QK^T block must fit DST");
 static_assert(rows % pv_block_h == 0U && vWt % pv_block_w == 0U, "PV block must tile the output");
 static_assert(pv_block_h * pv_block_w <= sm_block_size, "PV block must fit DST");
-static_assert(
-    vWt % block_size == 0U && block_size < sm_block_size, "element-wise block must leave the factor slot free");
+static_assert(vWt % block_size == 0U && block_size < sm_block_size, "finalize block must leave the factor slot free");
 
 // Per-row state passes (max, alpha, sums, finalize) batch up to a DST's worth of rows into one pass.
 constexpr uint32_t kRowsPerPass = sm_block_size;
@@ -82,14 +80,14 @@ constexpr uint32_t cb_value = tt::CBIndex::c_2;
 constexpr uint32_t cb_attn_mask = tt::CBIndex::c_3;
 constexpr uint32_t cb_intermediates = tt::CBIndex::c_4;
 constexpr uint32_t cb_reduction_scaler = tt::CBIndex::c_5;
-constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // ones-column tile: row reduce of the sum, lse mask
+constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // ones-column tile: lse mask
 constexpr uint32_t cb_attention_weights = tt::CBIndex::c_7;
 
 constexpr uint32_t cb_prev_max = tt::CBIndex::c_8;       // used to store previous max value
 constexpr uint32_t cb_cur_max = tt::CBIndex::c_9;        // used to store current max value
 constexpr uint32_t cb_exp_max_diff = tt::CBIndex::c_10;  // used for holding exp max diff during reduce
-constexpr uint32_t cb_prev_sum_exp = tt::CBIndex::c_11;  // used for holding exp sum during reduce
-constexpr uint32_t cb_cur_sum_exp = tt::CBIndex::c_12;   // used for holding exp sum during reduce
+constexpr uint32_t cb_prev_sum_exp = tt::CBIndex::c_11;  // running exp sum (UnpackToDestFp32)
+constexpr uint32_t cb_cur_sum_exp = tt::CBIndex::c_12;   // running exp sum (UnpackToDestFp32)
 constexpr uint32_t cb_prev_mm_out = tt::CBIndex::c_13;   // used for holding previous matmul output
 constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding current matmul output
 
@@ -104,11 +102,11 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
     cb_wait_front(cb_sum_exp, rows);
     cb_wait_front(cb_matmul_reduce, onetile);
 
-    // The row sum so far is per 32-column tile column; reduce it to one value per row (in place).
+    // The row sum so far is per 32-column tile column; reduce it to one value per row (in place), in fp32.
     cb_pop_front(cb_sum_exp, rows);
     cb_reserve_back(cb_sum_exp, rows);
     for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass) {
-        row_reduce_tiles_inplace<cb_matmul_reduce>(cb_sum_exp, r0, rows_in_pass(r0, kRowsPerPass));
+        row_reduce_tiles_inplace(cb_sum_exp, r0, rows_in_pass(r0, kRowsPerPass));
     }
     cb_push_back(cb_sum_exp, rows);
     cb_wait_front(cb_sum_exp, rows);
@@ -147,9 +145,11 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
                 copy_tile(cb_mm_out, r * vWt + tile_idx + block_idx, block_idx);
             }
 
-            // Load this row's 1/sum_exp with column broadcast to DST[block_size]
-            init_unary_bcast_col(cb_sum_exp);
+            // Load this row's 1/sum_exp with column broadcast to DST[block_size]. cb_sum_exp is UnpackToDestFp32,
+            // so the broadcast goes through DST at full fp32 (unpacker A), not through SrcB.
+            unary_bcast_init<BroadcastType::COL>(cb_sum_exp);
             unary_bcast<BroadcastType::COL>(cb_sum_exp, r, block_size);
+            unary_bcast_uninit<BroadcastType::COL>(cb_sum_exp);
 
             // SFPU multiply: DST[i] = mm_out[i] * (1/sum_exp)
             mul_binary_tile_init();
@@ -348,14 +348,9 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
 
         // (2) alpha = exp(scale * (old max - new max)): the running sum and output of the previous steps
         //     were computed against the old max, so they get scaled by alpha before this step's are added.
-        //     TODO(agobeljicTT): https://github.com/tenstorrent/tt-metal/issues/64302
-        //     Alpha carries a bias per step. On Blackhole the SFPU exp returns slightly more than 1
-        //     at 0 (the common case, the max unchanged), so the accumulator and the sum grow by about
-        //     0.09% and 0.06% per step (the running sum also loses to TF32 truncation in the Src registers
-        //     below): at 64 steps O is 2.4% high and the LSE 0.037 high against an fp64 reference
-        //     (NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference). Pre-existing on main. Candidates: alpha = 1
-        //     exactly when the max did not move, a more accurate exp for the first-column path, and the
-        //     row sum riding through the P @ V matmul with a ones column (the same TF32 P as O).
+        //     alpha's exp gives exactly 1 at 0 (sdpa_exp_21f_tti, C0_ONE), and the running sum is rescaled in
+        //     fp32 in the same pass as the accumulator (step 4), so both carry the same alpha and the ratio
+        //     O / sum keeps no per-step bias (NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference).
         if (!first_step) {
             cb_reserve_back(cb_exp_max_diff, rows);
             for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass) {
@@ -367,49 +362,35 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         }
 
         // (3) P = exp(scale * (S - max)) written over S (pop + reserve lands on the same slots), plus
-        //     each row's sum of P
+        //     each row's sum of P. cur_sum stays reserved until step 4 has added sum_prev * alpha onto it.
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_reserve_back(cb_attention_weights, score_tiles);
         cb_reserve_back(alias_cb_cur_sum_exp, rows);
         apply_exp_inplace_and_find_exp_sum<scaler_bits, scaler_bf16_bits, rows, Sk_chunk_t, sm_block_size>(
             cb_attention_weights, alias_cb_cur_max, alias_cb_cur_sum_exp);
         cb_push_back(cb_attention_weights, score_tiles);
-        cb_push_back(alias_cb_cur_sum_exp, rows);
 
-        // (4) O = P @ V, then O_prev * alpha accumulated onto it in L1
-        matmul_qk_by_v<Sk_chunk_t, rows>(
+        // (4) O = P @ V, then O_prev * alpha accumulated onto it and sum_prev * alpha onto the step's row
+        //     sums, in L1
+        matmul_qk_by_v<Sk_chunk_t, rows, sm_block_size>(
             vWt,
             pv_block_h,
             pv_block_w,
-            block_size,
             cb_attention_weights,
             cb_value,
             alias_cb_prev_mm_out,
             cb_exp_max_diff,
             alias_cb_cur_mm_out,
+            alias_cb_prev_sum_exp,
+            alias_cb_cur_sum_exp,
             /* rescale */ !first_step);
+        cb_push_back(alias_cb_cur_sum_exp, rows);
 
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_pop_front(cb_value, v_tiles);
 
-        // (5) sum = sum_prev * alpha + sum_step, in place (CB holds exactly rows tiles, pop + reserve lands
-        //     on the same slots)
         if (!first_step) {
-            cb_wait_front(alias_cb_prev_sum_exp, rows);
-            cb_wait_front(alias_cb_cur_sum_exp, rows);
-            cb_pop_front(alias_cb_cur_sum_exp, rows);
-            cb_reserve_back(alias_cb_cur_sum_exp, rows);
-            for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass / 2U) {
-                update_cur_exp_sums_inplace(
-                    alias_cb_prev_sum_exp,
-                    alias_cb_cur_sum_exp,
-                    cb_exp_max_diff,
-                    r0,
-                    rows_in_pass(r0, kRowsPerPass / 2U));
-            }
-            cb_push_back(alias_cb_cur_sum_exp, rows);
             cb_pop_front(alias_cb_prev_sum_exp, rows);
-
             cb_pop_front(cb_exp_max_diff, rows);
             cb_pop_front(alias_cb_prev_mm_out, out_tiles);
         }

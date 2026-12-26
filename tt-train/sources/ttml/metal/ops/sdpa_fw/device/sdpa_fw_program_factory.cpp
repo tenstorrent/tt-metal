@@ -206,8 +206,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // DST is the register file the math unit computes in: 4 tiles per half in fp32 mode (8 in bf16);
     // the kernels run half-sync, so one pass gets one half.
     // Everything below is "how many tiles go through DST per pass":
-    //   block_size     output tiles per pass in the element-wise loops, the accumulator rescale and the
-    //                  finalize (one slot stays free for the broadcast factor they multiply by)
+    //   block_size     output tiles per pass in the finalize (one slot stays free for the broadcast
+    //                  factor it multiplies by); the accumulator rescale sizes its passes from sm_block_size
     //   qk_block_*     Q rows x K tiles per QK^T matmul_block call
     //   pv_block_*     Q rows x V feature tiles per PV matmul_block call
     //   sm_block_size  score tiles per pass of the exp step
@@ -354,18 +354,20 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // 4) Create compute kernels
     // -------------------------------------------------------------------------
 
-    // UnpackToDestFp32 for mm_out accum buffers and broadcast scratch:
+    // UnpackToDestFp32 for the mm_out accumulators and the running exp sums:
     // copy_tile from these CBs bypasses SrcA and DMAs directly to DST at full FP32.
     // Only SFPU operations (mul_binary_tile, etc.) may be used on data loaded this way.
     auto create_unpack_to_dest_mode = []() {
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kPrevSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kCurSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 
     const std::vector<uint32_t> compute_compile_args = {
-        block_size,      // output tiles per DST pass in the element-wise loops
+        block_size,      // output tiles per DST pass in the finalize
         shape.qWt,       // num tile in inner dim in query/key (d_qk/TILE_W)
         shape.vWt,       // num tile in inner dim in value (d_v/TILE_W)
         shape.St,        // query seq len / TILE_H
