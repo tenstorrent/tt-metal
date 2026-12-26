@@ -8,7 +8,7 @@ Work in progress; the gates table goes here.
 |---|---|---|---|---|---|---|
 | b1 | 629671f6e64 | 22/22 | see its scan | not run | - | the pass of `presence_penalty` on `repeat_trap` hung on one near-tie, see below |
 | b2 | 1827db0b410 | **21/22** | 8/10 [49.0, 94.3] | 2/2 raw, not valid (harness fault) | 70.2 tok/s, first token 45 ms | |
-| b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited; no request flagged | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed |
+| b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited; no request flagged | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed; wrong with several users beyond ~60 blocks per core, see Defects |
 
 b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
 one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
@@ -22,6 +22,14 @@ weights and KV) to +4.20, and at the other such place, position 634, from -1.33 
 (reference/reply_set.py). KL over the whole reply: device 0.0080, simulation of our formats 0.0087, of bf16 activations alone 0.0083. So neither the sampler nor a kernel is at fault,
 and whether any seed leaves the loop is decided by rounding. The parameter itself works: the other two presence tests pass on both builds.
 Class: the test asks more than the API promises on this text. It still counts as failed for b2, and is measured again on the final build.
+
+## Defects found and fixed in the model
+- **Wrong logits at long contexts with several users, in every build up to b3** (found 2026-12-26 04:48Z, fixed in 917078ee5f4). An SDPA core waited for a
+  user's last KV block by comparing 16-bit counters, which fails once its reads are more than 60 blocks behind. On the old kernel
+  (tests/test_deep.py, 752b095d255) 16 users at 4K and 32K were right; at 131K all 16 rows were wrong and changed from run to run, and with 4 users
+  4 of 16 rows at 300K and all at 700K. None of the earlier checks held several users that deep; the gated evals would have. After the fix the lanes of
+  1, 4 and 16 rows give the same bits in all seven cases, up to 1M tokens. The test is part of the check set for every build.
+- A request group whose last rows are idle did not store its new K, V in block 0 (positions below 128). Not reachable from the server; fixed in 34d0fe80ae8.
 
 ## Faults found in the setup
 - Harbor's network sidecar replayed a connection's earlier requests when a reply took over 15 s, so agents continued from an old,
