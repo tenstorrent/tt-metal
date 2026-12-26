@@ -646,3 +646,26 @@ Probe with `--score-studies stack sync qk pv joined`, where the first
 uses the original half-sync arithmetic and the final uses both changes.
 Estimate 0.05 h, implementation and host checks 20:01:14–20:02:01 UTC
 (0.013 h).
+
+### Decode scale and transfer experiment
+
+Run a0586a133f2, snapshot `20261226-201050-a0586a133f2`, 20:10:50–20:15:46 UTC after 0.753 h waiting. Reproduce with `test_attention --layers 19 --tokens 32 --batch 16 --every-row --positions 0 127 128 32768 --profile 0 4096 32768 --reps 3 --merge-studies short early held pages factor both overlap tree whole whole_early`. All ten candidates and the repeated baseline matched the original bits for real and synthetic outputs. Every synthetic B16 row also matched B1 across all four ranks and all comparisons passed the FP32 checks. Values are whole-layer medians in µs.
+
+| Variant | B1 0 | B1 4096 | B1 32768 | B16 0 | B16 4096 | B16 32768 |
+|---|---:|---:|---:|---:|---:|---:|
+| Control | 77.650 | 104.137 | 153.216 | 121.033 | 234.810 | 818.031 |
+| short | 77.486 | 103.965 | 153.889 | 120.874 | 238.392 | 822.935 |
+| early | 77.198 | 101.764 | 152.209 | 119.562 | 234.560 | 818.179 |
+| held | 77.875 | 95.043 | 143.519 | 120.515 | 231.207 | 806.231 |
+| pages | 77.794 | 103.857 | 153.181 | 120.146 | 233.778 | 812.626 |
+| factor | 77.390 | 100.206 | 148.542 | 118.338 | 236.451 | 813.901 |
+| both | 77.431 | 100.689 | 150.356 | 117.483 | 237.410 | 817.406 |
+| overlap | 76.873 | 97.925 | 147.951 | 118.750 | 236.620 | 816.287 |
+| tree | 77.226 | 92.007 | 139.667 | 116.877 | 226.623 | 796.540 |
+| whole | 76.954 | 91.959 | 139.749 | 120.215 | 226.429 | 793.784 |
+| whole_early | 77.376 | 89.536 | 137.109 | 119.502 | 224.592 | 794.599 |
+| Repeat | 77.136 | 103.424 | 152.572 | 121.188 | 233.601 | 826.604 |
+
+Device time 296.1 s (0.082 h).
+
+Estimated device time 0.06 h each for transfer and retention. The isolated short reads regressed B1 at 32K by 0.67 µs against a 3.15 µs traffic bound. Early publication recovered 1.68 µs over short reads. Holding the factors saved 9.70 µs (7–13 expected), using only eight scalar rows saved 4.67 µs (3–5 expected), and holding within-page factors saved 5.41 µs at B16 (10–20 expected). The combined `whole_early` variant saved 16.11 µs at B1 and 23.43 µs at B16 at 32K. Select it for the next combined trials. Keep CB27 allocated for archived comparisons, though the two tree factors now live only in the SFPU. Host generation checks verified archived variants match all four source files in the original snapshot. Analysis and promotion work 20:12:46–20:14:24 and 20:15:49–20:16:15 UTC, 0.034 h vs 0.07 h estimated.

@@ -15,7 +15,8 @@ def cbs():
     # 13/14 double-buffer one 128x128 K/V per worker. 15 is the tail mask.
     bf = {10: 1, 11: 4, 12: 1, 13: 32, 14: 32, 15: 4, 28: 4, 29: 1, 30: 17, 31: 1}
     # 16: scores, 17..19: accumulated max/sum/output, 20..22: new state,
-    # 23..25: child state, 26/27: the two online correction factors.
+    # 23..25: child state, 26: page factor. Keep CB27 for exact
+    # comparisons against the previous two-factor kernel.
     fp = {16: 4, 17: 1, 18: 1, 19: 4, 20: 1, 21: 1, 22: 4, 23: 1, 24: 1, 25: 4, 26: 1, 27: 1}
     # A worker owns at most 16 virtual leaves, retaining one left
     # partial per level while evaluating the matching right subtree.

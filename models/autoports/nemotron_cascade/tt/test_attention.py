@@ -132,16 +132,21 @@ def synthetic(mesh, batch, position, every_row):
     return result.view(torch.int32)
 
 
-def comparison_kernels(original, revision):
+def comparison_kernels(original, revision, folder="gqa-baseline"):
     """Compare only the attention mixer with an earlier compatible snapshot."""
     root = Path(os.environ["TT_METAL_HOME"])
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"], cwd=root, text=True
     ).strip()
     subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=root, check=True)
-    directory = Path.cwd() / "gqa-baseline"
+    directory = Path.cwd() / folder
     shutil.copytree(original, directory)
-    for name in ("attention_reader.hpp", "attention_writer.hpp", "attention_compute.hpp", "attention_state.hpp"):
+    tree = f"{commit}:models/autoports/nemotron_cascade/tt/kernels"
+    names = ["attention_reader.hpp", "attention_writer.hpp", "attention_compute.hpp", "attention_state.hpp"]
+    listing = subprocess.check_output(["git", "ls-tree", "--name-only", tree], cwd=root, text=True)
+    if "attention_pair.hpp" in listing.splitlines():
+        names.append("attention_pair.hpp")
+    for name in names:
         source = f"{commit}:models/autoports/nemotron_cascade/tt/kernels/{name}"
         (directory / name).write_bytes(subprocess.check_output(["git", "show", source], cwd=root))
     print("Baseline mixer", commit, flush=True)
@@ -154,7 +159,7 @@ MERGE_STUDIES = ("short", "early", "factor", "both", "overlap", "held", "pages",
 def hold_vectors(path, pages, tree):
     body = path.read_text()
     start = body.index("namespace cascade_attention")
-    header = Path(__file__).with_name("test_attention_retain.hpp").read_text()
+    header = Path(__file__).with_name("kernels").joinpath("attention_state.hpp").read_text()
     body = body[:start] + header + body[start:]
     if pages:
         before = "cascade_state::accumulate<1, VectorMode::R>(m, f, new_m);"
@@ -240,7 +245,8 @@ def study_kernels(original, name):
         path = directory / "attention_compute.hpp"
         body = path.read_text()
         start = body.index("namespace cascade_attention")
-        body = body[:start] + Path(__file__).with_name("test_attention_factor.hpp").read_text() + body[start:]
+        header = Path(__file__).with_name("kernels").joinpath("attention_pair.hpp").read_text()
+        body = body[:start] + header + body[start:]
         begin = body.index("    binary_max_tile_init();", body.index("void merge_child("))
         end = body.index("    tile_regs_commit();", begin)
         body = (
@@ -408,7 +414,11 @@ def main():
             raise ValueError("Select at least one bitwise comparison")
         variants = [comparison_kernels(original, args.against), original] if args.against else [original]
         if args.merge_studies:
-            variants.extend(study_kernels(original, mode) for mode in args.merge_studies)
+            # The controlled study isolates each change relative to its
+            # archived kernel tree, including the two prior arithmetic headers.
+            archived = comparison_kernels(original, "a0586a133f2", "gqa-archive")
+            variants.append(archived)
+            variants.extend(study_kernels(archived, mode) for mode in args.merge_studies)
             variants.append(original)
         studies = {score_kernels(original, mode): mode for mode in args.score_studies}
         if studies:

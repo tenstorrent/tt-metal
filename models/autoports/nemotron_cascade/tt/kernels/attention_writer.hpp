@@ -73,12 +73,26 @@ inline void receive(uint32_t child, uint32_t state) {
     cb_reserve_back(23, 1);
     cb_reserve_back(24, 1);
     cb_reserve_back(25, 4);
-    noc_async_read(peer_addr(child, get_read_ptr(state)), get_write_ptr(23), 4096);
-    noc_async_read(peer_addr(child, get_read_ptr(state + 1)), get_write_ptr(24), 4096);
-    noc_async_read(peer_addr(child, get_read_ptr(state + 2)), get_write_ptr(25), 4 * 4096);
+
+    // A rank has eight query rows. Only the upper eight rows of each
+    // face in the top half of the tile participate in later arithmetic.
+    constexpr uint32_t live = 8 * 16 * sizeof(float);
+    noc_async_read(peer_addr(child, get_read_ptr(state)), get_write_ptr(23), live);
+    noc_async_read(peer_addr(child, get_read_ptr(state + 1)), get_write_ptr(24), live);
+
     noc_async_read_barrier();
     cb_push_back(23, 1);
     cb_push_back(24, 1);
+
+    const uint32_t first = get_read_ptr(state + 2);
+    const uint32_t target = get_write_ptr(25);
+    for (uint32_t tile = 0; tile < 4; ++tile) {
+        for (uint32_t face = 0; face < 2; ++face) {
+            const auto offset = tile * 4096 + face * 1024;
+            noc_async_read(peer_addr(child, first + offset), target + offset, live);
+        }
+    }
+    noc_async_read_barrier();
     cb_push_back(25, 4);
 }
 }  // namespace cascade_attention

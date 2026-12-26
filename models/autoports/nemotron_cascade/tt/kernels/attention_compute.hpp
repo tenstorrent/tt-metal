@@ -6,14 +6,14 @@
 #define SDPA_FP32_ONLINE_STATE 1
 #define SDPA_FP32_SCORE_MATH 1
 #define SDPA_FP32_ONLINE_BF16_OUTPUT 1
-#include "attention_pair.hpp"
-#include "attention_state.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 
+#include "attention_pair.hpp"
+#include "attention_state.hpp"
 namespace cascade_attention {
 constexpr uint32_t scale = 0x3db504f3;  // 1/sqrt(128) as float32.
 constexpr uint32_t q = 11, k = 13, v = 14, mask = 15, scores = 16;
-constexpr uint32_t f = 26, child_f = 27;
+constexpr uint32_t f = 26;
 
 // Decode has eight live query heads in rows 0..7. The upper two faces
 // contain every live score. Keep the exact FP32 exponential, but load a
@@ -84,23 +84,20 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
     if (!first) {
         sub_exp_block<scale>(m, new_m, f, 1);
         cb_pop_front(m, 1);
-        cascade_state::accumulate<1, VectorMode::R>(m, f, new_m);
+        update_page(m, f, new_m);
     }
 }
 
 __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, uint32_t child_m = 23) {
     const uint32_t child_l = child_m + 1, child_o = child_m + 2;
     const uint32_t l = m + 1, o = m + 2, new_l = new_m + 1, new_o = new_m + 2;
-    // The denominator and four numerator tiles use the same two
-    // factors. Multiply both halves in one DEST acquisition and pack
-    // once, without materializing a full scaled partial in L1.
+    // Hold both factors in SFPU registers across the denominator and
+    // four numerator tiles. Each numerator pair fits in one DEST half.
     // Derive the new maximum and both factors from the same two
     // previous maxima. Only the first column of each tile is used.
     cb_wait_front(m, 1);
     cb_wait_front(child_m, 1);
     cb_reserve_back(new_m, 1);
-    cb_reserve_back(f, 1);
-    cb_reserve_back(child_f, 1);
     reconfig_data_format_srca(m);
     copy_init(m);
     pack_reconfig_data_format(new_m);
@@ -108,58 +105,38 @@ __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, 
     copy_tile(m, 0, 0);
     copy_tile(child_m, 0, 1);
     binary_max_tile_init();
-    binary_max_tile(0, 1, 2, VectorMode::C);
-    sub_binary_tile_init();
-    sub_binary_tile(0, 2, 0, VectorMode::C);
-    sub_binary_tile(1, 2, 1, VectorMode::C);
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, scale, VectorMode::C);
-    mul_unary_tile(1, scale, VectorMode::C);
+    ckernel::cascade_merge_factors<scale>();
     exp_tile_init<false>();
-    MATH((exp_tile_first_column<false, 0x3F80>(0)));
-    MATH((exp_tile_first_column<false, 0x3F80>(1)));
+    ckernel::cascade_exp_eight(0);
+    ckernel::cascade_exp_eight(1);
+
+    ckernel::cascade_save_factors<true>();
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(2, new_m);
-    pack_tile(0, f);
-    pack_tile(1, child_f);
     tile_regs_release();
     cb_push_back(new_m, 1);
-    cb_push_back(f, 1);
-    cb_push_back(child_f, 1);
-    cb_wait_front(f, 1);
-    cb_wait_front(child_f, 1);
     cb_wait_front(l, 1);
     cb_wait_front(child_l, 1);
+    cb_reserve_back(new_l, 1);
+    tile_regs_acquire();
+    copy_tile(l, 0, 0);
+    copy_tile(child_l, 0, 1);
+    ckernel::cascade_apply_factors<true, false>();
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, new_l);
+    tile_regs_release();
     cb_wait_front(o, 4);
     cb_wait_front(child_o, 4);
-    cb_reserve_back(new_l, 1);
     cb_reserve_back(new_o, 4);
-    reconfig_data_format_srca(l);
-    copy_init(l);
-    pack_reconfig_data_format(new_l);
-    for (uint32_t j = 0; j < 5; ++j) {
-        tile_regs_acquire();
-        const uint32_t tile = j ? j - 1 : 0;
-        copy_tile(j ? o : l, tile, 0);
-        copy_tile(f, 0, 1);
-        copy_tile(j ? child_o : child_l, tile, 2);
-        copy_tile(child_f, 0, 3);
-        sfpu_bcast_col_init();
-        ckernel::cascade_pair<true>();
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, j ? new_o : new_l);
-        tile_regs_release();
-    }
+    update_values<true>(o, child_o, new_o);
     cb_push_back(new_l, 1);
     cb_push_back(new_o, 4);
     cb_pop_front(l, 1);
     cb_pop_front(child_l, 1);
     cb_pop_front(o, 4);
     cb_pop_front(child_o, 4);
-    cb_pop_front(f, 1);
-    cb_pop_front(child_f, 1);
     cb_pop_front(m, 1);
     cb_pop_front(child_m, 1);
 }
