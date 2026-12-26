@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "mamba_lanes.hpp"
 
 // One worker per 32 depthwise-conv channels, then one per half-head.
 // Each half-head stores its SSM state as four fp32 [32,32] tiles.
@@ -12,9 +13,8 @@ inline void mixer(uint32_t core) {
         noc_async_read_page(1, dt, get_write_ptr(25) + 4096);
         noc_async_read_barrier();
         cb_push_back(25, 2);
-        return;
     }
-    if (core >= 48) {
+    if (core >= 48 && core >= ssm_workers) {
         return;
     }
     const InterleavedAddrGen<true> weights = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 64};
@@ -28,7 +28,11 @@ inline void mixer(uint32_t core) {
     cb_reserve_back(13, 7);
     for (uint32_t i = 0; i < 7; ++i) {
         const uint32_t dest = get_write_ptr(13) + i * 2048;
-        noc_async_read_page(core * 7 + i, weights, dest);
+        if (core < 48 && i != 6) {
+            noc_async_read_page(core * 7 + i, weights, dest);
+        } else if (i == 6) {
+            noc_async_read_page((core % 32) * 7 + i, weights, dest);
+        }
     }
     noc_async_read_barrier();
     // DRAM reads need matching 64-byte offsets. Split the stick in L1,
@@ -42,15 +46,17 @@ inline void mixer(uint32_t core) {
     uint32_t active[BATCH_SIZE];
     for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
         active[j] = (slots[2 * j] >= 0 && slots[2 * j + 1] > 0) ? slots[2 * j] + 1 : 0;
-        noc_async_read_page(active[j] * 48 + core, history, buf + 128 + j * 192);
+        if (core < 48) {
+            noc_async_read_page(active[j] * 48 + core, history, buf + 128 + j * 192);
+        }
     }
     noc_async_read_barrier();
     cb_push_back(24, 2);
-    if (core < 32) {
-        for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
+    if (core < ssm_workers) {
+        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
             cb_reserve_back(10, 4);
             for (uint32_t t = 0; t < 4; ++t) {
-                noc_async_read_page((active[j] * 32 + core) * 4 + t, state, get_write_ptr(10) + t * 4096);
+                noc_async_read_page((active[j] * 32 + core % 32) * 4 + t, state, get_write_ptr(10) + t * 4096);
             }
             noc_async_read_barrier();
             cb_push_back(10, 4);

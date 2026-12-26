@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "mamba_lanes.hpp"
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
@@ -192,9 +193,10 @@ inline void mixer(uint32_t core) {
         cascade_ssm::timestep();
     }
     cb_wait_front(17, 2);
-    if (core < 32) {
-        for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
-            cascade_ssm::step(core, j);
+    if (core < ssm_workers) {
+        cb_wait_front(13, 7);
+        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
+            cascade_ssm::step(core % 32, j);
         }
     }
     cb_pop_front(17, 2);
@@ -204,7 +206,7 @@ inline void mixer(uint32_t core) {
         cascade_ssm::group_norm(core);
     }
     cb_pop_front(21, 32);
-    if (core < 48) {
+    if (core < 48 || core < ssm_workers) {
         cb_pop_front(13, 7);
     }
 }

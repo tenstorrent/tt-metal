@@ -18,7 +18,7 @@ def cbs():
 
     # Format-independent buffers include raw history and metadata in 24.
     fp32 = {10: 4, 11: 4, 16: 2, 17: 2, 19: 4, 25: 2}
-    bf16 = {12: 3, 13: 7, 14: 1, 15: 48, 18: 10, 20: 1, 21: 32, 24: 2, 27: 1, 28: 1}
+    bf16 = {12: 3, 13: 7, 14: 1, 15: 1, 18: 10, 20: 1, 21: 32, 24: 2, 27: 1, 28: 1}
     return {i: (n, ttnn.float32) for i, n in fp32.items()} | {i: (n, ttnn.bfloat16) for i, n in bf16.items()}
 
 

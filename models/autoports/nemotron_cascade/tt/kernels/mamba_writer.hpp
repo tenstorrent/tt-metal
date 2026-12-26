@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "mamba_lanes.hpp"
 
 inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
     if constexpr (BATCH_SIZE == 16) {
@@ -61,7 +62,15 @@ inline void mixer(uint32_t core) {
     stamp(15);
     barrier(core);
     stamp(10);
-    if (core < 32) {
+    const uint32_t lane = core % 32;
+    const uint32_t x = core < 32 ? get_read_ptr(14) : get_write_ptr(15);
+    if (core < ssm_workers) {
+        if (core >= 32) {
+            mamba_pull(lane, get_read_ptr(14), x);
+            if (core >= 48) {
+                cb_wait_front(24, 2);
+            }
+        }
         for (uint32_t t = 0; t < 2; ++t) {
             noc_async_read(peer_addr(48, get_read_ptr(16) + t * 4096), get_write_ptr(17) + t * 4096, BATCH_SIZE * 64);
         }
@@ -70,22 +79,22 @@ inline void mixer(uint32_t core) {
     cb_push_back(17, 2);
     const uint32_t conv = get_read_ptr(14);
     cb_reserve_back(21, 32);
-    if (core < 32) {
+    if (core < ssm_workers) {
         const uint32_t buf = get_read_ptr(24);
         auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buf);
         const uint32_t local = get_write_ptr(28);
-        for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
+        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
             cb_reserve_back(18, 10);
             const uint32_t base = get_write_ptr(18);
             for (uint32_t t = 0; t < 8; ++t) {
-                const uint32_t idx = 32 + (t / 4) * 8 + (core / 16) * 4 + (t % 4);
+                const uint32_t idx = 32 + (t / 4) * 8 + (lane / 16) * 4 + (t % 4);
                 uint32_t src = conv + j * 32;
                 uint32_t dst = base + (t + 2) * 2048;
                 noc_async_read(peer_addr(idx, src), dst, 32);
                 noc_async_read(peer_addr(idx, src + 512), dst + 512, 32);
             }
-            mamba_transpose(conv + j * 32, base, true);
-            mamba_transpose(projected + core * 2048 + j * 32, base + 2048, true);
+            mamba_transpose(x + j * 32, base, true);
+            mamba_transpose(projected + lane * 2048 + j * 32, base + 2048, true);
             noc_async_read_barrier();
             cb_push_back(18, 10);
             if (j == 0) {
@@ -97,18 +106,26 @@ inline void mixer(uint32_t core) {
             }
             if (slots[2 * j] >= 0 && slots[2 * j + 1] >= 0) {
                 for (uint32_t t = 0; t < 4; ++t) {
-                    noc_async_write_page(((slots[2 * j] + 1) * 32 + core) * 4 + t, state, get_read_ptr(11) + 4096 * t);
+                    noc_async_write_page(((slots[2 * j] + 1) * 32 + lane) * 4 + t, state, get_read_ptr(11) + 4096 * t);
                 }
             }
             cb_wait_front(20, 1);
             mamba_transpose(get_read_ptr(20), local + j * 32, false);
             cb_pop_front(20, 1);
+            // Assemble strided user rows into the primary worker's tile.
+            if (core >= 32) {
+                const uint32_t y = local + j * 32;
+                noc_async_write(y, peer_addr(lane, y), 32);
+                noc_async_write(y + 512, peer_addr(lane, y + 512), 32);
+            }
             noc_async_write_barrier();
             cb_pop_front(11, 4);
         }
     }
-    if (core < 48) {
+    if (core < 48 || core < ssm_workers) {
         cb_pop_front(24, 2);
+    }
+    if (core < 48) {
         cb_pop_front(14, 1);
     } else if (core == 48) {
         cb_pop_front(16, 2);
