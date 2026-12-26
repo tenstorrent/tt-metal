@@ -142,6 +142,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel::sfpu;
 
+// Tile each operand pair's result is written to, as an offset from in0's tile: 0 is over in0, 1 over in1, 2 a third
+// tile. With a third tile every other pair of tiles is an operand pair, so that no result lands on an operand.
+#ifndef SFPU_BINARY_OUT_TILE_OFFSET
+#define SFPU_BINARY_OUT_TILE_OFFSET 0
+#endif
+constexpr std::uint32_t SFPU_BINARY_PAIR_STRIDE = SFPU_BINARY_OUT_TILE_OFFSET < 2 ? 2 : 4;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -256,7 +263,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
-                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += 2)
+                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += SFPU_BINARY_PAIR_STRIDE)
                     {
                         test_utils::call_binary_sfpu_operation<
                             DstSync::SyncHalf,
@@ -266,7 +273,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
+                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile + SFPU_BINARY_OUT_TILE_OFFSET, VECTOR_MODE);
                     }
                 }
             }
@@ -294,7 +301,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
-                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += 2)
+                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += SFPU_BINARY_PAIR_STRIDE)
                     {
                         test_utils::call_binary_sfpu_operation<
                             DstSync::SyncHalf,
@@ -304,7 +311,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
+                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile + SFPU_BINARY_OUT_TILE_OFFSET, VECTOR_MODE);
                     }
                     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }

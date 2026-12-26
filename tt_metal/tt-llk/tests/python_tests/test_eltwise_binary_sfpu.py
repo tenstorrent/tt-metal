@@ -71,6 +71,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     OUT_ZERO_POINT,
     SFPU_BCAST_DIM,
+    SFPU_BINARY_OUT_TILE_OFFSET,
     SFPU_DST_ROUNDING_MODE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
@@ -616,9 +617,14 @@ def sfpu_binary(
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
     vector_mode=VectorMode.RC,
+    out_tile_offset=0,
 ):
     """*vector_mode* selects the faces of the even (result) tile the op runs on; the
     other faces keep the datacopied in0.
+
+    *out_tile_offset* is the tile the result is written to, counted from in0's tile: 0 over
+    in0, 1 over in1, 2 a third tile (the operand pairs are then four tiles apart). Every Dest
+    tile is packed and compared, so the tiles the kernel must not touch are checked too.
 
     *unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
 
@@ -759,7 +765,14 @@ def sfpu_binary(
         or formats.input_format_B == DataFormat.Bfp8_b
         else formats.input_format
     )
-    elements_per_pair = 2 * _ELEMENTS_PER_TILE
+    if out_tile_offset and (
+        mathop not in _OUT_TILE_OFFSET_OPS
+        or out_tile_offset not in (1, 2)
+        or vector_mode != VectorMode.RC
+    ):
+        raise ValueError("out_tile_offset is 1 or 2, for max/min under VectorMode.RC")
+    tiles_per_pair = 4 if out_tile_offset == 2 else 2
+    elements_per_pair = tiles_per_pair * _ELEMENTS_PER_TILE
     golden_chunks = []
     generated_nan_chunks = []
     # WH/BH copy_dest_value copies src1 onto the even dest tile. The shared
@@ -772,9 +785,9 @@ def sfpu_binary(
             golden_src[offset : offset + elements_per_pair],
             src1_idx,
             src2_idx,
-            0,
+            out_tile_offset,
             32,
-            [64, 32],
+            [32 * tiles_per_pair, 32],
             golden_format,
             dest_acc=dest_acc,
             output_format=formats.output_format,
@@ -859,6 +872,12 @@ def sfpu_binary(
         "unpack_to_dest": formats.input_format.is_32_bit(),
         "compile_time_formats": True,
     }
+    if out_tile_offset:
+        # Emitted only when set, so every other variant builds exactly what it built before.
+        assert num_tiles_in_block % tiles_per_pair == 0
+        test_config_kwargs["templates"].append(
+            SFPU_BINARY_OUT_TILE_OFFSET(out_tile_offset)
+        )
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -2495,6 +2514,102 @@ def test_eltwise_binary_sfpu_int_uniform(mathop, dest_acc, **run_kwargs):
         mathop,
         spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=low, high=high),
         **run_kwargs,
+    )
+
+
+# The Blackhole max/min kernels choose their SFPLOADMACRO form by where the output tile is. Every
+# other test here writes over in0; these run the other two placements: over in1 (1), a third tile (2).
+_OUT_TILE_OFFSET_FLOAT_OPS = [MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin]
+_OUT_TILE_OFFSET_INT_OPS = [
+    MathOperation.SfpuMaxInt32,
+    MathOperation.SfpuMinInt32,
+    MathOperation.SfpuMaxUint32,
+    MathOperation.SfpuMinUint32,
+]
+_OUT_TILE_OFFSET_OPS = _OUT_TILE_OFFSET_FLOAT_OPS + _OUT_TILE_OFFSET_INT_OPS
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    formats=_PARTIAL_VECTOR_MODE_FORMATS,
+    mathop=_OUT_TILE_OFFSET_FLOAT_OPS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    out_tile_offset=[1, 2],
+)
+def test_eltwise_binary_sfpu_max_min_out_tile(
+    formats, dest_acc, mathop, out_tile_offset
+):
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
+    sfpu_binary(formats, dest_acc, mathop, out_tile_offset=out_tile_offset)
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    mathop=_OUT_TILE_OFFSET_INT_OPS,
+    dest_acc=[DestAccumulation.Yes],
+    out_tile_offset=[1, 2],
+)
+def test_eltwise_binary_sfpu_max_min_int_out_tile(mathop, dest_acc, out_tile_offset):
+    int_format = DataFormat.UInt32 if mathop in _UINT32_BINARY_OPS else DataFormat.Int32
+    formats = InputOutputFormat(int_format, int_format)
+    low, high = _INT_BINARY_STIMULI[mathop]
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=low, high=high),
+        out_tile_offset=out_tile_offset,
+    )
+
+
+# Operands with the sign bit set for the integer max/min kernels, which the non-negative
+# _INT_BINARY_STIMULI range never produces. The Blackhole kernels order with SFPSWAP, a
+# sign-magnitude compare, and pick the result from one sign test, so every ordered pair of these
+# values runs: for Int32 mixed-sign and both-negative pairs and INT32_MIN against 0, for UInt32
+# values on both sides of 2**31 and 0x80000000 against 0.
+_MAX_MIN_INT32_SIGN_BIT_VALUES = [-(2**31), -(2**31) + 1, -2, -1, 0, 1, 2**31 - 1]
+_MAX_MIN_UINT32_SIGN_BIT_VALUES = [
+    0,
+    1,
+    2**31 - 1,
+    2**31,
+    2**31 + 1,
+    2**32 - 2,
+    2**32 - 1,
+]
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    mathop=_OUT_TILE_OFFSET_INT_OPS,
+    dest_acc=[DestAccumulation.Yes],
+    out_tile_offset=[0, 1, 2],
+)
+def test_eltwise_binary_sfpu_max_min_int_sign_bit(mathop, dest_acc, out_tile_offset):
+    """The sign-bit pairs at every output placement: over in0 (0), over in1 (1), a third (2).
+
+    twos_complement=True is required: the Int32 kernel orders two's complement values, and
+    the default sign-magnitude packing hands it other bits for a negative one and clips
+    INT32_MIN. UInt32 is packed as it is either way. The values go in as a raw override
+    because a StimuliSpec clamps INT32_MIN.
+    """
+    unsigned = mathop in _UINT32_BINARY_OPS
+    int_format = DataFormat.UInt32 if unsigned else DataFormat.Int32
+    values = (
+        _MAX_MIN_UINT32_SIGN_BIT_VALUES if unsigned else _MAX_MIN_INT32_SIGN_BIT_VALUES
+    )
+    sfpu_binary(
+        InputOutputFormat(int_format, int_format),
+        dest_acc,
+        mathop,
+        src_A_override=_build_paired_tile_override(
+            list(itertools.product(values, repeat=2)), format_dict[int_format]
+        ),
+        twos_complement=True,
+        out_tile_offset=out_tile_offset,
     )
 
 
