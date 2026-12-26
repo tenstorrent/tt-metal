@@ -1,5 +1,6 @@
 """The 16-row and the 8-row speculation lane together: requests of 1 to 4 users whose cycles change lanes at random must keep their plain
-text; and the time of a cycle in each lane. args: [tokens per request] [trials]"""
+text; the time of a cycle in each lane; and the tokens a cycle commits with the lane held fixed: with 7 drafts the 8-row lane must commit
+nearly what the 16-row one would have (bad drafts never show in the texts). args: [tokens per request] [trials]"""
 import json, os, random, sys, time
 LIMIT, TRIALS = (int(x) for x in (sys.argv[1:] + ["200", "3"][len(sys.argv) - 1 :])[:2]); sys.argv = sys.argv[:1]
 import numpy as np, torch
@@ -31,6 +32,19 @@ if __name__ == "__main__":
         for trace in (False, True):
             m.warmup_model_prefill(m.kv, trace); m.warmup_model_decode(m.kv, trace)
         times(m.gen); w = m.spec.widths; own, mine, texts = w.best, list(range(600, 600 + CONTEXT // BLOCK)), {}
+        for case in ([37], [9000]):
+            got = {}
+            for lane in w.lanes:
+                w.best = lambda rows, streams, lane=lane: lane
+                p, c, hist = Plugin(m, 600), dict(m.stats.c), []
+                saw = w.saw; w.saw = lambda s, n, size: (hist.append(n), saw(s, n, size))
+                for i in range(3):
+                    p.add(ids[977 * i : 977 * i + case[0]], 50 + i, 1.0, limit=LIMIT)
+                    while p.live:
+                        p.step()
+                w.saw = saw; got[lane] = np.minimum(hist, 8).mean()
+                print(f"OUT accept {case} {lane} rows: {np.mean(hist):.2f} tokens per cycle, {got[lane]:.2f} counting at most 8; first cycles {hist[:24]}", flush=True)
+            ok &= bool(got[8] > 0.8 * got[16])
         w.best = lambda rows, streams: random.choice([r for r in w.lanes if w.fits(r, len(streams))]) if random.random() < 0.3 else own(rows, streams)
         for trial in range(TRIALS):
             for case in CASES:

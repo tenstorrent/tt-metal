@@ -110,7 +110,10 @@ class Plugin:
             committed[r, : c + 1], at[r, : c + 1], n[r] = torch.tensor(new), p + torch.arange(c + 1), c + 1
             q["text"] += new
             q["count"] = c + 1
-        d = m.propose_draft_tokens(K, committed, at, n)
+        last = torch.full((b,), -1, dtype=torch.int32)
+        for r, q in enumerate(live):
+            last[r] = min(q["n"] + q["limit"], CONTEXT) - 1
+        d = m.propose_draft_tokens(K, committed, at, n, last_positions=last)
         for r, q in enumerate(live):
             q["drafts"] = d.draft_token_ids[r, : min(int(d.num_valid[r]), CONTEXT - len(q["text"]))].tolist()
         for q in [q for q in live if len(q["text"]) >= min(q["n"] + q["limit"], CONTEXT)]:

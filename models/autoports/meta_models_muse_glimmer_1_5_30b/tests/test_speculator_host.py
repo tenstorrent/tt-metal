@@ -91,6 +91,19 @@ def test_no_cycle_runs_on_after_the_end_of_a_reply(spec, model, monkeypatch):  #
             qs = [p.add(words(90 + i, 3 + i), 5 + i, limit=60) for i in range(users)]
             while p.live:
                 p.step()
-                assert (model.spec.flight is None) == ends or not p.live
+                known = p.live and all(x.end >= x.last for x in model.spec.streams)  # to the last token the request may have
+                assert (model.spec.flight is None) == (ends or known) or not p.live
         for q in qs:  # a client that ignores the end still gets the plain text
             assert q["text"] == plain(model, q)
+
+
+def test_no_cycle_runs_on_after_a_reply_of_full_length(spec, model):  # noqa: F811
+    """The next request's prefill would wait for it: vLLM tells the proposer where each request ends."""
+    p = Plugin(model, 350)
+    for i, users in enumerate((1, 2, 1, 1)):
+        qs = [p.add(words(90 + i, 3 + i + u), 5 + i, limit=60) for u in range(users)]
+        while p.live:
+            p.step()
+        assert model.spec.flight is None
+        for q in qs:
+            assert q["text"][: q["n"] + 60] == plain(model, q)[: q["n"] + 60]
