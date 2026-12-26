@@ -54,3 +54,26 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
 | `shared_out` | [T, 3072] | shared expert |
 | `mlp_out` | [T, 3072] | layer 0's dense MLP before its norm |
 | `ffn_out` | [T, 3072] | after combine_output_norm (layer 0: post_fc2_norm) |
+
+## Proof against HF (fp32, eager attention, PR 50903)
+- Tiny random models (6 layers, both attention types, 2 engram layers, a pad token, a non-identity lookup table), max difference
+  after the last layer: index_topk 2048 / T 2400: 9.9e-4 of 22.6; index_topk 128 / T 1027: 3.7e-4 of 28.5; index_topk 64 /
+  T 2400: 5.5e-4 up to layer 4, then 2.97 (rel. L2 2.9e-3) at layer 5, the last sparse layer. The cause of that jump was not
+  traced; a query that selects another group on a near-tied score would look like this.
+- Real layers 0, 1, 2 on 2600 tokens (552 queries with a cut prefix): max difference 9.5e-7, 1.2e-6, 5.3e-3 of 2.1; selected
+  tokens identical for every query in layers 0 and 1; top-16 experts differ for 1 of 2600 tokens in layer 2 (smallest gap
+  between the 16th and 17th biased score there is 3e-8), which is the 5.3e-3.
+- Layers 3-41 were not compared with HF directly; they run the same code.
+
+## Semantics that are easy to get wrong
+- Engram hash multipliers are drawn from the *range* of the lookup table (max + 1 = 92620), not its length (120818). HF's
+  constructor uses the length and its loading path replaces it. Rows addressed with 92620 have clearly larger norms than
+  random rows of the same heads, with 120818 they do not. The wrong choice costs only KL 0.10 / top-1 93% on model-written tokens.
+- `config.json` says `engram_fp8_embedding: false`; HF discards the flag and always does the fp8 round trip. The goldens follow HF.
+  Without it: KL mean 0.0011, top-1 99.1% on model-written tokens (code + agentic).
+- Engram RMS norms use eps 1.19e-7 (nn.RMSNorm's fp32 default); in a bf16 HF model the default would be 7.8e-3. All others: 1e-5.
+- The own group is always recalled besides 511 prior groups, so 2045 to 2048 tokens are visible. Up to T = 2048 nothing is dropped.
+- Layer numbers in the config's `engram_*` keys are 1-based (2, 12, 22, 32), and so is the seed (10007 * layer number).
+- lm_head is stored in bf16 and applied in fp32 (`enable_lm_head_fp32`); it is not tied to the embedding.
+- System, user and tool tokens are predicted badly by this model and react strongly to tiny changes (KL up to 5.9 from the fp8
+  round trip alone). Set accuracy bounds on `model_mask`.

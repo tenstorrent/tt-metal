@@ -23,6 +23,7 @@ Everything else (norms, biases, sinks, scales, 128x128 key compressor, embedding
 """
 import argparse
 import json
+import os
 import re
 import time
 
@@ -124,14 +125,34 @@ def selftest():
         print("bits", bits, "ok, rel error", float((q - w).norm() / w.norm()))
 
 
+def report(texts):
+    """The table from the saved per-position results, for scored and for model-written target tokens."""
+    gold = [Golden(t) for t in texts]
+    for v in VARIANTS:
+        for which in ("score_mask", "model_mask"):
+            pool = []
+            for g in gold:
+                p = f"{ROOT}/{g.text}/quant_{v}.npz"
+                if os.path.exists(p):
+                    z, m = np.load(p), metrics.target_mask(getattr(g, which), np.arange(len(g.tokens)))
+                    pool.append((g.text, z["kl"][m], z["top1"][m]))
+            if len(pool) > 1:
+                pool.append(("ALL", *(np.concatenate(x) for x in list(zip(*pool))[1:])))
+            for t, kl, top1 in pool:
+                print(json.dumps({"variant": v, "targets": which, "text": t, **metrics.summary(kl, top1)}))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--variants", default="A,B,C,D,nofp8")
     ap.add_argument("--texts", default="reason,code,agentic")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--report", action="store_true", help="table from the saved results")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
+    if a.report:
+        return report(a.texts.split(","))
     if a.selftest:
         return selftest()
     gold = [Golden(t) for t in a.texts.split(",")]
