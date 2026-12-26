@@ -322,10 +322,11 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   22:57:31, so the tests had about 30 s, too few for the last case. The same order again, with that case four times (1226_231535_spec): PASS; rows on both sides of 2,048 in one batch and 400 tokens by rounds across it the
   same as single rows, every list 512 groups also with more than 128 equal scores (a count "instead of 512" in the first log was the test's mistake), no wait gave up. No soak has crossed 2,048 by rounds yet; the next one
   counts the crossings and fails at 0.
-- **Open, 23:18Z, drafter's pass: with the first search window of the scores moved (a test switch, not the default) the logits differ** (1226_232021_spec, 64 of 64 positions at 8,192 and 32,768; the usual window gives the same
-  bits in every run). The choice with the usual window is exact: in the last sparse layer the 511 best of the device's own scores, 0 of 128 lists wrong in the pass, 0 of 16 in the one-user program (1226_233848_spec, judged
-  again on the host: the test's own judgement, 58 of 64 wrong, was an overflow of 16-bit page numbers in the test; one planted wrong group was found in 144 of 144 lists). 0 of 12,144 cuts on real text lay outside the usual
-  window. Being checked: the choice with the moved window, and why the order of a list moves some positions as much as it does (at 8,197 a token has 0.96, 0.99 or 0.13).
+- Not a defect, drafter's pass: with the first search window of the scores moved (a test switch) the logits differ in 64 of 64 positions (1226_232021_spec). Both windows choose exactly: in the last sparse layer the 511 best of
+  the device's own scores, 0 of 256 lists wrong in the pass and 0 of 32 in the one-user program (1226_233848_spec, 1226_233850_spec; judged on the host, one planted wrong group found in 288 of 288; the tests' own rc 1 is an
+  overflow of 16-bit page numbers in the test). In the first sparse layer all 512 lists of the two runs hold the same groups, 380 in another order; the order changes last bits, and later layers then differ in about one
+  group per list. 0 of 12,144 cuts on real text lay outside the usual window. Open: how far such last bits may move a single sharp position (at 8,197 one token has 0.96 in the one-user program, 0.99 and 0.13 in the pass
+  with the two orders), and which value fp32 has there.
 - **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
   has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
   cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
