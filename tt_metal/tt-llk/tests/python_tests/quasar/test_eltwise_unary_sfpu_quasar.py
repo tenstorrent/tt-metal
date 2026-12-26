@@ -57,7 +57,9 @@ from helpers.sfpu_dispatch_constants import (
 )
 from helpers.sfpu_domains import (
     QUASAR_MAIN_UNARY_OPS,
+    exclude_undefined,
     for_op,
+    for_op_pipeline,
     op_edge_points,
     sfpu_unary_ops,
 )
@@ -168,10 +170,22 @@ def _erf_fp32_table(mathop, formats):
     return mathop == MathOperation.Erf and formats.input_format == DataFormat.Float32
 
 
+# Kernels with an INP_FLOAT32 arm besides erf: digamma's fp32 table and x >= 51.005 series; i1's fp32
+# exp, longer rational and skipped final bf16 round; and elu / celu / selu, whose shared expm1 helper
+# uses a degree-5 instead of a degree-4 polynomial.
+_INP_FLOAT32_MATHOPS = (
+    MathOperation.Digamma,
+    MathOperation.I1,
+    MathOperation.Elu,
+    MathOperation.Celu,
+    MathOperation.Selu,
+)
+
+
 def _inp_float32(mathop, formats):
-    # Digamma's fp32 table and its x >= 51.005 series also sit behind INP_FLOAT32.
+    # ttnn defines INP_FLOAT32 for a float32 input; build the arm it selects.
     return _erf_fp32_table(mathop, formats) or (
-        mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
+        mathop in _INP_FLOAT32_MATHOPS and formats.input_format == DataFormat.Float32
     )
 
 
@@ -337,6 +351,75 @@ ROUNDING_OPS = [
     MathOperation.Frac,
     MathOperation.Round,
 ]
+
+# Ops the harness runs with the fixed parameters of sfpu_operations_quasar.h (celu / elu alpha 1,
+# hardtanh [-1, 1], prelu slope 0.25, softshrink / hardshrink lambda 0.5, xielu alpha 1, rpow base 2,
+# polygamma order 1, fmod / remainder divisor 2, unary comparisons against 0.5), the values
+# sfpu_dispatch_constants and the goldens use. Their stimuli are the op's sfpu_domains range, as on
+# Wormhole/Blackhole. sigmoid_appx is left out: it is a coarse approximation that Wormhole/Blackhole
+# hold to its own accuracy contract (atol 0.13), and this suite gates on the per-format tolerance.
+DOMAIN_STIMULI_OPS = [
+    MathOperation.Celu,
+    MathOperation.Elu,
+    MathOperation.Selu,
+    MathOperation.Hardsigmoid,
+    MathOperation.Hardtanh,
+    MathOperation.Exp2,
+    MathOperation.Expm1,
+    MathOperation.Log1p,
+    MathOperation.Cbrt,
+    MathOperation.I1,
+    MathOperation.GeluTanh,
+    MathOperation.Sinh,
+    MathOperation.Cosh,
+    MathOperation.Sign,
+    MathOperation.Add1,
+    MathOperation.Prelu,
+    MathOperation.Softshrink,
+    MathOperation.Hardshrink,
+    MathOperation.Xielu,
+    MathOperation.Rpow,
+    MathOperation.Lgamma,
+    MathOperation.Polygamma,
+    MathOperation.GeluDerivative,
+    MathOperation.UnaryGt,
+    MathOperation.UnaryLt,
+    MathOperation.UnaryGe,
+    MathOperation.UnaryLe,
+    MathOperation.Identity,
+    MathOperation.Fmod,
+    MathOperation.Remainder,
+    MathOperation.Rdiv,
+    MathOperation.TanhDerivative,
+]
+
+# Measured worst Float32 ULP plus a margin, 0 is bit-exact; a Float16_b rounding is ~32700 ULP.
+# Ops already further off than that (the approx arms, gelu_tanh, lgamma, ...) have no budget.
+DOMAIN_STIMULI_FP32_MAX_ULP = {
+    MathOperation.Add1: 0,
+    MathOperation.Identity: 0,
+    MathOperation.Prelu: 0,
+    MathOperation.Hardtanh: 0,
+    MathOperation.Softshrink: 0,
+    MathOperation.Hardshrink: 0,
+    MathOperation.Fmod: 0,
+    MathOperation.Remainder: 0,
+    MathOperation.Exp2: 2,
+    MathOperation.Expm1: 2,
+    MathOperation.Log1p: 2,
+    MathOperation.Cosh: 2,
+    MathOperation.Rpow: 2,
+    MathOperation.Rdiv: 2,
+    MathOperation.Sinh: 3,
+    MathOperation.Cbrt: 3,
+    MathOperation.Celu: 3,
+    MathOperation.Elu: 3,
+    MathOperation.Selu: 3,
+    MathOperation.Polygamma: 4,
+    MathOperation.I1: 6,
+    MathOperation.Hardsigmoid: 192,
+    MathOperation.Xielu: 704,
+}
 
 # Int32 only: Quasar has no UInt32 format, so the uint32 variants are not registered.
 UNARY_MAX_MIN_FLOAT_OPS = [MathOperation.UnaryMax, MathOperation.UnaryMin]
@@ -1925,6 +2008,13 @@ _APPROX_MATHOPS = (
     MathOperation.Rsqrt,
     MathOperation.Softsign,
     MathOperation.Mish,
+    # gelu_tanh switches to its fast init and kernel; gelu_derivative's x < -3 tail drops Phi(x) and
+    # its init skips the reciprocal setup; i1, polygamma and rdiv run fewer reciprocal Newton steps.
+    MathOperation.GeluTanh,
+    MathOperation.GeluDerivative,
+    MathOperation.I1,
+    MathOperation.Polygamma,
+    MathOperation.Rdiv,
 )
 _QSR_EXTRA_MATHOPS = (
     MathOperation.Relu,
@@ -2016,6 +2106,7 @@ OP_CONFIGS = [
         OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True)
         for op in ROUNDING_OPS
     ],
+    *[OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES) for op in DOMAIN_STIMULI_OPS],
 ] + [OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES) for op in COMP_FORMAT_OPS]
 
 OP_CONFIG_BY_MATHOP = {cfg.mathop: cfg for cfg in OP_CONFIGS}
@@ -2304,6 +2395,13 @@ def run_eltwise_unary_sfpu_quasar(
         )
         scalar = default_scalar if max_min_scalar is None else max_min_scalar
         spec = unary_max_min_stimuli_spec(mathop, scalar)
+    if mathop in DOMAIN_STIMULI_OPS:
+        spec = exclude_undefined(
+            mathop,
+            for_op_pipeline(
+                mathop, formats.input_format, formats.output_format, approx_mode
+            ).spec_A,
+        )
     if int32_case is not None:
         spec = StimuliSpec.custom(values=[float(v) for v in int32_case.values], seed=0)
     src_A, tile_cnt_A, src_B, _ = generate_stimuli(
@@ -2749,6 +2847,21 @@ def run_eltwise_unary_sfpu_quasar(
         assert (
             worst <= budget
         ), f"cumprod is {worst} ULP from the golden (budget {budget})"
+
+    if (
+        mathop in DOMAIN_STIMULI_FP32_MAX_ULP
+        and formats.output_format == DataFormat.Float32
+        and approx_mode == ApproximationMode.No
+    ):
+        worst = int(
+            ulp_distance(
+                golden_tensor.to(torch.float32), res_tensor.to(torch.float32)
+            ).max()
+        )
+        budget = DOMAIN_STIMULI_FP32_MAX_ULP[mathop]
+        assert (
+            worst <= budget
+        ), f"{mathop.name} is {worst} Float32 ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
