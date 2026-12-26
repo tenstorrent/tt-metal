@@ -35,6 +35,7 @@ def test(mesh, weights, data, index, buffer):
             partial_layout=options.partial,
             line_exchange=options.lines,
             sparse_exchange=options.sparse,
+            lookahead=options.lookahead,
             whole_experts=options.whole,
             buffer_wave=buffer,
             routes=routes if clock is not None else None,
@@ -136,6 +137,7 @@ def test(mesh, weights, data, index, buffer):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--whole", action="store_true")
+    p.add_argument("--lookahead", action="store_true")
     p.add_argument("--lines", type=int, choices=[0, 3, 4, 5], default=0)
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--sparse", type=int, choices=[0, 1, 2, 3], default=0)

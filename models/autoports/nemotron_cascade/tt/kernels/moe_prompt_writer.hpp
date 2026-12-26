@@ -385,6 +385,20 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
     }
     noc_async_read_barrier();
 }
+inline void distribute_input(uint32_t core, Words wave) {
+    const uint32_t width = wave[0] * 15;
+    if (core < 84) {
+        rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
+#if SPARSE_EXCHANGE & 1
+        send_input(core, wave);
+#elif defined(PUSH_WAVE) && !defined(LINE_EXCHANGE)
+        push_column(core, get_write_ptr(22), width, get_write_ptr(2));
+#endif
+    }
+#ifdef LINE_EXCHANGE
+    share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2));
+#endif
+}
 }  // namespace prompt_moe
 
 inline void prompt_writer(uint32_t core) {
@@ -433,19 +447,12 @@ inline void prompt_writer(uint32_t core) {
         if (!g) {
             stamp(6);
         }
-        if (core < 84) {
-            rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
-            cb_reserve_back(19, 1);
-            rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
-            cb_push_back(19, 1);
-#if SPARSE_EXCHANGE & 1
-            send_input(core, wave);
-#elif defined(PUSH_WAVE) && !defined(LINE_EXCHANGE)
-            push_column(core, get_write_ptr(22), width, get_write_ptr(2));
-#endif
+#ifndef LOOKAHEAD
+        distribute_input(core, wave);
+#else
+        if (!g) {
+            distribute_input(core, wave);
         }
-#ifdef LINE_EXCHANGE
-        share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2));
 #endif
         barrier(core);
         if (!g) {
@@ -467,6 +474,13 @@ inline void prompt_writer(uint32_t core) {
             if (!g) {
                 stamp(8);
             }
+        }
+        if (core < 84) {
+            cb_reserve_back(19, 1);
+            rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
+            cb_push_back(19, 1);
+        }
+        if (core < width) {
             cb_wait_front(21, 1);
         }
 #if SPARSE_EXCHANGE & 2
@@ -477,7 +491,9 @@ inline void prompt_writer(uint32_t core) {
             clear(get_write_ptr(5), width * 2048);
         }
 #endif
+#ifndef LOOKAHEAD
         barrier(core);
+#endif
         if (core < 84) {
             if (!g) {
                 stamp(9);
@@ -507,6 +523,18 @@ inline void prompt_writer(uint32_t core) {
             if (!g) {
                 stamp(10);
             }
+        }
+#ifdef LOOKAHEAD
+        // Every up operation has retired before the down barrier. Start
+        // gathering and sending the next wave during the down matmul.
+        if (g + 1 < plan[0]) {
+            distribute_input(core, wave + stride);
+        }
+        if (core < width) {
+            cb_pop_front(21, 1);
+        }
+#endif
+        if (core < 84) {
             cb_wait_front(20, 1);
             if (!g) {
                 stamp(11);
@@ -514,10 +542,12 @@ inline void prompt_writer(uint32_t core) {
             rearrange(wave, get_read_ptr(20), get_write_ptr(16), 4, true);
             cb_pop_front(20, 1);
         }
+#ifndef LOOKAHEAD
         barrier(core);
         if (core < width) {
             cb_pop_front(21, 1);
         }
+#endif
         if (g == 0) {
             stamp(3);
         }

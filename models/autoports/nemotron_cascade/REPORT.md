@@ -1,4 +1,4 @@
-Current item — partial 128-token pages | 2026-12-26T04:06:01Z | Next — measure prompt tails and precision | B1 32768 DRAM 57.92%
+Current item — overlap prompt expert waves | 2026-12-26T04:10:21Z | Next — validate tails and compressed precision | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -335,3 +335,6 @@ Mean marker interval 0.901 µs.
 * Four-way router estimate 0.25 h. B1 72b9be2ee74 norm 5069 cycles, activation exchange 25022, gate projection and score transfer 8549, expert selection 11114, two projections through activation exchange 88963, remaining down 8331 and TP plus output 9728. The gate sends 16 KiB total to one worker, which examines 128 scores. Each gate worker can keep its best six locally and send 96 B. Merge four 6-element lists, maintaining strictly increasing index within any ties. If selection and communication shrink by 5000 cycles, the step gains ~85 µs across 23 layers. Verify raw route IDs, weights and all rank outputs including tied scores.
 
 * Agent suffixes estimate 0.5 h. A 97–127-token suffix uses four T32 traces, each with a separate set of expert reads. On the golden fixture there are 4 × (64.54 + 2) slices per layer vs ~119 with a grouped page. The difference in BF16 weight floors alone is ~34 ms across layers. Probe one partially occupied page at an aligned position. Select the actual last tile before projecting logits and exclude padding from routing, attention KV, SSD carry and convolution history. Compare all vocabulary logits before and after continuing with decode, including session restores. Keep this off until all components agree.
+
+* 4a44cfa2e4e short SWE-bench Pro, fixed two tasks, harness 5b9ae84c0ce. Both audited passes, Wilson 95% 34.24–100%. OpenLibrary 59/59, Vuls 60/60 tests, no fetched fixes. 271.695 s wall with 20174 generated tokens over 71 thinking replies, 161.59 tokens/s/user during decode and 74.25 total tokens/s over wall time. Mean first token 697.05 ms. Reused 1480192 of 1554849 input tokens, no preemptions, 0/20174 sampled on host. EngineCore forced kill during server shutdown triggered board recovery. New launcher allows 60 s graceful shutdown.
+* Expert overlap estimate 0.3 h. Use separate L1 activation windows and prepare the following input while computing down, issue the FP32 read during up and remove two barriers. At 84 and ~65 HiFi4 K tiles with 256 cycles/tile and 27 waves, raw up and down work takes ~0.76 ms per layer. Recovering one quarter of this through overlap would save ~4.4 ms for 128 tokens. Check exact order vs the 32-row program.

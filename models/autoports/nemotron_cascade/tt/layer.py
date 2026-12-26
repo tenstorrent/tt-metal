@@ -73,6 +73,7 @@ def run(
     whole_experts=None,
     line_exchange=0,
     sparse_exchange=0,
+    lookahead=False,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -179,18 +180,24 @@ def run(
     # Every QKV producer has retired its normalized input before the
     # grid barrier in collect<6, WIDTH, 4>. CB4 is filled just once.
     reuse_qkv = mode == "ATTENTION"
+    if lookahead:
+        assert prompt_groups and not long_prompt and push_wave and sparse_exchange in (0, 1)
+        # Reclaim the router's temporary space before the first down matmul.
+        specs.pop(4)
+        specs[6] = (2, ttnn.bfloat16)
+    alias_down = (prompt_groups and not lookahead) or reuse_up
     cbs = []
     for i, (n, dtype) in specs.items():
         if reuse_qkv and i == 4:
             continue
-        if (prompt_groups or reuse_up) and i == 5:
+        if alias_down and i == 5:
             continue
         size = 1088 if dtype == ttnn.bfloat8_b else (2048 if dtype == ttnn.bfloat16 else 4096)
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
         if reuse_qkv and i == 2:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=4, data_format=dtype, page_size=size))
-        if (prompt_groups or reuse_up) and i == 2:
+        if alias_down and i == 2:
             # The all-producer barrier retires the packed inputs before
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
@@ -258,6 +265,8 @@ def run(
             defines.append(("SPLIT_GATE", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if lookahead:
+            defines.append(("LOOKAHEAD", "1"))
         if sparse_exchange:
             assert push_wave and not line_exchange and not long_prompt and sparse_exchange in (1, 2, 3)
             assert ablation is None
