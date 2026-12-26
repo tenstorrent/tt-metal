@@ -117,6 +117,14 @@ class DeviceBackend(Backend):
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
             self.sixteen = SixteenUsers(self.u, bail=self.bail)
+        self.spec = None
+        if os.environ.get("HY41_SPEC", "0") != "0":  # drafts per round (1-4): one running user's tokens come from tt/spec (SPECULATIVE.md)
+            from models.autoports.tencent_hy4_1_flash.tt.spec.loop import Stream
+            from models.autoports.tencent_hy4_1_flash.tt.spec.program import Verify
+
+            self.verify = Verify(self.u, bail=self.bail, drafter=True)
+            log = lambda feed, anchor, way: self.last_ops.append(("round", feed, "behind anchor", anchor, "with", way, "under way"))
+            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=int(os.environ["HY41_SPEC"]), log=log)
         sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
@@ -128,6 +136,8 @@ class DeviceBackend(Backend):
             self.u.capture()
             if self.sixteen:
                 self.sixteen.capture()
+            if self.spec:
+                self.verify.capture_round()
             if self.pre:
                 self.pre.capture()
             return
@@ -136,15 +146,22 @@ class DeviceBackend(Backend):
         if self.sixteen:
             self.sixteen.force([[PAD_ID] * 3] * 16, [-1] * 16, [0] * 16, [GREEDY] * 16)
             self.sixteen.step()
+        if self.spec:
+            self.verify.block([PAD_ID] * 3, 0, 0, drafts=self.spec.k, limit=self.plan_.kv_block)
+            self.verify.round()
         self.snaps.save(0, 0)
         self.snaps.load(0, 0)
         ttnn.synchronize_device(self.m)
 
     def write_pages(self, slot, first_col, blocks):
         self.u.d.write_table(slot, first_col, np.asarray(blocks))
+        if self.spec:
+            self.spec.pages(slot, first_col, blocks)
 
     def prefill(self, slot, tokens, start, end, want, sampling):
         """tokens: ids of positions start - 2 .. end - 1. The prompt's last token goes through decode, which gives the first new one"""
+        if self.spec:
+            self.spec.stop()
         t, at, last, chunks = np.asarray(tokens), start, end if want == "none" else end - 1, 0
         while at < end:
             if self.pre and at < last and at % self.plan_.kv_block == 0:  # the only places where a chunk may start
@@ -170,6 +187,10 @@ class DeviceBackend(Backend):
     def decode(self, step):
         r, one = step.reload, step.bucket == 1
         self._count(f"decode_steps_{step.bucket}_{step.want}")
+        ticket = self.spec.decode(step) if self.spec else None  # None: the ordinary way, and rounds that ran have been stopped
+        if ticket:
+            self.rows = None  # no ordinary step can go on from here without a reload
+            return dict(ticket=ticket, out=np.zeros(1, np.int32), want=step.want)
         if r is not None:
             self.rows = [None if r.position[i] < 0 else dict(slot=int(r.slot_index[i]), pos=int(r.position[i]), last3=[int(x) for x in r.last3[i]], sampling=r.sampling[i]) for i in range(step.bucket)]
         elif self.rows is None or len(self.rows) != step.bucket:
@@ -224,6 +245,9 @@ class DeviceBackend(Backend):
 
     def read_end(self, h):
         if h["want"] == "token":
+            if "ticket" in h:
+                h["out"][0] = self._wait(lambda: self.spec.token(h["ticket"]))
+                return h["out"]
             if "feed16" in h:
                 return self._wait(lambda: self.sixteen.tokens(h["feed16"])).astype(np.int32)
             for i, f in enumerate(h["feeds"]):
@@ -235,16 +259,21 @@ class DeviceBackend(Backend):
         self.snaps.save(slot, snap)
 
     def snapshot_load(self, snap, slot, pos):
+        if self.spec:
+            self.spec.stop()
         self.snaps.load(snap, slot)
 
     def release(self, slot):
-        pass
+        if self.spec:
+            self.spec.release(slot)
 
     def stats(self):
-        return dict(self.counts)
+        return dict(self.counts, **(self.spec.counts() if self.spec else {}))
 
     def close(self):
         if self.u:
+            if self.spec:
+                self.verify.close()
             if self.sixteen:
                 self.sixteen.close()
             self.u.close()
