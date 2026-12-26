@@ -21,6 +21,8 @@
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
 
+// Not inlined: the stream cores' kernel must fit in the kernel buffer beside the others (70 KB for five RISCs)
+#define OUTLINE __attribute__((noinline)) static void
 namespace c {
 constexpr VectorMode TOP = VectorMode::R;  // rows 0-15
 ALWI void push(uint32_t t) { cb_push_back(t, 1); }
@@ -38,30 +40,30 @@ ALWI void begin_pack() {
     tile_regs_wait();
 }
 // DEST `from` .. + n - 1 to tiles at .. of cb
-ALWI void put(uint32_t cb, uint32_t at, uint32_t n, uint32_t from = 0, uint32_t step = 1) {
+OUTLINE put(uint32_t cb, uint32_t at, uint32_t n, uint32_t from = 0, uint32_t step = 1) {
     pack_reconfig_data_format(cb);
     for (uint32_t i = 0; i < n; ++i) {
         pack_tile<true>(from + i, cb, at + step * i);
     }
 }
-ALWI void from(uint32_t cb) {
+OUTLINE from(uint32_t cb) {
     reconfig_full_operand_srca(cb);
     copy_init(cb);
 }
-ALWI void mul(uint32_t a, uint32_t b, uint32_t o) {
+OUTLINE mul(uint32_t a, uint32_t b, uint32_t o) {
     mul_binary_tile_init();
     mul_binary_tile(a, b, o, TOP);
 }
-ALWI void add(uint32_t a, uint32_t b, uint32_t o) {
+OUTLINE add(uint32_t a, uint32_t b, uint32_t o) {
     add_binary_tile_init();
     add_binary_tile(a, b, o, TOP);
 }
-ALWI void sub(uint32_t a, uint32_t b, uint32_t o) {
+OUTLINE sub(uint32_t a, uint32_t b, uint32_t o) {
     sub_binary_tile_init();
     sub_binary_tile(a, b, o, TOP);
 }
 // column 0 of DEST t = the sums of its rows
-ALWI void sum_rows(uint32_t t) {
+OUTLINE sum_rows(uint32_t t) {
     sfpu_row_sum_init();
     if constexpr (d::R > 4) {
         sfpu_row_sum_band_pair<0, 1>(t);
@@ -73,17 +75,17 @@ ALWI void sum_rows(uint32_t t) {
     }
 }
 // small products whose operands both need their full mantissa (constants and gains in SrcA, activations in SrcB)
-ALWI void fine_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct) {
+OUTLINE fine_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct) {
     reconfig_full_operand<SrcOrder::Reverse>(in0, in1);
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, 1, 1)));
     MATH((llk_math_matmul_init<MathFidelity::HiFi4, MM_THROTTLE>(in0, in1, transpose, ct, 1)));
 }
-ALWI void fine(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst, uint32_t ct) {
+OUTLINE fine(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst, uint32_t ct) {
     UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, 1, 1)));
     MATH((llk_math_matmul<MathFidelity::HiFi4, MM_THROTTLE>(dst, ct, 1)));
 }
 // DEST 0-3 (R rows x 128 dims) / rms * gains (fp32 tiles gain .., the same in every row), then RoPE with cos, sin at fp32 tiles rope ..
-void norm_rope(uint32_t gain, uint32_t rope) {
+OUTLINE norm_rope(uint32_t gain, uint32_t rope) {
     for (uint32_t i = 0; i < 4; ++i) {
         mul(i, i, i ? 5 : 4);
         if (i) {

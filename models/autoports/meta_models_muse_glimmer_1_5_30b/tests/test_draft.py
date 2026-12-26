@@ -163,6 +163,8 @@ def check(rig, dr, cfg, g, ctx):
                 d += [float(sc[i, j, a, x] - ws[i, j, b, y]) for a, b in pi for x, y in ci]
         if os.environ.get("DRAFT_HEAD"):  # every logit and the selector's operands
             ck, dw = L.Checkpoint(), DR.checkpoint(); h = g["hidden"].reshape(-1, 6656).float(); live = [r for r in range(16) if r % n]; z = h @ ck.get("lm_head.weight").float().T
+            X = hidden(dr.tiles(rig.st, 464, 8))[live]; rms = lambda t: t / (t.square().mean(-1, keepdim=True) + 1e-5).sqrt(); want = g["layer4.output"].reshape(-1, 6656).float(); last = want[live]; tn = ck.get("norm.weight").float()
+            print(f"OUT   last residual: {err(X, last)}; normed: {err(rms(X) * dw['norm'], h)}; head input {err(rms(dr.tiles(rig.st[3:4], 0, 208, False)[0, 0][live] * tn / dw['norm']) * dw['norm'], h)}; golden's own {err(rms(last) * dw['norm'], h)}")
             x = dr.tiles(rig.st, 208, 64); y = torch.zeros(16, 4, L.VOCAB_CHIP)
             for i in range(26): f, m = 32 * L.head_first_col(i), 32 * L.head_cols(i); y[:, :, f : f + m] = x[:, i, :, :m].transpose(0, 1)
             y = y.reshape(16, -1)[live, : L.VOCAB]; print(f"OUT   logits: {err(y, z)}, scale {float((y * z).sum() / (z * z).sum()):.4f}")
