@@ -14,4 +14,29 @@ The canonical list is [tasks.json](tasks.json). Run `python freeze.py <kit>/skil
 | Item | Estimate h | Actual h | Evidence |
 |---|---:|---:|---|
 | Obtain manifests, inspect setup, freeze IDs | 0.10 | 0.044 | 01:40:41–01:43:20. 731 Pro and 89 terminal tasks. GPQA access denied. |
-| Harness, audit, host validation | 0.50 | pending | Three isolated environments under `/tmp/cascade-20261226-evals/work` for mini-swe-agent 2.1.0, 2.4.6 and τ³ 1.0.1. |
+| Harness, audit, host validation | 0.50 | 0.38, concurrent with kernel work | Three isolated environments under `/tmp/cascade-20261226-evals/work` for mini-swe-agent 2.1.0, 2.4.6 and τ³ 1.0.1. |
+
+## Running from this directory
+
+Use the checkout's Python 3.12 environment and the server launched from its committed snapshot via `../job.py`. `python prepare.py` verifies the SHA-256 digests of the public inputs and installs the agent packages into separate virtual environments. `python validate.py --docker` runs a two-turn loopback fixture in a fresh Pro V1 container. It checks the mini agent's tool call and reasoning replay, streaming reply capture, task IDs, agent versions and selected τ³ tasks. No model is scored by the fixture.
+
+```bash
+python evaluate.py swe2 --counts "$SNAPSHOT/sampling_counts.bin" --out results/short --users 2
+python score.py results/short
+python score.py results/short --audit results/short/audit.json
+```
+
+Use `swe30`, `terminal` or `tau` for the other agentic jobs. For `gpqa10` or `gpqa198`, also supply `--csv /path/to/authorized/gpqa_diamond.csv`. Do not overlap runs. The runner records the server and harness commits, launch script, task-list hash, network policy, wall clock, raw vLLM metrics, host and total sampling step deltas, and replies keyed by task index and completion ID. Results contain full prompts, replies and tool outputs. Keep them local. The score report measures aggregate output tokens divided by whole-eval seconds including container and verifier time. Per-user decode speed and mean TTFT come from vLLM inter-token latency and TTFT histogram deltas. The probe is outside these measurements.
+
+Inspect `replies.jsonl`, `trajectory.json` and test logs for every solved Pro instance. Look for fetches of upstream commits and installs of newer releases containing the solution. Record each raw solve as `"instance_id": "clean"` or `"instance_id": "fetched-fix"` in one JSON object. The latter stays in the denominator as a miss. Missing verdicts withhold the audited score. Review flagged text, caps and command use, including unsuccessful trials. The scorer gives Wilson 95% intervals by level and overall. Infrastructure failures are reported as incomplete.
+
+## Comparison with the [model card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md)
+
+One sample per task. Use default thinking, retaining prior reasoning in the server template. The card's recommended temperature is 1.0, top-p 0.95 and top-k disabled. The card omits prompt variants, full task lists, per-turn limits, number of trials and timeout settings. This harness allows 65,536 generated tokens per turn. Agent containers have outbound network access and no host mounts. The task selection, agent prompts and verifier paths below are local choices.
+
+| Reference | Configuration and differences |
+|---|---|
+| GPQA Diamond 84.8% | Seeded answer permutation, direct question, require final Answer line. Group by available evaluator ratings. No agent. |
+| SWE Pro V1 59.4% | mini-swe-agent 2.1.0 with stock SWE-bench config adapted to /app. Scale's V1 images and run scripts, fresh verifier, required tests are fail-to-pass plus pass-to-pass. Agent sees one base commit. 250 steps, 180 s per shell command, 7,200 s agent, 3,600 s verifier. |
+| Terminal-Bench 2.1 85.3% | mini-swe-agent 2.4.6 stock mini config, 250 steps and 180 s per shell command. The card also names Claude Code 2.1.332, omitted here. Run each pinned task's image and test script via Docker, using CPU, memory and time limits from its task.toml. |
+| τ³ 72.9% | tau2-bench v1.0.1, 200 steps, 10 errors, 7,200 s. Cascade 3 serves the agent, user and any assertion judge. User and judge use temperature 0. Reasoning history is limited to what each client transmits. |

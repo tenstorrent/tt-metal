@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Run exactly one pinned eval against a local Cascade vLLM server."""
+
+import argparse
+import csv
+import hashlib
+import json
+import random
+import re
+import shutil
+import struct
+import subprocess
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+from prepare import HERE, TASKS
+from relay import relay
+from trials import jobs, trial
+
+
+def diamond(path, short):
+    if path is None:
+        raise ValueError("An authorized local GPQA Diamond CSV is required")
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    spec = TASKS["gpqa"]
+    if len(rows) != 198 or any(rows[s["row"]]["Record ID"] != s["record_id"] for s in spec["short"]):
+        raise ValueError("Wrong GPQA Diamond revision or row order")
+    selected = [s["row"] for s in spec["short"]] if short else spec["long_rows"]
+    levels = ["Easy undergraduate level", "Hard undergraduate level", "Hard graduate level", "Post-graduate level"]
+    tasks = []
+    for i in selected:
+        r = rows[i]
+        options = [r["Correct Answer"]] + [r[f"Incorrect Answer {j}"] for j in (1, 2, 3)]
+        indices = list(range(4))
+        random.Random(f"options:{TASKS['seed']}:{i}").shuffle(indices)
+        choices = "\n".join(f"{letter}. {options[j]}" for letter, j in zip("ABCD", indices, strict=True))
+        prompt = f"Choose the single correct answer. End your reply with Answer: X where X is A, B, C or D.\n\n{r['Question']}\n\n{choices}"
+        ratings = [r.get(f"Question Difficulty_EV_{j}", "").strip() for j in (1, 2)]
+        valid = [levels.index(v) for v in ratings if v in levels]
+        level = levels[round(sum(valid) / len(valid))] if valid else "unrated"
+        tasks.append(
+            dict(
+                kind="gpqa",
+                id=r["Record ID"],
+                prompt=prompt,
+                answer="ABCD"[indices.index(0)],
+                level=level,
+                domain=r.get("High-level domain"),
+            )
+        )
+    return tasks
+
+
+def ask(url, model, prompt, cap):
+    data = dict(
+        model=model,
+        messages=[dict(role="user", content=prompt)],
+        temperature=1.0,
+        top_p=0.95,
+        top_k=-1,
+        max_tokens=cap,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    answer = []
+    done = False
+    with httpx.stream("POST", url + "/chat/completions", json=data, trust_env=False, timeout=7200) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if line == "data: [DONE]":
+                done = True
+                continue
+            if line.startswith("data: "):
+                for c in json.loads(line[6:])["choices"]:
+                    answer.append(c["delta"].get("content") or "")
+    if not done:
+        raise RuntimeError("Missing stream terminator")
+    return "".join(answer)
+
+
+def grade(text, answer):
+    message = text.split("</think>")[-1].replace("*", "").strip()
+    match = re.search(r"(?:^|\n)\s*(?:final\s+)?answer\s*:\s*\(?([A-D])\)?[.!]?\s*$", message, re.I)
+    return bool(match and match[1].upper() == answer)
+
+
+def snapshot(args, label):
+    data = httpx.get(f"http://127.0.0.1:{args.port}/metrics", trust_env=False).raise_for_status().text
+    (args.out / f"{label}.prom").write_text(data)
+    return struct.unpack("<QQ", args.counts.read_bytes())
+
+
+def run(args):
+    if args.suite.startswith("gpqa"):
+        tasks = diamond(args.csv, args.suite == "gpqa10")
+    else:
+        tasks = jobs(args.suite)
+    args.out.mkdir(parents=True, exist_ok=False)
+    if shutil.disk_usage(args.out).free < (30 << 30):
+        raise RuntimeError("Insufficient space for evaluation")
+    with (args.counts.parent / "job.log").open() as log:
+        server_git = log.readline().split()[0]
+    if not re.fullmatch("[a-f0-9]{40}", server_git):
+        raise ValueError("Unknown server commit")
+    serve_script = args.counts.parent / "models/autoports/nemotron_cascade/serving/serve.sh"
+    shutil.copy(serve_script, args.out / "serve.sh")
+    config = dict(
+        vars(args),
+        server_git=server_git,
+        network="open" if args.suite in ("swe2", "swe30", "terminal") else "local",
+        agent_steps=250 if args.suite in ("swe2", "swe30", "terminal") else (200 if args.suite == "tau" else 1),
+        selection_sha256=hashlib.sha256((HERE / "tasks.json").read_bytes()).hexdigest(),
+        temperature=1.0,
+        top_p=0.95,
+        top_k=-1,
+        thinking="server default",
+        max_tokens=65536,
+        git=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
+        tasks=[t["id"] for t in tasks],
+    )
+    (args.out / "run.json").write_text(json.dumps(config, indent=2, default=str))
+    with relay(args.port, args.model, args.out) as url:
+        ask(url + "/probe/v1", args.model, "Say hello.", 8)
+        probe = json.loads((args.out / "replies.jsonl").read_text())
+        if not (
+            probe["id"]
+            and probe["usage"]["completion_tokens"]
+            and probe["usage"]["prompt_tokens"]
+            and probe["finish_reason"]
+            and probe.get("ttft")
+            and any(probe["message"].values())
+        ):
+            raise RuntimeError("Reply logging or streaming is incomplete")
+        before = snapshot(args, "before")
+        start = time.monotonic()
+
+        def attempt(item):
+            i, job = item
+            dest = args.out / str(i)
+            dest.mkdir()
+            result = {k: job[k] for k in ("id", "level", "domain", "repo", "image", "timeout", "verify") if k in job}
+            result["task"] = i
+            then = time.monotonic()
+            try:
+                endpoint = f"{url}/{i}/v1"
+                if job["kind"] == "gpqa":
+                    answer = ask(endpoint, args.model, job["prompt"], 65536)
+                    result["pass"] = grade(answer, job["answer"])
+                else:
+                    result["pass"] = trial(dict(job, model=args.model, url=endpoint, seed=TASKS["seed"] + i), dest)
+            except Exception:
+                result.update(error=traceback.format_exc())
+            result["elapsed"] = time.monotonic() - then
+            (dest / "outcome.json").write_text(json.dumps(result, indent=2))
+            print(i, result["id"], result.get("pass", "ERROR"), round(result["elapsed"], 1), flush=True)
+            return result
+
+        with ThreadPoolExecutor(max_workers=args.users) as executor:
+            results = list(executor.map(attempt, enumerate(tasks)))
+        elapsed = time.monotonic() - start
+        after = snapshot(args, "after")
+    (args.out / "summary.json").write_text(
+        json.dumps(
+            dict(seconds=elapsed, host_steps=after[0] - before[0], steps=after[1] - before[1], results=results),
+            indent=2,
+        )
+    )
+    if any("error" in r for r in results):
+        raise RuntimeError("Incomplete trial set, inspect outcome.json")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=("gpqa10", "gpqa198", "swe2", "swe30", "terminal", "tau"))
+    parser.add_argument("--port", type=int, default=8394)
+    parser.add_argument("--model", default="nemotron-cascade-3")
+    parser.add_argument("--counts", type=Path, required=True)
+    parser.add_argument("--csv", type=Path)
+    parser.add_argument("--users", type=int, choices=range(1, 17), default=4)
+    parser.add_argument("--out", type=lambda s: Path(s).resolve(), required=True)
+    run(parser.parse_args())
