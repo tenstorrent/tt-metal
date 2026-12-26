@@ -170,6 +170,29 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_pop_front(18, 3);
     cb_wait_front(23, 1);
     cb_wait_front(26, 4);
+#ifdef WIDE_CARRY
+    // Eight FP32 Dst tiles. Keep the same four products and sums,
+    // reconfiguring the two unpackers once per carry matrix.
+    tile_regs_acquire();
+    reconfig_data_format<SrcOrder::Reverse>(23, 26);
+    matmul_init(23, 26);
+    for (uint32_t i = 0; i < 4; ++i) {
+        matmul_tiles(23, 26, 0, i, i);
+    }
+    copy_from(prior, 0, 4);
+    for (uint32_t i = 1; i < 4; ++i) {
+        copy_tile(prior, i, 4 + i);
+    }
+    binop_with_scalar_tile_init();
+    for (uint32_t i = 0; i < 4; ++i) {
+        mul_unary_tile(4 + i, carry);
+    }
+    add_binary_tile_init();
+    for (uint32_t i = 0; i < 4; ++i) {
+        add_binary_tile(i, 4 + i, i);
+    }
+    output(next, 4);
+#else
     cb_reserve_back(next, 4);
     pack_reconfig_data_format(next);
     for (uint32_t i = 0; i < 4; ++i) {
@@ -186,6 +209,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
         tile_regs_release();
     }
     cb_push_back(next, 4);
+#endif
     cb_pop_front(prior, 4);
     cb_pop_front(23, 1);
     cb_pop_front(26, 4);
@@ -235,18 +259,46 @@ void kernel_main() {
     for (uint32_t b = 0; b < blocks; ++b) {
         if (core <= 48) {
             cb_wait_front(4, input_tiles);
-            if (core < 48) {
-                cascade_ssm::conv(core);
-            } else {
+            if (core == 48) {
                 cascade_ssm::prefix();
+#ifdef LOOKAHEAD_CONV
+            } else if (core >= 32) {
+#else
+            } else {
+#endif
+                cascade_ssm::conv(core);
             }
             if (core < 32) {
                 const uint32_t next = b + 1 == blocks ? 11 : 29 + (b % 2);
                 cascade_ssm::scan(core, prior, next);
                 prior = next;
+#ifdef LOOKAHEAD_CONV
+                if (b + 1 < blocks) {
+                    // The writer can only snapshot a complete carry.
+                    cb_reserve_back(14, 1);
+                    cb_push_back(14, 1);
+                }
+#endif
             }
         }
         if (channel < 32) {
+#ifdef LOOKAHEAD_CONV
+            // Start X[b+1] while the corresponding head is reading out b.
+            // The pack to CB14 waits for the writer to release X[b].
+            // Do not look through a projection or across the final row.
+#ifdef MAMBA_FUSED_POST
+            const bool first = b % 4 == 0;
+            const bool more = b + 1 < blocks && b % 4 != 3;
+#else
+            const bool first = b == 0;
+            const bool more = b + 1 < blocks;
+#endif
+            for (uint32_t t = 0; t < uint32_t(first) + uint32_t(more); ++t) {
+                cb_wait_front(4, input_tiles);
+                cascade_ssm::conv(channel);
+                cb_pop_front(4, input_tiles);
+            }
+#endif
             cb_wait_front(21, 32);
             cascade_ssm::group_norm(channel);
             cb_pop_front(21, 32);

@@ -46,13 +46,28 @@ void kernel_main() {
         if (core < 32) {
             cb_reserve_back(15, 48);
         }
-        if (core < 48) {
+#ifdef LOOKAHEAD_CONV
+        const bool conv = (core >= 32 && core < 48) || channel < 32;
+        constexpr uint32_t x_offset = scan_norm_offset;
+        if (conv || (core < 32 && b > 0)) {
             cb_wait_front(14, 1);
+        }
+#else
+        const bool conv = core < 48;
+        constexpr uint32_t x_offset = 0;
+        if (conv) {
+            cb_wait_front(14, 1);
+        }
+#endif
+        if (core < 48) {
 #ifdef SPLIT_SCAN_NORM
-            // The prior scan completes before this convolution. The first
-            // barrier drains the snapshot before the next scan consumes it.
+            // CB14 on the state worker signals completion of the prior
+            // scan. Drain each snapshot before consuming that state.
             if (core < 32 && b != 0) {
                 snapshot(b - 1);
+#ifdef LOOKAHEAD_CONV
+                cb_pop_front(14, 1);
+#endif
             }
 #endif
 #if defined(MAMBA_FUSED_POST) && defined(SPLIT_SCAN_NORM)
@@ -75,7 +90,7 @@ void kernel_main() {
 #ifndef PREFIX_BROADCAST
             noc_async_read(peer_addr(48, get_read_ptr(16)), get_write_ptr(17), 8192);
 #endif
-            noc_async_read(peer_addr(core, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
+            noc_async_read(peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
             for (uint32_t lane = 0; lane < 8; ++lane) {
 #ifdef PREFIX_BROADCAST
                 const uint32_t i = (lane + core) % 8;
@@ -123,7 +138,7 @@ void kernel_main() {
             stamp(4);
         }
         barrier(core);
-        if (core < 48) {
+        if (conv) {
             cb_pop_front(14, 1);
         } else if (core == 48) {
             cb_pop_front(16, 2);

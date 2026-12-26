@@ -14,7 +14,17 @@ inline void prefetch_post(uint32_t core, uint32_t group) {
 #endif
 
 void kernel_main() {
-    const uint32_t core = get_arg_val<uint32_t>(0);
+    const uint32_t worker = get_arg_val<uint32_t>(0);
+#ifdef LOOKAHEAD_CONV
+    // The normalization workers also own the X convolutions and their
+    // history. Keep gate, recurrent state and mask on workers 0..31.
+    const uint32_t lane = worker - scan_norm_offset;
+    const uint32_t core = lane < 32 ? lane : worker;
+    const bool need_history = worker >= 32 && core < 48;
+#else
+    const uint32_t core = worker;
+    const bool need_history = core < 48;
+#endif
 #ifdef MAMBA_FUSED_POST
     uint32_t blocks = 4 * GROUPS;
     constexpr uint32_t projected = 3;
@@ -25,7 +35,8 @@ void kernel_main() {
     const InterleavedAddrGen<true> in = {.bank_base_address = get_arg_val<uint32_t>(projected), .page_size = 2048};
     const InterleavedAddrGen<true> hist = {.bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 192};
     const uint32_t buf = get_write_ptr(24);
-    mixer<true>(core);  // Existing decoder state, immutable constants and three history rows.
+    mixer<true>(
+        core, worker < 32, need_history);  // Existing decoder state, immutable constants and three history rows.
     const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
 #ifdef COUNTED_SCAN
     // Every writer must observe the same loop bound for the grid barriers.
@@ -65,7 +76,7 @@ void kernel_main() {
 #ifdef MAMBA_FUSED_POST
         if (core < 84) {
             for (uint32_t g = 0; g < GROUPS; ++g) {
-                prefetch_post(core, g);
+                prefetch_post(worker, g);
             }
         }
 #endif
@@ -95,7 +106,7 @@ void kernel_main() {
         const uint32_t count = meta[2];
 #endif
         tail = count > 0 && count < 32 ? count : 32;
-        if (core < 32) {
+        if (worker < 32) {
             cb_reserve_back(19, 1);
 #ifdef COMPACT_SCAN
             auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(19));
@@ -132,12 +143,14 @@ void kernel_main() {
         cb_reserve_back(4, tiles);
         const uint32_t page = 32 + core;
         const uint32_t src = get_write_ptr(4) + xbc * 2048;
-        noc_async_read_page(b * 81 + page, in, src);
-        if (core < 32) {
+        if (need_history || core == 48) {
+            noc_async_read_page(b * 81 + page, in, src);
+        }
+        if (worker < 32) {
             noc_async_read_page(b * 81 + core, in, get_write_ptr(4) + gate * 2048);
         }
         noc_async_read_barrier();
-        if (core < 48) {
+        if (need_history) {
             cb_reserve_back(12, 3);
             for (uint32_t lag = 1; lag <= 3; ++lag) {
                 const uint32_t dst = get_write_ptr(12) + (3 - lag) * 2048;
@@ -177,18 +190,20 @@ void kernel_main() {
         // Allow two blocks of scan work to start before fetching the down
         // weights and the four residual rows. CB4 holds two projected blocks.
         if (b % 4 == 1 || blocks == 1) {
-            prefetch_post(core, b / 4);
+            prefetch_post(worker, b / 4);
         }
 #endif
     }
-    if (core < 48) {
+    if (need_history) {
         noc_async_write_page(slot * 48 + core, hist, history);
         if (save > 0) {
             noc_async_write_page(static_cast<uint32_t>(save) * 48 + core, hist, history);
         }
         noc_async_write_barrier();
-#ifndef COUNTED_SCAN
-        cb_pop_front(24, 2);
-#endif
     }
+#ifndef COUNTED_SCAN
+    if (core < 48) {
+        cb_pop_front(24, 2);
+    }
+#endif
 }

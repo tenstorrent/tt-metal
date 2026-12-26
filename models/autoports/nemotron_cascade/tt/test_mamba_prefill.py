@@ -21,6 +21,8 @@ def exercise(
     counted=False,
     broadcast=False,
     split_norm=False,
+    lookahead=False,
+    wide_carry=False,
 ):
     from transformers import DynamicCache
 
@@ -67,6 +69,8 @@ def exercise(
             compact=compact,
             broadcast_prefix=broadcast,
             split_norm=split_norm,
+            lookahead=lookahead,
+            wide_carry=wide_carry,
             timing=timer,
         )
 
@@ -130,6 +134,8 @@ def exercise(
                 compact=compact,
                 broadcast_prefix=broadcast,
                 split_norm=split_norm,
+                lookahead=lookahead,
+                wide_carry=wide_carry,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -184,6 +190,8 @@ def exercise(
                 compact=compact,
                 broadcast_prefix=broadcast,
                 split_norm=split_norm and physical == 128,
+                lookahead=lookahead and physical == 128,
+                wide_carry=wide_carry and physical == 128,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -249,6 +257,7 @@ def main():
     p.add_argument("--compare-noc", action="store_true")
     p.add_argument("--compare-compact", action="store_true")
     p.add_argument("--compare-split", action="store_true")
+    p.add_argument("--compare-pipeline", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -281,6 +290,25 @@ def main():
                     )
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
+                if args.compare_pipeline:
+                    for lookahead, wide_carry in ((False, True), (True, False), (True, True)):
+                        print(f"SSD split workers {lookahead=} {wide_carry=}", flush=True)
+                        other = exercise(
+                            dev,
+                            i,
+                            n,
+                            args.benchmark,
+                            args.prefix,
+                            args.read_noc0,
+                            True,
+                            args.counted,
+                            True,
+                            True,
+                            lookahead,
+                            wide_carry,
+                        )
+                        for a, b in zip(first, other, strict=True):
+                            torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_noc:
                     print("SSD NoC", int(args.read_noc0), flush=True)
                     second = exercise(

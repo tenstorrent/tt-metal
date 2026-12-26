@@ -29,6 +29,8 @@ def run(
     timing=None,
     broadcast_prefix=True,
     split_norm=False,
+    lookahead=False,
+    wide_carry=False,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -47,6 +49,8 @@ def run(
     """
     import ttnn
 
+    if lookahead and not (split_norm and compact):
+        raise ValueError("Convolution lookahead requires compact tiles and dedicated normalization workers")
     if length <= 0 or length % 32:
         raise ValueError("The SSD scan requires a positive number of 32-token tiles")
     if len(aux) != 4:
@@ -87,7 +91,10 @@ def run(
     for i in range(100):
         runtime[i % 10][i // 10] = [i, *args]
     cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+        dst_full_sync_en=wide_carry,
     )
     cfg.unpack_to_dest_mode = modes
     kernels = []
@@ -114,6 +121,8 @@ def run(
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
+                + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
+                + ([("WIDE_CARRY", "1")] if wide_carry else [])
                 + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
                 + ([("COUNTED_SCAN", "1")] if length == 128 else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),

@@ -6,7 +6,7 @@
 // One worker per 32 depthwise-conv channels, then one per half-head.
 // Each half-head stores its SSM state as four fp32 [32,32] tiles.
 template <bool prompt = false>
-inline void mixer(uint32_t core) {
+inline void mixer(uint32_t core, bool load_state = true, bool load_history = true) {
     if (core == 48) {
         const InterleavedAddrGen<true> dt = {
             .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 1), .page_size = 4096};
@@ -58,7 +58,7 @@ inline void mixer(uint32_t core) {
                 active[j] = static_cast<uint32_t>(restore);
             }
         }
-        if (core < 48) {
+        if (load_history && core < 48) {
             noc_async_read_page(active[j] * 48 + core, history, buf + 128 + j * 192);
         }
     }
@@ -81,7 +81,7 @@ inline void mixer(uint32_t core) {
         cb_push_back(12, 3);
     }
 #endif
-    if (core < ssm_workers) {
+    if (load_state && core < ssm_workers) {
         for (uint32_t j = core / 32; j < mamba_users; j += ssm_slices) {
             cb_reserve_back(10, 4);
             for (uint32_t t = 0; t < 4; ++t) {
