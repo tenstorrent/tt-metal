@@ -116,7 +116,8 @@ def attn_inputs(g, hc, l, p):
     sg = lambda z: 1 / (1 + np.exp(-z))
     pre, post = sg(m[:, :4] * scale[0] + base[:4]) + 1e-6, 2 * sg(m[:, 4:] * scale[1] + base[4:]) + 1e-6
     x = np.einsum("pi,pih->ph", pre, s)
-    return s, post, x / np.sqrt((x**2).mean(1, keepdims=True) + 1e-5) * n
+    x = x / np.sqrt((x**2).mean(1, keepdims=True) + 1e-5) * n
+    return s, post.astype(np.float32), x.astype(np.float32)  # Decode.put copies bits
 
 
 def keys(ck, l, x, first):
