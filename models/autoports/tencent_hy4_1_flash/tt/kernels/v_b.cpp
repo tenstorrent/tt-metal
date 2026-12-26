@@ -4,6 +4,7 @@
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_table.hpp"
 void kernel_main() {
     v_items([](const vs::Job& j) {
+        v_slow(1, j.seq, vs::clock);
         vs::item(j);
         if (get_compile_time_arg_val(0)) vs::keys(j);
     });

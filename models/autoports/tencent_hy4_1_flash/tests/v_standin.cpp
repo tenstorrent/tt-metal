@@ -7,13 +7,13 @@ void kernel_main() {
     constexpr uint32_t GAP = get_compile_time_arg_val(0), KEYS = get_compile_time_arg_val(1);
     const uint32_t me = get_arg_val<uint32_t>(0), qs = get_arg_val<uint32_t>(1), res = get_arg_val<uint32_t>(2), B = arg(A_VU);
     v_items([&](const Job& J) {
-        const uint32_t it = J.seq - 1, r = res + 64 + it * 2176;
+        const uint32_t it = J.seq - 1 - get_common_arg_val<uint32_t>(A_END + 3), r = res + 64 + it * 2176;
         noc_async_read(get_noc_addr(qs + it * 5184), B + UQ, 4096);
         noc_async_read(get_noc_addr(qs + it * 5184 + 4096), B + UW, 64);
         noc_async_read_barrier();
         noc_semaphore_inc(at(arg(A_UXY), res), 1);
         if (me == 0) {
-            do { invalidate_l1_cache(); } while (*W(res) != J.seq * U);
+            do { invalidate_l1_cache(); } while (*W(res) != (it + 1) * U);
             W(res + 32)[0] = (clock() + (it ? GAP : 400000)) | 1;
             W(res + 32)[3] = J.seq;
             for (uint32_t i = 0; i < U; ++i) noc_async_write_one_packet(res + 32, at(arg(A_UXY + i), res + 16), 16);

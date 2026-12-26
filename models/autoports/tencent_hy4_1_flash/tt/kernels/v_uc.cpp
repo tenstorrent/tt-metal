@@ -5,6 +5,6 @@ void kernel_main() {
     const volatile uint32_t* t = reinterpret_cast<const volatile uint32_t*>(get_common_arg_val<uint32_t>(vs::A_END));
     const uint32_t me = get_arg_val<uint32_t>(0);
     for (uint32_t i = 0, n = get_common_arg_val<uint32_t>(vs::A_END + 1); i < n; ++i) {
-        if (vs::batches_of(t[i * 32 + me], 0)) vs::sums(i + 1);
+        if (vs::batches_of(t[i * 32 + me], 0)) vs::sums(get_common_arg_val<uint32_t>(vs::A_END + 3) + i + 1);
     }
 }

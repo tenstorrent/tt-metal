@@ -1,11 +1,16 @@
 """The selection for 16 users alone (tt/kernels/v_map.h), all four chips.
 
-  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near | clump | keys] [repeats]
+  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near | clump | keys | slow | miss | copy | list] [repeats]
 
 Context 4096: every user reads the golden text mixed4k at a position of its own. Longer: golden keys repeated with noise, every user
 with its blocks in an order of its own. ties: 40 different keys only. wide: scores 6 times as large (the cut lies outside the first
 histogram). near: scores 1/50 (all of them in a few buckets).
 keys (context 4096): one item, then the new tokens' keys and the pooled keys of finished groups against the goldens.
+slow: a K core that has no batches in item 3 has a compute thread that comes 30 us late to it.
+miss, copy, list (context 40960): two rows only, chosen by the host's own count so that a word of L1 that is awaited as the end of a message
+holds that value already, from other data. miss: two counts of a histogram (0, 1) equal the number of a core's list at item 1024, the 86th
+step after the counters began; its groups would be missing. copy: the same, and what would be taken for the list's length is 65536 or more.
+list: a word of a core's list equals the number of a histogram of the next item, whose core comes 30 us late.
 Items: all 16 users; the same in other rows; user 0 alone; user 0 between users with other positions (unused rows, short and long
 contexts); the first again `repeats` times. Checks: scores against fp64; every list against the exact choice from the device's own
 scores (last item) or from fp64 (every item, but for groups within the error of the cut); every user's list the same in all items,
@@ -84,13 +89,42 @@ def back(t, n):
     return np.stack([ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(n, -1) for x in ttnn.get_device_tensors(t)])
 
 
+def stages(layer):
+    """the layer's golden stages; where none are kept, the reference's from the layer's golden input"""
+    g, names = Golden("mixed4k"), ("attn_in", "q_a_norm", "index_group_keys", "index_token_keys")
+    if os.path.exists(f"{g.dir}/stage_{layer:02d}.safetensors"):
+        return {n: g.stage(layer, n).float() for n in names}
+    from models.autoports.tencent_hy4_1_flash.ref import hy_ref
+
+    class Got(Exception):
+        pass
+
+    ref, out = hy_ref.HyRef(), {}
+    real = ref.index_groups
+
+    def index_groups(l, sq, h, qr, cos, sin, cap):
+        real(l, sq, h, qr, cos, sin, out.__setitem__)
+        out.update(attn_in=h, q_a_norm=qr)
+        raise Got
+
+    ref.index_groups = index_groups
+    sq = hy_ref.Seq(g.tokens)
+    sq.x = g.resid_in(layer)
+    try:
+        with torch.no_grad():
+            ref.layer(layer, [sq])
+    except Got:
+        return {n: out[n] for n in names}
+
+
 class People:
     """who can sit in a row: position, slot (its page table), query, head weights; exact scores of its groups"""
 
     def __init__(self, layer, T, mode, positions, rng):
         ck, c, g = Checkpoint(), load_cfg(), Golden("mixed4k")
         w = lambda n: ck.raw(f"model.layers.{layer}.self_attn.compressed_indexer.{n}").float()
-        key, T0 = g.stage(layer, "index_group_keys").float().numpy(), len(g.tokens)
+        st = stages(layer)
+        key, T0 = st["index_group_keys"].numpy(), len(g.tokens)
         nb = -(-T // 256)
         self.pool = nb + 9
         if T > T0:
@@ -111,7 +145,7 @@ class People:
         self.keys = self.keys.reshape(4, self.pool, 16, 128).transpose(1, 2, 0, 3).reshape(self.pool, 64, 128)  # as the pages hold them
         self.pos = np.array(positions)
         src = torch.from_numpy(np.minimum(self.pos, T0 - 1) if T <= T0 else self.pos * 7 % (T0 - 8) + 8)
-        h, qr = g.stage(layer, "attn_in").float()[src], g.stage(layer, "q_a_norm").float()[src]
+        h, qr = st["attn_in"][src], st["q_a_norm"][src]
         q = (qr @ w("query_projection.weight").T).numpy().reshape(-1, 16, 128)
         cs, sn = [t.numpy() for t in rope_tables(torch.from_numpy(self.pos), c.rope, c.theta_dsa)]
         cs, sn, r = cs[:, None], sn[:, None], q[:, :, 64:].copy()
@@ -120,7 +154,7 @@ class People:
         self.hw = (h @ w("head_weight_projection.weight").T).numpy() / np.sqrt(2048).astype(np.float32) * {"wide": 6, "near": 0.02}.get(mode, 1)
         self.hw = self.hw.astype(np.float32)
         g0 = self.pos // 4 * 4
-        tk = g.stage(layer, "index_token_keys").float().numpy()
+        tk = st["index_token_keys"].numpy()
         self.tk = np.concatenate([(h @ w("token_key_projection.weight").T).numpy(), cs[:, 0], sn[:, 0]], 1).astype(np.float32)  # with cos and sin of the position
         self.part = np.full((len(self.pos), 4, 128), 0x7FC0, np.uint16)  # the tokens of the group before this one, else garbage
         self.want_t = tk[src.numpy()]
@@ -134,10 +168,63 @@ class People:
             s = np.maximum(self.keys.reshape(-1, 128) @ f32(self.q[i]).T, 0) @ self.hw[i]
             self.ref.append(s.reshape(self.pool, 64)[self.pt[i]].reshape(-1)[: p >> 2])
 
+    def keep(self, i):
+        for n in ("pos", "q", "hw", "tk", "part", "want_t", "want_k", "pt"):
+            setattr(self, n, getattr(self, n)[i])
+        self.ref = [self.ref[j] for j in i]
+
     def query(self, i):
         """query tiles [16 heads x 32] and weights as words"""
         t = self.q[i].reshape(16, 4, 2, 16).transpose(1, 2, 0, 3)
         return np.concatenate([np.ascontiguousarray(t).reshape(-1).view(np.uint32), (self.hw[i] / 2).view(np.uint32), self.tk[i].view(np.uint32)])  # half: relu(x) = (x + |x|) / 2
+
+
+W64 = np.arange(64)
+LOCAL = (((W64 & 1) << 1) + (W64 >> 5)) * 16 + (W64 & 14) + (W64 >> 4 & 1)  # word of a batch -> group of the batch
+
+
+def clash(P, pair, mode):
+    """two rows: where their data equal a number that is awaited at the same place. [(word there, its core's position among the row's cores, K core, words before it)]"""
+    pos, out = [P.pos[pair[0]], P.pos[pair[1]]] + [-1] * 14, []
+    for u, s in enumerate(pair):
+        y = P.ref[s]
+        b = [np.clip(np.floor((y + d + 8) * 32), 0, M.BINS - 1).astype(int) for d in (0, -0.004, 0.004)]  # the device's scores are not exactly these
+        if mode == "list":  # the first cut
+            total = np.bincount(b[0], minlength=M.BINS)
+            above = np.concatenate([np.cumsum(total[::-1])[::-1], [0]])
+            cut = int(np.flatnonzero(above >= PRIOR)[-1])
+            if total[cut] > M.CAP or above[cut] == PRIOR or cut in (0, M.BINS - 1):
+                continue
+        for c in range(4):
+            cs = [(j, b0, nb) for _, j, v, b0, nb in split(pos, c) if v == u]
+            for r in range(min(len(cs), M.SELN)):
+                q = 3 * (r + 1) - (mode == "list")
+                if q >= len(cs):
+                    break
+                j, b0, nb = cs[r if mode == "list" else q]
+                if mode == "list":  # this core's list as v_b.hpp writes it: the word at the end of histogram q
+                    loc = (b0 + np.arange(nb))[:, None] * 64 + LOCAL
+                    loc = loc.reshape(-1)
+                    word = np.arange(nb * 64)
+                    k = loc * 4 + c < len(y)
+                    loc, word = loc[k], word[k]
+                    e, x = word << 19 | P.pt[s][loc >> 4].astype(np.int64) * 16 + (loc & 15), [bb[loc * 4 + c] for bb in b]
+                    if ((x[0] > cut) != (x[1] > cut)).any() or ((x[0] > cut) != (x[2] > cut)).any() or ((x[0] >= cut) != (x[1] >= cut)).any() or ((x[0] >= cut) != (x[2] >= cut)).any():
+                        continue
+                    sure, cand = e[x[0] > cut], e[x[0] == cut]
+                    n = (len(sure) + 2 * len(cand) + 3) // 4 * 4
+                    l = np.zeros(n, np.int64)
+                    l[: len(sure)], l[len(sure) + 1 : len(sure) + 2 * len(cand) : 2] = sure, cand
+                    at = n - 1 - 4 * r
+                    if at >= 0 and l[at] and l[at] % 64 == 0:
+                        out.append((int(l[at]), q, cs[q][0], []))
+                else:
+                    h = [np.bincount(bb[c::4][b0 * 64 : (b0 + nb) * 64], minlength=M.BINS)[8 * r : 8 * r + 8] for bb in b]
+                    if (h[0] == h[1]).all() and (h[0] == h[2]).all():
+                        w = [int(h[0][2 * i] | h[0][2 * i + 1] << 16) for i in range(4)]
+                        if w[3] == (1024 << 6 | r):
+                            out.append((w[3], r, j, w[:3]))
+    return out
 
 
 R = 64 + 16 * (2176 + 48)  # results on a user core
@@ -147,6 +234,21 @@ def prepare(layer, T, mode="plain", reps=1):
     rng = np.random.default_rng(3)
     full = [T - 1 - 37 * i for i in range(16)] if T > 4096 else [4095, 4091, 4075, 3903, 3777, 3502, 3331, 3111, 2999, 2803, 2600, 2402, 2047, 1535, 7, 3] if mode == "keys" else [4095, 4094, 4001, 3900, 3777, 3500, 3333, 3111, 2999, 2800, 2600, 2400, 2300, 2100, 2049, 2048]
     others = [T // 2 + 3, T // 2 + 700, 2047, 1500, 257, 12, 3, 0]
+    if mode in ("miss", "copy", "list"):  # rows of the lengths at which the server stopped
+        P = People(layer, T, mode, [27278 + int(v) for v in rng.integers(-3000, 3000, 24)] + [38162 + int(v) for v in rng.integers(-3000, 2700, 24)], rng)
+        found = []
+        for p in ((a, b) for a in range(24) for b in range(24, 48)):
+            for p in (p, p[::-1]):
+                x = clash(P, p, mode)
+                if mode != "list":
+                    x = [v for v in x if v[1] == 0 and (v[3][0] >= 65536) == (mode == "copy")]
+                found += [(len(x), p, x)] * bool(x)
+        n, p, x = max(found, key=lambda v: v[0])
+        P.keep(list(p))
+        before, slow = (x[0][0] // 64 - 2, (x[0][2] + 1, 1, x[0][0] // 64)) if mode == "list" else (1023, (0, 0, 0))
+        print(f"RES rows at {P.pos.tolist()} (one of {len(found)} of 1152 pairs): item {before + 1} first; word, core of the row, K core, words before it: {[(hex(w), r, j, b) for w, r, j, b in x]}")
+        seats = [[0, 1] + [-1] * 14] * 3
+        return (P, seats, *tables(P, seats), before, slow)
     P = People(layer, T, mode, full + others, rng)
     none = [-1] * 16
     alone, mixed = list(none), [17, -1, 19, 0, 20, -1, 21, 22, 16, 23, -1, 18, 5, -1, 20, -1]
@@ -155,6 +257,10 @@ def prepare(layer, T, mode="plain", reps=1):
     if mode == "keys":
         assert T == 4096
         seats = seats[:1]
+    return (P, seats, *tables(P, seats), 0, (1, 2, 3) if mode == "slow" else (0, 0, 0))
+
+
+def tables(P, seats):
     N = len(seats)
     assert N <= 16
     pos = np.array([[P.pos[s] if s >= 0 else -1 for s in row] for row in seats])
@@ -168,13 +274,13 @@ def prepare(layer, T, mode="plain", reps=1):
                 qs[u, i] = P.query(s)
     pts = np.zeros((4, len(P.pos), M.PTPAGE // 2), np.uint16)
     pts[:, :, : P.pt.shape[1]] = P.pt
-    return P, seats, pos, tab, qs, pts
+    return pos, tab, qs, pts
 
 
 def main():
     torch.set_num_threads(4)
     a = sys.argv[1:]
-    P, seats, pos, tab, qs, pts = prepare(int(a[0]), int(a[1]), *a[2:3], *[int(x) for x in a[3:4]])
+    P, seats, pos, tab, qs, pts, before, slow = prepare(int(a[0]), int(a[1]), *a[2:3], *[int(x) for x in a[3:4]])
     N, KC, UC, LC, keys = len(seats), *cores(), "keys" in a
     sub, lay = (9, -(-P.pool // 8) * 8) if keys else (0, P.pool)  # layer number; its pages in the buffers
     layers = lambda x: np.concatenate([np.zeros((4, sub * lay, x.shape[2]), x.dtype), x, np.zeros((4, lay - P.pool, x.shape[2]), x.dtype)], 1)
@@ -193,7 +299,9 @@ def main():
         rep = lambda a: np.broadcast_to(a, (4, *a.shape)).copy()
         every = KC + UC + LC
         tb = l1(m, every, rep(np.broadcast_to(tab.reshape(-1), (len(every), tab.size))))
-        kb, ub, lb = [l1(m, c, np.zeros((4, len(c), n // 4), np.uint32)) for c, n in ((KC, M.VB_SIZE), (UC, M.VU_SIZE), (LC, M.VL_SIZE))]
+        z = [np.zeros((4, len(c), n // 4), np.uint32) for c, n in ((KC, M.VB_SIZE), (UC, M.VU_SIZE), (LC, M.VL_SIZE))]
+        z[1][:, :, 12] = before  # the item before has been kept
+        kb, ub, lb = [l1(m, c, x) for c, x in zip((KC, UC, LC), z)]
         qb, rb = l1(m, UC, rep(qs.reshape(U, -1))), l1(m, UC, np.zeros((4, U, R // 4), np.uint32))
         xb = l1(m, KC, rep(km)) if keys else None
         xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 8
@@ -219,7 +327,7 @@ def main():
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         prog = ttnn.MeshProgramDescriptor()
         for chip in range(4):
-            common = [kb.buffer_address(), ub.buffer_address(), lb.buffer_address(), chip, dk.buffer_address(), lay // 8 * M.KEYPAGE, dt.buffer_address()] + [xy(c) for c in KC + UC + LC] + [dp.buffer_address(), xb.buffer_address() if keys else 0, tb.buffer_address(), N, sub]
+            common = [kb.buffer_address(), ub.buffer_address(), lb.buffer_address(), chip, dk.buffer_address(), lay // 8 * M.KEYPAGE, dt.buffer_address()] + [xy(c) for c in KC + UC + LC] + [dp.buffer_address(), xb.buffer_address() if keys else 0, tb.buffer_address(), N, sub, before, *slow]
             ks = []
 
             def add(src, cs, args, cfg, ct=()):
@@ -276,7 +384,7 @@ def main():
             good = check_keys(P, seats[0], sub, lay, layers(P.pages), part, host(dk), host(dp))
     if keys:
         print("RES keys", "PASS" if good else "FAIL")
-    check(P, seats, pos, kg, rg, ug)
+    check(P, seats, pos, kg, rg, ug, before)
 
 
 def check_keys(P, row, sub, lay, pages, part, pages1, part1):
@@ -300,7 +408,7 @@ def check_keys(P, row, sub, lay, pages, part, pages1, part1):
     return good and max(errs) < 2e-2 and max(errk) < 2e-2 and other == 0
 
 
-def check(P, seats, pos, kg, rg, ug):
+def check(P, seats, pos, kg, rg, ug, before=0):
     fail, N = [], len(seats)
     # the device's scores of the last item (of its last pass)
     last = max(x[0] for x in split(pos[-1], 0))
@@ -379,7 +487,7 @@ def check(P, seats, pos, kg, rg, ug):
     for b, n in names.items():
         v = us(st[0][k, i, b] - t0[0, k, i])
         print(f"RES   user {n:22s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
-    s = kg[0, :, M.STAMPS // 4 :][:, : 256].reshape(M.K, 8, 32)[:, N & 7].astype(np.int64)
+    s = kg[0, :, M.STAMPS // 4 :][:, : 256].reshape(M.K, 8, 32)[:, N + before & 7].astype(np.int64)
     for b, n in {0: "a begins", 1: "a keys read", 8: "b begins", 9: "b counted", 10: "b histograms sent", 11: "b last cut here", 12: "b lists sent", 16: "t query here", 17: "t scored"}.items():
         v = us(s[:, b] - t0[0, 0, i])
         print(f"RES   K {n:25s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
