@@ -85,8 +85,8 @@ class Decode:
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
         # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
-        self.kv_ring = kv_ring or int(os.environ.get("KVR", 6 if self.help else 10))
-        self.maxb = int(os.environ.get("MAXB", self.kv_ring // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
+        self.kv_ring = kv_ring or (6 if self.help else 10)
+        self.maxb = self.kv_ring // 2  # KV blocks per accumulation: the rest of the ring fills meanwhile
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
@@ -259,7 +259,6 @@ class Decode:
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
                 ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(self.maxb)),
-                ("KVN1", os.environ.get("KVN1", "2")), ("KVWIN", os.environ.get("KVWIN", "4")), ("KVBANK(p)", os.environ.get("KVBANK", "((p) % 8)")),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip

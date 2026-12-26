@@ -14,8 +14,8 @@ void kernel_main() {
     cb_push_back(d::PT, 1);
     d::await_inputs();
     ws::Stream s;
-    uint32_t other = 0;  // every KVN1-th block comes over NoC1 (sdpa_n.cpp only writes there)
-    s.init(d::KRING, KVWIN, P & 3);
+    uint32_t other = 0;  // every second block comes over NoC1 (sdpa_n.cpp only writes there)
+    s.init(d::KRING, 4, P & 3);
     for (uint32_t b = 0; b < 8; ++b) {
         s.noc[b] = get_noc_addr_from_bank_id<true>(b, 0);
         s.noc1[b] = get_noc_addr_from_bank_id<true>(b, 0, 1);
@@ -50,8 +50,8 @@ void kernel_main() {
                 *get_cb_tiles_received_ptr(d::KRING) += d::KVB / 64;
                 continue;
 #endif
-                other = other + 1 == KVN1 ? 0 : other + 1;
-                s.block(KVBANK(p), get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB, d::KVB, KVN1 && other == 0);
+                other ^= 1;
+                s.block(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB, d::KVB, other);
             }
         }
         if (n) {
