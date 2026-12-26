@@ -11,6 +11,7 @@ it must have received a site 1 packet from every peer, which those peers can
 only have sent after consuming site 0. Retain the Collective across traces.
 """
 
+import os
 import time
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def _cb(index, count, fp32=False):
 class CollectivePool:
     """The two alternating receive sites occupy disjoint pairs of x=10 helpers."""
 
-    def __init__(self, mesh, rows=32, prompt_pairs=False):
+    def __init__(self, mesh, rows=32, prompt_pairs=False, *, stripe_pairs=None):
         self.mesh = mesh
         self.rows = rows
         self.prompt_pairs = prompt_pairs
@@ -59,6 +60,11 @@ class CollectivePool:
             memory_config=memory,
         )
         self.sem = ttnn.create_global_semaphore(mesh, grid, 0)
+        if stripe_pairs is None:
+            stripe_pairs = os.getenv("CASCADE_TP_PAIR_STRIPE", "0") == "1"
+        # An odd sender uses its partner's site. Its arrival counter must
+        # survive a packet beating the local launch, just like the first.
+        self.partner_sem = ttnn.create_global_semaphore(mesh, grid, 0) if prompt_pairs and stripe_pairs else None
 
 
 class Collective:

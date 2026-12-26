@@ -256,9 +256,17 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
         noc_semaphore_set(ready, 0);
         const uint32_t worker = r ? 25 + pair * 2 : 11 + pair * 4;
         const uint32_t receiver = get_arg_val<uint32_t>(worker + link);
+#ifdef STRIPE_PAIRS
+        const uint32_t alternate = get_arg_val<uint32_t>((r ? 11 + pair * 4 : 25 + pair * 2) + link);
+#endif
         cb_reserve_back(34, 4);
         for (uint32_t peer = 0; peer < 4; ++peer) {
-            const auto source = peer == rank ? get_noc_addr(get_read_ptr(6)) : helper(receiver, slots + peer * payload);
+#ifdef STRIPE_PAIRS
+            const uint32_t site = peer & 1 ? alternate : receiver;
+#else
+            const uint32_t site = receiver;
+#endif
+            const auto source = peer == rank ? get_noc_addr(get_read_ptr(6)) : helper(site, slots + peer * payload);
             noc_async_read(source, get_write_ptr(34) + peer * 2048, 2048);
         }
         noc_async_read_barrier();

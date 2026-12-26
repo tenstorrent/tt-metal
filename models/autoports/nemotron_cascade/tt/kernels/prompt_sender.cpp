@@ -23,8 +23,21 @@ void kernel_main() {
     const uint32_t hi = get_arg_val<uint32_t>(6);
     auto* local = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
     auto* remote = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv);
+#if STRIPE_PAIRS
+    const uint32_t partner_gate = get_arg_val<uint32_t>(11);
+    const uint32_t parity = get_arg_val<uint32_t>(12);
+    auto* paired = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
+#endif
     const auto announce = [&](uint32_t index) {
+#if STRIPE_PAIRS
+        // Even ranks deposited this row here. Odd ranks used the sibling
+        // site. The sibling signals once every one of those packets landed.
+        noc_semaphore_wait(remote, (1 + parity) * chunks);
+        noc_semaphore_wait(paired, 1);
+        noc_semaphore_set(paired, 0);
+#else
         noc_semaphore_wait(remote, 3 * chunks);
+#endif
         noc_semaphore_set(remote, 0);
         const uint32_t ready = get_semaphore(index + link);
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 1);
@@ -34,7 +47,7 @@ void kernel_main() {
 #if SENDER
 #if PAIRED
     const uint32_t destinations[] = {even, get_arg_val<uint32_t>(8), odd, get_arg_val<uint32_t>(9)};
-    size_t arg = 11;
+    size_t arg = STRIPE_PAIRS ? 13 : 11;
 #else
     size_t arg = 7;
 #endif
@@ -51,13 +64,22 @@ void kernel_main() {
     fabric.open_finish();
     for (uint32_t row = 0; row < 4 * GROUPS; ++row) {
 #if PAIRED
-        const uint32_t xy = destinations[row % 4];
+        const uint32_t coordinator = destinations[row % 4];
+#if STRIPE_PAIRS
+        const uint32_t xy = destinations[(row % 4) ^ parity];
+#else
+        const uint32_t xy = coordinator;
+#endif
         const uint32_t source = get_arg_val<uint32_t>(7) + (row % (OVERLAP_ROWS ? 4 : 2)) * payload;
 #else
         const uint32_t xy = row % 2 ? odd : even;
         const uint32_t source = buffer;
 #endif
+#if STRIPE_PAIRS
+        const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, parity ? partner_gate : recv, 0);
+#else
         const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, recv, 0);
+#endif
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
         if (!PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
@@ -93,7 +115,7 @@ void kernel_main() {
 #if PAIRED
         // Each receiver announces arrival only after its local payload
         // has been sent. This protects both the source and ready slots.
-        noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(6)), 1);
+        noc_semaphore_inc(get_noc_addr(coordinator & 255, coordinator >> 8, get_semaphore(6)), 1);
 #else
         if (row % 2) {
             noc_semaphore_inc(get_noc_addr(odd & 255, odd >> 8, get_semaphore(6)), 1);
@@ -104,13 +126,36 @@ void kernel_main() {
     }
     fabric.close();
 #else
+#if STRIPE_PAIRS
+    const uint32_t helper = get_arg_val<uint32_t>(10);
+    const bool second = helper >= 4;
+    const uint32_t partner = get_arg_val<uint32_t>((second ? 2 : 8) + ((helper % 4) / 2));
+    auto* other = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(partner_gate);
+    const auto relay_arrivals = [&]() {
+        noc_semaphore_wait(other, (2 - parity) * chunks);
+        noc_semaphore_set(other, 0);
+        noc_semaphore_inc(get_noc_addr(partner & 255, partner >> 8, get_semaphore(4)), 1);
+    };
+#endif
     for (uint32_t i = 0; i < (PAIRED ? 1 : 2) * GROUPS; ++i) {
+#if STRIPE_PAIRS
+        // Process both rows in the same order at the two sites. The second
+        // must release the first before waiting on its local coordinator.
+        if (second) {
+            relay_arrivals();
+        }
+#endif
         // Wait for local send completion as well as the three remote
         // payloads before letting the workers reuse the outgoing slot.
         noc_semaphore_wait(local, 1);
         noc_semaphore_set(local, 0);
 #if PAIRED
         announce(get_arg_val<uint32_t>(10) < 4 ? 7 : 2);
+#if STRIPE_PAIRS
+        if (!second) {
+            relay_arrivals();
+        }
+#endif
 #else
         announce(2);
 #endif

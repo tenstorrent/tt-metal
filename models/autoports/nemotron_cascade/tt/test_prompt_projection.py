@@ -47,7 +47,8 @@ def exercise(mesh, args):
     torch.manual_seed(1435)
     weights = Weights()
     gold = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
-    collective = Collective(mesh, 32, CollectivePool(mesh, prompt_pairs=args.paired))
+    pool = CollectivePool(mesh, prompt_pairs=args.paired, stripe_pairs=True if args.compare_stripe else None)
+    collective = Collective(mesh, 32, pool)
     sampler = Sampler(mesh)
     print(
         f"Helper and sampler allocation {collective.pool.buf.buffer_address()} {sampler.recv.buffer_address()}",
@@ -87,9 +88,9 @@ def exercise(mesh, args):
             args.read_noc0, args.multicast, args.striped, args.unicast = saved
 
     def compare_probe(fn, tensor, ref, label, stages, workers):
-        if not args.compare_probe:
+        if not (args.compare_probe or (args.compare_stripe and not label.startswith("project"))):
             return
-        name = f"{label} grouped probe"
+        name = f"{label} striped pairs" if args.compare_stripe else f"{label} grouped probe"
         print(name, flush=True)
         fn(probe=True)
         torch.testing.assert_close(shards(tensor), ref, atol=0, rtol=0)
@@ -183,6 +184,7 @@ def exercise(mesh, args):
                     collective,
                     timing=timing,
                     overlap_rows=False if args.compare_probe and probe is None else probe,
+                    stripe_pairs=bool(probe) if args.compare_stripe else None,
                     multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
@@ -220,7 +222,9 @@ if __name__ == "__main__":
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--embed", action="store_true")
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--compare-probe", action="store_true")
+    compare = parser.add_mutually_exclusive_group()
+    compare.add_argument("--compare-probe", action="store_true")
+    compare.add_argument("--compare-stripe", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)
     mode.add_argument("--direct", action="store_false", dest="multicast")

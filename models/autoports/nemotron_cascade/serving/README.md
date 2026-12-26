@@ -659,3 +659,36 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   and 0/1,029. Arrival TTFT 27.494 and 18.906 s. Once the first
   staggered client finished, each continuing client sustained 10.70
   tokens/s during the 32,768-token prompt.
+* 05:16:37–05:21:10, end of d6654d01b53 validation. Serving probe
+  313.837 s, 0/37,491 steps on host. All 26,720 staggered token IDs
+  matched solo and the separately loaded generator, including two
+  10,400-token generations. The 30k session matched cold after reusing
+  29,952 tokens, and matched uninterrupted continuation. Both the
+  server and the generator released the mesh cleanly. Total validation
+  05:00:37–05:21:10 including queue, estimate 0.45 h, actual 0.343 h.
+* 05:26:40, paired SWE2 replay queued. d6654d01b53, same adapter
+  and prompts in both, BF16 control and mixed head trial. Exact raw IDs
+  from both trajectories, frozen in 83 turns, 2,224,292 input and 19,449
+  model tokens. Plan SHA256
+  `cad6009ddad4e9672d040a8eff4140b45f1471ec7eaf2f04bbc421054a8d16d6`.
+  Estimate 0.27 h for the pair excluding the queue.
+
+### Prompt exchange experiments
+
+* 05:23:34–05:29:35, paired TP receive striping. Estimated 0.42 h
+  including validation, implementation 0.100 h. Disabled by default
+  until measured. Existing sender accepts 42 BF16 tile columns per
+  link. One receiver serves 3 × 42 × 2048 B per 32-token row on each
+  link, a 5.97 µs read floor at 1.35 GHz × 32 B/cycle. Four-way
+  rotation risks a race with the preceding or following decode program
+  in the same pool. The safe two-way split by source rank keeps the
+  first pair and last pair of destinations disjoint, requires one
+  extra 32-bit global counter at each site, and lowers the heaviest
+  receive read to 2 × 42 tiles, or 3.98 µs. Each site waits on the
+  counter at the payload destination itself and forwards readiness
+  only after all arrivals, preserving output order. Read-side bound
+  7.96 µs per layer at 128 and 63.7 µs at 1,024, or 0.414 and
+  3.31 ms across 52 blocks. Estimate ~0.20 and ~1.6 ms net after
+  overlapping transfers and the additional local handshake. Exercise
+  `tt.test_prompt_projection --cases post direct --fp32 --profile
+  --benchmark --compare-stripe --length 128` and repeat at 1,024.
