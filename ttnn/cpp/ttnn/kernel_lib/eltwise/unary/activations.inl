@@ -59,6 +59,7 @@ struct TanhDerivative : UnaryOp<TanhDerivative<fast, Slot>, Slot> {
 };
 
 /// d/dx(gelu). Same Approx pattern as TanhDerivative.
+/// On Blackhole, Approx::Fast keeps constants in vConstFloatPrgm0..2 from init(): do not run an op that rewrites them in between.
 template <Approx fast, Dst Slot>
 struct GeluDerivative : UnaryOp<GeluDerivative<fast, Slot>, Slot> {
     static ALWI void init() { gelu_derivative_tile_init<static_cast<bool>(fast)>(); }
