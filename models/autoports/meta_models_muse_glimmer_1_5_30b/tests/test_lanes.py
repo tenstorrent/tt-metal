@@ -24,7 +24,7 @@ def times(gen):
 
 
 if __name__ == "__main__":
-    os.environ["MUSE_DRAFTER"] = "1"; mesh = open_mesh(); ok = True
+    os.environ["MUSE_DRAFTER"] = "1"; os.environ["MUSE_SPEC_LANES"] = "16,8"; mesh = open_mesh(); ok = True
     ids = [i for t in json.load(open(W + "ref/draft/texts_gpqa.json")) for i in t["ids"]]
     try:
         m = MuseGlimmerForCausalLM.initialize_vllm_model(None, mesh, USERS, 1 << 20)

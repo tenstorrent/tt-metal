@@ -209,6 +209,8 @@ class Generator:
         self = cls()
         t0 = time.monotonic()
         self.mesh, self.max_batch, self.max_seq_len = mesh_device, max_batch, max_seq_len
+        # the 8-row lane is off: after a cycle its drafts are wrong (the texts stay right); MUSE_SPEC_LANES=16,8 for tests
+        self.spec_lanes = {r: cls.spec_lanes[r] for r in map(int, os.environ.get("MUSE_SPEC_LANES", "16").split(","))}
         self.ck = L.Checkpoint()
         self.w = load_weights(mesh_device, self.ck)
         ttnn.synchronize_device(mesh_device)
