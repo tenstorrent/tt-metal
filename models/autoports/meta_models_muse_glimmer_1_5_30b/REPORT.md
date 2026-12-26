@@ -82,6 +82,39 @@ The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
 Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
 0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
 
+## Prefill: seconds and FPU utilization (traced, alone on the device, no head; 2026-12-26, 05ccfcd0c44 with PF_SCT=2 = the default since 09d180cd2ea)
+Floor at 1350 MHz: attention HiFi3, feed-forward HiFi2 (`python tt/prefill_floor.py`). Build b7 is without PF_SCT=2 (bit-equal; global attention 2991 cycles per block and
+row instead of 2816).
+
+| tokens | seconds | FPU floor, s | FPU utilization | at the measured clock |
+|---|---|---|---|---|
+| 128 | 0.0238 | 0.0058; the DRAM floor binds: 0.0132 | 24 % (55 % of the DRAM floor) | not sampled |
+| 4096 | 0.497 | 0.193 | 39 % | not sampled |
+| 32768 | 4.38 | 1.68 | 38 % | 51 % (1014 MHz) |
+| 131072 | 22.3 to 22.4 | 8.42 | 38 % | 49 % (1030 to 1037 MHz) |
+| 1048576 | 440, an estimate from single chunks | 193.7 | 44 % | 47 % (1254 MHz) |
+
+**The clock:** near the start of a prompt every chip runs at its power limit (114 to 125 W measured, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. There
+only less energy per chunk helps. Board settings were not changed.
+
+The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one run of a 4-layer program times 13 ("-": no matmuls, should be hidden):
+
+| part | 4096 | 32768 | 131072 |
+|---|---|---|---|
+| global attention | 0.010 / 0.002 | 0.33 / 0.14 | 4.87 / 2.26 |
+| sliding attention | 0.020 / 0.005 | 0.19 / 0.05 | 0.86 / 0.21 |
+| q, k, v, gate columns | 0.040 / 0.032 | 0.32 / 0.26 | 1.26 / 1.03 |
+| scatter to the attention cores | 0.034 / - | 0.22 / - | 0.58 / - |
+| o | 0.026 / 0.014 | 0.22 / 0.11 | 0.93 / 0.46 |
+| gate, up | 0.111 / 0.093 | 0.88 / 0.74 | 3.49 / 2.98 |
+| down | 0.089 / 0.047 | 0.71 / 0.37 | 2.84 / 1.49 |
+| norms, all-reduce waits | 0.056 / - | 0.38 / - | 1.31 / - |
+| sum | 0.385 | 3.26 | 16.1 |
+
+At the measured clock the sums are within 1 to 6 % of the measured totals. Not explained: a layer of the full program takes 965 to 1165 us at the start of a prompt,
+one of the 4-layer program about 850. 128 tokens, ms, time (FPU / DRAM floor): norms and all-reduce waits 6.0; gate, up 6.0 (2.9 / 7.2); down 4.6 (1.5 / 3.6);
+q, k, v, gate columns 1.2 (1.0 / 1.7); o 0.9 (0.45 / 0.7); attention and scatter 0.8; program start and clock, not split, about 4. Details and ideas not built: PREFILL.md.
+
 ## Speculative decoding: decision (2026-12-26 04:03Z)
 Acceptance of the DFlash-2 drafter in fp32 on ten GPQA replies of b2, target sampled at the card's settings, steps after the first 300 reply
 tokens (tokens per cycle = accepted + 1, 95% interval over the questions): 2.78 [2.52, 3.06] at K = 3, 3.53 [3.00, 4.23] at 7, 4.07 [3.20, 5.53] at 15.
