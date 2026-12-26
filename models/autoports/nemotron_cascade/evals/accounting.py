@@ -91,7 +91,7 @@ def phases(steps, prefill, begin, end):
     )
 
 
-def activity(root, period):
+def activity(root, period, counts):
     path = root / "step_timing.bin"
     if not period or not path.exists():
         return None
@@ -99,9 +99,21 @@ def activity(root, period):
     spec = importlib.util.spec_from_file_location("step_timing", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    if not hasattr(module, "prefill_intervals"):
-        return None
-    return phases(module.read(path), module.prefill_intervals(path), *period)
+    steps = module.read(path)
+    if hasattr(module, "prefill_intervals"):
+        return phases(steps, module.prefill_intervals(path), *period)
+    # Older snapshots emitted the start of each prefill but no finish.
+    # The cumulative prompt counter is sufficient for a phase share only.
+    result = phases(steps, (), *period)
+    p = ratio(counts.get("prompt_adapter_ns"), 1e9)
+    result.update(
+        prefill_seconds=p,
+        prefill_share=ratio(p, p + result["decode_seconds"]) if p is not None else None,
+        prefill_intervals=counts.get("prompt_calls"),
+        phase_overlap_seconds=None,
+        active_seconds=None,
+    )
+    return result
 
 
 def chunks(out):
@@ -146,8 +158,8 @@ def report(out):
     data = json.loads((out / "score.json").read_text())
     run = json.loads((out / "run.json").read_text())
     summary = json.loads((out / "summary.json").read_text())
-    activity_log = activity(out.parent, summary.get("period_ns"))
     counts = summary.get("prefill_counters", {})
+    activity_log = activity(out.parent, summary.get("period_ns"), counts)
 
     def delta(key):
         a, b = [metric(out / (prefix + ".prom"), "vllm:" + key) for prefix in ("before", "after")]
@@ -163,6 +175,8 @@ def report(out):
     total = data["end_to_end_tps"]
     active = data["user_decode_tps"] if slots == 1 else None
     if activity_log is not None:
+        observed = activity_log["active_seconds"]
+        activity_log["idle_seconds"] = summary["seconds"] - observed if observed is not None else None
         elapsed = activity_log["decode_with_gaps_seconds"]
         active = ratio(delta("inter_token_latency_seconds_count"), elapsed)
         activity_log["step_count_delta"] = activity_log["decode_steps"] - data["steps"]
