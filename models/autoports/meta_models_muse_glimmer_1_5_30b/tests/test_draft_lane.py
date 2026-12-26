@@ -72,23 +72,40 @@ def run(g, R, first, blocks, ids, traced):
     return text, hist, differ
 
 
-def variant(g, R, **kw):
-    """the lane's stage B with other options"""
-    d = g.spec_by_rows[R].drafter.block; have = {k: getattr(d, k) for k in ("taps", "pos", "state", "table", "table_width", "kv", "record", "tokens", "embed_rows", "head", "rows", "shared", "fidelity", "dtypes")}
-    return DR.Draft(d.mesh, d.w, stages="B", **(have | kw))
+def scrub(g, cores, lo=0, hi=None, seed=12345):
+    """noise (seed 0: zeros) in the L1 the next program finds in its CBs"""
+    room = g.spec_by_rows[8].drafter.block.room; hi = hi or room; rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores): rt[c[0]][c[1]] = [lo, hi, seed and seed + i]
+    k = ttnn.KernelDescriptor(kernel_source=DR.KD + "scrub.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=D.crs(cores), compile_time_args=[], runtime_args=rt, config=ttnn.WriterConfigDescriptor())
+    cb = ttnn.CBDescriptor(total_size=room, core_ranges=D.crs(cores), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=64)])
+    ttnn.generic_op([g.spec_by_rows[8].drafter.shared.sync] * 2, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb]))
 
 
-def probe(g, text, a, b):
-    """stage B at several anchors of a known text, on the context the cycles stored (a) and prefill's (b)"""
-    v = {"16 rows": (16, g.spec_by_rows[16].drafter.block), "8 rows": (8, g.spec_by_rows[8].drafter.block), "8 rows, ring 500": (8, variant(g, 8, ring_kb=500)), "8 rows, HiFi2": (8, variant(g, 8, fidelity="HiFi2"))}
-    for name, blocks in (("prefill", b), ("cycles", a), ("prefill", b)):
-        for s in (N, N + 3, N + 8, N + 16, N + 33, N - 500, N - 507):
-            for k, (R, prog) in v.items():
-                lane = g.spec_by_rows[R]; kept, lane.drafter.block = lane.drafter.block, prog
-                try: got = begin(g, R, text[s], s, blocks, False)
-                finally: lane.drafter.block = kept
-                same = next((i for i, (x, y) in enumerate(zip(got, text[s + 1 :])) if x != y), len(got))
-                print(f"OUT   {name} context, anchor {s}, {k}: {same} right, {got[:7]}; text {text[s + 1 : s + 8]}", flush=True)
+def probe(g, ids, text, b, c):
+    """what has to run before stage B of 8 rows for its drafts to be wrong"""
+    s, d = N + 16, g.spec_by_rows[8].drafter.block; roles = dict(stream=d.st, hub=D.HUBS, prep=DR.PREP, sdpa=d.sd, rope=[DR.ROPE], owner=d.owners, walk=[DR.WALK]); every = [x for r in roles.values() for x in r]
+    clean = lambda: fill(g, ids[:300], c)  # noqa: E731
+    right = lambda R=8: next((i for i, (x, y) in enumerate(zip(begin(g, R, text[s], s, b, False), text[s + 1 :])) if x != y), R - 1)  # noqa: E731
+    def after(name, *steps):
+        clean(); [f() for f in steps]; r = [right(), right(16), right()]; clean(); r.append(right()); print(f"OUT   after {name}: 8 rows {r[0]} right, 16 rows {r[1]}, 8 rows again {r[2]}, after a prefill {r[3]}", flush=True); return r[0]
+    def idle(R):
+        lane = g.spec_by_rows[R]; lane.load([0] * R, [-1] * R); return lane
+    dec = lambda R: lambda: idle(R).dec.run()  # noqa: E731
+    after("a prefill"); after("decode 16", dec(16)); after("decode 8", dec(8))
+    after("sampler 16", lambda: g.spec_by_rows[16].sampler.run(g.spec_by_rows[16].program)); after("decode 16, zeros", dec(16), lambda: scrub(g, every, seed=0)); after("zeros", lambda: scrub(g, every, seed=0))
+    after("noise", lambda: scrub(g, every))
+    for r, cores in roles.items():
+        if after(f"noise in {r}", lambda: scrub(g, cores)) == 7: continue
+        lo, hi = 0, d.room // 64 * 64
+        while hi - lo > 64:  # the noise that matters
+            mid = (lo + hi) // 128 * 64; clean(); scrub(g, cores, lo, mid)
+            if right() < 7: hi = mid
+            else:
+                clean(); scrub(g, cores, mid, hi)
+                if right() == 7: print("OUT     no single place"); break
+                lo = mid
+        print(f"OUT     {r}: bytes {lo} .. {hi} of the arena, units {lo / 512} .. {hi / 512}", flush=True)
+    for r, cores in roles.items(): after(f"decode 16, zeros in {r}", dec(16), lambda: scrub(g, cores, seed=0))
 
 
 if __name__ == "__main__":
@@ -105,7 +122,7 @@ if __name__ == "__main__":
                 if MORE:  # the last cycle's A + B once more, now after a program of the drafter
                     lane = g.spec_by_rows[R]; rec = record(lane); lo = len(text) - 1 - hist[-1]; again(lane, rec, lane.drafter.run); twice = cache(g, a, lo, len(text) - 1)
                 fill(g, text, b)
-                if MORE and R == 16: probe(g, text, a, b)
+                if MORE and R == 16: probe(g, ids, text, b, sets[0])
                 want = cache(g, b, N, len(text) - 1)
                 print(f"OUT {R} rows, {'traced' if traced else 'untraced'}: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
                 off = compare(f"{R} rows, context the cycles stored", got, want); ok &= off < 0.1
