@@ -1,7 +1,7 @@
 """The whole one-user decode step against the fp32 goldens: the text's tokens are forced one after the other (this also fills
 all state), logits compared at the scored positions, then a free run for the time per step.
 
-  python tests/test_model.py reason,code [first tokens]   KL, top-1 on the model-written tokens; ms per step
+  python tests/test_model.py reason,code [first tokens]   KL, top-1 on the model-written tokens; ms per step; breakdown: us per item
   python tests/test_model.py long32k contexts          then the time per step at every context of the run spec
   python tests/test_model.py reason 8 layers 0-3 disk  only these layers between embedding and LM head: does a step end, no comparison; careful: one step at a time"""
 import sys, time
@@ -11,7 +11,8 @@ from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
-from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
@@ -52,6 +53,27 @@ def contexts(u, n):
     u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks))
 
 
+def breakdown(u, last3, pos):
+    """us per item of one step on chip 0, from the root core's stamps; a core keeps the last four items, so prefixes are run"""
+    d, items = u.d, u.d.items
+    end = np.zeros(len(items))
+    for k in list(range(4, len(items), 3)) + [len(items)]:
+        u.d.arena.now = None  # the image again: all counts from zero
+        u.force(last3, pos)
+        d.run(k)
+        mem = d.read()[0, d.ix[d.r.root]]
+        at = lambda i, j: int(mem[(M.STAMPS + (i % 4) * 64) // 4 + j])
+        done = [at(i, 0 if items[i][0] == HEAD else 7) for i in range(k - 4, k)]
+        for i in range(1, 4):
+            end[k - 4 + i] = (done[i] - done[i - 1] & 0xFFFFFFFF) / 1350
+    names = ("SWA", "DSA", "MOE", "DENSE", "START", "ENG", "HEAD")
+    for kind in range(7):
+        v = [(l, e) for (k, l), e in zip(items, end) if k == kind and e]
+        if v:
+            t = [e for _, e in v]
+            print(f"RES   {names[kind]:6s} {len(t):2d} items, sum {sum(t):7.1f} us, mean {np.mean(t):6.1f}, {min(t):.1f} to {max(t):.1f}; by layer " + " ".join(f"{l}:{e:.0f}" for l, e in v), flush=True)
+
+
 def main(texts, limit):
     ck, bad = Checkpoint(), False
     t0 = time.time()
@@ -60,7 +82,7 @@ def main(texts, limit):
     with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         part = sys.argv[sys.argv.index("layers") + 1].split("-") if "layers" in sys.argv else (0, 41)
-        u = OneUser(m, Weights(m, ck), tab, range(int(part[0]), int(part[1]) + 1), bail=300_000_000, pool_blocks=256)
+        u = OneUser(m, Weights(m, ck), tab, range(int(part[0]), int(part[1]) + 1), bail=300_000_000, pool_blocks=256, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks))
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
         for text in texts:
@@ -108,6 +130,8 @@ def main(texts, limit):
                 score(g, pos, rows, got)
             if stuck:
                 break
+            if "breakdown" in sys.argv:
+                breakdown(u, hist[-3:], n - 1)
             if "contexts" in sys.argv:
                 contexts(u, n)
         u.close()
