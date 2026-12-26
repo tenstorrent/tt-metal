@@ -41,7 +41,7 @@ def main(cases, sizes):
         used = lambda: ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank * 8
         u.capture()
         t0, was = time.time(), used()
-        p.capture(lambda line: print("capture:", line, flush=True) if "loud" in sys.argv else None)
+        p.capture((lambda line: print("capture:", line, flush=True)) if "loud" in sys.argv else None)
         dram = ttnn.get_memory_view(m, ttnn.BufferType.DRAM)
         print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip; DRAM free {dram.total_bytes_free_per_bank * 8 / 1e6:.0f} MB per chip", flush=True)
         for text, n, more in cases:
