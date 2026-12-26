@@ -1,0 +1,38 @@
+# clamped_silu_glu on gate in [-91.5, -87.5], where sigmoid(gate) is subnormal but silu(gate) * up is a normal
+# float, with up 1 or 10. atol is about the smallest normal, so a result flushed to 0 fails.
+# Bfloat16 in, Float32 out, 32-bit Dest.
+
+dest_acc: true
+
+operands:
+  - name: "gate"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - [-91.5, -87.5]
+  - name: "up"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - 1.0
+        - 10.0
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: Float32
+    atol: 1.2e-38
+    rtol: 0.004
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "gate", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 0}}
+      - {type: "Fpu", in0: "up", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 1}}
+      - type: "BinarySfpu"
+        operation: [SfpuClampedSiluGlu]
+        approximation_mode: false
+        iterations: 32
+        block_size: [32, 32]
+        indexes: {src0: 0, src1: 1, dest: 2}
+    pack:
+      - {output: "sfpu_out", packer: "Packer", block_size: [32, 32], indexes: {dest: 2, out: 0}}

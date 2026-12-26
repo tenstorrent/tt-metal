@@ -139,6 +139,25 @@ def _run(device, gate_t, up_t, in_dtype, page_bytes, fp32_dest, dst_gate=0, dst_
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for Blackhole only")
+@pytest.mark.parametrize("up_value", [1.0, LIMIT], ids=["up_1", "up_limit"])
+@pytest.mark.parametrize("fp32_dest", [False, True], ids=["bf16_dst", "fp32_dst"])
+def test_clamped_silu_glu_below_sigmoid_underflow(device, fp32_dest, up_value):
+    """gate in [-91.5, -87.5]: sigmoid(gate) is below the smallest normal float, but silu(gate) is still a normal
+    float. The reference is silu(gate) * up in float64, rounded to bf16. The result must not flush to 0 there."""
+    page_bytes = IN_DTYPES["bf16"][1]
+    gate_values = torch.arange(-91.5, -87.4, 0.5).to(torch.bfloat16)  # the 9 bf16 values in the window
+    gate_t = gate_values.repeat(TILE_ELEMS // gate_values.numel() + 1)[:TILE_ELEMS]
+    up_t = torch.full((TILE_ELEMS,), up_value, dtype=torch.bfloat16)
+
+    actual = _run(device, gate_t, up_t, ttnn.bfloat16, page_bytes, fp32_dest)
+
+    g64 = gate_t.to(torch.float64)
+    reference = (g64 / (1.0 + torch.exp(-g64)) * up_value).to(torch.bfloat16)
+    assert (actual != 0).all(), "clamped_silu_glu flushed a normal result to 0 for gate in [-91.5, -87.5]"
+    assert_with_ulp(expected_result=reference, actual_result=actual, ulp_threshold=BF16_ULP)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for Blackhole only")
 @pytest.mark.parametrize("in_name", list(IN_DTYPES), ids=list(IN_DTYPES))
 @pytest.mark.parametrize("fp32_dest", [False, True], ids=["bf16_dst", "fp32_dst"])
 # (gate, up, out) dst placements; "production" mirrors the fused call BINARY_ACT_TILE(j, c + j, j).
