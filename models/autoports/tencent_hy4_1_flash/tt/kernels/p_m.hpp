@@ -2,9 +2,7 @@
 // is the same on all cores. Defines: M_STEPS, M_KB input tiles per step, M_NC chunks per step (at most), M_IN1 weight buffer bytes,
 // M_ROWS tile rows of tokens (at most), M_COLS output columns (at most), M_HOME, M_OUT offsets.
 //
-// THE RULE: while a multicast with path reservation (the API's default) is on its way, it must be the only one through every router of its
-// tree on that NoC, except packets linked to it. Otherwise it can lose a flit and hang the NoC: tt-isa-documentation,
-// BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE, and WormholeB0/NoC/README.md. Why every multicast here keeps it:
+// Why the multicasts keep the rule of p_mc.hpp (one at a time through a router):
 //  - Weights go along a grid row on NoC 0, inputs along a grid column on NoC 1; trees of two rows, or of two columns, share no router.
 //  - In a row or column the senders take turns in one fixed order: a linked train, data and then its count; the wait for ALL its
 //    acknowledgements; only then a token to the next sender, by a unicast atomic. The next one starts behind its token. So two trains never
@@ -23,13 +21,8 @@ enum : uint32_t { C_RDY1 = 0x00, C_ARR1 = 0x10, C_RDY0 = 0x20, C_ARR0 = 0x30, C_
 // TAB: reads of this core: count, then 4 words each: step, bank | offset / 64 << 3, bytes, buffer offset
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 #if !defined(COMPILE_FOR_TRISC)
-#include "api/dataflow/dataflow_api.h"
+#include "p_mc.hpp"
 inline void wait_ge(uint32_t a, uint32_t v) {
     while ((int32_t)(*W32(a) - v) < 0) invalidate_l1_cache();
-}
-// before the first packet of a train: while it is open its core must not start anything else on that NoC (that would block for good), so
-// what was asked for earlier must have left its command buffer
-inline void train() {
-    for (uint32_t c = 0; c < 4; ++c) while (!noc_cmd_buf_ready(noc_index, c));
 }
 #endif
