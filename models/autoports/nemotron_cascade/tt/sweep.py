@@ -55,6 +55,24 @@ def run(mesh, options):
     try:
         m.allocate_cache(8208, 128)
         arange = torch.arange(8192, dtype=torch.int32)
+        if not options.real:
+            # Eagerly seed the first cache page and compile the timing fixture.
+            m._table(arange.view(1, -1))
+            for start in range(0, 128, 32):
+                m.prompt.inputs(tokens[start : start + 32], start, 0)
+                m.prompt.forward(False)
+            seed(m)
+        m.prompt.warmup()
+        log = []
+        for layer in m.layers:
+            if layer["mode"] == "MOE":
+                buf = ttnn.to_device(host_tensor(mesh, torch.full((16, 16), -1, dtype=torch.int32)), mesh)
+                log.append(buf)
+                layer["routes"] = buf
+            elif layer["mode"] == "ATTENTION":
+                layer["full_cache"] = 1048576 in options.contexts
+        for batch in options.batch:
+            m.warmup(batch)
         if options.real:
             assert options.contexts == [32768] and options.batch == [1]
             m.prefill(tokens[:128], 0, 0, arange)
@@ -72,15 +90,6 @@ def run(mesh, options):
             for slot in range(max(options.batch)):
                 page = torch.tensor([slot], dtype=torch.int32)
                 m.prefill(tokens[slot * 128 : slot * 128 + 128], 0, slot, page)
-            seed(m)
-        log = []
-        for layer in m.layers:
-            if layer["mode"] == "MOE":
-                buf = ttnn.to_device(host_tensor(mesh, torch.full((16, 16), -1, dtype=torch.int32)), mesh)
-                log.append(buf)
-                layer["routes"] = buf
-            elif layer["mode"] == "ATTENTION":
-                layer["full_cache"] = 1048576 in options.contexts
         for batch in options.batch:
             slots = list(range(batch))
             trace = m._trace(batch, True)

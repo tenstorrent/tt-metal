@@ -27,15 +27,19 @@ def check():
 def main():
     os.chdir(ROOT)
     p = argparse.ArgumentParser()
+    p.add_argument("--rev", default="HEAD")
     p.add_argument("--timeout", type=int, default=900)
     p.add_argument("--idle", type=int, default=240)
     p.add_argument("command", nargs="+")
     args = p.parse_args()
+    # Bind the request at submission. A different agent may commit a new
+    # program while this request waits on the device lock.
+    rev = sp.check_output(["git", "rev-parse", "--verify", args.rev + "^{commit}"], text=True).strip()
+    sp.run(["git", "merge-base", "--is-ancestor", rev, "HEAD"], check=True)
     RUN.mkdir(exist_ok=True)
     with (RUN / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         check()
-        rev = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         folder = RUN / (time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + rev[:11])
         folder.mkdir()
         print(folder, flush=True)

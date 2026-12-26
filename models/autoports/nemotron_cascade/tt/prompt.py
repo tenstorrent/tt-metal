@@ -46,7 +46,9 @@ class Prompt:
             y = m.buffers[i % 2]
             tp = dict(collective=self.collective, site=i % 2)
             if mode == "MOE":
-                run(mesh, 32, x=x, output=y, route_union=True, **tp, **layer)
+                run(
+                    mesh, 32, x=x, output=y, route_union=True, **tp, **{k: v for k, v in layer.items() if k != "routes"}
+                )
             else:
                 width = layer["width"]
                 z = self.projections[width * 32]
