@@ -1,4 +1,4 @@
-Current item — compact normalization traffic | 2026-12-26T03:54:45Z | Next — compare batched expert and precision probes | B1 32768 DRAM 57.96%
+Current item — expert wave critical path | 2026-12-26T03:57:04Z | Next — select precision probe for served accuracy | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -220,3 +220,106 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 * 2964e051829 B1 device stochastic sampler 151–153 µs vs ~423 µs. One-candidate nucleus 80.26 µs, B16 1.396–1.518 ms vs 2.49–2.63 ms. The first pass now includes histogram generation and each bin goes to its reducing worker. Combined with reducing replicated receive space this frees 48 KiB per sampler core.
 
 * Normalization traffic estimate 0.15 h. The T1024 pipeline still spends 1.308 million cycles in routing and RMS, 40.86k per block, vs 5376 cycles minimum for an 84-tile gate column. The row inverse depends only on column zero. Test the two left faces (2048 B) and gather/scatter of the 32 FP32 values (128 B) vs 4096 B multicast. A 20% reduction here would save 4.46 ms per 1024 tokens across all layers. Require unchanged top-k and per-rank outputs.
+
+### Program measurements at eb063953bdc
+
+FP32 residual stream and T1024 enabled. Independent unmarked timed calls and marked probes with identical logits. T128 74.732 ms vs 84.250 ms (9.52 ms gain vs 7.5 ms predicted), T4096 1.352 s and 3029.7 tokens/s at 3.10% FPU, T32768 11.576 s and 2830.6 tokens/s at 3.55% FPU. The T128 tile floor is 1.304 ms, 1.75%. B1/B16 decode including physical KV at 4096 took 5.663/34.077 ms (58.24/45.89%) and at 32768 5.992/36.903 ms (57.92/48.04%). Stage markers below show individual final chunks for longer prompts. The marked sum excludes host copies and synchronization. It is independent of the end-to-end values. The 54.23 ms routed program total at T128 and 27.65 ms at B16 32768 are the largest gaps.
+
+#### Prefill 128 starting at 0
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 3256.50 | 269.78 | 2986.72 |
+| MAMBA.mixer | 3091.31 | 13.96 | 3077.35 |
+| MAMBA.output | 3747.32 | 106.58 | 3640.74 |
+| ATTENTION.input | 541.10 | 34.75 | 506.34 |
+| ATTENTION.mixer | 451.69 | 1.65 | 450.04 |
+| ATTENTION.output | 927.52 | 27.80 | 899.72 |
+| MOE.expert | 54225.88 | 812.66 | 53413.22 |
+| MOE.reduce | 2302.73 | 0.00 | 2302.73 |
+| vocabulary | 403.88 | 37.07 | 366.81 |
+| Total | 68947.94 | 1304.26 | 67643.68 |
+
+Mean marker interval 0.909 µs.
+
+#### Prefill 1024 starting at 3072
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 23587.07 | 2158.22 | 21428.85 |
+| MAMBA.mixer | 21265.86 | 111.65 | 21154.20 |
+| MAMBA.output | 27837.89 | 852.63 | 26985.26 |
+| ATTENTION.input | 4005.61 | 278.03 | 3727.58 |
+| ATTENTION.mixer | 13815.66 | 595.78 | 13219.88 |
+| ATTENTION.output | 7177.76 | 222.43 | 6955.34 |
+| MOE.expert | 219217.53 | 6501.30 | 212716.23 |
+| MOE.reduce | 17537.16 | 0.00 | 17537.16 |
+| vocabulary | 406.15 | 37.07 | 369.08 |
+| Total | 334850.68 | 10757.12 | 324093.56 |
+
+Mean marker interval 0.909 µs.
+
+#### Decode B1 after 4096
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 1765.18 | 898.82 | 866.36 |
+| ATTENTION.decode | 674.32 | 169.79 | 504.53 |
+| MOE.decode | 2784.23 | 1885.90 | 898.33 |
+| vocabulary | 365.68 | 344.07 | 21.61 |
+| Total | 5589.41 | 3298.58 | 2290.83 |
+
+Mean marker interval 0.901 µs.
+
+#### Decode B16 after 4096
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 3594.64 | 1258.46 | 2336.17 |
+| ATTENTION.decode | 1545.60 | 538.43 | 1007.17 |
+| MOE.decode | 28408.75 | 13498.06 | 14910.70 |
+| vocabulary | 370.79 | 344.07 | 26.71 |
+| Total | 33919.78 | 15639.03 | 18280.76 |
+
+Mean marker interval 0.900 µs.
+
+#### Prefill 1024 starting at 31744
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 23561.69 | 2158.22 | 21403.47 |
+| MAMBA.mixer | 21243.40 | 111.65 | 21131.74 |
+| MAMBA.output | 28006.16 | 852.63 | 27153.53 |
+| ATTENTION.input | 4010.56 | 278.03 | 3732.53 |
+| ATTENTION.mixer | 58223.22 | 5340.85 | 52882.36 |
+| ATTENTION.output | 7128.28 | 222.43 | 6905.86 |
+| MOE.expert | 218851.71 | 6501.30 | 212350.41 |
+| MOE.reduce | 17594.59 | 0.00 | 17594.59 |
+| vocabulary | 405.13 | 37.07 | 368.05 |
+| Total | 379024.74 | 15502.19 | 363522.55 |
+
+Mean marker interval 0.916 µs.
+
+#### Decode B1 after 32768
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 1761.20 | 898.82 | 862.39 |
+| ATTENTION.decode | 1008.93 | 341.82 | 667.11 |
+| MOE.decode | 2780.30 | 1885.90 | 894.40 |
+| vocabulary | 365.36 | 344.07 | 21.29 |
+| Total | 5915.80 | 3470.61 | 2445.19 |
+
+Mean marker interval 0.904 µs.
+
+#### Decode B16 after 32768
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 3610.02 | 1258.46 | 2351.55 |
+| ATTENTION.decode | 5095.13 | 3290.94 | 1804.19 |
+| MOE.decode | 27652.29 | 12832.78 | 14819.52 |
+| vocabulary | 372.71 | 344.07 | 28.63 |
+| Total | 36730.15 | 17726.26 | 19003.90 |
+
+Mean marker interval 0.901 µs.
