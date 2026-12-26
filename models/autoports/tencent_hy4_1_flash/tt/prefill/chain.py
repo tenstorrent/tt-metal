@@ -1,0 +1,137 @@
+"""Prefill of one chunk through the layers: the programs of frame.py in order, once per layer, as a trace.
+
+What differs from chunk to chunk is data in DRAM, never an argument: token ids, engram rows, the chunk page (start, end, slot) and
+the rotary tables. The attentions come from outside (`attention`), so that the chain also runs without them in tests."""
+import time
+
+import numpy as np, torch, ttnn
+
+from ..decode.program import Hc
+from ..weights import layout as L
+from . import frame as F
+from .device import dram
+
+
+class Chain:
+    """one chunk size. attention: {"swa": a, "dsa": a}, a.names: segments of the first matmul, a.control(plan): its control block,
+    a.home: where it leaves gate x values (offset in the block), a.programs(layer) -> [(name, program, tensors)]"""
+
+    def __init__(self, m, ck, W, T, l1, size, attention, layers=range(42), stop=None):
+        """l1: the shared block, `size` bytes per core. stop: the layer whose attention only leaves state behind"""
+        self.m, self.W, self.T, self.att, self.layers, self.stop = m, W, T, attention, list(layers), stop
+        self.w = lambda n: ck.raw(n).float().numpy()
+        t0 = time.time()
+        frame = lambda: F.Frame(m, T, size=size, l1=l1)
+        kind = lambda l: "dsa" if l in L.DSA else "swa"
+        first = {k: next(l for l in self.layers if kind(l) == k) for k in {kind(l) for l in self.layers}}
+        self.consts = F.constants(Hc(ck), m)
+        self.A, self.O, self.after_att, self.after_mlp, self.before, self.mlp, self.dense = {}, {}, {}, {}, {}, None, None
+        if any(self.layers):
+            l = next(l for l in self.layers if l)
+            self.mlp = F.Mlp(frame(), l, W.off[l])
+        if 0 in self.layers:
+            self.dense = F.Dense(frame(), W.off[0], 50)
+        for k, l in first.items():
+            a = attention[k]
+            f = frame()
+            A = self.A[k] = F.AttnIn(f, l, W.off[l], a.control, 2)
+            O = self.O[k] = F.Oproj(f, l, W.off[l], 5, home=a.home, tables=f.top - 2 * F.PAGE - 65536 - F.MIMG, t0=1)
+            f.region("attention's output", a.home, 4096, 3, 4)
+            for d in ([False] if self.dense and k == "dsa" else []) + [True] * bool(self.mlp):
+                h = (self.mlp if d else self.dense).m1.home
+                self.after_att[k, d] = F.Edge(f, O.out_at, O.end, h, 10 if d else 20)
+        self.eng = F.Engram(frame(), 1, W.off[1], 11) if 1 in self.layers else None
+        if self.eng is None and set(self.layers) & set(L.ENGRAM):
+            l = min(set(self.layers) & set(L.ENGRAM))
+            self.eng = F.Engram(frame(), l, W.off[l], 11)
+        for k in first:
+            h = self.A[k].home
+            for n, s in (("moe", self.mlp), ("dense", self.dense)):
+                if s:
+                    self.after_mlp[n, k] = F.Edge(frame(), s.out_at, s.end, h, 60)
+            if self.eng:
+                self.before["engram", k] = F.Edge(frame(), None, self.eng.end, h, 60)
+        for n, s in (("moe", self.mlp), ("dense", self.dense)):
+            if s:
+                self.after_mlp[n, None] = F.Edge(frame(), s.out_at, s.end, None, 60)
+        f = frame()
+        self.start_edge = F.Edge(f, None, F.IMG + 2 * F.MIMG + 65536, self.A[kind(self.layers[0])].home, 2)
+        self.start = F.Start(f, self.start_edge, W.embedding(), 1)
+        self.oimg = {k: f.image(o.m.image) for k, o in self.O.items()}
+        moe = [l for l in self.layers if l and l != stop]
+        self.bias = {l: dram(m, self.mlp.bias_image(l, self.w), F.PAGE) for l in moe}
+        self.down = {l: dram(m, F.shared_down(l) if l else F.dense_down(), F.PAGE) for l in self.layers if l != stop}
+        el = [l for l in L.ENGRAM if l in self.layers]
+        self.vec = {l: dram(m, np.zeros((4, -(-T * 384 * 2 // F.PAGE) + -(-T // 512), F.PAGE), np.uint8), F.PAGE) for l in el}
+        self.econ = dram(m, np.repeat(F.engram_constants(self.w, el)[None], 4, 0), F.PAGE) if el else None
+        self.page = dram(m, np.zeros((4, F.PAGE), np.uint8), F.PAGE)  # start, end, slot
+        self.progs, self.tid = self._list(kind, el), None
+        print(f"prefill chain T {T}: {len(self.progs)} programs for {len(self.layers)} layers described in {time.time() - t0:.1f} s", flush=True)
+
+    def _into(self, k):
+        """what the shuffle in front of an attention brings along"""
+        return [*self.A[k].images(), (*self.oimg[k], self.O[k].m.base)]
+
+    def _list(self, kind, el):
+        W, ls = self.W, self.layers
+        out = [(0, *p) for p in self.start.programs()] if ls[0] == 0 else []
+        out += [(ls[0], *p) for p in self.start_edge.programs(self.consts, F.START, self._into(kind(ls[0])))] if ls[0] == 0 else []
+        for l, nxt in zip(ls, [*ls[1:], None]):
+            k, o = kind(l), []
+            o += self.A[k].programs(W.buf[l]) + self.att[k].programs(l)
+            if l != self.stop:
+                o += self.O[k].programs(W.buf[l])
+                s = self.mlp if l else self.dense
+                o += self.after_att[k, bool(l)].programs(self.consts, 2 * l, s.images(self.bias[l]) if l else s.images())
+                o += s.programs(W.buf[l], self.down[l], W.off[l]["expert_base"]) if l else s.programs(W.buf[0], self.down[0])
+                n = "moe" if l else "dense"
+                if nxt is None:
+                    o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1)
+                elif nxt in el:
+                    e = self.before["engram", kind(nxt)]
+                    o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1)
+                    o += self.eng.programs(W.buf[nxt], self.vec[nxt], self.econ, el.index(nxt), e.d["B_PART"])
+                    o += e.programs(self.consts, F.START + 1 + L.ENGRAM.index(nxt), self._into(kind(nxt)))
+                else:
+                    o += self.after_mlp[n, kind(nxt)].programs(self.consts, 2 * l + 1, self._into(kind(nxt)))
+            out += [(l, *p) for p in o]
+        return out
+
+    # ---- a chunk
+    def put(self, t, a):
+        """a: [4, bytes] -> the DRAM tensor t"""
+        x = np.ascontiguousarray(a).reshape(-1).view(np.int32).reshape(4, 1, -1, F.PAGE // 4)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(x), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0)), t)
+
+    def inputs(self, tokens, start, end, slot, tables):
+        """tokens: ids of positions start - 2 .. end - 1; tables: the engram tables on the host"""
+        n = end - start
+        assert start % 256 == 0 and 0 < n <= self.T and len(tokens) == n + 2
+        ids = np.full(self.T, 120002, np.int32)
+        ids[:n] = tokens[2:]
+        self.start.tokens(ids)
+        page = np.zeros((4, F.PAGE // 4), np.uint32)
+        page[:, :3] = start, end, slot
+        self.put(self.page, page)
+        if self.vec:
+            rows = tables.tiles(np.r_[tokens[:2], ids].astype(np.int32))
+            for l, t in self.vec.items():
+                self.put(t, F.engram_input(self.start.f, rows[L.ENGRAM.index(l)], ids))
+        for a in self.att.values():
+            a.inputs(start)
+
+    def run(self, each=None):
+        """untraced; each(layer, name): called behind every program"""
+        for l, name, p, io in self.progs:
+            ttnn.generic_op(io, p)
+            if each:
+                ttnn.synchronize_device(self.m)
+                each(l, name)
+
+    def trace(self):
+        self.tid = ttnn.begin_trace_capture(self.m, cq_id=0)
+        self.run()
+        ttnn.end_trace_capture(self.m, self.tid, cq_id=0)
+
+    def go(self):
+        ttnn.execute_trace(self.m, self.tid, cq_id=0, blocking=False)

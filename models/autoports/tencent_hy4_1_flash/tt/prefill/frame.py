@@ -195,7 +195,7 @@ class Edge:
         for k, v in sizes.items():
             d[k], at = at, f.region(f"{k} {t}", at, v, t if k == "B_PART" else t + 1, t + 2 if k == "B_OUT" else t + 1)
         self.scratch = f.top - PAGE - 65536
-        self.d, self.out, self.tab2 = d, None, None
+        self.d, self.out, self.tab1, self.tab2 = d, None, None, None
         if out_at:
             f.region(f"scratch {t}", self.scratch, PAGE + 65536, t, t)
             self.out, self.tab1, a = f.shuffle(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), self.scratch)
