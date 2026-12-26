@@ -30,13 +30,19 @@ Run on the Quasar simulator:
 Run on real Wormhole / Blackhole (first-silicon validation of the DFB path):
     pytest tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_binary_ng_scalar.py
 """
+import os
+
 import pytest
+import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
+    _assert_nd_only,
     _run_scalar,
     _height_sharded_config,
+    _nd_sharded_config,
 )
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 
 @pytest.mark.parametrize("op_name", ["add", "subtract"])
@@ -102,6 +108,49 @@ def test_scalar_sharded_lhs(device, op_name):
     # handles a sharded operand correctly even though nothing is borrowed. add takes the FPU compute
     # kernel, multiply the SFPU kernel -- both exercised sharded.
     _run_scalar(device, op_name, _SCALAR_LHS_HEIGHT, ttnn.bfloat16, _SCALAR_LHS_SHAPE, 3.5)
+
+
+# An ND_SHARDED config is sharded but has no 2D shard spec. Quasar's native gate refuses it. The Metal 2.0 gate, which
+# runs off Quasar and with TTNN_QSR_NATIVE=0, admits any sharding beside a scalar, and its kernels read and write the ND
+# shards through a TensorAccessor.
+_SCALAR_ND = _nd_sharded_config()
+
+
+def _run_scalar_nd(device, expect_error, a_mem, out_mem=None, output_tensor_mem=None):
+    """a + 4 on integers up to 254, which bf16 holds exactly, with an ND-only `a` or output tensor."""
+
+    def to_device(values, mem_config):
+        tensor = ttnn.from_torch(
+            values, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem_config
+        )
+        if mem_config is _SCALAR_ND:
+            _assert_nd_only(tensor)
+        return tensor
+
+    # Each tile holds its own values, so a misplaced shard shows.
+    a = (torch.arange(128 * 128).reshape(1, 1, 128, 128) % 251).float()
+    a_tt = to_device(a, a_mem)
+    kwargs = {}
+    if out_mem is not None:
+        kwargs["memory_config"] = out_mem
+    if output_tensor_mem is not None:
+        kwargs["output_tensor"] = to_device(torch.zeros(a.shape), output_tensor_mem)
+    if is_quasar() and os.environ.get("TTNN_QSR_NATIVE") != "0":
+        with expect_error(RuntimeError, "is not supported for"):
+            ttnn.experimental.quasar.add(a_tt, 4.0, **kwargs)
+        return
+    out = ttnn.experimental.quasar.add(a_tt, 4.0, **kwargs)
+    assert torch.equal(ttnn.to_torch(out).float(), a + 4.0)
+
+
+@pytest.mark.parametrize("a_mem", [ttnn.DRAM_MEMORY_CONFIG, _SCALAR_ND], ids=["dram_a", "nd_a"])
+def test_scalar_nd_sharded_output_tensor(device, expect_error, a_mem):
+    _run_scalar_nd(device, expect_error, a_mem, output_tensor_mem=_SCALAR_ND)
+
+
+def test_scalar_nd_sharded_input_with_specless_memory_config(device, expect_error):
+    # The output's config names a layout but no shard spec, and an ND-sharded `a` has no 2D spec to inherit.
+    _run_scalar_nd(device, expect_error, _SCALAR_ND, out_mem=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG)
 
 
 @pytest.mark.parametrize("op_name", ["add", "multiply"])

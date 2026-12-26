@@ -28,6 +28,7 @@ add/sub/mul/div — fp32 add/sub now route the ported SFPU primitives, see _run)
 """
 
 import itertools
+import time
 
 import pytest
 import torch
@@ -37,6 +38,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _DIVIDE_NOT_NAN,
     _OPS,
     _SPECIAL,
+    _assert_nd_only,
     _fpu_add_bf16,
     _matches_none,
     _run,
@@ -44,9 +46,11 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _run_mixed,
     _height_sharded_config,
     _block_sharded_config,
+    _nd_sharded_config,
     _width_sharded_config,
 )
-from tt_py_test_utils_common.utility_functions import is_quasar
+from tests.ttnn.unit_tests.operations.eltwise.test_binary_sub_device_grid import _sub_device_delay_program
+from tt_py_test_utils_common.utility_functions import is_quasar, skip_for_slow_dispatch
 
 # Every test in this module takes the function-scoped `device` fixture without
 # parametrizing device_params, so the device is opened once per module rather than
@@ -473,6 +477,112 @@ def test_no_bcast_op_outside_the_slices_is_refused(device, expect_error):
     b = ttnn.from_torch(torch.randn(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "is not supported for"):
         ttnn.experimental.quasar.rsub(a, b)
+
+
+# An ND_SHARDED config is sharded but has no 2D shard spec. Neither gate admits one beside a tensor b, so each
+# operand, and the output, must reach the gate and raise its error.
+_ND_REFUSED_SHAPE = (1, 1, 4 * 32, 4 * 32)
+_ND = _nd_sharded_config()
+_ND_REFUSED_HEIGHT = _height_sharded_config([32, 4 * 32], ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (3, 0))}))
+
+
+@pytest.mark.parametrize(
+    "a_mem, b_mem, out_mem, output_tensor_mem",
+    [
+        pytest.param(_ND, _I, None, None, id="nd_a"),
+        pytest.param(_ND, _ND, None, None, id="nd_a-nd_b"),
+        pytest.param(_ND, _ND_REFUSED_HEIGHT, None, None, id="nd_a-height_b"),
+        pytest.param(_I, _ND, None, None, id="dram_a-nd_b"),
+        pytest.param(_ND_REFUSED_HEIGHT, _ND, None, None, id="height_a-nd_b"),
+        pytest.param(_I, _I, None, _ND, id="nd_output_tensor"),
+        pytest.param(_I, _I, _ND, None, id="nd_memory_config"),
+        pytest.param(_ND_REFUSED_HEIGHT, _I, _ND, None, id="height_a-nd_memory_config"),
+    ],
+)
+def test_no_bcast_nd_sharded_is_refused(device, expect_error, a_mem, b_mem, out_mem, output_tensor_mem):
+    def to_device(mem_config):
+        tensor = ttnn.from_torch(
+            torch.ones(_ND_REFUSED_SHAPE),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+        if mem_config is _ND:
+            _assert_nd_only(tensor)
+        return tensor
+
+    a, b = to_device(a_mem), to_device(b_mem)
+    kwargs = {}
+    if out_mem is not None:
+        kwargs["memory_config"] = out_mem
+    if output_tensor_mem is not None:
+        kwargs["output_tensor"] = to_device(output_tensor_mem)
+    with expect_error(RuntimeError, "is not supported for"):
+        ttnn.experimental.quasar.add(a, b, **kwargs)
+
+
+@skip_for_slow_dispatch()
+@pytest.mark.parametrize("a_layout", ["height", "nd"])
+def test_inferred_sharded_output_runs_on_its_sub_device(device, a_layout):
+    """With a sharded `a` on the second sub-device and no memory_config, the output lives there, so the op must run
+    there: a read that waits only for that sub-device must see its output."""
+    sd0_cores = ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (3, 3))})
+    sd1_cores = ttnn.CoreRangeSet({ttnn.CoreRange((4, 0), (5, 3))})
+    manager = device.create_sub_device_manager([ttnn.SubDevice([sd0_cores]), ttnn.SubDevice([sd1_cores])], 3200)
+    device.load_sub_device_manager(manager)
+    try:
+        shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange((4, 0), (4, 3))})
+        if a_layout == "height":
+            # b is a DRAM-interleaved tensor, so the native L1 sharding path declines the op.
+            a_config = _height_sharded_config([32, 4 * 32], shard_grid)
+        else:
+            # Neither gate admits an ND operand beside a tensor b, so b is a scalar.
+            if is_quasar():
+                pytest.skip("Quasar's native gate refuses ND shards")
+            a_config = ttnn.MemoryConfig(
+                buffer_type=ttnn.BufferType.L1,
+                nd_shard_spec=ttnn.NdShardSpec(
+                    shard_shape=[1, 1, 32, 32], grid=shard_grid, orientation=ttnn.ShardOrientation.ROW_MAJOR
+                ),
+            )
+        shape = (1, 1, 4 * 32, 4 * 32)
+        cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        a_values = (torch.arange(128 * 128).reshape(shape) % 251).float()
+        a = ttnn.from_torch(a_values, memory_config=a_config, **cfg)
+        if a_layout == "nd":
+            _assert_nd_only(a)
+        b = ttnn.from_torch(torch.full(shape, 4.0), memory_config=_I, **cfg) if a_layout == "height" else 4.0
+
+        # Compile and cache the op first, so the timed call below only dispatches.
+        warm = ttnn.experimental.quasar.add(a, b)
+        output_config = warm.memory_config()
+        ttnn.deallocate(warm)
+        # Leave a known value where the output will be allocated, so an unwritten output is detectable.
+        placeholder = ttnn.from_torch(torch.full(shape, -7.0), memory_config=output_config, **cfg)
+        ttnn.deallocate(placeholder)
+
+        dummy = ttnn.from_torch(torch.zeros(32, 32), **cfg)
+        # Compile the delay kernel first, so the calibration below times only its run.
+        ttnn.generic_op([dummy, dummy], _sub_device_delay_program(sd0_cores, 1))
+        ttnn.synchronize_device(device)
+        # Calibrate the delay kernel to roughly one second on this device.
+        start = time.monotonic()
+        ttnn.generic_op([dummy, dummy], _sub_device_delay_program(sd0_cores, 5_000_000))
+        ttnn.synchronize_device(device)
+        iterations = int(5_000_000 / max(time.monotonic() - start, 1e-3))
+
+        ttnn.generic_op([dummy, dummy], _sub_device_delay_program(sd0_cores, iterations))
+        device.set_sub_device_stall_group([ttnn.SubDeviceId(1)])
+        try:
+            early = ttnn.to_torch(ttnn.experimental.quasar.add(a, b)).float()
+        finally:
+            device.reset_sub_device_stall_group()
+            ttnn.synchronize_device(device)
+        assert torch.equal(early, a_values + 4.0), f"{int((early == -7).sum())} elements were read before written"
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(manager)
 
 
 @pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt32 data format")

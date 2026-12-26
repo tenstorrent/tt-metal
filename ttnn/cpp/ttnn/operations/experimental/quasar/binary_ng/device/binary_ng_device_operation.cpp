@@ -118,38 +118,38 @@ CoreRangeSet get_worker_grid(
         return sub_core_grids.value();
     }
 
-    auto get_tensor_grid = [](const Tensor& tensor) -> CoreRangeSet {
-        const auto& grid = tensor.shard_spec()->grid;
-        auto* device = tensor.device();
+    auto* device = input_tensor_a.device();
+    // An ND_SHARDED config is_sharded() with an empty shard_spec(); its grid is in nd_shard_spec().
+    auto get_sub_device_workers = [device](const MemoryConfig& config) -> std::optional<CoreRangeSet> {
+        std::optional<CoreRangeSet> grid;
+        if (config.shard_spec().has_value()) {
+            grid = config.shard_spec()->grid;
+        } else if (config.nd_shard_spec().has_value()) {
+            grid = config.nd_shard_spec()->grid;
+        } else {
+            return std::nullopt;
+        }
         for (const auto& sub_device_id : device->get_sub_device_ids()) {
             const auto& sub_device_workers = device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id);
-            if (sub_device_workers.intersects(grid)) {
+            if (sub_device_workers.intersects(*grid)) {
                 return sub_device_workers;
             }
         }
-        __builtin_unreachable();
+        return std::nullopt;
     };
 
     if (output_tensor.has_value() && output_tensor->is_sharded()) {
-        log_debug(tt::LogOp, "Using output tensor grid for worker grid {}", output_tensor->shard_spec()->grid.str());
-        return get_tensor_grid(*output_tensor);
+        if (auto workers = get_sub_device_workers(output_tensor->memory_config())) {
+            log_debug(tt::LogOp, "Using output tensor grid for worker grid {}", workers->str());
+            return *workers;
+        }
     }
 
     if (memory_config.has_value()) {
         if (memory_config->is_sharded()) {
-            // Use the shard spec from memory config if provided
-            const auto& shard_spec_opt = memory_config->shard_spec();
-            if (shard_spec_opt.has_value()) {
-                log_debug(
-                    tt::LogOp, "Using memory config shard spec grid for worker grid {}", shard_spec_opt->grid.str());
-                auto* device = input_tensor_a.device();
-                for (const auto& sub_device_id : device->get_sub_device_ids()) {
-                    const auto& sub_device_workers =
-                        device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id);
-                    if (sub_device_workers.intersects(shard_spec_opt->grid)) {
-                        return sub_device_workers;
-                    }
-                }
+            if (auto workers = get_sub_device_workers(*memory_config)) {
+                log_debug(tt::LogOp, "Using memory config shard grid for worker grid {}", workers->str());
+                return *workers;
             }
         } else {
             log_debug(tt::LogOp, "Memory config not sharded");
@@ -161,7 +161,6 @@ CoreRangeSet get_worker_grid(
         // If output tensor or memory config is provided but not sharded, use all worker cores
         log_debug(
             tt::LogOp, "Using all worker cores of the device for worker grid, output or memory config not sharded");
-        auto* device = input_tensor_a.device();
         return device->worker_cores(HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
     }
 
@@ -169,24 +168,28 @@ CoreRangeSet get_worker_grid(
             input_tensor_a.tensor_spec(),
             input_tensor_b ? std::optional<tt::tt_metal::TensorSpec>{input_tensor_b->tensor_spec()} : std::nullopt,
             memory_config_actual)) {
-        if (input_tensor_a.is_sharded()) {
-            log_debug(
-                tt::LogOp,
-                "Native L1 sharding using input tensor A grid for worker grid {}",
-                input_tensor_a.shard_spec()->grid.str());
-            return get_tensor_grid(input_tensor_a);
+        for (const Tensor* input : {&input_tensor_a, input_tensor_b}) {
+            if (input && input->is_sharded()) {
+                if (auto workers = get_sub_device_workers(input->memory_config())) {
+                    log_debug(
+                        tt::LogOp, "Native L1 sharding using input tensor grid for worker grid {}", workers->str());
+                    return *workers;
+                }
+            }
         }
-        if (input_tensor_b && input_tensor_b->is_sharded()) {
-            log_debug(
-                tt::LogOp,
-                "Native L1 sharding using input tensor B grid for worker grid {}",
-                input_tensor_b->shard_spec()->grid.str());
-            return get_tensor_grid(*input_tensor_b);
+    }
+
+    // An output config inferred from a sharded input (ND, or 2D with inputs the native path declines) is written
+    // through the TensorAccessor path, so it runs on the sub-device holding the output shards, as an explicit
+    // sharded memory_config does.
+    if (memory_config_actual.is_sharded()) {
+        if (auto workers = get_sub_device_workers(memory_config_actual)) {
+            log_debug(tt::LogOp, "Using shard grid of the output memory config for worker grid {}", workers->str());
+            return *workers;
         }
     }
     // use all worker cores of the device
     log_debug(tt::LogOp, "Using all worker cores of the device for worker grid");
-    auto* device = input_tensor_a.device();
     return device->worker_cores(HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
 }
 
@@ -433,17 +436,18 @@ BinaryNgDeviceOperation::spec_return_value_t BinaryNgDeviceOperation::compute_ou
         const auto& buffer_type = attributes.memory_config.buffer_type();
         auto shard_spec_opt = attributes.memory_config.shard_spec();
 
-        // If no shard spec is provided, inherit from input tensor
+        // If no shard spec is provided, inherit from input tensor. An ND-sharded input has no 2D shard spec to
+        // inherit, so it counts as an interleaved one here.
         if (!shard_spec_opt.has_value()) {
             const auto& padded_out_shape =
                 input_tensor_a.tensor_spec().tensor_layout().compute_padded_shape(output_shape);
-            if (input_tensor_a.is_sharded()) {
+            if (input_tensor_a.memory_config().shard_spec().has_value()) {
                 // Adjust shard spec from input A to match output shape
                 const auto& padded_a_shape = input_tensor_a.padded_shape();
 
                 shard_spec_opt = ttnn::operations::experimental::quasar::binary_ng::adjust_to_shape(
                     *input_tensor_a.memory_config().shard_spec(), padded_a_shape, padded_out_shape);
-            } else if (tensor_b.has_value() && tensor_b->is_sharded()) {
+            } else if (tensor_b.has_value() && tensor_b->memory_config().shard_spec().has_value()) {
                 // Adjust shard spec from input B to match output shape
                 const auto& padded_b_shape = tensor_b->padded_shape();
                 shard_spec_opt = ttnn::operations::experimental::quasar::binary_ng::adjust_to_shape(
@@ -1088,7 +1092,9 @@ ttnn::operations::experimental::quasar::binary_ng::BinaryNgDeviceOperation::tens
                         tt::LogOp,
                         "BinaryNgDeviceOperation: Using memory config from input tensor B since it is sharded");
                 }
-            } else if (input_tensor_b.shard_spec()->num_cores() > input_tensor_a.shard_spec()->num_cores()) {
+            } else if (
+                input_tensor_a.shard_spec().has_value() && input_tensor_b.shard_spec().has_value() &&
+                input_tensor_b.shard_spec()->num_cores() > input_tensor_a.shard_spec()->num_cores()) {
                 mem_config_actual = operations::experimental::quasar::binary_ng::compute_mem_config_actual(
                     input_tensor_b, input_tensor_a.logical_shape());
                 log_debug(
@@ -1099,8 +1105,10 @@ ttnn::operations::experimental::quasar::binary_ng::BinaryNgDeviceOperation::tens
         }
     } else if (memory_config.has_value()) {
         mem_config_actual = *memory_config;
-        // If the provided memory config is sharded but doesn't have a shard spec, inherit from input
-        if (mem_config_actual.is_sharded() && !mem_config_actual.shard_spec().has_value()) {
+        // If the provided memory config is sharded but doesn't have a shard spec, inherit from input.
+        // An ND_SHARDED config has no 2D shard spec either, but already carries its own geometry.
+        if (mem_config_actual.is_sharded() && !mem_config_actual.shard_spec().has_value() &&
+            !mem_config_actual.nd_shard_spec().has_value()) {
             if (input_tensor_a.is_sharded()) {
                 mem_config_actual = operations::experimental::quasar::binary_ng::compute_mem_config_actual(
                     input_tensor_a, input_tensor_b.logical_shape());
