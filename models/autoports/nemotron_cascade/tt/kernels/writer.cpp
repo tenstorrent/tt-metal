@@ -20,6 +20,14 @@ inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
     noc_async_read(peer_addr(worker, source), target, 2048);
 #elif BATCH_SIZE == 16
     noc_async_read(peer_addr(worker, source), target, 1024);
+#elif PAIR_READ == 1 || PAIR_READ == 3
+    const auto peer = peer_addr(worker, source);
+    noc_async_read_one_packet(peer, target, 32);
+    noc_async_read_one_packet(peer + 512, target + 512, 32);
+#elif PAIR_READ == 2 || PAIR_READ == 4
+    noc_async_read_one_packet_set_state(peer_addr(worker, source), 32);
+    noc_async_read_one_packet_with_state(source, target);
+    noc_async_read_one_packet_with_state(source + 512, target + 512);
 #else
     noc_async_read(peer_addr(worker, source), target, 32 * BATCH_SIZE);
     noc_async_read(peer_addr(worker, source + 512), target + 512, 32 * BATCH_SIZE);
@@ -42,10 +50,26 @@ inline void collect(uint32_t core) {
     relay_tiles<false>(core, active, base, dest);
 #endif
 #else
+#if PAIR_READ >= 3
+    // Rotate by a group of four. One wrap decision per group, constant offsets within it.
+    constexpr uint32_t stop = active / 4 * 4;
+    uint32_t first = (core % (stop / 4)) * 4;
+    for (uint32_t i = 0; i < stop; i += 4) {
+#pragma GCC unroll 4
+        for (uint32_t j = 0; j < 4; j++) {
+            pull(first + j, base, dest + (first + j) * 2048);
+        }
+        first = first + 4 == stop ? 0 : first + 4;
+    }
+    for (uint32_t i = stop; i < active; ++i) {
+        pull(i, base, dest + i * 2048);
+    }
+#else
     for (uint32_t i = 0; i < active; ++i) {
         uint32_t peer = (i + core) % active;
         pull(peer, base, dest + peer * 2048);
     }
+#endif
     noc_async_read_barrier();
 #endif
 #ifdef EARLY_COLLECT
@@ -66,6 +90,21 @@ inline void collect(uint32_t core) {
 inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool separate = false) {
     barrier(core);
     if (core < 84) {
+#if PAIR_READ >= 3 && defined(EARLY_SHARED)
+        // The shared and routed columns
+        // have affine source and destination addresses within each set.
+        const auto dst = get_write_ptr(5);
+        uint32_t block = core % 12;
+        for (uint32_t i = 0; i < 12; i++) {
+            auto src = base + (block < 3 ? 2048 : 0);
+            auto first = (block < 9 ? block : block - 9) * 10;
+#pragma GCC unroll 2
+            for (uint32_t j = 0; j < 10; ++j) {
+                pull(first + j, src, dst + (block * 10 + j) * 2048);
+            }
+            block = block == 11 ? 0 : block + 1;
+        }
+#else
         for (uint32_t i = 0; i < 120; i++) {
             uint32_t col = (i + core) % 120;
 #ifdef EARLY_SHARED
@@ -77,6 +116,7 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
 #endif
             pull(peer, base + offset * 2048, get_write_ptr(5) + col * 2048);
         }
+#endif
         noc_async_read_barrier();
     }
     // In B1 the two up tiles and final down output occupy distinct

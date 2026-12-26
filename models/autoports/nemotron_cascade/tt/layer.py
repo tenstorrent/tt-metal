@@ -94,6 +94,7 @@ def run(
     dual_expert=None,
     split_gate=True,
     early_collect=None,
+    pair_read=0,
     decode_ring=None,
     ablation=None,
     full_cache=False,
@@ -303,6 +304,9 @@ def run(
         else:
             assert mode in ("MAMBA", "ATTENTION") and not split and not prompt_groups
         defines.append(("DECODE_RING", "1"))
+    if pair_read:
+        assert batch == 1 and pair_read in (1, 2, 3, 4) and not route_union and not decode_ring
+        defines.append(("PAIR_READ", str(pair_read)))
     if early_collect:
         defines.append(("EARLY_COLLECT", "1"))
     if union_gate:

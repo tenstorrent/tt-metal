@@ -15,16 +15,16 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh):
+def test(mesh, batch=16):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
     assert len(ids) == 23
     data = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"]
-    collective = Collective(mesh, 16, CollectivePool(mesh, prompt_pairs=True))
+    collective = Collective(mesh, batch, CollectivePool(mesh, prompt_pairs=True))
     layers = []
     for index in ids:
-        layer = load_layer(mesh, w, index, "E", 16)
+        layer = load_layer(mesh, w, index, "E", batch)
         layer["x"] = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
         layer["output"] = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
         layers.append(layer)
@@ -38,23 +38,26 @@ def test(mesh):
         (4, True, 3, False),
         (4, True, 3, True),
     ]
+    if batch == 1:
+        cases = list(range(5))
     traces = []
 
     def step(cfg, profile=False):
-        split, ring, gate, active = cfg
+        if batch == 16:
+            split, ring, gate, active = cfg
+            tuning = dict(split=split, decode_ring=ring, union_gate=gate, active_math=active)
+        else:
+            tuning = dict(pair_read=cfg)
         # One repeated first call closes the even pair of alternating
         # TP mailboxes. A second timing uses the same inputs on both sites.
         for j, layer in enumerate([*layers, layers[0]]):
             run(
                 mesh,
-                16,
-                route_union=True,
+                batch,
+                route_union=batch == 16,
                 collective=collective,
                 site=j % 2,
-                split=split,
-                decode_ring=ring,
-                union_gate=gate,
-                active_math=active,
+                **tuning,
                 timing=clock if profile and j == 23 else None,
                 **layer,
             )
@@ -62,7 +65,7 @@ def test(mesh):
     def read():
         actual = []
         for layer in layers:
-            ranks = [ttnn.to_torch(t).view(32, -1)[:16].clone() for t in ttnn.get_device_tensors(layer["output"])]
+            ranks = [ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(layer["output"])]
             assert all(torch.equal(ranks[0], v) for v in ranks)
             actual.append(ranks[0])
         return torch.stack(actual)
@@ -77,7 +80,7 @@ def test(mesh):
             ttnn.copy_host_to_device_tensor(host, layer["x"])
 
     try:
-        set_inputs(16)
+        set_inputs(batch)
         for cfg in cases:
             print("TP compile", cfg, flush=True)
             step(cfg, True)
@@ -99,7 +102,7 @@ def test(mesh):
             finally:
                 ttnn.end_trace_capture(mesh, trace, cq_id=0)
             traces.append(trace)
-        for valid in (16, 5, 0):
+        for valid in (16, 5, 0) if batch == 16 else (1, 0):
             set_inputs(valid)
             step(cases[0])
             ref = read()
@@ -111,13 +114,18 @@ def test(mesh):
                     samples.append((time.perf_counter() - start) * 1e3)
                 current = read()
                 torch.testing.assert_close(current, ref, rtol=0, atol=0)
-                print("TP B16", valid, cfg, "24 layers ms", round(statistics.median(samples), 4), flush=True)
+                print(f"TP B{batch}", valid, cfg, "24 layers ms", round(statistics.median(samples), 4), flush=True)
     finally:
         for trace in traces:
             ttnn.release_trace(mesh, trace)
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--batch", type=int, choices=(1, 16), default=16)
+    args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     dev = ttnn.open_mesh_device(
@@ -127,6 +135,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev)
+        test(dev, args.batch)
     finally:
         ttnn.close_mesh_device(dev)
