@@ -324,8 +324,10 @@ registered from its plug-in (see [Plug-ins](#plug-ins)):
    class using declarative `ttml.formats.WeightRule` and `TensorTransform` descriptors.
    That single spec drives the load, the HF and PEFT exports, and the dcp layout checks: it is what makes a trained
    model servable. `Llama.hf_spec` and `Qwen3.hf_spec` are examples.
-3. **Presets** for each kind of hardware and method it trains on, with the limits they were run at and the
-   `hf_config` that covers local copies of the model ([Presets](#presets)).
+3. **Trainable model and presets**: register the trainable model (`ttml.jobs.register_trainable_model`) with the
+   `hf_config` that covers local copies of the model, and register a preset (`ttml.jobs.register_preset`) for each kind
+   of hardware and method it trains on with the limits they were run at
+   ([Trainable models and presets](#trainable-models-and-presets)).
 4. **Components of its own**, if any: a model provider, datasets, a loss, an optimizer.
 
 `ttml.jobs.verify` verifies a package on a checkpoint of its model:

@@ -176,7 +176,7 @@ def test_the_presets_of_the_model_are_checked(hf_dir, registries):
 
 def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
     """A preset binds to a registered trainable model; its hf_config, what covers local copies of the model, is
-    checked against the checkpoint. Without a model name, the presets are the ones whose hf_config the checkpoint has."""
+    checked against the checkpoint. Without a model name, covering presets match the checkpoint's hf_config."""
     hidden = json.loads((hf_dir / "config.json").read_text())["hidden_size"]
 
     def preset(name, model_id, hidden_size):
@@ -741,6 +741,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
             "device": {"type": "p150", "mesh_shape": [1, 1]},
             "limits": {"general": {"max_sequence_length": 64}},
             "components": {
+                "model": {"reduce_dtype": "float32"},
                 "optimizer": {"type": "SGD", "master_dtype": "float32", "options": {"momentum": 0.9}},
                 "loss": {"type": "verify_test_loss", "options": {"scale": 2.0}},
             },
@@ -751,11 +752,38 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     assert full_checks["its presets apply to a job"].ok is True, full_checks["its presets apply to a job"]
     assert full_checks["back-to-back TrainingJob runs release the device cleanly"].ok is True
     assert "lora" not in seen_configs[0]["training_config"]["sft_config"]
-    assert seen_configs[0]["training_config"]["precision"] == {"master_dtype": "float32"}
+    assert seen_configs[0]["training_config"]["precision"] == {"reduce_dtype": "float32", "master_dtype": "float32"}
     assert seen_configs[0]["training_config"]["optimizer"] == {"type": "SGD", "momentum": 0.9, "lr": 1e-4}
     assert seen_configs[0]["training_config"]["sft_config"]["loss"] == {
         "type": "verify_test_loss",
         "options": {"scale": 2.0},
+    }
+
+    # LoRA preset bounds (max_rank + restricted target_modules) are respected by default and even when lora_targets=().
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/lora-bounded",
+                "model": str(hf_dir),
+                "method": "lora",
+            },
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {
+                "general": {"max_sequence_length": 64},
+                "model": {"lora": {"max_rank": 2, "target_modules": ["q_proj", "o_proj"]}},
+            },
+        }
+    )
+    seen_configs.clear()
+    bounded_checks = _by_name(
+        verify_model(hf_dir, preset="tiny/lora-bounded", lora_targets=(), max_sequence_length=32, check_reuse=True)
+    )
+    assert bounded_checks["its presets apply to a job"].ok is True, bounded_checks["its presets apply to a job"]
+    assert bounded_checks["back-to-back TrainingJob runs release the device cleanly"].ok is True
+    assert seen_configs[0]["training_config"]["sft_config"]["lora"] == {
+        "r": 2,
+        "alpha": 4,
+        "target_modules": ["q_proj", "o_proj"],
     }
 
     # Unregistered optimizer or loss pinned in a preset is caught during host-only preset verification.
@@ -812,6 +840,27 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     bad_lora = _by_name(verify_model(hf_dir, preset="tiny/bad-lora-targets", max_sequence_length=32))
     assert bad_lora["its presets apply to a job"].ok is False
     assert "nonexistent_proj" in bad_lora["its presets apply to a job"].detail
+    presets_mod._PRESETS.pop("tiny/bad-lora-targets", None)
+
+    # Non-adaptable embedding layer in limits.model.lora.target_modules is also rejected pre-device.
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/embed-lora-target",
+                "model": str(hf_dir),
+                "method": "lora",
+            },
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {
+                "general": {"max_sequence_length": 64},
+                "model": {"lora": {"target_modules": ["q_proj", "embed_tokens"]}},
+            },
+        }
+    )
+    embed_lora = _by_name(verify_model(hf_dir, preset="tiny/embed-lora-target", max_sequence_length=32))
+    assert embed_lora["its presets apply to a job"].ok is False
+    assert "embed_tokens" in embed_lora["its presets apply to a job"].detail
+    presets_mod._PRESETS.pop("tiny/embed-lora-target", None)
 
     # A second run that fails (e.g. leaked device state) is reported as FAIL and still cleans up.
     events.clear()
@@ -824,18 +873,19 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
 
     monkeypatch.setattr("ttml.jobs.job.TrainingJob", FailingSecondJob)
     bad = _by_name(verify_model(hf_dir, max_sequence_length=32, check_reuse=True))
+    assert bad["its presets apply to a job"].ok is True, bad["its presets apply to a job"]
     reuse_bad = bad["back-to-back TrainingJob runs release the device cleanly"]
     assert reuse_bad.ok is False and "leaked tensor from first job" in reuse_bad.detail
     assert events[-2:] == ["cleanup:2", "release"]
 
-    # Specialized trainer that only fires on_step_end (no on_after_forward) with a mapping loss also works.
+    # Specialized trainer that only fires on_step_end (no on_after_forward) with a metrics kwarg also works.
     seen_errors.clear()
 
     class StepEndOnlyJob(FakeJob):
         def train(self):
             try:
                 for cb in self.callbacks:
-                    cb.on_step_end(self, 1, {"train_loss": 0.75})
+                    cb.on_step_end(self, 1, metrics={"train_loss": 0.75})
             except BaseException as exc:
                 seen_errors.append(type(exc))
                 for cb in self.callbacks:
@@ -844,6 +894,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
 
     monkeypatch.setattr("ttml.jobs.job.TrainingJob", StepEndOnlyJob)
     step_only = _by_name(verify_model(hf_dir, max_sequence_length=32, check_reuse=True))
+    assert step_only["its presets apply to a job"].ok is True, step_only["its presets apply to a job"]
     reuse_step = step_only["back-to-back TrainingJob runs release the device cleanly"]
     assert reuse_step.ok is True and "loss 0.7500" in reuse_step.detail and seen_errors == [_AbortStep]
 
@@ -1017,6 +1068,51 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         ]
     finally:
         shutil.rmtree(tied_dir, ignore_errors=True)
+
+    # 6. Caller model_type override is preserved in presets_apply when limits.model.lora.target_modules is set, and
+    #    external HF-exporting providers that skip peft.lora_targets in __init__ still fail on bogus target_modules.
+    compat_dir = Path(hf_dir).parent / f"compat_llama_{uuid.uuid4().hex[:8]}"
+    shutil.copytree(hf_dir, compat_dir)
+    try:
+        cfg = json.loads((compat_dir / "config.json").read_text())
+        cfg["model_type"] = "mistral_compat_test"
+        (compat_dir / "config.json").write_text(json.dumps(cfg))
+        register_trainable_model({"id": str(compat_dir)})
+        register_preset(
+            {
+                "preset": {"name": "compat/lora", "model": str(compat_dir), "method": "lora"},
+                "device": {"type": "p150", "mesh_shape": [1, 1]},
+                "limits": {
+                    "general": {"max_sequence_length": 64},
+                    "model": {"lora": {"max_rank": 4, "target_modules": ["q_proj", "o_proj"]}},
+                },
+            }
+        )
+        compat_checks = _by_name(verify_model(compat_dir, model_type="llama", max_sequence_length=32))
+        assert compat_checks["its presets apply to a job"].ok is True, compat_checks["its presets apply to a job"]
+
+        class _NoLoraCheckProvider(HfModelProvider):
+            def __init__(self, settings, mesh):
+                # Simulates an external provider calling hf.check() only (ignoring settings.lora.target_modules).
+                super().__init__(replace(settings, provider="hf", options={}, model_type="llama", lora=None), mesh)
+
+        register_model_provider("no_lora_check_prov", _NoLoraCheckProvider)
+        register_preset(
+            {
+                "preset": {"name": "compat/bad-ext-targets", "model": str(compat_dir), "method": "lora"},
+                "device": {"type": "p300", "mesh_shape": [1, 1]},
+                "limits": {
+                    "general": {"max_sequence_length": 64},
+                    "model": {"lora": {"target_modules": ["q_proj", "typo_proj"]}},
+                },
+                "components": {"model": {"provider": "no_lora_check_prov"}},
+            }
+        )
+        ext_bad = _by_name(verify_model(compat_dir, preset="compat/bad-ext-targets", max_sequence_length=32))
+        assert ext_bad["its presets apply to a job"].ok is False
+        assert "typo_proj" in ext_bad["its presets apply to a job"].detail
+    finally:
+        shutil.rmtree(compat_dir, ignore_errors=True)
 
 
 @pytest.mark.requires_device
