@@ -45,6 +45,11 @@ inline void bucket(uint32_t addr) {
 
 template <uint32_t bytes, bool scatter>
 inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
+#ifdef ABLATE_EXPERT
+    if (get_arg_val<uint32_t>(19) & 8) {
+        return;
+    }
+#endif
     const uint32_t n = (record >> 16) & 255;
     auto entries = plan + (record & 65535);
     for (uint32_t r = 0; r < n; r++) {
@@ -58,6 +63,11 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 }
 
 inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
+#ifdef ABLATE_EXPERT
+    if (get_arg_val<uint32_t>(19) & 2) {
+        return;
+    }
+#endif
     uint32_t peer = core % 15;
     const uint32_t dst = get_write_ptr(2) + 2048 * core;
     for (uint32_t i = 0; i < 15; i++) {

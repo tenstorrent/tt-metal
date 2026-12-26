@@ -36,7 +36,19 @@ inline void prompt_compute(uint32_t core) {
         if (core < width) {
             cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
-            product<2, 3, 84, 4>();
+#ifdef ABLATE_EXPERT
+            if (get_arg_val<uint32_t>(19) & 4) {
+                tile_regs_acquire();
+                matmul_init(2, 3);
+                for (uint32_t k = 0; k < 84; k += 4) {
+                    cb_wait_front(3, 4);
+                    cb_pop_front(3, 4);
+                }
+            } else
+#endif
+            {
+                product<2, 3, 84, 4>();
+            }
             relu_tile_init();
             relu_tile(0);
             mul_binary_tile_init();
@@ -69,9 +81,12 @@ inline void prompt_compute(uint32_t core) {
                 matmul_init(5, 15);
                 for (uint32_t k = 0; k < ktiles; k += 5) {
                     cb_wait_front(15, 5);
-                    for (uint32_t j = 0; j < 5; ++j) {
-                        matmul_tiles(5, 15, s * 15 + k + j, j, 0);
-                    }
+#ifdef ABLATE_EXPERT
+                    if (!(get_arg_val<uint32_t>(19) & 4))
+#endif
+                        for (uint32_t j = 0; j < 5; ++j) {
+                            matmul_tiles(5, 15, s * 15 + k + j, j, 0);
+                        }
                     cb_pop_front(15, 5);
                 }
 

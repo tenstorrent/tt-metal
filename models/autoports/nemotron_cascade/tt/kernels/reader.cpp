@@ -6,6 +6,12 @@ template <uint32_t Bytes = 2048>
 inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_t stride = 1) {
     const InterleavedAddrGen<true> src = {.bank_base_address = addr, .page_size = Bytes};
     cb_reserve_back(cb, n);
+#ifdef ABLATE_EXPERT
+    if ((get_arg_val<uint32_t>(19) & 1) && (addr == get_arg_val<uint32_t>(16) || addr == get_arg_val<uint32_t>(17))) {
+        cb_push_back(cb, n);
+        return;
+    }
+#endif
     const auto base = get_write_ptr(cb);
     for (uint32_t i = 0; i < n; i++) {
         noc_async_read_page(tile + i * stride, src, base + i * Bytes);

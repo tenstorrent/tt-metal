@@ -101,6 +101,11 @@ inline void pull_columns(uint32_t core, uint32_t base, uint32_t width, uint32_t 
     noc_async_read_barrier();
 }
 inline void push_column(uint32_t core, uint32_t src, uint32_t peers, uint32_t dst) {
+#ifdef ABLATE_EXPERT
+    if (get_arg_val<uint32_t>(19) & 2) {
+        return;
+    }
+#endif
     uint32_t peer = core % peers;
     for (uint32_t i = 0; i < peers; ++i) {
         noc_async_write(src, peer_addr(peer, dst + core * 2048), 2048);
@@ -165,6 +170,11 @@ inline void norm_router(uint32_t core) {
 }
 
 inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bool scatter) {
+#ifdef ABLATE_EXPERT
+    if (get_arg_val<uint32_t>(19) & 8) {
+        return;
+    }
+#endif
     for (uint32_t r = 0; r < wave[1]; ++r) {
         uint32_t t = wave[8 + r];
         uint32_t src = from + offset(scatter ? r : t) * bytes;

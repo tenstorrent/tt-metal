@@ -1,4 +1,4 @@
-Current item — joint optimized decode | 2026-12-26T03:27:09Z | Next — prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
+Current item — expert wave cost breakdown | 2026-12-26T03:28:10Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -178,3 +178,4 @@ FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the 
 * BFP8_B head estimate 0.3 h. A TP shard has 86016 tiles. With exponents included it would shrink from 176.16 MB to 93.59 MB, DRAM floor 344.06 to 182.78 µs. At 350 GB/s expected gain ~0.236 ms. CPU head-only control using original hidden states gave short KL 0.000232 mean and 0.000710 p95, 127/128. Agentic 0.000021 and 0.000124, 479/479. Check the combined path before selecting this precision. All trials use the original source weights.
 * 72b9be2ee74 changed LM head from K-major to column-major tiles. All logits bitwise identical across both layouts × 84 and 168 tile windows × 64, 86, 94, 96 and 100 workers at B1 and B16. K-major B1 534.71 µs, contiguous K B1 376.27 and B16 385.94 µs with 64 workers and a 168-tile window. B1 DRAM 91.44%. Keep contiguous K and 64 readers. In the same trial E1 B1 136.45 µs baseline, 125.09 µs with BRISC reading 36 trailing weights, 126.03 µs adding 15 down weights and 128.36 µs adding 30. The first split saved 0.261 ms vs 0.32 ms theoretical across 23 layers. Residual matched the non-split, full-arithmetic version exactly.
 * Joint optimized decode estimate 0.25 h. Relative to 38b2df9d47d expect ~0.51 ms improvement from the new head layout, trailing expert reads, three TP reads, and deeper weight windows. Test all original golden inputs and repeat 32768 using an actual prefix.
+* Packed MoE ablation estimate 0.25 h. E1 per 128 rows 2.497 ms vs ~1.28 ms DRAM. E1 at 1024 mixed rows 9.749 ms vs 3.226 ms. Time the unchanged prologue, scheduling and CB protocol with combinations of weight reads, activation payloads, FMAs and local permutation removed. Compare the full probe against the shipping program bitwise. Never use the omitted-payload runs for model metrics.

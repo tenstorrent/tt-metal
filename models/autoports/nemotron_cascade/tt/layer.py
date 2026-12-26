@@ -76,6 +76,7 @@ def run(
     head_workers=64,
     head_depth=168,
     dual_expert=None,
+    ablation=None,
     full_cache=False,
     routes=None,
 ):
@@ -175,6 +176,10 @@ def run(
     if routes is not None:
         assert mode == "MOE" and len(args) == 18
         args += [routes]
+    if ablation is not None:
+        assert prompt_groups and routes is None and timing is not None and 0 <= ablation < 16
+        assert len(args) == 18
+        args.append(ablation)
     if embeddings is not None:
         assert len(args) < 30
         args += [0] * (29 - len(args)) + embeddings
@@ -209,6 +214,8 @@ def run(
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if ablation is not None:
+            defines.append(("ABLATE_EXPERT", "1"))
         if long_prompt:
             defines.append(("LONG_PROMPT", "1"))
         if push_wave:
