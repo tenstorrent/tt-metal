@@ -94,7 +94,12 @@ def cases(path):
             full = copy.deepcopy(request)
             n = history.restore(task, full)
             message = row["message"]
-            if n and not message.get("content") and not message.get("tool_calls"):
+            if (
+                n
+                and row.get("finish_reason") == "stop"
+                and not message.get("content")
+                and not message.get("tool_calls")
+            ):
                 selected.setdefault((task, persona(request)), (request, full))
             history.save(task, full, message)
     if not selected:
@@ -128,7 +133,7 @@ def main():
         sock.bind(("127.0.0.1", port))
     server = subprocess.Popen(["bash", "models/autoports/nemotron_cascade/serving/serve.sh", "--prefix"])
     try:
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=600) as client:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=1800) as client:
             while True:
                 if server.poll() is not None:
                     raise RuntimeError("Server exited before probe")
