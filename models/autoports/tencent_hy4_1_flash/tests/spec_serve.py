@@ -54,6 +54,16 @@ async def requests(port):
         many = [asyncio.create_task(complete(http, port, prompt(100 + 30 * i, 700 + i), 60 + 50 * i, **dev(i))) for i in range(8)]  # 8 users, then fewer, one at the end
         for i, t in enumerate(many):
             await put(f"together {i}", t)
+        for i in range(10):  # two for long (rounds in turns with HY41_SPEC_USERS); a third comes and goes, one of the two ends first or hangs up, another takes its place
+            two = [asyncio.create_task(complete(http, port, prompt(120 + 37 * i + 300 * k, 1200 + 2 * i + k), 500 + 150 * k, **dev(80 + 2 * i + k))) for k in range(2)]
+            await asyncio.sleep(0.8 + 0.1 * i)
+            if i % 3 == 1:
+                await put(f"third {i}", complete(http, port, prompt(200 + 90 * i, 1300 + i), 40, **dev(120 + i)))
+            if i % 3 == 2:
+                two.pop(0).cancel()
+                two.append(asyncio.create_task(complete(http, port, prompt(2100 + 100 * i, 1300 + i), 300, **dev(120 + i))))
+            for k, t in enumerate(two):
+                await put(f"pair {i}.{k}", t)
         said = prompt(400, 900)
         for turn in range(5):  # a conversation: the prefix comes from a snapshot taken behind a stream
             r = await complete(http, port, said, 330, **dev(turn))
