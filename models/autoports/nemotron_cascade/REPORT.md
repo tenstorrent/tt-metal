@@ -1,4 +1,4 @@
-Current item — batched expert network split and joined replay | 2026-12-26T04:24:14Z | Next — served timing and head precision | B1 32768 DRAM 57.92%
+Current item — replay served expert choices for first-token floors | 2026-12-26T04:28:14Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -377,3 +377,6 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 * fbe70b8f78e 84 workers at 2048 B on NoC0/1. Direct writes 24.12/35.04 µs, row unicast then column multicast 24.14/24.33, adjacent column ring 9.89/10.54, reverse 27.36/27.82, adjacent row ring 10.15/10.70. In T128 E1/E8 with a single read network, 2.034/1.879 ms or 2.023/1.863 with overlap. Every bit matched the smaller programs. Single-network relay loses to dual-network multicast at E1 (1.771). Probe whole-column splits before choosing.
 * b796f1e7f6a batched expert split. B16 E1 1063→905 µs and E22 828→709 µs, five valid rows 595→512 and 512→441, all zero 274→247 and 277→248, full T32 1476→1228 and 1227→1027. Exact on all ranks before and after repeated traces. Enable the 4:3 split on batched experts. The observed 14–15% B16 improvement implies ~3 ms over 23 layers.
 * First archive hits exposed a Shape slice error in weight_cache.py:115 on b796f1e7f6a. The cached tensor type and shape check raised TypeError before inference. No score or timing from affected loads. Convert to a Python tuple before checking dimensions. Repeat the long prompt layer studies, joined context and server trials after the fix.
+
+* c57a960995b validates tuple(host.shape)[-2:] after converting the shape. The prior failure also affected 708883668e9 and 76ac20c4e90 (server startup and logit replay). Resubmitted from the fixed revision, canceling two still-queued layer probes bound to older revisions. The first archive hit succeeded, followed by cold writes for the remaining expert layers.
+* Served prompt floor replay estimate 0.15 h. For the same five measured seeds, capture expert unions and executed slices per layer on all ranks, compare logits to uninstrumented calls, and compute the TTFT floor from unique weight bytes and the decode floor. Keep the separate BF16-equivalent tier convention unchanged.

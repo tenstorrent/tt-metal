@@ -189,9 +189,6 @@ class Timeline:
             totals.append((ranks[:, :84, 1:6] - ranks[:, :84, :5]) % 2**32)
         assert all(6 <= n <= 128 and w >= n + 2 for n, w in zip(ids, slices))
         cyc = torch.stack(totals).flatten(1, 2).median(1).values.sum(0)
-        print(
-            json.dumps(
-                dict(context=start, length=size, experts=ids, slices=slices, stages_us=(cyc / self.mhz).tolist())
-            ),
-            flush=True,
-        )
+        record = dict(context=start, length=size, experts=ids, slices=slices, stages_us=(cyc / self.mhz).tolist())
+        print(json.dumps(record), flush=True)
+        return record

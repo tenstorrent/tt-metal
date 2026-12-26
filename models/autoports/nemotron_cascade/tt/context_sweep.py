@@ -18,6 +18,7 @@ import torch
 import ttnn
 
 from ..roofline import DRAM, SPEC, decode, prefill
+from ..stages import prompt_bytes
 from .model import Model, host_tensor
 from .sweep import counts, weight_tiles
 from .timeline import Timeline
@@ -128,6 +129,52 @@ def branch(m, tokens, context, batch, routes, repeats, timeline=None):
     )
 
 
+def replay_point(m, timeline, path, table):
+    from ..serving.measure import prompt
+    from ..serving.summary import floors, point
+
+    with open(path) as f:
+        cases = [row for row in map(json.loads, f) if row["name"] == "128x128"]
+    assert len(cases) == 5 and len({case["seed"] for case in cases}) == 1
+    storage = weight_tiles(m)
+    client = point(cases, storage, timeline.mhz)
+    base = floors(128, storage, timeline.mhz)
+    results = []
+    for i, case in enumerate(cases):
+        ids = torch.tensor(prompt(128, case["seed"] + 1 + i), dtype=torch.int32)
+        logits = m.prefill(ids, 0, 0, table)
+        record = timeline.prompt(m, ids, 0, 0, logits)
+        compulsory, issued = prompt_bytes(record, storage)
+        # Count all selected embedding rows, in addition to the model weights.
+        embedding = 128 * decode(1, 128, [6] * 23, **storage)["embedding"]
+        weight_ms = (compulsory + embedding) * 1e3 / DRAM
+        packed_ms = (issued + embedding) * 1e3 / DRAM
+        floor = max(base["fpu_ms"], weight_ms) + base["step_floor_ms"]
+        results.append(
+            dict(
+                trial=i,
+                ttft_floor_ms=floor,
+                weight_ms=weight_ms,
+                packed_ms=packed_ms,
+                expert_mean=statistics.mean(record["experts"]),
+            )
+        )
+    mean = statistics.mean(r["ttft_floor_ms"] for r in results)
+    print(
+        json.dumps(
+            dict(
+                served_point=path,
+                seed=cases[0]["seed"],
+                trials=results,
+                mean_floor_ms=mean,
+                ttft_ms=client["ttft_ms"],
+                share=mean / client["ttft_ms"],
+            )
+        ),
+        flush=True,
+    )
+
+
 def run(mesh, options):
     tokens = torch.load(options.tokens, weights_only=True, mmap=True)["tokens"].int().flatten()
     assert tokens.numel() > options.length
@@ -147,6 +194,8 @@ def run(mesh, options):
         print(json.dumps(dict(length=128, seconds=statistics.median(timings[1:]), samples=timings)), flush=True)
         if timeline:
             timeline.prompt(m, tokens[:128], 0, 0, short)
+            if options.point:
+                replay_point(m, timeline, options.point, base)
         elapsed = 0
         tick = time.monotonic()
         for pos in range(0, options.length, 1024):
@@ -203,9 +252,12 @@ if __name__ == "__main__":
     p.add_argument("--batch", nargs="+", type=int, default=SPEC["batch_sizes"])
     p.add_argument("--mhz", type=float, required=True)
     p.add_argument("--breakdown", action="store_true")
+    p.add_argument("--point", help="Replay the five measured server prompts from this point.jsonl")
     p.add_argument("--detail", action="store_true", help="Include writer milestones for all decode layers")
     p.add_argument("--reps", type=int, default=5)
     options = p.parse_args()
+    if options.point:
+        options.breakdown = True
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     dev = ttnn.open_mesh_device(
