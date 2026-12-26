@@ -293,7 +293,8 @@ and a copy over its own L1, which stops the chips. Evidence:
 - L1 read while it hung (soak1.triage.1.npz): step 86 since the load, layer 9, seq 1024; one user core (row 0 at 17,085, chip 1) with its area overwritten 570 KB
   behind the list's start; every other core waits for it.
 - tests/test_v_sel.py at seq 1024 stops on this build's kernels in the same way (log 1226_113655_v_sel).
-The qualification passed step 86 only with rows below 2048, where nothing is selected. Only HY41_SPARSE=2 (default since 36c5173fa85) is affected. Fix: a flag
+The qualification passed step 86 only with rows below 2048, where nothing is selected. This hole is in HY41_SPARSE=2, the default since 36c5173fa85. The older mode HY41_SPARSE=1 has one of the same kind in
+another place (tiles' flags under window data, tt/kernels/flags.md), never seen to act; it is not served any more and will be removed. Fix: a flag
 no count can equal, and the histograms' own flags cleared before the query goes out; it goes in together with a second hole found on the way (a K core without
 work did not wait for its compute threads). All other programs are being searched for flags that old data can equal.
 
