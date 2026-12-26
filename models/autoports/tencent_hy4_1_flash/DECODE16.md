@@ -164,11 +164,13 @@ Scores: the FPU waits for the unpacker most of the time (a key tile is used for 
 measured), so the FPU term of the floor above is too low by that factor; relu, weights and buckets of a batch run on the SFPU between the
 products of the next batch, in the other half of DEST.
 
-Counting: a core counts every score (one pass over the bucket tiles). RISC reads of L1 come in lines of 16 B, a scattered read costs about 10
-cycles, so everything is laid out to be read in order. From a user's fifth batch on, scores above a rising threshold (180 scores of this core
-from there on; a chip's share of the best 511 is about 128) are noted with their groups; after the cut only the notes are read. Users with up to
-5 batches on a core have no notes, their scores are read directly; so are all scores of a user if the cut lies below the threshold or the
-notes did not fit (many equal scores).
+Counting (v_count.hpp): both data-movement RISCs of a K core work on a user who lies on at most 7 cores in a pass of at least 48 batches: B on its
+even batches, A (which reads the keys) on the odd ones, each with a histogram, notes and a list packet of its own; else B works alone. A list has
+first the groups of the user's even batches, then those of the odd ones, then the chosen candidates by value, then the own group, so it is the same
+either way. Every score is counted. Scores from a rising threshold on (100 scores of this RISC from there on, 170 if it works alone; a chip's
+share of the best 511 is about 128) are noted in the RISC's own memory with their bucket: after a first cut that is the last one, the bucket says
+what is certain, and only scores in the cut's bucket are looked up. If the cut lies below the threshold or the notes did not fit, the scores are
+read again. More rounds of histograms and choices among equal scores are made by B alone from all scores.
 
 New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
 list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.
