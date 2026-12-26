@@ -90,7 +90,8 @@ void hub_cut(const Mine& m, uint32_t stamp) {
         }
         const bool open = first && (b == 0 || b == 255);  // the first window's ends take everything beyond them
         const uint32_t lo = first && b == 0 ? 0 : c.lo + (b << c.sh);
-        if (!(first && b == 255)) c.hi = c.lo + ((b + 1) << c.sh);
+        const uint32_t top = c.lo + ((b + 1) << c.sh);  // not above the window's own end: what lies there is counted already
+        if (!(first && b == 255) && top < c.hi) c.hi = top;
         c.need -= above;
         c.n = x;
         c.lo = lo;
