@@ -413,3 +413,18 @@ The combined savings of 18.176 ms at 1M come close to the 19.5 ms budget. T1024 
 ### Packing-thread exponential bound
 
 The seven-wave schedule has 8,192 pages × 8 heads × 128 vectors × 32 query tiles, 268,435,456 vectors. At 110 workers and 1.35 GHz the 24-instruction exact exponential alone costs at least 43.39 ms at 1M, excluding pipeline stalls. The four separate tile calls repeat about 24 immediate loads, 3 reloads and 3 wrappers per head. Test one contiguous call over 128 vectors in the reserved four slots. Expect up to 2 ms. Packing uses neither tilization nor untilization. It has a full 32-entry instruction replay buffer of its own. Measure an explicit 24-instruction replay there, with a ten percent improvement over the previous exposed cost as an optimistic bound of 6 ms. Finally exploit the known sign of the centered FP32 score. Its rounded base-two exponent is nonpositive. If it is zero the reduction polynomial has finite absolute value below two, and if it is negative the biased exponent sum is necessarily below 255. Dropping overflow handling saves 2/24 instructions (3.62 ms) without changing the underflow path or any floating-point result. The test compares each rank and every BF16 output bit at several prefixes, including 1M. Two additional high-gain stress cases exercise underflow and saturation. Test development estimate 0.12 h, 13:03:54–13:07:00 (0.052 h).
+
+### Adaptive decode results and equal-length correction
+
+At 93be01d89c8 the baseline and adaptive code both matched every B1 bit on the complete real-projection tests above, all four chips, holes, permutations and unequal lengths included. Synthetic attention matched FP32 and every live row matched B1. Device 13:05:30–13:08:58 (0.058 h), queue 0.074 h. Median whole-layer times from `20261226-130530-93be01d89c8`, µs.
+
+| B6 profile | Static 5 | Adaptive 5 | Saved | Static 6 | Adaptive 6 | Saved |
+|---|---:|---:|---:|---:|---:|---:|
+| Mixed P25 | 955.0 | 613.1 | 341.9 | 973.8 | 661.5 | 312.3 |
+| Mixed P50 | 1,372.5 | 858.6 | 513.9 | 1,147.4 | 875.0 | 272.4 |
+| Mixed P75 | 1,372.9 | 1,175.0 | 197.9 | 1,326.8 | 1,164.0 | 162.8 |
+| Uniform 4,096 | 144.3 | 151.2 | −6.9 | 151.0 | 148.2 | 2.8 |
+| Uniform 32,768 | 375.6 | 424.0 | −48.4 | 399.1 | 434.3 | −35.2 |
+| Uniform 131,072 | 1,040.5 | 1,262.2 | −221.7 | 1,097.2 | 1,270.6 | −173.4 |
+
+Unconditionally assigning every worker increases contention when equally long rows on smaller groups set the critical path. Keep equal groups when the longest row has at most 1.25 times the length of the shortest live row. At the uniform points predict recovery of about 220 and 170 µs at 131,072. All six mixed profiles above have larger length ratios and retain their assignments. The extended C++ test passed three position families for every mask at every width from 1 to 16. Estimate 0.04 h, implementation and offline checks 13:08:35–13:09:52 (0.021 h).
