@@ -109,7 +109,12 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
         )
         settings = read_config(apply_preset(preset, job))
         assert list(settings.device.mesh_shape) == list(preset.device_config["mesh_shape"]), preset.name
+        assert settings.model.provider == "hf", preset.name
         assert settings.model.runner_type == preset.runner_type, preset.name
+        assert settings.optimizer["type"] == "AdamW", preset.name
+        assert settings.loss is not None and settings.loss.type == "cross_entropy", preset.name
+        if preset.method == "lora":
+            assert preset.allowed_lora_targets is not None and "q_proj" in preset.allowed_lora_targets, preset.name
         plan_mesh(settings.device).check_batch(settings.data.batch_size, "training_config.batch_size")
         too_long = _job(
             preset.model_id,
@@ -159,6 +164,7 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
     settings = read_config(config)
     assert list(settings.device.mesh_shape) == [1, 2] and settings.device.enable_ddp
     assert settings.model.runner_type == "memory_efficient" and settings.precision == {"master_dtype": "float32"}
+    assert settings.loss is not None and settings.loss.type == "cross_entropy"
     assert settings.data.batch_size == 8 and settings.model.lora.rank == 4, "the job's own"
 
 

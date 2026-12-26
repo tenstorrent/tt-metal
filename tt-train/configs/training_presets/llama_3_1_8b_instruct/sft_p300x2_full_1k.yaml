@@ -14,4 +14,9 @@ limits:
     max_sequence_length: 1024
 components:
   model:
+    provider: hf
     runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
+  optimizer:
+    type: AdamW
+  loss:
+    type: cross_entropy

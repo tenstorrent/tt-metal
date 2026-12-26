@@ -11,6 +11,14 @@ device:
 limits:
   general:
     max_sequence_length: 1024
+  model:
+    lora:
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 components:
   model:
+    provider: hf
     runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
+  optimizer:
+    type: AdamW
+  loss:
+    type: cross_entropy
