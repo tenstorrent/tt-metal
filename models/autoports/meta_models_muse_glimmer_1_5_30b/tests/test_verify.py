@@ -33,6 +33,7 @@ if __name__ == "__main__":
         acc = Accept(mesh, v.dec, v.sampler, G.SAMPLER_HUB)  # before the programs: they take the L1 that is left
         for l in (v, one):
             l.warmup()
+        acc.run()  # its program, too, is built before the traces
         for l in (v, one):
             l.capture()
         nb = N // 128 + 1; blocks = 1 + np.random.default_rng(0).permutation(200)[:8 * nb].reshape(8, nb)  # a copy per group
