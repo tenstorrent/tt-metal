@@ -24,8 +24,11 @@ from tests.model_behavior.unit.test_driver import RecordingAdapter
 def test_behavior_jobs_keep_hardware_tiers_and_workflow_selectors(backend):
     root = Path(__file__).parents[3]
     model = "llama3.3-70b-galaxy" if backend == "galaxy-llama70b" else backend
+    # #62191 moved the Qwen3.6-27B e2e job to Qwen3.8-27B (same qwen36 demo and SKU); the
+    # Qwen3.6-27B request-behavior sweep keeps the Qwen3.6 checkpoint and the e2e job's tiers.
+    e2e_model = {"qwen3.6-27b": "qwen3.8-27b"}.get(model, model)
     entries = yaml.safe_load((root / "tests/pipeline_reorg/models_e2e_tests.yaml").read_text())
-    entries = [entry for entry in entries if entry["model"] == model]
+    entries = [entry for entry in entries if entry["model"] in (model, e2e_model)]
     original = next(entry for entry in entries if " e2e tests" in entry["name"])
     assert not any("request behavior" in entry["name"] for entry in entries)
     sweeps = yaml.safe_load((root / "tests/pipeline_reorg/models_sweep_tests.yaml").read_text())
@@ -38,7 +41,8 @@ def test_behavior_jobs_keep_hardware_tiers_and_workflow_selectors(backend):
     else:
         skus, hf_model = PROFILES[backend].skus, PROFILES[backend].hf_model
     assert set(skus) == set(original["skus"])
-    assert hf_model in original["cmd"] and hf_model in behavior["cmd"]
+    assert hf_model in behavior["cmd"]
+    assert e2e_model != model or hf_model in original["cmd"]
     assert f"--model-behavior-backend={backend}" in behavior["cmd"]
     # Llama's single-device sweeps use CIv2 runners for the same hardware profiles.
     ci_skus = {"wh_n150": "wh_n150_civ2", "bh_p150": "bh_p150b_civ2"} if backend == "llama3.1-8b" else {}
