@@ -159,11 +159,11 @@ class Sparse:
         bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
         check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
 
-    def chosen(self, d, u, n, users, raw):
-        """the groups user u attended to at position n, from its core's lists on the four chips; and how they differ from the reference's:
+    def chosen(self, tab, core, n, raw):
+        """the groups the user of this core attended to at position n, from the core's lists on the four chips and the user's page table; and how they differ from the reference's:
         [(group, its score in the reference - the last chosen one's)]"""
-        out, inv = [], {int(b): k for k, b in enumerate(d.table[self.slot[u], : n // 256 + 1])}
-        for c, (h, G) in enumerate(zip(*(raw(users[u], M.VUK + at, k) for at, k in ((D.V.HDR2, 1), (D.V.LST, 512))))):
+        out, inv = [], {int(b): k for k, b in enumerate(tab[: n // 256 + 1])}
+        for c, (h, G) in enumerate(zip(*(raw(core, M.VUK + at, k) for at, k in ((D.V.HDR2, 1), (D.V.LST, 512))))):
             out += [(inv[int(y) >> 4] * 16 + (int(y) & 15)) * 4 + c for y in G[: h[0]]]
         own, i, off = n // 4, int(np.flatnonzero(self.toks == n)[0]), []
         assert len(set(out)) == len(out) and own in out
@@ -282,6 +282,9 @@ def main(l, what, chain, big=None, text="reason"):
     if kind == D.DSA and os.environ.get("HY41_DUMP"):  # what the user cores held after the first two runs, for a look on the host
         np.savez(os.environ["HY41_DUMP"], t=[A, B], mem=np.stack([np.stack([r.raw(c, 0, M.UUN_END // 4) for c in d.r.user], 1) for r in got[:2]]), table=tables)
     compare(d, got[0], g, ck, l, kind, A, x, s1, nxt, st, OL, sp)
+    if kind == D.DSA:
+        for (name, t, _, _), r, tab in list(zip(sets, got, tables))[:2]:
+            own_inputs(d, r, t, sp, tab, name)
     bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
     ref = bits(got[0], 0)
     for (name, _, row, _), r in list(zip(sets, got))[1:]:
@@ -303,6 +306,28 @@ def rings_after(d, r, t, act):
     want = np.concatenate([one.ring_pages(x) for x in want])
     bad = [int((ttnn.to_torch(x).numpy().reshape(512, -1).view(np.uint32) != want).sum()) for x in ttnn.get_device_tensors(d.ring)]
     check("rings in DRAM: the new rows and nothing else", not any(bad), f"{bad} words differ")
+
+
+def own_inputs(d, r, t, sp, tab, name):
+    """a sparse layer's sums and divisors against fp64 on what the device had: its query, the groups it chose and the new token's row as it wrote it. (The
+    reference's groups and row are not what it attended over: past 2048 the two choose a few groups differently, near the cut.) What is left is the
+    kernels' arithmetic. tab: every user's page table in this run"""
+    tile = lambda a: a.reshape(-1, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(-1, 32, 32)
+    f16 = lambda a: (a.astype(np.uint32) << 16).view(np.float32)
+    num, den, mine, off = np.zeros((16, 32, 512)), np.zeros((16, 32)), [], []
+    for u, core in enumerate(d.r.user):
+        for c in range(4):
+            num[u] += np.concatenate(list(tile(r.raw(core, M.UOS, 16 * 1024, np.float32)[c])), 1)
+            den[u] += tile(r.raw(core, M.UOS + 16 * 4096, 1024, np.float32)[c])[0][:, 0]
+        q = np.concatenate(list(tile(f16(r.raw(core, M.UQT, 18 * 1024, np.uint16)[0]))), 1)
+        groups, x = sp.chosen(tab[u], core, int(t[u]), r.raw)
+        off.append(x)
+        mine.append(sp.o(d, t[u : u + 1], own_q=q, own_groups=groups, own_row=f16(r.raw(core, M.UTOK, 576, np.uint16)[0])))
+    far = max((abs(g) for x in off for _, g in x), default=0)
+    print(f"RES   {name}: groups chosen that the reference does not choose, per user: {[len(x) // 2 for x in off]}, the farthest {far:.3f} from the cut in the reference's scores")
+    want, wd = np.stack([x[0] for x in mine]), np.stack([x[1] for x in mine])
+    rep(f"divisors, from the device's query, groups and row, per head, {name}", den.reshape(-1, 1), wd.reshape(-1, 1), 1e-2)
+    rep(f"sums, from the device's query, groups and row, per head, {name}", num.reshape(-1, 512), want.reshape(-1, 512), 1e-2)
 
 
 def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
@@ -346,16 +371,6 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
         rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
         rep("sums, from the device's query, per head", num.reshape(-1, 512), np.stack([x[0] for x in mine]).reshape(-1, 512), 1e-2)
-        # the reference's groups and its own new row are not what the device attended over: past 2048 the two choose a few groups differently, near the
-        # cut. With the device's own list and row what is left is the kernels' arithmetic
-        lists = [sp.chosen(d, u, int(t[u]), users, r.raw) for u in range(16)]
-        off = [x for _, x in lists]
-        far = max((abs(g) for x in off for _, g in x), default=0)
-        print(f"RES   groups chosen that the reference does not choose, per user: {[len(x) // 2 for x in off]}, the farthest {far:.3f} from the cut in the reference's scores")
-        mine = [sp.o(d, t[u : u + 1], own_q=q18[u], own_groups=lists[u][0], own_row=lat[u]) for u in range(16)]
-        rep("divisors, from the device's query, groups and row", den, np.stack([x[1] for x in mine]), 1e-2)
-        rep("divisors, from the device's query, groups and row, per head", den.reshape(-1, 1), np.stack([x[1] for x in mine]).reshape(-1, 1), 1e-2)
-        rep("sums, from the device's query, groups and row, per head", num.reshape(-1, 512), np.stack([x[0] for x in mine]).reshape(-1, 512), 1e-2)
         alone = np.array([format_share(ck, g, l, int(n))[0] for n in t])
         print(f"RES   the formats alone, fp64 otherwise, worst head at these positions: query on the latents {alone[:, 0].max():.1e}, sums {alone[:, 1].max():.1e} (row {alone[:, 1].argmax()}). Information, not a limit")
         ol = h(M.OL, 512)
