@@ -162,7 +162,7 @@ class Prefill:
         self.max_pos, self.last = max_pos, last
         self.layers = sorted(weights) if layers is None else layers
         self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
-        self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": int(os.environ.get("PF_EXP_FAST", 0)), "DBG": int(os.environ.get("PF_DBG", 0))} | (fid or {})
+        self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": int(os.environ.get("PF_EXP_FAST", 1)), "DBG": int(os.environ.get("PF_DBG", 0))} | (fid or {})
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.rep = rep
         ones = torch.ones(32, 32)
