@@ -520,6 +520,7 @@ protected:
         uint32_t nosync = 0;
         uint32_t batch = 1;
         uint32_t max_value = 0;
+        uint32_t num_threads = 1;  // Tensix engines running the kernel (pattern D)
     };
 
     std::vector<uint32_t> run_compute(
@@ -537,7 +538,7 @@ protected:
         KernelSpec ks{
             .unique_id = COMPUTE,
             .source = kernel_path_compute,
-            .num_threads = 1,
+            .num_threads = run.num_threads,
             .semaphore_bindings = {{.semaphore_spec_name = SemaphoreSpecName{"sem"}, .accessor_name = "sem"}},
             .compile_time_args =
                 {{"pattern", run.pattern},
@@ -601,11 +602,12 @@ protected:
                 .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
                 .hw_config = dm_hw_config,
             });
+            // Per engine: 2 entries of `in` and `out`, and its own kComputeDepth-slot lane of the `mid` ring.
             for (auto [name, entries] : {std::pair{"in", 2u}, std::pair{"mid", kComputeDepth}, std::pair{"out", 2u}}) {
                 spec.dataflow_buffers.push_back(DataflowBufferSpec{
                     .unique_id = DFBSpecName{name},
                     .entry_size = tile_bytes,
-                    .num_entries = entries,
+                    .num_entries = entries * run.num_threads,
                     .data_format_metadata = tt::DataFormat::Float16_b,
                 });
             }
@@ -635,11 +637,19 @@ protected:
 
     // Pattern D: num_tiles distinct Float16_b tiles through the ring. Returns the report; `mismatched` is the
     // number of output tiles that differ from the input.
-    std::vector<uint32_t> run_compute_datacopy(uint32_t num_tiles, uint32_t nosync, uint32_t& mismatched) {
+    std::vector<uint32_t> run_compute_datacopy(
+        uint32_t num_tiles, uint32_t nosync, uint32_t& mismatched, uint32_t num_threads = 1) {
         const auto in = datacopy_input(num_tiles);
         std::vector<uint32_t> out;
         auto report = run_compute(
-            {.pattern = 3, .num_iters = num_tiles, .nosync = nosync, .max_value = kComputeDepth}, 4, in, &out);
+            {.pattern = 3,
+             .num_iters = num_tiles,
+             .nosync = nosync,
+             .max_value = kComputeDepth,
+             .num_threads = num_threads},
+            4,
+            in,
+            &out);
         mismatched = mismatched_tiles(in, out);
         return report;
     }
@@ -1457,6 +1467,29 @@ TEST_F(SemScopeFixture, TestComputeAtomicDatacopy) {
     EXPECT_EQ(r[0], kComputeMaxTiles) << "PACK did not finish every tile";
     EXPECT_EQ(r[2], 0u) << "semaphore did not settle to 0 -- up/down unbalanced";
     EXPECT_EQ(mismatched, 0u) << "output != input: UNPACK read the ring before PACK's writes landed";
+}
+
+// Pattern D on all four Tensix engines of the node. The compute semaphore lives in each engine's Sync Unit, so one
+// SemaphoreSpec gives every engine its own count: engine t copies tiles t, t + 4, ... (STRIDED `in` and `out`) through
+// its own lane of the `mid` ring, ordered by its own semaphore. Two ring wraps per engine.
+TEST_F(SemScopeFixture, TestComputeAtomicDatacopyFourEngines) {
+    constexpr uint32_t engines = 4;
+    constexpr uint32_t tiles = engines * 2 * kComputeDepth;
+    uint32_t mismatched = 0;
+    const auto r = run_compute_datacopy(tiles, /*nosync=*/0, mismatched, engines);
+    log_info(LogTest, "datacopy x4: packed per engine={} final_sem={} mismatched_tiles={}", r[0], r[2], mismatched);
+    EXPECT_EQ(r[0], tiles / engines) << "PACK did not finish every tile";
+    EXPECT_EQ(r[2], 0u) << "semaphore did not settle to 0 -- up/down unbalanced";
+    EXPECT_EQ(mismatched, 0u) << "output != input: an engine's UNPACK read its ring before its PACK's writes landed";
+}
+
+// Negative control of the four-engine datacopy: without the waits the unpackers read their ring slots before the
+// packers write them, so the output must differ.
+TEST_F(SemScopeFixture, TestComputeAtomicDatacopyFourEnginesNoSyncControl) {
+    constexpr uint32_t engines = 4;
+    uint32_t mismatched = 0;
+    run_compute_datacopy(engines * 2 * kComputeDepth, /*nosync=*/1, mismatched, engines);
+    EXPECT_NE(mismatched, 0u) << "the unsynchronized control came out right: the test cannot see a missing wait";
 }
 
 // Pattern E: PACK gates each up() with wait_not_full() against a capacity of kComputeDepth; the slow UNPACK
