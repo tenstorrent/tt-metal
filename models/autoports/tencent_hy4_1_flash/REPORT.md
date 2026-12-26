@@ -91,9 +91,18 @@ real routes of four texts (layers 1, 2, 5, 11), 140-154 in the last layer of the
 
 At 1M the first sparse version selects for one user after the other; 16 users at 1M do not fit in the KV pool anyway (1.5M tokens).
 
-## Open defect: prefill hang (first seen 2026-12-26, about 04:15Z)
+## Defect: prefill can stop a chip (first seen 2026-12-26 04:15Z, cause found 04:54Z, fix in work)
 
-The whole-model test with chunks of 128 and 512 tokens stopped once in a trace run after capture: all eight readers number 0 of the
-experts stage waited for requests. Cause not known. A first guess (a task number read before the atomic's answer was in L1) is not
-supported: 0 late answers in 30492 task draws and 491520 rows; the check against it (2daf31a9dd6) stays as a safeguard. No hang seen
-at 128 tokens alone, which is served by default. Under test: 600 mixed chunks with and without the safeguard, 100 served prompts.
+Seen twice: in the whole-model test with chunks of 128 and 512 tokens, and at 04:47Z on the server (build 2daf31a9dd6, 128 tokens) when
+17 requests arrived together. HY41_PREFILL is off by default since then: prompts go through decode.
+
+Cause: a hardware bug of Blackhole (tt-isa-documentation, WormholeB0/NoC/Atomics.md, "a response can carry the wrong Result"): the add
+of an atomic is always right and its response is counted, but the value it returns can be another word if the target core has an atomic
+of its own in flight on the same NoC. The workers of the experts stage draw task numbers from a counter on worker 0, which draws too.
+Evidence from the stopped chip, read over tt-exalens: 126 draws served (48 tasks + 78 workers), 77 of 78 workers hold distinct answers
+48-125, only 119 is missing; worker (4,0) holds the mark 0xffffffff that worker 0's own answer word held at that time. Files:
+work/logs/1226_045105_serve_hang.triage and _l1.npz. Two earlier explanations (a late answer; a lost or misdirected one) were wrong.
+No other kernel of the port uses a returned value except p_x_out, whose counters sit on cores that issue no atomics.
+
+Fix in work: the counter on a core without atomics; a probe that must reproduce the fault with the old placement and show none with the
+new one; a check of the tickets' sums; 600 mixed chunks. Open: whether wrong tokens, not only a stop, were possible.

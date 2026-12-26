@@ -102,7 +102,7 @@ class DeviceBackend(Backend):
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
             self.sixteen = SixteenUsers(self.u)
-        sizes = os.environ.get("HY41_PREFILL", "128")  # chunk sizes; empty: prompts through decode
+        sizes = os.environ.get("HY41_PREFILL", "")  # chunk sizes, e.g. "128"; empty: prompts through decode. Off: the experts stage can stop a chip (REPORT.md)
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
 
