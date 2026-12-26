@@ -41,6 +41,16 @@ ttnn.attach_golden_function(ttnn.addcdiv, golden_function=_golden_function_addcd
 def _golden_function_lerp(input, end, weight, *args, **kwargs):
     import torch
 
+    if (
+        torch.is_tensor(weight)
+        and input.dtype == torch.int32
+        and end.dtype == torch.int32
+        and weight.dtype == torch.int32
+    ):
+        # Torch has no int32 lerp kernel; the device INT32 path is a composite of
+        # subtract, multiply and add, so compute the same wraparound arithmetic.
+        return input + weight * (end - input)
+
     if torch.is_tensor(weight):
         weight = weight.to(input.dtype)
 
