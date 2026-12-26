@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from models.demos.common.prefill.runners import layer_completion_ring_reader as reader
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     CHUNK_FAILED,
     Completion,
@@ -290,3 +291,18 @@ def test_unknown_flags_raise():
     d = LayerCompletionRingReader(FakeRing([msg(0, 1, flags=CHUNK_FAILED + 1)]), num_layers=NUM_LAYERS)
     with pytest.raises(ValueError, match="unknown flags 2"):  # allow-pytest.raises: host-only, no device error
         d.step()
+
+
+def test_default_layer_completion_ring_base_is_per_user(monkeypatch):
+    monkeypatch.setattr(reader.os, "getuid", lambda: 1234, raising=False)
+    assert reader.default_layer_completion_ring_base() == "/tt_prefill_layer_completion_ring_1234"
+
+
+def test_unlink_stale_shm_permission_error_names_owner(monkeypatch, expect_error):
+    def deny(path):
+        raise PermissionError(1, "Operation not permitted", path)
+
+    fake_os = SimpleNamespace(remove=deny, lstat=lambda path: SimpleNamespace(st_uid=0))
+    monkeypatch.setattr(reader, "os", fake_os)
+    with expect_error(RuntimeError, "/dev/shm/tt_prefill_layer_completion_ring_0 owned by uid 0"):
+        reader.unlink_stale_shm("/tt_prefill_layer_completion_ring_0")

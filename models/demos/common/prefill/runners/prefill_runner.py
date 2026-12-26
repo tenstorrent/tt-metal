@@ -44,7 +44,11 @@ from models.demos.common.prefill.prefill_chunk import (
 from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners.hang_detector import arm_hang_detector
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
-from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
+from models.demos.common.prefill.runners.layer_completion_ring_reader import (
+    default_layer_completion_ring_base,
+    scheduler_shm_name,
+    unlink_stale_shm,
+)
 from models.demos.common.prefill.runners.layer_completion_ring_writer import (
     LayerCompletionRingWriter,
     NullLayerCompletionSink,
@@ -2011,12 +2015,6 @@ def _serve_request(
     layer_ack_service = None
     producer = None
 
-    def _unlink_stale_shm(name: str) -> None:
-        path = f"/dev/shm/{name.lstrip('/')}"
-        if os.path.exists(path):
-            logger.warning(f"[migration] removing stale shm {path} from a prior run")
-            os.remove(path)
-
     # The layer-ack channel goes up before the migration table is published: the source-side dgen
     # worker attaches to it during its pipeline bring-up and only then issues the KV-manager connect
     # that the migration layer needs before it can report WORKER_READY to wait_ready() below.
@@ -2030,7 +2028,7 @@ def _serve_request(
 
     from ttnn._experimental.layer_completion import LayerCompletionQueue, LayerCompletionRouter
 
-    ring_base = os.environ.get("PREFILL_LAYER_COMPLETION_RING", "/tt_prefill_layer_completion_ring")
+    ring_base = os.environ.get("PREFILL_LAYER_COMPLETION_RING", default_layer_completion_ring_base())
     ring_shm_name = f"{ring_base}_{stage}"
     # Record layout (layer_completion_layout.py); the migration block below uses layer space.
     layer_split = compute_layer_split(
@@ -2047,9 +2045,9 @@ def _serve_request(
     # A packed forward acks every one of its chunks on a layer before the next layer.
     open_chunks = FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1
     if reports:
-        _unlink_stale_shm(ring_shm_name)
+        unlink_stale_shm(ring_shm_name)
         if stage == master_stage:
-            _unlink_stale_shm(ack_shm_name)
+            unlink_stale_shm(ack_shm_name)
         router = LayerCompletionRouter(
             rank=rank,
             world_size=layout.num_ranks,
@@ -2106,7 +2104,7 @@ def _serve_request(
         # lockstep buffers and capture the same ops (an asymmetric allocation shifts every later address on one host
         # and deadlocks the cross-host collectives). Their records go to a private local ring that a thread empties.
         mirror_name = f"{ring_shm_name}_mirror_r{rank}"
-        _unlink_stale_shm(mirror_name)
+        unlink_stale_shm(mirror_name)
         mirror_queue = LayerCompletionQueue.create(mirror_name, completions_per_chunk=ack_layout.completions_per_chunk)
         fifo_size_bytes = _layer_ack_fifo_bytes(ack_layout.rank_record_count, runtime.config.use_trace)
         d2h_service = ttnn.D2HStreamService(
