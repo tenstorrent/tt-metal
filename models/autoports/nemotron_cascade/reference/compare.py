@@ -94,12 +94,13 @@ def main():
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
-        trace_region_size=96000000,
+        trace_region_size=192000000,
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
         adapter = CascadeForCausalLM.initialize_vllm_model(cfg, mesh, 16, 1048576)
         cache = adapter.allocate_kv_cache((8193, 1, 128, 128), None, 6)
+        adapter.generator.prepare_traces([1], sample=False)
         for path in args.trajectories:
             golden = torch.load(path, mmap=True, weights_only=True)
             cold = replay(adapter, cache, golden, args.chunk)
