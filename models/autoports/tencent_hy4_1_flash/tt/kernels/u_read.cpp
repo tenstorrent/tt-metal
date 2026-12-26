@@ -1,6 +1,7 @@
 // W core, data movement: everything this core reads from its DRAM bank (dec_read.cpp for 16 users). The experts that some user
 // needs, in ascending order, go to the bank's four readers in turn: equal work whatever they are.
 #include "u_dm.hpp"
+#include "u_guess.hpp"
 using namespace d16;
 constexpr uint32_t ROLE = DM0;
 constexpr uint32_t BURST = 16384, SS = 8, SE = 12, FLY = get_compile_time_arg_val(0), SLOTS_S = get_compile_time_arg_val(1), SLOTS_E = get_compile_time_arg_val(2),
@@ -24,7 +25,7 @@ void kernel_main() {
     uint32_t si = 0, sp = 0;              // static: item, burst
     uint32_t& round = cnt[0];
     uint32_t xi = 0, e = 0, n = 0, p = 0;  // experts: item, next expert of n, burst
-    uint32_t step = 0, rank = 0;  // the set is looked at in small steps between reads: 0 waiting, then one word at a time
+    [[maybe_unused]] uint32_t step = 0, rank = 0;  // the set is looked at in small steps between reads: 0 waiting, then one word at a time
     auto next_moe = [&]() { while (xi < items && entry(B, item0 + xi, ntab)[T_KIND] != MOE) ++xi; };
     next_moe();
     auto next_static = [&]() { while (si < items && entry(B, item0 + si, ntab)[T_BURSTS] == 0) ++si; };
@@ -45,9 +46,19 @@ void kernel_main() {
     };
     const volatile tt_l1_ptr uint32_t* uni = L(B + UNI);
     uint32_t xbase = 0;
+#if U_GUESS
+    static_assert(SLOTS_E >= GN / 4 * XB);
+    uint32_t mine = 0;  // 0: the guesses of this item not looked at, 1: they are the list, 2: over
+    auto early = [&]() { invalidate_l1_cache(); return mine == 1 && !reached(B + S_ID, round + 1); };
+#endif
     while (si < items || xi < items || fly || e < n) {
         if (fly < FLY) {
-            if (e < n && cb_pages_reservable_at_back(SE, x.fly + 1)) {
+#if U_GUESS  // attention's weights go before guesses
+            const bool later = si < items && e < n && cb_pages_reservable_at_back(SS, s.fly + 1) && early();
+#else
+            constexpr bool later = false;
+#endif
+            if (e < n && !later && cb_pages_reservable_at_back(SE, x.fly + 1)) {
                 issue(x, xbase + list[e] * EXPERT + p * BURST, p == XB - 1 ? LAST : BURST);
                 if (++p == XB) p = 0, ++e;
                 continue;
@@ -76,15 +87,32 @@ void kernel_main() {
         if (xi >= items || (step == 0 && (e < n || p))) continue;
         if (step == 0) {
             invalidate_l1_cache();
+#if U_GUESS
+            if (mine == 0) {
+                if (!reached(B + S_ID, round)) continue;
+                const volatile tt_l1_ptr uint16_t* g = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(B + guess_at(round));
+                xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
+                n = e = 0;
+                for (uint32_t k = reader; k < GN; k += 4) if (g[k]) list[n++] = g[k] - 1;
+                mine = 1;
+                continue;
+            }
+#endif
             if (!reached(B + S_ID, round + 1)) continue;
             stamp(B, ROLE, item0 + xi, 0);
             xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
             n = e = rank = 0;
             step = 1;
         } else {
+#if U_GUESS
+            rest_of(uni, reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(B + guess_at(round)), reader, [&](uint32_t j, uint32_t low, uint32_t) { list[n++] = 32 * j + __builtin_ctz(low); });
+            step = 16;
+            mine = 0;
+#else
             const uint32_t j = step - 1;
             for (uint32_t b = uni[j]; b; b &= b - 1, ++rank)
                 if ((rank & 3) == reader) list[n++] = 32 * j + __builtin_ctz(b);
+#endif
             if (++step > 16) {
                 ++round;
                 stamp(B, ROLE, item0 + xi, 2);

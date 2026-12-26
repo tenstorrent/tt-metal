@@ -16,10 +16,10 @@ U = 16
 
 
 def _offsets():
-    """the uint32 constants of u.hpp and u_dsa.hpp, so there is one map"""
-    src, env = "".join(re.sub(r"//.*", "", open(KD + n).read()) for n in ("u.hpp", "u_dsa.hpp")), {}
+    """the uint32 constants of u.hpp, u_dsa.hpp and u_guess.hpp, so there is one map"""
+    src, env = "".join(re.sub(r"//.*", "", open(KD + n).read()) for n in ("u.hpp", "u_dsa.hpp", "u_guess.hpp")), {}
     for body in re.findall(r"constexpr uint32_t ([^;(]*);", src):
-        for part in body.split(","):
+        for part in (p for p in body.split(",") if "=" in p):
             k, v = part.split("=")
             env[k.strip()] = eval(v, {}, env)
     for body in re.findall(r"enum \w+ : uint32_t \{([^}]*)\}", src):
@@ -83,7 +83,9 @@ class Decode16:
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in u.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
-        self.defs += [("HAS_DSA", str(self.sparse * int(any(k == DSA for k, _ in items)))), ("K_WHEN", os.environ.get("HY41_KWHEN", "0"))]
+        self.defs += [("HAS_DSA", str(self.sparse * int(any(k == DSA for k, _ in items))))]
+        if self.sparse == 2:
+            self.defs += [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0"))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
         self.size, self.arena = M.END, arena

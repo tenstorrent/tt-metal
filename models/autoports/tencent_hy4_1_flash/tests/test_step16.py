@@ -9,7 +9,7 @@ different times.
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
-import json, sys, time
+import json, sys, time, zlib
 from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -115,8 +115,11 @@ def speed(layers, ram):
                 i = [j for j, (k, _) in enumerate(six.d.items) if k == MOE]
                 a, b = np.polyfit([n[i.index(j)] for j in i], [d[j - 1] for j in i], 1)
                 print(f"RES   experts' items: {a:.3f} us per distinct expert + {b:.1f} us")
+                if g := [int(mem[D16.GHITS // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]:
+                    print(f"RES   guessed experts that were needed, per layer: mean {np.mean(g):.2f}: {g}")
                 print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
-            print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced", flush=True)
+            x = six.read_logits()
+            print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
             if stuck(six.d, f"context {ctx}, same step"):
                 return
         one.close()
