@@ -1,4 +1,4 @@
-Current item — compact FP32 prompt RMS traffic for grouped experts | 2026-12-26T22:08:59Z | Next — compare exact full traces and check combined accuracy | B1 32768 DRAM 67.00%
+Current item — overlap first up-projection products with input relay | 2026-12-26T22:12:35Z | Next — full expert traffic tests and adapter checks | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1565,3 +1565,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 ### Grouped expert RMS
 
 * Estimate .23 h implementation and verification, .07 h device. Prompt projection reported a 4026-cycle saving per inverse with contiguous FP32 sums. In the expert program, each group of 128 tokens writes 48 × 4096 bytes of independent partial norms and broadcasts another 4 × 4096 bytes to each worker. The consumers only need 32 entries per tile. Reuse the projection kernel's packed reduction on all 12 contributions and multicast the first 128 bytes of each inverse. The 48 KiB gathered by each of four workers has a 1.14 µs transfer floor vs .036 packed, before packing and expansion. With 184 groups per T1024, expect .3–.55 ms overall or .04–.07 ms per page. Test across both formats of paired expert weights and shortened last blocks. No new allocations, no changes in inverse precision, digit order or accumulation order.
+
+### Earlier projection issue on grouped prompts
+
+* Estimate .42 h including analysis, .09 h device. Measured E1 input relay and remaining up at T1024 with early scatter cost 1629141 clocks for 54 waves. Give the first 16 or 32 K tiles to all 15 projection workers during the previous down projection. Use a separate BF16 prefix and start computing once the down retirement barrier completes, while the remaining 68 or 52 tiles take four horizontal hops. Retain the original ascending K order. Matmul work that can now overlap is 1024 or 2048 FPU cycles, ~.94/1.88 ms per T1024 for 23 layers at 54 waves. Also remove at least 3 or 6 tiles per hop from the relays, ~.35/.71 ms of payload at 32 B/cycle. Scatter moved later previously cost .184 ms. Probe row multicast into the full and half rows vs direct sends, targeting 1–2 ms gain at T1024, before trying integration.
+* 44aac2aac37 FP32 stripe variant compiled all five roles offline at three schedules. Its full prompt test is in the device queue.
