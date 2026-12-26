@@ -1,4 +1,4 @@
-Current item — overlap first up-projection products with input relay | 2026-12-26T22:12:35Z | Next — full expert traffic tests and adapter checks | B1 32768 DRAM 67.00%
+Current item — pin final job sequence and model defaults | 2026-12-26T22:20:47Z | Next — nine-layer precision decision and targeted gate timing | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1570,3 +1570,9 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * Estimate .42 h including analysis, .09 h device. Measured E1 input relay and remaining up at T1024 with early scatter cost 1629141 clocks for 54 waves. Give the first 16 or 32 K tiles to all 15 projection workers during the previous down projection. Use a separate BF16 prefix and start computing once the down retirement barrier completes, while the remaining 68 or 52 tiles take four horizontal hops. Retain the original ascending K order. Matmul work that can now overlap is 1024 or 2048 FPU cycles, ~.94/1.88 ms per T1024 for 23 layers at 54 waves. Also remove at least 3 or 6 tiles per hop from the relays, ~.35/.71 ms of payload at 32 B/cycle. Scatter moved later previously cost .184 ms. Probe row multicast into the full and half rows vs direct sends, targeting 1–2 ms gain at T1024, before trying integration.
 * 44aac2aac37 FP32 stripe variant compiled all five roles offline at three schedules. Its full prompt test is in the device queue.
+
+### Integrated precision checks and qualification plan
+
+* c6f141e3fee 20261226-221410 passed in 273.075 s, .0759 h. All 508559360 logits equal to dc8a1160b03, cold and restored. Top-1, mean KL and p95 against FP32. Short 124/128, .0074504/.0169680. Agent 470/479, .0154208/.0195590, maximum bucket p95 .0772614. Long 354/358, .0024776/.0007621. Pro cropped 473/488, .0035450/.0128009 and full 481/488, .0007795/.0038069. All 104 layer checks passed. Replaying every active logit on the unobserved serving trace matches the observed path exactly in all four batch cases, including distinct tokens in the reversed mixed batch. The profiler check remains enabled.
+* 11b2e7e2a35 341.06 s. B1 gather 58.358→57.866 µs or ~.011 ms across all layers, B16 118.469→120.640–122.886. SSD T1024 373.19→373.47 or 387.64 µs. Exact, keep preceding defaults. f891a3616a1 195.05 s. Integrated grouped SDPA maximum checks exact for all 31 joined cases. At 1048576 T1024 single layer 146.999→127.055→146.987 ms, continued long-prefix control required.
+* Estimate .18 h for a repeatable single-commit qualification driver. Keep the pilot scripts' snapshot and watchdog safeguards. Reject model overrides, link real point inputs to physical route replay, keep raw task and readiness diagnostics, validate exact trajectories where there is a same-precision control. Budget estimate .6 h adapter including maximum, .45 h API and probe, .6 h short tasks, .12 h HTTP replay, 2.5–4 h full Diamond, 3 h Pro, 3 h Terminal, 1 h Tau, 4 h served sweep, .65 h physical. Target qualification by Dec 27 10 UTC, leaving ~27.7 h budget or ≥9 h margin. Keep GPQA early and preserve full candidate output, seed, protocol and checks.
