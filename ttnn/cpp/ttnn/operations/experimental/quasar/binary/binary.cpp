@@ -943,10 +943,15 @@ Tensor where(
     // Two tensors and one scalar. The native gate decides what runs: a condition that is not bf16 is refused there, not
     // converted here. As in the mainline where, the output takes memory_config, else the tensor value's memory config.
     const auto scalar_of = [](const operations::ternary::TensorScalarVariant& value) {
-        if (std::holds_alternative<int>(value)) {
-            return static_cast<float>(std::get<int>(value));
-        }
-        return std::get<float>(value);
+        return std::visit(
+            []<typename T>(const T& scalar) -> float {
+                if constexpr (std::is_same_v<T, Tensor>) {
+                    TT_THROW("ttnn::where: expected a scalar operand");
+                } else {
+                    return static_cast<float>(scalar);
+                }
+            },
+            value);
     };
     if (true_is_tensor) {
         const Tensor& t_true = std::get<Tensor>(value_true);
