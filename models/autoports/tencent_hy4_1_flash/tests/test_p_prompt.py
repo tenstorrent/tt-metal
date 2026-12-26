@@ -23,7 +23,7 @@ SIZE = 0x15A400  # what the 2048-token chain needs
 def main(text, n, more, sizes):
     ck, tab, g, bad = Checkpoint(), E.Tables(), Golden(text), []
     ids = np.r_[[120002, 120002], np.asarray(g.tokens[: n + more])].astype(np.int32)  # ids[i + 2]: position i
-    with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
+    with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         W = Weights(m, ck)
         arena = Arena(m, max(M.PM_TOP + 4 * M.PM_GEN, SIZE))
@@ -90,7 +90,7 @@ def main(text, n, more, sizes):
         p.chunk(0, ids[: min(n - 1, sizes[-1]) + 2], 0, min(n - 1, sizes[-1])) if n - 1 <= sizes[-1] else None
         u.force(ids[n - 1 : n + 2], n - 1)
         f = u.step()
-        tok = u.token(f - 0)
+        tok = u.token(f)
         first = (time.perf_counter() - t0) * 1e3
         print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
         if not np.isfinite(a).all() or kl > 0.05:
