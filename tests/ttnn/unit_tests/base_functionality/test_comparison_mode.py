@@ -264,6 +264,13 @@ def test_moreh_adam_golden_skips_param_and_compares_optimizer_state():
     assert all(record["matches"] for record in comparison_records)
 
 
+def test_moreh_arange_golden_keeps_int32_exact_past_float32_precision():
+    golden = ttnn.get_golden_function(ttnn.moreh_arange)(16777216, 16777280, 1, dtype=ttnn.int32)
+    expected = torch.arange(16777216, 16777280, 1, dtype=torch.int32)
+
+    assert torch.equal(golden, expected)
+
+
 def test_prepare_backward_golden_inputs_clears_accumulated_gradients():
     input_tensor = torch.tensor([2.0], requires_grad=True)
     prepared_args, _ = ttnn.decorators.prepare_backward_golden_inputs(((input_tensor,), {}))

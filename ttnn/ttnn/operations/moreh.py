@@ -64,9 +64,12 @@ ttnn.attach_golden_function(ttnn.moreh_abs_pow, golden_function=_golden_abs_pow)
 def _golden_arange(start=0, end=None, step=1, *_, dtype=None, **__):
     import torch
 
+    torch_dtype = ttnn.ttnn_dtype_to_torch_dtype(dtype) if dtype is not None else None
+    if torch_dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+        return torch.arange(start, end, step, dtype=torch_dtype)
     output = torch.arange(start, end, step, dtype=torch.float32)
-    if dtype is not None:
-        output = output.to(ttnn.ttnn_dtype_to_torch_dtype(dtype))
+    if torch_dtype is not None:
+        output = output.to(torch_dtype)
     return output
 
 
