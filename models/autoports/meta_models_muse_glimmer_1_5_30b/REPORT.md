@@ -1,4 +1,4 @@
-**Status:** current item: serve build b9 (KV blocks spread over the banks), all short checks and a sweep on the used server | started: 2026-12-26T16:35Z | next: 32-row speculation program for 5 to 16 users, accuracy at 262K, gated evals on the final build | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: drafter for up to 8 users (room for 8 groups, a race in its head), 32-row speculation program | started: 2026-12-26T17:36Z | next: build b10 with all short checks, gated evals on the final build | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -346,3 +346,4 @@ the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Bl
 - current item: odd replies in the question evals against fp32; device checks of the faster prefill attention | started: 2026-12-26T14:06Z
 - current item: serve build b8 (faster prefill attention, logit_bias and min_p beside speculation), all short checks | started: 2026-12-26T14:33Z
 - current item: KV blocks spread over the DRAM banks, speculation for up to 8 users | started: 2026-12-26T15:27Z
+- current item: serve build b9 (KV blocks spread over the banks), all short checks and a sweep on the used server | started: 2026-12-26T16:35Z
