@@ -76,7 +76,7 @@ def real_layer(mesh, index, goldens, tokens):
     layer.check(y + x, hidden[index + 1, :tokens])
 
 
-def synthetic(mesh, batch, position):
+def synthetic(mesh, batch, position, every_row):
     import ttnn
 
     from . import layer
@@ -114,9 +114,10 @@ def synthetic(mesh, batch, position):
         layer.check(rank[:, :1024], torch.stack(gold))
         assert not rank[:, 1024:].count_nonzero()
     if batch > 1:
-        solo = project(mesh, weights, x[:1], positions[:1], table, kv)
-        torch.testing.assert_close(result[:, :1], solo, rtol=0, atol=0)
-        print("First row exactly matches B1", flush=True)
+        for i in range(batch if every_row else 1):
+            solo = project(mesh, weights, x[i : i + 1], positions[i : i + 1], table[i : i + 1], kv)
+            torch.testing.assert_close(result[:, i : i + 1], solo, rtol=0, atol=0)
+        print("Rows exactly matching B1", batch if every_row else 1, flush=True)
     for buf, offset in zip(kv, (1024, 1152), strict=True):
         host = ttnn.to_torch(ttnn.get_device_tensors(buf)[0])
         for i, p in enumerate(positions):
@@ -134,13 +135,18 @@ def main():
     parser.add_argument("--goldens", type=Path, default=Path("/tmp/cascade-reference/short.pt"))
     parser.add_argument("--positions", nargs="*", type=int, default=[128, 379, 8192, 32768])
     parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--every-row", action="store_true")
+    parser.add_argument("--profile", nargs="+", type=int)
+    parser.add_argument("--reps", type=int, default=10)
     args = parser.parse_args()
+    if args.profile:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     torch.set_num_threads(2)
     torch.manual_seed(794)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
-        trace_region_size=16000000,
+        trace_region_size=32000000 if args.profile else 16000000,
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
@@ -152,7 +158,17 @@ def main():
         for index in args.layers:
             real_layer(mesh, index, args.goldens, args.tokens)
         for position in args.positions:
-            synthetic(mesh, args.batch, position)
+            synthetic(mesh, args.batch, position, args.every_row)
+        if args.profile:
+            from . import layer
+            from .profile_layer import profile
+
+            source = torch.load(args.goldens, weights_only=True, mmap=True)
+            weights = layer.Weights()
+            for batch in sorted({1, args.batch}):
+                for context in args.profile:
+                    torch.manual_seed(502)
+                    profile(mesh, weights, source, 5, batch, args.reps, False, context=context)
     finally:
         ttnn.close_mesh_device(mesh)
 
