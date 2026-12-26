@@ -43,6 +43,50 @@ The host writes flag and rows to the hub only (`EVR + g EVS`); its own multicast
 dispatcher's. The hub waits for the feed number (all bits set: the host's loop has ended) and sends the 48 KB of the layer at hand to
 all cores at `EVB`, a different address than its own copy. Each W core lays out its chip's quarter as tiles.
 
+## Sparse attention for 16 users (12 layers; design, not built)
+DRAM state is the one-user program's, unchanged (`d_map.h`): group g on chip g % 4, latents and keys in pool pages through the slot's
+page table, unfinished groups' token keys per slot, slot and position from the header. An inactive row (position -1) runs no job.
+
+Floor per chip and layer, 16 users with more than 2048 tokens each:
+
+| | us | |
+|---|---|---|
+| static weights | 39 | roofline.py: gate and o_proj 13.1 each, q_b 4.4, kv_b 3.8, q_a 1.6, indexer 1.3, kv_a 0.9 |
+| chosen latents | 18.4 | 16 x 512 tokens x 1152 B |
+| keys, bfp8 | 1.1 / 8.7 / 35 at 4K / 32K / 128K tokens per user | 17/32 of roofline.py's figure, which counts bf16 |
+| sum | 58 / 66 / 92 | |
+
+**First version: users one after the other on the one-user kernels.** The 24 cores of the one-user program's two boxes run `d_*` as
+they are (included, not edited), job number 16 x item + row; the first 16 are also the window K cores. New are the edges:
+- in: W cores -> owners as for the window layers (kv_a: latent 512, rotary 64, token key 128, head weights 16 values; the index query: 512 per chip), one row per user; user core u norms and turns its token,
+  writes it to the pool, and holds the user's index query, head weights, token key and query until its job starts;
+- order: a job starts when all 24 cores are done with the one before (their input areas are single), so user u's core sends only then;
+- out: the four chips' sums of head h go to the W cores of the owner chip, one area per user (4 x 1088 B x 16 = 68 KB per W core), which
+  divide and go on with gate and o_proj for all rows at once, as in a window layer.
+A user's arithmetic is that of a job alone, so rows and neighbours cannot matter.
+Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
+o to next input): **about 530 us per item**, 6.4 ms per step for 12.
+
+**Second version: all users at once.** A job per user in parallel, exchanges shared:
+- scores: every (user, key block) on 24 cores, about 0.1 us per block (estimated: 9 us at 32K);
+- cut: user core u is the histogram core of user u; one exchange carries all 16 histograms, so 16 users take the rounds of one
+  (16 us from scores to list for one user);
+- attention: 2048 tokens over 4 chips are 512 per chip, the size of a window. The window kernels `u_k_*` run it, with a list of groups
+  instead of a ring slot, and numerators and divisors apart. 32 heads instead of 16, so two cores per user: K core u and user core u;
+- a user's units are added in ascending order on one core, so the result does not depend on rows.
+Time, estimated: query 20, scores 9, lists 16-20, latents and attention 30, exchange 8, tail 62: **about 150 us per item** at 32K, 4.6 ms per
+step less than the first version. The tail is shared with the window layers.
+
+Risks: code space of the W cores (69.5 of 70.7 KB before the sparse kind; needs one shared matmul as `mm_any` in dec_w_c.cpp), L1 of the
+first 16 K cores (window latents 640 KB, sparse block 816 KB: its constants must be moved out of the way in an own copy of the map).
+
+| Step | Estimated h |
+|---|---|
+| First version: edges, order, W tail, test of a whole layer 5 against goldens | 2 |
+| Layer 0 (sparse + dense), layer 1 (engram + sparse + experts) | 0.5 |
+| Second version: selection for 16 users as a block of its own | 3 |
+| Second version: attention on two cores per user, integration | 2 |
+
 ## State and constants
 Constants: weight images and boundary constants in DRAM; tables, biases, query norms, sinks in L1 (reloaded with the program; arena
 image "sixteen"). The window rings are state and live in DRAM, in the one-user program's buffer (`ring=`), 16 slots per layer: nothing in
