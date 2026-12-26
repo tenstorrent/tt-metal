@@ -67,12 +67,21 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
     static_assert(horizontal && !reverse && payload == 2048);
     // A five-column ring duplicates the initial scatter on each half.
     // The two rings have disjoint destination columns and sync counters.
-    constexpr uint32_t span = RELAY_PACKET == 3 ? 5 : 10;
+    constexpr uint32_t span = RELAY_PACKET == 3 || RELAY_PACKET == 6 ? 5 : 10;
+#if RELAY_PACKET >= 4
+    // Keep each forwarded range contiguous. The rotation spreads adjacent
+    // producers over target rows even when they share a destination column.
+    const uint32_t run = RELAY_PACKET == 4 ? 9 : (width + span - 1) / span;
+#endif
     const auto owner = logical == 100 ? core : logical;
     if (owner < width) {
         for (uint32_t i = 0; i < 10; ++i) {
             for (uint32_t half = 0; half < 10; half += span) {
+#if RELAY_PACKET >= 4
+                const uint32_t target = (row + col + i) % 10 * 10 + half + owner / run;
+#else
                 const uint32_t target = (row + i) % 10 * 10 + half + owner % span;
+#endif
                 noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
             }
         }
@@ -82,11 +91,21 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
     const uint32_t adjacent = core - col % span + (col + direction) % span;
     auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     const auto signal = peer_addr(adjacent, get_semaphore(2));
+#if RELAY_PACKET < 4
     // Only the atomic command buffer is used by the semaphore increments.
     // Keep the adjacent worker and transfer size in the write command buffer.
     noc_async_write_one_packet_set_state(peer_addr(adjacent, 0), payload);
+#endif
     uint32_t sender = col % span;
     for (uint32_t hop = 1; hop < span; hop++) {
+#if RELAY_PACKET >= 4
+        const auto first = sender * run;
+        if (first < width) {
+            const auto n = width - first < run ? width - first : run;
+            const auto p = dst + 2048 * first;
+            noc_async_write(p, peer_addr(adjacent, p), n * payload);
+        }
+#else
 #if RELAY_PACKET >= 2
 #pragma GCC unroll 3
 #endif
@@ -94,6 +113,7 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
             const uint32_t p = dst + 2048 * k;
             noc_async_write_one_packet_with_state(p, p);
         }
+#endif
         noc_async_write_barrier();
         noc_semaphore_inc(signal, 1);
         noc_semaphore_wait_min(ready, hop);

@@ -515,7 +515,7 @@ def run(
             assert long_prompt and row_multicast in (1, 2)
             defines.append(("ROW_MULTICAST", str(row_multicast)))
         if relay_packet:
-            assert line_exchange == 8 and split in (4, 5) and relay_packet in (1, 2, 3)
+            assert line_exchange == 8 and split in (4, 5) and relay_packet in (1, 2, 3, 4, 5, 6)
             defines.append(("RELAY_PACKET", str(relay_packet)))
         if reader_gather:
             assert long_prompt and local_moves == 3 and not pipe_gather and reader_gather in (1, 2, 3)

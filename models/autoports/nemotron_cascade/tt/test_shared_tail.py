@@ -14,7 +14,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, carry=False, repeat=False, packets=False):
+def test(mesh, carry=False, repeat=False, packets=False, runs=False):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
     out = upload(mesh, torch.zeros(4, 128, 2688), True)
@@ -36,7 +36,7 @@ def test(mesh, carry=False, repeat=False, packets=False):
                 metadata=meta,
                 prompt_groups=True,
                 shared_tail=3 if carry or packets else mask,
-                relay_packet=mask if packets else 0,
+                relay_packet=mask + 3 if runs and mask else mask if packets else 0,
                 carry_expert=mask if carry else 0,
                 timing=stamps,
                 **layer,
@@ -111,7 +111,10 @@ if __name__ == "__main__":
     parser.add_argument("--carry", action="store_true")
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--packets", action="store_true")
+    parser.add_argument("--runs", action="store_true")
     args = parser.parse_args()
+    if args.runs:
+        args.packets = True
     if args.carry and args.packets:
         parser.error("Test the two changes independently")
     torch.set_num_threads(4)
@@ -122,6 +125,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        test(dev, args.carry, args.repeat, args.packets)
+        test(dev, args.carry, args.repeat, args.packets, args.runs)
     finally:
         ttnn.close_mesh_device(dev)
