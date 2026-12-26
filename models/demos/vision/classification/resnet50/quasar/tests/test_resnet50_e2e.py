@@ -3,30 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-FULL resnet50 end-to-end on the 2-core Quasar emulator (#48552).
+Full resnet50 end to end on Quasar (stem -> maxpool -> layers 1-4 -> avgpool -> fc), every op on the device,
+final 1000-class logits against the torch golden.
 
-This is the successor to test_resnet50_layers_1_3.py: it runs the WHOLE network (stem -> maxpool -> layers 1-4
--> avgpool -> fc) and checks the final 1000-class logits against the torch golden, now that LAYER 4 has a working
-2-core path.
+Needs the full grid: layer 4 does not fit a two-node grid (test_resnet50_layers_1_3.py is the slice that does).
 
-Layer4 route: every layer4 conv runs HEIGHT_SHARDED on the fused conv (K-sliced), avoiding the block-sharded
-0x0119. Validated op-by-op by test_conv2d_layer4_l1_fit.py.
+Shard layouts are the ones Blackhole uses: layers 1-2 and the layer 3 convs HEIGHT_SHARDED, the
+layer3_module1 downsample (@28) and all of layer 4 BLOCK_SHARDED.
 
-FULLY ON DEVICE now (previously host-fallbacked; fixed):
-  * stem conv1 (folded 4x4): the DRAM-slice slice_write per-core/width TILE-pad mismatch is fixed in
-    op_slicing.cpp (recover true 4D shape before slice_write); verified by test_conv2d_stem.py.
-  * maxpool: _MAXPOOL_ON_DEVICE=True after the unpack_tilizeA_B operandB(scaler) BD reprogram fix.
-  * downsamples (all): every s2 1x1 downsample runs HEIGHT_SHARDED on the fused conv. layer3_module1 @28 is
-    routed HS on Quasar; verified by test_conv2d_layer3_downsample_split.py.
-
-REQUIRES (until the K-spill 0x10000 has its full real fix): run with the DPRINT mask on --
-  unset TT_METAL_LLK_ASSERTS; TT_METAL_DPRINT_CORES=all
-so the K-spill matmul's mm_partials wait->pop hazard stays masked (the copy_tile interpose is only a partial fix).
-
-Run (emulator):
-  unset TT_METAL_LLK_ASSERTS
-  TT_METAL_DPRINT_CORES=all TT_METAL_FORCE_JIT_COMPILE=1 \
-  TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false, "enable_logging": true}' \
+Run (ttsim, slow dispatch):
   pytest -q models/demos/vision/classification/resnet50/quasar/tests/test_resnet50_e2e.py
 """
 
@@ -51,19 +36,10 @@ def test_resnet50_e2e(device, use_pretrained_weight, model_location_generator):
     if (device.compute_with_storage_grid_size().x, device.compute_with_storage_grid_size().y) == (8, 7):
         pytest.skip("Test is not supported on n300 (8,7) grid")
 
-    saved = {
-        k: os.environ.get(k)
-        for k in ("RESNET_PCC_LOG", "TT_METAL_QSR_RESNET_FREE_CONV_WEIGHTS")
-    }
+    saved = {k: os.environ.get(k) for k in ("RESNET_PCC_LOG", "TT_METAL_QSR_RESNET_FREE_CONV_WEIGHTS")}
     # No TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3 -> the model runs the FULL network including layer4/avgpool/fc.
     os.environ["RESNET_PCC_LOG"] = "1"  # per-op [GOLDENPCC] so the FIRST diverging op is visible on failure
     os.environ["TT_METAL_QSR_RESNET_FREE_CONV_WEIGHTS"] = "1"  # eager run: all conv weights exceed one DRAM bank
-    # ALL convs now run ON DEVICE (last host bypass removed):
-    #   - stem: DRAM-slice width tile-pad slice_write fixed (op_slicing.cpp); verified by test_conv2d_stem.py.
-    #   - maxpool: _MAXPOOL_ON_DEVICE=True (unpack_tilizeA_B operandB BD fix).
-    #   - downsamples: all HEIGHT_SHARDED on the fused conv; layer3_module1 @28 routed HS on Quasar
-    #     (test_conv2d_layer3_downsample_split.py, test_conv2d_layer2_downsample.py).
-    _saved_cod = dict(_rn._CONV_ON_DEVICE)
     try:
         test_infra = create_test_infra(
             device,
@@ -93,7 +69,6 @@ def test_resnet50_e2e(device, use_pretrained_weight, model_location_generator):
         if use_pretrained_weight:
             assert dev_top1 == golden_top1, f"top-1 mismatch: device={dev_top1} golden={golden_top1}"
     finally:
-        _rn._CONV_ON_DEVICE.update(_saved_cod)
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)

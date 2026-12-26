@@ -5,10 +5,9 @@
 """
 Validate the layer3_module1 1x1 stride-2 downsample HEIGHT_SHARDED on the Quasar fused conv.
 
-The resnet50 layer3_module1 downsample (in=512, out=1024, 1x1, stride 2, input 28x28) used to be forced
-BLOCK_SHARDED: a block-sharded 1x1 splits K across the grid columns (in0_num_blocks_w>1) and deadlocks in the
-multi-K-block accumulate on the 2-core grid (tt-metal #48679 / tt-llk #48504). This checks the HEIGHT_SHARDED
-route keeps all 1024 output channels (no N-halving) and matches a torch golden (PCC ~0.99).
+The model runs the layer3_module1 downsample (in=512, out=1024, 1x1, stride 2, input 28x28) BLOCK_SHARDED, as
+Blackhole does (test_quasar_conv2d_layer3_downsample_bs covers that layout). This checks that the HEIGHT_SHARDED
+layout of the same conv keeps all 1024 output channels and matches a torch golden.
 
 (The file name is historical: this case used to run on the removed two-program split.)
 
@@ -65,7 +64,7 @@ def test_quasar_layer3_module1_downsample_hs_split(mesh_device):
     tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.bfloat16)
     tt_bias = ttnn.from_torch(torch_bias.reshape(1, 1, 1, out_ch), dtype=ttnn.bfloat16)
 
-    # Model routing for @28: HEIGHT_SHARDED (like layer2 @56 / layer4 @14) on the fused conv path.
+    # HEIGHT_SHARDED here (the model itself runs this conv BLOCK_SHARDED).
     # The rest mirrors run_downsample_if_req.
     conv_config = ttnn.Conv2dConfig(
         weights_dtype=ttnn.bfloat16,

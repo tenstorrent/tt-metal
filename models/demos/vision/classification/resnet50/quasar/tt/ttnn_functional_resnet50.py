@@ -436,10 +436,8 @@ class resnet50Bottleneck:
                     weights_dtype=self.model_config["WEIGHTS_DTYPE"],
                     shard_layout=(
                         ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-                        # [#48552] Quasar: route the layer3_module1 downsample (512->1024 s2 @28x28) HEIGHT_SHARDED.
-                        # BLOCK is a dead end on the 2-core grid (grid splits K -> nbw2 -> fused conv_bmm multi-K
-                        # hang). Validated by test_conv2d_layer3_downsample_split.py. WH/BH keep @28 block-sharded.
-                        if height_sharding and (input_height != 28 or is_quasar())
+                        # The layer3_module1 downsample (512->1024 s2 @28x28) is block-sharded on every arch.
+                        if height_sharding and input_height != 28
                         else ttnn.TensorMemoryLayout.BLOCK_SHARDED
                     ),
                     deallocate_activation=True,
@@ -1376,11 +1374,10 @@ class resnet50:
         if os.environ.get("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3") == "1":
             return x
 
-        # [#48552] Quasar: layer4 runs HEIGHT_SHARDED (K-sliced fused conv; the weights stream in K-blocks, so the
-        # full K=144 x N=16 weights never sit in L1 at once), avoiding the block-sharded fused conv's 0x19.
-        # Validated standalone by test_conv2d_layer4_l1_fit.py. WH/BH keep their block path.
+        # Layer 4 is block-sharded on every arch. Height-sharded, every node keeps the whole output width of the
+        # weights, and the 1x1 1024->2048 downsample (4 MB) does not fit a node's L1.
         reshard = is_blackhole() or is_quasar()
-        height_shard = is_quasar()
+        height_shard = False
 
         if is_wormhole_b0():
             block_mem_config = ttnn.create_sharded_memory_config(
@@ -1420,7 +1417,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] height-sharded (else defaults block-sharded -> 0x19)
+            height_sharding=height_shard,
             layer_module="layer4_module2",
         )
 
@@ -1431,7 +1428,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] height-sharded
+            height_sharding=height_shard,
             layer_module="layer4_module3",
         )
 
