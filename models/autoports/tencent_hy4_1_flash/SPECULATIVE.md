@@ -234,9 +234,11 @@ pass. Plugin, scheduler and every API parameter stay as they are. (Told, vLLM wo
 The engine loses nothing measurable: it empties the buffer in 2-4 ms and waits for the pass. The stand-in does not show the real backend's own work per pass (start a trace,
 read two published lines); today that is about 0.25 ms per step (154 served, 160 offline).
 
-**Loop.** A steady `decode` hands out a number n, `read_end` returns token n of the stream, waiting for a pass if it is not there. Whenever a pass has ended, or the plugin has taken
-tokens, the adapter submits passes until two are under way. A pass needs nothing from the host: accept, drafts and the next header are made on the device.
-The host finds the accepted count again, from the results and the drafts that the device publishes.
+**Loop** (`tt/spec/loop.py`). A steady `decode` hands out a ticket for the next position, `read_end` returns its token, waiting for a round (pass + drafter) if it is not there. At every
+`decode` the adapter submits rounds until two are under way, only there, so that no other thread than the plugin's calls into ttnn. A ticket is given only if the rounds under way are
+certain to bring its token (one each at least); so it can also be read after the request has ended. A round needs nothing from the host but the engram rows of its tokens: accept,
+drafts and the next header are made on the device. In a round the drafter publishes the one line of 16 words (`s.hpp` L_ACC): the two tokens before the anchor, the anchor, the drafts, how many
+rows were right, the position. The adapter's tokens and the engram rows of the next pass follow from it: row b belongs to words b, b + 1, b + 2 (`engram.cpp`, row mode 3).
 
 Let v = the position the plugin believes in (steps submitted), A = the last known anchor, 5 rows at most per pass. A pass that is submitted while another one runs can write up to A + 9.
 
@@ -258,6 +260,20 @@ Let v = the position the plugin believes in (steps submitted), A = the last know
 
 A pass that is dropped costs time only while something else waits. While another prompt is read in chunks, every reload starts with a one-row pass (7.8 ms instead of 6.2): accepted, rare.
 The stand-in backend gets the same loop, with drafts right or wrong at will, wrong rows really written and the raw keys kept in 4 places, so that a broken rule shows on the host.
+
+### The drafter's program
+The pass's sources with `DFLY` defined, its 15 items behind the pass's in one table, all counters go on (`s.hpp` FSTART .. FCHAIN, `Program.draft`). Its plain residual is a boundary with one
+stream. The five sparse layers get the target's groups from a DRAM page that the pass leaves per layer and row, add the block's own tokens, and write nothing to the pool.
+
+| Check | Where | State |
+|---|---|---|
+| Both programs compile, stacks, kernel buffer (pass 4.1 KB left, drafter 20.9 KB) | `tools/stack_build.py verify drafter` | passes |
+| Engram rows of a text and its drafts, what a reload refuses | `tests/test_engram_line.py`, host | passes, 1263 rows |
+| The loop on a stand-in whose rejected rows are really written: random drafts, stops, late reads, two threads | `tests/test_spec_loop.py`, host | passes, 305,468 tokens; without the raw-key rule 20 of 60 runs fail, without the page rule 55 |
+| Drafts and logits against `ref/dfly.py` on 48 anchors below and past 2048; time of a round; the loop's text against single rows, greedy and at 0.9 | `tests/test_dfly.py`, boards | not run yet |
+| Changes between all programs, with engram rows still owed | `tests/test_spec_switch.py 2 drafter`, boards | not run yet |
+
+Not built yet: the confidence head (244 against 235 tokens/s with 3 drafts always, computed).
 
 ### State after a rejection
 Everything is addressed by position, so nothing is copied back:
