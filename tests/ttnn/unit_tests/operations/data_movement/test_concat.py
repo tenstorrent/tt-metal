@@ -410,6 +410,30 @@ def test_sharded_concat_with_groups(device, input_shapes, output_shape, dim, gro
         assert_equal(expected, actual)
 
 
+# Only two height-sharded L1 inputs reach a factory that implements groups; the others ignore groups.
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["rm", "tile"])
+@pytest.mark.parametrize(
+    "num_inputs, sharded", [(2, False), (3, True)], ids=["two_interleaved", "three_height_sharded"]
+)
+def test_concat_groups_rejected_off_two_height_sharded_inputs(device, expect_error, layout, num_inputs, sharded):
+    shape = (1, 1, 32, 32)
+    input_config = height_sharded_l1_config(shape, 1) if sharded else ttnn.DRAM_MEMORY_CONFIG
+    output_config = height_sharded_l1_config((1, 1, 32, 32 * num_inputs), 1) if sharded else ttnn.DRAM_MEMORY_CONFIG
+    input_tensors = [
+        ttnn.from_torch(
+            random_torch_tensor(ttnn.bfloat16, shape),
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            device=device,
+            memory_config=input_config,
+        )
+        for _ in range(num_inputs)
+    ]
+
+    with expect_error(RuntimeError, "Groups > 1 is only supported for a width concat of two height-sharded L1 tensors"):
+        ttnn.concat(input_tensors, dim=3, memory_config=output_config, groups=2)
+
+
 @pytest.mark.parametrize(
     "inputs, output_shard_shape, shard_grid, strategy, layout",
     (
