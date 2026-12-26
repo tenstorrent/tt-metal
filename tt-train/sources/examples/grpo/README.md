@@ -134,6 +134,12 @@ HuggingFace format first, then pass the output directory to `--models`:
 python3 convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
 ```
 
+### Math arena (web demo)
+
+[`math_arena/`](math_arena/README.md) — a web page that streams the answers of Qwen3-1.7B-Base,
+its calculator SFT and GRPO checkpoints, and Qwen3-1.7B side by side, served with tt-transformers
+on one p150 or a QuietBox.
+
 ---
 
 ## Device Config

@@ -1,0 +1,8 @@
+# One Blackhole p150. The four models share the chip: every decode step issues one token for each
+# model in turn, so each model gets about a quarter of the chip.
+max_seq_len: 8192  # KV cache length per model
+precision: accuracy  # accuracy | performance | rollout (the GRPO rollout preset)
+engines:  # one process each
+  - mesh_shape: [1, 1]
+    trace_region_size: 134217728  # bytes per chip; holds the 4 decode traces
+    placement: {base: 0, sft40: 0, grpo300: 0, qwen3: 0}  # model id -> device index in this engine's mesh

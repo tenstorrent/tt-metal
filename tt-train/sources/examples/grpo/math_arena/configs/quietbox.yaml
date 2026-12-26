@@ -1,0 +1,22 @@
+# Blackhole QuietBox (4x p150). One process per chip, each seeing only its chip through
+# TT_VISIBLE_DEVICES, so the prefill, decode and host sampling of the four models all run in parallel.
+# configs/quietbox_mesh.yaml is the same split as one process with a [1, 4] mesh.
+max_seq_len: 8192  # KV cache length per model
+precision: accuracy  # accuracy | performance | rollout (the GRPO rollout preset)
+engines:  # one process each
+  - visible_devices: "0"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000  # bytes per chip; holds 1 decode trace
+    placement: {base: 0}  # model id -> device index in this engine's mesh
+  - visible_devices: "1"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {sft40: 0}
+  - visible_devices: "2"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {grpo300: 0}
+  - visible_devices: "3"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {qwen3: 0}

@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Math Arena</title>
+<style>
+:root {
+  --bg: #f6f6f3; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dc;
+  --think: #8a8a83; --accent: #3b5bdb; --tool-bg: #eef2ff; --tool-ink: #2f44a8;
+  --ok-bg: #e6f4ea; --ok-ink: #1e6b34; --bad-bg: #fbe9e7; --bad-ink: #b3261e; --unknown-bg: #ecebe7; --unknown-ink: #55554f;
+  --user: #1d1d1b; --user-ink: #fff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9d9c95; --line: #33332f;
+    --think: #85847d; --accent: #8ea4ff; --tool-bg: #232a45; --tool-ink: #b4c2ff;
+    --ok-bg: #173523; --ok-ink: #8fd8a6; --bad-bg: #3d1916; --bad-ink: #f4a49c; --unknown-bg: #2c2c29; --unknown-ink: #b9b8b1;
+    --user: #ecebe6; --user-ink: #161615;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: flex; flex-direction: column; }
+header { padding: 12px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+header h1 { font-size: 16px; margin: 0; }
+header .sub { color: var(--muted); font-size: 13px; }
+#log { flex: 1; overflow-y: auto; padding: 16px 20px 8px; }
+.exchange { margin: 0 auto 28px; max-width: 1600px; }
+.question { margin-left: auto; max-width: 760px; width: fit-content; background: var(--user); color: var(--user-ink);
+  padding: 10px 14px; border-radius: 14px 14px 4px 14px; white-space: pre-wrap; margin-bottom: 12px; }
+.grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1200px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .grid { grid-template-columns: 1fr; } #log, header, footer { padding-left: 16px; padding-right: 16px; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; min-height: 220px; }
+.card-head { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+.card-head .name { font-weight: 600; }
+.card-head .tag { color: var(--muted); font-size: 12px; }
+.card-head .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.answer { font-variant-numeric: tabular-nums; font-weight: 700; padding: 2px 10px; border-radius: 999px; font-size: 14px; white-space: nowrap; }
+.answer.right { background: var(--ok-bg); color: var(--ok-ink); }
+.answer.wrong { background: var(--bad-bg); color: var(--bad-ink); }
+.answer.unknown { background: var(--unknown-bg); color: var(--unknown-ink); }
+.answer.empty { font-weight: 500; font-size: 12px; }
+.gold { text-align: right; color: var(--muted); font-size: 12px; margin: -6px 0 12px; }
+.gold b { color: var(--ink); font-variant-numeric: tabular-nums; }
+#picked { color: var(--muted); font-size: 12.5px; margin-top: 6px; min-height: 1em; }
+#picked b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.expected { color: var(--muted); font-size: 12px; margin-right: 6px; white-space: nowrap; }
+.body { padding: 10px 12px; overflow-y: auto; max-height: 460px; white-space: pre-wrap; word-wrap: break-word; font-size: 13px; flex: 1; }
+.think { color: var(--think); font-style: italic; }
+.think::before { content: "thinking · "; font-style: normal; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.tool { display: inline-flex; gap: 6px; align-items: center; background: var(--tool-bg); color: var(--tool-ink);
+  font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 3px 8px; border-radius: 6px; margin: 4px 0; white-space: nowrap; }
+.tool b { font-weight: 700; }
+.final { display: inline-block; background: var(--ok-bg); color: var(--ok-ink); font-weight: 700; padding: 1px 8px; border-radius: 6px; }
+.cursor::after { content: "▍"; color: var(--accent); animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.card-foot { padding: 6px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; display: flex; justify-content: space-between; }
+.err { color: #d0453a; }
+footer { border-top: 1px solid var(--line); padding: 12px 20px 16px; background: var(--bg); }
+.composer { max-width: 1000px; margin: 0 auto; }
+form { display: flex; gap: 8px; }
+textarea { flex: 1; resize: none; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px; min-height: 46px; max-height: 200px; }
+textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+button { font: inherit; border: 0; border-radius: 10px; padding: 0 18px; background: var(--accent); color: #fff; cursor: pointer; font-weight: 600; }
+button.stop { background: #d0453a; }
+button:disabled { opacity: .5; cursor: default; }
+.opts { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+.opts label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+.opts input[type=range] { width: 120px; accent-color: var(--accent); }
+#tempval { color: var(--ink); font-variant-numeric: tabular-nums; min-width: 4.5em; }
+.opts input[type=number] { width: 4.5em; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 1px 4px; font-variant-numeric: tabular-nums; }
+.chip { background: var(--panel); border: 1px solid var(--line); color: var(--ink); border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; font-weight: 400; }
+#status { margin-left: auto; }
+.empty { color: var(--muted); text-align: center; margin-top: 10vh; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Math Arena</h1>
+  <span class="sub">Four Qwen3-1.7B variants, one question. Base · SFT 40 · SFT 40 + GRPO 300 · Qwen3-1.7B</span>
+  <span class="sub" id="device" style="margin-left:auto"></span>
+</header>
+<div id="log"><div class="empty" id="empty">Ask a math word problem. All four models answer at the same time.</div></div>
+<footer>
+  <div class="composer">
+    <form id="form">
+      <textarea id="q" rows="1" placeholder="e.g. A baker makes 24 muffins per tray and bakes 7 trays. She sells 150. How many are left?"></textarea>
+      <button id="send" type="submit">Ask</button>
+    </form>
+    <div id="picked"></div>
+    <div class="opts">
+      <label title="The same for every model. 0 is greedy decoding.">Temperature
+        <input type="range" id="temp" min="0" max="2" step="0.05" value="1"> <span id="tempval">1.00</span></label>
+      <label title="Sample from the k most likely tokens; 0 turns it off. The same for every model.">top-k
+        <input type="number" id="topk" min="0" max="1000" step="1" value="32"></label>
+      <label title="Sample from the smallest set of tokens whose probability adds up to p; 1 turns it off. The same for every model.">top-p
+        <input type="number" id="topp" min="0.01" max="1" step="0.01" value="1"></label>
+      <label><input type="checkbox" id="thinking" checked> Qwen3-1.7B thinking</label>
+      <span>Random test problem:</span>
+      <button type="button" class="chip" data-set="gsm8k">GSM8K</button>
+      <button type="button" class="chip" data-set="gsm-hard">gsm-hard</button>
+      <span id="status"></span>
+    </div>
+  </div>
+</footer>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const log = $("#log"), form = $("#form"), qEl = $("#q"), sendBtn = $("#send");
+let MODELS = [], controller = null, samplingSet = false;
+const showTemp = () => {
+  const t = parseFloat($("#temp").value);
+  $("#tempval").textContent = t === 0 ? "0 · greedy" : t.toFixed(2);
+};
+$("#temp").addEventListener("input", showTemp);
+
+const esc = s => s.replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+
+async function loadModels() {
+  try {
+    const info = await (await fetch("/api/models")).json();
+    MODELS = info.models;
+    if (!samplingSet && info.sampling) {
+      samplingSet = true;
+      const t = $("#temp");
+      t.max = info.sampling.max_temperature;
+      t.value = info.sampling.temperature;
+      showTemp();
+      $("#topk").value = info.sampling.top_k;
+      $("#topp").value = info.sampling.top_p;
+    }
+    $("#device").textContent = info.device;
+    const ready = info.engine === "ready";
+    $("#status").textContent = ready ? "all models ready" : `engine: ${info.engine}…`;
+    sendBtn.disabled = !ready && !controller;
+    if (!ready) setTimeout(loadModels, 2000);
+  } catch { $("#status").textContent = "server unreachable"; setTimeout(loadModels, 3000); }
+}
+loadModels();
+
+// Turn one assistant turn's raw text into HTML: <think>, <tool_call>, <answer>, \boxed{}.
+function renderText(raw, tools) {
+  let s = raw.replace(/<\|im_end\|>|<\|endoftext\|>/g, "");
+  let html = "", i = 0;
+  const re = /<think>([\s\S]*?)(<\/think>|$)|<tool_call>([\s\S]*?)(<\/tool_call>|$)|<answer>([\s\S]*?)(<\/answer>|$)/g;
+  let m, toolIdx = 0;
+  while ((m = re.exec(s)) !== null) {
+    if (m[0] === "") { re.lastIndex++; continue; }
+    html += fmt(s.slice(i, m.index));
+    if (m[1] !== undefined) {
+      const t = m[1].trim();
+      if (t) html += `<span class="think">${esc(t)}</span>\n`;
+    } else if (m[3] !== undefined) {
+      let expr = m[3].trim();
+      try { expr = JSON.parse(expr).arguments.expression; } catch {}
+      const r = m[4] ? tools[toolIdx++] : undefined;
+      html += `<span class="tool">🧮 ${esc(String(expr))}${r !== undefined ? ` → <b>${esc(r.result)}</b>` : " …"}</span>\n`;
+    } else {
+      html += `<span class="final">${esc(m[5].trim())}</span>`;
+    }
+    i = m.index + m[0].length;
+  }
+  return html + fmt(s.slice(i));
+}
+const fmt = t => esc(t.replace(/^\n+/, "")).replace(/\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g, '<span class="final">$1</span>');
+
+function extractAnswer(m, raw) {
+  const a = [...raw.matchAll(/<answer>([\s\S]*?)<\/answer>/g)];
+  if (a.length) return a[a.length - 1][1].trim();
+  const b = [...raw.replace(/<think>[\s\S]*?<\/think>/g, "").matchAll(/\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g)];
+  if (b.length) return b[b.length - 1][1].trim();
+  return null;
+}
+
+function toNumber(s) {
+  if (s === null || s === undefined) return null;
+  s = String(s).replace(/\\text\{[^}]*\}|\\!|\\,|[$,\s]/g, "").replace(/\\d?frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2");
+  const nums = [...s.matchAll(/(?<![\d.])(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?:\/(-?\d+(?:\.\d+)?))?/gi)];
+  if (!nums.length) return null;
+  const [, n, d] = nums[nums.length - 1];
+  return d === undefined ? parseFloat(n) : parseFloat(n) / parseFloat(d);
+}
+// gsm-hard golds are floats with rounding noise (14053029.666666666): match to the cent, or to 1e-9 relative
+function isCorrect(answer, gold) {
+  const a = toNumber(answer), g = toNumber(gold);
+  if (a === null || g === null) return false;
+  return Math.abs(a - g) <= Math.max(0.005, 1e-9 * Math.abs(g));
+}
+const SET_NAMES = {"gsm8k": "GSM8K test", "gsm-hard": "gsm-hard"};
+
+function newExchange(question, gold) {
+  $("#empty")?.remove();
+  const ex = document.createElement("div");
+  ex.className = "exchange";
+  ex.innerHTML = `<div class="question">${esc(question)}</div>` + (gold
+    ? `<div class="gold">${SET_NAMES[gold.set]} #${gold.index} · correct answer <b>${esc(gold.answer)}</b></div>`
+    : "") + `<div class="grid"></div>`;
+  const cards = {}, multiChip = new Set(MODELS.map(m => m.device)).size > 1;
+  for (const m of MODELS) {
+    const c = document.createElement("div");
+    c.className = "card";
+    c.innerHTML = `<div class="card-head"><div class="row"><span class="name">${esc(m.label)}</span><span class="ans"></span></div>
+      <div class="tag">${esc(m.tag)} · GSM8K pass@1 ${m.pass1[0]}%<span class="chipno">${multiChip ? ` · chip ${m.device}` : ""}</span></div></div>
+      <div class="body cursor"></div><div class="card-foot"><span class="stat">waiting…</span><span class="turns"></span></div>`;
+    $(".grid", ex).appendChild(c);
+    cards[m.id] = {el: c, turns: [""], tools: [], raw: "", done: false, t0: performance.now(), dirty: false, gold};
+  }
+  log.appendChild(ex);
+  log.scrollTop = log.scrollHeight;
+  return cards;
+}
+
+function paint(card) {
+  card.dirty = false;
+  const body = $(".body", card.el);
+  const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+  let used = 0;  // each turn's tool calls are answered before the next turn starts
+  body.innerHTML = card.turns.map(t => {
+    const h = renderText(t, card.tools.slice(used));
+    used += (t.match(/<tool_call>/g) || []).length;
+    return h;
+  }).join("");
+  if (stick) body.scrollTop = body.scrollHeight;
+  if (!card.done) {
+    const secs = (performance.now() - card.t0) / 1000;
+    $(".stat", card.el).textContent = `${card.tokens || 0} tokens · ${secs.toFixed(0)}s`;
+  }
+  if (card.tools.length) $(".turns", card.el).textContent = `${card.tools.length} calculator call${card.tools.length > 1 ? "s" : ""}`;
+}
+function schedule(card) {
+  if (card.dirty) return;
+  card.dirty = true;
+  requestAnimationFrame(() => paint(card));
+}
+
+function finish(card, m, d) {
+  card.done = true;
+  paint(card);
+  $(".body", card.el).classList.remove("cursor");
+  const ans = extractAnswer(m, card.raw);
+  const ansEl = $(".ans", card.el);
+  const unjudged = !card.gold || d.stop === "cancelled" || d.stop === "error";
+  const verdict = unjudged ? "unknown" : ans !== null && isCorrect(ans, card.gold.answer) ? "right" : "wrong";
+  const expected = verdict === "wrong" ? `<span class="expected">correct: ${esc(card.gold.answer)}</span>` : "";
+  ansEl.innerHTML = expected + (ans !== null ? `<span class="answer ${verdict}">${esc(ans)}</span>`
+    : `<span class="answer empty ${verdict}">${d.stop === "cancelled" ? "stopped" : "no answer"}</span>`);
+  const stop = {length: " · hit token limit", max_turns: " · hit turn limit", cancelled: " · stopped", error: " · error"}[d.stop] || "";
+  $(".stat", card.el).textContent = d.tokens !== undefined
+    ? `${d.tokens} tokens · ${d.seconds}s${d.tok_per_s ? ` · ${d.tok_per_s} tok/s` : ""}${stop}` : stop.slice(3);
+}
+
+async function ask(question, gold) {
+  if (!MODELS.length) await loadModels();
+  const cards = newExchange(question, gold);
+  controller = new AbortController();
+  sendBtn.textContent = "Stop"; sendBtn.classList.add("stop");
+  try {
+    const res = await fetch("/api/solve", {
+      method: "POST", headers: {"Content-Type": "application/json"}, signal: controller.signal,
+      body: JSON.stringify({question, thinking: $("#thinking").checked, temperature: parseFloat($("#temp").value),
+        top_k: parseInt($("#topk").value, 10), top_p: parseFloat($("#topp").value)}),
+    });
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let k;
+      while ((k = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, k); buf = buf.slice(k + 2);
+        if (!line.startsWith("data: ")) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.kind === "queued") {
+          for (const c of Object.values(cards)) $(".stat", c.el).textContent = `in the queue: position ${ev.data.position}`;
+          continue;
+        }
+        if (ev.kind === "start") {
+          for (const [id, c] of Object.entries(cards)) {
+            c.t0 = performance.now();
+            $(".stat", c.el).textContent = "waiting…";
+            if ($(".chipno", c.el).textContent) $(".chipno", c.el).textContent = ` · chip ${ev.data.devices[id]}`;
+          }
+          continue;
+        }
+        const card = cards[ev.model], m = MODELS.find(x => x.id === ev.model);
+        if (!card) continue;
+        if (ev.kind === "delta") { card.turns[card.turns.length - 1] += ev.data; card.raw += ev.data; card.tokens = (card.tokens || 0) + 1; schedule(card); }
+        else if (ev.kind === "tool") { card.tools.push(ev.data); schedule(card); }
+        else if (ev.kind === "turn") { card.turns.push(""); }
+        else if (ev.kind === "error") { $(".body", card.el).insertAdjacentHTML("beforeend", `<div class="err">${esc(ev.data)}</div>`); }
+        else if (ev.kind === "done") { finish(card, m, ev.data); }
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") console.error(e);
+  } finally {
+    for (const [id, c] of Object.entries(cards)) if (!c.done) finish(c, MODELS.find(x => x.id === id), {stop: "cancelled"});
+    controller = null;
+    sendBtn.textContent = "Ask"; sendBtn.classList.remove("stop");
+  }
+}
+
+form.addEventListener("submit", e => {
+  e.preventDefault();
+  if (controller) { controller.abort(); return; }
+  const q = qEl.value.trim();
+  if (!q) return;
+  const gold = picked && q === picked.question.trim() ? picked : null;
+  picked = null;
+  qEl.value = ""; autosize(); showPicked();
+  ask(q, gold);
+});
+qEl.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
+const autosize = () => { qEl.style.height = "auto"; qEl.style.height = Math.min(qEl.scrollHeight, 200) + "px"; };
+qEl.addEventListener("input", autosize);
+let picked = null;
+const showPicked = () => {
+  const known = picked && qEl.value.trim() === picked.question.trim();
+  $("#picked").innerHTML = known ? `${SET_NAMES[picked.set]} #${picked.index} · correct answer <b>${esc(picked.answer)}</b>` : "";
+};
+qEl.addEventListener("input", showPicked);
+document.querySelectorAll(".chip").forEach(b => b.addEventListener("click", async () => {
+  b.disabled = true;
+  try {
+    const res = await fetch(`/api/problem?set=${b.dataset.set}`);
+    const p = await res.json().catch(() => ({error: `HTTP ${res.status}`}));
+    if (p.error) throw new Error(p.error);
+    picked = p;
+    qEl.value = p.question; autosize(); qEl.focus();
+    showPicked();
+  } catch (e) {
+    $("#picked").textContent = `could not load a problem: ${e.message}`;
+  } finally {
+    b.disabled = false;
+  }
+}));
+</script>
+</body>
+</html>

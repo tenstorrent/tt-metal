@@ -1,0 +1,36 @@
+# The four models shown side by side. Placement on devices is in the hardware configs.
+#
+# mode "calc": calculator tool loop with the training system prompt (how the GRPO model card evaluates
+#              Base, SFT 40 and SFT 40 + GRPO 300).
+# mode "chat": the model's own chat template, no tools (how the card evaluates Qwen3-1.7B).
+# pass1:       pass@1 from the card, [Calc-gsm8k test, gsm-hard], shown on each card.
+#
+# sampling: the same for every model, so that the cards differ only by the model. The page sets the
+# temperature with a slider (0 is greedy); top_k and top_p are fixed here. These defaults are the card's eval
+# settings for the calculator models.
+sampling: {temperature: 1.0, top_k: 32, top_p: 1.0}
+models:
+  - id: base
+    label: Qwen3-1.7B-Base
+    tag: pre-trained, zero-shot
+    repo: Qwen/Qwen3-1.7B-Base
+    mode: calc
+    pass1: [31.9, 13.9]
+  - id: sft40
+    label: SFT 40
+    tag: Base + 40 SFT steps
+    repo: ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40
+    mode: calc
+    pass1: [39.6, 22.5]
+  - id: grpo300
+    label: SFT 40 + GRPO 300
+    tag: GRPO on Tenstorrent
+    repo: ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300
+    mode: calc
+    pass1: [78.6, 48.6]
+  - id: qwen3
+    label: Qwen3-1.7B
+    tag: Qwen post-trained, no tools
+    repo: Qwen/Qwen3-1.7B
+    mode: chat
+    pass1: [72.9, 27.9]
