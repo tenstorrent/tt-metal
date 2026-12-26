@@ -54,9 +54,12 @@ inline void _llk_pack_configure_addrmod_()
         constexpr hal_lib::addr_mod::Pack rewind_rows {.y_src = {.clr = 1}};
         // Increment faces by 2 (jump 2 dest address 32)
         constexpr hal_lib::addr_mod::Pack next_face_pair {.y_src = {.clr = 1}, .z_src = {.incr = 1}};
+        // Rewind Y and Z on the final PACR of the tile so _llk_pack_ does not need a trailing SETADCZW.
+        constexpr hal_lib::addr_mod::Pack rewind_tile {.y_src = {.clr = 1}, .z_src = {.clr = 1}};
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_4_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, rewind_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_face_pair>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, rewind_tile>();
     }
     else
     {
@@ -104,8 +107,8 @@ inline void _llk_pack_mop_config_(
     if constexpr (pack_mode == PackMode::Untilize)
     {
         const hal::pack::ReadInterfaces PACK_INTF_SEL = (tile_c_dim < TILE_C_DIM) ? hal::pack::ReadInterfaces::Row0 : hal::pack::ReadInterfaces::Row0To1;
-        const std::uint32_t MOP_INNER_LOOP = face_r_dim;
-        const std::uint32_t MOP_OUTER_LOOP = (tile_c_dim < TILE_C_DIM) ? num_faces : (num_faces >> 1);
+        const std::uint32_t MOP_INNER_LOOP            = face_r_dim;
+        const std::uint32_t MOP_OUTER_LOOP            = (tile_c_dim < TILE_C_DIM) ? num_faces : (num_faces >> 1);
 
         hal::pack::Transfer transfer {
             .address_modifier = hal::AddressModifier::AddrMod0,
@@ -145,9 +148,9 @@ inline void _llk_pack_mop_config_(
             // (replay_buf_len = face_r_dim - 1 = 0 is an invalid replay length, and num_instrs_per_face
             // underflows).
             LLK_ASSERT(num_faces == 2, "Tilize with face_r_dim == 1 supports num_faces == 2 only");
-            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_2, close the tile.
+            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_3 rewinds Y/Z and closes the tile.
             constexpr std::uint32_t both_faces = packer.transfer(hal::pack::Transfer {
-                .address_modifier = hal::AddressModifier::AddrMod2,
+                .address_modifier = hal::AddressModifier::AddrMod3,
                 .interfaces       = hal::pack::ReadInterfaces::Row0To1,
                 .datum_override   = ZERO_OUTPUT_FLAG,
                 .boundary         = hal::pack::TileBoundary::Last,
@@ -215,9 +218,10 @@ inline void _llk_pack_mop_config_(
             .datum_override   = ZERO_OUTPUT_FLAG,
         };
         const std::uint32_t half_tile_end = packer.transfer(face1_last_row);
-        // ... close the tile only when it is actually done.
-        face1_last_row.boundary        = hal::pack::TileBoundary::Last;
-        const std::uint32_t tile_close = packer.transfer(face1_last_row);
+        // ... close the tile only when it is actually done, rewinding Y and Z via ADDR_MOD_3.
+        face1_last_row.address_modifier = hal::AddressModifier::AddrMod3;
+        face1_last_row.boundary         = hal::pack::TileBoundary::Last;
+        const std::uint32_t tile_close  = packer.transfer(face1_last_row);
 
         hal::mop::program(
             hal::mop::loop(
@@ -253,6 +257,19 @@ inline void _llk_pack_mop_config_(
 
 namespace llk_pack_internal_bh
 {
+// Slices of hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr for byte-level RMWCIB programming on Blackhole.
+// Blackhole L1 addresses (16B units) fit in 24 bits (1.5 MiB = 0x18000 units).
+// Clearing byte 3 (bits 24..31) in pack_init_apply allows per-call programming via 3 single-cycle RMWCIB writes.
+inline constexpr hal::cfg::Field L1DestAddrLo24 {hal::cfg::RegisterScope::State, 32, 64, 5, 0, 24, 2, 1536};
+inline constexpr hal::cfg::Field L1DestAddrHi8 {hal::cfg::RegisterScope::State, 32, 64, 5, 24, 8, 2, 1536};
+
+static_assert(
+    L1DestAddrLo24.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrLo24 addr32 mismatch");
+static_assert(
+    L1DestAddrHi8.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrHi8 addr32 mismatch");
+static_assert(L1DestAddrLo24.shamt(hal::cfg::Sec::S0) == 0, "L1DestAddrLo24 shamt mismatch");
+static_assert(L1DestAddrHi8.shamt(hal::cfg::Sec::S0) == 24, "L1DestAddrHi8 shamt mismatch");
+
 /**
  * @brief Shared packer-init body behind the @ref _llk_pack_init_ overloads.
  *
@@ -321,6 +338,9 @@ inline void pack_init_apply(
         hal::counters::adc::set<
             hal::counters::adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<hal::counters::adc::Client::Packers>()>();
     }
+
+    // Clear byte 3 (bits 24..31) of THCON_SEC0_REG1_L1_Dest_addr once during init (LV-02).
+    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, L1DestAddrHi8, hal::cfg::Sec::S0, 0>();
 }
 } // namespace llk_pack_internal_bh
 
@@ -509,15 +529,13 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
 
+    LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+    LLK_ASSERT((address >> 24) == 0, "L1 address must fit in 24 bits for RMWCIB0..2");
+    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_internal_bh::L1DestAddrLo24, hal::cfg::Sec::S0>(address);
+
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    hal_lib::program_packer_destination(address);
+    hal::nop::thread();
 
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-
-    {
-        hal_lib::AdcMutexGuard<mutex_ADC> guard;
-        hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}
-                                    .for_clients<hal::counters::adc::Client::Packers>()>(); // reset z counters
-    }
 }
