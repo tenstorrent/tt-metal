@@ -202,6 +202,9 @@ card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the fo
   server with one 8-token request first. It is resumable per prompt (`<dir>/replies/<id>/`); `finish` numbers them for `gptq.py calib` and
   appends the own_* goldens flagged `held_out`, so `calib_data` never fits on them while `bound` can still measure on them.
 - 18046 prompt tokens, at most 184800 generated, about 150K expected: about 5 minutes of a 16-user server at 600 tokens/s.
+- The fp32 pass of `gptq.py calib` costs about 2.6 ms per token and layer (95 s per layer for 34K tokens, 6 threads on 3 cores), so 168K
+  tokens would be about 7 h and 80K about 3.5 h. `finish --tokens 80000` therefore takes one reply of each kind in turn until the budget is
+  reached and leaves the rest spare; the gain saturates with data (doubling it was worth 2%), the kind of text is what matters.
 - Tested end to end against a stand-in server (80 prompts, resume, a deleted sequence restored); never yet against the real build.
 - `own_texts.py pair DIR ID=NAME` writes one generated reply twice, as the ids served and as its text tokenised again: the difference of
   their fp32 excess (`sampled.py`) is the share of the 0.032 nats that re-tokenising costs, the last part of that split still open.

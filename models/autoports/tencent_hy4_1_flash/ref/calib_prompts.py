@@ -8,7 +8,7 @@ base commit). `check` searches every eval text on this machine for a shared 8-wo
 
   python calib_prompts.py check                                  # overlap, prompt tokens, generated-token estimate
   python calib_prompts.py serve --port 8000 --out <dir>          # answers, 16 at a time, ids as served
-  python calib_prompts.py finish --out <dir>                     # sources.json (held-out own_* goldens appended)
+  python calib_prompts.py finish --out <dir> [--tokens 80000]    # sources.json (held-out own_* goldens appended)
 
 `serve` writes <dir>/replies/<id>/ per prompt and `finish` links them to <dir>/NN/ as `gptq.py calib` reads them (roles: 0 template, 1 user,
 2 assistant, 3 tool output) and is resumable: a prompt whose directory is already there is left alone. The reply is
@@ -445,7 +445,7 @@ def post(port, body, timeout):
     return json.load(urllib.request.urlopen(q, timeout=timeout))["choices"][0]
 
 
-def serve(out, port, concurrency, temperature, top_p):
+def serve(out, port, concurrency, temperature, top_p, tokens=0):
     tok, t0 = texts.Tok(), time.time()
     os.makedirs(f"{out}/replies", exist_ok=True)
     todo = [p for p in prompts() if not os.path.exists(f"{out}/replies/{p['id']}")]
@@ -488,7 +488,7 @@ def serve(out, port, concurrency, temperature, top_p):
     for i, e in bad:
         print("FAILED", i, e, flush=True)
     print(f"{len(todo) - len(bad)} answered, {lock_tokens[0]} tokens in {time.time() - t0:.0f} s", flush=True)
-    return finish(out) if not bad else 1
+    return finish(out, tokens) if not bad else 1
 
 
 def link(out, k, src):
@@ -502,16 +502,35 @@ def link(out, k, src):
         os.link(f"{src}/{n}", p) if src else None
 
 
-def finish(out):
+def budget(have, tokens):
+    """Which replies go into the calibration folder: one of each kind in turn until `tokens` is reached, the rest spare.
+    The fp32 pass of `gptq.py calib` costs about 2.6 ms per token and layer, so the whole set is the price of this."""
+    if not tokens:
+        return have, []
+    left, take, n = {}, [], 0
+    for d, s in have:
+        left.setdefault(s["kind"].split("/")[0], []).append((d, s))
+    while any(left.values()) and n < tokens:
+        for kind in sorted(left):
+            if left[kind] and n < tokens:
+                d, s = left[kind].pop(0)
+                take.append((d, s))
+                n += s["T"]
+    spare = [x for x in have if x not in take]
+    return [x for x in have if x in take], spare  # kept in the order they were answered
+
+
+def finish(out, tokens=0):
     """sources.json as gptq.py reads it: the answered prompts, then the own_* goldens, held out from any fitting."""
     from goldens import ROOT, Golden
 
-    seqs, k = [], 0
+    have = []
     for d in sorted(os.listdir(f"{out}/replies")):
-        f = f"{out}/replies/{d}/source.json"
-        if not os.path.exists(f):
-            continue
-        s = json.load(open(f))
+        if os.path.exists(f"{out}/replies/{d}/source.json"):
+            have.append((d, json.load(open(f"{out}/replies/{d}/source.json"))))
+    have, spare = budget(have, tokens)
+    seqs, k = [], 0
+    for d, s in have:
         link(out, k, f"{out}/replies/{d}")
         seqs.append(dict(seq=k, kind="generated", T=s["T"], held_out=False,
                          source=f"calib_prompts.py {s['id']} ({s['kind']}, thinking {'on' if s['think'] else 'off'}): "
@@ -527,7 +546,10 @@ def finish(out):
         np.save(f"{d}/roles.npy", g.roles)
         seqs.append(dict(seq=k, kind="golden", T=len(g.tokens), source=t, held_out=True))
         k += 1
-    json.dump({"sequences": seqs}, open(f"{out}/sources.json", "w"), indent=1, ensure_ascii=False)
+    out_json = {"sequences": seqs}
+    if spare:
+        out_json["spare"] = [f"{d} ({s['kind']}, {s['T']} tokens)" for d, s in spare]
+    json.dump(out_json, open(f"{out}/sources.json", "w"), indent=1, ensure_ascii=False)
     for d in sorted(os.listdir(out)):  # numbers left over from a run with other prompts
         if re.fullmatch(r"\d\d", d) and int(d) >= k:
             for n in os.listdir(f"{out}/{d}"):
@@ -536,7 +558,8 @@ def finish(out):
             print("removed, left over from an earlier run:", d)
     n = sum(s["T"] for s in seqs if not s["held_out"])
     a = sum(int((np.load(f"{out}/{s['seq']:02d}/roles.npy") == 2).sum()) for s in seqs if not s["held_out"])
-    print(f"{len(seqs)} sequences in {out}: {n} calibration tokens, {a} of them the model's own", flush=True)
+    print(f"{len(seqs)} sequences in {out}: {n} calibration tokens, {a} of them the model's own"
+          + (f"; {len(spare)} replies left spare ({sum(s['T'] for _, s in spare)} tokens)" if spare else ""), flush=True)  # fmt: skip
     return 0
 
 
@@ -549,7 +572,11 @@ if __name__ == "__main__":
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--words", type=int, default=8, help="check: the length of a forbidden word run")
+    ap.add_argument("--tokens", type=int, default=0, help="finish: stop at about this many calibration tokens, one kind "
+                    "after the other (0: every reply; the fp32 pass costs about 2.6 ms per token and layer)")  # fmt: skip
     a = ap.parse_args()
     if a.what == "check":
         sys.exit(check(a.words))
-    sys.exit(serve(a.out, a.port, a.concurrency, a.temperature, a.top_p) if a.what == "serve" else finish(a.out))
+    if a.what == "serve":
+        sys.exit(serve(a.out, a.port, a.concurrency, a.temperature, a.top_p, a.tokens))
+    sys.exit(finish(a.out, a.tokens))
