@@ -8,6 +8,9 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
+
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace ttnn::device_operation::detail {
 
@@ -63,6 +66,15 @@ private:
     std::unordered_map<int, DeviceWorkloads> by_device_;
 };
 
+using SubmeshRefs = std::vector<std::pair<int, std::weak_ptr<tt::tt_metal::distributed::MeshDevice>>>;
+
+void collect_submesh_tree(tt::tt_metal::distributed::MeshDevice& mesh_device, SubmeshRefs& submeshes) {
+    for (const auto& submesh : mesh_device.get_submeshes()) {
+        submeshes.emplace_back(submesh->id(), submesh);
+        collect_submesh_tree(*submesh, submeshes);
+    }
+}
+
 }  // namespace
 
 std::shared_ptr<CachedProgramFactory> find_compiled_workload(int mesh_device_id, const ProgramCacheKey& key) {
@@ -75,5 +87,20 @@ std::shared_ptr<CachedProgramFactory> register_compiled_workload(
 }
 
 void clear_compiled_workloads(int mesh_device_id) { CompiledWorkloads::instance().clear(mesh_device_id); }
+
+void close_and_clear_compiled_workloads(tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    // A mesh that owns its MetalContext closes its submeshes along with itself; otherwise they stay open and keep
+    // their compiled workloads.
+    SubmeshRefs submeshes;
+    collect_submesh_tree(mesh_device, submeshes);
+    mesh_device.close();
+    clear_compiled_workloads(mesh_device.id());
+    for (const auto& [submesh_id, submesh] : submeshes) {
+        const auto open_submesh = submesh.lock();
+        if (open_submesh == nullptr || !open_submesh->is_initialized()) {
+            clear_compiled_workloads(submesh_id);
+        }
+    }
+}
 
 }  // namespace ttnn::device_operation::detail

@@ -57,7 +57,8 @@ public:
     // Configure fabric for this environment. May be called repeatedly (last call wins) until the topology is
     // materialized by get_system_mesh() or a MeshDevice factory call bound to this environment; afterwards it throws.
     // Never calling it leaves fabric disabled. num_routing_planes must be greater than 0 when set; leaving it unset
-    // uses every available plane.
+    // uses every available plane. The configuration applies to every mesh opened in this environment, including one
+    // opened after an earlier mesh was closed.
     void configure_fabric(const FabricSettings& fabric);
 
     /// @return The fabric configuration requested via configure_fabric. Disabled by default. This is the requested

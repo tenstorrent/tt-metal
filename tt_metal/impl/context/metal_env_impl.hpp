@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
@@ -37,6 +38,8 @@ class DistributedContext;
 }
 
 namespace tt::tt_metal {
+
+class MetalContext;
 
 class MetalEnvImpl {
 public:
@@ -91,6 +94,12 @@ public:
     // already exists, but keeps a published system mesh: DISABLED and FABRIC_1D describe the same mesh. Fatals if
     // the rebuilt mesh would differ.
     void enable_fabric_for_dispatch();
+    // Closing a fabric mesh disables fabric, the per-open lifetime SetFabricConfig has. Fabric set with
+    // configure_fabric belongs to the env, so this brings it back for the next mesh: it rebuilds the control plane
+    // like enable_fabric_for_dispatch and keeps a published system mesh. Does nothing while fabric is on or when
+    // configure_fabric left it disabled. Fatals if a mesh in this env is still open. Like DeviceManager and
+    // MetalContext lifecycle calls, mesh open/close on a single MetalEnv must be externally synchronized.
+    void restore_configured_fabric();
     void initialize_fabric_config();
     void initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs);
     void teardown_fabric_config();
@@ -127,6 +136,10 @@ public:
     // True once ensure_context_registered has created the env-owned context.
     bool has_registered_context() const { return registered_context_id_.has_value(); }
 
+    void register_context(MetalContext* ctx);
+    void unregister_context(MetalContext* ctx);
+    bool has_active_devices() const;
+
     // Destroy the env-owned context created by ensure_context_registered, if any. Must be called from
     // MetalEnv::~MetalEnv() while MetalEnv::impl_ is still valid (MetalContext::teardown() reaches back
     // through *env_ -> impl_), not from ~MetalEnvImpl where impl_ has already been nulled by reset().
@@ -148,7 +161,19 @@ private:
 
     MetalEnvDescriptor descriptor_;
 
+    // The physical devices of this process belong to at most one MetalEnv at a time: a second one would block forever
+    // on UMD's device lock instead of failing. Taken before cluster_ opens the devices and released after it closes
+    // them, including when the constructor throws, so it is declared before cluster_.
+    class PhysicalDevicesClaim {
+    public:
+        PhysicalDevicesClaim();
+        ~PhysicalDevicesClaim();
+        PhysicalDevicesClaim(const PhysicalDevicesClaim&) = delete;
+        PhysicalDevicesClaim& operator=(const PhysicalDevicesClaim&) = delete;
+    };
+
     std::unique_ptr<llrt::RunTimeOptions> rtoptions_;
+    std::optional<PhysicalDevicesClaim> physical_devices_claim_;
     std::unique_ptr<Cluster> cluster_;
     std::unique_ptr<Hal> hal_;
     // Held while the DRAM programmable cores are on, so no DRISC service starts on a core metal resets. Released
@@ -187,6 +212,10 @@ private:
     std::unique_ptr<tt::tt_fabric::ControlPlane> control_plane_;
     std::unique_ptr<distributed::SystemMesh> system_mesh_;
 
+    // --- Live MetalContexts bound to this env ---
+    mutable std::mutex contexts_mutex_;
+    std::unordered_set<MetalContext*> active_contexts_;
+
     // --- Distributed context ---
     std::shared_ptr<distributed::multihost::DistributedContext> distributed_context_;
     std::shared_ptr<distributed::multihost::DistributedContext> compute_only_distributed_context_;
@@ -199,6 +228,11 @@ private:
     // The current fabric settings, bundled for the ControlPlane constructor.
     FabricSettings control_plane_config() const;
     void initialize_control_plane_impl();
+    // Sets the runtime fabric fields from fabric. Caller holds control_plane_mutex_.
+    void apply_fabric_settings(const FabricSettings& fabric);
+    // Rebuilds the control plane for the current fabric fields, keeping a published system mesh. Caller holds
+    // control_plane_mutex_.
+    void rebuild_control_plane_keeping_system_mesh();
 
     struct QuasarDispatchCoresCacheKey {
         ChipId device_id;
@@ -236,6 +270,7 @@ private:
     static std::mutex s_registry_mutex_;
     static std::set<MetalEnvImpl*> s_registry_;
     static std::once_flag s_atfork_registered_;
+    static bool s_physical_devices_claimed_;
     static void prefork_check_all();
 };
 

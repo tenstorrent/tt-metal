@@ -9,7 +9,10 @@
 
 #include <tt_stl/reflection.hpp>
 #include <cstddef>
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -36,6 +39,9 @@
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/discovery/metal_device_properties.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <internal/mesh_device.hpp>
@@ -113,6 +119,23 @@ public:
     bool all_local() const { return global_shape_ == local_shape_; }
 };
 
+namespace {
+
+// Python wrappers of submeshes created or listed through the parent, each holding a reference to the parent so the
+// parent mesh (and through it the MetalEnv) outlives them. Stored in the child's __dict__ (MeshDevice is bound with
+// nb::dynamic_attr) because nb::keep_alive only reaches arguments and the return value, not list elements.
+nb::list wrap_submeshes(nb::handle parent, std::vector<std::shared_ptr<MeshDevice>> submeshes) {
+    nb::list result;
+    for (auto& submesh : submeshes) {
+        nb::object child = nb::cast(std::move(submesh));
+        nb::setattr(child, "_parent_mesh", parent);
+        result.append(std::move(child));
+    }
+    return result;
+}
+
+}  // namespace
+
 // NOLINTBEGIN(bugprone-unused-raii)
 // NOLINTBEGIN(misc-redundant-expression)
 void py_module_types(nb::module_& mod) {
@@ -160,6 +183,11 @@ void py_module_types(nb::module_& mod) {
     nb::class_<MeshMapperConfig::Shard>(mod, "PlacementShard");
 
     nb::class_<MeshDevice>(mod, "MeshDevice", nb::dynamic_attr());
+    // Weakly referenceable so tests can observe when a MetalEnv is released.
+    nb::class_<MetalEnv>(
+        mod, "MetalEnv", nb::is_weak_referenceable(), "Runtime environment for one homogeneous cluster of devices.");
+    nb::class_<MetalDeviceProperties>(
+        mod, "MetalDeviceProperties", "Hardware properties of the devices in a MetalEnv.");
     nb::class_<MeshDeviceView>(mod, "MeshDeviceView");
     nb::class_<MeshShape>(mod, "MeshShape", "Shape of a mesh device.");
     nb::class_<MeshCoordinate>(mod, "MeshCoordinate", "Coordinate within a mesh device.");
@@ -308,6 +336,10 @@ void py_module(nb::module_& mod) {
     auto nb_mesh_device = static_cast<nb::class_<MeshDevice>>(mod.attr("MeshDevice"));
     nb_mesh_device.def("get_num_devices", &MeshDevice::num_devices)
         .def("id", &MeshDevice::id)
+        .def_prop_ro(
+            "dispatch_core_config",
+            [](const MeshDevice& self) { return tt::tt_metal::experimental::get_dispatch_core_config(self); },
+            "Dispatch configuration this mesh was opened with; its type and axis are always resolved.")
         .def("get_device_ids", &MeshDevice::get_device_ids)
         .def(
             "get_device_id",
@@ -322,15 +354,19 @@ void py_module(nb::module_& mod) {
             &MeshDevice::create_submesh,
             nb::arg("submesh_shape"),
             nb::arg("offset") = nb::none(),
-            nb::keep_alive<1, 0>())  // Keep MeshDevice alive as long as SubmeshDevice is alive
+            nb::keep_alive<0, 1>())  // Keep parent MeshDevice (and its MetalEnv) alive as long as SubmeshDevice is
+                                     // alive
         .def(
             "create_submeshes",
-            &MeshDevice::create_submeshes,
-            nb::arg("submesh_shape"),
-            nb::keep_alive<1, 0>())  // Keep MeshDevice alive as long as SubmeshDevices are alive
+            [](const nb::object& self_obj, const MeshShape& submesh_shape) {
+                return wrap_submeshes(self_obj, nb::cast<MeshDevice&>(self_obj).create_submeshes(submesh_shape));
+            },
+            nb::arg("submesh_shape"))
         .def(
             "get_submeshes",
-            &MeshDevice::get_submeshes,
+            [](const nb::object& self_obj) {
+                return wrap_submeshes(self_obj, nb::cast<MeshDevice&>(self_obj).get_submeshes());
+            },
             R"doc(
               Get the submeshes created on this MeshDevice.
 
@@ -715,6 +751,8 @@ void py_module(nb::module_& mod) {
 
     auto py_mesh_to_tensor = static_cast<nb::class_<MeshToTensor>>(mod.attr("CppMeshToTensor"));
 
+    // Process-default context. Kept as its own function, unchanged, so the default-context path is a separate API
+    // that can be deprecated later without touching the MetalEnv path below.
     mod.def(
         "open_mesh_device",
         nb::overload_cast<
@@ -735,6 +773,163 @@ void py_module(nb::module_& mod) {
         nb::arg("offset") = nb::none(),
         nb::arg("physical_device_ids") = nb::cast(std::vector<int>{}),
         nb::arg("worker_l1_size") = DEFAULT_WORKER_L1_SIZE);
+
+    // Overload that opens the mesh in the given MetalEnv. env is the first parameter so nb::keep_alive<0, 1> ties the
+    // returned mesh to the MetalEnv it was opened from. The env-less overload above is kept as its own function.
+    mod.def(
+        "open_mesh_device",
+        [](MetalEnv& env,
+           size_t l1_small_size,
+           size_t trace_region_size,
+           size_t num_command_queues,
+           std::optional<tt::tt_metal::DispatchCoreType> dispatch_core_type,
+           std::optional<tt::tt_metal::DispatchCoreAxis> dispatch_core_axis,
+           const std::optional<MeshShape>& mesh_shape,
+           const std::optional<MeshCoordinate>& offset,
+           const std::vector<int>& physical_device_ids,
+           size_t worker_l1_size) -> std::shared_ptr<MeshDevice> {
+            if (num_command_queues > std::numeric_limits<uint8_t>::max()) {
+                throw std::invalid_argument(
+                    "num_command_queues must be at most " + std::to_string(std::numeric_limits<uint8_t>::max()));
+            }
+            return MeshDevice::open_mesh_device(
+                env,
+                tt::tt_metal::distributed::MeshDeviceConfig(mesh_shape, offset, physical_device_ids),
+                tt::tt_metal::distributed::OpenMeshDeviceOptions{
+                    .l1_small_size = l1_small_size,
+                    .trace_region_size = trace_region_size,
+                    .num_command_queues = static_cast<uint8_t>(num_command_queues),
+                    .dispatch_core_type = dispatch_core_type,
+                    .dispatch_core_axis = dispatch_core_axis,
+                    .worker_l1_size = worker_l1_size,
+                });
+        },
+        nb::kw_only(),
+        nb::arg("env"),
+        nb::arg("l1_small_size"),
+        nb::arg("trace_region_size"),
+        nb::arg("num_command_queues"),
+        nb::arg("dispatch_core_type") = nb::none(),
+        nb::arg("dispatch_core_axis") = nb::none(),
+        nb::arg("mesh_shape") = nb::none(),
+        nb::arg("offset") = nb::none(),
+        nb::arg("physical_device_ids") = nb::cast(std::vector<int>{}),
+        nb::arg("worker_l1_size") = DEFAULT_WORKER_L1_SIZE,
+        nb::keep_alive<0, 1>());
+
+    auto py_metal_env = static_cast<nb::class_<MetalEnv>>(mod.attr("MetalEnv"));
+    py_metal_env
+        .def(
+            "__init__",
+            [](MetalEnv* self, std::optional<std::string> mock_cluster_desc_path) {
+                // MetalEnv is neither copyable nor movable, so construct it in place.
+                new (self) MetalEnv(MetalEnvDescriptor{.mock_cluster_desc_path = std::move(mock_cluster_desc_path)});
+            },
+            nb::arg("mock_cluster_desc_path") = nb::none(),
+            R"doc(
+            Create a MetalEnv for the physical cluster, or for a mock cluster.
+
+            Only one physical MetalEnv may exist in a process at a time, and the process-default context (created by
+            API calls made without a MetalEnv) counts as one. Creating a second raises RuntimeError. A physical
+            MetalEnv held by another process still makes this one wait for UMD's device lock. Any number of mock
+            MetalEnvs may exist.
+
+            Args:
+                mock_cluster_desc_path (str, optional): A cluster descriptor path, or a bare filename such as
+                    ``"wormhole_N150.yaml"`` that is searched for in the known cluster descriptor directories.
+                    ``None`` selects the physical cluster. An empty string is not a mock cluster.
+
+            Raises:
+                RuntimeError: If the cluster cannot be initialized.
+            )doc")
+        .def_prop_ro(
+            "is_mock_device",
+            [](const MetalEnv& env) { return env.get_descriptor().is_mock_device(); },
+            "True if this MetalEnv is backed by a mock cluster.")
+        .def(
+            "get_num_pcie_devices",
+            &MetalEnv::get_num_pcie_devices,
+            "Return the total number of PCIe devices in this environment.")
+        .def(
+            "get_num_available_devices",
+            &MetalEnv::get_num_available_devices,
+            "Return the number of available devices in this environment.")
+        .def(
+            "get_device_properties",
+            &MetalEnv::get_device_properties,
+            nb::keep_alive<0, 1>(),
+            R"doc(
+            Return the hardware properties of the devices in this environment.
+
+            The returned object keeps this MetalEnv alive.
+            )doc")
+        .def(
+            "configure_fabric",
+            [](MetalEnv& env,
+               tt::tt_fabric::FabricConfig config,
+               tt::tt_fabric::FabricReliabilityMode reliability_mode,
+               std::optional<uint8_t> num_planes,
+               tt::tt_fabric::FabricTensixConfig fabric_tensix_config,
+               tt::tt_fabric::FabricUDMMode fabric_udm_mode,
+               tt::tt_fabric::FabricManagerMode fabric_manager_mode,
+               const tt::tt_fabric::FabricRouterConfig& router_config) {
+                // The mesh binding comes from TT_MESH_ID / TT_MESH_HOST_RANK when the env is created; keep it.
+                const auto& current = env.get_fabric_settings();
+                env.configure_fabric(tt::tt_metal::FabricSettings{
+                    .fabric_config = config,
+                    .reliability_mode = reliability_mode,
+                    .num_routing_planes = num_planes,
+                    .fabric_tensix_config = fabric_tensix_config,
+                    .fabric_udm_mode = fabric_udm_mode,
+                    .fabric_manager = fabric_manager_mode,
+                    .router_config = router_config,
+                    .mesh_id = current.mesh_id,
+                    .host_rank = current.host_rank,
+                });
+            },
+            nb::arg("config"),
+            nb::arg("reliability_mode") =
+                nb::cast(tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE),
+            nb::arg("num_planes") = nb::none(),
+            nb::arg("fabric_tensix_config") = nb::cast(tt::tt_fabric::FabricTensixConfig::DISABLED),
+            nb::arg("fabric_udm_mode") = nb::cast(tt::tt_fabric::FabricUDMMode::DISABLED),
+            nb::arg("fabric_manager_mode") = nb::cast(tt::tt_fabric::FabricManagerMode::DEFAULT),
+            nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}),
+            R"doc(
+            Configure fabric for this environment. The arguments match ttnn.set_fabric_config, which configures the
+            process-default context instead.
+
+            Call it before the first open_mesh_device(env=...) on this env: opening a mesh fixes the fabric
+            configuration, and a later call raises. Every mesh opened in the env gets this fabric, including one
+            opened after an earlier mesh was closed.
+            )doc")
+        .def_prop_ro(
+            "fabric_config",
+            [](const MetalEnv& env) { return env.get_fabric_settings().fabric_config; },
+            "Fabric configuration of this environment.");
+
+    static_cast<nb::class_<MetalDeviceProperties>>(mod.attr("MetalDeviceProperties"))
+        .def_prop_ro("arch_name", &MetalDeviceProperties::arch_name, "Human-readable name of the architecture.")
+        .def_prop_ro(
+            "node_local_mem_size",
+            &MetalDeviceProperties::node_local_mem_size,
+            "Size in bytes of each Tensix core's node local memory.")
+        .def_prop_ro(
+            "max_worker_node_local_mem_unreserved_size",
+            &MetalDeviceProperties::max_worker_node_local_mem_unreserved_size,
+            "Maximum usable worker node local memory in bytes when the ring-buffer size is 0.")
+        .def_prop_ro(
+            "node_local_mem_alignment",
+            &MetalDeviceProperties::node_local_mem_alignment,
+            "Required address alignment in bytes for node local memory allocations.")
+        .def_prop_ro(
+            "dram_alignment",
+            &MetalDeviceProperties::dram_alignment,
+            "Required address alignment in bytes for DRAM allocations.")
+        .def_prop_ro(
+            "num_dataflow_buffers",
+            &MetalDeviceProperties::num_dataflow_buffers,
+            "Maximum number of dataflow buffers per core.");
     // Release GIL: close can block a long time; other threads need it to run Python (e.g. real-time profiler
     // callbacks).
     mod.def("close_mesh_device", &close_mesh_device, nb::arg("mesh_device"), nb::call_guard<nb::gil_scoped_release>());

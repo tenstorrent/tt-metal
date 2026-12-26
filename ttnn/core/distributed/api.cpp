@@ -66,9 +66,7 @@ std::shared_ptr<MeshDevice> open_mesh_device(
 }
 
 void close_mesh_device(const std::shared_ptr<MeshDevice>& mesh_device) {
-    const int device_id = mesh_device->id();
-    mesh_device->close();
-    ttnn::device_operation::detail::clear_compiled_workloads(device_id);
+    ttnn::device_operation::detail::close_and_clear_compiled_workloads(*mesh_device);
 }
 
 std::vector<Tensor> get_device_tensors(const Tensor& tensor) {

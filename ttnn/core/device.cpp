@@ -17,6 +17,9 @@ namespace device {
 
 namespace {
 
+// Process-default context copy of the type rule in tt_metal's resolve_board_dispatch_core_config
+// (impl/dispatch/dispatch_core_common), which ttnn cannot include. Keep the two in sync until the env-less path is
+// removed.
 tt::tt_metal::DispatchCoreType cluster_aware_dispatch_core_type() {
     const auto cluster_type = tt::tt_metal::GetClusterType();
     if (cluster_type == tt::tt_metal::ClusterType::N300 || cluster_type == tt::tt_metal::ClusterType::T3K ||
@@ -88,11 +91,7 @@ void enable_program_cache(MeshDevice& device) { device.enable_program_cache(); }
 
 void disable_and_clear_program_cache(MeshDevice& device) { device.disable_and_clear_program_cache(); }
 
-void close_device(MeshDevice& device) {
-    const int device_id = device.id();
-    device.close();
-    ttnn::device_operation::detail::clear_compiled_workloads(device_id);
-}
+void close_device(MeshDevice& device) { ttnn::device_operation::detail::close_and_clear_compiled_workloads(device); }
 
 bool is_wormhole_or_blackhole(tt::ARCH arch) { return arch == tt::ARCH::WORMHOLE_B0 or arch == tt::ARCH::BLACKHOLE; }
 

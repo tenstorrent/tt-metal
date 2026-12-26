@@ -650,6 +650,9 @@ def open_mesh_device(
     offset: Optional[ttnn.MeshCoordinate] = None,
     physical_device_ids: List[int] = [],
     worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+    env: Optional[ttnn.MetalEnv] = None,
+    dispatch_core_type: Optional[ttnn.DispatchCoreType] = None,
+    dispatch_core_axis: Optional[ttnn.DispatchCoreAxis] = None,
 ):
     """
     Open a mesh device with the specified configuration.
@@ -662,10 +665,18 @@ def open_mesh_device(
             The conv and pool unit tests use 16384 or 32768; model demos under ``models/`` use 8192 to 131072.
         trace_region_size (int, optional): Size of the trace region. Defaults to ttnn._ttnn.device.DEFAULT_TRACE_REGION_SIZE.
         num_command_queues (int, optional): Number of command queues. Defaults to 1.
-        dispatch_core_type (int, optional): Type of dispatch core. Defaults to DispatchCoreType.WORKER.
+        dispatch_core_config (ttnn.DispatchCoreConfig, optional): Dispatch core configuration for the process-default
+            context. Not accepted together with ``env``; use ``dispatch_core_type`` and ``dispatch_core_axis`` instead.
         offset (ttnn.MeshCoordinate, optional): Offset in logical mesh coordinates for the mesh device. Defaults to None.
         physical_device_ids (List[int], optional): List of physical device IDs to use. Defaults to [].
         worker_l1_size (int, optional): Size of the usable worker L1 memory. Defaults to ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE.
+        env (ttnn.MetalEnv, optional): The MetalEnv the mesh is opened in. Defaults to None, which opens the mesh in the
+            process-default context. The returned mesh keeps the MetalEnv alive.
+        dispatch_core_type (ttnn.DispatchCoreType, optional): Requested dispatch core type; requires ``env``. When
+            None, it is chosen for the board: ETH on N300, T3K and N300_2x2 when the axis is ROW, WORKER otherwise.
+        dispatch_core_axis (ttnn.DispatchCoreAxis, optional): Requested dispatch core axis; requires ``env``. When
+            None, it is ROW for ETH dispatch and otherwise follows the architecture and fabric tensix mode. ETH with
+            COL is rejected. The resolved values are available as ``mesh.dispatch_core_config``.
 
     Returns:
         ttnn._ttnn.multi_device.MeshDevice: The opened mesh device.
@@ -673,15 +684,44 @@ def open_mesh_device(
     """
     # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
     ttnn.matmul_model.download_if_enabled()
-    return ttnn._ttnn.multi_device.open_mesh_device(
+    options = dict(
         l1_small_size=l1_small_size,
         trace_region_size=trace_region_size,
         num_command_queues=num_command_queues,
-        dispatch_core_config=dispatch_core_config or ttnn.DispatchCoreConfig(),
         mesh_shape=mesh_shape,
         offset=offset,
         physical_device_ids=physical_device_ids,
         worker_l1_size=worker_l1_size,
+    )
+    if env is None:
+        if dispatch_core_type is not None or dispatch_core_axis is not None:
+            # The process-default context resolves dispatch with ttnn's own rules, which differ from the rules a
+            # MetalEnv applies, so the same request would open different configurations on the two paths.
+            raise TypeError(
+                "dispatch_core_type and dispatch_core_axis require env; "
+                "without env, pass dispatch_core_config=ttnn.DispatchCoreConfig(...)"
+            )
+        return _open_mesh_device_default_context(dispatch_core_config=dispatch_core_config, **options)
+    if dispatch_core_config is not None:
+        # ttnn.DispatchCoreConfig resolves its fields against the process-default context, not against env.
+        raise TypeError(
+            "open_mesh_device(env=...) does not accept dispatch_core_config; "
+            "pass dispatch_core_type and dispatch_core_axis instead"
+        )
+    return ttnn._ttnn.multi_device.open_mesh_device(
+        env=env, dispatch_core_type=dispatch_core_type, dispatch_core_axis=dispatch_core_axis, **options
+    )
+
+
+def _open_mesh_device_default_context(*, dispatch_core_config, **options):
+    """Opens a mesh in the process-default context: the ``env=None`` path of ``open_mesh_device``.
+
+    Everything that reaches the process-default context from ``open_mesh_device`` goes through here, so this is
+    where its deprecation warning belongs.
+    """
+    return ttnn._ttnn.multi_device.open_mesh_device(
+        dispatch_core_config=dispatch_core_config or ttnn.DispatchCoreConfig(),
+        **options,
     )
 
 

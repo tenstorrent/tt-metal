@@ -114,6 +114,10 @@ std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> regis
 // alive until destroyed.
 void clear_compiled_workloads(int mesh_device_id);
 
+// Closes `mesh_device`, which drains its command queues, then drops the cached compiled workloads of it and of the
+// submeshes that closed with it.
+void close_and_clear_compiled_workloads(tt::tt_metal::distributed::MeshDevice& mesh_device);
+
 }  // namespace detail
 
 }  // namespace ttnn::device_operation

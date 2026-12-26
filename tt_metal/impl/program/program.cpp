@@ -2584,12 +2584,22 @@ void detail::ProgramImpl::allocate_circular_buffers(const IDevice* device) {
         devices_to_track.push_back(device);
     }
 
-    // Track which devices are NEW (not already tracked)
+    // Track which devices are NEW (not already tracked, or reopened with a new DeviceLifetime).
     std::vector<const IDevice*> new_devices;
     new_devices.reserve(devices_to_track.size());
     for (const IDevice* dev : devices_to_track) {
-        auto [iter, inserted] = this->cb_devices_.insert(dev);
-        if (inserted) {
+        std::optional<std::weak_ptr<DeviceLifetime>> lifetime;
+        if (const auto* local_device = dynamic_cast<const Device*>(dev)) {
+            lifetime = local_device->lifetime();
+        }
+        auto [iter, inserted] = this->cb_devices_.try_emplace(dev, lifetime);
+        const bool reopened = !inserted && lifetime.has_value() &&
+                              (!iter->second.has_value() || iter->second->owner_before(*lifetime) ||
+                               lifetime->owner_before(*iter->second));
+        if (inserted || reopened) {
+            if (reopened) {
+                iter->second = std::move(lifetime);
+            }
             new_devices.push_back(dev);
         }
     }
@@ -2721,18 +2731,43 @@ void detail::ProgramImpl::deallocate_circular_buffers() {
     // Deallocate all circular buffers for this program on ALL devices
     // This notifies the GraphTracker to report deallocations
     if (!this->cb_devices_.empty() && !this->circular_buffers_.empty()) {
-        for (const IDevice* idevice : this->cb_devices_) {
-            tt::tt_metal::GraphTracker::instance().track_deallocate_cb(idevice);
-        }
+        for (const auto& [idevice, lifetime] : this->cb_devices_) {
+            // A Device can close and be destroyed with its MetalContext (which a mesh that owns it does on close,
+            // possibly on another thread), so a program can outlive it; its CBs went with it. Pinning its lifetime
+            // keeps it and its allocator alive while it is used here without holding a mutex across GraphTracker
+            // callbacks.
+            {
+                DeviceLifetime::Pin device_pin;
+                if (lifetime.has_value()) {
+                    device_pin = DeviceLifetime::try_pin(*lifetime);
+                    if (!device_pin) {
+                        continue;
+                    }
+                }
+                auto* device = dynamic_cast<Device*>(const_cast<IDevice*>(idevice));
+                if (device) {
+                    device->unregister_program(this);
+                    // Update locally-allocated CB stats via query (accurate after deallocation)
+                    if (device->get_shm_stats_provider()) {
+                        device->get_shm_stats_provider()->update_from_allocator(device, getpid());
+                    }
+                }
+            }
 
-        // Unregister program from ALL devices (matches registration)
-        for (const IDevice* idevice : this->cb_devices_) {
-            auto* device = dynamic_cast<Device*>(const_cast<IDevice*>(idevice));
-            if (device) {
-                device->unregister_program(this);
-                // Update locally-allocated CB stats via query (accurate after deallocation)
-                if (device->get_shm_stats_provider()) {
-                    device->get_shm_stats_provider()->update_from_allocator(device, getpid());
+            // Snapshot processors and re-pin before each callback: if a synchronous callback closes or destroys the
+            // device on this thread, subsequent processors must not receive the freed IDevice*.
+            const auto& active_processors = tt::tt_metal::GraphTracker::instance().get_processors();
+            if (!active_processors.empty()) {
+                auto processors = active_processors;
+                for (const auto& processor : processors) {
+                    DeviceLifetime::Pin processor_pin;
+                    if (lifetime.has_value()) {
+                        processor_pin = DeviceLifetime::try_pin(*lifetime);
+                        if (!processor_pin) {
+                            break;
+                        }
+                    }
+                    processor->track_deallocate_cb(idevice);
                 }
             }
         }
