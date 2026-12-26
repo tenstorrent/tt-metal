@@ -13,6 +13,7 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 
 from ..serving.replay import messages
+from ..tt.prefix import PromptCache
 
 
 class History:
@@ -56,6 +57,42 @@ def arrivals(path):
             yield json.loads(f.readline())
 
 
+class Request:
+    def __init__(self, tokens):
+        self.ids = array("i", tokens)
+
+    def __getitem__(self, k):
+        return self.ids[k]
+
+
+class Candidate:
+    """Replay the deployed claim and save logic, modeling device state by token bytes."""
+
+    def __init__(self, slots):
+        self.cache = PromptCache(16, slots)
+        self.live = []
+        self.states = {}
+
+    def prefill(self, suffix, pos, slot, table, *, restore, save, save_at):
+        prefix = self.states[restore] if restore else b""
+        assert len(prefix) == 4 * pos
+        ids = prefix + suffix.tobytes()
+        if save:
+            self.states[save] = ids[: 4 * save_at]
+        return ids
+
+    def admit(self, tokens, arrival, duration):
+        self.live = [(end, req) for end, req in self.live if end > arrival]
+        req = Request(tokens)
+        self.live.append((arrival + duration, req))
+        n = len(tokens)
+        start = self.cache.claim(req, n - 1)
+        actual = self.cache.prefill(self, req.ids, n, start, n, 0, 0, None)
+        assert actual == req.ids.tobytes()
+        assert len(self.cache.claims) <= len(self.live)
+        return start
+
+
 def analyse(path, slots, checkpoint):
     from transformers import AutoTokenizer
 
@@ -63,6 +100,7 @@ def analyse(path, slots, checkpoint):
 
     tok = with_template_cache(AutoTokenizer.from_pretrained(checkpoint, local_files_only=True))
     lru, leaves, bound = History(slots, False), History(slots, True), History(None, False)
+    candidate = Candidate(slots)
     summary = Counter()
     for i, row in enumerate(arrivals(path)):
         usage = row["usage"]
@@ -85,11 +123,20 @@ def analyse(path, slots, checkpoint):
         first, _ = lru.admit(key, i)
         kept, _ = leaves.admit(key, i)
         best, previous = bound.admit(key, i)
-        if (first, kept, best) != (actual, actual, actual):
+        restored = candidate.admit(tokens, row["timestamp"], row["elapsed"])
+        assert restored <= best
+        if (first, kept, best, restored) != (actual, actual, actual, actual):
             print(
                 json.dumps(
                     dict(
-                        task=row["task"], i=i, previous=previous, actual=actual, lru=first, keep_leaves=kept, upper=best
+                        task=row["task"],
+                        i=i,
+                        previous=previous,
+                        actual=actual,
+                        lru=first,
+                        keep_leaves=kept,
+                        candidate=restored,
+                        upper=best,
                     )
                 ),
                 flush=True,
@@ -100,6 +147,7 @@ def analyse(path, slots, checkpoint):
             actual=actual,
             lru=first,
             keep_leaves=kept,
+            candidate=restored,
             upper=best,
             lru_mismatches=int(first != actual),
         )

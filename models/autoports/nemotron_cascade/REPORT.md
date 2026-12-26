@@ -1,4 +1,4 @@
-Current item — model snapshot eviction under six concurrent SWE users | 2026-12-26T06:30:04Z | Next — validate retention against the remainder of the long trial | B1 32768 DRAM 59.93%
+Current item — replay concurrent admissions through the shipping snapshot policy | 2026-12-26T06:59:08Z | Next — monitor Pro verifiers and first Terminal run | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 06:18:56 UTC
+### Accounting through 2026-12-26 07:00:14 UTC
 
-$496.9101 API-equivalent · 948,907,323 tokens
+$515.4408 API-equivalent · 984,201,370 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -149,8 +149,11 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | select compact transfers by decode layer and overlap long routing | 6130301 | 6073562 | 0 | 14674 | 6144975 | 3.4703 | 0.0332 |
 | generate release tables from logged physical contexts and saved logits | 2885946 | 2844276 | 0 | 8534 | 2894480 | 1.8124 | 0.0263 |
 | share identical expert columns across adjacent long-prompt lanes | 6243735 | 6172688 | 0 | 11772 | 6255507 | 3.5083 | 0.0482 |
-| fuse grouped expert residual and TP into the expert program | 3616895 | 3593003 | 0 | 10689 | 3627584 | 2.0559 | 0.0407 |
-| Total (elapsed) | 947217245 | 940583028 | 0 | 1690078 | 948907323 | 496.9101 | 4.6501 |
+| fuse grouped expert residual and TP into the expert program | 3616895 | 3593003 | 0 | 10689 | 3627584 | 2.0559 | 0.0408 |
+| monitor first long trial and queued kernel comparisons | 19478600 | 19372364 | 0 | 30625 | 19509225 | 9.8238 | 0.1854 |
+| model snapshot eviction under six concurrent SWE users | 14772991 | 14623895 | 0 | 30046 | 14803037 | 8.2442 | 0.4845 |
+| replay concurrent admissions through the shipping snapshot policy | 980545 | 977791 | 0 | 1240 | 981785 | 0.4627 | 0.0183 |
+| Total (elapsed) | 982449381 | 975557078 | 0 | 1751989 | 984201370 | 515.4408 | 5.3384 |
 
 <!-- cost end -->
 
@@ -1000,3 +1003,7 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * At 06:29 UTC the Pro trial had six tasks in flight, three complete of which two passed, ~242k tokens generated, no host sampling over 45639 decode steps. A long reasoning response crossed 128 intervening prefill admissions, and the next OpenLibrary request missed 54016 reusable IDs of a 54080-token prompt. Check the actual cache policy and possible savings. At 0.21–0.28 s per 1024 cold tokens, the one miss alone costs 11–15 s. CPU analysis estimate 0.2 h. Requests are logged without server token IDs in this harness revision, so check re-rendered lengths against reported usage before simulating admissions.
 
 * Snapshot simulation at 06:30:59 UTC. The first 391 completed Pro requests were sorted by arrival. Re-rendered prompt lengths agreed with all 391 usage records. An admission-order simulation with 128 LRU slots matched all 391 reported cache counts, 13273472/13898423 IDs. The 54080-token request lasted 573.11 s and the subsequent 75987-token request hit zero. Evicting an already extended snapshot first recovered 54016 tokens (422 pages), 13327488 hits, equal to the simulated unlimited-history upper bound. This estimate assumes attention blocks are present. Measure actual savings on the repeat rather than crediting these to throughput.
+
+* 13a6138670b uses the 128 original slots, protects all pending hits via weak references, and prefers to evict already extended prompts. A second missed prefix appeared after a 39027-token completion. Estimate 0.1 h to check actual reservation and restore behavior against bounded and unlimited simulations, with request lifetimes derived from the log. Keep a byte-exact model of saved and restored IDs independent of the policy.
+
+* 07:00:06 UTC, 666 completed Pro requests, 40622602 input IDs. All lengths and all 666 actual LRU cache counts reproduced, 39446912 hit IDs. Candidate 13a6138670b recovered both task-1 misses of 54016 and 77440 IDs in the CPU replay, reducing submitted tokens from 1175690 to 1044234 (11.18%). Its 39578368 hit IDs equal the simulated unlimited case. Restored prefix plus new suffix reproduced every input ID. Arrival order in an intermediate log excludes requests yet to finish. The test models just snapshot admissions and lifetime with all matching KV assumed present.
