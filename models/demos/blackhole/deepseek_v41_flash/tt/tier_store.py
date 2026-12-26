@@ -224,6 +224,25 @@ def read_cgroup_anon():
     return None
 
 
+def read_cgroup_nonreclaimable():
+    """-> (limit, used) of the container in bytes with ``used`` = anonymous + shmem + kernel memory (what an OOM kill cannot reclaim: the page cache is left out), or None without a cap / stat file"""
+    lim = read_cgroup_limit()
+    if lim is None:
+        return None
+    try:
+        st = {}
+        with open("/sys/fs/cgroup/memory.stat") as f:
+            for ln in f:
+                k, _, v = ln.partition(" ")
+                if k in ("anon", "shmem", "kernel"):
+                    st[k] = int(v)
+        if "anon" not in st:
+            return None
+        return lim, st["anon"] + st.get("shmem", 0) + st.get("kernel", 0)
+    except Exception:
+        return None
+
+
 def mem_available_bytes():
     """MemAvailable, lowered to the cgroup headroom when the container has a limit"""
     a, c = read_mem_available(), read_cgroup_headroom()
@@ -304,6 +323,7 @@ class TierConfig:
     prefault: bool = False
     mem_reserve_gib: float = 40.0  # existing memcap rule
     mem_slack_gib: float = 16.0
+    mem_guard_gib: float = 3.0  # inside a container cap: when the room left under it (cap - anonymous - shmem - kernel memory) falls below this, the tier admits no new block (read-only) until it is 2 GiB above; 0 = off
     mem_engine_gib: float = 0.0  # > 0: the process still grows to this many GiB of anonymous memory (Engram tables: 272 GiB at B=8) after the tier is built; the arena then fits under cap - engine - reserve - slack
     # SSD
     ssd_path: object = None
@@ -371,6 +391,7 @@ class TierConfig:
             ("host_halo_fraction", "DSV41_TIER_HALO_FRAC", float),
             ("host_retention_h", "DSV41_TIER_RETENTION_H", float),
             ("mem_engine_gib", "DSV41_TIER_ENGINE_GIB", float),
+            ("mem_guard_gib", "DSV41_TIER_MEM_GUARD_GIB", float),
             ("ssd_path", "DSV41_TIER_SSD_PATH", str),
             ("ssd_gib", "DSV41_TIER_SSD_GIB", float),
             ("ssd_retention_h", "DSV41_TIER_SSD_TTL_H", float),
@@ -1124,6 +1145,7 @@ class _Entry:
 
 
 _COUNTERS = (
+    "put_refused_memguard", "memguard_trips",
     "put", "put_dup", "put_refused_full", "put_refused_admit", "put_refused_epoch", "put_refused_size", "put_refused_key", "put_adopted",
     "host_evict", "host_evict_young", "retention_shortfall", "host_ttl_expire", "ssd_ttl_expire", "ssd_evict", "ssd_evict_fail",
     "ssd_write_ok", "ssd_write_err", "ssd_write_skipped", "ssd_write_cancelled", "ssd_bytes_written", "ssd_full", "ssd_paused",
@@ -1174,13 +1196,16 @@ class TierStore:
         host_policy=None,
         ssd_policy=None,
         device_policy=None,
+        mem_probe=None,
     ):
-        """``mem_available``: bytes (or a callable) overriding MemAvailable (tests); ``clock``: wall seconds (injectable); ``io``: an ``SsdIO`` (tests inject faults)."""
+        """``mem_probe``: callable -> (limit, used) bytes or None (tests; default ``read_cgroup_nonreclaimable``); ``mem_available``: bytes (or a callable) overriding MemAvailable (tests); ``clock``: wall seconds (injectable); ``io``: an ``SsdIO`` (tests inject faults)."""
         self.cfg = cfg
         self._clock, self._mono, self._sleep = clock, mono, sleep
         self._lock = threading.RLock()
         self._cnt_lock = threading.Lock()
         self._cnt = {k: 0 for k in _COUNTERS}
+        self._mem_probe = mem_probe or read_cgroup_nonreclaimable
+        self._ro = False  # memory guard: no new block is admitted
         self._disabled = ""
         self._epoch = 0
         self._closed = False
@@ -1595,7 +1620,40 @@ class TierStore:
                 self._inc("unlink_err")
 
     # ---- put ------------------------------------------------------------------------------------------------------------------------------------------------------
+    @property
+    def read_only(self):
+        return self._ro
+
+    def _mem_guard(self):
+        """the runtime memory guard (the arena is sized from an estimate early in the boot, the engine grows after it): inside a container cap, when the room under the cap (non-reclaimable use) is below
+        ``mem_guard_gib`` the tier turns read-only, serves hits and admits nothing new, and says so; it resumes 2 GiB above the threshold
+        """
+        g = self.cfg.mem_guard_gib * GiB
+        if g <= 0:
+            return
+        p = self._mem_probe()
+        if p is None:
+            return
+        room = p[0] - p[1]
+        if not self._ro and room < g:
+            self._ro = True
+            self._inc("memguard_trips")
+            log.warning(
+                "tier: container memory room %.2f GiB (cap %.1f - anon/shmem/kernel %.1f) is below the guard %.1f GiB: tier READ-ONLY (no new blocks admitted, hits still served) until the room is above %.1f GiB",
+                room / GiB,
+                p[0] / GiB,
+                p[1] / GiB,
+                g / GiB,
+                g / GiB + 2,
+            )
+        elif self._ro and room >= g + 2 * GiB:
+            self._ro = False
+            log.warning("tier: container memory room %.2f GiB: tier admits new blocks again", room / GiB)
+
     def _reserve(self, kind, digest, parent, idx, tip, b_zone, payload_len, pin_until, pin_class, prompt_tokens):
+        if self._ro:
+            self._inc("put_refused_memguard")
+            return None
         d = self._norm(digest)
         if d is None:
             self._inc("put_refused_key")
@@ -2535,6 +2593,7 @@ class TierStore:
     def tick(self, now=None):
         """one maintenance pass: TTL sweep, due write-behind jobs, mtime / pin sidecar updates. Called by the maintenance thread every ``tick_s`` (and directly by tests with a fake clock)."""
         now = self._now() if now is None else now
+        self._mem_guard()
         with self._lock:
             before = dict(self._cnt)
             if now - self._last_expire >= self.cfg.expire_every_s:
@@ -3051,6 +3110,7 @@ class TierStore:
             now = self._now()
             s.update(
                 disabled=self._disabled,
+                read_only=self._ro,
                 epoch=self._epoch,
                 entries=len(self._index),
                 host_blocks=len(self._hlru_k),

@@ -320,6 +320,49 @@ def test_u3_ttl_exact_expiry_and_sweep():
     t.close()
 
 
+def test_u2_memory_guard_turns_the_tier_read_only_and_back(caplog):
+    """the runtime memory guard (coordinator 12-26): the arena is sized from an estimate early in the boot and the engine grows after it; inside a cap, with less than ``mem_guard_gib`` of room left (non-reclaimable
+    use) the tier admits no new block and serves hits as before, and it resumes 2 GiB above the threshold"""
+    import logging
+
+    g = T.GiB
+    room = [20 * g]
+    t = T.TierStore(
+        cfg(mem_guard_gib=3.0), clock=Clock(), mem_available=BIG, mem_probe=lambda: (336 * g, 336 * g - room[0])
+    )
+    ds = chain(t, "x", 2)
+    t.tick()
+    assert not t.read_only and t.stats()["memguard_trips"] == 0
+    room[0] = 2.5 * g  # inside the guard
+    with caplog.at_level(logging.WARNING, logger=T.log.name):
+        t.tick()
+    assert t.read_only and t.stats()["read_only"] and t.stats()["memguard_trips"] == 1
+    assert any("READ-ONLY" in r.getMessage() and "2.50 GiB" in r.getMessage() for r in caplog.records)
+    assert not t.put_block(dg("y", 0), pay(dg("y", 0)), parent=None, idx=0)  # nothing new is admitted ...
+    assert t.stats()["put_refused_memguard"] >= 1
+    assert roundtrip(t, ds) == [pay(d) for d in ds]  # ... hits are served as before
+    assert t.lookup_chain(ds).depth == 2
+    room[0] = 4.0 * g  # above the guard but inside the hysteresis (guard + 2 GiB)
+    t.tick()
+    assert t.read_only
+    room[0] = 5.5 * g
+    t.tick()
+    assert not t.read_only and t.stats()["memguard_trips"] == 1
+    assert t.put_block(dg("y", 0), pay(dg("y", 0)), parent=None, idx=0)
+    room[0] = 1 * g
+    t.tick()
+    assert t.read_only and t.stats()["memguard_trips"] == 2
+    t.close()
+    off = T.TierStore(cfg(mem_guard_gib=0), clock=Clock(), mem_available=BIG, mem_probe=lambda: (336 * g, 336 * g))
+    off.tick()
+    assert not off.read_only  # (0 = off)
+    nocap = T.TierStore(cfg(), clock=Clock(), mem_available=BIG, mem_probe=lambda: None)
+    nocap.tick()
+    assert not nocap.read_only  # (no cap: no guard)
+    off.close()
+    nocap.close()
+
+
 def test_u3_touch_refreshes_whole_chain_and_ancestors():
     t, c = mk()
     ds = chain(t, "x", 4)

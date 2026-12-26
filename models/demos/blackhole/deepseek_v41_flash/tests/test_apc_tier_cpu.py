@@ -1449,6 +1449,17 @@ def test_halo_first_reads_the_blocks_that_carry_a_missing_record_ahead_of_the_qu
     w.idx.check()
 
 
+def test_a_read_only_tier_reads_nothing_back_and_the_queue_waits(mk):
+    w = mk()
+    w.prefill(0, "A", toks(75, 4200), flush=False)
+    n = w.idx.tier_pending()
+    assert n > 0
+    w.tier._ro = True  # (the memory guard tripped)
+    assert w.pa.tier_tick(now=1.0) == 0 and w.idx.tier_pending() == n
+    w.tier._ro = False
+    assert w.pa.tier_tick(now=2.0) > 0 and w.idx.tier_pending() < n
+
+
 def test_the_flush_profile_is_in_the_tier_line(mk):
     w = mk()
     w.prefill(0, "A", toks(74, 4200), flush=False)
