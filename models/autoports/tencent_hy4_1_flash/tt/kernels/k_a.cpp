@@ -43,8 +43,9 @@ void kernel_main() {
     const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O), res = get_common_arg_val<uint32_t>(A_RES);
     const uint32_t L = base + OFF_L, D = base + OFF_D, T = base + OFF_T, SUM = base + OFF_SUM;
     const uint32_t user = SPREAD ? 0 : me;
-    uint32_t xy[K];
-    for (uint32_t c = 0; c < K; ++c) xy[c] = kxy(c);
+    uint32_t kcore[K], wcore[2 * H];
+    for (uint32_t c = 0; c < K; ++c) kcore[c] = Tx::core(kxy(c));
+    for (uint32_t w = 0; w < 2 * H; ++w) wcore[w] = Tx::core(wxy(w >> 1, w & 1));
     uint32_t act = 0;  // layers with an active row so far
     for (uint32_t s = 0; s < NSEQ; ++s) {
         const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
@@ -71,7 +72,7 @@ void kernel_main() {
         }
         if constexpr (SPREAD) {  // latent column block d of my positions to core d
             for (uint32_t d = 0; d < K; ++d) {
-                const uint64_t c = at(xy[d], 0);
+                const uint64_t c = at(kxy(d), 0);
                 noc_async_write_one_packet(L + d * LT, c + D + me * LT, LT);
                 noc_semaphore_inc(c + base + CNT_D, 1);
             }
@@ -100,12 +101,12 @@ void kernel_main() {
                 const uint32_t a = base + OFF_Q + (16 + me) * SLOT;
                 wait_count(base + CNT_ROT, seq * H);
                 *W(a + 1024) = seq;
-                to_others(xy, me, a, SLOT, 1, K);
+                to_others(kcore, me, a, SLOT, 1, K);
             }
             // half of the exchange of the qv tiles, k_b does the other half
             wait_count(base + CNT_Q, seq * H);
             *W(base + OFF_Q + me * SLOT + 1024) = seq;
-            to_others(xy, me, base + OFF_Q + me * SLOT, SLOT, 8, K);
+            to_others(kcore, me, base + OFF_Q + me * SLOT, SLOT, 8, K);
         }
         // partial sums of the exponentials (one row of 16 heads as bf16 high, one low, per window unit)
         uint32_t bad = 0;
@@ -123,7 +124,7 @@ void kernel_main() {
             }
             cb_pop_front(SIG_A, 1);
             o[15] |= 0x10000;  // the row's last word is never 0: the receiver's mark that it is there
-            if constexpr (SPREAD) to_others(xy, me, a, 64, 1, K);
+            if constexpr (SPREAD) to_others(kcore, me, a, 64, 1, K);
         }
         if (bad) *W(base + BAD) += bad;
         st[2] = get_timestamp_32b();  // sums sent
@@ -132,7 +133,7 @@ void kernel_main() {
             if (d == 0) {  // the sums are used up: clear their marks
                 for (uint32_t i = 0; i < K; ++i) *W(T + i * 64 + 60) = 0;
             }
-            send_out(0, base, dst, cnt_o, SPREAD ? me : d, CT, user, SPREAD ? 0 : d, d + CT == OUT_TILES);
+            send_out(wcore, 0, base + OFF_O, dst, cnt_o, SPREAD ? me : d, CT, user, d + CT == OUT_TILES);
             cb_pop_front(SIG_A, 1);
         }
         st[3] = get_timestamp_32b();  // o sent

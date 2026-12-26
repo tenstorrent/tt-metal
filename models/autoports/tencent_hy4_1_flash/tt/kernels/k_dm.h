@@ -12,36 +12,74 @@ inline void wait_count(uint32_t a, uint32_t v) {
         invalidate_l1_cache();
     } while ((int32_t)(*W(a) - v) < 0);
 }
+// Writes of one size from this RISC's NoC, one packet each: only the registers that change are written per packet, and the
+// issue counters once at the end (end() before any barrier).
+struct Tx {
+    uint32_t n = 0;
+    FORCE_INLINE void begin(uint32_t len) { noc_async_write_one_packet_set_state(get_noc_addr(0, 0, 0), len); }
+    static FORCE_INLINE uint32_t core(uint32_t xy) { return (uint32_t)(at(xy, 0) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK; }
+    FORCE_INLINE void to(uint32_t core) {
+        while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, core);
+    }
+    FORCE_INLINE void send(uint32_t src, uint32_t dst) {
+        while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, src);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, dst);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+        ++n;
+    }
+    FORCE_INLINE void end() {
+        noc_nonposted_writes_num_issued[noc_index] += n;
+        noc_nonposted_writes_acked[noc_index] += n;
+        n = 0;
+    }
+};
 // `len` bytes at `a` to the same address on other K cores: steps j0..j1-1, step j goes to core me - j, so that at every step
 // each core receives from a different sender
-inline void to_others(const uint32_t* xy, uint32_t me, uint32_t a, uint32_t len, uint32_t j0, uint32_t j1) {
-    for (uint32_t j = j0; j < j1; ++j) noc_async_write_one_packet(a, at(xy[(me - j) & (K - 1)], a), len);
+inline void to_others(const uint32_t* core, uint32_t me, uint32_t a, uint32_t len, uint32_t j0, uint32_t j1) {
+    Tx tx;
+    tx.begin(len);
+    for (uint32_t j = j0; j < j1; ++j) {
+        tx.to(core[(me - j) & (K - 1)]);
+        tx.send(a, a);
+    }
+    tx.end();
 }
-// the two W cores of a head are neighbours: one multicast serves both
-inline uint64_t pair_addr(uint32_t h, uint32_t a) {
-    const uint32_t p = wxy(h, 0), q = wxy(h, 1), px = p & 0xffff, py = p >> 16, qx = q & 0xffff, qy = q >> 16;
-    const uint32_t x0 = px < qx ? px : qx, x1 = px < qx ? qx : px, y0 = py < qy ? py : qy, y1 = py < qy ? qy : py;
-    // the box must run in the NoC's direction, or the multicast wraps round the whole chip
-    return noc_index ? get_noc_multicast_addr(x1, y1, x0, y0, a) : get_noc_multicast_addr(x0, y0, x1, y1, a);
-}
-// o of heads h0..h0+7 from output tiles in L1 (first tile l1d0) to tile columns d0..d0+n-1 at the W cores, tile format
-// [B x 32] there: 2 rows of 16 values per tile; after the last tiles of the user the W cores' count goes up by one
-inline void send_out(uint32_t h0, uint32_t base, uint32_t dst, uint32_t cnt, uint32_t d0, uint32_t n, uint32_t user, uint32_t l1d0, bool last) {
-    for (uint32_t h = h0; h < h0 + H / 2; ++h) {
-        const uint64_t w = pair_addr(h, 0);
-        uint32_t s = base + OFF_O + l1d0 * 1024 + h * 32, d = dst + d0 * B * 64 + user * 32;
-        noc_async_write_multicast_one_packet(s, w | d, 32, 2);
-        noc_async_write_one_packet_with_state(s + 512, d + B * 32);  // same command registers: a multicast too
-        for (uint32_t t = 1; t < n; ++t) {
-            s += 1024;
-            d += B * 64;
-            noc_async_write_one_packet_with_state(s, d);
-            noc_async_write_one_packet_with_state(s + 512, d + B * 32);
+// o of heads h0..h0+7 to the W cores.
+// Bucket 1: o is packed as rows of 32 values per head: one packet of 64 B to each of the head's two W cores. No count: the
+// W core fills its o with EMPTY beforehand and polls the last word of each of the 16 pieces.
+// Bucket 16: tiles d0..d0+n-1 in tile format [16 users x 32] at the head's FIRST W core only, 2 rows of 16 values each, then
+// its count goes up by one per user; that core passes the finished 16 KB on to its neighbour.
+inline void send_out(const uint32_t* wcore, uint32_t h0, uint32_t src, uint32_t dst, uint32_t cnt, uint32_t d0, uint32_t n, uint32_t user, bool last) {
+    Tx tx;
+    if constexpr (SPREAD) {
+        tx.begin(64);
+        for (uint32_t h = h0; h < h0 + H / 2; ++h) {
+            for (uint32_t p = 0; p < 2; ++p) {
+                tx.to(wcore[2 * h + p]);
+                tx.send(src + h * 64, dst + d0 * 64);
+            }
         }
-        noc_nonposted_writes_acked[noc_index] += 2 * n - 1;  // the second receiver's acknowledgements
-        if (last) noc_semaphore_inc_multicast(w | cnt, 1, 2);
+        tx.end();
+    } else {
+        tx.begin(32);
+        for (uint32_t h = h0; h < h0 + H / 2; ++h) {
+            uint32_t s = src + d0 * 1024 + h * 32, d = dst + d0 * 1024 + user * 32;
+            tx.to(wcore[2 * h]);
+            for (uint32_t t = 0; t < n; ++t) {
+                tx.send(s, d);
+                tx.send(s + 512, d + 512);
+                s += 1024;
+                d += 1024;
+            }
+            if (last) noc_semaphore_inc(at(wxy(h, 0), cnt), 1);
+        }
+        tx.end();
     }
 }
-inline void skip_out(uint32_t h0, uint32_t cnt) {  // inactive row: only the count
-    for (uint32_t h = h0; h < h0 + H / 2; ++h) noc_semaphore_inc_multicast(pair_addr(h, cnt), 1, 2);
+inline void skip_out(uint32_t h0, uint32_t cnt) {  // inactive row of bucket 16: only the count
+    if constexpr (!SPREAD) {
+        for (uint32_t h = h0; h < h0 + H / 2; ++h) noc_semaphore_inc(at(wxy(h, 0), cnt), 1);
+    }
 }

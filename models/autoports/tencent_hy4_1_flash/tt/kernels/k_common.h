@@ -19,6 +19,7 @@ constexpr uint32_t UNITS = SPREAD ? 1 : 16;         // window units per core
 constexpr uint32_t OUT_TILES = SPREAD ? 1 : 16;     // output tile columns per core
 constexpr uint32_t CT = SPREAD ? 1 : 4;             // of them per DEST block
 constexpr uint32_t UNIT = 40960, LT = 2048, NQ = 20;
+constexpr uint32_t EMPTY = 0xFFFFFFFF;               // never a pair of packed bf16 values
 constexpr uint32_t SLOT = 1040;                     // a [16 heads x 32] bf16 tile and 16 B with its sequence number
 
 // offsets in the K block of L1 (64 B aligned base, the same on all K cores)

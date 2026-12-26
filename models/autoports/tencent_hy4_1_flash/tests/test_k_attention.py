@@ -153,7 +153,9 @@ def main():
             tk[:, c] = tok[:, 0 if B == 1 else c].copy().view(np.uint32)
         kv = l1(m, KC, tk.reshape(4, 16, -1))
         obytes = 16 * B * 64
-        wo = l1(m, wl, np.full((4, 32, (16 + R * obytes) // 4), 0, np.uint32))
+        o0 = np.full((4, 32, (16 + R * obytes) // 4), 0xFFFFFFFF if B == 1 else 0, np.uint32)
+        o0[..., :4] = 0
+        wo = l1(m, wl, o0)
         wq = l1(m, wl, qt.copy().view(np.uint32))
         for r in range(R):
             table[r, 0] = r * NS * 32
@@ -162,7 +164,7 @@ def main():
         tab = l1(m, KC, np.broadcast_to(table.reshape(1, 1, -1), (4, 16, table.size)).copy().view(np.uint32))
         kres, wres = l1(m, KC, np.zeros((4, 16, R * 16 + 16), np.uint32)), l1(m, wl, np.zeros((4, 32, R * 4 + 16), np.uint32))
         xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 16
-        for h in range(16):  # o goes to both W cores of a head with one multicast
+        for h in range(16):  # bucket 16: one W core of a head passes o on to the other
             (ax, ay), (bx, by) = wl[2 * h], wl[2 * h + 1]
             assert abs(ax - bx) + abs(ay - by) == 1, "the two W cores of a head are not neighbours"
         coords = [xy(c) for c in KC] + [xy(c) for c in wl]

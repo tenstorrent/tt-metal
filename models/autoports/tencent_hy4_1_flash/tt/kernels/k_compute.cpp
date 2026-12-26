@@ -29,6 +29,30 @@ inline void wait_rows(uint32_t t) {  // the 16 rows of partial sums, marked in t
 }
 inline void set_rd(uint32_t cb, uint32_t a) { get_local_cb_interface(cb).fifo_rd_ptr = a >> 4; }
 
+#ifdef TRISC_PACK
+// a [16 x 32] tile of DEST as 16 contiguous rows of 32 bf16 values at L1 address `a`: one packer interface, row by row
+inline void pack_rows32(uint32_t dst, uint32_t a) {
+    using namespace ckernel;
+    using namespace ckernel::packer;
+    addr_mod_pack_t{.y_src = {.incr = 0}, .z_src = {.incr = 1}}.set(ADDR_MOD_3);
+    addr_mod_pack_t{.y_src = {.incr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ADDR_MOD_2);
+    set_dst_write_addr(dst);
+    program_packer_destination((a >> 4) - 1);
+#define K_PACR(MOD, LAST)                                                                                                    \
+    TTI_PACR(p_pacr::CFG_CTXT_0, p_pacr::NO_ROW_PAD_ZERO, p_pacr::DST_ACCESS_NORMAL_MODE, MOD, p_pacr::ADDR_CNT_CTXT_0,         \
+             p_pacr::P_ZERO_OUTPUT_DISABLED, p_pacr::SINGLE_INTF_ACTIVE, 0, 0, 0, 0, LAST)
+    for (uint32_t r = 0; r < 15; ++r) {
+        K_PACR(ADDR_MOD_3, 0);
+        K_PACR(ADDR_MOD_2, 0);
+    }
+    K_PACR(ADDR_MOD_3, 0);
+    K_PACR(ADDR_MOD_2, 1);
+    TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
+    addr_mod_pack_t{.y_src = {.incr = 0, .clr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ADDR_MOD_2);  // as the tile pack has it
+}
+#endif
+
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_exp.h"
 sfpi_inline sfpi::vFloat row_sum(sfpi::vFloat v) {  // every lane: the sum of its row's 8 lanes
@@ -190,8 +214,12 @@ void kernel_main() {
             MATH((_llk_math_eltwise_unary_sfpu_params_(scale, 0, VectorMode::None, CT)));
             tile_regs_commit();
             tile_regs_wait();
-            PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (base + OFF_O + d * 1024) >> 4));
-            for (uint32_t t = 0; t < CT; ++t) pack_tile<true>(t, CB_OUT, t);
+            if constexpr (SPREAD) {
+                PACK((pack_rows32(0, base + OFF_O)));
+            } else {
+                PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (base + OFF_O + d * 1024) >> 4));
+                for (uint32_t t = 0; t < CT; ++t) pack_tile<true>(t, CB_OUT, t);
+            }
             cb_push_back(SIG_A, 1);
             cb_push_back(SIG_B, 1);
             tile_regs_release();

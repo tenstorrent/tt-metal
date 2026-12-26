@@ -57,7 +57,20 @@ void kernel_main() {
             for (uint32_t u = 0; u < B; ++u) send(src, 8 * part, 8, u, u, CNT_Q);
         }
         st[1] = get_timestamp_32b();
-        wait_count(cnt_o, (s + 1) * K);
+        const uint32_t o = cnt_o + 16 + s * 16 * 64 * B;
+        if constexpr (SPREAD) {
+            for (uint32_t d = 0; d < 16; ++d) {
+                do {
+                    invalidate_l1_cache();
+                } while (*W(o + d * 64 + 60) == EMPTY);
+            }
+        } else if (part == 0) {
+            wait_count(cnt_o, (s + 1) * K);
+            noc_async_write(o, at(wxy(h, 1), o), 16 * 64 * B);
+            noc_semaphore_inc(at(wxy(h, 1), cnt_o), 1);
+        } else {
+            wait_count(cnt_o, s + 1);
+        }
         st[2] = get_timestamp_32b();
         st[3] = t0;
     }
