@@ -245,11 +245,63 @@ def test_u2_cgroup_headroom_ignores_reclaimable_page_cache_and_the_engine_reserv
     t.close()
     (tmp_path / "max").write_text(str(334 * g))
     t = T.TierStore(T.TierConfig(enabled=True, host_dram_gib=96, mem_engine_gib=272.0))
-    assert t.fit.host_bytes == 6 * g and any("does not fit" in w for w in t.warnings)
+    assert t.fit.host_bytes == 46 * g and any(
+        "does not fit" in w for w in t.warnings
+    )  # 334 - 272 - 16 (no second 40 GiB reserve on a cap)
     t.close()
     t = T.TierStore(cfg)  # no engine reserve (default): the headroom today, 334 - 48 = 286 GiB
     assert t.fit.host_bytes == 96 * g
     t.close()
+
+
+def test_u2_cap_budget_rule_cap_no_cap_both_too_small_and_the_logged_inputs(tmp_path, monkeypatch):
+    """coordinator 12-26: with a container cap the arena is min(configured, cap - engine - 16 GiB slack) and min(.., host MemAvailable - 40 - 16): the 40 GiB reserve applies to host MemAvailable only (the cap is
+    MemAvailable - 40 GiB already). The engine is the larger of DSV41_TIER_ENGINE_GIB and the cgroup anonymous memory measured at the time. The clipped line carries every input and the hours it holds.
+    """
+    g = T.GiB
+    (tmp_path / "max").write_text(str(336 * g))
+    (tmp_path / "cur").write_text(str(10 * g))
+    (tmp_path / "stat").write_text(f"anon {5 * g}\nfile {0}\nshmem 0\n")
+    monkeypatch.setattr(
+        T,
+        "_cgroup_files",
+        lambda: ((str(tmp_path / "max"), str(tmp_path / "cur"), str(tmp_path / "stat"), "file", "shmem"),),
+    )
+    anon = [5 * g]
+    monkeypatch.setattr(T, "read_cgroup_anon", lambda: anon[0])
+    host = [900 * g]
+    monkeypatch.setattr(T, "read_mem_available", lambda: host[0])
+
+    def build(**kw):
+        t = T.TierStore(T.TierConfig(enabled=True, host_dram_gib=96, mem_engine_gib=272.0, **kw))
+        out = (t.fit.host_bytes, list(t.warnings), t.disabled)
+        t.close()
+        return out
+
+    b, w, dis = build()  # cap 336: 336 - 272 - 16 = 48 GiB
+    assert b == 48 * g and not dis
+    assert (
+        "container cap room 48.00 GiB" in w[0]
+        and "cap 336.0 - engine 272.0 (estimate 272, anon now 5.0) - slack 16" in w[0]
+    )
+    assert "holds about" in w[0] and "retention_shortfall" in w[0]
+    anon[0] = 290 * g  # measured above the estimate: the measure wins
+    b, w, _ = build()
+    assert b == 30 * g and "engine 290.0" in w[0]
+    anon[0] = 5 * g
+    host[0] = 100 * g  # both: host 100 - 40 - 16 = 44 < 48
+    b, w, _ = build()
+    assert b == 44 * g and "host MemAvailable 100.0 GiB - 40 reserve - 16 slack = 44.00 GiB" in w[0]
+    host[0] = 900 * g
+    (tmp_path / "max").write_text(
+        str(280 * g)
+    )  # cap too small: 280 - 272 - 16 < 0: no arena, the tier turns itself off
+    b, w, dis = build()
+    assert b == 0 and dis and any("smaller than one block slot" in x for x in w)
+    (tmp_path / "max").write_text("max")  # no cap: the old rule on host MemAvailable
+    host[0] = 100 * g
+    b, w, _ = build()
+    assert b == 44 * g and "container cap room" not in w[0]
 
 
 # ===================================================================================================================================================================

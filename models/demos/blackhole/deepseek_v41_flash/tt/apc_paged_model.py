@@ -1061,7 +1061,7 @@ class PagedApc:
             tick_max_s=0.0,
             tick_errors=0,
         )
-        self._tick_next, self._tick_log, self._tick_reload = 0.0, 0.0, 0.0
+        self._tick_next, self._tick_log, self._tick_reload, self._tick_mem_logged = 0.0, 0.0, 0.0, False
         self._tick_cfg = dict(
             live_dir=g("DSV41_TIER_LIVE_DIR", ""),
             log_s=float(g("DSV41_TIER_FLUSH_LOG_S", "30")),
@@ -1101,6 +1101,21 @@ class PagedApc:
             return 0
         k = self._tick_cfg
         t = time.perf_counter() if now is None else now
+        if (
+            not self._tick_mem_logged
+        ):  # the first decode step = the server is serving: what the container holds against its cap (the arena was sized earlier, from an estimate)
+            self._tick_mem_logged = True
+            try:
+                from models.demos.blackhole.deepseek_v41_flash.tt import tier_store as TS
+
+                lim, anon, st = TS.read_cgroup_limit(), TS.read_cgroup_anon(), self.tier.stats()
+                if lim is not None and anon is not None:
+                    self.log(
+                        f"APC tier memory at the first decode step: container cap {lim / 2**30:.1f} GiB, anonymous memory {anon / 2**30:.1f} GiB (arena {st.get('arena_capacity', 0) / 2**30:.1f} GiB of it once prefaulted), "
+                        f"room left {(lim - anon) / 2**30:.1f} GiB"
+                    )
+            except Exception:  # noqa: BLE001 - a log line only
+                pass
         if (
             k["live_dir"] and t >= self._tick_reload
         ):  # (before the queue test: a knob such as the host retention must apply with nothing queued)

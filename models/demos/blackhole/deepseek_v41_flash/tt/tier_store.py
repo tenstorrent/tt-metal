@@ -210,6 +210,20 @@ def read_cgroup_headroom():
     return None
 
 
+def read_cgroup_anon():
+    """-> the container's anonymous memory in bytes (memory.stat anon, cgroup v2; total_rss, v1), or None"""
+    for stat, key in (("/sys/fs/cgroup/memory.stat", "anon"), ("/sys/fs/cgroup/memory/memory.stat", "total_rss")):
+        try:
+            with open(stat) as f:
+                for ln in f:
+                    k, _, v = ln.partition(" ")
+                    if k == key:
+                        return int(v)
+        except Exception:
+            continue
+    return None
+
+
 def mem_available_bytes():
     """MemAvailable, lowered to the cgroup headroom when the container has a limit"""
     a, c = read_mem_available(), read_cgroup_headroom()
@@ -395,7 +409,7 @@ class FitReport:
     suggest: object = None
 
 
-def check_fit(cfg, mem_available=None, ssd_free=None, ssd_used_by_us=0):
+def check_fit(cfg, mem_available=None, ssd_free=None, ssd_used_by_us=0, cap_room=None, cap_inputs=None):
     """Do the configured budgets fit this machine? Never over-commits: the effective budgets are clipped to the arena rule (MemAvailable - 40 GiB - 16 GiB) and to the free disk (minus
     ``ssd_min_free_gib``, plus the bytes our own files already use). A host budget below one slot of each arena turns the whole tier off (SSD is only ever written behind the host tier);
     an SSD budget below one block turns the SSD tier off and the host tier continues. Also warns when the budgets are below ``suggest_budgets`` for the configured batch / rate.
@@ -409,9 +423,24 @@ def check_fit(cfg, mem_available=None, ssd_free=None, ssd_used_by_us=0):
     else:
         want_host, exact = int(cfg.host_dram_gib * GiB), False
     got = arena_budget(want_host, mem_available, cfg.mem_reserve_gib * GiB, cfg.mem_slack_gib * GiB)
+    by_host = got
+    if (
+        cap_room is not None
+    ):  # a container memory cap: the room left under it (cap - engine - slack); the 40 GiB host reserve is not applied to it (the cap is MemAvailable - 40 GiB already)
+        got = min(got, max(0, int(cap_room)))
     if got < want_host:
+        parts = []
+        if mem_available is not None:
+            parts.append(
+                f"host MemAvailable {mem_available / GiB:.1f} GiB - {cfg.mem_reserve_gib:g} reserve - {cfg.mem_slack_gib:g} slack = {by_host / GiB:.2f} GiB"
+            )
+        if cap_room is not None:
+            parts.append(f"container cap room {max(0, cap_room) / GiB:.2f} GiB ({cap_inputs or ''})")
+        rate = suggest_budgets(
+            cfg.batch or 8, (cfg.host_retention_h, cfg.ssd_retention_h), cfg.tokens_per_hour, cfg.rate_gib_per_h
+        )["rate_gib_per_h"]
         rep.warnings.append(
-            f"host budget {want_host / GiB:.2f} GiB does not fit: MemAvailable {mem_available / GiB:.1f} GiB - {cfg.mem_reserve_gib:g} - {cfg.mem_slack_gib:g} GiB slack -> using {got / GiB:.2f} GiB"
+            f"host budget {want_host / GiB:.2f} GiB does not fit: {'; '.join(parts)} -> using {got / GiB:.2f} GiB (holds about {got / GiB / max(rate, 1e-9):.1f} h of B={cfg.batch or 8} traffic at {rate:g} GiB/h: expect retention_shortfall beyond that)"
         )
     rep.host_bytes = got
     nb, nh = plan_arenas(got, cfg.block_slot_bytes, cfg.halo_slot_bytes, cfg.host_halo_fraction)
@@ -1201,15 +1230,19 @@ class TierStore:
                 f"{cfg.fingerprint}|{cfg.block_payload_bytes}|{cfg.halo_payload_bytes}|{cfg.chunk_tokens}|{FORMAT_VERSION}".encode()
             ).hexdigest()[:32]
             cfg = self.cfg = replace(cfg, fingerprint=fp)
+        cap_room = cap_inputs = None
         if mem_avail is None:
-            mem_avail = mem_available_bytes()
-            if (
-                cfg.mem_engine_gib > 0
-            ):  # (the engine's own growth is not in MemAvailable yet when the tier is built early in the boot)
-                lim = read_cgroup_limit()
-                if lim is not None:
-                    left = lim - int(cfg.mem_engine_gib * GiB)
-                    mem_avail = left if mem_avail is None else min(mem_avail, left)
+            lim = read_cgroup_limit() if cfg.mem_engine_gib > 0 else None
+            if lim is not None:
+                # a container cap with an engine estimate: host MemAvailable gets the 40 GiB reserve, the cap does not (it is MemAvailable - 40 GiB already); the room under the cap is cap - engine - slack, the engine being
+                # the larger of the estimate and the cgroup anonymous memory measured now (the engine has not finished loading when the tier is built, so the measure only ever raises it)
+                anon = read_cgroup_anon() or 0
+                eng = max(int(cfg.mem_engine_gib * GiB), anon)
+                cap_room = lim - eng - int(cfg.mem_slack_gib * GiB)
+                cap_inputs = f"cap {lim / GiB:.1f} - engine {eng / GiB:.1f} (estimate {cfg.mem_engine_gib:g}, anon now {anon / GiB:.1f}) - slack {cfg.mem_slack_gib:g}"
+                mem_avail = read_mem_available()
+            else:
+                mem_avail = mem_available_bytes()
         ssd_free, own = None, 0
         root = None
         if cfg.ssd_path:
@@ -1223,7 +1256,7 @@ class TierStore:
             except Exception as ex:  # noqa: BLE001
                 self._warn(f"SSD path {cfg.ssd_path!r} unusable ({ex!r}): SSD tier off")
                 cfg = self.cfg = replace(cfg, ssd_path=None)
-        rep = check_fit(cfg, mem_avail, ssd_free, own)
+        rep = check_fit(cfg, mem_avail, ssd_free, own, cap_room=cap_room, cap_inputs=cap_inputs)
         if not cfg.fingerprint and cfg.ssd_path:
             rep.ssd_ok = False
             rep.warnings.append("no model fingerprint configured: SSD tier off")
