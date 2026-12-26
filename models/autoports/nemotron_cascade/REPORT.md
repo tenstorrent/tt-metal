@@ -1,4 +1,4 @@
-Current item — overlap expert ring completion with local compute | 2026-12-26T16:38:22Z | Next — recurrent placement and prompt transfer results | B1 32768 DRAM 61.34%
+Current item — recurrent placement and prompt transfer results | 2026-12-26T16:39:39Z | Next — verify physical floors on 65950df9335 | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1312,3 +1312,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * serving.grid verified both past point and mixed runs. The same five-point aggregation reproduces 189.888 and 212.911 tokens/s with zero host steps among 635 each. On db4ecd5fea7 matching route replay, 90.4261 experts/layer, 22.674 ms weight floor plus 3.124 ms decode vs 54.401 ms observed. On 65950df9335, 43.776–45.121 ms individual TTFT. Synchronized and staggered arrivals respectively waited 19.119 and 9.281 s for a slot then 4.922 and 6.713 s. Minimum existing user rates from slot release to new first token were 15.090 and 14.002 tokens/s. No host samples in 1156 and 1029 steps.
 
 * Expert ring completion estimate .26 h. The 166391ec561 final sync segment for 43 dense waves cost 59940 cycles, ~1.033 µs/wave. Two more rendezvous per wave separate completed ring receives from the local up and down matmuls. At 54 waves × 23 layers the potential saving from these is ~2.56 ms per T1024 or .95 ms for 20 waves at T128. Expect half, allowing for inter-worker skew and DRAM overlap. Each hop is acknowledged before signaling. The last received count proves local completion. Keep the barriers between aliased up and down input lifetimes, between semaphore reuses and before reading newly scattered data. Check each direction separately and together, including short final waves, repeated tokens and both ends of the layer list.
+
+* 20261226-163124-65950df9335 original BF16 vocabulary control, 426.098 s. On 19449 forced HTTP IDs, 19420 top-1 winners agree with the mixed vocabulary. 14 of the 29 differences are ties, largest winning margin .25 in the control. Mean/p95/max KL .00010915/.00053037/.03098437, and all 2048 protected columns per rank are identical. On the 488 model-written Pro turn positions vs original fp32, BF16 top-1 482/488 and KL .00074916/.00367399. Mixed top-1 481/488 and KL .00076842/.00401925. Both within bounds. No change in the decision to retain the mixed head.
+* f0d5b1d131a queued the two ring waits together and separately. The shared storage between CB2 and CB5 rules out removing the two product retirement barriers.
