@@ -145,9 +145,13 @@ def test(mesh, start, length, reps, real=None):
             for rank, t in enumerate(ttnn.get_device_tensors(target)):
                 expected = ttnn.to_torch(t).view(128, 1024)
                 assert torch.equal(result[rank, i : i + 128], expected)
+                bits = result[rank, i : i + 128].bfloat16().view(torch.int16)
+                assert torch.equal(bits, expected.view(torch.int16))
         for full, short in zip(cache, short_cache, strict=True):
             for x, y in zip(ttnn.get_device_tensors(full), ttnn.get_device_tensors(short), strict=True):
-                torch.testing.assert_close(ttnn.to_torch(x), ttnn.to_torch(y), atol=0, rtol=0, equal_nan=True)
+                a, b = ttnn.to_torch(x), ttnn.to_torch(y)
+                torch.testing.assert_close(a, b, atol=0, rtol=0, equal_nan=True)
+                assert torch.equal(a.view(torch.int16), b.view(torch.int16))
         print("All 1024 output and KV rows exactly match eight T128 launches on four ranks", flush=True)
     sample_count = min(length, max(16, 16000000 // total))
     rows = torch.linspace(0, length - 1, sample_count).round().long()

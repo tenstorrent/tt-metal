@@ -117,6 +117,7 @@ def synthetic(mesh, batch, position, every_row):
         for i in range(batch if every_row else 1):
             solo = project(mesh, weights, x[i : i + 1], positions[i : i + 1], table[i : i + 1], kv)
             torch.testing.assert_close(result[:, i : i + 1], solo, rtol=0, atol=0)
+            assert torch.equal(result[:, i : i + 1].view(torch.int32), solo.view(torch.int32))
         print("Rows exactly matching B1", batch if every_row else 1, flush=True)
     for buf, offset in zip(kv, (1024, 1152), strict=True):
         host = ttnn.to_torch(ttnn.get_device_tensors(buf)[0])
@@ -136,6 +137,7 @@ def main():
     parser.add_argument("--positions", nargs="*", type=int, default=[128, 379, 8192, 32768])
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--every-row", action="store_true")
+    parser.add_argument("--extra-cases", nargs="+", default=[], metavar="BATCH,POSITION")
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
     args = parser.parse_args()
@@ -159,6 +161,11 @@ def main():
             real_layer(mesh, index, args.goldens, args.tokens)
         for position in args.positions:
             synthetic(mesh, args.batch, position, args.every_row)
+        for case in args.extra_cases:
+            batch, position = map(int, case.split(","))
+            if not (1 <= batch <= 16 and 0 <= position < 1048576):
+                raise ValueError("Synthetic case exceeds the served range")
+            synthetic(mesh, batch, position, args.every_row)
         if args.profile:
             from . import layer
             from .profile_layer import profile
