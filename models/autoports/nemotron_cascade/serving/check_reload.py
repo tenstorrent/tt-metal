@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Check v1 reload and seed ownership with lagging host positions and row moves."""
+
+from types import SimpleNamespace
+
+import torch
+
+from ..tt.generator import Generator
+from ..tt.generator_vllm import DeviceCascadeForCausalLM
+
+
+class MockModel:
+    def __init__(self):
+        self.calls = []
+        self.sampling = []
+        self.sampler = SimpleNamespace(set_params=self.sample_params)
+
+    def sample_params(self, t, p, seeds):
+        self.sampling.append((t, p, seeds))
+
+    def allocate_cache(self, pages, block):
+        self.pages = pages
+
+    def decode_device(self, tokens, positions, slots, table, **kwargs):
+        self.calls.append((slots, kwargs))
+        return "resident"
+
+
+def main():
+    model = MockModel()
+    adapter = DeviceCascadeForCausalLM(Generator(model, 2, 1048576))
+    cache = adapter.allocate_kv_cache((8208, 1, 128, 128), None, 6)
+    adapter.generator.ends = [45, 123]
+    params = SimpleNamespace(temperature=[1.0, 1.0], top_p=[0.95, 0.95], top_k=[131072, -1], seed=[None, (1 << 62) + 7])
+    table = torch.ones(2, 16, dtype=torch.int32)
+
+    def run(pos, **commands):
+        return adapter.decode_forward(
+            torch.zeros(2, 1, dtype=torch.int32),
+            torch.tensor(pos),
+            table,
+            cache,
+            sampling_params=params,
+            read_from_device=False,
+            **commands,
+        )
+
+    assert run([45, 123], reload_sampling_params=True, reset_sampling_state=True) == ("resident", 2)
+    first = model.sampling[-1][2][0]
+    assert model.sampling[-1][2][1] == (1 << 62) + 7
+    run([45, 123], reload_inputs=False, reload_page_table=True)
+    assert model.calls[-1] == ([0, 1], dict(reload_inputs=False, reload_page_table=True))
+    assert adapter.generator.ends == [47, 125]
+    params.seed.reverse()
+    run([125, 47], slot_remap=[1, 0], reload_sampling_params=True, reset_sampling_state=True)
+    assert model.sampling[-1][2] == [(1 << 62) + 7, first]
+    assert model.calls[-1][0] == [1, 0]
+    adapter.release_request(1)
+    assert adapter.streams[0] is None
+    run([126, -1], reload_sampling_params=True, reset_sampling_state=True)
+    assert adapter.generator.ends == [0, 127]
+    try:
+        run([127, -1], reset_batch=True)
+    except ValueError as error:
+        assert "reload" in str(error)
+    else:
+        raise AssertionError("Legacy reset_batch was accepted")
+    print("Reload commands, row ownership, padding and signed 64-bit seed preservation passed")
+
+
+if __name__ == "__main__":
+    main()

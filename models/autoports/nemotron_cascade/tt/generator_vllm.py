@@ -106,8 +106,8 @@ class CascadeForCausalLM:
         **kwargs,
     ):
         self._check_cache(kv_cache)
-        if sampling_params is not None or enable_trace:
-            raise ValueError("This path only returns eager logits")
+        if sampling_params is not None:
+            raise ValueError("Use the resident sampler for token output")
         # Only permute the small ownership map, including slots outside the submitted
         # bucket. This avoids copying hundreds of MB of SSM state on compaction.
         physical = self.physical
@@ -136,12 +136,149 @@ class CascadeForCausalLM:
 
     def warmup_model_decode(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):
         self._check_cache(kv_cache)
-        if can_sample_on_device or enable_trace:
+        if can_sample_on_device:
             raise ValueError("Incompatible warmup mode")
-        self.generator.warmup_decode(self.tt_supported_decode_batch_sizes)
+        if not enable_trace:
+            self.generator.warmup_decode(self.tt_supported_decode_batch_sizes)
 
     def release_persistent_capture(self):
         self.generator.close()
         if self.counts:
             self.counts.close()
         print("Cascade decode counts", json.dumps({"host": self.host_steps, "total": self.total_steps}), flush=True)
+
+
+class DeviceCascadeForCausalLM(CascadeForCausalLM):
+    """Resident token-in/token-out variant for vLLM's explicit reload protocol."""
+
+    model_capabilities = {
+        **CascadeForCausalLM.model_capabilities,
+        "supports_async_decode": True,
+        "supports_sample_on_device": True,
+        "supports_device_penalties": False,
+        "supports_device_top_k_unset": True,
+        "max_device_top_k": 1,
+    }
+    decode_input_update_contract = 1
+
+    def __init__(self, generator):
+        super().__init__(generator)
+        self.streams = [None] * generator.batch_size
+        self.resident = None
+
+    def release_request(self, slot):
+        self.streams[self.physical[slot]] = None
+        super().release_request(slot)
+
+    def warmup_model_decode(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):
+        self._check_cache(kv_cache)
+        if not enable_trace:
+            self.generator.warmup_decode(self.tt_supported_decode_batch_sizes)
+        if can_sample_on_device:
+            for batch in self.tt_supported_decode_batch_sizes:
+                self.generator.model._trace(batch, True, sample=True)
+
+    def decode_forward(
+        self,
+        tokens,
+        start_pos,
+        page_table,
+        kv_cache,
+        slot_remap=None,
+        sampling_params=None,
+        enable_trace=True,
+        read_from_device=True,
+        reload_inputs=True,
+        reload_page_table=False,
+        reload_sampling_params=False,
+        reset_sampling_state=False,
+        **kwargs,
+    ):
+        import secrets
+
+        self._check_cache(kv_cache)
+        if (
+            "reset_batch" in kwargs
+            or (reload_inputs and reload_page_table)
+            or (reset_sampling_state and not reload_inputs)
+        ):
+            raise ValueError("Incompatible decode reload commands")
+        if sampling_params is None:
+            if not reload_inputs:
+                raise ValueError("Host sampling requires authoritative inputs")
+            self.resident = None
+            return super().decode_forward(tokens, start_pos, page_table, kv_cache, slot_remap=slot_remap)
+        order = list(range(len(self.physical))) if slot_remap is None else list(map(int, slot_remap))
+        if sorted(order) != list(range(len(self.physical))):
+            raise ValueError("Invalid state slot permutation")
+        physical = [self.physical[i] for i in order]
+        batch = tokens.shape[0]
+        slots = physical[:batch]
+        if reload_inputs:
+            active = [pos >= 0 for pos in start_pos.tolist()]
+            for slot, pos in zip(slots, start_pos.tolist(), strict=True):
+                if pos != -1 and (pos != self.generator.ends[slot] or pos >= self.generator.context):
+                    raise ValueError(
+                        f"Cannot decode position {pos} from slot {slot} with {self.generator.ends[slot]} tokens"
+                    )
+        else:
+            if self.resident is None or self.resident[0] != slots:
+                raise ValueError("Steady decode cannot change slot ownership")
+            active = self.resident[1]
+        model = self.generator.model
+        if reload_sampling_params or reset_sampling_state:
+            temperatures = []
+            seeds = []
+            ps = []
+            for i, slot in enumerate(slots):
+                t = sampling_params.temperature[i]
+                k = sampling_params.top_k[i]
+                if t > 0 and k not in (-1, 0, 1, 131072):
+                    raise ValueError("Explicit bounded top-k requires host sampling")
+                temperatures.append(0.0 if k == 1 else t)
+                ps.append(sampling_params.top_p[i])
+                seed = sampling_params.seed[i]
+                if seed is None or seed == -1:
+                    if self.streams[slot] is None:
+                        self.streams[slot] = secrets.randbits(63)
+                    seed = self.streams[slot]
+                seeds.append(seed)
+            # The RNG is counter-based. A reset binds seeds above and absolute
+            # positions through reload_inputs, with no mutable stream to advance.
+            model.sampler.set_params(temperatures, ps, seeds)
+        result = model.decode_device(
+            tokens, start_pos, slots, page_table, reload_inputs=reload_inputs, reload_page_table=reload_page_table
+        )
+        for slot, enabled in zip(slots, active, strict=True):
+            self.generator.ends[slot] += int(enabled)
+        self.physical = physical
+        self.resident = slots, active
+        self.total_steps += 1
+        if self.counts:
+            self.counts.seek(0)
+            self.counts.write(struct.pack("<QQ", self.host_steps, self.total_steps))
+        if read_from_device:
+            return model.sampler.read(result, batch)
+        return result, batch
+
+    def read_decode_output(self, tt_out, async_read=False):
+        import torch
+
+        if isinstance(tt_out, torch.Tensor):
+            return (tt_out, []) if async_read else tt_out
+        import ttnn
+
+        ids, batch = tt_out
+        host = ttnn.get_device_tensors(ids)[0].cpu(blocking=not async_read)
+        copied = (host, batch)
+        return (copied, [ttnn.record_event(self.generator.model.mesh, 0)]) if async_read else copied
+
+    def process_decode_output_host(self, tt_out, is_tokens=False):
+        if not is_tokens:
+            return tt_out
+        import ttnn
+
+        ids, batch = tt_out
+        if ttnn.is_tensor_storage_on_device(ids):
+            ids, batch = self.read_decode_output(tt_out)
+        return ttnn.to_torch(ids).reshape(-1)[:batch].long().reshape(-1, 1)
