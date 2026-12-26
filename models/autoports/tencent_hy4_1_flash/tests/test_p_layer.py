@@ -31,7 +31,7 @@ def main(layer, T, text, repeats):
     s0, post, want = g.resid_in(layer)[:T].numpy(), st("attn_hc_post_w"), g.resid_in(layer + 1)[:T].numpy()
     R, bad = T // 32, []
     gr, n = S.groups(R)
-    with mesh("FABRIC_1D_RING") as m:
+    with mesh("FABRIC_1D_RING", trace=40_000_000) as m:
         wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
         down = F.dram(m, F.shared_down(layer), 16384)
         hc = Hc(ck)
@@ -92,6 +92,23 @@ def main(layer, T, text, repeats):
             print(line, flush=True)
             if not (np.isfinite(e).all() and e.mean() < 0.05 and same):
                 bad.append(rep)
+        # the same as a trace: no host between the programs. Its results are not looked at, only its time
+        keep = f.st.read()[:, :, : F.IMG // 4]
+        tid = ttnn.begin_trace_capture(m, cq_id=0)
+        for name, p, io in progs:
+            ttnn.generic_op(io, p)
+        ttnn.end_trace_capture(m, tid, cq_id=0)
+        us = []
+        for _ in range(3):
+            mem[:, :, : F.IMG // 4] = keep = f.st.read()[:, :, : F.IMG // 4]
+            f.st.fill(mem)
+            ttnn.synchronize_device(m)
+            t0 = time.perf_counter()
+            ttnn.execute_trace(m, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(m)
+            us.append((time.perf_counter() - t0) * 1e6)
+        size = ttnn.get_trace_buffers_size(m) if hasattr(ttnn, "get_trace_buffers_size") else m.get_trace_buffers_size() if hasattr(m, "get_trace_buffers_size") else -1
+        print(f"RES SUMMARY traced layer {layer} T {T} without attention: {min(us):.0f} us on the host's clock ({len(progs)} programs; all runs {[round(u) for u in us]}), trace buffers {size} bytes", flush=True)
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
