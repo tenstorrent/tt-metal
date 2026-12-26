@@ -87,6 +87,29 @@ With a chunk edge as in p_edge (n1_edge), old -> X: 3150 from 256 832.6 -> 601.2
 800.3 -> 583.7; 1500 from 768 685.0 -> 511.4; 641 from 256 272.7 -> 199.9; 7019 from 4864 1566.9 -> 1157.3. KL as in the table below, to
 every digit.
 
+### Where the time of a 512 chunk goes on X (p_n1_prof512, 2026-12-26 14:06, one run)
+
+Profile of layers 0-5 (mixed4k from 0, traced, 14.38 ms, of which 0.30 are gaps between 151 programs), counted up to 42 layers by kind:
+99.4 ms. The prompt of 300 tokens, one such chunk in the whole model, took 100.8. Floor = the larger of FPU, DRAM and links, stage by stage.
+
+| Part | Time, ms | Floor, ms | Gap, ms |
+|---|---|---|---|
+| Sparse attention (11 layers x 704 us: attention 363, parts 144, lists 93, keys 65, sum 23, scores 12, choice 4) | 7.7 | 0.3 | 7.4 |
+| Experts | 47.8 | 37.9 (DRAM) | 9.9 |
+| Shuffles out and in | 10.0 | 4.2 | 5.8 |
+| o_proj, matmuls 1 to 3 | 8.9 | 3.4 | 5.5 |
+| Sliding attention (30 x 176 us) | 5.3 | 1.6 | 3.7 |
+| Boundaries | 3.5 | 0.4 | 3.1 |
+| Attention matmul | 5.5 | 2.5 | 3.1 |
+| Choice of 16 experts (glue 2) | 3.0 | 0.0 | 3.0 |
+| Shuffles 1 and 2 | 3.9 | 1.7 | 2.2 |
+| Engram, start, layer 0's MLP (no floors), conversions, other glue | 3.4 | 0.0 | 3.4 |
+| Sum | 99.4 | about 52 | about 47 |
+
+So about 52 % of the floor of all three limits; the FPU alone would need 12.1 ms (12 %), DRAM 42.2: at 512 tokens a chunk is limited by reading
+the experts. Without the exchange of lists (d3c94d971b1, on pf-next, not confirmed yet) 1.0 ms less is expected. The sparse attention's floor
+here is the FPU's; with its links it is higher and has not been worked out for 512.
+
 ### What a half layer adds, as bfp8 on its way to the tokens' owners (branch pf-next, e0b6c027fbe; written before any run)
 
 Shuffles out only: 1088 instead of 2048 bytes a tile, four tiles in a packet of 4352 (the fabric's default limit). The glue before packs
