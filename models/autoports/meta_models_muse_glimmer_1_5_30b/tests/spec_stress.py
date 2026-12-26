@@ -19,6 +19,8 @@ if __name__ == "__main__":
         mine = list(range(600, 600 + CONTEXT // BLOCK)); full = []
         for i, n in enumerate(case):
             full.append(plain(m, dict(text=ids[977 * i : 977 * i + n] + [0] * (offset + tokens + 40), n=n, seed=50 + i, t=0.0), mine))
+        # the reference starts from the same prompt: prefill and decode write K, V that differ in the last bits
+        full = [plain(m, dict(text=full[i][: n + offset] + [0] * (tokens + 40), n=n + offset, seed=50 + i, t=0.0), mine) for i, n in enumerate(case)]
         hits = []
         for trial in range(trials):
             random.seed(trial); p = Plugin(m, 600); qs = [p.add(full[i][: n + offset], 50 + i, 0.0, limit=tokens) for i, n in enumerate(case)]

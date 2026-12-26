@@ -1,5 +1,5 @@
 """Where speculation goes wrong: runs requests side by side, then compares the K, V every layer stored with those of the plain run, token by
-token, and lists drafts that are no token ids. args: limit prompt,lengths trials; a tool for test_spec_deep.py's failures"""
+token, and lists drafts that are no token ids. args: limit prompt,lengths trials [drafter 0/1]; a tool for test_spec_deep.py's failures"""
 import json, os, random, sys
 os.environ["MUSE_SPECULATE"] = "1"; os.environ.setdefault("MUSE_DRAFTER", "1"); os.environ["SIM_CONTEXT"] = "16384"
 W = os.path.expanduser("~/bringup-muse-opus56/work/")
@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np, torch
 from plugin_sim import BLOCK, CONTEXT, USERS, Plugin
 from test_spec_deep import plain
+os.environ["MUSE_DRAFTER"] = sys.argv[4] if len(sys.argv) > 4 else "0"  # test_spec_deep reads argv for its own
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import kv as KV
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import MuseGlimmerForCausalLM
@@ -36,7 +37,7 @@ if __name__ == "__main__":
                 if d is not None:
                     wrong.append((i, d))
             print(f"OUT trial {trial}: {len(log)} records, differ at {[(i, d - qs[i]['n']) for i, d in wrong]}", flush=True)
-            for i, d in wrong:
+            for i, d in wrong if not os.environ.get("BRIEF") else []:
                 q, y = qs[i], qs[i]["text"]; c = next((c for c, r in enumerate(log) if len(r) >= 64 and any(r[32 + g] > d and r[16 + g] > 0 for g in [4 * i])), None)
                 for k in range(max(0, (c or 0) - 2), (c or 0) + 2):
                     print("OUT   cycle", k, "tokens", log[k][:16].tolist(), "counts", log[k][16:32].tolist(), "next", log[k][32:48].tolist(), "drafts", log[k][48:64].tolist(), flush=True)
@@ -52,7 +53,7 @@ if __name__ == "__main__":
                 else:
                     print("OUT   all K, V before it are equal" if not e else "", flush=True)
             found += bool(wrong)
-            if found == 3:
+            if found == int(os.environ.get("STOP_AFTER", 3)):
                 break
         m.gen.close()
     finally:
