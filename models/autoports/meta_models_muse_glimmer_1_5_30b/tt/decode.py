@@ -283,11 +283,13 @@ class Decode:
                 shape += [row * tb[t], lens[t][s] // 24, 24 * tb[t]] if t in lens else [0, 0, 0]
             at = [w[t].buffer_address() for w in self.weights for t in parts]
             at += [self.head.buffer_address()] if self.head is not None else []
-            rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + shape + at + (xy([h[s] for h in self.helpers]) if self.help else [])
+            rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + shape + at
             h = v(HUBS[s // 13])
             rn[c[0]][c[1]] = [sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(),
                               self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + (
                               [t.buffer_address() for t in self.embed] if self.embed else [self.x_from.buffer_address(), 0] if self.x_from is not None else [0, 0])  # fmt: skip
+            if self.help:
+                rn[c[0]][c[1]].extend(xy([h[s] for h in self.helpers]))
             if self.dump is not None:
                 rn[c[0]][c[1]].append(self.dump.buffer_address())
             rc[c[0]][c[1]] = [sync, s, self.launches * self.norms & 1]

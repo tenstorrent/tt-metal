@@ -49,16 +49,7 @@ void kernel_main() {
 #endif
         }
     };
-    volatile tt_l1_ptr uint32_t* go = d::word(sync, d::P_STATE);
     for (uint32_t l = 0; l < LAYERS; ++l) {
-        if constexpr (HELP) {  // the layer before is read: the helpers may start on this one's
-            noc_async_writes_flushed();
-            *go = *go + 1;
-            for (uint32_t h = 0; h < 2; ++h) {
-                const uint32_t at = 17 + 2 * LAYERS + HEAD + 2 * h;
-                noc_async_write(reinterpret_cast<uint32_t>(go), get_noc_addr(get_arg_val<uint32_t>(at), get_arg_val<uint32_t>(at + 1), SYNC + 16 * d::F_GO), 4);
-            }
-        }
         if constexpr (HALVES & 1) {
             read(0);
         }
@@ -70,6 +61,5 @@ void kernel_main() {
         read(2);
     }
     s.finish();
-    noc_async_write_barrier();
     d::mark(sync, 1);
 }

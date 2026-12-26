@@ -21,7 +21,7 @@ void kernel_main() {
         s.noc1[b] = get_noc_addr_from_bank_id<true>(b, 0, 1);
     }
     // helper of a stream core: its groups of QKVG (none for streams 24, 25), gate and up; the stream core says when a layer's may be
-    // read (it has nothing of the layer before left to read)
+    // read (stream_n.cpp)
     ws::Stream w;
     uint32_t h = kv + LAYERS;
     const uint32_t n = HELP ? get_arg_val<uint32_t>(h++) : 0, g0 = n ? get_arg_val<uint32_t>(h++) : 0;
