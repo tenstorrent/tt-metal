@@ -332,6 +332,7 @@ _INT32_UNARY_OPS = [
     MathOperation.UnaryMaxInt32,
     MathOperation.UnaryMinInt32,
     MathOperation.ReluMin,
+    MathOperation.ReluMax,
     MathOperation.BitwiseNot,
     MathOperation.LogicalNot,
     MathOperation.Fill,

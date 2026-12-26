@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import torch
 from conftest import (
+    blackhole_only,
     skip_for_blackhole,
     skip_for_quasar,
     skip_for_wormhole,
@@ -90,7 +91,9 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     SFPU_CUMSUM_COMPENSATED,
     SFPU_POLYGAMMA_ORDER,
+    SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MAX_THRESHOLD,
+    SFPU_RELU_MIN_INT_PREDICATED,
     SFPU_RELU_MIN_INT_THRESHOLD,
     SFPU_SCAN_CHAIN,
     SFPU_SHIFT_AMOUNT,
@@ -937,10 +940,9 @@ _INT_UNARY_OPS = [
     MathOperation.UnaryMaxUint32,
     MathOperation.UnaryMinUint32,
     # relu_min is the only entry that is not an integer-only op. sfpu_operations.h selects
-    # the vInt branch of _relu_min_ at runtime on math_format == Int32, and nothing else
-    # drives that branch -- the float sweeps all take the vFloat one -- so without this the
-    # integer half of the kernel, including its 2's-complement to sign+magnitude threshold
-    # conversion, has no coverage at all.
+    # the Int32 kernel at runtime on math_format == Int32: _relu_min_<vInt> on Wormhole,
+    # relu_clamp_int on Blackhole (whose _relu_min_<vInt> test is
+    # test_eltwise_unary_sfpu_relu_min_int_predicated). The float sweeps all take the vFloat branch.
     MathOperation.ReluMin,
 ]
 
@@ -1079,6 +1081,223 @@ def test_eltwise_unary_sfpu_relu_min_int_threshold(
         relu_min_int_threshold=threshold,
         twos_complement=True,
     )
+
+
+@blackhole_only
+@parametrize(
+    threshold=[-5, 0, 5],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_relu_min_int_predicated(
+    threshold: int,
+    dest_acc: DestAccumulation,
+    input_dimensions: list[int],
+):
+    """_relu_min_<vInt> on Blackhole (relu_tile_int32 is threshold 0), one case per threshold sign.
+
+    Blackhole's relu_min Int32 dispatch otherwise goes to relu_clamp_int; the predicated
+    form is selected explicitly so the kernel behind relu_tile_int32 keeps coverage.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        MathOperation.ReluMin,
+        FastMode.No,
+        input_dimensions,
+        spec_A=_relu_min_int_stimuli_spec(threshold),
+        relu_min_int_threshold=threshold,
+        relu_min_int_predicated=True,
+        twos_complement=True,
+    )
+
+
+# relu_clamp_int is the Blackhole kernel behind relu_min_tile_int32 / relu_max_tile_int32. It
+# clamps with SFPSWAP, which orders operands as sign-magnitude, so INT_MIN (0x80000000) ranks as
+# -0 and sits below +0; the kernel's threshold handling and the min/max fold have to keep the
+# result a plain two's-complement max/min across that boundary. The sweep above stops at
+# INT_MIN + 1 (CustomStrategy clamps stimuli there), so these tests hand the raw words in through
+# src_A and gate on exact integers:
+#   relu_min(x, t) = max(x, t)           relu_max(x, t) = max(0, min(x, t))
+_INT32_EDGE_THRESHOLDS = [
+    0,
+    1,
+    5,
+    1000,
+    2**30,
+    _INT32_MAX - 1,
+    _INT32_MAX,
+    -1,
+    -5,
+    -1000,
+    _INT32_MIN + 1,
+    _INT32_MIN,
+]
+
+
+def _int32_edge_words(threshold: int) -> torch.Tensor:
+    """One 64x64 tile of int32 words: both extremes, the sign boundary, the threshold's
+    neighbourhood, and seeded random words, so INT_MIN and INT_MAX reach every lane position.
+    """
+    anchors = [
+        _INT32_MIN,
+        _INT32_MIN + 1,
+        _INT32_MIN + 2,
+        -(2**30),
+        -1000,
+        -6,
+        -5,
+        -4,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        4,
+        5,
+        6,
+        1000,
+        2**30,
+        _INT32_MAX - 1,
+        _INT32_MAX,
+    ] + [threshold + d for d in (-2, -1, 0, 1, 2, 1000)]
+    words = sorted({min(max(a, _INT32_MIN), _INT32_MAX) for a in anchors})
+    rnd = torch.randint(
+        _INT32_MIN,
+        _INT32_MAX,
+        (1000,),
+        generator=torch.Generator().manual_seed(3),
+        dtype=torch.int64,
+    ).tolist()
+    words = words + rnd
+    words = (words * (4096 // len(words) + 1))[:4096]
+    return torch.tensor(words, dtype=torch.int64).to(torch.int32)
+
+
+def _run_relu_clamp_int(mathop: MathOperation, threshold: int, src_A: torch.Tensor):
+    """relu_min / relu_max on Int32 through relu_clamp_int, raw int32 words in and out."""
+    kwargs = (
+        {"relu_min_int_threshold": threshold}
+        if mathop == MathOperation.ReluMin
+        else {"relu_max_int_threshold": threshold}
+    )
+    res = eltwise_unary_sfpu(
+        formats=InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=[64, 64],
+        src_A=src_A,
+        src_B=torch.zeros_like(src_A),
+        twos_complement=True,
+        clamp_negative=False,
+        unpack_to_dest=True,
+        check_golden=False,
+        **kwargs,
+    )
+    return torch.tensor(res[:4096], dtype=torch.int64)
+
+
+def _relu_clamp_int_golden(
+    mathop: MathOperation, threshold: int, src_A: torch.Tensor
+) -> torch.Tensor:
+    x = src_A.to(torch.int64)
+    if mathop == MathOperation.ReluMin:
+        return torch.clamp(x, min=threshold)
+    return torch.clamp(torch.clamp(x, max=threshold), min=0)
+
+
+def _assert_relu_clamp_int_exact(
+    mathop: MathOperation, threshold: int, src_A: torch.Tensor, label: str
+):
+    got = _run_relu_clamp_int(mathop, threshold, src_A)
+    want = _relu_clamp_int_golden(mathop, threshold, src_A)
+    bad = torch.nonzero(got != want).flatten()
+    assert bad.numel() == 0, (
+        f"{label}: {mathop.name} t={threshold}: {bad.numel()} of {want.numel()} lanes differ; "
+        + ", ".join(
+            f"[{i}] x={int(src_A[i])} got {int(got[i])} want {int(want[i])}"
+            for i in bad[:8].tolist()
+        )
+    )
+
+
+@blackhole_only
+@parametrize(
+    mathop=[MathOperation.ReluMin, MathOperation.ReluMax],
+    threshold=_INT32_EDGE_THRESHOLDS,
+)
+def test_eltwise_unary_sfpu_relu_clamp_int_edges(mathop: MathOperation, threshold: int):
+    """relu_clamp_int is exact over the whole int32 range, INT_MIN and INT_MAX included.
+
+    INT_MIN is both an input lane and, in the last threshold, the threshold itself: the
+    sign-magnitude SFPSWAP must still rank it below every other word.
+    """
+    _assert_relu_clamp_int_exact(
+        mathop, threshold, _int32_edge_words(threshold), "clean device"
+    )
+
+
+# Preceding kernels that leave different state in the SFPU registers, Dest and ADDR_MODs.
+# SFPSWAP clamp results must not depend on state left by a preceding kernel; the relu kernel
+# is run after each of these, repeatedly, to gate that.
+_RELU_CLAMP_INT_DIRTIERS = {
+    "exp": (MathOperation.Exp, DataFormat.Float32),
+    "sqrt": (MathOperation.Sqrt, DataFormat.Float32),
+    "abs_int32": (MathOperation.AbsInt32, DataFormat.Int32),
+    "bitwise_not": (MathOperation.BitwiseNot, DataFormat.Int32),
+}
+_RELU_CLAMP_INT_SOAK_CASES = [
+    (MathOperation.ReluMin, 0),
+    (MathOperation.ReluMin, _INT32_MIN),
+    (MathOperation.ReluMax, 5),
+    (MathOperation.ReluMax, _INT32_MAX),
+]
+_RELU_CLAMP_INT_SOAK_ROUNDS = 3
+
+
+@blackhole_only
+@pytest.mark.parametrize("dirtier", list(_RELU_CLAMP_INT_DIRTIERS))
+def test_eltwise_unary_sfpu_relu_clamp_int_after_other_kernels(dirtier: str):
+    """relu_clamp_int stays exact when it runs right after a different kernel.
+
+    Each round runs the dirtying kernel on random data, then every relu case, checking the
+    relu result exactly. A result that depends on state a previous program left behind
+    fails here rather than intermittently in production.
+    """
+    dirty_op, dirty_format = _RELU_CLAMP_INT_DIRTIERS[dirtier]
+    dirty_src = torch.randint(
+        -(2**20), 2**20, (4096,), generator=torch.Generator().manual_seed(11)
+    ).to(torch.int32)
+    if dirty_format == DataFormat.Float32:
+        dirty_src = (dirty_src.to(torch.float32) / 2**18).abs() + 0.5
+    for round_idx in range(_RELU_CLAMP_INT_SOAK_ROUNDS):
+        for relu_op, threshold in _RELU_CLAMP_INT_SOAK_CASES:
+            eltwise_unary_sfpu(
+                formats=InputOutputFormat(dirty_format, dirty_format),
+                dest_acc=DestAccumulation.Yes,
+                approx_mode=ApproximationMode.No,
+                mathop=dirty_op,
+                fast_mode=FastMode.No,
+                input_dimensions=[64, 64],
+                src_A=dirty_src,
+                src_B=torch.zeros_like(dirty_src),
+                twos_complement=dirty_format == DataFormat.Int32,
+                clamp_negative=False,
+                unpack_to_dest=True,
+                check_golden=False,
+            )
+            _assert_relu_clamp_int_exact(
+                relu_op,
+                threshold,
+                _int32_edge_words(threshold),
+                f"after {dirty_op.name}, round {round_idx}",
+            )
 
 
 # Cat F: relu_max's threshold, which SFPU_RELU_MAX_THRESHOLD makes reachable, probed where the
@@ -2349,7 +2568,9 @@ def eltwise_unary_sfpu(
     spec_A=None,
     shift_amount=None,
     relu_min_int_threshold=None,
+    relu_min_int_predicated=False,
     relu_max_threshold=None,
+    relu_max_int_threshold=None,
     polygamma_order=None,
     softplus_beta=None,
     softplus_threshold=None,
@@ -2505,7 +2726,9 @@ def eltwise_unary_sfpu(
         dest_sync=dest_sync,
         shift_amount=shift_amount,
         relu_min_int_threshold=relu_min_int_threshold,
+        relu_min_int_predicated=relu_min_int_predicated,
         relu_max_threshold=relu_max_threshold,
+        relu_max_int_threshold=relu_max_int_threshold,
         polygamma_order=polygamma_order,
         softplus_beta=softplus_beta,
         softplus_threshold=softplus_threshold,
@@ -2586,7 +2809,9 @@ def build_eltwise_unary_sfpu_config(
     dest_sync=DestSync.Half,
     shift_amount=None,
     relu_min_int_threshold=None,
+    relu_min_int_predicated=False,
     relu_max_threshold=None,
+    relu_max_int_threshold=None,
     polygamma_order=None,
     softplus_beta=None,
     softplus_threshold=None,
@@ -2640,10 +2865,16 @@ def build_eltwise_unary_sfpu_config(
                 if relu_min_int_threshold is None
                 else [SFPU_RELU_MIN_INT_THRESHOLD(relu_min_int_threshold)]
             ),
+            *([SFPU_RELU_MIN_INT_PREDICATED()] if relu_min_int_predicated else []),
             *(
                 []
                 if relu_max_threshold is None
                 else [SFPU_RELU_MAX_THRESHOLD(relu_max_threshold)]
+            ),
+            *(
+                []
+                if relu_max_int_threshold is None
+                else [SFPU_RELU_MAX_INT_THRESHOLD(relu_max_int_threshold)]
             ),
             *(
                 []
