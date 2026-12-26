@@ -1,4 +1,4 @@
-Current item — parallel T1024 expert scheduling | 2026-12-26T04:37:49Z | Next — mixed vocabulary replay and served timing | B1 32768 DRAM 59.61%
+Current item — four-way parallel prompt router | 2026-12-26T04:43:42Z | Next — mixed head replay and joined timing | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -8,8 +8,8 @@ Interim results. All release gates remain missed until demonstrated on a single 
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 497.18 s | Met in trial, final check pending | 4a44cfa2e4e |
 | DRAM, B1 at 32768 | ≥50% | 59.61% real prefix, 5.822 ms | Met in trial, final check pending | c57a960995b |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 173.53 tokens/s | Missed | 4a44cfa2e4e |
-| Served first token, same point | ≤56 ms | 100.13 ms | Missed | 4a44cfa2e4e |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 184.37 tokens/s | Met in trial, final check pending | c57a960995b |
+| Served first token, same point | ≤56 ms | 56.035 ms | Missed | c57a960995b |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | No score yet | Missed | — |
 | Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
@@ -499,3 +499,8 @@ Mean marker interval 0.914 µs.
 * c57a960995b compressed head only. Full cache hit 9.84 s. Short 125/128 mean/p95 .009097/.017883, agent 470/479 .015265/.018327, long 352/358 .002409/.000966. Cold equals cached. Agent 511–638 p95 .097893 exceeds .085, reject. Its top errors involve common token IDs and control delimiters. Retain one 64-worker wave of 32-token output tiles at the beginning of each shard at original precision, covering 2048 tokens per rank. Compared to full head compression, the extra 64 × 84 × 960 bytes on a chip cost at least 10.08 µs. Compared to original weights, the 15 remaining waves in BFP8_B could save ~151 µs. Estimate 0.45 h. A CPU splice of full and quantized logits gives short 124/128, agent 471/479, long 353/358 with worst p95 .082110. Require exact hardware replay vs those spliced logits.
 
 * Parallel T1024 plan estimate 0.3 h. Of the 5.883 ms for E1 at c57a960995b, 475313 cycles (352 µs) are in a single-worker histogram, prefix sum, permutation and plan broadcast. Across 23 layers that is 8.10 ms per 1024. Produce ordered lists from 16 histograms and one dense shared list, then have each worker emit 384 disjoint gate entries. Target 4 ms across layers if half the latency is recovered. Require equal outputs for all ranks, real rows mixed with perturbations, and the maximally skewed identical-row case.
+
+* 81e775dbd9e original/up/down/both expert compression times per E1 without TP in µs. B1 119.697/105.554/104.604/90.156, B16 973.988/799.111/763.189/580.940, T128 1770.275/1554.276/1505.906/1399.519. Each rank exactly matched CPU rounding. Down plus compressed head gave 122/128 (.006131/.019333), 474/479 (.014149/.016521), 354/358 (.002290/.001170) for short, agent, long top-1 (mean/p95 KL). Restores exact. Reject on short top-1 95.31% and agent 767–894 p95 .207346. Keep original experts.
+* c57a960995b server diagnostic with device prefill, original weights and FP32 residuals. Default thinking and tool passed. 184.373 tokens/s, TTFT 56.034832 ms. Tier COMPLETE but explicit latency gate missed. Five requests, 0/635 host decode, zero preemption. Prompt adapter 48.676 ms, HTTP 2.587 ms, queue .035 ms, engine 1.501 ms, scheduling remainder 3.236 ms. Cold vs warm 4225 at 1238.07 vs 30.05 ms with exact outputs. Follow up on queue depth.
+* b603d6351a9 T128 overlap with split reads plus column multicast E1/8 1.746/1.625 ms vs 1.760/1.667 control. fbe70b8f78e vertical relay without split 2.023/1.863 with overlap. Savings alone marginal given 90 additional activation tiles.
+* Four-way prompt routing estimate 0.45 h. Current 151346 cycles per 128 rows for E8 (~112 µs per layer or 2.58 ms total, ~20.6 ms per 1024). Four independent RMS groups in parallel, distribute inverse scales once to 84 workers, route all four blocks across 16 gate workers. At 4.0 µs per normalized input over the NoC, ~6 µs per gate multiply and ~20 µs for 4-row normalization, target 55–70 µs after barriers and selection. Recheck exact TP partials, routes, and per-layer timing.
