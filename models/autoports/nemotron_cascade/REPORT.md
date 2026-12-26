@@ -1,4 +1,4 @@
-Current item — check 131072 cold timings and exact suffix replays | 2026-12-26T12:03:35Z | Next — nine-turn KV provenance and grouped expert times | B1 32768 DRAM 59.93%
+Current item — compare prompt projections and verify prefix page provenance | 2026-12-26T12:07:53Z | Next — select decode I/O and grouped TP defaults | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1045,3 +1045,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * ae082b60c3b down read-ahead, all exact, 33.01 s. Depths 30/45/60/75/90 in BF16 tiles. E1 3.9374/3.9602/4.0345/4.0852/4.0882 ms, E8 4.0395/3.9967/4.0074/4.0109/4.0187. Repeated input ranges 2.3699–2.3805 and 2.3706–2.3753 ms. At 45, two-layer mean saving 10.25 µs (0.24 ms projected per 1024 tokens vs 3.11 ms estimate). E1 regresses at every larger depth, and 90 consumes 122880 additional bytes per worker. Keep the 30-tile window to accommodate TP and the sampler.
 * b364b45487c SDPA ablation, 58.01 s. Last T1024 at 1M, per-layer baseline 203.576 ms, resident KV 203.476, read-only 89.859, empty 2.417. Removing exponential work saves 58.112, previous numerator 38.251, centering 17.949, QK/PV 11.667/12.406 before a 6.591 ms filler correction, max 8.328, rescale factor 6.632 and sum packs 2.353. Prioritize computation and full-grid use. Seven scheduling waves could reach ~178 ms (12.5% saving) holding KV layout and reductions fixed.
+
+* 713e9e17892 diagnostic, five-step medians. B1/B16 at 4096 5.1353/20.9162 ms, 32768 5.4375/23.8293 ms (61.047/73.754%), 131072 6.2165/34.2310 ms. Exact restored 256/512/1024-token prompt suffixes at all three offsets. Same executable and clock, unmarked uninterrupted second pass 0.6657/5.8372/30.6116 s at 4096/32768/131072. Larger trace region cleared the previous startup failure, with no direct failure message tying it to trace capacity.
