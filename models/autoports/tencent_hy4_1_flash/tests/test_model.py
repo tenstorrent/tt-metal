@@ -2,6 +2,7 @@
 all state), logits compared at the scored positions, then a free run for the time per step.
 
   python tests/test_model.py reason,code [first tokens]   KL, top-1 on the model-written tokens; ms per step
+  python tests/test_model.py long32k contexts          then the time per step at every context of the run spec
   python tests/test_model.py reason 8 layers 0-3 disk  only these layers between embedding and LM head: does a step end, no comparison; careful: one step at a time"""
 import sys, time
 import numpy as np, ttnn
@@ -15,11 +16,40 @@ from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 
-def score(g, n, got):
-    keep = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[:n]
-    kl, top1 = metrics.compare(g.logits()[:n][keep], got)
-    for name, s in metrics.buckets(kl, top1, np.flatnonzero(keep), [0, 512, 1024, 2048, 4096]):
-        print("RES", name, s, flush=True)
+def scored(g, n):
+    """-> positions with reference logits on tokens the model wrote, and their rows in g.logits()"""
+    at = np.asarray(g.logit_positions())
+    rows = np.flatnonzero((at < n) & metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[at])
+    return at[rows], rows
+
+
+def score(g, pos, rows, got):
+    kl, top1 = metrics.compare(np.asarray(g.logits()[rows]), got)
+    for name, s in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192, 16384, 32768]):
+        if s.get("n", 1):
+            print("RES", name, s, flush=True)
+
+
+def contexts(u, n):
+    """time per step at longer contexts: the page table repeats the blocks of this text, so every key is read and scored"""
+    full = np.arange(1, n // 256 + 1)
+    for ctx in (4096, 32768, 131072, 1048576):
+        if ctx > 32 * n:
+            continue
+        u.d.write_table(0, 0, np.resize(full, 4096))
+        u.force([11, 12, 13], ctx - 256)
+        u.step()
+        for _ in range(20):
+            u.step()
+        ttnn.synchronize_device(u.m)
+        t0 = time.perf_counter()
+        for _ in range(200):
+            u.step()
+        ttnn.synchronize_device(u.m)
+        print(f"RES context {ctx}: {(time.perf_counter() - t0) / 200 * 1e3:.3f} ms per step", flush=True)
+        if u.d.stuck_report():
+            break
+    u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks))
 
 
 def main(texts, limit):
@@ -30,13 +60,14 @@ def main(texts, limit):
     with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         part = sys.argv[sys.argv.index("layers") + 1].split("-") if "layers" in sys.argv else (0, 41)
-        u = OneUser(m, Weights(m, ck), tab, range(int(part[0]), int(part[1]) + 1), bail=300_000_000)
+        u = OneUser(m, Weights(m, ck), tab, range(int(part[0]), int(part[1]) + 1), bail=300_000_000, pool_blocks=256)
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks))
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
         for text in texts:
             g = Golden(text)
             n = min(limit, len(g.tokens))
-            keep = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[:n]
+            pos, rows = scored(g, n)
+            keep = np.isin(np.arange(n), pos)
             print(f"RES {text}: {n} positions, {keep.sum()} scored", flush=True)
             hist, first = [120002, 120002] + g.tokens[:n].tolist(), 0
             if u.trace is None:  # untraced, each looked at before the next; careful: also the first two traced ones
@@ -60,7 +91,7 @@ def main(texts, limit):
                 if keep[i]:
                     got[k] = u.d.read_logits()
                     k += 1
-                if i % 512 == 511:
+                if i % 4096 == 4095:
                     print(f"RES position {i + 1}, {time.time() - t0:.1f} s", flush=True)
             ttnn.synchronize_device(m)
             print(f"RES forced {n} positions in {time.time() - t0:.1f} s", flush=True)
@@ -74,9 +105,11 @@ def main(texts, limit):
             stuck = u.d.stuck_report()
             bad |= stuck
             if k and part == (0, 41):
-                score(g, n, got)
+                score(g, pos, rows, got)
             if stuck:
                 break
+            if "contexts" in sys.argv:
+                contexts(u, n)
         u.close()
     print("RES", "FAIL" if bad else "done")
 
