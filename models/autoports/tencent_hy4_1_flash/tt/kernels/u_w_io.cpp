@@ -108,7 +108,7 @@ void kernel_main() {
             count_up(owner(w, S_IN2));
             stamp(B, DM1, it, 3);
         } else if (kind == DENSE) {
-            stream_owners(OWN, 3, OOP, HOP);
+            stream_owners(OWN, 3, OOP, H32);
         } else {
             {
                 const volatile tt_l1_ptr uint32_t* n = L(B + WQN + entry(B, it, ntab)[T_SUB] * 128);
@@ -180,7 +180,7 @@ void kernel_main() {
                     }
                     *L(B + S_OL) = swa;
                 }
-                stream_owners(OWN, 3, OOP, HOP);
+                stream_owners(OWN, 3, OOP, H32);
                 stamp(B, DM1, it, 3);
                 noc_async_writes_flushed();
                 wait_for(B + S_X, it + 2);
@@ -217,7 +217,7 @@ void kernel_main() {
                 count_up(peer(r + 1, S_OL));
                 *L(B + S_OL) = swa;
             }
-            stream_owners(OWN, 3, OOP, HOP);
+            stream_owners(OWN, 3, OOP, H32);
             stamp(B, DM1, it, 3);
         }
         noc_async_writes_flushed();

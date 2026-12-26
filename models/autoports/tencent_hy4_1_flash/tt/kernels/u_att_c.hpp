@@ -40,20 +40,17 @@ sfpi_inline vFloat a_exp16(vFloat x) {  // exp(x / 16) rounded to bf16 (exp_21f)
     f = (f * vConstFloatPrgm2 + vConstFloatPrgm1) * f + EXP_21F_C0;
     return convert<vFloat16b>(setexp(f, e), RoundMode::Nearest);
 }
-#if U_ROT > 1
-// the query's rotary part (tiles 0, 1) -> U_ROT copies of it (tiles 2p, 2p + 1), copy p with the places p, p + U_ROT .. only, the others 0
+#if U_ROT == 4
+// the query's rotary part (tiles 0, 1) -> four copies of it (tiles 2p, 2p + 1), copy p with the places p, p + 4 .. only, the others 0
 inline void a_rotary_split() {
     for (int i = 0; i < 64; ++i) {
         const int odd = i & 1;
-        vFloat x = dst_reg[i];
-#if U_ROT == 4
-        vFloat y = x;
+        vFloat x = dst_reg[i], y = x;
         v_if((vConstTileId & 2) != 0) { x = 0.0f; }
         v_else { y = 0.0f; }
         v_endif;
         dst_reg[i + 64 * (odd + 2)] = y;
         dst_reg[i + 64 * (3 - odd)] = 0.0f;
-#endif
         dst_reg[i + 64 * (1 - odd)] = 0.0f;
         dst_reg[i + 64 * odd] = x;
     }
@@ -155,7 +152,7 @@ struct AttendC {
         pack_reconfig_data_format<true>(bnd::C_O32);
         tile_regs_release();
     }
-#if U_ROT > 1
+#if U_ROT == 4
     void rotary_split() const {
         begin_sfpu(A_IN1);
         tile_regs_acquire();
@@ -201,7 +198,7 @@ struct AttendC {
     void attend() const {
         here(QRD);
         stamp_in(0);
-#if U_ROT > 1
+#if U_ROT == 4
         rotary_split();
 #endif
         for (uint32_t b = 0;; ++b) {

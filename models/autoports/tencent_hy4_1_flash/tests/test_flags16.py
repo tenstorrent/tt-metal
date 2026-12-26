@@ -227,7 +227,7 @@ WAITS = {
 SHARED = {"user:HIN", "user:SEL"}  # `lists` checks these
 NAMES = r"wait_for(?:<\w+>)?|reached|reached_ahead|wait|wait_sem|wait_all|wait_eq|wait_tag|wait_until|wait_ge|wait_rows|from_peers|phase|there|here|tag|while"
 CB = r"(?:QRD|RD_\w|FR_\w|bnd::H_X|uint32_t cb)"  # here(CB) of u_att_c.hpp is one on a circular buffer
-MODE = {"HAS_DSA": 2, "U_GUESS": 0, "K_WHEN": 0, "U_SUM": 0, "U_BAIL": None, "DEC_BAIL": None}  # the default mode; None: not defined
+MODE = {"HAS_DSA": 2, "U_GUESS": 0, "K_WHEN": 0, "U_SUM": 1, "U_ROT": 4, "U_BAIL": None, "DEC_BAIL": None}  # the default mode; None: not defined
 
 
 def live(text):
@@ -283,7 +283,7 @@ def looks(t):
 def waits(k, flags):
     """the kernels of k against WAITS and the flags whose places were checked -> what does not fit"""
     src = open(f"{k}/../decode16/program.py").read()
-    bad = [f"the default of {n} is not {v}" for n, v in (("HY41_GUESS", '"0"'), ("HY41_KWHEN", '"0"'), ("HY41_SUM", '"0"'), ("HY41_ROT", '"1"')) if f'os.environ.get("{n}", {v})' not in src]
+    bad = [f"the default of {n} is not {v}" for n, v in (("HY41_GUESS", '"0"'), ("HY41_KWHEN", '"0"'), ("HY41_SUM", '"1"'), ("HY41_ROT", '"4"')) if f'os.environ.get("{n}", {v})' not in src]
     todo, seen = [f for f in re.findall(r'"(u_\w+\.cpp)"', src) if f != "u_lane_take.cpp"], {}  # that one: only of the deleted first sparse version, still in BEFORE
     while todo:
         f = todo.pop()

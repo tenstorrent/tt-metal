@@ -279,13 +279,12 @@ void kernel_main() {
             if (kind != MOE) stats_v(co);
             next(H_P);
 #if U_SUM
-            const uint32_t parts = kind == MOE || U_SUM == 1 ? A32 : H16C;
-            adds_begin(parts);
+            adds_begin(A32);
 #endif
             for (uint32_t j = 0; j < 3; ++j) {
 #if U_SUM
                 tile_regs_acquire();
-                if (kind == MOE) adds(parts, B + IN2 + j * 10 * H32, 10); else adds(parts, B + IN + j * WS * HOP, WS);
+                if (kind == MOE) adds(A32, B + IN2 + j * 10 * H32, 10); else adds(A32, B + IN + j * WS * H32, WS);
                 to_pack();
 #else
                 begin_sfpu();

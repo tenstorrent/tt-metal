@@ -76,9 +76,11 @@ def defines(items, bail=0):
     """of every kernel; also for tools/stack_build.py"""
     if os.environ.get("HY41_SPARSE", "2") != "2":
         raise ValueError("HY41_SPARSE: only 2 is left, the default; 1 (users of a sparse layer one after the other) is deleted, see DECODE16.md")
+    if os.environ.get("HY41_SUM", "1") not in ("0", "1") or os.environ.get("HY41_ROT", "4") not in ("1", "4"):
+        raise ValueError("HY41_SUM: 0 or 1 (the default); HY41_ROT: 1 or 4 (the default); see DECODE16.md")
     d = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
     d += [("HAS_DSA", str(2 * int(any(k == DSA for k, _ in items))))]  # 2: all users at once (1 was the deleted first version)
-    return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), ("U_SUM", os.environ.get("HY41_SUM", "0")), ("U_ROT", os.environ.get("HY41_ROT", "1"))]
+    return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), ("U_SUM", os.environ.get("HY41_SUM", "1")), ("U_ROT", os.environ.get("HY41_ROT", "4"))]
 
 
 class Decode16:

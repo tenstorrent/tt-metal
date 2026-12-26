@@ -487,7 +487,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < n; ++j) { wr(B32, B + AO + j * 2 * H16); pack_tile<true>(2 + j, B32, 0); }
             tile_regs_release();
             readback();
-            mm_any(2 * n, 96, 4, W8, 1088, U_SUM == 2 ? CIN : OUT, 12, AO, OOP);
+            mm_any(2 * n, 96, 4, W8, 1088, OUT, 12, AO, OOP);
             STAMP_P(5);
             ++att;
         } else if (kind == ENG) {
@@ -509,7 +509,7 @@ void kernel_main() {
                 tile_regs_release();
             }
             readback();
-            mm_half<7, 96, 4, U_SUM == 2 ? CIN : OUT>(DGI, OOP);
+            mm_half<7, 96, 4>(DGI, OOP);
         } else if (kind == HEAD) {
             mm<96, 30, 3>(X, OHD);
             sfpu_begin(D32);
