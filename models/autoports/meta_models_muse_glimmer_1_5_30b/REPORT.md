@@ -1,4 +1,4 @@
-**Status:** item: speculation (verify and acceptance tests, acceptance of the drafter on fp32) and ring prefill acceptance · started 2026-12-26 02:41Z · next: long-context accuracy, mixed load, gated evals · decode DRAM utilization (batch 1, 32K): 0.985 (14.34 ms, HiFi3)
+**Status:** item: serve build b3 (ring prefill, HiFi3 attention: 128 tokens to the first token 25 ms, 32K in 4.6 s) · started 2026-12-26 03:46Z · next: decision on the drafter, mixed load, 131K accuracy, gated evals · decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
