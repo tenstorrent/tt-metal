@@ -1,5 +1,5 @@
-"""Tokens per step of the device's drafts on the texts of reference/draft_accept.py. args: file of texts, tag to save under, K,.. [weights: bfp8 or
-bfp8,bfp4,bfp8 for the rest, the feed-forward and the head]. The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
+"""Tokens per step of the device's drafts on the texts of reference/draft_accept.py. args: file of texts, tag to save under, K,.. [weights: rest,
+feed-forward,head; several sets divided by /, saved under TAG.844 and so on]. The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
 one draft per start position. Compare with: reference/draft_accept.py report --variants raw --skip 300 --ks 3 7 15 --file F --tag TAG"""
 import json, os, sys, time
 import numpy as np, torch, ttnn
@@ -48,6 +48,8 @@ def run(mesh, file, tag, ks, dtypes):
 
 if __name__ == "__main__":
     mesh = open_mesh()
-    try: run(mesh, sys.argv[1], sys.argv[2], [int(k) for k in sys.argv[3].split(",")], tuple((sys.argv[4].split(",") * 3)[:3]) if len(sys.argv) > 4 else ("bfp8",) * 3)
+    try:
+        for w in sys.argv[4].split("/") if len(sys.argv) > 4 else ["bfp8,bfp8,bfp8"]:
+            print(f"OUT weights {w}", flush=True); run(mesh, sys.argv[1], sys.argv[2] + "." + "".join(x[3:] for x in w.split(",")), [int(k) for k in sys.argv[3].split(",")], tuple(w.split(",")))
     finally: close_mesh(mesh)
     print("OUT done")
