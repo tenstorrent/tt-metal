@@ -1,6 +1,9 @@
 // the 16 largest of one user's 512 routing scores on a data-movement RISC
 #pragma once
 #include "u_dm.hpp"
+// Both kernels around it are built for size; this part is on the critical path: 7.2 us with -Os, 5.3 with -O2 (counted on golden scores; 7.1 measured)
+#pragma GCC push_options
+#pragma GCC optimize("O2")
 namespace d16 {
 // the 16 largest of this user's 512 scores as a min-heap (dec_best.hpp). Scores lie in rows of 16
 struct Best {
@@ -49,3 +52,4 @@ struct Best {
     }
 };
 }  // namespace d16
+#pragma GCC pop_options
