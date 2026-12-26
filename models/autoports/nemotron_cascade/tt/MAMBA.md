@@ -207,6 +207,30 @@ shared projection changes affect all reported whole-program times.
   mask. This avoids up to three blocks of work while retaining the
   state and snapshot format. Ignore padded output rows.
 
+* Overlap decode weight reads, estimate 0.15 h and active 0.06 h.
+  The 381 → 453 GB/s split-stream result at c147e62b34e implies
+  up to 5.81 µs saved on a 13.93 MB Mamba input projection.
+  The writer issues the last part of each weight column during
+  normalization and uses the existing activation-read barrier before
+  publishing it. The compute kernel consumes the same K order.
+  At c6156cac860 the complete layer before TP measured as follows.
+  Every choice preserved all B1 and staggered B16 outputs on all
+  ranks, convolution history, and FP32 state bit for bit.
+
+| Writer K tiles | B1 µs | B16 µs |
+|---:|---:|---:|
+| 0 | 69.670 | 134.512 |
+| 12 | 67.081 | 133.928 |
+| 24 | 64.637 | 135.008 |
+| 36 | 62.762 | 137.700 |
+
+At 99587541dbe B1 uses 36 writer tiles and larger batches use 12.
+The estimated B1 gain is 0.159 ms across 23 layers. At c6156cac860
+counted prompt verification also matched a loaded prefix plus T32
+calls, for valid lengths 1, 2, 31, 32, 33, 63, 64, 65, 66, 79,
+95, 96, 97, 127 and 128. Both final and interior snapshots matched
+in addition to all active outputs and the complete live state.
+
 ## Four-tile prompt projections
 
 Estimate 0.75 h, started 02:34:40. For T128 read each column of
@@ -303,6 +327,33 @@ within run variation.
   711.658 µs. Direct reduction agreed with the FP32 rank sum
   on every row and the projection inputs matched B32 exactly.
 
+* One-hop prompt forwarding, estimated 0.25 h, active 0.05 h including
+  design and validation at c6156cac860. Sending 84 activation slices
+  to every destination crosses the same links repeatedly. The resulting
+  bisection bound suggested forwarding each slice from one worker to
+  its next neighbor, ~16–28 µs of link traffic, for an estimated
+  40 µs saving per Mamba input and 15 µs per output. Stage slices
+  down the ten logical columns, then use nine synchronized hops
+  along independent rows. Direction follows the writer NoC. A
+  receiver forwards only the adjacent worker's prior contribution.
+  Every column still accumulates in its original K order. All variants
+  produced identical FP32 residuals and projected tile values including
+  the embedded TP sum. The sweep used T128, FP32 input and no embedding.
+
+| Operation | Prior µs | Vertical multicast, NoC0 writer | Direct, NoC0 writer | Vertical multicast, NoC1 writer | Direct, NoC1 writer |
+|---|---:|---:|---:|---:|---:|
+| Mamba input | 143.977 | 100.976 | 103.012 | 85.840 | 88.947 |
+| Attention input | 92.344 | 80.480 | 78.876 | 73.980 | 72.082 |
+| Mamba output | 163.860 | 129.906 | 130.166 | 127.099 | 126.207 |
+| Attention output | 165.190 | 130.068 | 130.123 | 126.410 | 126.404 |
+
+At e4f23a715d5 the grouped projection defaults use NoC0 weight
+reads and NoC1 row forwarding, with vertical multicast for Mamba
+input and direct vertical writes for the other projections. Direct
+expert TP has no projection weight and retains its NoC0 writer.
+The sum of the measured improvements over 23 Mamba and six attention
+layers predicts 2.56 ms less at T128, pending a joined measurement.
+
 ## Expert matrix archive
 
 Each projection of each expert layer has one local TTNN TensorBin file
@@ -356,3 +407,12 @@ excludes all other model initialization. Estimate 0.25 h, measured
 `tt.test_weight_cache --persistent` checks the full production path
 against freshly packed values, then removes the expert coefficients
 from the in-memory fixture to require a hit on the second lookup.
+
+
+The initial production loader at 8f1c53fc747 sliced a TTNN Shape
+as if it were a tuple. The first cache hit at b796f1e7f6a raised
+a Python TypeError before decoding. The earlier transfer probe had
+checked complete shapes and missed this additional guard. The fix
+at c57a960995b converts to a tuple before slicing. The old standalone
+test request pinned to 4d1820e18d9 was canceled while waiting on the
+job lock, before any device access.
