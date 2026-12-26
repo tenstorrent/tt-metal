@@ -464,6 +464,13 @@ static std::pair<uint32_t, uint32_t> determine_largest_subblock_size(
     return {subblock_h, subblock_w};
 }
 
+// A width sharded block holds whole tiles of input channels for every kernel position.
+static bool is_valid_width_sharded_act_block_w_div(
+    uint32_t padded_in_channels, uint32_t num_cores, uint32_t act_block_w_div) {
+    return act_block_w_div > 0 &&
+           padded_in_channels % (static_cast<uint64_t>(tt::constants::TILE_WIDTH) * num_cores * act_block_w_div) == 0;
+}
+
 Conv2dBlockConfig determine_per_core_conv_block_config(
     const ParallelConfig& parallel_config,
     const Conv2dParallelizationConfig& conv_op_parallel_config,
@@ -529,13 +536,15 @@ Conv2dBlockConfig determine_per_core_conv_block_config(
 
     } else if (parallel_config.shard_scheme == TensorMemoryLayout::WIDTH_SHARDED) {
         TT_FATAL(act_block_w_div > 0, "Config Error: act_block_w_div must be greater than 0.");
-        TT_ASSERT(
-            padded_in_channels % (32 * parallel_config.grid.num_cores() * act_block_w_div) == 0,
-            "Padded In Channels = {}, num_cores = {}, act_block_w_div = {}",
+        const uint32_t width_shard_cores = parallel_config.grid.num_cores();
+        TT_FATAL(
+            is_valid_width_sharded_act_block_w_div(padded_in_channels, width_shard_cores, act_block_w_div),
+            "Invalid act_block_w_div {} for width sharded conv2d with {} padded input channels on {} cores: the "
+            "padded input channels must be divisible by 32 * cores * act_block_w_div",
+            act_block_w_div,
             padded_in_channels,
-            parallel_config.grid.num_cores(),
-            act_block_w_div);
-        act_block_w = (padded_in_channels * window_h * window_w) / (parallel_config.grid.num_cores() * act_block_w_div);
+            width_shard_cores);
+        act_block_w = (padded_in_channels * window_h * window_w) / (width_shard_cores * act_block_w_div);
     }
 
     TT_ASSERT(act_block_w % tt::constants::TILE_HEIGHT == 0);
@@ -1306,7 +1315,6 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     }
 
     const core_count_and_size block = get_l1_usage_for_sharding(TensorMemoryLayout::BLOCK_SHARDED, conv_config);
-    const core_count_and_size width = get_l1_usage_for_sharding(TensorMemoryLayout::WIDTH_SHARDED, conv_config);
 
     core_count_and_size& winning_config = height;
     // Make sure that BS not only has smaller size but provides at least some slicing along the channels.
@@ -1314,8 +1322,31 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     if (block.total_size < winning_config.total_size && block.core_count >= compute_grid_size.x) {
         winning_config = block;
     }
-    if (width.total_size < winning_config.total_size && !is_mm_conv) {
-        winning_config = width;
+    // Width sharding is the only layout that uses act_block_w_div, so a divisor it cannot honor rules it out.
+    const uint32_t width_shard_cores =
+        determine_parallel_config(
+            TensorMemoryLayout::WIDTH_SHARDED,
+            batch_size,
+            in_channels,
+            output_height,
+            output_width,
+            out_channels,
+            tt::constants::TILE_WIDTH,
+            compute_grid_size,
+            conv_config.transpose_shards ? ShardOrientation::COL_MAJOR : ShardOrientation::ROW_MAJOR,
+            !is_mm_conv,
+            true,
+            true,
+            conv_config.act_block_h_override)
+            .grid.num_cores();
+    if (!is_mm_conv && is_valid_width_sharded_act_block_w_div(
+                           tt::round_up(in_channels, width_shard_cores * tt::constants::TILE_WIDTH),
+                           width_shard_cores,
+                           conv_config.act_block_w_div)) {
+        const core_count_and_size width = get_l1_usage_for_sharding(TensorMemoryLayout::WIDTH_SHARDED, conv_config);
+        if (width.total_size < winning_config.total_size) {
+            winning_config = width;
+        }
     }
 
     log_trace(
