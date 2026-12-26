@@ -56,7 +56,7 @@ def compare(logits, golden, bucket_size=128, *, aggregate=False):
     return rows
 
 
-def replay(adapter, cache, golden, chunk=4096, resume_at=None, *, restore=0):
+def replay(adapter, cache, golden, chunk=4096, resume_at=None, *, restore=0, sequential=False):
     """Return the last prefill logit and all following decode logits."""
     tokens = golden["tokens"].int().reshape(1, -1)
     positions = golden.get("positions", torch.arange(tokens.numel()))
@@ -70,7 +70,10 @@ def replay(adapter, cache, golden, chunk=4096, resume_at=None, *, restore=0):
     pos = restore
     if resume_at is not None and not 0 < resume_at <= start:
         raise ValueError("Resume position must be inside the prefill")
-    for boundary in ([resume_at] if resume_at is not None else []) + [start + 1]:
+    if sequential and (resume_at or restore):
+        raise ValueError("Sequential probe requires a cold start")
+    prefill = 1 if sequential else start + 1
+    for boundary in ([resume_at] if resume_at is not None else []) + [prefill]:
         while pos < boundary:
             end = min(boundary, pos + chunk)
             out = adapter.prefill_forward(
@@ -78,10 +81,11 @@ def replay(adapter, cache, golden, chunk=4096, resume_at=None, *, restore=0):
             )
             pos = end
             print(f"Prefill through {pos} of {start + 1}", flush=True)
-    rows = [out[0, 0].float().clone()]
+    rows = [out[0, 0].float().clone()] if pos > start else []
     for i in range(pos, tokens.numel()):
         item = adapter.decode_forward(tokens[:, i : i + 1], torch.tensor([i], dtype=torch.int32), table, cache)
-        rows.append(item[0, 0].float().clone())
+        if i >= start:
+            rows.append(item[0, 0].float().clone())
         if i % 128 == 0:
             print(f"Decode position {i}", flush=True)
     adapter.release_request(0)
@@ -104,7 +108,16 @@ def main():
         action="store_true",
         help="Use the cached adapter and replay each eligible prefix via a second request",
     )
+    parser.add_argument("--logits-dir", type=Path, help="Save logits for per-position analysis")
+    parser.add_argument("--serial-probe", action="store_true", help="Additionally replay using only one prompt token")
     args = parser.parse_args()
+    if args.logits_dir:
+        args.logits_dir.mkdir(parents=True, exist_ok=True)
+
+    def record(path, mode, logits):
+        if args.logits_dir:
+            torch.save(logits, args.logits_dir / f"{path.stem}-{mode}.pt")
+
     if args.chunk <= 0:
         parser.error("Chunk size must be positive")
     torch.set_num_threads(4)
@@ -124,6 +137,7 @@ def main():
         for path in args.trajectories:
             golden = torch.load(path, mmap=True, weights_only=True)
             cold = replay(adapter, cache, golden, args.chunk)
+            record(path, "cold", cold)
             print(json.dumps(dict(input=str(path), cold=compare(cold, golden, aggregate=True))), flush=True)
             if "positions" not in golden:
                 continue
@@ -146,6 +160,7 @@ def main():
                 if not split:
                     continue
                 resumed = replay(adapter, cache, golden, args.chunk, split)
+            record(path, "cached" if args.cached else "resumed", resumed)
             delta = (resumed - cold).abs().max().item()
             print(
                 json.dumps(
@@ -161,6 +176,19 @@ def main():
             )
             if args.cached:
                 torch.testing.assert_close(resumed, cold, rtol=0, atol=0)
+            if args.serial_probe:
+                serial = replay(adapter, cache, golden, args.chunk, sequential=True)
+                record(path, "serial", serial)
+                print(
+                    json.dumps(
+                        dict(
+                            input=str(path),
+                            serial=compare(serial, golden, aggregate=True),
+                            max_delta=(serial - cold).abs().max().item(),
+                        )
+                    ),
+                    flush=True,
+                )
         adapter.release_persistent_capture()
     finally:
         ttnn.close_mesh_device(mesh)
