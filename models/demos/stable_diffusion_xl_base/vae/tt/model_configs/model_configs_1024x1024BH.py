@@ -18,6 +18,14 @@ class VAEModelOptimisationsBH(ModelOptimisations1024x1024BH):
     ):
         super().__init__(conv_act_dtype, conv_w_dtype, attention_weights_dtype, ff_weights_dtype)
 
+        # The base UNet runs sharded GroupNorm on 10 columns; these channel counts do not split into 10 columns.
+        for name in (
+            "SHARDED_GROUPNORM_INPLACE",
+            "SHARDED_GROUPNORM_INPLACE_NEGATIVE",
+            "SHARDED_GROUPNORM_NON_INPLACE",
+        ):
+            self.groupnorm_configs[name]["op_config"]["core_grid"] = ttnn.CoreGrid(y=8, x=8)
+
         # Preserve variance accuracy in sharded GroupNorm without changing its reduction algorithm.
         self.groupnorm_configs["SHARDED_GROUPNORM_NON_INPLACE"]["op_config"][
             "compute_kernel_config"

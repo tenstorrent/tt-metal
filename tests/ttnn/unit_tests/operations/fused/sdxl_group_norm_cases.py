@@ -8,7 +8,17 @@ import pytest
 import torch
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tt_py_test_utils_common.utils_for_testing import assert_numeric_metrics
+
+BLACKHOLE_UNET_GROUPNORM_COLUMNS = 10
+
+
+def get_group_norm_core_x(C, use_welford):
+    # The Blackhole UNet runs sharded non-Welford GroupNorm on 10 columns (see model_configs_1024x1024BH.py); only
+    # channel counts that are a multiple of 10 tiles split into 10 columns. Welford can't split groups across cores.
+    on_unet_grid = is_blackhole() and not use_welford and C % (BLACKHOLE_UNET_GROUPNORM_COLUMNS * 32) == 0
+    return BLACKHOLE_UNET_GROUPNORM_COLUMNS if on_unet_grid else 8
 
 
 def run_sdxl_base_group_norm_test(
@@ -21,7 +31,7 @@ def run_sdxl_base_group_norm_test(
     if device.core_grid.y == 7:
         pytest.skip()
 
-    core_grid = ttnn.CoreGrid(y=8, x=8)
+    core_grid = ttnn.CoreGrid(y=8, x=get_group_norm_core_x(C, use_welford))
 
     # Generate torch tensor
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
@@ -46,9 +56,11 @@ def run_sdxl_base_group_norm_test(
         device=device,
     )
 
-    # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
+    # Generate input mask; groups that span channel cores (groups not divisible by core_grid.x) use group_norm's own.
+    input_mask_tensor = None
+    if num_groups % core_grid.x == 0:
+        input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, ttnn.DataType.BFLOAT8_B)
+        input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     # Execute ttnn group_norm
     tt_output_tensor = ttnn.group_norm(
@@ -102,6 +114,9 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
     if device.core_grid.y == 7:
         pytest.skip()
 
+    # The caller-supplied masks below force the negative-mask path, and they need channel cores that divide
+    # num_groups, so this stays on 8 columns on every arch. Blackhole's 10 columns leave the choice to the op's L1
+    # check; test_group_norm_sharded_split_groups_negative_mask covers that path.
     core_x = 8
     core_y = 8
     grid_size = ttnn.CoreGrid(y=core_y, x=core_x)
