@@ -1,4 +1,4 @@
-"""One fused prefill layer (or a run of layers) against the fp32 goldens. Usage: LAYERS TEXT TOKENS R [prof]"""
+"""One fused prefill layer (or a run of layers) against the fp32 goldens. Usage: LAYERS (0,3 one by one; 0-3 as one program) TEXT TOKENS R [prof]"""
 import importlib
 import os, sys, time
 import torch, ttnn
@@ -45,19 +45,20 @@ def kv_read(t, chip, table, n):
 
 
 def main():
-    layers = [int(x) for x in sys.argv[1].split(",")]
+    layers = [tuple(map(int, x.split("-"))) for x in sys.argv[1].split(",")]
     text, n, R = sys.argv[2], int(sys.argv[3]), sys.argv[4]
     prof = len(sys.argv) > 5
     ck = L.Checkpoint()
     mesh = open_mesh()
     try:
-        for l in layers:
-            w = {l: {k: L.upload(mesh, lambda k=k: L.layer_tensors(ck, l)[k], "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"}}
+        for run in layers:
+            l, run = run[-1], range(run[0], run[-1] + 1)
+            w = {m: {k: L.upload(mesh, lambda: L.layer_tensors(ck, m)[k], "bfp8", f"{WORK}/tt_cache/l{m:02d}.{k}") for k in "AM"} for m in run}
             nb = -(-n // 128)
-            kv = {l: kv_tensor(mesh, max(64, nb + 8))}
+            kv = {m: kv_tensor(mesh, max(64, nb + 8)) for m in run}
             pf = P.Prefill(mesh, ck, w, kv)
             plan = plan_of(R)
-            x = golden(text, l, "input")[:n]
+            x = golden(text, run[0], "input")[:n]
             table = torch.randperm(max(64, nb + 8))[: nb + 1]
             C, out = plan_of(R).tokens, []
             mk = lambda: ttnn.from_torch(torch.zeros(1, 1, C, L.H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
@@ -85,7 +86,7 @@ def main():
                 print(f"  chip {chip}: K {rel(k, golden(text, l, 'k')[chip // 2, :n])}; V {rel(v, golden(text, l, 'v')[chip // 2, :n])}", flush=True)
             if prof:
                 P.print_profile(pf)
-            for t in (xi, xo, kv[l], *w[l].values()):
+            for t in (xi, xo, *kv.values(), *[t for m in run for t in w[m].values()]):
                 ttnn.deallocate(t)
     finally:
         close_mesh(mesh)

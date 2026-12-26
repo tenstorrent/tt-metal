@@ -21,28 +21,27 @@ KV_BYTES = 34816
 NOC1 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_1_default)
 NOC0 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_0_default)
 
-# ---- cores (logical): 4 teams of 26 (stream s of team t), chains of 4 for a weight stream, 6 helpers
-PAIR = [0, 2, 7, 9]  # first column of team t's column pair
-# groups 0..9: columns 0, 2, 7, 9 of row g; 10..19: columns 8, 10, 1, 3 of row g - 10; 20..25: columns 4..6, every second row
+# ---- cores (logical): 4 teams of 26 (stream s of team t), chains of 4 for a weight stream, 6 helpers. Team t: column t,
+# column 7 + t, two rows of the middle columns. Weight group g (one stream): 0..9 on the left, (t, g + t); 10..19 on the right,
+# (7 + t, g - 10 + t); 20..25 in columns 4..6, every second row. A chain so stays on its side of the grid and never crosses the
+# exit of the other DRAM column; the rows turn by one per team so that the teams' ring hops between columns use different rows.
 FABRIC = [(4, 8), (5, 8), (6, 8), (4, 9)]  # (link 0, +), (link 0, -), (link 1, +), (link 1, -)
 KVCAST = (5, 9)
 ALL = [(x, y) for x in range(11) for y in range(10)]
 # Streams by DRAM bank, so that no NoC0 link carries much more than the 3.25 streams of one bank (tests/test_prefill_stream.py).
-# NoC0 runs +x, then +y; a bank's traffic enters at row 9, 0, 7, 3 (banks 0-3, column 0) and 9, 1, 6, 4 (banks 4-7, column 8).
+# NoC0 runs +x, then +y; a bank's traffic enters at row 9, 0, 7, 3 (banks 0-3, column 0) and 9, 1, 6, 4 (banks 4-7, column 7).
 # The side columns take a bank's streams from its row downwards; one stream of banks 1, 2, 5, 7 is read in the middle columns,
 # in the bank's own row; 24 and 25 (four banks each) sit there too.
 LEFT = [8, 16, 1, 9, 3, 11, 19, 2, 10, 0]  # rows 0..9 at column 0
-RIGHT = [12, 20, 5, 13, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 8
+RIGHT = [12, 20, 5, 13, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 7
 MID = [17, 23, 24, 18, 21, 25]
 MID_ROW = [0, 4, 2, 7, 1, 3]  # row of the reader
 
 
 def chain(g: int) -> list:
     """the 4 cores of weight group g, reader first"""
-    if g < 10:
-        return [(x, g) for x in (0, 2, 7, 9)]
     if g < 20:
-        return [(x, g - 10) for x in (8, 10, 1, 3)]
+        return [(g // 10 * 7 + t, (g + t) % 10) for t in range(4)]
     return [(4 + (g - 20) % 3, (MID_ROW[g - 20] + 2 * i) % 8) for i in range(4)]
 
 
@@ -52,7 +51,7 @@ GROUP_OF_STREAM = {s: g for g, s in enumerate(STREAM_OF_GROUP)}
 
 def team_of(c) -> int:
     x, y = c
-    return y // 2 if 4 <= x <= 6 else {0: 0, 1: 0, 2: 1, 3: 1, 7: 2, 8: 2, 9: 3, 10: 3}[x]
+    return y // 2 if 4 <= x <= 6 else x % 7
 
 
 def core(s: int, t: int) -> tuple:
@@ -69,10 +68,10 @@ def crs(cores):
 
 # ---- the activation ring of a team: streams in the order the blocks travel (NoC1 runs towards -x, -y). The order is the
 # same in all teams because the four cores of a weight chain consume one stream. NoC1 routes y, then x: a hop's x links are
-# in the row of its destination. Middle columns (6, 5, 4), right column, left column, back: x only falls until the wrap,
-# and only the hop from (4, .) into the right column, on row 8, is shared by the four teams.
-_down = [8, 7, 6, 5, 4, 3, 2, 1, 0, 9]
-RING = MID[5:2:-1] + MID[2::-1] + [RIGHT[y] for y in _down] + [LEFT[y] for y in _down]
+# in the row of its destination. Middle columns, left column (entered at row 9 + t), right column (row 5 + t), back. No link
+# is shared by more than two flows; within a column the ring closes over rows 0 -> 9.
+_from = lambda g: [(g - i) % 10 for i in range(10)]  # noqa: E731
+RING = MID[5:2:-1] + MID[2::-1] + [LEFT[y] for y in _from(9)] + [RIGHT[y] for y in _from(5)]
 RPOS = {s: i for i, s in enumerate(RING)}
 
 
@@ -326,11 +325,11 @@ class Prefill:
         return {"mpd": mpd, "io": io, "ctrl": ctrl, "lst": lst, "plan": plan}
 
     def rects(self):
-        """per team: two multicast rectangles ((x1, y1, x0, y0) in NoC1 order, cores, the logical cores)"""
+        """per team: three multicast rectangles ((x1, y1, x0, y0) in NoC1 order, cores, the logical cores)"""
         out = []
         for t in range(4):
             r = []
-            for x0, x1, y0, y1 in ((PAIR[t], PAIR[t] + 1, 0, 9), (4, 6, 2 * t, 2 * t + 1)):
+            for x0, x1, y0, y1 in ((t, t, 0, 9), (7 + t, 7 + t, 0, 9), (4, 6, 2 * t, 2 * t + 1)):
                 a, b = self.xy[(x0, y0)], self.xy[(x1, y1)]
                 cs = {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)}
                 r.append(((b & 0xFF, b >> 8, a & 0xFF, a >> 8), len(cs), cs))

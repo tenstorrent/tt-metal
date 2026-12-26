@@ -9,7 +9,7 @@
 
 constexpr uint32_t T32 = 4096, T16 = 2048, SLOT = 8 * R * T16, NONE = 0xFFFFFFFF;
 uint32_t s, team, ar, sync, role;
-uint32_t rect[2][5];  // NoC1 order: x1, y1, x0, y0; cores, + 0x100 if it holds this core
+uint32_t rect[3][5];  // NoC1 order: x1, y1, x0, y0; cores, + 0x100 if it holds this core
 uint32_t xy[26];      // the team's cores by stream
 uint32_t att[24];     // stream of the attention core 3 * head + share
 uint32_t fab[2], bcast, rup, rdn, dn_home, client;
@@ -31,7 +31,7 @@ inline void ts(uint32_t id) {
 // multicasts in flight from one sender hang on the path reservation (cq_dispatch.cpp has the same barrier).
 inline void mcast(uint32_t src, uint32_t bytes, uint32_t flag) {
     for (auto& r : rect) {
-        const uint32_t n = (r[4] & 0xFF) - (r[4] >> 8);
+        const uint32_t n = (r[4] & 0xFF) - (r[4] >> 8);  // the sender is not a receiver
         noc_async_write_barrier();
         noc_async_write_multicast(src, get_noc_multicast_addr(r[0], r[1], r[2], r[3], src), bytes, n, true);
         noc_semaphore_set_multicast(flag, get_noc_multicast_addr(r[0], r[1], r[2], r[3], flag), n);
@@ -259,13 +259,13 @@ void kernel_main() {
     fab[0] = get_arg_val<uint32_t>(3);
     fab[1] = get_arg_val<uint32_t>(4);
     bcast = get_arg_val<uint32_t>(5);
-    for (uint32_t i = 0; i < 10; ++i) rect[i / 5][i % 5] = get_arg_val<uint32_t>(6 + i);
-    for (uint32_t i = 0; i < 26; ++i) xy[i] = get_arg_val<uint32_t>(16 + i);
-    role = get_arg_val<uint32_t>(42);
-    rup = get_arg_val<uint32_t>(43);
-    rdn = get_arg_val<uint32_t>(44);
-    dn_home = get_arg_val<uint32_t>(45);
-    for (uint32_t i = 0; i < 24; ++i) att[i] = get_arg_val<uint32_t>(46 + i);
+    for (uint32_t i = 0; i < 15; ++i) rect[i / 5][i % 5] = get_arg_val<uint32_t>(6 + i);
+    for (uint32_t i = 0; i < 26; ++i) xy[i] = get_arg_val<uint32_t>(21 + i);
+    role = get_arg_val<uint32_t>(47);
+    rup = get_arg_val<uint32_t>(48);
+    rdn = get_arg_val<uint32_t>(49);
+    dn_home = get_arg_val<uint32_t>(50);
+    for (uint32_t i = 0; i < 24; ++i) att[i] = get_arg_val<uint32_t>(51 + i);
     client = sync + 16 * (8 + (team * 26 + s) / 2);
     ar = get_write_ptr(CB_A32);
     Popped kp(CB_KV);
