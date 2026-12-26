@@ -46,16 +46,17 @@ template <int g> struct squares_ { static sfpi_inline void run() {
 inline void squares() { each<squares_>(std::make_integer_sequence<int, 8>{}); }
 inline void zeros() { for (int p = 0; p < 32; ++p) { dst_reg[0] = 0.0f; dst_reg++; } }
 // tile 0 = the sums -> 1 / rms over D values; rows from `n` on: 0
-template <int D>
-inline void inverse_rms_n(int n) {
-    for (int g = 0; g < 8; ++g) {
-        vFloat s = rsqrt(vFloat(dst_reg[0]) * (1.0f / D) + 1e-5f);
-        v_if((vConstTileId >> 4) >= n - 4 * g) { s = 0.0f; }
-        v_endif;
-        dst_reg[0] = s;
-        dst_reg += g == 3 ? 10 : 2;
-    }
+template <int D, int g>
+sfpi_inline void inverse_rms_one(int n) {
+    vFloat s = rsqrt(vFloat(dst_reg[plane_of(g)]) * (1.0f / D) + 1e-5f);
+    v_if((vConstTileId >> 4) >= n - 4 * g) { s = 0.0f; }
+    v_endif;
+    dst_reg[plane_of(g)] = s;
 }
+template <int D, int... g>
+sfpi_inline void inverse_rms_all(int n, std::integer_sequence<int, g...>) { (inverse_rms_one<D, g>(n), ...); }
+template <int D>
+inline void inverse_rms_n(int n) { inverse_rms_all<D>(n, std::make_integer_sequence<int, 8>{}); }
 // tiles 0, 1 times 1 / rms (tile 3) times weights (tile 2); BF: rounded to bf16
 template <int p, int T, bool BF>
 sfpi_inline void scale_d() {
