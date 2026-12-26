@@ -13,7 +13,7 @@ constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096, KEYPAGE = 2176, PTPAGE = 8
 constexpr uint32_t PI = PD_PI, PORT = PI * TEAM, SCR = PD_SCR;  // a member's tiles in a portion, a portion's, the score tiles kept until sent
 constexpr uint32_t XS = 3136, XY = 16, XG = 16 + 2048, LISTPAGE = 1088, KSLOTS = 6;  // exchange: count, 512 scores, 512 local groups
 enum : uint32_t { CHUNK = 0x80, C_IQ = 0x100, C_SC = 0x110, C_CHUNK = 0x120, C_CR = 0x130, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, CTL = 0x1000 };
-enum : uint32_t { A_B, A_QA, A_HW, A_WQ, A_ROPE, A_ONES, A_KEY, A_PT, A_SEL, A_CHUNK, A_ROW0 };
+enum : uint32_t { A_B, A_QA, A_HW, A_WQ, A_ROPE, A_KEY, A_PT, A_SEL, A_CHUNK, A_ROW0 };
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6, H_IN = 7, H_W = 8, H_IQ = 9, H_GO = 10, H_L1 = 11, H_KEY = 12, H_SC = 13 };
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 // the chunk page (start, end, slot, -) is read by NCRISC; the others wait for it

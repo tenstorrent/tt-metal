@@ -114,7 +114,6 @@ class Fixed:
         self.wq = {l: same(m, dsa2.weights(src, l), dsa2.WPAGE) for l in rest}
         self.wa = {l: same(m, dsa3.weights(src, l), dsa3.WPAGE) for l in rest}
         self.sink = {l: D.dram(m, dsa3.sinks(w(l)("learnable_sink_param").reshape(32)), 64) for l in rest}
-        self.ones = same(m, dsa2.ones(), T16)
 
 
 class Dsa:
@@ -158,7 +157,7 @@ class Dsa:
         self.home, self.end, self.ends = base + self.d3["P_HOME"], base + max(e1, e2, e3), (e1, e2, e3)
         z = lambda pages, size: same(m, np.zeros((pages, size // 4), np.uint32), size)
         R = self.R
-        self.t = dict(chunk=page, rope=z(R, KRPAGE), ropek=z(R, KRPAGE), qa=z(R * 32, T16), hw=z(R, T32), gate=z(R * 64, T16), ones=self.fix.ones, sel=z(T, dsa2.LISTPAGE))
+        self.t = dict(chunk=page, rope=z(R, KRPAGE), ropek=z(R, KRPAGE), qa=z(R * 32, T16), hw=z(R, T32), gate=z(R * 64, T16), sel=z(T, dsa2.LISTPAGE))
 
     def control(self, plan):
         return control(self.xy, plan)

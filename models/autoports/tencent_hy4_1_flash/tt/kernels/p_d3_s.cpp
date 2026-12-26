@@ -1,4 +1,5 @@
-// Prefill sparse attention, stage 3a, sender of latents, NCRISC (NoC 0). See p_d3.hpp.
+// Prefill sparse attention, stage 3a, sender of latents, NCRISC (NoC 0). The four senders of a set take turns: half N of the set's
+// stream is made by sender N % 4, two halves ahead of the head cores. See p_d3.hpp.
 #include "p_d3.hpp"
 void kernel_main() {
     const uint32_t B = carg(A_B), chip = get_arg_val<uint32_t>(1);
@@ -10,14 +11,12 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     const uint32_t start = W32(B + CHUNK)[0] + carg(A_ROW0) * 32, end = W32(B + CHUNK)[1], slot = W32(B + CHUNK)[2];
-    noc_async_read(page(carg(A_PT), PTPAGE, slot), B + S_PT, PTPAGE);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-    volatile uint16_t* pt = reinterpret_cast<volatile uint16_t*>(B + S_PT);
-    uint32_t* mask = reinterpret_cast<uint32_t*>(B + S_MASK);
-    for (uint32_t i = 0; i < S_GROUPS; ++i) mask[i] = 0;
+    noc_async_read(page(carg(A_PT), PTPAGE, slot), B + S_PT, umin((((end + 255) >> 8) * 2 + 63) & ~63u, PTPAGE));
     for (uint32_t i = 0; i < 32; ++i) W32(B + S_ZERO)[i] = 0;
     (void)W32(B + S_ZERO)[31];
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const uint16_t* pt = reinterpret_cast<const uint16_t*>(B + S_PT);
     auto rect = [&](uint32_t a, uint32_t b) {
         const uint32_t p = W32(B + XYS)[a], q = W32(B + XYS)[b];
         return get_noc_multicast_addr(p & 0xffff, p >> 16, q & 0xffff, q >> 16, 0);
@@ -27,74 +26,69 @@ void kernel_main() {
     auto spread = [&](uint32_t from, uint32_t dst, uint32_t n) {
         for (uint32_t b = 0; b < boxes; ++b) noc_async_write_multicast(from, to[b] | dst, n, dests);
     };
-    uint32_t ready = 0, credit[2] = {0, 0};
-    for (uint32_t i = mine; i < rows_of(set); i += SENDERS) {
-        const uint32_t r = set + i * SETS, p0 = start + r * 32, g0 = p0 / 4;
-        const uint32_t nq = p0 >= end ? 0 : umin(end - p0, 32);
-        // 1. which tokens want which group
-        uint32_t hi = 0;
-        if (nq) {
-            for (uint32_t q = 0; q < nq; ++q) noc_async_read(page(carg(A_SEL), LISTPAGE, (carg(A_ROW0) + r) * 32 + q), B + S_LISTS + q * LISTPAGE, LISTPAGE);
-            noc_async_read_barrier();
-            invalidate_l1_cache();
-            for (uint32_t q = 0; q < nq; ++q) {
-                const uint32_t n = W32(B + S_LISTS + q * LISTPAGE)[0], bit = 1u << q;
-                volatile uint16_t* l = reinterpret_cast<volatile uint16_t*>(B + S_LISTS + q * LISTPAGE + 4);
-                for (uint32_t k = 0; k < n; ++k) mask[l[k]] |= bit;
-            }
-            hi = g0 / 4 + 2;  // one behind the row's last group on this chip: g0 is a multiple of 8, every chip has two of the row's 8
-        }
-        // 2. blocks of 8 groups
-        uint32_t groups = 0;
-        const uint32_t own0 = g0 / 4;
-        auto wanted = [&](uint32_t g) { return mask[g] != 0 || (g >= own0 && (g * 4 + chip) * 4 < end); };
-        for (uint32_t g = 0; g < hi; ++g) groups += wanted(g);
-        const uint32_t blocks = groups ? (groups + 7) / 8 : 1, halves = (blocks + HALF - 1) / HALF;
-        ready += 32;
-        wait_ge(B + C_READY, ready);
-        W32(B + F_SRC)[0] = i + 1;
-        W32(B + F_SRC)[1] = blocks;
-        spread(B + F_SRC, B + F_ROW, 16);
-        uint32_t g = 0;
-        for (uint32_t n = 0; n < halves; ++n) {
-            const uint32_t nb = umin(HALF, blocks - n * HALF), base = B + P_RING + (n & 1) * HALF * BLOCK;
-            if (n >= 2) wait_ge(B + C_CR + (n & 1) * 16, credit[n & 1] += 32);
+    uint32_t N = 0, made = 0, credit = 0;
+    for (uint32_t i = 0; i < rows_of(set); ++i) {
+        const uint32_t r = set + i * SETS, p0 = start + r * 32, own0 = p0 / 16, nq = p0 >= end ? 0 : umin(end - p0, 32), join = B + S_JOIN + (i & 1) * JOIN;
+        cb_wait_front(H_LIST, 1);
+        invalidate_l1_cache();
+        const uint32_t groups = W32(join)[0], blocks = groups ? (groups + 7) / 8 : 1, halves = (blocks + HALF - 1) / HALF;
+        const uint32_t* jm = reinterpret_cast<const uint32_t*>(join + JM);
+        const uint16_t* jg = reinterpret_cast<const uint16_t*>(join + JG);
+        for (uint32_t n = 0; n < halves; ++n, ++N) {
+            if (N % SENDERS != mine) continue;
+            const uint32_t nb = umin(HALF, blocks - n * HALF), base = B + P_RING + (made++ & 1) * HALF * BLOCK;
+            noc_async_writes_flushed();  // the half before the last one has left this buffer
+            uint32_t k = n * HALF * 8;
             for (uint32_t b = 0; b < nb; ++b) {
                 const uint32_t blk = base + b * BLOCK;
-                volatile uint32_t* mt = W32(blk + 18 * T16);
-                for (uint32_t s = 0; s < 8; ++s) {
-                    while (g < hi && !wanted(g)) ++g;
-                    const bool any = g < hi;
-                    const uint32_t m = any ? mask[g] : 0, col = (s & 3) * 2, face = s >> 2, dst = blk + face * 1024 + (s & 3) * 128;
-                    for (uint32_t q = 0; q < 32; ++q) {  // 4 tokens: two words of a face row
-                        const uint32_t v = m >> q & 1 ? 0x3F803F80 : 0, w = ((q >> 4) * 2 + face) * 128 + (q & 15) * 8 + col;
-                        mt[w] = v;
-                        mt[w + 1] = v;
+                uint32_t* mt = reinterpret_cast<uint32_t*>(blk + 18 * T16);
+                for (uint32_t s = 0; s < 8; ++s, ++k) {
+                    const bool any = k < groups;
+                    const uint32_t m = any ? jm[k] : 0, g = any ? jg[k] : 0, face = s >> 2, dst = blk + face * 1024 + (s & 3) * 128;
+                    for (uint32_t h = 0; h < 2; ++h) {  // 4 tokens: two words of a face row
+                        uint32_t* w = mt + (h * 2 + face) * 128 + (s & 3) * 2;
+                        for (uint32_t q = 0, v = m >> (h * 16); q < 16; ++q, v >>= 1, w += 8) w[0] = w[1] = v & 1 ? 0x3F803F80 : 0;
                     }
-                    if (!any) {  // zeros: what lies there from before may be infinite
-                        for (uint32_t p = 0; p < 36; ++p) noc_async_read(get_noc_addr(B + S_ZERO), dst + (p >> 1) * T16 + (p & 1) * 512, 128);
-                        continue;
-                    }
-                    if (g >= own0) {  // tokens of the group itself: up to the token
-                        const uint32_t q0 = (g * 4 + chip - g0) * 4;
-                        for (uint32_t u = 0; u < 4 && q0 + u < nq; ++u) {
-                            const uint32_t q = q0 + u, w = ((q >> 4) * 2 + face) * 128 + (q & 15) * 8 + col;
-                            mt[w] = u ? 0x3F803F80 : 0x3F80;
-                            mt[w + 1] = u == 3 ? 0x3F803F80 : u == 2 ? 0x3F80 : 0;
+                    uint64_t src = get_noc_addr(B + S_ZERO);  // no group: zeros, as what lies there from before may be infinite
+                    uint32_t step = 0;
+                    if (any) {
+                        if (g >= own0) {  // tokens of the group itself: up to the token
+                            const uint32_t q0 = (g - own0) * 16 + chip * 4;
+                            for (uint32_t u = 0; u < 4 && q0 + u < nq; ++u) {
+                                uint32_t* w = mt + (((q0 + u) >> 4) * 2 + face) * 128 + ((q0 + u) & 15) * 8 + (s & 3) * 2;
+                                w[0] = u ? 0x3F803F80 : 0x3F80;
+                                w[1] = u == 3 ? 0x3F803F80 : u == 2 ? 0x3F80 : 0;
+                            }
                         }
+                        src = page(carg(A_LAT), GROUP, pt[g >> 4] * 16 + (g & 15));
+                        step = 128;
                     }
-                    const uint64_t src = page(carg(A_LAT), GROUP, pt[g >> 4] * 16 + (g & 15));
-                    for (uint32_t p = 0; p < 36; ++p) noc_async_read(src + p * 128, dst + (p >> 1) * T16 + (p & 1) * 512, 128);
-                    mask[g++] = 0;
+                    noc_async_read_one_packet_set_state(src, 128);
+                    uint32_t a = (uint32_t)src, d = dst;
+                    for (uint32_t p = 0; p < 18; ++p, d += T16) {
+                        noc_async_read_one_packet_with_state(a, d);
+                        a += step;
+                        noc_async_read_one_packet_with_state(a, d + 512);
+                        a += step;
+                    }
                 }
-                (void)mt[511];
+                (void)*reinterpret_cast<volatile uint32_t*>(mt + 511);
             }
             noc_async_read_barrier();
-            spread(base, base, nb * BLOCK);
-            W32(B + F_SRC)[4] = (i + 1) << 8 | (n + 1);
-            spread(B + F_SRC + 16, B + F_HALF, 16);
-            noc_async_writes_flushed();
+            if (N >= 2) wait_ge(B + C_CR, credit += 32);  // all have used half N - 2
+            const uint32_t f = B + F_SRC + (made & 1) * 32;
+            if (n == 0) {
+                W32(f)[0] = i + 1;
+                W32(f)[1] = blocks;
+                (void)W32(f)[1];
+                spread(f, B + F_ROW + (i & 1) * 16, 16);
+            }
+            spread(base, B + P_RING + (N & 1) * HALF * BLOCK, nb * BLOCK);
+            W32(f)[4] = N + 1;
+            (void)W32(f)[4];
+            spread(f + 16, B + F_HALF + (N & 1) * 16, 16);
         }
+        cb_pop_front(H_LIST, 1);
     }
     noc_async_full_barrier();
     W32(B + STAMP_A)[1] = get_timestamp_32b();

@@ -4,7 +4,7 @@ void kernel_main() {
     const uint32_t B = carg(A_B);
     const Role me(get_arg_val<uint32_t>(0));
     W32(B + STAMP_A)[2] = get_timestamp_32b();
-    const uint32_t counters[] = {C_READY, C_CR, C_CR + 16, F_ROW, F_HALF};
+    const uint32_t counters[] = {C_W, C_CR, F_ROW, F_ROW + 16, F_HALF, F_HALF + 16};
     for (uint32_t c : counters) W32(B + c)[0] = 0;  // for a further pass over the next rows
     const Rows w(me.x, carg(A_ROW0));
     if (me.y >= 8 || w.lo >= w.hi) return;

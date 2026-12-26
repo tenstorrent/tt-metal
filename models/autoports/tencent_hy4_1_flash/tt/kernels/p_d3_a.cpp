@@ -4,17 +4,20 @@ void kernel_main() {
     const uint32_t B = carg(A_B);
     const Role me(get_arg_val<uint32_t>(0));
     W32(B + STAMP_A)[0] = get_timestamp_32b();
+    uint32_t N = 0;
+    auto room = [&] {  // for half N: half N - 2 is done
+        cb_reserve_back(H_HALF, 1);
+        if (N >= 2) noc_semaphore_inc(at(sender_core(me.set(), N % SENDERS), B + C_CR), 1);
+    };
     for (uint32_t i = 0; i < rows_of(me.set()); ++i) {
-        const uint32_t s = sender_core(me.set(), i % SENDERS);
-        cb_reserve_back(H_HALF, 2);  // the row before is done
-        noc_semaphore_inc(at(s, B + C_READY), 1);
-        wait_ge(B + F_ROW, i + 1);
-        const uint32_t halves = (W32(B + F_ROW)[1] + HALF - 1) / HALF;
+        room();
+        wait_ge(B + F_ROW + (i & 1) * 16, i + 1);
+        const uint32_t halves = (W32(B + F_ROW + (i & 1) * 16)[1] + HALF - 1) / HALF;
         for (uint32_t n = 0; n < halves; ++n) {
-            cb_reserve_back(H_HALF, 1);  // half n - 2 is done
-            if (n >= 2) noc_semaphore_inc(at(s, B + C_CR + (n & 1) * 16), 1);
-            wait_ge(B + F_HALF, (i + 1) << 8 | (n + 1));
+            if (n) room();
+            wait_ge(B + F_HALF + (N & 1) * 16, N + 1);
             cb_push_back(H_HALF, 1);
+            ++N;
         }
     }
     noc_async_full_barrier();

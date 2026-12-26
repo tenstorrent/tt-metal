@@ -42,14 +42,6 @@ def weights(src, layer):
     return np.concatenate([pack(w, h * 128 + np.arange(128), np.arange(1024), "bfp8").reshape(8, WPAGE) for h in range(16)])
 
 
-def ones():
-    """[16, T16]: tile h has ones in row h"""
-    a = np.zeros((16, 4, 16, 16), np.uint16)
-    for h in range(16):
-        a[h, :2, h] = 0x3F80
-    return np.ascontiguousarray(a).reshape(16, -1)
-
-
 def exchange(R, defs, xy, base=0):
     """shuffle table: every chip's lists to the same place on the other chips"""
     team, perq = shape(R)
@@ -67,10 +59,10 @@ def exchange(R, defs, xy, base=0):
 
 
 def programs(st, base, defs, t, pool, stride, sub, row0=0):
-    """[program a, program b]; t: DRAM tensors chunk, qa, hw, wq, rope, ones, sel. Between them the shuffle with `exchange`'s table"""
+    """[program a, program b]; t: DRAM tensors chunk, qa, hw, wq, rope, sel. Between them the shuffle with `exchange`'s table"""
     fmt = {0: ttnn.bfloat8_b, 1: ttnn.bfloat16, 2: ttnn.float32, 3: ttnn.float32, 4: ttnn.bfloat16, 5: ttnn.float32, 6: ttnn.bfloat8_b}
     cbs = buffers(st.l1, base, fmt, {7: 1, 8: 2, 9: 16, 10: 1, 11: 1, 12: KSLOTS, 13: SCR})
-    common = [st.l1.buffer_address() + base, *(t[k].buffer_address() for k in ("qa", "hw", "wq", "rope", "ones")), pool[1].buffer_address() + sub * stride[1], pool[3].buffer_address(), t["sel"].buffer_address(), t["chunk"].buffer_address(), row0]
+    common = [st.l1.buffer_address() + base, *(t[k].buffer_address() for k in ("qa", "hw", "wq", "rope")), pool[1].buffer_address() + sub * stride[1], pool[3].buffer_address(), t["sel"].buffer_address(), t["chunk"].buffer_address(), row0]
 
     def build(c, second):
         rt = {x: [i, c] for i, x in enumerate(D.GRID)}

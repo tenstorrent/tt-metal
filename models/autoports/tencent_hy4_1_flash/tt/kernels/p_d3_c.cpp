@@ -11,6 +11,7 @@ void kernel_main() {
     await(H_W);
     stamp(0);
     constexpr uint32_t G16 = 12, WQ = P_W, WK = P_W + 16 * WPAGE, WV = P_W + 22 * WPAGE;
+    uint32_t N = 0;  // halves so far
     for (uint32_t i = 0; i < rows; ++i) {
         // q: [32 inputs][8 outputs]; 6 plain tiles, 2 rotary ones behind the 16 of qv
         cb_wait_front(H_Q, 1);
@@ -35,6 +36,7 @@ void kernel_main() {
         }
         cb_pop_front(H_Q, 1);
         packed();
+        if (i == 0) await(H_W);  // the weights of keys and values
         for (uint32_t d = 0; d < 16; d += 4) {
             mm_init<M4>(F16, F8, 0, 4, 6, 1);
             tile_regs_acquire();
@@ -47,11 +49,11 @@ void kernel_main() {
         packed();
         if (i == 0) stamp(1);
         cb_wait_front(H_HALF, 1);
-        do { ckernel::invalidate_data_cache(); } while ((int32_t)(W32(B + F_ROW)[0] - (i + 1)) < 0);
-        const uint32_t blocks = W32(B + F_ROW)[1];
+        do { ckernel::invalidate_data_cache(); } while ((int32_t)(W32(B + F_ROW + (i & 1) * 16)[0] - (i + 1)) < 0);
+        const uint32_t blocks = W32(B + F_ROW + (i & 1) * 16)[1];
         if (i == 0) stamp(2);
         for (uint32_t b = 0; b < blocks; b += HALF) {
-            const uint32_t n = umin(HALF, blocks - b), ring = P_RING + (b / HALF & 1) * HALF * BLOCK;
+            const uint32_t n = umin(HALF, blocks - b), ring = P_RING + (N++ & 1) * HALF * BLOCK;
             cb_wait_front(H_HALF, 1);
             pack_reconfig_data_format(O16);
             for (uint32_t c = 0; c < n; c += 2) {

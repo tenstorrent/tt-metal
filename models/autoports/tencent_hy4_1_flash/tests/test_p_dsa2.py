@@ -2,7 +2,10 @@
 
   python -m models.autoports.tencent_hy4_1_flash.tests.test_p_dsa2 layer T start end text          (tools/djob.sh)
 Checks: the chosen set against an exact choice from the device's own scores (equal scores: lower group), which must be the same;
-the scores against fp64 on the golden inputs; how many groups differ from the golden's choice."""
+the scores against fp64 on the golden inputs; how many groups differ from the golden's choice.
+A text like mixed4k+32768 moves the tokens that far on: the groups in front are the golden's keys again and again with noise, and
+the choice is held against fp32 math on the host. Scores differ by up to 0.1 (the check below), so only groups that near to the cut
+may be chosen differently."""
 import sys, threading
 import numpy as np
 
@@ -18,18 +21,26 @@ def main(layer, T, start, end, text):
     from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 
     torch.set_num_threads(8)
+    text, _, shift = text.partition("+")
+    src, shift = (start, end), int(shift or 0)
+    start, end = start + shift, end + shift
     assert start % 256 == 0 and 0 < end - start <= T
     g, n, R, rng = Golden(text), end - start, T // 32, np.random.default_rng(0)
-    gold = lambda k, a=start, b=end: g.stage(layer, k)[a:b].float().numpy()
+    gold = lambda k, a=src[0], b=src[1]: g.stage(layer, k)[a:b].float().numpy()
     team, perq = dsa2.shape(R)
     defs, size = dsa2.l1_map(R)
     size += 4096
-    scored, blocks, layers, sub, slot = (end - 1) // 4 > 511, 24, 2, 1, 3
-    nb = -(-end // 256)
+    scored, nb, layers, sub, slot = (end - 1) // 4 > 511, -(-end // 256), 2, 1, 3
+    blocks = max(24, (nb + 8) // 8 * 8)
     table = np.zeros((16, 4096), np.uint16)
     table[slot, :nb] = 1 + rng.permutation(blocks - 1)[:nb]
     k = np.zeros((nb * 64, 128), np.float32)
-    full = gold("index_group_keys", 0, end // 4)
+    if shift:
+        full = gold("index_group_keys", 0, 1024)
+        full = np.tile(full, (-(-end // 4096), 1))[: end // 4]
+        full = full + rng.standard_normal(full.shape, np.float32) * full.std() * 0.3
+    else:
+        full = gold("index_group_keys", 0, end // 4)
     k[: len(full)] = full
     keys = np.full((4, layers * blocks, 544), 0x7F7F7F7F, np.uint32)  # places that are not the slot's: large values
     for c in range(4):
@@ -46,7 +57,7 @@ def main(layer, T, start, end, text):
         st = D.Stage(m, size)
         same = lambda a, page: D.dram(m, np.repeat(np.ascontiguousarray(a).reshape(1, -1, page // a.itemsize), 4, 0), page)
         t = dict(qa=same(bf16(dsa.tiles(pad(qn, 1024))), 2048), hw=same(dsa.tiles(pad(hw, 32)), 4096), wq=same(dsa2.weights(I.Source(), layer), dsa2.WPAGE), rope=same(dsa.ropes(start, T)[0], 8192),
-                 ones=same(dsa2.ones(), 2048), sel=same(np.zeros((T, dsa2.LISTPAGE // 4), np.uint32), dsa2.LISTPAGE), chunk=same(dsa.chunk_page(start, end, slot), 4096))  # fmt: skip
+                 sel=same(np.zeros((T, dsa2.LISTPAGE // 4), np.uint32), dsa2.LISTPAGE), chunk=same(dsa.chunk_page(start, end, slot), 4096))  # fmt: skip
         pool = [None, D.dram(m, keys, dsa2.KEYPAGE), None, same(table, dsa.PTPAGE)]
         st.write(mem)
         tt = D.dram(m, tab, 16384)
@@ -73,8 +84,27 @@ def main(layer, T, start, end, text):
     pick = pick[:, :G]
     print("RES groups chosen per token: min", pick.sum(1).min(), "max", pick.sum(1).max(), "as many as there are or 511:", bool((pick.sum(1) == np.minimum(own, 511)).all()))
     fails += ["count"] * bool((pick.sum(1) != np.minimum(own, 511)).any())
+    if shift:  # only the last portion of the scores is left in L1: the choice against the host's
+        iq, a = torch.from_numpy(gold("index_q").reshape(n, 16, 128).copy()), shift * 1e7 ** (-torch.arange(0, 64, 2).double() / 64)
+        C, Sn, e, o = a.cos().float(), a.sin().float(), iq[..., 64::2].clone(), iq[..., 65::2].clone()
+        iq[..., 64::2], iq[..., 65::2] = e * C - o * Sn, o * C + e * Sn
+        kt, near, wrong, diff, far = torch.from_numpy(k[:G]), 0, 0, [], 0.0
+        for q in range(n):
+            own_ = int(own[q])
+            y = torch.einsum("h,hg->g", torch.from_numpy(hw[q].copy()), (iq[q] @ kt[:own_].T).relu())
+            top = y.topk(min(511, own_))
+            mine, cut = torch.from_numpy(pick[q, :own_].copy()), float(top.values[-1])
+            best = torch.zeros(own_, dtype=torch.bool)
+            best[top.indices] = True
+            d = (y[mine != best] - cut).abs()
+            diff.append(int((best & ~mine).sum()))
+            far = max(far, float(d.max()) if len(d) else 0.0)
+            wrong += int((d > 0.1).sum())
+            near += int(((y - cut).abs() < 0.1).sum())
+        print(f"RES {start} tokens before: {np.mean(diff):.2f} of 511 groups differ from the host's choice, at most {max(diff)}; the farthest of them is {far:.3f} from the cut (limit 0.1); groups within 0.1 of the cut: {near / n:.0f} per token")
+        fails += ["choice"] * bool(wrong)
     s = np.full((n, G), -1, np.int64)
-    rows = [r for r in range(R) if start + r * 32 < end and (start + r * 32 + 31) // 4 > 511]
+    rows = [] if shift else [r for r in range(R) if start + r * 32 < end and (start + r * 32 + 31) // 4 > 511]
     for r in rows:
         for c in range(4):
             tl = (((start + r * 32 + 31) // 4 + 3 - c >> 2) + 31) >> 5

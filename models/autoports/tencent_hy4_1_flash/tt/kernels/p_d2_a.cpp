@@ -11,13 +11,18 @@ void kernel_main() {
     const uint32_t row = carg(A_ROW0) + me.r;
     if (!me.on() || !me.scored()) return;
     noc_async_read(page(carg(A_HW), T32, row), B + P_HW, T32);
-    for (uint32_t h = 0; h < 16; ++h) noc_async_read(page(carg(A_ONES), T16, h), B + P_ONES + h * T16, T16);
     if (me.heads()) {
         for (uint32_t i = 0; i < 32; ++i) noc_async_read(page(carg(A_QA), T16, row * 32 + i), B + P_QN + i * T16, T16);
         noc_async_read(page(carg(A_ROPE), KRPAGE, row), B + P_ROPE, KRPAGE);
     }
     // all cores read this one page, so no more of it than there is
     noc_async_read(page(carg(A_PT), PTPAGE, chunk(B, 2)), B + P_PT, umin((((me.end + 255) >> 8) * 2 + 63) & ~63u, PTPAGE));
+    // tile h: ones in row h. Written here while the inputs are on their way
+    uint32_t* o = reinterpret_cast<uint32_t*>(B + P_ONES);
+    for (uint32_t i = 0; i < 16 * T16 / 4; i += 4) o[i] = o[i + 1] = o[i + 2] = o[i + 3] = 0;
+    for (uint32_t h = 0; h < 16; ++h)
+        for (uint32_t i = 0; i < 8; ++i) o[h * 520 + i] = o[h * 520 + 128 + i] = 0x3F803F80;  // a tile and a row on: 512 + 8 words
+    (void)*reinterpret_cast<volatile uint32_t*>(B + P_ONES + 15 * 2080 + 512 + 28);
     noc_async_read_barrier();
     invalidate_l1_cache();
     push(H_IN);
