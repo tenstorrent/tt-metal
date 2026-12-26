@@ -213,8 +213,12 @@ class DeviceBackend(Backend):
                 to = os.environ.get("HY41_TRIAGE", "")  # a file: also tools/triage of tt-metal, about a minute
                 if to:
                     root = os.environ["TT_METAL_HOME"]
-                    with open(to, "w") as f:
-                        rc = subprocess.run(["timeout", "150", sys.executable, "tools/triage/triage.py"], cwd=root, stdout=f, stderr=subprocess.STDOUT).returncode
+                    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                    words = [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools/l1dump.py"), str(self.arena.l1.buffer_address())]
+                    with open(to, "w") as f:  # the programs' own words, the callstacks, the words again: does anything still move?
+                        subprocess.run(["timeout", "60", *words, to + ".1.npz"], stdout=f, stderr=subprocess.STDOUT, env=env)
+                        rc = subprocess.run(["timeout", "150", sys.executable, "tools/triage/triage.py"], cwd=root, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+                        subprocess.run(["timeout", "60", *words, to + ".2.npz"], stdout=f, stderr=subprocess.STDOUT, env=env)
                     print(f"STOPPED: triage rc {rc} in {to}", file=sys.stderr, flush=True)
             raise
 
