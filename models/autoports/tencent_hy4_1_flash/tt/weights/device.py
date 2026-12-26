@@ -18,6 +18,10 @@ class Weights:
     def __init__(self, m, ck=None):
         self.m, self.ck, self.buf, self.off, self.emb = m, ck, {}, {}, None
 
+    def _host(self, a, sharded):
+        mm = ttnn.ShardTensorToMesh(self.m, dim=0) if sharded else ttnn.ReplicateTensorToMesh(self.m)
+        return ttnn.from_torch(torch.from_numpy(a), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mm)
+
     def _up(self, a, sharded):
         mm = ttnn.ShardTensorToMesh(self.m, dim=0) if sharded else ttnn.ReplicateTensorToMesh(self.m)
         return ttnn.from_torch(torch.from_numpy(a), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mm)
@@ -28,18 +32,23 @@ class Weights:
 
         def read(l):
             img, off = I.load(l)
-            return np.fromfile(img.filename, np.int32).reshape(4, 1, -1, I.PAGE // 4), off
+            a = np.fromfile(img.filename, np.int32).reshape(4, 1, -1, I.PAGE // 4)
+            return self._host(a, True), a.shape, off  # the host tensor takes 1.9 s per layer on one thread, the transfer 0.1 s
 
         with ThreadPoolExecutor(readers) as ex:
             todo = [ex.submit(read, l) for l in ls[:readers]]
             for i, l in enumerate(ls):
                 t1 = time.time()
-                a, self.off[l] = todo[i].result()
+                h, shape, self.off[l] = todo[i].result()
                 wait += time.time() - t1
                 todo[i] = None  # a layer is 2.2 GB
                 if i + readers < len(ls):
                     todo.append(ex.submit(read, ls[i + readers]))
-                self.buf[l] = self._up(a, True)
+                spec = ttnn.TensorSpec(ttnn.Shape([1, *shape[1:]]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, buffer_type=ttnn.BufferType.DRAM)
+                self.buf[l] = ttnn.allocate_tensor_on_device(spec, self.m)
+                ttnn.copy_host_to_device_tensor(h, self.buf[l])
+                ttnn.synchronize_device(self.m)
+                del h
                 if i % 6 == 5 or i + 1 == len(ls):
                     print(f"weights: {i + 1} of {len(ls)} layers on the devices after {time.time() - t0:.0f} s, {wait:.0f} s of them waiting for the files", flush=True)
         return self
