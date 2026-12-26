@@ -285,6 +285,7 @@ def main():
     p.add_argument("--compare-defer", action="store_true")
     p.add_argument("--compare-push", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--push-defer", action="store_true")
+    p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -348,11 +349,15 @@ def main():
                         for a, b in zip(first, other, strict=True):
                             torch.testing.assert_close(a, b, rtol=0, atol=0)
                 schemes = [
-                    (delay, 0) for delay, enabled in ((False, args.compare_fold), (True, args.compare_defer)) if enabled
+                    (delay, 0, 96 < n <= 128)
+                    for delay, enabled in ((False, args.compare_fold), (True, args.compare_defer))
+                    if enabled
                 ]
-                schemes.extend((args.push_defer, push) for push in args.compare_push)
-                for delay, push in schemes:
-                    print(f"SSD grouped square accumulation, {delay=} {push=}", flush=True)
+                schemes.extend(
+                    (args.push_defer, push, 96 < n <= 128 or args.push_lookahead) for push in args.compare_push
+                )
+                for delay, push, ahead in schemes:
+                    print(f"SSD grouped square accumulation, {delay=} {push=} {ahead=}", flush=True)
                     other = exercise(
                         dev,
                         i,
@@ -364,7 +369,7 @@ def main():
                         args.counted,
                         True,
                         True,
-                        lookahead=96 < n <= 128,
+                        lookahead=ahead,
                         gather_pipeline=True,
                         fold_norm=True,
                         defer_write=delay,
