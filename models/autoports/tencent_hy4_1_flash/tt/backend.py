@@ -125,7 +125,10 @@ class DeviceBackend(Backend):
 
             self.verify = Verify(self.u, bail=self.bail, drafter=True)
             log = lambda feed, anchor, way: self.last_ops.append(("round", feed, "behind anchor", anchor, "with", way, "under way"))
-            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=int(os.environ["HY41_SPEC"]), log=log, users=int(os.environ.get("HY41_SPEC_USERS", 1)))  # users: so many rows at most by rounds in turns
+            users = int(os.environ.get("HY41_SPEC_USERS", 1))  # 2: two running users, too, by rounds in turns. Three gain nothing over the 16-user program
+            if users not in (1, 2):
+                raise ValueError(f"HY41_SPEC_USERS={users}: 1 or 2")
+            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=int(os.environ["HY41_SPEC"]), log=log, users=users)
         sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill

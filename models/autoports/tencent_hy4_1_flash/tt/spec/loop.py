@@ -124,7 +124,7 @@ class Stream:
         self.dev, self.k, self.run, self.log, self.end, self.users = dev, drafts, None, log, end, users
         self.reading = set()  # slots whose prompt has been read in part: more of it comes between a few steps, too few for turns to pay
         self.table = np.zeros((slots, columns), np.int32)
-        self.stats = dict.fromkeys(("spec_starts", "spec_starts_turns", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
+        self.stats = dict.fromkeys(("spec_starts", "spec_starts_turns", "spec_starts_kept", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
         self.longest = 0.0
 
     def pages(self, slot, first_col, blocks):
@@ -161,8 +161,11 @@ class Stream:
         r, rows = step.reload, 0
         if step.want == "token" and r is None and isinstance(self.run, Turns):
             return self.step()
-        if step.want == "token" and r is not None and not self.reading:
+        if step.want == "token" and r is not None:
             rows = int((np.asarray(r.position) >= 0).sum())
+            if self.reading and rows <= self.users:
+                self.stats["spec_starts_kept"] += rows > 1
+                rows = 0
         if not 1 < rows <= self.users:
             self.stop()
             return None
@@ -219,7 +222,7 @@ class Stream:
         out = {k: n + now.get(k, 0) for k, n in self.stats.items()}
         s = out.pop("spec_rounds_s")
         if self.users == 1:
-            out.pop("spec_starts_turns")
+            del out["spec_starts_turns"], out["spec_starts_kept"]
         return dict(out, spec_round_ms_mean=round(1e3 * s / max(1, out["spec_rounds_timed"]), 3), spec_round_ms_longest=round(1e3 * max(self.longest, run.longest if run else 0.0), 3))
 
 

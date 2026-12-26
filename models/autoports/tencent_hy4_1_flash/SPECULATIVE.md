@@ -655,7 +655,7 @@ Of the 0.76 ms of one row: K cores 0.32, way back 0.30, gate and o_proj 0.08, no
 
 ## Two users in turns (tt/spec/turns.py), built, not run on the boards yet
 
-`HY41_SPEC_USERS=2` (or 3; default 1: as before) serves so many running users by whole rounds in turns; no kernel differs. Reason: the 16-user program gives two users about 82 tokens/s each,
+`HY41_SPEC_USERS=2` (default 1: as before) serves two running users by whole rounds in turns; no kernel differs. The loop can do three, the backend does not allow it: no gain. Reason: the 16-user program gives two users about 82 tokens/s each,
 a round of one user 2.65 to 3.19 tokens in 12.96 ms.
 
 - **A round can start from the host.** From one round to the next only the hub's header carries over, and all of it is in the published line. So the next round of a slot starts with its

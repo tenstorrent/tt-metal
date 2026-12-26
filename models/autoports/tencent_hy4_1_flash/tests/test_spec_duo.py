@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Two and three running users by rounds in turns (tt/spec/turns.py) on the boards, through the backend as the plugin calls it.
+"""Two running users by rounds in turns (tt/spec/turns.py) on the boards, through the backend as the plugin calls it.
 
-  HY41_SPEC=3 HY41_SPEC_USERS=3 tools/djob.sh -n spec_duo -- python -u tests/test_spec_duo.py [tokens] [repeats of part 2]
+  HY41_SPEC=3 HY41_SPEC_USERS=2 tools/djob.sh -n spec_duo -- python -u tests/test_spec_duo.py [tokens] [repeats of part 2]
 
-1. Bits: every token of every slot must be that of single rows of the pass run alone. Prompts of 4096 to 4099 tokens of real text (the raw keys of an open group), greedy
+1. Bits: every token of every slot must be that of single rows of the pass run alone. Prompts of 4097 to 4100 tokens of real text (the raw keys of an open group), greedy
    and at 0.9, blocks given to a slot only when it needs them, other rows' order in every run, a run cut short and taken up again in another order.
-2. Speed, tokens/s for each user, one step submitted ahead, no server: 1, 2 and 3 users at 0.9 by rounds and by the ordinary programs, on the same prompts."""
+2. Speed, tokens/s for each user, one step submitted ahead, no server: 1 and 2 users at 0.9 by rounds and by the ordinary programs, on the same prompts.
+
+It ends at once, with the reason, when steps that should go by rounds do not: nothing would have been tested then."""
 import os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -16,12 +18,12 @@ from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, DecodeStep, Reload, Sampling
 
 AT = [0, 9000, 17000, 25000]  # where the prompts start in own_swe32k
-LEN = [4096, 4097, 4098, 4099]
+LEN = [4100, 4097, 4098, 4099]  # past 4096: each prompt ends with a call that gives a token, as in the server; until then its slot keeps all others out of turns
 
 
 def main(n, repeats):
     os.environ.setdefault("HY41_SPEC", "3")
-    os.environ.setdefault("HY41_SPEC_USERS", "3")
+    os.environ.setdefault("HY41_SPEC_USERS", "2")
     os.environ.setdefault("HY41_POOL_TOKENS", str(1 << 18))
     text = np.asarray(Golden("own_swe32k").tokens).astype(np.int32)
     bad = []
@@ -44,8 +46,7 @@ def main(n, repeats):
             """the slot as behind its prompt"""
             pages(s, LEN[s])
             b.snapshot_load(s, s, 4096)
-            if LEN[s] > 4096:
-                b.prefill(s, ids[s][4096 : LEN[s] + 2], 4096, LEN[s], "token", GREEDY)
+            b.prefill(s, ids[s][4096 : LEN[s] + 2], 4096, LEN[s], "token", GREEDY)
 
         for s in range(4):
             pages(s, LEN[s])
@@ -113,6 +114,8 @@ def main(n, repeats):
                     c = b.spec.counts()
                     diff = {s: next((i for i, (x, y) in enumerate(zip(got[s], want(s, how))) if x != y), None) for s in slots}
                     given = c["spec_tokens_given"] - c0["spec_tokens_given"]
+                    if not given:
+                        sys.exit(f"RES FAIL nothing tested: no step of slots {slots} went by rounds; most rows {b.spec.users}, slots whose prompt counts as not read to its end {b.spec.reading}")
                     check(f"slots {slots}, {name}, cuts {cuts}: {n} tokens each are those of single rows", all(d is None for d in diff.values()) and given == n * len(slots), f"first differences {diff}, {given} by rounds" * (given != n * len(slots) or any(d is not None for d in diff.values())))
 
         def speed(slots, users):
@@ -127,6 +130,8 @@ def main(n, repeats):
             spec.stop()
             c = spec.counts()
             b.spec, spec.users = spec, keep
+            if users and len(slots) > 1 and c["spec_starts_turns"] == c0["spec_starts_turns"]:
+                sys.exit(f"RES FAIL no speed measured: slots {slots} did not go by rounds; not read to the end {b.spec.reading if b.spec else spec.reading}")
             r, g = c["spec_rounds_read"] - c0["spec_rounds_read"], c["spec_tokens_read"] - c0["spec_tokens_read"]
             return (n - 1) / t, g / max(r, 1), 1e3 * t / max(r, 1)
 
