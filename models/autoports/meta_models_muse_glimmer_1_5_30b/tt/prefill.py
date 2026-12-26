@@ -21,26 +21,28 @@ KV_BYTES = 34816
 NOC1 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_1_default)
 NOC0 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_0_default)
 
-# ---- cores (logical): 4 teams of 26 (stream s of team t), chains of 4 for a weight stream, 6 helpers
-PAIR = [0, 2, 7, 9]  # first column of team t's column pair
-# groups 0..9: columns 0, 2, 7, 9 of row g; 10..19: columns 8, 10, 1, 3 of row g - 10; 20..25: columns 4..6, rows p, p+2, ..
+# ---- cores (logical): 4 teams of 26 (stream s of team t), chains of 4 for a weight stream, 6 helpers. Team t: column t,
+# column 7 + t, two rows of the middle columns. Weight group g (one stream): 0..9 on the left, (t, g + t); 10..19 on the right,
+# (7 + t, g - 10 + t); 20..25 in columns 4..6, every second row. A chain so stays on its side of the grid and never crosses the
+# exit of the other DRAM column; the rows turn by one per team so that the teams' ring hops between columns use different rows.
 FABRIC = [(4, 8), (5, 8), (6, 8), (4, 9)]  # (link 0, +), (link 0, -), (link 1, +), (link 1, -)
 KVCAST = (5, 9)
 ALL = [(x, y) for x in range(11) for y in range(10)]
-# streams by DRAM bank: 0-3 sit left (NoC column 0), 4-7 right; the reader is the first core of the chain
-LEFT = [1, 9, 17, 3, 11, 19, 24, 2, 10, 0]  # rows 0..9 at column 0 (bank 1 enters at row 0, 3 at 3, 2 at 7, 0 at 9)
-RIGHT = [12, 5, 13, 21, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 8 (bank 5 at row 1, 7 at 4, 6 at 6, 4 at 9)
-MID = [18, 8, 16, 20, 23, 25]
+# Streams by DRAM bank, so that no NoC0 link carries much more than the 3.25 streams of one bank (tests/test_prefill_stream.py).
+# NoC0 runs +x, then +y; a bank's traffic enters at row 9, 0, 7, 3 (banks 0-3, column 0) and 9, 1, 6, 4 (banks 4-7, column 7).
+# The side columns take a bank's streams from its row downwards; one stream of banks 1, 2, 5, 7 is read in the middle columns,
+# in the bank's own row; 24 and 25 (four banks each) sit there too.
+LEFT = [8, 16, 1, 9, 3, 11, 19, 2, 10, 0]  # rows 0..9 at column 0
+RIGHT = [12, 20, 5, 13, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 7
+MID = [17, 23, 24, 18, 21, 25]
+MID_ROW = [0, 4, 2, 7, 1, 3]  # row of the reader
 
 
 def chain(g: int) -> list:
     """the 4 cores of weight group g, reader first"""
-    if g < 10:
-        return [(x, g) for x in (0, 2, 7, 9)]
     if g < 20:
-        return [(x, g - 10) for x in (8, 10, 1, 3)]
-    x, p = 4 + (g - 20) % 3, (g - 20) // 3
-    return [(x, p + 2 * i) for i in range(4)]
+        return [(g // 10 * 7 + t, (g + t) % 10) for t in range(4)]
+    return [(4 + (g - 20) % 3, (MID_ROW[g - 20] + 2 * i) % 8) for i in range(4)]
 
 
 STREAM_OF_GROUP = LEFT + RIGHT + MID
@@ -49,7 +51,7 @@ GROUP_OF_STREAM = {s: g for g, s in enumerate(STREAM_OF_GROUP)}
 
 def team_of(c) -> int:
     x, y = c
-    return y // 2 if 4 <= x <= 6 else {0: 0, 1: 0, 2: 1, 3: 1, 7: 2, 8: 2, 9: 3, 10: 3}[x]
+    return y // 2 if 4 <= x <= 6 else x % 7
 
 
 def core(s: int, t: int) -> tuple:
@@ -64,21 +66,59 @@ def crs(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(CC(*c), CC(*c)) for c in cores])
 
 
+# ---- the activation ring of a team: streams in the order the blocks travel (NoC1 runs towards -x, -y). The order is the
+# same in all teams because the four cores of a weight chain consume one stream. NoC1 routes y, then x: a hop's x links are
+# in the row of its destination. Middle columns, left column (entered at row 9 + t), right column (row 5 + t), back. No link
+# is shared by more than two flows; within a column the ring closes over rows 0 -> 9.
+_from = lambda g: [(g - i) % 10 for i in range(10)]  # noqa: E731
+RING = MID[5:2:-1] + MID[2::-1] + [LEFT[y] for y in _from(9)] + [RIGHT[y] for y in _from(5)]
+RPOS = {s: i for i, s in enumerate(RING)}
+
+
+def _roles():
+    """stream -> attention role 3 * head + share (24, 25: K and V). The heads' home cores (share 0) are spread over the
+    ring, heads ascending upstream, so that every core meets o_proj's K-tiles in ascending order."""
+    free = [s for s in RING if s < 24]
+    home = {h: free[(7 - h) * 3 + 1] for h in range(8)}
+    rest = [s for s in free if s not in home.values()]
+    roles = {24: 24, 25: 25} | {s: 3 * h for h, s in home.items()}
+    for h in range(8):  # the other shares: the cores next to home on the ring
+        for q in (1, 2):
+            s = min(rest, key=lambda s: min((RPOS[s] - RPOS[home[h]]) % 26, (RPOS[home[h]] - RPOS[s]) % 26))
+            rest.remove(s)
+            roles[s] = 3 * h + q
+    return roles
+
+
+ROLE = _roles()
+STREAM_OF_ROLE = {r: s for s, r in ROLE.items()}
+
+
+def seen(s: int) -> list:
+    """streams whose activation block core s meets at steps 0..25"""
+    return [RING[(RPOS[s] - j) % 26] for j in range(26)]
+
+
+def first_head(s: int) -> int:
+    return next(ROLE[u] // 3 for u in seen(s) if u < 24 and ROLE[u] % 3 == 0)
+
+
 # ---- L1 plan of a bucket
 @dataclass
 class Plan:
-    R: int  # tile rows per core; the chunk is 128 R tokens
+    R: int  # tile rows per core of a half-chunk of 128 R tokens
+    NH: int = 1  # half-chunks in flight: the all-reduce of one runs under the matmuls of the other
     w_slots: int = 0
-    in_slots: int = 3
+    in_slots: int = int(os.environ.get("PF_IN", 3))
     kv_half: int = 2
     limit: int = 1_250_000  # CB bytes: leaves 200 KB at the top of L1 to decode and the sampler
     regions: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        R = self.R
-        sizes = [("X", 8 * R * T32), ("P", 12 * R * T32), ("ARO", 8 * R * T16), ("AGR", 8 * R * T16), ("RSI", 8 * R * T16),
-                 ("XN", 8 * R * T16), ("CST", 12 * T16), ("NW", 8 * T32), ("SQ", R * T32), ("BC", R * T32), ("CS", 4 * R * T16),
-                 ("U", T32), ("WT", T32), ("RED", max(26, 5 * R) * T32), ("CTRL", self.ctrl_bytes)]  # fmt: skip
+        R, N = self.R, self.NH
+        sizes = [("X", N * 8 * R * T32), ("P", 12 * R * T32), ("ARO", N * 8 * R * T16), ("AGR", N * 8 * R * T16), ("RSI", N * 8 * R * T16),
+                 ("XN", 8 * R * T16), ("CST", 12 * T16), ("NW", 8 * T32), ("SQ", R * T32), ("BC", R * T32), ("CS", N * 4 * R * T16),
+                 ("U", T32), ("WT", T32), ("RED", max(26, 5 * R) * T32), ("CTRL", N * self.ctrl_bytes)]  # fmt: skip
         o, off = 0, {}
         for n, b in sizes:
             off[n] = o
@@ -86,33 +126,29 @@ class Plan:
         off |= {"Q": off["ARO"], "G": off["AGR"], "MRG": off["P"], "NUM": off["RED"], "Q2": off["XN"],
                 "P4": off["XN"] + 4 * R * T16}  # fmt: skip
         self.regions, self.arena = off, o
-        if o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096 + 5 * 24 * 1088 > self.limit:
-            self.in_slots = 2
-        fixed = o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096
-        if not self.w_slots:
-            self.w_slots = min(40, (self.limit - fixed) // (24 * 1088))
-        assert self.w_slots >= 4, (R, fixed)
-
-    @property
-    def tokens(self):
-        return 128 * self.R
+        rest = lambda: self.limit - (o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096)  # noqa: E731
+        self.w_slots = self.w_slots or min(40, rest() // (24 * 1088))
+        assert self.w_slots >= 4, (R, N, rest())
 
     @property
     def ctrl_bytes(self):
         return (512 + 128 * self.R) * 4
 
+    @property
+    def tokens(self):
+        return 128 * self.R * self.NH
+
 
 CB = {n: i for i, n in enumerate(["W", "IN", "KV", "TD", "TC", "TP", "A32", "D32", "A16", "KO"])}
-SEM = {n: i for i, n in enumerate(["WARR", "WCRD", "IACK", "IFLAG0", "IFLAG1", "IFLAG2", "PULL", "WORD", "RED", "NF", "Q", "MRDY",
-                                   "MRG", "KVN"])}  # fmt: skip
+SEM = {n: i for i, n in enumerate(["WARR", "WCRD", "RARR", "RCRD", "RED", "NF", "Q", "MRDY", "MRG", "KVN"])}
 SEM |= {"KACK0": 0, "KACK1": 1, "KVW": 2}  # on the broadcaster core only
-N_SEM = 14
+N_SEM = 10
 
 
 class Prefill:
     """Weights and KV are DESIGN.md's tensors; this class owns the small ones (constants, norm weights, rope, embedding)."""
 
-    BUCKETS = (1, 2, 4)  # tile rows per core: 128, 256, 512 tokens
+    BUCKETS = ((1, 1), (2, 1), (2, 2))  # (tile rows per core, half-chunks): 128, 256, 512 tokens
 
     def __init__(self, mesh, ck: L.Checkpoint, weights, kv, *, embed=None, last=None, max_pos=8192, layers=None, dtypes=None, fid=None):
         """weights: list or dict by layer of {"A": tensor, "M": tensor}; kv: list or dict by layer; embed: the raw bf16
@@ -125,7 +161,8 @@ class Prefill:
         self.max_pos, self.last = max_pos, last
         self.layers = sorted(weights) if layers is None else layers
         self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
-        self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": "false"} | (fid or {})
+        self.fid = {"QKVG": "HIFI3", "O": "HIFI3", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI3", "EXP": int(os.environ.get("PF_EXP_FAST", 0)), "DBG": int(os.environ.get("PF_DBG", 0))}
+        self.fid |= dict(p.split("=") for p in os.environ.get("PF_FID", "").split(",") if p) | (fid or {})  # PF_FID: ATT=HIFI4,O=HIFI4
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.rep = rep
         ones = torch.ones(32, 32)
@@ -151,10 +188,10 @@ class Prefill:
                                     device=mesh, mesh_mapper=rep,
                                     memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec))  # fmt: skip
         self.xy = {c: self._v(c) for c in ALL}
-        self.buckets = [128 * r for r in self.BUCKETS]
+        self.buckets = [128 * r * n for r, n in self.BUCKETS]
         self.max_tokens = self.buckets[-1]
         self.traces, self.compiled = {}, set()
-        self.progs = {r: self.build(Plan(r)) for r in self.BUCKETS} if last is not None else {}
+        self.progs = {b: self.build(Plan(*b)) for b in self.BUCKETS} if last is not None else {}
 
     def rm(self, x, dt):
         return ttnn.from_torch(x, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -168,38 +205,46 @@ class Prefill:
     def control(self, plan: Plan, rows, last_row=None):
         """rows: [(tokens of [start, end), start, page_table_row)], start a multiple of 128; last_row: the row whose last
         hidden state goes to `last` -> (control page, block list, token index of every row's last token in the chunk)"""
-        none = 0xFFFFFFFF
-        ctrl = np.zeros(plan.ctrl_bytes // 4, np.uint32)
-        blk = ctrl[64:128].reshape(16, 4)
-        blk[:, 1:3] = none
-        b, old, new, last = 0, ([], []), [], []
+        none, R, N = 0xFFFFFFFF, plan.R, plan.NH
+        ctrl = np.zeros((N, plan.ctrl_bytes // 4), np.uint32)
+        ctrl[:, 64:128].reshape(N, 16, 4)[..., 1:3] = none
+        old, new, last, b = [([], []) for _ in range(N)], [[] for _ in range(N)], [], 0
         for g, (toks, start, table) in enumerate(rows):
-            toks, table = np.asarray(toks), np.asarray(table)
-            p0, n = int(start) // 128, -(-len(toks) // 128)
-            assert start % 128 == 0 and n and start + len(toks) <= self.max_pos, (start, len(toks), self.max_pos)
-            assert b + n <= plan.R, "rows do not fit the bucket"
-            blk[b : b + n, 0], blk[b : b + n, 1], blk[b : b + n, 2] = np.arange(p0, p0 + n), table[p0 : p0 + n], g
-            ctrl[512 + b * 128 : 512 + b * 128 + len(toks)] = toks
-            last.append(b * 128 + len(toks) - 1)
-            ctrl[16 + 4 * g : 20 + 4 * g] = p0, p0 + n, last[-1] if g == last_row else none, 0
-            old[0].append(table[max(0, p0 - 16) : p0])
-            old[1].append(table[:p0])
-            new.append(table[p0 : p0 + n])
-            b += n
-        parts = [*old[0], *new, *old[1], *new]
-        n_new = b
-        n_s, n_g = (sum(map(len, o)) + n_new for o in old)
-        ctrl[0], ctrl[2], ctrl[3] = len(rows), n_s, n_g
-        lst = np.zeros(self.list_words(plan), np.uint32)
-        lst[2:7] = n_s, n_g, n_new, 0, n_s
-        if parts:
-            ids = np.concatenate(parts)
-            lst[16 : 16 + len(ids)] = ids
-        page = lambda x: torch.from_numpy(x.view(np.int32))[None, None, None]  # noqa: E731
-        return page(ctrl), page(lst), last
+            toks, table, start = np.asarray(toks), np.asarray(table), int(start)
+            assert start % 128 == 0 and len(toks) and start + len(toks) <= self.max_pos, (start, len(toks), self.max_pos)
+            assert b + -(-len(toks) // 128) <= R * N, "rows do not fit the bucket"
+            for h in range(b // R, N):  # the row's part in each half-chunk
+                n = min((h + 1) * R - b, -(-len(toks) // 128))
+                part, toks, c, p0, o = toks[: n * 128], toks[n * 128 :], ctrl[h], start // 128, b - h * R
+                k = int(c[0])  # segment of the half
+                c[64 + 4 * o : 64 + 4 * (o + n)] = np.stack([np.arange(p0, p0 + n), table[p0 : p0 + n], [k] * n, [0] * n], 1).reshape(-1)
+                c[512 + o * 128 : 512 + o * 128 + len(part)] = part
+                end = o * 128 + len(part) - 1
+                c[16 + 4 * k : 20 + 4 * k] = p0, p0 + n, end if g == last_row and not len(toks) else none, 0
+                c[0] += 1
+                old[h][0].append(table[max(0, p0 - 16) : p0])
+                old[h][1].append(table[:p0])
+                new[h].append(table[p0 : p0 + n])
+                b, start = b + n, start + n * 128
+                if not len(toks):
+                    break
+            last.append(h * R * 128 + end)
+        # block lists: [0..4] of a half: blocks (sliding, global), new ones among them, first entries; [15] words used
+        lst, at = np.zeros(self.list_words(plan), np.uint32), 16
+        for h in range(N):
+            for kind in range(2):
+                ids = np.concatenate([*old[h][kind], *new[h], np.zeros(0, np.int64)])
+                ctrl[h, 2 + kind] = lst[5 * h + kind] = len(ids)
+                lst[5 * h + 3 + kind] = at
+                lst[at : at + len(ids)] = ids
+                at += len(ids)
+            lst[5 * h + 2] = sum(map(len, new[h]))
+        lst[15] = at
+        page = lambda x: torch.from_numpy(x.view(np.int32))[None, None]  # noqa: E731
+        return page(ctrl), page(lst[None]), last
 
     def list_words(self, plan):  # every row of a bucket can start near max_pos
-        return -(-(16 + plan.R * (-(-self.max_pos // 128) + 18)) // 16) * 16
+        return -(-(16 + plan.R * plan.NH * (-(-self.max_pos // 128) + 18)) // 16) * 16
 
     # ---- the program
     def build(self, plan: Plan, *, x_in=None, x_out=None, prof=False, opt="O2"):
@@ -207,14 +252,15 @@ class Prefill:
         R, mesh = plan.R, self.mesh
         nl, l0 = len(self.layers), self.layers[0]
         assert self.layers == list(range(l0, l0 + nl))
-        ctrl = self.rm(torch.zeros(1, 1, 1, plan.ctrl_bytes // 4, dtype=torch.int32), ttnn.uint32)
+        ctrl = self.rm(torch.zeros(1, 1, plan.NH, plan.ctrl_bytes // 4, dtype=torch.int32), ttnn.uint32)
         lst = self.rm(torch.zeros(1, 1, 1, self.list_words(plan), dtype=torch.int32), ttnn.uint32)
-        d = {"PF_R": R, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
+        d = {"PF_R": R, "NH": plan.NH, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
              "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words(plan) * 4, "PROF": int(prof),
              "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
-        d |= {"EXP_APPROX": self.fid["EXP"]} | {f"{k}_FID": v for k, v in self.fid.items() if k != "EXP"}
+        d |= {"EXP_FAST": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
+              "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
         fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731
@@ -244,12 +290,15 @@ class Prefill:
             for (s, t), c in CORES.items():
                 ch = chain(GROUP_OF_STREAM[s])
                 i = ch.index(c)
-                rw[c[0]][c[1]] = [s, int(i == 0), int(i < 3), self.xy[ch[i - 1]] if i else 0, self.xy[ch[i + 1]] if i < 3 else 0]
+                rw[c[0]][c[1]] = [s, int(i == 0), int(i < 3), self.xy[ch[i - 1]] if i else 0, self.xy[ch[i + 1]] if i < 3 else 0,
+                                  first_head(s), *seen(s)]  # fmt: skip
+                up, dn = RING[RPOS[s] - 1], RING[(RPOS[s] + 1) % 26]
                 h = (t * 26 + s) % 2
                 r = [w for q in rects[t] for w in (*q[0], q[1] | (0x100 if c in q[2] else 0))]
                 rd[c[0]][c[1]] = [s, t, self.sync.buffer_address(), self.xy[FABRIC[2 * h]], self.xy[FABRIC[2 * h + 1]], self.xy[KVCAST], *r,
-                                  *[self.xy[CORES[q, t]] for q in range(26)]]  # fmt: skip
-                rc[c[0]][c[1]] = [s, t, chip]
+                                  *[self.xy[CORES[q, t]] for q in range(26)], ROLE[s], self.xy[CORES[up, t]], self.xy[CORES[dn, t]],
+                                  int(ROLE[dn] < 24 and ROLE[dn] % 3 == 0), *[STREAM_OF_ROLE[r] for r in range(24)]]  # fmt: skip
+                rc[c[0]][c[1]] = [s, t, chip, ROLE[s], first_head(s)]
             for f, c in enumerate(FABRIC):
                 h, dr = divmod(f, 2)
                 clients = [self.xy[CORES[i % 26, i // 26]] for i in range(104) if i % 2 == h]
@@ -277,11 +326,11 @@ class Prefill:
         return {"mpd": mpd, "io": io, "ctrl": ctrl, "lst": lst, "plan": plan}
 
     def rects(self):
-        """per team: two multicast rectangles ((x1, y1, x0, y0) in NoC1 order, cores, the logical cores)"""
+        """per team: three multicast rectangles ((x1, y1, x0, y0) in NoC1 order, cores, the logical cores)"""
         out = []
         for t in range(4):
             r = []
-            for x0, x1, y0, y1 in ((PAIR[t], PAIR[t] + 1, 0, 9), (4, 6, 2 * t, 2 * t + 1)):
+            for x0, x1, y0, y1 in ((t, t, 0, 9), (7 + t, 7 + t, 0, 9), (4, 6, 2 * t, 2 * t + 1)):
                 a, b = self.xy[(x0, y0)], self.xy[(x1, y1)]
                 cs = {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)}
                 r.append(((b & 0xFF, b >> 8, a & 0xFF, a >> 8), len(cs), cs))
@@ -326,7 +375,7 @@ class Prefill:
         start a multiple of 128, together at most max_tokens after rounding every row up to 128. The last token's hidden
         state (fp32, before the final norm) of rows[last_row] goes to `last`."""
         need = sum(-(-len(t) // 128) for t, _, _ in rows)
-        r = next((r for r in self.BUCKETS if r >= need), None)
+        r = next((b for b in self.BUCKETS if b[0] * b[1] >= need), None)
         assert rows and r is not None, f"{need * 128} tokens after rounding, the largest bucket has {self.max_tokens}"
         if r in self.traces:
             self.write(self.progs[r], rows, last_row)
@@ -344,6 +393,8 @@ def print_profile(pf, chips=(0,)):
         assert len(d) == 104 and (d[:, 16] == n).all(), (len(d), n)
         t = d[:, 256 : 256 + 2 * n].reshape(104, n, 2)
         t0 = t[:, 0, 1].min()
+        if os.environ.get("PF_HOPS"):  # with PF_DBG=16: every hop of the first ring
+            torch.save(t, os.environ["PF_HOPS"])
         prev = 0.0
         for i in range(n):
             u = (t[:, i, 1] - t0).float() / 1350

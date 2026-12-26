@@ -1,9 +1,26 @@
 # Prefill
 
-Status: the served version is tt/prefill.py (multicast), with traces, buckets of 128, 256 and 512 tokens and the last hidden
-row for decode's head. A faster version, tt/prefill_ring.py (section "Ring version"), has the same interface but is NOT in
-use: its acceptance runs are not complete. Not measured: prompts above 32768 tokens. Tables below are for the multicast
-version unless they say ring. Times in "us" from kernel stamps are cycles / 1350 MHz.
+Status: the served version is tt/prefill.py, the ring version (section "Ring version"): traces, buckets of 128, 256 and 512
+tokens, the last hidden row for decode's head; attention at HiFi3, feed-forward at HiFi2. It replaced the multicast version,
+which the sections "Full model", "Design", "Serving interface" and the stage tables still describe (last commit with it:
+f883f2d7c6f). Goals still missed: 128 tokens below 20 ms, 32768 below 2.5 s. Not measured: prompts above 32768 tokens. Times
+in "us" from kernel stamps are cycles / 1350 MHz.
+
+## Before and after the change (measured, snapshot f883f2d7c6f, `tests/test_prefill_serve.py`)
+
+Traced wall time from tokens to the hidden row on the device, no head, ms; median of 5 up to 512 tokens, one run above. Clock:
+mean AICLK of the four chips (range over the chips) while 32768-token prompts run back to back (tools/clocks.py).
+
+| tokens | multicast (before) | ring, attention HiFi3 (now) | ring, HiFi2 (not used) |
+|---|---|---|---|
+| 128 | 35.6 | 23.0 | 22.8 |
+| 512 | 92.1 | 58.9 | 58.0 |
+| 4096 | 758 | 505 | 487 |
+| 32768 | 6690 | 4577 | 4376 |
+| clock, MHz | 1280 (1251-1298) | 1043 (1005-1063) | 1061 (1011-1083) |
+
+Through tt/generator.py, 128 tokens to the first token: 37.2-38.8 ms before, 24.6-24.8 now. The ring runs at a 19 % lower clock
+than multicast at the same mean board power (about 130 W), so the power limit probably holds it back (not proven).
 
 ## Full model (measured, `tests/test_prefill_model.py`, commit 0ae70cef2ca)
 
@@ -184,7 +201,7 @@ The rope table for 1M positions takes 268 MB of DRAM per chip.
 | trids 6, vc 1 | faster stream | 448-455 GB/s in all of them |
 | down in pairs of ring blocks per DEST section | fewer packs | down 95-100 -> 108-111 us: reverted |
 
-## Ring version (tt/prefill_ring.py, not in use)
+## Ring version (tt/prefill.py)
 
 Activations go round a ring of the 26 cores of a team by unicast instead of multicasts; gate and up share one pass; two half
 chunks are in flight, so one half's all-reduce runs under the other half's matmuls. Buckets (R, halves): 1x1, 2x1, 2x2 = 128,
@@ -218,7 +235,7 @@ Variant and rule since then (the lead's decision, made before the runs it applie
 fp32; the two golden texts are diagnostics. The ring replaces multicast if (a) on the 14 texts and (b) in
 test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicast's and top-1 at most 0.2 points below, and
 (c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
-layer. The ring at HiFi2 meets (a) with the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). (b) and (c): not run yet.
+layer. The ring at HiFi2 meets (a) with the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). 
 Candidate, fixed before the runs: attention (q, k, v, gate columns, scores and values, o) at HiFi3, feed-forward at HiFi2; the
 ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate misses the rule. Runs from snapshots of
 7276fcdc7cd or later (prefill sources as in d4d273ecfd2).
@@ -232,7 +249,21 @@ ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate 
 | 32768.. | 741 | 0.00249 | 0.01227 | 0.250 | 98.11 |
 | all | 2080 | 0.00149 | 0.00659 | 0.250 | 98.65 |
 
-So the ring passes (b) with KL mean <= 0.00164, p95 <= 0.00725 and top-1 >= 98.45 over all 2080 positions.
+Limits from it: KL mean <= 0.00164, p95 <= 0.00725, top-1 >= 98.45.
+
+Results (KL mean / p95 / top-1 %). The ring with HiFi3 attention meets every condition and replaced multicast:
+
+| condition | multicast | limit | ring, attention HiFi3 | ring, HiFi2 |
+|---|---|---|---|---|
+| (a) 14 short texts, 5477 positions | 0.00369 / 0.00813 / 98.83 | 0.00406 / 0.00894 / 98.63 | 0.00260 / 0.00629 / 98.65 | 0.00310 / 0.00786 / 98.79 |
+| (b) long32k, 2080 positions | 0.00149 / 0.00659 / 98.65 | 0.00164 / 0.00725 / 98.45 | 0.00135 / 0.00551 / 99.09 | 0.00161 / 0.00633 / 98.85 |
+| (c) test_generator.py | pass | pass | pass | not run |
+| (c) resumed = full, bit for bit | yes | yes | yes | yes |
+| (c) K, V after 32768 tokens, layers worse than multicast | - | 0 of 52 | 0 of 52 (error 11-12 % lower on average) | 19-22 of 52 |
+
+Close to a limit: top-1 in (a), 10 positions fewer than multicast where 10.95 are allowed. Diagnostics, not conditions, HiFi3
+attention: short golden 6.3e-4 / 1.9e-3 / 99.61 (multicast 5.5e-4 / 2.1e-3 / 99.61), long golden 0.164 / 0.939 / 89.26
+(multicast 0.183 / 1.02 / 89.5).
 
 ## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
 

@@ -3,7 +3,7 @@ import itertools, os, sys
 
 os.environ["PF_DBG"] = "8"
 import torch, ttnn
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L, prefill_ring as P
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L, prefill as P
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, kv_tensor
 
