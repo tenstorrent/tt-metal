@@ -1420,24 +1420,33 @@ class SfpuGolden(Golden):
         # The packer reads what the op leaves in Dest.
         pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
         chain = Chain()
-        for tile in range(cfg.output_tiles):
-            self._copy_to_dest(chain, cfg, In(0, tile), Dest(tile))
+        for group in self.tile_groups(cfg):
+            dests = [Dest(tile) for tile in group]
+            self._copy_to_dest(chain, cfg, [In(0, tile) for tile in group], dests)
             if self.op.runs_on_sfpu:
-                chain.then(self.sfpu_on_dest(cfg, Dest(tile)))
-            chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=Dest(tile)))
+                for dest in dests:
+                    chain.then(self.sfpu_on_dest(cfg, dest))
+            chain.then(
+                self.dest_to_l1(
+                    pack_cfg, into=[Out(tile) for tile in group], source=dests
+                )
+            )
         return chain
 
     def _copy_to_dest(
-        self, chain: Chain, cfg: OpConfig, source: In, into: Dest
+        self,
+        chain: Chain,
+        cfg: OpConfig,
+        source: Union[In, Sequence[In]],
+        into: Union[Dest, Sequence[Dest]],
     ) -> None:
-        """The tile `source` into Dest, unpacked straight to it, or through
-        SrcA and the A2D datacopy."""
+        """The tiles `source` into the Dest tiles `into`, unpacked straight
+        to them, or through SrcA and the A2D datacopy."""
+        operand = (source if isinstance(source, In) else source[0]).operand
         if self.unpack_to_dest:
-            chain.then(
-                self.l1_to_dest(cfg, source=source, into=into, index=source.operand)
-            )
+            chain.then(self.l1_to_dest(cfg, source=source, into=into, index=operand))
             return
-        chain.then(self.l1_to_srcA(cfg, source=source, index=source.operand))
+        chain.then(self.l1_to_srcA(cfg, source=source, index=operand))
         chain.then(
             self.src_to_dest(
                 cfg,
@@ -1486,11 +1495,17 @@ class SfpuGolden(Golden):
         for start in range(0, cfg.output_tiles, size):
             tiles = range(start, min(start + size, cfg.output_tiles))
             slots = tuple(Dest(k) for k in range(len(tiles)))
-            for tile, slot in zip(tiles, slots):
-                self._copy_to_dest(chain, cfg, In(0, tile), slot)
+            self._copy_to_dest(chain, cfg, [In(0, tile) for tile in tiles], slots)
             chain.then(self.sfpu_on_dest_block(cfg, slots))
-            for tile, slot in zip(tiles, slots):
-                chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=slot))
+            if self.packs_tiles_together(pack_cfg):
+                chain.then(
+                    self.dest_to_l1(
+                        pack_cfg, into=[Out(tile) for tile in tiles], source=slots
+                    )
+                )
+            else:
+                for tile, slot in zip(tiles, slots):
+                    chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=slot))
         return chain
 
     def sfpu_on_dest_block(self, cfg: OpConfig, slots: Tuple[Slot, ...]) -> Step:

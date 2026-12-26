@@ -161,14 +161,15 @@ class ReduceGolden(Golden):
                     index=self.DATA,
                 )
             )
-        for out in range(cfg.output_tiles):
+        for group in self.tile_groups(pack_cfg):
+            dests = [Dest(out) for out in group]
             for fold in range(depth):
-                tile = out * depth + fold
+                tiles = [out * depth + fold for out in group]
                 if not tilize:
                     chain.then(
                         unpack[data_reg](
                             cfg,
-                            source=In(self.DATA, tile),
+                            source=[In(self.DATA, tile) for tile in tiles],
                             into=data_reg,
                             index=self.DATA,
                         )
@@ -185,36 +186,41 @@ class ReduceGolden(Golden):
                 self._reduce_tile(
                     chain,
                     cfg,
-                    out,
+                    group,
                     first=fold == 0,
                     prefix=prefix,
-                    data_tile=tile if tilize else 0,
+                    data_tiles=tiles if tilize else list(range(len(group))),
                 )
-            chain.then(self.dest_to_l1(pack_cfg, into=Out(out), source=Dest(out)))
+            chain.then(
+                self.dest_to_l1(
+                    pack_cfg, into=[Out(out) for out in group], source=dests
+                )
+            )
         return chain
 
     def _reduce_tile(
         self,
         chain: Chain,
         cfg: OpConfig,
-        out: int,
+        outs: Sequence[int],
         *,
         first: bool,
         prefix: str,
-        data_tile: int,
+        data_tiles: Sequence[int],
     ) -> None:
-        """One data tile's pools into ``Dest(out)``. `first` means Dest is still clear.
+        """One data tile's pools into ``Dest(out)`` for each of `outs`. `first`
+        means Dest is still clear.
 
-        `data_tile` is the tile of the data register to pool, which is 0 unless
-        a tilize put every tile there at once.
+        `data_tiles` are the tiles of the data register to pool, one per out,
+        which are the register's own unless a tilize put every tile there.
         """
         geometry = cfg.geometry
         _, columns = geometry.face_grid
-        dest = Dest(out)
+        dest = [Dest(out) for out in outs]
         if self.reduce_dim == ReduceDimension.Scalar:
-            # Its own slot. The kernel clears the scratch row once it has moved
-            # it, so no output datum ever sees it.
-            scratch = Dest(cfg.output_tiles + out)
+            # Their own slots. The kernel clears the scratch row once it has
+            # moved it, so no output datum ever sees it.
+            scratch = [Dest(cfg.output_tiles + out) for out in outs]
             for face in range(geometry.num_faces):
                 self._pool(
                     chain,
@@ -225,7 +231,7 @@ class ReduceGolden(Golden):
                     clear_tile=face == 0,
                     clear_region=face == 0,
                     label=prefix,
-                    data_tile=data_tile,
+                    data_tiles=data_tiles,
                 )
             chain.then(self._move_partials(cfg, scratch))
             self._pool(
@@ -255,7 +261,7 @@ class ReduceGolden(Golden):
                 clear_tile=first and face == 0,
                 clear_region=first and first_here,
                 label=prefix,
-                data_tile=data_tile,
+                data_tiles=data_tiles,
             )
 
     def _pool(
@@ -264,13 +270,13 @@ class ReduceGolden(Golden):
         cfg: OpConfig,
         face: int,
         into_face: int,
-        dest: Dest,
+        dest: Sequence[Dest],
         *,
         clear_tile: bool,
         clear_region: bool,
         label: str,
         final: bool = False,
-        data_tile: int = 0,
+        data_tiles: Sequence[int] = (0,),
     ) -> None:
         """Pool data face `face` into Dest face `into_face`, one write per phase.
 
@@ -294,9 +300,9 @@ class ReduceGolden(Golden):
                         clear_tile=clear_tile,
                         clear_region=clear_region,
                         final=final,
-                        data_tile=data_tile,
+                        data_tiles=data_tiles,
                     ),
-                    reads=reads if clear_tile else reads + (dest,),
+                    reads=reads if clear_tile else reads + tuple(dest),
                     into=dest,
                     # A max selects a datum rather than computing one, so it
                     # writes Dest as a MOV does.
@@ -321,7 +327,7 @@ class ReduceGolden(Golden):
                         into_face=into_face,
                         phase=phase,
                         final=final,
-                        data_tile=data_tile,
+                        data_tiles=data_tiles,
                     ),
                     reads=reads,
                     into=dest,
@@ -358,14 +364,16 @@ class ReduceGolden(Golden):
         geometry: Geometry,
         face: int,
         final: bool,
-        data_tile: int,
+        data_tiles: Sequence[int],
     ) -> torch.Tensor:
-        """The face a pool reads. The moved partials always fill a whole 16-row face."""
+        """The face a pool reads, of each of `data_tiles`, as ``(tile, row,
+        column)``. The moved partials always fill a whole 16-row face."""
         if final:
-            return data.reshape(MAX_FACE_R_DIM, FACE_C_DIM)
+            return data.reshape(-1, MAX_FACE_R_DIM, FACE_C_DIM)
         per_tile = datums_per_tile(geometry.num_faces, geometry.face_r_dim)
-        tile = data.reshape(-1, per_tile)[data_tile]
-        return self._faces(tile, geometry)[face]
+        tiles = data.reshape(-1, per_tile)[list(data_tiles)]
+        faces = tiles.reshape(len(data_tiles), geometry.num_faces, -1, FACE_C_DIM)
+        return faces[:, face]
 
     def _sum_into(
         self,
@@ -376,15 +384,16 @@ class ReduceGolden(Golden):
         into_face: int,
         phase: Optional[int],
         final: bool,
-        data_tile: int,
+        data_tiles: Sequence[int],
     ) -> torch.Tensor:
-        """One GAPOOL or MVMUL, as a whole Dest tile that is zero elsewhere."""
+        """One GAPOOL or MVMUL on each tile, as whole Dest tiles that are zero
+        elsewhere."""
         geometry = cfg.geometry
         srcA, srcB = regs[Reg.SRC_A], regs[Reg.SRC_B]
         if phase is not None:
             srcA, srcB = self.blocks.fpu_operand_halves(srcA, srcB, phase)
         data, scaler = (srcB, srcA) if self._data_in_srcB else (srcA, srcB)
-        data_face = self._data_face(data, geometry, face, final, data_tile)
+        data_face = self._data_face(data, geometry, face, final, data_tiles)
         scaler_face = self._faces(scaler, geometry)[0]
         if self._data_in_srcB:
             # SrcA holds the scaler face transposed, so column c of it is row
@@ -393,25 +402,27 @@ class ReduceGolden(Golden):
             transposed[:, : scaler_face.shape[0]] = scaler_face.T
             pooled = self.blocks.fpu_sum_of_products(data_face, transposed)
         else:
-            rows = data_face.shape[0]
+            rows = data_face.shape[-2]
             pooled = self.blocks.fpu_sum_of_products(scaler_face[:1, :rows], data_face)
         if final:
             # Only column 0 of SrcA holds partials, so only it is a result.
-            pooled = pooled[:, :1]
+            pooled = pooled[..., :1]
         return self._placed(pooled, geometry, into_face)
 
     @staticmethod
     def _placed(
         pooled: torch.Tensor, geometry: Geometry, into_face: int
     ) -> torch.Tensor:
-        """`pooled` at the top left of Dest face `into_face`, zero everywhere else."""
-        tile = torch.zeros(
+        """Each tile of `pooled`, ``(tile, row, column)``, at the top left of
+        Dest face `into_face`, zero everywhere else."""
+        tiles = torch.zeros(
+            pooled.shape[0],
             datums_per_tile(geometry.num_faces, geometry.face_r_dim),
             dtype=pooled.dtype,
         )
-        faces = tile.reshape(geometry.num_faces, geometry.face_r_dim, FACE_C_DIM)
-        faces[into_face, : pooled.shape[0], : pooled.shape[1]] = pooled
-        return tile
+        faces = tiles.reshape(-1, geometry.num_faces, geometry.face_r_dim, FACE_C_DIM)
+        faces[:, into_face, : pooled.shape[1], : pooled.shape[2]] = pooled
+        return tiles.reshape(-1)
 
     def _max_into(
         self,
@@ -420,35 +431,39 @@ class ReduceGolden(Golden):
         cfg: OpConfig,
         face: int,
         into_face: int,
-        dest: Dest,
+        dest: Sequence[Dest],
         clear_tile: bool,
         clear_region: bool,
         final: bool,
-        data_tile: int,
+        data_tiles: Sequence[int],
     ) -> torch.Tensor:
-        """One GMPOOL into Dest, keeping the larger of it and what Dest holds."""
+        """One GMPOOL into each Dest tile, keeping the larger of it and what
+        Dest holds."""
         geometry = cfg.geometry
-        data_face = self._data_face(regs[Reg.SRC_A], geometry, face, final, data_tile)
+        data_face = self._data_face(regs[Reg.SRC_A], geometry, face, final, data_tiles)
         if self.reduce_dim == ReduceDimension.Row:
             # The unpacker transposed the data, so each column pooled is one
             # row of the face.
-            data_face = data_face.T
-        pooled = self.blocks.fpu_column_max(data_face)[0]
+            data_face = data_face.transpose(-1, -2)
+        pooled = self.blocks.fpu_column_max(data_face)[:, 0]
         if final:
-            pooled = pooled[:1]
+            pooled = pooled[:, :1]
         if clear_tile:
-            tile = self._placed(pooled[None], geometry, into_face)
+            tiles = self._placed(pooled[:, None], geometry, into_face)
         else:
-            tile = regs[dest].to(pooled.dtype).clone()
-            row = self._faces(tile, geometry)[into_face, 0, : pooled.shape[0]]
+            tiles = torch.cat([regs[slot].reshape(-1) for slot in dest])
+            tiles = tiles.to(pooled.dtype).clone()
+        faces = tiles.reshape(len(dest), geometry.num_faces, -1, FACE_C_DIM)
+        if not clear_tile:
+            row = faces[:, into_face, 0, : pooled.shape[1]]
             row.copy_(pooled if clear_region else torch.maximum(row, pooled))
         if self.reduce_dim == ReduceDimension.Row:
             # MOVD2B transposes the pooled row back down column 0. A second,
             # untransposed MOVD2B keeps row 0 as it was, for the next tile.
-            region = self._faces(tile, geometry)[into_face]
-            count = pooled.shape[0]
-            region[:count, 0] = region[0, :count].clone()
-        return tile
+            region = faces[:, into_face]
+            count = pooled.shape[1]
+            region[:, :count, 0] = region[:, 0, :count].clone()
+        return tiles
 
     # ------------------------------------------------------------------
     # The scalar's second pass
@@ -468,8 +483,8 @@ class ReduceGolden(Golden):
             return DataFormat.Tf32
         return data_format
 
-    def _move_partials(self, cfg: OpConfig, scratch: Dest) -> Step:
-        """MOVD2B the scratch row into SrcB transposed, then MOVB2A to SrcA.
+    def _move_partials(self, cfg: OpConfig, scratch: Sequence[Dest]) -> Step:
+        """MOVD2B each scratch row into SrcB transposed, then MOVB2A to SrcA.
 
         Row 0 of the scratch becomes column 0 of a 16-row SrcA face. The rest
         of SrcA only feeds result columns the pack discards, so it is zero.
@@ -478,14 +493,23 @@ class ReduceGolden(Golden):
         moved_format = self._moved_format(cfg)
 
         def run(regs: Registers) -> None:
-            row = self._faces(regs[scratch], geometry)[0, 0]
-            converted = self.blocks.dest_to_srcB(row, cfg.dest_format, moved_format)
-            face = torch.zeros(MAX_FACE_R_DIM, FACE_C_DIM, dtype=converted.dtype)
-            face[:, 0] = converted
-            regs[Reg.SRC_A] = face.reshape(-1)
+            tiles = torch.cat([regs[slot].reshape(-1) for slot in scratch])
+            rows = tiles.reshape(len(scratch), geometry.num_faces, -1, FACE_C_DIM)
+            converted = self.blocks.dest_to_srcB(
+                rows[:, 0, 0], cfg.dest_format, moved_format
+            )
+            faces = torch.zeros(
+                len(scratch), MAX_FACE_R_DIM, FACE_C_DIM, dtype=converted.dtype
+            )
+            faces[:, :, 0] = converted
+            regs[Reg.SRC_A] = faces.reshape(-1)
 
+        names = ",".join(str(slot) for slot in scratch)
         return Step(
-            f"movd2b.T({scratch})+movb2a", run, reads=(scratch,), writes=(Reg.SRC_A,)
+            f"movd2b.T({names})+movb2a",
+            run,
+            reads=tuple(scratch),
+            writes=(Reg.SRC_A,),
         )
 
     # ------------------------------------------------------------------
@@ -508,4 +532,5 @@ class ReduceGolden(Golden):
             for _ in range(geometry.num_faces)
             for row in range(geometry.face_r_dim)
         ]
-        return PackEdgeMask(masks=masks, select=select)
+        # The packer applies the same selectors to every tile.
+        return PackEdgeMask(masks=masks, select=select, select_period=len(select))
