@@ -46,6 +46,22 @@ inline void reduce_experts(uint32_t core) {
 #endif
 
 namespace prompt_moe {
+// The packed BF16 input and both FP32 accumulator moves use
+// identical tile offsets, differing only in the element size.
+inline uint32_t page_token(uint32_t t) {
+#if PAGE_PACK & 2
+    return offset(t);
+#else
+    return t;
+#endif
+}
+inline uint32_t page_offset(uint32_t t) {
+#if PAGE_PACK & 2
+    return t;
+#else
+    return offset(t);
+#endif
+}
 #ifdef WHOLE_EXPERTS
 // An expert is loaded once per complete 32 rows plus its final tail.
 // A token can revisit its current wave, but never an earlier one. Thus
@@ -97,7 +113,7 @@ inline uint32_t assign_whole(Words plan, Words counts, Words seen, Words entries
                 if ((mark >> 8) != g + 1) {
                     row = w[1];
                     w[1] = row + 1;
-                    w[8 + row] = token;
+                    w[8 + row] = page_token(token);
                     seen[token] = ((g + 1) << 8) | row;
                 }
                 weights[row] = static_cast<uint16_t>(pair);
@@ -176,7 +192,7 @@ inline void schedule(uint32_t addr, uint32_t index = 0) {
                             break;
                         }
                         row = n++;
-                        w[8 + row] = token;
+                        w[8 + row] = page_token(token);
                         seen[token] = ((group + 1) << 8) | row;
                     }
                     reinterpret_cast<Halves>(w + 40)[32 * used + row] = static_cast<uint16_t>(pair);
@@ -210,7 +226,7 @@ inline void schedule(uint32_t addr, uint32_t index = 0) {
         w[2] = 128;
         w[3] = 129;
         for (uint32_t t = 0; t < 32; ++t) {
-            w[8 + t] = b * 32 + t;
+            w[8 + t] = page_token(b * 32 + t);
             w[40 + t] = 0x3f803f80;
         }
         ++group;
@@ -623,7 +639,7 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
 #endif
 #if SHARED_TAIL & 2
     if (wave[2] == 128 && wave[1] == 32) {
-        const auto delta = offset(wave[8]) * bytes;
+        const auto delta = page_offset(wave[8]) * bytes;
         noc_async_read(get_noc_addr(from + (scatter ? 0 : delta)), to + (scatter ? delta : 0), 1024 * bytes);
         noc_async_read_barrier();
         return;
@@ -632,10 +648,13 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
 #if LOCAL_MOVES & 1
     noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
 #endif
+#if PAGE_PACK & 2
+#pragma GCC unroll 4
+#endif
     for (uint32_t r = 0; r < wave[1]; ++r) {
-        uint32_t t = wave[8 + r];
-        uint32_t src = from + offset(scatter ? r : t) * bytes;
-        uint32_t dst = to + offset(scatter ? t : r) * bytes;
+        uint32_t t = page_offset(wave[8 + r]);
+        uint32_t src = from + (scatter ? offset(r) : t) * bytes;
+        uint32_t dst = to + (scatter ? t : offset(r)) * bytes;
 #if LOCAL_MOVES & 1
         noc_async_read_one_packet_with_state(src, dst);
         noc_async_read_one_packet_with_state(src + 256 * bytes, dst + 256 * bytes);
@@ -646,10 +665,12 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
     }
     noc_async_read_barrier();
 }
-inline void distribute_input(uint32_t core, Words wave) {
+inline void distribute_input(uint32_t core, Words wave, bool prepared = false) {
     const uint32_t width = wave[0] * 15;
     if (core < 84) {
-        rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
+        if (!prepared) {
+            rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
+        }
 #if SPARSE_EXCHANGE & 1
         send_input(core, wave);
 #elif defined(PUSH_WAVE) && !defined(LINE_EXCHANGE)
@@ -820,7 +841,11 @@ inline void prompt_writer(uint32_t core) {
             stamp(6);
         }
 #ifndef LOOKAHEAD
+#if PAGE_PACK & 1
+        distribute_input(core, wave, g != 0);
+#else
         distribute_input(core, wave);
+#endif
 #else
         if (!g) {
             distribute_input(core, wave);
@@ -855,6 +880,13 @@ inline void prompt_writer(uint32_t core) {
             cb_reserve_back(19, 1);
             rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
             cb_push_back(19, 1);
+#if PAGE_PACK & 1
+            // The initial scatter is complete on all workers. The
+            // current up and down products use CB2 and CB5, never CB22.
+            if (g + 1 < plan[0]) {
+                rearrange(wave + stride, get_read_ptr(50), get_write_ptr(22), 2, false);
+            }
+#endif
         }
         if (column < width) {
             cb_wait_front(21, 1);

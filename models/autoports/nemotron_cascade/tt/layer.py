@@ -99,6 +99,7 @@ def run(
     early_scatter=0,
     peer_retire=False,
     launch_tiles=0,
+    page_pack=0,
     overlap_prefix=0,
     share_up=0,
     shared_tail=0,
@@ -584,6 +585,10 @@ def run(
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
         if grouped_shared:
             defines.append(("GROUPED_SHARED", str(grouped_shared)))
+        if page_pack:
+            assert not long_prompt and page_pack in (1, 2, 3) and shared_tail == 3 and batch_router
+            assert ring_finish == 3 and line_exchange == 8 and not grouped_shared and not lookahead
+            defines.append(("PAGE_PACK", str(page_pack)))
         if carry_expert:
             assert not long_prompt and shared_tail & 1 and carry_expert in (1, 2, 3)
             assert line_exchange == 8 and not lookahead and ablation is None
