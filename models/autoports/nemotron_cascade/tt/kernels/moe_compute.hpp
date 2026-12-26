@@ -6,9 +6,21 @@
 #include "api/compute/eltwise_unary/relu.h"
 
 template <uint32_t A, uint32_t B, uint32_t K, uint32_t block>
-inline void product() {
-    matmul_init(A, B);
+inline void product(bool continuing = false) {
     tile_regs_acquire();
+#ifdef ROUTE_UNION
+    // Restore the prefix sum before issuing more FMAs. Adding partial
+    // products afterwards would make the reduction depend on the batch.
+    if (continuing) {
+        cb_wait_front(19, 1);
+        reconfig_data_format_srca(19);
+        copy_init(19);
+        copy_tile(19, 0, 0);
+        cb_pop_front(19, 1);
+        reconfig_data_format<SrcOrder::Reverse>(A, B);
+    }
+#endif
+    matmul_init(A, B);
     for (uint32_t k = 0; k < K; k += block) {
 #ifdef EARLY_SHARED
         uint32_t weight = K == 120 && k >= 90 ? 51 : B;
@@ -83,18 +95,8 @@ inline void expert_math(uint32_t core) {
         }
         if (core < 84) {
             cb_wait_front(5, 120);
-            product<5, 15, 120, 5>();
+            product<5, 15, 120, 5>(row > 0);
 #ifdef ROUTE_UNION
-            if (row > 0) {
-                cb_wait_front(19, 1);
-                reconfig_data_format_srca(19);
-                copy_init(19);
-                copy_tile(19, 0, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
-                cb_pop_front(19, 1);
-                reconfig_data_format<SrcOrder::Reverse>(2, 3);
-            }
             if (row + 1 < groups) {
                 tile_regs_commit();
                 tile_regs_wait();

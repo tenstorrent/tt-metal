@@ -44,6 +44,22 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
         routes[i] = ids[i];
         routes[8 + i] = router_topk::q16_to_bf16(denominator ? (vals[i] * 160u + denominator / 2) / denominator : 0);
     }
+#ifndef ROUTE_UNION
+    // Match ascending expert order in the union schedule. Keep each gate
+    // paired with its original choice, including top-k score ties.
+    for (uint32_t i = 1; i < 6; i++) {
+        auto idx = routes[i];
+        auto value = routes[8 + i];
+        uint32_t j = i;
+        while (j && routes[j - 1] > idx) {
+            routes[j] = routes[j - 1];
+            routes[j + 8] = routes[j + 7];
+            j--;
+        }
+        routes[j] = idx;
+        routes[j + 8] = value;
+    }
+#endif
     routes[6] = 128;
     routes[7] = 129;
     routes[14] = routes[15] = 0x3f80;

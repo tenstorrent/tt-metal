@@ -28,6 +28,17 @@ def exercise(mesh, batch, index, pos, union):
     print(result[0, :8], (y - x)[0, :8])
     check(x + result, y)
     check(result, y - x)
+    if union:
+        multi = torch.stack([ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)])
+        solo = []
+        for row in x:
+            token = upload(mesh, torch.nn.functional.pad(row[None], (0, 0, 0, 31)))
+            run(mesh, 1, "MOE", 4, token, gamma, gate, None, out, aux=aux, extra_cbs=moe.cbs())
+            solo.append(torch.stack([ttnn.to_torch(t).view(32, -1)[0].clone() for t in ttnn.get_device_tensors(out)]))
+        solo = torch.stack(solo, dim=1)
+        diff = (multi.float() - solo.float()).abs()
+        print("different partials", int(diff.ne(0).sum()), "/", diff.numel(), "max", float(diff.max()), flush=True)
+        torch.testing.assert_close(multi, solo, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

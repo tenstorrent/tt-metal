@@ -1,4 +1,5 @@
-Current item — prefetch shared expert | 2026-12-26T02:29:32Z | Next — prompt grouping | B1 32768 DRAM 28.54% synthetic
+Current item — deterministic expert accumulation | 2026-12-26T02:31:00Z | Next — prompt grouping | B1 32768 DRAM 28.54% synthetic
+
 
 
 
@@ -76,3 +77,7 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 
 * a5f2b6bce90 server started with trace tracking, 39.62 s warmup. Correct 2+2 and native weather tool call with thinking on. First live 128/128 (5 measured trials) **84.81 tokens/s/user and total, 284.19 ms TTFT**, 0/635 decode steps sampled on host, no preemptions. Both speed thresholds missed. The 3.275 ms baseline DRAM floor limits arithmetic alone to ~305 steps/s. Need at least 6.04 ms off the served 11.79 ms step.
 * Shared expert overlap estimate 0.35 h. Schedule both 15-tile shared slices before routing on 30 workers and move the router to four other workers. Prefetch the shared down projection separately and consume it last, preserving the sum order. 10.32 MB or 20.16 µs per layer becomes independent of the routing decision. Potential 0.46 ms gain across 23 layers, plus eliminating the 20-worker second wave and B1 row repack. Test against the new norm baseline.
+
+* a5f2b6bce90 first API trial ended with 10/22 passes. The engine stopped on an invalid sampler parameter after receiving the plugin's top-p zero sentinel for greedy top-k=1. Identical seed zero under mixed requests also produced distinct outputs. Diagnose each test separately against the final build.
+* Deterministic MoE estimate 0.5 h. Existing B1 scores determined addition order, B16 union scheduling determined a different order and added FP32 partials in groups of eight. Sort expert IDs after selection and restore the accumulator before multiplying each new group. Compare every BF16 partial on every rank between an active batch and independent requests. Expect little time change, one copy into DST replaces copy plus add.
+* ffbc7c94080 with parallel normalization (and sparse Mamba pull, alternating attention state buffers) MoE 246.02 µs, Mamba 134.30 µs, GQA 138.17 µs and head 852.05 µs. Median MoE normalization cycles 25560 vs 46413 in 261d172ecd6. Await separate ablation of longer weight bursts.

@@ -49,7 +49,7 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
                 mask |= reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gates + 320 * row + 288)[word];
             }
             while (mask) {
-                uint32_t bit = 31 - __builtin_clz(mask);
+                uint32_t bit = __builtin_ctz(mask);
                 out[++count] = word * 32 + bit;
                 mask ^= 1u << bit;
             }
