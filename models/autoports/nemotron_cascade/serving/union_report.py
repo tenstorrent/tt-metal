@@ -8,16 +8,16 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from ..roofline import DRAM, MOE, TOP, decode
+from ..roofline import DRAM, MOE, TOP, decode, observed_storage
 from .step_timing import UNION, read
 from .summary import wave
 
-# The mixed head retains the first 2048 BF16 entries out of each rank's 32768.
-MIXED_TILE = (2048 + 15 * 1088) // 16
 KV_PER_SLOT_TOKEN = decode(1, 1, [TOP] * MOE)["KV"]
 
 
 def records(folder, storage=None):
+    if storage is None:
+        storage = observed_storage(folder)
     timings = read(folder / "step_timing.bin")
     seen = set()
     for step, context, *unions in UNION.iter_unpack((folder / "expert_unions.bin").read_bytes()):
@@ -28,7 +28,7 @@ def records(folder, storage=None):
         batch = sample["active"]
         assert 1 <= batch <= sample["batch"] and 0 <= context <= batch * 1048576 and not sample["host"]
         assert all(TOP <= n <= TOP * batch for n in unions)
-        parts = decode(batch, 0, unions, **(storage or {"head_tile": MIXED_TILE}))
+        parts = decode(batch, 0, unions, **storage)
         parts["KV"] = KV_PER_SLOT_TOKEN * context
         sample.update(bytes=sum(parts.values()), kv=context, experts=sum(unions))
     if seen != {i for i, s in timings.items() if not s["host"]}:

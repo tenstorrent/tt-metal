@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .evals.score import score
 from .results import table
-from .roofline import DRAM, SPEC, decode
+from .roofline import DRAM, SPEC, decode, observed_storage
 from .serving.settings import compare
 from .serving.summary import report
 from .stages import read
@@ -125,6 +125,9 @@ def main(args):
     count = api(args.api)
     gate("API parameter tests", "22/22", f"{count}/22", count == 22)
     util, storage, mhz = dram(args.physical)
+    for folder in [args.api, *jobs]:
+        if observed_storage(folder) != storage:
+            raise ValueError(f"Loaded weight formats disagree with the physical measurement in {folder}")
     target = SPEC["dram_util_target"]
     gate(
         f'DRAM B{target["batch"]} at {target["context"]}',

@@ -68,6 +68,23 @@ def load_layer(mesh, weights, index, kind, capacity):
     return args
 
 
+def weight_tiles(m):
+    pairs = [layer["aux"][:2] for layer in m.layers if layer["mode"] == "MOE"]
+
+    def size(t):
+        if t.dtype not in (ttnn.bfloat8_b, ttnn.bfloat16):
+            raise ValueError(f"Unknown projection tile format {t.dtype}")
+        return 1088 if t.dtype == ttnn.bfloat8_b else 2048
+
+    head_bytes = (15 * size(m.head[0]) + size(m.head[1])) // 16 if isinstance(m.head, tuple) else size(m.head)
+
+    def tile(index):
+        sizes = [size(pair[index]) for pair in pairs]
+        return sizes[0] if len(set(sizes)) == 1 else sizes
+
+    return dict(head_tile=head_bytes, up_tile=tile(0), down_tile=tile(1))
+
+
 class Model:
     def __init__(
         self, mesh_device, batch_size, context, *, prefix_slots=0, grouped=True, fp32_residual=None, bulk=None
@@ -117,6 +134,7 @@ class Model:
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
+        print("Cascade projection tiles", json.dumps(weight_tiles(self)), flush=True)
         self.buffers = [upload(self.mesh, torch.zeros(32, 2688), dtype=self.residual_dtype) for _ in range(2)]
         self.logits = upload(self.mesh, torch.zeros(4, 32, 32768), True)
         # The sampler and embedding read/write only page zero. In a

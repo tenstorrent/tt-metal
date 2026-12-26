@@ -8,7 +8,7 @@ import math
 import statistics
 from pathlib import Path
 
-from ..roofline import DRAM, MOE, TOP, decode, prefill
+from ..roofline import DRAM, MOE, TOP, decode, observed_storage, prefill
 from ..stages import prompt_bytes, read
 
 # The inference-server convention uses the original BF16-equivalent weights
@@ -217,6 +217,7 @@ def main():
     p.add_argument("--mhz", type=float, default=1350)
     p.add_argument("--point-log", type=Path, help="tt.context_sweep --point replay job.log for this measurement")
     p.add_argument("--bfp8", nargs="+", choices=("up", "down", "head"), default=[])
+    p.add_argument("--bf16-experts", action="store_true", help="Older controls without a projection tile record")
     head = p.add_mutually_exclusive_group()
     head.add_argument(
         "--mixed-head", action="store_true", help="64 BF16 and 960 BFP8_B tile columns per rank (default)"
@@ -225,9 +226,13 @@ def main():
     args = p.parse_args()
     if (args.mixed_head or args.bf16_head) and "head" in args.bfp8:
         p.error("--mixed-head, --bf16-head and --bfp8 head are mutually exclusive")
+    if args.bf16_experts and set(args.bfp8).intersection({"up", "down"}):
+        p.error("Conflicting expert formats")
     tiles = {name + "_tile": 1088 for name in args.bfp8}
     if not args.bf16_head and "head" not in args.bfp8:
         tiles["head_tile"] = (64 * 2048 + 960 * 1088) // 1024
+    if not (args.bf16_experts or args.bfp8 or args.bf16_head or args.mixed_head):
+        tiles = observed_storage(args.results.parent)
     for item in report(args.results, tiles, args.mhz, args.point_log):
         print(json.dumps(item))
 

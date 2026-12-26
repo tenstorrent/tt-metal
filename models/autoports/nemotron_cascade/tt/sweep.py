@@ -13,7 +13,7 @@ import ttnn
 
 from ..roofline import DRAM, SPEC, decode
 from .layer import KERNELS
-from .model import Model, host_tensor
+from .model import Model, host_tensor, weight_tiles
 
 
 def seed(m):
@@ -36,21 +36,6 @@ def seed(m):
     )
     ttnn.generic_op(cache, ttnn.ProgramDescriptor(cbs=[cb], kernels=[kernel]))
     ttnn.synchronize_device(m.mesh)
-
-
-def weight_tiles(m):
-    pairs = [layer["aux"][:2] for layer in m.layers if layer["mode"] == "MOE"]
-
-    def size(t):
-        return 1088 if t.dtype == ttnn.bfloat8_b else 2048
-
-    head_bytes = (15 * size(m.head[0]) + size(m.head[1])) // 16 if isinstance(m.head, tuple) else size(m.head)
-
-    def tile(index):
-        sizes = [size(pair[index]) for pair in pairs]
-        return sizes[0] if len(set(sizes)) == 1 else sizes
-
-    return dict(head_tile=head_bytes, up_tile=tile(0), down_tile=tile(1))
 
 
 def counts(log, batch):

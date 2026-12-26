@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..gates import phase, revision
 from ..results import table
-from ..roofline import SPEC
+from ..roofline import SPEC, observed_storage
 from ..stages import read
 from .measure import summarize
 from .summary import report, wave
@@ -310,7 +310,7 @@ if __name__ == "__main__":
         assert revision(args.physical.parent) == rev
         (cfg,) = [r for r in read(args.physical) if "storage" in r]
     else:
-        cfg = {"storage": {"head_tile": 1148}, "mhz": 1350}
+        cfg = {"storage": observed_storage(args.path.parent), "mhz": 1350}
     grid(args.path, cfg["storage"], cfg["mhz"], args.physical)
     if args.mixed:
         assert revision(args.mixed.parent) == rev

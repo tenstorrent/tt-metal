@@ -18,6 +18,25 @@ TOP = 6
 DRAM = 512e9
 
 
+def observed_storage(snapshot):
+    """Read the storage formats of the actual tensors loaded by the server."""
+    marker = b"Cascade projection tiles "
+    with (snapshot / "job.log").open("rb") as stream:
+        for line in stream:
+            if marker not in line:
+                continue
+            data, _ = json.JSONDecoder().raw_decode(line.split(marker, 1)[1].decode())
+            if set(data) != {"up_tile", "down_tile", "head_tile"} or data["head_tile"] not in (1088, 1148, 2048):
+                raise ValueError("Invalid projection storage record")
+            for key in ("up_tile", "down_tile"):
+                value = data[key]
+                sizes = [value] * MOE if isinstance(value, int) else value
+                if len(sizes) != MOE or any(size not in (1088, 2048) for size in sizes):
+                    raise ValueError(f"Invalid expert tile sizes in {key}")
+            return data
+    raise ValueError(f"Missing projection tile record in {snapshot}")
+
+
 def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
     """Compulsory or issued expert bytes on one rank, weighted by layer."""
 
@@ -71,13 +90,16 @@ def main():
     p.add_argument("--mhz", type=float, help="measured AICLK")
     p.add_argument("--cycles", type=int, default=64, choices=(16, 32, 48, 64))
     p.add_argument("--unions", type=Path, help="JSON map from batch/context to 23 active expert counts")
+    p.add_argument("--snapshot", type=Path, help="Use the actual loaded formats in a model job (baseline is BF16)")
     args = p.parse_args()
+    storage = observed_storage(args.snapshot) if args.snapshot else {}
+    print("Projection tiles", storage or "uniform BF16 reference")
     data = json.loads(args.unions.read_text()) if args.unions else {}
     for b in SPEC["batch_sizes"]:
         for c in [128, *SPEC["decode_contexts"]]:
             u = data.get(f"{b}/{c}", [TOP] * MOE if b == 1 else None)
             if u is not None:
-                parts = decode(b, c, u)
+                parts = decode(b, c, u, **storage)
                 print(
                     "B",
                     b,
