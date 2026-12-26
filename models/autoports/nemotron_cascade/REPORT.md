@@ -1,4 +1,4 @@
-Current item — recurrent placement and prompt transfer results | 2026-12-26T16:36:35Z | Next — verify physical floors on 65950df9335 | B1 32768 DRAM 61.34%
+Current item — overlap expert ring completion with local compute | 2026-12-26T16:38:22Z | Next — recurrent placement and prompt transfer results | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1310,3 +1310,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * Served evidence estimate .22 h. Combine the five warm point observations, the schedule for 1 and 16 clients and both mixed waves. At near-limit lengths input plus requested output exceeds the configured maximum. Record the rejection condition at the requested length, the legal 1048448+128 alternative and the single-user 1048575+1 endpoint. Validate both aggregate rates and live row counts from the actual logs. Use the per-layer tile sizes emitted with the physical sweep for both mixed precision choices.
 
 * serving.grid verified both past point and mixed runs. The same five-point aggregation reproduces 189.888 and 212.911 tokens/s with zero host steps among 635 each. On db4ecd5fea7 matching route replay, 90.4261 experts/layer, 22.674 ms weight floor plus 3.124 ms decode vs 54.401 ms observed. On 65950df9335, 43.776–45.121 ms individual TTFT. Synchronized and staggered arrivals respectively waited 19.119 and 9.281 s for a slot then 4.922 and 6.713 s. Minimum existing user rates from slot release to new first token were 15.090 and 14.002 tokens/s. No host samples in 1156 and 1029 steps.
+
+* Expert ring completion estimate .26 h. The 166391ec561 final sync segment for 43 dense waves cost 59940 cycles, ~1.033 µs/wave. Two more rendezvous per wave separate completed ring receives from the local up and down matmuls. At 54 waves × 23 layers the potential saving from these is ~2.56 ms per T1024 or .95 ms for 20 waves at T128. Expect half, allowing for inter-worker skew and DRAM overlap. Each hop is acknowledged before signaling. The last received count proves local completion. Keep the barriers between aliased up and down input lifetimes, between semaphore reuses and before reading newly scattered data. Check each direction separately and together, including short final waves, repeated tokens and both ends of the layer list.
