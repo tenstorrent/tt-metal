@@ -103,3 +103,32 @@ sampling are available.
   Reserve 128 such states (1.463 GiB/chip) in addition to the full KV pool.
   The scheduler clips attention hits to surviving snapshots matched by exact token
   bytes. Restore reads replace active state reads inside the existing SSD kernels.
+* 02:26:10–02:28:50, first real serving run, 0.157 h elapsed since the initial
+  launch at 02:19:28, including queue. Snapshot a5f2b6bce90 ran with the asynchronous
+  device sampler and prefix caching disabled. Default thinking returned 4 on 2+2 and
+  emitted get_weather(city=Paris) with a native tool_calls finish reason. Five warm
+  128/128 trials averaged 84.81 tokens/s and 284.19 ms TTFT with 0/635 host-sampled
+  decode steps and no preemptions. The B1 128 decode floor is 3.275 ms. Using 3.228B
+  active parameters and 31.578B total gives ceilings 346.99 tokens/s and 28.19 ms,
+  ratios 24.44% and 9.92%. This misses FUNCTIONAL on TTFT (281.95 ms).
+* API 10/22 on a5f2b6bce90. Non-uniform seed reproducibility failed (correctness,
+  four outputs for seed 0). Explicit top_k=1 failed (adapter defect, the TT plugin
+  internally maps p to 0 and our sampler rejected it). That stopped the engine.
+  The remaining top_p=.01 check and all nine penalties failed by unavailable
+  service. No score is inferred from those errors. Canonicalize the internal
+  top_k=1 pair to the actual greedy path in 36e17092431. All other requests retain
+  the previous sampling-parameter validation.
+* 02:29:24, batch-invariance diagnosis, estimate 0.25 h. Compare identical seed,
+  position and logit rows in the isolated sampler including sparsely populated
+  buckets. Repeat the API suite with only a B16 graph to distinguish batch-size
+  effects from differences among live rows in the same graph.
+* 02:31:44, dual data-movement cores, estimate 0.2 h. The nucleus path adds 567 µs
+  over B1 greedy. Splitting the 2,048 local scores between BRISC and NCRISC
+  could save about 284 µs in parallel scans. Combine the exponentiation and first
+  histogram, then scan just one 128-token group for the winning vocabulary ID.
+  The target is at most 405 µs B1, with no changes to masses or counter RNG.
+* 02:35:21, standalone probe at 36e17092431 passed with identical seed 0, logits and
+  positions across all rows and across B1 and B16 (16, 9, 2, 1, 0 active). Eager
+  and after 20 traced launches, every rank matched both the greedy and stochastic
+  reference at temperature 0.9. This narrows the seed failure to interactions with
+  model outputs or scheduling.
