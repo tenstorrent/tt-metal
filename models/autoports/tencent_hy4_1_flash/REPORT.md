@@ -1,4 +1,4 @@
-Status: current: checks of the prefill branch (bit equality, KL of bf8 outputs, times) | started at: 2026-12-26T21:33:00Z | next: soak with the fixed drafter, accuracy at 131072, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: which prefill goes into the first eval round's build (garbage-first test, time of bf8 outputs in the chain) | started at: 2026-12-26T22:26:00Z | next: accuracy at 131072, the drafter's remaining paths, soak of the build, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -238,6 +238,10 @@ code, 0.0031 to 0.0070 on own_swe32k), repeats bit for bit equal where a prompt 
 fp32), found no reference logits on disk, so that path is not judged yet; it is repeated when the reference is there. Paired over the 3,508 positions of the own_swe32k cases, prefilled minus forced decode is -0.00007 (95% -0.00040 to +0.00027). Also open until then: a chunk
 of 512 that needs a second portion of scores (from 39,936). One token repeated 120 and 2,100 times ran without a stop and with equal repeats, but its next token is certain whatever is attended to, so equal scores at the cut
 are not judged by it. No kernel counts its paths yet: that a case takes its path is concluded from its lengths. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
+
+Prefill branch pf-rel (empty lists skipped, change B, shuffled outputs in bf8), against today's build: without bf8 bit equal in all 19 prompts, 0.7 to 2.2 ms a 2048 chunk (3 asked for). With bf8: KL to fp32 paired over
+11,619 positions +0.00006 (95% -0.00019 to +0.00033; allowed +0.001), top-1 -0.06 points; the whole branch 6.9 ms a chunk faster at 32K, bf8 alone 4.7 to 6.1 ms by prompt, one run each, where 5 ms measured in the chain were
+asked for. That measurement (p_rel_ch16/ch8) and the garbage-first test decide whether it goes into the first round's build.
 
 ## Changes outside the model folder
 
