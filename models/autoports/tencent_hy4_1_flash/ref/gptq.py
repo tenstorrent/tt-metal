@@ -364,6 +364,8 @@ class Codes:
 
     def _map(self, l):
         if l not in self.m:
+            while not os.path.exists(codes_path(l, self.recipe)):  # `run` may still be on its way
+                time.sleep(10)
             m = np.memmap(codes_path(l, self.recipe), np.uint8, "r")
             n = int(np.prod(GU))
             self.m = {l: (m[:n].reshape(GU), m[n:].reshape(DN))}

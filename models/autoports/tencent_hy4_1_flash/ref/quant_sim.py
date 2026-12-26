@@ -152,6 +152,37 @@ def report(texts):
                                       **metrics.summary(kl[far], top1[far])}))  # fmt: skip
 
 
+def compare(a, b, texts, block=64, big=1.0):
+    """Saved results of two variants (a before, b after): KL and top-1 on the model's tokens and on all others per text, the gain with its
+    standard error over blocks of `block` tokens, and every token whose KL went from under `big` / 2 to over `big`."""
+    rng, sums = np.random.default_rng(0), {}
+    for t in texts:
+        g = Golden(t)
+        za, zb = (np.load(f"{ROOT}/{t}/quant_{v}.npz") for v in (a, b))
+        pos = g.logit_positions()
+        mine = metrics.target_mask(g.model_mask, pos)
+        for who, m in (("model", mine), ("other", ~mine)):
+            if m.any():
+                d = za["kl"][m] - zb["kl"][m]
+                parts = [x for x in np.array_split(d, max(1, len(d) // block))]
+                s, n = np.array([x.sum() for x in parts]), np.array([len(x) for x in parts])
+                sums.setdefault(who, []).append((s, n, za["kl"][m], zb["kl"][m], za["top1"][m], zb["top1"][m]))
+                line(t, who, *sums[who][-1], rng)
+        new = np.flatnonzero((za["kl"] < big / 2) & (zb["kl"] > big))
+        gone = int(((zb["kl"] < big / 2) & (za["kl"] > big)).sum())
+        print(f"    KL newly above {big}: {len(new)}, no longer: {gone}", *(f"[{pos[i]} {'model' if mine[i] else 'other'} {za['kl'][i]:.2f} -> {zb['kl'][i]:.2f}]" for i in new[:12]))  # fmt: skip
+    for who, rows in sums.items():
+        if len(rows) > 1:
+            line("ALL", who, *(np.concatenate(x) for x in zip(*rows)), rng)
+
+
+def line(t, who, s, n, ka, kb, ta, tb, rng):
+    i = rng.integers(0, len(s), (4000, len(s)))
+    se = (s[i].sum(1) / n[i].sum(1)).std() if len(s) > 1 else float("nan")
+    print(f"{t:16s} {who} tokens {len(ka):6d}  KL {ka.mean():.4f} -> {kb.mean():.4f}  gain {(ka - kb).mean():+.4f} +- {se:.4f}  p95 {np.quantile(ka, 0.95):.3f} -> "
+          f"{np.quantile(kb, 0.95):.3f}  largest {ka.max():.2f} -> {kb.max():.2f}  top-1 {100 * ta.mean():.2f} -> {100 * tb.mean():.2f}")  # fmt: skip
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--variants", default="A,B,C,D,nofp8")
@@ -160,7 +191,10 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--save", action="store_true", help="also the logits, <goldens>/<text>/quant_<variant>_logits.npy (483 KB per row)")
     ap.add_argument("--report", action="store_true", help="table from the saved results")
+    ap.add_argument("--compare", metavar="A,G", help="two variants' saved results against each other, per text")
     a = ap.parse_args()
+    if a.compare:
+        return compare(*a.compare.split(","), a.texts.split(","))
     torch.set_num_threads(a.threads)
     gptq.THREADS = a.threads
     if a.report:
