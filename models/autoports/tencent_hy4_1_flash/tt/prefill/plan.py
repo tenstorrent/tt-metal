@@ -16,18 +16,20 @@ COLS, ROWS = 11, 10
 class Chunk:
     seg: str
     fmt: str
-    ct: int
+    ct: int  # output tiles multiplied here
     kn: int
     kofs: int  # first input tile inside the step
     group: int  # output group of the grid row
     col: int  # first output column on the core
     ofs: int  # bytes into the step's weight buffer
     first: bool  # the first chunk of its group in a step
+    stride: int  # output tiles per input tile in the image; ct of them, from cofs on, are used
+    cofs: int
     addr: list = None  # per step (bank, byte offset in the bank)
 
     @property
     def bytes(self):
-        return self.ct * self.kn * L.TILE[self.fmt, 32]
+        return self.stride * self.kn * L.TILE[self.fmt, 32]
 
 
 def plan(layer, names, kb, offs, in_of=None):
@@ -54,14 +56,22 @@ def plan(layer, names, kb, offs, in_of=None):
     kin = kin.pop()
     steps = -(-kin // kb)
     assert kin % kb == 0
-    # widest groups first onto the emptiest grid row
+    # widest groups first, each onto the emptiest grid row; what does not fit under the even share is split (both rows then
+    # read the whole group)
+    share = -(-sum(len(k[1]) for k in groups) // ROWS)
     rows = [[] for _ in range(ROWS)]
+    width = lambda r: sum(n for _, _, n in r)
     for key in sorted(groups, key=lambda k: (-len(k[1]), names.index(k[0]), k[1])):
-        min(rows, key=lambda r: sum(len(k[1]) for k in r)).append(key)
+        c, left = 0, len(key[1])
+        while left:
+            r = min(rows, key=width)
+            n = min(left, max(1, share - width(r)))
+            r.append((key, c, n))
+            c, left = c + n, left - n
     out = []
     for row in rows:
         chunks, cols, col, ofs = [], [], 0, 0
-        for gi, key in enumerate(row):
+        for gi, (key, cofs, ct) in enumerate(row):
             g, shape = groups[key], None
             for s in range(steps):
                 runs = []
@@ -75,13 +85,13 @@ def plan(layer, names, kb, offs, in_of=None):
                     shape = [(k - s * kb, n) for k, _, _, n in runs]
                     mine = []
                     for i, (kofs, n) in enumerate(shape):
-                        mine.append(Chunk(key[0], fmt, cc, n, kofs, gi, col, ofs, i == 0, []))
+                        mine.append(Chunk(key[0], fmt, ct, n, kofs, gi, col, ofs, i == 0, cc, cofs, []))
                         ofs += mine[-1].bytes
                 assert shape == [(k - s * kb, n) for k, _, _, n in runs], (key, s)
                 for c, r in zip(mine, runs):
                     c.addr.append((r[1], r[2]))
             chunks += mine
-            cols += [(key[0], o) for o in key[1]]
-            col += cc
+            cols += [(key[0], o) for o in key[1][cofs : cofs + ct]]
+            col += ct
         out.append((chunks, cols, ofs))
     return out, steps

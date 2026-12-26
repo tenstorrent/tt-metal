@@ -14,7 +14,7 @@ TAB, LIST, XYS, HOME = 0x800, 0x200, 0x700, 0x4000
 KB = 6
 # set -> golden input, {segment: (golden output, HF outputs per chip, HF outputs)}
 SETS = {"attn": ("attn_in", {"gate": ("attn_gate", 4096, 16384), "q_a": ("q_a", None, 1024), "kv_a": (None, None, 576)}),
-        "mlp": ("moe_norm_in", {"router": ("router_logits", 128, 512), "pre": ("moe_in", 384, 1536)})}  # fmt: skip
+        "mlp": ("moe_norm_in", {"router": ("router_logits", 128, 512), "pre": ("moe_in", 384, 1536), "shared_gu": (None, 768, 3072)})}  # fmt: skip
 
 
 def tiles(x):
@@ -57,7 +57,7 @@ def main(layer, T, text, which, fid):
 
         for i, (x, y) in enumerate(home):
             ch = P[y][0]
-            put(i, LIST, np.array([[c.ofs, c.ct, c.kn, c.kofs, c.col, c.fmt == "bf16", c.first, 0] for c in ch], np.uint32))
+            put(i, LIST, np.array([[c.ofs, c.ct, c.kn, c.kofs, c.col, c.fmt == "bf16", c.first, c.cofs | c.stride << 8] for c in ch], np.uint32))
             reads = [(s, b | a // 64 << 3, c.bytes, c.ofs) for s in range(steps) for j, c in enumerate(ch) for b, a in [c.addr[s]] if (j + s * len(ch)) % COLS == x]
             put(i, TAB, np.array([(len(reads), 0, 0, 0)] + reads, np.uint32))
             put(i, XYS, np.array([xy[x, j][1] for j in range(ROWS)], np.uint32))
@@ -100,8 +100,14 @@ def main(layer, T, text, which, fid):
             for j, (s, hf) in enumerate(P[y][1]):
                 if s == seg:
                     for c in range(4):
-                        got[c, x * per * 32 : (x * per + rows[x]) * 32, hf : hf + 32] = untile(o[c, :, j : j + 1])
+                        u, tr = untile(o[c, :, j : j + 1]), slice(x * per * 32, (x * per + rows[x]) * 32)
+                        if seg == "shared_gu":  # 16 gate, 16 up columns; here [gate | up] of the chip's 384
+                            got[c, tr, hf : hf + 16], got[c, tr, 384 + hf : 384 + hf + 16] = u[:, :16], u[:, 16:]
+                        else:
+                            got[c, tr, hf : hf + 32] = u
         full_out = got[0] if pc is None else np.concatenate(list(got), 1)
+        if seg == "shared_gu":
+            full_out = np.concatenate([got[:, :, :384].transpose(1, 0, 2).reshape(T, -1), got[:, :, 384:].transpose(1, 0, 2).reshape(T, -1)], 1)
         same = pc is not None or (got == got[:1]).all()
         W = matrix(layer, seg, (n, 3072))
         want = h @ W.T
