@@ -52,10 +52,9 @@ PACK_UNTILIZE_WIDE_CT_DIMS = FAST_UNTILIZE_EXTENDED_CT_DIMS
 PACK_UNTILIZE_MAX_BLOCK_CT_DIM = 8
 PACK_UNTILIZE_FULL_TILE = [32, 32]
 # Pool (max_pool2d, avg_pool2d, grid_sample) untilizes 1-row-face tiles with two
-# faces (1x32). 16x16 covers the one-face, full-face-height path. Pool's one-face
-# 1x16 tile is not a harness tile size, so its 1-row one-face path stays uncovered.
+# faces (1x32) or one face (1x16). 16x16 covers the one-face, full-face-height path.
 # Shared with perf_pack_untilize.py.
-PACK_UNTILIZE_TINY_TILE_DIMENSIONS = [[1, 32], [16, 16]]
+PACK_UNTILIZE_TINY_TILE_DIMENSIONS = [[1, 32], [1, 16], [16, 16]]
 PACK_UNTILIZE_TINY_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
 # Tiny-tile rows x tiles per row: one tile, a few rows, and a full 8-tile block.
 PACK_UNTILIZE_TINY_RT_DIMS = [1, 4]
