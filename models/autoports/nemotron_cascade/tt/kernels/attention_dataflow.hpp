@@ -3,7 +3,28 @@
 #pragma once
 #include "attention_common.hpp"
 
+#ifndef GQA_BANK_ORDER
+#define GQA_BANK_ORDER 0
+#endif
+
 namespace cascade_attention {
+// Sixteen tiles per K or V block, two per DRAM bank. V runs on
+// the opposite NoC for long histories and starts four banks away.
+template <bool value>
+constexpr uint32_t tile_order(uint32_t j, uint32_t core, bool split) {
+    if (GQA_BANK_ORDER == 0 || !split) {
+        return j;
+    }
+    const uint32_t start = core + (value ? 4 : 0);
+    if (GQA_BANK_ORDER == 2 && value) {
+        return (start - j) & 15;
+    }
+    if (GQA_BANK_ORDER == 3) {
+        return ((start + j / 2) & 7) + (j & 1) * 8;
+    }
+    return (start + j) & 15;
+}
+
 // Only move the V stream to a second NoC if there is enough time to
 // recover the initial wait for the Q projection on the writer.
 constexpr bool split_kv(uint32_t pages) { return pages > group * 8; }

@@ -250,3 +250,19 @@ A second option targets the max-column broadcast and scaling in each QK pass. Fo
 ## First-page parallelism
 
 With one cold page T128 runs 32 heads of 32 queries each on only eight active workers. Each worker processes four heads serially. Sharing a KV traversal this way benefits longer contexts. For a single cold page, 32 workers increase the KV payload from 512 KiB to 2 MiB, adding just 3.07 µs of ideal DRAM time against potential savings of three quarters of the masked calculation. With 50–90 µs of masked math, expect 34–64 µs saved per layer, about 0.2–0.4 ms per initial prompt. Also test explicit unrolled stores for fully visible and fully masked halves of each row. This can remove at least 1,792 pairs of comparisons per terminal mask. Estimate 0.16 h. Design and implementation 04:45:48–04:47:42 (0.032 h, including 0.007 h of eval forecasting).
+
+## Final decode comparison
+
+On e6961297de4 against 40647b3448e, the six real layers and all eleven synthetic comparisons passed bitwise. Every B16 row matched the corresponding solo row at mixed positions up to 65,535. B4 and B8 also matched at 65,535. At 1,048,575 cached positions B1 had PCC 0.99999863, relative L2 0.0018042 and max absolute error 0.000016 against FP32. Estimate 0.08 h. Actual 04:51:02–04:53:53 (0.048 h), queued 04:38:55–04:51:02 (0.202 h).
+
+| Prior tokens | B1 before µs | B1 after µs | B16 before µs | B16 after µs |
+|---:|---:|---:|---:|---:|
+| 128 | 92.994 | 83.777 | 138.014 | 128.138 |
+| 4,096 | 118.648 | 109.537 | 260.984 | 245.136 |
+| 32,768 | 175.046 | 161.595 | 857.065 | 853.364 |
+| 131,072 | 311.493 | 290.349 | 2805.262 | 2808.004 |
+| 1,048,576 | 1380.562 | 1448.533 | 21125.736 | 21489.768 |
+
+These are per-layer medians including projections and TP. The final point uses 8,192 shared full pages and a private current page for each row, one page beyond the actual served limit. The one-million-token point regressed 4.92% and 1.72%. At B16 the median mixer cycles decreased from 28,019,154 to 27,183,924 but the maximum stayed above 28.8 million. At B1 the median K issue/read fell from 2,475 to 1,874 cycles, yet the maximum read was 21,885 cycles. KV-only floors are 1,049 and 16,777 µs.
+
+Test scheduling bank reads per worker. Each worker currently issues tiles 0..15 in identical order, often starting on the same bank as the concurrent workers across both networks. Rotate each worker's starting bank and offset the V stream by four banks, then test reversing V order or pairing both tiles from the same bank. Only the long dual-network path changes. Recovering the prior throughput saves 68 and 364 µs per million-token B1 and B16 layer. A further 3–4% is possible if all cores can match the prior median cycle count. Estimate 0.13 h.

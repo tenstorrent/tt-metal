@@ -125,7 +125,8 @@ inline void mixer(uint32_t core) {
             const auto issuing = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
 #endif
             const uint32_t base = map[page] * 16;
-            for (uint32_t i = 0; i < 16; ++i) {
+            for (uint32_t j = 0; j < 16; ++j) {
+                const uint32_t i = tile_order<false>(j, core, split);
                 const uint32_t tr = i / 4, tc = i % 4;
                 const auto k_dst = get_write_ptr(13) + (tc * 4 + tr) * 2048;
                 const auto v_dst = get_write_ptr(14) + i * 2048;
