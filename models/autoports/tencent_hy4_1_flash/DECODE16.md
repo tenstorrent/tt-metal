@@ -57,19 +57,13 @@ Floor per chip and layer, 16 users with more than 2048 tokens each:
 | keys, bfp8 | 1.1 / 8.7 / 35 at 4K / 32K / 128K tokens per user | 17/32 of roofline.py's figure, which counts bf16 |
 | sum | 58 / 66 / 92 | |
 
-**First version: users one after the other on the one-user kernels.** The 24 cores of the one-user program's two boxes run `d_*` as
-they are (included, not edited), one job per active user; the first 16 are also the window K cores. New are the edges:
-- in: every W core holds the 16 rows of its part of kv_a, index query and head queries, and sends a user's row to where the one-user
-  program's W cores put theirs (dec_w_io.cpp). The query's rms factor comes from the user cores through the hub, with the query;
-- order: the input areas of the 24 cores are single, so a job is sent when all of them have reported the one before (S_KJ on K core 0,
-  S_GO to the W and window cores) and its four partial sums have arrived (S_DO);
-- out: the four chips' sums of head h go to the W cores of the owner chip, one area per user (4352 B x 16 = 68 KB per W core), which
-  divide while the next job runs, and go on with gate and o_proj for all rows at once, as in a window layer.
-A user's arithmetic is that of a job alone, so rows and neighbours cannot matter.
-Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
-o to next input): **about 530 us per item**, 6.4 ms per step for 12.
+**First version, deleted** (`HY41_SPARSE=1`; last in 4d95dc01f84): users one after the other on the one-user kernels `d_*`, about 530 us per item, 6.4 ms per step. Deleted because
+- its flags had a hole (d_c.hpp:438: the tags of the tiles P lie where the window's data lies, so data could pass for a tag; found by reading, never seen to happen);
+- its kv_a check (rope part, limit 1e-2) failed with 3.9 to 9.9 when it was dropped in 44f7ec7247d. The cause was never found. That check is not one the version below passes: it has none
+  of that name, but checks what comes of it, the token's latent and rotary part (limit 1e-2);
+- it was never served, and nothing needs it. Any value of `HY41_SPARSE` but 2 raises an error.
 
-**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; the default; the first version with `sparse=1` or `HY41_SPARSE=1`). Selection is the block
+**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; the only one now). Selection is the block
 `v_*` (below). Behind it user core u attends for user u: the list is made there, and in a sparse item the core has 900 KB of L1 to spare. What goes round
 between the chips, every packet with the item's number as its last word, so nobody counts and no lane RISC has to hand things out:
 
@@ -281,6 +275,7 @@ all from before the build now served; no item test has run since the limits are 
 | experts, latent (moe_in) | 5e-3 | 2e-2, taken over from test_dec.py (9b1ae11c845) | 9.5e-3 (1226_014753) | **fails** |
 | experts, shared expert | 1e-2 | 3e-2, taken over from test_dec.py (9b1ae11c845) | 9.0e-3 (1226_014753) | holds |
 | streams after an item that is not the experts' | 5e-3 | 1e-2, taken over from test_dec.py (0f1b31f0331) | 4.2e-3 (1226_033130) at most | holds |
+| sparse item alone: streams after it, next input, copies of it | 5e-3, 1e-2, equal bits | not run: `compare` returned before them for the second version, a086dfa15b8 | never measured | not known |
 | streams after chained layers | 0.1 (test_dec.py) | 0.15 when written, 8ffe5a7682d | 4.6e-2 (1226_023239) | holds |
 | first sparse version, kv_a, rope part | 1e-2 | dropped, 44f7ec7247d | 9.9 (1226_025335) | **failed** when it was dropped |
 | copies in other rows (test_step16) | equal bits | equal values, 87d05a3505c: +0 and -0 passed as equal | all rows equal at every run of `repeat`, which compares values too | not known for the sign of a zero |
@@ -290,7 +285,7 @@ Causes, as far as known:
   the divisors are off by 1.4e-3 and 2.2e-3, the sums by 2.7e-3 and 7.6e-3 (per user there, not per head: a milder measure). Rounding to bf16 alone
   was computed as up to 1.1e-2 for the divisors, so it does not explain 1.9e-2 by itself. Their quotient, o, is within its limit (5.9e-3, 7.6e-3 of 1e-2).
 - moe_in: the bfp8 weights, by the one-user test's check on the same weights (2.3e-3 and 1.8e-3 of 4e-3, 1226_012858_dsadec); this test has no such check of its own.
-- kv_a: not established. Nothing was written down when the check went. Only the first version is concerned, which is to be deleted; the second one checks the token's rotary part.
+- kv_a: not established. Nothing was written down when the check went. Only the first version was concerned, which is deleted; the one left checks the token's rotary part.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous

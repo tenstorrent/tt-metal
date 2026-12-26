@@ -19,14 +19,13 @@ therefore come round at every load; large ones (2^26 and more per step counter) 
 | Where | Flag | What else is in the word | Equal from | Effect | State |
 |---|---|---|---|---|---|
 | verify pass, s_d_c.hpp, tiles P and latents (`pin`, `lin`), written in s_d_dm.h `Units::run` | seq * 4 + part, exact | 90 of 144 words lie under window data: 77 in the units at KL2, 13 in KO and KTOKS. bf16 pair (v, +0) is 128 to 65535 | seq 32 to 16383 | wrong text, no stop. Estimate 0.005 per image that lives through these numbers (31 of 655,360 low halves of k_rot have this form; mixed4k, five layers) | fixed: `sign_tile`, `wait_tile`; test_flags |
-| 16 users, `HY41_SPARSE=1` (not the default), d_c.hpp:438, the same tiles P | seq, exact | 62 of 65 P words in window units, 8 of them on low halves of k_rot; latents: none | seq 128 to 65535 | as above, not estimated | open; do not serve this mode. Both who looked at it agree: its counters are words of their own, these tags are not. Nothing needs the mode but the choice offered by test_dec16.py and stack_build.py |
 | 16 users, default, v_map.h `SEL`: the header of a user core's list r lies in the histogram (HIN) of the row's K core 3 (r + 1) | seq << 6 \| r, exact | counts of the same item: r in bucket 8 r + 6, one in bucket 8 r + 7. In general counts (k, 64 s + r) at seq 1024 k + s | seq 1024 | wrong groups, or 65,536 and more words copied over the core's L1: the server's stop. Needs a row on four K cores: few, long rows | fixed in ae79d5b618d: bit 31 in the list's tag, which no count has. Tests: test_v_sel.py `miss`, `copy` |
 | the same place the other way round, `HIN` | seq << 6 \| round, exact | words of the lists of the item before, any value | - | wrong cut | fixed in ae79d5b618d: cleared before the query goes out. Reading only: `list` has not failed on the old kernels yet |
 | 16 users, default, `SEGH` + 12 on a K core without batches | seq << 6 \| pass, exact | nothing, but the next item's number can replace it before a compute thread has seen it | any | a stop | fixed in 4db09578d22. Test: `slow` |
 
 ## 16 users, default mode: no further hole
 
-Every wait of the program, listed from its sources and compared with a table (`tests/test_flags16.py`): 169 looks at L1 and loops in 44
+Every wait of the program, listed from its sources and compared with a table (`tests/test_flags16.py`): 168 looks at L1 and loops in 44
 files, 79 flags. A wait without an entry fails the test. Places are computed from the headers for each kind of core; the orders below are
 read. A flag that has a place of its own is safe from data; what is left is whether the next number, or another sender's count, can come first.
 Parts that lie over each other hold no flags, but for HIN and SEL (above). Not covered: `HY41_GUESS`, `HY41_SUM`, `HY41_KWHEN` (all off).

@@ -322,8 +322,7 @@ void kernel_main() {
     const uint32_t item0 = state[7], items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
     const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1, chip = get_common_arg_val<uint32_t>(A_CHIP);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CIN, W8, OUT);
-    uint32_t moe = state[0], att = state[1], swa = state[2], pairs = state[3], jobs = state[4];
-    (void)jobs;
+    uint32_t moe = state[0], att = state[1], swa = state[2], pairs = state[3], spare = state[4];  // spare: as u_k.hpp KLayer::jobs
     round_ = moe;
     auto to_pack = [] { tile_regs_commit(); tile_regs_wait(); };
     // n half tiles fp32 -> the same as bf16
@@ -444,35 +443,7 @@ void kernel_main() {
                 STAMP_P(1);
                 mm<96, 2, 2>(X, OG);  // while the K cores attend
                 STAMP_P(3);
-#if HAS_DSA == 2
                 wait_sem(S_OL, ++swa);  // from the user cores
-#else
-                pack_reconfig_data_format<true>(B32);
-                for (uint32_t u = 0; u < U; ++u) {
-                    invalidate_l1_cache();
-                    if ((int32_t)L(B + HDR)[H_POS + u] < 0) continue;
-                    wait_sem(S_DO, 4 * ++jobs);
-                    if (jobs == 1 || u == 0) STAMP_U(6);
-                    // the four chips' sums / (exp(sink) + the four divisors)
-                    const uint32_t a = B + OSUM + u * OSUM1;
-                    tile_regs_acquire();
-                    sfpu_begin(DH32);
-                    rd(DH32, a + 4096); copy_tile(DH32, 0, 2);
-                    sfpu_begin(B32);
-                    rd(B32, a);
-                    copy_tile(B32, 0, 0);
-                    copy_tile(B32, 1, 1);
-                    MATH(({ SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_dsa_out, 0, VectorMode::RC_custom, t[T_BIG]); }));
-                    to_pack();
-                    wr(B32, B + OLU + u * 1024);
-                    pack_tile<true>(0, B32, 0);
-                    tile_regs_release();
-                    PACK((ckernel::tensix_sync()));
-                    ready();
-                }
-                cb_wait_front(HE, 1);  // all of them are in place
-                cb_pop_front(HE, 1);
-#endif
                 STAMP_U(4);
                 mm<16, 2, 2>(OL, OV);
             } else
@@ -565,5 +536,5 @@ void kernel_main() {
         }
         if (t[T_FLAGS] & 1) S.align();
     }
-    PACK((state[0] = moe, state[1] = att, state[2] = swa, state[3] = pairs, state[4] = jobs, state[7] = item0 + items));
+    PACK((state[0] = moe, state[1] = att, state[2] = swa, state[3] = pairs, state[4] = spare, state[7] = item0 + items));
 }

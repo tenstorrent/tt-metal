@@ -87,7 +87,7 @@ int main() {
             p.push_back({"constants of keys", VKK, VKK + vs::KIN}), p.push_back({"KIN", VKK + vs::KIN, VKK + vs::KIN + 16 * vs::KINS}), p.push_back({"KW", VKK + vs::KW_OUT, VKK + vs::VK_SIZE});
             for (uint32_t u = 0; u < U; ++u) { const uint32_t s = VKK + vs::KIN + u * vs::KINS; f.push_back({"KIN", "KIN", s + 1024, s, s + 1024}); }
         } else {
-            for (Part q : std::vector<Part>{{"KTOK", KTOK, KQ}, {"KQ", KQ, KP}, {"KP..KT", KP, KT + T32}, {"KROPE", KROPE, KROPE + 512}, {"KO", KO, KEND}}) p.push_back(q);
+            for (Part q : std::vector<Part>{{"KTOK", KTOK, KQ}, {"KQ", KQ, KP}, {"KP..KT", KP, KT + T32}, {"KO", KO, KEND}}) p.push_back(q);
             for (uint32_t i = 0; i < 16; ++i) p.push_back({"window", kl(i), kl(i) + KUNIT});
             for (uint32_t t = 0; t < KNQ; ++t) f.push_back({"KQ", "KQ", KQ + t * KSLOT + 1024, KQ + t * KSLOT, KQ + t * KSLOT + 1024});
         }
@@ -182,7 +182,7 @@ WAITS = {
         "wait_for(B + S_IDS, U * moe)": "hub:S_IDS", "wait_for(B + S_WTS, U * moe)": "hub:S_WTS", "wait_for(B + S_MSG, 6 * moe)": "hub:S_MSG", "wait_for(B + S_QIN, WS * att)": "hub:S_QIN", "wait_for(B + S_QF, U)": "hub:S_QF",
         "wait_for(B + S_XG, xg += OWN)": "hub:S_XG"},
     "u_k.hpp": {"wait(B + d16::S_H, 2 * it + 1)": "K:S_H Kn:S_H"},
-    "u_k_a.cpp": {"wait_for(a, v)": "fn", "wait_for(B + S_GO, y.jobs)": "-", "wait_for(B + S_KTOK, y.seq)": "K:S_KTOK"},  # S_GO: behind HAS_DSA == 1, a constant
+    "u_k_a.cpp": {"wait_for(a, v)": "fn", "wait_for(B + S_KTOK, y.seq)": "K:S_KTOK"},
     "u_k_b.cpp": {"wait_for(a, v)": "fn", "wait_for(B + S_KROT, y.seq * K_HEADS)": "K:S_KROT", "wait_for(B + S_KQ, y.seq * WS)": "K:S_KQ"},
     "u_k_c.cpp": {
         "wait_until(uint32_t a, uint32_t v, C c)": "fn", "for (;;)": "fn", "wait_eq(uint32_t a, uint32_t v)": "fn", "wait_until(a, v, [&]": "fn", "wait_eq(B + d16::S_KWIN, seq)": "K:S_KWIN",
@@ -283,9 +283,8 @@ def looks(t):
 def waits(k, flags):
     """the kernels of k against WAITS and the flags whose places were checked -> what does not fit"""
     src = open(f"{k}/../decode16/program.py").read()
-    bad = [f"the default of {n} is not {v}" for n, v in (("HY41_SPARSE", "2"), ("HY41_GUESS", '"0"'), ("HY41_KWHEN", '"0"'), ("HY41_SUM", '"0"')) if f'os.environ.get("{n}", {v})' not in src]
-    todo, seen = re.findall(r'"(u_\w+\.cpp)"', src), {}
-    todo.remove("u_lane_take.cpp")  # HY41_SPARSE=1 only
+    bad = [f"the default of {n} is not {v}" for n, v in (("HY41_GUESS", '"0"'), ("HY41_KWHEN", '"0"'), ("HY41_SUM", '"0"')) if f'os.environ.get("{n}", {v})' not in src]
+    todo, seen = [f for f in re.findall(r'"(u_\w+\.cpp)"', src) if f != "u_lane_take.cpp"], {}  # that one: only of the deleted first sparse version, still in BEFORE
     while todo:
         f = todo.pop()
         if f not in seen:

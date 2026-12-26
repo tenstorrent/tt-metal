@@ -335,22 +335,6 @@ inline void u_rows3() {
         dst_reg += 2;
     }
 }
-// sparse layers (dsa_out in dec_w_c.cpp). tiles 0, 1 = a user's sums of the chips [4 x 512], tile 2 rows 0-3 = their divisors; -> [512] / (sum of divisors + sink)
-// (stored as vFloat: a vFloat16b is stored in the 16-bit layout of DEST, where row 16 is row 8 of the 32-bit one)
-template <int... p>
-sfpi_inline void u_dsa_out_(std::integer_sequence<int, p...>) {
-    ((dst_reg[p] = vFloat(sfpi::convert<sfpi::vFloat16b>((vFloat(dst_reg[p]) + dst_reg[16 + p] + dst_reg[32 + p] + dst_reg[48 + p]) * dst_reg[80], sfpi::RoundMode::Nearest))), ...);
-}
-inline void u_dsa_out(uint32_t sink) {
-    vFloat a = dst_reg[64], e = 0.0f;
-    rowsum2(a, e);
-    a = a + Converter::as_float(sink);
-    vFloat y = approx_recip(a);
-    y = y * (2.0f - a * y);
-    y = y * (2.0f - a * y);
-    dst_reg[80] = y;
-    u_dsa_out_(std::make_integer_sequence<int, 16>{});
-}
 // rotary query: tile 0 = 64 values per user, 1 cos, 2 sin; pairs are neighbours
 template <int p>
 sfpi_inline void u_rot_pair() {
@@ -366,7 +350,7 @@ inline void u_split() {
     for (int p = 0; p < 32; ++p) {
         vFloat v = dst_reg[0], h = sfpi::convert<sfpi::vFloat16b>(v, sfpi::RoundMode::Nearest);
         dst_reg[0] = h;
-        dst_reg[96] = vFloat(sfpi::convert<sfpi::vFloat16b>(v - h, sfpi::RoundMode::Nearest));  // vFloat: see u_dsa_out_
+        dst_reg[96] = vFloat(sfpi::convert<sfpi::vFloat16b>(v - h, sfpi::RoundMode::Nearest));  // vFloat: a vFloat16b is stored in the 16-bit layout of DEST, where row 16 is row 8 of the 32-bit one
         dst_reg++;
     }
 }

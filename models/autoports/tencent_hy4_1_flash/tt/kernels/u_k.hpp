@@ -6,8 +6,10 @@
 constexpr uint32_t K_HEADS = 16, K_UNITS = 16, K_CT = 4, K_LT = 2048;
 enum KArg : uint32_t { KA_RING = 11, KA_RINGS, KA_W };  // after the common arguments: ring buffer, slots per layer, the first W core of each head
 struct KLayer { uint32_t seq, item, first, sub; int32_t pos; uint32_t jobs; };  // seq: layers so far, from 1; first: first page of the user's ring
-struct KJob { uint32_t seq, item, user, slot, layer; int32_t pos; };  // a user of a sparse layer. seq: jobs so far, from 1; layer: number among the sparse ones
-// f(layer) for every sliding-window item, g(job) for every active user of every sparse one. State of the RISC `who`: word 0 layers, 1 jobs, 7 items
+struct KJob { uint32_t seq, item, user, slot, layer; int32_t pos; };  // a sparse layer, all users at once. seq: jobs so far, from 1; layer: number among the sparse ones
+// KLayer::jobs, KJob::user, slot, pos: of the deleted first sparse version, unused. Without them the compiler orders some code differently; they
+// stay so that the binaries are the qualified ones, and can go with the next real change of the K cores' kernels
+// f(layer) for every sliding-window item, g(job) for every sparse one. State of the RISC `who`: word 0 layers, 1 jobs, 7 items
 template <class Inv, class Wait, class F, class G>
 inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wait wait, F f, G g) {
     auto w = [](uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); };
@@ -26,12 +28,7 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
         }
         if (kind == d16::SWA) f(KLayer{++seq, it, (swa++ * rings + h[d16::H_SLOT + user]) * 32, tab(i)[d16::T_SUB], (int32_t)h[d16::H_POS + user], jobs});
         if (kind == d16::DSA) {
-#if HAS_DSA == 2
-            g(KJob{++jobs, it, 0, 0, dsa, 0});  // one for all users
-#else
-            for (uint32_t u = 0; u < d16::U; ++u)
-                if ((int32_t)h[d16::H_POS + u] >= 0) g(KJob{++jobs, it, u, h[d16::H_SLOT + u], dsa, (int32_t)h[d16::H_POS + u]});
-#endif
+            g(KJob{++jobs, it, 0, 0, dsa, 0});
             ++dsa;
         }
         if (++i == ntab) i = swa = dsa = 0;

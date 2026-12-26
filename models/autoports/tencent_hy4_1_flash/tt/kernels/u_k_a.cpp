@@ -4,8 +4,6 @@
 #if HAS_DSA == 2
 #include "u_give_up.hpp"
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_a.hpp"
-#elif HAS_DSA
-#include "d_a.hpp"
 #endif
 #ifndef K_SPARSE_ONLY
 #define K_SPARSE_ONLY 0
@@ -29,14 +27,11 @@ void kernel_main() {
     uint32_t wcore[K_HEADS];
 #if HAS_DSA == 2
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
-#elif HAS_DSA
-    dsa::start();
 #endif
     for (uint32_t h = 0; h < K_HEADS; ++h) wcore[h] = Tx::core(get_common_arg_val<uint32_t>(KA_W + h));
     k_layers(B, DM1, me, [] { invalidate_l1_cache(); }, [](uint32_t a, uint32_t v) { wait_for(a, v); }, [&](const KLayer& y) {
         if (K_SPARSE_ONLY) return;
         if (y.pos < 0) return skip_out(B, 0, y.seq);
-        if (HAS_DSA == 1) wait_for(B + S_GO, y.jobs);  // the sparse layers' kernels share the space, also with what other cores send
 #if HAS_DSA == 2 && K_WHEN
         // Not right behind the window layer before: its output projection still comes from the same banks (20-32 us per item), and then the
         // next layer's weights and the experts. The banks are free behind the last expert: the hub sends the experts' sum, 65 us before this
@@ -94,14 +89,7 @@ void kernel_main() {
 #if HAS_DSA == 2
         vs::item(U_SEL_JOB(j.seq, j.layer));
         noc_async_write_barrier();
-#elif HAS_DSA
-        dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, 0});
-        noc_async_write_barrier();
-        noc_semaphore_inc(dsa::kat(0, B + S_KJ), 1);
 #endif
     });
-#if HAS_DSA == 1
-    dsa::finish();
-#endif
     noc_async_full_barrier();
 }

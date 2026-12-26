@@ -281,10 +281,6 @@ def rings_after(d, r, t, act):
     check("rings in DRAM: the new rows and nothing else", not any(bad), f"{bad} words differ")
 
 
-def rel_worst(a, b):
-    return (np.linalg.norm(a - b, axis=1) / np.linalg.norm(b, axis=1)).max()
-
-
 def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
     W = d.r.W
     if kind == D.DSA:
@@ -294,84 +290,39 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         rep("q (normed)", r.b16(W[0], M.Q, 1024), st("q_a_norm", t), 1e-2)
         rep("q plain", flat(h(M.QP, 192)[:, ::4]), q[:, :, :192].reshape(16, -1), 1e-2)
         rep("q rope", flat(h(M.OQR, 64)[:, 3::4]), q[:, :, 192:].reshape(16, -1), 1e-2)
-        if d.sparse == 2:
-            users, S = d.r.user, D.S
-            row = lambda off, n, u, ty=np.uint16: r.raw(users[u], off, n, ty)[0]
-            f16 = lambda a: (a.astype(np.uint32) << 16).view(np.float32)
-            lat = np.stack([f16(row(M.UTOK, 576, u)) for u in range(16)])
-            rep("token's latent", lat[:, :512], sp.lat[t], 1e-2)
-            rep("token's rotary part", lat[:, 512:], sp.kr[t], 1e-2)
-            ref = [sp.o(d, t[u : u + 1], parts=True) for u in range(16)]
-            tile = lambda a: a.reshape(-1, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(-1, 32, 32)
-            q18 = np.stack([np.concatenate(list(tile(f16(row(M.UQT, 18 * 1024, u)))), 1) for u in range(16)])
-            rep("query on the latents, all chips", q18[:, :, :512].reshape(16, -1), np.stack([x[0] for x in ref]).reshape(16, -1), 1e-2)
-            rep("rotary query, all chips", q18[:, :, 512:].reshape(16, -1), np.stack([x[1] for x in ref]).reshape(16, -1), 1e-2)
-            own = t // 4
-            for u in range(16):
-                got = [r.raw(users[u], M.VUK + D.V.HDR2, 2)[c].tolist() for c in range(4)]
-                if u in (0, 7):
-                    print(f"RES   user {u} at {t[u]}: groups, tokens by chip", got)
-                check(f"user {u}: number of tokens", sum(x[1] for x in got) == (min(own[u], 511) * 4 + t[u] % 4 + 1), str(got)) if sum(x[1] for x in got) != min(own[u], 511) * 4 + t[u] % 4 + 1 else None
-            num, den = np.zeros((16, 32, 512)), np.zeros((16, 32))
-            for u in range(16):
-                for c in range(4):
-                    num[u] += np.concatenate(list(tile(r.raw(users[u], M.UOS, 16 * 1024, np.float32)[c])), 1)
-                    den[u] += tile(r.raw(users[u], M.UOS + 16 * 4096, 1024, np.float32)[c])[0][:, 0]
-            rep("sums over all chips, per head", num.reshape(-1, 512), np.stack([x[2] for x in ref]).reshape(-1, 512), 1e-2)
-            # score / 16 is 6 on average and up to 19: rounding the inputs to bf16 alone moves the divisors by up to 1.1e-2 (o, their quotient, by
-            # 3e-3), so the first check can fail by the formats alone. The kernel's own error is the second: against fp64 on the inputs it had
-            e = np.linalg.norm(den - np.stack([x[3] for x in ref]), axis=1) / np.linalg.norm(np.stack([x[3] for x in ref]), axis=1)
-            print(f"RES   divisors against the reference (inputs' rounding included): worst {e.max():.1e}, median {np.median(e):.1e}")
-            rep("divisors", den, np.stack([x[3] for x in ref]), 1e-2)
-            mine = [sp.o(d, t[u : u + 1], own_q=q18[u]) for u in range(16)]
-            rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
-            rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
-            ol = h(M.OL, 512)
-            check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
-            rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
-            rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
-            rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
-            return
-        # the last job is still where the one-user kernels work: its query on a K core, its sums on the lanes
-        u = int(np.flatnonzero(t >= 0)[-1]) if (t >= 0).any() else 0
-        S, k0 = D.S, M.DBLK
-        qv, qr, num, den = sp.o(d, t[u : u + 1], parts=True)
-        qat = lambda k: k0 + S.QV + (k if k < 8 else 8 if k == 16 else k + 1 if k < 16 else 17) * 2048
-        tile = lambda a: a.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
-        raw16 = lambda core, a, n: (r.raw(core, a, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
-        q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
-        rep("last job: query on the latents", q18[:, :512], qv, 1e-2)
-        rep("last job: rotary query", q18[:, 512:], qr, 1e-2)
-        got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
-        for o in range(4):
+        users = d.r.user
+        row = lambda off, n, u, ty=np.uint16: r.raw(users[u], off, n, ty)[0]
+        f16 = lambda a: (a.astype(np.uint32) << 16).view(np.float32)
+        lat = np.stack([f16(row(M.UTOK, 576, u)) for u in range(16)])
+        rep("token's latent", lat[:, :512], sp.lat[t], 1e-2)
+        rep("token's rotary part", lat[:, 512:], sp.kr[t], 1e-2)
+        ref = [sp.o(d, t[u : u + 1], parts=True) for u in range(16)]
+        tile = lambda a: a.reshape(-1, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(-1, 32, 32)
+        q18 = np.stack([np.concatenate(list(tile(f16(row(M.UQT, 18 * 1024, u)))), 1) for u in range(16)])
+        rep("query on the latents, all chips", q18[:, :, :512].reshape(16, -1), np.stack([x[0] for x in ref]).reshape(16, -1), 1e-2)
+        rep("rotary query, all chips", q18[:, :, 512:].reshape(16, -1), np.stack([x[1] for x in ref]).reshape(16, -1), 1e-2)
+        own = t // 4
+        for u in range(16):
+            got = [r.raw(users[u], M.VUK + D.V.HDR2, 2)[c].tolist() for c in range(4)]
+            if u in (0, 7):
+                print(f"RES   user {u} at {t[u]}: groups, tokens by chip", got)
+            check(f"user {u}: number of tokens", sum(x[1] for x in got) == (min(own[u], 511) * 4 + t[u] % 4 + 1), str(got)) if sum(x[1] for x in got) != min(own[u], 511) * 4 + t[u] % 4 + 1 else None
+        num, den = np.zeros((16, 32, 512)), np.zeros((16, 32))
+        for u in range(16):
             for c in range(4):
-                for w, core in enumerate(d.r.lanes):
-                    a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
-                    got[0][o, c, w * 4 : w * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
-                    got[1][o, c, w * 4 : w * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
-        rep("last job: sums, per head", got[0].sum(1).reshape(32, 512), num, 1e-2)
-        rep("last job: divisors", got[1].sum(1).reshape(1, 32), den[None], 1e-2)
-        print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
+                num[u] += np.concatenate(list(tile(r.raw(users[u], M.UOS, 16 * 1024, np.float32)[c])), 1)
+                den[u] += tile(r.raw(users[u], M.UOS + 16 * 4096, 1024, np.float32)[c])[0][:, 0]
+        rep("sums over all chips, per head", num.reshape(-1, 512), np.stack([x[2] for x in ref]).reshape(-1, 512), 1e-2)
+        # score / 16 is 6 on average and up to 19: rounding the inputs to bf16 alone moves the divisors by up to 1.1e-2 (o, their quotient, by
+        # 3e-3), so the first check can fail by the formats alone. The kernel's own error is the second: against fp64 on the inputs it had
+        e = np.linalg.norm(den - np.stack([x[3] for x in ref]), axis=1) / np.linalg.norm(np.stack([x[3] for x in ref]), axis=1)
+        print(f"RES   divisors against the reference (inputs' rounding included): worst {e.max():.1e}, median {np.median(e):.1e}")
+        rep("divisors", den, np.stack([x[3] for x in ref]), 1e-2)
+        mine = [sp.o(d, t[u : u + 1], own_q=q18[u]) for u in range(16)]
+        rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
+        rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
         ol = h(M.OL, 512)
         check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
-        o1, oref = flat(ol[:, ::4]).reshape(16, 32, 512), sp.o(d, t)
-        if rel_worst(o1.reshape(16, -1), oref.reshape(16, -1)) > 1e-2:
-            sink = np.exp(d.hc.w(f"model.layers.{l}.self_attn.learnable_sink_param").reshape(-1))
-            fit = lambda a, b: round(float((a @ b) / (b @ b)), 2)
-            for i in (0, 1, 9):  # where does each piece of 16 values come from: the raw sums of (chip, piece), by correlation
-                raw = got[0][i // 8, :, i % 8].reshape(4, 32, 16)
-                raw5 = np.concatenate([raw, raw.sum(0)[None]])  # 4: all chips
-                out = []
-                for p in range(32):
-                    x = o1[u, i, 16 * p :][:16]
-                    c = (raw5 @ x) / (np.linalg.norm(raw5, axis=2) * np.linalg.norm(x) + 1e-30)
-                    b = np.unravel_index(np.abs(c).argmax(), c.shape)
-                    out.append((int(b[0]), int(b[1]), round(float(c[b]), 3), round(float((x @ raw5[b]) / (raw5[b] @ raw5[b])), 4)))
-                print(f"RES   head {i} (1 / divisor {1 / (den[i] + sink[i]):.4f}): piece <- chip, piece, correlation, factor", out)
-            for v in ():
-                for i in (0, 1, 4, 9, 31):
-                    print(f"RES   user {v} head {i}: device / reference by 16 values", [fit(o1[v, i, 16 * p :][:16], oref[v, i, 16 * p :][:16]) for p in range(32)])
-            print("RES   divisor", den[:8].round(2).tolist(), "sink", sink[:8].round(2).tolist())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
         rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
@@ -454,14 +405,13 @@ def times(d, r, chain, kind):
                 ("hub: set sent", [c.hub], 0, 1), ("user: weights sent", c.user, 0, 2), ("hub: weights sent", [c.hub], 0, 5), ("reader: set here", c.W, 0, 0), ("reader: list ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
                 ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
         D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("owner: kv_a summed, sent", c.own[:18], 0, 0), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k, 1, 0), ("K: token row here", c.k, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k, 0, 0), ("K: first o packed", c.k, 0, 2), ("K: o sent", c.k, 0, 3), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
-        D.DSA: [("hub: q sent", [c.hub], 0, 0), ("W: query on latents done", c.W, 2, 1), ("W io: ready for the first job", c.W, 1, 0), ("W: gate done", c.W, 2, 3), ("W: first user's sums here", c.W, 2, 6), ("W io: last job sent", c.W, 1, 1), ("W: all users' o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
     }.get(kind, [])
-    if kind == D.DSA and d.sparse == 2:
+    if kind == D.DSA:
         rows = [("hub: q sent", [c.hub], 0, 0), ("user: token's parts here", c.user, 0, 5), ("user: index query out", c.user, 0, 6), ("W: query on latents done", c.W, 2, 1), ("W io: query sent", c.W, 1, 1), ("user: own query here", c.user, 0, 7), ("user: all chips' query", c.user, 0, 8), ("W: gate done", c.W, 2, 3), ("user: list complete", c.user, 1, 0),
                 ("user: latents read, A", c.user, 0, 9), ("user: latents read, B", c.user, 1, 1), ("user: parts sent", c.user, 0, 10), ("lane: all packets out", c.lanes, 0, 0), ("user: chips' parts here", c.user, 0, 11), ("user: o sent, A", c.user, 0, 12), ("user: o sent, B", c.user, 1, 3), ("W: o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)]
     rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
              ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3), ("owner: scalars here", c.own, 0, 7), ("owner: input sent", c.own, 0, 8), ("hub: input here", [c.hub], 0, 4), ("hub: input sent", [c.hub], 0, 7)]
-    if kind == D.DSA and d.sparse == 2:
+    if kind == D.DSA:
         f = lambda cs, who, k: np.round((S(cs, who, it, k)[0] - z[0]) / 1350, 1)
         print("RES   chip 0, users: groups here", [int(r.raw(u, M.VUK + D.V.HDR2, 1)[0, 0]) for u in c.user])
         for n, who, k in (("query here (compute)", 2, 0), ("first batch read, A", 0, 13), ("first batch read, B", 1, 4), ("first batch starts", 2, 1), ("first batch done", 2, 2), ("last batch read, A", 0, 14), ("last batch read, B", 1, 5), ("last batch starts", 2, 3), ("last batch done", 2, 4), ("sums as bf16", 2, 5), ("division starts", 2, 6)):

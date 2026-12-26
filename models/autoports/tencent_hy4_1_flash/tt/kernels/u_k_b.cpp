@@ -4,8 +4,6 @@
 #include "u_give_up.hpp"
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_b.hpp"
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_kb.hpp"
-#elif HAS_DSA
-#include "d_b.hpp"
 #endif
 #ifndef K_SPARSE_ONLY
 #define K_SPARSE_ONLY 0
@@ -16,9 +14,6 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0);
     stuck_at = B + STUCK + 16 * DM0;
     uint32_t wcore[K_HEADS];
-#if HAS_DSA == 1
-    dsa::start();
-#endif
     for (uint32_t h = 0; h < K_HEADS; ++h) wcore[h] = Tx::core(get_common_arg_val<uint32_t>(KA_W + h));
     k_layers(B, DM0, me, [] { invalidate_l1_cache(); }, [](uint32_t a, uint32_t v) { wait_for(a, v); }, [&](const KLayer& y) {
         if (K_SPARSE_ONLY) return;
@@ -41,21 +36,7 @@ void kernel_main() {
         vs::item(U_SEL_JOB(j.seq, j.layer));
         vs::keys(U_SEL_JOB(j.seq, j.layer));
         noc_async_write_barrier();
-#elif HAS_DSA
-        dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, 0});
-        // Done means that nothing of this job can arrive any more: the window layers use the same space. A short text needs no selection, so
-        // nobody has waited for the index query and the head weights
-        for (uint32_t c : {dsa::C_W, dsa::C_ROW, dsa::C_QI, dsa::C_QI + 16, dsa::C_QV, dsa::C_QV + 16}) wait_for(B + DBLK + c, j.seq);
-        noc_semaphore_inc(dsa::kat(0, B + S_KJ), 1);
-        if (me == 0) {  // the next job's inputs may come when all cores are done: each has room for one
-            wait_for(B + S_KJ, 2 * dsa::K * j.seq);
-            for (uint32_t w = 0; w < WS; ++w) noc_semaphore_inc(at(dsa::arg(dsa::A_WXY + w), B + S_GO), 1);
-            for (uint32_t k = 0; k < U; ++k) noc_semaphore_inc(dsa::kat(k, B + S_GO), 1);
-        }
 #endif
     });
-#if HAS_DSA == 1
-    dsa::finish();
-#endif
     noc_async_full_barrier();
 }

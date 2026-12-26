@@ -2,7 +2,7 @@
 
   python tools/stack_build.py [-c COMMIT] [-o FOLDER] [-j JOBS] [-m MARGIN] [-b BAIL] [PROGRAM ...]
 
-PROGRAM: one (one user), sixteen (HY41_SPARSE=1), sixteen2 (the default), verify, drafter (the second program of the verify pass; not among the defaults), prefill, load (L1 image, ring copies); default all.
+PROGRAM: one (one user), sixteen, verify, drafter (the second program of the verify pass; not among the defaults), prefill, load (L1 image, ring copies); default all.
 -b: the decode programs and the verify pass as the tests build them, with waits that give up (e.g. 300000000); the server has none.
 The programs' own code hands out sources, defines, compile-time arguments, RISCs and NoCs, against a stand-in for ttnn (tests/p_l1.py's
 for prefill, 128, 512 and 2048 tokens, all layers). Compile and link options are those of tt-metal's build for this host, with LTO.
@@ -83,31 +83,31 @@ def variants(bail, names):
     import importlib, inspect
 
     want = lambda n: n in names
-    if want("one") or want("sixteen") or want("sixteen2") or want("verify") or want("drafter") or want("load"):
+    if want("one") or want("sixteen") or want("verify") or want("drafter") or want("load"):
         sys.modules["ttnn"] = fake("one")
         A = lambda: MagicMock(buffer_address=lambda: 0)
 
-        def make(cls, mod, two=0, draft=False):
+        def make(cls, mod, draft=False):
             sys.modules["ttnn"] = mod.ttnn
             d = object.__new__(cls)
             D = importlib.import_module("models.autoports.tencent_hy4_1_flash.tt.decode.program")
             items = D.half_layers(range(42), start=True, head=True)
-            d.__dict__.update(r=mod.Roles(), m=MagicMock(), items=items, slots=inspect.signature(cls.__init__).parameters["slots"].default, fly=3, rings=16, defs=[], host_page=0, l1=A(), mbox=A(), logits=A(), ropet=A(), consts=A(), ring=A(), lists=A(), pool=[A() for _ in range(4)], pool_stride=[0, 0], sparse=max(two, 1))
+            d.__dict__.update(r=mod.Roles(), m=MagicMock(), items=items, slots=inspect.signature(cls.__init__).parameters["slots"].default, fly=3, rings=16, defs=[], host_page=0, l1=A(), mbox=A(), logits=A(), ropet=A(), consts=A(), ring=A(), lists=A(), pool=[A() for _ in range(4)], pool_stride=[0, 0])
             d.dsa, d.swa = [l for k, l in items if k == D.DSA], [l for k, l in items if k == D.SWA]
             if hasattr(mod, "defines"):
-                d.defs = mod.defines(two, items)
+                d.defs = mod.defines(items)
             elif hasattr(mod, "V"):
-                d.defs = [("HAS_DSA", str(two or 1))]
+                d.defs = [("HAS_DSA", "1")]
             cls.xy = lambda self, c: 0
             cbs.clear()
             d.program(0, len(items), *([True] if draft else []))
 
-        for n, name, cls, two in (("one", "decode", "Decode", 0), ("sixteen", "decode16", "Decode16", 1), ("sixteen2", "decode16", "Decode16", 2), ("verify", "spec", "Program", 0), ("drafter", "spec", "Program", 0)):
+        for n, name, cls in (("one", "decode", "Decode"), ("sixteen", "decode16", "Decode16"), ("verify", "spec", "Program"), ("drafter", "spec", "Program")):
             if want(n):
                 mod = importlib.import_module(f"models.autoports.tencent_hy4_1_flash.tt.{name}.program")
                 mod.ttnn = fake(n)
                 before = len(got)
-                make(getattr(mod, cls), mod, two, n == "drafter")
+                make(getattr(mod, cls), mod, n == "drafter")
                 for g in got[before:]:
                     g["cbs"] = max(cbs) + 1
                 for g in got[before:]:  # as their __init__ does
@@ -192,7 +192,9 @@ def main():
             opt[x] = a.pop(0)
         else:
             names.append(x)
-    names = names or ["one", "sixteen", "sixteen2", "verify", "prefill", "load"]
+    names = names or ["one", "sixteen", "verify", "prefill", "load"]
+    if set(names) - {"one", "sixteen", "verify", "drafter", "prefill", "load"}:
+        sys.exit(f"no such program: {names}")
     com = subprocess.run(["git", "-C", CK, "rev-parse", "--short", opt["-c"]], capture_output=True, text=True, check=True).stdout.strip()
     out = os.path.abspath(opt["-o"] or f"{os.environ.get('TMPDIR', '/tmp')}/stacks_{com}")
     tree = out + "/tree"
