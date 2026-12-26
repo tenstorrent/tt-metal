@@ -1363,6 +1363,19 @@ class PagedApc:
         finally:
             idx.release(rid)
 
+    def _tick_profile(self):
+        """where a flush tick's ms go (cumulative ms): take (index lock + queue), prefetch (device batch reads), blocks (per-block demote: slot reserve + host copy + commit), halos (record reads), done; and the device IO's own timers"""
+        c = self.idx.counters
+        out = f"; tick ms take {c.get('tier_us_take', 0) / 1e3:.0f} prefetch {c.get('tier_us_prefetch', 0) / 1e3:.0f} blocks {c.get('tier_us_blocks', 0) / 1e3:.0f} halos {c.get('tier_us_halos', 0) / 1e3:.0f} done {c.get('tier_us_done', 0) / 1e3:.0f}"
+        io = self.tier_io
+        tm, st = getattr(io, "times", None), getattr(io, "stats", None)
+        if tm is not None and st is not None:
+            out += (
+                f"; io ms prefetch {1e3 * tm.get('prefetch', 0):.0f} ({st.get('prefetch_blocks', 0)} blocks) read_block {1e3 * tm.get('read_block', 0):.0f} ({st.get('read_block', 0)}, {st.get('read_block_prefetched', 0)} from the prefetch) "
+                f"read_halo {1e3 * tm.get('read_halo', 0):.0f} ({st.get('read_halo', 0)})"
+            )
+        return out
+
     def tier_line(self):
         """the stats-line part of the tier ('' when off, so the line of a run without it is unchanged)"""
         if self.tier is None:
@@ -1376,6 +1389,7 @@ class PagedApc:
             f"retention_shortfall {s.get('retention_shortfall', 0)}, host {s.get('arena_bytes', 0) / 2**30:.2f}/{s.get('arena_capacity', 0) / 2**30:.2f} GiB, ssd {s.get('ssd_bytes', 0) / 2**30:.2f} GiB, "
             f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks, "
             f"flush ticks {ts['ticks']} (idle {ts['tick_idle']}) {ts['tick_blocks']} blocks {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms err {ts['tick_errors']} queue {self.idx.tier_pending()}"
+            + self._tick_profile()
         )
 
     # ---- lifecycle ---------------------------------------------------------------------------------------------------------------------

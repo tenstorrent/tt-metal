@@ -1449,6 +1449,16 @@ def test_halo_first_reads_the_blocks_that_carry_a_missing_record_ahead_of_the_qu
     w.idx.check()
 
 
+def test_the_flush_profile_is_in_the_tier_line(mk):
+    w = mk()
+    w.prefill(0, "A", toks(74, 4200), flush=False)
+    assert w.pa.tier_flush() > 0
+    line = w.pa.tier_line()
+    assert "tick ms take" in line and "prefetch" in line and "halos" in line
+    c = w.idx.counters
+    assert c["tier_us_take"] >= 0 and c["tier_us_blocks"] > 0
+
+
 def test_halo_first_off_is_the_fifo_queue(mk, monkeypatch):
     monkeypatch.setenv("DSV41_TIER_HALO_FIRST", "0")
     w = mk()

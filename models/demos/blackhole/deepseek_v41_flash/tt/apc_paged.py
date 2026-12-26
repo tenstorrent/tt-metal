@@ -990,7 +990,10 @@ class BlockIndex:
         tier, io = self.tier, io or self.tier_io
         if tier is None or io is None or tier.disabled:
             return 0
+        tt0 = time.perf_counter()
         items = self.tier_take(max_blocks)
+        c_ = self.counters
+        c_["tier_us_take"] = c_.get("tier_us_take", 0) + int(1e6 * (time.perf_counter() - tt0))
         if not items:
             return 0
         t0 = time.perf_counter()
@@ -999,24 +1002,33 @@ class BlockIndex:
         if (
             pf is not None and len(items) > 1
         ):  # (the device IO reads the queued blocks ahead in batches; ``read_block`` below is then served from that copy)
+            tp0 = time.perf_counter()
             try:
                 pf({d.digest: d.loc for d in items})
             except Exception:  # noqa: BLE001 - the per-block reads below read them one by one
                 self.counters["tier_prefetch_fail"] += 1
+            c_["tier_us_prefetch"] = c_.get("tier_us_prefetch", 0) + int(1e6 * (time.perf_counter() - tp0))
         try:
             for d in items:
                 if budget_s is not None and done and time.perf_counter() - t0 > budget_s:
                     break
                 try:
                     io.set_locs({d.digest: d.loc})
+                    tb0 = time.perf_counter()
                     ok = tier.demote_block(io, d.digest, parent=d.parent, idx=d.idx, tip=d.tip, b_zone=d.b_zone)
+                    c_["tier_us_blocks"] = c_.get("tier_us_blocks", 0) + int(1e6 * (time.perf_counter() - tb0))
                     if not ok:
                         self.counters["tier_demote_fail"] += 1
                     else:
                         n += 1
                         for kind, slot in (("a", d.loc.halo_a), ("b", d.loc.halo_b)):
                             if slot >= 0 and not tier.has(kind, d.digest):
-                                if tier.demote_halo(io, kind, d.digest, b_zone=d.b_zone):
+                                th0 = time.perf_counter()
+                                ok_h = tier.demote_halo(io, kind, d.digest, b_zone=d.b_zone)
+                                c_["tier_us_halos"] = c_.get("tier_us_halos", 0) + int(
+                                    1e6 * (time.perf_counter() - th0)
+                                )
+                                if ok_h:
                                     self.counters["tier_demote_halos"] += 1
                                 else:
                                     self.counters["tier_demote_fail"] += 1
@@ -1028,7 +1040,9 @@ class BlockIndex:
                     self.counters["tier_demote_fail"] += 1
                 done.append(d)
         finally:
+            td0 = time.perf_counter()
             self.tier_done(done)
+            c_["tier_us_done"] = c_.get("tier_us_done", 0) + int(1e6 * (time.perf_counter() - td0))
             if len(done) < len(items):
                 self._tier_requeue(items[len(done) :])
         self.counters["tier_demoted"] += n
