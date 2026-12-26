@@ -90,6 +90,8 @@ void kernel_main() {
                 for (uint32_t c = 0; c < 16; ++c) parm[16 * u + c] = inv, parm[256 + 16 * u + c] = noise;
             }
             h[H_ACC] = acc;
+            h[H_PREV2] = acc ? h[H_TOKEN + acc - 1] : h[H_PREV];
+            h[H_PREV] = h[H_TOKEN + acc];
 #else
             noc_async_read(get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(A_MBOX)), B + MBL, 4 * MB_WORDS);
             noc_async_read_barrier();
@@ -98,6 +100,7 @@ void kernel_main() {
             if (mb[MB_RELOAD] != h[H_RELOAD]) {
                 h[H_RELOAD] = mb[MB_RELOAD];
                 h[H_FEED] = mb[MB_FEED];
+                h[H_PREV] = mb[MB_PREV];
                 uint32_t any = 0;
                 for (uint32_t u = 0; u < U; ++u) {
                     h[H_POS + u] = mb[MB_POS + u]; h[H_SLOT + u] = mb[MB_SLOT + u];
@@ -147,7 +150,7 @@ void kernel_main() {
             // unused rows go to the host as "none", and stay at a token that exists for the embedding
             for (uint32_t u = 0; u < U; ++u) L(B + TOK + 64)[u] = (int32_t)h[H_POS + u] >= 0 ? toks[u] : engram::NONE;
             const uint32_t plo = get_common_arg_val<uint32_t>(A_PLO), phi = get_common_arg_val<uint32_t>(A_PHI);
-            if (plo | phi) engram::publish(B + LINE, L(B + TOK + 64), U, h[H_FEED] + 1, plo, phi);
+            if ((plo | phi) && !h[H_DRAFTS]) engram::publish(B + LINE, L(B + TOK + 64), U, h[H_FEED] + 1, plo, phi);
             stamp(B, DM0, it, 0);
             continue;
 #ifdef DFLY
@@ -207,6 +210,13 @@ void kernel_main() {
                 h[H_TOKEN + u] = u <= drafts ? toks[u - 1] : 0;
             }
             h[H_NEXT] = 1;
+            volatile tt_l1_ptr uint32_t* t = L(B + TOK + 64);
+            for (uint32_t u = 0; u < 16; ++u) t[u] = engram::NONE;
+            t[0] = h[H_PREV2], t[1] = h[H_PREV], t[2] = h[H_TOKEN];
+            for (uint32_t u = 0; u < drafts; ++u) t[3 + u] = toks[u];
+            t[L_ACC] = h[H_ACC], t[L_POS] = p & 0xFFFF;
+            const uint32_t plo = get_common_arg_val<uint32_t>(A_PLO), phi = get_common_arg_val<uint32_t>(A_PHI);
+            if (plo | phi) engram::publish(B + LINE, t, 16, h[H_FEED] + 1, plo, phi);
             continue;
 #endif
         } else if (!IS_DFLY && kind == ENG) {

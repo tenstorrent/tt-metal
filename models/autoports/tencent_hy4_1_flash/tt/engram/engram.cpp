@@ -171,7 +171,7 @@ struct Chip {
 struct Cmd {
     uint64_t seq;
     int32_t bucket;
-    int32_t mode[MAXB];  // 0 inactive, 1 take last3, 2 keep the history the device published
+    int32_t mode[MAXB];  // 0 inactive, 1 take last3, 2 keep the history the device published, 3 take last3, later words b, b + 1, b + 2 of the line
     int32_t last3[MAXB][3];
 };
 struct Pub {
@@ -200,6 +200,7 @@ struct Loop {
     Pub pubs[NPUB];
     int bucket = 0;
     int32_t mode[MAXB] = {}, hist[MAXB][2] = {};
+    bool drafts[MAXB] = {};  // the caller's side: the row's last history came in mode 3, so it may hold tokens that were never accepted
     std::atomic<uint32_t> lat_first[NHIST], lat_all[NHIST];  // host service time, 50 ns bins
 
     void copy_wc(uint8_t* dst, const uint8_t* src, size_t n) {
@@ -278,7 +279,7 @@ struct Loop {
                 int32_t k[MAXB][3];
                 bucket = c.bucket;
                 for (int b = 0; b < bucket; b++) {
-                    if (c.mode[b] == 1) {
+                    if (c.mode[b] == 1 || c.mode[b] == 3) {
                         memcpy(k[b], c.last3[b], 12);
                     } else {  // keep: the pending token was consumed by feed(seq - 1), use the same three
                         k[b][0] = keep0[b], k[b][1] = hist[b][0], k[b][2] = hist[b][1];
@@ -297,7 +298,13 @@ struct Loop {
                 alignas(64) int32_t tok[MAXB];
                 _mm512_store_si512(tok, _mm512_and_si512(v, _mm512_set1_epi32(0x1ffff)));
                 int32_t k[MAXB][3];
-                for (int b = 0; b < bucket; b++) k[b][0] = hist[b][0], k[b][1] = hist[b][1], k[b][2] = tok[b];
+                for (int b = 0; b < bucket; b++) {
+                    if (mode[b] == 3 && b + 2 < MAXB) {  // the rows are one text and its drafts (tt/spec): the line holds it from two tokens before row 0 on
+                        memcpy(k[b], tok + b, 12);
+                    } else {
+                        k[b][0] = hist[b][0], k[b][1] = hist[b][1], k[b][2] = tok[b];
+                    }
+                }
                 Pub& p = pubs[next % NPUB];
                 p.seq.store(0, std::memory_order_release);
                 memcpy(p.tok, tok, sizeof(tok));
@@ -626,6 +633,17 @@ int eng_loop_reload(void* lp, uint64_t seq, int bucket, const int32_t* mode, con
         errno = p->error.load() ? EPIPE : EINVAL;
         return fail("reload");
     }
+    // mode 3 stands alone (beside rows not in use), and its history is not one that a row could go on from
+    bool line = false, own = false, bad = false;
+    for (int b = 0; b < bucket; b++) {
+        line |= mode[b] == 3, own |= mode[b] == 1 || mode[b] == 2;
+        bad |= mode[b] < 0 || mode[b] > 3 || (mode[b] == 3 && b + 2 >= MAXB) || (mode[b] == 2 && p->drafts[b]);
+    }
+    if (bad || (line && own)) {
+        errno = EINVAL;
+        return fail("reload: modes");
+    }
+    for (int b = 0; b < bucket; b++) p->drafts[b] = mode[b] == 3 || (mode[b] == 0 && p->drafts[b]);
     Cmd& c = p->cmds[w % NCMD];
     c.seq = seq, c.bucket = bucket;
     memcpy(c.mode, mode, 4 * bucket);
@@ -702,6 +720,24 @@ int64_t eng_loop_selftest(void* lp, int users, int64_t steps, double gap_us, int
     }
     std::sort(out, out + i);
     return i;
+}
+// Host-only, for a loop with nchips = 0: plays the device's line for feed `seq` (tok: 16 words; null: waits for a reload's feed), then copies
+// what would go to the chips, out[4][layer_bytes]. 0 ok, 1 not answered within 10 s
+int eng_loop_play(void* lp, uint64_t seq, const int32_t* tok, uint8_t* out) {
+    auto* p = (Loop*)lp;
+    if (tok) {
+        alignas(64) uint32_t w[MAXB];
+        for (int b = 0; b < MAXB; b++) w[b] = (uint32_t)seq << 17 | ((uint32_t)tok[b] & 0x1ffff);
+        _mm512_stream_si512((__m512i*)p->host, _mm512_load_si512(w));
+        _mm_sfence();
+    }
+    const double t0 = now_us();
+    while (p->served.load(std::memory_order_acquire) != seq) {
+        if (now_us() - t0 > 1e7) return 1;
+        _mm_pause();
+    }
+    for (int l = 0; l < L; l++) memcpy(out + l * p->layer_bytes, p->stage(l, seq), p->layer_bytes);
+    return 0;
 }
 void eng_loop_close(void* lp) { delete (Loop*)lp; }
 }

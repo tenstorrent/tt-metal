@@ -149,16 +149,17 @@ class Program:
 
     _sparse_constants = one.Decode._sparse_constants
 
-    def reload(self, tokens, pos, feed, slots=None, temperature=None, seeds=None, drafts=4, limit=0):
+    def reload(self, tokens, pos, feed, slots=None, temperature=None, seeds=None, drafts=0, limit=0, prev=PAD_ID):
         """the next step consumes tokens[u] at pos[u] (-1: row not in use) with the engram rows of `feed`; later steps go on by themselves. drafts: how many
-        the drafter makes (1-4); limit: rows at or beyond this position are dropped (0: none)"""
-        assert 1 <= drafts <= 4
+        the drafter makes behind this pass and the next ones (1-4; 0: no drafter, the pass publishes its tokens); limit: rows at or beyond this position are
+        dropped (0: none); prev: the token before row 0's"""
+        assert 0 <= drafts <= 4
         self.reloads += 1
         a = np.zeros(M.MB_WORDS, np.uint32)
         pos = np.asarray(pos, np.int64)
         T = np.zeros(U) if temperature is None else np.asarray(temperature, np.float64)
         sd = np.zeros(U, np.uint64) if seeds is None else np.asarray(seeds, np.uint64)
-        a[M.MB_RELOAD], a[M.MB_FEED], a[M.MB_DRAFTS], a[M.MB_LIMIT] = self.reloads, feed, drafts, limit
+        a[M.MB_RELOAD], a[M.MB_FEED], a[M.MB_DRAFTS], a[M.MB_LIMIT], a[M.MB_PREV] = self.reloads, feed, drafts, limit, prev
         put = lambda at, v: a.__setitem__(slice(at, at + U), v)
         put(M.MB_TOKEN, np.where(pos >= 0, np.asarray(tokens), 0).astype(np.uint32))
         put(M.MB_POS, (pos & 0xFFFFFFFF).astype(np.uint32))
@@ -457,10 +458,11 @@ class Verify:
             self.d.host_page = one.loop.host_addr(0)
         self.d.upload()
 
-    def block(self, tokens, pos, slot=0, sampling=GREEDY, drafts=4):
-        """the next pass reads tokens[2:] at pos, pos + 1, ..; tokens[0:2] are the two before them. Row i's result is the token for pos + i + 1"""
+    def block(self, tokens, pos, slot=0, sampling=GREEDY, drafts=0, limit=0):
+        """the next pass reads tokens[2:] at pos, pos + 1, ..; tokens[0:2] are the two before them. Row i's result is the token for pos + i + 1.
+        drafts: draft() follows this pass and every later one; its line is what tokens() gives (s.hpp L_ACC), and the host's rows follow from it"""
         n, o = len(tokens) - 2, self.one
-        assert 1 <= n <= U
+        assert 1 <= n <= (drafts + 1 if drafts else U)
         if self.d.arena.load("verify"):
             ttnn.synchronize_device(self.m)  # the host's rows must not come before the image that clears their flags
         o.feed += 1
@@ -469,8 +471,8 @@ class Verify:
             ttnn.synchronize_device(self.m)
         t = [int(x) for x in tokens]
         if o.loop:
-            o.loop.reload(o.feed, [t[i : i + 3] if i < n else [PAD_ID] * 3 for i in range(16)], [int(i < n) for i in range(16)])
-        self.d.reload([t[i + 2] if i < n else PAD_ID for i in range(U)], [pos + i if i < n else -1 for i in range(U)], o.feed, [slot] * U, [sampling.temperature] * U, [sampling.seed] * U, drafts)
+            o.loop.reload(o.feed, [t[i : i + 3] if i < n else [PAD_ID] * 3 for i in range(16)], [3 * (i <= drafts) if drafts else int(i < n) for i in range(16)])  # 3: engram.cpp
+        self.d.reload([t[i + 2] if i < n else PAD_ID for i in range(U)], [pos + i if i < n else -1 for i in range(U)], o.feed, [slot] * U, [sampling.temperature] * U, [sampling.seed] * U, drafts, limit, t[1])
 
     def step(self, blocking=False):
         """submits one pass; returns the feed number under which its tokens appear. Without a new block every row goes on by its own token"""

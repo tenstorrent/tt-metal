@@ -36,7 +36,7 @@ def lib():
                    eng_loop_layer_bytes=(C.c_uint64, [P]), eng_loop_mark=(None, [P, C.c_uint32]),
                    eng_loop_reload=(I, [P, C.c_uint64, I, P, P]), eng_loop_tokens=(I, [P, C.c_uint64, P, D]),
                    eng_loop_served=(C.c_uint64, [P]), eng_loop_look=(None, [P, P]), eng_loop_state=(I, [P]), eng_loop_hist=(None, [P, P, P]),
-                   eng_loop_abort=(None, [P]), eng_loop_selftest=(Q, [P, I, Q, D, I, P]), eng_loop_close=(None, [P]))  # fmt: skip
+                   eng_loop_abort=(None, [P]), eng_loop_selftest=(Q, [P, I, Q, D, I, P]), eng_loop_close=(None, [P]), eng_loop_play=(I, [P, C.c_uint64, P, P]))  # fmt: skip
         for k, (r, a) in sig.items():
             f = getattr(d, k)
             f.restype, f.argtypes = r, a
@@ -142,7 +142,8 @@ class TokenLoop:
         lib().eng_loop_mark(self.h, v)
 
     def reload(self, seq, last3, mode):
-        """last3 [B][3] ids at position-2, -1, position; mode[b] 0 inactive, 1 take last3, 2 keep the device's own"""
+        """last3 [B][3] ids at position-2, -1, position; mode[b] 0 inactive, 1 take last3, 2 keep the device's own,
+        3 take last3, and on every later line words b, b + 1, b + 2: the rows are one text. Refused: 3 beside 1 or 2, 3 beyond row 13, 2 for a row last fed in mode 3"""
         k, m = _i32(last3), _i32(mode)
         assert k.shape == (len(m), 3)
         if lib().eng_loop_reload(self.h, seq, len(m), m.ctypes.data, k.ctypes.data):
@@ -182,6 +183,14 @@ class TokenLoop:
         """only for devices=[]: see eng_loop_selftest"""
         out = np.empty(steps, np.float32)
         return out[: lib().eng_loop_selftest(self.h, users, steps, gap_us, every, out.ctypes.data)]
+
+    def play(self, seq, tokens=None):
+        """only for devices=[]: see eng_loop_play -> uint8 [4, layer_bytes]"""
+        out, t = np.zeros((4, self.layer_bytes), np.uint8), None if tokens is None else _i32(tokens)
+        assert t is None or t.shape == (16,)
+        if lib().eng_loop_play(self.h, seq, t.ctypes.data if t is not None else None, out.ctypes.data):
+            raise TimeoutError(f"feed {seq}: {self.look()}")
+        return out
 
     def abort(self):
         """stops the thread and releases every kernel that waits for rows (its wait returns false)"""

@@ -63,7 +63,7 @@ def run(text, a):
         for i, p in enumerate(anchors()):
             n = 1 + i % 4  # rows of the pass before; their tokens are the text's
             to(p - n)
-            v.block(tok[at : at + n + 2], at, 0)
+            v.block(tok[at : at + n + 2], at, 0, drafts=4)
             v.step()
             at += n
             ttnn.synchronize_device(m)

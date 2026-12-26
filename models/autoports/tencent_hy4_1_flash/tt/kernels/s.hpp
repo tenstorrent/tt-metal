@@ -48,11 +48,14 @@ enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }
 
 // step header, multicast by START: words 0-15 feed and reload numbers, whether any user samples, then position [16] (-1: row not in use), slot [16]
-constexpr uint32_t HDR = 0x700, H_FEED = 0, H_RELOAD = 1, H_NOISE = 2, H_ACC = 3, H_NEXT = 4, H_DRAFTS = 5,  H_POS = 16, H_SLOT = 32, H_SEED0 = 48, H_SEED1 = 64, H_TOKEN = 80, HDR_BYTES = 384;
+constexpr uint32_t HDR = 0x700, H_FEED = 0, H_RELOAD = 1, H_NOISE = 2, H_ACC = 3, H_NEXT = 4, H_DRAFTS = 5, H_PREV = 6, H_PREV2 = 7, H_POS = 16, H_SLOT = 32, H_SEED0 = 48, H_SEED1 = 64, H_TOKEN = 80, HDR_BYTES = 384;
 // H_ACC: the last row whose tokens were all right; H_NEXT: the drafter has prepared the next pass (its first token is that row's result);
-// H_DRAFTS: how many it makes
-// host -> hub, a page in DRAM that the hub reads to MBL: 0 reload number, 1 feed, 2 drafts, 3 limit (rows at or beyond this position are dropped; 0: none; read every pass), then per user token, position, slot, 1/T, noise, seed (2 words), each [16]
-constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_DRAFTS = 2, MB_LIMIT = 3, MB_TOKEN = 16, MB_POS = 32, MB_SLOT = 48, MB_INVT = 64, MB_NOISE = 80, MB_SEED0 = 96, MB_SEED1 = 112, MB_WORDS = 128, MBL = 0xC00;
+// H_DRAFTS: how many it makes; 0: no drafter follows, the pass publishes its results itself. H_PREV: the token before row 0's; H_PREV2: the one before that,
+// after FSTART. The drafter publishes one line for both programs, words: the two tokens before the anchor, anchor, 4 drafts (NONE: not made), then at
+// L_ACC and L_POS the accepted row and the anchor's position mod 2^16. A row's engram rows belong to words i, i + 1, i + 2 (engram.cpp mode 3)
+constexpr uint32_t L_ACC = 8, L_POS = 9;
+// host -> hub, a page in DRAM that the hub reads to MBL: 0 reload number, 1 feed, 2 drafts, 3 limit (rows at or beyond this position are dropped; 0: none; read every pass), 4 the token before row 0's, then per user token, position, slot, 1/T, noise, seed (2 words), each [16]
+constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_DRAFTS = 2, MB_LIMIT = 3, MB_PREV = 4, MB_TOKEN = 16, MB_POS = 32, MB_SLOT = 48, MB_INVT = 64, MB_NOISE = 80, MB_SEED0 = 96, MB_SEED1 = 112, MB_WORDS = 128, MBL = 0xC00;
 
 // Every core: targets of the hub's multicasts
 constexpr uint32_t X = 0x2000;                               // 96 half tiles bf16
