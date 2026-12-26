@@ -94,7 +94,7 @@ position 2048 on top-1 not more than 1 point below that before it. They hold for
 | host simulation, weight formats only | 0.0169 | 95.6 | KL 0.0155 | ref/ |
 | one user | 0.0167 | 95.64 | 0.0153 / 95.43 | 1226_105042_model |
 | 16 users | 0.0169 | 95.69 | 95.43 | 1226_120927_step16 |
-| 16 users, new settings (HY41_ROT=4, HY41_SUM=1 outside the router; under comparison in pairs) | 0.0170 | 95.51 | 95.34 | 1226_173654_step16 |
+| 16 users, new settings (HY41_ROT=4, HY41_SUM=1 outside the router: the default) | 0.0170 | 95.51 | 95.34 | 1226_173654_step16 |
 | verify pass of the drafter | 0.0169 | 95.69 | 0.0158 / 95.57 | 1226_132957_spec |
 | 16 users, behind 32,768 (long32k, hand-written turns, 383 positions) | 0.0183 | 95.56 | | 1226_120919_step16 |
 
@@ -238,8 +238,16 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
 - 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
   error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44): scores and choices bit for bit as before, the check passes. In the
-  sparse attention they stay for now: the error is larger at 63 and smaller at 61 of 124 positions, the chosen groups are the same but for one. Fixed before its numbers: they stay only if the whole model's KL
-  rises by at most 0.0003 (upper end of the 95 % interval at most 0.0008) against the old settings, on own_* and on own_swe32k.
+  sparse attention they stay: the error is larger at 63 and smaller at 61 of 124 positions, the chosen groups are the same but for one. Fixed before its numbers: they stay only if the whole model's KL
+  rises by at most 0.0003 (upper end of the 95 % interval at most 0.0008) against the old settings, on own_* and on own_swe32k. Measured, new (HY41_ROT=4, HY41_SUM=1) less old (1, 0), same positions, one build:
+
+  | Texts | Positions | KL old, new | KL difference (95 % interval) | Top-1 difference, points | First token right only with new / only with old |
+  |---|---|---|---|---|---|
+  | four own_* | 11,188 | 0.01691, 0.01696 | +0.00005 (-0.00022 to +0.00033) | -0.18 (-0.37 to +0.01) | 54 / 74 |
+  | own_swe32k | 17,509 | 0.00831, 0.00821 | -0.00010 (-0.00028 to +0.00008) | +0.05 (-0.10 to +0.19) | 87 / 79 |
+
+  Inside the bar in both: they stay (0.3 to 0.4 ms per step). Against it, outside the bar's wording: on own_* from position 2,048 on alone (4,424 positions) KL +0.00043 (-0.00013 to +0.00099); top-1 is lower on each
+  of the four own_* texts and on mixed4k (186 positions, 1 / 4). own_swe32k, nearly all of it behind 8K, shows neither. Logs 1226_181328, 1226_173654, 1226_181141, 1226_173701.
 - Verify pass on own_quantum from position 2,048 on: KL +0.00116 (95 % interval +0.0004 to +0.0019) above the one-user program, cause not found. The pass misses fewer of the reference's token groups than the
   one-user program (4.0 against 4.6 of 511, layer 41), 50 of 2,048 positions make 76 % of it, all far from fp32 in both programs; it does not come back on own_swe32k (+0.00011 over 17,509). Over the four texts together +0.0002.
 - Sums per head and others in the table above fail at their first limits.
