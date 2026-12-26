@@ -267,10 +267,12 @@ Tensor to_memory_config(
     const std::optional<Tensor>& output_tensor) {
     using namespace tt::tt_metal;
 
-    // Temporary until we see why buffer data not being populated
+    // Temporary until we see why buffer data not being populated.
+    // A requested dtype change must still run the conversion, so skip the no-op fast path for it.
     const auto original_memory_config = ttnn::get_memory_config(tensor);
+    const bool dtype_change_requested = dtype.has_value() && dtype.value() != tensor.dtype();
     if (original_memory_config.has_value() && original_memory_config.value() == memory_config &&
-        !output_tensor.has_value()) {
+        !output_tensor.has_value() && !dtype_change_requested) {
         return tensor;
     }
 

@@ -265,6 +265,9 @@ void py_module(nb::module_& mod) {
 
         Returns:
             ttnn.Tensor: the converted tensor.
+
+        Note:
+            Converting ``FLOAT32`` to ``BFLOAT16`` with `dtype` rounds to nearest (ties away from zero); as a side effect NaN becomes inf and -0.0 becomes +0.0.
         )doc",
         &ttnn::to_memory_config,
         nb::arg("tensor"),
