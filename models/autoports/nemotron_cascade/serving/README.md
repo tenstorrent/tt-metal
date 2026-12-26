@@ -495,3 +495,15 @@ retained even when later checks succeed.
   counters use six little-endian unsigned 64-bit integers in this order.
   Final host draws, final device draws, intermediate rows, prompt tokens
   submitted, generated tokens replayed, restored recurrent tokens.
+* 04:25:18–04:33:05, canceled only the pending c57a960995b diagnostic
+  after BFP8_B head accuracy exceeded the chat p95 bound. No board time.
+  Requeued c57a960995b chat, point, cache and mixed with BF16 head,
+  FP32 residuals, BF16 experts, bulk and prompt sampler enabled, trace
+  allocation tracking and both adapter timing probes. Estimate 0.10 h
+  on the boards plus queueing.
+* 04:34:46–04:35:10, mixed head traffic accounting, estimate 0.01 h,
+  actual 0.007 h. The --mixed-head flag of serving.summary includes
+  64 BF16 tile columns and 960 BFP8_B columns per rank, 1,148 bytes
+  per tile on average. The CPU fixture checked the B1 128-token step
+  floor against 4a44cfa2e4e output. It changes from 3.27477 to 3.12357 ms.
+  Selecting --bfp8 head at the same time failed as intended.

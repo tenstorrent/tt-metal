@@ -117,8 +117,13 @@ def main():
     p.add_argument("results", type=Path, help="point.jsonl or sweep.jsonl")
     p.add_argument("--mhz", type=float, default=1350)
     p.add_argument("--bfp8", nargs="+", choices=("up", "down", "head"), default=[])
+    p.add_argument("--mixed-head", action="store_true", help="64 BF16 and 960 BFP8_B tile columns per rank")
     args = p.parse_args()
+    if args.mixed_head and "head" in args.bfp8:
+        p.error("--mixed-head and --bfp8 head are mutually exclusive")
     tiles = {name + "_tile": 1088 for name in args.bfp8}
+    if args.mixed_head:
+        tiles["head_tile"] = (64 * 2048 + 960 * 1088) // 1024
     for item in report(args.results, tiles, args.mhz):
         print(json.dumps(item))
 
