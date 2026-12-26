@@ -38,7 +38,7 @@ def prefill(weights, i, x):
     return pack_cache(cache.layers[i].conv_states[0], cache.layers[i].recurrent_states[0], 1)
 
 
-def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False):
+def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, dump=None, against=None):
     import ttnn
 
     from .layer import Weights, check, run, upload
@@ -61,6 +61,8 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False):
     if vector:
         modes = vector(modes)
 
+    captures = []
+
     def replay(pos):
         rows = torch.zeros(32, 2688)
         # Rotate slot ownership and stagger admission. Negative positions
@@ -78,6 +80,8 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False):
             mesh, batch, "MAMBA", 81, inp, g, up, down, out, metadata=slots, aux=aux, extra_cbs=mamba.cbs(), modes=modes
         )
         partials = [ttnn.to_torch(t).reshape(32, -1)[:batch].float() for t in ttnn.get_device_tensors(out)]
+        if dump or against:
+            captures.append(torch.stack(partials)[:, active].clone())
         actual = sum(partials)[active]
         target = expected[positions[active]]
         desired = target - rows[:batch][active]
@@ -143,6 +147,21 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False):
             prev = k
     for pos in range(steps):
         replay(pos)
+    if dump or against:
+        # Include all live rows of every rank before TP summation and
+        # both persistent caches after the last step of the trajectory.
+        outputs = torch.cat(captures, dim=1)
+        caches = [torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(c)]) for c in aux[2:]]
+        images = dict(outputs=outputs, history=caches[0], state=caches[1])
+        if dump:
+            torch.save(images, dump)
+        if against:
+            baseline = torch.load(against, weights_only=True)
+            for name, data in images.items():
+                same = (data == baseline[name]).double().mean()
+                delta = (data - baseline[name]).abs().max()
+                print(f"{name} equality={same:.9f} max_delta={delta:.8g}")
+            assert all(torch.equal(data, baseline[name]) for name, data in images.items())
     replay(0)  # reset after a live trajectory
     if batch == 1:
         print("Independent HF prefill to 63 tokens, then resume", flush=True)
@@ -162,7 +181,11 @@ def main():
     parser.add_argument("--stagger", action="store_true")
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
+    parser.add_argument("--dump", help="Save per-rank outputs and final caches for exact comparison")
+    parser.add_argument("--against", help="Require exact equality with a previous dump")
     args = parser.parse_args()
+    if (args.dump or args.against) and (args.all_layers or args.steps < 1):
+        parser.error("Capture requires one layer and at least one step")
     torch.set_num_threads(2)
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
@@ -179,7 +202,7 @@ def main():
         else:
             indices = [args.layer]
         for index in indices:
-            exercise(dev, index, args.steps, args.batch, args.benchmark, args.stagger)
+            exercise(dev, index, args.steps, args.batch, args.benchmark, args.stagger, args.dump, args.against)
     finally:
         ttnn.close_mesh_device(dev)
 
