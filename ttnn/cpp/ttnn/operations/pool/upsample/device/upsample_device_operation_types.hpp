@@ -11,8 +11,8 @@
 namespace ttnn::prim {
 
 struct UpsampleParams {
-    float scale_factor_h = 1.0f;
-    float scale_factor_w = 1.0f;
+    double scale_factor_h = 1.0f;
+    double scale_factor_w = 1.0f;
     std::string mode = "nearest";
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;

@@ -14,7 +14,7 @@ namespace operations::upsample {
 
 ttnn::Tensor upsample(
     const ttnn::Tensor& input_tensor,
-    std::variant<int, std::array<int, 2>, float, std::array<float, 2>> scale_factor,
+    std::variant<int, std::array<int, 2>, double, std::array<double, 2>> scale_factor,
     const std::string& mode = std::string("nearest"),
     const std::optional<MemoryConfig>& output_mem_config = std::nullopt,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt);

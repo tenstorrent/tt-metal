@@ -84,29 +84,29 @@ static tt::tt_metal::MemoryConfig compute_bilinear_autoshard_memory_config(const
 
 ttnn::Tensor upsample(
     const ttnn::Tensor& input_tensor,
-    std::variant<int, std::array<int, 2>, float, std::array<float, 2>> scale_factor,
+    std::variant<int, std::array<int, 2>, double, std::array<double, 2>> scale_factor,
     const std::string& mode,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     tt::tt_metal::MemoryConfig mem_config = output_mem_config.value_or(input_tensor.memory_config());
 
-    // Parse scale factors from variant - extract as floats
-    float scale_h = 1.0f;
-    float scale_w = 1.0f;
+    // Parse scale factors from variant - preserve their precision
+    double scale_h = 1.0f;
+    double scale_w = 1.0f;
 
     std::visit(
         [&scale_h, &scale_w](auto&& sf) {
             using T = std::decay_t<decltype(sf)>;
             if constexpr (std::is_same_v<T, int>) {
-                scale_h = static_cast<float>(sf);
-                scale_w = static_cast<float>(sf);
+                scale_h = static_cast<double>(sf);
+                scale_w = static_cast<double>(sf);
             } else if constexpr (std::is_same_v<T, std::array<int, 2>>) {
-                scale_h = static_cast<float>(sf[0]);
-                scale_w = static_cast<float>(sf[1]);
-            } else if constexpr (std::is_same_v<T, float>) {
+                scale_h = static_cast<double>(sf[0]);
+                scale_w = static_cast<double>(sf[1]);
+            } else if constexpr (std::is_same_v<T, double>) {
                 scale_h = sf;
                 scale_w = sf;
-            } else if constexpr (std::is_same_v<T, std::array<float, 2>>) {
+            } else if constexpr (std::is_same_v<T, std::array<double, 2>>) {
                 scale_h = sf[0];
                 scale_w = sf[1];
             } else {

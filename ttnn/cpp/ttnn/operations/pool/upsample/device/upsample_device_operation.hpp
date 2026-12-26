@@ -63,8 +63,8 @@ struct UpsampleOperation {
 
 ttnn::Tensor upsample(
     const ttnn::Tensor& input_tensor,
-    float scale_factor_h,
-    float scale_factor_w,
+    double scale_factor_h,
+    double scale_factor_w,
     const std::string& mode,
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
