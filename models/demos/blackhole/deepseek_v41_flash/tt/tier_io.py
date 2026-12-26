@@ -493,6 +493,31 @@ class TtnnOps:
         w = int(stage.shape[-1])
         return [t.to_torch(h).numpy().reshape(-1, w) for h in hs]
 
+    # ---- split read (DSV41_TIER_WORKER): the model thread only ENQUEUES; another thread waits for the landing. Nothing below blocks on the device except ``wait_event`` (event spin, no API lock, GIL released)
+    def after_gathers(self):
+        """CQ0: an event behind everything enqueued so far (the gathers); CQ1 waits for it (no program is ever issued on CQ1: the sub-device stays owned by CQ0)"""
+        t = self.ttnn
+        ev = t.record_event(self.md, cq_id=t.QueueId(0))
+        t.wait_for_event(cq_id=t.QueueId(1), mesh_event=ev)
+
+    def read_async(self, stage, row, cols):
+        """non-blocking CQ1 reads of the staging of the chips (row, c) for c in ``cols`` -> host tensors (valid once the next ``mark`` event has landed)"""
+        t = self.ttnn
+        dev = self._dev_tensors(stage)
+        return [t.from_device(dev[int(row) * self.cols + int(c)], blocking=False, queue_id=t.QueueId(1)) for c in cols]
+
+    def mark(self):
+        t = self.ttnn
+        return t.record_event(self.md, cq_id=t.QueueId(1))
+
+    def wait_event(self, ev, timeout=None):
+        """until the reads before ``ev`` landed (``event_synchronize`` cannot time out: a read that never lands holds the CALLING thread, never the model thread). -> True"""
+        self.ttnn.event_synchronize(ev)
+        return True
+
+    def host_rows(self, h, width):
+        return self.ttnn.to_torch(h).numpy().reshape(-1, int(width))
+
     def host_buffer(self, rows, width, shard_cols=False):
         """a persistent host staging: (numpy uint8 [rows, width], host tensor BORROWING it). ``shard_cols``: rows = cols x the staging's rows, each column chip gets its slice. Refill the array in place and
         ``push`` again: a NEW host buffer costs about 3x a reused one on every first copy (0.6 vs 2-3 GB/s a chip, tiercache/dev M2 / io_timing), so the staging is never re-made per call
@@ -594,6 +619,75 @@ class _RSet:
         return sum(self._bytes.values())
 
 
+class AsyncRead:
+    """one split read in flight (``PoneTierIO.read_set_async`` / ``read_halo_async``). It is a persist-worker job part: ``wait`` (worker thread) blocks until the reads landed in host memory and gives the
+    staging back; ``blocks()`` / ``halo()`` unpack (host work, any thread); ``abort`` (a job that is dropped) still waits for the landing (the read is on the device already) so the staging is never
+    reused under it"""
+
+    def __init__(self, io, kind, n, keep, parts, ev):
+        self.io, self.kind, self.n, self.keep, self.parts, self.ev = io, kind, n, keep, parts, ev
+        self.landed = False
+        self._lk = threading.Lock()
+        self.t_enq = time.perf_counter()
+
+    def wait(self, timeout=None):
+        with self._lk:
+            if self.landed:
+                return True
+            try:
+                ok = bool(self.io.ops.wait_event(self.ev, timeout))
+            except BaseException:
+                ok = False
+            if ok:
+                self.landed = True
+                with self.io._acv:
+                    self.io._apend[self.kind] -= 1
+                    self.io._acv.notify_all()
+                self.keep = None
+            return ok
+
+    def abort(self, why=None):
+        self.wait(60.0)
+
+    def blocks(self):
+        """-> [uint8 array of block_bytes] in the order of the locs (after ``wait``)"""
+        io, lay = self.io, self.io.lay
+        st, h_lat, h_key = self.parts
+        lat = io.ops.host_rows(h_lat[0], st.lat_stage.shape[-1])
+        stages = [io.ops.host_rows(h, st.key_stage.shape[-1]) for h in h_key]
+        outs = [np.empty(lay.block_bytes, dtype=np.uint8) for _ in range(self.n)]
+        for b, out in enumerate(outs):
+            out[: lay.lat_bytes] = lat[b * lay.lat_rows : (b + 1) * lay.lat_rows].reshape(-1)
+        lay.unpack_key_stages(stages, [o[lay.lat_bytes :] for o in outs], st.nb)
+        return outs
+
+    def halo(self):
+        """-> the uint8 record (after ``wait``)"""
+        io = self.io
+        return io.ops.host_rows(self.parts[1][0], HALO_ROW_B)[: self.n].reshape(-1).copy()
+
+
+class JobIO:
+    """the ``DeviceTierIO`` view of one landed split read for ``TierStore.demote_block`` / ``demote_halo``: reads are served from the job's host bytes, nothing touches the device or the shared IO state"""
+
+    def __init__(self, blocks=None, halos=None):
+        self.blocks, self.halos = blocks or {}, halos or {}
+
+    def read_block(self, digest, dst):
+        b = self.blocks.get(digest)
+        if b is None:
+            return False
+        np.frombuffer(dst, dtype=np.uint8)[:] = b
+        return True
+
+    def read_halo(self, kind, digest, dst):
+        h = self.halos.get((kind, digest))
+        if h is None:
+            return False
+        np.frombuffer(dst, dtype=np.uint8)[:] = h
+        return True
+
+
 class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
     """``DeviceTierIO`` of PoneApc (see the module docstring). ``apc``: the PoneApc (``model.md / rows / cols / pool``, ``ks`` the KStore, ``hs`` the HaloRecords, ``log``). Constructed when the tier is
     initialised (before the stores exist); ``build()`` (called from ``PoneApc.build``, before the first trace capture) allocates the staging and warms the programs. Until then every call
@@ -629,6 +723,10 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         self.stats = collections.Counter()
         self.times = collections.Counter()
         self._pre = {}  # digest -> block bytes read ahead by ``prefetch``
+        self._acv = threading.Condition()
+        self._apend = (
+            collections.Counter()
+        )  # 'sets' / 'halo': split reads enqueued whose landing has not been waited for (their staging must not be reused)
 
     # ---- build (before the first trace capture)
     def build(self):
@@ -767,9 +865,17 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         return loc.key_slot >= 0 and len(loc.pages) == PAGES_PER_BLOCK
 
     # ---- block moves of one staging set (``s``): at most s.nb blocks of one mesh row
+    def _quiesce(self, kind):
+        """a split read in flight owns its staging until it landed: the in-line paths (restore, read_block, halo reads) wait for it (a few ms, the worker is already waiting on the event)"""
+        if self._apend[kind]:
+            with self._acv:
+                if not self._acv.wait_for(lambda: self._apend[kind] == 0, timeout=60.0):
+                    raise RuntimeError(f"a split tier read ({kind}) did not land in 60 s")
+
     def _read_set(self, s, locs, outs):
         """read the blocks at ``locs`` into the uint8 arrays ``outs`` (block_bytes each)"""
         lay, ops = self.lay, self.ops
+        self._quiesce("sets")
         row = int(locs[0].row)
         nb, n = s.nb, len(locs)
         hosts = [
@@ -790,6 +896,7 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
 
     def _write_set(self, s, locs, srcs):
         lay, ops = self.lay, self.ops
+        self._quiesce("sets")
         row = int(locs[0].row)
         nb, n = s.nb, len(locs)
         a = [np.frombuffer(x, dtype=np.uint8) for x in srcs]
@@ -910,6 +1017,7 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         with self._lock:
             lay, ops = self.lay, self.ops
             self._check(lay.halo_bytes.get(part, -1) if lay else 0, dst, "read_halo")
+            self._quiesce("halo")
             loc = self.loc(digest)
             slot = loc.halo_a if part == "A" else loc.halo_b
             if slot < 0:
@@ -982,6 +1090,7 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         with self._lock:
             lay, ops = self.lay, self.ops
             self._check(lay.halo_bytes.get(part, -1) if lay else 0, src, "write_halo")
+            self._quiesce("halo")
             loc = self.loc(digest)
             slot = loc.halo_a if part == "A" else loc.halo_b
             if slot < 0:
@@ -996,6 +1105,79 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         self.stats["write_halo"] += 1
         self.times["write_halo"] += time.perf_counter() - t0
         return True
+
+    # ---- split reads (DSV41_TIER_WORKER=1; tt/tier_worker.py): MODEL THREAD enqueues, the worker waits (``AsyncRead.wait``) and unpacks
+    def async_blocks(self):
+        """blocks one split read carries (the batch staging)"""
+        st = self.sb if self.sb is not None else self.s1
+        return st.nb if st is not None else 0
+
+    def async_free(self, kind="sets"):
+        """True when no split read owns the staging (the model thread enqueues the next one only then)"""
+        return self._apend[kind] == 0
+
+    def read_set_async(self, locs):
+        """ENQUEUE the read of ``locs`` (TierLoc, one mesh row, at most ``async_blocks()``): ids uploads, the gathers into the staging (CQ0, in order with the replays), an event, the CQ1 reads, an event.
+        Non-blocking. -> AsyncRead (``wait`` then ``blocks``). The staging belongs to it until ``wait`` returned"""
+        with self._lock:
+            if not self.built:
+                raise RuntimeError("PoneTierIO not built")
+            lay, ops = self.lay, self.ops
+            st = self.sb if self.sb is not None else self.s1
+            locs = list(locs)
+            n = len(locs)
+            if not 0 < n <= st.nb or not all(self._loc_ok(l) for l in locs) or len({int(l.row) for l in locs}) != 1:
+                raise ValueError(
+                    f"split read of {n} blocks: need 1..{st.nb} blocks with pages and a key slot on one mesh row"
+                )
+            if self._apend["sets"]:
+                raise RuntimeError("split read while another one owns the staging")
+            row, nb = int(locs[0].row), st.nb
+            hosts = [
+                ops.set_ids(st.lat_ids, row, lay.latent_ids([l.pages for l in locs], nb)),
+                ops.set_ids(st.key_ids, row, lay.key_ids([l.key_slot for l in locs], nb)),
+            ]
+            ops.gather(self.pool, st.lat_ids, st.lat_stage, n * lay.lat_rows, 0, ROW_B)
+            for L, np_ in lay.owners:
+                ops.gather(
+                    self.apc.ks.store[L],
+                    st.key_ids,
+                    st.key_stage,
+                    (n - 1) * KEY_REGION + np_,
+                    lay.key_c0(L, nb),
+                    BFP8_TILE,
+                )
+            ops.after_gathers()
+            h_lat = ops.read_async(st.lat_stage, row, [0])
+            h_key = ops.read_async(st.key_stage, row, range(lay.cols))
+            ev = ops.mark()
+            with self._acv:
+                self._apend["sets"] += 1
+        self.stats["async_sets"] += 1
+        self.stats["async_blocks"] += n
+        return AsyncRead(self, "sets", n, hosts, (st, h_lat, h_key), ev)
+
+    def read_halo_async(self, kind, digest):
+        """ENQUEUE the read of one halo record (A / B) of the block ``digest`` (its locs set by ``set_locs``). -> AsyncRead, or None when the block has no such slot"""
+        part = kind.upper()
+        with self._lock:
+            lay, ops = self.lay, self.ops
+            loc = self.loc(digest)
+            slot = loc.halo_a if part == "A" else loc.halo_b
+            if slot < 0:
+                return None
+            if self._apend["halo"]:
+                raise RuntimeError("split halo read while another one owns the staging")
+            row, n = int(loc.row), lay.halo_nl[part] * WINDOW
+            hosts = [ops.set_ids(self.halo_ids, row, lay.halo_ids(part, slot))]
+            ops.gather(self.apc.hs.store[part], self.halo_ids, self.halo_stage, n, 0, HALO_ROW_B)
+            ops.after_gathers()
+            h = ops.read_async(self.halo_stage, row, [0])
+            ev = ops.mark()
+            with self._acv:
+                self._apend["halo"] += 1
+        self.stats["async_halos"] += 1
+        return AsyncRead(self, "halo", n, hosts, (None, h, None), ev)
 
     def device_has_block(self, digest):
         return False

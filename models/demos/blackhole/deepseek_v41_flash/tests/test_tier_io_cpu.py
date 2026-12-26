@@ -170,6 +170,32 @@ class FakeOps:
         self.calls.append(("sync",))
         self.flush()
 
+    # split reads: ops are queued in order (lazy) or run at once; the read copies the staging at ITS position in the queue
+    def after_gathers(self):
+        self.calls.append(("after_gathers",))
+
+    def read_async(self, stage, row, cols):
+        self.calls.append(("read_async", row, tuple(cols)))
+        holder = {}
+
+        def run():
+            for c in cols:
+                holder[c] = stage.arr[(row, c)].copy()
+
+        self._do(run)
+        return [(holder, c) for c in cols]
+
+    def mark(self):
+        return object()
+
+    def wait_event(self, ev, timeout=None):
+        self.flush()
+        return True
+
+    def host_rows(self, h, width):
+        holder, c = h
+        return holder[c].reshape(-1, int(width))
+
 
 def make_apc(seed=0, lazy=False):
     rng = np.random.default_rng(seed)
@@ -744,3 +770,82 @@ def test_classic_is_the_default_and_unknown_modes_are_refused(monkeypatch):
     monkeypatch.setenv("DSV41_TIER_IO_RESTORE", "sharded")
     assert TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None).restore_mode == "sharded"
     _refused(lambda: TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, restore="nope"))
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_split_read_equals_the_direct_read_and_enqueues_only(lazy):
+    io, apc, ops, pool = make_apc(lazy=lazy)
+    io.build()
+    locs = _blocks(NPAGES // 4)
+    io.set_locs(locs)
+    direct = {}
+    for d in locs:
+        b = bytearray(829440)
+        assert io.read_block(d, memoryview(b))
+        direct[d] = bytes(b)
+    ops.calls.clear()
+    names = list(locs)[: io.async_blocks()]
+    ar = io.read_set_async([locs[d] for d in names])
+    kinds = [c[0] for c in ops.calls]
+    assert (
+        "sync" not in kinds and "download" not in kinds and "download_row" not in kinds
+    )  # nothing blocked on the device
+    assert kinds.index("after_gathers") > max(i for i, k in enumerate(kinds) if k == "gather")
+    assert not io.async_free("sets")
+    try:
+        io.read_set_async([locs[names[0]]])  # the staging is owned by the read in flight
+        raised = False
+    except RuntimeError:
+        raised = True
+    assert raised
+    assert ar.wait(5.0) and io.async_free("sets") and ar.wait(5.0)
+    out = ar.blocks()
+    assert len(out) == len(names)
+    for d, o in zip(names, out):
+        assert bytes(o) == direct[d], d
+    # the next read can follow
+    ar2 = io.read_set_async([locs[names[-1]]])
+    assert ar2.wait() and bytes(ar2.blocks()[0]) == direct[names[-1]]
+
+
+def test_split_halo_read_equals_read_halo_and_owns_its_own_staging():
+    io, apc, ops, pool = make_apc(lazy=True)
+    io.build()
+    io.set_locs({"h": AP.TierLoc(1, (), -1, 2, 4), "n": AP.TierLoc(1, (0, 1, 2, 3), 0, -1, -1)})
+    for kind in "ab":
+        buf = bytearray(TS.HALO_PAYLOAD_BYTES)
+        assert io.read_halo(kind, "h", memoryview(buf))
+        ar = io.read_halo_async(kind, "h")
+        assert not io.async_free("halo") and io.async_free("sets")  # (a block set read may run beside it)
+        assert ar.wait() and bytes(ar.halo()) == bytes(buf), kind
+    assert io.read_halo_async("a", "n") is None  # no halo slot
+
+
+def test_inline_halo_read_quiesces_behind_a_split_halo_read():
+    import threading
+    import time
+
+    io, apc, ops, pool = make_apc()
+    io.build()
+    io.set_locs({"h": AP.TierLoc(1, (), -1, 2, 4)})
+    ar = io.read_halo_async("a", "h")
+    res = []
+    th = threading.Thread(
+        target=lambda: res.append(io.read_halo("a", "h", memoryview(bytearray(TS.HALO_PAYLOAD_BYTES))))
+    )
+    th.start()
+    time.sleep(0.1)
+    assert not res  # waits for the landing (the staging is the split read's)
+    assert ar.wait()
+    th.join(5)
+    assert res == [True]
+
+
+def test_async_abort_still_waits_for_the_landing_so_the_staging_is_never_reused_under_it():
+    io, apc, ops, pool = make_apc(lazy=True)
+    io.build()
+    locs = _blocks(3)
+    io.set_locs(locs)
+    ar = io.read_set_async(list(locs.values()))
+    ar.abort("shutdown")
+    assert io.async_free("sets") and ar.landed

@@ -14,6 +14,8 @@ import os
 import random
 import subprocess
 import sys
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -77,6 +79,10 @@ class DevIO(AP.LocatedIO, T.DeviceTierIO):
         )  # ("write_block", digest) / ("read_halo", digest) / ("write_halo", digest) / ("read_block", digest)
         self.on = {}  # op name -> callable(digest) run before the op
         self.no_halo_reads = False
+        self.pend = {"sets": 0, "halo": 0}
+        self.hold = threading.Event()  # a split read lands once this is set
+        self.hold.set()
+        self.fail_async = False
 
     def _pre(self, op, digest):
         self.calls.append((op, digest))
@@ -112,6 +118,44 @@ class DevIO(AP.LocatedIO, T.DeviceTierIO):
         dst[:] = self.dev.halos[(l.row, kind, l.halo_a if kind == "a" else l.halo_b)]
         return True
 
+    # -- split reads (the PoneTierIO.read_set_async contract): the bytes are taken at ENQUEUE time (the gather runs in queue order), the landing is gated by ``hold``
+    nb_async = 8
+
+    def async_blocks(self):
+        return self.nb_async
+
+    def async_free(self, kind="sets"):
+        return self.pend[kind] == 0
+
+    def _ar(self, kind, payload, n):
+        self.pend[kind] += 1
+        return FakeAsync(self, kind, payload, n)
+
+    def read_set_async(self, locs):
+        locs = list(locs)
+        assert 0 < len(locs) <= self.nb_async and len({l.row for l in locs}) == 1
+        assert self.pend["sets"] == 0, "split read while another one owns the staging"
+        self.calls.append(("read_set_async", len(locs)))
+        if self.fail_async:
+            raise RuntimeError("enqueue failed")
+        pay = [
+            np.frombuffer(
+                b"".join(self.dev.pages[(l.row, p)] for p in l.pages) + self.dev.keys[(l.row, l.key_slot)],
+                dtype=np.uint8,
+            ).copy()
+            for l in locs
+        ]
+        return self._ar("sets", pay, len(locs))
+
+    def read_halo_async(self, kind, digest):
+        l = self.loc(digest)
+        slot = l.halo_a if kind == "a" else l.halo_b
+        if slot < 0:
+            return None
+        assert self.pend["halo"] == 0
+        self.calls.append(("read_halo_async", digest))
+        return self._ar("halo", np.frombuffer(self.dev.halos[(l.row, kind, slot)], dtype=np.uint8).copy(), 1)
+
     def write_block(self, digest, src, meta):
         if self._pre("write_block", digest):
             return False
@@ -130,6 +174,28 @@ class DevIO(AP.LocatedIO, T.DeviceTierIO):
         self._owned(l, kind)
         self.dev.halos[(l.row, kind, l.halo_a if kind == "a" else l.halo_b)] = bytes(src)
         return True
+
+
+class FakeAsync:
+    def __init__(self, io, kind, payload, n):
+        self.io, self.kind, self.payload, self.n, self.landed = io, kind, payload, n, False
+
+    def wait(self, timeout=None):
+        if not self.landed:
+            if not self.io.hold.wait(timeout if timeout else 10.0):
+                return False
+            self.landed = True
+            self.io.pend[self.kind] -= 1
+        return True
+
+    def abort(self, why=None):
+        self.wait(10.0)
+
+    def blocks(self):
+        return self.payload
+
+    def halo(self):
+        return self.payload
 
 
 class FakePool:
@@ -1574,3 +1640,218 @@ def test_a_tier_hit_registers_its_blocks_so_the_next_request_is_a_device_hit(mk)
     q = w.plan("C", torch.cat([t, toks(83, 500)]))
     assert not q.tier and q.hit_tokens == p.hit_tokens
     w.idx.cancel("C")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+# persist worker (DSV41_TIER_WORKER): enqueue-only flush on the model thread, landing + commit on a worker thread
+def _worker(**kw):
+    from models.demos.blackhole.deepseek_v41_flash.tt import tier_worker as TW
+
+    return TW.PersistWorker(maxsize=kw.pop("maxsize", 2), log=lambda *_: None, **kw)
+
+
+def _drain_async(w, wk, rounds=200):
+    """tick the enqueue half until the queue and the halo wants are empty and the worker idle"""
+    n = 0
+    for _ in range(rounds):
+        n += w.idx.tier_flush_async(wk)
+        wk.drain(5)
+        if not w.idx.tier_pending():
+            break
+    return n
+
+
+def test_async_flush_stores_the_same_bytes_and_records_as_the_inline_flush(mk):
+    t = toks(1, 4100)
+    a, b = mk(), mk()
+    a.prefill(0, "A", t, flush=False)
+    b.prefill(0, "A", t, flush=False)
+    assert a.pa.tier_flush() == 8
+    wk = _worker()
+    assert _drain_async(b, wk) == 8
+    ds = a.digests(t, 4096)
+    for d in ds:
+        for kind in "kab":
+            assert a.tier.has(kind, d) == b.tier.has(kind, d), (kind, d)
+    for d in ds:
+        la, lb = a.tier.acquire([("k", d)]), b.tier.acquire([("k", d)])
+        try:
+            assert bytes(la[0].view) == bytes(lb[0].view)
+        finally:
+            la[0].release()
+            lb[0].release()
+    c = b.idx.counters
+    assert c["tier_demoted"] == 8 and c["tier_worker_jobs"] >= 1 and c["tier_worker_halo_jobs"] >= 8
+    assert b.idx.tier_pending() == 0 and not b.idx._tier_hw
+    b.idx.check()  # (every pin released)
+    assert all(blk.tpin == 0 and blk.halo_pins == 0 for r in b.idx._rows for blk in r.blocks.values())
+    wk.close()
+
+
+def test_async_blocks_stay_pinned_until_they_landed_and_the_next_set_waits_for_the_staging(mk):
+    w = mk()
+    t = toks(2, 3100)
+    w.prefill(0, "A", t, flush=False)
+    wk = _worker()
+    w.io.hold.clear()  # the read is on the device, not landed
+    n = w.idx.tier_flush_async(wk, 4)
+    assert n == 4 and not w.io.async_free("sets")
+    d0 = w.digests(t, 512)[0]
+    blk = [b for r in w.idx._rows for b in r.blocks.values()][0]
+    assert any(b.tpin == 2 for r in w.idx._rows for b in r.blocks.values())  # taken blocks cannot be evicted
+    assert (
+        w.idx.tier_flush_async(wk, 4) == 0 and w.idx.counters["tier_worker_busy"] >= 1
+    )  # the staging is owned: nothing is taken
+    assert w.idx.tier_pending() == 2  # (the other two blocks wait in the queue)
+    w.io.hold.set()
+    assert wk.drain(5)
+    assert w.io.async_free("sets") and w.tier.has("k", d0)
+    assert _drain_async(w, wk) == 2
+    w.idx.check()
+    wk.close()
+
+
+def test_full_worker_queue_refuses_and_the_blocks_stay_queued_in_order(mk):
+    w = mk()
+    t = toks(3, 3100)
+    w.prefill(0, "A", t, flush=False)
+    wk = _worker(maxsize=1)
+    gate = threading.Event()
+
+    class Hold:
+        name = "hold"
+
+        def wait(self, to):
+            gate.wait(5)
+            return True
+
+        def commit(self):
+            pass
+
+        def abort(self, why):
+            pass
+
+    assert wk.submit(Hold())
+    n0 = w.idx.tier_pending()
+    assert w.idx.tier_flush_async(wk, 4) == 0  # no room: nothing is taken
+    assert w.idx.tier_pending() == n0 and w.idx.counters["tier_worker_busy"] == 1
+    gate.set()
+    assert wk.drain(5)
+    assert _drain_async(w, wk) == n0
+    wk.close()
+
+
+def test_async_enqueue_failure_requeues_the_blocks_and_the_next_tick_succeeds(mk):
+    w = mk()
+    t = toks(4, 2100)
+    w.prefill(0, "A", t, flush=False)
+    wk = _worker()
+    n0 = w.idx.tier_pending()
+    w.io.fail_async = True
+    assert w.idx.tier_flush_async(wk, 4) == 0
+    assert w.idx.tier_pending() == n0 and w.idx.counters["tier_prefetch_fail"] == 1
+    assert all(b.tpin in (0, 1) for r in w.idx._rows for b in r.blocks.values())
+    w.io.fail_async = False
+    assert _drain_async(w, wk) == n0
+    wk.close()
+
+
+def test_close_without_flush_gives_the_blocks_back_to_the_queue(mk):
+    w = mk()
+    t = toks(5, 3100)
+    w.prefill(0, "A", t, flush=False)
+    n0 = w.idx.tier_pending()
+    wk = _worker()
+    w.io.hold.clear()
+    assert w.idx.tier_flush_async(wk, 4) == 4
+    for _ in range(200):  # (the worker picked the job up: its read is "on the device")
+        if wk._cur is not None:
+            break
+        time.sleep(0.01)
+    th = threading.Thread(target=lambda: wk.close(flush=False, timeout=5))
+    th.start()
+    time.sleep(0.05)
+    w.io.hold.set()
+    th.join(5)
+    assert wk.drain(5)
+    assert w.tier.has("k", w.digests(t, 512)[0])  # (the job whose read was on the device finished)
+    assert w.io.async_free("sets")
+    assert (
+        w.idx.tier_pending() == n0
+    )  # (2 still queued + the 4 blocks whose halo records were never read: they stay pinned until the in-line flush)
+    w.pa.tier_flush()  # the worker is gone: the in-line flush reads the waiting records first, then the rest
+    assert w.idx.tier_pending() == 0 and not w.idx._tier_hw
+    assert all(w.tier.has("k", d) and w.tier.has("a", d) for d in w.digests(t, 3072))
+    w.idx.check()
+    assert all(b.tpin == 0 and b.halo_pins == 0 for r in w.idx._rows for b in r.blocks.values())
+
+
+def test_wipe_during_a_split_read_wipes_again_and_releases_the_halo_wants(mk):
+    w = mk()
+    t = toks(6, 2100)
+    w.prefill(0, "A", t, flush=False)
+    wk = _worker()
+    w.io.hold.clear()
+    assert w.idx.tier_flush_async(wk, 8) == 4
+    w.idx.reset_tiers()
+    w.io.hold.set()
+    assert wk.drain(5)
+    assert w.tier.stats()["entries"] == 0 and w.idx.counters["tier_flush_wiped"] >= 1
+    assert not w.idx._tier_hw
+    assert all(b.tpin == 0 and b.halo_pins == 0 for r in w.idx._rows for b in r.blocks.values())
+    wk.close()
+
+
+def test_tier_tick_uses_the_worker_when_it_is_on_and_falls_back_inline_when_tripped(mk, monkeypatch):
+    monkeypatch.setenv("DSV41_TIER_WORKER", "1")
+    monkeypatch.setenv("DSV41_TIER_WORKER_PERIOD_MS", "10")
+    w = mk()  # (attach_tier builds the worker from the environment)
+    pa = w.pa
+    assert pa._worker is not None and pa._worker_on
+    t = toks(7, 6200)
+    w.prefill(0, "A", t, flush=False)
+    n0 = w.idx.tier_pending()
+    assert pa.tier_tick(now=100.0) == 8  # the whole batch of one set is ENQUEUED (default 16, the fake staging holds 8)
+    assert pa._tick_next == pytest.approx(100.01)  # fixed period, not the stall share
+    assert pa._worker.drain(5)
+    assert pa.tier_tick(now=100.0) == 0  # (too early)
+    for i in range(1, 80):
+        pa.tier_tick(now=100.0 + 0.02 * i)
+        pa._worker.drain(5)
+        if not w.idx.tier_pending():
+            break
+    assert w.idx.tier_pending() == 0 and w.idx.counters["tier_demoted"] == n0
+    assert "worker ON" in pa.tier_line() and "jobs" in pa.tier_line()
+    # a tripped worker: the in-line path takes over
+    t2 = toks(8, 2100)
+    w.prefill(1, "B", t2, flush=False)
+    pa._worker.tripped = True
+    n1 = w.idx.tier_pending()
+    assert pa.tier_tick(now=200.0) == n1
+    assert "TRIPPED" in pa.tier_line()
+    assert pa.tier_worker_close(True, 5.0) and pa._worker is None
+    assert w.pa.tier_tick(now=300.0) == 0
+
+
+def test_inline_read_waits_for_a_split_read_in_flight_before_using_the_staging(mk):
+    """PoneTierIO side (numpy device): an in-line staging user quiesces behind a split read"""
+    import sys
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_tier_io_cpu as TC
+
+    io, apc, ops, pool = TC.make_apc()
+    io.build()
+    io._apend["sets"] += 1  # a split read owns the staging
+    done = []
+    locs = {"x": AP.TierLoc(1, (0, 1, 2, 3), 0, -1, -1)}
+    io.set_locs(locs)
+    th = threading.Thread(target=lambda: done.append(io.read_block("x", memoryview(bytearray(io.lay.block_bytes)))))
+    th.start()
+    time.sleep(0.1)
+    assert not done  # blocked in _quiesce
+    with io._acv:
+        io._apend["sets"] -= 1
+        io._acv.notify_all()
+    th.join(5)
+    assert done == [True]

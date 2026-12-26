@@ -1071,6 +1071,7 @@ class PagedApc:
             duty=float(g("DSV41_TIER_FLUSH_DUTY", "0.01")),
             duty_hi=float(g("DSV41_TIER_FLUSH_DUTY_HI", "0.04")),
             hiwater=int(g("DSV41_TIER_FLUSH_HIWATER", "96")),
+            period_s=0.05,
         )
         self.idx.attach_tier(
             tier,
@@ -1081,6 +1082,43 @@ class PagedApc:
             sample=int(g("DSV41_TIER_VICTIM_SAMPLE", "32")),
             halo_first=g("DSV41_TIER_HALO_FIRST", "1") == "1",
         )
+        self._worker, self._worker_on = None, False
+        if (
+            g("DSV41_TIER_WORKER", "0") == "1"
+        ):  # persist worker (default off): the model thread only enqueues the device reads, a thread waits for the landing and commits (tt/tier_worker.py)
+            self._tier_worker_start(io)
+
+    def _tier_worker_start(self, io):
+        import atexit
+        import sys
+
+        g = os.environ.get
+        if io is None or not hasattr(io, "read_set_async"):
+            self.log("APC tier worker OFF: the device IO has no split read")
+            return
+        from models.demos.blackhole.deepseek_v41_flash.tt import tier_worker as TW
+
+        self._worker = TW.PersistWorker(
+            maxsize=2,
+            wait_s=float(g("DSV41_TIER_WORKER_WAIT_S", "30")),
+            trip_after=int(g("DSV41_TIER_WORKER_TRIP", "3")),
+            log=self.log,
+        )
+        self._worker_on = True
+        self._tick_cfg["period_s"] = float(g("DSV41_TIER_WORKER_PERIOD_MS", "50")) / 1e3
+        sw = g("DSV41_TIER_WORKER_SWITCH_US")
+        if sw:
+            sys.setswitchinterval(float(sw) * 1e-6)
+        atexit.register(self.tier_worker_close, True, 10.0)
+        self.log(
+            f"APC tier worker ON: split reads (enqueue on the model thread, landing + commit on a thread), period {1e3 * self._tick_cfg['period_s']:.0f} ms, queue 2"
+        )
+
+    def tier_worker_close(self, flush=True, timeout=30.0):
+        """drain (flush) or abort the queued jobs and stop the worker thread; the in-line write-through takes over afterwards. -> True when the thread ended"""
+        w, self._worker, self._worker_on = getattr(self, "_worker", None), None, False
+        ok = True if w is None else w.close(flush=flush, timeout=timeout)
+        return ok  # (halo records still waiting are read by the in-line flush: ``BlockIndex.tier_flush``)
 
     def tier_flush(self, max_blocks=None, budget_s=None):
         """model thread, between replays: write-through of the committed blocks (BlockIndex.tier_flush). DSV41_TIER_FLUSH_BLOCKS: the default batch"""
@@ -1130,8 +1168,10 @@ class PagedApc:
             return 0
         n_max = k["idle_blocks"] if idle else k["blocks"]
         t0 = time.perf_counter()
+        w = self._worker
+        use_w = w is not None and self._worker_on and not w.tripped
         try:
-            n = self.idx.tier_flush(n_max, k["budget_s"])
+            n = self.idx.tier_flush_async(w, n_max) if use_w else self.idx.tier_flush(n_max, k["budget_s"])
         except Exception:  # noqa: BLE001 - see the docstring
             self.tstats["tick_errors"] += 1
             n = 0
@@ -1144,8 +1184,13 @@ class PagedApc:
         if idle:
             ts["tick_idle"] += 1
         left = self.idx.tier_pending()
-        duty = k["duty_hi"] if left > k["hiwater"] else k["duty"]
-        self._tick_next = t + dt + dt / max(duty, 1e-3)
+        if (
+            use_w
+        ):  # (the model thread paid the enqueue only: a fixed period, not the stall-share pacing of the in-line path)
+            self._tick_next = t + (0.0 if idle else k["period_s"])
+        else:
+            duty = k["duty_hi"] if left > k["hiwater"] else k["duty"]
+            self._tick_next = t + dt + dt / max(duty, 1e-3)
         # (the stats line is logged by P calls only: a decode-only stretch would show nothing of the write-through, so the drain and a periodic summary are logged here)
         if (n and left == 0) or (n and t >= self._tick_log):
             self._tick_log = t + k["log_s"]
@@ -1169,6 +1214,14 @@ class PagedApc:
                     k[key] = conv(f.read(64).strip())
             except (OSError, ValueError):
                 pass
+        try:  # persist worker on / off at run time (off: the in-line write-through takes over; its staging use waits for reads in flight)
+            with open(os.path.join(k["live_dir"], "DSV41_TIER_WORKER")) as f:
+                on = f.read(8).strip() == "1"
+            if self._worker is not None and on != self._worker_on:
+                self._worker_on = on
+                self.log(f"APC tier worker {'ON' if on else 'OFF'} (live knob)")
+        except (OSError, ValueError):
+            pass
         try:  # host retention (hours) of the tier: a short one lets a test push entries whose SSD copy is ready out of the host tier (the SSD source of a hit)
             with open(os.path.join(k["live_dir"], "DSV41_TIER_RETENTION_H")) as f:
                 h = float(f.read(64).strip())
@@ -1394,6 +1447,18 @@ class PagedApc:
             f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks, "
             f"flush ticks {ts['ticks']} (idle {ts['tick_idle']}) {ts['tick_blocks']} blocks {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms err {ts['tick_errors']} queue {self.idx.tier_pending()}"
             + self._tick_profile()
+            + self._worker_line()
+        )
+
+    def _worker_line(self):
+        w = getattr(self, "_worker", None)
+        if w is None:
+            return ""
+        c, st = self.idx.counters, w.stats
+        return (
+            f"; worker {'ON' if self._worker_on else 'OFF'}{' TRIPPED' if w.tripped else ''}: jobs {c['tier_worker_jobs']} blocks + {c['tier_worker_halo_jobs']} halos, enqueued {c['tier_worker_enq_blocks']} blocks "
+            f"{c['tier_worker_enq_halos']} halos, busy ticks {c['tier_worker_busy']}, refused {c['tier_worker_refused']} aborted {c['tier_worker_aborted']}, queue max {st['max_depth']} stuck {st['stuck']} failed {st['failed']}, "
+            f"enqueue ms {c.get('tier_us_enqueue', 0) / 1e3:.0f}, worker busy {w.times['busy_s']:.1f} s (wait {w.times['wait_s']:.1f} commit {w.times['commit_s']:.1f})"
         )
 
     # ---- lifecycle ---------------------------------------------------------------------------------------------------------------------

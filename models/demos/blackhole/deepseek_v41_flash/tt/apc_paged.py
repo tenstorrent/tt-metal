@@ -673,11 +673,15 @@ class BlockIndex:
             self._tier_hq = (
                 OrderedDict()
             )  # (row, digest) hints: queued blocks that carry a halo record the tier lacks, read back FIRST (``halo_first``); ``_tier_q`` stays the authority, stale hints are dropped lazily
+            self._tier_hw = (
+                OrderedDict()
+            )  # (row, digest) -> [TierDemand, halo kinds still to read, in flight]: blocks whose halo records the persist worker is still reading (pinned until the last one landed)
             self._pin_hint = OrderedDict()  # req id -> (tokens, ttl_s) of a ``plan_hit(pin=)``, taken at ``bind``
             for k in (
                 "tier_plans", "tier_plan_tokens", "tier_nopages", "tier_done", "tier_failed", "tier_partial", "tier_halo_rescue", "tier_restored_tokens", "tier_forced", "tier_evict_unpersisted",
                 "tier_halo_free", "tier_queued", "tier_demoted", "tier_demote_halos", "tier_demote_fail", "tier_prefetch_fail", "tier_requeued", "tier_flush_wiped", "tier_wipes", "tier_plans_dropped", "tier_pins",
                 "tier_pin_refused", "tier_hits_host", "tier_hits_ssd", "tier_queue_overflow", "tier_halo_prio", "tier_halo_evict_unp_a", "tier_halo_evict_unp_b",
+                "tier_worker_jobs", "tier_worker_halo_jobs", "tier_worker_aborted", "tier_worker_refused", "tier_worker_busy", "tier_worker_enq_blocks", "tier_worker_enq_halos",
             ):  # fmt: skip
                 self.counters.setdefault(k, 0)
 
@@ -916,7 +920,7 @@ class BlockIndex:
 
     @_locked
     def tier_pending(self):
-        return len(self._tier_q) if self.tier is not None else 0
+        return (len(self._tier_q) + len(self._tier_hw)) if self.tier is not None else 0
 
     @_locked
     def tier_take(self, n=None):
@@ -983,6 +987,134 @@ class BlockIndex:
                 self._tier_q.move_to_end((d.loc.row, d.digest), last=False)
                 self.counters["tier_requeued"] += 1
 
+    # -- persist worker (DSV41_TIER_WORKER=1): the model thread enqueues the device reads, tt/tier_worker.PersistWorker waits and commits (tt/tier_jobs.py)
+    tier_requeue = _tier_requeue
+
+    @_locked
+    def tier_halo_defer(self, d, kinds):
+        """worker thread: block ``d`` is in the tier; its halo records ``kinds`` are read next (the block stays pinned until the last one landed)"""
+        self._tier_hw[(d.loc.row, d.digest)] = [d, list(kinds), 0]
+
+    @_locked
+    def tier_halo_next(self):
+        """model thread: -> (TierDemand, kind) of a halo record to read now (one at a time per staging), or None"""
+        for ent in self._tier_hw.values():
+            if ent[1]:
+                ent[2] += 1
+                return ent[0], ent[1].pop(0)
+        return None
+
+    @_locked
+    def tier_halo_unpop(self, d, kind):
+        ent = self._tier_hw.get((d.loc.row, d.digest))
+        if ent is not None:
+            ent[1].insert(0, kind)
+            ent[2] -= 1
+
+    def tier_halo_landed(self, d, kind):
+        """worker thread: the read of (d, kind) ended (landed, failed or given up). The last one finishes the block"""
+        fin = False
+        with self._lock:
+            ent = self._tier_hw.get((d.loc.row, d.digest))
+            if ent is not None:
+                ent[2] -= 1
+                if not ent[1] and ent[2] <= 0:
+                    del self._tier_hw[(d.loc.row, d.digest)]
+                    fin = True
+        if fin:
+            self.tier_item_done(d, True)
+
+    def tier_item_done(self, d, ok):
+        """worker thread: the block ``d`` is finished (pin of its request hint, then the index pins are released)"""
+        try:
+            if ok and d.pin_ttl is not None and self.tier is not None:
+                self.tier.pin(d.digest, ttl_s=None if d.pin_ttl == float("inf") else d.pin_ttl)
+        finally:
+            self.tier_done([d])
+
+    def tier_halo_inline(self, io, limit=None):
+        """MODEL THREAD (worker off / tripped / closed): read the halo records the persist worker left waiting (in-line, blocking) and finish their blocks. -> records read"""
+        tier, n = self.tier, 0
+        while self._tier_hw and (limit is None or n < limit):
+            w = self.tier_halo_next()
+            if w is None:
+                break
+            d, kind = w
+            ok = False
+            try:
+                io.set_locs({d.digest: d.loc})
+                ok = tier.demote_halo(io, kind, d.digest, b_zone=d.b_zone)
+            except Exception:  # noqa: BLE001
+                ok = False
+            self.counters["tier_demote_halos" if ok else "tier_demote_fail"] += 1
+            n += ok
+            self.tier_halo_landed(d, kind)
+        return n
+
+    def tier_flush_async(self, worker, max_blocks=None, io=None):
+        """MODEL THREAD, between replays: the ENQUEUE half of the write-through. At most one halo record read (first: the record is the scarce state) and one block-set read are enqueued (ids uploads,
+        gathers, events, CQ1 reads: non-blocking); the worker thread waits for the landing and commits (``tier_jobs``). Nothing is taken when the worker has no room or the staging is still owned by a
+        read in flight (counted ``tier_worker_busy``); a refused job leaves its blocks queued. -> blocks enqueued"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import tier_jobs as TJ
+
+        tier, io = self.tier, io or self.tier_io
+        if tier is None or io is None or tier.disabled or worker is None:
+            return 0
+        c_ = self.counters
+        t0 = time.perf_counter()
+        n_enq = 0
+        gen = self.tier_gen
+        if worker.has_room() and io.async_free("halo"):
+            w = self.tier_halo_next()
+            if w is not None:
+                d, kind = w
+                ar = None
+                try:
+                    io.set_locs({d.digest: d.loc})
+                    ar = io.read_halo_async(kind, d.digest)
+                except Exception:  # noqa: BLE001
+                    c_["tier_demote_fail"] += 1
+                if ar is None:
+                    self.tier_halo_landed(d, kind)
+                elif worker.submit(TJ.HaloJob(self, tier, d, kind, ar, gen)):
+                    c_["tier_worker_enq_halos"] += 1
+                else:
+                    ar.abort()
+                    self.tier_halo_unpop(d, kind)
+                    c_["tier_worker_refused"] += 1
+        if not (worker.has_room() and io.async_free("sets")):
+            c_["tier_worker_busy"] += 1
+        elif self._tier_q:
+            items = self.tier_take(min(int(max_blocks or io.async_blocks()), io.async_blocks()))
+            if items:
+                row = items[0].loc.row
+                other = [d for d in items if d.loc.row != row]
+                if other:  # (a set is one mesh row: the rest goes back to the front of the queue)
+                    self._tier_requeue(other)
+                    items = [d for d in items if d.loc.row == row]
+                dup = {d.digest for d in items if tier.has("k", d.digest)}
+                c_["tier_dup_skipped"] = c_.get("tier_dup_skipped", 0) + len(dup)
+                need = [d for d in items if d.digest not in dup]
+                ar = None
+                try:
+                    if need:
+                        ar = io.read_set_async([d.loc for d in need])
+                except Exception:  # noqa: BLE001 - the blocks go back to the queue, the next tick tries again
+                    c_["tier_prefetch_fail"] += 1
+                    self._tier_requeue(items)
+                    items = []
+                if items:
+                    if worker.submit(TJ.BlockJob(self, tier, items, dup, need, ar, gen)):
+                        n_enq += len(items)
+                        c_["tier_worker_enq_blocks"] += len(items)
+                    else:
+                        if ar is not None:
+                            ar.abort()
+                        self._tier_requeue(items)
+                        c_["tier_worker_refused"] += 1
+        c_["tier_us_enqueue"] = c_.get("tier_us_enqueue", 0) + int(1e6 * (time.perf_counter() - t0))
+        return n_enq
+
     def tier_flush(self, max_blocks=None, budget_s=None, io=None):
         """MODEL THREAD, between replays: read the queued blocks (and the halo records they carry that the tier lacks) back from the device into the tier (``TierStore.demote_block`` /
         ``demote_halo`` through ``io``). ``budget_s``: stop after that many seconds (the rest stays queued). A wipe (``reset_tiers`` / ``reset``) while the reads run wipes the tier again at the
@@ -990,6 +1122,8 @@ class BlockIndex:
         tier, io = self.tier, io or self.tier_io
         if tier is None or io is None or tier.disabled:
             return 0
+        if self._tier_hw:  # (halo records the persist worker did not get to: the in-line path finishes them)
+            self.tier_halo_inline(io, max_blocks)
         tt0 = time.perf_counter()
         items = self.tier_take(max_blocks)
         c_ = self.counters
@@ -1237,6 +1371,17 @@ class BlockIndex:
             if blk.tpin == 1:
                 blk.tpin = 0
         self._tier_q.clear()
+        for (
+            ent
+        ) in (
+            self._tier_hw.values()
+        ):  # (blocks waiting for halo reads of the persist worker: give their pins back; a record still in flight lands in the wiped tier and is wiped again)
+            blk = ent[0].blk
+            if blk.tpin == 2:
+                blk.tpin = 0
+            if blk.halo_pins > 0:
+                blk.halo_pins -= 1
+        self._tier_hw.clear()
         if self.tier is not None:
             self._tier_hq.clear()
         for rid in [r.id for r in self._reqs.values() if r.state == "planned" and r.tsrc is not None]:
