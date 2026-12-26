@@ -1,4 +1,4 @@
-Current item — measure recurrent RMS, host readout and shared expert changes | 2026-12-26T13:33:50Z | Next — assess SWE2 and prefix history on db4ecd5fea7 | B1 32768 DRAM 61.05%
+Current item — integrate shared expert overlap across occupancy buckets | 2026-12-26T13:40:14Z | Next — profile single-user transfers, monitor SWE2 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1162,3 +1162,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * aa975edf27e 128 recurrent rows at B1, 76.02 s. Control 4.84073 ms/step, reduced inverse width 4.82939, also sum three terms per SFPU call 4.82935, also group square terms 4.82281. All 16777216 logits matched at every setting. Marked expert sum 2605.44→2589.21 µs. Mamba 1566.14→1579.44, attention 399.19→404.19 and vocabulary 212.13→211.66. Adopt the grouped version only on the single-user expert path, projected 16.23 µs vs 30 µs target.
 * 5c53853508c 93.02 s. Returning just the requested prompt row matched the full read exactly on 6 repetitions. Cold and restored 256 agreed. T128 ms 389.18 (including lazy trace setup), 55.99/51.04/51.32/53.83/52.84. This probe uses the short golden, a different prompt from the 33c22b0785f timing. The paired CPU conversion numbers above isolate the change. Device sampling does not call this conversion.
+
+* a1d54f58267, 159.04 s, 164 configurations with resident TP and sampler memory including an empty trace at each width. All active residuals on all ranks matched the reference. With 24 expert calls (23 layers plus the other TP site on E1), baseline and earliest publication times ms at full width B2 4.9992→4.5605, B4 7.0847→6.7296, B6 8.8538→8.6073, B8 10.8163→10.6105, B16 15.8869→15.4799. Averaged over 1..B live users the early schedule saves .4357/.3909/.3516/.3089/.3892 ms respectively vs the target .32 ms. Later publications saved .3271/.3094 at B16. Enable early publication for every tested BF16 union size. Recheck against the full model including sampled output before final adoption.

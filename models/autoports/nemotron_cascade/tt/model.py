@@ -134,6 +134,8 @@ class Model:
         x = self.embeddings[0]
         for i, args in enumerate(self.layers):
             y = self.buffers[i % 2]
+            batched_experts = batch in (2, 4, 6, 8, 16) and args["mode"] == "MOE"
+            shared = batched_experts and args["aux"][0].dtype == args["aux"][1].dtype == ttnn.bfloat16
             run(
                 self.mesh,
                 batch,
@@ -146,7 +148,8 @@ class Model:
                 ids=self.ids if not i else None,
                 embeddings=self.embeddings if not i else None,
                 route_union=batch > 1 and args["mode"] == "MOE",
-                omit_padding=batch in (2, 4, 6, 8, 16) and args["mode"] == "MOE",
+                omit_padding=batched_experts,
+                union_shared=int(shared),
                 **args,
             )
             x = y
