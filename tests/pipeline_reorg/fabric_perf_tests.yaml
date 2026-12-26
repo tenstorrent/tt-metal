@@ -47,6 +47,22 @@
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
   upload_benchmarks: true
 
+- name: BH ubench - Host RDMA throughput
+  # The host_rdma service on a DRAM core, posting to synthetic fabric sinks, at both fabric packet sizes. The test runs
+  # the benchmark and holds each gated case within 5% of host_rdma_throughput_golden_blackhole_p300_x2.csv, either way;
+  # HOST_RDMA_REQUIRE_RUN fails the job if the benchmark skipped (firmware that cannot program DRAM cores, bundle
+  # before 19.12.0, or a single chip) or the system has no golden.
+  # The JSONs go to test_reports, which CI uploads even when the job fails: HOST_RDMA_RESULTS_DIR takes them back.
+  cmd: >-
+    HOST_RDMA_REQUIRE_RUN=1 HOST_RDMA_OUTPUT_DIR=generated/test_reports/host_rdma_throughput
+    pytest --noconftest -svv tests/tt_metal/microbenchmarks/ethernet/test_host_rdma_throughput.py
+  skus:
+    bh_quietbox_2:
+      timeout: 5
+  team: scaleout
+  budget_type: perf
+  owner_id: U08FXFFH7L0 # Abhishek Agarwal
+
 - name: T3K ubench - Fabric Mux BW
   # Mux BW golden was recalibrated to the profiler-off measurement in d7bfc04;
   # keep TT_METAL_DEVICE_PROFILER=0 to match.

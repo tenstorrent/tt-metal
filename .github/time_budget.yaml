@@ -237,7 +237,7 @@ scaleout:
     bh_p150_perf: 5
   perf:
     wh_llmbox_perf: 40
-    bh_quietbox_2: 20
+    bh_quietbox_2: 25
   e2e:
     wh_llmbox: 185
     wh_galaxy: 100
