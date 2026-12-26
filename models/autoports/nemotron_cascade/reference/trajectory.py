@@ -76,18 +76,33 @@ def trajectory(tokenizer, length):
 
 
 @torch.inference_mode()
-def generate(weights, output, tokens, score_mask, positions):
+def generate(weights, output, tokens, score_mask, positions, checkpoint=None):
     start = time.monotonic()
     model = Checkpoint(weights)
     if len(tokens) > model.config.max_position_embeddings:
         raise ValueError("Trajectory exceeds model context")
-    x = F.embedding(tokens, model.weight("backbone.embeddings.weight"))
+    resume = 0
+    if checkpoint and checkpoint.exists():
+        state = torch.load(checkpoint, weights_only=True, map_location="cpu")
+        if not torch.equal(tokens, state["tokens"]) or state["snapshot"] != str(weights.resolve()):
+            raise ValueError("Checkpoint belongs to a different trajectory or model")
+        resume, x = state["resume"], state["x"]
+        del state
+        print(f"Resuming at layer {resume}", flush=True)
+    else:
+        x = F.embedding(tokens, model.weight("backbone.embeddings.weight"))
     for i, kind in enumerate(model.config.layers_block_type):
+        if i < resume:
+            continue
         layer = model.block(i)
         streamed_block(layer, x)
         del layer
         if not all(torch.isfinite(part).all() for part in x.split(8192)):
             raise ArithmeticError(f"nonfinite layer {i}")
+        if checkpoint and kind == "full_attention":
+            tmp = checkpoint.with_suffix(".partial")
+            torch.save(dict(resume=i + 1, x=x, tokens=tokens, snapshot=str(weights.resolve())), tmp)
+            tmp.replace(checkpoint)
         print(f"{i:2d} {kind:<16} elapsed={time.monotonic()-start:.2f}s", flush=True)
     logits = model.logits(x[positions])
     if not torch.isfinite(logits).all():
@@ -103,6 +118,7 @@ def main():
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--steps", type=int, default=384)
+    parser.add_argument("--checkpoint", type=Path, help="Atomic restart after each full-attention block")
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     tokenizer = AutoTokenizer.from_pretrained(args.weights, local_files_only=True)
@@ -110,7 +126,7 @@ def main():
     tokens, mask = trajectory(tokenizer, length)
     positions = torch.arange(args.context - 1, length)
     print(f"{length} tokens, scoring {mask[positions].sum().item()} rows")
-    generate(args.weights, args.output, tokens, mask, positions)
+    generate(args.weights, args.output, tokens, mask, positions, args.checkpoint)
 
 
 if __name__ == "__main__":

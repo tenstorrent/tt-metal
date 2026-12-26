@@ -22,7 +22,7 @@ R=models/autoports/nemotron_cascade/reference
 python "$R/goldens.py" "$W" "$D/short.pt"
 python "$R/trajectory.py" "$W" "$D/agent.pt" --context 512 --steps 512 --threads 3
 python "$R/trajectory.py" "$W" "$D/long.pt"
-python "$R/trajectory.py" "$W" "$D/max.pt" --context 1048192 --steps 384 --threads 8
+nice -n 15 python "$R/trajectory.py" "$W" "$D/max.pt" --context 1048192 --steps 384 --threads 8 --checkpoint "$D/resume.pt"
 python "$R/../job.py" --timeout 7200 --idle 900 -- python -m models.autoports.nemotron_cascade.reference.compare "$D/short.pt" "$D/agent.pt" "$D/long.pt" "$D/max.pt"
 ```
 
