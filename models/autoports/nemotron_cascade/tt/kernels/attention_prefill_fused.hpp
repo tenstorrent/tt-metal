@@ -1,7 +1,65 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#if (GQA_ADD_PROBE & 1)
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// Apply the online correction to one or two tiles sharing the
+// same factor. The separate multiply and add match prior rounding.
+template <uint32_t tiles>
+inline void cascade_rescale_add(uint32_t previous, uint32_t factor, uint32_t current) {
+    constexpr auto mode = InstrModLoadStore::DEFAULT;
+    for (uint32_t band = 0; band < 8; ++band) {
+        const uint32_t off = (band >> 2) * FACE2_BASE + (band & 3) * ROW_BAND_STRIDE;
+        const uint32_t src = off + previous * DEST_TILE_SIZE_RAW;
+        TT_SFPLOAD(LREG_BCAST, mode, ADDR_MOD_7, off + factor * DEST_TILE_SIZE_RAW);
+        TTI_REPLAY(REPLAY_SLOT_BROADCAST, REPLAY_LEN_BROADCAST, 0, 0);
+        _broadcast_stage3_with_data_prefetch_(src, src + 2, src + 16, src + 18);
+#pragma GCC unroll 2
+        for (uint32_t tile = 0; tile < tiles; ++tile) {
+            if (tile) {
+                const uint32_t a = src + tile * DEST_TILE_SIZE_RAW;
+                TT_SFPLOAD(LREG_DATA0, mode, ADDR_MOD_7, a);
+                TT_SFPLOAD(LREG_DATA1, mode, ADDR_MOD_7, a + 2);
+                TT_SFPLOAD(LREG_DATA2, mode, ADDR_MOD_7, a + 16);
+                TT_SFPLOAD(LREG_DATA3, mode, ADDR_MOD_7, a + 18);
+            }
+            const uint32_t output = off + (current + tile) * DEST_TILE_SIZE_RAW;
+            TTI_SFPMUL(LREG_DATA0, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA0, 0);
+            TTI_SFPMUL(LREG_DATA1, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA1, 0);
+            TTI_SFPMUL(LREG_DATA2, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA2, 0);
+            TTI_SFPMUL(LREG_DATA3, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA3, 0);
+            TT_SFPLOAD(LREG_TMP, mode, ADDR_MOD_7, output);
+            TT_SFPLOAD(p_sfpu::LREG7, mode, ADDR_MOD_7, output + 2);
+            TTI_SFPADD(LREG_DATA0, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA0, 0);
+            TTI_SFPADD(LREG_DATA1, p_sfpu::LCONST_1, p_sfpu::LREG7, LREG_DATA1, 0);
+            TT_SFPLOAD(LREG_TMP, mode, ADDR_MOD_7, output + 16);
+            TT_SFPLOAD(p_sfpu::LREG7, mode, ADDR_MOD_7, output + 18);
+            TTI_SFPADD(LREG_DATA2, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA2, 0);
+            TTI_SFPADD(LREG_DATA3, p_sfpu::LCONST_1, p_sfpu::LREG7, LREG_DATA3, 0);
+            TT_SFPSTORE(LREG_DATA0, mode, ADDR_MOD_7, output);
+            TT_SFPSTORE(LREG_DATA1, mode, ADDR_MOD_7, output + 2);
+            TT_SFPSTORE(LREG_DATA2, mode, ADDR_MOD_7, output + 16);
+            TT_SFPSTORE(LREG_DATA3, mode, ADDR_MOD_7, output + 18);
+        }
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
 
+namespace ckernel {
+template <uint32_t tiles>
+inline void cascade_rescale_add(uint32_t current) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, cascade_rescale_add, (tiles), 5, 4, current, VectorMode::None)));
+}
+}  // namespace ckernel
+#endif
+
+#if defined(CASCADE_QK_OVERLAP)
+#include "attention_prefill_overlap.hpp"
+namespace cascade_prefill {
+#else
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
 // A head has four score tiles and a single max column. Broadcast
@@ -128,6 +186,7 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
     cb_push_back(next + 1, heads);
 }
 
+#endif
 // Keep the P @ V product in DEST while applying the rescaled
 // numerator from the preceding pages. Apply the same rescaling to
 // the full tile of column sums before their final row reduction.
@@ -157,19 +216,27 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
                 copy_tile(old, h * 4 + j, 5);
                 copy_tile(old, h * 4 + j + 1, 6);
                 sfpu_bcast_col_init();
+#if (GQA_ADD_PROBE & 1)
+                ckernel::cascade_rescale_add<2>(j);
+#else
                 sfpu_mul_bcast_col(5, 4);
                 sfpu_mul_bcast_col(6, 4);
                 add_binary_tile_init();
                 add_binary_tile(5, j, j);
                 add_binary_tile(6, j + 1, j + 1);
+#endif
             }
             // Slots 5 and 6 retire after the last numerator update.
             copy_tile(state + 1, h, 5);
             copy_tile(next + 1, h, 6);
             sfpu_bcast_col_init();
+#if (GQA_ADD_PROBE & 2)
+            ckernel::cascade_rescale_add<1>(6);
+#else
             sfpu_mul_bcast_col(5, 4);
             add_binary_tile_init();
             add_binary_tile(5, 6, 6);
+#endif
         }
         tile_regs_commit();
         tile_regs_wait();

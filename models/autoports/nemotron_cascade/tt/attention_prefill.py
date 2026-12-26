@@ -9,7 +9,7 @@ import ttnn
 KERNELS = Path(__file__).parent / "kernels"
 
 
-def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True):
+def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, study=0):
     """Use the first position of metadata and row zero of page_table.
 
     Per-rank BF16 tile shapes are [T,1280], [T,1024] and two
@@ -90,6 +90,8 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                         ("KV_LANES", str(lanes)),
                         ("PREFILL_WORKERS", str(width * 10)),
                         ("ATTENTION", "1"),
+                        ("GQA_ADD_PROBE", str(study & 3)),
+                        *([("CASCADE_QK_OVERLAP", "1")] if study & 4 else []),
                     ],
                     compile_time_args=(
                         ([xy(i) for i in range(10)] + ([xy(10, 0)] if wide else [])) if name == "writer" else []
