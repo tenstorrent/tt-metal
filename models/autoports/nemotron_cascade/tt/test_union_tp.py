@@ -15,7 +15,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, batch=16, padding=False, transport=False):
+def test(mesh, batch=16, padding=False, transport=False, depth=False):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -39,7 +39,7 @@ def test(mesh, batch=16, padding=False, transport=False):
         (4, True, 3, True),
     ]
     if batch == 1:
-        cases = list(range(5))
+        cases = [48, 60, 72, 84] if depth else list(range(5))
     if padding:
         assert batch == 16
         cases = [False, True]
@@ -62,7 +62,7 @@ def test(mesh, batch=16, padding=False, transport=False):
             split, ring, gate, active = cfg
             tuning = dict(split=split, decode_ring=ring, union_gate=gate, active_math=active)
         else:
-            tuning = dict(pair_read=cfg)
+            tuning = dict(shared_depth=cfg) if depth else dict(pair_read=cfg)
         # One repeated first call closes the even pair of alternating
         # TP mailboxes. A second timing uses the same inputs on both sites.
         for j, layer in enumerate([*layers, layers[0]]):
@@ -168,7 +168,10 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, choices=(1, 16), default=16)
     parser.add_argument("--padding", action="store_true")
     parser.add_argument("--transport", action="store_true")
+    parser.add_argument("--depth", action="store_true")
     args = parser.parse_args()
+    if args.depth and (args.batch != 1 or args.padding or args.transport):
+        parser.error("The shared depth probe needs --batch 1 and no other options")
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     dev = ttnn.open_mesh_device(
@@ -178,6 +181,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch, args.padding, args.transport)
+        test(dev, args.batch, args.padding, args.transport, args.depth)
     finally:
         ttnn.close_mesh_device(dev)

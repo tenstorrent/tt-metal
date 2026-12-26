@@ -103,7 +103,8 @@ def run(
     split_gate=True,
     early_collect=None,
     pair_read=None,
-    compact_io=0,
+    compact_io=None,
+    shared_depth=48,
     decode_ring=None,
     ablation=None,
     full_cache=False,
@@ -155,6 +156,10 @@ def run(
     # Each B1 consumer holds the normalized column until program exit.
     if pair_read is None:
         pair_read = int(batch == 1 and mode in ("MAMBA", "ATTENTION", "LM_HEAD", "MOE") and not route_union)
+    if compact_io is None:
+        # Only the first row of the residual is live at B1. Reuse it
+        # for the skip and write both active faces of the result.
+        compact_io = 3 if batch == 1 and collective is not None and mode in ("MOE", "ATTENTION") else 0
     if early_collect is None:
         early_collect = early_shared or (batch == 1 and bool(pair_read))
     if early_shared:
@@ -224,7 +229,10 @@ def run(
     if dual_expert:
         assert reuse_up and dual_expert in (1, 2, 3)
         late = 15 * (dual_expert - 1)
-        specs[3] = (48, ttnn.bfloat16)
+        # The gate and the two known experts use the leading FIFO
+        # before the two data engines split the routed columns 48:36.
+        assert shared_depth in (48, 60, 72, 84)
+        specs[3] = (shared_depth, ttnn.bfloat16)
         specs[53] = (36, ttnn.bfloat16)
         if late:
             specs[15] = (90 - late, ttnn.bfloat16)
