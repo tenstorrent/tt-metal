@@ -351,7 +351,7 @@ code changed too in 3bb4a6dbce4 (shared functions, for room in the kernel config
 |---|---|---|---|---|---|---|
 | default then | 23.565 | 21.679 | 22.519 | 33.060 | 1226_151540 | |
 | HY41_ROT=4 | +0.020 | +0.049 | +0.020 | +0.139 | 1226_151545 | default, **over its limit at 1M** |
-| HY41_SUM=1 | -0.281 | -0.403 | -0.311 | -0.437 | 1226_151549 | default (asked for: 0.15) |
+| HY41_SUM=1 | -0.281 | -0.403 | -0.311 | -0.437 | 1226_151549 | default (asked for: 0.15); measured with the router's scores summed that way too, see below |
 | HY41_SUM=2 | -0.393 | -0.508 | -0.539 | -0.582 | 1226_151553 | removed: 0.11, 0.11, 0.23, 0.15 beyond SUM=1, asked for: 0.2 |
 | rings 30,24 | +0.017 | +0.004 | +0.016 | -0.005 | 1226_151556 | no gain; equal checksums, so this is also how far two runs differ |
 | rings 22,32 | +0.115 | +0.159 | +0.105 | +0.077 | 1226_151600 | slower; 38,16 stays |
@@ -359,6 +359,22 @@ code changed too in 3bb4a6dbce4 (shared functions, for room in the kernel config
 HY41_ROT=4 costs more than its limit of 0.1 ms per step at 1M (0.139). The limit named no length, so it is not kept there. The main session accepted that knowingly on 2026-12-26: 16
 users at 1M at once do not fit in the pool, ROT=4 and SUM=1 together are expected to be faster than before at 1M too (sum of the two rows; the combination itself is still to be timed),
 and it brings layer 1's failing check under its limit.
+
+### Where HY41_SUM=1 is allowed, and the bar for it
+SUM=1 reads the partial sums as TF32 (11 significant bits). Sums that feed a choice were looked at one by one, SUM=0 -> SUM=1:
+
+| Sums | error | choice | decision |
+|---|---|---|---|
+| routing scores, layers 2, 5, 11, reason and mixed4k (11185c7971b) | median 4.7e-5 -> 7.6e-5, rms 8.0e-5 -> 1.07e-4, larger in all six cases | experts as fp32 for 179 -> 178 of 186 users; layer 2's check at 15 of 16 failed | exact again in e0426d59f44: scores and sets equal SUM=0 bit for bit |
+| sparse attention, the token's head weights, layers 1 and 5, mixed4k | median 7.36e-4 -> 7.34e-4, 1.48e-3 -> 1.49e-3 | groups missed 24 -> 23, 24 -> 24 of 6132 | SUM=1 |
+| sparse attention, the token's own row, layers 1 and 5, both texts | its score's rms 9.8e-3 -> 1.05e-2; mean square +1.3e-5 +- 1.6e-5 (95 %), larger for 73 of 124 positions: not shown, not excluded | none | SUM=1, if the texts agree |
+
+Against it: on layer 1 of reason the sums from the device's query get worse, rms 4.83e-3 -> 5.95e-3, worst 1.8e-2 -> 2.3e-2 (over the limit of 1e-2 with both settings; 1226_173640, 1226_173645).
+The other three cases stay as they were (rms within 2 %).
+
+The bar was set by the main session on 2026-12-26, 18:05Z, before any of the paired numbers existed. New settings (ROT=4, SUM=1 outside the router) less old ones (ROT=1, SUM=0), over the four own_*
+texts and over own_swe32k: SUM=1 stays if in both sets the mean KL difference is at most +0.0003 and the upper end of its 95 % interval at most +0.0008. Otherwise it goes out everywhere and the
+build is qualified again. Both runs from 0c4763cf7d0, compared with tools/paired_kl.py.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
