@@ -334,6 +334,23 @@ void py_module(nb::module_& m) {
             "Get the current distributed context (raises if not initialized)");
         py_auto_context.def("get_profiler", &AutoContext::get_profiler, nb::rv_policy::reference, "Get profiler");
         py_auto_context.def("close_profiler", &AutoContext::close_profiler, "Close profiler");
+        py_auto_context.def(
+            "load_sub_devices",
+            &AutoContext::load_sub_devices,
+            nb::arg("cores"),
+            nb::arg("ordering") = ttml::core::SubDeviceOrdering::InOrder,
+            "Split the open device into one sub-device per set of Tensix cores, until unload_sub_devices or "
+            "close_device. With more than one, the sets must cover every Tensix core. The device must hold no traces "
+            "or command lists. This thread's work runs on sub-device 0, or on the one the innermost "
+            "ttml.core.sub_device names. With ordering IN_ORDER, every switch of sub-device waits for the other "
+            "sub-devices, so nothing overlaps. With EXPLICIT, ttml.core.wait_for_sub_device orders the work, and "
+            "work left unordered may overlap.");
+        py_auto_context.def(
+            "unload_sub_devices",
+            &AutoContext::unload_sub_devices,
+            "Give the device back its whole grid. Raises if sub-device scopes are still open, unless the split failed. "
+            "If Metal refuses to unload the split, it stays loaded and the call can be retried. Does nothing without "
+            "a split.");
 
         // Socket manager controls
         py_auto_context.def(
