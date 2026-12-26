@@ -1,0 +1,407 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Export DRAM-interleaved model weight staging pads as a ``KvChunkAddressTable``.
+
+Each weight tensor is a 4D ``(1, 1, H, W)`` ``bfloat16`` ``TILE_LAYOUT`` (32x32)
+``DRAM_MEMORY_CONFIG`` tensor, replicated across every chip in the mesh.
+
+In tt-metal's DRAM-interleaved allocator, tile page ``p`` lives on DRAM bank
+``b = p % num_banks`` at bank offset ``base_addr + (p // num_banks) * 2048``.
+Each bank holds one contiguous 2048-byte-aligned run ``[base_addr, base_addr + bank_bytes)``.
+
+Because each ``KvChunkAddressTableConfig`` requires a uniform ``chunk_size_bytes``,
+each bank run is decomposed greedily across descending tile-aligned size tiers
+(default: ``256 KiB``, ``32 KiB``, ``4 KiB``, ``2 KiB``), storing each non-empty tier
+as a ``KvChunkTensorType.Snapshot`` config in one multi-config ``KvChunkAddressTable``
+with zero padding past any tensor's allocated DRAM buffer.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import ttnn
+
+from .weight_bridge import _manifest_entries, _validate_source_tensor
+
+TILE_HEIGHT = 32
+TILE_WIDTH = 32
+BF16_TILE_BYTES = TILE_HEIGHT * TILE_WIDTH * 2
+DRAM_ALIGNMENT_BYTES = 64
+DEFAULT_MAX_CHUNK_BYTES = 256 * 1024
+DEFAULT_CHUNK_TIERS: Tuple[int, ...] = (256 * 1024, 32 * 1024, 4 * 1024, BF16_TILE_BYTES)
+
+
+@dataclass(frozen=True)
+class WeightTableSummary:
+    """Metadata describing an exported weight chunk address table."""
+
+    num_tensors: int
+    num_slots: int
+    num_chunks: int
+    total_bytes: int
+    max_chunk_bytes: int
+    num_dram_banks: int
+    keys: Tuple[str, ...]
+    pb_path: Optional[str] = None
+    tier_chunk_counts: Tuple[Tuple[int, int], ...] = ()
+
+
+def validate_weight_tensor(key: str, tensor: "ttnn.Tensor") -> None:
+    """Validate that ``tensor`` matches the replicated bf16/32x32-TILE/DRAM-interleaved contract."""
+    _validate_source_tensor(key, tensor)
+    expected_tile = ttnn.Tile((TILE_HEIGHT, TILE_WIDTH))
+    if tensor.get_tile() != expected_tile:
+        raise ValueError(f"weight {key!r} must use {TILE_HEIGHT}x{TILE_WIDTH} tiles, got {tensor.get_tile()}")
+    page_size = int(tensor.buffer_aligned_page_size())
+    if page_size != BF16_TILE_BYTES:
+        raise ValueError(f"weight {key!r} must have buffer_aligned_page_size == {BF16_TILE_BYTES}, got {page_size}")
+
+
+def extract_weight_manifest(weights: Mapping[str, "ttnn.Tensor"]) -> List[Dict[str, Any]]:
+    """Return a deterministic, JSON-serializable manifest of weight entries."""
+    keys = sorted(weights.keys())
+    for key in keys:
+        validate_weight_tensor(key, weights[key])
+    return _manifest_entries(dict(weights), keys)
+
+
+def _validate_manifest(manifest: Sequence[Mapping[str, Any]]) -> List[Tuple[str, List[int], Any, Any]]:
+    """Validate all manifest entries up front before any DRAM allocations happen."""
+    if not manifest:
+        raise ValueError("manifest must be non-empty")
+
+    seen_keys: set[str] = set()
+    parsed: List[Tuple[str, List[int], Any, Any]] = []
+    for idx, entry in enumerate(manifest):
+        if "key" not in entry or not isinstance(entry["key"], str) or not entry["key"]:
+            raise ValueError(f"manifest[{idx}] must have a non-empty string 'key'")
+        key = entry["key"]
+        if key in seen_keys:
+            raise ValueError(f"manifest contains duplicate key {key!r}")
+        seen_keys.add(key)
+
+        raw_shape = entry.get("shape")
+        if not isinstance(raw_shape, (list, tuple)) or len(raw_shape) < 2:
+            raise ValueError(f"manifest entry {key!r} must have a shape with at least 2 dims, got {raw_shape!r}")
+        shape: List[int] = []
+        for d in raw_shape:
+            if isinstance(d, bool) or not isinstance(d, int) or d <= 0:
+                raise ValueError(f"manifest entry {key!r} shape dims must be positive ints, got {raw_shape!r}")
+            shape.append(d)
+
+        if "dtype" in entry:
+            dtype_name = entry["dtype"]
+            if not isinstance(dtype_name, str) or not hasattr(ttnn.DataType, dtype_name):
+                raise ValueError(f"manifest entry {key!r} has unknown dtype {dtype_name!r}")
+            dtype = getattr(ttnn.DataType, dtype_name)
+        else:
+            dtype = ttnn.bfloat16
+        if dtype != ttnn.bfloat16:
+            raise ValueError(f"manifest entry {key!r} must use bfloat16 dtype, got {dtype}")
+
+        if "layout" in entry:
+            layout_name = entry["layout"]
+            if not isinstance(layout_name, str) or not hasattr(ttnn.Layout, layout_name):
+                raise ValueError(f"manifest entry {key!r} has unknown layout {layout_name!r}")
+            layout = getattr(ttnn.Layout, layout_name)
+        else:
+            layout = ttnn.TILE_LAYOUT
+        if layout != ttnn.TILE_LAYOUT:
+            raise ValueError(f"manifest entry {key!r} must use TILE_LAYOUT, got {layout}")
+
+        parsed.append((key, shape, dtype, layout))
+    return parsed
+
+
+def allocate_weight_pads(
+    manifest: Sequence[Mapping[str, Any]],
+    devices: Any,
+    *,
+    num_slots: int = 1,
+) -> List[Dict[str, Any]]:
+    """Allocate ``num_slots`` fixed-address DRAM weight staging pads.
+
+    ``devices`` may be a single ``ttnn.MeshDevice`` (returning ``slots[slot][key] = ttnn.Tensor``)
+    or a sequence of submesh ``ttnn.MeshDevice``s (returning ``slots[slot][key] = [ttnn.Tensor, ...]``).
+    """
+    if isinstance(num_slots, bool) or not isinstance(num_slots, int) or num_slots < 1:
+        raise ValueError(f"num_slots must be an integer >= 1, got {num_slots!r}")
+    multi = isinstance(devices, (list, tuple))
+    dev_list = list(devices) if multi else [devices]
+    if not dev_list:
+        raise ValueError("devices must be non-empty")
+
+    parsed_manifest = _validate_manifest(manifest)
+
+    slots: List[Dict[str, Any]] = []
+    for _ in range(num_slots):
+        pad_dict: Dict[str, Any] = {}
+        for key, shape, dtype, layout in parsed_manifest:
+            tensors = [
+                ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(shape),
+                    dtype,
+                    layout,
+                    dev,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for dev in dev_list
+            ]
+            pad_dict[key] = tensors if multi else tensors[0]
+        slots.append(pad_dict)
+    return slots
+
+
+def _num_dram_banks(device: Any) -> int:
+    grid = device.dram_grid_size()
+    return int(grid.x) * int(grid.y)
+
+
+def _resolve_chunk_tiers(max_chunk_bytes: int) -> Tuple[int, ...]:
+    """Return descending tile-aligned chunk-size tiers capped at ``max_chunk_bytes``."""
+    tiers = [t for t in DEFAULT_CHUNK_TIERS if t <= max_chunk_bytes]
+    if max_chunk_bytes not in tiers:
+        tiers.insert(0, max_chunk_bytes)
+    if BF16_TILE_BYTES not in tiers:
+        tiers.append(BF16_TILE_BYTES)
+    return tuple(sorted(set(tiers), reverse=True))
+
+
+def _tensor_bank_chunks(
+    device_tensor: "ttnn.Tensor",
+    *,
+    num_banks: int,
+    tier_sizes: Sequence[int],
+) -> Dict[int, List[Tuple[int, int]]]:
+    """Decompose ``device_tensor``'s DRAM bank runs into fixed-size tiers: ``{tier_bytes: [(bank, offset), ...]}``."""
+    expected_tile = ttnn.Tile((TILE_HEIGHT, TILE_WIDTH))
+    if device_tensor.get_tile() != expected_tile:
+        raise ValueError(f"expected {TILE_HEIGHT}x{TILE_WIDTH} tiles, got {device_tensor.get_tile()}")
+    page_size = int(device_tensor.buffer_aligned_page_size())
+    if page_size != BF16_TILE_BYTES:
+        raise ValueError(f"expected buffer_aligned_page_size == {BF16_TILE_BYTES}, got {page_size}")
+
+    padded = [int(d) for d in device_tensor.padded_shape]
+    if len(padded) < 2 or padded[-2] % TILE_HEIGHT != 0 or padded[-1] % TILE_WIDTH != 0:
+        raise ValueError(f"unexpected tile padded_shape={padded}")
+    num_tiles = math.prod(padded) // (TILE_HEIGHT * TILE_WIDTH)
+    base_addr = int(device_tensor.buffer_address())
+    if base_addr < 0 or base_addr % DRAM_ALIGNMENT_BYTES != 0:
+        raise ValueError(f"DRAM buffer_address 0x{base_addr:x} is not {DRAM_ALIGNMENT_BYTES}B-aligned")
+
+    by_tier: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
+    for bank in range(num_banks):
+        if bank >= num_tiles:
+            break
+        tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
+        remaining = tiles_on_bank * BF16_TILE_BYTES
+        if base_addr + remaining > (1 << 32):
+            raise ValueError(
+                f"DRAM bank {bank} range [0x{base_addr:x}, 0x{base_addr + remaining:x}) exceeds 32-bit offset space"
+            )
+        offset = base_addr
+        for tb in tier_sizes:
+            while remaining >= tb:
+                by_tier[tb].append((bank, offset))
+                offset += tb
+                remaining -= tb
+        if remaining != 0:
+            raise RuntimeError(f"non-zero bank remainder {remaining} bytes after tier decomposition {tier_sizes}")
+    return by_tier
+
+
+def _fabric_node_ids_for_device(device: Any, mesh_id_override: Optional[int]) -> List[Any]:
+    """Return FabricNodeIds for every chip in ``device``, optionally rewriting ``mesh_id``."""
+    shape = device.shape
+    nodes: List[Any] = []
+    for coord in itertools.product(*(range(int(d)) for d in shape)):
+        node = device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
+        if mesh_id_override is not None:
+            node = ttnn.FabricNodeId(ttnn.MeshId(int(mesh_id_override)), int(node.chip_id))
+        nodes.append(node)
+    return nodes
+
+
+def _mesh_tensors(pad_value: Any) -> List["ttnn.Tensor"]:
+    if isinstance(pad_value, (list, tuple)):
+        return list(pad_value)
+    return [pad_value]
+
+
+def _single_device_tensors(pad_value: Any) -> List["ttnn.Tensor"]:
+    """Flatten a pad entry (single MeshDevice tensor or list of submesh tensors) to per-chip tensors."""
+    out: List["ttnn.Tensor"] = []
+    for t in _mesh_tensors(pad_value):
+        out.extend(ttnn.get_device_tensors(t))
+    return out
+
+
+def build_weight_chunk_table(
+    slot_pads: Sequence[Mapping[str, Any]],
+    *,
+    devices: Any,
+    host_name: str,
+    mesh_id_override: Optional[int] = None,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+    pb_path: Optional[str] = None,
+) -> Tuple[Any, WeightTableSummary]:
+    """Build (and optionally export to protobuf) a weight ``KvChunkAddressTable``.
+
+    Parameters
+    ----------
+    slot_pads:
+        Sequence of ``num_slots`` pad dicts (``slots[slot_idx][key]``). All slots must
+        hold the exact same keys and tensor shapes (logical and padded) across every
+        replica. DRAM buffer addresses may differ across slots, but must match across
+        all chips in the replicated device group for a given slot and key.
+    devices:
+        Single ``ttnn.MeshDevice`` or sequence of ``ttnn.MeshDevice``s matching ``slot_pads``.
+    host_name:
+        Host identifier registered for every ``FabricNodeId`` in the table.
+    mesh_id_override:
+        Optional mesh ID override applied to each ``FabricNodeId`` when distinct
+        ``(mesh_id, chip_id)`` identities are needed for sender and receiver meshes.
+    max_chunk_bytes:
+        Maximum byte length of a single chunk entry (must be a multiple of 2048).
+    pb_path:
+        If given, serialize the table to this path via ``export_to_protobuf_file``.
+    """
+    if (
+        isinstance(max_chunk_bytes, bool)
+        or not isinstance(max_chunk_bytes, int)
+        or max_chunk_bytes <= 0
+        or max_chunk_bytes % BF16_TILE_BYTES != 0
+    ):
+        raise ValueError(f"max_chunk_bytes must be a positive multiple of {BF16_TILE_BYTES}, got {max_chunk_bytes}")
+    if not slot_pads:
+        raise ValueError("slot_pads must be non-empty")
+
+    disagg = ttnn.experimental.disaggregation
+    dev_list = list(devices) if isinstance(devices, (list, tuple)) else [devices]
+    if not dev_list:
+        raise ValueError("devices must be non-empty")
+    num_banks = _num_dram_banks(dev_list[0])
+    for dev_idx, dev in enumerate(dev_list[1:], start=1):
+        dev_banks = _num_dram_banks(dev)
+        if dev_banks != num_banks:
+            raise ValueError(
+                f"devices[{dev_idx}] has {dev_banks} DRAM banks, expected {num_banks} (matching devices[0])"
+            )
+    keys = tuple(sorted(slot_pads[0].keys()))
+    if not keys:
+        raise ValueError("slot_pads[0] has no weight keys")
+
+    fabric_nodes: List[Any] = []
+    seen_nodes: set[Tuple[int, int]] = set()
+    for dev in dev_list:
+        for node in _fabric_node_ids_for_device(dev, mesh_id_override):
+            node_key = (int(node.mesh_id), int(node.chip_id))
+            if node_key in seen_nodes:
+                raise ValueError(f"duplicate FabricNodeId (mesh_id={node_key[0]}, chip_id={node_key[1]}) in devices")
+            seen_nodes.add(node_key)
+            fabric_nodes.append(node)
+
+    tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
+    expected_shapes: Dict[str, Tuple[Tuple[int, ...], Tuple[int, ...]]] = {}
+    per_slot_tiers: List[Dict[int, List[Tuple[int, int]]]] = []
+    for slot_idx, pad_dict in enumerate(slot_pads):
+        if tuple(sorted(pad_dict.keys())) != keys:
+            raise ValueError(f"slot {slot_idx} keys differ from slot 0")
+        slot_tiers: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
+        for key in keys:
+            m_tensors = _mesh_tensors(pad_dict[key])
+            if len(m_tensors) != len(dev_list):
+                raise RuntimeError(
+                    f"slot {slot_idx} key {key!r}: got {len(m_tensors)} mesh tensors for {len(dev_list)} devices"
+                )
+            for dev_idx, (dev, mesh_tensor) in enumerate(zip(dev_list, m_tensors)):
+                validate_weight_tensor(key, mesh_tensor)
+                t_dev = mesh_tensor.device()
+                if t_dev is None or t_dev.id() != dev.id():
+                    raise ValueError(
+                        f"slot {slot_idx} key {key!r} device[{dev_idx}]: tensor resides on device "
+                        f"{None if t_dev is None else t_dev.id()}, expected {dev.id()}"
+                    )
+            chip_tensors = _single_device_tensors(pad_dict[key])
+            if len(chip_tensors) != len(fabric_nodes):
+                raise RuntimeError(
+                    f"slot {slot_idx} key {key!r}: got {len(chip_tensors)} chip tensors for {len(fabric_nodes)} nodes"
+                )
+            ref_addr = int(chip_tensors[0].buffer_address())
+            for ci, ct in enumerate(chip_tensors):
+                ct_shapes = (tuple(int(d) for d in ct.shape), tuple(int(d) for d in ct.padded_shape))
+                if key not in expected_shapes:
+                    expected_shapes[key] = ct_shapes
+                elif ct_shapes != expected_shapes[key]:
+                    raise ValueError(
+                        f"slot {slot_idx} key {key!r} chip {ci}: shape/padded_shape {ct_shapes} "
+                        f"!= slot 0 {expected_shapes[key]}"
+                    )
+                if ci > 0 and int(ct.buffer_address()) != ref_addr:
+                    raise RuntimeError(
+                        f"slot {slot_idx} key {key!r}: chip {ci} buffer_address 0x{int(ct.buffer_address()):x} "
+                        f"!= chip 0 0x{ref_addr:x} (replicated DRAM pads must align across chips in one group)"
+                    )
+            tensor_tiers = _tensor_bank_chunks(chip_tensors[0], num_banks=num_banks, tier_sizes=tier_sizes)
+            for tb in tier_sizes:
+                slot_tiers[tb].extend(tensor_tiers[tb])
+        per_slot_tiers.append(slot_tiers)
+
+    active_tiers = tuple(tb for tb in tier_sizes if per_slot_tiers[0][tb])
+    if not active_tiers:
+        raise RuntimeError("weight table produced 0 chunks")
+
+    tier_chunk_counts = tuple((tb, len(per_slot_tiers[0][tb])) for tb in active_tiers)
+    num_chunks = sum(cnt for _, cnt in tier_chunk_counts)
+    total_bytes = sum(tb * cnt for tb, cnt in tier_chunk_counts)
+
+    configs = []
+    for tb, cnt in tier_chunk_counts:
+        cfg = disagg.KvChunkAddressTableConfig()
+        cfg.num_layers = 1
+        cfg.max_sequence_length = cnt
+        cfg.num_slots = len(slot_pads)
+        cfg.chunk_n_tokens = 1
+        cfg.chunk_size_bytes = tb
+        cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
+        configs.append(cfg)
+
+    table = disagg.KvChunkAddressTable(configs)
+    for node in fabric_nodes:
+        table.set_fabric_node_host(node, host_name)
+    group_idx = table.add_device_group(fabric_nodes)
+
+    for cfg_idx, tb in enumerate(active_tiers):
+        for slot_idx, slot_tiers in enumerate(per_slot_tiers):
+            for pos, (bank, offset) in enumerate(slot_tiers[tb]):
+                if offset < 0 or offset + tb > (1 << 32):
+                    raise ValueError(
+                        f"chunk offset range [0x{offset:x}, 0x{offset + tb:x}) exceeds 32-bit DRAM address space"
+                    )
+                loc = disagg.KvCacheLocation()
+                loc.noc_addr = (int(bank) << 32) | int(offset)
+                loc.size_bytes = int(tb)
+                loc.device_group_index = group_idx
+                table.set(layer=0, position=pos, slot=slot_idx, location=loc, config_id=cfg_idx)
+
+    if pb_path is not None:
+        disagg.export_to_protobuf_file(table, pb_path)
+
+    summary = WeightTableSummary(
+        num_tensors=len(keys),
+        num_slots=len(slot_pads),
+        num_chunks=num_chunks,
+        total_bytes=total_bytes,
+        max_chunk_bytes=max_chunk_bytes,
+        num_dram_banks=num_banks,
+        keys=keys,
+        pb_path=pb_path,
+        tier_chunk_counts=tier_chunk_counts,
+    )
+    return table, summary
