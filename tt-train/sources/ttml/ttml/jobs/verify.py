@@ -346,7 +346,8 @@ def verify_model(
     def presets_apply() -> str:
         if not covering:
             raise _NotApplicable(f"no preset covers {model_name}")
-        from .config import read_config
+        from .config import check_optimizer, read_config
+        from .strategies.sft import check as check_sft
 
         for p in covering:
             sft: dict[str, Any] = {"data": {"provider": "sst2"}}
@@ -358,6 +359,7 @@ def verify_model(
                 sft["model"] = model_block
             if p.method == "lora":
                 sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets)}
+            optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in p.optimizer}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
             for source in dict.fromkeys([model_name, source_dir] if p.hf_config else [model_name]):
                 job = {
@@ -365,12 +367,14 @@ def verify_model(
                         "model_source": source,
                         "batch_size": 1,
                         "max_steps": 1,
-                        "optimizer": {"type": "AdamW", "lr": 1e-4},
+                        "optimizer": optimizer,
                         "sft_config": sft,
                     },
                     "transformer_config": {"max_sequence_length": p.limits.max_sequence_length},
                 }
-                read_config(apply_preset(p, job))
+                settings = read_config(apply_preset(p, job))
+                check_optimizer(settings.optimizer)
+                check_sft(settings)
         return ", ".join(p.name for p in covering)
 
     _run(checks, "its presets apply to a job", presets_apply)
@@ -696,7 +700,12 @@ def _reuse_checks(
                 if self.abort_on_forward:
                     raise _AbortStep("simulated mid-step cancellation")
 
-            def on_step_end(self, trainer: Any, step: int, loss: float, lr: float) -> None:
+            def on_step_end(self, trainer: Any, step: int, *args: Any, **kwargs: Any) -> None:
+                if self.abort_on_forward:
+                    raise _AbortStep("simulated mid-step cancellation")
+                loss = args[0] if args else kwargs.get("loss")
+                if isinstance(loss, Mapping):
+                    loss = loss.get("train_loss", loss.get("loss"))
                 self.losses.append(float(loss))
 
             def on_train_error(self, trainer: Any, exception: BaseException) -> None:
@@ -714,6 +723,8 @@ def _reuse_checks(
         )
         if use_lora:
             sft["lora"] = {"r": 4, "alpha": 8, "target_modules": list(lora_targets)}
+        if selected_preset is not None and selected_preset.loss_type is not None:
+            sft["loss"] = {"type": selected_preset.loss_type, "options": _thaw(selected_preset.loss_options)}
         transformer: dict[str, Any] = {"max_sequence_length": base_settings.max_sequence_length}
         if base_settings.model_type is not None:
             transformer["model_type"] = base_settings.model_type
@@ -721,6 +732,10 @@ def _reuse_checks(
             transformer["runner_type"] = base_settings.runner_type
         if base_settings.embedding_placement is not None:
             transformer["embedding_placement"] = base_settings.embedding_placement
+        optimizer: dict[str, Any] = {"type": "AdamW", "lr": 1e-4}
+        if selected_preset is not None and selected_preset.optimizer:
+            optimizer = {k: v for k, v in {"lr": 1e-4}.items() if k not in selected_preset.optimizer}
+            optimizer.update(_thaw(selected_preset.optimizer))
         training_cfg: dict[str, Any] = {
             "model_source": hf_dir,
             "seed": 0,
@@ -728,7 +743,7 @@ def _reuse_checks(
             "validation_batch_size": batch_size,
             "max_steps": 1,
             "eval_every": 0,
-            "optimizer": {"type": "AdamW", "lr": 1e-4},
+            "optimizer": optimizer,
             "sft_config": sft,
         }
         if selected_preset is not None:
