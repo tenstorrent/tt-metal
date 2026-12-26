@@ -1,4 +1,4 @@
-Status: current: two users in turns with the drafter (bits, speed), accuracy past 131072, end of the 1M table on the boards | started at: 2026-12-26T20:33:00Z | next: soak of the evals' build, accuracy at 131072 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: up to which position rounds of the drafter equal single rows (test_spec_far) | started at: 2026-12-26T21:06:00Z | next: prefill branch's checks, soak of the evals' build, accuracy at 131072, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
