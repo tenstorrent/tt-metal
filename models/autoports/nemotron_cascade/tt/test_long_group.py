@@ -38,6 +38,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             route_pipeline=args.pipeline,
             partial_layout=args.partial,
             line_exchange=args.lines,
+            split=args.split,
             timing=clock,
             **a,
         )
@@ -81,6 +82,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--lines", type=int, choices=[0, 3, 4, 5, 6, 7, 8], default=0)
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
+    p.add_argument("--split", type=int, default=0)
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--fp32", action="store_true")

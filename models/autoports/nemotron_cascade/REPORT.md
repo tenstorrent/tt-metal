@@ -1,4 +1,4 @@
-Current item — expert activation rings | 2026-12-26T04:12:40Z | Next — validate tails and compressed precision | B1 32768 DRAM 57.92%
+Current item — split expert traffic across both NoCs | 2026-12-26T04:13:43Z | Next — joined latency and accuracy | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -340,3 +340,6 @@ Mean marker interval 0.901 µs.
 * Expert overlap estimate 0.3 h. Use separate L1 activation windows and prepare the following input while computing down, issue the FP32 read during up and remove two barriers. At 84 and ~65 HiFi4 K tiles with 64 cycles/tile and 27 waves, raw up and down work takes ~0.19 ms per layer. Recovering one quarter of this through overlap would save ~1.1 ms for 128 tokens. Check exact order vs the 32-row program.
 
 * Ring exchange estimate 0.25 h. After replicating a tile within each row, move up to ten consecutive tiles per hop through each column, avoiding crossing traffic. The 9-hop receive floor at 1350 MHz, 32 B/cycle and 20480 B per hop is 4.27 µs before handshakes, vs 24.62 µs for row unicast and column multicast. Probe an additional 5 µs saving per exchange, worth up to 6.2 ms per 128-row prompt before overlap. The previous overlap estimate was corrected from 256 to 64 HiFi4 cycles per tile before measurement.
+
+* f28423ab0b5 measured 128-token layer 1. Row replication and column multicast reduced 2.476 to 2.291 ms. Splitting DRAM and column traffic across NoCs on a 4:3 pattern reduced that to 1.863, or 1.771 ms with whole-expert placement (vs 2.368). The latter projects to 13.7 ms per 128-token prompt including improved weight throughput. Two-sided BFP8_B on a single read network with whole-expert placement took 1.840 ms. T1024 direct sends vs column multicast 9.306→8.637 ms or 7.797→7.247 for identical rows, ~15.4 ms saving per 1024 tokens. Matched each rank bit-for-bit against smaller chunks. Use column multicasts and the split on T128, column multicasts on T1024, and test the joined setup.
+* Additional splits estimate 0.15 h. Take the 4:3 split from T128 to the B16 and T1024 programs. If throughput rose by the same 19% at B16 and T1024 on the part limited by DRAM, from 12.83 ms and ~74 ms of compulsory reads respectively, a further 2–3 ms and 12–15 ms might be recoverable.

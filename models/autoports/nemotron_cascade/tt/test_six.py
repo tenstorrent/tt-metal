@@ -20,12 +20,12 @@ def benchmark(mesh, layer, source, batch, valid):
     out = upload(mesh, torch.zeros((4, 32, 2688)), True)
 
     def step(wave):
-        run(mesh, batch, x=inputs, output=out, route_union=True, union_wave=wave, **layer)
+        run(mesh, batch, x=inputs, output=out, route_union=True, union_wave=2, split=wave, **layer)
 
     def read():
         return torch.stack([ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)])
 
-    for wave in (0, 1, 2):
+    for wave in (0, 1):
         step(wave)
         result = read()
         assert result.isfinite().all()
@@ -47,7 +47,7 @@ def benchmark(mesh, layer, source, batch, valid):
             samples.append((time.perf_counter() - start) * 1e6 / 12)
         ttnn.release_trace(mesh, trace)
         torch.testing.assert_close(read(), reference, rtol=0, atol=0)
-        print("B", batch, "valid", valid, "schedule", wave, "us", round(statistics.median(samples), 3), flush=True)
+        print("B", batch, "valid", valid, "split", wave, "us", round(statistics.median(samples), 3), flush=True)
 
 
 if __name__ == "__main__":
