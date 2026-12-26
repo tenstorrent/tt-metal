@@ -43,7 +43,7 @@ def main():
         w = lambda c, off: int(t[ix(c), off // 4])
         n = w(WK[0], 0x200)
         drawn = []
-        print(f"DUMP chip {dev}: {n} tasks, next ticket {w(WK[0], 0x30)}, list seen by {int((t[:, 0x20 // 4] == 1).sum())} cores", flush=True)
+        print(f"DUMP chip {dev}: {n} tasks, next ticket {w(RD[0], 0x10)}, workers that reported {w(RD[0], 0x50)}, sums {w(RD[0], 0)} {w(RD[0], 0x40)}, check failed {w(RD[0], 0x164)}, list seen by {int((t[:, 0x20 // 4] == 1).sum())} cores", flush=True)
         for i, c in enumerate(WK):
             st = [w(c, 0x100 + 4 * k) for k in range(64)]
             q, taken = st[14], st[15]
@@ -51,7 +51,7 @@ def main():
             drawn += mine
             freed, flags = w(c, 0x50), [w(c, 0x80 + 16 * s) for s in range(SLOTS)]
             if freed < q or not st[3]:
-                print(f"DUMP   worker {i} {tuple(c)}: tickets {mine}, last answer {w(c, 0x40):#x}, late {st[7]}, slices asked {q}, used {freed}, flags {flags}, done {bool(st[3])}")
+                print(f"DUMP   worker {i} {tuple(c)}: tickets {mine}, last answer {w(c, 0x40):#x}, slices asked {q}, used {freed}, flags {flags}, done {bool(st[3])}")
                 for k in range(freed, q):
                     e = mine[k // 8 - taken] if k // 8 - taken >= -len(mine) else None
                     if e is None:

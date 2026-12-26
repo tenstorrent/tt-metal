@@ -89,7 +89,7 @@ void kernel_main() {
     const uint32_t ntask = list[0];
     st[2] = get_timestamp_32b();
 
-    uint32_t task[HDRS], tick[HDRS], taken = 0, q = 0, g = 0, r = 0, stage = 0, gather = 0, late = 0;
+    uint32_t task[HDRS], tick[HDRS], taken = 0, q = 0, g = 0, r = 0, stage = 0, gather = 0, sum = 0, sq = 0;
     bool fin = false;
     auto mail = [&](uint32_t bank, uint32_t reader, uint32_t expert, uint32_t slot, uint32_t flag) {
         const uint32_t s = B + STAGE + 16 * stage;
@@ -103,19 +103,25 @@ void kernel_main() {
         invalidate_l1_cache();
         const uint32_t freed = *W32(B + C_FREED);
         if (!fin && q == taken * 8) {
-            fetch_add(at(B, WK, B + C_TICKET), B + C_RET);
+            fetch_add(at(B, RD, B + C_TASK), B + C_RET);
             noc_async_atomic_barrier();
             fetch_add_end();
-            uint32_t t = fetched(B + C_RET, late);
-#ifdef P_LOSE_TASK  // tests only: what a stale answer would do
-            if (t == P_LOSE_TASK && taken) t = tick[(taken - 1) % HDRS];
-#endif
+            invalidate_l1_cache();
+            const uint32_t t = *W32(B + C_RET);
             if (t >= ntask) {
                 fin = true;
+#ifdef P_BAD_SUM  // tests only: does check_tasks see it?
+                if (me == 1) sq += 2;
+#endif
+                noc_semaphore_inc(at(B, RD, B + C_SUM), sum);
+                noc_semaphore_inc(at(B, RD, B + C_SQ), sq);
+                noc_async_atomic_barrier();
+                noc_semaphore_inc(at(B, RD, B + C_ENDS), 1);
                 volatile uint32_t* h = hdr(B, taken);
                 h[1] = 0; (void)h[1]; h[0] = taken + 1;
             } else {
                 tick[taken % HDRS] = t;
+                sum += t, sq += t * t;
                 st[33 + taken % 31] = t;  // for tests/p_dump.py: the tickets, how many, slices asked for
                 st[15] = taken + 1;
                 task[taken++ % HDRS] = list[4 + t];
@@ -183,9 +189,9 @@ void kernel_main() {
         if (fin && freed == q) break;
     }
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
     st[3] = get_timestamp_32b();
     st[4] = taken;
     st[5] = gather;
     st[6] = ntask;
-    st[7] = late;
 }

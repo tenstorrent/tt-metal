@@ -15,6 +15,8 @@ enum : uint32_t {
     FLAGS = 0x80, STAMPS = 0x100, LIST = 0x200, OWNIN = 0x1E00, OWNROW = 0x2600, MAIL = 0x2E00, TOTIN = 0x3000, TOTOUT = 0x3400,
     STAGE = 0x3480, OWNOUT = 0x3800, HDR = 0x4000, SCR = 0x6000, BRET = 0x7000, BTRL = 0x7200, COORD = 0x7400, HLAND = 0x77F0, ENT = 0x8000, IDS = 0xC000, WTS = 0xE000
 };
+// reader 0: the task counter; sums over the tasks done of their numbers and of the squares; workers that have reported
+enum : uint32_t { C_TASK = C_SCHED, C_SUM = C_ROWS, C_SQ = C_RET, C_ENDS = C_FREED };
 // adders: C_TICKET counts contributions handed out, C_HEAD those added; inbox trailers behind the rows
 constexpr uint32_t PTRL = PINB + INBOX * ROWB;
 
@@ -35,30 +37,27 @@ constexpr uint32_t RD = NHOME, WK = NHOME + NR;
 inline void wait_eq(uint32_t a, uint32_t v) {
     while (*W32(a) != v) invalidate_l1_cache();
 }
-// adds 1 at `to`; the value before lands in this core's L1 at ret: read it with fetched(). The atomics' barrier only says that the
-// answers were counted; the word can still be the old one then (a worker took its last ticket again, the new task was lost).
-constexpr uint32_t NOT_YET = 0xffffffff;
+// adds 1 at `to`; the value before lands in this core's L1 at ret, before the atomics' barrier passes. `to` must be on a core that has
+// no atomic of its own under way on this NoC: the write of that one's answer into its L1 is an atomic too, and a request served in the
+// same cycles can be answered with the word at that address instead of its own (Blackhole; tt-isa-documentation,
+// WormholeB0/NoC/Atomics.md, "a response can carry the wrong Result"). The reader cores issue none in this stage: PREFILL.md.
 inline void fetch_add(uint64_t to, uint32_t ret) {
-#ifndef P_TICKET_UNCHECKED  // as it was, for tests of what the mark is good for
-    *W32(ret) = NOT_YET;
-    invalidate_l1_cache();
-    (void)*W32(ret);  // the mark is in L1 before the request leaves
-#endif
     noc_fast_atomic_increment<noc_mode, true>(noc_index, write_at_cmd_buf, to, NOC_UNICAST_WRITE_VC, 1, 31, false, false, ret);
-}
-inline uint32_t fetched(uint32_t ret, uint32_t& late) {  // late: counts values that were not there at the first look
-    invalidate_l1_cache();
-    uint32_t v = *W32(ret);
-#ifndef P_TICKET_UNCHECKED
-    if (v == NOT_YET) {
-        ++late;
-        while ((v = *W32(ret)) == NOT_YET) invalidate_l1_cache();
-    }
-#endif
-    return v;
 }
 inline void fetch_add_end() {
     while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
     NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO, MEM_NOC_ATOMIC_RET_VAL_ADDR);
+}
+// reader 0, when its slices are out: was every task done once? If not the stage must not end: wrong sums would go on. The stop shows on
+// the host as a timeout; STAMPS + 25: {1, sum, squares, tasks}
+inline void check_tasks(uint32_t B) {
+    wait_eq(B + C_ENDS, PW);
+    const uint32_t n = W32(B + LIST)[0];
+    uint32_t sum = 0, sq = 0;
+    for (uint32_t t = 0; t < n; ++t) sum += t, sq += t * t;
+    if (*W32(B + C_SUM) == sum && *W32(B + C_SQ) == sq) return;
+    volatile uint32_t* st = W32(B + STAMPS + 25 * 4);
+    st[1] = *W32(B + C_SUM); st[2] = *W32(B + C_SQ); st[3] = n; st[0] = 1;
+    for (;;) invalidate_l1_cache();
 }
 #endif

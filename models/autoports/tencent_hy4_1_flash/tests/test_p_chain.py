@@ -97,13 +97,16 @@ def main(first, last, T, text, used_tokens=None):
                 out.append(np.stack([v[:, q // 2 * 4 : q // 2 * 4 + 4, q % 2] for q in range(8)], 1).reshape(4, 32).T)
             return np.concatenate(out)
 
-        tickets = np.zeros(4, np.int64)  # of the experts' workers: tasks taken, late answers for them, rows sent, late answers for them
+        tasks = []
 
         def count(name):
-            """an answer is late when the atomics' barrier has passed and the word is still the old one"""
+            """the experts' tasks: done once each? (the kernels check it too, and stop if not)"""
             if name == "experts":
-                w = st.read()[:, [GRID.index(k) for k in c.mlp.workers], 0x1100 // 4 : 0x1100 // 4 + 14].astype(np.int64)  # STAMPS
-                tickets[:] += [w[..., 4].sum(), w[..., 7].sum(), 4 * T * 16, w[..., 13].sum()]
+                x = st.read()[:, GRID.index(c.mlp.readers[0]), 0x1000 // 4 :].astype(np.int64)  # C_SUM, C_SQ, C_ENDS, LIST of reader 0
+                for v in x:
+                    n = int(v[0x200 // 4])
+                    ok = (v[0], v[0x40 // 4], v[0x50 // 4]) == (sum(range(n)) % 2**32, sum(t * t for t in range(n)) % 2**32, len(c.mlp.workers))
+                    tasks.append(n if ok else -n)
 
         def each(l, name):
             """behind every program: what it left, against the golden's stage where there is one"""
@@ -146,11 +149,11 @@ def main(first, last, T, text, used_tokens=None):
                 report("residual behind the attention", l, residual(x(), f, R), gold("resid_mid"))
 
         beat = None
-        if os.environ.get("P_LOSE_TASK"):  # a stop on purpose, to try tests/p_dump.py: the job has to be ended by its watchdog
+        if os.environ.get("P_BAD_SUM"):  # a stop on purpose, to try tests/p_dump.py: the job has to be ended by its watchdog
             from models.autoports.tencent_hy4_1_flash.tests import p_dump
 
             beat = os.environ["P_BEAT"]
-            open(beat, "w").write(f"start, ticket {os.environ['P_LOSE_TASK']} will be lost")
+            open(beat, "w").write("start, a wrong sum is coming")
             p_dump.start(c, st.l1, beat, 30)
         st.fill(mem)
 
@@ -187,7 +190,8 @@ def main(first, last, T, text, used_tokens=None):
                 same = np.array_equal(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), residual(clean.view(np.uint8).reshape(4, 110, -1), f, R))
                 print(f"RES on used memory ({kind}): residual {'equal' if same else 'DIFFERENT'}", flush=True)
                 bad += [] if same else [kind]
-        print(f"RES tickets: {tickets[0]} tasks, {tickets[1]} answers late; {tickets[2]} rows, {tickets[3]} answers late")
+        print(f"RES experts: {len(tasks)} stages, {sum(map(abs, tasks))} tasks, sums wrong in {sum(n <= 0 for n in tasks)}")
+        bad += ["tasks"] * any(n <= 0 for n in tasks)
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
