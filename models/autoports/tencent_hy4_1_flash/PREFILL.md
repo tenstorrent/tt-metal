@@ -318,6 +318,7 @@ agentic, each case once, counted over 4 chips (the chips agree, so a token count
 |---|---|---|
 | 128 tokens, wrong experts | 336 of 6,144, in all 12 cases: 2 to 11 of the 128 tokens, only tokens 0-7 and 32-39 | 0 of 6,144 |
 | 512 tokens, wrong experts | none: the sets are as often the golden ones as with the fix | 0 of 24,576 |
+| 512 tokens, weights not those of the scores that had arrived | 972 of 24,576, in all 12 cases: 13 to 28 of the 512 tokens | 0 of 24,576 (73fad0f51f3; at 128 tokens 0 of 6,144) |
 | 512 tokens, worst error of a token's weights against the golden | 0.29 to 0.66 | 4.4e-4 to 1.5e-3 |
 | 512 tokens, worst token of the MLP's output | 0.62 | 0.18 |
 
@@ -384,6 +385,10 @@ No other kernel of prefill uses the value an atomic returns.
 Check that stays: every worker adds up its tickets and their squares; reader 0 compares with the sums for 0 .. n - 1 and holds the stage if
 they differ. A count would not do, it is right when one task is done twice and one never. The adders need none: each takes slots
 0 .. n - 1 one after the other, so a slot number given twice leaves another slot empty and the adder waits.
+
+What the host sees when the check fails (tests/test_p_chain.py with P_BAD_SUM=1, one worker's sum made wrong, one layer at 512 tokens,
+no server): with TT_METAL_OPERATION_TIMEOUT_SECONDS=30 a RuntimeError 31.9 s after the first program, "TIMEOUT: device timeout, potential
+hang detected, the device is unrecoverable" (cq_backing.cpp:299). The chips have to be reset after it.
 
 Were wrong tokens possible before the fix? Yes. The stage could end with wrong sums if the task done twice (a) and the one never done (b)
 needed the same reader (a = b mod 4) and had the same number of tokens for each of the 32 adders. On the real routes of four texts
