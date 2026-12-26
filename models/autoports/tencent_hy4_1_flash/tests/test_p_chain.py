@@ -69,16 +69,36 @@ def main(first, last, T, text):
         c.inputs(np.r_[[120002, 120002], ids].astype(np.int32), 0, T, 0, Tables(ram=False))
         bad, seen = [], {}
 
+        def tile(x, chip, core, off, wide):
+            """a tile at (core, off) of a chip, fp32 [32, 32]"""
+            v = np.ascontiguousarray(x[chip, core, off : off + (4096 if wide else 2048)])
+            return untile((v.view(np.float32) if wide else (v.view(np.uint16).astype(np.uint32) << 16).view(np.float32)).reshape(1, 1, 1024))
+
+        def report(what, l, got, want):
+            e = rel(got, want)
+            print(f"RES layer {l:2d} {what}: {e.mean():.3e} mean, {np.median(e):.3e} median, {e.max():.3e} max, {int((~np.isfinite(got)).sum())} not finite", flush=True)
+            if not np.isfinite(got).all():
+                bad.append((l, what))
+
         def each(l, name):
-            if name != "boundary":
-                return
-            seen[l] = seen.get(l, 0) + 1
-            if seen[l] == (3 if l == first else 2):  # behind the MLP (the first layer has the start's boundary too)
-                got, want = residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), g.resid_in(l + 1)[:T].numpy()
-                e = rel(got, want)
-                print(f"RES residual behind layer {l}: {e.mean():.3e} mean, {np.median(e):.3e} median, {e.max():.3e} max", flush=True)
-                if not np.isfinite(e).all():
-                    bad.append(l)
+            k = c.kind(l)
+            x = lambda: st.read().view(np.uint8).reshape(4, 110, -1)
+            gold = lambda n: g.stage(l, n)[:T].float().numpy()
+            if name == "attention matmul":
+                A = c.A[k].m
+                at, y = S.mm_out(R, A.P, A.cols, "q_a", A.out), x()
+                report("q_a", l, np.concatenate([np.concatenate([tile(y, 0, *at(r, j), True) for j in range(32)], 1) for r in range(R)]), gold("q_a"))
+            elif name == {"swa": "swa", "dsa": "sum of parts"}[k]:
+                at, y, n = S.mm_home(R, 8, c.att[k].home), x(), 128 if k == "swa" else 64
+                got = np.concatenate([np.concatenate([tile(y, h, *at(r, j), False) for h in range(4) for j in range(n)], 1) for r in range(R)])
+                report("gate x values", l, got, (gold("attn_gate") * gold("attn_heads")).reshape(T, -1))
+            elif name == "boundary":
+                seen[l] = seen.get(l, 0) + 1
+                last = 3 if l == first else 2  # behind the MLP (the first layer has the start's boundary too)
+                if seen[l] == last - 1:
+                    report("residual behind the attention", l, residual(x(), f, R), g.stage(l, "resid_mid")[:T].float().numpy())
+                elif seen[l] == last:
+                    report("residual behind the MLP", l, residual(x(), f, R), g.resid_in(l + 1)[:T].numpy())
 
         st.fill(mem)
         c.run(each)

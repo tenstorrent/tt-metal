@@ -112,6 +112,34 @@ class Matmul:
         return -(-steps // S.ROWS) * p * kb * 2048, p * max(len(c) for _, c, _ in P) * 4096, 2 * (p * kb * 2048 + max(b for _, _, b in P))
 
 
+class Tables:
+    """A matmul's tables in DRAM, one version per set of weight addresses. The same matrices lie at different places in the images of
+    layer 0, of the engram layers and of the others; everything else about the matmul must be the same, so the programs are shared."""
+
+    def __init__(self, f, m, layer0, offs, plan_of):
+        """m: Matmul for layer0; plan_of(layer, offs) -> (plan, steps)"""
+        self.f, self.m, self.plan_of, self.first, self.sets = f, m, plan_of, self.key(layer0, offs), {}
+        self.sets[self.first] = f.image(m.image)
+
+    @staticmethod
+    def key(layer, offs):
+        return layer == 0, layer in L.DSA, layer in L.ENGRAM, repr(offs["streams"])
+
+    @staticmethod
+    def shape(P):
+        return [([(c.seg, c.fmt, c.ct, c.kn, c.kofs, c.group, c.col, c.ofs, c.first, c.stride, c.cofs) for c in ch], list(cols), size) for ch, cols, size in P]
+
+    def __call__(self, layer=None, offs=None):
+        """-> (DRAM tensor, size word) for this layer; without arguments for layer0"""
+        k = self.first if layer is None else self.key(layer, offs)
+        if k not in self.sets:
+            P, steps = self.plan_of(layer, offs)
+            m = self.m
+            assert steps == m.steps and self.shape(P) == self.shape(m.P), f"layer {layer}: another matmul, not only other addresses"
+            self.sets[k] = self.f.image(Matmul(m.R, P, steps, m.kb, m.base, m.home, m.out, m.cbs, self.f.xy, m.keep).image)
+        return self.sets[k]
+
+
 def image_bytes(w):
     """L1 bytes of an image, from the word that describes it to p_load.hpp"""
     return w >> 16 or (w & 0xFF) * PAGE
@@ -291,6 +319,7 @@ class Oproj:
         out = home + h if home < IMG + MIMG + o + o // 2 + c else IMG  # behind the inputs, or in front of them
         f.region("tables o", tables, MIMG, t - 1 if t0 is None else t0, t); f.region("home o", home, h, t - 1, t); f.region("out o", out, o, t, t + 1); f.region("buffers o", out + o, c, t, t)  # fmt: skip
         self.f, self.m = f, Matmul(R, P, steps, 8, tables, home, out, out + o, f.xy)
+        self.tables = Tables(f, self.m, layer0, offs, lambda l, o: plan(l, ["o_proj"], 8, o))
         self.out = out + o
         self.end = f.region("out o bf16", self.out, o // 2, t + 1, t + 2)
         self.glue = f.glue({i: [(0, self.m.rows[x] * self.m.cols, out, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
@@ -396,15 +425,17 @@ class Engram:
             tab, pages, where = f.table(S.to_owner(R, 96 * (b - a), lambda r, k: at0(r, k + 96 * a), dst))
             scratch = f.top - pages * PAGE - 65536
             assert scratch >= (self.d["E_MASK"] + 4096 if one else self.end), (hex(scratch), hex(self.end))
-            self.passes.append((a, b, m, f.image(m.image), glue, shuffle_program(f.st, tab, pages, CTL, scratch, where=where), tab))
+            img = Tables(f, m, layer0, offs, lambda l, o, a=a, b=b: plan(l, ["engram"], 6, o, only=(3072 * a, 3072 * b)))
+            self.passes.append((a, b, m, img, glue, shuffle_program(f.st, tab, pages, CTL, scratch, where=where), tab))
 
-    def programs(self, weights, v, consts, index, zero):
+    def programs(self, weights, v, consts, index, zero, layer=None, offs=None):
         """v: DRAM tensor of engram_input; consts: of engram_constants, index: which of its layers; zero: B_PART of the edge that follows"""
         f, l1, R, out = self.f, self.f.st.l1, self.f.R, []
         mask = -(-R * 12 * 2048 // PAGE)
         members = {GRID[i]: (j, r, q) for r, q in enumerate(self.g) for j, i in enumerate(q)}
         common = [f.B(), consts.buffer_address(), index, v.buffer_address(), mask]
-        for a, b, m, img, glue, shuffle, tab in self.passes:
+        for a, b, m, tables, glue, shuffle, tab in self.passes:
+            img = tables(layer, offs)
             rt = {(x, y): [i, x * m.per, m.rows[x] if y < self.steps else 0, y] for i, (x, y) in enumerate(GRID)}
             load = kernel("p_e_load.cpp", FULL, dm(1, 0), rt, [f.B(), v.buffer_address(), 1, img[0].buffer_address(), img[1], IMG], [("E_KB", 6), ("E_HOME", self.home)])
             ks, d = [], [*self.d.items(), ("E_ZERO", zero), ("E_M0", a), ("E_M1", b)]
@@ -487,10 +518,11 @@ class AttnIn:
         self.m = Matmul(R, P, steps, 6, at, self.home, out, self.home + h, f.xy)
         im = np.zeros((110, PAGE), np.uint8)  # reaches into the outputs: loaded before they are made
         im[:, :4096] = np.ascontiguousarray(control(P) if callable(control) else control).view(np.uint8).reshape(110, 4096)
-        self.img, self.ctl, self.tables = f.image(self.m.image), f.image(im, 4096), at
+        self.ctl, self.tables = f.image(im, 4096), at
+        self.img = Tables(f, self.m, layer0, offs, lambda l, o: plan(l, self.NAMES, 6, o))
 
-    def images(self):
-        return [(*self.ctl, self.BASE), (*self.img, self.tables)]
+    def images(self, layer=None, offs=None):
+        return [(*self.ctl, self.BASE), (*self.img(layer, offs), self.tables)]
 
     def programs(self, weights):
         return [("attention matmul", self.f.matmul(self.m, weights), [weights, self.f.st.l1])]
@@ -607,7 +639,9 @@ class Mlp:
         f.region("tables 2, 3", IMG, 2 * MIMG, 7, 8); f.region("home 2", home2, h2, 8, 8); f.region("parts", parts, 4 * h2, 7, 8); f.region("out 2", out2, o2, 8, 9); f.region("buffers 2, 3", cb2, max(c2, c3), 8, 8); f.region("scratch 2", self.scratch2, PAGE + 65536, 7, 7)  # fmt: skip
         self.m2 = Matmul(R, self.P2, s2, 6, IMG, home2, out2, cb2, f.xy)
         self.m3 = Matmul(R, self.P3, s3, 6, IMG + MIMG, f.yh, out2, cb2, f.xy, keep=True)
-        self.img1, self.img2, self.img3 = f.image(self.m1.image), f.image(self.m2.image), f.image(self.m3.image)
+        self.img1 = Tables(f, self.m1, layer0, offs, lambda l, o: plan(l, self.NAMES, 6, o))
+        self.img2 = Tables(f, self.m2, layer0, offs, lambda l, o: plan(l, ["post"], 6, o))
+        self.img3 = f.image(self.m3.image)  # the second copies of down lie at the same places in all layers
         to = S.mm_home(R, 6, 0)
         runs = []
         for c in range(4):
@@ -617,17 +651,18 @@ class Mlp:
                     core, off = to(r, k % 12)
                     t.append((r, self.v + 96 * 1024 + k * 2048, core, parts + c * h2 + off, (k // 12 - c) % 4))
             runs.append(S.merge(t, 2048))
-        self.shuffle2, self.tab2, n = f.shuffle(runs, self.scratch2, [(*self.img2, IMG), (*self.img3, IMG + MIMG)])
-        assert n <= PAGE + 65536
+        self.tab2, pages, where = f.table(runs)
+        assert pages <= 1
+        self.shuffle2 = lambda img: shuffle_program(f.st, self.tab2, pages, CTL, self.scratch2, [(*img, IMG), (*self.img3, IMG + MIMG)], where)
         self.glue4 = f.glue({i: [(3, self.m2.rows[x] * 6, parts, 2048, home2, 2048, h2, 0)] for i, (x, y) in enumerate(GRID) if y < s2 and self.m2.rows[x]}, fmt=B16)
         self.out = cb2
         self.end = f.region("out", self.out, o2 // 2, 9, 10)
         self.glue5 = f.glue({i: [(0, self.m2.rows[x] * self.m2.cols, out2, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m2.rows[x]})
         self.out_at = S.mm_out(R, self.P2, self.m2.cols, "post", self.out)
 
-    def images(self, bias):
+    def images(self, bias, layer=None, offs=None):
         """what the shuffle before matmul 1 has to load; bias: DRAM tensor of bias_image"""
-        return [(*self.img1, IMG), (bias, 0x101, self.bias)]
+        return [(*self.img1(layer, offs), IMG), (bias, 0x101, self.bias)]
 
     def _rows(self, mode, rows, tiles, src=0):
         f, at = self.f, crs(GRID[: self.f.R])
@@ -669,9 +704,9 @@ class Mlp:
         ks.append(kernel("p_x_add.cpp", cr, compute("HiFi2"), {c: [len(range(k, f.T, NR)) * 16] for k, c in enumerate(self.readers)}, [B], d))
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
-    def programs(self, weights, down, expert_base):
+    def programs(self, weights, down, expert_base, layer=None, offs=None):
         """[(name, program, tensors)] for a layer: its image and its shared_down pages in DRAM"""
-        f, l1 = self.f, self.f.st.l1
+        f, l1, img2 = self.f, self.f.st.l1, self.img2(layer, offs)
         return [("matmul 1", f.matmul(self.m1, weights), [weights, l1]), ("glue 1", self.glue1, [l1, l1]), ("shuffle 1", self.shuffle1, [self.tab1, self.ximg[0], l1]), ("glue 2", self.glue2, [l1, l1]),
-                ("experts", self.experts(weights, expert_base), [weights, l1]), ("sums to bf16", self.glue3a, [l1, l1]), ("tilize", self.glue3b, [l1, l1]), ("shuffle 2", self.shuffle2, [self.tab2, self.img2[0], self.img3[0], l1]),
+                ("experts", self.experts(weights, expert_base), [weights, l1]), ("sums to bf16", self.glue3a, [l1, l1]), ("tilize", self.glue3b, [l1, l1]), ("shuffle 2", self.shuffle2(img2), [self.tab2, img2[0], self.img3[0], l1]),
                 ("add parts", self.glue4, [l1, l1]), ("matmul 2", f.matmul(self.m2, weights), [weights, l1]), ("matmul 3", f.matmul(self.m3, down), [down, l1]), ("glue 5", self.glue5, [l1, l1])]  # fmt: skip

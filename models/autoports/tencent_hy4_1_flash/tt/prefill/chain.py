@@ -38,7 +38,7 @@ class Chain:
         self.consts, self.down, self.bias, self.econ = fixed.consts, fixed.down, fixed.bias, fixed.econ
         t0 = time.time()
         frame = lambda parked=False: F.Frame(m, T, size=size, l1=l1, parked=parked)
-        kind = lambda l: "dsa" if l in L.DSA else "swa"
+        kind = self.kind = lambda l: "dsa" if l in L.DSA else "swa"
         first = {k: next(l for l in self.layers if kind(l) == k) for k in {kind(l) for l in self.layers}}
         self.A, self.O, self.after_att, self.after_mlp, self.before, self.mlp, self.dense = {}, {}, {}, {}, {}, None, None
         if any(self.layers):
@@ -77,32 +77,32 @@ class Chain:
         self.start_edge = F.Edge(f, None, 0x96000, self.A[kind(self.layers[0])].home, 2)
         self.start = F.Start(f, self.start_edge, W.embedding(), 1)
         self.park = F.Park(f) if frame(True).parked else None
-        self.oimg = {k: f.image(o.m.image) for k, o in self.O.items()}
         el = fixed.eng
         self.vec = {l: dram(m, np.zeros((4, -(-T * 384 * 2 // F.PAGE) + -(-T // 512), F.PAGE), np.uint8), F.PAGE) for l in el}
         self.page = page  # DRAM, one page: start, end, slot, ring; the attentions read it
         self.progs, self.tid = self._list(kind, el), None
         print(f"prefill chain T {T}: {len(self.progs)} programs for {len(self.layers)} layers described in {time.time() - t0:.1f} s", flush=True)
 
-    def _into(self, k):
-        """what the shuffle in front of an attention brings along"""
-        return [*self.A[k].images(), (*self.oimg[k], self.O[k].m.base)]
+    def _into(self, l):
+        """what the shuffle in front of layer l's attention brings along"""
+        A, O, offs = self.A[self.kind(l)], self.O[self.kind(l)], self.W.off[l]
+        return [*A.images(l, offs), (*O.tables(l, offs), O.m.base)]
 
     def _list(self, kind, el):
         W, ls = self.W, self.layers
         # a chain that does not begin at layer 0 (tests) finds the residual in L1, and zeros in the parts and post weights
         first = ls[0]
         out = [(first, *p) for p in self.start.programs()] if first == 0 else []
-        out += [(first, *p) for p in self.start_edge.programs(self.consts, 2 * first - 1 if first else F.START, self._into(kind(first)))]
+        out += [(first, *p) for p in self.start_edge.programs(self.consts, 2 * first - 1 if first else F.START, self._into(first))]
         for l, nxt in zip(ls, [*ls[1:], None]):
             k, o = kind(l), []
             o += self.A[k].programs(W.buf[l]) + (self.att[k].programs(l) if l != self.stop else self.att[k].programs(l, state_only=True))
             if l != self.stop:
                 o += self.O[k].programs(W.buf[l])
                 s = self.mlp if l else self.dense
-                o += self.after_att[k, bool(l)].programs(self.consts, 2 * l, s.images(self.bias[l]) if l else s.images())
+                o += self.after_att[k, bool(l)].programs(self.consts, 2 * l, s.images(self.bias[l], l, W.off[l]) if l else s.images())
                 o += [self.park.program(True)] if self.park else []
-                o += s.programs(W.buf[l], self.down[l], W.off[l]["expert_base"]) if l else s.programs(W.buf[0], self.down[0])
+                o += s.programs(W.buf[l], self.down[l], W.off[l]["expert_base"], l, W.off[l]) if l else s.programs(W.buf[0], self.down[0])
                 o += [self.park.program(False)] if self.park else []
                 n = "moe" if l else "dense"
                 if nxt is None:
@@ -110,10 +110,10 @@ class Chain:
                 elif nxt in el:
                     e = self.before["engram", kind(nxt)]
                     o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1)
-                    o += self.eng.programs(W.buf[nxt], self.vec[nxt], self.econ, el.index(nxt), e.d["B_PART"])
-                    o += e.programs(self.consts, F.START + 1 + L.ENGRAM.index(nxt), self._into(kind(nxt)))
+                    o += self.eng.programs(W.buf[nxt], self.vec[nxt], self.econ, el.index(nxt), e.d["B_PART"], nxt, W.off[nxt])
+                    o += e.programs(self.consts, F.START + 1 + L.ENGRAM.index(nxt), self._into(nxt))
                 else:
-                    o += self.after_mlp[n, kind(nxt)].programs(self.consts, 2 * l + 1, self._into(kind(nxt)))
+                    o += self.after_mlp[n, kind(nxt)].programs(self.consts, 2 * l + 1, self._into(nxt))
             out += [(l, *p) for p in o]
         return out
 
