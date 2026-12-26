@@ -139,9 +139,46 @@ So the host has about 11 ms of it and 2 of those can go. The rest of the gap is 
 Between two calls of one prompt the server needs 3 ms (16 calls: 47.5 ms in all), and at 32,768 tokens 52-63 ms from the last call's return
 to the first token at the client, against 3 at 128. That is not the ids sent back (the same without them); cause not looked for, 1 % of 5.6 s.
 
+### What overlap between programs could give (2026-12-26 16:15, on paper from the profiles of 6ccbcdf5d03)
+
+At 2048 the cores wait 39.7 ms of a chunk behind their own last kernel for the slowest core of their stage (mean of the four chips; 40.6 on chip 0).
+Start and end of every core in every program, per chip, counted up to 42 layers; waits inside a kernel are not in it. Exchanges are 28.2 of the 39.7:
+there the cores wait for the links. The other 11.5 are uneven work: experts 2.4, sparse attention 2.1, sum of parts 1.9, glue 2 1.2, glue 1 0.8, rest 3.1.
+
+**Neighbours in pairs.** Bound: every core starts its next work when its own inputs are there, its times as measured.
+
+| Pair | Waiting, ms | Dependence | Bound of the pair, ms |
+|---|---|---|---|
+| shuffle out -> boundary | 7.8 | by row | 0.05 |
+| parts -> sum of parts | 5.3 | by row | 0.45 |
+| shuffle in -> attention matmul, matmul 1 | 4.8 | by column of the grid | 0.03 |
+| shuffle 2 -> add parts | 4.3 | by row | 0.01 |
+| shuffle 1 -> glue 2 | 3.4 | by row | 0.2 |
+| experts -> sums | 2.4 | needs all tasks of a token | 0.04 |
+| sparse attention -> parts | 2.1 | by row | 3.2; not possible now, what arrives lies over the attention's buffers |
+| sum of parts -> next pass's scores | 1.4 | none | see below |
+| lists -> choice | 1.3 | by token, all chips' lists | 0.01 |
+| glue 2 -> experts | 1.2 | needs all tokens | 0 |
+| glue 1 -> shuffle 1; tilize -> shuffle 2; glue 5 -> shuffle out | 1.5 | by row | 1.6; 1.0; 1.0 |
+
+So starting on what has arrived gives almost nothing between two neighbours: the next stage takes the same time on every core, and the core whose
+input comes last then ends last. The waiting time is not a gain. Time is won only by hiding a whole stage behind another one that does not need its result:
+
+| Overlap | Bound at 128 / 512 / 2048, ms | L1 at 2048 | Core roles |
+|---|---|---|---|
+| boundary beside both shuffles: a row is worked on when its four parts are there and leaves at once | 0.2 / 1.8 / 7.1-7.5 | 1,188 of 1,392 KB for all three without the first shuffle's source: fits by size, not by today's places | compute is free in both shuffles; BRISC would have 39 + 77 + 113 us of about 330 |
+| parts and their sum beside the next pass of the sparse attention | 0 / 0 / 6.3-7.3, the same behind long prefixes | does not fit: 620 KB more (the four chips' parts 432, a second set of own parts 108, table 80), about 60 free | lanes are head cores; data movement there is busy 75 to 90 % |
+| matmul 3 beside shuffle 2 (its input is there since shuffle 1) | 0.7 / 1.0 / 1.6 | not checked | its table comes with shuffle 2; both need the data movement cores |
+
+Bounds: the exchanges keep their measured time and the links serve one exchange after the other. The second row's at 32K follows from the passes being longer there; not computed.
+
+**Uneven work, without fusing.** The sum of parts runs on 24 of 110 cores: a pass takes 512 consecutive tokens, which belong to 3 of the 11 columns. If a pass takes
+every fourth tile row, 88 cores share it and none has more than 2 rows instead of 6: 1.6 ms less at 2048 (bound). It also cuts the room for the four chips' parts from
+432 to 144 KB, which the second overlap needs. Nothing in the kernels' notes ties a row to its neighbours; to be checked in the code before building.
+
 ### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
 
-All gains are expected, none measured; ms per 2048 chunk. Hours: work left, without waiting for boards.
+All gains are expected, none measured; ms per 2048 chunk. Hours: work left, without waiting for boards. "Bound": not an expected gain (added 16:15).
 
 | Item | At 0-2048 | At 32K | Hours | State |
 |---|---|---|---|---|
@@ -150,10 +187,14 @@ All gains are expected, none measured; ms per 2048 chunk. Hours: work left, with
 | bfp8 outputs | 4.8 | 4.8 | 0.3 | built, jobs queued; bits change, KL rule |
 | No lists between chips up to 2048 | 4.6, first chunk only | 0 | 0.2 | built, job queued |
 | B, choice skips what cannot win | 0-1.6 | 7 | 0.2 | built, jobs queued |
+| Boundary beside both shuffles | bound 7.3 (512: 1.8, 128: 0.2) | the same | 4 | on paper |
+| Passes take every fourth tile row | bound 1.6 | the same | 1.5 | on paper |
 | A, scores | 0 | 6-9 (131K: 20-35) | 2 | designed; waits for p_dsaclk |
 | Experts: kernel, split experts read once | 6 or dropped, 16 at most | same | 3 | waits for p_fxk1 |
 | bfp8 inputs | 3.6 | 3.6 | 1.5 | only if the outputs stay |
 | C, weights kept over the passes | 1.8-3.1 | 4.3-5.6 | 2 | designed; waits for p_page2 |
+| Parts beside the next pass, behind "every fourth tile row" | bound about 6 | the same | 6 | on paper; L1 has to be laid out anew |
+| Matmul 3 beside shuffle 2 | bound 1.6 (512: 1.0, 128: 0.7) | the same | 2 | on paper |
 | Attention matmul at 128 | 1.2 at 128 tokens only | - | 1.5 | clocks queued |
 
 ### Where the time of a 512 chunk goes on X (p_n1_prof512, 2026-12-26 14:06, one run)

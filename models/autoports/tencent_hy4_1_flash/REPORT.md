@@ -170,7 +170,7 @@ of a stage's cores behind their own last kernel until its slowest core ends; an 
 | swa | whole sliding attention with softmax and ring state | one program already | 0.07 / 0.07 / 0.07 | 0 |
 | keys and state | sparse attention: norms, pooled keys, what decode reads | layer 41 ends here; does not pay | 0.03 / 0.03 / 0.03 | 0.4 / 0.4 / 0.3 |
 | scores, lists, choice, sparse attention, parts, sum of parts (per 512 tokens) | selection and attention | lists and parts are exchanges between the chips; the choice needs all chips' lists. Starting on what has arrived: possible, not built | 0.14 / 0.14 / 0.25 | 0.9 / 1.9 / 11.1 |
-| shuffle out, boundary, shuffle in (twice a layer) | sums to the tokens' owner chips, residual, norm, inputs back out | exchange over the ring; constants and tables of the next stage already load beside it. Norm on rows as they arrive: possible, not built | 0.28 / 0.70 / 1.15 | 2.2 / 4.2 / 12.3 |
+| shuffle out, boundary, shuffle in (twice a layer) | sums to the tokens' owner chips, residual, norm, inputs back out | exchange over the ring; constants and tables of the next stage already load beside it. Norm beside both shuffles: possible, not built | 0.28 / 0.70 / 1.15 | 2.2 / 4.2 / 12.3 |
 | matmul 1, glue 1, shuffle 1, glue 2 | router, shared expert, choice of 16 experts | an expert's tasks need the choices of all tokens | 0.19 / 0.47 / 0.28 | 0.8 / 2.4 / 5.5 |
 | experts | the routed experts | at 2048 not possible beside a neighbour: its buffers fill L1 (the residual waits in DRAM) | 0.02 / 0.02 / 0.02 | 2.6 / 3.0 / 2.4 |
 | sums to bf16, tilize, shuffle 2, add parts; matmul 2, 3, glue 5 | sum of a token's experts, way back up | shuffle 2 crosses the chips; the matmuls: possible, does not pay | 0.17 / 0.17 / 0.15 | 1.3 / 2.0 / 6.2 |
@@ -179,7 +179,9 @@ of a stage's cores behind their own last kernel until its slowest core ends; an 
 | change of program (arena load) | loads the tables of decode or prefill into L1 | decode and prefill share the same L1 | 0.12 ms into prefill, 0.41 to one user, 0.51 to 16 | |
 | ring snapshot copy | sliding windows, DRAM to DRAM | only every 16,384 tokens and at a prompt's end; not in any step | not measured | |
 
-Fusing without overlap would save the gaps, 1 to 2 %. The idle time (14 %, 15 %, 18 % of the chunk) is not shown to be out of reach: no bound yet for starting a stage on the rows that have arrived.
+Fusing without overlap would save the gaps, 1 to 2 %. The idle time (14, 15, 18 %) is mostly not a gain either: 28 of its 40 ms at 2048 are waits for the links, and a stage that starts on
+what has arrived ends when its last input comes, as now (at most 0.5 ms for each of the largest pairs, from every core's times). What can pay is hiding a stage behind an
+exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside the next pass 6; neither built (PREFILL.md).
 
 ## Known limits
 
