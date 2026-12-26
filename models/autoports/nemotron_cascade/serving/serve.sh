@@ -46,6 +46,8 @@ export CASCADE_SAMPLING_COUNTS="$PWD/sampling_counts.bin"
 export TT_MODEL_CLASS_OVERRIDES="TTNemotronHForCausalLM=models.autoports.nemotron_cascade.$class"
 worker_l1=$("$root/python_env/bin/python" -c "import ttnn; print(ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024)" | grep -E '^[0-9]+$' | tail -1)
 [[ $worker_l1 =~ ^[0-9]+$ ]]
+trace_region="${CASCADE_TRACE_REGION_SIZE:-192000000}"
+[[ $trace_region =~ ^[1-9][0-9]*$ ]]
 server=(vllm.entrypoints.openai.api_server)
 if [[ $1 == --prefix && ${CASCADE_CACHE_CHAT_TOKENS:-1} == 1 ]]; then
     server=(models.autoports.nemotron_cascade.serving.cached_server --tokenizer-mode cascade_chat)
@@ -61,4 +63,4 @@ exec "$root/python_env/bin/python" -m "${server[@]}" \
     --reasoning-parser nano_v3 --reasoning-parser-plugin "$ckpt/scripts/nano_v3_reasoning_parser.py" \
     --enable-auto-tool-choice --tool-call-parser qwen3_coder --max-logprobs 20 --enable-prompt-tokens-details \
     --generation-config vllm --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":-1}' \
-    --additional-config '{"tt":{"fabric_config":"FABRIC_1D_RING","l1_small_size":24576,"worker_l1_size":'"$worker_l1"','"$sampling"'"prefill_chunk_alignment":128,"decode_interleave_prefill_steps":1,"decode_interleave_decode_steps":3,"trace_mode":"decode_only","trace_region_size":192000000,"dispatch_core_axis":"col"}}'
+    --additional-config '{"tt":{"fabric_config":"FABRIC_1D_RING","l1_small_size":24576,"worker_l1_size":'"$worker_l1"','"$sampling"'"prefill_chunk_alignment":128,"decode_interleave_prefill_steps":1,"decode_interleave_decode_steps":3,"trace_mode":"decode_only","trace_region_size":'"$trace_region"',"dispatch_core_axis":"col"}}'

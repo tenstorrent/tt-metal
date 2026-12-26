@@ -1049,3 +1049,53 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   CASCADE_TP_WORKER_PAIRS=1 and CASCADE_TP_SENDER_SCHEDULE=2.
   Expected reduction 8/55 µs per T128/T1024 if the direct TP gain
   carries to the fused path. Recheck with tt.test_group_tp.
+* 12:12:54–12:13:18 UTC, 5e9ab388976, device 0.007 h after
+  5.87 h queue. Direct, Mamba, GQA T128 control 79.343 / 99.625 /
+  100.574 µs, dual 79.839 / 99.948 / 99.314 and stateful dual
+  79.280 / 99.951 / 99.994. T1024 control 537.014 / 719.546 /
+  717.997, dual 537.875 / 718.200 / 717.863, stateful dual 537.202 /
+  718.432 / 717.737. Exact output checks passed. The savings fell well
+  below the predicted 1–3 µs per row. Retain a single issuer. The
+  06b94e1bf0c grouped-only waiter was canceled before dispatch at
+  12:13:28 after a separate test exposed a tensor shadowed by integer
+  x in the descriptor. Replacement trial uses c9245ccd693 or later.
+
+### Intermediate decode buckets
+
+* 12:24–12:28 UTC. Estimated 0.14 h including sampler validation,
+  actual 0.07 h host. The active-row histograms in d6654d01b53
+  step_timing.bin for the recorded adapter step counts, starting with
+  each suite's first D/H event in period_ns, are as follows.
+
+| Suite | 1 | 2 | 3 | 4 | 5 | 6 | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pro | 30980 | 19023 | 45148 | 41703 | 116009 | 194047 | 446910 |
+| Terminal | 27569 | 32985 | 21225 | 80977 | 10611 | 0 | 173367 |
+| Tau | 120847 | 120640 | 931 | 6460 | 6545 | 29735 | 285158 |
+
+Terminal includes two B1 launches during metrics collection at +3.27
+and +8.94 ms after period_ns. All rows above one used B16. Thus each
+millisecond saved in B2/B4/B6 would save 19/87/310 s of decode
+occupancy on Pro, 33/102/11 s on Terminal and 121/7/36 s on Tau.
+These projections assume unchanged schedules. The timings include
+disconnected client tails. B8 is relevant to higher concurrency.
+
+The plugin takes the smallest declared bucket covering the live
+requests. CASCADE_DECODE_BUCKETS=2,4,6,8 extends the current 1/16 and
+warms every selected shape before capture. At 52 programs × 100 cores
+× 3 processors × ~120 bytes, expect about 2 MB per decode trace
+before headers, 16–40 MB additional with host and sampled paths.
+CASCADE_TRACE_REGION_SIZE=256000000 sets a larger trial reservation.
+CASCADE_TRACE_BYTES=1 prints cumulative allocator usage during warmup.
+The default reservation remains 192000000. The CPU reload test exercises
+every active count, growing and shrinking with full random permutations,
+unchanged per-user streams, delayed position updates and masked rows.
+
+The sampler already sends only to owning ranks above B4. The optional
+CASCADE_NARROW_SAMPLER=1 also uses owner delivery for B4, since all
+four ranks receive one row then. For B6/B8 it gives the second row on
+a rank to NCRISC, expected to remove ~0.2 ms from two serial draws.
+B2 must keep all-rank delivery to avoid skipping a rank in the completion
+protocol. Ten SFPI builds passed. The standalone
+`tt.sampler --small-batches` tests fully populated, nearly full,
+singleton and empty intermediate buckets with twenty trace repeats.

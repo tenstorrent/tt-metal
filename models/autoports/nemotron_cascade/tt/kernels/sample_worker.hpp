@@ -410,7 +410,8 @@ void kernel_main() {
     // The helpers use CB0 for the incoming logits. On a worker it is
     // unused and large enough at B16 for a private NCRISC scratch page.
 #ifdef PARALLEL_ROWS
-    static_assert(BATCH_SIZE == 16 && sizeof(Scratch) <= 32 * 1024 * BATCH_SIZE);
+    static_assert(BATCH_SIZE == 6 || BATCH_SIZE == 8 || BATCH_SIZE == 16);
+    static_assert(sizeof(Scratch) <= 32 * 1024 * BATCH_SIZE);
     auto* launch = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
     auto* finished = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
 #endif

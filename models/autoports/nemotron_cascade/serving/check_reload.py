@@ -228,7 +228,53 @@ def check_accounting():
         print("Prompt counters and delayed asynchronous completion passed")
 
 
+def check_buckets():
+    sizes = (1, 2, 4, 6, 8, 16)
+    model = MockModel()
+    adapter = DeviceCascadeForCausalLM(Generator(model, 16, 1048576))
+    assert adapter.tt_supported_decode_batch_sizes == sizes
+    cache = adapter.allocate_kv_cache((8225, 1, 128, 128), None, 6)
+    adapter.generator.ends = list(range(100, 116))
+    rng = torch.Generator().manual_seed(173)
+    visited = [0] * 16
+    for active in [*range(1, 17), *range(16, 0, -1), 3, 9, 2, 6, 1]:
+        n = next(b for b in sizes if b >= active)
+        order = torch.randperm(16, generator=rng).tolist()
+        physical = [adapter.physical[i] for i in order]
+        current = torch.tensor([adapter.generator.ends[s] for s in physical[:active]] + [-1] * (n - active))
+        params = SimpleNamespace(temperature=[1.0] * n, top_p=[0.95] * n, top_k=[-1] * n, seed=[None] * n)
+        table = torch.ones(n, 16, dtype=torch.int32)
+        tokens = torch.ones(n, 1, dtype=torch.int32)
+        streams = adapter.streams.copy()
+        for reload in (True, False):
+            value = adapter.decode_forward(
+                tokens,
+                current,
+                table,
+                cache,
+                sampling_params=params,
+                read_from_device=False,
+                slot_remap=order if reload else None,
+                reload_inputs=reload,
+                reload_sampling_params=reload,
+                reset_sampling_state=reload,
+            )
+            assert value == ("resident", n) and adapter.physical == physical
+            assert model.calls[-1][0] == physical[:n]
+            for i in range(active):
+                slot = physical[i]
+                visited[slot] += 1
+                seed = model.sampling[-1][2][i]
+                assert seed == adapter.streams[slot] and seed is not None
+                if streams[slot] is not None:
+                    assert seed == streams[slot]
+            assert adapter.generator.ends == [100 + i + v for i, v in enumerate(visited)]
+    print("B1/2/4/6/8/16 compacted permutations, persistent streams and slot positions passed")
+
+
 def main():
+    with patch.dict(os.environ, CASCADE_DECODE_BUCKETS="2,4,6,8", CASCADE_DIAG_B16="0"):
+        check_buckets()
     check_window()
     check_accounting()
     check_recorder()

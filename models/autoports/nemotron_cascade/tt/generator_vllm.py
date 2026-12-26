@@ -69,7 +69,12 @@ class CascadeForCausalLM:
     def __init__(self, generator):
         self.generator = generator
         self.physical = list(range(generator.batch_size))
-        self.tt_supported_decode_batch_sizes = tuple(sorted({1, generator.batch_size}))
+        extra = os.getenv("CASCADE_DECODE_BUCKETS", "")
+        sizes = {int(x) for x in extra.split(",")} if extra else set()
+        if not sizes <= {1, 2, 4, 6, 8, 16}:
+            raise ValueError("Unsupported Cascade batch bucket")
+        sizes = {b for b in sizes if b <= generator.batch_size}
+        self.tt_supported_decode_batch_sizes = tuple(sorted({1, generator.batch_size, *sizes}))
         if os.getenv("CASCADE_DIAG_B16") == "1":
             self.tt_supported_decode_batch_sizes = (generator.batch_size,)
         self.resident = None
@@ -244,6 +249,7 @@ class CascadeForCausalLM:
             self.tt_supported_decode_batch_sizes, self.model_capabilities["supports_sample_on_device"]
         )
         self.generator.warmup_prefill()
+        self._trace_bytes("prefill")
 
     def warmup_model_decode(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):
         self._check_cache(kv_cache)
@@ -251,6 +257,13 @@ class CascadeForCausalLM:
             raise ValueError("Incompatible warmup mode")
         if not enable_trace:
             self.generator.warmup_decode(self.tt_supported_decode_batch_sizes)
+
+    def _trace_bytes(self, label):
+        if os.getenv("CASCADE_TRACE_BYTES") == "1":
+            import ttnn
+
+            view = ttnn.get_memory_view(self.generator.model.mesh, ttnn.BufferType.TRACE)
+            print("Cascade trace bytes", label, view.num_banks * view.total_bytes_allocated_per_bank, flush=True)
 
     def release_persistent_capture(self):
         try:
@@ -295,9 +308,11 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
         self._check_cache(kv_cache)
         if not enable_trace:
             self.generator.warmup_decode(self.tt_supported_decode_batch_sizes)
+            self._trace_bytes("host logits")
         if can_sample_on_device:
             for batch in self.tt_supported_decode_batch_sizes:
                 self.generator.model._trace(batch, True, sample=True)
+                self._trace_bytes(f"device B{batch}")
 
     def _draw_params(self, sampling_params, i, slot):
         import secrets

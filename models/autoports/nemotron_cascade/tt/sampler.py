@@ -12,6 +12,7 @@ four ranks. Standalone tests synchronize after each launch for the same reason.
 """
 
 import math
+import os
 import secrets
 import statistics
 import time
@@ -82,6 +83,7 @@ class Sampler:
         self.histogram = histogram
         self.parallel_rows = parallel_rows
         self.row_lut = row_lut
+        self.narrow = os.getenv("CASCADE_NARROW_SAMPLER") == "1"
         self.owner_only = owner_only
         self.bank_lut = bank_lut
         width = 256 if owner_only else 1024
@@ -170,7 +172,7 @@ class Sampler:
         defines = [("BATCH_SIZE", str(batch))]
         if self.fast_peak:
             defines.append(("FAST_PEAK", "1"))
-        if self.owner_only and batch > 4:
+        if self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         program.kernels = [
             *program.kernels,
@@ -205,7 +207,7 @@ class Sampler:
             return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
 
         cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.all_cores, 128)]
-        parallel = self.parallel_rows and batch == 16
+        parallel = self.parallel_rows and (batch == 16 or (self.narrow and batch in (6, 8)))
         sem = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(6 if parallel else 5)
         ]
@@ -223,7 +225,7 @@ class Sampler:
             defines.append(("SAMPLE_PROFILE", "1"))
         if self.fast_peak:
             defines.append(("FAST_PEAK", "1"))
-        if self.owner_only and batch > 4:
+        if self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         if self.bank_lut:
             defines.append(("BANK_LUT", "1"))
@@ -231,7 +233,7 @@ class Sampler:
             defines.append(("SCATTER_BINS", "1"))
         if self.histogram == "fused":
             defines.append(("FUSE_HISTOGRAM", "1"))
-        if self.row_lut and batch == 16:
+        if self.row_lut and batch in (4, 6, 8, 16):
             defines.append(("ROW_LUT", "1"))
         if parallel:
             defines.append(("PARALLEL_ROWS", "1"))
@@ -342,6 +344,7 @@ def probe(
     histogram="fused",
     parallel_rows=True,
     row_lut=False,
+    small_batches=False,
 ):
     sampler = Sampler(
         mesh,
@@ -377,7 +380,12 @@ def probe(
     if repeat:
         state[0, 1::2] = 37
     meta = ttnn.to_device(_host(mesh, state), mesh)
-    for batch, active in ((1, 1), (16, 16), (16, 9), (16, 2), (16, 1), (16, 0)):
+    cases = [(1, 1), (16, 16), (16, 9), (16, 2), (16, 1), (16, 0)]
+    if small_batches:
+        cases.extend((b, n) for b in (2, 4, 6, 8) for n in (b, b - 1, 1, 0))
+    initial = state.clone()
+    for batch, active in cases:
+        state.copy_(initial)
         if active < batch:
             state[0, 2 * active :] = -1
         for greedy in (True, False):
@@ -581,6 +589,7 @@ if __name__ == "__main__":
     parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="fused")
     parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--row-lut", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--small-batches", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -601,6 +610,7 @@ if __name__ == "__main__":
             histogram=opts.histogram,
             parallel_rows=opts.parallel_rows,
             row_lut=opts.row_lut,
+            small_batches=opts.small_batches,
         )
         print("Identical seed, position, and logits across every active row")
         probe(
@@ -614,6 +624,7 @@ if __name__ == "__main__":
             histogram=opts.histogram,
             parallel_rows=opts.parallel_rows,
             row_lut=opts.row_lut,
+            small_batches=opts.small_batches,
         )
     finally:
         ttnn.close_mesh_device(mesh)
