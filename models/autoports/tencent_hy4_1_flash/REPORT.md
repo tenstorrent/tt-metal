@@ -102,7 +102,7 @@ By users and prompt length on real text, 256 tokens each at temperature 0.9 (`se
 
 First token at 128/128: about 60 of the 81 ms are the chunk on the boards, 7.6 the last prompt token through decode, about 11 the host.
 
-The same build without the drafter, 21:10-21:20Z, same host load (first token cold / cached in s; drafter's figures from the table above):
+The same build without the drafter, 21:06-21:10Z, same host load (first token cold / cached in s; drafter's figures from the table above):
 
 | Users | Prompt | Tokens/s per user without | with the drafter | First token without | with |
 |---|---|---|---|---|---|
