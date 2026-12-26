@@ -67,6 +67,23 @@ def exercise(mesh, args):
         raise ValueError("Use multiples of 128")
     # Vary group order to catch stale payloads and wrong DRAM offsets.
     order = torch.cat([torch.arange(128).roll(i * 19) for i in range(length // 128)])
+
+    def sweep(fn, tensor, reference, label):
+        if not args.sweep:
+            return
+        saved = args.read_noc0, args.multicast, args.striped
+        try:
+            for args.read_noc0 in (False, True):
+                for mode in ("direct", "grid", "striped"):
+                    args.multicast = mode == "grid"
+                    args.striped = mode == "striped"
+                    name = f"{label} reader={int(not args.read_noc0)} mode={mode}"
+                    print(name, flush=True)
+                    benchmark(mesh, fn, name, length)
+                    torch.testing.assert_close(shards(tensor), reference, rtol=0, atol=0)
+        finally:
+            args.read_noc0, args.multicast, args.striped = saved
+
     embeddings = []
 
     def profile(fn, stages, workers):
@@ -124,6 +141,7 @@ def exercise(mesh, args):
             if args.profile:
                 profile(first, [0, 1, 2, 3, 4, 5, 11, 12], width)
             assert torch.equal(actual, shards(projected))
+            sweep(first, projected, actual, f"project {kind}")
         for case in ("direct", "post"):
             if case not in args.cases or (case == "direct" and idx != 0):
                 continue
@@ -166,6 +184,8 @@ def exercise(mesh, args):
             if args.profile:
                 profile(last, ([0] if direct else [0, 4, 5]) + [6, 7, 8, 9, 10, 11, 12], 84)
             assert torch.equal(got, shards(residual))
+            if not direct:
+                sweep(last, residual, got, f"post {kind}")
 
 
 def shards_matrix(tensor, k):
@@ -185,6 +205,7 @@ if __name__ == "__main__":
     parser.add_argument("--read-noc0", action="store_true")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
+    parser.add_argument("--sweep", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

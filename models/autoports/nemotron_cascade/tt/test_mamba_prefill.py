@@ -134,6 +134,8 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
             ttnn.release_trace(mesh, trace)
         print(f"SSD mixer layer={index} T={length} median us={statistics.median(times):.3f} samples={times}")
 
+    return actual, got_history, got_state
+
 
 def main():
     import ttnn
@@ -144,6 +146,7 @@ def main():
     p.add_argument("--benchmark", action="store_true")
     p.add_argument("--prefix", action="store_true")
     p.add_argument("--read-noc0", action="store_true")
+    p.add_argument("--compare-noc", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
     dev = ttnn.open_mesh_device(
@@ -155,7 +158,13 @@ def main():
     try:
         for i in args.layer:
             for n in args.length:
-                exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0)
+                print("SSD NoC", int(not args.read_noc0), flush=True)
+                first = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0)
+                if args.compare_noc:
+                    print("SSD NoC", int(args.read_noc0), flush=True)
+                    second = exercise(dev, i, n, args.benchmark, args.prefix, not args.read_noc0)
+                    for a, b in zip(first, second, strict=True):
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
     finally:
         ttnn.close_mesh_device(dev)
 
