@@ -12,6 +12,7 @@ Reference: LTX-2/packages/ltx-pipelines/ + Wan pipeline_wan.py
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -767,7 +768,10 @@ class LTXPipeline(PipelineAPIMixin):
         cache_dir = os.environ.get("TT_DIT_CACHE_DIR") or os.path.expanduser("~/.cache/tt-dit")
         embed_cache_dir = os.path.join(cache_dir, "ltx-embeddings")
         os.makedirs(embed_cache_dir, exist_ok=True)
-        key = hashlib.md5(("device||" + "||".join(prompts)).encode()).hexdigest()
+        checkpoint = os.path.abspath(self.checkpoint_name) if self.checkpoint_name is not None else None
+        gemma = os.path.abspath(self.gemma_path) if self.gemma_path is not None else None
+        key_data = json.dumps(("device", checkpoint, gemma, self.mode, prompts))
+        key = hashlib.md5(key_data.encode()).hexdigest()
         return os.path.join(embed_cache_dir, f"{key}.device.pt")
 
     def encode_prompts(
