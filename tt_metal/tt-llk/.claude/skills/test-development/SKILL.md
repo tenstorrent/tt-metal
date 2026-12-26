@@ -18,7 +18,7 @@ routes to the focused skill; it does not replace those skills.
 | Unify a legacy `*_perf.cpp` or retain a phase microbenchmark while adding paired perf | `functional-test`, `perf-test`, `perf-coverage` | Paired path shares runner/kernel; phase path uses explicit `_phases` names and is not comparer coverage |
 | Choose a Quasar functional sweep | `functional-test`, then `quasar-test-coverage` | Representative shapes, Dest overflow, formats, and fidelity |
 | Run a normal device or simulator test | `run-test` | Never invoke `pytest` directly |
-| Add a fuser case | `.claude/CLAUDE.md`, "The Fuser Is the Reference" | Add YAML or a new op; do not weaken existing reference data or validation |
+| Add a fuser case | `.claude/CLAUDE.md`, "The Fuser Is the Reference" | Add YAML or a new op; do not weaken existing reference data or validation; a new YAML that leaves an architecture out of `supported_archs` gives an `excluded_archs` reason |
 | Add an SFPU accuracy case | `tests/SFPU_ULP.md` and `docs/tests/accuracy_tests.md` | Explicit runner exception: follow their documented raw `pytest` commands because `run-test` does not expose `--ulp-emit`, `--ulp-measure`, or accuracy `--mode` |
 | Add a host-only harness/tool test | Nearby `tests/hardware_free/` tests | Must not open a card; validate with `tests/run_hardware_free.sh` |
 | Change the external harness API | `docs/tests/getting_started.md`, "Out-of-tree / proprietary kernels" | Preserve the versioned `tt_llk_harness` contract |
