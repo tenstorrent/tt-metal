@@ -177,21 +177,8 @@ void score_batches(uint32_t n) {
             UNPACK((llk_unpack_AB_matmul(C_Q, C_KEY, 0, 0, 4, 1, 4)));
             MATH((llk_math_matmul<MathFidelity::HiFi4>(0, 4, 1)));
         }
-        close_dest();
-        pack_reconfig_data_format<true>(C_O32);
-        put(C_O32, B + SCORES + 4096, 0);
-        tile_regs_release();
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < 4; ++k) {
-            rd_at(C_Q, B + QIDX + k * 1024);
-            rd_at(C_KEY, B + KRING + (ring + (i & 3) * 4) % RINGP * KEYPAGE + k * 544);
-            UNPACK((llk_unpack_AB_matmul(C_Q, C_KEY, 0, 0, 4, 1, 4)));
-            MATH((llk_math_matmul<MathFidelity::HiFi4>(0, 4, 1)));
-        }
         DSFPU(dscore::scores, 0, VectorMode::RC_custom);
         close_dest();
-        put(C_O32, B + SCORES + 8192, 0);
-        pack_reconfig_data_format<true>(C_S);
         put(C_S, B + SCORES + i * 256, 0);
         tile_regs_release();
         cb_pop_front(KR, 4);

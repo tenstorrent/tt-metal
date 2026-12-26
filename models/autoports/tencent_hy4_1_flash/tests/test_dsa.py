@@ -45,12 +45,13 @@ f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
 
 def bfp8(x):
     """[n, 16, 128] keys -> pages [n, 2176] of four [16 x 32] tiles, and the values they hold"""
+    # never 0x80: the unpacker reads a negative zero as a huge number
     v = x.reshape(-1, 16, 4, 2, 16).transpose(0, 2, 3, 1, 4)  # page, tile, face, row, 16
     e = np.floor(np.log2(np.maximum(np.abs(v).max(-1), 1e-30))).astype(np.int32)
     m = np.clip(np.rint(np.abs(v) * np.exp2(6.0 - e)[..., None]), 0, 127).astype(np.uint8)
     back = (np.sign(v) * m * np.exp2(e - 6.0)[..., None]).astype(np.float32)
     n = len(v)
-    page = np.concatenate([(e + 127).astype(np.uint8).reshape(n, 4, 32), (m | ((v < 0).astype(np.uint8) << 7)).reshape(n, 4, 512)], -1)
+    page = np.concatenate([(e + 127).astype(np.uint8).reshape(n, 4, 32), (m | (((v < 0) & (m > 0)).astype(np.uint8) << 7)).reshape(n, 4, 512)], -1)
     return page.reshape(n, -1), back.transpose(0, 3, 1, 2, 4).reshape(n, 16, 128)
 
 
