@@ -1,4 +1,4 @@
-Current item — parallel top-six router | 2026-12-26T04:03:32Z | Next — expert transfer and sampling checks | B1 32768 DRAM 57.92%
+Current item — partial 128-token pages | 2026-12-26T04:06:01Z | Next — measure prompt tails and precision | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -333,3 +333,5 @@ Mean marker interval 0.901 µs.
 * T128 sparse activation exchange estimate 0.35 h. Each wave currently sends a full 2048 B tile per producer/consumer pair twice. With 1024 active row assignments across ~119 slices, a mean of just 8.6 rows per tile is needed. Send nonzero-gate spans within each 16-row face, clearing the destination when full down products would consume stale rows. Probe input only, gated activations only, or both. With no activation transfers the measured BF16 gain limit is ~8.8 ms for 23 layers, or ~38 ms if weight reads also become negligible. Target half the BF16 opportunity.
 
 * Four-way router estimate 0.25 h. B1 72b9be2ee74 norm 5069 cycles, activation exchange 25022, gate projection and score transfer 8549, expert selection 11114, two projections through activation exchange 88963, remaining down 8331 and TP plus output 9728. The gate sends 16 KiB total to one worker, which examines 128 scores. Each gate worker can keep its best six locally and send 96 B. Merge four 6-element lists, maintaining strictly increasing index within any ties. If selection and communication shrink by 5000 cycles, the step gains ~85 µs across 23 layers. Verify raw route IDs, weights and all rank outputs including tied scores.
+
+* Agent suffixes estimate 0.5 h. A 97–127-token suffix uses four T32 traces, each with a separate set of expert reads. On the golden fixture there are 4 × (64.54 + 2) slices per layer vs ~119 with a grouped page. The difference in BF16 weight floors alone is ~34 ms across layers. Probe one partially occupied page at an aligned position. Select the actual last tile before projecting logits and exclude padding from routing, attention KV, SSD carry and convolution history. Compare all vocabulary logits before and after continuing with decode, including session restores. Keep this off until all components agree.

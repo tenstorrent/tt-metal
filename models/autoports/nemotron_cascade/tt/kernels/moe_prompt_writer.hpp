@@ -83,6 +83,14 @@ inline uint32_t assign_whole(Words plan, Words counts, Words seen, Words entries
 // Turn 128 top-six decisions into ascending expert lists. Within one
 // wave a token occupies exactly one row, even if it uses multiple experts.
 inline void schedule(uint32_t addr) {
+#ifdef PARTIAL_PAGE
+    const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+    noc_async_read_page(0, meta, get_write_ptr(22));
+    noc_async_read_barrier();
+    const auto valid = words(get_write_ptr(22))[2];
+#else
+    constexpr uint32_t valid = 128;
+#endif
     auto plan = words(addr);
     auto decisions = words(get_write_ptr(17));
     // All four router matmuls completed before schedule(). The packed
@@ -97,7 +105,7 @@ inline void schedule(uint32_t addr) {
 #else
     constexpr uint32_t choices = 8, experts = 130;
 #endif
-    for (uint32_t t = 0; t < 128; ++t) {
+    for (uint32_t t = 0; t < valid; ++t) {
         auto row = decisions + t * 16;
         for (uint32_t j = 0; j < choices; ++j) {
             uint32_t expert = row[j], n = counts[expert];
@@ -161,9 +169,9 @@ inline void schedule(uint32_t addr) {
     }
     // Four pairs of shared contributions. Every row consumes both, in
     // order, after all routed experts. No change in the accumulation.
-    for (uint32_t b = 0; b < 4; b++) {
+    for (uint32_t b = 0; b * 32 < valid; b++) {
         w[0] = 2;
-        w[1] = 32;
+        w[1] = valid - b * 32 < 32 ? valid - b * 32 : 32;
         w[2] = 128;
         w[3] = 129;
         for (uint32_t t = 0; t < 32; ++t) {

@@ -245,6 +245,9 @@ def run(
             defines.append(("BFP8_DOWN", "1"))
     if mode == "LM_HEAD" and up.dtype == ttnn.bfloat8_b:
         defines.append(("BFP8_HEAD", "1"))
+    if metadata is not None and (prompt_groups or mode == "LM_HEAD"):
+        assert x.shape[-2] == 128
+        defines.append(("PARTIAL_PAGE", "1"))
     if mode == "LM_HEAD" and x.shape[-2] > 32:
         defines.append(("HEAD_OFFSET", str((x.shape[-2] // 32 - 1) * 84)))
     if dual_expert:

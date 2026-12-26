@@ -72,7 +72,18 @@ inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
 #endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-#ifdef HEAD_OFFSET
+#if defined(HEAD_OFFSET) && defined(PARTIAL_PAGE)
+    // CB8 is unused scratch in the head. The input starts on a page
+    // boundary but its final valid row may precede the fourth tile.
+    uint32_t offset = 0;
+    if (core < 84) {
+        const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+        noc_async_read_page(0, meta, get_write_ptr(8));
+        noc_async_read_barrier();
+        const auto n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(8))[2];
+        offset = ((n - 1) / 32) * 84;
+    }
+#elif defined(HEAD_OFFSET)
     constexpr uint32_t offset = HEAD_OFFSET;
 #else
     constexpr uint32_t offset = 0;

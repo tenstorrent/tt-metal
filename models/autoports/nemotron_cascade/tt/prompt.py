@@ -15,6 +15,7 @@ from .model import host_tensor
 class Prompt:
     def __init__(self, model, length=32):
         self.length = length
+        self.tail_min = None
         self.model = model
         mesh = model.mesh
         self.collective = Collective(mesh, 32, model.ring_pool)
@@ -31,7 +32,10 @@ class Prompt:
     def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0):
         m = self.model
         valid = tokens.numel()
-        if not 1 <= valid <= self.length or (self.length > 32 and valid != self.length):
+        partial = self.length == 128 and self.tail_min is not None and self.tail_min <= valid < 128
+        if partial and (pos % 128 or save or through):
+            raise ValueError("A partial page requires an aligned start and cannot publish a snapshot")
+        if not 1 <= valid <= self.length or (self.length > 32 and valid != self.length and not partial):
             raise ValueError("Bad number of prompt rows")
         ids = torch.zeros(self.length, dtype=torch.int32)
         ids[:valid] = tokens.flatten()
@@ -43,10 +47,12 @@ class Prompt:
         meta[0, 3] = restore
         meta[0, 4] = save
         meta[0, 5] = through
+        meta[0, 6] = int(partial)
         m._copy(meta, m.meta)
 
     def wide_forward(self, head, observe):
         m = self.model
+        tail_meta = m.meta if self.tail_min is not None else None
         mesh = m.mesh
         x = m.embeddings[0]
         for i, layer in enumerate(m.layers):
@@ -59,6 +65,7 @@ class Prompt:
                     x=x,
                     output=self.partials,
                     prompt_groups=True,
+                    metadata=tail_meta,
                     **{k: v for k, v in layer.items() if k != "routes"},
                 )
                 prompt_projection.post(mesh, x, self.partials, None, y, self.collective)
@@ -74,7 +81,7 @@ class Prompt:
             if observe is not None:
                 observe(i, x)
         if head:
-            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
+            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits, metadata=tail_meta)
 
     def forward(self, head, observe=None):
         if self.length >= 128:
@@ -151,6 +158,13 @@ class Prompt:
             raise ValueError("Can only restore a positive multiple of 128 tokens")
         if save and (save_at % 128 or not pos < save_at <= pos + n or (save_at - pos) % 32):
             raise ValueError("Snapshot requires a completed, aligned prompt page")
+        if self.wide and self.wide.tail_min is not None and self.wide.tail_min <= n < 128 and pos % 128 == 0:
+            trace = self.wide.trace(project)
+            m._table(table.reshape(1, -1))
+            self.wide.inputs(tokens, pos, slot, restore=restore, save=save)
+            ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
+            index = (n - 1) % 32
+            return m.read(32)[index] if readout is None else readout(index)
         for group in (self.bulk, self.wide):
             if group is None or n < group.length or pos % 128:
                 continue
