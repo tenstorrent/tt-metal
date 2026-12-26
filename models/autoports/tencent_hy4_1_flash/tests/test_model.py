@@ -19,7 +19,7 @@ def main(text, n):
     n = min(n, len(g.tokens))
     keep = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[:n]
     print(f"RES {text}: {n} positions, {keep.sum()} scored")
-    tab = E.Tables(ram=False, populate=False, keep_warm=0)
+    tab = E.Tables() if "disk" not in sys.argv else E.Tables(ram=False, populate=False, keep_warm=0)  # as served: tables in RAM
     with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         u = OneUser(m, Weights(m, ck), tab, bail=300_000_000)
@@ -60,4 +60,4 @@ def main(text, n):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1 << 20)
+    main(sys.argv[1], next((int(a) for a in sys.argv[2:] if a.isdigit()), 1 << 20))
