@@ -39,7 +39,7 @@ try:
     for v in sys.argv[2:] or VARIANTS.split():
         name, rn, dbg, fid, pause = v.split(":")
         pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=8192, fid={"DBG": int(dbg)} | ({k: fid for k in ("QKVG", "O", "GU", "D", "ATT")} if fid != "-" else {}))
-        plan = P.Plan(*map(int, rn.split("x")))
+        plan = P.Plan(*map(int, rn.split("x")), **({"in_slots": 2, "kv_half": 2} if rn == "4x1" else {}))
         prog = pf.build(plan)
         pf.write(prog, [(np.arange(plan.tokens) + 1000, 0, table)])
         pf.launch(prog); ttnn.synchronize_device(mesh)

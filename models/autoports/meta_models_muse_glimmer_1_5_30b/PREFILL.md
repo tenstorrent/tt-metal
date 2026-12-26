@@ -91,15 +91,16 @@ bounds, not forecasts. At short starts the power limit cuts them further (see Cl
 | gate, up at the floor | 0.013 | 0.09 | 0.33 | 3.1 |
 | q, k, v, gate columns at the floor | 0.006 | 0.04 | 0.17 | 1.2 |
 
-One chunk behind a cached prefix (agent turns), traced, median of 9 from an idle device, ms; floor = max(FPU at 1350 MHz, DRAM):
+One chunk behind a cached prefix (agent turns), traced, median of 9 from an idle device, ms; floor = max(FPU at 1350 MHz, DRAM). Short exp,
+served L1 limit, score sections still of 4 tiles (095cfb22727); not repeated with 2.
 
 | start | 256 tokens | floor | 512 tokens | floor |
 |---|---|---|---|---|
-| 0 | 33.5 | 13.2 | 60.4 | 23.4 |
-| 4096 | 37.4 | 13.3 | 64.1 | 24.7 |
-| 32768 | 43.9 | 14.3 | 75.6 | 28.5 |
-| 131072 | 68.0 | 20.9 | 118.5 | 41.8 |
-| end of 1048576 | 281.4 | 82.5 | 545.1 | 165.1 |
+| 0 | 34.6 | 13.2 | 59.6 | 23.4 |
+| 4096 | 36.8 | 13.3 | 64.8 | 24.7 |
+| 32768 | 39.6 | 14.3 | 70.4 | 28.5 |
+| 131072 | 56.4 | 20.9 | 100.5 | 41.8 |
+| end of 1048576 | 195.9 | 82.5 | 376.9 | 165.1 |
 
 ## Attention at late starts: what binds (`tests/test_prefill_attend.py`)
 
@@ -450,11 +451,23 @@ tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the m
   low, hiding a wait gains only the static power of the time saved, and the clock then drops further. That fits the shorter exp giving nothing at 32768.
 - What the program can change is energy per chunk. The weight products and what goes with them (unpack, DEST, packs) are 13.8 of the
   29.6 J, static power for 21 ms included; the fidelity hardly matters (HiFi2: -1.0 J); the weight stream is about 4 J, and the
-  program reads every weight twice per 512 tokens, once per half-chunk. Reading once would save at most half of that, about 2 J or 4 ms per
-  chunk (0.26 s at 32768): an estimate, not built.
+  program reads every weight twice per 512 tokens, once per half-chunk. Reading once: next paragraph.
 - Spreading the same work over time does not help: with pauses the busy part is 11 % faster and the whole takes about twice as long. Fewer
   active cores in idle phases: not tested; waiting cores poll, and what that costs was not measured.
 - Earlier guess (499432b1142), power limit "not proven": now settled for this load.
+
+Reading each weight once per 512 tokens (estimate, not built). One pass is 6.73 GB per chip, 13.2 ms. What it costs in energy, four chips:
+
+| from | J per pass |
+|---|---|
+| the stream alone (87-98 W for 30.6 ms, two passes), static power taken as 50 to 70 W, scaled to 715 mV | 1.0-1.9 |
+| the run without the stream (-4.0 J), less 1.7 J static for the 9.5 ms it saves, halved | 1.2 |
+
+So 1.0-1.9 J of 29.6, 3-6 % before its price. Static power was not measured apart; it is the main uncertainty. The price: a weight tile that is read once has to meet both half-chunks at the same time, so
+their all-reduces fall together and nothing hides them. In the one version that worked like this (4 rows per core, multicast) the two took
+413 us per layer against about 110 us of exposed waits now: 300 us x 52 layers at about 180 W static = 2.8 J, more than the pass saves. It
+also needs L1: 4 rows per core leave 4 weight slots, with a KV ring of 4 blocks. Expected net: a loss. Not worth building by the 3 % rule. A
+power run of that plan (`joint:4x1`, starved to 4 slots, so not a fair time) can check the energy.
 
 ## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
 
