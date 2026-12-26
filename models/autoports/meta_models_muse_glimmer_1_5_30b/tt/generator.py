@@ -200,7 +200,7 @@ class Generator:
     prefill_align = L.BLOCK
     fabric_config = FABRIC
     # speculation: rows of a lane -> (request groups it can hold, ms per cycle at a position of the longest one, measured: DESIGN.md)
-    spec_lanes = {16: ((1, 2, 4), ((4096, 21.5), (32768, 22.6), (131072, 27.1), (1048576, 68.1)))}
+    spec_lanes = {16: ((1, 2, 4), ((4096, 19.6), (32768, 21.0), (131072, 25.6), (1048576, 62.7)))}
 
     @classmethod
     def build(cls, hf_config, mesh_device, *, max_batch, max_seq_len):

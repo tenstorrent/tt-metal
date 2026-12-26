@@ -17,6 +17,7 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/reduce.hpp"
 namespace {
 constexpr VectorMode TOP = VectorMode::R;
 FORCE_INLINE void take(uint32_t t) {
@@ -44,7 +45,10 @@ FORCE_INLINE void begin_pack() {
     tile_regs_commit();
     tile_regs_wait();
 }
-// all inputs are fp32 tiles of one shape
+FORCE_INLINE void copy_from(uint32_t cb) {  // all inputs are fp32, of 16 rows; the reduced sums of 32
+    reconfig_full_operand_srca(cb);
+    copy_init(cb);
+}
 FORCE_INLINE void put(uint32_t cb, uint32_t from, uint32_t at) { pack_tile<true>(from, cb, at); }
 }  // namespace
 void kernel_main() {
@@ -171,29 +175,23 @@ void kernel_main() {
 
         take(d::T_R2);
         cb_wait_front(d::P_G, 4);
+        copy_from(d::P_R2);
         const d::Range r = d::range(l, d::position(get_arg_val<uint32_t>(0)));
-        tile_regs_acquire();
-        bool first = true;
-        for (uint32_t g = 0; g < 8; ++g) {
-            bool any = false;
-            for (uint32_t m = 0; m < 8; ++m) {
-                any |= d::n_blocks(r, 8 * g + m) > 0;
-            }
-            for (uint32_t t = 0; any && t < 5; ++t) {
-                copy_tile(d::P_R2, 5 * g + t, first ? t : 5);
-                if (!first) {
-                    add(t, 5, t);
-                }
-            }
-            first = first && !any;
+        uint32_t groups = 0;
+        for (uint32_t m = 0; m < 64; ++m) {
+            groups |= (d::n_blocks(r, m) > 0) << m / 8;
         }
+        tile_regs_acquire();
+        strips::reduce(d::P_R2, 0, d::P_S2, 0, groups);
+        strips::spread();
+        copy_from(d::P_G);
         recip_tile_init();
-        recip_tile(4, TOP);  // column 0: 1 / sum of exp
+        recip_tile(7, TOP);  // column 0: 1 / sum of exp
         for (uint32_t i = 0; i < 4; ++i) {
             sfpu_mul_bcast_col_init();
-            sfpu_mul_bcast_col(i, 4, TOP);
+            sfpu_mul_bcast_col(1 + i, 7, TOP);
             copy_tile(d::P_G, i, 5);
-            mul(i, 5, i);
+            mul(1 + i, 5, i);
         }
         begin_pack();
         pack_reconfig_data_format(d::P_OUT);

@@ -35,11 +35,14 @@ struct Stream {
         base = i.fifo_limit - i.fifo_size;
         issued = *get_cb_tiles_received_ptr(cb);
     }
-    // A read still in the command buffer is not counted as outstanding yet: the count means something only once the buffer is ready
-    // (noc_async_read_barrier_with_trid in dataflow_api.h does the same).
+    // A read counts as outstanding only once the NIU has taken it from the command buffer; before that the id looks landed (see
+    // noc_async_read_barrier_with_trid). On a busy NoC that takes a while.
+    FORCE_INLINE bool landed(uint32_t t) {
+        return noc_cmd_buf_ready(on[t], read_cmd_buf) && ncrisc_noc_read_with_transaction_id_flushed(on[t], t);
+    }
     FORCE_INLINE bool retire() {
         const uint32_t t = tid0 + (n_done % window);
-        if (n_done == n_issued || !noc_cmd_buf_ready(on[t], read_cmd_buf) || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
+        if (n_done == n_issued || !landed(t)) {
             return false;
         }
         *get_cb_tiles_received_ptr(cb) += units[t];  // the CB's own write pointer is not used (pos is)
@@ -51,7 +54,17 @@ struct Stream {
         const uint32_t used = (issued - *get_cb_tiles_acked_ptr(cb)) & 0xFFFF;
         return used + need <= size / UNIT;
     }
-    // one packet: endpoint e, bank address src, len bytes (a multiple of 64)
+    // the NoC with fewer packets still in flight: what lands first is asked for again first, so each NoC carries what it can
+    FORCE_INLINE uint32_t freer() {
+        uint32_t f[2] = {0, 0};
+        for (uint32_t k = n_done; k != n_issued; ++k) {
+            const uint32_t t = tid0 + k % window;
+            f[on[t]] += !landed(t);
+        }
+        return f[noc_index ^ 1] < f[noc_index];
+    }
+    // one packet: endpoint e, bank address src, len bytes (a multiple of 64); other: over the other NoC, FREER: over freer()'s
+    static constexpr uint32_t FREER = 2;
     void chunk(uint32_t e, uint32_t src, uint32_t len, uint32_t other = 0) {
         const uint32_t n = len / UNIT + pend_skip;
         while (n_issued - n_done == window || !room(n)) {
@@ -64,6 +77,9 @@ struct Stream {
                 idle += static_cast<uint32_t>(get_timestamp()) - t0;
             }
 #endif
+        }
+        if (other == FREER) {
+            other = freer();
         }
         const uint32_t t = tid0 + (n_issued % window);
         const uint64_t from = other ? noc1[e] : noc[e];

@@ -76,10 +76,11 @@ Cores: streams 26, hubs 2, prep 16 (one per user, columns 3-4, rows 0-7), SDPA 6
 1. Streams: h @ QKVG, 3 columns each; the row of user u goes to prep core u (fp32).
 2. Prep: q heads (rows 0-7) and k (row 8) of one 16-row tile row: RMS norm (eps scaled by the pre-norm's mean square), RoPE
    on sliding layers (cos / sin of the step's position made once per step from two 1024-entry tables), q * 3.87 / sqrt(128).
-   v * inv, sigmoid(g * inv). Q (bf16) and the new K, V rows (bfp8) are multicast to the SDPA cores.
+   v * inv, sigmoid(g * inv). Q (bf16, 8-row tiles) and the new K, V rows (bfp8) go to prep core 0, which multicasts all users' at once.
 3. SDPA: the owner of the tail block inserts the new row in L1 and writes the touched tiles back to DRAM. e = exp(Q @ K^T),
-   masked in the first and last block only; e @ V and the row sums of the same e. KV blocks are read ahead across layers.
-4. Reduce in two fixed levels (8 x 8 by core index): leader u % 8 of each group, then prep core u: divide, gate, and the
+   zeroed outside the window and behind the row's own token (first and last block); e @ V and the row sums of the same e. KV blocks are
+   read ahead across layers, each 16 KB packet over the NoC that has fewer in flight.
+4. Reduce in two fixed levels (8 x 8 by core index; partial sums in strips, reduce.hpp): leader u % 8 of each group, then prep core u: divide, gate, and the
    32 K-tiles of row u go through the collector to the strips.
 5. Streams: O matmul, all-reduce, post norm, residual.
 
@@ -134,6 +135,55 @@ The chips keep their clock in decode (1343 of 1350 MHz mean at 16 rows, ~90 W pe
 Timeline of a middle layer at 16 rows, context 128 (us after the layer's activations leave the stream cores; test_decode_model.py with
 MUSE_MARKS=24): activations gathered 18, QKVG out 24, queries ready 35, sums done 56 (latest 94), attention output gathered 104,
 all-reduce landed 134, post norm 149, activations gathered 174, gate and up out 227, gathered 245, down out 287, landed 301, end 324.
+
+### Attention in 8-row tiles (2026-12-26)
+Bounds before the build, by leaving parts out (MUSE_ABL, tests/probe/sdpa_ablate.py; 16 rows, ms per step; the program of 354f74dae9a):
+
+| left out | 4K | 32K | 131K | 1M | without KV reads: 4K | 32K | 1M |
+|---|---|---|---|---|---|---|---|
+| nothing | 18.9 | 22.5 | 35.0 | 167-176 | 18.74 | 20.51 | 92.1 |
+| exp | 18.6 | 22.3 | 34.8 | 163.6 | 18.36 | 19.23 | 52.0 |
+| Q @ K^T | | | | | 18.50 | 19.96 | 79.7 |
+| e @ V | | | | | 18.62 | 20.13 | 80.9 |
+| row sums of e | | | | | 18.70 | 20.45 | 90.6 |
+| these four | 18.5 | 22.1 | 34.8 | 169.0 | 18.21 | 18.52 | 28.0 |
+| the leaders' sums | | | | | 18.34 | 20.18 | 91.8 |
+| the prep cores' sums | | | | | 18.64 | 20.44 | 91.9 |
+| all | 18.1 | 21.7 | 34.3 | 168.5 | 17.72 | 17.97 | 27.4 |
+
+- With every row reading its own blocks the attention's compute costs at most 0.8 ms per step at any context: the reads bind. It
+  binds where rows share their reads (speculation, 131K and up). 1M varies by 5 % between runs of the same program.
+- Per KV block and row (2.75 us): exp 1.49, Q @ K^T 0.46, e @ V 0.42, row sums 0.05, inits, packs and waits 0.37.
+- 8-row tiles alone halve the exp and the packs, not the products: an MVMUL that adds to the 8 DEST rows of the one before waits, so a
+  weight tile costs the same as at 16 rows (tests/probe/mm.py). With dims 16-31 going to other DEST rows (tt/kernels/decode/attend.hpp) that
+  wait should go. Estimate per block: 2.75 -> 2.0 us with 8-row tiles, -> 1.1 us with that order and the prefill's cubic exp.
+
+Built, 16 rows, ms per step without the sampler, blocks of every row contiguous over the banks:
+
+| | 4K | 32K | 131K | 1M | without KV reads: 4K | 32K | 131K | 1M | bits |
+|---|---|---|---|---|---|---|---|---|---|
+| 8-row tiles, tokens outside zeroed on the SFPU | 18.3 | 21.8 | 34.3 | 162.7 | 18.0 | 19.3 | 24.2 | 70.7 | same |
+| products in halves, cubic exp, inits per chunk | 18.1 | 21.7 | 34.3 | 166.4 | 17.8 | | | 48.6 | new |
+| partial sums in strips of 8 x 16: 9 copies for 8 members, not 40 | 17.9 | 21.5 | 34.0 | 166.2 | 17.6 | 18.3 | 21.0 | 48.4 | same |
+| one multicast of all queries (16 x 2 followed each other for up to 25 us) and KV packets over the freer NoC, 8 in flight | 16.6 | 20.1 | 31.3 | 150.1 | | | | | same |
+
+| before -> after, ms per step (floor) | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| 1 row | 14.15 -> 14.13 (13.9) | 14.34 -> 14.33 (14.1) | 15.06 -> 15.01 (14.8) | 23.2 -> 21.7 (21.1) |
+| 4 rows | 14.99 -> 14.46 (14.1) | 15.94 -> 15.30 (14.9) | 19.37 -> 18.92 (17.6) | 51.4 -> 44.8 (43.0) |
+| 8 rows | 15.64 -> 15.43 (14.4) | 17.48 -> 17.07 (16.0) | 23.90 -> 22.71 (21.4) | 95.2 -> 79.9 (72.1) |
+| 16 rows | 18.89 -> 16.58 (15.0) | 22.50 -> 20.10 (18.2) | 35.06 -> 31.28 (29.0) | 175.3 -> 149.9 (130.4) |
+| 16 rows, blocks in random order (before: with the 8-row tiles) | 18.22 -> 16.89 | 22.10 -> 20.34 | 34.90 -> 32.68 | 153.0 -> 143.3 |
+| speculation, 1 request of 16 rows, KV ring of 5 (after only) | 16.9 | 17.7 | 20.8 | 48.8 |
+
+Accuracy, before -> after, same 5443 positions (test_decode_model.py acc, 2048 steps): KL mean 0.00258 -> 0.00240, p95 0.00552 -> 0.00573, top-1
+98.92 -> 98.97 %; served (test_served_accuracy.py, 2790 positions): 0.00206 -> 0.00210, 0.00397 -> 0.00395, 99.18 -> 99.25 %. p95 is a little
+above the 0.0055 of the program before; resampled over the text, the difference is within the noise.
+
+KV reads alone (tests/probe/kv_seq.py: 64 cores, 16 users, the program's order), GB/s with contiguous / random blocks: NoC0 only 371 / 387;
+every second block over NoC1, 4 packets in flight (as before) 424 / 444, 8 in flight 402 / 441; the NoC with fewer in flight, 4 packets
+472 / 456, 8 packets 502 / 470, 12 packets 499 / 475. A fixed share holds NoC0 to the pace of NoC1. Packets of 8.5 or 11.4 KB gain nothing.
+A longer KV ring gains at most 0.2 ms at 16 rows (5 to 10 blocks).
 
 ## Speculative decoding with the DFlash-2 drafter (design; built only if the measured acceptance pays)
 Semantics of the drafter: reference/DRAFTER.md. Estimate at 1 user, K = 15: verify 17.9 ms (16 rows) + accept 0.1 + drafter 3 ms, one

@@ -87,7 +87,11 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
         dec.set_table(torch.arange(8192)[None].expand(rows, -1) % blocks)
         tid = None
         for ctx in ctxs:
-            dec.set_pos([ctx - 1] * rows); dec.set_tokens([1000 + r for r in range(rows)])
+            if kw.get("groups"):  # the rows are consecutive tokens of one request
+                dec.set_pos([ctx - rows + r for r in range(rows)], [0] * rows)
+            else:
+                dec.set_pos([ctx - 1] * rows)
+            dec.set_tokens([1000 + r for r in range(rows)])
             if tid is None:
                 dec.run(); ttnn.synchronize_device(mesh)
                 tid = ttnn.begin_trace_capture(mesh, cq_id=0); dec.run(); ttnn.end_trace_capture(mesh, tid, cq_id=0)

@@ -24,7 +24,7 @@ PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two
 WIDE = 16  # activation slices from this one on go to every core
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
-FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54, 59, 60)
+FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 44, 48, 49, 50, 53, 54, 59, 60)
 
 
 def crs(cores):
@@ -87,8 +87,8 @@ class Decode:
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
         # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
-        self.kv_ring = kv_ring or (int(os.environ.get("MUSE_KVRING", 4 if groups else 5)) if self.help else 10)  # 5 and not 6: room for the drafter's buffers
-        self.maxb = (self.kv_ring + 1) // 2  # KV blocks per accumulation: the rest of the ring fills meanwhile
+        self.kv_ring = kv_ring or (int(os.environ.get("MUSE_KVRING", 5)) if self.help else 10)  # 5 and not 6: room for the drafter's buffers
+        self.maxb = int(os.environ.get("MUSE_MAXB", (self.kv_ring + 1) // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
@@ -103,6 +103,7 @@ class Decode:
         self.helpers = [strip[: L.STREAMS], [c for c in self.sd if c not in self.strip_cores][: L.STREAMS]]
         self.cores = [(x, y) for x in range(GRID[0]) for y in range(GRID[1])]
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
+        self.tile8 = ttnn.Tile((8, 32))  # attention of one user: a row per head
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
         self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 48, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens, 16 group leaders
         # the residual: a tensor only where the host fills it (set_x)
@@ -146,7 +147,7 @@ class Decode:
         t16, t32, n = self.rows * 64, self.rows * 128, self.valid
         if self.room is None:  # L1 below the persistent buffers: build every program's buffers before the first program
             self.room = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank // 64 * 64
-        td, tq = ttnn.TileDescriptor(self.tile), ttnn.TileDescriptor(self.tile16)
+        td, tq, te = (ttnn.TileDescriptor(t) for t in (self.tile, self.tile16, self.tile8))
         a, m, h = (L.TILE_BYTES[d] for d in self.dtypes)
         fd = lambda i, f, page, tile=None: ttnn.CBFormatDescriptor(buffer_index=i, data_format=f, page_size=page, **({"tile": tile} if tile else {}))  # noqa: E731,E501
         st, hub, h0, sc, pc, sd = self.st, HUBS, [HUBS[0]], self.strip_cores, PREP, self.sd
@@ -164,6 +165,8 @@ class Decode:
         f32 = lambda i, k, cores: cb(k * t32, cores, fd(i, ttnn.float32, t32, td))  # noqa: E731
         q16 = lambda i, k, cores: cb(k * 1024, cores, fd(i, ttnn.bfloat16, 1024, tq))  # noqa: E731
         q32 = lambda i, k, cores: cb(k * 2048, cores, fd(i, ttnn.float32, 2048, tq))  # noqa: E731
+        e16 = lambda i, k, cores: cb(k * 512, cores, fd(i, ttnn.bfloat16, 512, te))  # noqa: E731
+        v32 = lambda i, k, cores: cb(k * 4096, cores, fd(i, ttnn.float32, 4096))  # noqa: E731
         tok = lambda i, cores, k=4: cb(16 * k, cores, fd(i, ttnn.uint8, 16))  # noqa: E731
         maxb = self.maxb
 
@@ -184,12 +187,13 @@ class Decode:
                 act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
 
         def prep():
-            for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1), (39, 40)):
+            for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1)):
                 q32(i, k, pc)
+            v32(39, 8, pc), v32(44, 1, pc)
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
         def sdpa(cores):
-            q16(47, 4 * maxb, cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
+            e16(47, 4 * maxb, cores), v32(49, 2, cores), v32(53, 2, cores)
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
             cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
             if not self.groups:
@@ -205,14 +209,14 @@ class Decode:
 
         act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
         if self.halves & 1:
-            q16(24, 5 * n, self.cores)
+            e16(24, 5 * n, self.cores)
         # the gated FFN activations; after the last layer the logits
         act_f = lambda cores: cb(156 * t16, cores, fd(3, ttnn.bfloat16, t16, td), fd(26, ttnn.float32, t32, td))  # noqa: E731
         if not self.help:
             act(4, 208, hub), act(21, 208, hub), act(2, 208, sc), act_f(sc), act(22, 32, sc)
             private(), tok(16, h0), f32(17, 1, h0)
             if self.halves & 1:
-                prep(), q32(54, -(-n // 8) * 40, sd), sdpa(sd), kvring(sd), sums()
+                prep(), v32(54, -(-n // 8) * 8, sd), v32(50, -(-n // 8), sd), sdpa(sd), kvring(sd), sums()
             ring(st)
         else:
             # The helpers' weights take what the landing buffers leave: buffers of one kind of core lie beside those of the others,
@@ -223,7 +227,7 @@ class Decode:
             rest = [c for c in self.cores if c not in sc]
             pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
             hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
-            q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc)
+            v32(54, -(-n // 8) * 8, sd), v32(50, -(-n // 8), sd), private(), act(2, 208, sc)
             inner = [c for c in sd if c not in sc]
             if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
                 sdpa(inner)
@@ -276,10 +280,10 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("TAPS", str(int(self.taps is not None))), ("MAXB", str(self.maxb)),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("TAPS", str(int(self.taps is not None))), ("MAXB", str(self.maxb)), ("KVWIN", os.environ.get("MUSE_KVWIN", "8")),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
-            INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip
+            INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, P_S2=44, R1=54, R1_S=50, GH=60).items()]  # fmt: skip
         if self.halves & 1:
             defs += [("PT_W", str(self.pt_w)), ("PT_PAGE", str(self.valid * self.pt_w * 4))]
         if self.dump is not None:
@@ -291,6 +295,8 @@ class Decode:
         defs += [tuple(d.split("=")) for d in os.environ.get("MUSE_DEFS", "").split(",") if d and self.groups]  # tests: switches of single causes
         if os.environ.get("MUSE_NOKV"):  # tests: the attention's compute without its DRAM reads (sdpa_b.cpp)
             defs.append(("NOKV", "1"))
+        if os.environ.get("MUSE_ABL"):  # tests: parts of the attention's compute left out (sdpa_c.cpp, prep_c.cpp)
+            defs.append(("ABL", os.environ["MUSE_ABL"]))
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]
@@ -320,7 +326,7 @@ class Decode:
         if self.halves & 1:
             kv = [t.buffer_address() for t in self.kv]
             for u, c in enumerate(PREP[: self.valid]):
-                pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *full]
+                pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *full, *xy(PREP[:1])]
                 pc[c[0]][c[1]] = [u]
             for i, c in enumerate(self.sd):
                 sb[c[0]][c[1]] = [i, self.table.buffer_address()] + kv
