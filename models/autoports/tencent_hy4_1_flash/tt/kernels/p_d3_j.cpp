@@ -1,5 +1,5 @@
 // Prefill sparse attention, stage 3a, sender of latents, BRISC (NoC 1): which tokens of a tile row want which group. Joins the lists of
-// the 32 tokens of every fourth row and gives the wanted groups with their masks to the four senders of the set. See p_d3.hpp.
+// the 32 tokens of every fourth row and gives the wanted groups with their masks to the set's three makers of blocks. See p_d3.hpp.
 #include "p_d3.hpp"
 void kernel_main() {
     const uint32_t B = carg(A_B), chip = get_arg_val<uint32_t>(1);
@@ -50,16 +50,16 @@ void kernel_main() {
         W32(B + F_JSRC)[0] = i + 1;
         (void)W32(B + F_JSRC)[0];
         clock(2);
-        if (i >= 2) wait_ge(B + C_JOIN, credit += SENDERS);  // all have used row i - 2
+        if (i >= 2) wait_ge(B + C_JOIN, credit += MAKERS);  // all have used row i - 2
         clock(3);
         const uint32_t to = B + S_JOIN + (i & 1) * JOIN;
-        for (uint32_t s = 0; s < SENDERS; ++s) {
+        for (uint32_t s = 1; s <= MAKERS; ++s) {
             const uint32_t core = sender_core(set, s);
             noc_async_write(out, at(core, to), JM + n * 4);
             if (n) noc_async_write(out + JG, at(core, to + JG), (n * 2 + 15) & ~15u);
         }
         noc_async_write_barrier();
-        for (uint32_t s = 0; s < SENDERS; ++s) noc_async_write(B + F_JSRC, at(sender_core(set, s), B + F_JOIN + (i & 1) * 16), 4);
+        for (uint32_t s = 1; s <= MAKERS; ++s) noc_async_write(B + F_JSRC, at(sender_core(set, s), B + F_JOIN + (i & 1) * 16), 4);
         noc_async_write_barrier();
         clock(4);
     }

@@ -1,6 +1,42 @@
-// Prefill sparse attention, stage 3a, sender of latents, NCRISC (NoC 0). The four senders of a set take turns: half N of the set's
-// stream is made by sender N % 4, two halves ahead of the head cores. See p_d3.hpp.
+// Prefill sparse attention, stage 3a, senders of latents, NCRISC (NoC 0). Half N of a set's stream is made by sender 1 + N % 3 and handed
+// to sender 0, which multicasts it to the set's head cores. See p_d3.hpp.
 #include "p_d3.hpp"
+#include "p_mc.hpp"
+// Sender 0: multicasts the halves that the makers bring. Why no two multicasts are under way in one router (the rule: p_mc.hpp): it is the
+// set's only one, and the three sit in the first rows of their boxes, so that their trees share no router (from a lower row a tree goes
+// round the grid, through the other boxes). Row flag, blocks and half flag are one linked train; the next waits for all acknowledgements.
+void cast(uint32_t B, uint32_t set, Clock& clock) {
+    auto rect = [&](uint32_t a, uint32_t b) {
+        const uint32_t p = W32(B + XYS)[a], q = W32(B + XYS)[b];
+        return get_noc_multicast_addr(p & 0xffff, p >> 16, q & 0xffff, q >> 16, 0);
+    };
+    const uint32_t boxes = set == 2 ? 2 : 1, dests = 32 / boxes, f = B + F_SRC;
+    const uint64_t to[2] = {set == 2 ? rect(8 * 11, 9 * 11 + 7) : rect(set * 44, set * 44 + 33 + 7), rect(8, 7 * 11 + 9)};
+    uint32_t N = 0, credit = 0;
+    for (uint32_t i = 0; i < rows_of(set); ++i) {
+        uint32_t blocks = 1;
+        for (uint32_t b = 0; b < blocks; b += HALF, ++N) {
+            const uint32_t half = B + F_HALF + (N & 1) * 16, data = P_RING + (N & 1) * HALF * BLOCK;
+            wait_ge(half, N + 1);
+            clock(1);
+            if (b == 0) blocks = W32(half)[1];
+            if (N >= 2) wait_ge(B + C_CR, credit += 32);  // all have used half N - 2
+            clock(4);
+            W32(f)[0] = i + 1;
+            W32(f)[1] = blocks;
+            W32(f)[4] = N + 1;
+            (void)W32(f)[4];
+            for (uint32_t k = 0; k < boxes; ++k) {
+                if (b == 0) multicast(f, to[k] | (B + F_ROW + (i & 1) * 16), 16, dests, true);
+                multicast(B + data, to[k] | (B + data), umin(HALF, blocks - b) * BLOCK, dests, true);
+                multicast(f + 16, to[k] | half, 16, dests, false);
+                noc_async_write_barrier();
+            }
+            noc_semaphore_inc(at(maker_core(set, N + 2), B + C_CR), 1);  // the place is free
+            clock(5);
+        }
+    }
+}
 void kernel_main() {
     const uint32_t B = carg(A_B), chip = get_arg_val<uint32_t>(1);
     const Role me(get_arg_val<uint32_t>(0));
@@ -8,6 +44,14 @@ void kernel_main() {
     Clock clock(B, 0);  // 0 start, 1 waiting for lists, 2 making blocks, 3 waiting for reads, 4 for credits, 5 sending
     W32(B + STAMP_A)[0] = get_timestamp_32b();
     const uint32_t set = me.s() / SENDERS, mine = me.s() % SENDERS;
+    if (mine == 0) {
+        cast(B, set, clock);
+        noc_async_full_barrier();
+        clock.end(5);
+        W32(B + STAMP_A)[1] = get_timestamp_32b();
+        return;
+    }
+    const uint32_t caster = sender_core(set, 0);
     noc_async_read(page(carg(A_CHUNK), 4096, 0), B + CHUNK, 64);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -18,15 +62,6 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     const uint16_t* pt = reinterpret_cast<const uint16_t*>(B + S_PT);
-    auto rect = [&](uint32_t a, uint32_t b) {
-        const uint32_t p = W32(B + XYS)[a], q = W32(B + XYS)[b];
-        return get_noc_multicast_addr(p & 0xffff, p >> 16, q & 0xffff, q >> 16, 0);
-    };
-    const uint32_t boxes = set == 2 ? 2 : 1, dests = 32 / boxes;
-    const uint64_t to[2] = {set == 2 ? rect(8 * 11, 9 * 11 + 7) : rect(set * 44, set * 44 + 33 + 7), rect(8, 7 * 11 + 9)};
-    auto spread = [&](uint32_t from, uint32_t dst, uint32_t n) {
-        for (uint32_t b = 0; b < boxes; ++b) noc_async_write_multicast(from, to[b] | dst, n, dests);
-    };
     uint32_t N = 0, made = 0, credit = 0;
     clock(0);
     for (uint32_t i = 0; i < rows_of(set); ++i) {
@@ -37,10 +72,8 @@ void kernel_main() {
         const uint32_t* jm = reinterpret_cast<const uint32_t*>(join + JM);
         const uint16_t* jg = reinterpret_cast<const uint16_t*>(join + JG);
         for (uint32_t n = 0; n < halves; ++n, ++N) {
-            if (N % SENDERS != mine) continue;
+            if (1 + N % MAKERS != mine) continue;
             const uint32_t nb = umin(HALF, blocks - n * HALF), base = B + P_RING + (made++ & 1) * HALF * BLOCK;
-            noc_async_writes_flushed();  // the half before the last one has left this buffer
-            clock(5);
             uint32_t k = n * HALF * 8;
             for (uint32_t b = 0; b < nb; ++b) {
                 const uint32_t blk = base + b * BLOCK;
@@ -80,19 +113,16 @@ void kernel_main() {
             clock(2);
             noc_async_read_barrier();
             clock(3);
-            if (N >= 2) wait_ge(B + C_CR, credit += 32);  // all have used half N - 2
+            if (N >= 2) wait_ge(B + C_CR, ++credit);  // sender 0 has sent half N - 2 on
             clock(4);
-            const uint32_t f = B + F_SRC + (made & 1) * 32;
-            if (n == 0) {
-                W32(f)[0] = i + 1;
-                W32(f)[1] = blocks;
-                (void)W32(f)[1];
-                spread(f, B + F_ROW + (i & 1) * 16, 16);
-            }
-            spread(base, B + P_RING + (N & 1) * HALF * BLOCK, nb * BLOCK);
-            W32(f)[4] = N + 1;
-            (void)W32(f)[4];
-            spread(f + 16, B + F_HALF + (N & 1) * 16, 16);
+            const uint32_t f = B + F_SRC;
+            noc_async_write(base, at(caster, B + P_RING + (N & 1) * HALF * BLOCK), nb * BLOCK);
+            W32(f)[0] = N + 1;
+            W32(f)[1] = blocks;
+            (void)W32(f)[1];
+            noc_async_write_barrier();  // the flag may overtake the block
+            noc_async_write(f, at(caster, B + F_HALF + (N & 1) * 16), 16);
+            noc_async_writes_flushed();
             clock(5);
         }
         if (i + 2 < rows_of(set)) noc_semaphore_inc(at(sender_core(set, (i + 2) % SENDERS), B + C_JOIN), 1);  // its place is free

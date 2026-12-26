@@ -11,7 +11,7 @@ the NoC (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERV
 then pass a token to the next sender by unicast; data and its flag go as one linked train, and that core issues nothing else on that NoC
 meanwhile; (b) no reservation, which the fault does not touch, but only for multicasts that all run as straight lines and never round the
 edge of the grid: each then waits only for places further right or further down, so no circle of waiting can close. Boxes from different
-senders may not use (b). Unicast counts instead of small multicasts are always allowed.
+senders may not use (b). Nothing uses (b) at present: a reserve, with a case of its own in the probe. Unicast counts instead of small multicasts are always allowed.
 
 By reading, 2026-12-26 (trees computed for the 11 x 10 grid; the matmuls are P4's, decode is looked at separately):
 
@@ -19,11 +19,14 @@ By reading, 2026-12-26 (trees computed for the 11 x 10 grid; the matmuls are P4'
 |---|---|---|---|
 | p_m_w, 0 | 11 cores of a row, in every step | one sender per row at a time, token; room by unicast counts (P4, 23d9719781a) | to be measured |
 | p_m_h, 1 | the owner of the next step with the count of the last | the same along the column | to be measured |
-| p_k_a, 0 | a head's weights along the rows with a group's inputs down the columns (88 pairs cross); the groups with each other, as their leader sits in row 7 and goes round the edge (22 pairs); each sender with its own next one | (b): the leader moves to row 0, then all are straight lines; no reservation | none, 0.25 us less per multicast |
-| p_k_b, 1 | the master's barrier with its next one | wait for the acknowledgements | about 1 us, three times a layer, on one core |
+| p_k_a, 0 | each sender with its own next one; the groups with each other, as their leader sits in row 7 and goes round the grid (22 pairs). A head's weights along a row and a group's inputs down a column cross too, but cannot meet: the core at the crossing takes part in both, one after the other | the leader moves to row 0; acknowledgements awaited (P4, c59839a436a) | about 0.6 us per multicast of weights, 5 us a pass |
+| p_k_b, 1 | none: a core counts for a barrier only when the one before has reached it | - | - |
 | p_d3_s, 0 | senders of a set two halves apart; row flag, block and half flag of one sender; set 2's two boxes; and the three sets, as a sender below its box's first row goes round the edge through all rows of column 0 | (a): one casting core per set in the first row of its box (their trees share no router), three cores make the blocks and hand them over by unicast | none: making takes 44 of 274 us before 2048, 218 of 921 behind it |
 | p_x_work, 0 | none: one sender, both multicasts acknowledged | - | - |
 | p_b, p_d1, p_d2, p_e, p_g, p_park, p_s, p_t | they have no multicast | - | - |
+
+The probe (P5): nothing lost in 4.1e9 counted overlaps of a core with its own next multicast and in about 1.5e10 expected ones between
+senders; it never showed the fault, so this bounds the rate for these patterns only.
 
 Programs do not meet each other: each ends behind its acknowledgements. The dispatcher's multicasts use another virtual channel.
 

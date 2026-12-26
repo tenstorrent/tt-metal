@@ -1,17 +1,18 @@
 // Prefill, sparse attention, stage 3. Two programs with a shuffle between them:
 //  a: 96 head cores = 3 sets of 32 heads, set k takes the tile rows r % 3 == k. A set has 4 senders, which join the lists of a row's
-//     32 tokens, put the chosen groups' latents into tiles of 32 tokens (8 groups) and multicast them with a mask, in turns.
+//     32 tokens. Senders 1 to 3 put the chosen groups' latents into tiles of 32 tokens (8 groups) with a mask, in turns, and hand them to
+//     sender 0, which multicasts them.
 //     Per head: q = q_a W_q, qv = q[0:192] W_k; scores [qv | q rotated] [latent | k_rot]^T; exp(s / 16) times mask; sums over
 //     the latents and of the exponentials; values = sums W_v. The exponentials are not normalised, so chips' sums just add up.
-//     The senders share the joining: sender i % 4 joins row i and gives the result to all four, into place i % 2 once row i - 2 is used.
+//     The senders share the joining: sender i % 4 joins row i and gives the result to the makers, into place i % 2 once row i - 2 is used.
 //  b (p_d3_o*): the owner of a head adds the 4 chips' parts: sum / (exp(sink) + exponentials) times the gate -> o_proj's input
 // A program serves the R tile rows of the chunk from row A_ROW0 on; PER: rows of the whole chunk per owner's column.
 // A block: 16 latent tiles, 2 rotary, 1 mask, bf16. Blocks travel in halves of up to HALF (2 to 4); a set's ring holds two halves. The halves are
-// counted over all rows of the set: half N lies in place N % 2 and may come when half N - 2 is used. A chip that
+// counted over all rows of the set: half N lies in place N % 2, on the heads and on sender 0 before them, and may come when half N - 2 is used. A chip that
 // has no group for a row sends one block of zeros, so that all counts stay the same.
 #pragma once
 #include <cstdint>
-constexpr uint32_t R = PD_R, PER = PD_PER, SETS = 3, SENDERS = 4, HALF = PD_HALF, BT = 19;
+constexpr uint32_t R = PD_R, PER = PD_PER, SETS = 3, SENDERS = 4, MAKERS = 3, HALF = PD_HALF, BT = 19;
 constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096, BLOCK = BT * T16, QPAGE = 32 * T16, KRPAGE = 2 * T32, WPAGE = 16 * T8, WP = 30, LISTPAGE = 1088, PTPAGE = 8192, GROUP = 4608;
 constexpr uint32_t PART = 9 * T16;  // 8 value tiles, 1 of row sums
 enum : uint32_t { CHUNK = 0x80, CHUNK2 = 0xC0, C_W = 0x50C, C_CR = 0x510, F_ROW = 0x520 /* and 0x530 */, F_HALF = 0x540 /* and 0x550 */, F_SRC = 0x560 /* to 0x5A0 */, F_JOIN = 0x5A0 /* and 0x5B0 */, C_JOIN = 0x5C0, F_JSRC = 0x5D0,
@@ -36,6 +37,7 @@ inline uint32_t sender_core(uint32_t set, uint32_t i) {
     const uint32_t s = set * SENDERS + i;
     return s < 10 ? s * 11 + 10 : (8 + (s - 10) / 2) * 11 + 8 + (s - 10) % 2;
 }
+inline uint32_t maker_core(uint32_t set, uint32_t N) { return sender_core(set, 1 + N % MAKERS); }  // of half N
 inline uint32_t head_core(uint32_t set, uint32_t h) {
     if (set < 2) return (set * 4 + h / 8) * 11 + h % 8;
     return h < 16 ? (8 + h / 8) * 11 + h % 8 : (h - 16) / 2 * 11 + 8 + h % 2;

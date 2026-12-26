@@ -10,7 +10,7 @@ void kernel_main() {
         clock(3);
         cb_reserve_back(H_HALF, 1);
         clock(0);
-        if (N >= 2) noc_semaphore_inc(at(sender_core(me.set(), N % SENDERS), B + C_CR), 1);
+        if (N >= 2) noc_semaphore_inc(at(sender_core(me.set(), 0), B + C_CR), 1);
     };
     for (uint32_t i = 0; i < rows_of(me.set()); ++i) {
         room();

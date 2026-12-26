@@ -298,7 +298,7 @@ def d3a(b, P):
         for m in range(4):
             a = lambda kind, label, off, size, src, p=0, **v: b.add(kind, label, sender_core(s, m), B + off, size, "p_d3_" + src, p, **v)
             a("R", ("image", "zero"), 0x200, 0x1C0, "*", fresh=False)
-            for z in (0x510, 0x5A0, 0x5B0, 0x5C0):  # C_CR, F_JOIN, C_JOIN
+            for z in (0x510, 0x540, 0x550, 0x5A0, 0x5B0, 0x5C0):  # C_CR, F_HALF on sender 0, F_JOIN, C_JOIN
                 a("R", ("zero", "sink"), z, 16, "counters", sync="counters", fresh=False)
                 a("W", "counters d", z, 16, "counters", sync="counters")
             a("W", "source of F_JOIN", 0x5D0, 16, "j", own=True)
@@ -306,10 +306,13 @@ def d3a(b, P):
             a("W", "stamps", 0x140, 0xC0, "*", sync="stamps")
             a("W", "flags d", 0x560, 0x40, "s", own=True)  # F_SRC: two of 32 bytes
             if n:
-                a("W", "blocks", D["P_RING"], 2 * HALF * BLOCK, "s", own=True)
+                # senders 1 to 3: blocks they make; sender 0: the halves they bring, half N once N - 2 has been sent on
+                a("W", "blocks", D["P_RING"], 2 * HALF * BLOCK, "s", **(dict(own=True) if m else dict(sync="half")))
+                if not m:
+                    a("R", ("blocks",), D["P_RING"], 2 * HALF * BLOCK, "s", sync="half", fresh=False)
                 for nme, size, src in (("S_PT", 8192, "s"), ("S_ZERO", 128, "s"), ("S_MASK", D["S_GROUPS"] * 4, "j"), ("S_LISTS", 32 * 1088, "j")):
                     a("W", nme, D[nme], size, src, sync=nme)
-                # places 0 and 1: row i of whoever joins it, once all four have used row i - 2; place 2: the core's own rows before they are given
+                # places 0 and 1: row i of whoever joins it, once the three makers have used row i - 2; place 2: the core's own rows before they are given
                 J = D["S_JOINB"]
                 for w in range(2):
                     a("W", "joined", D["S_JOIN"] + w * J, J, "j", sync="join")
