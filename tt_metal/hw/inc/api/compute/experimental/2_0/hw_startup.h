@@ -47,14 +47,14 @@ namespace ckernel {
  * Blackhole: the two source-register formats are reconciled to a common exponent-width family; a mixed-width
  * pairing that is not Float32-rebiasable is a hard compile error.
  * Quasar: buffer descriptors are not programmed here: every op init programs its own, so each op's init must still
- * run before the op. Inputs: Float16_b, Float32 and the MX formats except MxFp4 (Src register format: MX expands to
+ * run before the op. Inputs: Float16_b, Float32 and the MX formats (Src register format: MX expands to
  * Float16_b, Float32 narrows to Tf32 at a 32-bit Dest or Float16_b at a 16-bit Dest); output: Float16_b, or Float32 at
  * a 32-bit Dest. Float16 is not supported. Which op takes which input is checked by that op's init.
  *
  * | Param Type | Name                | Description                                    | Type                   | Valid Range        | Required |
  * |------------|---------------------|------------------------------------------------|------------------------|--------------------|----------|
  * | Template   | src_order           | (in0,in1) -> SrcA/SrcB mapping (Reverse=matmul)| SrcOrder               | Regular, Reverse   | False    |
- * | Template   | FA/SA, FB/SB        | in0 / in1 L1 format + geometry (deduced)       | DataFormat/TensorShape | Quasar: Float16_b, Float32, MX except MxFp4 | True     |
+ * | Template   | FA/SA, FB/SB        | in0 / in1 L1 format + geometry (deduced)       | DataFormat/TensorShape | Quasar: Float16_b, Float32, MX | True     |
  * | Template   | FO/SO               | out L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True     |
  * | Function   | in0 / in1           | Input operands (natural order)                 | LLKOperand             | N/A                | True     |
  * | Function   | out                 | Output operand                                 | LLKOperand             | N/A                | True     |
@@ -106,7 +106,7 @@ ALWI void compute_kernel_hw_startup(
  *
  * | Param Type | Name                | Description                              | Type                   | Valid Range | Required |
  * |------------|---------------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | F/S                 | in L1 format + geometry (deduced)        | DataFormat/TensorShape | Quasar: Float16_b, Float32, MX except MxFp4 | True |
+ * | Template   | F/S                 | in L1 format + geometry (deduced)        | DataFormat/TensorShape | Quasar: Float16_b, Float32, MX | True |
  * | Template   | FO/SO               | out L1 format + geometry (deduced)       | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True |
  * | Function   | in                  | The single input operand                 | LLKOperand             | N/A         | True     |
  * | Function   | out                 | Output operand                           | LLKOperand             | N/A         | True     |

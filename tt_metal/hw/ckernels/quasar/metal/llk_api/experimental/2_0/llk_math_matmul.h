@@ -33,10 +33,11 @@ inline void llk_math_matmul_init(
         "matmul_block_init (Quasar): unsupported operand format; see llk_fpu_operand_format in "
         "experimental/2_0/llk_formats.h.");
     namespace qd = ckernel::experimental::llk_detail;
-    constexpr DataFormat srca = qd::src_format(IN1_DESC.format, DST_ACCUM_MODE);
-    constexpr DataFormat srcb = qd::src_format(IN0_DESC.format, DST_ACCUM_MODE);
+    constexpr DataFormat srca = qd::matmul_src_format(IN1_DESC.format, IN0_DESC.format, DST_ACCUM_MODE);
+    constexpr DataFormat srcb = qd::matmul_src_format(IN0_DESC.format, IN1_DESC.format, DST_ACCUM_MODE);
     qd::math_alu_formats<DST_ACCUM_MODE>(srca, srcb);
-    _llk_math_matmul_init_<math_fidelity>(srca, srcb, ct_dim, rt_dim, IN0_DESC.shape, IN1_DESC.shape);
+    _llk_math_matmul_init_<math_fidelity, false /*direct indexing*/, is_2x_format(srca)>(
+        srca, srcb, ct_dim, rt_dim, IN0_DESC.shape, IN1_DESC.shape);
 }
 
 /**

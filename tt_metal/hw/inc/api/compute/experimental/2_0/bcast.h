@@ -24,7 +24,7 @@
 // NONE is a pass-through through SrcA (A2D). 16/19-bit register formats only. A 32-bit unary broadcast is not in 2.0
 // yet: it needs a Dest-only broadcast (unary_bcast_dest_*) to run after copy_direct_to_dest_block under one borrow,
 // and Blackhole has no Dest-only broadcast LLK yet (its in-Dest broadcast is part of the unpack-to-Dest datacopy).
-// Quasar: the Src path is ROW / COL / SCALAR through SrcB, full 32x32 tiles, Float16_b / MX (not MxFp4) and
+// Quasar: the Src path is ROW / COL / SCALAR through SrcB, full 32x32 tiles, Float16_b / MX and
 // Float32 at a 16-bit Dest (SrcB would narrow it to Tf32 at a 32-bit Dest); no unpack-to-Dest broadcast. Each init
 // programs its buffer descriptor at the operand's base; re-init when another op ran in between (Quasar rule).
 // =====================================================================================================

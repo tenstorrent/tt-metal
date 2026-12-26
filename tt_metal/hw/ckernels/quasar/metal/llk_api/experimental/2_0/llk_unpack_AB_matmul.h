@@ -32,8 +32,10 @@ __attribute__((noinline)) void llk_unpack_AB_matmul_init(
         IN0_DESC.shape, l1_base_in0, static_cast<std::uint32_t>(IN0_DESC.format));
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
         IN1_DESC.shape, l1_base_in1, static_cast<std::uint32_t>(IN1_DESC.format));
-    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-        qd::src_format(IN1_DESC.format, DST_ACCUM_MODE), qd::src_format(IN0_DESC.format, DST_ACCUM_MODE));
+    constexpr DataFormat srca = qd::matmul_src_format(IN1_DESC.format, IN0_DESC.format, DST_ACCUM_MODE);
+    constexpr DataFormat srcb = qd::matmul_src_format(IN0_DESC.format, IN1_DESC.format, DST_ACCUM_MODE);
+    LLK_ASSERT(!transpose || !is_2x_format(srca), "matmul (Quasar): no in1 transpose when both operands are MxFp4");
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(srca, srcb);
     if (transpose) {
         _llk_unpack_matmul_init_<true>(
             ckernel::trisc::BFD_ID_UNP1,

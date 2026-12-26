@@ -92,12 +92,12 @@ constexpr bool llk_tile_supported() {
 
 // Kernel input formats (hw_startup): Float16_b, or Float32 at a 32-bit Dest.
 // FPU operand (SrcA/SrcB) L1 formats: Float16_b, Float32, and the MX formats MxFp8R / MxFp8P / MxInt8 / MxFp6R /
-// MxFp6P / MxInt4 / MxInt2 (Quasar has no Bfp8_b). MxFp4 is not in the set: it needs its doubled Src format.
+// MxFp6P / MxFp4 / MxInt4 / MxInt2 (Quasar has no Bfp8_b).
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_fpu_operand_format() {
     return F == DataFormat::Float16_b || F == DataFormat::Float32 || F == DataFormat::MxFp8R ||
            F == DataFormat::MxFp8P || F == DataFormat::MxInt8 || F == DataFormat::MxFp6R || F == DataFormat::MxFp6P ||
-           F == DataFormat::MxInt4 || F == DataFormat::MxInt2;
+           F == DataFormat::MxFp4 || F == DataFormat::MxInt4 || F == DataFormat::MxInt2;
 }
 
 // Kernel input formats (hw_startup): any FPU operand format. Which op takes which is checked by that op.
@@ -140,6 +140,14 @@ constexpr DataFormat src_format(const DataFormat f, const bool en_32bit_dest) {
         return en_32bit_dest ? DataFormat::Tf32 : DataFormat::Float16_b;
     }
     return is_mx_format(f) ? DataFormat::Float16_b : f;
+}
+
+/** @brief Src register format of a matmul operand: the doubled MxFp4 format when both operands are MxFp4 (the matmul
+ * then runs the LLK's 2x MOP; only where the architecture variant has that format), else @ref src_format. */
+constexpr DataFormat matmul_src_format(const DataFormat f, const DataFormat other, const bool en_32bit_dest) {
+    return (trisc::HAS_MXFP4_2X_SRC_FORMAT && f == DataFormat::MxFp4 && other == DataFormat::MxFp4)
+               ? DataFormat::MxFp4_2x_B
+               : src_format(f, en_32bit_dest);
 }
 
 /** @brief Packer input (Dest) format: Float32 with a 32-bit Dest, else the L1 format (Float16_b for an MX output:
