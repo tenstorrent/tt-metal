@@ -7,9 +7,10 @@ import numpy as np
 
 import ttnn
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
-from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, Backend, BackendPlan
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, Backend, BackendPlan
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as D
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+from models.autoports.tencent_hy4_1_flash.tt.decode.snapshots import Snapshots
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
@@ -22,9 +23,9 @@ class OneUser:
     Feeds (engram.py): number f answers the token consumed by one step. A steady step takes the feed the step before it
     published; force() is a feed of its own, so the one published by the step before it goes unused."""
 
-    def __init__(self, m, weights, tables, layers=range(42), slots=1, bail=0, start=True):
+    def __init__(self, m, weights, tables, layers=range(42), slots=1, bail=0, start=True, pool_blocks=0):
         self.m, self.layers = m, list(layers)
-        self.d = D.Decode(m, weights.ck, D.half_layers(self.layers, start=start, head=True), weights=weights, rings=slots, bail=bail)
+        self.d = D.Decode(m, weights.ck, D.half_layers(self.layers, start=start, head=True), weights=weights, rings=slots, bail=bail, **({"pool_blocks": pool_blocks} if pool_blocks else {}))
         self.d.upload()
         self.feed, self.trace, self.loop = 0, None, None  # feed: the last number given out
         if tables is None:  # tests of steps without engram layers
@@ -65,3 +66,100 @@ class OneUser:
             ttnn.release_trace(self.m, self.trace)
         if self.loop:
             self.loop.close()
+
+
+class DeviceBackend(Backend):
+    """tt/generator_vllm.py's device. Rows of a batch larger than the programs at hand run one after the other, and a prompt
+    without a prefill program is read token by token: slow, same results."""
+
+    @classmethod
+    def plan(cls, text_config, num_chips, max_len, slots):
+        buckets = tuple(b for b in (1, 16) if b < slots) + (slots,)
+        return BackendPlan(slots=slots, kv_block=256, pool_tokens=max(max_len, int(os.environ.get("HY41_POOL_TOKENS", 1 << 21))), max_len=max_len, prefill_chunk=2048, decode_buckets=buckets, ring=1024, snapshots=int(os.environ.get("HY41_SNAPSHOTS", 48)))
+
+    def __init__(self, mesh, model_path, text_config, plan):
+        self.m, self.plan_, self.layers = mesh, plan, range(42)
+        self.ck = Checkpoint(model_path)
+        self.weights = Weights(mesh, self.ck)
+        self.tables = E.Tables()
+        self.counts, self.rows, self.u = {}, None, None
+
+    def _count(self, k, n=1):
+        self.counts[k] = self.counts.get(k, 0) + n
+
+    def allocate(self, num_blocks):
+        self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks)
+        self.snaps = Snapshots(self.u.d, self.plan_.snapshots)
+
+    def warmup(self, trace):
+        if trace:
+            self.u.capture()
+            return
+        self.u.force([PAD_ID, PAD_ID, PAD_ID], 0)
+        self.u.step()
+        self.snaps.save(0, 0)
+        self.snaps.load(0, 0)
+        ttnn.synchronize_device(self.m)
+
+    def write_pages(self, slot, first_col, blocks):
+        self.u.d.write_table(slot, first_col, np.asarray(blocks))
+
+    def prefill(self, slot, tokens, start, end, want, sampling):
+        t = np.asarray(tokens)
+        for p in range(start, end):
+            self.u.force(t[p - start : p - start + 3], p, slot, sampling if p == end - 1 and want == "token" else GREEDY)
+            feed = self.u.step()
+            if p % 8 == 7:  # the host's loop holds a limited number of reloads
+                ttnn.synchronize_device(self.m)
+        self.rows = None
+        self._count("prefill_tokens_by_decode", end - start)
+        if want == "token":
+            return self.u.token(feed)
+        if want == "logits":
+            return self.u.d.read_logits()
+        ttnn.synchronize_device(self.m)
+
+    def decode(self, step):
+        r, one = step.reload, step.bucket == 1
+        self._count(f"decode_steps_{step.bucket}_{step.want}")
+        if r is not None:
+            self.rows = [None if r.position[i] < 0 else dict(slot=int(r.slot_index[i]), pos=int(r.position[i]), last3=[int(x) for x in r.last3[i]], sampling=r.sampling[i]) for i in range(step.bucket)]
+        out = np.zeros(step.bucket, np.int32) if step.want == "token" else np.zeros((step.bucket, self.plan_.vocab), np.float32)
+        feeds = [None] * step.bucket
+        for i, w in enumerate(self.rows):
+            if w is None:
+                continue
+            if r is not None or not one:
+                if r is None:
+                    w["last3"], w["pos"] = w["last3"][1:] + [self.u.token(w["feed"])], w["pos"] + 1
+                self.u.force(w["last3"], w["pos"], w["slot"], w["sampling"])
+            feeds[i] = w["feed"] = self.u.step()
+            if step.want == "logits":
+                out[i] = self.u.d.read_logits()
+        return dict(out=out, feeds=feeds, want=step.want)
+
+    def read_begin(self, handle):
+        return handle, []
+
+    def read_end(self, h):
+        if h["want"] == "token":
+            for i, f in enumerate(h["feeds"]):
+                if f is not None:
+                    h["out"][i] = self.u.token(f)
+        return h["out"]
+
+    def snapshot_save(self, slot, pos, snap):
+        self.snaps.save(slot, snap)
+
+    def snapshot_load(self, snap, slot, pos):
+        self.snaps.load(snap, slot)
+
+    def release(self, slot):
+        pass
+
+    def stats(self):
+        return dict(self.counts)
+
+    def close(self):
+        if self.u:
+            self.u.close()
