@@ -1,4 +1,4 @@
-Status: current: the server on 6ccbcdf5d03 stopped in a 16-user step after 18 min: cause (soak test with named waits) | started at: 2026-12-26T11:17:00Z | next: fix and qualification, server session again (SWE short, GPQA-10), 16-user speed sweep | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: the server on 6ccbcdf5d03 stopped in a 16-user step after 18 min: cause (soak test with named waits) | started at: 2026-12-26T11:17:00Z | next: failing test and fix of the list flag (16 users), search for the same in all programs, qualification with the soak test, server session | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -281,6 +281,13 @@ the model's own was answered; 82 of the calibration requests too.
 27,278; the younger request had 86 tokens out, so about 85 steady steps after the last forced one, and before those a short prefill chunk behind a cached prefix) and the server ended. The process left no dump, so it is not known whether the chips or the host's loop stopped. The qualification had
 run 7,200 steps of 16 users: too few for a fault this rare. SWE-bench short was cut off by it and has no result. From now on: the backend prints the host
 loop's state and its last 48 operations before it ends (HY41_TRIAGE: also a triage dump), and tests/test_soak.py mixes all served programs for as long as asked.
+
+**Likely cause (11:34Z, from the code and the reference's scores; not yet shown on the boards).** On the user cores the lists sent by the K cores share L1 with
+the same cores' histograms. List r counts as arrived when a word equals seq<<6 | r, and before it arrives that word holds two histogram counts. seq counts
+sparse layers since the program was loaded, so at seq 1024 (layer 9 of the 86th step) the counts (0, 1) are the flag. The user core then goes on without the
+list: groups missing in one selection, or a length of 65,536 words copied over its own L1. On the host, 68 places in 200 pairs of rows held the awaited flag, all
+at seq 1024 in layer 9. The server stopped about 85 steps after a program change. Next: a test that fails on this build, then the fix; all other programs are
+searched for flags that old data can equal.
 
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
 be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.
