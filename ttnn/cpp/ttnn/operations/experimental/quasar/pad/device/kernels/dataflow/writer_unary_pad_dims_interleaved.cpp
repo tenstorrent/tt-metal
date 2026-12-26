@@ -10,6 +10,10 @@
 #include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#if !defined(ARCH_QUASAR)
+// ckernel.h is unusable from a Quasar DM build and Quasar has no load_blocking.
+#include "ckernel.h"
+#endif
 
 void kernel_main() {
     const uint32_t num_unpadded_W = get_arg(args::num_unpadded_W);
@@ -29,16 +33,19 @@ void kernel_main() {
 
     const uint32_t tile_size = cb_out0.get_entry_size();
 
-    // Fill the pad tile with the pad value. The scoped lock's release makes the stores visible to the NoC
-    // writes below: on Quasar DM they land in the RISC's caches, and the release flushes them to L1 (it does
-    // nothing on WH/BH).
+    // Fill the pad tile with the pad value. The NoC writes below read it from L1, so the stores must reach L1 first.
+    // On Quasar DM the scoped lock's release flushes them from the RISC's caches. On WH/BH a load waits for an
+    // earlier store only if it starts at the same address, so the last word stored is read back.
+    const uint32_t num_elems = tile_size / sizeof(uint32_t);
     {
-        const uint32_t num_elems = tile_size / sizeof(uint32_t);
         const auto pad_lock = pad.scoped_lock(0, num_elems);
         for (uint32_t z = 0; z < num_elems; z++) {
             pad[z] = pad_value;
         }
     }
+#if !defined(ARCH_QUASAR)
+    (void)ckernel::load_blocking(&pad[num_elems - 1]);
+#endif
 
     uint32_t src_tile_id = 0;
     uint32_t dst_tile_id = 0;

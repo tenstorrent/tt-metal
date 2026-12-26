@@ -20,6 +20,10 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#if !defined(ARCH_QUASAR)
+// ckernel.h is unusable from a Quasar DM build and Quasar has no load_blocking.
+#include "ckernel.h"
+#endif
 
 // This kernel keeps track of which page (tile) we are on from a logical tensor perspective, and fills
 // the output with either the input or padding respectively.
@@ -28,7 +32,14 @@ void kernel_main() {
     constexpr uint32_t page_size = get_arg(args::page_size);
     constexpr uint32_t pad_value = get_arg(args::pad_value);
     constexpr uint32_t element_size = get_arg(args::element_size);
-    constexpr uint32_t num_elements = page_size / element_size;
+    static_assert(
+        (element_size == 1 || element_size == 2 || element_size == 4) && page_size % sizeof(uint32_t) == 0,
+        "the pad page is filled in 32-bit words of whole pad values");
+    // The low element_size bytes of pad_value, repeated across a 32-bit word.
+    constexpr uint32_t pad_word = element_size == 4   ? pad_value
+                                  : element_size == 2 ? (pad_value & 0xFFFFu) * 0x00010001u
+                                                      : (pad_value & 0xFFu) * 0x01010101u;
+    constexpr uint32_t num_pad_words = page_size / sizeof(uint32_t);
 
     const uint32_t num_pages_to_write = get_arg(args::num_pages_to_write);
     const uint32_t start_offset = get_arg(args::start_offset);
@@ -48,20 +59,20 @@ void kernel_main() {
     const auto s0 = TensorAccessor(tensor::dst);
     Noc noc;
     DataflowBuffer cb_input(dfb::cb_input);
-    Scratchpad<volatile uint8_t> pad(scratch::pad);
+    Scratchpad<volatile uint32_t> pad(scratch::pad);
 
-    // Fill the pad page, generalized for any contiguous dtype. The scoped lock's release makes the stores
-    // visible to the NoC writes below: on Quasar DM they land in the RISC's caches, and the release flushes
-    // them to L1 (it does nothing on WH/BH).
+    // Fill the pad page. The NoC writes below read it from L1, so the stores must reach L1 first. On Quasar DM the
+    // scoped lock's release flushes them from the RISC's caches. On WH/BH a load waits for an earlier store only if
+    // it starts at the same address, so the last word stored is read back.
     {
-        const auto pad_lock = pad.scoped_lock(0, page_size);
-        const volatile tt_l1_ptr uint8_t* pad_val = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(&pad_value);
-        for (uint32_t i = 0; i < num_elements; i++) {
-            for (uint32_t b = 0; b < element_size; b++) {
-                pad[i * element_size + b] = pad_val[b];
-            }
+        const auto pad_lock = pad.scoped_lock(0, num_pad_words);
+        for (uint32_t i = 0; i < num_pad_words; i++) {
+            pad[i] = pad_word;
         }
     }
+#if !defined(ARCH_QUASAR)
+    (void)ckernel::load_blocking(&pad[num_pad_words - 1]);
+#endif
 
     bool within_input_region;
     uint32_t output_page_offset = start_offset;
