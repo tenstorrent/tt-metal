@@ -1,4 +1,4 @@
-Current item — measured cold TTFT bounds and dense expert tiles | 2026-12-26T05:38:22Z | Next — intermediate prompts and B16 routing | B1 32768 DRAM 59.93%
+Current item — contiguous expert tiles and weight reuse | 2026-12-26T05:38:57Z | Next — intermediate prompt replay | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -918,3 +918,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 
 * d6654d01b53 replay of the five 128-in/128-out served prompts with the run seed and identical IDs, 120.03 s job including trace warmup. Mean 91.087 routed experts/layer. Compulsory weights and inputs 22.82673 ms per prompt at 512 GB/s, 25.62494 ms counting repeated expert slices. FPU 1.30426 ms. Adding 3.12357 ms for the first decode step gives 25.95030 ms mean floor vs 50.57867 ms served, 51.31%. This replaces the provisional dense estimate of 34.508 ms. The inference-server tier still uses its own BF16-equivalent convention. Mean marker times in ms were Mamba 1.913 + 2.093 + 2.367, attention .419 + .479 + .615, experts 32.653 + TP 2.134, vocabulary .250. Inside the expert writer, normalization and routing took 1.417 ms, scheduling 2.001 ms, first wave 2.093 ms, remaining waves 26.792 ms, output .038 ms.
 * 8e0f2d06698 Mamba, 135.04 s across 14 variants. All rank and state checks exact. B1 63.067 to 62.066 µs with the SFPU variant. B16 128.019 to 118.575 µs with 24 trailing K tiles, history reads, dt broadcast and horizontal relay. bcbda30547e selects them in the next build. 31713b8c614 GQA job 229.05 s. Prefill passed 24 output and cache checks on all four ranks plus all six layers against fp32. Cold T128 41.58 µs. T1024 at 0, 32768, 131072 and last chunk of 1048576 took 0.993, 7.772, 26.751, 203.497 ms/layer. In the same job paired bank reads improved 1048576 B16 attention 21.651 to 21.181 ms/layer and B1 1.449 to 1.442 ms with bitwise agreement.
+
+* faafdd55e47 T1024, 37.01 s device job. E1/E8 medians (ms) 4.2224/4.4464 baseline, 4.0515/4.2783 contiguous copies, 4.0899/4.2016 retained up columns and 3.9303/4.0425 with both. Single-row repeat stress 3.6634/3.6560 to 2.3701/2.3665. Every result on all four ranks agreed with eight T128 calls before and after tracing. Expected 2.3 + 6.03 ms saving over the 23 layers, E1/E8 extrapolation 8.00 ms after overlap. Select both when a full column fits and recheck the complete model.
