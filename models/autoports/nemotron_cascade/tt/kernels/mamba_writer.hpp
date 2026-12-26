@@ -3,8 +3,13 @@
 #pragma once
 #include "mamba_lanes.hpp"
 
+template <bool contiguous = false>
 inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
-    if constexpr (BATCH_SIZE == 16) {
+    if constexpr (contiguous && BATCH_SIZE == 1) {
+        // The two live 32-byte faces are 512 bytes apart. Only the
+        // first row is consumed. Trade extra payload for one issue.
+        noc_async_read_one_packet(peer_addr(peer, src), dst, 544);
+    } else if constexpr (BATCH_SIZE == 16) {
         noc_async_read(peer_addr(peer, src), dst, 1024);
     } else {
         constexpr uint32_t size = 32 * BATCH_SIZE;
@@ -97,6 +102,12 @@ inline void mixer(uint32_t core) {
 #else
     constexpr bool publish = false;
 #endif
+#ifdef MAMBA_PROBE
+    constexpr bool wide_group = (MAMBA_PROBE & (1 << 18)) != 0;
+    constexpr bool wide_down = (MAMBA_PROBE & (1 << 19)) != 0;
+#else
+    constexpr bool wide_group = false, wide_down = false;
+#endif
     const uint32_t projected = get_write_ptr(4);  // exactly one CB cycle was pushed
     const InterleavedAddrGen<true> history = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 192};
     const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
@@ -179,8 +190,12 @@ inline void mixer(uint32_t core) {
                 const uint32_t idx = 32 + (t / 4) * 8 + (lane / 16) * 4 + (t % 4);
                 uint32_t src = conv + j * 32;
                 uint32_t dst = base + (t + 2) * 2048;
+#if BATCH_SIZE == 1 && (MAMBA_PROBE & (3 << 16))
+                mamba_pull<((MAMBA_PROBE >> 16) & 2) != 0>(idx, src, dst);
+#else
                 noc_async_read(peer_addr(idx, src), dst, 32);
                 noc_async_read(peer_addr(idx, src + 512), dst + 512, 32);
+#endif
             }
             mamba_transpose<true>(x + j * 32, base);
             mamba_transpose<true>(projected + j * 32, base + 2048);
@@ -265,7 +280,7 @@ inline void mixer(uint32_t core) {
     if (!publish && core < 32) {
         for (uint32_t k = 0; k < 16; ++k) {
             const uint32_t i = (core & 16) + ((core + k) & 15);
-            mamba_pull(i, get_write_ptr(28), get_write_ptr(21) + i * 2048);
+            mamba_pull<wide_group>(i, get_write_ptr(28), get_write_ptr(21) + i * 2048);
         }
         noc_async_read_barrier();
     }
@@ -290,7 +305,7 @@ inline void mixer(uint32_t core) {
     if (!publish && core < 84) {
         for (uint32_t k = 0; k < 32; ++k) {
             const uint32_t i = (core + k) & 31;
-            mamba_pull(i, get_read_ptr(27), get_write_ptr(5) + i * 2048);
+            mamba_pull<wide_down>(i, get_read_ptr(27), get_write_ptr(5) + i * 2048);
         }
         noc_async_read_barrier();
     }

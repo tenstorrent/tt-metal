@@ -245,6 +245,11 @@ def main():
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument(
+        "--face-gather-sweep",
+        action="store_true",
+        help="Compare paired packets and one contiguous read for B1 state vectors, group and down inputs.",
+    )
+    parser.add_argument(
         "--carry-sweep", action="store_true", help="B16 paired state reads, overlapped writes and local lag expansion."
     )
     parser.add_argument(
@@ -289,6 +294,20 @@ def main():
         or args.probe != [None]
     ):
         parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
+    if args.face_gather_sweep:
+        if (
+            args.probe != [None]
+            or args.batch != 1
+            or args.bucket_sweep
+            or args.carry_sweep
+            or args.overlap_sweep
+            or not args.against
+            or args.stagger
+            or args.dump
+            or args.also_stagger
+        ):
+            parser.error("Face-gather sweep requires --batch 1 --against <solo> and no other probes")
+        args.probe = [(9 | 1024 | (mask << 16)) for mask in range(16) if mask % 4 != 3]
     if args.carry_sweep:
         if (
             args.probe != [None]
