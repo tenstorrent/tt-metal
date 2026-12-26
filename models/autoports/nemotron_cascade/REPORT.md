@@ -1,4 +1,4 @@
-Current item — defer bandwidth-heavy shared reads until RMS inputs arrive | 2026-12-26T13:43:16Z | Next — check the same Pro conversation on the serving scheduler | B1 32768 DRAM 61.05%
+Current item — audit short Pro runs and attribute simulated user failures | 2026-12-26T13:45:22Z | Next — verify replay against cold adapter and BF16 control | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 12:20:17 UTC
+### Accounting through 2026-12-26 13:45:22 UTC
 
-$576.7667 API-equivalent · 1,113,809,010 tokens
+$665.5207 API-equivalent · 1,285,729,129 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -165,8 +165,33 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | check grouped expert TP and column sharing together | 2265061 | 2245574 | 0 | 4131 | 2269192 | 1.2194 | 0.0391 |
 | retain shared projections across the four 128-token prompt waves | 4794860 | 4772428 | 0 | 7102 | 4801962 | 2.3725 | 0.0372 |
 | connect fused expert reduction to prompt execution and profiling | 2787196 | 2774001 | 0 | 3814 | 2791010 | 1.3677 | 0.0289 |
-| reconcile job durations, failed launches and cost ledger | 1211820 | 1206502 | 0 | 2774 | 1214594 | 0.6361 | 0.0091 |
-| Total (elapsed) | 1111926361 | 1104467131 | 0 | 1882649 | 1113809010 | 576.7667 | 10.6726 |
+| reconcile job durations, failed launches and cost ledger | 5038455 | 5017571 | 0 | 7289 | 5045744 | 2.4657 | 0.0324 |
+| precompute packed row addresses during routing | 1295653 | 1290067 | 0 | 2665 | 1298318 | 0.6673 | 0.0171 |
+| bound reuse across consecutive long-prompt expert waves | 7420868 | 7358810 | 0 | 8551 | 7429419 | 3.7820 | 0.0519 |
+| measure intermediate decode buckets on partially occupied batches | 9302153 | 9260204 | 0 | 13785 | 9315938 | 4.5911 | 0.0506 |
+| monitor Tau3 history probes and intermediate decode queue | 8148480 | 8118003 | 0 | 7500 | 8155980 | 3.7910 | 0.1101 |
+| evaluate prompt traffic and occupied decode widths on QB2 | 21896342 | 21822480 | 0 | 22633 | 21918975 | 10.2252 | 0.1208 |
+| reduce long-prompt activation traffic with local worker groups | 2010449 | 2004057 | 0 | 2585 | 2013034 | 0.9562 | 0.0106 |
+| enable fused TP for grouped experts at all prompt sizes | 5045877 | 5031889 | 0 | 3719 | 5049596 | 2.2734 | 0.0343 |
+| select retained shared-tail and row-movement settings | 4367370 | 4348253 | 0 | 3692 | 4371062 | 2.0399 | 0.0162 |
+| verify sampled intermediate decode graphs against padded B16 | 6216484 | 6199535 | 0 | 6923 | 6223407 | 2.8923 | 0.0501 |
+| enable 2, 4, 6 and 8 row decode traces | 18796090 | 18513368 | 0 | 19535 | 18815625 | 10.4485 | 0.0768 |
+| validate the joint prompt and intermediate decode configuration | 6308222 | 6257465 | 0 | 15210 | 6323432 | 3.5174 | 0.0460 |
+| check integrated kernels against fp32 and prior logits | 6222404 | 6158146 | 0 | 13290 | 6235694 | 3.5089 | 0.0423 |
+| overlap shared experts with top-six selection at B2–16 | 7427063 | 7329405 | 0 | 13967 | 7441030 | 4.2717 | 0.0697 |
+| measure narrow inverse RMS and batched square sums | 3653830 | 3618819 | 0 | 7079 | 3660909 | 2.0108 | 0.0349 |
+| restrict host prefill conversion to requested logits | 5996060 | 5905238 | 0 | 10780 | 6006840 | 3.5199 | 0.0611 |
+| verify early shared projection outputs across every live batch size | 2229625 | 2210945 | 0 | 6298 | 2235923 | 1.2857 | 0.0163 |
+| fit the shared expert probe beside resident L1 buffers | 2935837 | 2906663 | 0 | 4792 | 2940629 | 1.5877 | 0.0173 |
+| validate serving, prefix reuse, API parameters and mixed arrivals | 4817322 | 4783792 | 0 | 8343 | 4825665 | 2.5155 | 0.0301 |
+| isolate single-user expert transfer and routing stalls | 12601669 | 12531042 | 0 | 22537 | 12624206 | 6.4789 | 0.0678 |
+| audit db4ecd5fea7 mixed-load and API results | 4844666 | 4772003 | 0 | 8943 | 4853609 | 2.8478 | 0.1197 |
+| compare staggered and single-request generation on db4ecd5fea7 | 5770653 | 5742081 | 0 | 7998 | 5778651 | 2.8453 | 0.1602 |
+| measure recurrent RMS, host readout and shared expert changes | 10240802 | 10170622 | 0 | 22433 | 10263235 | 5.5270 | 0.1052 |
+| integrate shared expert overlap across occupancy buckets | 4787400 | 4761093 | 0 | 9384 | 4796784 | 2.4903 | 0.0509 |
+| defer bandwidth-heavy shared reads until RMS inputs arrive | 5364235 | 5340534 | 0 | 11017 | 5375252 | 2.7665 | 0.0348 |
+| audit short Pro runs and attribute simulated user failures | 135066 | 134750 | 0 | 690 | 135756 | 0.0840 | -0.0000 |
+| Total (elapsed) | 1283587616 | 1274847464 | 0 | 2141513 | 1285729129 | 665.5207 | 12.0908 |
 
 <!-- cost end -->
 
@@ -1167,3 +1192,9 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * b0b950db478 B1, 14.00 s. Cut experiments over 24 expert TP calls, nearest ms with runtime cut branches. Uncut 2.77883, no shared up 2.72632, no shared down 2.61116, neither 2.59198. No routed up 2.03180, no routed down 2.15538, neither 1.46199. All expert reads removed 1.28341. Fixed expert IDs without selection 2.77425, also no initial gather 2.72677. No intermediate transfers 2.77961, also dropping routed reads 1.28253, dropping all reads, gather and selection .84937. Restored 2.77711. Controls exact to uninstrumented program. The first norm interval fell from 14005 to 5801 cycles when omitting shared down. The router itself saved only 4.58 µs across the 24 calls with the chosen fixed list.
 * Shared transfer scheduling estimate .35 h. A 30-tile read window per worker on the 54 readers that have no early up projection can flood NoC0 ahead of the 12×7 residual tile reads. The first RMS sum reaches peers ~6.08 µs earlier without shared down, 140 µs per step. Compare staggered starts and splitting the two 15-tile slices across both processors. The second slice alone occupies 2.58 MB, a 10.1 µs minimum on NoC1 vs 9.35 µs observed while scaling and gathering the normalized columns. Target 50–80 µs net per step, preserving the 128 then 129 final accumulation order.
+
+### First 12 hours and error investigations
+
+* Details and controls in [reference](reference/README.md) at d2dd9319c5d. In earlier Tau3 user response 10, replacing only the selected expert sets in FP32 by measured TT sets produced p(EOS) .34003 vs .33850 TT. The router agreed with CPU on the same TT inputs. The first of four last-token changes was layer 36, margin .000973 between choices 6 and 7. Feeding CPU the TT residual after layer 10 followed by CPU layers left a positive 1784 minus EOS margin .23066. After Mamba 11, it became −.03259. Substituting only its input projection gave +.14885, only rounded SSD inputs +.15272, the two together −.10449. These controls locate a joint rounding effect, amplified at later near-tied routing boundaries. No evidence of a sampler or cache error on this replay. Keep FP32 residuals, BF16 expert weights and the same accuracy checks.
+* A capped 65536-token prior response repeated a 520-token passage for the last 62112 retokenized IDs. db2f9759948 CPU check took 4845.22 s. FP32 chose 127/128 at the first occurrence, 128/128 at the first repeat, 128/128 near the end with mean probability .99999577 for those final repeated tokens. Supports continuation of an established loop. Does not determine how it started. Check the same task after preserving private reasoning.
+* The short Pro run on db4ecd5fea7 with a4140bf052e acquired the boards at 13:41:56. Profile the same teacher sequence across two vocabularies, then run all 20 Tau3 tasks again. Estimate .75–1.5 h for Tau3, depending on the duration and number of capped reasoning turns.
