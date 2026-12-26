@@ -42,7 +42,7 @@ namespace ckernel {
  *
  * | Argument       | Description                                                           | Type       | Valid Range                                           | Required |
  * |----------------|-----------------------------------------------------------------------|------------|-------------------------------------------------------|----------|
- * | ITERATIONS     | Template: 4-row groups per visited face. Iteration k writes face rows 4*(k/2)..4*(k/2)+3 of one column parity (even columns for even k, odd for odd k), so 8 is the whole face and 2 under VectorMode::R is rows 0..3 of all 32 columns. The body advances the DEST counter per iteration and the vector-mode loop re-bases every face on the CR counter, so a partial count composes with any vector mode. Fixed at 8 on Quasar. | int | 1 to 8 | False (8) |
+ * | ITERATIONS     | Template: 4-row groups per visited face. Iteration k writes face rows 4*(k/2)..4*(k/2)+3 of one column parity (even columns for even k, odd for odd k), so 8 is the whole face and 2 under VectorMode::R is rows 0..3 of all 32 columns. The body advances the DEST counter per iteration and the vector-mode loop re-bases every face on the CR counter, so a partial count composes with any vector mode. | int | 1 to 8 | False (8) |
  * | vector_mode    | The faces to visit: RC all four, R faces 0 and 1 (rows 0..15), C faces 0 and 2 (columns 0..15) | VectorMode | RC, R, C | False (RC) |
  */
 // clang-format on
@@ -65,9 +65,6 @@ ALWI void div_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void mul_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "mul_binary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -89,8 +86,7 @@ ALWI void mul_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorM
  * @tparam ITERATIONS 4-row groups per visited face (1..8, default 8 = the whole face): iteration k writes face rows
  *         4*(k/2)..4*(k/2)+3 of one column parity (even columns for even k, odd for odd k), so 2 under VectorMode::R
  *         is rows 0..3 of all 32 columns. The body advances the DEST counter per iteration and the vector-mode loop
- *         re-bases every face on the CR counter, so a partial count composes with any vector mode. Fixed at 8 on
- *         Quasar.
+ *         re-bases every face on the CR counter, so a partial count composes with any vector mode.
  * @param vector_mode The faces to visit: RC (default) all four, R faces 0 and 1, C faces 0 and 2. The elements
  *        outside the visited faces and iterations keep their contents.
  */
@@ -99,9 +95,6 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     int ITERATIONS = 8>
 ALWI void add_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "add_binary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -119,9 +112,6 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     int ITERATIONS = 8>
 ALWI void sub_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "sub_binary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
