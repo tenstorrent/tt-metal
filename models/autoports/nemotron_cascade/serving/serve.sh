@@ -46,7 +46,7 @@ export CASCADE_SAMPLING_COUNTS="$PWD/sampling_counts.bin"
 export TT_MODEL_CLASS_OVERRIDES="TTNemotronHForCausalLM=models.autoports.nemotron_cascade.$class"
 worker_l1=$("$root/python_env/bin/python" -c "import ttnn; print(ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024)" | grep -E '^[0-9]+$' | tail -1)
 [[ $worker_l1 =~ ^[0-9]+$ ]]
-trace_region="${CASCADE_TRACE_REGION_SIZE:-192000000}"
+trace_region="${CASCADE_TRACE_REGION_SIZE:-256000000}"
 [[ $trace_region =~ ^[1-9][0-9]*$ ]]
 server=(vllm.entrypoints.openai.api_server)
 if [[ $1 == --prefix && ${CASCADE_CACHE_CHAT_TOKENS:-1} == 1 ]]; then

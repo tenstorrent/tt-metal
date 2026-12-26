@@ -1128,3 +1128,36 @@ singleton and empty intermediate buckets with twenty trace repeats.
   repeated logits 847.65→824.56 µs. Nine active rows 783.57→744.00
   and 805.78→824.56. Every ID and metadata check passed. Repeat
   with intermediate buckets before selecting defaults.
+
+### Served decode and sampler defaults
+
+* 12:48:36–12:49:21 UTC, 0aac1e2fd86, device 0.013 h after
+  0.33 h queued. Every selected ID and position matched the CPU
+  oracle for all four ranks, both single enqueues and 20 repeated
+  trace launches. Include B2/B4/B6/B8 at capacity 16, confirmed against
+  the corresponding live rows on B16 by d10672609f5 at 4096 and
+  32768. The server reserves 256,000,000 bytes for traces. The old
+  two-width configuration is available with CASCADE_DECODE_BUCKETS
+  explicitly empty. For the sampler keep CASCADE_NARROW_SAMPLER=1
+  and CASCADE_SAMPLER_ROW_LUT=1. Both can be set to 0 for controls.
+  The CPU reload test covers both sets of declared shapes. B1 uses
+  its existing sharded sampler. B2 retains all-rank delivery.
+  B4 dispatches one row to each rank. B6 and B8 overlap both RISCs
+  like B16. All widths from B4 use the shared Q40 lookups.
+
+Full stochastic trace replay µs per launch. The first number uses
+different logits and seeds per row. The second repeats identical rows.
+
+| Bucket | Original | Narrow | Narrow + row table |
+|---|---:|---:|---:|
+| 1 | 155.09 / 154.69 | 155.59 / 156.73 | 154.83 / 156.14 |
+| 2 | 410.68 / 407.31 | 409.81 / 406.98 | 425.85 / 408.12 |
+| 4 | 440.17 / 405.46 | 425.28 / 392.94 | 388.40 / 371.87 |
+| 6 | 712.67 / 737.74 | 445.14 / 432.08 | 407.61 / 402.91 |
+| 8 | 762.70 / 753.75 | 472.84 / 447.46 | 454.40 / 421.12 |
+| 16 | 835.09 / 844.47 | 833.96 / 847.61 | 777.16 / 794.05 |
+
+The first two rows used identical kernels in every variant. The largest
+difference is B8 at 0.308 ms per full step. At five active users, B6
+stochastic replay improved from 922.81 / 734.70 to 410.04 / 402.83 µs.
+These are sampler-only effects. Recheck integrated under real requests.

@@ -68,7 +68,7 @@ class Sampler:
         bank_lut=True,
         histogram="fused",
         parallel_rows=True,
-        row_lut=False,
+        row_lut=None,
     ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
@@ -82,8 +82,8 @@ class Sampler:
             raise ValueError("Invalid histogram mode")
         self.histogram = histogram
         self.parallel_rows = parallel_rows
-        self.row_lut = row_lut
-        self.narrow = os.getenv("CASCADE_NARROW_SAMPLER") == "1"
+        self.row_lut = os.getenv("CASCADE_SAMPLER_ROW_LUT", "1") == "1" if row_lut is None else row_lut
+        self.narrow = os.getenv("CASCADE_NARROW_SAMPLER", "1") == "1"
         self.owner_only = owner_only
         self.bank_lut = bank_lut
         width = 256 if owner_only else 1024
@@ -343,7 +343,7 @@ def probe(
     bank_lut=True,
     histogram="fused",
     parallel_rows=True,
-    row_lut=False,
+    row_lut=None,
     small_batches=False,
 ):
     sampler = Sampler(
@@ -588,7 +588,7 @@ if __name__ == "__main__":
     parser.add_argument("--bank-lut", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="fused")
     parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--row-lut", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--row-lut", action=argparse.BooleanOptionalAction)
     parser.add_argument("--small-batches", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(2)

@@ -69,7 +69,7 @@ class CascadeForCausalLM:
     def __init__(self, generator):
         self.generator = generator
         self.physical = list(range(generator.batch_size))
-        extra = os.getenv("CASCADE_DECODE_BUCKETS", "")
+        extra = os.getenv("CASCADE_DECODE_BUCKETS", "2,4,6,8")
         sizes = {int(x) for x in extra.split(",")} if extra else set()
         if not sizes <= {1, 2, 4, 6, 8, 16}:
             raise ValueError("Unsupported Cascade batch bucket")

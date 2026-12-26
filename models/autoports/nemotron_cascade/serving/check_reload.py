@@ -273,8 +273,12 @@ def check_buckets():
 
 
 def main():
-    with patch.dict(os.environ, CASCADE_DECODE_BUCKETS="2,4,6,8", CASCADE_DIAG_B16="0"):
+    with patch.dict(os.environ, CASCADE_DIAG_B16="0"):
+        os.environ.pop("CASCADE_DECODE_BUCKETS", None)
         check_buckets()
+        os.environ["CASCADE_DECODE_BUCKETS"] = ""
+        control = DeviceCascadeForCausalLM(Generator(MockModel(), 16, 1048576))
+        assert control.tt_supported_decode_batch_sizes == (1, 16)
     check_window()
     check_accounting()
     check_recorder()
