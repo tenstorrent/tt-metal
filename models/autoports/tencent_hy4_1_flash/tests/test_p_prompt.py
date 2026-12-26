@@ -5,7 +5,7 @@
 edge: a chunk ends there (a multiple of 256), so that the next one starts at that edge as behind a cached prefix, where a chunk
 of 2048 overwrites rows of the sliding windows that it still needs; without it all chunks start at multiples of the largest size.
 
-text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with.
+text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with. "random": the same with random tokens.
 
 served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
 noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
@@ -73,7 +73,7 @@ def main(cases, sizes):
         dram = ttnn.get_memory_view(m, ttnn.BufferType.DRAM)
         print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip; DRAM free {dram.total_bytes_free_per_bank * 8 / 1e6:.0f} MB per chip", flush=True)
         for text, k, more, *edge in cases:
-            bad += [(text, k, w) for w in (timing(m, u, p, k, sizes) if text == "rep" else one(m, u, p, Golden(text), text, k, more, sizes, *edge))]
+            bad += [(text, k, w) for w in (timing(m, u, p, k, sizes, text) if text in ("rep", "random") else one(m, u, p, Golden(text), text, k, more, sizes, *edge))]
         if n and not bad:
             bad += stress(m, u, six, p, *cases[0][:2], sizes, n)
         if six:
@@ -189,9 +189,9 @@ def groups(p, T):
     return f"{n.mean():.0f} ({n.reshape(4, -1, min(16, T // 32)).max((0, 2)).tolist()})"
 
 
-def timing(m, u, p, n, sizes):
+def timing(m, u, p, n, sizes, which="rep"):
     """a prompt of n tokens twice: as fast as it goes, then chunk by chunk"""
-    text = np.asarray(Golden("long32k").tokens)
+    text = np.asarray(Golden("long32k").tokens) if which == "rep" else np.random.default_rng(0).integers(0, 120000, n)
     ids = np.r_[[120002, 120002], np.tile(text, -(-n // len(text)))[: n + 1]].astype(np.int32)
     chunks = [(at, min(sizes[-1], n - 1 - at)) for at in range(0, n - 1, sizes[-1])]
     show = sorted({min(int(q), len(chunks) - 1) for q in [0, 1, *2.0 ** np.arange(1, 10), len(chunks) - 2] if q >= 0})
@@ -220,7 +220,7 @@ def timing(m, u, p, n, sizes):
     s, a = run(False)
     _, b = run(True)
     same = np.array_equal(a, b)
-    print(f"RES SUMMARY prompt of {n} tokens: {s:.3f} s, {(n - 1) / s:.0f} tokens/s, {len(chunks)} chunks; one by one {sum(d) / 1e3:.3f} s, ms at token: "
+    print(f"RES SUMMARY {which}: prompt of {n} tokens: {s:.3f} s, {(n - 1) / s:.0f} tokens/s, {len(chunks)} chunks; one by one {sum(d) / 1e3:.3f} s, ms at token: "
           + ", ".join(f"{chunks[q][0]}: {d[q]:.1f}" for q in show) + f"; repeat {'equal' if same else 'DIFFERENT'}, logits {zlib.crc32(np.ascontiguousarray(a).tobytes()):08x}", flush=True)
     if wanted:
         print("RES groups per chip that 32 neighbours want, mean (fullest row of each pass), by the chunk's first token: " + "; ".join(f"{k}: {v}" for k, v in wanted.items()), flush=True)
