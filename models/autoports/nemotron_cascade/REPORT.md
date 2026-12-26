@@ -1,4 +1,4 @@
-Current item — remove padded experts at batch 16 | 2026-12-26T04:46:39Z | Next — qualify exact schedule changes | B1 32768 DRAM 59.61%
+Current item — mixed head and B1 expert candidate | 2026-12-26T04:48:26Z | Next — joined traces and served validation | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -508,3 +508,5 @@ Mean marker interval 0.914 µs.
 * c57a960995b 16-user mixed load. Existing users at least 45.40 tokens/s for simultaneous starts, 32768 arrival TTFT 31.892 s (21.687 until a free slot). Staggered at least 30.19 tokens/s overall and 9.55 tokens/s while interleaved, arrival 23.978 s (10.894 until a free slot). No preemptions, 0/1158 and 0/1031 host steps, 0/3280 entire diagnostic. Try 3 decode steps per prompt chunk in place of 4, estimated 0.66 s saved at ~7.49 tokens/s worst overlap. Limit queued chunks to two to avoid uncontrolled delay when another request arrives.
 * 153e00cdcb4 early gather retirement E1, M0, A5 and head in µs. 122.545→120.240, 72.815→72.554, 89.530→89.613 and 386.355→386.413. Expected combined gain 58.5 µs. Focus on B1 experts.
 * B16 final expert wave estimate 0.3 h. The six-slice schedule rounds the expert count up to a multiple of six and reads a valid expert with gate zero for padding. At an expected excess of 2.5 slices, up to 2.5 × 1260 × 4096 × 23 bytes or 0.58 ms of DRAM floor can be avoided. Also probe 6:4 horizontal relays over half tiles in B16 and full tiles in T32. Single-network ring cost ~10 µs vs 32.81 µs for pulls, direct sends already faster than pulls. Recovering 2 µs per wave over ~10 waves per layer would save 0.46 ms before overlap.
+
+* 3b38f6eebf7 mixed vocabulary replay, 100.02 s job elapsed. Short 124/128, mean/p95 .009184/.017259. Agent 471/479, .015119/.019562. Long 353/358, .002313/.000826. All 252182528 logit values, including cache restores at 384 and 32640, matched splices of two independent uniform-precision runs. Top-1 unchanged on all three fixtures, worst bucket p95 .082110 within .085. All 1919 teacher-forced decode steps requested logits on host. Select mixed head for joined validation with full BF16 experts, FP32 residual and B1 expert early gather retirement. Revert to original head with CASCADE_BFP8_HEAD=0 if a longer check fails. Expect ~0.21 ms B1 saving together vs c57a960995b. Estimate 0.3 h including the joined replay.

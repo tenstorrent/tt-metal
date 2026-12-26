@@ -20,7 +20,7 @@ def vocabulary(mesh, weights):
     # Place one output tile column's 84 K tiles in successive DRAM banks.
     # A K-major stride of 1024 pinned each worker to a single bank.
     matrix = weights["lm_head.weight"].view(4, 1024, 32, 84, 32).permute(0, 1, 3, 4, 2)
-    mode = os.environ.get("CASCADE_BFP8_HEAD", "0")
+    mode = os.environ.get("CASCADE_BFP8_HEAD", "mixed")
     if mode == "mixed":
         # One entire 64-worker wave covers 2048 vocabulary entries per
         # rank, including the first shard's control and byte tokens.

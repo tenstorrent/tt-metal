@@ -88,7 +88,7 @@ def run(
     head_depth=168,
     dual_expert=None,
     split_gate=True,
-    early_collect=False,
+    early_collect=None,
     decode_ring=False,
     ablation=None,
     full_cache=False,
@@ -129,6 +129,8 @@ def run(
             specs[53] = (late_k, ttnn.bfloat16)
         specs[3] = (84 - late_k, ttnn.bfloat16)
     early_shared = mode == "MOE" and batch == 1 and not route_union
+    if early_collect is None:
+        early_collect = early_shared
     if early_shared:
         specs[3] = (48, ttnn.bfloat16)
         specs[51] = (30, ttnn.bfloat16)
