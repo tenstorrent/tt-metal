@@ -128,6 +128,12 @@ def selftest():
         print("bits", bits, "ok, rel error", float((q - w).norm() / w.norm()))
 
 
+def saved(g, v):
+    """KL, top-1 and positions of a variant's saved results (with --upto the first rows only)."""
+    z = np.load(f"{ROOT}/{g.text}/quant_{v}.npz")
+    return z["kl"], z["top1"], g.logit_positions()[: len(z["kl"])]
+
+
 def report(texts):
     """The table from the saved per-position results, for scored and for the assistant's target tokens."""
     gold = [Golden(t) for t in texts]
@@ -137,8 +143,9 @@ def report(texts):
             for g in gold:
                 p = f"{ROOT}/{g.text}/quant_{v}.npz"
                 if os.path.exists(p):
-                    z, m = np.load(p), metrics.target_mask(getattr(g, which), g.logit_positions())
-                    pool.append((g.text, z["kl"][m], z["top1"][m]))
+                    kl, top1, pos = saved(g, v)
+                    m = metrics.target_mask(getattr(g, which), pos)
+                    pool.append((g.text, kl[m], top1[m]))
             if len(pool) > 1:
                 pool.append(("ALL", *(np.concatenate(x) for x in list(zip(*pool))[1:])))
             for t, kl, top1 in pool:
@@ -158,8 +165,9 @@ def compare(a, b, texts, block=64, big=1.0):
     rng, sums = np.random.default_rng(0), {}
     for t in texts:
         g = Golden(t)
-        za, zb = (np.load(f"{ROOT}/{t}/quant_{v}.npz") for v in (a, b))
-        pos = g.logit_positions()
+        za, zb = (dict(zip(("kl", "top1", "pos"), saved(g, v))) for v in (a, b))
+        pos = min(za["pos"], zb["pos"], key=len)
+        za, zb = ({k: x[: len(pos)] for k, x in z.items()} for z in (za, zb))
         mine = metrics.target_mask(g.model_mask, pos)
         for who, m in (("model", mine), ("other", ~mine)):
             if m.any():
@@ -189,6 +197,7 @@ def main():
     ap.add_argument("--texts", default="reason,code,agentic")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--upto", type=int, help="only the first N tokens of each text")
     ap.add_argument("--save", action="store_true", help="also the logits, <goldens>/<text>/quant_<variant>_logits.npy (483 KB per row)")
     ap.add_argument("--report", action="store_true", help="table from the saved results")
     ap.add_argument("--compare", metavar="A,G", help="two variants' saved results against each other, per text")
@@ -208,7 +217,7 @@ def main():
         ref = hy_ref.HyRef(ck, cfg, tf=Quant(VARIANTS[v]) if VARIANTS[v] else None, fp8=v != "nofp8",
                            eng_vocab=120818 if v == "hashlen" else None,
                            experts=gptq.Codes().expert if v == "G" else None)  # fmt: skip
-        seqs = [hy_ref.Seq(g.tokens) for g in gold]
+        seqs = [hy_ref.Seq(g.tokens[: a.upto]) for g in gold]
         ref.embed(seqs)
         runs.append((v, ref, seqs))
     with torch.no_grad():
@@ -224,10 +233,11 @@ def main():
             pool = []
             for g, sq in zip(gold, seqs):
                 pos = g.logit_positions()
+                pos = pos[pos < (a.upto or len(g.tokens))]
                 while not os.path.exists(f"{g.dir}/logits.npy"):  # make_goldens.py may still be on its way
                     time.sleep(2)
                 lg = ref.logits(ref.final(sq)[pos])
-                kl, top1 = metrics.compare(g.logits(), lg)
+                kl, top1 = metrics.compare(g.logits()[: len(pos)], lg)
                 m = metrics.target_mask(g.score_mask, pos)
                 tg = np.append(g.tokens[1:], 0)[pos]
                 loss = metrics.nll(lg, tg)[m].mean()
