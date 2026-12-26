@@ -172,15 +172,24 @@ def one(m, u, p, g, text, n, more, sizes):
     a = prefilled()
     if u.d.stuck_report():
         sys.exit("RES FAIL stuck")
+    at = np.arange(n - 1, n + more)
+    mine = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[at] & np.isin(at, g.logit_positions())
+    if not mine.any():  # nothing to compare with: times, and the same bits each time
+        for _ in range(3):
+            if not np.array_equal(a, prefilled()):
+                bad.append("repeat")
+        print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}); repeats {'differ' if bad else 'equal'}; no golden here", flush=True)
+        return bad + ["not finite"] * (not np.isfinite(a).all())
     for i in range(n - 1):
         u.force(ids[i : i + 3], i)
         u.step()
+        if i % 4000 == 3999:
+            ttnn.synchronize_device(m)
+            print(f"forced decode: {i + 1} of {n - 1} tokens", flush=True)
     b = tail()
     for _ in range(3):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
-    at = np.arange(n - 1, n + more)
-    mine = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[at]
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
     ref = np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
     kl = {}
