@@ -71,7 +71,9 @@ inline void relay(uint32_t core, volatile Scratch* s) {
         uint32_t offset = get_write_ptr(0) + ((b * 32) + (core % 32)) * 1024;
         for (uint32_t i = 0; i < 32; ++i) {
             noc_async_write(
-                addr(&s->tiles[i * 256 + b * 8]), get_noc_addr(helper & 255, helper >> 8, offset + i * 32), 32);
+                addr(&s->tiles[(i / 2) * 512 + (i % 2) * 128 + b * 8]),
+                get_noc_addr(helper & 255, helper >> 8, offset + i * 32),
+                32);
         }
     }
     noc_async_write_barrier();
