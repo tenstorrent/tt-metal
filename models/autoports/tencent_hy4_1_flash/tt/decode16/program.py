@@ -119,7 +119,7 @@ class Decode16:
         self.ring = ring if ring is not None else ttnn.empty((1, 1, max(len(self.swa), 1) * rings * 32, M.KUNIT // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         assert M.W_END <= M.END and M.KEND <= M.EVB and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
         assert M.VBK >= M.KL + 12 * M.KUNIT and M.VBK + V.VB_SIZE <= M.KL2 and M.VKK + V.VK_SIZE <= M.EVR and M.VUK_BYTES >= V.VU_SIZE and M.LVK + V.VL_SIZE <= M.LIQ and M.LDSA_END <= M.EVR
-        assert M.UW + 256 <= M.UIQ and M.UQM_END <= M.END and M.LDSA >= M.LCNT + 1024
+        assert M.UW + 256 <= M.UIQ and M.UUN_END <= M.END and M.LDSA >= M.LCNT + 1024
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()
