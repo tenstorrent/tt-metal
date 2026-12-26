@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/eltwise_unary/relu.h"
+
+template <uint32_t A, uint32_t B, uint32_t K, uint32_t block>
+inline void product() {
+    matmul_init(A, B);
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < K; k += block) {
+        cb_wait_front(B, block);
+        for (uint32_t j = 0; j < block; j++) {
+            matmul_tiles(A, B, k + j, j, 0);
+        }
+        cb_pop_front(B, block);
+    }
+}
+
+inline void expert_math(uint32_t core) {
+    cb_wait_front(2, 84);
+    reconfig_data_format<SrcOrder::Reverse>(2, 3);
+    if (core < 4) {
+        product<2, 3, 84, 4>();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, 0xbf800000);
+        exp_tile_init();
+        exp_tile(0);
+        binop_with_scalar_tile_init();
+        add_unary_tile(0, 0x3f800000);
+        recip_tile_init();
+        recip_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(10, 1);
+        pack_reconfig_data_format(10);
+        pack_tile(0, 10);
+        cb_push_back(10, 1);
+        tile_regs_release();
+        pack_reconfig_data_format(6);
+    }
+    for (uint32_t row = 0; row < BATCH_SIZE; row++) {
+        for (uint32_t col = core; col < 120; col += 100) {
+            product<2, 3, 84, 4>();
+            relu_tile_init();
+            relu_tile(0);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 0);
+            cb_wait_front(13, 1);
+            copy_init(13);
+            copy_tile(13, 0, 1);
+            sfpu_bcast_col_init();
+            sfpu_mul_bcast_col(0, 1);
+            cb_pop_front(13, 1);
+            emit();
+        }
+        if (core < 84) {
+            cb_wait_front(5, 120);
+            product<5, 15, 120, 5>();
+            emit();
+            cb_pop_front(5, 120);
+        }
+    }
+    cb_pop_front(2, 84);
+}

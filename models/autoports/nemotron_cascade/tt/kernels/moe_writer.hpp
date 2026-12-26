@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "models/demos/gpt_oss/tt/fused_decode/kernels/router_topk.hpp"
+
+// Positive sigmoid and signed bias in Q24. Bias affects selection only.
+inline int32_t q24(uint32_t bits) {
+    int32_t shift = 126 - ((bits >> 23) & 255);
+    uint32_t m = (bits & 0x7fffff) | 0x800000;
+    int32_t v = shift >= 24 ? 0 : (shift >= 0 ? m >> shift : m << (-shift));
+    return (bits >> 31) ? -v : v;
+}
+
+inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_t dest) {
+    const auto* raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scores);
+    const auto* corr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bias);
+    auto* routes = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dest);
+    int32_t best[6] = {-2147483647, -2147483647, -2147483647, -2147483647, -2147483647, -2147483647};
+    uint32_t ids[6] = {};
+    uint32_t vals[6] = {};
+    for (uint32_t i = 0; i < 128; i++) {
+        uint32_t index = (i / 32) * 1024 + ((i / 16) % 2) * 256 + i % 16;
+        uint32_t val = q24(raw[index + row * 16]);
+        int32_t key = static_cast<int32_t>(val) + q24(corr[index]);
+        if (key > best[5]) {
+            uint32_t j = 5;
+            while (j > 0 && key > best[j - 1]) {
+                best[j] = best[j - 1];
+                ids[j] = ids[j - 1];
+                vals[j] = vals[j - 1];
+                --j;
+            }
+            best[j] = key;
+            ids[j] = i;
+            vals[j] = val;
+        }
+    }
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < 6; i++) {
+        sum += vals[i];
+    }
+    uint32_t denominator = (sum + 512) >> 10;
+    for (uint32_t i = 0; i < 6; i++) {
+        routes[i] = ids[i];
+        routes[8 + i] = router_topk::q16_to_bf16(denominator ? (vals[i] * 160u + denominator / 2) / denominator : 0);
+    }
+    routes[6] = 128;
+    routes[7] = 129;
+    routes[14] = routes[15] = 0x3f80;
+}
+
+inline void expert_exchange(uint32_t core) {
+    if (core == 0) {
+        const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
+        cb_reserve_back(11, 4);
+        for (uint32_t i = 0; i < 4; i++) {
+            noc_async_read_page(i, bias, get_write_ptr(11) + 4096 * i);
+        }
+        noc_async_read_barrier();
+    }
+    if (core < 4) {
+        cb_wait_front(10, 1);
+        noc_async_write(get_read_ptr(10), peer_addr(0, get_write_ptr(12) + 4096 * core), 4096);
+        noc_async_write_barrier();
+        cb_pop_front(10, 1);
+    }
+    barrier(core);
+    for (uint32_t row = 0; row < BATCH_SIZE; row++) {
+        cb_reserve_back(14, 1);
+        // All readers must have retired the previous list before it is overwritten.
+        if (row) {
+            barrier(core);
+        }
+        if (core == 0) {
+            select_experts(row, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9));
+            exchange(core, get_write_ptr(9), get_write_ptr(14), 64);
+        }
+        barrier(core);
+        const auto* route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(14));
+        cb_push_back(14, 1);
+        cb_reserve_back(5, 120);
+        for (uint32_t col = core; col < 120; col += 100) {
+            cb_reserve_back(13, 1);
+            auto* gate = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(13));
+            gate[row * 16] = route[8 + col / 15];
+            cb_push_back(13, 1);
+            cb_wait_front(6, 1);
+            exchange(core, get_read_ptr(6), get_write_ptr(5) + col * 2048, 2048);
+            noc_async_write_barrier();
+            cb_pop_front(6, 1);
+        }
+        barrier(core);
+        if (core < 84) {
+            cb_push_back(5, 120);
+            cb_wait_front(6, 1);
+            const uint32_t src = get_read_ptr(6) + row * 32;
+            const uint32_t dst = get_write_ptr(16) + row * 32;
+            noc_async_read(get_noc_addr(src), dst, 32);
+            noc_async_read(get_noc_addr(src + 512), dst + 512, 32);
+            noc_async_read_barrier();
+            cb_pop_front(6, 1);
+        }
+    }
+    if (core < 84) {
+        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
+        noc_async_write_page(core, dst, get_write_ptr(16));
+        noc_async_write_barrier();
+    }
+}

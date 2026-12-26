@@ -20,10 +20,17 @@ inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
     cb_push_back(dst, active * n);
 }
 
+#ifdef MOE
+#include "moe_writer.hpp"
+#endif
+
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     collect(core, 12, 1, 7);
     collect(core, 12, 7, 2);
+#ifdef MOE
+    expert_exchange(core);
+#else
 #ifndef PROJECTION_ONLY
     collect(core, WIDTH, 1, 4);
     mixer(core);
@@ -38,4 +45,5 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(6, 1);
     }
+#endif
 }

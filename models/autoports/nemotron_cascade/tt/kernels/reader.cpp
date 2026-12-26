@@ -19,6 +19,10 @@ inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_
 #include "attention_reader.hpp"
 #endif
 
+#ifdef MOE
+#include "moe_reader.hpp"
+#endif
+
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     if (core < 12) {
@@ -30,7 +34,9 @@ void kernel_main() {
             fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + core, 4, WIDTH);
         }
     }
-#ifndef PROJECTION_ONLY
+#if defined(MOE)
+    experts(core);
+#elif !defined(PROJECTION_ONLY)
     mixer(core);
     if (core < 84) {
         for (uint32_t k = 0; k < 32; k += 4) {

@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""TP over each expert's intermediate dimension, with two shared slices."""
+
+import torch
+
+import ttnn
+
+from .layer import upload
+
+
+def prepare(mesh, state):
+    gate = upload(mesh, state["gate.weight"].T)
+    bias = state["gate.e_score_correction_bias"].float().expand(32, 128)
+    bias = ttnn.from_torch(
+        bias.contiguous(),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+    def packed(kind):
+        # Each rank owns 464 columns of each expert. Zero pad to 15 tiles.
+        down = kind == "down"
+        buf = torch.zeros((4, 130, 480, 2688), dtype=torch.bfloat16)
+
+        def copy(idx, w):
+            buf[:, idx, :464].copy_(w.reshape(4, 464, 2688))
+
+        for i in range(128):
+            w = state[f"experts.{i}.{kind}_proj.weight"]
+            copy(i, w.T if down else w)
+        w = state[f"shared_experts.{kind}_proj.weight"]
+        for j, part in enumerate((w.T if down else w).chunk(2, dim=0)):
+            copy(128 + j, part)
+        return upload(mesh, buf if down else buf.transpose(-1, -2), True)
+
+    return gate, packed("up"), packed("down"), bias
+
+
+def cbs():
+    return {
+        5: (120, ttnn.bfloat16),
+        9: (1, ttnn.bfloat16),
+        10: (1, ttnn.float32),
+        11: (4, ttnn.float32),
+        12: (4, ttnn.float32),
+        13: (1, ttnn.bfloat16),
+        14: (1, ttnn.bfloat16),
+        15: (20, ttnn.bfloat16),
+        16: (1, ttnn.bfloat16),
+    }
