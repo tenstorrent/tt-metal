@@ -13,7 +13,7 @@ from trials import docker
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-LIMITS = {"swe2": 21600, "swe30": 54000, "terminal": 28800, "tau": 28800}
+LIMITS = {"gpqa10": 21600, "gpqa198": 72000, "swe2": 21600, "swe30": 54000, "terminal": 28800, "tau": 28800}
 
 
 def revision(name):

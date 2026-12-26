@@ -12,10 +12,10 @@ harness=${CASCADE_HARNESS_REV:-$server_rev}
 [[ $server_rev =~ ^[a-f0-9]{40}$ && $harness =~ ^[a-f0-9]{40}$ ]]
 cmp "$here/tasks.json" "$model/evals/tasks.json"
 (( $# > 0 )) || { echo "Expected at least one suite" >&2; exit 2; }
-declare -A users=([swe2]=1 [swe30]=6 [terminal]=1 [tau]=6)
+declare -A users=([gpqa10]=10 [gpqa198]=14 [swe2]=1 [swe30]=6 [terminal]=1 [tau]=6)
 for suite in "$@"; do
     case "$suite" in
-        swe2|swe30|terminal|tau) ;;
+        gpqa10|gpqa198|swe2|swe30|terminal|tau) ;;
         *) echo "Unknown suite $suite" >&2; exit 2 ;;
     esac
     [[ ! -e "$PWD/$suite" ]]

@@ -25,15 +25,23 @@ from trials import jobs, trial
 
 
 def diamond(path, short):
-    if path is None:
-        raise ValueError("An authorized local GPQA Diamond CSV is required")
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
     spec = TASKS["gpqa"]
+    if path is None:
+        from datasets import load_dataset
+
+        rows = load_dataset("Idavidrein/gpqa", "gpqa_diamond", split="train", revision=spec["revision"])
+    else:
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
     if len(rows) != 198 or any(rows[s["row"]]["Record ID"] != s["record_id"] for s in spec["short"]):
         raise ValueError("Wrong GPQA Diamond revision or row order")
     selected = [s["row"] for s in spec["short"]] if short else spec["long_rows"]
     levels = ["Easy undergraduate level", "Hard undergraduate level", "Hard graduate level", "Post-graduate level"]
+    frozen = json.loads((HERE / "gpqa_ids.json").read_text())
+    if frozen["revision"] != spec["revision"] or len(frozen["rows"]) != len(rows):
+        raise ValueError("GPQA manifest revision mismatch")
+    if sorted(spec["long_rows"]) != list(range(198)):
+        raise ValueError("Expected all 198 GPQA Diamond rows once")
     tasks = []
     for i in selected:
         r = rows[i]
@@ -42,8 +50,8 @@ def diamond(path, short):
         random.Random(f"options:{TASKS['seed']}:{i}").shuffle(indices)
         choices = "\n".join(f"{letter}. {options[j]}" for letter, j in zip("ABCD", indices, strict=True))
         prompt = f"Choose the single correct answer. End your reply with Answer: X where X is A, B, C or D.\n\n{r['Question']}\n\n{choices}"
-        ratings = [r.get(f"Question Difficulty_EV_{j}", "").strip() for j in (1, 2)]
-        valid = [levels.index(v) for v in ratings if v in levels]
+        ratings = [(r.get(f"Question Difficulty_EV_{j}") or "").strip() for j in (1, 2)]
+        valid = [k for v in ratings for k, name in enumerate(levels) if v.startswith(name)]
         level = levels[round(sum(valid) / len(valid))] if valid else "unrated"
         tasks.append(
             dict(
@@ -55,6 +63,11 @@ def diamond(path, short):
                 domain=r.get("High-level domain"),
             )
         )
+        expected = frozen["rows"][i]
+        if r["Record ID"] != expected["id"] or hashlib.sha256(prompt.encode()).hexdigest() != expected["prompt_sha256"]:
+            raise ValueError(f"GPQA row or prompt changed at index {i}")
+    if len({t["id"] for t in tasks}) != (10 if short else 198):
+        raise ValueError("Duplicate or missing GPQA Record ID")
     return tasks
 
 
@@ -142,6 +155,14 @@ def run(args):
         git=args.harness_git or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
         tasks=[t["id"] for t in tasks],
     )
+    if args.suite.startswith("gpqa"):
+        config.update(
+            dataset="Idavidrein/gpqa",
+            split="gpqa_diamond/train",
+            revision=TASKS["gpqa"]["revision"],
+            prompt_manifest_sha256=hashlib.sha256((HERE / "gpqa_ids.json").read_bytes()).hexdigest(),
+            prompt_hashes=[hashlib.sha256(t["prompt"].encode()).hexdigest() for t in tasks],
+        )
     if args.suite == "tau":
         config.update(
             user_temperature=1.0,
