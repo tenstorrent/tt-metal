@@ -150,8 +150,10 @@ def default_preprocessor(model, name, ttnn_module_args) -> ParameterDict:
         if model.bias is not None:
             parameters[f"bias"] = preprocess_linear_bias(model.bias, dtype=ttnn.bfloat16)
     elif isinstance(model, torch.nn.LayerNorm):
-        parameters[f"weight"] = preprocess_layernorm_parameter(model.weight, dtype=ttnn.bfloat16)
-        parameters[f"bias"] = preprocess_layernorm_parameter(model.bias, dtype=ttnn.bfloat16)
+        if model.weight is not None:
+            parameters[f"weight"] = preprocess_layernorm_parameter(model.weight, dtype=ttnn.bfloat16)
+        if model.bias is not None:
+            parameters[f"bias"] = preprocess_layernorm_parameter(model.bias, dtype=ttnn.bfloat16)
     elif isinstance(model, torch.nn.Embedding):
         parameters[f"weight"] = preprocess_embedding_weight(model.weight, dtype=ttnn.bfloat16)
     return make_parameter_dict(parameters)
