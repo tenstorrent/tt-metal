@@ -28,6 +28,14 @@ namespace distributed {
 class MeshDeviceImpl;
 }
 
+// One live lockstep L1 allocation in [begin, end). `cores` is std::nullopt for full-lockstep allocations (which
+// occupy every core) and populated for range-lockstep allocations (which only occupy their own cores).
+struct ScopedL1Allocation {
+    DeviceAddr begin = 0;
+    DeviceAddr end = 0;
+    std::optional<CoreRangeSet> cores;
+};
+
 // THREAD SAFETY: Allocator is thread safe.
 class AllocatorImpl {
 public:
@@ -83,10 +91,31 @@ public:
 
     std::unordered_set<Buffer*> get_allocated_buffers() const;
     size_t get_num_allocated_buffers() const;
+    // Live lockstep allocations for buffer_type (DRAM, L1, or L1_SMALL) as disjoint per-bank [begin, end) ranges
+    // in address order. Scans every allocation.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_allocated_ranges(BufferType buffer_type) const;
+    // Live lockstep L1 allocations in address order with core scopes (nullopt for full-lockstep; populated for
+    // range-lockstep allocations). When include_unowned is false, omits ranges not backed by a lockstep L1 Buffer in
+    // this allocator (such as HYBRID mirrored reservations from a mesh or sub-device allocator).
+    std::vector<ScopedL1Allocation> get_lockstep_l1_allocations(bool include_unowned = true) const;
+    // Whether this allocator directly owns any live lockstep L1 Buffer (excluding per-core and mirrored reservations).
+    bool has_owned_lockstep_l1_allocations() const;
     // Live DRAM allocations as disjoint per-bank [begin, end) ranges in address order. Scans every allocation.
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_dram_allocations() const;
+    // Live per-core L1 allocations on bank_id (HYBRID mode) as uncoalesced disjoint [begin, end) ranges in address
+    // order. Scans every allocation on that bank.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_per_core_allocations(uint32_t bank_id) const;
+    // Reserved block size in bytes for a live lockstep allocation of buffer_type starting at address, or nullopt if
+    // not found.
+    std::optional<DeviceAddr> get_allocation_size(BufferType buffer_type, DeviceAddr address) const;
+    // Reserved block size in bytes for a live per-core L1 allocation on bank_id starting at address (HYBRID mode), or
+    // nullopt if not found.
+    std::optional<DeviceAddr> get_l1_per_core_allocation_size(uint32_t bank_id, DeviceAddr address) const;
     // Whether the buffer with this Buffer::unique_id() is allocated at address. Scans every allocated buffer.
     bool is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const;
+    // Per-core variant: whether the buffer with unique_id is allocated at address on core (checks per_core_addresses_
+    // for per-core buffers, or address() for lockstep buffers).
+    bool is_buffer_allocated_at(size_t unique_id, CoreCoord core, DeviceAddr address) const;
 
     std::uint32_t get_num_banks(const BufferType& buffer_type) const;
     DeviceAddr get_bank_size(const BufferType& buffer_type) const;

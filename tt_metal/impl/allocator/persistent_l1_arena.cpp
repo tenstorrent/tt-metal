@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "impl/allocator/persistent_l1_arena.hpp"
+#include "tt_metal/impl/allocator/algorithms/address_ranges.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -159,9 +160,7 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> PersistentL1Arena::occupied_range
             ranges.emplace_back(region.begin, region.end);
         }
     }
-    std::sort(ranges.begin(), ranges.end());
-    ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
-    return ranges;
+    return allocator::coalesce(std::move(ranges));
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> PersistentL1Arena::occupied_ranges(const CoreCoord& core) const {
@@ -176,6 +175,15 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> PersistentL1Arena::occupied_range
         ranges.emplace_back(region.begin, region.end);
     }
     return ranges;
+}
+
+bool PersistentL1Arena::is_allocation_live(uint64_t allocation_id, DeviceAddr address, DeviceAddr size) const {
+    if (allocation_id == 0) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    const auto it = allocations_.find(allocation_id);
+    return it != allocations_.end() && it->second.address == address && it->second.size == size;
 }
 
 PersistentL1Arena::Seal PersistentL1Arena::seal(const CoreRangeSet& cores) {

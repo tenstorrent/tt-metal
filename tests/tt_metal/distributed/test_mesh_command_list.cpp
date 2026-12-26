@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt_stl/cleanup.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/byte_based_tensor_transfers.hpp>
@@ -27,11 +28,15 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
@@ -40,8 +45,16 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
+#include "tt_metal/distributed/replay_memory_hazards.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
+#include "tt_metal/impl/buffers/buffer_impl.hpp"
+#include "tt_metal/impl/context/metal_context.hpp"
+#include "tt_metal/impl/dataflow_buffer/cross_node_dfb.hpp"
+#include "tt_metal/impl/kernels/kernel.hpp"
+#include "tt_metal/impl/metal2_host_api/program_spec/program_spec_internal.hpp"
+#include "tt_metal/llrt/tt_cluster.hpp"
+#include <internal/service/service_core_manager.hpp>
 
 namespace tt::tt_metal::experimental::test {
 namespace {
@@ -127,6 +140,29 @@ protected:
     }
 };
 
+class CommandListL1SmallTest : public MeshDeviceFixtureBase {
+protected:
+    explicit CommandListL1SmallTest(const MeshShape& shape = MeshShape{1, 1}) :
+        MeshDeviceFixtureBase(
+            Config{.mesh_shape = shape, .num_cqs = 1, .l1_small_size = 32 * 1024, .trace_region_size = (64 << 20)}) {}
+
+    void SetUp() override {
+        MeshDeviceFixtureBase::SetUp();
+        if (IsSkipped()) {
+            return;
+        }
+        const auto arch = mesh_device_->arch();
+        if (arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE) {
+            GTEST_SKIP() << "Command-list tests require Wormhole B0 or Blackhole hardware";
+        }
+    }
+};
+
+class CommandListL1SmallMultiDeviceTest : public CommandListL1SmallTest {
+protected:
+    CommandListL1SmallMultiDeviceTest() : CommandListL1SmallTest(MeshShape{1, 2}) {}
+};
+
 m2::ProgramSpec make_l1_write_spec(const std::string& name, const m2::Nodes& target_nodes = kNode) {
     const m2::KernelSpecName kernel_name{kKernelName};
     auto kernel = MakeMinimalGen1DMKernel(kKernelName, DataMovementProcessor::RISCV_0);
@@ -141,14 +177,18 @@ m2::ProgramSpec make_l1_write_spec(const std::string& name, const m2::Nodes& tar
 }
 
 MeshWorkload make_l1_write_workload(
-    MeshDevice& mesh_device, uint32_t address, uint32_t value, const std::string& name) {
-    distributed::MeshWorkload workload(mesh_device, make_l1_write_spec(name));
+    MeshDevice& mesh_device,
+    uint32_t address,
+    uint32_t value,
+    const std::string& name,
+    const m2::NodeCoord& target_node = kNode) {
+    distributed::MeshWorkload workload(mesh_device, make_l1_write_spec(name, target_node));
     auto& program = workload.get_programs().begin()->second;
 
     m2::ProgramRunArgs args;
     args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
         .kernel = m2::KernelSpecName{kKernelName},
-        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", address}}),
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(target_node, {{"address", address}}),
         .common_runtime_arg_values = {{"value", value}},
     }};
     program.set_program_run_args(args);
@@ -1534,13 +1574,17 @@ TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
         std::iota(data.begin(), data.end(), first);
         return data;
     };
-    // The check logs to stdout. A passing checked replay warns when a range is exactly filled by an allocation other
-    // than the tensor bound to it.
-    constexpr const char* kNotBoundWarning = "other than the tensor bound to it";
+    // Warning assertions require Metal warnings enabled and routed to stdout, as configured by run_tests.sh.
+    // Capture stdout because runtime logging may use a separate registry in the shared library.
+    constexpr const char* kNotBoundWarning = "other than the buffer bound to it";
     auto checked_replay_log = [&] {
-        testing::internal::CaptureStdout();
-        replay(/*check_dram_overlap=*/true);
-        return testing::internal::GetCapturedStdout();
+        std::string warnings;
+        {
+            testing::internal::CaptureStdout();
+            auto restore_stdout = ttsl::make_cleanup([&] { warnings = testing::internal::GetCapturedStdout(); });
+            replay(/*check_dram_overlap=*/true);
+        }
+        return warnings;
     };
 
     // The recorded input and output are live, so each recorded range is exactly filled by the tensor bound to it, and
@@ -2102,6 +2146,1541 @@ TEST_F(CommandListTest, TracesOnInactiveSubDeviceManagersBlockBuilders) {
     mesh_device_->clear_loaded_sub_device_manager();
     mesh_device_->remove_sub_device_manager(trace_manager);
     EXPECT_NO_THROW({ CommandListBuilder builder(*mesh_device_); });
+}
+
+TEST_F(CommandListTest, CheckedReplayChecksL1TensorOverlaps) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const uint32_t num_l1_banks = mesh_device_->allocator()->get_num_banks(BufferType::L1);
+    const auto l1_spec = TensorSpec(
+        Shape{2 * num_l1_banks, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+
+    std::optional<MeshTensor> input = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    const DeviceAddr orig_input_addr = input->mesh_buffer().address();
+    const DeviceAddr orig_input_size = input->mesh_buffer().aligned_size_per_bank();
+
+    MeshWorkload workload(*mesh_device_, make_loopback_spec("l1_overlap_check", l1_spec));
+    auto& program = workload.get_programs().begin()->second;
+    program.set_program_run_args(loopback_run_args(*input, output));
+
+    CmdListParameters params;
+    params.tensor_parameters[CmdListTensorArgName{"in"}] = {
+        {.program = std::cref(program), .param_name = TensorParamName{"input_tensor"}}};
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload, params);
+    auto command_list = builder.build(cq);
+
+    // Original L1 allocations are exact matches: checked replay passes.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Free input, then allocate a smaller L1 buffer (1 page/bank vs 2 pages/bank) that lands inside the freed range.
+    input.reset();
+    const auto half_l1_spec = TensorSpec(
+        Shape{num_l1_banks, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+    std::optional<MeshTensor> partial = MeshTensor::allocate_on_device(*mesh_device_, half_l1_spec);
+    const DeviceAddr partial_addr = partial->mesh_buffer().address();
+    const DeviceAddr partial_size = partial->mesh_buffer().aligned_size_per_bank();
+    ASSERT_LT(partial_size, orig_input_size);
+    ASSERT_LT(partial_addr, orig_input_addr + orig_input_size);
+    ASSERT_GT(partial_addr + partial_size, orig_input_addr);
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+
+    // Patching the parameter to a fresh live L1 tensor updates the tracked footprint and passes again.
+    MeshTensor replacement = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    CmdListArgPatch patch;
+    patch.tensor_args.emplace(CmdListTensorArgName{"in"}, std::cref(replacement));
+    command_list.update_args(patch, /*blocking=*/true);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListL1SmallTest, CheckedReplayChecksL1SmallTensorOverlaps) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const auto l1_small_spec = TensorSpec(
+        Shape{2, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig(
+                TensorMemoryLayout::HEIGHT_SHARDED,
+                BufferType::L1_SMALL,
+                ShardSpec(single_core, {2, kPageSize / 2}, ShardOrientation::ROW_MAJOR))));
+
+    std::optional<MeshTensor> small_in = MeshTensor::allocate_on_device(*mesh_device_, l1_small_spec);
+    MeshTensor small_out = MeshTensor::allocate_on_device(*mesh_device_, l1_small_spec);
+    const DeviceAddr orig_addr = small_in->mesh_buffer().address();
+    const DeviceAddr orig_size = small_in->mesh_buffer().aligned_size_per_bank();
+
+    MeshWorkload small_workload(*mesh_device_, make_loopback_spec("l1_small_overlap_check", l1_small_spec));
+    auto& small_program = small_workload.get_programs().begin()->second;
+    small_program.set_program_run_args(loopback_run_args(*small_in, small_out));
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, small_workload);
+    auto small_list = builder.build(cq);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    small_in.reset();
+    const auto half_small_spec = TensorSpec(
+        Shape{1, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig(
+                TensorMemoryLayout::HEIGHT_SHARDED,
+                BufferType::L1_SMALL,
+                ShardSpec(single_core, {1, kPageSize / 2}, ShardOrientation::ROW_MAJOR))));
+    std::optional<MeshTensor> small_partial = MeshTensor::allocate_on_device(*mesh_device_, half_small_spec);
+    const DeviceAddr partial_addr = small_partial->mesh_buffer().address();
+    const DeviceAddr partial_size = small_partial->mesh_buffer().aligned_size_per_bank();
+    ASSERT_LT(partial_size, orig_size);
+    ASSERT_LT(partial_addr, orig_addr + orig_size);
+    ASSERT_GT(partial_addr + partial_size, orig_addr);
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1_SMALL range")));
+}
+
+::tt::tt_metal::detail::EphemeralL1Footprints make_static_l1_footprints(
+    const MeshCoordinateRange& devices, const CoreRange& cores, DeviceAddr address, DeviceAddr size) {
+    return {
+        .regions = {{
+            .sub_device_id = SubDeviceId{0},
+            .device_range = devices,
+            .core_range = cores,
+            .begin = address,
+            .end = address + size,
+        }},
+        .sub_device_ids = {SubDeviceId{0}},
+        .max_end = address + size,
+    };
+}
+
+void expect_static_l1_small_collision(
+    MeshDevice& mesh_device, DeviceAddr address, DeviceAddr size, const char* message) {
+    const MeshCoordinateRange devices(mesh_device.shape());
+    const CoreRange cores(kNode, kNode);
+    const auto footprints = make_static_l1_footprints(devices, cores, address, size);
+    auto verify_collision = [&] {
+        EXPECT_THAT(
+            [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(mesh_device, footprints, "Command-list"); },
+            ThrowsMessage<std::runtime_error>(HasSubstr(message)));
+    };
+
+    // With no normal-L1 frontier or persistent storage, only the small-pool checks can reject the collision.
+    EXPECT_FALSE(mesh_device.lowest_occupied_compute_l1_address(mesh_device.get_sub_device_ids()).has_value());
+    auto& persistent_l1 = mesh_device.allocator_impl()->persistent_l1();
+    ASSERT_TRUE(persistent_l1.occupied_ranges().empty());
+    verify_collision();
+
+    const uint32_t alignment = mesh_device.allocator()->get_alignment(BufferType::L1);
+    ASSERT_GE(address, alignment);
+    for (const DeviceAddr adjacent : {address - alignment, address + size}) {
+        const auto touching = make_static_l1_footprints(devices, cores, adjacent, alignment);
+        EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(mesh_device, touching, "Command-list"));
+    }
+
+    // Persistent storage disables the frontier fast path independently of L1_SMALL.
+    const auto allocation = persistent_l1.allocate(CoreRangeSet(cores), alignment, alignment);
+    auto release = ttsl::make_cleanup([&] { persistent_l1.deallocate(allocation.id); });
+    ASSERT_LE(allocation.address + allocation.size, address);
+    verify_collision();
+}
+
+TEST_F(CommandListL1SmallTest, CheckedReplayRejectsStaticRegionOverlappingMeshL1Small) {
+    const CoreRange cores(kNode, kNode);
+    const ShardSpecBuffer shard(CoreRangeSet(cores), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto buffer = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1_SMALL,
+            .sharding_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    const auto footprints = make_static_l1_footprints(
+        MeshCoordinateRange(mesh_device_->shape()), cores, buffer->address(), buffer->aligned_size_per_bank());
+    expect_static_l1_small_collision(
+        *mesh_device_, buffer->address(), buffer->aligned_size_per_bank(), "live L1_SMALL");
+    buffer.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+}
+
+TEST_F(CommandListL1SmallTest, CheckedReplayRejectsStaticRegionOverlappingPhysicalL1Small) {
+    const CoreRange cores(kNode, kNode);
+    const ShardSpecBuffer shard(CoreRangeSet(cores), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto buffer = BufferImpl::create(
+        mesh_device_->impl().get_devices().front(),
+        kPageSize,
+        kPageSize,
+        BufferType::L1_SMALL,
+        BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED),
+        /*bottom_up=*/false);
+    ASSERT_TRUE(mesh_device_->allocator_impl()->get_allocated_ranges(BufferType::L1_SMALL).empty());
+    const auto footprints = make_static_l1_footprints(
+        MeshCoordinateRange(mesh_device_->shape()), cores, buffer->address(), buffer->aligned_size_per_bank());
+    expect_static_l1_small_collision(
+        *mesh_device_, buffer->address(), buffer->aligned_size_per_bank(), "device L1_SMALL");
+    buffer.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+}
+
+TEST_F(CommandListL1SmallMultiDeviceTest, CheckedReplayIgnoresPhysicalL1SmallOnUnrelatedDevice) {
+    const MeshCoordinate recorded_device{0, 0};
+    const MeshCoordinate unrelated_device{0, 1};
+    if (!mesh_device_->impl().is_local(recorded_device) || !mesh_device_->impl().is_local(unrelated_device)) {
+        GTEST_SKIP() << "Requires both devices to be local";
+    }
+    const CoreRange cores(kNode, kNode);
+    const ShardSpecBuffer shard(CoreRangeSet(cores), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto buffer = BufferImpl::create(
+        mesh_device_->impl().get_device(unrelated_device),
+        kPageSize,
+        kPageSize,
+        BufferType::L1_SMALL,
+        BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED),
+        /*bottom_up=*/false);
+    const auto footprints = make_static_l1_footprints(
+        MeshCoordinateRange(recorded_device), cores, buffer->address(), buffer->aligned_size_per_bank());
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+    const auto same_device = make_static_l1_footprints(
+        MeshCoordinateRange(unrelated_device), cores, buffer->address(), buffer->aligned_size_per_bank());
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, same_device, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("device L1_SMALL")));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithPersistentArena) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const auto tensor_spec = dram_tensor_spec(2);
+    MeshTensor input = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+
+    // Build inside an inner scope so ~ProgramImpl releases its PersistentL1Arena seals.
+    auto command_list = [&] {
+        MeshWorkload workload(*mesh_device_, make_loopback_spec("ephemeral_l1_collision", tensor_spec));
+        auto& program = workload.get_programs().begin()->second;
+        program.set_program_run_args(loopback_run_args(input, output));
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload);
+        return builder.build(cq);
+    }();
+
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Allocate persistent L1 on kNode after ~ProgramImpl unsealed it: it lands inside the recorded DFB region.
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    {
+        const auto persistent_alloc = persistent_l1.allocate(CoreRangeSet(CoreRange(kNode)), alignment, alignment);
+        auto release_alloc = ttsl::make_cleanup([&] { persistent_l1.deallocate(persistent_alloc.id); });
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("PersistentL1Arena")));
+    }
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsReleasedPersistentPipeRingAndConfig) {
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const CoreRangeSet cores(CoreRange(kNode, kNode));
+    for (const bool release_ring : {true, false}) {
+        SCOPED_TRACE(release_ring ? "released ring" : "released config");
+        const auto ring = persistent_l1.allocate(cores, kPageSize, alignment);
+        bool ring_live = true;
+        auto release_ring_allocation = ttsl::make_cleanup([&] {
+            if (ring_live) {
+                persistent_l1.deallocate(ring.id);
+            }
+        });
+        const auto config = persistent_l1.allocate(cores, alignment, alignment);
+        bool config_live = true;
+        auto release_config_allocation = ttsl::make_cleanup([&] {
+            if (config_live) {
+                persistent_l1.deallocate(config.id);
+            }
+        });
+
+        // Keep the identity live so rejection must come from the backing allocation checks.
+        const auto identity =
+            std::make_shared<const experimental::PrefetcherPipeIdentity>(experimental::PrefetcherPipeIdentity{1});
+        const experimental::PrefetcherPipeLivenessRecord record{
+            .identity = *identity,
+            .pipe_liveness = identity,
+            .l1_source = experimental::PrefetcherPipeL1Source::PersistentArena,
+            .data_allocation_id = ring.id,
+            .data_address = ring.address,
+            .data_size = ring.size,
+            .config_allocation_id = config.id,
+            .config_address = config.address,
+            .config_size = config.size,
+        };
+        EXPECT_NO_THROW(
+            ::tt::tt_metal::detail::verify_prefetcher_pipe_liveness(*mesh_device_, {record}, "Command-list replay"));
+        if (release_ring) {
+            persistent_l1.deallocate(ring.id);
+            ring_live = false;
+        } else {
+            persistent_l1.deallocate(config.id);
+            config_live = false;
+        }
+        EXPECT_THAT(
+            [&] {
+                ::tt::tt_metal::detail::verify_prefetcher_pipe_liveness(*mesh_device_, {record}, "Command-list replay");
+            },
+            ThrowsMessage<std::runtime_error>(AllOf(
+                HasSubstr(release_ring ? "ring allocation" : "config allocation"), HasSubstr("is no longer live"))));
+    }
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsCrossNodeDfbBufferOverlapAfterProgramDestruction) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange({1, 0}, {1, 0}));
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const uint32_t entry_size = std::max<uint32_t>(kPageSize, alignment);
+
+    DeviceAddr owned_data_addr = 0;
+    DeviceAddr owned_data_size = 0;
+    auto command_list = [&] {
+        const MeshCoordinateRange device_range(mesh_device_->shape());
+        auto program =
+            m2::BuildProgramFromSpec(*mesh_device_, device_range, make_l1_write_spec("cross_node_dfb_overlap"));
+        const uint8_t slot = CreateCrossNodeDFB(
+            program, *mesh_device_, sender, receivers, entry_size, /*num_entries=*/2, BufferType::L1);
+        const auto& cross_node_dfb = program.impl().get_cross_node_dfb(slot);
+        owned_data_addr = cross_node_dfb.buffer_address();
+        owned_data_size = cross_node_dfb.owned_data_mesh_buffer()->aligned_size_per_bank();
+        m2::ProgramRunArgs args;
+        args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+            .kernel = m2::KernelSpecName{kKernelName},
+            .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+            .common_runtime_arg_values = {{"value", kValueA}},
+        }};
+        program.set_program_run_args(args);
+        MeshWorkload workload;
+        workload.add_program(device_range, std::move(program));
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload);
+        return builder.build(cq);
+    }();
+
+    // After workload destruction, CrossNodeDFB's L1 buffers are freed; a free range passes checked replay.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Allocate a smaller L1 buffer that lands inside the freed CrossNodeDFB region.
+    const uint32_t half_size = entry_size;
+    auto intruder = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = half_size * 2},
+        DeviceLocalBufferConfig{
+            .page_size = half_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(
+                ShardSpecBuffer(
+                    CoreRangeSet(CoreRange({0, 0}, {1, 0})), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1}),
+                TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    ASSERT_LT(intruder->aligned_size_per_bank(), owned_data_size);
+    ASSERT_LT(intruder->address(), owned_data_addr + owned_data_size);
+    ASSERT_GT(intruder->address() + intruder->aligned_size_per_bank(), owned_data_addr);
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+    intruder.reset();
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsServiceCoreClaimedAfterBuild) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    std::optional<CoreCoord> target_core;
+    for (const CoreCoord& core : svc.get_claimable_cores(device(mesh_device_))) {
+        if (core.x < grid.x && core.y < grid.y) {
+            target_core = core;
+            break;
+        }
+    }
+    if (!target_core.has_value()) {
+        GTEST_SKIP() << "No claimable service core inside worker grid";
+    }
+
+    auto workload = make_l1_write_workload(*mesh_device_, kAddressA, kValueA, "service_core_after_build", *target_core);
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    {
+        svc.claim(device(mesh_device_), {*target_core});
+        auto release_core = ttsl::make_cleanup([&] { svc.release(device(mesh_device_), {*target_core}); });
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("claimed as a service core")));
+    }
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, NestedCrossCorePersistentL1ArenaRangesAreDetected) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const DeviceAddr alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+
+    // Create nested cross-core persistent allocations:
+    // core (0,0): [base, base + 4 * alignment)
+    // core (1,0): [base + alignment, base + 2 * alignment)
+    const auto spacer = persistent_l1.allocate(CoreRangeSet(CoreRange({1, 0}, {1, 0})), alignment, alignment);
+    std::optional<decltype(spacer.id)> spacer_id = spacer.id;
+    auto release_spacer = ttsl::make_cleanup([&] {
+        if (spacer_id.has_value()) {
+            persistent_l1.deallocate(*spacer_id);
+        }
+    });
+    const auto nested = persistent_l1.allocate(CoreRangeSet(CoreRange({1, 0}, {1, 0})), alignment, alignment);
+    auto release_nested = ttsl::make_cleanup([&] { persistent_l1.deallocate(nested.id); });
+    persistent_l1.deallocate(*spacer_id);
+    spacer_id.reset();
+    const auto enclosing = persistent_l1.allocate(CoreRangeSet(CoreRange({0, 0}, {0, 0})), 4 * alignment, alignment);
+    auto release_enclosing = ttsl::make_cleanup([&] { persistent_l1.deallocate(enclosing.id); });
+
+    ASSERT_LT(enclosing.address, nested.address);
+    ASSERT_LT(nested.address + nested.size, enclosing.address + enclosing.size);
+
+    // occupied_ranges() must coalesce nested cross-core ranges so binary search cannot miss enclosing.
+    const auto coalesced = persistent_l1.occupied_ranges();
+    ASSERT_EQ(coalesced.size(), 1u);
+    EXPECT_EQ(coalesced[0].first, enclosing.address);
+    EXPECT_EQ(coalesced[0].second, enclosing.address + enclosing.size);
+
+    // Query [base + 2 * alignment, base + 3 * alignment): sits past nested.end but inside enclosing.
+    const ::tt::tt_metal::detail::BoundTensorFootprint query{
+        .buffer_type = BufferType::L1,
+        .address = enclosing.address + 2 * alignment,
+        .size_per_bank = alignment,
+        .buffer_id = std::nullopt,
+        .sub_device_id = std::nullopt,
+        .cores = std::nullopt};
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {query}, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("PersistentL1Arena")));
+}
+
+TEST_F(CommandListTest, CheckedReplayDetectsSubDeviceLocalL1Overlap) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    const CoreRangeSet sub_cores_0(CoreRange({0, 0}, {0, 0}));
+    const CoreRangeSet sub_cores_1(CoreRange({1, 0}, {1, 0}));
+    const SubDevice sub_device_0(std::array{sub_cores_0});
+    const SubDevice sub_device_1(std::array{sub_cores_1});
+    constexpr DeviceAddr kLocalL1Size = 16 * 1024;
+    const auto manager = mesh_device_->create_sub_device_manager({sub_device_0, sub_device_1}, kLocalL1Size);
+    mesh_device_->load_sub_device_manager(manager);
+    auto restore_manager = ttsl::make_cleanup([&] {
+        EXPECT_NO_THROW(mesh_device_->clear_loaded_sub_device_manager());
+        EXPECT_NO_THROW(mesh_device_->remove_sub_device_manager(manager));
+    });
+
+    {
+        const ShardSpecBuffer shard_0(sub_cores_0, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+        auto local_buf = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = 2 * kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = BufferShardingArgs(shard_0, TensorMemoryLayout::HEIGHT_SHARDED),
+                .bottom_up = false,
+                .sub_device_id = SubDeviceId{0}},
+            mesh_device_.get());
+        const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*local_buf);
+        const DeviceAddr orig_addr = local_buf->address();
+        const DeviceAddr orig_size = local_buf->aligned_size_per_bank();
+        ASSERT_EQ(orig_size, 2 * kPageSize);
+
+        // Live exact match passes.
+        EXPECT_NO_THROW(
+            ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+        // Allocation on a disjoint sub-device does not collide with SubDeviceId{0}.
+        const ShardSpecBuffer shard_1(sub_cores_1, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        auto disjoint_sub_buf = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED),
+                .bottom_up = false,
+                .sub_device_id = SubDeviceId{1}},
+            mesh_device_.get());
+        EXPECT_NO_THROW(
+            ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+        // Free and allocate a smaller buffer in SubDeviceId{0} -> partial overlap fails.
+        local_buf.reset();
+        const ShardSpecBuffer partial_shard(sub_cores_0, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        auto partial = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = BufferShardingArgs(partial_shard, TensorMemoryLayout::HEIGHT_SHARDED),
+                .bottom_up = false,
+                .sub_device_id = SubDeviceId{0}},
+            mesh_device_.get());
+        ASSERT_LT(partial->aligned_size_per_bank(), orig_size);
+        ASSERT_LT(partial->address(), orig_addr + orig_size);
+        ASSERT_GT(partial->address() + partial->aligned_size_per_bank(), orig_addr);
+        EXPECT_THAT(
+            [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+
+        partial.reset();
+        EXPECT_NO_THROW(
+            ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+        disjoint_sub_buf.reset();
+    }
+}
+
+TEST_F(CommandListTest, CheckedReplayDetectsHybridPerCoreL1Hazards) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+
+    const CoreRangeSet core_0(CoreRange({0, 0}, {0, 0}));
+    const CoreRangeSet core_1(CoreRange({1, 0}, {1, 0}));
+    auto make_per_core_args = [](const CoreRangeSet& cores, uint32_t num_pages) {
+        ShardSpecBuffer shard(cores, {num_pages, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {num_pages, 1});
+        auto args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(args, true);
+        return args;
+    };
+
+    auto per_core_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = make_per_core_args(core_0, 2)},
+        mesh_device_.get());
+    const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*per_core_buf);
+    ASSERT_EQ(footprint.per_core_ranges.size(), 1u);
+    const auto& recorded_range = footprint.per_core_ranges.front();
+    const MeshCoordinate device_coord{0, 0};
+    ASSERT_EQ(recorded_range.device_coord, device_coord);
+    ASSERT_EQ(recorded_range.core, CoreCoord(0, 0));
+    ASSERT_EQ(footprint.size_per_bank, 2 * kPageSize);
+
+    // Live exact match passes.
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+    // Allocation on a disjoint core does not collide.
+    auto disjoint_core_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = make_per_core_args(core_1, 1)},
+        mesh_device_.get());
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+    // Free and allocate a smaller per-core buffer on the same core -> partial overlap fails.
+    per_core_buf.reset();
+    auto partial = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = make_per_core_args(core_0, 1)},
+        mesh_device_.get());
+    const auto partial_addr = experimental::per_core_allocation::get_per_core_address(
+        *partial, recorded_range.device_coord, recorded_range.core);
+    ASSERT_LT(partial->aligned_size_per_bank(), footprint.size_per_bank);
+    ASSERT_LT(partial_addr, recorded_range.address + footprint.size_per_bank);
+    ASSERT_GT(partial_addr + partial->aligned_size_per_bank(), recorded_range.address);
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("per-core L1 range")));
+    partial.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithHybridPerCoreAllocation) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    if (mesh_device_->compute_with_storage_grid_size().x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    const CoreCoord unrelated_core{1, 0};
+    ::tt::tt_metal::detail::EphemeralL1Footprints footprints;
+    {
+        Program program;
+        CreateCircularBuffer(
+            program,
+            CoreRangeSet(CoreRange(kNode, kNode)),
+            CircularBufferConfig(kPageSize, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, kPageSize));
+        program.impl().prepare_ephemeral_allocation(mesh_device_.get());
+        program.impl().allocate_circular_buffers(mesh_device_.get());
+        footprints.append(program.impl(), SubDeviceId{0}, MeshCoordinateRange(mesh_device_->shape()));
+    }
+    ASSERT_EQ(footprints.regions.size(), 1u);
+    const auto& region = footprints.regions.front();
+    const auto make_per_core_buffer = [&](const CoreCoord& core) {
+        const ShardSpecBuffer shard(
+            CoreRangeSet(CoreRange(core, core)), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        auto sharding = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(sharding, true);
+        return MeshBuffer::create(
+            ReplicatedBufferConfig{.size = kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = sharding, .bottom_up = true},
+            mesh_device_.get());
+    };
+
+    auto unrelated = make_per_core_buffer(unrelated_core);
+    const auto unrelated_address =
+        experimental::per_core_allocation::get_per_core_address(*unrelated, MeshCoordinate{0, 0}, unrelated_core);
+    ASSERT_LT(unrelated_address, region.end);
+    ASSERT_GT(unrelated_address + unrelated->aligned_size_per_bank(), region.begin);
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+
+    auto overlapping = make_per_core_buffer(kNode);
+    const auto address =
+        experimental::per_core_allocation::get_per_core_address(*overlapping, MeshCoordinate{0, 0}, kNode);
+    ASSERT_LT(address, region.end);
+    ASSERT_GT(address + overlapping->aligned_size_per_bank(), region.begin);
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("per-core L1 allocation")));
+    overlapping.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+}
+
+TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridIgnoresUnrelatedDeviceAndPartialPerCoreBuffer) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const MeshCoordinate dev0{0, 0};
+    const MeshCoordinate dev1{0, 1};
+    const auto tensor_spec = dram_tensor_spec(2);
+    MeshTensor input = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+
+    // Build a command list whose workload runs only on device (0, 0).
+    std::unordered_map<MeshCoordinateRange, m2::ProgramSpec> specs;
+    specs.emplace(MeshCoordinateRange(dev0), make_loopback_spec("hybrid_single_device", tensor_spec));
+    distributed::MeshWorkload workload(*mesh_device_, specs);
+    workload.get_programs().begin()->second.set_program_run_args(loopback_run_args(input, output));
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    // Allocate a single-device per-core L1 buffer on unrelated device (0, 1) on kNode.
+    const CoreRangeSet core_0(CoreRange(kNode, kNode));
+    ShardSpecBuffer shard(core_0, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto per_core_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(per_core_args, true);
+    auto single_dev_buf = experimental::per_core_allocation::create_on_single_device(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        mesh_device_.get(),
+        dev1);
+
+    // Collecting footprints for a partially populated per-core MeshBuffer must not throw.
+    const auto partial_footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*single_dev_buf);
+    EXPECT_EQ(partial_footprint.per_core_ranges.size(), 1u);
+
+    // Checked replay on device (0, 0) must not be rejected due to per-core L1 on unrelated device (0, 1).
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayAcceptsLiveNonDramAlignedL1AndCrossNodeDfbConfig) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange({1, 0}, {1, 0}));
+    const uint32_t l1_alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const uint32_t dram_alignment = mesh_device_->allocator_impl()->get_config().dram_alignment;
+    const uint32_t entry_size = std::max<uint32_t>(kPageSize, l1_alignment);
+
+    // Keep the workload alive so CrossNodeDFB's 80 B config buffer (not dram_alignment-aligned) stays live during
+    // checked replay.
+    const MeshCoordinateRange device_range(mesh_device_->shape());
+    auto program = m2::BuildProgramFromSpec(*mesh_device_, device_range, make_l1_write_spec("live_cross_node_dfb"));
+    CreateCrossNodeDFB(program, *mesh_device_, sender, receivers, entry_size, /*num_entries=*/2, BufferType::L1);
+    m2::ProgramRunArgs args;
+    args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"value", kValueA}},
+    }};
+    program.set_program_run_args(args);
+    MeshWorkload workload;
+    workload.add_program(device_range, std::move(program));
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Also verify a non-dram_alignment-multiple L1 buffer directly: live exact match and same-size replacement pass,
+    // while a smaller intruder fails.
+    const uint32_t non_dram_aligned_size = dram_alignment + l1_alignment;
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer single_shard(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto l1_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = non_dram_aligned_size},
+        DeviceLocalBufferConfig{
+            .page_size = non_dram_aligned_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(single_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*l1_buf);
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+    l1_buf.reset();
+    auto same_size_replacement = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = non_dram_aligned_size},
+        DeviceLocalBufferConfig{
+            .page_size = non_dram_aligned_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(single_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+    same_size_replacement.reset();
+    auto smaller_intruder = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = l1_alignment},
+        DeviceLocalBufferConfig{
+            .page_size = l1_alignment,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(single_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+}
+
+TEST_F(CommandListL1SmallTest, CheckedReplayTracksRetargetedCrossNodeDfbPoolAndOwner) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange({1, 0}, {1, 0}));
+    const CoreRangeSet all_cores(CoreRange({0, 0}, {1, 0}));
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const uint32_t entry_size = std::max<uint32_t>(kPageSize, alignment);
+    const uint32_t ring_size = entry_size * 2;
+    const ShardSpecBuffer ring_shard(all_cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+
+    // Allocate an L1_SMALL ring buffer and retarget an L1 CrossNodeDFB onto it via its MeshBuffer reference buffer.
+    auto small_ring = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = ring_size * 2},
+        DeviceLocalBufferConfig{
+            .page_size = ring_size,
+            .buffer_type = BufferType::L1_SMALL,
+            .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+
+    const MeshCoordinateRange device_range(mesh_device_->shape());
+    auto program = m2::BuildProgramFromSpec(*mesh_device_, device_range, make_l1_write_spec("retargeted_cross_node"));
+    const uint8_t slot =
+        CreateCrossNodeDFB(program, *mesh_device_, sender, receivers, entry_size, /*num_entries=*/2, BufferType::L1);
+    UpdateDynamicCrossNodeDFBAddress(program, slot, *small_ring->get_reference_buffer());
+    const auto& gdfb = program.impl().get_cross_node_dfb(slot);
+    EXPECT_EQ(gdfb.data_buffer_type(), BufferType::L1_SMALL);
+    EXPECT_EQ(gdfb.data_buffer_id(), small_ring->unique_id());
+
+    m2::ProgramRunArgs args;
+    args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"value", kValueA}},
+    }};
+    program.set_program_run_args(args);
+    MeshWorkload workload;
+    workload.add_program(device_range, std::move(program));
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    // Live retargeted L1_SMALL ring passes checked replay.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Free the L1_SMALL ring and allocate a smaller L1_SMALL intruder at its address: checked replay must inspect
+    // L1_SMALL (not config_buffer()'s L1 pool) and reject the overlap.
+    small_ring.reset();
+    auto small_intruder = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = entry_size * 2},
+        DeviceLocalBufferConfig{
+            .page_size = entry_size,
+            .buffer_type = BufferType::L1_SMALL,
+            .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1_SMALL range")));
+}
+
+TEST_F(CommandListTest, CheckedReplayHybridPerCoreIgnoresDisjointRangeLockstepL1) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+
+    const CoreRangeSet core_0(CoreRange({0, 0}, {0, 0}));
+    const CoreRangeSet core_1(CoreRange({1, 0}, {1, 0}));
+    ShardSpecBuffer shard_0(core_0, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    auto per_core_args = BufferShardingArgs(shard_0, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(per_core_args, true);
+    auto per_core_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        mesh_device_.get());
+    const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*per_core_buf);
+
+    // A smaller range-lockstep L1 buffer on disjoint core (1, 0) may legitimately occupy the same numerical L1
+    // address as the per-core buffer on core (0, 0) and must not falsely collide.
+    ShardSpecBuffer shard_1(core_1, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto range_lockstep_args = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(range_lockstep_args, true);
+    auto disjoint_range_lockstep = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = range_lockstep_args},
+        mesh_device_.get());
+
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+}
+
+TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridScopesBoundLockstepL1ToProgramDeviceRange) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const MeshCoordinate dev0{0, 0};
+    const MeshCoordinate dev1{0, 1};
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const auto l1_spec = TensorSpec(
+        Shape{2, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig(
+                TensorMemoryLayout::HEIGHT_SHARDED,
+                BufferType::L1,
+                ShardSpec(single_core, {2, kPageSize / 2}, ShardOrientation::ROW_MAJOR))));
+
+    std::optional<MeshTensor> input = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+
+    // Build a command list whose program runs only on device (0, 0) and exposes "in" as a patchable parameter.
+    std::unordered_map<MeshCoordinateRange, m2::ProgramSpec> specs;
+    specs.emplace(MeshCoordinateRange(dev0), make_loopback_spec("hybrid_dev0_lockstep_l1", l1_spec));
+    distributed::MeshWorkload workload(*mesh_device_, specs);
+    auto& program = workload.get_programs().begin()->second;
+    program.set_program_run_args(loopback_run_args(*input, output));
+
+    CmdListParameters params;
+    params.tensor_parameters[CmdListTensorArgName{"in"}] = {
+        {.program = std::cref(program), .param_name = m2::TensorParamName{"input_tensor"}}};
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload, params);
+    auto command_list = builder.build(cq);
+
+    // Free the bound lockstep L1 tensor and allocate a smaller per-core buffer on unrelated device (0, 1).
+    input.reset();
+    ShardSpecBuffer shard(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto per_core_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(per_core_args, true);
+    auto unrelated_dev1_buf = experimental::per_core_allocation::create_on_single_device(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        mesh_device_.get(),
+        dev1);
+
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Patching "in" via update_args() must preserve the slot's device_range scoping.
+    unrelated_dev1_buf.reset();
+    std::optional<MeshTensor> replacement = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    CmdListArgPatch patch;
+    patch.tensor_args.emplace(CmdListTensorArgName{"in"}, std::cref(*replacement));
+    command_list.update_args(patch, /*blocking=*/true);
+    replacement.reset();
+    unrelated_dev1_buf = experimental::per_core_allocation::create_on_single_device(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        mesh_device_.get(),
+        dev1);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayReportsSubDeviceManagerMismatchBeforeOverlapCheck) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const SubDevice sub_device_0(std::array{CoreRangeSet(CoreRange({0, 0}, {0, 0}))});
+    const SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({1, 0}, {1, 0}))});
+    constexpr DeviceAddr kLocalL1Size = 16 * 1024;
+    const auto manager_a = mesh_device_->create_sub_device_manager({sub_device_0, sub_device_1}, kLocalL1Size);
+    const auto manager_b = mesh_device_->create_sub_device_manager({sub_device_0}, kLocalL1Size);
+    auto restore_managers = ttsl::make_cleanup([&] {
+        EXPECT_NO_THROW(mesh_device_->clear_loaded_sub_device_manager());
+        EXPECT_NO_THROW(mesh_device_->remove_sub_device_manager(manager_b));
+        EXPECT_NO_THROW(mesh_device_->remove_sub_device_manager(manager_a));
+    });
+
+    mesh_device_->load_sub_device_manager(manager_a);
+    // Run on core (1, 0) (sub-device 1 in manager_a, which does not exist in manager_b) so that checking footprints
+    // before active-sub-device-manager validation would fail with an out-of-bounds sub-device error instead.
+    auto workload = make_l1_write_workload(*mesh_device_, kAddressA, kValueA, "sdm_mismatch_order", CoreCoord{1, 0});
+    auto command_list = [&] {
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload);
+        return builder.build(cq);
+    }();
+
+    // Switch to a different sub-device manager: checked replay must fail with the sub-device-manager mismatch error
+    // rather than inspecting the wrong manager's allocators first.
+    mesh_device_->load_sub_device_manager(manager_b);
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("active sub-device manager changed")));
+}
+
+TEST_F(CommandListTest, CheckedReplayHandlesSubDeviceManagerWithZeroLocalL1) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const SubDevice sub_device_0(std::array{CoreRangeSet(CoreRange(kNode, kNode))});
+    const SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({1, 0}, {1, 0}))});
+    const auto manager = mesh_device_->create_sub_device_manager({sub_device_0, sub_device_1}, /*local_l1_size=*/0);
+    mesh_device_->load_sub_device_manager(manager);
+    auto restore_manager = ttsl::make_cleanup([&] {
+        EXPECT_NO_THROW(mesh_device_->clear_loaded_sub_device_manager());
+        EXPECT_NO_THROW(mesh_device_->remove_sub_device_manager(manager));
+    });
+
+    // Allocate persistent L1 on the disjoint core (1, 0) so verify_ephemeral_l1_footprints() takes its slow path
+    // without colliding with the command list's DFB on kNode = (0, 0).
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const auto persistent_alloc = persistent_l1.allocate(CoreRangeSet(CoreRange({1, 0}, {1, 0})), alignment, alignment);
+    auto release_alloc = ttsl::make_cleanup([&] { persistent_l1.deallocate(persistent_alloc.id); });
+
+    const auto tensor_spec = dram_tensor_spec(2);
+    MeshTensor input = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshWorkload workload(*mesh_device_, make_loopback_spec("zero_local_l1_sdm", tensor_spec));
+    auto& program = workload.get_programs().begin()->second;
+    program.set_program_run_args(loopback_run_args(input, output));
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    // Sub-device 0 has no local L1 allocator (local_l1_size == 0); checked replay must skip it instead of throwing.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange({1, 0}, {1, 0}));
+    const CoreRangeSet all_cores(CoreRange({0, 0}, {1, 0}));
+    const uint32_t l1_alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const uint32_t dram_alignment = mesh_device_->allocator_impl()->get_config().dram_alignment;
+    const uint32_t entry_size = std::max<uint32_t>(kPageSize, l1_alignment);
+    const uint32_t view_ring_size = entry_size * 2;
+    const ShardSpecBuffer ring_shard(all_cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+
+    // Allocate a larger parent L1 buffer, then create a non-owning view of half its per-core size at the same base.
+    auto parent = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = view_ring_size * 4},
+        DeviceLocalBufferConfig{
+            .page_size = view_ring_size * 2,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    const DeviceAddr base_addr = parent->address();
+    auto view = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = view_ring_size * 2},
+        DeviceLocalBufferConfig{
+            .page_size = view_ring_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get(),
+        base_addr);
+
+    const auto view_footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*view);
+    EXPECT_FALSE(view_footprint.buffer_id.has_value());
+    EXPECT_TRUE(view_footprint.allocated_size_per_bank.has_value());
+    // While the larger parent is live at base_addr, the smaller view footprint must reject the size mismatch.
+    EXPECT_THAT(
+        [&] {
+            ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {view_footprint}, "Command-list");
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+
+    // CrossNodeDFB retargeted onto a non-owning view must also leave data_allocated_size_per_bank() unset.
+    const MeshCoordinateRange device_range(mesh_device_->shape());
+    auto program = m2::BuildProgramFromSpec(*mesh_device_, device_range, make_l1_write_spec("non_owning_cross_node"));
+    const uint8_t slot =
+        CreateCrossNodeDFB(program, *mesh_device_, sender, receivers, entry_size, /*num_entries=*/2, BufferType::L1);
+    UpdateDynamicCrossNodeDFBAddress(program, slot, *view->get_reference_buffer());
+    const auto& gdfb = program.impl().get_cross_node_dfb(slot);
+    EXPECT_FALSE(gdfb.data_buffer_id().has_value());
+    EXPECT_FALSE(gdfb.data_allocated_size_per_bank().has_value());
+
+    m2::ProgramRunArgs args;
+    args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"value", kValueA}},
+    }};
+    program.set_program_run_args(args);
+    MeshWorkload workload;
+    workload.add_program(device_range, std::move(program));
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    // Larger live parent at base_addr is rejected; freeing parent and allocating a view-sized replacement passes.
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+
+    parent.reset();
+    const DeviceLocalBufferConfig view_sized_config{
+        .page_size = view_ring_size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)};
+    // L1 allocates top-down, so the first view-sized buffer takes the freed parent's upper half and the second lands
+    // at base_addr.
+    auto upper_half_filler =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = view_ring_size * 2}, view_sized_config, mesh_device_.get());
+    auto view_sized_replacement =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = view_ring_size * 2}, view_sized_config, mesh_device_.get());
+    ASSERT_EQ(view_sized_replacement->address(), base_addr);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    view_sized_replacement.reset();
+    upper_half_filler.reset();
+
+    // Verify a non-owning L1 view of size (dram_alignment + l1_alignment) matches FreeListOpt's dram_alignment
+    // reservation fallback against a same-size replacement.
+    const uint32_t non_dram_aligned_size = dram_alignment + l1_alignment;
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer single_shard(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto owned_l1 = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = non_dram_aligned_size},
+        DeviceLocalBufferConfig{
+            .page_size = non_dram_aligned_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(single_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    auto non_owning_l1 = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = non_dram_aligned_size},
+        DeviceLocalBufferConfig{
+            .page_size = non_dram_aligned_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(single_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get(),
+        owned_l1->address());
+    const auto non_owning_fp = ::tt::tt_metal::detail::make_bound_buffer_footprint(*non_owning_l1);
+    EXPECT_TRUE(non_owning_fp.allocated_size_per_bank.has_value());
+    EXPECT_NO_THROW(
+        ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {non_owning_fp}, "Command-list"));
+}
+
+TEST_F(CommandListTest, CheckedReplayUnevenPersistentL1IntersectingEphemeralCoreRanges) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const CoreRange wide_range({0, 0}, {1, 0});
+    const CoreRange narrow_range({1, 0}, {1, 0});
+
+    // Allocate persistent L1 only on core (0, 0), leaving (1, 0) at a lower base address.
+    const auto persistent_alloc = persistent_l1.allocate(CoreRangeSet(CoreRange({0, 0}, {0, 0})), kPageSize, alignment);
+    auto release_persistent = ttsl::make_cleanup([&] { persistent_l1.deallocate(persistent_alloc.id); });
+
+    ::tt::tt_metal::detail::EphemeralL1Footprints footprints;
+    {
+        Program program;
+        // CB0 spans {(0,0)-(1,0)} (sits above (0,0)'s persistent L1); CB1 spans only {(1,0)} (sits at (1,0)'s lower
+        // base, whose address range overlaps (0,0)'s persistent L1 on core (1,0) only).
+        CreateCircularBuffer(
+            program,
+            CoreRangeSet(wide_range),
+            CircularBufferConfig(kPageSize, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, kPageSize));
+        CreateCircularBuffer(
+            program,
+            CoreRangeSet(narrow_range),
+            CircularBufferConfig(kPageSize, {{1, tt::DataFormat::Float16_b}}).set_page_size(1, kPageSize));
+        program.impl().prepare_ephemeral_allocation(mesh_device_.get());
+        program.impl().allocate_circular_buffers(mesh_device_.get());
+        footprints.append(program.impl(), SubDeviceId{0}, MeshCoordinateRange(mesh_device_->shape()));
+    }
+
+    // Uneven persistent L1 on (0, 0) must not trigger a false positive against CB1 (which lives only on (1, 0)).
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+
+    // A new persistent L1 allocation on (0, 0) that genuinely collides with CB0 must still be rejected.
+    const auto colliding_alloc = persistent_l1.allocate(CoreRangeSet(CoreRange({0, 0}, {0, 0})), alignment, alignment);
+    auto release_colliding = ttsl::make_cleanup([&] { persistent_l1.deallocate(colliding_alloc.id); });
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("PersistentL1Arena")));
+}
+
+TEST_F(CommandListTest, CheckedReplayDetectsServiceCoreClaimOnBufferOnlyCore) {
+    auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    std::optional<CoreCoord> target_core;
+    for (const CoreCoord& core : svc.get_claimable_cores(device(mesh_device_))) {
+        if (core.x < grid.x && core.y < grid.y) {
+            target_core = core;
+            break;
+        }
+    }
+    if (!target_core.has_value()) {
+        GTEST_SKIP() << "No claimable service core inside worker grid";
+    }
+
+    // Program places a circular buffer on target_core with no kernel on that core.
+    Program program;
+    CreateCircularBuffer(
+        program,
+        CoreRangeSet(CoreRange(*target_core, *target_core)),
+        CircularBufferConfig(kPageSize, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, kPageSize));
+
+    const auto usage =
+        ::tt::tt_metal::detail::make_recorded_core_usage(MeshCoordinateRange(mesh_device_->shape()), program.impl());
+    EXPECT_NE(
+        std::find(usage.logical_cores.begin(), usage.logical_cores.end(), *target_core), usage.logical_cores.end());
+
+    {
+        svc.claim(device(mesh_device_), {*target_core});
+        auto release_core = ttsl::make_cleanup([&] { svc.release(device(mesh_device_), {*target_core}); });
+        EXPECT_THAT(
+            [&] {
+                ::tt::tt_metal::detail::verify_no_service_cores_claimed(*mesh_device_, {usage}, "Command-list replay");
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("claimed as a service core")));
+    }
+    EXPECT_NO_THROW(
+        ::tt::tt_metal::detail::verify_no_service_cores_claimed(*mesh_device_, {usage}, "Command-list replay"));
+}
+
+TEST_F(CommandListTest, CheckedReplayDetectsDirectDeviceLockstepL1Overlap) {
+    IDevice* phys_dev = mesh_device_->impl().get_devices().front();
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer shard_2(single_core, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    const ShardSpecBuffer shard_1(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+
+    // Direct-device lockstep L1 buffer overlapping an ephemeral L1 region (must bypass the O(1) fast path).
+    ::tt::tt_metal::detail::EphemeralL1Footprints ephemeral;
+    {
+        Program program;
+        CreateCircularBuffer(
+            program,
+            single_core,
+            CircularBufferConfig(kPageSize, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, kPageSize));
+        program.impl().prepare_ephemeral_allocation(mesh_device_.get());
+        program.impl().allocate_circular_buffers(mesh_device_.get());
+        ephemeral.append(program.impl(), SubDeviceId{0}, MeshCoordinateRange(mesh_device_->shape()));
+    }
+    ASSERT_FALSE(ephemeral.empty());
+    auto direct_bottom_buf = BufferImpl::create(
+        phys_dev,
+        kPageSize,
+        kPageSize,
+        BufferType::L1,
+        BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED),
+        /*bottom_up=*/true);
+    ASSERT_LT(direct_bottom_buf->address(), ephemeral.regions.front().end);
+    ASSERT_GT(
+        direct_bottom_buf->address() + direct_bottom_buf->aligned_size_per_bank(), ephemeral.regions.front().begin);
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, ephemeral, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("device lockstep L1")));
+    direct_bottom_buf.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, ephemeral, "Command-list"));
+
+    // Direct-device lockstep L1 buffer partially overlapping a freed mesh L1 footprint.
+    auto mesh_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard_2, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*mesh_buf);
+    // Live mesh buffer (including its HYBRID mirror on phys_dev) must pass cleanly.
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+
+    mesh_buf.reset();
+    auto direct_partial = BufferImpl::create(
+        phys_dev,
+        kPageSize,
+        kPageSize,
+        BufferType::L1,
+        BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED),
+        /*bottom_up=*/false);
+    ASSERT_LT(direct_partial->address(), footprint.address + footprint.size_per_bank);
+    ASSERT_GT(direct_partial->address() + direct_partial->aligned_size_per_bank(), footprint.address);
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+}
+
+TEST_F(CommandListTest, CheckedReplayHybridDetectsSubDeviceLocalVsPerCoreOverlap) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const CoreRangeSet sub_cores_0(CoreRange(kNode, kNode));
+    const SubDevice sub_device_0(std::array{sub_cores_0});
+    constexpr DeviceAddr kLocalL1Size = 16 * 1024;
+    const auto manager = mesh_device_->create_sub_device_manager({sub_device_0}, kLocalL1Size);
+    mesh_device_->load_sub_device_manager(manager);
+    auto restore_manager = ttsl::make_cleanup([&] {
+        EXPECT_NO_THROW(mesh_device_->clear_loaded_sub_device_manager());
+        EXPECT_NO_THROW(mesh_device_->remove_sub_device_manager(manager));
+    });
+
+    const ShardSpecBuffer shard_2(sub_cores_0, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    const ShardSpecBuffer shard_1(sub_cores_0, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto make_per_core = [](const ShardSpecBuffer& shard) {
+        auto args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(args, true);
+        return args;
+    };
+
+    {
+        // Direction 1: freed sub-device-local L1 buffer partially reused by a HYBRID per-core allocation.
+        auto local_buf = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = 2 * kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = BufferShardingArgs(shard_2, TensorMemoryLayout::HEIGHT_SHARDED),
+                .bottom_up = true,
+                .sub_device_id = SubDeviceId{0}},
+            mesh_device_.get());
+        const auto local_fp = ::tt::tt_metal::detail::make_bound_buffer_footprint(*local_buf);
+        EXPECT_NO_THROW(
+            ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {local_fp}, "Command-list"));
+
+        local_buf.reset();
+        auto per_core_partial = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = make_per_core(shard_1),
+                .bottom_up = true},
+            mesh_device_.get());
+        const auto per_core_addr =
+            experimental::per_core_allocation::get_per_core_address(*per_core_partial, MeshCoordinate{0, 0}, kNode);
+        ASSERT_LT(per_core_addr, local_fp.address + local_fp.size_per_bank);
+        ASSERT_GT(per_core_addr + per_core_partial->aligned_size_per_bank(), local_fp.address);
+        EXPECT_THAT(
+            [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {local_fp}, "Command-list"); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("per-core L1 range")));
+        per_core_partial.reset();
+
+        // Direction 2: freed HYBRID per-core L1 buffer partially reused by a sub-device-local L1 allocation.
+        auto per_core_buf = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = 2 * kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = make_per_core(shard_2),
+                .bottom_up = true},
+            mesh_device_.get());
+        const auto per_core_fp = ::tt::tt_metal::detail::make_bound_buffer_footprint(*per_core_buf);
+        ASSERT_EQ(per_core_fp.per_core_ranges.size(), 1u);
+        per_core_buf.reset();
+
+        auto local_partial = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize,
+                .buffer_type = BufferType::L1,
+                .sharding_args = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED),
+                .bottom_up = true,
+                .sub_device_id = SubDeviceId{0}},
+            mesh_device_.get());
+        ASSERT_LT(local_partial->address(), per_core_fp.per_core_ranges.front().address + per_core_fp.size_per_bank);
+        ASSERT_GT(
+            local_partial->address() + local_partial->aligned_size_per_bank(),
+            per_core_fp.per_core_ranges.front().address);
+        EXPECT_THAT(
+            [&] {
+                ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {per_core_fp}, "Command-list");
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+    }
+}
+
+TEST_F(CommandListTest, CheckedReplayHybridPreservesFullLockstepAccessScope) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+
+    const CoreRangeSet core_0(CoreRange({0, 0}, {0, 0}));
+    const CoreRangeSet core_1(CoreRange({1, 0}, {1, 0}));
+    const ShardSpecBuffer shard_0(core_0, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    auto full_lockstep_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard_0, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*full_lockstep_buf);
+    EXPECT_FALSE(footprint.cores.has_value());
+
+    // After freeing the full-lockstep sharded buffer, a smaller per-core allocation on a core outside its shard grid
+    // must still be rejected because full-lockstep buffers may be multicast-accessed on other cores.
+    full_lockstep_buf.reset();
+    const ShardSpecBuffer shard_1(core_1, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto per_core_args = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(per_core_args, true);
+    auto outside_per_core = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        mesh_device_.get());
+    const auto outside_addr = experimental::per_core_allocation::get_per_core_address(
+        *outside_per_core, MeshCoordinate{0, 0}, CoreCoord{1, 0});
+    ASSERT_LT(outside_addr, footprint.address + footprint.size_per_bank);
+    ASSERT_GT(outside_addr + outside_per_core->aligned_size_per_bank(), footprint.address);
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("per-core L1 range")));
+}
+
+TEST_F(CommandListTest, CheckedReplayHybridNonOwningMultiPageViewUsesAggregateDramAlignment) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const auto& alloc_cfg = mesh_device_->allocator_impl()->get_config();
+    if (alloc_cfg.l1_alignment >= alloc_cfg.dram_alignment) {
+        GTEST_SKIP() << "Requires l1_alignment < dram_alignment to distinguish per-page from aggregate alignment";
+    }
+
+    const uint32_t page_size = alloc_cfg.dram_alignment + alloc_cfg.l1_alignment;
+    const uint32_t num_pages = 2;
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer shard(single_core, {num_pages, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {num_pages, 1});
+    auto owned = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = num_pages * page_size},
+        DeviceLocalBufferConfig{
+            .page_size = page_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    auto non_owning_view = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = num_pages * page_size},
+        DeviceLocalBufferConfig{
+            .page_size = page_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get(),
+        owned->address());
+
+    const auto view_fp = ::tt::tt_metal::detail::make_bound_buffer_footprint(*non_owning_view);
+    const DeviceAddr expected_hybrid_reservation = tt::align(num_pages * page_size, alloc_cfg.dram_alignment);
+    ASSERT_LT(expected_hybrid_reservation, num_pages * tt::align(page_size, alloc_cfg.dram_alignment));
+    EXPECT_FALSE(view_fp.buffer_id.has_value());
+    EXPECT_EQ(view_fp.allocated_size_per_bank, expected_hybrid_reservation);
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {view_fp}, "Command-list"));
+}
+
+TEST_F(CommandListTest, CheckedReplayFiltersLockstepL1ByRangeLockstepCoreScope) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+
+    const CoreRangeSet core_0(CoreRange({0, 0}, {0, 0}));
+    const CoreRangeSet core_1(CoreRange({1, 0}, {1, 0}));
+    const ShardSpecBuffer shard_0(core_0, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    auto range_args_0 = BufferShardingArgs(shard_0, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(range_args_0, true);
+    auto range_buf_0 = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = range_args_0},
+        mesh_device_.get());
+    const auto footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*range_buf_0);
+    ASSERT_TRUE(footprint.cores.has_value());
+
+    // Free the range-lockstep buffer on core (0, 0) and allocate a smaller range-lockstep buffer on disjoint core
+    // (1, 0) at an overlapping numerical L1 address: disjoint destinations must not reject replay.
+    range_buf_0.reset();
+    const ShardSpecBuffer shard_1(core_1, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto range_args_1 = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(range_args_1, true);
+    auto range_buf_1 = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = range_args_1},
+        mesh_device_.get());
+    ASSERT_LT(range_buf_1->address(), footprint.address + footprint.size_per_bank);
+    ASSERT_GT(range_buf_1->address() + range_buf_1->aligned_size_per_bank(), footprint.address);
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+}
+
+TEST_F(CommandListTest, CheckedReplayIgnoresNonTensixLogicalCoresForServiceCoreCheck) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+
+    const CoreCoord eth_coord{0, 0};
+    const CoreCoord tensix_coord{1, 0};
+
+    Program program;
+    CreateKernelFromString(
+        program, "void kernel_main() {}", eth_coord, EthernetConfig{.eth_mode = Eth::IDLE, .noc = NOC::NOC_0});
+    CreateKernelFromString(
+        program,
+        "void kernel_main() {}",
+        tensix_coord,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+
+    const auto usage =
+        ::tt::tt_metal::detail::make_recorded_core_usage(MeshCoordinateRange(mesh_device_->shape()), program.impl());
+    EXPECT_EQ(std::find(usage.logical_cores.begin(), usage.logical_cores.end(), eth_coord), usage.logical_cores.end());
+    EXPECT_NE(
+        std::find(usage.logical_cores.begin(), usage.logical_cores.end(), tensix_coord), usage.logical_cores.end());
+
+    // When service-core claiming is supported on this platform, claiming a TENSIX worker core that shares its logical
+    // coordinate with an Ethernet kernel must not fail replay verification.
+    const auto& cluster = mesh_device_->impl().metal_context().get_cluster();
+    if (!cluster.is_ubb_galaxy() && cluster.arch() != tt::ARCH::BLACKHOLE) {
+        return;
+    }
+    auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
+    std::optional<CoreCoord> target_core;
+    for (const CoreCoord& core : svc.get_claimable_cores(device(mesh_device_))) {
+        if (core.x < grid.x && core.y < grid.y) {
+            target_core = core;
+            break;
+        }
+    }
+    if (!target_core.has_value()) {
+        return;
+    }
+
+    Program eth_only_program;
+    CreateKernelFromString(
+        eth_only_program,
+        "void kernel_main() {}",
+        *target_core,
+        EthernetConfig{.eth_mode = Eth::IDLE, .noc = NOC::NOC_0});
+    const auto eth_usage = ::tt::tt_metal::detail::make_recorded_core_usage(
+        MeshCoordinateRange(mesh_device_->shape()), eth_only_program.impl());
+    EXPECT_TRUE(eth_usage.logical_cores.empty());
+
+    svc.claim(device(mesh_device_), {*target_core});
+    auto release_core = ttsl::make_cleanup([&] { svc.release(device(mesh_device_), {*target_core}); });
+    EXPECT_NO_THROW(
+        ::tt::tt_metal::detail::verify_no_service_cores_claimed(*mesh_device_, {eth_usage}, "Command-list replay"));
+}
+
+TEST_F(CommandListTest, CheckedReplayPerCoreFootprintWithEmptyRangesSkipsLockstepCheck) {
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer shard_1(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto live_l1 = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+
+    // A per-core HYBRID L1 footprint whose per_core_ranges is empty (e.g., all entries were remote or outside the
+    // program's device_range) must not fall through to lockstep L1 checks against region.address.
+    ::tt::tt_metal::detail::BoundTensorFootprint per_core_empty{
+        .buffer_type = BufferType::L1,
+        .address = live_l1->address(),
+        .size_per_bank = 2 * kPageSize,
+        .per_core_allocation = true};
+    EXPECT_NO_THROW(
+        ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {per_core_empty}, "Command-list"));
+
+    // Contrast: the same footprint without per_core_allocation is treated as lockstep L1 and rejected.
+    per_core_empty.per_core_allocation = false;
+    EXPECT_THAT(
+        [&] {
+            ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {per_core_empty}, "Command-list");
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+}
+
+TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridOutOfRangePerCoreFootprintDoesNotFallThrough) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const MeshCoordinate dev0{0, 0};
+    const MeshCoordinate dev1{0, 1};
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer shard_2(single_core, {2, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    auto per_core_args = BufferShardingArgs(shard_2, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(per_core_args, true);
+
+    auto single_dev_buf = experimental::per_core_allocation::create_on_single_device(
+        ReplicatedBufferConfig{.size = 2 * kPageSize},
+        DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        mesh_device_.get(),
+        dev1);
+
+    // Scoping the footprint to dev0 leaves per_core_ranges empty while region.address still holds dev1's address.
+    const auto scoped_fp = ::tt::tt_metal::detail::make_bound_buffer_footprint(
+        *single_dev_buf, MeshCoordinateRangeSet(MeshCoordinateRange(dev0)));
+    EXPECT_TRUE(scoped_fp.per_core_allocation);
+    EXPECT_TRUE(scoped_fp.per_core_ranges.empty());
+
+    // Free single_dev_buf and place a smaller lockstep L1 buffer overlapping scoped_fp.address; verification must
+    // cleanly skip the empty per-core footprint instead of falling through to lockstep checks.
+    single_dev_buf.reset();
+    const ShardSpecBuffer shard_1(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto smaller_lockstep = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard_1, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    ASSERT_LT(smaller_lockstep->address(), scoped_fp.address + scoped_fp.size_per_bank);
+    ASSERT_GT(smaller_lockstep->address() + smaller_lockstep->aligned_size_per_bank(), scoped_fp.address);
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {scoped_fp}, "Command-list"));
 }
 
 }  // namespace

@@ -3890,10 +3890,12 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
                 .max_receivers_per_pipe = 1,
             });
     };
-    auto space = make_space(entry_size * ring_depth);
+    std::optional<experimental::PrefetcherPipeSpace> space{make_space(entry_size * ring_depth)};
     auto moved_space = make_space(entry_size * ring_depth);
     auto bigger_space = make_space(2 * entry_size * ring_depth);
-    std::vector<experimental::PrefetcherPipe> pipes = space.create_pipes(mappings);
+    ASSERT_EQ(space->l1_source(), experimental::PrefetcherPipeL1Source::PersistentArena);
+    ASSERT_EQ(moved_space.l1_source(), experimental::PrefetcherPipeL1Source::PersistentArena);
+    std::vector<experimental::PrefetcherPipe> pipes = space->create_pipes(mappings);
     std::vector<experimental::PrefetcherPipe> moved = moved_space.create_pipes(mappings);
     std::vector<experimental::PrefetcherPipe> bigger = bigger_space.create_pipes(mappings);
     ASSERT_NE(moved[0].config_address(), pipes[0].config_address());
@@ -3976,11 +3978,13 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
         std::vector<uint32_t> zeros(2, 0);
         for (size_t i = 0; i < used.size(); ++i) {
             prefetcher_pipe_test::zero_receiver_rings(device, used[i]);
-            prefetcher_pipe_test::zero_receiver_rings(device, unused[i]);
             slow_dispatch::WriteToL1(
                 device, mappings[i].second.ranges().front().start_coord, result_addr, zeros, CoreType::WORKER);
         }
-        EnqueueCommandList(cq, list, /*blocking=*/true);
+        for (const auto& pipe : unused) {
+            prefetcher_pipe_test::zero_receiver_rings(device, pipe);
+        }
+        EnqueueCommandList(cq, list, /*blocking=*/true, /*check_dram_overlap=*/true);
         EXPECT_EQ(
             verify_relay_results(
                 device, receivers, result_addr, 1, m2::DFBAccessPattern::STRIDED, total_entries, total_entries),
@@ -3997,6 +4001,9 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
                 0,
                 1,
                 total_entries - ring_depth));
+        }
+        for (size_t i = 0; i < unused.size(); ++i) {
+            const CoreCoord receiver = mappings[i].second.ranges().front().start_coord;
             const auto old_ring =
                 prefetcher_pipe_test::read_receiver_ring_bytes(device, unused[i], receiver, unused[i].ring_size());
             EXPECT_TRUE(std::ranges::all_of(old_ring, [](uint8_t b) { return b == 0; }));
@@ -4029,6 +4036,20 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
     expect_replay_uses(list, moved, pipes);
     // A list built from the same recording keeps the old pipes.
     expect_replay_uses(unpatched, pipes, moved);
+
+    // Drop recording state so only the unpatched list still names the original pipe identities.
+    builder.clear();
+    workload = distributed::MeshWorkload{};
+    pipes.clear();
+    space.reset();
+
+    EXPECT_NO_THROW(expect_replay_uses(list, moved, pipes));
+    try {
+        EnqueueCommandList(cq, unpatched, /*blocking=*/true, /*check_dram_overlap=*/true);
+        FAIL() << "Checked replay accepted destroyed pipes";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("destroyed or detached"), std::string::npos) << e.what();
+    }
 }
 
 // A sender Program and a receiver Program on one pipe. update_args() must move both or neither when both are in the

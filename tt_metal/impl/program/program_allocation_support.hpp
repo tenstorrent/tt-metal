@@ -45,6 +45,15 @@ struct EphemeralAllocationMetadata {
     // Regions may have overlapping core_ranges
     std::vector<LockstepAllocationRegion> regions;
 
+    struct AllocatedRegion {
+        CoreRange core_range;
+        DeviceAddr begin = 0;
+        DeviceAddr end = 0;
+    };
+    // Exact (core_range, [begin, end)) allocations placed by allocate_dfb / allocate_scratchpad,
+    // without the over-approximation of smudging onto intersecting LockstepAllocationRegions.
+    std::vector<AllocatedRegion> allocated_regions;
+
     // Per-core L1 is laid out as [persistent L1 arena, program-scope resources, ...], growing upward.
     // (See persistent_l1_arena.hpp for more.)
     //

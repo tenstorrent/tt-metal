@@ -17,6 +17,7 @@
 #include "tt-metalium/workload/legacy/kernel_types.hpp"  // KernelHandle
 #include "tt-metalium/workload/program.hpp"              // KernelGroup
 #include "tt-metalium/workload/mesh_workload.hpp"
+#include "tt-metalium/memory/buffer/mesh_buffer.hpp"  // detail::make_bound_buffer_footprint
 #include "hostdev/remote_dfb_constants.h"  // REMOTE_DFB_OFFSET_NONE
 #include "program_device_map.hpp"          // ProgramTransferInfo
 #include "program_allocation_support.hpp"
@@ -28,7 +29,7 @@
 #include "tt-metalium/experimental/sram_arena/sram_arena_properties.hpp"
 #include "tt-metalium/experimental/metal2_host_api/sram_arena_parameter.hpp"
 #include "tt-metalium/workload/specification/tensor_parameter.hpp"
-#include "tt-metalium/experimental/prefetcher_pipe.hpp"  // PrefetcherPipeIdentity
+#include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "tt_metal/impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include <impl/context/context_types.hpp>
 
@@ -219,17 +220,40 @@ public:
     bool contains(IDevice* device);
 };
 
-// The device memory a bound TensorParameter occupies, whether or not an allocation backs it.
+// One (device, core, address) entry of a per-core HYBRID L1 allocation.
+struct PerCoreTensorRange {
+    distributed::MeshCoordinate device_coord;
+    CoreCoord core;
+    DeviceAddr address = 0;
+};
+
+// The device memory a bound TensorParameter or program buffer occupies, whether or not an allocation backs it.
 struct BoundTensorFootprint {
     BufferType buffer_type = BufferType::DRAM;
     DeviceAddr address = 0;
     DeviceAddr size_per_bank = 0;
+    // Allocator-reserved block size per bank (may exceed size_per_bank due to DRAM-alignment padding). When unset,
+    // verification rounds size_per_bank up to the allocator's dram_alignment.
+    std::optional<DeviceAddr> allocated_size_per_bank;
     // MeshBuffer::unique_id() of the tensor's allocation when it was bound. Empty when the tensor does not own its
     // allocation.
     std::optional<size_t> buffer_id;
+    // Sub-device whose local allocator owns this buffer, when allocated on a sub-device local allocator.
+    std::optional<SubDeviceId> sub_device_id;
+    // Narrowed L1/L1_SMALL core scope for per-core or range-lockstep allocations (nullopt for full-lockstep /
+    // interleaved access).
+    std::optional<CoreRangeSet> cores;
+    // Mesh coordinates that access this buffer (nullopt means all local devices in the mesh).
+    std::optional<distributed::MeshCoordinateRangeSet> device_ranges;
+    // True when backed by a per-core HYBRID L1 allocation, even if per_core_ranges is empty after filtering to local
+    // coordinates or program device_ranges.
+    bool per_core_allocation = false;
+    // Per-(device, core) addresses for per-core HYBRID L1 allocations within the local/scoped device_ranges.
+    std::vector<PerCoreTensorRange> per_core_ranges;
 };
 
-BoundTensorFootprint make_bound_tensor_footprint(const MeshTensor& tensor);
+BoundTensorFootprint make_bound_tensor_footprint(
+    const MeshTensor& tensor, const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 
 // The internal implementation of the Program class. Program is a view of this class that's usable by API clients.
 class ProgramImpl : public std::enable_shared_from_this<ProgramImpl> {
@@ -458,6 +482,8 @@ public:
         experimental::PrefetcherPipeIdentity pipe_identity{0};
         // The bound pipe's num_credit_lanes(). On a sender-only slot it can differ from the slot's.
         uint32_t num_credit_lanes = 1;
+        // Non-owning liveness record captured when the pipe binds, used by checked command-list replay.
+        std::optional<experimental::PrefetcherPipeLivenessRecord> liveness_record;
         bool is_bound() const { return pipe_identity != experimental::PrefetcherPipeIdentity{0}; }
     };
 
@@ -485,6 +511,10 @@ public:
     const std::unordered_map<CoreCoord, std::vector<CrossNodeDFBParticipant>>& get_per_core_cross_node_dfbs() const {
         return per_core_cross_node_dfbs_;
     }
+
+    const std::unordered_map<uint8_t, experimental::CrossNodeDFB>& cross_node_dfbs() const { return cross_node_dfbs_; }
+    const EphemeralAllocationMetadata& cb_allocation_metadata() const { return cb_allocation_metadata_; }
+    const EphemeralAllocationMetadata& dfb_allocation_metadata() const { return dfb_allocation_metadata_; }
 
     // Program-wide slot count (dense [0, num) remote_dfb_id space).
     uint8_t num_cross_node_dfb_slots() const { return next_cross_node_dfb_slot_; }

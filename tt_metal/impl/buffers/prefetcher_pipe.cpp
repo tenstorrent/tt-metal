@@ -275,6 +275,20 @@ distributed::MeshCommandQueue& PrefetcherPipeSpaceL1::command_queue() const {
     return device_->mesh_command_queue(cq_id_);
 }
 
+std::optional<size_t> PrefetcherPipeSpaceL1::data_buffer_id() const {
+    return data_buffer_ ? data_buffer_->unique_id() : std::nullopt;
+}
+
+std::optional<size_t> PrefetcherPipeSpaceL1::config_buffer_id() const {
+    return config_buffer_ ? config_buffer_->unique_id() : std::nullopt;
+}
+
+DeviceAddr PrefetcherPipeSpaceL1::data_buffer_address() const { return data_buffer_ ? data_buffer_->address() : 0; }
+
+DeviceAddr PrefetcherPipeSpaceL1::config_buffer_address() const {
+    return config_buffer_ ? config_buffer_->address() : 0;
+}
+
 void PrefetcherPipeSpaceL1::allocate_from_arena(
     const CoreRangeSet& cores, uint32_t ring_size, uint32_t config_page_size) {
     const uint32_t l1_alignment = l1_alignment_for(device_);
@@ -284,10 +298,12 @@ void PrefetcherPipeSpaceL1::allocate_from_arena(
     // the same two addresses, which is the lockstep contract every carved pipe relies on.
     auto data_allocation = arena.allocate(cores, ring_size, l1_alignment);
     data_allocation_id_ = data_allocation.id;
+    data_allocation_size_ = data_allocation.size;
     data_address_ = checked_l1_address(data_allocation.address, "ring");
 
     auto config_allocation = arena.allocate(cores, config_page_size, config_page_alignment_for(device_));
     config_allocation_id_ = config_allocation.id;
+    config_allocation_size_ = config_allocation.size;
     config_address_ = checked_l1_address(config_allocation.address, "config");
 
     const DeviceAddr persistent_begin = std::min(data_allocation.address, config_allocation.address);
@@ -721,6 +737,7 @@ PrefetcherPipeImpl::PrefetcherPipeImpl(
     uint32_t num_credit_lanes) :
     space_(&space),
     identity_(PrefetcherPipeIdentity{next_prefetcher_pipe_identity.fetch_add(1, std::memory_order_relaxed)}),
+    liveness_(std::make_shared<const PrefetcherPipeIdentity>(identity_)),
     sender_core_(sender_core),
     receiver_cores_(receiver_cores),
     claimed_(true),
@@ -749,6 +766,7 @@ PrefetcherPipeImpl::PrefetcherPipeImpl(
     uint32_t tensor_prefetcher_factory_num_pipes) :
     space_(&space),
     identity_(PrefetcherPipeIdentity{next_prefetcher_pipe_identity.fetch_add(1, std::memory_order_relaxed)}),
+    liveness_(std::make_shared<const PrefetcherPipeIdentity>(identity_)),
     sender_core_(dram_sender),
     receiver_cores_(receiver_cores),
     all_cores_(receiver_cores),
@@ -794,6 +812,34 @@ const PrefetcherPipeSpaceImpl& PrefetcherPipeImpl::space() const {
 void PrefetcherPipeImpl::detach_from_space() noexcept {
     space_ = nullptr;
     claimed_ = false;
+    liveness_.reset();
+}
+
+PrefetcherPipeLivenessRecord make_prefetcher_pipe_liveness_record(const PrefetcherPipeImpl& pipe) {
+    const auto& pipe_space = pipe.space();
+    PrefetcherPipeLivenessRecord record;
+    record.identity = pipe.identity();
+    record.pipe_liveness = pipe.liveness_token();
+    record.l1_source = pipe_space.l1_source();
+    if (record.l1_source == PrefetcherPipeL1Source::PersistentArena) {
+        record.data_allocation_id = pipe_space.data_allocation_id();
+        record.data_address = pipe_space.buffer_address();
+        record.data_size = pipe_space.data_allocation_size();
+        record.config_allocation_id = pipe_space.config_allocation_id();
+        record.config_address = pipe_space.config_address();
+        record.config_size = pipe_space.config_allocation_size();
+    } else {
+        record.data_buffer_id = pipe_space.data_buffer_id();
+        record.data_buffer_address = pipe_space.data_buffer_address();
+        record.config_buffer_id = pipe_space.config_buffer_id();
+        record.config_buffer_address = pipe_space.config_buffer_address();
+    }
+    if (const auto& drisc = pipe.sender_state_drisc_l1_allocation(); drisc != nullptr) {
+        record.has_drisc_allocation = true;
+        record.drisc_address = pipe.sender_state_drisc_l1_base();
+        record.drisc_allocation = drisc;
+    }
+    return record;
 }
 
 void PrefetcherPipeImpl::build_config_pages() {
