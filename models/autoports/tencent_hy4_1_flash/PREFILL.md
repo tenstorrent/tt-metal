@@ -125,7 +125,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P0 probe: NoC writes that add into L1 | 0.2 | 0.1 | no adder cores | hung, dropped |
 | P1 experts stage (scheme C) on layer 2, real routes | 3 | 0.6 | 1.43 ms simulated at 2048, 0.86 at 128 | 1.77 ms, 0.96 ms |
 | P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
-| P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | | | |
+| P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
 | P4 SWA attention and its rings | 3 | | | |
 | P5 DSA index, selection, attention, state | 4 | | | |
 | P6 layers chained, chunks, short sizes, entry point for the generator | 3 | | | |
@@ -147,12 +147,22 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same | 2048 | 1878 us, 338 GB/s | DRAM 995 | fe70c606db9 | 4.8e-3 max |
 | + next unit's gate, up during this unit's activation (p_x_c2) | 2048 | 1771 us, 358 GB/s | DRAM 995 | fe70c606db9 | 4.7e-3 max |
 | 2D matmul: router, pre, shared gate and up, HiFi3 | 2048 | 148 us | FPU 79 | 62356b2dc5c | at most 1.9e-3 mean |
+| Shuffle: block output to the owners / normed input to all | 128 | 34-51 / 36-44 us | 7.6 / 5.7 | da327b5915a | byte-exact |
+| same | 512 | 96-107 / 82-89 us | 30 / 23 | da327b5915a | byte-exact |
+| same | 2048 | 333-349 / 266-277 us | 121 / 91 | da327b5915a | byte-exact |
+| Layer boundary, layer 2 after attention | 128 | 35 us (24 cores) | | 350d4c0b20c | next input 1.9e-3 mean, 2.4e-3 max; residual 1.2e-3 max |
+| same | 512 | 50 us (96 cores) | | same | 2.3e-3 max; 1.2e-3 max |
+| same | 2048 | 139 us (96 cores) | | same | 2.6e-3 max; 1.2e-3 max |
 
-Errors are against the same product on the dequantised weights. Against the golden moe_sum the experts give 11 % at 128 tokens and
+Errors are against the same product on the dequantised weights, for the boundary against fp32 on golden inputs. Most of the
+boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
+2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
 
 What the simulation and I got wrong:
+- A `vFloat16b` assigned to `dst_reg` is stored in 16-bit mode and lands on other rows of a 32-bit DST: two of four tiles were wrong.
+  Round with `convert<vFloat16b>`, then store as `vFloat`.
 - Unequal work per reader (75-131 slices) looked like the reason for 1115 instead of 864 us at 128 tokens. With equal work
   (104-105) it became 1232 us, so it was not. Six weight slots per worker instead of three changed nothing either (1280 against
   1275 us). The cause was four readers in one grid column forwarding on NoC 1: they sent at half the rate of the others, and as
