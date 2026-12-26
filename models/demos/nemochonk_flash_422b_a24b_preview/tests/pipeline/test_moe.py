@@ -16,7 +16,7 @@ import ttnn
 from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config, moe_layers
+from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs, serving_moe_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_worker_l1
@@ -175,13 +175,13 @@ def test_serving_moe(monkeypatch):
     assert os.getenv("MOE_PERF_BARRIER", "1") == "1"
     root = Path(os.environ["M5_CHECKPOINT"])
     cfg = load_config(root)
-    groups = serving_moe_inputs(cfg, root, os.environ)
+    stages, groups = serving_moe_inputs(cfg, root, os.environ)
     if not ttnn.distributed_context_is_initialized():
         ttnn.init_distributed_context()
     assert int(ttnn.distributed_context_get_size()) == 2
     rank = int(ttnn.distributed_context_get_rank())
-    layers = moe_layers(cfg, rank)
-    assert len(layers) == len(moe_layers(cfg, 1 - rank)) == 18
+    layers = stages[rank]
+    print(f"Flash MoE rank={rank} testing {len(layers)}/18 layers {layers}", flush=True)
     stage = FlashStage.build(cfg, rank, forward_chunks=runner.FORWARD_CHUNKS, users=16)
     monkeypatch.setattr(runner, "_TRACE_REGION_SIZE", 256 << 20)
     results, failures = [], []

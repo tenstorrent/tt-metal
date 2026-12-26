@@ -5,6 +5,7 @@
 
 import argparse
 import json
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -41,7 +42,23 @@ def load_inputs(path, checkpoint, i, start=0):
         return {k: file.get_tensor(k) for k in file.keys()}, source
 
 
-def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts):
+def serving_moe_layers(cfg, pair=None):
+    """Keep both ranks in lockstep for the complete sweep or a single selected pair."""
+    top, bottom = (moe_layers(cfg, rank) for rank in (0, 1))
+    if len(top) != 18 or len(bottom) != 18:
+        raise ValueError("Expected 18 MoE layers on each stage")
+    if pair is None:
+        return top, bottom
+    parts = pair.split(",")
+    if len(parts) != 2 or not all(i.isdecimal() for i in parts):
+        raise ValueError("M5_MOE_PAIR requires two layer numbers, e.g. 5,41")
+    first, second = map(int, parts)
+    if first not in top or second not in bottom:
+        raise ValueError("M5_MOE_PAIR requires one top and one bottom MoE layer in that order")
+    return [first], [second]
+
+
+def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts, layers):
     """Check small headers against the CPU replay before occupying either tray half."""
     if (
         manifest["profile"] != "torch-fp32-bf16-weights-no-fp8"
@@ -50,18 +67,14 @@ def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts):
     ):
         raise ValueError("Expected complete FP32 reference chunks at the requested offsets")
     check_checkpoint(checkpoint, manifest["inputs"])
-    required = {}
-    for rank in range(2):
-        for layer in moe_layers(cfg, rank):
-            for start in starts:
-                required[layer, start] = {"shortcut", "ffn_norm", "router", "shared_out", "routed_out"}
-    for (layer, start), keys in required.items():
+    for layer, start in product(layers, starts):
+        keys = {"shortcut", "ffn_norm", "router", "shared_out", "routed_out"}
         key = f"{start}-L{layer}"
         with safe_open(inputs / f"{key}.safetensors", framework="numpy") as f:
             source, checkpoint_inputs = input_metadata(f, layer, start)
             if source != manifest["records"][key] or checkpoint_inputs != manifest["inputs"]:
                 raise ValueError(f"Activation source mismatch for {key}")
-            if "router" in keys and "routed_projected_v1" in f.keys():
+            if "routed_projected_v1" in f.keys():
                 keys.add("routed_projected_v1")
             for tensor in keys:
                 width = FlashConfig.NUM_ROUTED_EXPERTS if tensor == "router" else cfg["hidden_size"]
@@ -71,7 +84,6 @@ def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts):
                     or f.get_slice(tensor).get_dtype() != "F32"
                 ):
                     raise ValueError(f"Missing or invalid {tensor} in {key}")
-    return len(required)
 
 
 def serving_moe_inputs(cfg, checkpoint, env):
@@ -91,9 +103,10 @@ def serving_moe_inputs(cfg, checkpoint, env):
         raise ValueError("The two MoE prompts must be distinct")
     if not primary["inputs"] or primary["inputs"] != other["inputs"]:
         raise ValueError("MoE prompts must use the same checkpoint")
+    top, bottom = serving_moe_layers(cfg, env.get("M5_MOE_PAIR"))
     for folder, starts, manifest in groups:
-        _check_moe_inputs(cfg, checkpoint, folder, manifest, starts)
-    return groups
+        _check_moe_inputs(cfg, checkpoint, folder, manifest, starts, top + bottom)
+    return (top, bottom), groups
 
 
 def conversion_errors(ref, layer, record, values):

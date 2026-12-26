@@ -230,11 +230,16 @@ def test_all_block_sweep(cfg, rank):
             assert cfg["ffn_layer_types"][i] == "moe"
 
 
-def test_moe_layer_sweep(cfg):
+def test_moe_layer_sweep(cfg, expect_error):
     from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import moe_layers
+    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import serving_moe_layers
 
-    top, bottom = (moe_layers(cfg, rank) for rank in (0, 1))
+    top, bottom = serving_moe_layers(cfg)
     assert len(top) == len(bottom) == 18
     assert top + bottom == moe_layers(cfg)
     assert top[0] == 3 and top[-1] == 25 and bottom[0] == 27 and bottom[-1] == 49
     assert set(top).isdisjoint(bottom)
+    assert serving_moe_layers(cfg, "5,41") == ([5], [41])
+    for pair in ("41,5", "0,41", "5,50", "3,5", "27,49", "5", "5,41,42", ""):
+        with expect_error(ValueError, "M5_MOE_PAIR"):
+            serving_moe_layers(cfg, pair)

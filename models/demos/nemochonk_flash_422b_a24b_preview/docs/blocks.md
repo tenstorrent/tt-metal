@@ -48,6 +48,21 @@ checkpoint weights and the standard transposed BFP4_B packing groups of 16 outpu
 The stored-weight result isolates kernel error. Only the checkpoint result qualifies
 model accuracy. The long-context cases in `test_blocks.py` use synthetic prefixes.
 
+### MoE on both stages
+
+Use the same `PREFILL_TTNN_CACHE` for F1 and F4. Set `M5_BLOCK_INPUTS` and
+`M5_GOLDEN` for the first three chunks. Set `M5_MOE_EXTRA_REPLAYS` to a JSON array
+with one object containing `inputs`, `golden` and `start` (53760) for a second prompt.
+Select one routed layer per half to check only those two layers and their eight
+recorded inputs. Omit `M5_MOE_PAIR` for all 18 layers on each half.
+
+```bash
+M5_MOE_PAIR=5,41 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/galaxy.sh" \
+    python -m pytest "$pkg/tests/pipeline/test_moe.py" -s
+```
+
+Use a budget of 10240 to pack the four inputs into one F4 call per layer.
+
 ## Sparse MLA on InfiniteBench code_debug
 
 Use the original GLM 5.3 prompt text and the Flash tokenizer. A prepared capture has

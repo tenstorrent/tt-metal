@@ -48,6 +48,8 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
         "PREFILL_MIGRATION_TABLE_PATH": "/shared/kv.pb",
         "TT_D_GEN_HOME": "/opt/dgen",
         "TT_METAL_FABRIC_DISABLE_INTERMESH_VC": "1" if tokens == "2560" else "0",
+        "M5_MOE_PAIR": "12,33",
+        "PREFILL_TTNN_CACHE": "/shared/flash weights",
         "M5_REPLAY_TAIL_CHUNKS": "1",
         "M5_REPLAY_ALL_POSITIONS": "1",
         "M5_REFERENCE_TOP1": "/shared/reference-top1",
