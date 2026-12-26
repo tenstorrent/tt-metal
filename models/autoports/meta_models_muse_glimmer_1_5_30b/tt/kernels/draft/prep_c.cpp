@@ -35,7 +35,7 @@ void kernel_main() {
             if (k) {
                 if constexpr (ROWS == 16) {  // the upper halves of 32-row tiles; prep_n.cpp has zeroed the lower ones
                     c::put(d::A16, d::P_K32, 4, 0, 2);
-                } else {  // whole 32-row tiles, rows ROWS .. of DEST cleared; the packer's loop needs an init, a format change keeps it
+                } else {  // whole 32-row tiles, all but rows 0-7 cleared (clear_rows.hpp); the packer's loop needs an init, a format change keeps it
                     pack_init(d::T16);
                     c::put(d::T16, k32, 4);
                     pack_init(d::A16);
