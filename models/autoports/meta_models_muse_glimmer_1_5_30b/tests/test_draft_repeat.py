@@ -1,11 +1,12 @@
-"""One request alone in the 16-row lane, the same 40 cycles again and again: drafts, anchors and positions must be the same every time, and the
-committed tokens the plain text (one row, one token per step, KV of its own). A drafter that races shows in about one launch of a thousand,
-and only here: a text stays right with any drafts. args: [runs=250]"""
-import json, os, sys
+"""One request alone in the 16-row lane, the same 40 cycles again and again: drafts, anchors and positions must be the same every time, so must the
+drafter's stored K, V after the run, and the committed tokens the plain text (one row, one token per step, KV of its own). A drafter that races
+shows in about one launch of a thousand, and only here: a text stays right with any drafts. args: [runs=250]"""
+import hashlib, json, os, sys
+import torch
 from collections import Counter
 from types import SimpleNamespace as NS
 RUNS = int((sys.argv[1:] + ["250"])[0]); sys.argv[1:] = []; os.environ["MUSE_SPEC_LANES"] = "16"
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft_lane import W, G, close_mesh, fill, np, open_mesh, record
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft_lane import W, G, close_mesh, fill, np, open_mesh, record, ttnn
 C, P, R = 40, 2100, 16
 
 
@@ -23,6 +24,13 @@ def run(g, first, table):
     return cycles, text
 
 
+def stored(g):
+    h = hashlib.sha256()
+    for t in (s for pair in g.spec.drafter.full.kv for t in pair for s in ttnn.get_device_tensors(t)):
+        h.update(ttnn.to_torch(t, dtype=torch.float32).contiguous().numpy().tobytes())
+    return h.hexdigest()[:12]
+
+
 if __name__ == "__main__":
     ids = [i for t in json.load(open(W + "ref/draft/texts_gpqa.json")) for i in t["ids"]]; mesh = open_mesh(); ok = False
     try:
@@ -33,16 +41,16 @@ if __name__ == "__main__":
         while len(plain) < R * C + 2:
             s = NS(batch=1, inputs=([plain[-1]], [P + len(plain) - 1]), table=table[1:], dirty=True, sampling=NS(temperature=[0.0], top_k=[1], top_p=[1.0], seed=[0]), device_sampling=True)
             plain.append(int(g.read_finish(g.decode(s))[0]))
-        seen, wrong = [], 0
+        seen, wrong, kv = [], 0, []
         for i in range(RUNS):
-            cycles, text = run(g, first, np.repeat(table[:1], R, 0)); seen.append(cycles); wrong += text != plain[: len(text)]
+            cycles, text = run(g, first, np.repeat(table[:1], R, 0)); seen.append(cycles); kv.append(stored(g)); wrong += text != plain[: len(text)]
             if i % 50 == 49:
-                print(f"OUT {i + 1} runs: {len({json.dumps(c) for c in seen})} kinds, {wrong} texts unlike the plain one", flush=True)
-        usual = json.loads(Counter(json.dumps(c) for c in seen).most_common(1)[0][0]); odd = 0
+                print(f"OUT {i + 1} runs: {len({json.dumps(c) for c in seen})} kinds, {len(set(kv))} of K, V, {wrong} texts unlike the plain one", flush=True)
+        keys = Counter(kv).most_common(1)[0][0]; usual = json.loads(Counter(json.dumps(c) for c in seen).most_common(1)[0][0]); odd = 0
         for i, c in enumerate(seen):
             at = next((k for k in range(C + 1) if list(c[k]) != usual[k]), None)
-            if at is not None:
-                odd += 1; print(f"OUT run {i}: unlike the usual one from cycle {at} on: {c[at]}, usual {usual[at]}", flush=True)
+            if at is not None or kv[i] != keys:
+                odd += 1; print(f"OUT run {i}: K, V {'as usual' if kv[i] == keys else 'unlike'}" + (f"; drafts unlike from cycle {at} on: {c[at]}, usual {usual[at]}" if at is not None else ""), flush=True)
         ok = not odd and not wrong; print(f"OUT {odd} of {RUNS} runs ({RUNS * (C + 1)} launches) unlike the usual one, {wrong} texts unlike the plain one", flush=True)
         g.close()
     finally:

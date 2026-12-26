@@ -30,6 +30,9 @@ head h (4 tiles, 16 rows) go to the prep core of head h.
 **Stage A.** Tiles 2 c, 2 c + 1 of each tap and stream (chip c) -> collector -> strips (260 tiles) -> fc -> all-reduce -> c -> strips ->
 k, v of layer s / 4, kind s % 4 (K of head 2c, of 2c + 1, V, V) on streams 0-19. K: RMS norm, gain, RoPE at the verified positions on the
 stream core itself; 1 / rms(c) enters after the matmul. bfp8 rows go to the SDPA cores that hold their blocks (22 KB for the 5 layers).
+Slices land on the collector where the slices before them lay, so the last group's counter goes to the strips only when both have been sent all data:
+stream 24 has nothing to do in stage A but to wait, and until 2026-12-26 its embedding slice could replace its slice of c before strip 1 had been
+sent that one. Then K, V of layers 1 and 3 (the streams of strip 1) were a little wrong for one cycle's rows, about once in 1000 launches; the texts were right.
 **Context K, V.** Block j of group g (KV head x of the chip) is on SDPA core x * 24 + (j + 6 g) % 24. All its blocks of the 5 layers are read
 into L1 at the start of the launch (at most 4 per layer, 680 KB; 5 to 8 groups: see below), the core that holds the rows' block puts the new rows in, writes the
 touched tiles back and then serves the 5 layers from L1. Only rows below the group's next anchor are written: rejected rows are never

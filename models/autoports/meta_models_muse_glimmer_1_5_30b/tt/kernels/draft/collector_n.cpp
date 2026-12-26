@@ -22,12 +22,21 @@ void gather(uint32_t to, uint32_t tiles, bool together) {
         noc_async_writes_flushed();  // the counter's previous value has left
         n_out += GRP;
         *d::word(d::F_COL) = n_out;
+        const bool last = s + GRP == d::STREAMS;
         for (uint32_t r = 0; r < 2; ++r) {
             for (uint32_t o = 0; o < GRP * len; o += 16384) {
                 const uint32_t n = GRP * len - o < 16384 ? GRP * len - o : 16384;
                 noc_async_write_multicast(buf + s * len + o, rect[r] | (buf + s * len + o), n, 30);
             }
-            noc_semaphore_set_multicast(f, rect[r] | f, 30);
+            if (!last) {
+                noc_semaphore_set_multicast(f, rect[r] | f, 30);
+            }
+        }
+        if (last) {  // a stream that has every slice may send its next one, to the same place here: not before both strips' data has left
+            noc_async_writes_flushed();
+            for (uint32_t r = 0; r < 2; ++r) {
+                noc_semaphore_set_multicast(f, rect[r] | f, 30);
+            }
         }
     }
     d::mark(marks++);
