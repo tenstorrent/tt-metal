@@ -18,8 +18,8 @@ from .model import host_tensor, load_layer
 
 def profile(mesh, weights, source, idx, batch, reps, union, context=0):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
-    if context and (kind != "*" or not 0 < context < 1048576):
-        raise ValueError("Only synthetic GQA histories of 1..1048575 preceding tokens are supported")
+    if context and (kind != "*" or not 0 < context <= 1048576):
+        raise ValueError("Only synthetic GQA histories of 1..1048576 preceding tokens are supported")
     print("profile", idx, kind, "B", batch, "context", context, flush=True)
     timing = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
     data = source["hidden"][idx, :batch]
@@ -41,7 +41,12 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0):
             table = torch.zeros((16, 8192), dtype=torch.int32)
             pages = context // 128 + 1
             count = batch * pages
-            if count <= 8192:
+            if context == 1048576:
+                table[:batch] = torch.arange(8192)
+                count = 8192 + 16
+                args.update(full_cache=True)
+                print("shared prefix pages", 8192)
+            elif count <= 8192:
                 table[:batch, :pages] = torch.arange(count).view(batch, pages)
             else:
                 # Exercise full-length reads at large synthetic batches. Each
