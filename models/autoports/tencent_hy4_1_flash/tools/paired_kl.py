@@ -6,7 +6,7 @@ import sys
 import numpy as np
 
 A, B = (np.load(v) for v in sys.argv[1:3])
-names = [k[:-3] for k in A.files if k.endswith("_kl")]
+names = [k[:-4] for k in A.files if k.endswith("_pos")]
 
 
 def line(name, texts, keep=lambda p: np.ones(len(p), bool)):
