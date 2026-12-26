@@ -26,10 +26,10 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
     auto tab = [&](uint32_t i) { return w(B + sv::TABLE + i * 32); };
     const uint32_t item0 = state[7];
     uint32_t seq = state[0], jobs = state[1], rows = state[2], i = item0 % ntab, swa = 0, dsa = 0;
-    for (uint32_t j = 0; j < i; ++j) swa += tab(j)[sv::T_KIND] == sv::SWA, dsa += tab(j)[sv::T_KIND] == sv::DSA;
+    for (uint32_t j = 0; j < i; ++j) swa += tab(j)[sv::T_KIND] == sv::SWA, dsa += sv::is_sparse(tab(j)[sv::T_KIND]);
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = tab(i)[sv::T_KIND];
-        if (kind == sv::START) {  // a new header
+        if (kind == sv::START || kind == sv::FSTART) {  // a new header
             wait(B + sv::S_H, 2 * it + 1);
             invalidate();
         }
@@ -38,7 +38,7 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
             const uint32_t row = two ? user & 3 : user;
             f(KLayer{++seq, it, (swa++ * rings + h[sv::H_SLOT + row]) * 32, tab(i)[sv::T_SUB], (int32_t)h[sv::H_POS + row], jobs, row, two ? user >> 2 & 1 : 0, !two});
         }
-        if (kind == sv::DSA) {
+        if (sv::is_sparse(kind)) {
             uint32_t n = 0;
             while (n < sv::U && (int32_t)h[sv::H_POS + n] >= 0) ++n;
             for (uint32_t u = 0; u < n; u += 4) {

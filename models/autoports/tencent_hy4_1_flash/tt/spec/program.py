@@ -12,6 +12,8 @@ import ttnn
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import APRON, BURST, DENSE, DSA, ENG, GRID, HEAD, KD, MOE, START, SWA, Hc, S, crs, rope_table
+from models.autoports.tencent_hy4_1_flash.tt.spec import dfly_weights as DW
+from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
 
 U = 8
@@ -31,6 +33,8 @@ def _offsets():
 
 
 M = _offsets()
+FSTART, FUSE, FATT, FMLP, FHEAD, FNORM, FCHAIN = range(7, 14)  # s.hpp
+DRAFTER = [(FSTART, 0), (FUSE, 0)] + [(k, j) for j in range(DW.LAYERS) for k in (FATT, FMLP)] + [(FHEAD, 0), (FNORM, 0), (FCHAIN, 0)]
 
 
 def _batch_offsets():
@@ -73,11 +77,33 @@ class Roles:
         self.own = free[:32]
 
 
-class Program:
-    """items: [(kind, layer)], the table of half-layers this program runs through"""
+class Hd:
+    """what the drafter's boundaries need: norm of the output, next norm [4 rows, 3072] each, whether the output is divided by its rms"""
 
-    def __init__(self, share, items, slots=(38, 16), fly=3, bail=0, big=None):
+    def __init__(self, w):
+        self.w = lambda n: w(DW.P + n).reshape(-1)
+
+    def after(self, kind, j):
+        z, w = np.zeros((4, 3072), np.float32), self.w
+        if kind == FSTART:  # row 0 the anchor's embedding, row 1 also M.FHID = 5, the target's last hidden state
+            return z, np.stack([w("mtp_fusion.enorm.weight"), w("mtp_fusion.hnorm.weight"), z[0], z[0]]), False
+        if kind == FUSE:
+            return np.stack([w("mtp_fusion.gate"), w("mtp_fusion.gate1"), w("mtp_fusion.gate2"), z[0]]), z + w("0.input_layernorm.weight"), False
+        if kind == FATT:
+            return z + w(f"{j}.self_attn.post_proj_norm.weight"), z + w(f"{j}.post_attention_layernorm.weight"), True
+        if kind == FMLP:
+            return z + 1, z + w(f"{j + 1}.input_layernorm.weight" if j + 1 < DW.LAYERS else "final_norm.weight"), False
+        return z, z + w("logit_correction.hidden_norm.weight"), False
+
+
+class Program:
+    """items: [(kind, layer)], the table of half-layers this program runs through. drafter: behind them DFly2.1's items, which a second program works on
+    (draft()), made from the same sources, over the same L1 image"""
+
+    def __init__(self, share, items, slots=(38, 16), fly=3, bail=0, big=None, drafter=False):
         """share: the one-user program (Decode), whose weights, arena, rings, pool and page tables are used"""
+        self.nv = len(items)
+        items = list(items) + (DRAFTER if drafter else [])
         m, ck, weights, self.arena = share.m, share.w.ck, share.w, share.arena
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
@@ -90,7 +116,7 @@ class Program:
         self.size = M.END
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
-        self.w = weights.layers(sorted({l for k, l in items if k != START}))
+        self.w = weights.layers(sorted({l for k, l in items[: self.nv] if k != START}))
         self.weights, self.off = self.w.buf, self.w.off
         self.hc = Hc(ck)
         self.emb = self.w.embedding() if any(k == START for k, _ in items) else None
@@ -103,6 +129,15 @@ class Program:
         self.reloads = 0
         self.logits = ttnn.from_torch(z(1, 1, 32, 30 * M.H32 // 4), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
+        # the pass leaves every row's groups of the layers that the drafter reads, a page of 2112 B per layer (bank) and row
+        self.lists = ttnn.from_torch(z(1, 1, 8 * U, S.TS // 4), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
+        self.drafts = drafter
+        if drafter:
+            img, self.doff = DW.load()
+            self.dw = weights._up(np.fromfile(img.filename, np.int32).reshape(4, 1, -1, I.PAGE // 4), True)
+            e = ck.raw("model.embed_tokens.weight").float()
+            e = (1 / (e.pow(2).mean(1) + 1e-5).sqrt()).numpy()  # RMS_EPS
+            self.rms = ttnn.from_torch(torch.from_numpy(np.pad(e, (0, -len(e) % 1024)).reshape(1, 1, -1, 1024).view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.swa, self.dsa = ([l for k, l in items if k == kind] for kind in (SWA, DSA))
         assert share.swa == self.swa and share.dsa == self.dsa
         self.ring, self.rings, self.pool, self.pool_stride = share.ring, share.rings, share.pool, share.pool_stride
@@ -114,14 +149,16 @@ class Program:
 
     _sparse_constants = one.Decode._sparse_constants
 
-    def reload(self, tokens, pos, feed, slots=None, temperature=None, seeds=None):
-        """the next step consumes tokens[u] at pos[u] (-1: row not in use) with the engram rows of `feed`; later steps go on by themselves"""
+    def reload(self, tokens, pos, feed, slots=None, temperature=None, seeds=None, drafts=4, limit=0):
+        """the next step consumes tokens[u] at pos[u] (-1: row not in use) with the engram rows of `feed`; later steps go on by themselves. drafts: how many
+        the drafter makes (1-4); limit: rows at or beyond this position are dropped (0: none)"""
+        assert 1 <= drafts <= 4
         self.reloads += 1
         a = np.zeros(M.MB_WORDS, np.uint32)
         pos = np.asarray(pos, np.int64)
         T = np.zeros(U) if temperature is None else np.asarray(temperature, np.float64)
         sd = np.zeros(U, np.uint64) if seeds is None else np.asarray(seeds, np.uint64)
-        a[M.MB_RELOAD], a[M.MB_FEED] = self.reloads, feed
+        a[M.MB_RELOAD], a[M.MB_FEED], a[M.MB_DRAFTS], a[M.MB_LIMIT] = self.reloads, feed, drafts, limit
         put = lambda at, v: a.__setitem__(slice(at, at + U), v)
         put(M.MB_TOKEN, np.where(pos >= 0, np.asarray(tokens), 0).astype(np.uint32))
         put(M.MB_POS, (pos & 0xFFFFFFFF).astype(np.uint32))
@@ -149,12 +186,17 @@ class Program:
         count, self.rows = {}, []
         for i, (kind, l) in enumerate(self.items):
             sub = count[kind] = count.get(kind, -1) + 1
-            if kind in (SWA, DSA):  # one list for both: the q norms
-                sub = sum(k in (SWA, DSA) for k, _ in self.items[:i])
+            if kind in (SWA, DSA, FATT):  # one list for all: the q norms
+                sub = sum(k in (SWA, DSA, FATT) for k, _ in self.items[:i])
             self.rows.append([kind, i, sub])
-            if kind == HEAD:
+            if kind in (HEAD, FHEAD, FCHAIN):
                 continue
-            out_norm, fn, base, scale, n2 = hc.boundary(kind, l)
+            if i >= self.nv:
+                out_norm, n2, norm = Hd(w).after(kind, l)
+                fn, base, scale = np.zeros((32, 3072), np.float32), np.zeros(8, np.float32), np.zeros(2, np.float32)
+                base[0 if norm else 1] = 1  # s_math.hpp f_root
+            else:
+                out_norm, fn, base, scale, n2 = hc.boundary(kind, l)
             fn = (np.ascontiguousarray(fn, np.float32).view(np.uint32) + np.uint32(0x1000)).view(np.float32)  # the matmul unpackers truncate: makes them round
             n = np.zeros((4, 16, 3072), np.float32)
             n[:, 0:4], n[:, 4:8] = out_norm, n2
@@ -170,8 +212,8 @@ class Program:
                 for c in range(4):
                     co[c, i * 32 + o] = np.concatenate([f, faces(n[c][:, h])])
             self.put(r.user, M.HCB + i * 64, np.concatenate([base, scale]).astype(np.float32))
-            if kind in (SWA, DSA):
-                q = w(f"model.layers.{l}.self_attn.q_a_layernorm.weight")
+            if kind in (SWA, DSA, FATT):
+                q = w((f"{DW.P}{l}" if kind == FATT else f"model.layers.{l}") + ".self_attn.q_a_layernorm.weight")
                 for j, core in enumerate(r.W):
                     self.put([core], M.WQN + sub * 128, q[32 * j : 32 * j + 32])
             if kind == SWA:
@@ -180,6 +222,9 @@ class Program:
                 sink = np.exp(w(a + "learnable_sink_param")).reshape(4, 16)
                 for c in range(4):
                     self.put(r.k, M.KSINK + sub * 64, sink[c], c)
+            elif kind == FATT:  # behind the target's 12 (s_d_dm.h LSUB)
+                assert len(self.dsa) == 12
+                self.put([r.d[S.HOME]], S.DBLK + S.LATW + (12 + l) * 2048, w(f"{DW.P}{l}.self_attn.kv_a_layernorm.weight"))
             elif kind == DSA:
                 self._sparse_constants(w, f"model.layers.{l}.self_attn.", count[kind])
             elif kind == ENG:
@@ -193,12 +238,15 @@ class Program:
                 for o, core in enumerate(r.own):
                     h = slice(96 * o, 96 * o + 96)
                     self.put([core], M.ECO + sub * M.ECO_BYTES, np.concatenate([faces(e[:, h]), faces(k[:, h])]))
+        if self.drafts:
+            x = w(DW.P + "logit_correction.slot_scale").reshape(-1)
+            self.put([r.hub], M.FSC, np.repeat(x, 64).astype(np.float32))
         return co.view(np.uint32)
 
     def _table(self):
         """extents: consecutive items of a layer are read as one (as in tt/decode/program.py)"""
         runs = []
-        for i, (kind, l) in enumerate(self.items):
+        for i, (kind, l) in enumerate(self.items[: self.nv]):
             segs = [] if kind == START else L.head(0, 0, 0) if kind == HEAD else [L.engram, L.attention, L.mlp][{ENG: 0, SWA: 1, DSA: 1}.get(kind, 2)](l, 0, 0, 0)
             n, skip = sum(s.bytes for s in segs), 0
             if l in L.ENGRAM and kind != ENG:
@@ -211,16 +259,30 @@ class Program:
             elif n:
                 runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n))
         by, lasts = {x["first"]: x for x in runs}, {x["last"] for x in runs}
+        # the drafter: one extent from the fusion to the last MLP, the target's LM head, the chain
+        at = {self.nv + DRAFTER.index(k): k for k in ((FUSE, 0), (FHEAD, 0), (FCHAIN, 0))}
+        lasts |= {self.nv + DRAFTER.index(k) for k in ((FMLP, DW.LAYERS - 1), (FHEAD, 0), (FCHAIN, 0))} if self.drafts else set()
         for i, (kind, l) in enumerate(self.items):
             x = by.get(i)
             for rd in range(4):
-                static = self.weights[l].buffer_address() + self.off[l]["streams"][rd][0] + x["skip"] if x else 0
-                experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l].get("expert_base", 0)
-                row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), int(np.float32(self.big(l) if kind == MOE else 0).view(np.uint32))], np.uint32)
+                static, n, big = 0, x["n"] if x else 0, int(np.float32(self.big(l) if kind == MOE else 0).view(np.uint32))
+                if i >= self.nv:
+                    experts = self.emb.buffer_address()
+                    if i in at and kind == FHEAD:
+                        static, n = self.weights[L.HEAD].buffer_address() + self.off[L.HEAD]["streams"][rd][0], by[self.nv - 1]["n"]
+                    elif i in at:
+                        p = self.doff["parts"]
+                        a, n = (0, p["chain"][0]) if kind == FUSE else p["chain"]
+                        static = self.dw.buffer_address() + self.doff["streams"][rd] + a
+                    big = self.rms.buffer_address() if kind == FCHAIN else 0
+                else:
+                    static = self.weights[l].buffer_address() + self.off[l]["streams"][rd][0] + x["skip"] if x else 0
+                    experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l].get("expert_base", 0)
+                row = np.array(self.rows[i] + [static, -(-n // BURST), experts, int(i in lasts), big], np.uint32)
                 self.put([c for c in GRID if (self.r.W.index(c) % 4 if c in self.r.noc else 0) == rd], M.TABLE + i * 32, row)
 
-            if kind == DSA:  # exp(sink) of the head of each W core
-                sink = np.exp(self.hc.w(f"model.layers.{l}.self_attn.learnable_sink_param")).reshape(4, 8).astype(np.float32)
+            if kind in (DSA, FATT):  # exp(sink) of the head of each W core
+                sink = np.exp(self.hc.w((f"{DW.P}{l}" if kind == FATT else f"model.layers.{l}") + ".self_attn.learnable_sink_param")).reshape(4, 8).astype(np.float32)
                 for c in range(4):
                     for j, core in enumerate(self.r.W):
                         self.put([core], M.TABLE + i * 32 + 28, sink[c, j // 4 : j // 4 + 1], c)
@@ -232,7 +294,7 @@ class Program:
         After a switch of programs the next step must be a reload()."""
         assert self.arena.size >= self.size
         self.l1 = self.arena.l1
-        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + SB.NB * S.L_SIZE, M.KL, M.TWH + 16384)
+        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + SB.NB * S.L_SIZE, M.KL, M.TWH + 16384, M.FEND)
         if self.mem.shape[2] < self.arena.size // 4:  # its last page is a whole one
             self.mem = np.concatenate([self.mem, np.zeros((4, 110, self.arena.size // 4 - self.mem.shape[2]), np.uint32)], 2)
         self.arena.put("verify", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])
@@ -294,7 +356,7 @@ class Program:
         c += [cb(crs(self.r.user), 6, b16, (32, 32))]
         return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
 
-    def program(self, chip, items):
+    def program(self, chip, items, draft=False):
         r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
         page = self.host_page if chip == 0 else 0
         common = [self.l1.buffer_address(), self.mbox.buffer_address(), items, len(self.items), chip, self.xy(r.hub), self.logits.buffer_address(), self.ropet.buffer_address(), page & 0xFFFFFFFF, page >> 32,
@@ -302,7 +364,7 @@ class Program:
         # the sparse layers' arguments (d_map.h) follow those of the kernels that take part in them
         box = lambda p, q: self.xy(p) | self.xy(q) << 16
         B = self.l1.buffer_address()
-        sparse = [B + M.DBLK, B + M.LDSA, B + M.OSUM, B + M.S_DO, 0, chip, *[t.buffer_address() for t in self.pool], *self.pool_stride, box(r.d[0], r.d[15]), box(r.d[16], r.d[23])] + [self.xy(c) for c in r.d + r.lanes + r.W] if self.dsa else []
+        sparse = [B + M.DBLK, B + M.LDSA, B + M.OSUM, B + M.S_DO, 0, chip, *[t.buffer_address() for t in self.pool], *self.pool_stride, box(r.d[0], r.d[15]), box(r.d[16], r.d[23])] + [self.xy(c) for c in r.d + r.lanes + r.W] + [self.lists.buffer_address()] if self.dsa else []
         at = [("DSA_ARG0", str(len(common)))]
         ks, K = [], ttnn.KernelDescriptor
 
@@ -349,7 +411,12 @@ class Program:
         level = ttnn._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel
         alt = os.environ.get("HY41_SPEC_OPT") == "O2"
         opt = {"s_k_c.cpp": level.O2 if alt else level.Os} | ({"s_k_a.cpp": level.Os, "s_k_b.cpp": level.Os} if alt else {})
+        if draft:  # no window layers
+            opt = {}
         for src, cfg in (("s_k_a.cpp", dm(0, 1)), ("s_k_b.cpp", dm(1, 0)), ("s_k_c.cpp", cc([5] + ([S.C_F32, S.C_INT] if self.dsa else []), False, ttnn.MathFidelity.HiFi3))):
+            if draft:
+                add(src, r.d, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at + [("K_SPARSE_ONLY", "1")])
+                continue
             if self.swa or self.dsa:
                 add(src, r.k, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at, opt=opt.get(src))
             if self.dsa:
@@ -362,28 +429,35 @@ class Program:
         return p
 
     def run(self, n=None, defs=()):
-        """n: only the first items. defs: other kernels from the same sources, over the same L1 image"""
+        """the pass. n: only the first items. defs: other kernels from the same sources, over the same L1 image"""
+        self._go(self.nv if n is None else n, defs, False)
+
+    def draft(self):
+        """after a pass: accepts its rows, drafts, lays out the rows of the next pass"""
+        self._go(len(self.items) - self.nv, [("DFLY", "1")], True)
+
+    def _go(self, n, defs, draft):
         d, own = ttnn.MeshProgramDescriptor(), self.defs
         self.defs = own + list(defs)
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
-            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, len(self.items) if n is None else n)
+            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n, draft)
         self.defs = own
-        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.consts, self.ring, *self.pool, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
+        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.consts, self.ring, self.lists, *([self.dw, self.rms] if self.drafts else []), *self.pool, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
 
 
 class Verify:
     """The pass beside the one-user step (tt/backend.py OneUser) whose state it uses. After a switch in either direction the next step must be a forced one"""
 
-    def __init__(self, one, bail=0):
-        self.one, self.m, self.trace = one, one.m, None
+    def __init__(self, one, bail=0, drafter=False):
+        self.one, self.m, self.trace, self.dtrace = one, one.m, None, None
         body = [x for x in one.d.items if x[0] not in (START, HEAD)]
-        self.d = Program(one.d, [x for x in one.d.items if x[0] == START] + body + [x for x in one.d.items if x[0] == HEAD], bail=bail)
+        self.d = Program(one.d, [x for x in one.d.items if x[0] == START] + body + [x for x in one.d.items if x[0] == HEAD], bail=bail, drafter=drafter)
         if one.loop:
             self.d.host_page = one.loop.host_addr(0)
         self.d.upload()
 
-    def block(self, tokens, pos, slot=0, sampling=GREEDY):
+    def block(self, tokens, pos, slot=0, sampling=GREEDY, drafts=4):
         """the next pass reads tokens[2:] at pos, pos + 1, ..; tokens[0:2] are the two before them. Row i's result is the token for pos + i + 1"""
         n, o = len(tokens) - 2, self.one
         assert 1 <= n <= U
@@ -396,7 +470,7 @@ class Verify:
         t = [int(x) for x in tokens]
         if o.loop:
             o.loop.reload(o.feed, [t[i : i + 3] if i < n else [PAD_ID] * 3 for i in range(16)], [int(i < n) for i in range(16)])
-        self.d.reload([t[i + 2] if i < n else PAD_ID for i in range(U)], [pos + i if i < n else -1 for i in range(U)], o.feed, [slot] * U, [sampling.temperature] * U, [sampling.seed] * U)
+        self.d.reload([t[i + 2] if i < n else PAD_ID for i in range(U)], [pos + i if i < n else -1 for i in range(U)], o.feed, [slot] * U, [sampling.temperature] * U, [sampling.seed] * U, drafts)
 
     def step(self, blocking=False):
         """submits one pass; returns the feed number under which its tokens appear. Without a new block every row goes on by its own token"""
@@ -414,6 +488,23 @@ class Verify:
         ttnn.end_trace_capture(self.m, t, cq_id=0)
         self.trace = t
 
+    def draft(self, blocking=False):
+        """after a pass: the drafter, which also lays out the next pass's rows. The first call runs without a trace, the second captures one"""
+        if self.dtrace is None:
+            self.d.draft()
+            self.dtrace = 0
+            return
+        if self.dtrace == 0:
+            t = ttnn.begin_trace_capture(self.m, cq_id=0)
+            self.d.draft()
+            ttnn.end_trace_capture(self.m, t, cq_id=0)
+            self.dtrace = t
+        ttnn.execute_trace(self.m, self.dtrace, cq_id=0, blocking=blocking)
+
+    def header(self):
+        """the hub's step header: what the last program left (s.hpp HDR)"""
+        return self.d.read()[0, self.d.ix[self.d.r.hub], M.HDR // 4 :][: M.HDR_BYTES // 4]
+
     def tokens(self, feed, timeout_s=10.0):
         """the ids by row; a row not in use has none (0x1ffff)"""
         return self.one.loop.tokens(feed, timeout_s)[:U]
@@ -426,3 +517,6 @@ class Verify:
         if self.trace is not None:
             ttnn.release_trace(self.m, self.trace)
             self.trace = None
+        if self.dtrace:
+            ttnn.release_trace(self.m, self.dtrace)
+        self.dtrace = None

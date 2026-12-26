@@ -83,8 +83,8 @@ void kernel_main() {
     for (uint32_t item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32);
         const uint32_t kind = t[T_KIND], co = B + CO + (item & 1) * CO_BYTES, nw = co + 3 * T32, eco = B + ECO + t[T_SUB] * ECO_BYTES;
-        if (kind == HEAD) continue;
-        if (kind == START) {
+        if (is_head(kind)) continue;
+        if (is_start(kind)) {
             next(H_P);  // this owner's part of the embeddings, as row tiles at PO
             begin_sfpu(H16C);
             for (uint32_t j = 0; j < 3; ++j) {
@@ -99,7 +99,7 @@ void kernel_main() {
                 if (j == 0) st(O32, 4, B + AH);
                 tile_regs_release();
             }
-        } else if (kind == ENG) {
+        } else if (!IS_DFLY && kind == ENG) {
             next(H_P);  // this chip's part of the projections
             for (uint32_t m = 0; m < 5; ++m) {
                 for (uint32_t j = 0; j < 3; ++j) {
@@ -182,7 +182,7 @@ void kernel_main() {
             }
         } else {
             next(H_P);  // the item's constants are here
-            if (kind == MOE) {
+            if (!IS_DFLY && kind == MOE) {
                 if (me < LATO) {
                     next(H_P);
                     begin_sfpu();
@@ -226,7 +226,7 @@ void kernel_main() {
                     }
                 }
             }
-            if (kind == SWA && me < LATS) {
+            if (!IS_DFLY && kind == SWA && me < LATS) {
                 next(H_P);
                 begin_sfpu();
                 tile_regs_acquire();
@@ -242,7 +242,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < 3; ++j) {
                 begin_sfpu();
                 tile_regs_acquire();
-                if (kind == MOE) sum_halves(B + IN2 + j * NB * H32, NB); else sum_halves(B + IN + j * WS * H32, WS);
+                if (!IS_DFLY && kind == MOE) sum_halves(B + IN2 + j * NB * H32, NB); else sum_halves(B + IN + j * WS * H32, WS);
                 to_pack();
                 pack_reconfig_data_format<true>(OH16);
                 st(OH16, 7, B + P + ((item & 1) * 4 + chip) * PST + j * H16);
@@ -265,7 +265,7 @@ void kernel_main() {
                 tile_regs_release();
             }
         }
-        if (kind == START || kind == ENG) stats_v(co);  // the streams are new
+        if (is_start(kind) || kind == ENG) stats_v(co);  // the streams are new
         stats(co);
         next(H_K);
         begin_sfpu();

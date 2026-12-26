@@ -1,4 +1,4 @@
-// hub, compute: rotary values of the step
+// hub, compute: rotary values of the step; the drafter's chain: sums of the 128 values
 #include "s_math.hpp"
 using namespace sv;
 using bnd::C_O32; using bnd::H_P; using bnd::H_STATS;
@@ -13,7 +13,32 @@ void kernel_main() {
     for (uint32_t item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32);
         const uint32_t kind = t[T_KIND];
-        if (kind != START) continue;
+#ifdef DFLY
+        if (kind == FCHAIN) {
+            const uint32_t drafts = reinterpret_cast<volatile uint32_t*>(B + HDR)[H_DRAFTS];
+            for (uint32_t i = 0; i < 2 * drafts; ++i) {
+                next(H_P);
+                tile_regs_acquire();
+                if (i & 1) {
+                    load(B + FL4, 0), load(B + FSC + (i >> 1) * 256, 1);
+                    BSFPU(f_sum4);
+                } else {
+                    for (uint32_t j = 0; j < 4; ++j) load(B + FLI + j * T32, j);
+                    BSFPU(f_sum32);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                wr_at(C_O32, B + (i & 1 ? FLT : FLS));
+                pack_tile<true>(4, C_O32, 0);
+                PACK((ckernel::tensix_sync()));
+                tile_regs_release();
+                cb_reserve_back(H_STATS, 1);
+                cb_push_back(H_STATS, 1);
+            }
+            continue;
+        }
+#endif
+        if (kind != START && kind != FSTART) continue;
         next(H_P);
         {
             tile_regs_acquire();

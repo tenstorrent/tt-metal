@@ -277,6 +277,54 @@ sfpi_inline void u_glu_plane() {
     dst_reg[p] = y * dst_reg[p] * dst_reg[4 + p];
 }
 inline void u_glu4() { u_glu_plane<0>(); u_glu_plane<1>(); u_glu_plane<2>(); u_glu_plane<3>(); }
+// drafter, a plain residual with bnd.hpp's scalars of stream 0: x' = x + u a, a = o times its norm's weight; u = 1 / rms(o), or 1 where o has no norm
+// (PL_BASE: 1 with a norm, + 1: 1 without); the next input is k n x', k = 1 / rms(x'). The other three streams count nothing
+inline void f_root() {
+    constexpr float D = 1.0f / 3072.0f;
+    vFloat u = rsqrt(vFloat(dst_reg[bnd::PL_OO]) * D + RMS_EPS);
+    u = u * dst_reg[bnd::PL_BASE] + dst_reg[bnd::PL_BASE + 1];
+    dst_reg[U] = u;
+    vFloat x = u * dst_reg[bnd::PL_AA] + 2.0f * vFloat(dst_reg[bnd::PL_SA]);
+    x = x * u + dst_reg[0];
+    dst_reg[KK] = rsqrt(x * D + RMS_EPS);
+    for (int i = 1; i < 4; ++i) {
+        dst_reg++;
+        dst_reg[U] = 0.0f;
+        dst_reg[KK] = 0.0f;
+    }
+}
+// hub, chain: tiles 0-3 = [32 W cores][8 x 16] -> their sum in rows 0-7 of tile 4
+template <int p, int... w>
+sfpi_inline void f_sum_part(std::integer_sequence<int, w...>) {
+    vFloat s = 0.0f;
+    ((s = s + dst_reg[4 * w + p]), ...);
+    dst_reg[128 + p] = s;
+}
+inline void f_sum32() {
+    using W = std::make_integer_sequence<int, 32>;
+    f_sum_part<0>(W{}); f_sum_part<1>(W{}); f_sum_part<2>(W{}); f_sum_part<3>(W{});
+}
+// tile 0 = [4 chips][8 x 16], tile 1: the scale in 4 rows of 16 -> the sum times the scale in rows 0-7 of tile 4
+inline void f_sum4() {
+    using C = std::make_integer_sequence<int, 4>;
+    f_sum_part<0>(C{}); f_sum_part<1>(C{}); f_sum_part<2>(C{}); f_sum_part<3>(C{});
+    vFloat s = dst_reg[32];
+    for (int p = 0; p < 4; ++p) {
+        dst_reg[128] = vFloat(dst_reg[128]) * s;
+        dst_reg++;
+    }
+}
+// drafter, logit correction: tile 0 = [gate | up] of the hidden state's part, 1 = of the embedding's, times the row's factor (tile 2) -> silu(gate) up, rows 0-7
+inline void f_glu() {
+    for (int p = 0; p < 4; ++p) {
+        vFloat r = dst_reg[64];
+        dst_reg[0] = dst_reg[32] * r + dst_reg[0];
+        dst_reg[4] = dst_reg[36] * r + dst_reg[4];
+        vFloat y = sigmoid32(vFloat(dst_reg[0]));
+        dst_reg[0] = y * dst_reg[0] * dst_reg[4];
+        dst_reg++;
+    }
+}
 // layer 0: row tile t = [gate | up] -> silu(gate) up in rows 0-7
 inline void u_glu_tiles() {
     for (int t = 0; t < 4; ++t)

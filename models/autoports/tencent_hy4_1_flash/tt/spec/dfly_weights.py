@@ -2,6 +2,7 @@
 order the core multiplies them. One image for all of the drafter; the LM head and the embedding are the target's.
 
   python -m models.autoports.tencent_hy4_1_flash.tt.spec.dfly_weights     builds the image (host only) and compares it with the checkpoint"""
+import dataclasses
 import hashlib
 import os
 import sys
@@ -73,6 +74,18 @@ def path():
     return f"{I.CACHE}/dfly_{h.hexdigest()[:10]}.bin"
 
 
+def matrix(src, s, cache):
+    """a segment's weights, bf16 bits. The embedding of the chain goes into the product as raw values times 1 / rms, so its norm's weight is part of the matrix"""
+    if s.name != "lc_e":
+        return I.matrix(src, s, cache)
+    if "lc_e" not in cache:
+        w = (I.matrix(src, s, cache).astype(np.uint32) << 16).view(np.float32).copy()
+        w[:, L.H :] *= (np.asarray(src(P + "logit_correction.embed_norm.weight")).astype(np.uint32).reshape(-1) << 16).view(np.float32)
+        b = w.view(np.uint32)
+        cache["lc_e"] = ((b + 0x7FFF + (b >> 16 & 1)) >> 16).astype(np.uint16)
+    return cache["lc_e"]
+
+
 def build(threads=4):
     p, off = path(), offsets()
     if os.path.exists(p):
@@ -81,12 +94,12 @@ def build(threads=4):
     out = np.memmap(tmp, np.uint8, "w+", shape=(4, off["pages"], 8, I.PAGE))
     for name, f in parts():
         for s in f(0, 0):
-            I.matrix(src, s, cache)
+            matrix(src, s, cache)
 
         def bank(cb):
             c, b = cb
             for r in range(4):
-                d = np.frombuffer(b"".join(I.seg_bytes(s, cache[s.tensor]) for s in f(c, 4 * b + r)), np.uint8)
+                d = np.frombuffer(b"".join(I.seg_bytes(s, matrix(src, s, cache)) for s in f(c, 4 * b + r)), np.uint8)
                 a = off["streams"][r] + off["parts"][name][0]
                 for pg in range(a // I.PAGE, (a + len(d) - 1) // I.PAGE + 1):
                     lo, hi = max(a, pg * I.PAGE), min(a + len(d), (pg + 1) * I.PAGE)
@@ -128,8 +141,9 @@ def check():
                 a = img[c, at // I.PAGE : (at + off["parts"][name][1] - 1) // I.PAGE + 1, w // 4].reshape(-1)[at % I.PAGE :]
                 for s in f(c, w):
                     if s.tensor not in seen:
-                        m = [np.asarray(src(t)) for t in s.tensor]
-                        m = np.concatenate(m).astype(np.uint32)
+                        m = np.concatenate([np.asarray(src(t)) for t in s.tensor]).astype(np.uint32)
+                        if name == "chain" and "logit_correction.gate_proj" in s.tensor[0]:  # half of it carries the embedding's norm
+                            m = matrix(src, dataclasses.replace(s, name="lc_e"), {}).astype(np.uint32)
                         seen[s.tensor] = [(m << 16).view(np.float32), np.zeros(m.shape, np.uint8), 0.0]
                     m, count, worst = seen[s.tensor]
                     nr, nc = s.shape

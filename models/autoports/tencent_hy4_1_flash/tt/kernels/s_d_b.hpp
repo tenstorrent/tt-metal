@@ -360,12 +360,36 @@ void keys(const Batch& J, uint32_t i, uint32_t p) {  // p: the pool block
 }
 void item(const Batch& J) {
     seq = J.seq;
-    const uint32_t LA = arg(A_L), lat = arg(A_LAT) + J.sub * arg(A_LATS);
+    const uint32_t LA = arg(A_L), lat = arg(A_LAT) + pool_of(J.sub) * arg(A_LATS);
     volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + PT);
     wait_for(B + C_PT, seq);
     invalidate_l1_cache();
     uint32_t own[NB];
     open_rows = 0;
+#ifdef DFLY
+    // the list for position p - 1 = J.pos[0] - 1, its own group g last. A row adds the block's tokens up to itself: in g, or in the group behind it, on another chip
+    const uint32_t l0 = B + fb(0) + FHDR, g = (J.pos[0] - 1) >> 2;
+    noc_async_read(list_page(pool_of(J.sub) - FSUB, W(B - DBLK + sv::HDR)[sv::H_ACC]), l0, 16 + 2048);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const uint32_t m = W(l0)[0];
+    for (uint32_t i = 1; i < J.n; ++i) noc_async_read(get_noc_addr(l0 + 16), B + fb(i) + FLST, (m * 4 + 15) & ~15u);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < J.n; ++i) {
+        const uint32_t pos = J.pos[i];
+        own[i] = own_group(J, i, chip, pt);
+        if ((g & 3) == chip) {
+            const uint32_t t = pos - 4 * g + 1;
+            header(i, m, t < 4 ? t : 4);
+        } else if (((g + 1) & 3) == chip && pos >= 4 * (g + 1)) {
+            W(B + fb(i) + FLST)[m] = own[i];
+            header(i, m + 1, pos - 4 * (g + 1) + 1);
+        } else {
+            header(i, m, 0);
+        }
+        *W(B + C_L2 + 4 * i) = seq;
+    }
+#else
     for (uint32_t i = 0; i < J.n; ++i) {
         const uint32_t pos = J.pos[i], n = groups_of(pos >> 2, chip), nb = (n + 15) >> 4;
         own[i] = own_group(J, i, chip, pt);
@@ -386,6 +410,7 @@ void item(const Batch& J) {
             *W(B + C_L2 + 4 * i) = seq;
         }
     }
+#endif
     // sums of the W cores' parts
     for (uint32_t i = 0; i < J.n; ++i) {
         const uint32_t out = B + fb(i) + FOUT, LB = LA + i * L_SIZE;
@@ -401,7 +426,7 @@ void item(const Batch& J) {
                 noc_async_writes_flushed();
                 noc_semaphore_inc(kat(HOME, B + C_HOME), 1);
             } else if (me < WCORE) {  // the token key, two halves
-                if (own[i] != ~0u) {
+                if (HAS_INDEX && own[i] != ~0u) {
                     noc_async_write_one_packet(out, kat(J.sub, B + TKI + i * 4096 + (me - 17) * 256), 256);
                     noc_async_writes_flushed();
                     noc_semaphore_inc(kat(J.sub, B + C_TK), 1);
@@ -420,13 +445,13 @@ void item(const Batch& J) {
             take(SB);
             const uint32_t row = B + ZOUT + i * 2048;
             to_k(row, B + fb(i) + FROW, 1152, B + C_ROW + 4 * i, seq, B + FLAG_B + 4 * i, true);
-            if (own[i] != ~0u) {
+            if (HAS_INDEX && own[i] != ~0u) {
                 const uint64_t a = get_noc_addr_from_bank_id<true>(own[i] & 7, lat + (own[i] >> 3) * GROUP + (J.pos[i] & 3) * 32);
                 for (uint32_t k = 0; k < PIECES; ++k) noc_async_write_one_packet(row + k * 32, a + k * 128, 32);
             }
         }
     }
-    if (me == J.sub)
+    if (HAS_INDEX && me == J.sub)
         for (uint32_t i = 0; i < J.n; ++i)
             if (own[i] != ~0u) keys(J, i, own[i] >> 4);
     mark(1);
@@ -456,6 +481,14 @@ void item(const Batch& J) {
         look_until_closed(~0u);
         mark(5);
     }
+#ifndef DFLY
+    if (J.sub >= FSUB)  // for the drafter: the final lists
+        for (uint32_t i = 0; i < J.n; ++i)
+            if (me == hub_of(i)) {
+                wait_for(B + C_L2 + 4 * i, seq);
+                noc_async_write(B + fb(i) + FHDR, list_page(J.sub - FSUB, J.first + i), 16 + 2048);
+            }
+#endif
     Units u{B, me, 1, DONE_B, lat, J};
     u.run(own);
     take(SB);  // the compute threads are done with this batch

@@ -61,6 +61,15 @@ inline uint32_t late_block(const Batch& J, uint32_t chip) {
     }
     return ~0u;
 }
+// The drafter's layers (sub 12-16) read the pools of the target's layers 25, 29, 33, 37, 41 (sub 7-11) at the groups these chose for the last right token
+constexpr uint32_t LSUB = 12, FSUB = 7, A_FSEL = A_WXY + 32;  // A_FSEL: the lists' buffer
+#ifdef DFLY
+inline uint32_t pool_of(uint32_t sub) { return sub - LSUB + FSUB; }
+#else
+inline uint32_t pool_of(uint32_t sub) { return sub; }
+#endif
+// a row's list as it lies at FHDR, a page per layer of these and row of the pass
+inline uint64_t list_page(uint32_t k, uint32_t row) { return get_noc_addr_from_bank_id<true>(k, arg(A_FSEL) + row * TS); }
 // behind the tile at a, before it is sent: it belongs to part `tag`. Read back: a NoC command could overtake the stores
 inline void sign_tile(uint32_t a, uint32_t tag) {
     volatile tt_l1_ptr uint32_t* w = W(a + 2048);

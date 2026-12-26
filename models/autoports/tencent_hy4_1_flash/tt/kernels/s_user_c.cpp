@@ -34,14 +34,14 @@ void kernel_main() {
     for (uint32_t item = item0; item < item0 + items; ++item) {
         volatile uint32_t* tab = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32);
         const uint32_t kind = tab[T_KIND];
-        if (kind == HEAD) continue;
-        if (kind == MOE) {
+        if (is_head(kind)) continue;
+        if (!IS_DFLY && kind == MOE) {
             next(H_P);
             tile_regs_acquire();
             load(B + TB, 0);
             BSFPU(topk_weights);
             out(0, B + TO);
-        } else if (kind == SWA) {
+        } else if (!IS_DFLY && kind == SWA) {
             constexpr uint32_t C_B32 = 6;  // bf16 32x32
             next(H_P);
             tile_regs_acquire();
@@ -63,14 +63,14 @@ void kernel_main() {
             tile_regs_release();
             cb_reserve_back(H_STATS, 1);
             cb_push_back(H_STATS, 1);
-        } else if (kind == DSA) {
+        } else if (is_sparse(kind)) {
             next(H_P);
             tile_regs_acquire();
             load(B + UQS, 4);
             BSFPU(u_qscale);
             BSFPU(u_qrms);
             out(5, B + UQK);
-        } else if (kind == ENG) {
+        } else if (!IS_DFLY && kind == ENG) {
             sum_owners();
             BSFPU(u_eng_place);
             BSFPU(eng_root);
@@ -81,7 +81,11 @@ void kernel_main() {
         next(H_K);
         tile_regs_acquire();
         for (uint32_t t = 0; t < 4; ++t) load(B + UT + t * T32, t);
+#ifdef DFLY
+        BSFPU(f_root);
+#else
         BSFPU(root_math);
+#endif
         BSFPU(root_message);
         out(2, B + UO);
     }

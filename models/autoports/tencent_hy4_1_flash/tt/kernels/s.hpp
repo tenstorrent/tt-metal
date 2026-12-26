@@ -6,7 +6,20 @@
 #pragma once
 #include <cstdint>
 namespace sv {
-enum Kind : uint32_t { SWA = 0, DSA = 1, MOE = 2, DENSE = 3, START = 4, ENG = 5, HEAD = 6 };
+enum Kind : uint32_t { SWA = 0, DSA = 1, MOE = 2, DENSE = 3, START = 4, ENG = 5, HEAD = 6, FSTART = 7, FUSE = 8, FATT = 9, FMLP = 10, FHEAD = 11, FNORM = 12, FCHAIN = 13 };
+// F..: the drafter (DFly2.1, ref/dfly.py), a second program made from the same sources with DFLY defined. Its items follow the pass's in one table and
+// go on with the same counters, so both work on one L1 image. Its plain residual is a boundary with one stream: x + u o w, then k x n (s_user_c.cpp).
+// Rows 0-3: the anchor and three mask tokens at p.. p + 3. FSTART: accepts, embeddings; row 5 = the target's last hidden state at p - 1.
+// FUSE: eh_proj, gates. FHEAD: the target's LM head. FNORM: hidden_norm. FCHAIN: a draft after the other
+constexpr bool is_start(uint32_t kind) { return kind == START || kind == FSTART || kind == FNORM; }  // the streams are new
+constexpr bool is_head(uint32_t kind) { return kind == HEAD || kind == FHEAD || kind == FCHAIN; }    // no boundary behind it
+constexpr bool is_sparse(uint32_t kind) { return kind == DSA || kind == FATT; }
+#ifdef DFLY
+constexpr bool IS_DFLY = true;  // the pass's own items are not compiled into the drafter's kernels
+#else
+constexpr bool IS_DFLY = false;
+#endif
+constexpr uint32_t FROWS = 4, FHID = 5, MASK_ID = 120009, NATT = 47;  // NATT: attention layers, 42 of the target
 constexpr uint32_t U = 8, WS = 32, OWN = 32, LANES = 2, TOPK = 16, H16 = 512, H32 = 1024, N32 = 2048, T32 = 4096;
 constexpr uint32_t LATO = 16, EXO = 24;  // owners of the latents (12) and routing scores (4), one tile each; of the experts' sum, two tiles each
 enum Arg : uint32_t { A_BASE, A_MBOX, A_ITEMS, A_TABLE, A_CHIP, A_HUB, A_LOGITS, A_ROPET, A_PLO, A_PHI, A_CONSTS };
@@ -35,9 +48,11 @@ enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }
 
 // step header, multicast by START: words 0-15 feed and reload numbers, whether any user samples, then position [16] (-1: row not in use), slot [16]
-constexpr uint32_t HDR = 0x700, H_FEED = 0, H_RELOAD = 1, H_NOISE = 2, H_POS = 16, H_SLOT = 32, H_SEED0 = 48, H_SEED1 = 64, H_TOKEN = 80, HDR_BYTES = 384;
-// host -> hub, a page in DRAM that the hub reads to MBL: 0 reload number, 1 feed, then per user token, position, slot, 1/T, noise, seed (2 words), each [16]
-constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_TOKEN = 16, MB_POS = 32, MB_SLOT = 48, MB_INVT = 64, MB_NOISE = 80, MB_SEED0 = 96, MB_SEED1 = 112, MB_WORDS = 128, MBL = 0xC00;
+constexpr uint32_t HDR = 0x700, H_FEED = 0, H_RELOAD = 1, H_NOISE = 2, H_ACC = 3, H_NEXT = 4, H_DRAFTS = 5,  H_POS = 16, H_SLOT = 32, H_SEED0 = 48, H_SEED1 = 64, H_TOKEN = 80, HDR_BYTES = 384;
+// H_ACC: the last row whose tokens were all right; H_NEXT: the drafter has prepared the next pass (its first token is that row's result);
+// H_DRAFTS: how many it makes
+// host -> hub, a page in DRAM that the hub reads to MBL: 0 reload number, 1 feed, 2 drafts, 3 limit (rows at or beyond this position are dropped; 0: none; read every pass), then per user token, position, slot, 1/T, noise, seed (2 words), each [16]
+constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_DRAFTS = 2, MB_LIMIT = 3, MB_TOKEN = 16, MB_POS = 32, MB_SLOT = 48, MB_INVT = 64, MB_NOISE = 80, MB_SEED0 = 96, MB_SEED1 = 112, MB_WORDS = 128, MBL = 0xC00;
 
 // Every core: targets of the hub's multicasts
 constexpr uint32_t X = 0x2000;                               // 96 half tiles bf16
@@ -71,7 +86,7 @@ constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG
 // WQN: w, 32 values per attention layer; WQX: those of the layer at hand in four rows; OQS: sums of squares; OQN: x w, bf16
 // WQN lasts from step to step, so it lies behind the engram rows and the experts' weights that every core receives at EVB
 static_assert(OQA + H32 <= EVB + 3072 * 16);
-constexpr uint32_t WQN = EVB + 3072 * 16, WQX = WQN + 42 * 128 + 128, OQS = WQX + N32, OQN = OQS + H32, W_END = OQN + H16;
+constexpr uint32_t WQN = EVB + 3072 * 16, WQX = WQN + NATT * 128 + 128, OQS = WQX + N32, OQN = OQS + H32, W_END = OQN + H16;
 // sparse layers: per user the chips' sums (d_map.h W_NUM, W_DEN), kv_a and index query as half tiles, the users' o one after the other. All is
 // used before the output projection writes OOP. QF: rms factors of the queries, a row per user, comes with Q
 constexpr uint32_t OSUM = PRIV, OSUM1 = 4352, DKV = OSUM + U * OSUM1, DIQ = DKV + 23 * H32, OLU = DIQ + 2 * H32, QF = SCORES;
@@ -111,4 +126,15 @@ constexpr uint32_t RHI = PRIV, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, HUB2 = 
 constexpr uint32_t UBITS = EMB + 0x1000, TWH = UBITS + 1024;  // the users' bits [16][16 words], the weights before their multicast (zeros between items)
 // lanes
 constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * P2ST, LSE = LS3 + 2 * 16 * PST, LSB = LSE + 5 * 16 * PST, LCNT = LSB + 256, LDSA = 0xA8000;  // LDSA: the sparse layers' lane block. LCNT: a counter per slot (16 owners, the hub), 16 B apart
+// ---- drafter. FCHAIN, step i: hub sends the last token's embedding as row i of FE and its 1 / rms (FR); W cores: gate and up, down to 128 values, their sums meet on
+// the hub (FLI) and with the other chips' (FL4); times the slot's scale to all as row i of FLB, the other rows zero; W cores add out_proj to the logits, best of all
+constexpr uint32_t S_FLO = 0x910, S_FLI = 0x950, S_FE = 0x960, S_FLB = 0x970;  // hub: other chips' sums, W cores' sums; W: embedding, FLB
+constexpr uint32_t FE = MX, FR = FE + 96 * H16, FLB = FR + H32;
+constexpr uint32_t FIN = HIGH;                                                                         // W, FUSE: 48 inputs, three 16x16 tiles
+constexpr uint32_t FLH = OHD + 30 * H32, FOE = FLH + 2 * H32, FGL = FOE + 2 * H32, FOL = FGL + H32;  // W, FCHAIN: products with the hidden state, the embedding; gated; down
+// hub. FLI [W core][128 fp32]; FLS: their sum; FL4 [chip][128]; FLT: the chips' sum x slot scale; FLP: source of FLB; FEM: an embedding; FEB: source of FE and FR;
+// FSC: slot scales, each in 4 rows of 16; FRC: a page of the table of 1 / rms; FCN: counts that go on over the launches
+constexpr uint32_t FLI = PRIV + 0x10000, FLS = FLI + WS * 512, FL4 = FLS + T32, FLT = FL4 + T32, FLP = FLT + T32, FSC = FLP + 4 * H16, FEM = FSC + T32, FEB = FEM + 6144, FRC = FEB + 96 * H16 + H32, FCN = FRC + 64, FEND = FCN + 64;
+constexpr uint32_t FLL = LS1;  // lane 0: the chip's sum
+static_assert(S_EV + 16 <= S_FLO && S_FLB + 16 <= MBL && FLB + 4 * H16 <= UNI && FEND <= EVR && FOL + 4 * H32 <= RINGS);
 }  // namespace sv

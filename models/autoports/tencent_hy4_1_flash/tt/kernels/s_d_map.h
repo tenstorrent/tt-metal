@@ -12,6 +12,11 @@
 #endif
 namespace dsa {
 constexpr uint32_t NB = 4, NU = 72, NUSE = SV_NU;  // NUSE: smaller only in tests of the parts. A row has 65 at most
+#ifdef DFLY
+constexpr bool HAS_INDEX = false;  // the drafter's layers: the groups are given, and nothing of the target's state is written
+#else
+constexpr bool HAS_INDEX = true;
+#endif
 struct Batch { uint32_t seq, before, first, n, slot, sub, pos[NB]; };  // seq: batches so far, from 1; before: rows of all batches before; first: its first row
 // Counters that several rows have: word i of the same 16 B. The source of a multicast has the same place in its 16 B
 constexpr uint32_t C_KD = 0x200, C_PN = 0x210, C_PG = 0x240, KDF = 0x260, PGF = 0x270;  // key of the batch written; parts: cores done, go; their sources

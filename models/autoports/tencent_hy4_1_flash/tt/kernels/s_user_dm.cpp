@@ -30,14 +30,14 @@ void kernel_main() {
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
-        if (kind == HEAD) continue;
+        if (is_head(kind)) continue;
         for (uint32_t i = 0; i < 10; ++i) t[word_of((i < 8 ? PL_BASE : PL_SCALE - 8) + i)] = L(B + HCB + e[T_CONST] * 64)[i];
-        if (kind == ENG) {
+        if (!IS_DFLY && kind == ENG) {
             wait_for(B + S_G, g += OWN);
             give(H_P);
             take(H_STATS);
             send_k(UO);
-        } else if (kind == SWA) {  // the token's row for the K core
+        } else if (!IS_DFLY && kind == SWA) {  // the token's row for the K core
             for (uint32_t j = 0; j < 2; ++j)
                 for (uint32_t f = 0; f < 4; ++f) noc_async_write(B + ROPE + j * RT + f * 512 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
             noc_async_write_barrier();
@@ -54,13 +54,13 @@ void kernel_main() {
             noc_async_writes_flushed();
             for (uint32_t c = me; c < U; ++c) noc_semaphore_inc(k(c, S_KTOK), 1);
             stamp(B, DM0, it, 1);
-        } else if (kind == DSA) {  // 1 / rms of the query, a row of equal values
+        } else if (is_sparse(kind)) {  // 1 / rms of the query, a row of equal values
             wait_for(B + S_QS, WS * ++qs);
             give(H_P);
             take(H_STATS);
             noc_async_write(B + UQK, at(hub, B + QF + 64 * me), 64);
             count_up(at(hub, B + S_QF));
-        } else if (kind == MOE) {
+        } else if (!IS_DFLY && kind == MOE) {
             wait_for(B + S_SC, ++moe);
             stamp(B, DM0, it, 0);
             volatile tt_l1_ptr uint16_t* n = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + TIDS);

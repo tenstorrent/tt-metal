@@ -366,8 +366,8 @@ void item(const Batch& J, uint32_t ropes) {  // ropes: cos, sin of the rows' pos
     uint32_t sel = 0, mine = 0;
     for (uint32_t i = 0; i < J.n; ++i) {
         const uint32_t own = J.pos[i] >> 2;
-        if (own > PRIOR) sel |= 1u << i;
-        if ((own & 3) == chip) mine |= 1u << i;
+        if (HAS_INDEX && own > PRIOR) sel |= 1u << i;
+        if (HAS_INDEX && (own & 3) == chip) mine |= 1u << i;
     }
     if (me < 20 || me == HOME) {
         if (me == HOME) UNPACK((wait_ge(B + C_HOME, 9 * rows))); else UNPACK((wait_ge(B + C_SUM, (me < 8 ? 4 : 32) * rows)));

@@ -51,10 +51,46 @@ void kernel_main() {
         }
         return b;
     };
+    // rows [first, last): the best of the chip, then of the four chips, to toks
+    auto choose = [&](uint32_t first, uint32_t last) {
+        wait_for(B + S_BW, WS * ++heads);
+        invalidate_l1_cache();
+        for (uint32_t u = first; u < last; ++u) {
+            const uint32_t b = pick(B + BW + 8 * u, WS, 128);
+            L(B + BEST)[2 * u] = L(b)[0];
+            L(B + BEST)[2 * u + 1] = L(b)[1];
+            L(B + BESTS + 128 * chip)[2 * u] = L(b)[0];
+            L(B + BESTS + 128 * chip)[2 * u + 1] = L(b)[1];
+        }
+        (void)L(B + BEST)[2 * last - 1];
+        noc_async_write(B + BEST, at(lane, B + LSB), 128);
+        count_up(at(lane, B + LCNT + 16 * 16));
+        for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + S_BEST + 16 * c, heads);
+        invalidate_l1_cache();
+        for (uint32_t u = first; u < last; ++u) toks[u] = L(pick(B + BESTS + 8 * u, 4, 128))[1];
+    };
+#ifdef DFLY
+    uint32_t fl = L(B + FCN)[0], fe = L(B + FCN)[1];  // times that all W cores have reported to S_FLI, steps of the chain
+#endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
-        if (kind == START) {
+        if (kind == START || kind == FSTART) {
+#ifdef DFLY
+            // accept: row i of the pass has read the right tokens if its token is the result of the row before it. The last such row's result is the anchor
+            uint32_t acc = 0;
+            while (acc + 1 < U && (int32_t)h[H_POS + acc + 1] >= 0 && h[H_TOKEN + acc + 1] == toks[acc]) ++acc;
+            const uint32_t p = h[H_POS + acc] + 1;
+            toks[0] = toks[acc];
+            for (uint32_t u = 0; u < U; ++u) {
+                h[H_POS + u] = u < FROWS ? p + u : 0xFFFFFFFF;
+                h[H_SLOT + u] = h[H_SLOT]; h[H_SEED0 + u] = h[H_SEED0]; h[H_SEED1 + u] = h[H_SEED1];
+                if (u) toks[u] = MASK_ID;
+                const uint32_t inv = parm[0], noise = parm[256];
+                for (uint32_t c = 0; c < 16; ++c) parm[16 * u + c] = inv, parm[256 + 16 * u + c] = noise;
+            }
+            h[H_ACC] = acc;
+#else
             noc_async_read(get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(A_MBOX)), B + MBL, 4 * MB_WORDS);
             noc_async_read_barrier();
             invalidate_l1_cache();
@@ -72,11 +108,19 @@ void kernel_main() {
                     for (uint32_t c = 0; c < 16; ++c) parm[16 * u + c] = inv, parm[256 + 16 * u + c] = noise;
                 }
                 h[H_NOISE] = any;
+            } else if (h[H_NEXT]) {  // the drafter has laid out the rows
+                for (uint32_t u = 0; u < U; ++u) toks[u] = h[H_TOKEN + u];
+                h[H_FEED] = h[H_FEED] + 1;
             } else {
                 for (uint32_t u = 0; u < U; ++u)
                     if ((int32_t)h[H_POS + u] >= 0) h[H_POS + u] = h[H_POS + u] + 1;
                 h[H_FEED] = h[H_FEED] + 1;
             }
+            h[H_NEXT] = 0;
+            h[H_DRAFTS] = mb[MB_DRAFTS];
+            if (mb[MB_LIMIT])
+                for (uint32_t u = 0; u < U; ++u) if ((int32_t)h[H_POS + u] >= (int32_t)mb[MB_LIMIT]) h[H_POS + u] = 0xFFFFFFFF;
+#endif
             for (uint32_t u = 0; u < U; ++u) h[H_TOKEN + u] = toks[u];
             bcast(HDR, HDR_BYTES, S_H, 2 * it + 1);
             // rotary values: a page holds [theta][cos, sin][64], which is a row in each of 16 faces of 8 x 16; and the sampler's seeds
@@ -97,32 +141,75 @@ void kernel_main() {
             give(H_P);
             take(H_STATS);
             bcast(ROPE, PARM + T32 - ROPE, S_H, 2 * it + 2);
-        } else if (kind == HEAD) {  // best of the chip, then of the four chips
-            wait_for(B + S_BW, WS * ++heads);
-            invalidate_l1_cache();
-            for (uint32_t u = 0; u < U; ++u) {
-                const uint32_t b = pick(B + BW + 8 * u, WS, 128);
-                L(B + BEST)[2 * u] = L(b)[0];
-                L(B + BEST)[2 * u + 1] = L(b)[1];
-                L(B + BESTS + 128 * chip)[2 * u] = L(b)[0];
-                L(B + BESTS + 128 * chip)[2 * u + 1] = L(b)[1];
-            }
-            (void)L(B + BEST)[31];
-            noc_async_write(B + BEST, at(lane, B + LSB), 128);
-            count_up(at(lane, B + LCNT + 16 * 16));
-            for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + S_BEST + 16 * c, heads);
-            invalidate_l1_cache();
-            for (uint32_t u = 0; u < U; ++u) {
-                toks[u] = L(pick(B + BESTS + 8 * u, 4, 128))[1];
-                L(B + HIST)[(h[H_FEED] & 255) * 16 + u] = toks[u];
-            }
+        } else if (!IS_DFLY && kind == HEAD) {  // best of the chip, then of the four chips
+            choose(0, U);
+            for (uint32_t u = 0; u < U; ++u) L(B + HIST)[(h[H_FEED] & 255) * 16 + u] = toks[u];
             // unused rows go to the host as "none", and stay at a token that exists for the embedding
             for (uint32_t u = 0; u < U; ++u) L(B + TOK + 64)[u] = (int32_t)h[H_POS + u] >= 0 ? toks[u] : engram::NONE;
             const uint32_t plo = get_common_arg_val<uint32_t>(A_PLO), phi = get_common_arg_val<uint32_t>(A_PHI);
             if (plo | phi) engram::publish(B + LINE, L(B + TOK + 64), U, h[H_FEED] + 1, plo, phi);
             stamp(B, DM0, it, 0);
             continue;
-        } else if (kind == ENG) {
+#ifdef DFLY
+        } else if (kind == FHEAD) {
+            wait_for(B + S_FLI, WS * ++fl);  // the W cores have used X
+            continue;
+        } else if (kind == FCHAIN) {
+            const uint32_t drafts = h[H_DRAFTS], p = h[H_POS];
+            uint32_t last = h[H_TOKEN];
+            for (uint32_t i = 0; i < drafts; ++i) {
+                // the last token's embedding, a page of 192 pieces of 16 values, as row i of 96 row tiles, and its 1 / rms behind them
+                noc_async_read(get_noc_addr_from_bank_id<true>(last & 7, e[T_EXPERTS] + (last >> 3) * 6144), B + FEM, 6144);
+                const uint32_t pg = last >> 10;
+                const uint64_t rt = get_noc_addr_from_bank_id<true>(pg & 7, e[T_BIG] + (pg >> 3) * 4096);
+                const uint32_t in = (last & 1023) * 4;
+                noc_async_read(rt + (in & ~63u), B + FRC, 64);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                noc_async_write_one_packet_set_state(get_noc_addr(B + FEB), 32);
+                for (uint32_t c = 0; c < 192; ++c) noc_async_write_one_packet_with_state(B + FEM + 32 * c, B + FEB + H16 / 2 * c + 32 * i);
+                noc_async_write_barrier();
+                volatile tt_l1_ptr uint32_t* fr = L(B + FEB + 96 * H16 + 64 * i);
+                const uint32_t v = L(B + FRC)[(in & 63) >> 2];
+                for (uint32_t c = 0; c < 16; ++c) fr[c] = v;
+                (void)fr[15];
+                bcast(FE, 96 * H16 + H32, S_FE, ++fe, FEB);
+                wait_for(B + S_FLI, WS * ++fl);
+                give(H_P);
+                take(H_STATS);  // the chip's sum of the 128 values
+                noc_async_write(B + FLS, at(lane, B + FLL), 512);
+                noc_async_write(B + FLS, get_noc_addr(B + FL4 + 512 * chip), 512);
+                noc_async_write_barrier();
+                count_up(at(lane, B + LCNT + 16 * 16));
+                for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + S_FLO + 16 * c, fe);
+                give(H_P);
+                take(H_STATS);  // the chips' sum times the scale
+                invalidate_l1_cache();
+                volatile tt_l1_ptr uint16_t* lp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + FLP);
+                for (uint32_t k = 0; k < 8; ++k) {  // row i of four row tiles bf16; the other rows add nothing to the logits
+                    for (uint32_t c = 0; c < 16; ++c) {
+                        if (i) lp[k * 128 + (i - 1) * 16 + c] = 0;
+                        lp[k * 128 + i * 16 + c] = (L(B + FLT)[k * 16 + c] + 0x8000) >> 16;
+                    }
+                }
+                (void)lp[7 * 128 + i * 16 + 15];
+                bcast(FLB, 4 * H16, S_FLB, fe, FLP);
+                if (i + 1 == drafts)
+                    for (uint32_t k = 0; k < 8; ++k)
+                        for (uint32_t c = 0; c < 16; ++c) lp[k * 128 + i * 16 + c] = 0;
+                choose(i, i + 1);
+                last = toks[i];
+                stamp(B, DM0, it, i);
+            }
+            // the rows of the next pass: the anchor and its drafts
+            for (uint32_t u = 1; u < U; ++u) {
+                h[H_POS + u] = u <= drafts ? p + u : 0xFFFFFFFF;
+                h[H_TOKEN + u] = u <= drafts ? toks[u - 1] : 0;
+            }
+            h[H_NEXT] = 1;
+            continue;
+#endif
+        } else if (!IS_DFLY && kind == ENG) {
             const uint32_t reg = EVR + EVS * e[T_SUB];
             wait_for<true>(B + reg, h[H_FEED]);
             bcast(EVB, 3072 * 16, S_EV, ++eng, reg + 64);
@@ -130,7 +217,7 @@ void kernel_main() {
             wait_for(B + S_KM, g += U);
             bcast(K, 512 * U, S_K, ++km);
             stamp(B, DM0, it, 0);
-        } else if (kind == MOE) {
+        } else if (!IS_DFLY && kind == MOE) {
             ++moe;
             for (uint32_t c = 0; c < 4; ++c) wait_for(B + S_LX + 16 * c, (c == chip ? 16 : 2) * moe);  // own owners, or the last packet of each lane
             stamp(B, DM0, it, 8);
@@ -160,10 +247,10 @@ void kernel_main() {
             wait_for(B + S_MSG, 6 * moe);
             bcast(MS, 12 * H16, S_MS, moe);
             stamp(B, DM0, it, 2);
-        } else if (kind == SWA || kind == DSA) {
+        } else if (kind == SWA || is_sparse(kind)) {
             ++att;
             wait_for(B + S_QIN, WS * att);
-            if (kind == DSA) {  // the W cores norm the query themselves: scores of the index need it before they are compared
+            if (is_sparse(kind)) {  // the W cores norm the query themselves: scores of the index need it before they are compared
                 wait_for(B + S_QF, U);
                 *L(B + S_QF) = 0;
                 pair(QF, 1024, S_NONE, Q, 32 * H16, S_Q, att);  // QF arrives before the query, whose count tells of both
@@ -182,5 +269,8 @@ void kernel_main() {
         stamp(B, DM0, it, 7);
     }
     noc_async_full_barrier();
+#ifdef DFLY
+    L(B + FCN)[0] = fl, L(B + FCN)[1] = fe;
+#endif
     cnt.save(items);
 }

@@ -86,6 +86,7 @@ inline void readback() {
 
 struct Static {  // position in the static stream
     uint32_t pos = 0, in = 0;
+    bool hold = false;  // bursts stay in the ring, to be used again (the drafter's chain)
     uint32_t have = 0;  // bursts waited for, from the current one on
     inline void need(uint32_t bytes) {
         const uint32_t n = (in + bytes + BURST - 1) / BURST;
@@ -95,16 +96,22 @@ struct Static {  // position in the static stream
     inline void adv(uint32_t bytes) {
         in += bytes; pos += bytes;
         if (pos >= SLOTS_S * BURST) pos -= SLOTS_S * BURST;
-        if (in >= BURST) { const uint32_t n = in / BURST; cb_pop_front(SS, n); in -= n * BURST; have = have > n ? have - n : 0; }
+        if (in >= BURST && !hold) { const uint32_t n = in / BURST; cb_pop_front(SS, n); in -= n * BURST; have = have > n ? have - n : 0; }
     }
     inline void align() { if (in) { need(1); adv(BURST - in); } }
 } S;
 
+#ifdef DFLY
+bool add_to_l1 = false;  // the next products are added to what lies at `out`
+#endif
 // [8 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns; tell: ready() after every so many columns. One copy for all shapes: the
 // kernels of a core share 69 KB. (Without noclone the compiler makes a copy per shape after all, and larger ones.)
 __attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W, uint32_t TB, uint32_t cb, uint32_t tell, uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
     pack_reconfig_data_format<true>(cb);
+#ifdef DFLY
+    pack_reconfig_l1_acc(add_to_l1);
+#endif
     rd(CIN, B + in);
     wr(cb, B + out);
     uint32_t told = 0;
@@ -127,6 +134,9 @@ __attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_
     }
     const uint32_t pad = -(NR * NC * TB) & 63;
     if (pad) { S.need(pad); S.adv(pad); }
+#ifdef DFLY
+    pack_reconfig_l1_acc(0);
+#endif
 }
 template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, uint32_t TELL = 0>
 inline void mm(uint32_t in, uint32_t out) { mm_any(NR, NC, CT, W, TB, OUT, TELL, in, out); }
@@ -315,13 +325,81 @@ void kernel_main() {
         for (uint32_t j = 0; j < n; ++j) { wr(B32H, B + OQR + j * 2 * H16); pack_tile<true>(3 * j, B32H, 0); }
         tile_regs_release();
     };
+    auto best = [&]() {  // of every row's logits on this core, with the sampler's noise
+        sfpu_begin(D32);
+        pack_reconfig_data_format<true>(D32);
+        readback();
+        tile_regs_acquire();
+        rd(D32, B + PARM);
+        copy_tile(D32, 0, 2);
+        sfpu_begin(DN32);
+        BSFPU(u_best_zero);
+        for (uint32_t j = 0; j < 15; ++j) {
+            rd(DN32, B + OHD + 2 * j * H32); copy_tile(DN32, 0, 0);  // two row tiles
+            MATH(({
+                invalidate_l1_cache();
+                const uint32_t noise = L(B + HDR)[H_NOISE];
+                SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_best, 0, VectorMode::RC_custom, chip * 30208 + w * 960, 64 * j, w == 31 ? 448 : 960, noise);
+            }));
+        }
+        to_pack();
+        wr(D32, B + OBEST);
+        pack_tile<true>(3, D32, 0);
+        tile_regs_release();
+        ready();
+    };
+    uint32_t fe = state[5];  // steps of the drafter's chain
+    (void)fe;
     for (item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
         const uint32_t kind = t[T_KIND];
-        if (kind == START) continue;
+        if (is_start(kind)) continue;
         wait_sem(S_X, item + 1);
         STAMP_U(0);
-        if (kind == MOE) {
+#ifdef DFLY
+        if (kind == FUSE) {
+            cb_wait_front(HE, 1);  // this core's 48 inputs, in rows 0-2
+            cb_pop_front(HE, 1);
+            mm_half<3, 96, 4>(FIN, OOP);
+        } else if (kind == FHEAD) {
+            mm<96, 30, 3>(X, OHD);
+            ready();
+        } else if (kind == FCHAIN) {
+            mm<96, 2, 2>(X, FLH);
+            S.hold = true;  // the rest serves every step
+            const Static from = S;
+            const uint32_t drafts = L(B + HDR)[H_DRAFTS];
+            for (uint32_t i = 0; i < drafts; ++i) {
+                S.pos = from.pos, S.in = from.in;
+                wait_sem(S_FE, ++fe);
+                mm<96, 2, 2>(FE, FOE);
+                sfpu_begin(DH32);
+                pack_reconfig_data_format<true>(BH);
+                readback();
+                for (uint32_t j = 0; j < 2; ++j) {  // the second face of a pack is overwritten by the next one, or lies behind the tile
+                    tile_regs_acquire();
+                    rd(DH32, B + FLH + j * H32); copy_tile(DH32, 0, 0);
+                    rd(DH32, B + FOE + j * H32); copy_tile(DH32, 0, 1);
+                    rd(DH32, B + FR); copy_tile(DH32, 0, 2);
+                    BSFPU(f_glu);
+                    to_pack();
+                    wr(BH, B + FGL + j * (H16 / 2)); pack_tile<true>(0, BH, 0);
+                    tile_regs_release();
+                }
+                readback();
+                mm<1, 4, 4>(FGL, FOL);
+                ready();
+                wait_sem(S_FLB, fe);
+                add_to_l1 = true;
+                mm<4, 30, 3>(FLB, OHD);
+                add_to_l1 = false;
+                best();
+            }
+            S.hold = false;
+            S.adv(0);  // the ring's bursts are free now
+        } else
+#endif
+        if (!IS_DFLY && kind == MOE) {
             mm<3, 4, 4, W16, 2048>(X + 3 * H16 * w, OPR + 12 * H32);
             mm<3, 12, 4>(X + 3 * H16 * w, OPR);
             ready();
@@ -354,7 +432,7 @@ void kernel_main() {
             ready();
             STAMP_P(6);
             ++moe;
-        } else if (kind == SWA || kind == DSA) {
+        } else if (kind == SWA || is_sparse(kind)) {
             mm<96, 1, 1>(X, OQA);
             cb_wait_front(HE, 1);  // the norm's weights are laid out
             cb_pop_front(HE, 1);
@@ -374,10 +452,14 @@ void kernel_main() {
             ready();
             uint32_t n = 4;  // row tiles of gate and values: 128 values per core, 64 in a sparse layer
 #if HAS_DSA
-            if (kind == DSA) {  // d_map.h: the K cores find the 512 groups and attend, 8 heads per chip here
+            if (IS_DFLY || is_sparse(kind)) {  // d_map.h: the K cores find the 512 groups and attend, 8 heads per chip here
                 const uint32_t r = w & 3;
                 n = 2;
+#ifdef DFLY
+                mm<3, 18, 4>(X + 3 * H16 * w, DKV);  // no index: what is sent in its place is not used
+#else
                 mm<3, 23, 4>(X + 3 * H16 * w, DKV);
+#endif
                 ready();
                 wait_sem(S_Q, att + 1);
                 STAMP_U(2);
@@ -395,7 +477,9 @@ void kernel_main() {
                     tile_regs_release();
                 }
                 readback();
+#ifndef DFLY
                 mm<8, 2, 2>(Q + 8 * H16 * r, DIQ);
+#endif
                 ready();
                 mm<32, 2, 2>(Q, OQB);
                 pack_reconfig_data_format<true>(BH);
@@ -484,51 +568,32 @@ void kernel_main() {
             mm_any(n, 96, 4, W8, 1088, OUT, 12, AO, OOP);
             STAMP_P(5);
             ++att;
-        } else if (kind == ENG) {
+        } else if (!IS_DFLY && kind == ENG) {
             cb_wait_front(HE, 1);
             cb_pop_front(HE, 1);
             mm<12, 15, 4>(TEV, OEG);
             ready();
-        } else if (kind == DENSE) {
-            mm<96, 7, 4>(X, OPD);
+        } else if (kind == (IS_DFLY ? FMLP : DENSE)) {
+            constexpr uint32_t N = IS_DFLY ? 5 : 7;  // 16 N intermediates per core
+            mm<96, N, 4>(X, OPD);
             sfpu_begin(DH32);
             pack_reconfig_data_format<true>(BH);
             readback();
-            for (uint32_t j = 0; j < 7; j += 4) {
+            for (uint32_t j = 0; j < N; j += 4) {
                 tile_regs_acquire();
-                for (uint32_t i = 0; i < 4 && i + j < 7; ++i) { rd(DH32, B + OPD + (i + j) * H32); copy_tile(DH32, 0, i); }
+                for (uint32_t i = 0; i < 4 && i + j < N; ++i) { rd(DH32, B + OPD + (i + j) * H32); copy_tile(DH32, 0, i); }
                 BSFPU(u_glu_tiles);
                 to_pack();
-                for (uint32_t i = 0; i < 4 && i + j < 7; ++i) { wr(BH, B + DGI + (i + j) * 512); pack_tile<true>(i, BH, 0); }
+                for (uint32_t i = 0; i < 4 && i + j < N; ++i) { wr(BH, B + DGI + (i + j) * 512); pack_tile<true>(i, BH, 0); }
                 tile_regs_release();
             }
             readback();
-            mm_half<7, 96, 4>(DGI, OOP);
-        } else if (kind == HEAD) {
+            mm_half<N, 96, 4>(DGI, OOP);
+        } else if (!IS_DFLY && kind == HEAD) {
             mm<96, 30, 3>(X, OHD);
-            sfpu_begin(D32);
-            pack_reconfig_data_format<true>(D32);
-            readback();
-            tile_regs_acquire();
-            rd(D32, B + PARM);
-            copy_tile(D32, 0, 2);
-            sfpu_begin(DN32);
-            BSFPU(u_best_zero);
-            for (uint32_t j = 0; j < 15; ++j) {
-                rd(DN32, B + OHD + 2 * j * H32); copy_tile(DN32, 0, 0);  // two row tiles
-                MATH(({
-                    invalidate_l1_cache();
-                    const uint32_t noise = L(B + HDR)[H_NOISE];
-                    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_best, 0, VectorMode::RC_custom, chip * 30208 + w * 960, 64 * j, w == 31 ? 448 : 960, noise);
-                }));
-            }
-            to_pack();
-            wr(D32, B + OBEST);
-            pack_tile<true>(3, D32, 0);
-            tile_regs_release();
-            ready();
+            best();
         }
         if (t[T_FLAGS] & 1) S.align();
     }
-    PACK((state[0] = moe, state[1] = att, state[2] = swa, state[3] = pairs, state[4] = jobs, state[7] = item0 + items));
+    PACK((state[0] = moe, state[1] = att, state[2] = swa, state[3] = pairs, state[4] = jobs, state[5] = fe, state[7] = item0 + items));
 }

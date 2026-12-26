@@ -52,10 +52,63 @@ void kernel_main() {
         noc_async_writes_flushed();
         for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(kcore(u), B + sem), 1);
     };
+    // every row's best of this core, eight candidates (value in the even columns, index in the odd ones), to the hub
+    auto send_best = [&]() {
+        invalidate_l1_cache();
+        auto key = [](int32_t v) { return v ^ (int32_t)((uint32_t)(v >> 31) >> 1); };
+        volatile tt_l1_ptr uint32_t *b = L(B + OBEST), *o = L(B + BESTW);
+        for (uint32_t u = 0; u < U; ++u, b += 16) {
+            uint32_t best = 0;
+            for (uint32_t i = 2; i < 16; i += 2)
+                if (key(b[i]) > key(b[best])) best = i;
+            o[2 * u] = b[best];
+            o[2 * u + 1] = chip * 30208 + w * 960 + (uint32_t) reinterpret_cast<volatile tt_l1_ptr float*>(b)[best + 1];
+        }
+        (void)o[31];
+        noc_async_write(B + BESTW, at(hub, B + BW + 128 * w), 128);
+        count_up(at(hub, B + S_BW));
+    };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
-        if (kind == START) continue;
-        if (kind == ENG) {
+        if (is_start(kind)) continue;
+#ifdef DFLY
+        if (kind == FUSE) {  // this core's 48 of [anchor's embedding | hidden state], rows 0 and FHID of X, to rows 0-2
+            wait_for(B + S_X, it + 1);
+            for (uint32_t k = 0; k < 3; ++k) {
+                const uint32_t v = 48 * (32 * chip + w) + 16 * k, c = v % 3072, row = v < 3072 ? 0 : FHID;
+                const volatile tt_l1_ptr uint32_t* x = L(B + X + c / 32 * H16 + c % 32 / 16 * (H16 / 2) + row * 32);
+                volatile tt_l1_ptr uint32_t* d = L(B + FIN + k * H16);
+                for (uint32_t i = 0; i < 8; ++i) { const uint32_t a = x[i]; d[i] = a; d[8 + i] = a; d[16 + i] = a; }
+                for (uint32_t i = 24; i < 64; ++i) d[i] = 0;
+            }
+            (void)L(B + FIN + 2 * H16)[63];
+            give(HE);
+            stream_owners(OWN, 3, OOP);
+            noc_async_writes_flushed();
+            wait_for(B + S_X, it + 2);
+            continue;
+        }
+        if (kind == FHEAD) {
+            take(H);
+            count_up(at(hub, B + S_FLI));
+            continue;
+        }
+        if (kind == FCHAIN) {
+            const uint32_t drafts = L(B + HDR)[H_DRAFTS];
+            for (uint32_t i = 0; i < drafts; ++i) {
+                take(H);  // this core's part of the 128 values: row i of four row tiles
+                for (uint32_t k = 0; k < 8; ++k) noc_async_write(B + FOL + k * (H32 / 2) + i * 64, at(hub, B + FLI + w * 512 + k * 64), 64);
+                count_up(at(hub, B + S_FLI));
+                take(H);
+                send_best();
+            }
+            // the logits of all rows, as the pass leaves them (tests)
+            noc_async_write(B + OHD, get_noc_addr_from_bank_id<true>(w & 7, get_common_arg_val<uint32_t>(A_LOGITS) + (w >> 3) * 30 * H32), 30 * H32);
+            noc_async_writes_flushed();
+            continue;
+        }
+#endif
+        if (!IS_DFLY && kind == ENG) {
             wait_for(B + S_EV, ++eng);
             // this chip's 384 values of every user: the host writes half tiles (engram.cpp, tiles of height 16)
             for (uint32_t f = 0; f < 24; ++f) noc_async_write(B + EVB + 12 * 1024 * chip + 512 * f, get_noc_addr(B + TEV + H16 / 2 * f), H16 / 2);  // the upper 8 of 16 rows
@@ -69,28 +122,15 @@ void kernel_main() {
                     noc_async_write(B + OEG + H32 * j, owner(h / 3, EI + (3 * m + h % 3) * H32), H32);
                 },
                 [&](uint32_t j) { return owner((15 * w + j) % 96 / 3, S_EI); });
-        } else if (kind == HEAD) {
+        } else if (!IS_DFLY && kind == HEAD) {
             take(H);
             stamp(B, DM1, it, 0);
-            invalidate_l1_cache();
-            // per user (row) eight candidates: value in the even columns, index in the odd ones
-            auto key = [](int32_t v) { return v ^ (int32_t)((uint32_t)(v >> 31) >> 1); };
-            volatile tt_l1_ptr uint32_t *b = L(B + OBEST), *o = L(B + BESTW);
-            for (uint32_t u = 0; u < U; ++u, b += 16) {
-                uint32_t best = 0;
-                for (uint32_t i = 2; i < 16; i += 2)
-                    if (key(b[i]) > key(b[best])) best = i;
-                o[2 * u] = b[best];
-                o[2 * u + 1] = chip * 30208 + w * 960 + (uint32_t) reinterpret_cast<volatile tt_l1_ptr float*>(b)[best + 1];
-            }
-            (void)o[31];
-            noc_async_write(B + BESTW, at(hub, B + BW + 128 * w), 128);
-            count_up(at(hub, B + S_BW));
+            send_best();
             // the host reads the logits only when it samples itself. 30 half tiles
             noc_async_write(B + OHD, get_noc_addr_from_bank_id<true>(w & 7, get_common_arg_val<uint32_t>(A_LOGITS) + (w >> 3) * 30 * H32), 30 * H32);
             noc_async_writes_flushed();
             continue;
-        } else if (kind == MOE) {
+        } else if (!IS_DFLY && kind == MOE) {
             take(H);
             to_owners(LATO, 1, OPR);  // latent in (12 owners) and router logits (4)
             stamp(B, DM1, it, 0);
@@ -108,7 +148,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < 3; ++i) noc_async_write(B + OPO + i * H32, owner(w, IN2 + (NB * i + 8) * H32), H32);
             count_up(owner(w, S_IN2));
             stamp(B, DM1, it, 3);
-        } else if (kind == DENSE) {
+        } else if (kind == DENSE || kind == FMLP) {
             stream_owners(OWN, 3, OOP);
         } else {
             {
@@ -133,7 +173,7 @@ void kernel_main() {
                 for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(get_arg_val<uint32_t>(users + u), B + S_QS), 1);
             }
 #if HAS_DSA
-            if (kind == DSA) {  // the sparse layers' kernels take up to 4 rows at a time (s_d_map.h), each in a block of its own
+            if (IS_DFLY || is_sparse(kind)) {  // the sparse layers' kernels take up to 4 rows at a time (s_d_map.h), each in a block of its own
                 using namespace dsa;
                 const uint32_t K0 = dsa::arg(A_B);
                 sv::take(H);  // kv_a

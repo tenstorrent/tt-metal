@@ -57,17 +57,28 @@ void kernel_main() {
 #endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
-        if (kind == START) continue;
-        if (kind == HEAD) {
+        if (is_start(kind) || kind == FHEAD) continue;
+        if (!IS_DFLY && kind == HEAD) {
             if (me == 0) phase(16, 1, [&](uint32_t) { all(B + LSB, 128, hub, B + BESTS + 128 * chip, B + S_BEST + 16 * chip); });
             continue;
         }
-        if (kind == ENG) {
+#ifdef DFLY
+        if (kind == FCHAIN) {  // per step the chip's sum of the 128 values, then its best token
+            wait_for(B + S_X, it + 1);
+            const uint32_t drafts = L(B + HDR)[H_DRAFTS];
+            for (uint32_t i = 0; me == 0 && i < drafts; ++i) {
+                phase(16, 1, [&](uint32_t) { all(B + FLL, 512, hub, B + FL4 + 512 * chip, B + S_FLO + 16 * chip); });
+                phase(16, 1, [&](uint32_t) { all(B + LSB, 128, hub, B + BESTS + 128 * chip, B + S_BEST + 16 * chip); });
+            }
+            continue;
+        }
+#endif
+        if (!IS_DFLY && kind == ENG) {
             for (uint32_t m = 0; m < 5; ++m)
                 phase(0, 16, [&](uint32_t s) { all(B + LSE + (m * 16 + s) * PST, 3 * H16 + TAIL, xy[s], B + PE + (m * 4 + chip) * PST); });
             continue;
         }
-        if (kind == MOE) {
+        if (!IS_DFLY && kind == MOE) {
             uint32_t left = LATO / 2;  // latents and scores: to the hub, which sends them to everyone. The last packet counts
             phase(0, LATO / 2, [&](uint32_t s) {
                 const uint32_t c = --left ? 0 : B + S_LX + 16 * chip;
@@ -99,7 +110,7 @@ void kernel_main() {
             stamp(B, DM0, it, 1);
         }
 #if HAS_DSA
-        if (kind == DSA) {
+        if (is_sparse(kind)) {
             wait_for(B + S_X, it + 1);  // the header is this step's
             for (uint32_t u = 0; u < U; u += dsa::NB) {  // a batch of rows
                 for (uint32_t i = 0; i < dsa::NB; ++i) if ((int32_t)L(B + HDR + 4 * H_POS)[u + i] >= 0) sparse[i].begin();

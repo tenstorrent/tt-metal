@@ -1,0 +1,152 @@
+"""The drafter on the devices (tt/spec, second program) against its reference (ref/dfly.py).
+
+  python tests/test_dfly.py run [text] [ram]      writes <work>/spec/dfly_<text>.npz: at every anchor the token, the drafts and the logits of the four rows
+  python tests/test_dfly.py check [text]          host only: the same anchors through ref/dfly.py, fp32 and with bfp8 weights, from the target's state in <work>/spec/own
+
+The target's state is the devices' own in the first and that of the host's model with the devices' weight formats in the second (ref/spec_own.py state), so the
+logits are not those of the same input: the distance is judged against that between the bfp8 and the fp32 drafter. Tokens are the best ones, without noise."""
+import os
+import sys
+import time
+
+import numpy as np
+
+W = "/home/ttuser/bringup-hy41-opus56/work/spec"
+SPANS = ((96, 24), (2200, 24))  # first anchor, how many; every 5th position: all places in a group of 4 are met
+
+
+def anchors():
+    return [a + 5 * i for a, n in SPANS for i in range(n)]
+
+
+def run(text, a):
+    import ttnn
+    from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+    from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+    from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+    from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
+    from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
+    from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+    from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
+    from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
+    from models.autoports.tencent_hy4_1_flash.tt.spec.program import Verify
+    from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
+
+    ck, tok = Checkpoint(), np.r_[120002, 120002, np.asarray(Golden(text).tokens)].astype(int)
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        t0 = time.time()
+        tab = E.Tables() if "ram" in a else E.Tables(ram=False, populate=False, keep_warm=0)
+        one = OneUser(m, Weights(m, ck), tab, range(42), slots=4, bail=300_000_000, pool_blocks=13, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        v = Verify(one, bail=300_000_000, drafter=True)
+        one.d.write_table(0, 0, 1 + np.arange(12))
+        print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
+        at, out = 0, []
+
+        def to(end):
+            nonlocal at
+            while at < end:
+                n = min(8, end - at)
+                v.block(tok[at : at + n + 2], at, 0)
+                v.step()
+                at += n
+                if v.trace is None:
+                    ttnn.synchronize_device(m)
+                    v.capture()
+
+        def gave_up(what):
+            k = v.d.stuck(v.d.read())
+            for x in k[:16]:
+                print("RES   gave up", x)
+            print(f"RES {what}: {'WRONG, waits gave up' if k else 'no wait gave up'}", flush=True)
+            return bool(k)
+
+        for i, p in enumerate(anchors()):
+            n = 1 + i % 4  # rows of the pass before; their tokens are the text's
+            to(p - n)
+            v.block(tok[at : at + n + 2], at, 0)
+            v.step()
+            at += n
+            ttnn.synchronize_device(m)
+            mine = v.read_logits()[:n].argmax(1)
+            v.draft()
+            ttnn.synchronize_device(m)
+            if i < 2 and gave_up(f"drafter, call {i}"):
+                break
+            h = v.header()
+            acc = next((k for k in range(n - 1) if mine[k] != tok[at - n + k + 3]), n - 1)
+            pos = h[SM.H_POS : SM.H_POS + 5].astype(np.int32)
+            good = h[SM.H_ACC] == acc and pos[0] == at - n + acc + 1 and h[SM.H_TOKEN] == mine[acc]
+            out.append((int(pos[0]), int(h[SM.H_TOKEN]), h[SM.H_TOKEN + 1 : SM.H_TOKEN + 5].copy(), v.read_logits()[:4].copy()))
+            if not good or i < 3:
+                print(f"RES anchor {p}, {n} rows: accepted row {h[SM.H_ACC]} (host {acc}), rows at {pos}, tokens {h[SM.H_TOKEN : SM.H_TOKEN + 5]}: {'ok' if good else 'WRONG'}", flush=True)
+        np.savez(f"{W}/dfly_{text}.npz", p=[o[0] for o in out], anchor=[o[1] for o in out], drafts=np.stack([o[2] for o in out]), logits=np.stack([o[3] for o in out]))
+        gave_up("end")
+        # time: pass and drafter in turn, going on by themselves
+        ttnn.synchronize_device(m)
+        for k in (4, 2):
+            v.block(tok[at : at + 3], at, 0, drafts=k)
+            for _ in range(2):
+                v.step(), v.draft()
+            ttnn.synchronize_device(m)
+            t0 = time.perf_counter()
+            for _ in range(40):
+                v.step(), v.draft()
+            ttnn.synchronize_device(m)
+            t1 = time.perf_counter()
+            h = v.header()
+            print(f"RES pass of {k + 1} rows and {k} drafts: {(t1 - t0) / 40 * 1e3:.3f} ms, now at position {h[SM.H_POS]} (from {at})", flush=True)
+        gave_up("rounds")
+        v.close()
+        one.close()
+
+
+def check(text):
+    import torch
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/../ref")
+    import hy_ref
+    import metrics
+    import quant_sim
+    from dfly import DFly, Hist
+    from goldens import Golden
+
+    torch.set_num_threads(6)
+    torch.set_grad_enabled(False)
+    z, s = np.load(f"{W}/dfly_{text}.npz"), torch.load(f"{W}/own/{text}.pt", weights_only=False)
+    ck = hy_ref.Checkpoint()
+    ref = type("R", (), dict(c=hy_ref.load_cfg(), ck=ck))()
+    p, hist = torch.from_numpy(z["p"]).long(), Hist(s["lat"], s["krot"], s["hidden"], s["sel"])
+    toks = torch.from_numpy(np.asarray(Golden(text).tokens)).long().clone()
+    toks[p] = torch.from_numpy(z["anchor"]).long()
+    ds = torch.from_numpy(z["drafts"].astype(np.int64))
+
+    def ref_logits(d):
+        """the rows' logits, given the devices' drafts before them"""
+        lg = []
+        h = d.hidden(hist, toks, p)
+        d.chain(h, toks, p, pick=lambda x, q: (lg.append(x.numpy()), x.argmax(-1))[1], forced=torch.cat((ds, ds[:, :3]), 1))
+        return np.stack(lg[:4], 1)
+
+    d = DFly(ref)
+    fp32 = ref_logits(d)
+    d.p = {k: quant_sim.bfp(x, 7) if x.ndim == 2 and min(x.shape) >= 32 and x.shape[0] % 16 == 0 else x for k, x in d.p.items()}  # as ref/spec_own.py
+    d.head = quant_sim.bfp(d.head, 7)
+    b8 = ref_logits(d)
+    dev = z["logits"]
+    bad = False
+    for name, sel in (("below 2048", p.numpy() < 2048), ("past 2048", p.numpy() >= 2048)):
+        for i in range(4):
+            if not sel.any():
+                continue
+            f = lambda x, y: metrics.compare(y[sel, i], x[sel, i])
+            (k1, t1), (k2, t2) = f(dev, fp32), f(b8, fp32)
+            own = (dev[sel, i].argmax(-1) == z["drafts"][sel, i]).all()
+            good = own and np.mean(k1) < 0.02 + 2 * np.mean(k2)
+            bad |= not good
+            print(f"RES {name}, draft {i + 1}, {sel.sum()} anchors: devices to fp32 KL {np.mean(k1):.4f} max {np.max(k1):.4f} top-1 {100 * np.mean(t1):.0f} %; host with bfp8 {np.mean(k2):.4f} max {np.max(k2):.4f} top-1 {100 * np.mean(t2):.0f} %; draft = best logit {bool(own)}: {'ok' if good else 'WRONG'}")
+    sys.exit(int(bad))
+
+
+if __name__ == "__main__":
+    text = next((x for x in sys.argv[2:] if x != "ram"), "own_chem")
+    check(text) if sys.argv[1] == "check" else run(text, sys.argv[2:])

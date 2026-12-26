@@ -13,6 +13,15 @@ void kernel_main() {
         noc_async_write(B + from, at(lane, B + to), len);
         count_up(at(lane, B + LCNT + 16 * slot));
     };
+#ifdef DFLY
+    auto copy = [](uint32_t from, uint32_t to, uint32_t words) {
+        const volatile tt_l1_ptr uint32_t* s = L(from);
+        volatile tt_l1_ptr uint32_t* d = L(to);
+        invalidate_l1_cache();
+        for (uint32_t i = 0; i < words; ++i) d[i] = s[i];
+        (void)d[words - 1];
+    };
+#endif
     auto to_users = [&]() {  // this owner's part of every user's scalars
         write_and_count(
             U, [&](uint32_t i) { const uint32_t u = (i + me) % U; noc_async_write(B + SO + u * 1024, at(get_arg_val<uint32_t>(2 + u), B + GI + me * 1024), 1024); },
@@ -30,19 +39,34 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* t = entry(B, it, ntab);
         const uint32_t kind = t[T_KIND];
         *L(B + S_ITEM) = it + 1;
-        if (kind == HEAD) continue;
+        if (is_head(kind)) continue;
         wait_for(B + S_NX, it + 1);
-        if (kind == START) {
+        if (kind == START || kind == FSTART) {
             wait_for(B + S_H, 2 * it + 1);  // the header: every user's token
             const volatile tt_l1_ptr uint32_t* tok = L(B + HDR + 4 * H_TOKEN);
-            for (uint32_t u = 0; u < U; ++u) noc_async_read(get_noc_addr_from_bank_id<true>(tok[u] & 7, t[T_EXPERTS] + (tok[u] >> 3) * 6144 + 192 * me), B + XO + 192 * u, 192);
+#ifdef DFLY
+            const uint32_t used = FROWS;
+#else
+            constexpr uint32_t used = U;
+#endif
+            for (uint32_t u = 0; u < used; ++u) noc_async_read(get_noc_addr_from_bank_id<true>(tok[u] & 7, t[T_EXPERTS] + (tok[u] >> 3) * 6144 + 192 * me), B + XO + 192 * u, 192);
             noc_async_read_barrier();
             noc_async_write_one_packet_set_state(get_noc_addr(B + PO), 32);
-            for (uint32_t u = 0; u < U; ++u)
+            for (uint32_t u = 0; u < used; ++u)
                 for (uint32_t f = 0; f < 6; ++f) noc_async_write_one_packet_with_state(B + XO + 192 * u + 32 * f, B + PO + H16 / 2 * f + 32 * u);
             noc_async_write_barrier();
+#ifdef DFLY
+            // the hidden state behind the last right token, still in X of the pass before
+            for (uint32_t f = 0; f < 6; ++f) copy(B + X + 3 * me * H16 + f * (H16 / 2) + 32 * L(B + HDR)[H_ACC], B + PO + f * (H16 / 2) + 32 * FHID, 8);
+#endif
             give(H_P);
-        } else if (kind == ENG) {
+#ifdef DFLY
+        } else if (kind == FNORM) {  // this item's rows are its input's
+            wait_for(B + S_X, it);
+            copy(B + X + 3 * me * H16, B + PO, 3 * H16 / 4);
+            give(H_P);
+#endif
+        } else if (!IS_DFLY && kind == ENG) {
             wait_for(B + S_EI, ei += 15);
             give(H_P);
             for (uint32_t m = 0; m < 5; ++m) {
@@ -57,7 +81,7 @@ void kernel_main() {
             give(H_K);
         } else {
             give(H_P);  // the constants
-            if (kind == MOE) {
+            if (!IS_DFLY && kind == MOE) {
                 if (me < LATO) {
                     wait_for(B + S_IN, in += WS);
                     give(H_P);
@@ -91,7 +115,7 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 wait_for(B + S_IN2, in2 += 9);
             } else {
-                if (kind == SWA && me < LATS) {  // 32 values of the token's latent: to every user's core
+                if (!IS_DFLY && kind == SWA && me < LATS) {  // 32 values of the token's latent: to every user's core
                     wait_for(B + S_IN, in += WS);
                     give(H_P);
                     take(H_STATS);

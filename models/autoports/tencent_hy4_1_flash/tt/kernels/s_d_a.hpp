@@ -16,6 +16,7 @@ void item(const Batch& J) {
     noc_async_read_barrier();
     invalidate_l1_cache();
     *W(B + C_PT) = J.seq;
+#ifndef DFLY
     if (own > PRIOR) {
         const uint32_t nb = (n + 15) >> 4, mine = nb > me ? (nb - me + K - 1) / K : 0;
         const uint32_t late = late_block(J, chip), t0 = get_timestamp_32b();  // late: its last key is made in this batch
@@ -42,9 +43,10 @@ void item(const Batch& J) {
             a_ring = (a_ring + 1) % RINGP;
         }
     }
+#endif
     uint32_t own_at[NB];
     for (uint32_t i = 0; i < J.n; ++i) own_at[i] = own_group(J, i, chip, pt);
-    Units u{B, me, 0, DONE_A, arg(A_LAT) + J.sub * arg(A_LATS), J};
+    Units u{B, me, 0, DONE_A, arg(A_LAT) + pool_of(J.sub) * arg(A_LATS), J};
     u.run(own_at);
     noc_async_writes_flushed();
 }
