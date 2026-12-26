@@ -1,4 +1,4 @@
-Current item — fix expert input overwrite across asynchronous row rings | 2026-12-26T20:17:24Z | Next — repeat exact page and multi-page tests | B1 32768 DRAM 64.01%
+Current item — verify served traffic after on-chip residual handoff | 2026-12-26T20:20:22Z | Next — inspect corrected expert overlap and select candidate | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1459,3 +1459,9 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 30ebb80dcd1, 19.010 s. Joint schedule failed on E8, 128 rows, mode 2. The independent arrangement was exact without staging. With staging and both final waits omitted, 2596 of 1376256 values differed. Largest .00198364 on rank 2 row 20. The fast ring workers can send the next input into CB7 before a remote worker finishes copying its segment to CB2. The original staged test retained the all-worker wait. The original ring completion test did no concurrent scatter. Neither combination had been a shipping default. The Python assertion closed devices cleanly. Do not use the results of earlier queued staging probes for selection.
 * Correctness repair estimate .25 h plus .14 h device. Alternate retired CB7 and resized bias scratch CB11, each holding at least 17 BF16 tiles. There is always a grid rendezvous after each up product and another after down, both before reusing either staging slot two waves later. The alternative is to wait for all workers before scattering. Fewer waits were worth 2.26 ms for two waits, so protecting the fast path with 20 KiB of extra L1 could still save ~1.1 ms per 1024. Compare all original masks, windows and distributions including the failing case, whole-model prompts and shortened multi-page inputs on the repaired revision. Require the projected technical gain to survive in the joint test.
+
+### Profiled tail trial
+
+* [Physical prefix through 32768](measurements/24bf08ffbbd.md) at 24bf08ffbbd. 20261226-201605 took 235.076 s. Profiled the same BFP8_B tail as 7e453b5b89d. Both routed counters match all independently logged IDs, all ranks on every timed repeat. B1 4096/32768 4.3720/4.6724 ms, 67.67/67.00%. B16 18.8106/21.6888 ms, 74.32/74.65%. B1 gain .2179 ms at 32768 vs .242 predicted. Of 1.5420 ms over ideal, the layer programs account for .5505 Mamba, .4631 attention, .4612 experts and .0191 vocabulary. Remaining .0482 ms includes unmarked submission and timing variance. Standalone 128/4096/32768 prefill .042787/.507023/4.418435 s, 3.05/8.26/9.30% of the FPU peak. The experimental scatter was off, so the earlier staging defect does not affect these values.
+* 96068529dcf offline compile passed first and second staging strategies, single-page and long cases. The original 30ebb80dcd1 schedule, adjacent prefix experiment and shortened variable-length programs are now queued on this version. Jobs already queued on the older programs are additional diagnostics only. Exact equality remains required for every output.
+* The CPU teacher for GPQA #95 completed in 4704.43 seconds, including its repeated segment of 49371 retokenized IDs. #31 and the 1M reference remain in progress.
