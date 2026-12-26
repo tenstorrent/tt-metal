@@ -86,3 +86,20 @@ Use `python oracles.py terminal /new/results/directory` for Terminal-Bench. All 
 ## Reply summaries
 
 Use `python progress.py "$SNAPSHOT/swe2"` during or after the run. The launcher also writes `response_summary.json` in each completed suite. Zero-based turn indices identify possible repetitions, caps, network commands and missed cache opportunities for manual review. The prefix check compares cached tokens to the previous prompt rounded down to the nearest eligible multiple of 128. A client that changes its history can legitimately miss that boundary. Active request seconds are the union of intervals at the relay. Tokens per active second exclude gaps between requests. The wall-time throughput, inter-token latency and TTFT in `score.json` remain the reported metrics.
+
+## First paired Pro smoke run
+
+Server 4a44cfa2e4e, harness 5b9ae84c0ce, job runner ad49116baae. Use `CASCADE_BULK=1 CASCADE_FP32_RESIDUAL=0 CASCADE_BFP8_HEAD=0 python models/autoports/nemotron_cascade/evals/launch.py --rev 4a44cfa2e4e --harness 5b9ae84c0ce swe2`. Snapshot `/tmp/nemotron-cascade-qb2/20261226-040113-4a44cfa2e4e/swe2/` contains settings, responses, verdicts, metrics and the audited score. Use the one-user prefix configuration and 1:12 interleaving. The agent received the card sampling settings and default thinking on each of 71 calls.
+
+| Task | Calls | Generated | Reused / input | Seconds including verification | Required tests passed |
+|---|---:|---:|---:|---:|---:|
+| OpenLibrary (small) | 54 | 14,241 | 1,274,752 / 1,325,685 | 141.60 | 59/59 |
+| Vuls (large) | 17 | 5,933 | 205,440 / 229,164 | 130.10 | 60/60 |
+
+Both raw and audited scores were 2/2 (100%, Wilson 95% interval 34.24–100%). Each level scored 1/1 (20.65–100%). Both intervals include the 59.4% reference. These trials are distinct from the 30 frozen gate tasks. The two patches modified only the MARC publisher parser and the Ubuntu support dates respectively. Every shell command in both trajectories matched the corresponding recorded tool call. All six network flags were XML namespace strings in MARC fixtures. Neither agent fetched a fix. None of the calls hit a length cap or a prefix regression.
+
+The two tasks took 271.695 s and generated 20,174 tokens. The mean first token took 697.05 ms, with 161.59 tokens/s per user while decoding, 115.70 tokens/s during the 174.365 s of active HTTP requests and 74.25 tokens/s over the full evaluation. Host sampling accounted for 0/20,174 steps. No preemptions occurred. The server reused 1,480,192/1,554,849 input tokens (95.20%) vs the 95.44% forecast. After scoring, vLLM's zero-timeout process manager force killed EngineCore on shutdown at 04:08:16. The parent process exited zero. The wrapper detected this failure and reset the target after its allocation and board-user checks.
+
+The short run's 74,657 uncached inputs divided by the summed TTFTs give an effective 1,508.6 input tokens/s. Applying this rate and 39.334 ms per step (36.903 ms at B16 and 32,768 plus 2.431 ms nucleus sampling) to the same six-worker Pro forecast reduces the estimate to 0.96 h for the median case or 2.27 h under the stress assumptions. Add 0.15 h for six-worker verification in isolation. Extra overhead can come from imbalanced agent lengths, tool execution, prefix eviction and longer contexts.
+
+Estimate for the first short run was 0.42 h plus verification. Actual device wall was 0.119 h including startup and verification, plus recovery. A prior waiting request was canceled before launch to use the updated wrapper. The request queued at 03:52:28 and acquired the device at 04:01:13. Audit and reply diagnostics overlapped with the tail kernel work. Diagnostic scripting and review estimate 0.12 h, actual 03:52:28–04:10:00 including queue and monitoring (0.292 h, overlapping kernel work).

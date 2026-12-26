@@ -144,3 +144,34 @@ The NoC0 direct profiles at 19b11b65167 ran at 03:15:48 and 03:16:17. The B1 pro
 NoC0 improved all B1 and B16 whole-layer points. At the largest test B16, median worker read and free-buffer waits fell to 6,418 and rose to 12,096 cycles per page respectively. Yet the bottleneck worker took about 32,000 cycles per page. Splitting K and V over two networks can reduce skew. A balanced split limited by ~220 GB/s on the slower network gives a 19.5 ms payload floor. Estimate 21–25 ms with overhead. Keep single-network operation on short histories to avoid delaying the first V read until the writer has published Q.
 
 868fae303a3 ran 03:32:19–03:32:57 after two pre-launch Slurm socket timeouts. All six real checkpoint deltas passed. All 16 rows matched solo at 0, 896, 4,096 and 32,768. At 4,096 the B16 transfer interval fell from 82,234 to 12,233 cycles, exceeding the estimate. B1 measured 92.886, 117.151 and 171.909 µs at contexts 0, 4,096 and 32,768. B16 took 127.008, 258.532 and 1,112.398 µs. Whole-layer comparisons include concurrent weight-prefetch and normalization changes. The measured B16 mixer saved about 53.6 µs at 4,096, comparing 209,344 against 281,676 cycles.
+
+## Separate long streams
+
+c9d91d88673 streams V through the writer after it publishes Q. The reader starts fetching K independently. When a worker would have eight or fewer pages, leave both streams with the reader so that the first V page can arrive during projection. Full and partial pages keep the same NaN-safe tail handling. Estimated 0.20 h. Design and script 02:51:58–02:52:35, 03:17:10–03:17:58, kernel and bitwise test changes 03:33:01–03:34:47 (0.053 h total). The first waiting script was stopped before it could take the job lock to join the ordinary serialized queue. The committed device test at be89bf34c3b ran 03:56:06–03:57:26 (0.022 h). The interval between implementation and the device run overlapped the evaluation launcher and its tests.
+
+| Context | B1 µs | B1 mixer cycles | B16 µs | B16 mixer cycles |
+|---:|---:|---:|---:|---:|
+| 0 | 95.304 | 52,363 | 128.511 | 45,887 |
+| 4,096 | 119.500 | 82,386 | 261.861 | 212,670 |
+| 32,768 | 175.608 | 132,406 | 857.546 | 1,011,125 |
+| 131,072 | 311.585 | 325,046 | 2,809.955 | 3,550,936 |
+| 1,048,576 | 1,384.572 | 1,703,369 | 21,159.494 | 27,570,800 |
+
+The B16 final history now takes 21.16 ms against a 16.78 ms KV-only floor (79.3%). Median K read time in this case was 3,936 cycles per worker per sampled page and the K queue was full for another 15,320 cycles. At B1 the final history took 1.385 ms against the 1.049 ms floor (75.7%). Compared to 19b11b65167 the gains include concurrent projection changes. Most of the reduction is visible in the stage markers. The mixed-position B16 tests covered 0, 4096, 6144, 32768 and 65535, the B4 and B8 tests covered 65535 and 32768. All rows matched solo bit patterns, including near the new threshold. B1 positions 98304 and 1048575 passed the dense SDPA test. The latter had relative L2 0.0017762 and PCC 0.99999857 on all ranks.
+
+## Traced T128 tails
+
+For 65–127 rows, replacing 3–4 launches of T32 with one launch of T128 preserves the count of useful KV reads. The eight-head query groups use the same 12 KV stripes as T32 and one tree per query row. With T32 at 2.137 ms and T128 at 4.674 ms under a 131,072-token prefix, expect 1.7–3.9 ms saved per mixer. At the end of a 1M prompt the estimate is 14–31 ms from T32 at 16.300 ms and T128 at 34.535 ms. At 64 rows or fewer the two-launch alternative can be cheaper. T128 uses metadata[2] for 1–128 valid rows only when metadata[6] is one. It writes only live KV rows and zeroes inactive output. Estimate 0.12 h, implementation and runtime checks 04:05:08–04:08:27 (0.055 h).
+
+## Decode arithmetic study
+
+Stage times on be89bf34c3b put the B1 empty-history attention body at 52,363 cycles, including 9,621 for clearing, publishing Q and appending KV, and 32,503 for attention and normalization. At 4,096 history length the reduction adds roughly 7,500 cycles per level. Test four cumulative changes and require exact agreement with the reference path. Keep the default implementation unchanged until measured. Estimate 0.25 h before queueing. The script templates were prepared during prior waits.
+
+| Bit | Change | Expected cycles saved |
+|---|---|---|
+| 1 | Clear 64 KiB CB5 padding after Q is available | 2,048 per call at 32 bytes/cycle if entirely hidden |
+| 2 | Compute the maximum and two full-precision factors in one acquisition | 2,500 per tree level, bringing the measured ~7,500 to ~5,000 |
+| 4 | Load the maximum once per pair of score tiles, exponentiate only upper faces | 2,000 per page for 4 tiles × 16 fewer 32-lane SFPU iterations plus two fewer broadcasts |
+| 8 | One FP32 format setup across the denominator and four numerator tiles | 1,000 per page after the first, assuming 70 cycles per redundant setup |
+
+Use the same 128-token page, HiFi4, FP32 score and online-state arithmetic, load formats, exact exponential, round-to-nearest final BF16 output and 96-leaf tree. The test harness creates thin translation units under each job's snapshot, each with the probe constant and the absolute path to the same frozen parent source.
