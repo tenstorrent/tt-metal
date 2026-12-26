@@ -172,3 +172,12 @@ After every decode step the host's engram thread writes the rows for a possible 
 thread has answered the last step, before the image is copied (first version 6cf56eb5ccf waited behind the copy; being corrected).
 Not affected, by reading: switches between the one-user and the 16-user program (servers of 05:05Z and 05:37Z, GPQA-10). The host writes only to
 core (5,5), where these programs keep nothing but such rows in that range, and the thread answers steps in order. Only prefill is exposed.
+
+## References on the served model's own replies (2026-12-26 06:28Z, commit a07eb952bbd)
+
+Four texts from GPQA-10 (gpqa10_a), 12,050 tokens, 11,188 of them written by the served model, 4,424 behind position 2048. Host simulation of the
+device's weight formats against fp32, everything else fp32 (KL mean / p95 / top-1): own_chem 0.0143 / 0.056 / 95.8, own_quantum 0.0181 / 0.074 /
+95.2, own_phys 0.0121 / 0.056 / 96.7, own_bio 0.0296 / 0.142 / 94.6; all 0.0169 / 0.069 / 95.6, before 2048 0.0178, behind it 0.0155.
+The hand-written texts above gave 0.0106 / 0.057 / 97.0: they understate what the formats cost. Accuracy is judged on own_* from here on.
+Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives, of which the formats explain about 0.014; whether
+the device sampler adds the rest is to be checked on replies whose token ids were logged.
