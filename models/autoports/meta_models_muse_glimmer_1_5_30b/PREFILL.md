@@ -134,9 +134,48 @@ R = 4: last chunk of 3008 tokens. R = 1: second chunk of 256 tokens. FPU = the s
 | post norm + output write | 57 | - | 14 | - |
 | layer | about 2620 | | about 1019 | |
 
+## Serving interface (measured, `tests/test_prefill_serve.py`, commit 46f6126acc7, multicast version)
+
+`Prefill.warmup(trace)`, `submit(rows, last_row)`. Traced and untraced runs give the same bits, chunks of 128 and 512
+tokens too, and two rows in one call equal each row alone. Logits of decode's head-only program on the hidden row:
+
+| prompt | KL against the reference | top-1 |
+|---|---|---|
+| short, 100 tokens | 4.5e-4 | right |
+| short, 256 tokens | 6.4e-5 | right |
+| long, 2777 tokens | 6.3e-5 | right |
+| long, 3008 tokens | 8.6e-4 | right |
+
+Wall time from tokens to the hidden row on the device, traced, no head: 128 tokens 35.3 ms, 256: 48.5, 512: 88.5,
+4096: 746, 32768: 6563. K of layer 0 at positions 1048064 to 1048575: rel. error 9.7e-3 (logits near 1M not checked).
+The rope table for 1M positions takes 268 MB of DRAM per chip.
+
+## Stage times after the multicast fix (measured, layer 0, last chunk of the long text, median over the cores, us)
+
+| stage | R = 4 | FPU | R = 2 | FPU |
+|---|---|---|---|---|
+| pre-attention norm | 16 | - | 11 | - |
+| q, k, v, gate columns | 207 | 59 | 124 | 30 |
+| scatter | 39 | - | 6 | - |
+| attention, KV write and read | 142 | | 91 | |
+| o_proj | 73 | 24 | 48 | 12 |
+| all-reduce | 174 | - | 78 | - |
+| post + pre norm | 44 | - | 16 | - |
+| gate | 244 | 118 | 163 | 59 |
+| up | 280 | 118 | 160 | 59 |
+| down | 250 | 118 | 163 | 59 |
+| all-reduce | 239 | - | 73 | - |
+| post norm + output write | 64 | - | 26 | - |
+
 ## Attempts
 
 | what | expected | measured |
 |---|---|---|
 | compute kernel at O2 instead of O3 | fits the 69 KB kernel-config ring (O3: 80 KB program) | fits; speed at O3 unknown |
 | linked multicasts behind a barrier | no hang | no hang; R = 4: 135 -> 93 ms, R = 2: 79 -> 51, R = 1: 56 -> 37 per chunk |
+| ring of unicasts instead of multicasts, gate and up in one pass, two half-chunks in flight (R = 2 x 2) | 512 tokens: about 770 us per layer | layer 0: 1184 us per 512 tokens (from about 1780 at R = 4), same accuracy |
+| two ring blocks per DEST section (fewer fp32 packs) | down from 133 to about 90 us | 121-128 us: the pack is not the limit |
+| exp of the attention on the pack thread, 21-bit exp | attention from 57 to about 35 us | 46-49 us |
+| 10-instruction exp (quadratic, 2.1e-3 rms after bf16) | less | 42-43 us, output error unchanged (5.27e-3) |
+| bound: no products, no weights | - | q, k, v, gate columns still 80 us: the ring's hops are the limit. Eight flows (two hops of each team) shared one NoC row |
+| bound: no products | - | the feed-forward half still 294 us: the weight stream runs at about 360 GB/s there, not 510 |
