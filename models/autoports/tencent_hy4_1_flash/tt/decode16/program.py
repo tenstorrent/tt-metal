@@ -52,13 +52,14 @@ class Roles:
         self.user = sorted(free, key=lambda c: abs(c[0] - 5) + abs(c[1] - 4.6))[:16]
         free = [c for c in free if c not in self.user]
         self.own = free[:32]
-        self.k = free[32:48]  # reserved for the attention over the latents
+        self.k = free[32:48]  # attention over the latents, one user each
 
 
 class Decode16:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None, arena=None):
+    def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None, arena=None, rings=16, ring=None):
+        """rings: slots of latents per sliding-window layer. ring: the one-user program's rings (Decode.ring, same layout), to share them"""
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("U_BAIL", str(bail))] if bail else []
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
@@ -78,9 +79,20 @@ class Decode16:
         self.reloads = 0
         self.logits = ttnn.from_torch(z(1, 1, 32, 30 * M.H32 // 4), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
+        self.swa, self.rings = [l for k, l in items if k == SWA], rings
+        self.ring = ring if ring is not None else ttnn.empty((1, 1, max(len(self.swa), 1) * rings * 32, M.KUNIT // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        assert M.KEND <= M.EVR and M.LNW + 42 * 2048 <= M.EVR
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()
+
+    fill_ring = one.Decode.fill_ring
+
+    def write_rings(self):
+        """tests: ring_h, uint16 [layers x slots, 1024 positions, 640], to DRAM"""
+        x = np.concatenate([one.ring_pages(r) for r in self.ring_h])[None, None]
+        h = ttnn.from_torch(torch.from_numpy(x.view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        ttnn.copy_host_to_device_tensor(h, self.ring)
 
     def reload(self, tokens, pos, feed, slots=None, temperature=None, seeds=None):
         """the next step consumes tokens[u] at pos[u] (-1: row not in use) with the engram rows of `feed`; later steps go on by themselves"""
@@ -141,6 +153,12 @@ class Decode16:
             if kind in (SWA, DSA):
                 q = w(f"model.layers.{l}.self_attn.q_a_layernorm.weight")  # groups of 16 values, each in four rows
                 self.put([r.hub], M.QWS + sub * 16384, np.repeat(q.reshape(64, 1, 16), 4, 1))
+            if kind == SWA:
+                a = f"model.layers.{l}.self_attn."
+                self.put(r.user, M.LNW + sub * 2048, w(a + "kv_a_layernorm.weight"))
+                sink = one.hi_lo(np.exp(w(a + "learnable_sink_param")).reshape(4, 16))
+                for c in range(4):
+                    self.put(r.k, M.KSINK + sub * 64, sink[c], c)
             elif kind == ENG:
                 p = f"model.layers.{l}.engram_layer."
                 bias = np.stack([w(p + f"key_projs.{m}.bias") for m in range(4)] + [w(p + "value_proj.bias")]) / 4
@@ -186,7 +204,7 @@ class Decode16:
         if self.arena:
             assert self.arena.size >= self.size
             self.l1 = self.arena.l1
-            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024)
+            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.KL)
             self.arena.put("sixteen", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] + [M.META] if a >= used])
             return self.arena.load("sixteen")
         if getattr(self, "l1", None) is not None:
@@ -200,7 +218,7 @@ class Decode16:
 
     def role(self, c):
         r = self.r
-        for n, cs in (("W", r.W), ("own", r.own), ("user", r.user), ("lane", r.lanes), ("hub", [r.hub])):
+        for n, cs in (("W", r.W), ("own", r.own), ("user", r.user), ("lane", r.lanes), ("hub", [r.hub]), ("K", r.k)):
             if c in cs:
                 return f"{n}{cs.index(c)}"
 
@@ -238,6 +256,8 @@ class Decode16:
 
         c = [cb(W, *a) for a in ((0, b8, (32, 32)), (1, b8, (32, 16)), (2, b4, (32, 32)), (3, b16, (32, 32)), (9, b4, (32, 16)), (4, b16, (16, 32)), (5, b16, (16, 16)), (6, f32, (16, 32)), (10, f32, (32, 32)),
                                  (13, f32, (32, 32)), (14, f32, (16, 32)), (18, b8, (16, 32)), (19, b16, (32, 32)), (20, b16, (16, 16)))]  # fmt: skip
+        KS = crs(self.r.k)
+        c += [cb(KS, *a) for a in ((0, b16, (16, 32)), (1, b16, (32, 32)), (2, b16, (16, 32)))] + [sync(KS, i, 8) for i in (3, 4)]
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2), sync(W, 7, 2)]
         O, H = crs(self.r.own + self.r.user), crs([self.r.hub])
         c += [cb(V, *a) for a in ((0, f32, (32, 32)), (4, f32, (32, 32)))] + [cb(H, 13, b16, (32, 32))]
@@ -251,7 +271,7 @@ class Decode16:
                   self.consts.buffer_address()]  # fmt: skip
         ks, K = [], ttnn.KernelDescriptor
 
-        def add(src, cores, args, config, ct=()):
+        def add(src, cores, args, config, ct=(), common=common):
             ra = ttnn.RuntimeArgs()
             for x, y in cores:
                 ra[x][y] = args((x, y))
@@ -268,6 +288,7 @@ class Decode16:
             c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
             return c
 
+        kc, kw = [self.xy(c) for c in r.k], common + [self.ring.buffer_address(), self.rings] + [self.xy(c) for c in r.W[::2]]
         own, user = [self.xy(c) for c in r.own], [self.xy(c) for c in r.user]
         a, b = self.xy((0, 0)), self.xy((10, 9))
         # the lanes first: the fabric connections are appended to kernel 0's arguments
@@ -275,16 +296,19 @@ class Decode16:
         for n in (0, 1):  # NoC of the bank reads
             cs = [c for c in r.W if r.noc[c] == n]
             add("u_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
-            add("u_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]], dm(1 - n, n))
+            add("u_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kc, dm(1 - n, n))
         add("u_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], False, ttnn.MathFidelity.HiFi3), ct=[*self.slots, APRON])
         add("u_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])] + user, dm(1, 0))
         add("u_own_prep.cpp", r.own, lambda c: [r.own.index(c)], dm(0, 1))
         add("u_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 1]))
-        add("u_user_dm.cpp", r.user, lambda c: [r.user.index(c)], dm(1, 0))
+        add("u_user_dm.cpp", r.user, lambda c: [r.user.index(c), kc[r.user.index(c)]], dm(1, 0))
         add("u_user_half.cpp", r.user, lambda c: [r.user.index(c)], dm(0, 1))
         add("u_user_c.cpp", r.user, lambda c: [], cc([0]))
         add("u_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("u_hub_c.cpp", [r.hub], lambda c: [], cc([0]))
+        if self.swa:
+            for src, cfg in (("u_k_a.cpp", dm(0, 1)), ("u_k_b.cpp", dm(1, 0)), ("u_k_c.cpp", cc([], False, ttnn.MathFidelity.HiFi3))):
+                add(src, r.k, lambda c: [r.k.index(c)], cfg, common=kw)
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         for h, c in enumerate(r.lanes):
@@ -297,4 +321,4 @@ class Decode16:
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
             d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
-        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.consts, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
+        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.consts, self.ring, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)

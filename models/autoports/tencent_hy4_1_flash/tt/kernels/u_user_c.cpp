@@ -1,5 +1,6 @@
 // user core, compute: sums the owners' parts of one user's scalars, the mixing weights of a boundary, the routing weights
 #include "u_math.hpp"
+#include "att_sfpu.hpp"
 using namespace d16;
 using bnd::C_O32; using bnd::H_K; using bnd::H_P; using bnd::H_STATS;
 uint32_t B;
@@ -31,7 +32,8 @@ void kernel_main() {
     compute_kernel_hw_startup(bnd::C_DST, C_O32);
     begin_sfpu();
     for (uint32_t item = item0; item < item0 + items; ++item) {
-        const uint32_t kind = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32)[T_KIND];
+        volatile uint32_t* tab = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32);
+        const uint32_t kind = tab[T_KIND];
         if (kind == HEAD) continue;
         if (kind == MOE) {
             next(H_P);
@@ -39,6 +41,24 @@ void kernel_main() {
             load(B + TB, 0);
             BSFPU(topk_weights);
             out(0, B + TO);
+        } else if (kind == SWA) {
+            constexpr uint32_t C_B32 = 6;  // bf16 32x32
+            next(H_P);
+            tile_regs_acquire();
+            load(B + UROT, 0);
+            load(B + LNW + tab[T_SUB] * 2048, 1);
+            load(B + ULAT, 3);
+            BSFPU(lat_norm);
+            BSFPU(rope_split_lat);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format<true>(C_B32);
+            wr_at(C_B32, B + UTOK);
+            pack_tile<true>(2, C_B32, 0);
+            tile_regs_release();
+            cb_reserve_back(H_STATS, 1);
+            cb_push_back(H_STATS, 1);
+            pack_reconfig_data_format<true>(C_O32);
         } else if (kind == ENG) {
             sum_owners();
             BSFPU(u_eng_place);

@@ -60,6 +60,29 @@ inline void write_and_count(uint32_t n, W write, C counter) {
         for (uint32_t j = i; j < e; ++j) noc_semaphore_inc(counter(j), 1);
     }
 }
+// Writes of one size, one packet each, alternating between two command buffers (k_dm.h). end() before any flush or barrier
+struct Tx {
+    static constexpr uint32_t BUF[2] = {write_cmd_buf, write_reg_cmd_buf};
+    uint32_t n = 0;
+    static FORCE_INLINE uint32_t core(uint32_t xy) { return (uint32_t)(at(xy, 0) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK; }
+    FORCE_INLINE void begin(uint32_t len) {
+        for (uint32_t b : BUF) ncrisc_noc_write_set_state<false, true>(noc_index, b, get_noc_addr(0, 0, 0), len, NOC_UNICAST_WRITE_VC);
+    }
+    FORCE_INLINE void send(uint32_t core, uint32_t src, uint32_t dst) {
+        const uint32_t b = BUF[n & 1];
+        while (!noc_cmd_buf_ready(noc_index, b));
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_RET_ADDR_COORDINATE, core);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_TARG_ADDR_LO, src);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_RET_ADDR_LO, dst);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+        ++n;
+    }
+    FORCE_INLINE void end() {
+        noc_nonposted_writes_num_issued[noc_index] += n;
+        noc_nonposted_writes_acked[noc_index] += n;
+        n = 0;
+    }
+};
 // CB handshakes with the compute kernel: one page = one event
 inline void give(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }

@@ -1,4 +1,4 @@
-// user core, data movement (NoC 1): one user's routing (the 16 best of 512 scores) and scalars of every boundary. Args: user
+// user core, data movement (NoC 1): one user's routing (the 16 best of 512 scores) and scalars of every boundary. Args: user, its K core
 #include "u_best.hpp"
 #include "bnd.hpp"
 using namespace d16;
@@ -20,7 +20,7 @@ void kernel_main() {
     U_ARGS;
     U_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &moe = cnt[0], &g = cnt[1];
+    uint32_t &moe = cnt[0], &g = cnt[1], &kv = cnt[2];
     const uint32_t ends = TIDS + 96 + 4 * (me & 3);  // a NoC write keeps the place within 16 B
     volatile tt_l1_ptr uint32_t *t = L(B + UT), *o = L(B + UO), *gs = L(B + GS);
     auto send_k = [&](uint32_t from) {  // 512 B of the owners' message
@@ -37,6 +37,18 @@ void kernel_main() {
             give(H_P);
             take(H_STATS);
             send_k(UO);
+        } else if (kind == SWA) {  // the token's row for the K core
+            for (uint32_t j = 0; j < 2; ++j)
+                for (uint32_t f = 0; f < 4; ++f) noc_async_write(B + ROPE + j * T32 + f * 1024 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
+            noc_async_write_barrier();
+            wait_for(B + S_KV, kv += LATS);
+            stamp(B, DM0, it, 0);
+            give(H_P);
+            take(H_STATS);
+            const uint32_t k = get_arg_val<uint32_t>(1);
+            noc_async_write(B + UTOK, at(k, B + KTOK), KTOKEN);
+            count_up(at(k, B + S_KTOK));
+            stamp(B, DM0, it, 1);
         } else if (kind == MOE) {
             wait_for(B + S_SC, ++moe);
             stamp(B, DM0, it, 0);

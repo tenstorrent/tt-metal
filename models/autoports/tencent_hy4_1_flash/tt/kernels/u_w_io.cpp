@@ -1,5 +1,5 @@
 // W core, the other data-movement RISC (on the NoC its reader does not use): sends every result of the compute kernel to
-// where it is summed or used, in the order the compute kernel produces them. Args: core index, 32 owners, 4 cores of the bank
+// where it is summed or used, in the order the compute kernel produces them. Args: core index, 32 owners, 4 cores of the bank, 16 K cores
 #include "u_dm.hpp"
 using namespace d16;
 constexpr uint32_t H = 16, HE = 7;
@@ -8,7 +8,8 @@ void kernel_main() {
     U_WHO(DM1);
     const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
     const uint32_t hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t& eng = cnt[0];
+    uint32_t &eng = cnt[0], &swa = cnt[1];
+    auto kcore = [&](uint32_t u) { return get_arg_val<uint32_t>(1 + OWN + 4 + u); };
     auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };
     auto peer = [&](uint32_t q, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + OWN + q), B + addr); };
     // `per` half tiles (fp32) to each of n owners: this core's partial sums
@@ -17,6 +18,22 @@ void kernel_main() {
         write_and_count(
             n, [&](uint32_t i) { for (uint32_t j = 0; j < per; ++j) noc_async_write(B + src + (per * o(i) + j) * H32, owner(o(i), IN + (j * WS + w) * H32), H32); },
             [&](uint32_t i) { return owner(o(i), S_IN); });
+    };
+    // n half tiles bf16, rows = users: every user's row to its K core, there row `head` of the query tiles q.., then a count
+    auto to_k = [&](uint32_t src, uint32_t q, uint32_t n, uint32_t sem) {
+        Tx tx;
+        tx.begin(32);
+        for (uint32_t i = 0; i < U; ++i) {
+            const uint32_t u = (i + w) % U, core = Tx::core(kcore(u));
+            uint32_t s = B + src + u * 32, d = B + KQ + q * KSLOT + (w >> 1) * 32;
+            for (uint32_t t = 0; t < n; ++t, s += H16, d += KSLOT) {
+                tx.send(core, s, d);
+                tx.send(core, s + 512, d + 512);
+            }
+        }
+        tx.end();
+        noc_async_writes_flushed();
+        for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(kcore(u), B + sem), 1);
     };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
@@ -84,7 +101,8 @@ void kernel_main() {
             take(H);
             noc_async_write(B + OQA, at(hub, B + QIN + H32 * w), H32);
             count_up(at(hub, B + S_QIN));
-            take(H);  // kv_a: the K cores' business
+            take(H);
+            to_owners(LATS, 1, OKV);  // the token's latent and rotary part
             take(H);
             {
                 const uint32_t part = w & 1;  // the head's plain query: 4 tiles from part 0, 2 from part 1
@@ -93,9 +111,21 @@ void kernel_main() {
                     [&](uint32_t q) { return peer((r & 2) + q, S_PAIR); });
                 noc_async_writes_flushed();
             }
-            if (w & 1) take(H);  // rotary part
-            take(H);             // query on the latents
+            if (w & 1) {
+                take(H);
+                to_k(OQR, 16, 4, S_KROT);
+            }
+            take(H);  // query on the latents
+            stamp(B, DM1, it, 0);
+            to_k(OQV, 8 * (w & 1), 8, S_KQ);
             stamp(B, DM1, it, 1);
+            ++swa;
+            if (!(w & 1)) {  // o comes to the head's first core, which shares it
+                wait_for(B + S_KO, U * swa);
+                noc_async_write(B + OL, peer(r + 1, OL), 16 * H16);
+                count_up(peer(r + 1, S_OL));
+                *L(B + S_OL) = swa;
+            }
             take(H);
             stamp(B, DM1, it, 2);
             to_owners(OWN, 3, OOP);

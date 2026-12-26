@@ -126,14 +126,19 @@ def main(l, what, chain):
             d.put([d.r.hub], M.EVR, np.array([1000], np.uint32))
             d.put([d.r.hub], M.EVR + 64, v)
         if kind == D.SWA:
-            d.put(d.r.W, M.S_OL, np.array([1 << 20], np.uint32))
             d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
-            o = np.stack([OL[i][0] for i in t]).astype(np.float32)
-            o[~act] = np.nan
-            for c in range(4):
-                for w, core in enumerate(d.r.W):
-                    d.put([core], M.OL, faces(D.bf16(o[:, 16 * c + w // 2])), c)
+            # every user's ring in a slot of its own; the rest of it, and the rings of unused rows, hold large garbage
+            sl = np.random.default_rng(int(t[0])).permutation(16)
+            d.put(D.GRID, M.HDR + 4 * M.H_SLOT, sl.astype(np.uint32))
+            d.ring_h = np.full((16, 1024, 640), 0x4316, np.uint16)
+            for u in range(16):
+                a = max(0, t[u] - 1023)
+                if act[u]:
+                    d.ring_h[sl[u], np.arange(a, t[u]) % 1024] = np.concatenate([D.bf16(lat[a : t[u]]), one.hi_lo(kr[a : t[u]])], 1)
+            d.write_rings()
+            d.slot_of = sl
 
+    lat, kr = (g.stage(l, n).numpy() for n in ("latent", "k_rot")) if kind == D.SWA else (None, None)
     OL = {t: latents_out(g, ck, l, t) for t in toks} if kind == D.SWA else {}
     with mesh("FABRIC_1D_RING") as m:
         t0 = time.time()
@@ -145,6 +150,8 @@ def main(l, what, chain):
             d.upload()
             d.run(1)
             got.append(Read(d))
+            if kind == D.SWA:
+                rings_after(d, got[-1], t, act)
             print(f"RES ran {name} at {time.time() - t0:.1f} s")
             if not ok:
                 break
@@ -164,6 +171,18 @@ def main(l, what, chain):
         times(d, tm, chain, kind)
     print("RES", "PASS" if ok else "FAIL")
     sys.exit(not ok)
+
+
+def rings_after(d, r, t, act):
+    """the rings in DRAM: the new row of every active user, nothing else changed; the row against the reference"""
+    want = d.ring_h.copy()
+    rows = np.stack([r.raw(c, M.KTOK, 640, np.uint16) for c in d.r.k], 1)
+    check("token rows the same on all chips", (rows[:, act] == rows[:1, act]).all())
+    for u in np.flatnonzero(act):
+        want[d.slot_of[u], t[u] % 1024] = rows[0, u]
+    want = np.concatenate([one.ring_pages(x) for x in want])
+    bad = [int((ttnn.to_torch(x).numpy().reshape(512, -1).view(np.uint32) != want).sum()) for x in ttnn.get_device_tensors(d.ring)]
+    check("rings in DRAM: the new rows and nothing else", not any(bad), f"{bad} words differ")
 
 
 def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
@@ -187,13 +206,19 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
         up = r.parts(W, M.OPO, 96).sum(0).transpose(1, 0, 2).reshape(16, 3072)
         rep("moe_up", up, st("moe_up", t), 0.25)
     if kind == D.SWA:
+        rows = np.stack([(r.raw(c, M.KTOK, 640, np.uint16).astype(np.uint32) << 16).view(np.float32) for c in d.r.k], 1).astype(np.float64)
+        rep("token's latent", rows[..., :512], st("latent", t), 1e-2)
+        rep("token's rotated key", rows[..., 512:576] + rows[..., 576:], st("k_rot", t), 1e-2)
+        ol = np.stack([r.b16(c, M.OL, 512) for c in W], 1)  # [chip, core, user, 512]
+        check("both W cores of a head hold the same o", (ol[:, ::2] == ol[:, 1::2]).all())
+        rep("o of the K cores", ol[:, ::2].transpose(2, 0, 1, 3).reshape(16, -1), np.stack([OL[i][0] for i in t]).reshape(16, -1), 1e-2)
         ao = np.stack([r.b16(c, M.AO, 128) for c in W], 1)  # [chip, core, user, 128]
         rep("gated heads", ao.transpose(2, 0, 1, 3).reshape(16, -1), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
-        qv = np.stack([r.f32(c, M.OQV, 256) for c in W], 1).transpose(2, 0, 1, 3).reshape(16, -1)
+        qv = np.stack([r.b16(c, M.OQV, 256) for c in W], 1).transpose(2, 0, 1, 3).reshape(16, -1)
         rep("q . K^T", qv, np.stack([OL[i][1] for i in t]).reshape(16, -1), 1e-2)
         kva = r.parts(W, M.OKV, 576).sum(1)
         rep("kv_a, rope part", kva[..., 512:], st("k_rot_pre", t), 1e-2)
-        qr = np.stack([r.f32(c, M.OQR, 64) for c in W[1::2]], 1).transpose(2, 0, 1, 3).reshape(16, -1)
+        qr = np.stack([r.b16(c, M.OQR, 64).astype(np.float64) + r.b16(c, M.OQR + 2048, 64) for c in W[1::2]], 1).transpose(2, 0, 1, 3).reshape(16, -1)
         rep("q rope", qr, st("q", t)[:, :, 192:].reshape(16, -1), 1e-2)
         rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
     if kind == D.DENSE:
@@ -231,7 +256,7 @@ def times(d, r, chain, kind):
         D.MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("lane: latents out", c.lanes, 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: scores here", c.user, 0, 0), ("user: chosen", c.user, 0, 1), ("user: weights sent", c.user, 0, 2),
                 ("hub: ids sent", [c.hub], 0, 1), ("reader: ids here", c.W, 0, 0), ("reader: table ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
                 ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
-        D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
+        D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("owner: kv_a summed, sent", c.own[:18], 0, 0), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k, 1, 0), ("K: token row here", c.k, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k, 0, 0), ("K: exponentials done", c.k, 0, 1), ("K: first o packed", c.k, 0, 2), ("K: o sent", c.k, 0, 3), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
     }.get(kind, [])
     rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
              ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3), ("owner: scalars here", c.own, 0, 7), ("owner: input sent", c.own, 0, 8), ("hub: input here", [c.hub], 0, 4), ("hub: input sent", [c.hub], 0, 7)]

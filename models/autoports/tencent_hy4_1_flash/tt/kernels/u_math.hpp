@@ -342,6 +342,15 @@ sfpi_inline void u_rot_pair() {
 template <int... g>
 sfpi_inline void u_rot_(std::integer_sequence<int, g...>) { (u_rot_pair<2 * g>(), ...); }
 inline void u_rot() { u_rot_(std::make_integer_sequence<int, 16>{}); }
+// tile 0 as a sum of two bf16: high parts in tile 0, low parts in tile 3
+inline void u_split() {
+    for (int p = 0; p < 32; ++p) {
+        vFloat v = dst_reg[0], h = sfpi::convert<sfpi::vFloat16b>(v, sfpi::RoundMode::Nearest);
+        dst_reg[0] = h;
+        dst_reg[96] = sfpi::convert<sfpi::vFloat16b>(v - h, sfpi::RoundMode::Nearest);
+        dst_reg++;
+    }
+}
 
 // sampler (sample_best in bnd.hpp): half tiles 0-1 = logits of 32 vocabulary entries each, tile 2 = PARM, tile 3 planes 2 g: best value
 // so far of four users per column, + 1: its index on this core

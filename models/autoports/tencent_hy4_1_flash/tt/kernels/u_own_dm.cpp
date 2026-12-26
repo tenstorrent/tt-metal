@@ -91,6 +91,15 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 wait_for(B + S_IN2, in2 += 9);
             } else {
+                if (kind == SWA && me < LATS) {  // 32 values of the token's latent: to every user's core
+                    wait_for(B + S_IN, in += WS);
+                    give(H_P);
+                    take(H_STATS);
+                    write_and_count(
+                        U, [&](uint32_t u) { for (uint32_t f = 0; f < 2; ++f) noc_async_write(B + PO + f * 1024 + 64 * u, at(get_arg_val<uint32_t>(2 + u), B + ULAT + 128 * me + 64 * f), 64); },
+                        [&](uint32_t u) { return at(get_arg_val<uint32_t>(2 + u), B + S_KV); });
+                    stamp(B, DM0, it, 0);
+                }
                 wait_for(B + S_IN, in += WS);
             }
             stamp(B, DM0, it, 3);

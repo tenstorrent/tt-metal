@@ -235,6 +235,17 @@ void kernel_main() {
                     }
                 }
             }
+            if (kind == SWA && me < LATS) {
+                next(H_P);
+                begin_sfpu();
+                tile_regs_acquire();
+                sum_halves(B + IN, WS);
+                to_pack();
+                pack_reconfig_data_format<true>(bnd::C_O16);
+                st(bnd::C_O16, 7, B + PO);
+                tile_regs_release();
+                done();
+            }
             if (kind != MOE) stats_v(co);
             next(H_P);
             for (uint32_t j = 0; j < 3; ++j) {

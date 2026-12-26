@@ -1,6 +1,7 @@
 // W core, compute, 16 users: all products with weights, in place in the two rings, and the elementwise steps between them
 // (dec_w_c.cpp with 16 rows in every tile).
 #include "u_math.hpp"
+#include "att_sfpu.hpp"
 #include "x_llk.h"
 using namespace d16;
 constexpr uint32_t BURST = 16384, SLOTS_S = get_compile_time_arg_val(0), SLOTS_E = get_compile_time_arg_val(1), APRON = get_compile_time_arg_val(2);
@@ -331,15 +332,15 @@ void kernel_main() {
                 copy_tile(D32, 0, 0);
                 for (uint32_t j = 0; j < 2; ++j) { rd(D32, B + ROPE + j * T32); copy_tile(D32, 0, 1 + j); }
                 BSFPU(u_rot);
+                BSFPU(u_split);
                 to_pack();
-                pack_reconfig_data_format<true>(D32);
-                wr(D32, B + OQR);
-                pack_tile<true>(0, D32, 0);
+                pack_reconfig_data_format<true>(B32);
+                for (uint32_t j = 0; j < 2; ++j) { wr(B32, B + OQR + j * 2 * H16); pack_tile<true>(3 * j, B32, 0); }
                 tile_regs_release();
                 ready();
             }
             wait_sem(S_PAIR, 2 * (att + 1));
-            mm<6, 8, 4>(QP, OQV);
+            mm<6, 8, 4, W8, 1088, CIN>(QP, OQV);
             ready();
             STAMP_P(1);
             mm<96, 4, 4>(X, OG);  // while the K cores attend

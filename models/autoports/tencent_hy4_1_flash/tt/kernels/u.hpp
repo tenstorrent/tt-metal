@@ -20,6 +20,8 @@ constexpr uint32_t S_Q = 16, S_PAIR = 32, S_OL = 48, S_GU = 64, S_MX = 80, S_ID 
 constexpr uint32_t S_K = 128, S_IN = 144, S_IN2 = 160, S_EI = 176, S_NX = 192, S_ITEM = 208;                             // owner
 constexpr uint32_t S_SC = 288, S_G = 304, S_HALF = 208;                                                                                // user core
 constexpr uint32_t S_XG = 144, S_QIN = 32, S_IDS = 48, S_MSG = 64, S_KM = 320, S_BW = 336, S_LX = 352, S_BEST = 416;      // hub, LX and BEST: 4 chips (Q, MX, ID, MS, K, SC, X, H are multicast: no other use of their addresses anywhere)
+constexpr uint32_t S_KO = 144, S_KV = 48;                                                                                // W: o from the K cores; user core: the owners' parts of the token's latent
+constexpr uint32_t S_KROT = 144, S_KQ = 160, S_KTOK = 176, S_KWIN = 192;                                                  // K cores; KWIN: set by the core itself
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }
@@ -66,6 +68,11 @@ constexpr uint32_t ECO_BYTES = 6 * H32;  // per layer: j x [rows 0-3 nn, 4-7 sca
 // user cores
 constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T32, TB = UO + T32, TO = TB + T32, TIDS = TO + T32, THALF = TIDS + 256, HCB = THALF + 512,
                    TBIAS = HCB + 128 * 64;
+// attention: the token's latent and rotary part (fp32, 576 values in order), its cos and sin, the row the K core keeps (640 bf16), the latent norms
+constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, LNW = UTOK + 2048;
+// K cores (u_k.hpp), core c serves user c. Constants: KSINK exp(sink) of the 16 heads per attention layer. State: none, the rings are in DRAM
+constexpr uint32_t KUNIT = 40960, KSLOT = 1040, KNQ = 20, KTOKEN = 1280;
+constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + 16 * 1024, KO = KT + 2048, KL = KO + 16 * 1024, KEND = KL + 16 * KUNIT;
 // hub
 constexpr uint32_t QIN = PRIV, QS = QIN + WS * H32, RHI = QS + T32, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, QWS = EMB + 0x1000, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,
                    TOK = BESTS + 512, LINE = TOK + 128, HIST = LINE + 128;  // QWS: 16 KB per attention layer. HIST: [256 feeds][16]
