@@ -134,7 +134,7 @@ def exercise(mesh, args):
                     layer,
                     projected,
                     timing=timing,
-                    probe=probe,
+                    broadcast_rms=probe,
                     multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
@@ -173,7 +173,7 @@ def exercise(mesh, args):
             if not args.fp32:
                 want = want.bfloat16().float()
 
-            def last(timing=None, probe=False):
+            def last(timing=None, probe=None):
                 post(
                     mesh,
                     x,
@@ -182,7 +182,7 @@ def exercise(mesh, args):
                     residual,
                     collective,
                     timing=timing,
-                    probe=probe,
+                    overlap_rows=False if args.compare_probe and probe is None else probe,
                     multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,

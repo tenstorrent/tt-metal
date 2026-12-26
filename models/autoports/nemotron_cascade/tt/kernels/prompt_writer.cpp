@@ -40,7 +40,7 @@ inline void normalize(uint32_t core) {
         cb_push_back(7, 12);
         cb_wait_front(8, 1);
     }
-#ifdef GROUPED_PROBE
+#ifdef RMS_MULTICAST
     if (core < 84) {
         cb_reserve_back(9, 4);
     }
@@ -50,7 +50,7 @@ inline void normalize(uint32_t core) {
     if (core < 48) {
         cb_pop_front(33, 1);
     }
-#ifdef GROUPED_PROBE
+#ifdef RMS_MULTICAST
     // Every feature column needs the same four inverse scales. Multicast
     // from their four owners instead of serving 84 reads from each.
     if (core < 4) {
@@ -231,7 +231,7 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
     const uint32_t sender = get_arg_val<uint32_t>(29 + link);
     const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * 2048;
     const uint32_t rank = get_arg_val<uint32_t>(13);
-#ifdef GROUPED_PROBE
+#ifdef OVERLAP_ROWS
     // All four outgoing rows fit exactly in the sender. The local CB6
     // read pointer is four-tile aligned even when it also carries output.
     if (pair == 0) {
@@ -263,7 +263,7 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
         noc_async_read_barrier();
         cb_pop_front(6, 1);
         cb_push_back(34, 4);
-#ifdef GROUPED_PROBE
+#ifdef OVERLAP_ROWS
         // Send row r+2 once every local consumer has drained row r.
         // This makes row r's release semaphore safe to reuse and lets
         // peers reclaim their receive buffers in the following group.

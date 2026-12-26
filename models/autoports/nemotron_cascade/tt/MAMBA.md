@@ -490,3 +490,37 @@ prefix measured 38.08 ms at 33 live tokens vs 50.97 ms for two
 116.07 ms. The 33-token threshold remains enabled. Integration
 estimate 0.1 h. Device execution including compilation took 184.03 s
 (0.051 h) after 0.17 h of queue wait.
+
+## Overlap exchanged row pairs
+
+A second experiment at d73048ca887 overlapped the two pairs of
+post-projection transfers. The 42 columns of four rows require
+344064 bytes per sender, exactly the space already reserved. Send
+rows 0 and 1 immediately and release row 2 when all 42 local workers
+have read row 0. Apply the same rule to rows 1 and 3. Arrival of
+row 3 from every peer therefore also guarantees that every peer
+has finished with the first pair of receive slots. Reuse these slots
+in the next group. Each receive site checks local send completion
+as well as remote arrival before announcing a row.
+
+For a second probe, each of four workers serving 84 copies of its
+4096-byte inverse RMS tile contributes at least 10752 cycles of traffic
+at 32 bytes/cycle. One multicast per tile plus a barrier was expected
+to recover about 10 µs of normalization. Instead, T128 input projections
+measured 84.73 → 85.91 µs for Mamba, 71.80 → 73.93 µs for attention.
+Keep the existing reads. The overlap target of 5–10 µs per T128
+post was reached at the low end, about 0.26 ms across 52 layers.
+
+| FP32 residual | T128 prior µs | T128 overlap µs | T1024 prior µs | T1024 overlap µs |
+|---|---:|---:|---:|---:|
+| Mamba post | 104.498 | 99.433 | 744.277 | 705.861 |
+| Attention post | 104.254 | 99.613 | 752.952 | 717.262 |
+| Expert TP | 83.616 | 78.642 | 583.002 | 537.155 |
+
+Reproduce with `tt.test_prompt_projection --paired --compare-probe
+--benchmark --profile --fp32` and repeat with `--embed --length 1024`.
+The BF16 residual case with `--embed` measured 102.752 → 98.042,
+103.027 → 98.449 and 79.628 → 74.911 µs for the same T128 posts.
+Both probes preserved every output and all rank comparisons. Only
+the paired pool enables overlapping rows. Estimate 0.2 h, active
+0.08 h plus 80 s device execution with JIT after the shared queue.

@@ -22,7 +22,7 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
-def _ring(collective, kernels, cbs, groups, probe):
+def _ring(collective, kernels, cbs, groups, overlap_rows):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
@@ -69,7 +69,7 @@ def _ring(collective, kernels, cbs, groups, probe):
                     ("SENDER", str(int(sender))),
                     ("GROUPS", str(groups)),
                     ("PAIRED", str(int(pairs))),
-                    ("GROUPED_PROBE", str(int(probe))),
+                    ("OVERLAP_ROWS", str(int(overlap_rows))),
                 ],
                 runtime_args=args,
                 config=ttnn.DataMovementConfigDescriptor(
@@ -97,7 +97,23 @@ def _ring(collective, kernels, cbs, groups, probe):
     return desc
 
 
-def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast, read_noc0, probe):
+def _run(
+    mesh,
+    x,
+    weight,
+    extra,
+    output,
+    width,
+    collective,
+    ids,
+    embeddings,
+    timing,
+    multicast,
+    read_noc0,
+    *,
+    broadcast_rms=False,
+    overlap_rows=False,
+):
     post = collective is not None
     # NoC1 relays adjacent slices while NoC0 reads projection weights.
     # The 81-column mixer benefits from a multicast down each column.
@@ -131,10 +147,12 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
             ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
-    if probe:
+    if broadcast_rms:
+        flags.append(("RMS_MULTICAST", "1"))
+    if overlap_rows:
         if post and not collective.pool.prompt_pairs:
             raise ValueError("Overlapping TP requires paired receive sites")
-        flags.append(("GROUPED_PROBE", "1"))
+        flags.append(("OVERLAP_ROWS", "1"))
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:
@@ -205,7 +223,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         for name, config in cfg.items()
     ]
     if post:
-        desc = _ring(collective, kernels, cbs, groups, probe)
+        desc = _ring(collective, kernels, cbs, groups, overlap_rows)
     else:
         sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in (0, 1, 4)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -214,7 +232,17 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
 
 
 def project(
-    mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=None, read_noc0=None, probe=False
+    mesh,
+    x,
+    layer,
+    output,
+    ids=None,
+    embeddings=None,
+    *,
+    timing=None,
+    multicast=None,
+    read_noc0=None,
+    broadcast_rms=False,
 ):
     """Normalize and multiply groups of 128 token rows by one input projection."""
     return _run(
@@ -230,7 +258,7 @@ def project(
         timing,
         multicast,
         read_noc0,
-        probe,
+        broadcast_rms=broadcast_rms,
     )
 
 
@@ -247,9 +275,11 @@ def post(
     timing=None,
     multicast=None,
     read_noc0=None,
-    probe=False,
+    overlap_rows=None,
 ):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
+    if overlap_rows is None:
+        overlap_rows = collective.pool.prompt_pairs
     return _run(
         mesh,
         x,
@@ -263,5 +293,5 @@ def post(
         timing,
         multicast,
         read_noc0,
-        probe,
+        overlap_rows=overlap_rows,
     )

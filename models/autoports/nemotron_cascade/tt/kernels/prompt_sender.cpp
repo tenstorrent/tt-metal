@@ -52,7 +52,7 @@ void kernel_main() {
     for (uint32_t row = 0; row < 4 * GROUPS; ++row) {
 #if PAIRED
         const uint32_t xy = destinations[row % 4];
-        const uint32_t source = get_arg_val<uint32_t>(7) + (row % (GROUPED_PROBE ? 4 : 2)) * payload;
+        const uint32_t source = get_arg_val<uint32_t>(7) + (row % (OVERLAP_ROWS ? 4 : 2)) * payload;
 #else
         const uint32_t xy = row % 2 ? odd : even;
         const uint32_t source = buffer;
@@ -60,8 +60,8 @@ void kernel_main() {
         const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, recv, 0);
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
-        if (!PAIRED || row % 2 == 0 || (GROUPED_PROBE && row % 4 == 3)) {
-            auto* gate = (GROUPED_PROBE && row % 4 == 2)
+        if (!PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
+            auto* gate = (OVERLAP_ROWS && row % 4 == 2)
                              ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4))
                              : local;
             noc_semaphore_wait(gate, 42);
