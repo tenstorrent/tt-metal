@@ -361,12 +361,20 @@ void kernel_main() {
     // (e.g. unwritten reader_indices config) or stride_w==0 makes while(num_segments--)/the inner stride
     // loop spin forever. Compare these against the host sliding-window config for this pool.
 
-    // Global output-stick index on this core, in segment order. Sticks are dealt whole to lanes:
-    // this thread gathers and writes only sticks where stick_idx % num_lanes == my_lane, and its
-    // in-order lane pushes deliver exactly those sticks to its paired NEO.
+    // Global output-stick index on this core, in segment order. Sticks are dealt whole to lanes, one at a time
+    // (row-major output) or one output tile row of 32 at a time (TILE output: a compute thread tilizes whole tile
+    // rows): this thread gathers and writes only its lane's sticks, and its in-order lane pushes deliver exactly
+    // those sticks to its paired NEO.
     uint32_t stick_idx = 0;
-    // stick_idx % num_lanes, stepped with the stick: a divide per stick is slow on a data-movement core.
+#ifdef OUTPUT_TILED
+    constexpr uint32_t sticks_per_deal = TILE_HEIGHT;
+#else
+    constexpr uint32_t sticks_per_deal = 1;
+#endif
+    // Lane of stick_idx and the sticks left in its deal, stepped with the stick: a divide per stick is slow on a
+    // data-movement core.
     uint32_t stick_lane = 0;
+    uint32_t deal_left = sticks_per_deal;
 
 #ifndef OUTPUT_TILED
     // Copy each output stick out only after the next window is pushed, so the second in_cb entry
@@ -399,8 +407,11 @@ void kernel_main() {
 
         for (uint16_t ind = start; ind <= end; ind += stride_w) {
             const bool my_stick = stick_lane == my_lane;
-            if (++stick_lane == num_lanes) {
-                stick_lane = 0;
+            if (--deal_left == 0) {
+                deal_left = sticks_per_deal;
+                if (++stick_lane == num_lanes) {
+                    stick_lane = 0;
+                }
             }
             if (!my_stick) {
                 stick_idx++;

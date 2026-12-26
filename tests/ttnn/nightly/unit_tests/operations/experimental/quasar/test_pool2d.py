@@ -73,7 +73,7 @@ def _run_case(
     ceil_mode=False,
     count_include_pad=None,  # avg only; None = op default (True). False -> per-stick scalars (config DFB)
     dtype="bf16",  # "bf16" | "bf8b" (bf8b forces TILE layout; golden runs on the quantized input)
-    out_layout="rm",  # "rm" | "tile" output layout (tiled output runs single-lane by policy)
+    out_layout="rm",  # "rm" | "tile" output layout
     dram_slice=None,  # None = sharded L1 input; ("height" | "width", n) = DRAM input, n slices; ("auto",) = DRAM
     # input with no slice config (the op picks the slicing)
     rm_input=False,  # force ROW_MAJOR input even when C % 32 == 0
@@ -511,9 +511,8 @@ UNIT_CASES = [
             cores=1,
         ),
     ),
-    # TILE output layout runs single-lane by policy (the tiled-output path is not lane-aware: at
-    # num_threads=4 DFB_FAST_TILIZE has in_ntiles_c entries -> TT_FATAL for C<128, hang at C=128;
-    # found by resnet50/quasar/tests/ops/test_max_pool2d_correctness.py on the ZeBu emulator).
+    # TILE output layout: the reader deals whole output tile rows (32 sticks) to the four engines of a node, so a
+    # node needs four tile rows before every engine has work (the _T1 names date from the single-engine policy).
     # The tiled-output path packs a full 32x32 untilized tile per stick: the Quasar 1x32 pack_untilize
     # reads DEST as tiny tiles, not the 32x32 tiles the reduce leaves, and packed the wrong rows.
     (
@@ -535,9 +534,11 @@ UNIT_CASES = [
         "tiled_out_avg_k3x3_T1",
         dict(
             pool="avg",
+            in_w=16,
             stride=(1, 1),
             padding=(0, 0),
-            # one core: its 84 output sticks run two full pre_tilize rounds and a partial one
+            # one core: its 196 output sticks are six full tile rows and a partial one, so engines 0 to 2 tilize
+            # two tile rows each (the third engine's second one is the partial row) and engine 3 one
             cores=1,
             out_layout="tile",
         ),

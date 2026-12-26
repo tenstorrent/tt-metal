@@ -144,13 +144,11 @@ FactoryParameters get_factory_parameters(
     const bool split_reader = !is_quasar;
     // SPMD threads per cluster: symmetric STRIDED pairs reader thread i with compute thread i into
     // private (DM, NEO) lanes; Gen1 stays 1. Any per-core stick count is legal — the reader deals
-    // sticks round-robin and each compute lane derives its own share, so remainders just shorten
-    // tail lanes. TILE output stays single-lane (deliberate gap): its 32-stick tilize accumulation
-    // and DFB_FAST_TILIZE entry count are not lane-aware.
-    const bool tiled_output = output_layout == Layout::TILE;
+    // sticks round-robin (one output tile row at a time for TILE output) and each compute lane derives
+    // its own share, so remainders just shorten tail lanes.
     // One SPMD thread per Tensix engine; a Quasar cluster has 4 NEOs.
     constexpr uint32_t kQuasarNeosPerCluster = 4;
-    const uint32_t num_threads_per_cluster = is_quasar && !return_indices && !tiled_output ? kQuasarNeosPerCluster : 1;
+    const uint32_t num_threads_per_cluster = is_quasar && !return_indices ? kQuasarNeosPerCluster : 1;
 
     // For block float formats (BFLOAT8_B, BFLOAT4_B), convert to BFLOAT16 for buffer size calculations
     // since block float formats don't have a fixed datum size per element (they use block compression)
@@ -303,7 +301,9 @@ PoolCBSizes calculate_pool_cb_sizes(
     sizes.has_pre_tilize = is_output_tiled;
     if (is_output_tiled) {
         sizes.pre_tilize_cb_pagesize = tt::constants::TILE_WIDTH * params.nbytes;
-        sizes.pre_tilize_cb_npages = pre_tilize_tile_rows * tt::constants::TILE_HEIGHT * params.in_ntiles_c;
+        // Every compute thread untilizes into its own pre_tilize_tile_rows tile rows.
+        sizes.pre_tilize_cb_npages =
+            params.num_threads_per_cluster * pre_tilize_tile_rows * tt::constants::TILE_HEIGHT * params.in_ntiles_c;
     } else {
         sizes.pre_tilize_cb_pagesize = 0;
         sizes.pre_tilize_cb_npages = 0;
