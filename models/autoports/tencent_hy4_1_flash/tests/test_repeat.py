@@ -16,7 +16,7 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
-RANGES = [(1000, 1500), (2060, 2560)]  # at most 512 long: the window layers' ring holds 1024 positions
+RANGES = [(1000, 1500), (2060, 2560), (3000, 3500)]  # at most 512 long: the window layers' ring holds 1024 positions
 
 
 def main(text, rounds):

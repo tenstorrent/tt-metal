@@ -48,7 +48,7 @@ struct LaneSend {
                 all(a + X1 / 2, X1 / 2, x, y, a + X1 / 2, L + l_fab(1, chip), true);
             }
             if (me == 0 && reached(L + L_OWN + 32, n2 + 1)) {
-                all(L + LX2, 1024, hub_x, hub_y, B + HXIN + ((n2 & 1) * 4 + chip) * 1024, B + C_HX + 16 * chip, true);
+                all(L + lx2(n2 & 1), 1024, hub_x, hub_y, B + HXIN + ((n2 & 1) * 4 + chip) * 1024, B + C_HX + 16 * chip, true);
                 ++n2;
             }
             if (me == 1 && reached(L + L_OWN + 48, n3 + 1)) {

@@ -68,7 +68,7 @@ void hub_cut(const Mine& m, uint32_t stamp) {
         command(1, 0);
         take(SB);
         const uint32_t gen = rounds & 1, l0 = arg(A_LXY), LB = arg(A_L);
-        noc_async_write(B + HSUM, at(l0, LB + LX2), 1024);
+        noc_async_write(B + HSUM, at(l0, LB + lx2(gen)), 1024);
         count_behind(at(l0, LB + L_OWN + 32));
         noc_async_write(B + HSUM, get_noc_addr(B + HXIN + (gen * 4 + chip) * 1024), 1024);
         ++rounds;
@@ -168,6 +168,8 @@ void hub_lists(uint32_t pos, uint32_t ownG, uint32_t stamp) {
     W(B + HDR1)[0] = n;
     (void)W(B + HDR1)[0];
     to_k(B + HDR1, B + HDR1, 16 + ((n * 4 + 15) & ~15u), B + C_L1, seq, B + FLAG_B, true);
+    // this core gets its own multicast too, up to 3 words behind the list included: only when it has landed may the list go on
+    wait_for(B + C_L1, seq);
     st[7] = get_timestamp_32b();
     const uint32_t from = n;
     if (cand) {
