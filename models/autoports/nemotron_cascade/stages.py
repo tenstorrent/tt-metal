@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .roofline import ATTN, DRAM, HIDDEN, MAMBA, MOE, D, decode, prefill
+from .roofline import ATTN, DRAM, MAMBA, MOE, D, decode, expert_bytes, prefill
 
 
 def decode_parts(data):
@@ -44,23 +44,28 @@ def prompt_parts(length, context):
 def prompt_bytes(data, storage):
     # Weight and previous-state floor for one chunk. Distinguish one
     # read per touched expert from one read per executed slice.
-    units = D * HIDDEN // 1024 * (storage["up_tile"] + storage["down_tile"])
     assert len(data["experts"]) == len(data["slices"]) == MOE
     assert all(6 <= u <= 128 and n >= 2 + u for u, n in zip(data["experts"], data["slices"]))
     # One recurrent state and one copy of the prefix KV. The expert
     # population is the observed union across all rows of this chunk.
     values = decode(1, data["context"], [6] * MOE, **storage)
-    values["routed"] = sum(data["experts"]) * units
+    values["routed"] = expert_bytes(data["experts"], storage["up_tile"], storage["down_tile"])
     compulsory = sum(values.values()) - values["embedding"]
     if not data["context"]:
         compulsory -= values["M state"]
+
     # When weights stay resident the down column is issued once for
     # adjacent 32-row blocks of the same expert. Older traces read both.
-    minimum = sum(data["experts"]) + 2 * MOE
-    up = sum(data.get("up_slices", data["slices"])) - minimum
-    down = sum(data.get("down_slices", data["slices"])) - minimum
-    assert 0 <= down <= sum(data["slices"]) - minimum and 0 <= up <= sum(data["slices"]) - minimum
-    packed = compulsory + (D * HIDDEN // 1024) * (up * storage["up_tile"] + down * storage["down_tile"])
+    def excess(key):
+        extra = []
+        for count, used, maximum in zip(data.get(key, data["slices"]), data["experts"], data["slices"], strict=True):
+            assert used + 2 <= count <= maximum
+            extra.append(count - used - 2)
+        return extra
+
+    packed = compulsory + expert_bytes(
+        excess("up_slices"), storage["up_tile"], storage["down_tile"], down_unions=excess("down_slices")
+    )
     return compulsory, packed
 
 

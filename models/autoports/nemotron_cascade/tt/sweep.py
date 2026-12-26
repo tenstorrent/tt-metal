@@ -39,13 +39,18 @@ def seed(m):
 
 
 def weight_tiles(m):
-    up, down = next(layer["aux"][:2] for layer in m.layers if layer["mode"] == "MOE")
+    pairs = [layer["aux"][:2] for layer in m.layers if layer["mode"] == "MOE"]
 
     def size(t):
         return 1088 if t.dtype == ttnn.bfloat8_b else 2048
 
     head_bytes = (15 * size(m.head[0]) + size(m.head[1])) // 16 if isinstance(m.head, tuple) else size(m.head)
-    return dict(head_tile=head_bytes, up_tile=size(up), down_tile=size(down))
+
+    def tile(index):
+        sizes = [size(pair[index]) for pair in pairs]
+        return sizes[0] if len(set(sizes)) == 1 else sizes
+
+    return dict(head_tile=head_bytes, up_tile=tile(0), down_tile=tile(1))
 
 
 def counts(log, batch):

@@ -18,6 +18,18 @@ TOP = 6
 DRAM = 512e9
 
 
+def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
+    """Compulsory or issued expert bytes on one rank, weighted by layer."""
+
+    def cost(tile, counts):
+        sizes = [tile] * MOE if isinstance(tile, int) else tile
+        if len(sizes) != MOE or len(counts) != MOE:
+            raise ValueError("Expert shapes and traffic must cover all 23 layers")
+        return (D * HIDDEN // 1024) * sum(t * n for t, n in zip(sizes, counts, strict=True))
+
+    return cost(up_tile, unions) + cost(down_tile, unions if down_unions is None else down_unions)
+
+
 def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048):
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
@@ -32,8 +44,8 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         "KV": ATTN * batch * context * 128 * 2 * 2,
         "O": ATTN * 1024 * D * 2,
         "router": MOE * (128 * D * 2 + 128 * 4),
-        "shared": MOE * SHARED * (D * HIDDEN // 1024) * (up_tile + down_tile),
-        "routed": sum(unions) * (D * HIDDEN // 1024) * (up_tile + down_tile),
+        "shared": expert_bytes([SHARED] * MOE, up_tile, down_tile),
+        "routed": expert_bytes(unions, up_tile, down_tile),
         "head": (V // 4 // 32) * (D // 32) * head_tile,
     }
 
