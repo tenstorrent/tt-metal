@@ -2,7 +2,8 @@
 
 A wait ends when a word has a value. If the same word holds data at another time, or an old flag whose number has come round, the wait can
 end before what it stands for is there: wrong numbers, or a stop. Read for this table: the one-user decode and
-the verify pass (b4197c6f26f), prefill (pf-next, e0b6c027fbe). Of the 16-user program only what is said below. Host test: `tests/test_flags.py`.
+the verify pass (b4197c6f26f), prefill (pf-next, e0b6c027fbe). The sparse layers of the
+16-user program (4db09578d22). Host tests: `tests/test_flags.py`, `tests/test_flags16.py`.
 
 Rules for a new flag:
 - a word of its own, that nothing else ever covers, set to zero by the image, compared with `>=` as a signed difference; or
@@ -18,12 +19,26 @@ therefore come round at every load; large ones (2^26 and more per step counter) 
 | Where | Flag | What else is in the word | Equal from | Effect | State |
 |---|---|---|---|---|---|
 | verify pass, s_d_c.hpp, tiles P and latents (`pin`, `lin`), written in s_d_dm.h `Units::run` | seq * 4 + part, exact | 90 of 144 words lie under window data: 77 in the units at KL2, 13 in KO and KTOKS. bf16 pair (v, +0) is 128 to 65535 | seq 32 to 16383 | wrong text, no stop. Estimate 0.005 per image that lives through these numbers (31 of 655,360 low halves of k_rot have this form; mixed4k, five layers) | fixed: `sign_tile`, `wait_tile`; test_flags |
-| 16 users, `HY41_SPARSE=1` (not the default), d_c.hpp:438, the same tiles P | seq, exact | 62 of 65 P words in window units, 8 of them on low halves of k_rot; latents: none | seq 128 to 65535 | as above, not estimated | open; do not serve this mode |
+| 16 users, `HY41_SPARSE=1` (not the default), d_c.hpp:438, the same tiles P | seq, exact | 62 of 65 P words in window units, 8 of them on low halves of k_rot; latents: none | seq 128 to 65535 | as above, not estimated | open; do not serve this mode. Both who looked at it agree: its counters are words of their own, these tags are not. Nothing needs the mode but the choice offered by test_dec16.py and stack_build.py |
 | 16 users, default, v_map.h `SEL`: the header of a user core's list r lies in the histogram (HIN) of the row's K core 3 (r + 1) | seq << 6 \| r, exact | counts of the same item: r in bucket 8 r + 6, one in bucket 8 r + 7. In general counts (k, 64 s + r) at seq 1024 k + s | seq 1024 | wrong groups, or 65,536 and more words copied over the core's L1: the server's stop. Needs a row on four K cores: few, long rows | fixed in ae79d5b618d: bit 31 in the list's tag, which no count has. Tests: test_v_sel.py `miss`, `copy` |
 | the same place the other way round, `HIN` | seq << 6 \| round, exact | words of the lists of the item before, any value | - | wrong cut | fixed in ae79d5b618d: cleared before the query goes out. Reading only: `list` has not failed on the old kernels yet |
 | 16 users, default, `SEGH` + 12 on a K core without batches | seq << 6 \| pass, exact | nothing, but the next item's number can replace it before a compute thread has seen it | any | a stop | fixed in 4db09578d22. Test: `slow` |
 
-The other waits of the 16-user program were checked by others only for "inside the image", not for a place shared with data. They count as open.
+## 16 users, default mode, the sparse layers: no further hole
+
+Places computed from the headers (`tests/test_flags16.py`: every part of L1 per kind of core, 258 flags; the build before the fix is reported),
+orders by reading. Two parts lie over others: HIN and SEL (above), and the multicasts to EVB over the units UUN of a user core, where no
+flag lies. All flags lie below 0xF5400, inside the image. Not read: the kernels with guesses (`HY41_GUESS`, off).
+
+| Core | Flags | Else in the word | Why the next number cannot come first |
+|---|---|---|---|
+| user | `V_IN`, `C_L1`, `C_L2`, `URDY`, `UBD`, `CMD` | nothing | set by the core itself; the next needs an answer to this one |
+| user | `UCL`, 27 bits of the item's number | nothing | as above. From item 2^21 on (step 174,763 of one image) claims are not recognised: both RISCs read all parts then, the numbers stay the same |
+| user | `UIP`, `UQST`, `UCH`, `AX`: last words of packets | their own packets only | the other chips need this chip's part of the same item |
+| user | `HX` | histograms, 504 counts, end behind them | another chip is at most one round ahead, and the two rounds have two places |
+| K | `CUT`, `Q`, `SEGH`, `BUSY`; the window's `KQ` | nothing | the next cut or query needs this core's histogram or list |
+| K 16-23 | `KIN`, a new token's key | nothing | **by time only**: the same core's next key comes 4 sparse layers later at the earliest, about 5 ms against 10 to 20 us. If it did come first, the wait would not end. A build with wait limits notes it |
+| lane | `LDESC` (for `LSLOT`, `LCAND`), `LIQ`, `LQV`, `LOC` | nothing | the next packet needs what the other chips send after this one |
 
 ## One user: no hole
 
