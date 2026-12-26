@@ -3,7 +3,9 @@
 """Match attention cache hits to exact, aligned Mamba snapshots."""
 
 from collections import OrderedDict
+from itertools import pairwise
 from threading import RLock
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -25,20 +27,63 @@ class PromptCache:
         self.free = list(range(capacity + 2, capacity + 2 + slots))
         self.saved = OrderedDict()
         self.live = [None] * capacity
+        self.claims = WeakKeyDictionary()
         self.lock = RLock()
         self.saves = self.hits = self.tokens = 0
+
+    def _match(self, token_ids, available):
+        if not self.saved or available < self.block:
+            return None
+        prefix = np.asarray(token_ids[:available], dtype=np.int32).tobytes()
+        for key in sorted(self.saved, key=len, reverse=True):
+            if prefix.startswith(key):
+                self.saved.move_to_end(key)
+                return key
+        return None
 
     def clip(self, token_ids, available):
         """The longest snapshot covered by the current attention hit."""
         with self.lock:
-            if not self.saved or available < self.block:
+            key = self._match(token_ids, available)
+            return len(key) // 4 if key else 0
+
+    def claim(self, token_ids, available):
+        """Pin a scheduled hit, including a request waiting for device dispatch.
+
+        The pinned plugin passes request.all_token_ids, a ConstantList owned
+        by that request. Its identity survives retries and its weak key
+        disappears on request teardown, including cancellation. Never hold
+        a request or its generated history alive for the cache.
+        """
+        with self.lock:
+            key = self._match(token_ids, available)
+            if key is None:
+                self.claims.pop(token_ids, None)
                 return 0
-            prefix = np.asarray(token_ids[:available], dtype=np.int32).tobytes()
-            for key in sorted(self.saved, key=len, reverse=True):
-                if prefix.startswith(key):
-                    self.saved.move_to_end(key)
-                    return len(key) // 4
+            self.claims[token_ids] = key
+            return len(key) // 4
+
+    def _reserve(self, key, restore):
+        if self.free:
+            return self.free.pop()
+        pinned = set(self.claims.values())
+        keys = list(self.saved)
+        eligible = [k for k in keys if k not in pinned and self.saved[k] != restore]
+        if not eligible:
+            # A saturated cache may skip a save. It must still honour
+            # every previously clipped attention hit.
             return 0
+        # Any key with a strict extension is immediately followed by
+        # such an extension in byte order. Recompute this relation so an
+        # evicted child can never leave a parent permanently disfavoured.
+        ordered = sorted([*keys, key])
+        ancestors = {a for a, b in pairwise(ordered) if b.startswith(a)}
+        # Give the most recent batch a grace period, even for direct calls
+        # that have no scheduler-owned token list. Prefer the least recently
+        # touched internal node, then the oldest eligible key.
+        candidates = ancestors.difference(keys[-len(self.live) :])
+        victim = next((k for k in eligible if k in candidates), eligible[0])
+        return self.saved.pop(victim)
 
     def prefill(self, prompt, history, original, pos, end, prior_end, slot, table, readout=None):
         # Match token bytes, including when an occupied row was recycled at
@@ -63,8 +108,9 @@ class PromptCache:
                 if key in self.saved:
                     self.saved.move_to_end(key)
                 else:
-                    save = self.free.pop() if self.free else self.saved.popitem(last=False)[1]
-                    save_at = boundary
+                    save = self._reserve(key, restore)
+                    if save:
+                        save_at = boundary
 
         kwargs = {} if readout is None else {"project": readout[0], "readout": readout[1]}
         logits = prompt.prefill(

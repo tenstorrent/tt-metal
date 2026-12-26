@@ -43,7 +43,7 @@ def check_capacity(scheduler, request, pages):
         assert s.scheduler_reserve_full_isl and s.policy.name == "FCFS"
         init_none_hash(sha256)
         cache = PromptCache(16, 128)
-        vllm_tt_plugin.prefix_hit_clip = cache.clip
+        vllm_tt_plugin.prefix_hit_clip = cache.claim
         model = Recurrence()
         occupied = {}
         free = list(range(16))

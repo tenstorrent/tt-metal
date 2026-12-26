@@ -958,3 +958,32 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   checked 576 connection directions across both sites, ordinary and
   split writers, B1/16/32, and all supported modes. Thirteen Blackhole
   SFPI checks passed offline.
+
+### Retaining the latest conversation snapshots
+
+* 06:29–06:34 UTC, 0.12 h estimated, 0.08 h actual. The d6654 SWE30
+  request stream lost a complete 54,016-token prefix while one answer
+  generated 21,144 tokens. At least 140 other prompts entered before
+  that session continued. The model keeps the same 128 device slots.
+  On eviction, byte-order adjacency identifies snapshots strictly
+  extended by another saved prompt or by the incoming key. Prefer
+  the oldest such ancestor outside the last batch of touches, then
+  the oldest eligible key. The scheduler now pins each accepted clip
+  to the lifetime of its request's own `ConstantList` by weak identity.
+  Replacing a claim on retry releases the old one. Multiple users of
+  one prefix retain separate claims. Never overwrite the current
+  restore source or an active claim. Skip saving if all slots are
+  protected. A future hit still requires the complete corresponding
+  attention prefix to be present.
+* CPU checks covered a dormant user beside a 32-turn chain, deferred
+  claims, duplicate cancellation, retry, full saturation and eviction.
+  Repeated all 13 scheduler pressure scenarios plus the 83-turn HTTP
+  page check. Every one of the 16,657 reused pages still came entirely
+  from prefill. An arrival-order CPU replay on the first available 417
+  completed SWE30 requests matched all 14,824,064 actual cached tokens
+  under LRU. The new policy with claims held for each logged request
+  duration predicted 14,878,080 hits by token, recovering all 54,016
+  tokens against the unlimited-snapshot model of 15,508,415 input
+  tokens. The claim and simulated prefill bookkeeping took 1.096 s
+  total, 5.04 ms p95. This projection assumes no attention eviction,
+  immediate publication and no preemption. No live gain claimed.

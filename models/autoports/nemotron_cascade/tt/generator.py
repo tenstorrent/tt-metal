@@ -86,7 +86,7 @@ class Generator:
         if self.prefix is not None:
             import vllm_tt_plugin
 
-            if getattr(vllm_tt_plugin, "prefix_hit_clip", None) == self.prefix.clip:
+            if getattr(vllm_tt_plugin, "prefix_hit_clip", None) == self.prefix.claim:
                 del vllm_tt_plugin.prefix_hit_clip
             print("Cascade Mamba snapshots", self.prefix.stats(), flush=True)
         if hasattr(self.model, "close"):
@@ -128,5 +128,5 @@ def build_cached_generator(mesh_device, hf_config, batch_size, context):
     model = Model(mesh_device, batch_size, context, prefix_slots=slots)
     generator = DeviceGenerator(model, batch_size, context)
     generator.prefix = PromptCache(batch_size, slots)
-    vllm_tt_plugin.prefix_hit_clip = generator.prefix.clip
+    vllm_tt_plugin.prefix_hit_clip = generator.prefix.claim
     return generator

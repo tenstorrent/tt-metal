@@ -37,7 +37,7 @@ def audit(scheduler, folder):
     init_none_hash(sha256)
     model = Recurrence()
     cache = PromptCache(16, 128)
-    vllm_tt_plugin.prefix_hit_clip = cache.clip
+    vllm_tt_plugin.prefix_hit_clip = cache.claim
     physical = {}
     prior_end = hits = turns = 0
     for case, expected in cases(folder):
