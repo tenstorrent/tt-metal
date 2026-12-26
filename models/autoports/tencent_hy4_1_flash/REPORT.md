@@ -235,6 +235,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
   error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44): scores and choices bit for bit as before, the check passes. The same
   question for the choice of token groups is being measured.
+- Verify pass on own_quantum from position 2,048 on: KL +0.00116 (95 % interval +0.0004 to +0.0019) above the one-user program, cause not found. The pass misses fewer of the reference's token groups than the
+  one-user program (4.0 against 4.6 of 511, layer 41), 50 of 2,048 positions make 76 % of it, all far from fp32 in both programs; it does not come back on own_swe32k (+0.00011 over 17,509). Over the four texts together +0.0002.
 - Sums per head and others in the table above fail at their first limits.
 - Better rounding of the bfp4 experts (same size and speed; KL 0.0169 -> 0.0125 in a test fit): fit for shipping waits for the references' CPUs; it changes accuracy only.
 
