@@ -6,6 +6,7 @@ refusals, and a chunk whose rows cannot be served failing alone. No device."""
 
 from __future__ import annotations
 
+import importlib.util
 import runpy
 import sys
 import types
@@ -43,7 +44,6 @@ def test_only_glm54_takes_media():
 
 def _runner_globals(monkeypatch, tmp_path, **env):
     from models.demos.common.prefill import adapter as prefill_adapter
-    from models.demos.common.prefill.runners import prefill_runner
 
     for key in ("PREFILL_MANIFEST", "GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
         monkeypatch.delenv(key, raising=False)
@@ -61,7 +61,8 @@ def _runner_globals(monkeypatch, tmp_path, **env):
     }
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    return runpy.run_path(prefill_runner.__file__)
+    # the path only: importing the runner would run its module code under the caller's environment
+    return runpy.run_path(importlib.util.find_spec("models.demos.common.prefill.runners.prefill_runner").origin)
 
 
 def test_runner_starts_glm54_with_media_and_mtp(monkeypatch, tmp_path):
