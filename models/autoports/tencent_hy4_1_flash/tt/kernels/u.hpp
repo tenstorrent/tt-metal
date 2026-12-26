@@ -50,9 +50,9 @@ constexpr uint32_t EVR = 0x112000, EVS = 49216, HIGH = 0x142400, EVB = HIGH + 0x
 
 // W cores. Items reuse the same space; the io RISC has sent everything before the next item starts
 constexpr uint32_t OOP = PRIV;                                                                               // 96 half tiles fp32 (192 KB)
-// OEX: the experts' sum. Which experts a reader adds up depends on the other users, so the sum must not depend on the grouping: it
-// starts from a constant T_BIG = 1.5 x 2^m, far larger than any sum. Every addition is then rounded to the same grid 2^(m-23), which
-// makes all of them exact in any order; the owners take the constant off
+// OEX: the experts' sum. Which experts a reader adds up depends on the other users, so the sum must not depend on the grouping:
+// each expert's output x is rounded to multiples of 2^(m-23) as (x + T_BIG) - T_BIG, T_BIG = 1.5 x 2^m. All sums below 2^(m+1) are
+// then exact. (Accumulating on top of T_BIG instead does not do: the packer rounds ties to even, so they depend on the sum so far.)
 constexpr uint32_t OEX = PRIV, OSD = OEX + 48 * H32, OPR = OSD + 24 * H32, OGU = OPR + 16 * H32, OPO = OGU + 3 * H32;
 constexpr uint32_t OEG = PRIV, OHD = PRIV, TEV = HIGH;                                                       // TEV: this chip's engram inputs, 12 half tiles bf16
 constexpr uint32_t RINGS = PRIV + 96 * H32;

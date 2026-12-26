@@ -198,10 +198,10 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
         dense = lambda i, v: np.stack([np.bincount(a, b, 512) for a, b in zip(i.astype(np.int64), v)])
         rep("routing weights", np.stack([dense(ids[0], w[0])[same]]), dense(want, ww)[same], 5e-3)
         big = d.big(l)
-        part = r.parts(W, M.OEX, 1536) - big
+        part = r.parts(W, M.OEX, 1536)
         ex = part.sum((0, 1))
         grid = big / 1.5 * 2.0**-23
-        check("experts' partial sums far below their constant", abs(part).max() < big / 12, f"largest {abs(part).max():.3f} of {big / 3:.2f}; mean of sum - reference {(ex - st('moe_sum', t)).mean() / grid:.1f} grid steps, the reference's rms {np.sqrt((ex**2).mean()) / grid:.0f}")
+        check("experts' partial sums are multiples of the grid, far below its range", abs(part).max() < big / 12 and (part / grid == np.rint(part / grid)).all(), f"largest {abs(part).max():.3f} of {big / 3:.2f}; mean of sum - reference {(ex - st('moe_sum', t)).mean() / grid:.1f} grid steps, the reference's rms {np.sqrt((ex**2).mean()) / grid:.0f}")
         rep("moe_sum (bfp4 experts)", ex, st("moe_sum", t), 0.25)
         ms = np.concatenate([r.b16(W[0], M.MS, 384)[c] for c in range(4)], 1)
         rep("moe_sum as used", ms, ex, 5e-3)
