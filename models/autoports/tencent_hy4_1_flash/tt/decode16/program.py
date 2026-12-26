@@ -223,6 +223,8 @@ class Decode16:
             assert self.arena.size >= self.size
             self.l1 = self.arena.l1
             used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + S.L_SIZE, M.KL, M.TWH + 16384)
+            if self.mem.shape[2] < self.arena.size // 4:  # its last page is a whole one
+                self.mem = np.concatenate([self.mem, np.zeros((4, 110, self.arena.size // 4 - self.mem.shape[2]), np.uint32)], 2)
             self.arena.put("sixteen", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])
             return self.arena.load("sixteen")
         if getattr(self, "l1", None) is not None:
