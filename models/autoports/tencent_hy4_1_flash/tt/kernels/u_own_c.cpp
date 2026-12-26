@@ -1,6 +1,9 @@
 // owner of 96 hidden values for 16 users, compute: sums the W cores' partial results, and its part of every layer boundary
 #include "u_math.hpp"
 #include "u_dsa.hpp"
+#if U_SUM
+#include "api/compute/eltwise_binary.h"
+#endif
 using namespace d16;
 constexpr uint32_t F32T = bnd::C_DST, H32C = 1, H16C = 2, F16C = 12, O32 = bnd::C_O32, OH16 = 5, OF16 = 6, IA = 13, IB = 7, H_STATS = bnd::H_STATS, H_K = bnd::H_K, H_P = bnd::H_P,
                    H_X = bnd::H_X;
@@ -28,6 +31,18 @@ void sum_halves(uint32_t from, uint32_t n) {
         else if (m == 4) BSFPU(u_acc<4>)
     }
 }
+#if U_SUM
+// the same for sums that need not be exact, on the FPU: DEST (fp32, zero after the last release) += A + B, always in the same pairs. n is even
+constexpr uint32_t A32 = bnd::C_O16;  // fp32 16x32, not among those that unpack to DEST: read as TF32
+inline void adds_begin(uint32_t cb) {
+    reconfig_full_operand<SrcOrder::Reverse>(cb, cb);
+    add_init(cb, cb, true);
+}
+inline void adds(uint32_t cb, uint32_t from, uint32_t n) {
+    rd_at(cb, from);
+    for (uint32_t i = 0; i < n; i += 2) add_tiles(cb, cb, i, i + 1, 7);
+}
+#endif
 // matmuls a[j] @ b[j]^T summed over the three hidden tiles j
 inline void products_begin() {
     readback();
@@ -195,10 +210,18 @@ void kernel_main() {
             if (kind == MOE) {
                 if (me < LATO) {
                     next(H_P);
+#if U_SUM
+                    adds_begin(A32);
+                    tile_regs_acquire();
+                    adds(A32, B + IN, WS);
+                    if (me >= 12) {
+                        begin_sfpu();
+#else
                     begin_sfpu();
                     tile_regs_acquire();
                     sum_halves(B + IN, WS);
                     if (me >= 12) {
+#endif
                         ld(F32T, nw, 0);
                         BSFPU(u_scores);
                     }
@@ -238,9 +261,15 @@ void kernel_main() {
             }
             if ((kind == SWA && me < LATS) || (HAS_DSA == 2 && kind == DSA && me < LATD)) {
                 next(H_P);
+#if U_SUM
+                adds_begin(A32);
+                tile_regs_acquire();
+                adds(A32, B + IN, WS);
+#else
                 begin_sfpu();
                 tile_regs_acquire();
                 sum_halves(B + IN, WS);
+#endif
                 to_pack();
                 pack_reconfig_data_format<true>(bnd::C_O16);
                 st(bnd::C_O16, 7, B + PO);
@@ -249,11 +278,21 @@ void kernel_main() {
             }
             if (kind != MOE) stats_v(co);
             next(H_P);
+#if U_SUM
+            const uint32_t parts = kind == MOE || U_SUM == 1 ? A32 : H16C;
+            adds_begin(parts);
+#endif
             for (uint32_t j = 0; j < 3; ++j) {
+#if U_SUM
+                tile_regs_acquire();
+                if (kind == MOE) adds(parts, B + IN2 + j * 10 * H32, 10); else adds(parts, B + IN + j * WS * HOP, WS);
+                to_pack();
+#else
                 begin_sfpu();
                 tile_regs_acquire();
                 if (kind == MOE) sum_halves(B + IN2 + j * 10 * H32, 10); else sum_halves(B + IN + j * WS * H32, WS);
                 to_pack();
+#endif
                 pack_reconfig_data_format<true>(OH16);
                 st(OH16, 7, B + P + ((item & 1) * 4 + chip) * PST + j * H16);
                 tile_regs_release();

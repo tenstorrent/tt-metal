@@ -31,11 +31,11 @@ void kernel_main() {
             [&](uint32_t i) { return owner(o(i), S_IN); });
     };
     // the same as the compute kernel gets it done, four owners at a time
-    auto stream_owners = [&](uint32_t n, uint32_t per, uint32_t src) {
+    auto stream_owners = [&](uint32_t n, uint32_t per, uint32_t src, uint32_t size = H32) {
         for (uint32_t o = 0; o < n; o += 4) {
             take(H);
             write_and_count(
-                4, [&](uint32_t i) { for (uint32_t j = 0; j < per; ++j) noc_async_write(B + src + (per * (o + i) + j) * H32, owner(o + i, IN + (j * WS + w) * H32), H32); },
+                4, [&](uint32_t i) { for (uint32_t j = 0; j < per; ++j) noc_async_write(B + src + (per * (o + i) + j) * size, owner(o + i, IN + (j * WS + w) * size), size); },
                 [&](uint32_t i) { return owner(o + i, S_IN); });
         }
     };
@@ -112,7 +112,7 @@ void kernel_main() {
             count_up(owner(w, S_IN2));
             stamp(B, DM1, it, 3);
         } else if (kind == DENSE) {
-            stream_owners(OWN, 3, OOP);
+            stream_owners(OWN, 3, OOP, HOP);
         } else {
             {
                 const volatile tt_l1_ptr uint32_t* n = L(B + WQN + entry(B, it, ntab)[T_SUB] * 128);
@@ -184,7 +184,7 @@ void kernel_main() {
                     }
                     *L(B + S_OL) = swa;
                 }
-                stream_owners(OWN, 3, OOP);
+                stream_owners(OWN, 3, OOP, HOP);
                 stamp(B, DM1, it, 3);
                 noc_async_writes_flushed();
                 wait_for(B + S_X, it + 2);
@@ -241,7 +241,7 @@ void kernel_main() {
                 if (last < U) result(last);
                 noc_async_write_barrier();
                 give(HE);
-                stream_owners(OWN, 3, OOP);
+                stream_owners(OWN, 3, OOP, HOP);
                 stamp(B, DM1, it, 3);
                 noc_async_writes_flushed();
                 d16::wait_for(B + S_X, it + 2);
@@ -278,7 +278,7 @@ void kernel_main() {
                 count_up(peer(r + 1, S_OL));
                 *L(B + S_OL) = swa;
             }
-            stream_owners(OWN, 3, OOP);
+            stream_owners(OWN, 3, OOP, HOP);
             stamp(B, DM1, it, 3);
         }
         noc_async_writes_flushed();

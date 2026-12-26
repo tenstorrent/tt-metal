@@ -132,7 +132,7 @@ __attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_
 template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, uint32_t TELL = 0>
 inline void mm(uint32_t in, uint32_t out) { mm_any(NR, NC, CT, W, TB, OUT, TELL, in, out); }
 // [16 x 16 NR] @ [16 NR x 32 NC], half tiles, inputs as 16x16 tiles
-template <uint32_t NR, uint32_t NC, uint32_t CT>
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t OUT = ::OUT>
 void mm_half(uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CHALF, W8F);
     pack_reconfig_data_format<true>(OUT);
@@ -516,7 +516,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < n; ++j) { wr(B32, B + AO + j * 2 * H16); pack_tile<true>(2 + j, B32, 0); }
             tile_regs_release();
             readback();
-            mm_any(2 * n, 96, 4, W8, 1088, OUT, 12, AO, OOP);
+            mm_any(2 * n, 96, 4, W8, 1088, U_SUM == 2 ? CIN : OUT, 12, AO, OOP);
             STAMP_P(5);
             ++att;
         } else if (kind == ENG) {
@@ -538,7 +538,7 @@ void kernel_main() {
                 tile_regs_release();
             }
             readback();
-            mm_half<7, 96, 4>(DGI, OOP);
+            mm_half<7, 96, 4, U_SUM == 2 ? CIN : OUT>(DGI, OOP);
         } else if (kind == HEAD) {
             mm<96, 30, 3>(X, OHD);
             sfpu_begin(D32);

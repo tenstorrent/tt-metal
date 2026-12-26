@@ -85,7 +85,7 @@ class Decode16:
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
         self.defs += [("HAS_DSA", str(self.sparse * int(any(k == DSA for k, _ in items))))]
         if self.sparse == 2:
-            self.defs += [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0"))]
+            self.defs += [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), ("U_SUM", os.environ.get("HY41_SUM", "0"))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
         self.size, self.arena = M.END, arena
