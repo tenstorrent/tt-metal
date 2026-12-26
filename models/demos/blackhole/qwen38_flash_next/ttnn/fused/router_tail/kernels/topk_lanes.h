@@ -61,184 +61,161 @@ inline void _bitonic_topk_phases_steps_lanes(
         TOPK_SFPENCC_ALL_LANES_ON();
     }
 
-    // init the replay buffer for local sort if uninitialized
-    bool init_load = (topk_replay_init >= 0) ? true : false;
-    bool init_store = (topk_replay_init >= 0) ? true : false;
-    bool init_phase;
+    // Record the load/store replay windows once for every path below (recorded, not executed);
+    // see the layout above topk_ls_ph2_replay_start. They survive across local sorts, so a pass
+    // that starts above phase 3 -- the split-phase callers -- finds them live even when it runs
+    // no group pass of its own. The ph2/ph3 bodies are not recorded here: the group pass
+    // re-records them per column, because the step passes reuse slots 16..31.
+    if (topk_replay_init >= 0) {
+        topk_record_ld16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+        topk_record_st16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+    }
+
+    // Fused keys: phases 0..4 run in the 32-datum register window (topk_fused_ph0_to_4_pair), then
+    // phase 5 (if requested) per column (topk_fused_ph5_col); other end phases take the stock path.
+    if constexpr (FUSED) {
+        if (i_start_phase == 0 && (i_end_phase == 4 || i_end_phase == 5)) {
+            // Index tracking (SFPU_CONTROL_REG bit 2) must be 0 for the window: it keeps group
+            // d+1 live in L4-L7, and with tracking on every SWAP(L0..L3) would also permute them.
+            // _init_topk_fused_ clears the bit, but a kernel that ran a tracked-mode init
+            // (_init_topk / _init_topk_rank_stamped_) after it would leak the bit back in with no
+            // SFPU re-init in between, so re-assert it on entry -- the same defensive
+            // re-programming the fuse/defuse/stamp/merge entries already do for LREG12. Three
+            // instructions once per call, not per window. 0x000 is also the fused resting value
+            // of the swap-reversal bit, which bitonic_topk_ph3_st4_to_1 restores.
+            TTI_SFPCONFIG(0x000 /*Imm*/, 0xF /*Index*/, 1 /*Mod1*/);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            const bool argmin = (static_cast<bool>(idir) == static_cast<bool>(SortDir::ArgMin));
+            std::uint32_t win_addr_offset = 0;
+            for (int face = 0; face < 2; face++) {
+                for (int col = 0; col < 2; col++) {
+                    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                    topk_fused_ph0_to_4_pair(argmin, argmin);
+                    topk_fused_ph0_to_4_pair(argmin, !argmin);
+                    win_addr_offset += 2;
+                    set_dst_write_addr(win_addr_offset);
+                }
+                win_addr_offset = 16;
+                set_dst_write_addr(win_addr_offset);
+            }
+            // Neither the window nor the phase-5 leg below uses a replay slot -- both run in
+            // registers. The load/store windows recorded above this branch are for the
+            // split-phase callers that resume at phase 5. Clear the flag so no later pass
+            // re-records them.
+            topk_replay_init = -1;
+            if (i_end_phase == 5) {
+                // Phase 5 sorts each column as one 64-run in idir, in registers too.
+                win_addr_offset = 0;
+                set_dst_write_addr(win_addr_offset);
+                for (int face = 0; face < 2; face++) {
+                    for (int col = 0; col < 2; col++) {
+                        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                        if (argmin) {
+                            topk_fused_ph5_col<true>();
+                        } else {
+                            topk_fused_ph5_col<false>();
+                        }
+                        win_addr_offset += 2;
+                        set_dst_write_addr(win_addr_offset);
+                    }
+                    win_addr_offset = 16;
+                    set_dst_write_addr(win_addr_offset);
+                }
+            }
+            // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op, as the stock exit does.
+            addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+            return;
+        }
+    }
 
     std::uint32_t dst_addr_offset = 0;
     for (int face = 0; face < 2; face++) {
         for (int col = 0; col < 2; col++) {
             if (pass_mask & (1u << (face * 2 + col))) {
                 bool dir = idir;
-                for (int ph = i_start_phase; ph < (i_end_phase + 1); ph++) {
-                    init_phase = true;  // init each new phase of local sort in replay buffer
-
+                int ph = i_start_phase;
+                if (ph <= 3 && ph <= i_end_phase) {
+                    // Phases 0..3 run back to back in LREGs per 16-datum group (see
+                    // bitonic_topk_ph0_to_3_group): one load16/store16 per group instead of one per phase.
+                    const int ph_hi = (i_end_phase < 3) ? i_end_phase : 3;
                     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-                    switch (ph) {
-                        case 0: {
-                            for (int d = 0; d < 4; d++) {
-                                // Groups of 16 datums being sorted at the same time
-                                if (init_load) {
-                                    load_replay_buf<Exec>(0, ldst_count, [] {
-                                        bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4, 8);
+                    // The step passes below reuse slots 16..31, so every column re-records the
+                    // ph2/ph3 bodies on its first group.
+                    bitonic_topk_run_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER>(ph, ph_hi, dir, true /*record*/);
+                    ph = 4;
+                }
+                for (; ph <= i_end_phase; ph++) {
+                    bool init_phase = true;  // the step passes clobbered the ph3 window; re-record it
+                    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                    std::uint32_t num_steps = ph + 1;
+                    std::uint32_t start_step = (i_start_phase == i_end_phase) ? i_start_step : num_steps;
+                    std::uint32_t end_step = (i_start_phase == i_end_phase) ? i_end_step : 4;
+                    std::uint32_t sorted_seq_length = 1 << num_steps;
+                    std::uint32_t datums_compared = 0;
+                    std::uint32_t total_datums_to_compare = 64;
+                    for (std::uint32_t ss = start_step; ss > end_step; ss--) {
+                        // Steps N to 5
+                        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                        dir = idir;
+                        std::uint32_t dist = (ss == 5) ? 16 : 32;
+                        std::uint32_t inner_d =
+                            dist >> 3;  // How many loops to sort the sequence of length (2^ss / 16). Each loop sorts 16
+                        datums_compared = 0;
+                        std::uint32_t dst_offset = 0;
+                        // Record this step's load16/store16 on the first
+                        // iteration (which also executes them), replay after.
+                        bool init_step_replay = true;
+                        while (datums_compared < total_datums_to_compare) {
+                            for (std::uint32_t ii = 0; ii < inner_d; ii++) {
+                                // FUSED elides the four index loads/stores, so the recorded
+                                // sequence is half as long.
+                                constexpr int step_io_replay_count = FUSED ? 4 : 8;
+                                if (init_step_replay) {
+                                    load_replay_buf<Exec>(TOPK_STEP_LOAD_REPLAY_START, step_io_replay_count, [dist] {
+                                        bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4, 2 * dist);
                                     });
-                                    init_load = false;
                                 } else {
-                                    TTI_REPLAY(0, ldst_count, 0, 0);
+                                    TTI_REPLAY(TOPK_STEP_LOAD_REPLAY_START, step_io_replay_count, 0, 0);
                                 }
-                                if constexpr (STABLE_SORT) {
-                                    // Stable sequence exceeds the replay window; issue inline.
-                                    bitonic_topk_ph0_st1_to_1<STABLE_SORT, TIE_ORDER>();
-                                    init_phase = false;
-                                } else {
-                                    constexpr int replay_count = 4;
-                                    if (init_phase) {
-                                        load_replay_buf<Exec>(16, replay_count, [] {
-                                            bitonic_topk_ph0_st1_to_1<STABLE_SORT, TIE_ORDER>();
-                                        });
-                                        init_phase = false;
-                                    } else {
-                                        TTI_REPLAY(16, replay_count, 0, 0);
-                                    }
-                                }
-                                if (init_store) {
-                                    load_replay_buf<Exec>(8, ldst_count, [] {
-                                        bitonic_topk_store16<is_fp32_dest_acc_en, true, FUSED, RANK_STAMPED>(4, 8);
+                                bitonic_topk_step_N<STABLE_SORT, TIE_ORDER>(dir);
+                                if (init_step_replay) {
+                                    load_replay_buf<Exec>(TOPK_STEP_STORE_REPLAY_START, step_io_replay_count, [dist] {
+                                        bitonic_topk_store16<is_fp32_dest_acc_en, false, FUSED, RANK_STAMPED>(
+                                            4, 2 * dist);
                                     });
-                                    init_store = false;
+                                    init_step_replay = false;
                                 } else {
-                                    TTI_REPLAY(8, ldst_count, 0, 0);
+                                    TTI_REPLAY(TOPK_STEP_STORE_REPLAY_START, step_io_replay_count, 0, 0);
                                 }
-                            }
-                            break;
-                        }
-                        case 1: {
-                            // Groups of 16 datums being sorted at the same time
-                            for (int d = 0; d < 4; d++) {
-                                TTI_REPLAY(0, ldst_count, 0, 0);
-                                if constexpr (STABLE_SORT) {
-                                    // Stable sequence exceeds the replay window; issue inline.
-                                    bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
-                                    init_phase = false;
-                                } else {
-                                    constexpr int replay_count = 6;
-                                    if (init_phase) {
-                                        load_replay_buf<Exec>(16, replay_count, [] {
-                                            bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
-                                        });
-                                        init_phase = false;
-                                    } else {
-                                        TTI_REPLAY(16, replay_count, 0, 0);
-                                    }
+                                std::uint32_t dst_inc = 8;
+                                dst_offset += dst_inc;
+                                bool dst_cr = false;
+                                if (ii == (inner_d - 1)) {
+                                    dst_cr = true;
+                                    dst_inc = 4 * dist;
+                                    dst_offset = 2 * dist;
+                                } else if (dst_offset == 16) {
+                                    dst_cr = true;
+                                    dst_inc = 32;
                                 }
-                                TTI_REPLAY(8, ldst_count, 0, 0);
-                            }
-                            break;
-                        }
-                        case 2: {
-                            for (int d = 0; d < 4; d++) {
-                                TTI_REPLAY(0, ldst_count, 0, 0);
-                                if constexpr (STABLE_SORT) {
-                                    // Stable sequence exceeds the replay window; issue inline.
-                                    bitonic_topk_ph2_st3_to_1<STABLE_SORT, TIE_ORDER>();
-                                    init_phase = false;
-                                } else {
-                                    constexpr int replay_count = 9;
-                                    if (init_phase) {
-                                        load_replay_buf<Exec>(16, replay_count, [] {
-                                            bitonic_topk_ph2_st3_to_1<STABLE_SORT, TIE_ORDER>();
-                                        });
-                                        init_phase = false;
-                                    } else {
-                                        TTI_REPLAY(16, replay_count, 0, 0);
-                                    }
-                                }
-                                TTI_REPLAY(8, ldst_count, 0, 0);
-                            }
-                            break;
-                        }
-                        case 3:
-                            for (int d = 0; d < 4; d++) {
-                                TTI_REPLAY(0, ldst_count, 0, 0);
-                                bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(dir, init_phase, 16);
-                                TTI_REPLAY(8, ldst_count, 0, 0);
-                                dir = !dir;
-                            }
-                            break;
-                        default:
-                            std::uint32_t num_steps = ph + 1;
-                            std::uint32_t start_step = (i_start_phase == i_end_phase) ? i_start_step : num_steps;
-                            std::uint32_t end_step = (i_start_phase == i_end_phase) ? i_end_step : 4;
-                            std::uint32_t sorted_seq_length = 1 << num_steps;
-                            std::uint32_t datums_compared = 0;
-                            std::uint32_t total_datums_to_compare = 64;
-                            for (std::uint32_t ss = start_step; ss > end_step; ss--) {
-                                // Steps N to 5
-                                TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-                                dir = idir;
-                                std::uint32_t dist = (ss == 5) ? 16 : 32;
-                                std::uint32_t inner_d =
-                                    dist >>
-                                    3;  // How many loops to sort the sequence of length (2^ss / 16). Each loop sorts 16
-                                datums_compared = 0;
-                                std::uint32_t dst_offset = 0;
-                                // Record this step's load16/store16 on the first
-                                // iteration (which also executes them), replay after.
-                                bool init_step_replay = true;
-                                while (datums_compared < total_datums_to_compare) {
-                                    for (std::uint32_t ii = 0; ii < inner_d; ii++) {
-                                        // FUSED elides the four index loads/stores, so the recorded
-                                        // sequence is half as long.
-                                        constexpr int step_io_replay_count = FUSED ? 4 : 8;
-                                        if (init_step_replay) {
-                                            load_replay_buf<Exec>(
-                                                TOPK_STEP_LOAD_REPLAY_START, step_io_replay_count, [dist] {
-                                                    bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(
-                                                        4, 2 * dist);
-                                                });
-                                        } else {
-                                            TTI_REPLAY(TOPK_STEP_LOAD_REPLAY_START, step_io_replay_count, 0, 0);
-                                        }
-                                        bitonic_topk_step_N<STABLE_SORT, TIE_ORDER>(dir);
-                                        if (init_step_replay) {
-                                            load_replay_buf<
-                                                Exec>(TOPK_STEP_STORE_REPLAY_START, step_io_replay_count, [dist] {
-                                                bitonic_topk_store16<is_fp32_dest_acc_en, false, FUSED, RANK_STAMPED>(
-                                                    4, 2 * dist);
-                                            });
-                                            init_step_replay = false;
-                                        } else {
-                                            TTI_REPLAY(TOPK_STEP_STORE_REPLAY_START, step_io_replay_count, 0, 0);
-                                        }
-                                        std::uint32_t dst_inc = 8;
-                                        dst_offset += dst_inc;
-                                        bool dst_cr = false;
-                                        if (ii == (inner_d - 1)) {
-                                            dst_cr = true;
-                                            dst_inc = 4 * dist;
-                                            dst_offset = 2 * dist;
-                                        } else if (dst_offset == 16) {
-                                            dst_cr = true;
-                                            dst_inc = 32;
-                                        }
-                                        bitonic_topk_inc_x8_dest(dst_inc, dst_cr);
-                                        datums_compared += 16;
-                                    }
-                                    dir = (datums_compared == sorted_seq_length) ? !dir : dir;
-                                }
-                            }
-                            // steps 4 to 1
-                            dir = idir;
-                            TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-                            datums_compared = 0;
-                            while (datums_compared < total_datums_to_compare) {
-                                TTI_REPLAY(0, ldst_count, 0, 0);
-                                bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(dir, init_phase, 16);
-                                TTI_REPLAY(8, ldst_count, 0, 0);
+                                bitonic_topk_inc_x8_dest(dst_inc, dst_cr);
                                 datums_compared += 16;
-                                dir = (datums_compared == sorted_seq_length) ? !dir : dir;
                             }
+                            dir = (datums_compared == sorted_seq_length) ? !dir : dir;
+                        }
+                    }
+                    // steps 4 to 1
+                    dir = idir;
+                    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                    datums_compared = 0;
+                    while (datums_compared < total_datums_to_compare) {
+                        TTI_REPLAY(0, ldst_count, 0, 0);
+                        bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(
+                            dir, init_phase, topk_ls_ph3_replay_start);
+                        TTI_REPLAY(8, ldst_count, 0, 0);
+                        datums_compared += 16;
+                        dir = (datums_compared == sorted_seq_length) ? !dir : dir;
                     }
                 }
             }
