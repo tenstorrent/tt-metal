@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// Prep core of q head h, compute: norm, gains and RoPE of q and of the block's k; attention inside the block; sum of all parts, division.
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+static_assert(ROWS == 16, "the block's k tiles are packed as the upper halves of 32-row tiles");
+void kernel_main() {
+    const uint32_t h = get_arg_val<uint32_t>(0);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::T16, d::A16);
+    d::await_inputs(d::launch());
+    uint32_t part[d::NS + 1], np = 0;
+    for (uint32_t i = 0; i < d::NS; ++i) {
+        if (d::blocks_on(i)) {
+            part[np++] = d::P_SLOT + 5 * i;
+        }
+    }
+    part[np++] = d::P_SLOT + 5 * d::NS;  // the block itself
+    const uint32_t q = d::Q + 4 * h, v32 = d::P_V32 * d::TB16 / 2048, k32 = d::P_K32 * d::TB16 / 2048;
+    c::take(d::T_EV);
+    for (uint32_t l = 0; l < LAYERS; ++l) {
+        for (uint32_t k = 0; k < 2; ++k) {
+            c::take(d::T_EV);
+            tile_regs_acquire();
+            c::from(d::A16);
+            for (uint32_t i = 0; i < 4; ++i) {
+                copy_tile(d::A16, (k ? d::P_K : d::P_Q) + i, i);
+            }
+            c::norm_rope(d::P_GAIN / 2 + 8 * l + 4 * k, d::P_ROPE / 2);
+            c::begin_pack();
+            if (k) {
+                c::put(d::A16, d::P_K32, 4, 0, 2);
+            } else {
+                c::put(d::A16, q, 4);
+            }
+            tile_regs_release();
+            k ? c::fence() : c::push(d::T_OUT);
+        }
+        reconfig_full_operand<SrcOrder::Reverse>(d::A16, d::T16);
+        matmul_block_init(d::A16, d::T16, 1, 1, 1, 1);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < 4; ++i) {
+            matmul_block(d::A16, d::T16, q + i, k32 + i, 0, 1, 1, 1, 1);
+        }
+        exp_tile_init<false>();
+        exp_tile<false>(0, c::TOP);
+        c::from(d::A16);
+        copy_tile(d::A16, d::P_GM, 1);
+        c::mul(0, 1, 0);
+        c::begin_pack();
+        c::put(d::A16, d::P_E, 1);
+        tile_regs_release();
+        c::fence();
+        reconfig_full_operand<SrcOrder::Reverse>(d::A16, d::T16);
+        matmul_block_init(d::A16, d::T16, 0, 4, 1, 1);
+        tile_regs_acquire();
+        matmul_block(d::A16, d::T16, d::P_E, v32, 0, 0, 4, 1, 1);
+        c::from(d::A16);
+        copy_tile(d::A16, d::P_E, 4);
+        c::sum_rows(4);
+        c::begin_pack();
+        c::put(d::A16, d::P_SLOT + 5 * d::NS, 5);
+        tile_regs_release();
+        c::fence();
+
+        c::take(d::T_EV);
+        tile_regs_acquire();
+        reconfig_full_operand(d::A16, d::A16);
+        for (uint32_t i = 0; i < np; i += 2) {
+            add_init(d::A16, d::A16, i > 0);
+            for (uint32_t t = 0; t < 5; ++t) {
+                add_tiles(d::A16, d::A16, part[i] + t, i + 1 < np ? part[i + 1] + t : d::P_Z, t);
+            }
+        }
+        recip_tile_init();
+        recip_tile(4, c::TOP);
+        sfpu_mul_bcast_col_init();
+        for (uint32_t i = 0; i < 4; ++i) {
+            sfpu_mul_bcast_col(i, 4, c::TOP);
+        }
+        c::begin_pack();
+        c::put(d::A16, d::P_OUT, 4);
+        tile_regs_release();
+        c::push(d::T_OUT);
+    }
+}
