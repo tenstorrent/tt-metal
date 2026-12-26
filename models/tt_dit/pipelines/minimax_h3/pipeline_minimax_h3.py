@@ -3534,12 +3534,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return [*nodes, grid]
 
     def _check_fast_sound(self, num_inference_steps: int) -> None:
-        """Raises for a bad `MINIMAX_H3_FAST_SOUND`, and for `grid4` where the sound's levels are not free: under the
-        LCM sampler, and on a file with step endpoints, PDD heads or a grid of its own."""
-        if fast_sound(os.environ) != "grid4" or self._warming:
+        """Raises for a bad `MINIMAX_H3_FAST_SOUND`, and for `grid4` and `even4` where the sound's levels are not
+        free: under the LCM sampler, and on a file with step endpoints, PDD heads or a grid of its own."""
+        asked = fast_sound(os.environ)
+        if asked in (None, "last") or self._warming:
             return
         if os.environ.get(SAMPLER_ENV) == "lcm":
-            raise ValueError(f"{FAST_SOUND_ENV}=grid4 has no form for the LCM sampler: use the Euler sampler")
+            raise ValueError(f"{FAST_SOUND_ENV}={asked} has no form for the LCM sampler: use the Euler sampler")
         plain = MiniMaxH3Scheduler(shift=self.audio_shift)
         plain.set_timesteps(num_inference_steps)
         schedulers = None if self._pdd is not None else self._build_schedulers(num_inference_steps)
@@ -3549,7 +3550,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             or not torch.equal(schedulers[1].sigmas, plain.sigmas)
         ):
             raise ValueError(
-                f"{FAST_SOUND_ENV}=grid4 has no form for a file with step endpoints, PDD heads or a grid of its own "
+                f"{FAST_SOUND_ENV}={asked} has no form for a file with step endpoints, PDD heads or a grid of its own "
                 "(HyperFlow, Flash, PDD): unset it"
             )
 
@@ -3649,8 +3650,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             listed_weights = self._tile_overlap_weights() if reference_kinds is None else None
             recipe = (int(os.environ.get(LOWRES_STEPS_ENV, 0)), scheduler.num_inference_steps, refine_steps(os.environ))
             sound = self._fast_sound(layout, refine is not None and isinstance(first_pass, tuple))
-            if sound == "grid4":
-                forwards, grid = scheduler.num_inference_steps, MiniMaxH3Scheduler(shift=self.audio_shift)
+            if sound in ("grid4", "even4"):
+                forwards = scheduler.num_inference_steps
+                grid = MiniMaxH3Scheduler(shift=self.audio_shift if sound == "grid4" else 1.0)
                 grid.set_timesteps(forwards + refine[1].num_inference_steps + 1)
                 audio_scheduler = grid.window(0, forwards)
                 refine = refine[0], grid.window(forwards, grid.num_inference_steps)
@@ -3708,7 +3710,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
             if refine is not None:
                 noise = refine_noise.result()
-                if sound == "grid4":
+                if sound in ("grid4", "even4"):
                     noise = noise[0], None
                 video_rows, audio_rows = self._denoise_refine(
                     transformer,
