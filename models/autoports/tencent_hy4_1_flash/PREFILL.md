@@ -110,6 +110,28 @@ So about 52 % of the floor of all three limits; the FPU alone would need 12.1 ms
 the experts. Without the exchange of lists (d3c94d971b1, on pf-next, not confirmed yet) 1.0 ms less is expected. The sparse attention's floor
 here is the FPU's; with its links it is higher and has not been worked out for 512.
 
+### The same at 128 tokens (p_n1_prof128, 2026-12-26 15:03, one run)
+
+Six layers 9.42 ms (0.18 of them gaps), counted up to 42 layers 66.3 ms; the prompt of 129 tokens took 62.4 in the whole model, so the parts
+below are about 6 % too large (another text, and the profiler runs beside it).
+
+| Part | Time, ms | Floor, ms | Gap, ms |
+|---|---|---|---|
+| Experts | 35.6 | 30.7 (DRAM) | 4.9 |
+| Attention matmul | 4.8 | 0.6 | 4.2 |
+| o_proj | 4.4 | 0.6 | 3.9 |
+| Sparse attention (11 layers x 354 us: attention 200, keys 50, parts 43, lists 34, sum 12, scores 12, choice 3) | 3.9 | 0.1 | 3.8 |
+| Boundaries | 3.2 | 0.2 | 2.9 |
+| matmuls 1 to 3 | 3.1 | 0.4 | 2.8 |
+| Sliding attention (30 x 96 us) | 2.9 | 0.4 | 2.5 |
+| Shuffles out and in | 3.4 | 1.1 | 2.4 |
+| Choice of 16 experts, shuffles 1 and 2 | 3.0 | 0.5 | 2.6 |
+| Everything else | 1.9 | 0.0 | 1.9 |
+| Sum | 66.3 | about 35 | about 32 |
+
+Again about half of the floor of all three limits, and again the DRAM's: 34.8 ms for the whole model, the FPU's is 3.0. The matmuls together
+(attention, o_proj, 1 to 3) are the largest gap, 10.9 ms: they take 80 to 125 us for work of 15, whatever the number of tokens.
+
 ### What a half layer adds, as bfp8 on its way to the tokens' owners (branch pf-next, e0b6c027fbe; written before any run)
 
 Shuffles out only: 1088 instead of 2048 bytes a tile, four tiles in a packet of 4352 (the fabric's default limit). The glue before packs
