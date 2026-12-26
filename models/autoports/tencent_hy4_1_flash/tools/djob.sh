@@ -32,6 +32,13 @@ while :; do
 done
 rm -f "$TICKET"
 if lsof /dev/tenstorrent/* >/dev/null 2>&1; then echo "djob: boards busy with a process outside the queue:"; lsof /dev/tenstorrent/* | head -5; exit 97; fi
+# Jobs from a frozen copy (work/snap/*, work/builds/*) all run from one path: tt-metal's kernel cache has the path in its key, but
+# compares the files' contents, so only kernels that changed are compiled again. A copy, not a link: the cache keeps the paths of
+# the files it depends on, and behind a link those could be an older snapshot's. Only the job that has the boards uses it.
+ORIG="$*"; SNAP=$(printf '%s\n' "$@" | grep -oE "$WORK/(snap|builds)/[^/: \"']+" | head -1); CUR=$WORK/snap/cur
+if [ -n "$SNAP" ] && [ "$SNAP" != "$CUR" ] && [ -d "$SNAP/models" ]; then
+  rm -rf "$CUR" && cp -a "$SNAP" "$CUR" && { A=(); for a in "$@"; do A+=("${a//"$SNAP"/$CUR}"); done; set -- "${A[@]}"; echo "djob: $SNAP runs as $CUR"; }
+fi
 S=$(date +%s); echo "djob[$N] start $(date -u +%FT%TZ) log $LOG"
 setsid "$@" >"$LOG" 2>&1 9>&- &
 P=$!; RC=; WHY=
@@ -61,6 +68,6 @@ if [ $RC -ne 0 ] && [ -z "$NOTRUN" ] && { [ $RC -ge 124 ] || grep -qE "TT_THROW|
   done
   [ -n "$OK" ] && echo "djob: reset ok" || echo "djob: RESET FAILED 3 times"
 fi
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d @$S +%FT%TZ)" "$(date -u -d @$E +%FT%TZ)" $((E-S)) $RC "$(git rev-parse --short HEAD)" "$N" "$*" >> $WORK/jobs/jobs.tsv
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d @$S +%FT%TZ)" "$(date -u -d @$E +%FT%TZ)" $((E-S)) $RC "$(git rev-parse --short HEAD)" "$N" "$ORIG" >> $WORK/jobs/jobs.tsv
 echo "djob[$N] rc=$RC $((E-S))s"; grep -vE "\| info |riscv-tt-elf|^In file included|^ +from " "$LOG" | tail -n ${DJOB_TAIL:-40} | cut -c1-400
 exit $RC
