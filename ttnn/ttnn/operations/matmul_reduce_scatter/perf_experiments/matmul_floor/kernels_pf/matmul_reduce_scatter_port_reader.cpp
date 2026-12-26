@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// matmul_reduce_scatter — port reader (NCRISC, NoC0): the pull half of hand_off (TRANSPORT).
+//
+// Port (direction d, link l) serves the matmul cores whose row-major rect index % L == l. Per round, per unit (a slice
+// this chip sends in direction d, in send order) and per served core: wait the core's mailbox word (one increment per
+// unit), NoC-read its cb_send slot (slot = the piece's cb_send FIFO position % capacity) into cb_stage as npk packets,
+// then ack the core (its consumed_d semaphore) so it can pop the slot. Mailbox words are re-armed to 0 at the end.
+//
+// Raw-API note: a remote pull with per-producer acks; no kernel_lib helper expresses it.
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
+
+void kernel_main() {
+    constexpr uint32_t piece_bytes = get_compile_time_arg_val(0);
+    constexpr uint32_t pkt_bytes = get_compile_time_arg_val(1);
+    constexpr uint32_t npk = get_compile_time_arg_val(2);
+    constexpr uint32_t MBOX_STRIDE = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_stage = mrs::cb::STAGE;
+
+    uint32_t a = 0;
+    const uint32_t n_cores = get_arg_val<uint32_t>(a++);
+    const uint32_t n_units = get_arg_val<uint32_t>(a++);
+    const uint32_t R = get_arg_val<uint32_t>(a++);
+    const uint32_t n_send = get_arg_val<uint32_t>(a++);    // this chip's cb_send pieces per round
+    const uint32_t send_cap = get_arg_val<uint32_t>(a++);  // cb_send capacity in pieces (group-wide)
+    const uint32_t consumed_addr = get_semaphore(get_arg_val<uint32_t>(a++));
+    const uint32_t mbox_addr = get_arg_val<uint32_t>(a++);
+    // cb_send spans the port cores too, with the same address as on the matmul cores (identical CB lists)
+    const uint32_t send_base = get_write_ptr(mrs::cb::SEND);
+    const uint32_t units_idx = a;
+    const uint32_t cores_idx = units_idx + n_units;
+
+    for (uint32_t r = 0; r < R; ++r) {
+        for (uint32_t u = 0; u < n_units; ++u) {
+            MaybeDeviceZoneScope("pr_unit");
+            const uint32_t fifo = r * n_send + get_arg_val<uint32_t>(units_idx + u);
+            const uint32_t slot = send_base + (fifo % send_cap) * piece_bytes;
+            const uint32_t want = r * n_units + u + 1;
+            for (uint32_t j = 0; j < n_cores; ++j) {
+                const uint32_t xy = get_arg_val<uint32_t>(cores_idx + j);
+                const uint32_t x = xy & 0xFFFF, y = xy >> 16;
+                volatile tt_l1_ptr uint32_t* mbox =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mbox_addr + j * MBOX_STRIDE);
+                noc_semaphore_wait_min(mbox, want);
+                cb_reserve_back(cb_stage, npk);
+                const uint32_t wp = get_write_ptr(cb_stage);
+                const uint64_t src = get_noc_addr(x, y, slot);
+                for (uint32_t k = 0; k < npk; ++k) {
+                    const uint32_t off = k * pkt_bytes;
+                    const uint32_t bytes = piece_bytes - off < pkt_bytes ? piece_bytes - off : pkt_bytes;
+                    noc_async_read(src + off, wp + off, bytes);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_stage, npk);
+                noc_semaphore_inc(get_noc_addr(x, y, consumed_addr), 1);
+            }
+        }
+    }
+    noc_async_atomic_barrier();
+    for (uint32_t j = 0; j < n_cores; ++j) {  // re-arm
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mbox_addr + j * MBOX_STRIDE) = 0;
+    }
+}

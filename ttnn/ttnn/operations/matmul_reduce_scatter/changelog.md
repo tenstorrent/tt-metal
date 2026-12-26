@@ -64,3 +64,30 @@ Back to back (the harness) the ready fence couples consecutive calls, so every c
 on K=1792 the middle chips' ~50 µs tail is the fastest chip's loss too (318 µs vs 281 µs single-call end chip).
 Ranked headroom: (1) K=1792 middle-chip tail ~50 µs (OVERLAP); (2) end-chip sender starvation 20–23 µs mid-run on both
 cases (TRANSPORT); (3) matmul 32 µs over SOL at K=1792 / 15 µs at K=640 (compute; feeds the tail and the first send).
+
+**Portfolio** (3 ideas, one perf-part-optimizer each; the data-movement calculator refuses L1-to-L1 pulls and fabric
+schedules, so the transport idea went out unranked):
+
+| Idea | Kind | Verdict | Measured (fastest / slowest, vs reference) | Domain |
+|---|---|---|---|---|
+| relay_cut_through: line steps ordered by expected input arrival + MM_LEAD = 2 | OVERLAP | **WIN** | K=1792 282.1 / 297.2 (−37.9 / −37.2); K=640 null | line, any G; stock interleaved order with lead < G measured +26..28 µs (so both ship together; ring keeps lead = G) |
+| port_pull_pipeline: two pieces' reads in flight (trids), D_STAGE 4, FLUSH_GROUP 4 | TRANSPORT | **WIN** (small) | K=640 254.8 / 260.7 (−1.4 / −2.3); K=1792 313.1 / 328.0 (−5.4 / −6.4). Pipelined pull alone null (the end links are fabric-rate bound: ~23 GB/s continuous); FLUSH_GROUP 16 +8 / +15 µs | everywhere |
+| matmul_floor: kb / subblock / W-window depth / W prefetch | compute | NULL | best (kb ≤ min(28, Kt/2)) K=1792 316.6 (−1.8, noise 5.6), K=640 flat. Compute alone reaches 87.9 µs (SOL 85) with one K-block; the 11 W-sender cores' DRAM reads (~9 GB/s each) bind at ~113 µs | — |
+
+**Graduated** (one path everywhere, the replaced code deleted): arrival-ordered line steps + MM_LEAD 2 (carve-out: ring
+keeps lead = G — a low lead with the interleaved order is a measured regression and no ring arrival rule was measured);
+pipelined port reader, D_STAGE 4, FLUSH_GROUP 4. Integration fix: the CBs spanning rect + ports are now declared first
+(the port-only stage and the rect-only CBs then share addresses on disjoint cores) — before that the deeper stage
+overflowed the port cores' L1 on 22 golden cells (a dead gap under the shared CBs); the plan's L1 check now covers the
+port cores (`_port_footprint`).
+
+**Whole op after Perf 1** (same protocol): K=1792 **279.2 µs fastest / 293.3 µs slowest** (−39.3 / −41.0,
+`ccl_perf compare`: win); K=640 **255.2 / 262.3** (−1.0 / −0.7: win). vs SOL (fp32 wire terms): K=1792 279.2 / 85.0
+(matmul-bound SOL) = 3.3×, measured − SOL = 194 µs, of which ~150 µs is the link rate (rated 50 vs ~23 GB/s measured).
+Golden: `test_op` + `test_regression` + `test_fabric_configs` green apart from the 2 FABRIC_1D_RING setup errors
+(box limitation); acceptance 12/12 incl. bit-exact. Guard set: the two model cases (both improved); the changes are
+path-agnostic (step order / lead / port pull), not separately timed on other shapes.
+
+### Helper bypasses — none
+(The pipelined pull uses the raw NoC transaction-id API — `noc_async_read_set_trid` / `noc_async_read_barrier_with_trid`,
+the same calls as kernel_lib's `set_read_trid` / `async_read_barrier_with_trid`; no compute helper was bypassed.)

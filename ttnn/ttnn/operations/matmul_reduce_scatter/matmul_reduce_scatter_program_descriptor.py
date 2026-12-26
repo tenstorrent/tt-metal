@@ -50,9 +50,9 @@ SEM_MCAST_FIRST = 3
 KB_MAX = 16  # largest K-block (tiles); kb = largest divisor of Kt <= KB_MAX that fits
 D_STREAM = 2  # streamed operand windows
 D_ROUND_MAX = 2  # landing rounds in flight (credits only when the round count exceeds it)
-D_STAGE = 2  # port stage depth in pieces
-MM_LEAD = None  # matmuls issued ahead of the adds (None = all G of a round first)
-FLUSH_GROUP = 8  # served cores per flushed fabric arrival increment
+D_STAGE = 4  # port stage depth in pieces (Perf 1: with the pipelined pull)
+MM_LEAD = 2  # matmuls issued ahead of the adds on a line (Perf 1, relay_cut_through); a ring issues all G first
+FLUSH_GROUP = 4  # served cores per flushed fabric arrival increment (Perf 1: 4 beat 8; 16 regressed)
 PORT_X = None  # logical column of the ports (None = the last column of the compute grid)
 L1_HEADROOM = 64 * 1024
 
@@ -151,14 +151,32 @@ def chip_schedule(G, p, ring):
 
 
 def chip_steps(G, p, ring):
-    """Steps in MM order = step order: forward and backward sends interleaved, the final step last."""
+    """Steps in MM order = step order, the final step last.
+
+    Line (Perf 1, relay_cut_through): ordered by the expected arrival of each step's input, in units of one slice
+    transfer on a link — forward relay of slice j at chip p: (G-1-j) + p (chain origin chip 0 sends G-1 .. 1, p hops);
+    backward relay: j + (G-1-p); a chain start (raw send) has no input: its queue index. Ties: the input that travelled
+    fewer hops first. The estimate is monotonic within a direction, so each direction keeps its send order and a
+    chip's sends still match its neighbour's arrivals. Ring: forward and backward sends interleaved (no arrival-order
+    rule measured there)."""
     fwd, bwd, has_f, has_b = chip_schedule(G, p, ring)
     steps = []
-    for i in range(max(len(fwd), len(bwd))):
-        if i < len(fwd):
-            steps.append((fwd[i][0], SEND_RELAY if fwd[i][1] else SEND_RAW, FWD))
-        if i < len(bwd):
-            steps.append((bwd[i][0], SEND_RELAY if bwd[i][1] else SEND_RAW, BWD))
+    if ring:
+        for i in range(max(len(fwd), len(bwd))):
+            if i < len(fwd):
+                steps.append((fwd[i][0], SEND_RELAY if fwd[i][1] else SEND_RAW, FWD))
+            if i < len(bwd):
+                steps.append((bwd[i][0], SEND_RELAY if bwd[i][1] else SEND_RAW, BWD))
+    else:
+        keyed = []
+        for i, (j, relay) in enumerate(fwd):
+            hops = p if relay else 0
+            keyed.append(((G - 1 - j) + hops if relay else i, hops, (j, SEND_RELAY if relay else SEND_RAW, FWD)))
+        for i, (j, relay) in enumerate(bwd):
+            hops = (G - 1 - p) if relay else 0
+            keyed.append((j + hops if relay else i, hops, (j, SEND_RELAY if relay else SEND_RAW, BWD)))
+        keyed.sort(key=lambda t: (t[0], t[1]))
+        steps = [t[2] for t in keyed]
     steps.append((p, FINAL, (has_f, has_b)))
     return steps
 
@@ -285,6 +303,13 @@ def _footprint(bm, bn, kb, Kt, a_res, w_res, a_tile, w_tile, o_tile, worst, d_ro
     return {"act": act, "wgt": wgt, "fp32": fp32_pieces * P * FP32_TILE, "out": 2 * P * o_tile}
 
 
+def _port_footprint(P, worst, d_round):
+    """Per port core bytes: the send / landing CBs span the ports (same CB list everywhere) + the packet stage."""
+    _, n_send, a_f, a_b, _ = worst
+    pkt_tiles = max(1, min(P, ttnn.get_tt_fabric_max_payload_size_bytes() // FP32_TILE))
+    return (n_send + d_round * (a_f + a_b)) * P * FP32_TILE + D_STAGE * _cdiv(P, pkt_tiles) * pkt_tiles * FP32_TILE
+
+
 def make_plan(mesh, a_shape, w_shape, *, G, ring, scatter_dim, a_dtype, w_dtype, o_dtype):
     Mt, Kt, Nt = a_shape[-2] // 32, a_shape[-1] // 32, w_shape[-1] // 32
     scatter_m = scatter_dim == -2
@@ -292,7 +317,10 @@ def make_plan(mesh, a_shape, w_shape, *, G, ring, scatter_dim, a_dtype, w_dtype,
     grid = mesh.compute_with_storage_grid_size()
     gx_max, gy_max = grid.x - 1, grid.y  # the last column holds the ports
     a_tile, w_tile, o_tile = TILE_BYTES[a_dtype], TILE_BYTES[w_dtype], TILE_BYTES[o_dtype]
-    lead = G if MM_LEAD is None else MM_LEAD
+    # Carve-out: the ring keeps all G matmuls ahead of the adds — a low lead with the interleaved (non-arrival)
+    # order measured a regression on the line (Perf 1: +26 us at lead 1, +28 us at lead 2), and the ring has no
+    # arrival-order rule yet.
+    lead = G if (ring or MM_LEAD is None) else MM_LEAD
     # worst chip of the group for the per-round piece counts
     worst = [0, 0, 0, 0, 0]
     for p in range(G):
@@ -317,7 +345,7 @@ def make_plan(mesh, a_shape, w_shape, *, G, ring, scatter_dim, a_dtype, w_dtype,
         for res in (True, False):
             a_res, w_res = (False, res) if scatter_m else (res, False)
             fp = _footprint(bm, bn, kb, Kt, a_res, w_res, a_tile, w_tile, o_tile, worst, d_round)
-            if sum(fp.values()) <= budget:
+            if sum(fp.values()) <= budget and _port_footprint(bm * bn, worst, d_round) <= budget:
                 fits = (a_res, w_res, fp)
                 break
         if fits is not None:
@@ -532,20 +560,24 @@ def create_mesh_program_descriptor(mesh, a, w, out, plan, *, cluster_axis, ring,
                     )
                 )
 
-            cb(CB_ACT, plan.Kt * plan.bm if plan.a_res else D_STREAM * plan.kb * plan.bm, a.dtype, plan.a_tile)
-            cb(CB_WGT, plan.Kt * plan.bn if plan.w_res else D_STREAM * plan.kb * plan.bn, w.dtype, plan.w_tile)
-            if plan.nkb > 1:
-                cb(CB_SPILL, P, ttnn.float32, FP32_TILE)
-            cb(CB_PARTIAL, cap_partial * P, ttnn.float32, FP32_TILE)
+            # Order matters: the CBs that span rect + ports come first, so they sit at the lowest addresses on both
+            # (the allocator places each CB above every CB already on any of its cores); then the port-only stage and
+            # the rect-only CBs, which therefore share the same address range on disjoint cores (no dead gap on the
+            # ports). Every chip declares this exact list, so every CB has one address mesh-wide.
             cb(CB_SEND, cap_send * P, ttnn.float32, FP32_TILE, crs=union)
             if cap_af:
                 cb(CB_LAND_FWD, plan.d_round * cap_af * P, ttnn.float32, FP32_TILE, crs=union)
             if cap_ab:
                 cb(CB_LAND_BWD, plan.d_round * cap_ab * P, ttnn.float32, FP32_TILE, crs=union)
+            cb(CB_STAGE, D_STAGE * npk, ttnn.float32, pkt_tiles * FP32_TILE, crs=all_ports)
+            cb(CB_ACT, plan.Kt * plan.bm if plan.a_res else D_STREAM * plan.kb * plan.bm, a.dtype, plan.a_tile)
+            cb(CB_WGT, plan.Kt * plan.bn if plan.w_res else D_STREAM * plan.kb * plan.bn, w.dtype, plan.w_tile)
+            if plan.nkb > 1:
+                cb(CB_SPILL, P, ttnn.float32, FP32_TILE)
+            cb(CB_PARTIAL, cap_partial * P, ttnn.float32, FP32_TILE)
             if cap_sum1:
                 cb(CB_SUM1, P, ttnn.float32, FP32_TILE)
             cb(CB_OUT, 2 * P, out_dtype, plan.o_tile)
-            cb(CB_STAGE, D_STAGE * npk, ttnn.float32, pkt_tiles * FP32_TILE, crs=all_ports)
 
             # ---- common args (matmul rect) ----
             common = [

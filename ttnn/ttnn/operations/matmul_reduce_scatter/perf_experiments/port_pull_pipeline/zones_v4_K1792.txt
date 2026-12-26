@@ -1,0 +1,122 @@
+== device 0 run 4096: kernel span 278.5 us
+  BRISC   BRISC-FW         n=  112 cores=112 per-core sum us: mean   236.8 max   278.4  window [  -1.0,  278.6] us
+  BRISC   BRISC-KERNEL     n=  112 cores=112 per-core sum us: mean   235.7 max   277.8  window [   0.0,  278.5] us
+  BRISC   ps_credit_wait   n=    2 cores=  2 per-core sum us: mean     0.0 max     0.0  window [   2.0,    2.2] us
+  BRISC   ps_fence         n=    2 cores=  2 per-core sum us: mean     0.2 max     0.2  window [   1.8,    2.1] us
+  BRISC   ps_stage_wait    n=    2 cores=  2 per-core sum us: mean    41.1 max    41.2  window [   2.1,   43.4] us
+  BRISC   ps_unit          n=    6 cores=  2 per-core sum us: mean   275.3 max   275.6  window [   2.0,  277.9] us
+  BRISC   wr_arrival_wait  n=  110 cores=110 per-core sum us: mean   113.7 max   170.1  window [  91.9,  262.1] us
+  BRISC   wr_consumed_wait n=  330 cores=110 per-core sum us: mean    27.5 max    48.3  window [ 151.7,  273.8] us
+  BRISC   wr_out_wait      n=  110 cores=110 per-core sum us: mean     0.6 max     0.6  window [ 150.4,  262.8] us
+  BRISC   wr_send_wait     n=  330 cores=110 per-core sum us: mean    91.2 max    91.4  window [   0.3,   92.1] us
+  NCRISC  NCRISC-FW        n=  112 cores=112 per-core sum us: mean   110.7 max   274.0  window [  -0.9,  274.3] us
+  NCRISC  NCRISC-KERNEL    n=  112 cores=112 per-core sum us: mean   109.8 max   273.7  window [   0.0,  274.2] us
+  NCRISC  pr_mbox_wait     n=    2 cores=  2 per-core sum us: mean    40.1 max    40.3  window [   0.5,   40.8] us
+  NCRISC  pr_stage_full    n=  237 cores=  2 per-core sum us: mean    95.1 max    96.0  window [  46.1,  273.1] us
+  NCRISC  pr_unit          n=    6 cores=  2 per-core sum us: mean   272.2 max   272.5  window [   0.4,  273.2] us
+  NCRISC  rd_mm            n=  440 cores=110 per-core sum us: mean   106.4 max   106.7  window [   0.2,  107.2] us
+  TRISC_0 TRISC-FW         n=  110 cores=110 per-core sum us: mean   207.0 max   263.4  window [  -0.8,  262.8] us
+  TRISC_0 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   206.2 max   262.6  window [   0.0,  262.8] us
+  TRISC_0 c_final          n=  110 cores=110 per-core sum us: mean    89.5 max   145.9  window [ 116.7,  262.7] us
+  TRISC_0 c_mm             n=  440 cores=110 per-core sum us: mean   116.2 max   116.4  window [   0.2,  117.0] us
+  TRISC_1 TRISC-FW         n=  110 cores=110 per-core sum us: mean   207.0 max   263.3  window [  -0.8,  262.7] us
+  TRISC_1 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   206.0 max   262.4  window [   0.0,  262.6] us
+  TRISC_1 c_final          n=  110 cores=110 per-core sum us: mean    89.2 max   145.5  window [ 116.8,  262.6] us
+  TRISC_1 c_mm             n=  440 cores=110 per-core sum us: mean   116.4 max   116.5  window [   0.1,  117.1] us
+  TRISC_2 TRISC-FW         n=  110 cores=110 per-core sum us: mean   207.0 max   263.4  window [  -0.8,  262.8] us
+  TRISC_2 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   206.2 max   262.6  window [   0.0,  262.8] us
+  TRISC_2 c_final          n=  110 cores=110 per-core sum us: mean    88.7 max   145.1  window [ 117.5,  262.7] us
+  TRISC_2 c_mm             n=  440 cores=110 per-core sum us: mean   116.9 max   117.0  window [   0.2,  117.7] us
+== device 1 run 4097: kernel span 324.2 us
+  BRISC   BRISC-FW         n=  114 cores=114 per-core sum us: mean   286.6 max   325.1  window [  -1.0,  324.3] us
+  BRISC   BRISC-KERNEL     n=  114 cores=114 per-core sum us: mean   285.5 max   324.1  window [   0.0,  324.2] us
+  BRISC   ps_credit_wait   n=    4 cores=  4 per-core sum us: mean     0.8 max     1.5  window [   1.9,    3.5] us
+  BRISC   ps_fence         n=    4 cores=  4 per-core sum us: mean     0.2 max     0.2  window [   1.7,    2.1] us
+  BRISC   ps_stage_wait    n=   20 cores=  4 per-core sum us: mean   134.3 max   150.7  window [   2.2,  222.7] us
+  BRISC   ps_unit          n=    6 cores=  4 per-core sum us: mean   273.9 max   292.8  window [   2.1,  294.9] us
+  BRISC   wr_arrival_wait  n=  550 cores=110 per-core sum us: mean   249.7 max   319.7  window [   0.3,  322.4] us
+  BRISC   wr_consumed_wait n=  330 cores=110 per-core sum us: mean     0.1 max     0.1  window [ 247.2,  324.0] us
+  BRISC   wr_out_wait      n=  110 cores=110 per-core sum us: mean     0.5 max     0.6  window [ 245.4,  323.0] us
+  BRISC   wr_send_wait     n=  330 cores=110 per-core sum us: mean    33.2 max    68.4  window [  51.0,  244.4] us
+  NCRISC  NCRISC-FW        n=  114 cores=114 per-core sum us: mean   113.8 max   290.5  window [  -0.9,  290.7] us
+  NCRISC  NCRISC-KERNEL    n=  114 cores=114 per-core sum us: mean   112.9 max   290.3  window [   0.0,  290.6] us
+  NCRISC  pr_mbox_wait     n=   27 cores=  4 per-core sum us: mean   161.2 max   204.6  window [   0.5,  236.5] us
+  NCRISC  pr_stage_full    n=  174 cores=  4 per-core sum us: mean    45.7 max    79.7  window [ 122.7,  289.5] us
+  NCRISC  pr_unit          n=    6 cores=  4 per-core sum us: mean   270.5 max   289.1  window [   0.5,  289.6] us
+  NCRISC  rd_mm            n=  440 cores=110 per-core sum us: mean   106.8 max   107.0  window [   0.2,  107.6] us
+  TRISC_0 TRISC-FW         n=  110 cores=110 per-core sum us: mean   285.3 max   323.6  window [  -0.8,  323.0] us
+  TRISC_0 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   284.5 max   322.8  window [   0.0,  323.0] us
+  TRISC_0 c_final          n=  110 cores=110 per-core sum us: mean    89.1 max   103.6  window [ 142.2,  323.0] us
+  TRISC_0 c_mm             n=  440 cores=110 per-core sum us: mean   116.6 max   116.7  window [   0.2,  117.4] us
+  TRISC_0 c_relay          n=  330 cores=110 per-core sum us: mean    78.2 max   126.9  window [ 117.0,  244.3] us
+  TRISC_1 TRISC-FW         n=  110 cores=110 per-core sum us: mean   285.3 max   323.5  window [  -0.8,  323.0] us
+  TRISC_1 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   284.3 max   322.7  window [   0.0,  322.8] us
+  TRISC_1 c_final          n=  110 cores=110 per-core sum us: mean    89.1 max   103.6  window [ 142.1,  322.8] us
+  TRISC_1 c_mm             n=  440 cores=110 per-core sum us: mean   116.8 max   116.9  window [   0.1,  117.5] us
+  TRISC_1 c_relay          n=  330 cores=110 per-core sum us: mean    77.9 max   126.6  window [ 117.2,  244.1] us
+  TRISC_2 TRISC-FW         n=  110 cores=110 per-core sum us: mean   285.3 max   323.6  window [  -0.8,  323.0] us
+  TRISC_2 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   284.5 max   322.8  window [   0.0,  323.0] us
+  TRISC_2 c_final          n=  110 cores=110 per-core sum us: mean    89.1 max   103.6  window [ 142.2,  323.0] us
+  TRISC_2 c_mm             n=  440 cores=110 per-core sum us: mean   117.3 max   117.4  window [   0.2,  118.2] us
+  TRISC_2 c_relay          n=  330 cores=110 per-core sum us: mean    77.5 max   126.2  window [ 117.8,  244.3] us
+== device 2 run 4098: kernel span 322.2 us
+  BRISC   BRISC-FW         n=  114 cores=114 per-core sum us: mean   278.2 max   322.4  window [  -1.0,  322.3] us
+  BRISC   BRISC-KERNEL     n=  114 cores=114 per-core sum us: mean   277.1 max   321.8  window [   0.0,  322.2] us
+  BRISC   ps_credit_wait   n=    4 cores=  4 per-core sum us: mean     1.6 max     3.1  window [   1.9,    5.1] us
+  BRISC   ps_fence         n=    4 cores=  4 per-core sum us: mean     0.2 max     0.2  window [   1.7,    2.1] us
+  BRISC   ps_stage_wait    n=    4 cores=  4 per-core sum us: mean   130.0 max   131.2  window [   2.1,  135.9] us
+  BRISC   ps_unit          n=    6 cores=  4 per-core sum us: mean   266.5 max   316.4  window [   2.0,  321.6] us
+  BRISC   wr_arrival_wait  n=  550 cores=110 per-core sum us: mean   253.7 max   295.0  window [   0.3,  297.6] us
+  BRISC   wr_consumed_wait n=  330 cores=110 per-core sum us: mean    18.8 max    29.0  window [ 216.5,  317.9] us
+  BRISC   wr_out_wait      n=  110 cores=110 per-core sum us: mean     0.9 max     0.9  window [ 214.5,  298.6] us
+  BRISC   wr_send_wait     n=  330 cores=110 per-core sum us: mean     1.6 max     1.6  window [ 129.2,  210.3] us
+  NCRISC  NCRISC-FW        n=  114 cores=114 per-core sum us: mean   113.4 max   318.2  window [  -0.9,  318.3] us
+  NCRISC  NCRISC-KERNEL    n=  114 cores=114 per-core sum us: mean   112.5 max   317.9  window [   0.0,  318.3] us
+  NCRISC  pr_mbox_wait     n=   23 cores=  4 per-core sum us: mean   138.1 max   152.6  window [   0.5,  209.1] us
+  NCRISC  pr_stage_full    n=  209 cores=  4 per-core sum us: mean    57.6 max    94.2  window [ 137.1,  317.1] us
+  NCRISC  pr_unit          n=    6 cores=  4 per-core sum us: mean   265.2 max   316.7  window [   0.5,  317.2] us
+  NCRISC  rd_mm            n=  440 cores=110 per-core sum us: mean   106.6 max   106.7  window [   0.2,  107.4] us
+  TRISC_0 TRISC-FW         n=  110 cores=110 per-core sum us: mean   258.2 max   299.2  window [  -0.8,  298.6] us
+  TRISC_0 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   257.3 max   298.4  window [   0.0,  298.6] us
+  TRISC_0 c_final          n=  110 cores=110 per-core sum us: mean    87.5 max    91.4  window [ 131.4,  298.6] us
+  TRISC_0 c_mm             n=  440 cores=110 per-core sum us: mean   116.4 max   116.5  window [   0.2,  117.2] us
+  TRISC_0 c_relay          n=  330 cores=110 per-core sum us: mean    52.8 max    93.1  window [ 116.8,  210.2] us
+  TRISC_1 TRISC-FW         n=  110 cores=110 per-core sum us: mean   258.1 max   299.1  window [  -0.8,  298.6] us
+  TRISC_1 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   257.1 max   298.2  window [   0.0,  298.4] us
+  TRISC_1 c_final          n=  110 cores=110 per-core sum us: mean    87.5 max    91.4  window [ 131.2,  298.4] us
+  TRISC_1 c_mm             n=  440 cores=110 per-core sum us: mean   116.6 max   116.7  window [   0.1,  117.3] us
+  TRISC_1 c_relay          n=  330 cores=110 per-core sum us: mean    52.5 max    92.8  window [ 117.0,  210.1] us
+  TRISC_2 TRISC-FW         n=  110 cores=110 per-core sum us: mean   258.2 max   299.2  window [  -0.8,  298.6] us
+  TRISC_2 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   257.3 max   298.4  window [   0.0,  298.6] us
+  TRISC_2 c_final          n=  110 cores=110 per-core sum us: mean    87.5 max    91.4  window [ 131.4,  298.5] us
+  TRISC_2 c_mm             n=  440 cores=110 per-core sum us: mean   117.1 max   117.2  window [   0.2,  117.9] us
+  TRISC_2 c_relay          n=  330 cores=110 per-core sum us: mean    52.0 max    92.3  window [ 117.6,  210.2] us
+== device 3 run 4099: kernel span 277.0 us
+  BRISC   BRISC-FW         n=  112 cores=112 per-core sum us: mean   237.1 max   277.1  window [  -0.9,  277.1] us
+  BRISC   BRISC-KERNEL     n=  112 cores=112 per-core sum us: mean   236.1 max   276.4  window [   0.0,  277.0] us
+  BRISC   ps_credit_wait   n=    2 cores=  2 per-core sum us: mean     3.9 max     4.0  window [   2.0,    6.0] us
+  BRISC   ps_fence         n=    2 cores=  2 per-core sum us: mean     0.2 max     0.2  window [   1.8,    2.0] us
+  BRISC   ps_stage_wait    n=    2 cores=  2 per-core sum us: mean    38.0 max    38.1  window [   5.9,   44.1] us
+  BRISC   ps_unit          n=    6 cores=  2 per-core sum us: mean   269.4 max   270.3  window [   5.8,  276.2] us
+  BRISC   wr_arrival_wait  n=  110 cores=110 per-core sum us: mean    84.2 max   127.6  window [  92.7,  220.4] us
+  BRISC   wr_consumed_wait n=  330 cores=110 per-core sum us: mean    56.7 max    62.7  window [ 138.2,  272.4] us
+  BRISC   wr_out_wait      n=  110 cores=110 per-core sum us: mean     0.6 max     0.6  window [ 136.7,  221.1] us
+  BRISC   wr_send_wait     n=  330 cores=110 per-core sum us: mean    92.0 max    92.2  window [   0.3,   93.0] us
+  NCRISC  NCRISC-FW        n=  112 cores=112 per-core sum us: mean   111.5 max   272.7  window [  -0.8,  272.8] us
+  NCRISC  NCRISC-KERNEL    n=  112 cores=112 per-core sum us: mean   110.7 max   272.4  window [   0.0,  272.8] us
+  NCRISC  pr_mbox_wait     n=    2 cores=  2 per-core sum us: mean    41.0 max    41.0  window [   0.5,   41.6] us
+  NCRISC  pr_stage_full    n=  233 cores=  2 per-core sum us: mean    97.3 max    99.0  window [  46.3,  271.6] us
+  NCRISC  pr_unit          n=    6 cores=  2 per-core sum us: mean   270.4 max   271.2  window [   0.5,  271.8] us
+  NCRISC  rd_mm            n=  440 cores=110 per-core sum us: mean   107.4 max   107.7  window [   0.2,  108.3] us
+  TRISC_0 TRISC-FW         n=  110 cores=110 per-core sum us: mean   178.2 max   221.5  window [  -0.7,  221.0] us
+  TRISC_0 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   177.4 max   220.8  window [   0.0,  221.0] us
+  TRISC_0 c_final          n=  110 cores=110 per-core sum us: mean    59.9 max   103.3  window [ 117.5,  221.0] us
+  TRISC_0 c_mm             n=  440 cores=110 per-core sum us: mean   117.0 max   117.1  window [   0.2,  117.8] us
+  TRISC_1 TRISC-FW         n=  110 cores=110 per-core sum us: mean   178.1 max   221.5  window [  -0.7,  221.0] us
+  TRISC_1 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   177.2 max   220.7  window [   0.0,  220.8] us
+  TRISC_1 c_final          n=  110 cores=110 per-core sum us: mean    59.6 max   103.0  window [ 117.6,  220.8] us
+  TRISC_1 c_mm             n=  440 cores=110 per-core sum us: mean   117.2 max   117.3  window [   0.1,  117.9] us
+  TRISC_2 TRISC-FW         n=  110 cores=110 per-core sum us: mean   178.2 max   221.5  window [  -0.7,  221.0] us
+  TRISC_2 TRISC-KERNEL     n=  110 cores=110 per-core sum us: mean   177.4 max   220.8  window [   0.0,  221.0] us
+  TRISC_2 c_final          n=  110 cores=110 per-core sum us: mean    59.2 max   102.5  window [ 118.3,  221.0] us
+  TRISC_2 c_mm             n=  440 cores=110 per-core sum us: mean   117.7 max   117.8  window [   0.2,  118.5] us
