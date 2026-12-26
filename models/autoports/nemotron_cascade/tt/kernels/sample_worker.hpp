@@ -15,7 +15,6 @@ struct alignas(32) Packet {
 };
 struct alignas(32) Scratch {
     Packet here, result, peers[64], upper;
-    uint32_t row;
     uint64_t side_hist[64], group_mass[16];
     uint32_t group_ties[16];
     uint64_t hist[64], merged[64][64];
@@ -24,8 +23,17 @@ struct alignas(32) Scratch {
     uint32_t lut[4096];
     uint32_t params[16][4], meta[32], ids[16];
     uint32_t tiles[16 * 512];
+    // Scalars follow all page buffers so every NoC transfer stays aligned.
+    uint32_t row;
 };
 static_assert(sizeof(Scratch) <= 128 * 1024);
+static_assert(__builtin_offsetof(Scratch, hist) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, merged) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, lut) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, params) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, meta) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, ids) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, tiles) % 32 == 0);
 
 inline uint32_t x(uint32_t i) { return get_arg_val<uint32_t>(8 + i % 8) & 255; }
 inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
