@@ -406,7 +406,12 @@ def build_param_id(parameters, value_tuple):
     parts = []
     for param, value in zip(parameters, value_tuple):
         if isinstance(value, InputOutputFormat):
-            param_value = f"{value.input_format.name}->{value.output_format.name}"
+            # Name operand B only when it differs from A, so A == B ids keep their spelling
+            # and an A != B row cannot collide with the A == B row of the same A.
+            inputs = value.input_format.name
+            if value.input_format_B != value.input_format:
+                inputs += f"+{value.input_format_B.name}"
+            param_value = f"{inputs}->{value.output_format.name}"
         elif hasattr(value, "name"):
             param_value = value.name
         elif hasattr(value, "value"):

@@ -137,6 +137,19 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class MATMUL_IN0_OWN_SLOT(TemplateParameter):
+    """matmul_test.cpp: in0 and in1 differ in format, so in0 tiles are strided by in0's own L1 slot.
+
+    False builds the single-stride unpack loop every same-format row runs.
+    """
+
+    in0_own_slot: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_IN0_OWN_SLOT = {str(self.in0_own_slot).lower()};"
+
+
+@dataclass
 class CONFIGURE_REMAP(TemplateParameter):
     """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""
 

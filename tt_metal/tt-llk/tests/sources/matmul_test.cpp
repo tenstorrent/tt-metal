@@ -46,11 +46,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
+        // Matmul unpacks in1 into SrcA and in0 into SrcB, so in1 configures unpacker A (as mm_init does).
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
             formats.unpack_B_src,
-            formats.unpack_A_dst,
+            formats.unpack_A_src,
             formats.unpack_B_dst,
+            formats.unpack_A_dst,
             in1_tensor_shape,
             in0_tensor_shape,
             TILE_SIZE_UNPACK_B,
@@ -73,6 +74,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[KT_DIM * CT_DIM - 1])), "unpack B buffer top address is outside L1");
             const std::uint32_t addr_a = L1_ADDRESS(buffer_A[0]);
             const std::uint32_t addr_b = L1_ADDRESS(buffer_B[0]);
+            // in0 and in1 tiles sit in full-size L1 slots of their own formats. Only mixed-format rows
+            // (MATMUL_IN0_OWN_SLOT, full-height in0) stride in0 by its own slot, TILE_SIZE_UNPACK_A. Every other row
+            // strides both by TILE_SIZE_UNPACK_B: TILE_SIZE_UNPACK_A is scaled for tiny in0, which is only swept in
+            // in1's format. The choice is compile time, so those rows build the same single-stride loop as before.
+            constexpr bool in0_own_stride     = MATMUL_IN0_OWN_SLOT && in0_tile_r_dim > FACE_R_DIM;
+            const std::uint32_t in0_slot_size = in0_own_stride ? TILE_SIZE_UNPACK_A : TILE_SIZE_UNPACK_B;
+            LLK_ASSERT(L1_ADDRESS(buffer_A[1]) - addr_a == in0_slot_size, "in0 tiles are not one in0 slot apart");
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
@@ -86,8 +94,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             addr_b,
                             j /*tile_index_a*/,
                             j * CT_DIM /*tile_index_b*/,
+                            in0_slot_size,
                             TILE_SIZE_UNPACK_B,
-                            TILE_SIZE_UNPACK_B, // in1 tiles sit in full-size L1 slots; TILE_SIZE_UNPACK_A is scaled for tiny in0
                             in0_tensor_shape,
                             in1_tensor_shape,
                             CT_DIM,
