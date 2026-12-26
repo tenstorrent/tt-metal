@@ -34,6 +34,15 @@ class ReduceUnpacker(Unpacker):
             "llk_unpack_reduce.h",
         ]
 
+    @staticmethod
+    def _data_dvalids(compute_unit: FpuNode) -> int:
+        # Mirrors _llk_unpack_reduce_mop_config_: full 32x32 tiles (clear_data_src is
+        # never set by the fuser) use the single-bank unpack with one data dvalid per tile.
+        shape = compute_unit.src_a.tile_shape
+        if shape.total_num_faces() == 4 and shape.face_r_dim == 16:
+            return 1
+        return shape.total_num_faces()
+
     def perf_set_valid(
         self,
         operation: L1Operation,
@@ -41,7 +50,7 @@ class ReduceUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        num_faces = self._data_dvalids(compute_unit)
         return (
             f"_perf_unpack_loop_set_valid<{self.scaler_valid}>(1);\n"
             f"_perf_unpack_loop_set_valid<{self.data_valid}>({num_faces});\n"
@@ -54,7 +63,7 @@ class ReduceUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        num_faces = self._data_dvalids(compute_unit)
         return (
             f"_perf_math_loop_clear_valid<{self.data_valid}>({num_faces});\n"
             f"_perf_math_loop_clear_valid<{self.scaler_valid}>(1);\n"

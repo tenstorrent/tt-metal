@@ -13,7 +13,7 @@
 
 /**
  *
- * @brief Initialize unpack for unpack reduce operations, which unpacks one tile for srcA and one face for srcB
+ * @brief Initialize unpack for unpack reduce operations, which unpacks one tile for srcA and a scaler (one row for float scalers on full column, scalar and row max tiles, one face otherwise, or a full tile for the MxFp4_2x column path) for srcB
  *
  * @tparam pool_type: Type of reduce pool op, values = [MAX, SUM, AVG]
  * @tparam reduce_dim: Sets the reduce dimension, values = [REDUCE_ROW, REDUCE_COL, REDUCE_SCALAR]
@@ -21,7 +21,7 @@
  * @param operandB: The srcB operand DFB identifier
  *
  * This function initializes the UNPACKER0 to unpack a single tile from the input DFB to srcA
- * and UNPACKER1 to unpack a single face from the input DFB to srcB, with specified reduce dimension.
+ * and UNPACKER1 to unpack the scaler (one row, one face, or a full tile in the cases above) from the input DFB to srcB, with specified reduce dimension.
  * For REDUCE_ROW SUM/AVG the operands are swapped (see @ref reduce_swaps_operands): operandA (data) goes
  * UNPACKER1 -> SRCB and operandB (scaler) goes UNPACKER0 -> SRCA.
  *
@@ -56,7 +56,12 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 
     _llk_unpack_reduce_init_<pool_type, reduce_dim>(
-        bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+        bfd_a,
+        bfd_b,
+        tensor_shape,
+        ckernel::trisc::NUM_TILES,
+        src_2x /*clear_data_src*/,
+        static_cast<DataFormat>(get_operand_src_format(operandB_id)));
 
     if (src_2x) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
@@ -99,7 +104,7 @@ inline void llk_unpack_AB_reduce_uninit(const std::uint32_t operandA) {
  *        tile_index_a -> UNPACKER1 -> SRCB, tile_index_b -> UNPACKER0 -> SRCA)
  *
  * This function performs unpacking for reduce kernels, the UNPACKER0 unpacks a single tile from the input DFB
- * to srcA and UNPACKER1 unpacks a single face from the input DFB to srcB.
+ * to srcA and UNPACKER1 unpacks the scaler (one row for float scalers on full column, scalar and row max tiles, one face otherwise, or a full tile for the MxFp4_2x column path) to srcB.
  *
  */
 template <PoolType pool_type, ReduceDim reduce_dim>

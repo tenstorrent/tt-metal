@@ -28,6 +28,12 @@ class UnpackReduceTilize(Unpacker):
             "llk_unpack_reduce_col_tilizeA_strided.h",
         ]
 
+    @staticmethod
+    def _srca_dvalids(compute_unit: FpuNode) -> int:
+        # Full 4-face tiles publish one SrcA dvalid; partial tiles one per face.
+        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        return 1 if num_faces == 4 else num_faces
+
     def perf_set_valid(
         self,
         operation: L1Operation,
@@ -35,7 +41,7 @@ class UnpackReduceTilize(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        num_faces = self._srca_dvalids(compute_unit)
         return (
             f"_perf_unpack_loop_set_valid<false, true>(1);\n"
             f"_perf_unpack_loop_set_valid<true, false>({num_faces});\n"
@@ -48,7 +54,7 @@ class UnpackReduceTilize(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        num_faces = self._srca_dvalids(compute_unit)
         return (
             f"_perf_math_loop_clear_valid<true, false>({num_faces});\n"
             f"_perf_math_loop_clear_valid<false, true>(1);\n"

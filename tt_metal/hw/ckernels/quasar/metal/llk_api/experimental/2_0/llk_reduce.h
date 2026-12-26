@@ -38,7 +38,13 @@ __attribute__((noinline)) void llk_unpack_AB_reduce_init(
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
         qd::src_format(swap ? SCALER_DESC.format : DATA_DESC.format, DST_ACCUM_MODE),
         qd::src_format(swap ? DATA_DESC.format : SCALER_DESC.format, DST_ACCUM_MODE));
-    _llk_unpack_reduce_init_<type, dim>(ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, DATA_DESC.shape);
+    _llk_unpack_reduce_init_<type, dim>(
+        ckernel::trisc::BFD_ID_UNP0,
+        ckernel::trisc::BFD_ID_UNP1,
+        DATA_DESC.shape,
+        ckernel::trisc::NUM_TILES,
+        false /*clear_data_src*/,
+        SCALER_DESC.format);
     qd::tdma_guard_set_base<qd::UNP0>(l1_base_data);
     qd::tdma_guard_set_base<qd::UNP1>(l1_base_scaler);
 }
