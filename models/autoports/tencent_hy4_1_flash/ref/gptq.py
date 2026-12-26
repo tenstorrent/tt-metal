@@ -5,6 +5,7 @@
   python calib_texts.py                 calibration text
   python gptq.py calib [--threads 6]    fp32 reference over it; keeps each layer's expert inputs, routing and weights
   python gptq.py gate 2 5 11            relative error of moe_sum on the golden stages, plain bfp4 against GPTQ
+  python gptq.py table                  the image's decoding table against gptq.cpp, on random codes
   python gptq.py run [layers]           writes <work>/gptq/<recipe>/layer_LL.codes (about 2 GB each)
 
 Per expert e, with the tokens t routed to it and their routing weights w_t (tokens outside the assistant's turns count `other`):
@@ -16,6 +17,7 @@ Codes: [512, inputs, outputs / 16, 9] uint8 for gate_up, then for down: exponent
 """
 import argparse
 import ctypes
+import sys
 import hashlib
 import json
 import os
@@ -269,6 +271,23 @@ def bound(layers, sets, step):
         ck.unmap()
 
 
+def table(n=4096):
+    """tt/weights/image.py decodes the codes with a table instead of gptq.cpp; the two must agree bit for bit."""
+    from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
+
+    rng = np.random.default_rng(0)
+    c = rng.integers(0, 256, (n, 8, 9), dtype=np.uint8)
+    c[..., 0] = rng.integers(3, 255, (n, 8))  # the exponent bytes quant() can write, besides 0
+    c[rng.random((n, 8)) < 0.05, 0] = 0  # blocks of zeros
+    mine = decode(torch.from_numpy(c)).view(torch.int16).numpy().astype(np.uint16)  # [out, in]
+    t, theirs = I.code_table(), np.empty((8 * 16, n), np.uint16)
+    for k in range(16):
+        theirs[k::16] = t[(c[..., 0].astype(np.int32) << 4) | (c[..., 1 + k // 2] >> 4 * (k & 1) & 15)].T
+    bad = int((mine != theirs).sum())
+    print(f"{'PASS' if not bad else 'FAIL'}: {mine.size} values of {n} inputs decoded, {bad} differ")
+    return 1 if bad else 0
+
+
 def codes_path(l, recipe=RECIPE):
     return f"{OUT}/{recipe}/layer_{l:02d}.codes"
 
@@ -315,7 +334,7 @@ class Codes:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["calib", "gate", "bound", "run"])
+    ap.add_argument("what", choices=["calib", "gate", "bound", "run", "table"])
     ap.add_argument("layers", type=int, nargs="*")
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--sets", default=CALIB, help="bound: calibration folders, comma separated; the first has the held-out sequences")
@@ -324,6 +343,8 @@ if __name__ == "__main__":
     THREADS = a.threads
     torch.set_num_threads(a.threads)
     with torch.no_grad():
+        if a.what == "table":
+            sys.exit(table())
         if a.what == "calib":
             calib(a.layers[0] if a.layers else None)
         elif a.what == "gate":

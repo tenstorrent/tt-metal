@@ -78,9 +78,7 @@ def rounded(layer, recipe):
     shapes = [(L.NE, L.INT, 2 * L.INT // 16, 9), (L.NE, L.INT, L.INT // 16, 9)]
     m, n = np.memmap(f"{CODES}/{recipe}/layer_{layer:02d}.codes", np.uint8, "r"), int(np.prod(shapes[0]))
     assert len(m) == n + int(np.prod(shapes[1])), (layer, recipe, len(m))
-    mag = np.arange(8, dtype=np.float32) * np.exp2(np.arange(256, dtype=np.float32) - 129)[:, None]
-    mag[0] = 0
-    table = (np.concatenate([mag, -mag], 1).view(np.uint32) >> 16).astype(np.uint16).reshape(-1)
+    table = code_table()
     out = [np.empty((s[0], 16 * s[2], s[1]), np.uint16) for s in shapes]
 
     def one(e):
@@ -92,6 +90,16 @@ def rounded(layer, recipe):
     with ThreadPoolExecutor(THREADS) as ex:
         list(ex.map(one, range(L.NE)))
     return out
+
+
+def code_table():
+    """[exponent byte * 16 + nibble] -> bf16 bits: the nibble is sign << 3 | magnitude, the step is 2^(exponent - 129).
+    gptq.cpp writes the exponent byte as 0 (the whole block is zero) or at least 3, so only those rows are ever read
+    (`gptq.py table` compares them against it); the rows 1, 2 and 255 are what this formula gives, not what it decodes."""
+    with np.errstate(over="ignore"):
+        mag = np.arange(8, dtype=np.float32) * np.exp2(np.arange(256, dtype=np.float32) - 129)[:, None]
+    mag[0] = 0  # exponent 0 means the whole block is zero
+    return (np.concatenate([mag, -mag], 1).view(np.uint32) >> 16).astype(np.uint16).reshape(-1)
 
 
 def experts_of(src, layer, fmt="bfp4", recipe=None):

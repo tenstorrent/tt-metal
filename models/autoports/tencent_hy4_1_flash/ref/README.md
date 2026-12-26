@@ -203,6 +203,11 @@ card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the fo
   appends the own_* goldens flagged `held_out`, so `calib_data` never fits on them while `bound` can still measure on them.
 - 18046 prompt tokens, at most 184800 generated, about 150K expected: about 5 minutes of a 16-user server at 600 tokens/s.
 - Tested end to end against a stand-in server (80 prompts, resume, a deleted sequence restored); never yet against the real build.
+- `own_texts.py pair DIR ID=NAME` writes one generated reply twice, as the ids served and as its text tokenised again: the difference of
+  their fp32 excess (`sampled.py`) is the share of the 0.032 nats that re-tokenising costs, the last part of that split still open.
+- `gptq.py table` compares the table `tt/weights/image.py` decodes the codes with against `gptq.cpp` on 4096 random inputs (524288 values,
+  0 differ). The first version failed on 0.7% of them: the exponent bytes 1, 2 and 255, which the packer never writes, decode differently
+  there. Only 0 and 3 to 254 are compared now, and the table says so.
 
 ### What is left to do
 - Answer the prompts on a served build, then `gptq.py calib` (1-1.5 h for 75K tokens), `run` (about 1.2 h), `quant_sim.py --variants A,G` on
