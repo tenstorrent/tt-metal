@@ -34,7 +34,21 @@ def collective_timing(ts, kind):
     print("TP post-publication wait cycles per chip and link", (links[:, :, 2] - links[:, :, 1]).tolist())
 
 
-def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0=True):
+def profile(
+    mesh,
+    weights,
+    source,
+    idx,
+    batch,
+    reps,
+    union,
+    context=0,
+    read_noc0=True,
+    *,
+    full_columns=True,
+    active_math=None,
+    split=0,
+):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
         raise ValueError("Only synthetic GQA histories of 1..1048576 preceding tokens are supported")
@@ -80,9 +94,9 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
             args.update(pages=ttnn.to_device(host_tensor(mesh, table), mesh), aux=cache)
 
     args["read_noc0"] = read_noc0
-    args["full_columns"] = opts.full_columns
-    args["active_math"] = opts.active_math
-    args["split"] = opts.split
+    args["full_columns"] = full_columns
+    args["active_math"] = active_math
+    args["split"] = split
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -116,7 +130,7 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
         else:
             print("first row residual relative L2", float((actual[0] - gold[0]).norm() / gold[0].norm()))
         assert torch.isfinite(actual).all()
-    if opts.active_math:
+    if active_math:
         before = [ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)]
         args["active_math"] = False
         step(0)
@@ -187,7 +201,18 @@ if __name__ == "__main__":
             for ctx in opts.contexts if i == 5 else [0]:
                 torch.manual_seed(502)
                 profile(
-                    dev, weights, source, i, opts.batch, opts.reps, opts.union, context=ctx, read_noc0=opts.read_noc0
+                    dev,
+                    weights,
+                    source,
+                    i,
+                    opts.batch,
+                    opts.reps,
+                    opts.union,
+                    context=ctx,
+                    read_noc0=opts.read_noc0,
+                    full_columns=opts.full_columns,
+                    active_math=opts.active_math,
+                    split=opts.split,
                 )
     finally:
         ttnn.close_mesh_device(dev)
