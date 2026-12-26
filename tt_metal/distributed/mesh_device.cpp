@@ -57,6 +57,7 @@
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
+#include "hostdev/tensor_prefetcher_worker.h"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
@@ -74,6 +75,7 @@
 #include "sub_device/sub_device_manager_tracker.hpp"
 #include <map>
 #include <set>
+#include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include <tt-umd/types/xy_pair.hpp>
 #include "context/metal_context.hpp"
@@ -1292,6 +1294,7 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // allocation handles have already been released (pipes are user-owned and the
     // user's invariant is to destroy them before close).
     drisc_l1_arena_.reset();
+    receiver_tile_arena_.reset();
 
     if (is_initialized()) {
         // Do not clear the program cache here. Destroying cached programs while the devices are
@@ -2030,11 +2033,18 @@ bool MeshDeviceImpl::initialize_impl(
     dram_sender_placement_ = ::tt::tt_metal::dram_sender_placement(context_id_, num_hw_cqs());
     if (dram_sender_placement_ == DramSenderPlacement::DramCore) {
         drisc_l1_arena_ = std::make_shared<::tt::tt_metal::DriscL1Arena>(context_id_);
-    } else if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine) {
+    } else if (dram_sender_placement_.has_value()) {
         const auto layout = ::tt::tt_metal::tensor_prefetcher_region_layout(metal_env().get_cluster());
         drisc_l1_arena_ = ::tt::tt_metal::DriscL1Arena::for_dispatch_engine(
             metal_context().dispatch_mem_map().unused_l1_base() + layout.sender_state_zone_offset(),
             layout.sender_state_zone_bytes());
+    }
+    if (dram_sender_placement_ == DramSenderPlacement::ReceiverTile) {
+        receiver_tile_arena_ = ::tt::tt_metal::DriscL1Arena::for_receiver_tiles(
+            metal_env().get_hal().get_dev_addr(
+                HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSOR_PREFETCHER_WORKER) +
+                tensor_prefetcher_worker::kSenderZoneOffset,
+            tensor_prefetcher_worker::kSenderZoneBytes);
     }
 
     is_internal_state_initialized = true;
@@ -2081,6 +2091,13 @@ RealtimeProfilerManager* MeshDeviceImpl::get_realtime_profiler() const { return 
     return *drisc_l1_arena_;
 }
 
+::tt::tt_metal::DriscL1Arena& MeshDeviceImpl::receiver_tile_arena() const {
+    TT_FATAL(
+        receiver_tile_arena_ != nullptr,
+        "This mesh delivers no PrefetcherPipe through its worker tiles' DMs (TT_METAL_TENSOR_PREFETCHER_WORKER_DM)");
+    return *receiver_tile_arena_;
+}
+
 TensorPrefetcherManager& MeshDeviceImpl::tensor_prefetcher(MeshDevice* mesh_device) {
     if (!tensor_prefetcher_) {
         tensor_prefetcher_ =
@@ -2111,8 +2128,9 @@ void MeshDeviceImpl::check_dram_bank(const IDevice* device, uint32_t bank_id) co
 
 CoreCoord MeshDeviceImpl::pick_unused_dram_logical_core(const IDevice* device, uint32_t bank_id) const {
     TT_FATAL(device != nullptr, "Cannot select a DRAM sender core for a null device");
-    // On a dispatch engine an endpoint is only a role of its bank; no DRAM core is occupied.
-    if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine) {
+    // On a dispatch engine or the receiver tiles an endpoint is only a role of its bank; no DRAM core is occupied.
+    if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine ||
+        dram_sender_placement_ == DramSenderPlacement::ReceiverTile) {
         check_dram_bank(device, bank_id);
         return CoreCoord(bank_id, 0);
     }
@@ -2123,8 +2141,9 @@ CoreCoord MeshDeviceImpl::pick_unused_dram_logical_core(const IDevice* device, u
 std::vector<CoreCoord> MeshDeviceImpl::dram_sender_logical_cores(const IDevice* device, uint32_t bank_id) const {
     TT_FATAL(device != nullptr, "Cannot enumerate DRAM sender cores for a null device");
     // A dispatch engine holds every endpoint, so a second one per bank would only split the bank's
-    // receivers into two pipes without adding a data path.
-    if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine) {
+    // receivers into two pipes without adding a data path. Neither would one on the receiver tiles.
+    if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine ||
+        dram_sender_placement_ == DramSenderPlacement::ReceiverTile) {
         check_dram_bank(device, bank_id);
         return {CoreCoord(bank_id, 0)};
     }

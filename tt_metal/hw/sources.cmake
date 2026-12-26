@@ -265,6 +265,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/l1_ecc_halt_constants.h
     inc/hostdev/rta_constants.h
     inc/hostdev/socket.h
+    inc/hostdev/tensor_prefetcher_worker.h
     inc/hostdev/fabric_edm_packet_header.hpp
     inc/hostdev/fabric_a2a_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h

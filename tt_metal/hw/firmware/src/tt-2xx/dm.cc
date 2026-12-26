@@ -23,6 +23,7 @@
 #include "api/kernel_thread_globals.h"
 #include "internal/tt-2xx/machine_external_interrupts.h"
 #include "internal/tt-2xx/worker_go_signalling.h"
+#include "tensor_prefetcher_worker_dm.h"
 // The TensorAccessor address-generator path (internal/tensor/generated_noc_addr.h) only exists with the ATT backend,
 // and ttsim doesn't model the address generators.
 #if defined(NOC_ATT_ENABLED) && !defined(TT_METAL_TTSIM)
@@ -396,6 +397,13 @@ extern "C" uint32_t _start1() {
     device_setup();
     overlay_cmd_buff_init(MEM_NOC_ATOMIC_RET_VAL_ADDR);
     if (hartid > 0) {
+#if defined(TENSOR_PREFETCHER_WORKER_DM)
+        if (hartid == TENSOR_PREFETCHER_WORKER_DM) {
+            tensor_prefetcher_worker_dm::boot();
+            signal_subordinate_completion();
+            tensor_prefetcher_worker_dm::serve();
+        }
+#endif
         signal_subordinate_completion();
     } else {  // This is DM0
         risc_init();

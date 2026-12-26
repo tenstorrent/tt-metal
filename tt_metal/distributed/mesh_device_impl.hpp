@@ -233,6 +233,9 @@ private:
     // if the MeshDevice closes before their owning pipes are destroyed (mirrors
     // the MeshBuffer / weak_ptr<MeshDevice> pattern).
     std::shared_ptr<::tt::tt_metal::DriscL1Arena> drisc_l1_arena_;
+    // Under DramSenderPlacement::ReceiverTile, the zone on every worker tile that holds the endpoints' tile
+    // sender pages; drisc_l1_arena_ then holds their directories on the dispatch engine.
+    std::shared_ptr<::tt::tt_metal::DriscL1Arena> receiver_tile_arena_;
     // Where this mesh runs DRAM-sender endpoints, or nullopt when it runs none. Set by initialize_impl().
     std::optional<::tt::tt_metal::DramSenderPlacement> dram_sender_placement_;
     // Under DramSenderPlacement::DispatchEngine an endpoint names a role of its bank rather than a DRAM
@@ -428,6 +431,8 @@ public:
     // sender config pages. Constructed eagerly in initialize_impl() when the
     // HAL exposes programmable DRAM cores; TT_FATAL otherwise.
     ::tt::tt_metal::DriscL1Arena& drisc_l1_arena() const;
+    // The worker-tile sender-page zone (DramSenderPlacement::ReceiverTile only).
+    ::tt::tt_metal::DriscL1Arena& receiver_tile_arena() const;
 
     // Where this mesh runs the sender endpoints of DRAM-sender PrefetcherPipes, or nullopt when it can run
     // none (impl/buffers/dram_sender_topology.hpp). Fixed for the mesh's lifetime.

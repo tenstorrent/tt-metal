@@ -42,6 +42,11 @@ std::shared_ptr<DriscL1Arena> DriscL1Arena::for_dispatch_engine(DeviceAddr zone_
     return std::shared_ptr<DriscL1Arena>(new DriscL1Arena(zone_base, zone_size));
 }
 
+std::shared_ptr<DriscL1Arena> DriscL1Arena::for_receiver_tiles(DeviceAddr zone_base, uint32_t zone_size) {
+    TT_FATAL(zone_size > 0, "Receiver-tile sender-page zone is empty");
+    return std::shared_ptr<DriscL1Arena>(new DriscL1Arena(zone_base, zone_size));
+}
+
 std::shared_ptr<DriscL1Allocation> DriscL1Arena::allocate_on(const CoreCoord& core, uint32_t size, uint32_t alignment) {
     TT_FATAL(size > 0, "DriscL1Arena allocation requires size > 0");
     TT_FATAL(alignment > 0 && (alignment & (alignment - 1)) == 0, "alignment must be a power of two");

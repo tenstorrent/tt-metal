@@ -39,7 +39,7 @@
 #endif
 #include "risc_common.h"
 #if defined(ARCH_QUASAR)
-// USER_TXN_ID_MAX: Quasar user vs DFB txn-id pool split.
+// USER_TXN_ID_MAX: Quasar user vs firmware and DFB txn-id pool split.
 #include "internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"
 #endif
 #if defined(NOC_ATT_ENABLED)

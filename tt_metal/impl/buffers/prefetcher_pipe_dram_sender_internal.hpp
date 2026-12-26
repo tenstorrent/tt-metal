@@ -17,6 +17,9 @@ namespace experimental {
 // DRISC L1 address of `pipe`'s sender config page. The Tensor prefetcher stamps it into the header
 // of every request routed to that pipe's sender, so the DRISC kernel can find its endpoint state.
 DeviceAddr sender_state_drisc_l1_base(const PrefetcherPipe& pipe);
+// Under DramSenderPlacement::ReceiverTile, the address of the sender page each of `pipe`'s receiver tiles holds
+// (sender_state_drisc_l1_base is then its directory on the dispatch engine); 0 otherwise.
+DeviceAddr receiver_tile_sender_page(const PrefetcherPipe& pipe);
 }  // namespace experimental
 
 class DriscL1Allocation;

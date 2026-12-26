@@ -141,6 +141,17 @@ void TensorPrefetcherManager::validate_dispatch_engine_pages(
                 layout.streaming == 0,
                 "Fast dispatch's Tensor prefetcher does not stream (tensor {} is streaming; #65545)",
                 e);
+            if (mesh_device_->impl().dram_sender_placement() == DramSenderPlacement::ReceiverTile) {
+                // Each tile's DM reads a block in one piece, straight into its ring.
+                TT_FATAL(
+                    layout.block_stride_bytes == layout.page_bytes_per_recv,
+                    "Tensor {} has DRAM-padded tiles ({} B block stride for {} B blocks); the worker tiles' DMs read "
+                    "unpadded blocks only",
+                    e,
+                    layout.block_stride_bytes,
+                    layout.page_bytes_per_recv);
+                continue;
+            }
             TT_FATAL(
                 layout.page_bytes_per_recv <= max_block_bytes,
                 "Tensor {} has {} B blocks; the dispatch engine stages blocks of at most {} B for {} receivers",

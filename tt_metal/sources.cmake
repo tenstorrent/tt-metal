@@ -378,6 +378,7 @@ set(JITAPI_FILES
     impl/dispatch/kernels/cq_realtime_profiler_push.cpp
     impl/dispatch/kernels/device_print_dispatch.h
     impl/buffers/kernels/tensor_prefetcher.cpp
+    impl/buffers/kernels/tensor_prefetcher_coordinator.cpp
     impl/buffers/kernels/tensor_prefetcher_fifo_device.h
     impl/buffers/kernels/tensor_prefetcher_groups.h
     impl/buffers/kernels/tensor_prefetcher_pusher.cpp

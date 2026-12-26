@@ -77,6 +77,9 @@ std::set<ProcessorClassType> GetProcessorsPerClusterQuasar(
         if (programmable_core_type == HalProgrammableCoreType::TENSIX) {
             processors.erase(DataMovementProcessor::RISCV_0);
             processors.erase(DataMovementProcessor::RISCV_1);
+            if (tt::llrt::tensor_prefetcher_worker_dm_enabled()) {
+                processors.erase(DataMovementProcessor::RISCV_7);
+            }
         }
     }
 
@@ -164,10 +167,10 @@ KernelHandle CreateQuasarDataMovementKernel(
     const CoreRangeSet& core_ranges,
     const QuasarDataMovementConfig& config) {
     TT_FATAL(
-        1 <= config.num_threads_per_cluster && config.num_threads_per_cluster <= QUASAR_NUM_USER_DM_CORES_PER_CLUSTER,
+        1 <= config.num_threads_per_cluster && config.num_threads_per_cluster <= quasar_num_user_dm_cores_per_cluster(),
         "Requested number of data movement cores per cluster must be between 1 and {} (inclusive); "
         "DM0/DM1 are reserved on Tensix",
-        QUASAR_NUM_USER_DM_CORES_PER_CLUSTER);
+        quasar_num_user_dm_cores_per_cluster());
     const std::set<DataMovementProcessor> dm_processors = GetProcessorsPerClusterQuasar<DataMovementProcessor>(
         program, core_ranges, config.num_threads_per_cluster, HalProgrammableCoreType::TENSIX);
     std::shared_ptr<Kernel> kernel = std::make_shared<QuasarDataMovementKernel>(

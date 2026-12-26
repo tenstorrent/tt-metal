@@ -44,6 +44,12 @@ enum class DramSenderPlacement : uint8_t {
     // Every endpoint on the dispatch engine that runs fast dispatch, beside the CQ kernels (Quasar). The
     // Tensor prefetcher kernels, launched with fast dispatch, serve all of them.
     DispatchEngine,
+    // On each receiver's own tile (Quasar with TT_METAL_TENSOR_PREFETCHER_WORKER_DM): the DM firmware keeps
+    // there reads DRAM straight into that tile's ring, through a one-receiver sender page at one address on
+    // every receiver tile (hostdev/tensor_prefetcher_worker.h). The dispatch engine still takes the requests:
+    // a coordinator kernel fast dispatch launches there sends each tile's DM its share, and the engine keeps
+    // each endpoint's directory -- its receivers and its tile page address -- as its state.
+    ReceiverTile,
 };
 
 // Placement for a device of context `context_id` running `num_hw_cqs` CQs, or nullopt when it can run no
@@ -51,7 +57,8 @@ enum class DramSenderPlacement : uint8_t {
 std::optional<DramSenderPlacement> dram_sender_placement(ContextId context_id, uint8_t num_hw_cqs);
 std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx, uint8_t num_hw_cqs);
 
-// Whether `mesh_device` runs its DRAM-sender endpoints on its dispatch engine.
+// Whether `mesh_device`'s dispatch engine takes its Tensor prefetcher requests and holds its DRAM-sender endpoints'
+// state: DramSenderPlacement::DispatchEngine or ReceiverTile.
 bool dram_senders_on_dispatch_engine(const distributed::MeshDevice& mesh_device);
 
 // Under DramSenderPlacement::DispatchEngine: the logical dispatch-engine core of device `device_id` that
@@ -59,7 +66,7 @@ bool dram_senders_on_dispatch_engine(const distributed::MeshDevice& mesh_device)
 CoreCoord dram_sender_dispatch_engine(ContextId context_id, ChipId device_id);
 
 // Virtual NoC coord of the core holding endpoint `sender_logical`'s state on `device`; receivers return
-// their credits there.
+// their credits there, except under DramSenderPlacement::ReceiverTile, where they return them to their own tile.
 CoreCoord dram_sender_virtual_core(
     const distributed::MeshDevice& mesh_device, const IDevice* device, const CoreCoord& sender_logical);
 
