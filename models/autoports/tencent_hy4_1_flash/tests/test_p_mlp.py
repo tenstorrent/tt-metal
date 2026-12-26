@@ -1,5 +1,5 @@
 """Prefill, the MLP half of a layer with experts: golden normed input in, output before its norm out, every step on the boards.
-  python -m ...tests.test_p_mlp layer T text [cap]      (tools/djob.sh)"""
+  python -m ...tests.test_p_mlp layers T texts [cap]      (tools/djob.sh)   layers, texts: with commas; layers with stage files (2, 5, 11)"""
 import sys, time
 import numpy as np
 
@@ -14,9 +14,20 @@ rel = lambda a, r: np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
 wide = lambda b: (np.ascontiguousarray(b).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
-def main(layer, T, text, cap):
-    import ttnn
+def main(layers, T, texts, cap):
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+
+    bad = []
+    with mesh("FABRIC_1D_RING") as m:
+        for l in layers:
+            for t in texts:
+                bad += [(l, t, b) for b in one(m, l, T, t, cap)]
+    print("RES", "FAIL" if bad else "PASS", bad)
+    sys.exit(bool(bad))
+
+
+def one(m, layer, T, text, cap):
+    import ttnn
     from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
 
     g, ck = Golden(text), Checkpoint()
@@ -24,43 +35,46 @@ def main(layer, T, text, cap):
     img, off = I.load(layer)
     gold = {n: g.stage(layer, n)[:T].numpy() for n in ("ffn_in", "top_ids", "top_w", "moe_in", "moe_sum", "moe_up", "shared_out", "router_logits")}
     R, bad = T // 32, []
-    with mesh("FABRIC_1D_RING") as m:
-        wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
-        down = F.dram(m, F.shared_down(layer), 16384)
-        f = F.Frame(m, T, cap=cap)
-        f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
-        M = F.Mlp(f, layer, off)  # programs name the block they run on, so it is filled in place below
-        mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
-        by = mem.view(np.uint8)
-        by[:, :, F.IMG : F.IMG + F.MIMG] = M.m1.image
-        by[:, :, M.bias : M.bias + 16384] = np.repeat(F.bias_image(M.P1, layer, w), 11, 1)
-        at, h = S.mm_home(R, 6, M.m1.home), bf16(tiles(gold["ffn_in"]))
-        for r in range(R):
-            for k in range(96):
-                c, o = at(r, k)
-                by[:, c, o : o + 2048] = h[r, k].view(np.uint8)
-        f.st.fill(mem)
-        us = []
-        for name, p, io in M.programs(wt, down, off["expert_base"]):
-            t0 = time.perf_counter()
-            ttnn.generic_op(io, p)
-            ttnn.synchronize_device(m)
-            us.append((name, (time.perf_counter() - t0) * 1e3))
-            if name in ("matmul 1", "glue 1", "shuffle 1", "glue 2", "add parts"):
-                look(name, f, M, gold, T)
-        got = f.st.read().view(np.uint8).reshape(4, 110, -1)
-        out = np.zeros((4, R, 96, 1024), np.float32)
-        for r in range(R):
-            for k in range(96):
-                c, o = M.out_at(r, k)
-                out[:, r, k] = wide(got[:, c, o : o + 2048])
-        e = rel(untile(out.sum(0)), gold["moe_up"] + gold["shared_out"])
-        print(f"RES SUMMARY MLP half, layer {layer} {text} T {T}: output against the golden sum, relative error per token mean {e.mean():.3e} max {e.max():.3e}")
-        print("RES host time per program with its first compile, ms: " + ", ".join(f"{n} {u:.0f}" for n, u in us), flush=True)
-        if not (np.isfinite(e).all() and e.mean() < 0.15):
-            bad.append("output")
-    print("RES", "FAIL" if bad else "PASS", bad)
-    sys.exit(bool(bad))
+    print(f"RES --- layer {layer}, {text}, {T} tokens", flush=True)
+    wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
+    down = F.dram(m, F.shared_down(layer), 16384)
+    f = F.Frame(m, T, cap=cap)
+    f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
+    M = F.Mlp(f, layer, off)  # programs name the block they run on, so it is filled in place below
+    mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
+    by = mem.view(np.uint8)
+    by[:, :, F.IMG : F.IMG + F.MIMG] = M.m1.image
+    by[:, :, M.bias : M.bias + 16384] = np.repeat(F.bias_image(M.P1, layer, w), 11, 1)
+    at, h = S.mm_home(R, 6, M.m1.home), bf16(tiles(gold["ffn_in"]))
+    for r in range(R):
+        for k in range(96):
+            c, o = at(r, k)
+            by[:, c, o : o + 2048] = h[r, k].view(np.uint8)
+    f.st.fill(mem)
+    us = []
+    for name, p, io in M.programs(wt, down, off["expert_base"]):
+        t0 = time.perf_counter()
+        ttnn.generic_op(io, p)
+        ttnn.synchronize_device(m)
+        us.append((name, (time.perf_counter() - t0) * 1e3))
+        if name in ("matmul 1", "glue 1", "shuffle 1", "glue 2", "add parts"):
+            look(name, f, M, gold, T)
+    got = f.st.read().view(np.uint8).reshape(4, 110, -1)
+    out = np.zeros((4, R, 96, 1024), np.float32)
+    for r in range(R):
+        for k in range(96):
+            c, o = M.out_at(r, k)
+            out[:, r, k] = wide(got[:, c, o : o + 2048])
+    e = rel(untile(out.sum(0)), gold["moe_up"] + gold["shared_out"])
+    print(f"RES SUMMARY MLP half, layer {layer} {text} T {T}: output against the golden sum, relative error per token mean {e.mean():.3e} max {e.max():.3e}")
+    print("RES host time per program with its first compile, ms: " + ", ".join(f"{n} {u:.0f}" for n, u in us), flush=True)
+    if not (np.isfinite(e).all() and e.mean() < 0.15):
+        bad.append("output")
+    if M.off:
+        bad.append("choice of experts")
+    for x in (wt, down, f.st.l1):
+        ttnn.deallocate(x)
+    return bad
 
 
 def look(name, f, M, gold, T):
@@ -107,7 +121,7 @@ def look(name, f, M, gold, T):
         same = np.array([len(set(p) & set(q)) for p, q in zip(ids[0].tolist(), gold["top_ids"].tolist())])
         print(f"RES top 16: chips equal {(ids == ids[:1]).all() and (wts == wts[:1]).all()}, tokens with the golden set {(same == 16).mean():.3f}, experts in common {same.mean():.2f} of 16, weights' error where the sets agree {rel(a, b)[same == 16].max(initial=0):.1e}")
         v = np.stack([wide(x[:, t % 110, X + 0x12000 + t // 110 * 3072 :][:, :3072]) for t in range(T)], 1)
-        off = [(h, t) for h in range(4) for t in range(T) if not np.array_equal(np.sort(ids[h, t]), M.seen[h][t])]
+        M.off = off = [(h, t) for h in range(4) for t in range(T) if not np.array_equal(np.sort(ids[h, t]), M.seen[h][t])]
         print(f"RES top 16 against the keys that arrived: {len(off)} of {4 * T} tokens differ {'FAIL' if off else 'PASS'}; chip, token: {off[:12]}")
         print(f"RES routed input rows: chips equal {(v == v[:1]).all()}, error against the golden mean {rel(v[0], gold['moe_in']).mean():.2e} max {rel(v[0], gold['moe_in']).max():.2e}", flush=True)
     else:
@@ -123,4 +137,4 @@ def look(name, f, M, gold, T):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main(int(a[0]), int(a[1]), a[2], int(a[3]) if len(a) > 3 else 64)
+    main([int(x) for x in a[0].split(",")], int(a[1]), a[2].split(","), int(a[3]) if len(a) > 3 else 64)
