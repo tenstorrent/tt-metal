@@ -3,7 +3,7 @@
 //  1. the cores of the input block: norms and rope per tile row at one owner core, sigmoid in place; results parked in DRAM
 //  2. per pass, 8 heads x G groups of cores: a group serves ATT tile rows of tokens; q = q_a W, [K | V]^T = W lat^T for a share of
 //     the rows, exchanged along the head's cores; scores, 2^x, values
-// Offsets, sizes and the shape are defines, made by tt/prefill/swa.py. Every arrival count and flag of a stage starts at seq << 12.
+// Offsets, sizes and the shape are defines, made by tt/prefill/swa.py. All counts and flags of the control block are 0 when the stage starts.
 #pragma once
 #include <cstdint>
 constexpr uint32_t R = PK_R, PER = PK_PER, G = PK_G, PASSES = PK_PASSES, ATT = PK_ATT, SL = PK_ATT + 16;
@@ -15,10 +15,10 @@ constexpr uint32_t QROW = 6 * T16 + 2 * T32, KROW = 6 * T8, VROW = 8 * T16, PROW
 enum : uint32_t {
     C_BAR = 0x00, C_RAWQ = 0x10, C_RAWK = 0x20 /* and 0x30 */, C_WR = 0x40, C_GR = 0x50, C_KV = 0x60,  // counts
     F_BAR = 0x80, F_W = 0x90, F_G = 0xA0, L_PROD = 0xB0, L_OUT = 0xC0, L_A = 0xD0,                    // flags
-    F_SRC = 0xE0, F_SRC2 = 0xF0, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CTL = 0x600
+    F_SRC = 0xE0, F_SRC2 = 0xF0, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CHUNK = 0x500 /* start, end, slot, ring: from the chunk page, the last word of the line says that they are here */, CTL = 0x600
 };
 // TILECOLS: per output column of this core's input block: kind (0 gate, 1 q_a, 2 kv_a) << 8 | tile index
-enum : uint32_t { A_B, A_W, A_CONST, A_ROPE, A_RING, A_QA, A_LAT, A_KR, A_G, A_O, A_RINGPAGE, A_START, A_END, A_SEQ, A_CPAGE, A_WPAGE };
+enum : uint32_t { A_B, A_W, A_CONST, A_ROPE, A_RING, A_QA, A_LAT, A_KR, A_G, A_O, A_CHUNK, A_RINGPAGE, A_CPAGE, A_WPAGE };  // A_RINGPAGE: the layer's first page, rings of 32 pages follow
 // circular buffers: formats at explicit addresses, then handshakes of 16 B pages
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6,
                   H_TASK = 7, H_DONE = 8, H_GATE = 9, H_W = 10, H_QA = 11, H_LAT = 12, H_PROD = 13, H_KV = 14, H_KR = 15, H_G = 16, H_OUT = 17, H_L1 = 18 };
@@ -51,6 +51,13 @@ struct Me {
     uint32_t first(uint32_t i) const { const uint32_t v = umin(i * ATT, R) + P; return v > 16 ? v - 16 : 0; }  // group i's K/V slot 0
 };
 inline uint32_t core_of(uint32_t g, uint32_t j) { return g < 11 ? j * 11 + g : (g - 3) * 11 + j; }
+struct Chunk { uint32_t start, end, ring; };
+template <class F>
+inline Chunk chunk(uint32_t B, F refresh) {  // valid once NCRISC has read the chunk's page
+    do refresh();
+    while (W32(B + CHUNK)[4] != 1);
+    return {W32(B + CHUNK)[0], W32(B + CHUNK)[1], W32(B + CHUNK)[3]};
+}
 #if !defined(COMPILE_FOR_TRISC)
 #include "api/dataflow/dataflow_api.h"
 inline void wait_ge(uint32_t a, uint32_t v) {

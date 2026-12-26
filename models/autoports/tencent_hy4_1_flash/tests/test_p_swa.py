@@ -106,11 +106,11 @@ def main(layer, T, start, end, text, reps):
         t = dict(w=D.dram(m, swa.weights(src, layer), swa.WPAGE), const=D.dram(m, swa.constants(w("q_a_layernorm.weight"), w("kv_a_layernorm.weight"), w("learnable_sink_param")), swa.CPAGE),
                  rope=D.dram(m, np.repeat(swa.rope_table(start, T)[None], 4, 0), swa.KRPAGE), ring=D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE))  # fmt: skip
         z = lambda pages, page: ttnn.from_torch(torch.zeros((1, 1, pages, page // 4), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
-        t.update(qa=z(R, swa.QPAGE), lat=z(R + 16, swa.LPAGE), kr=z(R + 16, swa.KRPAGE), gate=z(R * 16, swa.OPAGE), out=z(R * 8, swa.OPAGE))
+        t.update({k: z(*v) for k, v in swa.parked(R).items()}, chunk=D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64))
         times = []
         for k in range(reps):
             st.write(mem)
-            ttnn.generic_op([*t.values(), st.l1], swa.program(st.l1, defs, t, start, end, 0, 4 * 32))
+            ttnn.generic_op([*t.values(), st.l1], swa.program(st.l1, 0, defs, t, 3 * 32))
             ttnn.synchronize_device(m)
             got = st.read()
             sa, sb, sc = (got[:, :, a // 4 :][:, :, :9].astype(np.int64) for a in (0x140, 0x180, 0x1C0))

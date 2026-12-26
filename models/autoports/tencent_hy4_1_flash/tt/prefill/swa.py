@@ -33,7 +33,7 @@ def l1_map(R, cols, base):
 
     r0 = 4096
     e0 = lay(r0, [("P_IN", per * cols * T32), ("P_QRAW", 32 * T32), ("P_KRAW", 2 * 18 * T32), ("P_QN", QPAGE), ("P_LN", 2 * (LPAGE + KRPAGE)), ("P_GN", 16 * T16),
-                  ("P_NW", CPAGE), ("P_ROPE", 2 * KRPAGE), ("P_ACC", T32), ("P_ZERO", T32), ("P_PRIOR", LPAGE + KRPAGE)])  # fmt: skip
+                  ("P_NW", CPAGE), ("P_ROPE", 2 * KRPAGE), ("P_ACC", T32), ("P_ZERO", T32), ("P_PRIOR", LPAGE + KRPAGE), ("P_CHUNK", 64)])  # fmt: skip
     SL, home = att + 16, 2 * per * OPAGE
     c = lay(r0, [("P_K", SL * 6 * T8), ("P_V", SL * 8 * T16), ("P_KR", max(SL * KRPAGE, 2 * QPAGE)), ("P_Q", att * (6 * T16 + 2 * T32))])
     d.update(P_QA=d["P_KR"], P_LAT=d["P_KR"], P_PROD=d["P_KR"] + 2 * 16 * T16)
@@ -95,19 +95,33 @@ def control(xy, plan):
     return a
 
 
-def program(l1, defs, t, start, end, seq, ring_page, cpage=0, wpage=0, fid="HiFi3", extra=()):
-    """t: DRAM tensors w, const, rope, ring, qa, lat, kr, gate, out"""
+def parked(R):
+    """pages and page size of the DRAM tensors that hold rows between the steps (their contents do not outlive the stage)"""
+    return dict(qa=(R, QPAGE), lat=(R + 16, LPAGE), kr=(R + 16, KRPAGE), gate=(R * 16, OPAGE), out=(R * 8, OPAGE))
+
+
+def program(l1, base, defs, t, ring_page, cpage=0, wpage=0, extra=()):
+    """l1: the shared L1 tensor, base: offset of the control block in it. t: DRAM tensors w, const, rope (rewritten per chunk), ring, chunk
+    (words start, end, slot, ring index; per chunk), and for parking qa, lat, kr, gate, out (sizes: parked()). ring_page: the layer's
+    first page in ring, cpage and wpage: the layer's in const and w. The control block must hold control() when the program starts."""
     import ttnn
     from . import device as D
 
     full = D.FULL
-    f = lambda i, d: ttnn.CBDescriptor(total_size=ttnn.Tile((32, 32)).get_tile_size(d), core_ranges=full, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=ttnn.Tile((32, 32)).get_tile_size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
-    h = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=full, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
+
+    # no buffer's own memory is ever touched: tiles are addressed explicitly, handshakes only count. So all of them lie on the control block.
+    def buf(i, size, **k):
+        d = ttnn.cb_descriptor_from_sharded_tensor(i, l1, address_offset=base, total_size=size)
+        d.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=i, **k)]
+        return d
+
+    f = lambda i, d: buf(i, ttnn.Tile((32, 32)).get_tile_size(d), data_format=d, page_size=ttnn.Tile((32, 32)).get_tile_size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))
+    h = lambda i, n: buf(i, 16 * n, data_format=ttnn.uint32, page_size=16)
     b8, b16, f32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32
     cbs = [f(0, b8), f(1, b16), f(2, f32), f(3, f32), f(4, b16), f(5, f32), f(6, b8)]
     cbs += [h(i, n) for i, n in {7: 4, 8: 4, 9: 16, 10: 1, 11: 2, 12: 2, 13: 3, 14: 1, 15: 1, 16: 2, 17: 2, 18: 1}.items()]
-    common = [l1.buffer_address(), *(t[k].buffer_address() for k in ("w", "const", "rope", "ring", "qa", "lat", "kr", "gate", "out")), ring_page, start, end, seq, cpage, wpage]
+    common = [l1.buffer_address() + base, *(t[k].buffer_address() for k in ("w", "const", "rope", "ring", "qa", "lat", "kr", "gate", "out", "chunk")), ring_page, cpage, wpage]
     rt = {c: [i] for i, c in enumerate(GRID)}
     ds = list(defs.items()) + list(extra)
-    ks = [D.kernel("p_k_a.cpp", full, D.dm(1, 0), rt, common, ds), D.kernel("p_k_b.cpp", full, D.dm(0, 1), rt, common, ds), D.kernel("p_k_c.cpp", full, D.compute(fid, dst32=(3,)), rt, common, ds)]
+    ks = [D.kernel("p_k_a.cpp", full, D.dm(1, 0), rt, common, ds), D.kernel("p_k_b.cpp", full, D.dm(0, 1), rt, common, ds), D.kernel("p_k_c.cpp", full, D.compute("HiFi3", dst32=(3,)), rt, common, ds)]
     return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)

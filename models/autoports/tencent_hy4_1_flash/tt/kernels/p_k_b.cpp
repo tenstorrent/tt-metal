@@ -1,7 +1,9 @@
 // Prefill sliding-window attention, BRISC (NoC 1): everything that leaves. See p_k.hpp.
 #include "p_k.hpp"
 void kernel_main() {
-    const uint32_t B = get_common_arg_val<uint32_t>(A_B), start = get_common_arg_val<uint32_t>(A_START), base = get_common_arg_val<uint32_t>(A_SEQ) << 12;
+    const uint32_t B = get_common_arg_val<uint32_t>(A_B);
+    const Chunk ch = chunk(B, [] { invalidate_l1_cache(); });
+    const uint32_t start = ch.start;
     const uint32_t LAT = get_common_arg_val<uint32_t>(A_LAT), KR = get_common_arg_val<uint32_t>(A_KR), QA = get_common_arg_val<uint32_t>(A_QA), GT = get_common_arg_val<uint32_t>(A_G);
     const Me me(get_arg_val<uint32_t>(0), start);
     const bool master = me.core() == 109;
@@ -9,12 +11,11 @@ void kernel_main() {
     stamp(0);
     uint32_t bars = 0;
     // the master opens barrier `bars` when all 110 cores have counted
-    auto gather = [&](bool end = false) {
+    auto gather = [&]() {
         ++bars;
         if (master) {
-            wait_ge(B + C_BAR, base + 110 * bars);
-            if (end) W32(B + C_BAR)[0] = base + 4096;
-            W32(B + F_SRC2)[0] = base + bars;
+            wait_ge(B + C_BAR, 110 * bars);
+            W32(B + F_SRC2)[0] = bars;
             const uint32_t a = xy(109), b = xy(0);  // NoC 1 runs from the high coordinates to the low ones
             noc_async_write_multicast_loopback_src(B + F_SRC2, get_noc_multicast_addr(a & 0xffff, a >> 16, b & 0xffff, b >> 16, B + F_BAR), 4, 110);
             noc_async_writes_flushed();
@@ -53,7 +54,7 @@ void kernel_main() {
     noc_async_write_barrier();
     enter();
     gather();
-    wait_ge(B + F_BAR, base + 1);
+    wait_ge(B + F_BAR, 1);
     stamp(2);
     for (uint32_t p = 0; p < PASSES; ++p) {
         const bool last2 = PASSES == 2 && p == 1;
@@ -83,11 +84,11 @@ void kernel_main() {
             }
             cb_pop_front(H_PROD, 1);
         }
-        W32(B + L_PROD)[0] = base + p + 1;
+        W32(B + L_PROD)[0] = p + 1;
         if (p == 0) stamp(3);
         if (last2) {
             gather();
-            wait_ge(B + F_BAR, base + 2);
+            wait_ge(B + F_BAR, 2);
         }
         for (uint32_t i = 0; i < a.n(); ++i) {
             const uint32_t r = a.a + i, h = me.head(p), s = B + P_OUT + (i & 1) * OPAGE;
@@ -102,18 +103,18 @@ void kernel_main() {
             cb_pop_front(H_OUT, 1);
         }
         noc_async_write_barrier();
-        W32(B + L_OUT)[0] = base + p + 1;
+        W32(B + L_OUT)[0] = p + 1;
         if (p == 0) stamp(4);
     }
     stamp(5);
     // the ring: the last 1024 positions. A cut last tile row shares its page with the row 1024 positions before it.
-    wait_ge(B + L_A, base + 1);
-    const uint32_t len = get_common_arg_val<uint32_t>(A_END) - start, nr = (len + 31) / 32, cut = len & 31;
+    wait_ge(B + L_A, 1);
+    const uint32_t len = ch.end - start, nr = (len + 31) / 32, cut = len & 31;
     const uint32_t oldest = nr > 32 ? nr - 32 : 0, u = me.core();
     int32_t r = u < 32 ? (int32_t)(oldest + u) : u == 32 && cut && nr > 32 ? (int32_t)oldest - 1 : -1;
     if (r >= (int32_t)nr) r = -1;
     if (r >= 0) {
-        const uint32_t L = B + P_E, ring = get_common_arg_val<uint32_t>(A_RING), pg = get_common_arg_val<uint32_t>(A_RINGPAGE) + ((start / 32 + r) & 31);
+        const uint32_t L = B + P_E, ring = get_common_arg_val<uint32_t>(A_RING), pg = get_common_arg_val<uint32_t>(A_RINGPAGE) + ch.ring * 32 + ((start / 32 + r) & 31);
         noc_async_read(page(LAT, LPAGE, me.P + r), L, LPAGE);
         noc_async_read_barrier();
         uint32_t lo = 0, hi = 32;
@@ -134,8 +135,8 @@ void kernel_main() {
         noc_async_write_barrier();
     }
     enter();
-    gather(true);
-    wait_ge(B + F_BAR, base + PASSES + 1);
+    gather();
+    wait_ge(B + F_BAR, PASSES + 1);
     noc_async_full_barrier();
     stamp(6);
 }

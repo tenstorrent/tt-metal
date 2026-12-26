@@ -89,7 +89,8 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
 
 void kernel_main() {
     B = get_common_arg_val<uint32_t>(A_B);
-    const uint32_t start = get_common_arg_val<uint32_t>(A_START), len = get_common_arg_val<uint32_t>(A_END) - start;
+    const Chunk ch = chunk(B, [] { ckernel::invalidate_data_cache(); });
+    const uint32_t start = ch.start, len = ch.end - start;
     const Me me(get_arg_val<uint32_t>(0), start);
     compute_kernel_hw_startup<SrcOrder::Reverse>(F16, F8, O32);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
