@@ -202,7 +202,12 @@ void kernel_main() {
         noc_async_write_barrier();
     }
 #ifndef COUNTED_SCAN
+#ifdef LOOKAHEAD_CONV
+    // The state writer releases its own metadata after the final save.
+    if (core < 48 && worker >= 32) {
+#else
     if (core < 48) {
+#endif
         cb_pop_front(24, 2);
     }
 #endif

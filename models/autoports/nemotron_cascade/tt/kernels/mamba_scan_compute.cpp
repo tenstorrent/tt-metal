@@ -41,7 +41,9 @@ inline void prefix() {
 
 inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(prior, 4);
+#ifndef GATHER_PIPELINE
     cb_wait_front(15, 48);
+#endif
     const uint32_t B = 32 + (core / 16) * 4, C = B + 8;
     const uint32_t skip = read_tile_value(13, 6, 0) << 16;
     // Keep the carried matrix fp32. Only the read-only C @ S^T operand
@@ -52,6 +54,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
         copy_tile(prior, i, i);
     }
     output(28, 4);
+#ifdef GATHER_PIPELINE
+    cb_wait_front(15, 48);
+#endif
     cb_wait_front(18, 3);
     // W[i,j] = (C[i] @ B[j]^T) * exp(prefix[i] - prefix[j]), j <= i.
     tile_regs_acquire();

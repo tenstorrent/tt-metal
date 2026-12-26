@@ -22,6 +22,12 @@ void kernel_main() {
     if (control[6] == 1 && control[2] >= 1 && control[2] <= 128) {
         blocks = (control[2] + 31) / 32;
     }
+#elif defined(LOOKAHEAD_CONV)
+    // Lookahead removes the X convolution on each state worker. Its
+    // writer must still wait for metadata before the first dt gather.
+    if (core < 32) {
+        cb_wait_front(24, 2);
+    }
 #endif
 #ifndef MAMBA_FUSED_POST
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
@@ -100,8 +106,10 @@ void kernel_main() {
                 const uint32_t peer = 32 + (i / 4) * 8 + (core / 16) * 4 + i % 4;
                 noc_async_read(peer_addr(peer, get_read_ptr(14)), get_write_ptr(15) + peer * 2048, 2048);
             }
+#ifndef GATHER_PIPELINE
             noc_async_read_barrier();
             cb_push_back(15, 48);
+#endif
             cb_reserve_back(18, 3);
             auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(17));
             auto* dest = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18));
@@ -114,19 +122,43 @@ void kernel_main() {
             const uint32_t count = meta[2];
 #endif
             const uint32_t live = (b + 1 == blocks && count > 0 && count < 32) ? count : 32;
-            uint32_t p = 0;
-            for (uint32_t i = 0; i < 32; ++i) {
-                uint32_t col = (i / 16) * 512 + (i % 16) * 16;
-                uint32_t row = (i / 16) * 256 + i % 16;
-                if (i < live) {
-                    dest[col] = src[col + core / 2];
-                    p = src[1024 + col + core / 2];
-                } else {
-                    dest[col] = 0;
+#ifdef GATHER_PIPELINE
+            // The first barrier already completed the dt multicast.
+            // Build the three vectors during remote B, C and X reads.
+            if (live == 32) {
+                for (uint32_t h = 0; h < 2; ++h) {
+#pragma GCC unroll 4
+                    for (uint32_t r = 0; r < 16; ++r) {
+                        const uint32_t col = h * 512 + r * 16;
+                        const uint32_t row = h * 256 + r;
+                        const uint32_t step = src[col + core / 2];
+                        const uint32_t sum = src[1024 + col + core / 2];
+                        dest[col] = step;
+                        dest[1024 + col] = sum;
+                        dest[2048 + row] = sum;
+                    }
                 }
-                dest[1024 + col] = p;
-                dest[2048 + row] = p;
+            } else
+#endif
+            {
+                uint32_t p = 0;
+                for (uint32_t i = 0; i < 32; ++i) {
+                    uint32_t col = (i / 16) * 512 + (i % 16) * 16;
+                    uint32_t row = (i / 16) * 256 + i % 16;
+                    if (i < live) {
+                        dest[col] = src[col + core / 2];
+                        p = src[1024 + col + core / 2];
+                    } else {
+                        dest[col] = 0;
+                    }
+                    dest[1024 + col] = p;
+                    dest[2048 + row] = p;
+                }
             }
+#ifdef GATHER_PIPELINE
+            noc_async_read_barrier();
+            cb_push_back(15, 48);
+#endif
             cb_push_back(18, 3);
             stamp(3);
         }
@@ -231,7 +263,17 @@ void kernel_main() {
         flush_stamps(core);
 #endif
     }
+#if defined(SPLIT_SCAN_NORM) && defined(STAGE_TIMES) && !defined(MAMBA_FUSED_POST)
+    if (channel < 32) {
+        stamp(8);
+        flush_stamps(core);
+    }
+#endif
 #ifdef COUNTED_SCAN
     cb_pop_front(24, 2);
+#elif defined(LOOKAHEAD_CONV)
+    if (core < 32) {
+        cb_pop_front(24, 2);
+    }
 #endif
 }

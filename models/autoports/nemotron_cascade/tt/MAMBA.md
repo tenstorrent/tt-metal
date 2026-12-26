@@ -575,3 +575,47 @@ JIT was 135.04 s (0.038 h) after 0.47 h in the job queue. Select
 25 at B1 and 496 at B16, with expected gains of 0.023 and 0.217 ms
 over 23 layers. Intermediate physical batches keep the original
 12-tile writer burst. The B16 relay needs the existing decode ring.
+
+## SSD prefill scheduling experiments
+
+All four scheduling changes below are opt-in experiments pending
+device comparisons. The production prefill continues to use the
+original BF16 projections and FP32 recurrent state.
+
+* Combine scan, down projection, TP sum and residual at 14b124ac75c.
+  For T128, 5.51 MB of down weights plus 1.38 MB of FP32 residuals
+  have a 13.45 µs DRAM floor that can overlap the scan. Keeping the
+  intermediate 128 × 1024 BF16 result in L1 saves an extra 524288
+  bytes of read and write traffic per rank. Target 10–20 µs per
+  layer, 0.23–0.46 ms over 23 layers. Peak scratch 718 KiB per core.
+  The same loop handles T256, T512 and T1024 by projecting one
+  completed 128-token group at a time. Estimate 0.30 h, active 0.10 h.
+* At c57a960995b the final T1024 scan block spent about 4.1k cycles
+  preparing convolutions, 3.6k on B/C and timestep gather, 7.7k
+  through readout and 10.6k finishing state and normalization. Assign
+  workers 49–80 to group normalization at a9f8f48cfd2. The old
+  recurrence workers can now overlap the carry update with the same
+  reduction of 16 tiles. Expected saving 4k cycles per block, about
+  2.1 ms at T1024 across all layers. Estimate 0.20 h, active 0.06 h.
+* At fce4374637a test using these normalization workers to compute
+  X convolution for the next block before normalizing the current
+  block, plus a separate probe of four carry products with four old
+  FP32 states in all eight destination tiles. The carry probe saves
+  three matrix engine reconfigurations but requires full Dst sync.
+  The first block still pays for convolution. Expected savings 3k
+  cycles per subsequent block and 0.5–1k for batched carry. Combined
+  estimate 0.20 h, active 0.05 h including static checks.
+* Overlap the 18 KiB X/B/C fetch with expansion of the broadcast
+  timestep and prefix into row and column vectors. 18 KiB requires
+  at least 576 NoC endpoint cycles. Also convert the old state to
+  the readout format while awaiting those vectors. Expected saving
+  1–2k cycles per block. Add a metadata wait on state workers for
+  lookahead, since they no longer perform X convolution locally.
+  Estimate 0.08 h, active 0.03 h.
+
+Use `tt.test_scan_post --benchmark` with and without `--split-norm`
+for the joined programs. Test the standalone scan with
+`tt.test_mamba_prefill --benchmark --compare-split --compare-pipeline
+--prefix --counted --length 128` and repeat without `--counted`
+at T1024. These retain the FP32 comparisons and check every active
+output, history and carried state value against the prior schedule.

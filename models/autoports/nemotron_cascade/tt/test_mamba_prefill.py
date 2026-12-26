@@ -23,6 +23,7 @@ def exercise(
     split_norm=False,
     lookahead=False,
     wide_carry=False,
+    gather_pipeline=False,
 ):
     from transformers import DynamicCache
 
@@ -71,6 +72,7 @@ def exercise(
             split_norm=split_norm,
             lookahead=lookahead,
             wide_carry=wide_carry,
+            gather_pipeline=gather_pipeline,
             timing=timer,
         )
 
@@ -136,6 +138,7 @@ def exercise(
                 split_norm=split_norm,
                 lookahead=lookahead,
                 wide_carry=wide_carry,
+                gather_pipeline=gather_pipeline,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -192,6 +195,7 @@ def exercise(
                 split_norm=split_norm and physical == 128,
                 lookahead=lookahead and physical == 128,
                 wide_carry=wide_carry and physical == 128,
+                gather_pipeline=gather_pipeline and physical == 128,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -235,7 +239,13 @@ def exercise(
             torch.zeros(100, 32, dtype=torch.int32), device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
         )
         run(timer)
-        stamps = download(timer).long()[:, :32, :]
+        all_stamps = download(timer).long()
+        stamps = all_stamps[:, :32, :]
+        if split_norm:
+            norm = all_stamps[:, 49:81, :]
+            for a, b in ((2, 5), (5, 6), (6, 8)):
+                elapsed = (norm[:, :, b] - norm[:, :, a]) % 2**32
+                print(f"SSD norm {a}..{b} median cycles {elapsed.median()} maximum {elapsed.max()}")
         stages = [0, 1, 2, 3, 4, 7, 8] if split_norm else list(range(9))
         for i, j in zip(stages, stages[1:]):
             d = (stamps[:, :, j] - stamps[:, :, i]) % 2**32
@@ -291,8 +301,15 @@ def main():
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_pipeline:
-                    for lookahead, wide_carry in ((False, True), (True, False), (True, True)):
-                        print(f"SSD split workers {lookahead=} {wide_carry=}", flush=True)
+                    for lookahead, wide_carry, gather in (
+                        (False, True, False),
+                        (True, False, False),
+                        (True, True, False),
+                        (False, False, True),
+                        (True, False, True),
+                        (True, True, True),
+                    ):
+                        print(f"SSD split workers {lookahead=} {wide_carry=} {gather=}", flush=True)
                         other = exercise(
                             dev,
                             i,
@@ -306,6 +323,7 @@ def main():
                             True,
                             lookahead,
                             wide_carry,
+                            gather,
                         )
                         for a, b in zip(first, other, strict=True):
                             torch.testing.assert_close(a, b, rtol=0, atol=0)

@@ -31,6 +31,7 @@ def run(
     split_norm=False,
     lookahead=False,
     wide_carry=False,
+    gather_pipeline=False,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -51,6 +52,8 @@ def run(
 
     if lookahead and not (split_norm and compact):
         raise ValueError("Convolution lookahead requires compact tiles and dedicated normalization workers")
+    if gather_pipeline and not broadcast_prefix:
+        raise ValueError("Overlapping dt gather requires multicast prefix")
     if length <= 0 or length % 32:
         raise ValueError("The SSD scan requires a positive number of 32-token tiles")
     if len(aux) != 4:
@@ -123,6 +126,7 @@ def run(
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
                 + ([("WIDE_CARRY", "1")] if wide_carry else [])
+                + ([("GATHER_PIPELINE", "1")] if gather_pipeline else [])
                 + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
                 + ([("COUNTED_SCAN", "1")] if length == 128 else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),
