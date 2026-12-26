@@ -177,35 +177,49 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     return [("stress", n, w) for w in wrong + ["logits of 16 users"] * (not same16)]
 
 
+def groups(p, T):
+    """behind a chunk: how many different groups of a chip 32 neighbouring tokens want together, in the last layer with attention ->
+    text. The fullest tile row of each pass of 512 tokens sets the attention's time (PREFILL.md)"""
+    sel = [ttnn.to_torch(x).numpy().reshape(T, -1).astype(np.uint32, copy=False) for x in ttnn.get_device_tensors(p.chains[T].att["dsa"].t["sel"])]
+    n = np.array([[len(np.unique(np.concatenate([np.ascontiguousarray(q[1:]).view(np.uint16)[: q[0]] for q in c[r : r + 32]]))) for r in range(0, T, 32)] for c in sel])
+    return f"{n.mean():.0f} ({n.reshape(4, -1, min(16, T // 32)).max((0, 2)).tolist()})"
+
+
 def timing(m, u, p, n, sizes):
     """a prompt of n tokens twice: as fast as it goes, then chunk by chunk"""
     text = np.asarray(Golden("long32k").tokens)
     ids = np.r_[[120002, 120002], np.tile(text, -(-n // len(text)))[: n + 1]].astype(np.int32)
     chunks = [(at, min(sizes[-1], n - 1 - at)) for at in range(0, n - 1, sizes[-1])]
+    show = sorted({min(int(q), len(chunks) - 1) for q in [0, 1, *2.0 ** np.arange(1, 10), len(chunks) - 2] if q >= 0})
+    d, wanted = [], {}
 
     def run(each):
         ttnn.synchronize_device(m)
-        t = [time.perf_counter()]
+        t0 = time.perf_counter()
         for i, (at, k) in enumerate(chunks):
+            t1 = time.perf_counter()
             p.chunk(0, ids[at : at + k + 2], at, k)
             if each or i % 16 == 15:  # not more than 16 in the queue
                 ttnn.synchronize_device(m)
             if each:
-                t.append(time.perf_counter())
+                d.append((time.perf_counter() - t1) * 1e3)
+                if i in show and i and k == sizes[-1]:
+                    wanted[at] = groups(p, k)
             if i % 64 == 63:
                 print(f"{at + k} of {n} tokens", flush=True)
         ttnn.synchronize_device(m)
-        t.append(time.perf_counter())
+        t1 = time.perf_counter()
         u.force(ids[n - 1 : n + 2], n - 1)
         u.step()
-        return np.array(t), u.d.read_logits()
+        return t1 - t0, u.d.read_logits().copy()
 
-    t, a = run(False)
-    s, b = run(True)
-    d, same = np.diff(s)[: len(chunks)] * 1e3, np.array_equal(a, b)
-    show = sorted({min(int(q), len(d) - 1) for q in [0, 1, *2.0 ** np.arange(1, 10), len(d) - 2] if q >= 0})
-    print(f"RES SUMMARY prompt of {n} tokens: {t[-1] - t[0]:.3f} s, {(n - 1) / (t[-1] - t[0]):.0f} tokens/s, {len(chunks)} chunks; one by one {d.sum() / 1e3:.3f} s, ms at token: "
+    s, a = run(False)
+    _, b = run(True)
+    same = np.array_equal(a, b)
+    print(f"RES SUMMARY prompt of {n} tokens: {s:.3f} s, {(n - 1) / s:.0f} tokens/s, {len(chunks)} chunks; one by one {sum(d) / 1e3:.3f} s, ms at token: "
           + ", ".join(f"{chunks[q][0]}: {d[q]:.1f}" for q in show) + f"; repeat {'equal' if same else 'DIFFERENT'}", flush=True)
+    if wanted:
+        print("RES groups per chip that 32 neighbours want, mean (fullest row of each pass), by the chunk's first token: " + "; ".join(f"{k}: {v}" for k, v in wanted.items()), flush=True)
     return [] if same and np.isfinite(a).all() else ["repeat"]
 
 
