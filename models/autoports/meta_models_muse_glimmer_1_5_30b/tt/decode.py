@@ -290,6 +290,8 @@ class Decode:
             defs.append(("MARKL", os.environ["MUSE_MARKS"]))
         if os.environ.get("MUSE_NOKV"):  # tests: the attention's compute without its DRAM reads (sdpa_b.cpp)
             defs.append(("NOKV", "1"))
+        if os.environ.get("MUSE_ABL"):  # tests: parts of the attention's compute left out (sdpa_c.cpp, prep_c.cpp)
+            defs.append(("ABL", os.environ["MUSE_ABL"]))
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]

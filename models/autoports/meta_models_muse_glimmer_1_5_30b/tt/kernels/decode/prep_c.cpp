@@ -17,6 +17,9 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#ifndef ABL
+#define ABL 0  // tests: parts left out (tests/probe/sdpa_ablate.py)
+#endif
 namespace {
 constexpr VectorMode TOP = VectorMode::R;
 FORCE_INLINE void take(uint32_t t) {
@@ -179,6 +182,7 @@ void kernel_main() {
             for (uint32_t m = 0; m < 8; ++m) {
                 any |= d::n_blocks(r, 8 * g + m) > 0;
             }
+            any = any && (!(ABL & 64) || first);
             for (uint32_t t = 0; any && t < 5; ++t) {
                 copy_tile(d::P_R2, 5 * g + t, first ? t : 5);
                 if (!first) {

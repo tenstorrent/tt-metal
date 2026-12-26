@@ -18,6 +18,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
+#ifndef ABL
+#define ABL 0  // tests: parts left out (tests/probe/sdpa_ablate.py)
+#endif
 namespace {
 constexpr VectorMode TOP = VectorMode::R;
 constexpr uint32_t UNITS = d::KVB / 64;  // MAXB: blocks per accumulation, at most the ring
@@ -75,11 +78,11 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
                 reconfig_full_operand<SrcOrder::Reverse>(d::Q, d::KV);
                 matmul_block_init(d::Q, d::KV, 1, 4, 1, 4);
                 tile_regs_acquire();
-                for (uint32_t i = 0; i < 4; ++i) {
+                for (uint32_t i = 0; i < 4 && !(ABL & 2); ++i) {
                     matmul_block(d::Q, d::KV, 5 * u + i, 4 * i, 0, 1, 4, 1, 4);
                 }
                 exp_tile_init<false>();
-                for (uint32_t i = 0; i < 4; ++i) {
+                for (uint32_t i = 0; i < 4 && !(ABL & 1); ++i) {
                     exp_tile<false>(i, TOP);
                 }
                 if ((mask_first && b == 0) || (mask_last && b == k - 1)) {
@@ -115,13 +118,13 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
             matmul_block_init(d::E, d::KV, 0, 4, 1, 4);
             for (uint32_t b = 0; b < k; ++b) {
                 point(b);
-                for (uint32_t i = 0; i < 4; ++i) {
+                for (uint32_t i = 0; i < 4 && !(ABL & 4); ++i) {
                     matmul_block(d::E, d::KV, 4 * b + i, 16 + 4 * i, 0, 0, 4, 1, 4);
                 }
             }
             reconfig_full_operand(d::E, d::E);
             add_init(d::E, d::E, true);
-            for (uint32_t i = 0; i < 2 * k; ++i) {
+            for (uint32_t i = 0; i < 2 * k && !(ABL & 8); ++i) {
                 add_tiles(d::E, d::E, 2 * i, 2 * i + 1, 4);
             }
             if (end) {
@@ -198,7 +201,7 @@ void kernel_main() {
             copy_from(d::R1);
             bool first = true;
             for (uint32_t m = 0; m < 8; ++m) {
-                if (!d::n_blocks(r, 8 * grp + m)) {
+                if (!d::n_blocks(r, 8 * grp + m) || ((ABL & 32) && !first)) {
                     continue;
                 }
                 for (uint32_t t = 0; t < 5; ++t) {
