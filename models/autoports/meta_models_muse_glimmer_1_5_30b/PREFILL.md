@@ -1,8 +1,9 @@
 # Prefill
 
-Status: all 52 layers run from token ids with KV in DRAM, buckets of 128, 256 and 512 tokens. Not done: LM head on the
-device (the final norm and head below ran on the host in fp32), traces, speed work, prompts above 32768 tokens. Numbers
-are marked measured or computed.
+Status: the served version is tt/prefill.py (multicast), with traces, buckets of 128, 256 and 512 tokens and the last hidden
+row for decode's head. A faster version, tt/prefill_ring.py (section "Ring version"), has the same interface but is NOT in
+use: its acceptance runs are not complete. Not measured: prompts above 32768 tokens. Tables below are for the multicast
+version unless they say ring. Times in "us" from kernel stamps are cycles / 1350 MHz.
 
 ## Full model (measured, `tests/test_prefill_model.py`, commit 0ae70cef2ca)
 
@@ -179,3 +180,49 @@ The rope table for 1M positions takes 268 MB of DRAM per chip.
 | 10-instruction exp (quadratic, 2.1e-3 rms after bf16) | less | 42-43 us, output error unchanged (5.27e-3) |
 | bound: no products, no weights | - | q, k, v, gate columns still 80 us: the ring's hops are the limit. Eight flows (two hops of each team) shared one NoC row |
 | bound: no products | - | the feed-forward half still 294 us: the weight stream runs at about 360 GB/s there, not 510 |
+| teams of one left and one right column, turned by a row per team; ring order without shared links | weight stream near 510 GB/s, shorter waits | stream alone 455 GB/s by the last core (388 before); 4 layers of 512 tokens: 3945 -> 3489 us |
+| trids 6, vc 1 | faster stream | 448-455 GB/s in all of them |
+| down in pairs of ring blocks per DEST section | fewer packs | down 95-100 -> 108-111 us: reverted |
+
+## Ring version (tt/prefill_ring.py, not in use)
+
+Activations go round a ring of the 26 cores of a team by unicast instead of multicasts; gate and up share one pass; two half
+chunks are in flight, so one half's all-reduce runs under the other half's matmuls. Buckets (R, halves): 1x1, 2x1, 2x2 = 128,
+256, 512 tokens. Same weights, KV format and interface.
+
+Measured, commits d6471808165 to 60bd97f3657: test_prefill_serve.py passes (traced = untraced bits, chunks of 128 = 512, two
+rows = alone, chips equal); buckets bit-identical (final x, KV of layers 0, 3, 51); 100 repeated chunks per bucket, 0 differ.
+Traced wall time from tokens to the hidden row, ms (best of 5 up to 512 tokens, else one run; clock not sampled):
+
+| tokens | multicast | ring, fast exp | ring, accurate exp |
+|---|---|---|---|
+| 128 | 35.3 | 22.5 | 21.7 |
+| 256 | 48.5 | 31.0 | 30.7 |
+| 512 | 88.5 | 54.2 | 54.6 |
+| 4096 | 746 | 466 | 480 |
+| 32768 | 6563 | 4188 | 4306 |
+
+KL against fp32 (final norm and head on the host in fp32), mean / p95 / top-1:
+
+| text | multicast | ring, fast exp | ring, accurate exp |
+|---|---|---|---|
+| short golden, 256 positions | 5.5e-4 / 2.1e-3 / 0.996 (rerun at R = 2) | 1.0e-3 / 1.7e-3 / 0.988 | 3.8e-4 / 1.5e-3 / 1.000 |
+| long golden, last 512 of 3008 | 0.183 / 1.02 / 0.895 | 0.125-0.136 / 0.52-0.60 / 0.932 | 0.201 / 1.17 / 0.906 |
+| 14 short texts, 5477 positions | 3.69e-3 / 8.13e-3 / 0.9883 | 3.03e-3 / 7.61e-3 / 0.9892 | 3.10e-3 / 7.86e-3 / 0.9879 |
+
+The first bound was 4.6e-4 / 0.996 on the short and 0.183 on the long golden: the fast exp misses the short one, the accurate
+exp the long one, multicast its own mean on the short one. The two texts rank the variants in opposite order. The ring was
+promoted once with the fast exp (f0cf6315eb4) against that bound and taken back (10e08c99eda).
+
+Variant and rule since then (the lead's decision, made before the runs it applies to): accurate exp, because it is closer to
+fp32; the two golden texts are diagnostics. The ring replaces multicast if (a) on the 14 texts and (b) in
+test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicast's and top-1 at most 0.2 points below, and
+(c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
+layer. (a) is met by the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). (b) and (c): not run yet.
+
+## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
+
+512-token chunks back to back, traced: device stamps against the host clock give 0.98-1.16 GHz by chip, the driver's readings
+931-1275 MHz, against 1350 at idle. Power samples 53-198 W with a stated maximum of 125 W, 60-66 C of 90. Probably the power
+limit; the cause is not proven. Decode runs at 1343 MHz and about 90 W (the lead's measurement). FPU floors in this file are at
+1350 MHz; at 1050 MHz they are 1.29x higher.
