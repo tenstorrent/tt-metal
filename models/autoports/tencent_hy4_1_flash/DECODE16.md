@@ -43,3 +43,16 @@ kept in L1 between steps: running counters, step header, V only within a step. R
 ## Hours
 | Item | Estimated h | Actual h | Expected gain | Measured |
 |---|---|---|---|---|
+| Design, L1 map, kernels of all item kinds, host side, test | 6 | 0.7 | runs at DRAM rate + latencies | START, ENG, DENSE, MOE, HEAD, SWA (latents from the host) pass against the goldens on 4 chips, bit for bit the same in other rows, beside other users and alone beside NaN rows |
+| Packets with a last word instead of an atomic each | 0.2 | 0.15 | output exchange 14 -> 6 us | 5.5 us (first form 14.3) |
+| Ids grouped by reader, top-16 on two RISCs, products of the streams ahead | 0.3 | 0.15 | 15 us per MoE item | 296 -> 281 us at 104 experts (DRAM 215); weight table 12 -> 5.7 us |
+
+## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
+The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
+first of the next: the banks have only 92 us of static weights to read in it. Now: MoE tail 45, attention 95 without the K cores'
+stage, MoE head 28. Everything above 92 us costs 1:1, about 0.04 ms per step for each us.
+
+Reading popular experts before the ids are known: popularity taken from three texts, 16 users of the fourth: 0.45-0.6 of the N most
+popular are needed, for any N from 32 to 128 (layers 1, 2, 5, 11; the union of the step before: 0.45-0.57). It could fill what
+is left of the gap at half efficiency, needs ring space, and keeps batch invariance if the order of an expert's sum is a fixed
+permutation. Not built: shorter latencies gain twice as much per us.
