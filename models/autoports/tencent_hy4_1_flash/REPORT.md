@@ -11,8 +11,8 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 | Gate | Needed | Measured so far | Met | Commit |
 |---|---|---|---|---|
-| API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 9ce1b20a885 |
-| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 161.6 tok/s, first token 81 ms: tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 9ce1b20a885 |
+| API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 0c4763cf7d0, drafter on |
+| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 254.8 tok/s, first token 83 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 0c4763cf7d0, drafter on |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | not run (short: 2 of 2) | open | - |
 | Terminal-Bench 2.1, 10 tasks | >= 3 solved | not run | open | - |
 
@@ -64,23 +64,27 @@ FPU utilization = FPU floor / measured. With routed experts a chunk also has to 
 | 2048 | 231.7 (256 as a prompt) | about 101 | 0.44 | 49.1 | 0.21 |
 
 Counted up from profiles of six layers (6ccbcdf5d03; PREFILL.md has every part with its floor). Largest gaps at 2048: experts and sparse attention, together half of
-the gap. The table by prompt length (128, 4096, 32768, 131072, 1048576) without the server is queued (p_n1_lengths). Through the server, 9ce1b20a885:
+the gap. The table by prompt length (128, 4096, 32768, 131072, 1048576) without the server is queued (p_n1_lengths). Through the server; the second build on a host whose CPUs were busy with the fp32 reference (load 28-35):
 
 | Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|---|---|---|---|
-| First token, s | 0.082 | 0.121 | 0.302 | 0.615 | 1.275 | 5.701 | to measure | to measure |
+| First token, s, 9ce1b20a885 | 0.082 | 0.121 | 0.302 | 0.615 | 1.275 | 5.701 | to measure | to measure |
+| First token, s, 0c4763cf7d0 | 0.084 | 0.131 | 0.289 | 0.580 | 1.198 | 5.325 | to measure | to measure |
 | FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.099 | 0.204 | 0.837 | 3.42 | 31.9 |
 
 ## 3. Served speed
 
-9ce1b20a885, 2026-12-26 13:01-13:49Z, server settings as shipped (thinking on, temperature 0.9):
+Server settings as shipped (thinking on, temperature 0.9). 9ce1b20a885: 2026-12-26 13:01-13:49Z, no drafter. 0c4763cf7d0: the same day from 19:48Z, drafter with 3 drafts, host CPUs busy:
 
-| Point | Result |
-|---|---|
-| 128 in / 128 out, 1 user | 161.6 tok/s, first token 81.4 ms: COMPLETE (floor 4.79 ms a step = 209 tok/s) |
-| the same, 100 requests in a row | 161.5 tok/s, 80.4 ms |
-| 1 and 16 users by prompt length (`serve/checks/sweep.py`) | to measure on the next build |
-| 16 users while 32768-token prompts arrive (`serve/checks/mixed_load.py`) | to measure on the next build |
+| Point | 9ce1b20a885 | 0c4763cf7d0 with the drafter |
+|---|---|---|
+| 128 in / 128 out, 1 user, 5 requests | 161.6 tok/s, first token 81.4 ms: COMPLETE | 261.2 tok/s, 84.5 ms: COMPLETE |
+| the same, 100 requests in a row | 161.5 tok/s, 80.4 ms | 254.8 tok/s, 83.1 ms |
+| 1 and 16 users by prompt length (`serve/checks/sweep.py`) | not run | in this session |
+| 16 users while 32768-token prompts arrive (`serve/checks/mixed_load.py`) | not run | in this session |
+
+One token a step has a floor of 4.79 ms = 209 tok/s; the drafter passes it because one pass of the model gives several tokens (3.19 a round of 12.96 ms over the first 13,652 rounds of the session). The 128/128
+prompts are random tokens; what the drafter gains depends on the text, so the sweep on real text is the figure to go by.
 
 First token at 128/128: about 60 of the 81 ms are the chunk on the boards, 7.6 the last prompt token through decode, about 11 the host.
 
@@ -155,7 +159,7 @@ Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). T
 
 ## API parameter tests
 
-22 of 22 passed on 9ce1b20a885 (377 s), 6ccbcdf5d03 and 41ae96b7858; no failure to classify. Thinking is turned off with `--chat-template-kwargs` in the test requests
+22 of 22 passed on 0c4763cf7d0 with the drafter (438 s), 9ce1b20a885 (377 s), 6ccbcdf5d03 and 41ae96b7858; no failure to classify. Thinking is turned off with `--chat-template-kwargs` in the test requests
 only (`reasoning_effort: no_think`, a switch the model's own template has); the server's default keeps it on.
 
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
@@ -240,7 +244,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 ## Known limits
 
 - A greedy reply can depend on whether other requests run at the same time: one user and 16 users are two programs with different rounding. The determinism check
-  therefore reports seven known differences and FAILS; within one program repeats are bit for bit equal.
+  therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal.
 - One running request with `logprobs` has the whole batch sampled on the host: 16 users then get 150-190 tok/s together instead of 580-660.
 - Blackhole's path-reservation fault for overlapping multicasts: avoided in prefill; in decode two lanes still overlap, argued harmless (tt/kernels/multicasts.md).
 
