@@ -817,3 +817,69 @@ and 93 forced decode positions measures drift to the original
 arithmetic. It does not provide a substitute for FP32 qualification.
 Setup estimate 0.14 h, device 0.18 h across three slots. Source work
 21:54:34–21:58:25 UTC, 0.064 h.
+
+### Exact production implementation
+
+Snapshot `20261226-220514-f891a3616a1`, `CASCADE_FIXED_PEAK=1`,
+compared against the archived static kernels of `c63c2dd3bdf`. Ten
+isolated cases across all four ranks matched bitwise before and after,
+including all-zero queries, extreme gains and unaligned starts.
+These T1024 medians use synthetic BF16 queries and shuffled KV pages.
+
+| Prefix | Original ms | Fixed peak ms | Original repeat ms |
+|---:|---:|---:|---:|
+| 8,193 | 2.514 | 2.439 | 2.512 |
+| 32,768 | 5.889 | 5.632 | 5.883 |
+| 131,072 | 19.685 | 18.078 | 19.725 |
+| 262,144 | 38.051 | 34.100 | 38.044 |
+| 1,047,552 | 146.999 | 127.055 | 146.987 |
+
+At the last 1024 tokens the measured 19.944 ms reduction matches
+the forecast from the generated kernel (19.949 ms). The T128
+control at 32K took 0.934, 0.939 and 0.937 ms. All 35 isolated
+splits reproduced every active output and the whole KV allocation.
+The full joined model with counted traces matched the original
+static traces on 20,316,160 logits across 31 cases, four complete
+1,031,979,008-byte cache comparisons, a packed batch of three,
+snapshot restore, seeded draws and eight headless continuations.
+Mean headless T1024 time at prefix zero was 119.533 vs 119.435 ms.
+Device wall 22:05:14–22:08:29 UTC, 0.054 h vs 0.07 h estimated
+after 0.200 h in queue.
+
+These joined cases end by position 1,313. At that length, 12
+stripes can assign every page to a separate core. The new
+`test_long_tails --long-prefix 16384` mode also compares two full
+16K prompt runs, their caches and three further tails of 255,
+511 and 1023 tokens. This exercises multiple complete pages
+per stripe and a second pass on the 96-leaf decode tree.
+The additional three prompts and nine forced decode rows enter
+the paired drift test. Estimate 0.04 h implementation and 0.01 h
+additional device per build. Source and host checks 22:05:53–22:07:08
+UTC (0.021 h). Timing analysis and write-up 22:08:29–22:09 UTC,
+approximately 0.01 h.
+
+### Exact power-of-two scale probe
+
+The existing 22-instruction PACK replay finishes by extracting the
+reduced result's exponent, adding a signed integer and writing the
+new exponent with an underflow guard. Try a multiplication by a
+normal exact power of two instead. Keep the same rounding, two
+range-reduction terms and six Horner multiply-adds. The scaled
+polynomial is in [0.707, 1.415] for unsaturated arguments.
+For integer shift −127 or below even its upper bound is smaller
+than the least normal FP32 value. For −126 and a polynomial below
+one, rely on the normal product's flush to zero only after proving
+that branch matches at the raw-bit level. Clamp both the scale and
+the reduced argument (or polynomial result) on large negative
+inputs to avoid invalid products. Two schedules test whether
+initializing a scale early hides the final multiply latency.
+
+One fewer replay slot across 268,435,456 vectors per chip yields
+1.81 ms at 1.35 GHz and 110 cores before stalls or overlap.
+Avoiding three dependent instructions could save up to 7.23 ms.
+`test_attention_scale` exercises the existing 409,600-value error
+test and then compares every FP32 bit on a second 409,600 values,
+including 131,072 across the normal/subnormal transition. It then
+uses all four ranks of the ordinary prefill program. No model or
+arithmetic defaults change. Estimate 0.08 h source, 0.03 h device.
+Study 22:15:08–22:18:49 UTC, 0.061 h including the queue wait.
