@@ -97,8 +97,11 @@ inline void send_out(const uint32_t* wcore, uint32_t h0, uint32_t src, uint32_t 
         tx.end();
     }
 }
-inline void skip_out(uint32_t h0, uint32_t cnt) {  // inactive row of bucket 16: only the count
+// Inactive row of bucket 16: only the count, and only after this layer's q (which comes for every row) has arrived. Counting
+// before that could complete the count of the PREVIOUS layer at the W cores while another user's o is still on its way.
+inline void skip_out(uint32_t h0, uint32_t cnt, uint32_t q_count) {
     if constexpr (!SPREAD) {
+        wait_count(get_common_arg_val<uint32_t>(A_BASE) + CNT_Q, q_count);
         for (uint32_t h = h0; h < h0 + H / 2; ++h) noc_semaphore_inc(at(wxy(h, 0), cnt), 1);
     }
 }

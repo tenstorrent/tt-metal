@@ -14,7 +14,7 @@ void kernel_main() {
         const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4, dst = W(e)[2];
         volatile tt_l1_ptr uint32_t* st = W(res + s * 64);
         if ((int32_t)W(e)[5 + 2 * user] < 0) {
-            skip_out(8, cnt_o);
+            skip_out(8, cnt_o, seq * 2 * H);
             continue;
         }
         if constexpr (SPREAD) {

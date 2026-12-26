@@ -53,7 +53,7 @@ void kernel_main() {
         const uint32_t first = W(e)[0] + W(e)[4 + 2 * user] * 32, kv = W(e)[1], dst = W(e)[2];
         const int32_t pos = (int32_t)W(e)[5 + 2 * user];
         if (pos < 0) {
-            skip_out(0, cnt_o);
+            skip_out(0, cnt_o, seq * 2 * H);
             continue;
         }
         act++;
