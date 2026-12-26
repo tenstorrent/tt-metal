@@ -86,6 +86,7 @@ def run(
     dual_expert=None,
     split_gate=True,
     early_collect=False,
+    decode_ring=False,
     ablation=None,
     full_cache=False,
     routes=None,
@@ -210,7 +211,10 @@ def run(
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
-    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if line_exchange >= 6 else 2)]
+    sem = [
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0)
+        for i in range(3 if line_exchange >= 6 or decode_ring else 2)
+    ]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
         assert len(args) == 15
@@ -249,6 +253,9 @@ def run(
         defines.append(("TP_REDUCE", "1"))
     if timing is not None:
         defines.append(("STAGE_TIMES", "1"))
+    if decode_ring:
+        assert mode in ("MAMBA", "ATTENTION") and not split and not prompt_groups
+        defines.append(("DECODE_RING", "1"))
     if early_collect:
         defines.append(("EARLY_COLLECT", "1"))
     if route_union:

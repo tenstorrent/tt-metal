@@ -1,4 +1,4 @@
-Current item — qualify packed expert output weights | 2026-12-26T04:29:55Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
+Current item — B16 normalization and input transfer | 2026-12-26T04:32:11Z | Next — served timing and head precision | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 497.18 s | Met in trial, final check pending | 4a44cfa2e4e |
-| DRAM, B1 at 32768 | ≥50% | 57.96% real prefix, 5.988 ms | Met in trial, final check pending | 4a44cfa2e4e |
+| DRAM, B1 at 32768 | ≥50% | 59.61% real prefix, 5.822 ms | Met in trial, final check pending | c57a960995b |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 173.53 tokens/s | Missed | 4a44cfa2e4e |
 | Served first token, same point | ≤56 ms | 100.13 ms | Missed | 4a44cfa2e4e |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
@@ -382,3 +382,115 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 * Served prompt floor replay estimate 0.15 h. For the same five measured seeds, capture expert unions and executed slices per layer on all ranks, compare logits to uninstrumented calls, and compute the TTFT floor from unique weight bytes and the decode floor. Keep the separate BF16-equivalent tier convention unchanged.
 
 * Down-projection compression estimate 0.3 h. Before combining these measurements, recheck the BF16 emulation of block-float weights in test_precision.py without a snapshot path. The new archive cache must never substitute original weights for this control. Test the new mixed networks and 32K cached adapter replay. E1 previously saved 14.38 µs on the down matrix alone, up to 0.33 ms across layers, and the associated T128 DRAM floor reduction is ~6.4 ms at 119 slices. With compressed head, the 32768 decode floor would be ~2.875 ms and the target step at most 5.75 ms. Retain only if the accuracy and served checks hold.
+
+### Physical prefix at c57a960995b
+
+All original weights, FP32 residuals, grouped 1024, dual Mamba input, row relay and split expert reads. TT trace allocation tracking enabled. First archive creation including load 96.19 s. Recorded 1343–1350 MHz while active. Use the 1350 MHz peak for the FPU floor. All observed logits matched their respective unmarked traces exactly.
+
+| Prompt | Seconds including logits | FPU floor ms | FPU utilization |
+|---|---:|---:|---:|
+| 128 | .056837 | 1.304 | 2.29% |
+| 4096 | 1.176837 | 41.90 | 3.56% |
+| 32768 | 10.353671 | 410.87 | 3.97% |
+
+| Batch | Previous tokens | ms per decode | DRAM floor ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 4096 | 5.4762 | 3.2986 | 60.23% |
+| 16 | 4096 | 22.6850 | 15.6390 | 68.94% |
+| 1 | 32768 | 5.8225 | 3.4706 | 59.61% |
+| 16 | 32768 | 25.7124 | 17.7263 | 68.94% |
+
+Versus eb063953bdc, T128 programs 68.95→48.84 ms (20.11 ms saved), of which expert programs 54.23→36.57 ms. The remaining difference to end-to-end timing includes host logit readout. At 32768 B1 improves 0.169 ms and B16 11.19 ms. In the instrumented call each stage is timed to its last active worker on each chip. DRAM traffic is charged once to the stage consuming each tensor. A negative difference shows overlapping weight reads started earlier. The unmarked end-to-end numbers above determine utilization.
+
+#### Prefill 128 starting at 0
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 1914.02 | 269.78 | 1644.24 |
+| MAMBA.mixer | 2866.49 | 13.96 | 2852.54 |
+| MAMBA.output | 2868.97 | 106.58 | 2762.39 |
+| ATTENTION.input | 420.36 | 34.75 | 385.61 |
+| ATTENTION.mixer | 452.11 | 1.65 | 450.46 |
+| ATTENTION.output | 743.94 | 27.80 | 716.13 |
+| MOE.expert | 36565.61 | 812.66 | 35752.95 |
+| MOE.reduce | 2601.25 | 0.00 | 2601.25 |
+| vocabulary | 404.56 | 37.07 | 367.48 |
+| Total | 48837.31 | 1304.26 | 47533.06 |
+
+Mean marker interval 0.907 µs.
+Weight and prior-state floor 26.757 ms, 28.702 ms with repeated slice reads.
+Expert workers spent 2459.3 µs on normalization and routing, 1995.6 µs on scheduling, 2293.0 µs on the first wave, 29495.7 µs on remaining waves and 38.4 µs on output.
+
+#### Writer stages at B1 after 32768
+
+| Stage | Time µs | DRAM charged µs | Difference µs |
+|---|---:|---:|---:|
+| MAMBA norm and gather | 854.88 | 0.25 | 854.63 |
+| MAMBA input | 132.63 | 625.97 | -493.34 |
+| MAMBA mixer | 400.96 | 25.30 | 375.66 |
+| MAMBA output | 41.36 | 247.30 | -205.94 |
+| MAMBA TP and residual | 145.99 | 0.00 | 145.99 |
+| ATTENTION norm and gather | 205.86 | 0.06 | 205.80 |
+| ATTENTION input | 151.89 | 80.64 | 71.25 |
+| ATTENTION mixer | 588.81 | 196.61 | 392.20 |
+| ATTENTION output | 11.07 | 64.51 | -53.44 |
+| ATTENTION TP and residual | 38.54 | 0.00 | 38.54 |
+| MOE norm and gather | 549.77 | 0.24 | 549.53 |
+| MOE selection | 284.45 | 30.93 | 253.52 |
+| MOE expert projections | 1723.74 | 1854.72 | -130.98 |
+| MOE TP and residual | 139.61 | 0.00 | 139.61 |
+| head norm and gather | 17.62 | 0.01 | 17.61 |
+| Vocabulary projection | 346.82 | 344.06 | 2.75 |
+| Total | 5634.01 | 3470.61 | 2163.40 |
+
+TP and residual include 17.98 µs to publish, 171.16 µs waiting, 63.02 µs to read contributions and 71.98 µs to add and store.
+
+#### Decode B1 after 32768
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 1622.91 | 898.82 | 724.10 |
+| ATTENTION.decode | 1010.02 | 341.82 | 668.20 |
+| MOE.decode | 2732.40 | 1885.90 | 846.50 |
+| vocabulary | 365.64 | 344.07 | 21.57 |
+| Total | 5730.98 | 3470.61 | 2260.37 |
+
+Mean marker interval 0.900 µs.
+
+#### Writer stages at B16 after 32768
+
+| Stage | Time µs | DRAM charged µs | Difference µs |
+|---|---:|---:|---:|
+| MAMBA norm and gather | 1597.71 | 0.41 | 1597.30 |
+| MAMBA input | 137.58 | 625.97 | -488.39 |
+| MAMBA mixer | 1411.34 | 384.79 | 1026.55 |
+| MAMBA output | 41.34 | 247.30 | -205.96 |
+| MAMBA TP and residual | 386.41 | 0.00 | 386.41 |
+| ATTENTION norm and gather | 321.50 | 0.06 | 321.43 |
+| ATTENTION input | 112.43 | 80.64 | 31.79 |
+| ATTENTION mixer | 4499.28 | 3145.73 | 1353.55 |
+| ATTENTION output | 11.08 | 64.51 | -53.43 |
+| ATTENTION TP and residual | 121.86 | 0.00 | 121.86 |
+| MOE norm and gather | 532.35 | 0.24 | 532.11 |
+| MOE selection | 878.02 | 30.93 | 847.09 |
+| MOE expert projections | 14578.52 | 12801.60 | 1776.92 |
+| MOE TP and residual | 400.07 | 0.00 | 400.07 |
+| head norm and gather | 38.06 | 0.01 | 38.05 |
+| Vocabulary projection | 335.23 | 344.06 | -8.84 |
+| Total | 25402.77 | 17726.26 | 7676.51 |
+
+TP and residual include 22.72 µs to publish, 679.19 µs waiting, 136.91 µs to read contributions and 69.51 µs to add and store.
+
+#### Decode B16 after 32768
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 3620.93 | 1258.46 | 2362.46 |
+| ATTENTION.decode | 5094.11 | 3290.94 | 1803.16 |
+| MOE.decode | 16424.23 | 12832.78 | 3591.45 |
+| vocabulary | 374.54 | 344.07 | 30.47 |
+| Total | 25513.81 | 17726.26 | 7787.55 |
+
+Mean marker interval 0.914 µs.
+
+* B16 decode transfer estimate 0.2 h. Normalization through column delivery costs 1.59 ms in the 23 Mamba layers and 0.32 ms in the six attention layers. The NoC1 84-column probe took 32.81 µs pulling 1024 B, but only 10.54 µs sending complete tiles via the ring. Saving half the difference on 29 layers would be 0.32 ms, before the extra GQA projection exchange. Keep only exact rank outputs.

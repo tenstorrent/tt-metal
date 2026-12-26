@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fabric.hpp"
 #include "profile.hpp"
+#ifdef DECODE_RING
+#include "redistribute.hpp"
+#endif
 
 #ifdef MAMBA
 #include "mamba_writer.hpp"
@@ -32,11 +35,15 @@ inline void collect(uint32_t core) {
     barrier(core);
     const uint32_t base = get_read_ptr(source);
     const uint32_t dest = get_write_ptr(target);
+#ifdef DECODE_RING
+    relay_tiles<false>(core, active, base, dest);
+#else
     for (uint32_t i = 0; i < active; ++i) {
         uint32_t peer = (i + core) % active;
         pull(peer, base, dest + peer * 2048);
     }
     noc_async_read_barrier();
+#endif
 #ifdef EARLY_COLLECT
     // Normalized columns occupy CB50 throughout the entire program.
     // No writer will reuse them while a peer is still reading.
