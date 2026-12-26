@@ -14,8 +14,7 @@ Everything per call that does not depend on tensor addresses is cached; see _DES
 
 from __future__ import annotations
 
-import hashlib
-import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -491,6 +490,11 @@ def _groups(served):
     ]
 
 
+def _defines():
+    """MRS_ZONES=1 in the environment compiles the kernels' stage zones in (op_design 'perf breakdown')."""
+    return [("MRS_ZONES", "1")] if os.environ.get("MRS_ZONES") == "1" else []
+
+
 def create_mesh_program_descriptor(
     mesh, a, w, out, slots, plan, *, cluster_axis, ring, L, fidelity, out_dtype, slot_offsets
 ):
@@ -607,6 +611,7 @@ def create_mesh_program_descriptor(
                     )
 
             reader = ttnn.KernelDescriptor(
+                defines=_defines(),
                 kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_reader.cpp"),
                 core_ranges=rect,
                 compile_time_args=mm_ct + [plan.a_tile, plan.w_tile, int(plan.a_res), int(plan.w_res)] + a_ct + w_ct,
@@ -629,6 +634,7 @@ def create_mesh_program_descriptor(
                 modes[CB_SPILL] = ttnn.UnpackToDestMode.UnpackToDestFp32
                 compute_cfg.unpack_to_dest_mode = modes
             compute = ttnn.KernelDescriptor(
+                defines=_defines(),
                 kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp"),
                 core_ranges=rect,
                 compile_time_args=mm_ct + [int(out_dtype == ttnn.bfloat16)],
@@ -649,6 +655,7 @@ def create_mesh_program_descriptor(
                 a_b,
             ]
             writer = ttnn.KernelDescriptor(
+                defines=_defines(),
                 kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp"),
                 core_ranges=rect,
                 compile_time_args=mm_ct + [plan.o_tile, MBOX_STRIDE, FLUSH_GROUP] + o_ct,
@@ -774,6 +781,7 @@ def create_mesh_program_descriptor(
                         ps_rt[cx][cy] = args
                 kernels.append(
                     ttnn.KernelDescriptor(
+                        defines=_defines(),
                         kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_port_reader.cpp"),
                         core_ranges=pcrs,
                         compile_time_args=port_ct,
@@ -785,6 +793,7 @@ def create_mesh_program_descriptor(
                 )
                 kernels.append(
                     ttnn.KernelDescriptor(
+                        defines=_defines(),
                         kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_port_sender.cpp"),
                         core_ranges=pcrs,
                         compile_time_args=port_ct + [FLUSH_GROUP],

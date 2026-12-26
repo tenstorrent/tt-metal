@@ -43,10 +43,7 @@ void kernel_main() {
                 const uint32_t x = xy & 0xFFFF, y = xy >> 16;
                 volatile tt_l1_ptr uint32_t* mbox =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mbox_addr + j * MBOX_STRIDE);
-                {
-                    MaybeDeviceZoneScope("pr_mbox_wait");
-                    noc_semaphore_wait_min(mbox, want);
-                }
+                noc_semaphore_wait_min(mbox, want);
                 cb_reserve_back(cb_stage, npk);
                 const uint32_t wp = get_write_ptr(cb_stage);
                 const uint64_t src = get_noc_addr(x, y, slot);

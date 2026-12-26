@@ -8,9 +8,15 @@
 
 #include <cstdint>
 
+// Stage zones (permanent; compiled in only when the host sets MRS_ZONES=1 in the environment, so the default build
+// adds no profiler markers to the per-call device time the perf protocol measures).
 #ifndef MaybeDeviceZoneScope
+#if defined(MRS_ZONES)
 #include <api/debug/kernel_profiler.hpp>
 #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+#else
+#define MaybeDeviceZoneScope(name)
+#endif
 #endif
 
 namespace mrs {
