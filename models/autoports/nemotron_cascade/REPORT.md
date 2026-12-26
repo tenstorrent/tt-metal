@@ -1,4 +1,4 @@
-Current item — measure single-user router publication | 2026-12-26T21:08:53Z | Next — verify full and partial pages | B1 32768 DRAM 67.00%
+Current item — audit BF16 short evaluations and gate release evidence | 2026-12-26T21:20:22Z | Next — validate grouped prompt traces | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 20:11:27 UTC
+### Accounting through 2026-12-26 21:20:22 UTC
 
-$878.1874 API-equivalent · 1,697,914,031 tokens
+$910.1736 API-equivalent · 1,764,011,631 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -241,8 +241,17 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | validate the five-layer precision choice and single-page scheduler | 3091982 | 3051161 | 0 | 3841 | 3095823 | 1.7007 | 0.0232 |
 | time real and synthetic prompt pages in the complete model | 3860531 | 3820551 | 0 | 10200 | 3870731 | 2.2561 | 0.0541 |
 | combine faster ranking and first prefix reads | 7500105 | 7447376 | 0 | 13152 | 7513257 | 3.9269 | 0.0355 |
-| verify expert counts and outputs at dynamic prefill lengths | 19829358 | 19627407 | 0 | 34959 | 19864317 | 10.8649 | 0.3090 |
-| Total (elapsed) | 1695123227 | 1683541733 | 0 | 2790804 | 1697914031 | 878.1874 | 18.5254 |
+| verify expert counts and outputs at dynamic prefill lengths | 19829358 | 19627407 | 0 | 34959 | 19864317 | 10.8649 | 0.3091 |
+| per-width results and counted-tail integration | 6368884 | 6338325 | 0 | 9087 | 6377971 | 3.1433 | 0.0992 |
+| fix expert input overwrite across asynchronous row rings | 2385933 | 2380047 | 0 | 2876 | 2388809 | 1.1141 | 0.0494 |
+| verify served traffic after on-chip residual handoff | 23928648 | 23846772 | 0 | 25167 | 23953815 | 11.2004 | 0.4448 |
+| check long staggered decoding and replay after API pass | 5688770 | 5675674 | 0 | 4612 | 5693382 | 2.5595 | 0.1579 |
+| combine verified serving and decode defaults | 6287026 | 6200934 | 0 | 10651 | 6297677 | 3.5951 | 0.0813 |
+| precompile all four expert schedule probes | 4755658 | 4734828 | 0 | 5503 | 4761161 | 2.2807 | 0.0198 |
+| retire expert output tiles at their sole next writer | 4915357 | 4878613 | 0 | 7243 | 4922600 | 2.5351 | 0.0637 |
+| enable multipage expert relay and matching server counters | 5820233 | 5788626 | 0 | 6060 | 5826293 | 2.8107 | 0.0413 |
+| measure single-user router publication | 5869770 | 5849465 | 0 | 6122 | 5875892 | 2.7471 | 0.1913 |
+| Total (elapsed) | 1761143506 | 1749235017 | 0 | 2868125 | 1764011631 | 910.1736 | 19.6741 |
 
 <!-- cost end -->
 
@@ -1501,3 +1510,9 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 4fd3de21cf2 short control suite started 21:07:07 UTC, original 65536 output budget. 5ada16060fa queued a second long-tail integration test to include the protected multi-page scatter, stacked with device sampling and union counters. Estimate .07 h on device.
 * B1 C32768, 24bf08ffbbd expert programs took 2158.11 µs vs 1696.90 DRAM, with 292.67 µs attributed to selection and shared weight prefetch in parallel. Replace one ~1 µs grid barrier with four atomic arrivals to the merge worker and retain the publication barrier. Then hand off raw Q24 values and a common denominator so each column calculates the original BF16 gate during its routed up read. At 30–60 cycles per division and BF16 conversion this takes ~3–6 µs off the serial path across layers. Arrival target .015–.020 ms. Estimate .32 h implementation and .07 h device. Require exact logged IDs and gates, including ties, unmarked replay results and logits across the recurrent trajectory.
+
+### Control evaluation and pending device comparisons
+
+* 4fd3de21cf2, 20261226-210707, fixed GPQA-10 at the old 65536 output limit with ten clients. 8/10, 95% Wilson 49.02–94.33. One cap at index 8. TTFT .572500 s, 97.450 tokens/s/user, 342.476 over 575.802 s wall. 197198 generated and 1959 uncached input tokens. 0/65538 sampled on host. No preemptions. Both Pro tasks in the same job. Wait for clean shutdown and recompute scores before including this snapshot.
+* 53141b4aaa8 Mamba checks exact through 15/9/13/20 valid lengths at T128/256/512/1024 for both control and decay sharing, including snapshots at interior positions. 25575d328f9 attention passed 31 partial multi-page lengths and 18 single-page tails. The later unity probe hit a noncontiguous host view, changed to reshape in ba47f063f2c. The isolated 1M attention 1024-row measurement was 155.298→146.925 vs repeat 155.260 ms, under separate test. No change to attention precision from this result.
+* 5b52e78ad9d passed offline SFPI compilation of both gate optimizations plus route logging, all five RISC images. Queued the tie test and 128-step comparisons in a single immutable job.

@@ -1,6 +1,6 @@
 # Device jobs
 
-316 completed wrappers, 40 nonzero exits, 5 reset notices, 17.7705 h inside the job command.
+332 completed wrappers, 45 nonzero exits, 5 reset notices, 18.7074 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -326,4 +326,20 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-194645 | c8e02fb852c | tt.test_long_group | 0.01306 | 0 | — |
 | 20261226-194732 | ecc4466a4eb | shell wrapper | 0.04056 | 0 | — |
 | 20261226-194958 | 4a44cfa2e4e | evals.serve_eval | 0.31898 | 0 | reset notice |
-| 20261226-201050 | a0586a133f2 | tt.test_attention | — | — | — |
+| 20261226-201050 | a0586a133f2 | tt.test_attention | 0.08224 | 0 | — |
+| 20261226-201546 | 30ebb80dcd1 | shell wrapper | 0.00528 | 1 | — |
+| 20261226-201605 | 24bf08ffbbd | tt.context_sweep | 0.06530 | 0 | — |
+| 20261226-202001 | 7e2a8ac21ca | tt.test_prompt_projection | 0.04057 | 0 | — |
+| 20261226-202227 | 4fd63d77aeb | serving.validate | 0.10753 | 0 | — |
+| 20261226-202854 | 4fd63d77aeb | serving.validate | 0.10920 | 0 | — |
+| 20261226-203528 | 4fd3de21cf2 | serving.validate | 0.32034 | 0 | — |
+| 20261226-205441 | 5ab874710e9 | tt.test_joint_decode | 0.08335 | 0 | — |
+| 20261226-205942 | 923dcef3f6f | tt.test_page_schedules | 0.01278 | 1 | — |
+| 20261226-210028 | 22a367286e7 | tt.collective | 0.00556 | 0 | — |
+| 20261226-210048 | ac29ac04559 | shell wrapper | 0.00222 | 1 | — |
+| 20261226-210056 | 593dbd9d5c1 | tt.test_group_tails | 0.00250 | 1 | — |
+| 20261226-210106 | 25575d328f9 | tt.test_attention_prefill, tt.test_attention_exponential, tt.test_attention_unity, tt.test_attention_poly | 0.01639 | 1 | — |
+| 20261226-210205 | 96068529dcf | shell wrapper | 0.04557 | 0 | — |
+| 20261226-210449 | 96068529dcf | shell wrapper | 0.01751 | 0 | — |
+| 20261226-210552 | 53141b4aaa8 | tt.test_prompt_projection, tt.test_mamba_prefill | 0.02056 | 0 | — |
+| 20261226-210707 | 4fd3de21cf2 | evals.serve_eval | — | — | — |
