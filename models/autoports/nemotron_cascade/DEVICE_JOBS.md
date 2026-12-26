@@ -1,0 +1,236 @@
+# Device jobs
+
+224 completed wrappers, 35 nonzero exits, 2 reset notices, 9.9474 h inside the job command.
+
+Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
+
+The exit code is the command status before the runner checks for forced engine termination. A zero exit alone does not certify any gate. Early wrappers did not log resets. Signal and TT error mark evidence in those logs, without inferring a reset. The label lists recognized entry points only, so compound shell commands can have the same label.
+
+| Started UTC | Commit | Entry | Hours | Exit | Recovery evidence |
+|---|---|---|---:|---:|---|
+| 20261226-014341 | 5a44ebaba03 | no job log | — | — | — |
+| 20261226-014348 | 5a44ebaba03 | tt.probe | 0.00111 | 1 | TT error |
+| 20261226-014535 | db6e4230748 | tt.probe | 0.00111 | 0 | — |
+| 20261226-014543 | 05da1b3d4e9 | serving.smoke | 0.01195 | 0 | — |
+| 20261226-014741 | a34c3acd5d1 | tt.layer | 0.00111 | 1 | — |
+| 20261226-014835 | 6170783f846 | serving.smoke | 0.00945 | 0 | — |
+| 20261226-014910 | 0d0f9ac2ff2 | tt.layer | 0.00139 | 0 | — |
+| 20261226-015047 | 6dd5c4640e8 | tt.test_attention | 0.00111 | 1 | — |
+| 20261226-015106 | 3f68d91aab2 | tt.test_mamba | 0.00111 | 1 | — |
+| 20261226-015119 | c3a9175f656 | tt.test_attention | 0.00167 | 1 | TT error |
+| 20261226-015308 | 96b60aae0af | tt.test_mamba | 0.00139 | 1 | — |
+| 20261226-015313 | 96b60aae0af | tt.test_attention | 0.00139 | 0 | — |
+| 20261226-015319 | 96b60aae0af | tt.test_moe | 0.00167 | 0 | — |
+| 20261226-015332 | 6b0dcfbb26d | tt.collective | 0.00278 | 1 | TT error |
+| 20261226-015524 | ecc2a8f9246 | tt.test_attention | 0.00139 | 1 | — |
+| 20261226-015530 | ecc2a8f9246 | tt.test_mamba | 0.00139 | 1 | — |
+| 20261226-015535 | ecc2a8f9246 | tt.collective | 0.00083 | 1 | — |
+| 20261226-015538 | ecc2a8f9246 | tt.test_terminal | 0.00111 | 0 | — |
+| 20261226-015613 | bf1a73015d1 | tt.test_mamba | 0.00194 | 0 | — |
+| 20261226-015652 | 90818597ca0 | tt.collective | 0.00194 | 0 | — |
+| 20261226-015706 | f5043519eb3 | tt.test_mamba | 0.00139 | 0 | — |
+| 20261226-015717 | cac6c756c7c | tt.test_attention | 0.02942 | -9 | signal |
+| 20261226-020046 | bed9b79e22f | tt.test_model | 0.06768 | -9 | signal |
+| 20261226-020632 | f7c125c738a | tt.test_mamba | 0.00945 | 0 | — |
+| 20261226-020707 | f7c125c738a | tt.test_attention | 0.00472 | 0 | — |
+| 20261226-020724 | 09a7ed38d2f | tt.profile_layer | 0.00806 | 0 | — |
+| 20261226-020753 | f8289c03ce7 | tt.test_mamba_prefill | 0.00361 | 0 | — |
+| 20261226-020806 | 7d0b0aefffe | tt.test_model | 0.02250 | 0 | — |
+| 20261226-020928 | 5a633454a3e | tt.sampler | 0.00306 | 1 | — |
+| 20261226-020939 | 5a633454a3e | tt.profile_layer | 0.00417 | 0 | — |
+| 20261226-020954 | b917cb4ec5d | tt.test_attention | 0.00528 | 0 | — |
+| 20261226-021013 | b917cb4ec5d | tt.test_mamba_prefill | 0.00695 | 0 | — |
+| 20261226-021039 | b917cb4ec5d | tt.test_mamba | 0.00389 | 0 | — |
+| 20261226-021053 | b917cb4ec5d | tt.test_mamba | 0.00306 | 0 | — |
+| 20261226-021104 | b917cb4ec5d | tt.profile_layer | 0.00806 | 0 | — |
+| 20261226-021133 | 073db3b0545 | tt.sampler | 0.00250 | 0 | — |
+| 20261226-021143 | 073db3b0545 | tt.profile_layer | 0.00389 | 0 | — |
+| 20261226-021157 | 073db3b0545 | tt.test_attention_prefill | 0.00194 | 1 | TT error |
+| 20261226-021347 | 26ab627b79b | tt.test_attention_prefill | 0.00361 | 1 | — |
+| 20261226-021401 | 26ab627b79b | tt.test_mamba | 0.00389 | 0 | — |
+| 20261226-021415 | 26ab627b79b | tt.test_mamba | 0.00278 | 0 | — |
+| 20261226-021450 | 94bf0981630 | tt.test_attention_prefill | 0.00361 | 0 | — |
+| 20261226-021504 | f7d92bdd87e | tt.test_moe | 0.00250 | 0 | — |
+| 20261226-021532 | 752e4ea084e | tt.test_mamba_prefill | 0.00389 | 0 | — |
+| 20261226-021625 | cd19cbb174c | tt.test_prompt | 0.00083 | 1 | — |
+| 20261226-021704 | d4f23cf26ea | tt.profile_layer | 0.00083 | 1 | — |
+| 20261226-021720 | 99cc6e4345b | tt.collective | 0.00278 | 0 | — |
+| 20261226-021730 | 99cc6e4345b | tt.test_prompt | 0.02695 | 0 | — |
+| 20261226-021908 | 1821269a0b7 | tt.profile_layer | 0.00556 | 0 | — |
+| 20261226-021928 | 3abba96fe29 | serving.serve | 0.03446 | 1 | — |
+| 20261226-022133 | 261d172ecd6 | tt.test_mamba | 0.00306 | 0 | — |
+| 20261226-022144 | 261d172ecd6 | tt.profile_layer | 0.00778 | 0 | — |
+| 20261226-022213 | d8fbc8028b7 | tt.profile_layer | 0.00722 | 0 | — |
+| 20261226-022239 | 7581b8c92c3 | tt.test_mamba_prefill | 0.00556 | 0 | — |
+| 20261226-022259 | 1825ec5a843 | tt.sampler | 0.00250 | 0 | — |
+| 20261226-022308 | 1825ec5a843 | tt.test_attention_prefill | 0.00194 | 0 | — |
+| 20261226-022316 | 5554661e1f2 | tt.profile_layer | 0.00917 | 0 | — |
+| 20261226-022349 | 06091bead75 | tt.sweep | 0.03195 | 0 | — |
+| 20261226-022544 | e8d87ddd4dc | tt.test_mamba | 0.00417 | 0 | — |
+| 20261226-022559 | 6c654d53740 | tt.test_mamba | 0.00278 | 0 | — |
+| 20261226-022610 | a5f2b6bce90 | serving.serve | 0.04445 | 1 | — |
+| 20261226-022850 | ffbc7c94080 | tt.profile_layer | 0.00806 | 0 | — |
+| 20261226-022919 | ffbc7c94080 | tt.test_attention | 0.00306 | 0 | — |
+| 20261226-022930 | ffbc7c94080 | tt.profile_layer | 0.00750 | 0 | — |
+| 20261226-022958 | 2969c9ae5ad | tt.test_attention | 0.00333 | 0 | — |
+| 20261226-023010 | 2969c9ae5ad | tt.test_prompt | 0.02778 | 0 | — |
+| 20261226-023150 | 2ae23e02c5c | tt.test_mamba_prefill | 0.00445 | 0 | — |
+| 20261226-023206 | 2ae23e02c5c | tt.test_mamba | 0.00361 | 0 | — |
+| 20261226-023220 | f4182fbdcfd | tt.test_mamba | 0.00278 | 0 | — |
+| 20261226-023230 | f4182fbdcfd | tt.profile_layer | 0.00750 | 0 | — |
+| 20261226-023257 | e983c0f48f7 | tt.profile_layer | 0.00778 | 0 | — |
+| 20261226-023325 | d88d2d81a38 | tt.test_attention_prefill | 0.00972 | 0 | — |
+| 20261226-023401 | 2969c9ae5ad | tt.profile_layer | 0.00278 | 0 | — |
+| 20261226-023411 | 2969c9ae5ad | tt.profile_layer | 0.00861 | 0 | — |
+| 20261226-023442 | ff5a1b12012 | tt.test_attention | 0.00806 | 0 | — |
+| 20261226-023511 | 36e17092431 | tt.sampler | 0.00278 | 0 | — |
+| 20261226-023522 | 36e17092431 | serving.serve | 0.10640 | 0 | — |
+| 20261226-024145 | 2ae23e02c5c | tt.test_moe | 0.01195 | 1 | TT error |
+| 20261226-024411 | f4182fbdcfd | tt.test_attention_prefill | 0.00556 | 0 | — |
+| 20261226-024431 | f4182fbdcfd | tt.test_mamba | 0.00222 | 0 | — |
+| 20261226-024439 | f4182fbdcfd | tt.test_mamba | 0.00333 | 0 | — |
+| 20261226-024452 | 2a9a4fc1b1c | tt.test_rows | 0.00167 | 0 | — |
+| 20261226-024458 | 64a72638204 | tt.streams | 0.00194 | 0 | — |
+| 20261226-024505 | 3048187156e | tt.test_mamba | 0.00361 | 0 | — |
+| 20261226-024518 | 3048187156e | tt.test_mamba | 0.00333 | 0 | — |
+| 20261226-024531 | 3048187156e | tt.test_rows | 0.00167 | 0 | — |
+| 20261226-024537 | 64baacd2596 | tt.test_attention | 0.01806 | 0 | — |
+| 20261226-024642 | 93f5dc614ae | tt.test_attention | 0.01778 | 0 | — |
+| 20261226-024746 | 3eceb0fa72f | tt.sampler | 0.00222 | 1 | — |
+| 20261226-024755 | b7ee00d23be | tt.test_grouped | 0.00306 | 0 | — |
+| 20261226-024806 | 66c9153146c | tt.test_prompt_projection | 0.00389 | 0 | — |
+| 20261226-024820 | 606ad8a75d8 | tt.test_batch | 0.02917 | 0 | — |
+| 20261226-025005 | 57a89c1e378 | reference.compare | 0.08334 | 0 | — |
+| 20261226-025506 | b3248b2d70a | tt.test_moe | 0.00306 | 0 | — |
+| 20261226-025517 | afe87a25b4c | tt.test_attention_prefill | 0.00667 | 0 | — |
+| 20261226-025541 | 3889d169879 | tt.streams, tt.profile_layer | 0.01084 | 0 | — |
+| 20261226-025621 | d6abb321ef4 | tt.test_attention_prefill | 0.00445 | 0 | — |
+| 20261226-025637 | a2d66577452 | tt.profile_layer | 0.00333 | 0 | — |
+| 20261226-025649 | 796ff14e0be | tt.test_attention | 0.01167 | 0 | — |
+| 20261226-025732 | 3aab5a7f670 | tt.test_prompt_projection | 0.00417 | 0 | — |
+| 20261226-025747 | b3248b2d70a | tt.test_wide | 0.03391 | 0 | — |
+| 20261226-025949 | 3aab5a7f670 | tt.test_prompt_projection | 0.00445 | 0 | — |
+| 20261226-030006 | 3d75c9c7bb3 | tt.sampler | 0.00139 | 1 | — |
+| 20261226-030011 | 018aeec8946 | tt.test_attention | 0.01167 | 0 | — |
+| 20261226-030053 | 018aeec8946 | tt.test_prompt_projection | 0.00556 | 0 | — |
+| 20261226-030114 | 018aeec8946 | tt.test_prompt_projection | 0.00556 | 0 | — |
+| 20261226-030134 | 2a9bfb67d2c | tt.test_grouped | 0.00473 | 0 | — |
+| 20261226-030151 | f251c5f6784 | tt.test_attention | 0.01946 | 0 | — |
+| 20261226-030302 | c147e62b34e | tt.dual | 0.00389 | 0 | — |
+| 20261226-030316 | 74bf7760273 | tt.exchange | 0.00195 | 0 | — |
+| 20261226-030324 | 61f136bc244 | tt.profile_layer | 0.00889 | 0 | — |
+| 20261226-030356 | 19b11b65167 | tt.test_terminal, tt.test_grouped | 0.00722 | 0 | — |
+| 20261226-030422 | 03899de0d50 | tt.profile_layer | 0.01084 | 0 | — |
+| 20261226-030501 | 38b2df9d47d | tt.sweep | 0.03056 | 0 | — |
+| 20261226-030652 | e4345295df4 | tt.test_wide | 0.03029 | 0 | — |
+| 20261226-030841 | e4345295df4 | tt.test_prompt_projection | 0.00556 | 0 | — |
+| 20261226-030901 | 19b11b65167 | tt.test_attention | 0.00472 | 1 | — |
+| 20261226-030919 | 5252ae1d168 | tt.test_prompt_projection | 0.00445 | 0 | — |
+| 20261226-030935 | 31ed3e7147d | tt.profile_layer | 0.00834 | 0 | — |
+| 20261226-031005 | 978b520bfb0 | tt.test_grouped | 0.00778 | 0 | — |
+| 20261226-031034 | 6bebca19eaf | tt.collective, tt.sampler | 0.00500 | 0 | — |
+| 20261226-031052 | a0488d6c856 | tt.test_attention_prefill | 0.00611 | 0 | — |
+| 20261226-031216 | e4345295df4 | reference.compare | 0.05392 | 0 | — |
+| 20261226-031530 | b392c8fde44 | tt.test_long_group | 0.00472 | 0 | — |
+| 20261226-031548 | 19b11b65167 | tt.profile_layer | 0.00806 | 0 | — |
+| 20261226-031617 | 19b11b65167 | tt.profile_layer | 0.00861 | 0 | — |
+| 20261226-031800 | 72748bd7944 | reference.compare | 0.04557 | 0 | — |
+| 20261226-032056 | 9bac52b8a51 | tt.test_bulk | 0.02335 | 1 | TT error |
+| 20261226-032507 | 35d307170c3 | tt.test_mamba | 0.00722 | 0 | — |
+| 20261226-032533 | 72b9be2ee74 | tt.test_head, tt.profile_layer | 0.01306 | 0 | — |
+| 20261226-032620 | 44713fc3bc2 | tt.test_bulk | 0.03695 | 0 | — |
+| 20261226-032833 | 72748bd7944 | serving.validate | 0.03390 | 1 | TT error |
+| 20261226-033219 | 868fae303a3 | tt.test_attention | 0.01056 | 0 | — |
+| 20261226-033257 | 27264b28d91 | tt.test_prompt_projection | 0.00834 | 0 | — |
+| 20261226-033327 | b92fb278f3f | serving.check_reload, tt.sampler | 0.00611 | 0 | — |
+| 20261226-033350 | 4a44cfa2e4e | tt.profile_experts | 0.00445 | 0 | — |
+| 20261226-033406 | 4a44cfa2e4e | tt.context_sweep | 0.04779 | 0 | — |
+| 20261226-033658 | 4a44cfa2e4e | tt.test_layers | 0.02945 | 0 | — |
+| 20261226-033845 | 4a44cfa2e4e | serving.validate | 0.18308 | 0 | — |
+| 20261226-034944 | 3687fad2eb7 | tt.test_grouped | 0.01195 | 1 | TT error |
+| 20261226-035210 | 39131b09905 | tt.test_mamba_prefill | 0.00556 | 0 | — |
+| 20261226-035230 | 07547ca6941 | tt.exchange | 0.00139 | 0 | — |
+| 20261226-035235 | 2964e051829 | serving.check_reload, tt.sampler | 0.00583 | 0 | — |
+| 20261226-035257 | 3687fad2eb7 | tt.test_head | 0.00278 | 0 | — |
+| 20261226-035307 | e8f9d1c1a56 | tt.test_grouped, tt.test_long_group | 0.00695 | 0 | — |
+| 20261226-035332 | eb063953bdc | tt.context_sweep | 0.04279 | 0 | — |
+| 20261226-035606 | be89bf34c3b | tt.test_attention | 0.02223 | 0 | — |
+| 20261226-035727 | 6ab0b8a5390 | tt.test_six | 0.00556 | 0 | — |
+| 20261226-035747 | a96dcedd84c | tt.test_grouped | 0.01028 | 0 | — |
+| 20261226-035824 | ecea95d6b9d | tt.test_precision | 0.01028 | 0 | — |
+| 20261226-035901 | ec73ab913bb | serving.check_prefill | 0.03639 | 0 | — |
+| 20261226-040113 | 4a44cfa2e4e | evals.serve_eval | 0.11863 | 0 | reset notice |
+| 20261226-041003 | f54f6f82a67 | tt.test_weight_cache, tt.test_prompt_projection, tt.test_mamba_prefill, tt.test_mamba | 0.03778 | 0 | — |
+| 20261226-041219 | f28423ab0b5 | tt.test_grouped, tt.test_long_group | 0.01500 | 0 | — |
+| 20261226-041313 | ec73ab913bb | tt.sampler | 0.00306 | 0 | — |
+| 20261226-041325 | 0e2092eba29 | tt.test_grouped, tt.test_long_group | 0.01139 | 0 | — |
+| 20261226-041406 | b9dbda30537 | reference.compare | 0.04056 | 0 | — |
+| 20261226-041632 | 49076b6eb01 | tt.test_grouped | 0.01445 | 0 | — |
+| 20261226-041724 | a21ea23df9e | tt.test_router | 0.00472 | 0 | — |
+| 20261226-041742 | 48fb555de5c | tt.test_attention_prefill | 0.00250 | 0 | — |
+| 20261226-041751 | 48fb555de5c | tt.test_tail | 0.03417 | 0 | — |
+| 20261226-041954 | 031b478b396 | tt.sampler | 0.00306 | 0 | — |
+| 20261226-042005 | c6156cac860 | tt.test_mamba_prefill, tt.test_prompt_projection, tt.test_mamba | 0.02862 | 0 | — |
+| 20261226-042149 | b603d6351a9 | tt.test_grouped | 0.01334 | 0 | — |
+| 20261226-042237 | fbe70b8f78e | tt.exchange, tt.test_grouped | 0.00833 | 0 | — |
+| 20261226-042307 | b796f1e7f6a | tt.test_six, tt.test_long_group | 0.00583 | 1 | — |
+| 20261226-042328 | b796f1e7f6a | tt.context_sweep | 0.00139 | 1 | — |
+| 20261226-042334 | 76ac20c4e90 | serving.validate | 0.00833 | 1 | — |
+| 20261226-042404 | 708883668e9 | tt.test_grouped, tt.test_long_group | 0.00111 | 1 | — |
+| 20261226-042408 | 76ac20c4e90 | reference.compare | 0.00333 | 1 | — |
+| 20261226-042420 | 40647b3448e | tt.test_attention, tt.test_attention_prefill | 0.05390 | 0 | — |
+| 20261226-042735 | c57a960995b | tt.context_sweep | 0.05863 | 0 | — |
+| 20261226-043106 | c57a960995b | reference.compare | 0.02723 | 0 | — |
+| 20261226-043244 | c57a960995b | tt.test_grouped, tt.test_long_group, tt.profile_layer | 0.02195 | 1 | — |
+| 20261226-043403 | c57a960995b | tt.test_weight_cache, tt.test_prompt_projection, tt.test_mamba_prefill | 0.03473 | 0 | — |
+| 20261226-043609 | e9a9bc7931b | tt.sampler | 0.00306 | 0 | — |
+| 20261226-043620 | 76fe9bbaec3 | tt.test_attention_prefill, tt.test_attention | 0.02834 | 0 | — |
+| 20261226-043802 | 81e775dbd9e | tt.test_precision, reference.compare | 0.04640 | 0 | — |
+| 20261226-044049 | c57a960995b | serving.validate | 0.05445 | 0 | — |
+| 20261226-044406 | e9b367ca60c | serving.check_events | 0.00361 | 0 | — |
+| 20261226-044419 | 153e00cdcb4 | tt.profile_layer | 0.01639 | 0 | — |
+| 20261226-044518 | 3b38f6eebf7 | reference.compare, reference.mixed_head, reference.bounds | 0.02778 | 0 | — |
+| 20261226-044658 | 0eaf2b46165 | tt.test_bulk, tt.test_tail | 0.05112 | 0 | — |
+| 20261226-045003 | 23d1a05cac9 | tt.profile_layer | 0.01167 | 0 | — |
+| 20261226-045045 | 5a4e2207126 | tt.test_long_group | 0.00472 | 0 | — |
+| 20261226-045102 | e6961297de4 | tt.test_attention | 0.04751 | 0 | — |
+| 20261226-045353 | cd2f06728d0 | tt.test_grouped, tt.test_long_group | 0.00722 | 0 | — |
+| 20261226-045420 | 0c7490ce795 | tt.test_six | 0.00417 | 0 | — |
+| 20261226-045435 | d73048ca887 | tt.test_prompt_projection | 0.02223 | 0 | — |
+| 20261226-045555 | 32c3951a36c | tt.test_long_group | 0.00750 | 0 | — |
+| 20261226-045622 | 01e1bf7efb9 | tt.test_attention_prefill | 0.03500 | 0 | — |
+| 20261226-045829 | d6654d01b53 | tt.context_sweep, reference.compare, reference.bounds | 0.04779 | 0 | — |
+| 20261226-050121 | d6654d01b53 | serving.validate | 0.33033 | 0 | — |
+| 20261226-052110 | d6654d01b53 | evals.serve_eval | 0.10891 | 0 | — |
+| 20261226-052743 | d6654d01b53 | tt.test_layers, tt.test_batch | 0.03723 | 0 | — |
+| 20261226-052957 | 8e0f2d06698 | tt.test_mamba | 0.03751 | 0 | — |
+| 20261226-053212 | 31713b8c614 | tt.test_attention_prefill, tt.test_attention | 0.06363 | 0 | — |
+| 20261226-053602 | d6654d01b53 | tt.context_sweep | 0.03334 | 0 | — |
+| 20261226-053802 | faafdd55e47 | tt.test_long_group | 0.01028 | 0 | — |
+| 20261226-053839 | 396eb18106c | tt.test_attention_prefill, tt.test_intermediate | 0.03724 | 0 | — |
+| 20261226-054054 | 954eff2c053 | tt.test_union_tp | 0.01056 | 0 | — |
+| 20261226-054132 | d6654d01b53 | serving.validate | 0.10891 | 0 | — |
+| 20261226-054804 | d6654d01b53 | serving.validate | 0.10696 | 0 | — |
+| 20261226-055430 | 07ff07d06ef | tt.test_union_tp | 0.00861 | 0 | — |
+| 20261226-055501 | b3822e9eeb5 | tt.test_pair_read | 0.02445 | 0 | — |
+| 20261226-055629 | b067d65e298 | tt.test_long_group | 0.00861 | 0 | — |
+| 20261226-055700 | 13e08d40e94 | tt.test_grouped | 0.00722 | 0 | — |
+| 20261226-055727 | 2ac43adec84 | tt.context_sweep | 0.02945 | -6 | reset notice |
+| 20261226-060056 | 2ac43adec84 | reference.compare | 0.03807 | 0 | — |
+| 20261226-060313 | d6654d01b53 | reference.compare | 0.02862 | 0 | — |
+| 20261226-060457 | 8d5a33885e8 | tt.test_union_tp | 0.00556 | 0 | — |
+| 20261226-060517 | 4fa67126937 | tt.test_pair_read | 0.02334 | 0 | — |
+| 20261226-060642 | fce56a05cac | tt.test_long_group | 0.00750 | 0 | — |
+| 20261226-060709 | d6654d01b53 | evals.serve_eval | 5.87389 | 1 | — |
+| 20261226-115935 | 5cc78879f88 | tt.test_prompt_projection | 0.01695 | 0 | — |
+| 20261226-120036 | 728074a8fa1 | tt.test_scan_post | 0.02028 | 0 | — |
+| 20261226-120150 | b364b45487c | tt.profile_attention_prefill | 0.01611 | 0 | — |
+| 20261226-120248 | ae082b60c3b | tt.test_long_group | 0.00917 | 0 | — |
+| 20261226-120321 | 713e9e17892 | tt.context_sweep | 0.07557 | 0 | — |
+| 20261226-120753 | 238c8661388 | tt.test_long_group | 0.00806 | 0 | — |
+| 20261226-120823 | 0ce073d0e78 | reference.prefix_pages | 0.04418 | 0 | — |
+| 20261226-121102 | 0302988f421 | tt.test_pair_read | 0.01751 | 0 | — |
+| 20261226-121205 | 5ffae393714 | tt.test_long_group | 0.01056 | 0 | — |
+| 20261226-121244 | 07a31716c5a | tt.test_group_tp | 0.00278 | 1 | — |
+| 20261226-121254 | 5e9ab388976 | tt.test_prompt_projection | 0.00667 | 0 | — |
+| 20261226-121318 | d6654d01b53 | evals.tau_probe | — | — | — |

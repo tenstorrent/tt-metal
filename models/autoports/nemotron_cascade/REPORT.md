@@ -1,4 +1,4 @@
-Current item — connect fused expert reduction to prompt execution and profiling | 2026-12-26T12:18:00Z | Next — check combined tensor-parallel prompts and decoded suffixes | B1 32768 DRAM 61.05%
+Current item — reconcile job durations, failed launches and cost ledger | 2026-12-26T12:19:17Z | Next — isolate expert latency in the joined profile | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 10:02:19 UTC
+### Accounting through 2026-12-26 12:20:17 UTC
 
-$534.1983 API-equivalent · 1,027,043,820 tokens
+$576.7667 API-equivalent · 1,113,809,010 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -154,8 +154,19 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | model snapshot eviction under six concurrent SWE users | 14772991 | 14623895 | 0 | 30046 | 14803037 | 8.2442 | 0.4845 |
 | replay concurrent admissions through the shipping snapshot policy | 2592958 | 2586532 | 0 | 2310 | 2595268 | 1.1784 | 0.1397 |
 | monitor SWE-bench Pro, Terminal-Bench and Tau3 through completion | 37895910 | 37812620 | 0 | 17681 | 37913591 | 16.4986 | 2.8923 |
-| audit the 30-task Pro trial and monitor Terminal-Bench | 3311893 | 3301482 | 0 | 3483 | 3315376 | 1.5432 | 0.0211 |
-| Total (elapsed) | 1025269597 | 1018279921 | 0 | 1774223 | 1027043820 | 534.1983 | 8.3732 |
+| audit the 30-task Pro trial and monitor Terminal-Bench | 23209149 | 23102634 | 0 | 21087 | 23230236 | 10.9367 | 1.0070 |
+| monitor Tau3 and prepare the fixed scheduler validation | 19024472 | 18933196 | 0 | 25996 | 19050468 | 9.3433 | 0.4046 |
+| diagnose empty and looping Tau3 responses against fp32 | 15584136 | 15527147 | 0 | 18869 | 15603005 | 7.4215 | 0.5667 |
+| evaluate queued expert and TP experiments and rerun the marked physical-prefix profile | 9280855 | 9240210 | 0 | 12248 | 9293103 | 4.5112 | 0.0640 |
+| check 131072 cold timings and exact suffix replays | 5110343 | 5080779 | 0 | 4036 | 5114379 | 2.4303 | 0.0718 |
+| compare prompt projections and verify prefix page provenance | 1306147 | 1266585 | 0 | 2992 | 1309139 | 0.9428 | 0.0313 |
+| isolate remaining expert traffic and compute costs | 3120089 | 3081732 | 0 | 5655 | 3125744 | 1.7657 | 0.0393 |
+| overlap shared expert and gate weights with B1 normalization | 2274529 | 2257904 | 0 | 3205 | 2277734 | 1.1644 | 0.0214 |
+| check grouped expert TP and column sharing together | 2265061 | 2245574 | 0 | 4131 | 2269192 | 1.2194 | 0.0391 |
+| retain shared projections across the four 128-token prompt waves | 4794860 | 4772428 | 0 | 7102 | 4801962 | 2.3725 | 0.0372 |
+| connect fused expert reduction to prompt execution and profiling | 2787196 | 2774001 | 0 | 3814 | 2791010 | 1.3677 | 0.0289 |
+| reconcile job durations, failed launches and cost ledger | 1211820 | 1206502 | 0 | 2774 | 1214594 | 0.6361 | 0.0091 |
+| Total (elapsed) | 1111926361 | 1104467131 | 0 | 1882649 | 1113809010 | 576.7667 | 10.6726 |
 
 <!-- cost end -->
 
@@ -1062,3 +1073,7 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 64938068204 shared columns, offline JIT syntax checks passed on both data engines and all compute kernels with and without TP on worker mailboxes. Device comparisons cover 1, 32, 33, 64, 65, 96, 97 and 128 rows at three layers, including the plan read counts. Syntax checks do not validate firmware or placement.
 * Integration estimate 0.35 h. Record one program for expert plus TP on fused lengths, two on control lengths. Keep output traffic and all routing counters in the profile. Exercise all grouped lengths, partial tails, cached state, per-rank output agreement, ordinary and instrumented captures, prefix equals cold and adapter equivalence before using gains.
+
+* 8480d3df57f adds the in-program TP switch to Prompt for individually selected grouped lengths and checks the event count against each traced configuration. Defaults stay separate for the comparison. The same report reader must reproduce previous trial tables. 64938068204 and c9245ccd693 are waiting for the serialized mesh.
+* Audit estimate 0.25 h. Reconcile the actual duration of every immutable device snapshot with the task accounting. Keep failures and resets in the record, count concurrent work once and distinguish device time from the elapsed hours for design, deployment, testing and analysis.
+* First ledger, through the last completed trial before 12:13:18 UTC. [Device jobs](DEVICE_JOBS.md) sums 224 nonoverlapping commands, 9.9474 h of device jobs within 10.56 h elapsed. 35 commands had nonzero status, including interrupted diagnostics and the incomplete Tau3 suite. Two reset notices under the current runner format, two earlier signal terminations and eight other TT error markers under older formats. The empty archive at 01:43:41 has no measurement and the first actual invocation of 5a44ebaba03 started 7 s later. The profile reader at 8480d3df57f reproduced all 713e9e17892 trial tables byte for byte.
