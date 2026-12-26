@@ -43,6 +43,9 @@ scores; the state is not that of a real long text, so this gives times, not accu
 | 131072 | 6.91 | 4.84 | 0.70 | 145 |
 | 1048576 | 8.29 | 5.18 | 0.62 | 121 |
 
+**Measured before a fix** (465650a4980: below a cut of about -16 the sparse layers' choice of groups counted some twice; possible only past
+2,048 tokens; whether it happened in this run is not known). To be repeated.
+
 Accuracy at 32K against fp32 (the assistant's tokens):
 
 | Positions | Scored | KL mean | KL p95 | Top-1 % |
