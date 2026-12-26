@@ -176,6 +176,12 @@ class OnState(HyRef):
         sq.err[l] = turn(dev - new, sq.pos, theta, exact, True), turn(dk - ik, sq.pos[::4], theta, exact, True) if ik is not None else None
 
 
+def interval(d, block=64):
+    """95% of the mean, over blocks of neighbours"""
+    m = np.array([b.mean() for b in np.array_split(d, max(2, len(d) // block))])
+    return 1.96 * m.std(ddof=1) / np.sqrt(len(m))
+
+
 def kl_top(ref, x):
     """KL(ref || x) and top-1 agreement per row, in fp64"""
     k, t = [], []

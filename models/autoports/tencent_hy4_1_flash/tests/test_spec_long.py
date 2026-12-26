@@ -14,6 +14,7 @@ import numpy as np
 import torch
 import ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.on_state import interval
 from models.autoports.tencent_hy4_1_flash.tests.test_spec_part import PAD_ID, SNAP
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
@@ -40,12 +41,6 @@ def score(ref, one, x):
     r, o, y = (torch.from_numpy(np.array(a, np.float32)).double().log_softmax(-1) for a in (ref, one, x))
     kl = lambda p, q: float((p.exp() * (p - q)).sum())
     return kl(r, y), float(r.argmax() == y.argmax()), kl(r, o), float(r.argmax() == o.argmax()), kl(o, y)
-
-
-def interval(d, block=64):
-    """95% of the mean, over blocks of neighbours"""
-    m = np.array([b.mean() for b in np.array_split(d, max(2, len(d) // block))])
-    return 1.96 * m.std(ddof=1) / np.sqrt(len(m))
 
 
 def passes(v, tok, first, n, slot, want, take):

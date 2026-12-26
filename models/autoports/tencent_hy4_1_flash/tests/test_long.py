@@ -141,8 +141,7 @@ def boards(which, names=()):
 def score(names):
     import torch
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
-    from models.autoports.tencent_hy4_1_flash.ref.on_state import kl_top
-    from models.autoports.tencent_hy4_1_flash.tests.test_spec_long import interval
+    from models.autoports.tencent_hy4_1_flash.ref.on_state import interval, kl_top  # nothing here may import ttnn: that opens the boards
 
     torch.set_num_threads(4)
     bad, res = [], {}
@@ -153,6 +152,9 @@ def score(names):
             load = lambda what: np.load(f"{WORK}/{name}/{what}.npy", mmap_mode="r")
             x = dict(dev=load(f"dev_{P}"), **{k: load(f"fp32_{P}_{k}") for k in "ahe"})
             keep = np.arange(n - 1) if g is None else np.flatnonzero(np.append(g.model_mask, 0)[P + first + 1 : P + first + n + 1])
+            if not len(keep):
+                print(f"RES {name} behind {P}: no position whose next token the model wrote, not judged", flush=True)
+                continue
             if g is not None:
                 row = {int(p): i for i, p in enumerate(g.logit_positions())}
                 x["full"] = g.logits()[[row[P + first + int(i)] for i in keep]]
@@ -171,6 +173,8 @@ def score(names):
             ok = k.mean() <= 0.020 and 100 * t.mean() >= 95.0
             bad += [] if ok else [(name, P)]
             print(f"RES {name} behind {P}: KL at most 0.020 and top-1 at least 95.0 {'ok' if ok else 'WRONG'}", flush=True)
+    bad += [(name, "nothing judged") for name in names if not any(k.startswith(f"{name}/") for k in res)]
+    assert "ttnn" not in sys.modules
     np.savez(f"{WORK}/scores.npz", **res)
     print("RES", f"FAIL {bad}" if bad else "PASS")
     sys.exit(bool(bad))
