@@ -686,6 +686,23 @@ def _indexer_score_dsa(
     return FakeTensor(results, q.dtype, ROW_MAJOR)
 
 
+def _topk_large_indices(scores, *, k, valid_length_tensor=None, valid_length_offset=0):
+    """Each row's k largest column ids, sorted descending. With ``valid_length_tensor`` only the columns below its
+    value plus the offset are ranked (a zero or too-wide bound ranks the whole row, as the kernel's fallback) and a
+    slot past them is the sentinel 0xFFFFFFFF."""
+
+    results = []
+    for index, shard in enumerate(scores.torch_shards()):
+        values = shard.float().clone()
+        if valid_length_tensor is not None:
+            length = int(valid_length_tensor.torch_shards()[index].reshape(-1)[0]) + valid_length_offset
+            if 0 < length <= values.shape[-1]:
+                values[..., length:] = float("-inf")
+        top = torch.topk(values, k, dim=-1, largest=True, sorted=True)
+        results.append(torch.where(top.values == float("-inf"), torch.full_like(top.indices, U32_MASK), top.indices))
+    return FakeTensor(results, U32, ROW_MAJOR)
+
+
 def _rotary_embedding_hf(x, cos, sin, *, is_decode_mode, memory_config=None):
     results = []
     for xs, cs, ss in zip(x.torch_shards(), cos.torch_shards(), sin.torch_shards()):
@@ -930,11 +947,7 @@ def make_qsa_ttnn() -> SimpleNamespace:
     fake.experimental.view = _view_aliasing
     fake.experimental.rotary_embedding_hf = _rotary_embedding_hf  # qwen36's rope_tp
     fake.experimental.indexer_score_dsa = _indexer_score_dsa
-    fake.experimental.topk_large_indices = lambda scores, *, k: FakeTensor(
-        [torch.topk(x.float(), k, dim=-1, largest=True, sorted=True).indices for x in scores.torch_shards()],
-        U32,
-        ROW_MAJOR,
-    )
+    fake.experimental.topk_large_indices = _topk_large_indices
     return fake
 
 

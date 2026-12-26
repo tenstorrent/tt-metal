@@ -197,11 +197,15 @@ def test_chunk_constants_and_inputs_declare_the_device_fields() -> None:
     )
     # compressed_tile_i32: the 128-row chunk's / the slab's page table (None for the 32-row forms);
     # complete_blocks_col: the slab's mask column (None for the chunk forms); block_masks: the slab's hoisted
-    # block masks when the hoist is admitted (empty otherwise).
+    # block masks when the hoist is admitted (empty otherwise); search_blocks / search_offset / block_ids_pad: the
+    # verify forms' top-k bound and pad rows' block ids (None / 0 for the chunk forms).
     assert tuple(Qwen38TTNNQSAChunkInputs.__dataclass_fields__) == ("rows",) + CHUNK_INPUT_FIELDS + (
         "compressed_tile_i32",
         "complete_blocks_col",
         "block_masks",
+        "search_blocks",
+        "search_offset",
+        "block_ids_pad",
     )
     assert CHUNK_BLOCKS == 8 and CHUNK_ROWS == 32 and CHUNK_ROWS % COMPRESS_RATIO == 0
 
