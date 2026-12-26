@@ -3,7 +3,7 @@
 // After a verify step and its draws, on the sampler's hub core: how many drafts of every group equal the draws, and where the next
 // cycle goes on. Reads the step's positions, tokens and group leaders (POS of the decode program, on every core) and the draws; writes
 // the record SPEC (tt/spec.py): draws | tokens committed (on the leader's row) | next positions | next tokens (the anchor on the
-// leader's row, the mask token on the rows the drafter fills); and the positions where the verify and the sampler read them.
+// leader's row, the mask token on the rows the drafter fills), the latter over the draws too; and the positions where the verify and the sampler read them.
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
     uint32_t a = 0;
@@ -38,6 +38,9 @@ void kernel_main() {
             }
         }
         r += n;
+    }
+    for (uint32_t r = 0; r < 16; ++r) {  // where the next verify reads them; the drafter then puts its drafts over the mask tokens
+        draw[r] = spec[48 + r];
     }
     noc_async_write(spec_addr + 128, get_noc_addr(state_x, state_y, state), 64);
     for (uint32_t r = 0; r < rows; ++r) {

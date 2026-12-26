@@ -7,7 +7,7 @@ RECORD, L1 of the sampler's hub core, uint32 [128], written by kernels/spec/acce
   16-31  tokens the group commits (1 + matching drafts), on its leader's row; 0 elsewhere
   32-47  positions of the next cycle's rows (-1: idle), also written to the verify's `state` and the sampler's `positions`
   48-63  tokens of the next cycle: the anchor on the leader's row; the mask token elsewhere until the drafter puts its drafts there
-         (and the whole row of 16 into the sampler's `tokens`, where the verify reads them)
+         ; and the whole row of 16 in the sampler's `tokens`, where the verify reads them (both written here first, then by the drafter)
   64-127 scratch
 """
 
