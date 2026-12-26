@@ -9,6 +9,7 @@ At each length P the same 64 tokens go through: single rows (twice), 4 rows at a
 differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   repeated: the page table repeats the 32 blocks of a prompt of 8192 tokens, as in test_spec_end: every group's score occurs once per copy
   text:     the 1,048,576 tokens of real text of test_long.py, read once
+  most=P:   with text: no length beyond P
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
 import os, sys, time
 import numpy as np, ttnn
@@ -21,11 +22,14 @@ from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, 
 
 LONG = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz"
 N, BASE = 64, 8192
+NU = int(os.environ.get("HY41_SPEC_UNITS", 72))  # units of 8 groups that a batch of 4 rows may have before it runs in parts (s_d_map.h)
 FAR = [8192, 16384, 32768, 65280, 65536, 130816, 131072, 262144 - 256, 262144, 524288 - 256, 524288, (1 << 20) - 512]
 TEXT = [8192, 32768, 65280, 65536, 131072, 262144, 524288, 1047808]
 
 
 def main(what):
+    most = next((int(w[5:]) for w in what if w.startswith("most=")), 1 << 20)
+    share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
     os.environ["HY41_POOL_TOKENS"] = str(1 << 20 if "text" not in what else (1 << 20) + 8192)
@@ -56,6 +60,9 @@ def main(what):
                     v.capture()
                 ttnn.synchronize_device(m)
                 k = 1 if wrong else n
+                if n == 4:
+                    units = (lists()[:, :, :, 0] + 7 >> 3).sum(1)
+                    share[:] += (units > NU).sum(), units.size
                 x.append(v.read_logits()[:k].copy())
                 l.append(lists()[:, :k].copy())
                 i += k
@@ -131,7 +138,7 @@ def main(what):
             ids, table = np.r_[[PAD_ID, PAD_ID], z["body"]].astype(np.int32), np.arange(1, 4097)
             b.write_pages(2, 0, table)
             at = 0
-            for i, P in enumerate(TEXT):
+            for i, P in enumerate(p for p in TEXT if p <= most):
                 while at < P:
                     e = min(P, at + 2048)
                     b.prefill(2, ids[at : e + 2], at, e, "none", None)
@@ -139,9 +146,12 @@ def main(what):
                 b.snapshot_save(2, P, 1)
                 b.write_pages(3, 0, np.r_[table[: P // 256], 4097 + 2 * i, 4098 + 2 * i, 0][:4096])
                 print(f"RES {P} tokens of text read [{time.time() - t0:.0f} s]", flush=True)
+                before = share.copy()
                 compare("text", P, ids[P:], 3)
+                print(f"RES       text {P}: {share[0] - before[0]} of {share[1] - before[1]} batches in parts", flush=True)
                 if "rounds" in what:
                     rounds("text", P, ids[P:], 3)
+        print(f"RES batches in parts (more than {NU} units on the chip): {share[0]} of {share[1]}", flush=True)
         stuck = v.d.stuck(v.d.read())
         print("RES waits that gave up:", stuck[:4], flush=True)
         b.close()
