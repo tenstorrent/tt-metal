@@ -354,8 +354,8 @@ hub core's own late copy of its multicast list, in `d_b.hpp`, fixed in 88d229b47
 | text twice, positions with the same bits (mixed4k; own_chem) | 110; 110 of 110 | 10; 9 | 110; not measured |
 
 The first row says nothing about quality: fp32 itself misses these tokens by 7.3 nats in the mean (1.6 on the assistant's tokens of that file, 0.7 on own_chem), so tiny errors
-turn its predictions over, as at 2041 and 2083, where both programs stay far from fp32 (6.7 and 8.0; 12.2 and 12.6) after the fix too. KL is judged only where the
-next token is the model's; this span stays in the test for equal bits.
+turn its predictions over, as at 2041 and 2083, where both programs stay far from fp32 (6.7 and 8.0; 12.2 and 12.6) after the fix too. The span is
+judged like the others all the same and fails, see the failed checks below; own_chem and own_quantum are additional.
 
 **Stop rule:** below 2048 tokens the pass is at the limit of 11 ms, past them 1.3 ms above it, in the zone that asks for named latencies:
 
@@ -416,7 +416,11 @@ Rows are bit for bit those of one row per pass in every run (0-79, 2440-2519, ow
 | mixed4k 2440-2519, 59 tokens of the model | 0.0074 | 0.0077 |
 | reason 0-79, all positions | 0.0735 | 0.0777 (difference -0.0042, standard error 0.0123) |
 
-**One check fails and stays:** reason 0-79 against the one-user program, KL 0.0212 with a limit of 0.02. Both programs are equally far from fp32 there, see the last line.
+**Failed checks of `tests/test_spec.py`, pass against the one-user program (limits KL 0.02, top-1 90 %):**
+
+- mixed4k 2040-2149: KL 0.283, top-1 92.7 % (after the fix 88d229b476c; 0.43 and 91.8 % before). Output of a tool, where fp32 is wrong by 7.3 nats a token. From b82f47fe6f0 to 4b7b9495a55 the
+  test did not judge this span; no run in between shows it as ok for its KL.
+- reason 0-79: KL 0.0212. Both programs are equally far from fp32 there, see the last line of the table. To be measured on the full texts.
 
 Not run yet: a batch whose units do not fit (`HY41_SPEC_UNITS=40`; happens when 4 rows choose more than about 144 groups each on one chip), all four programs in one process
 (`tests/test_spec_switch.py`). The host's mailbox is now a page in DRAM that the hub reads at the start of a pass; its cost was not measured on its own (1 row: 7.80 ms, 7.77 before).
