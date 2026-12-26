@@ -32,6 +32,29 @@ def test_the_end_of_the_context(spec, model):  # noqa: F811
         assert len(q["text"]) >= CONTEXT and q["text"] == plain(model, q)
 
 
+def test_the_block_table_holds_the_running_requests_blocks_only(spec, model, monkeypatch):  # noqa: F811
+    """at every cycle, while requests join, leave and change groups and lanes"""
+    cycle, x, seen = model.gen.spec_cycle, model.spec, []
+
+    def spec_cycle():
+        size, want = x._size(), np.zeros_like(x.table[: x.rows])
+        for g, s in enumerate(x.streams):
+            n = (s.end + 2 * size) // BLOCK + 1
+            want[g * size : (g + 1) * size, :n] = s.blocks[:n]
+        assert np.array_equal(x.table[: x.rows], want), [(s.end, len(s.blocks)) for s in x.streams]
+        seen.append(size)
+        return cycle()
+
+    monkeypatch.setattr(model.gen, "spec_cycle", spec_cycle)
+    for n in (3000, 200):
+        p = Plugin(model, 350)
+        p.add(words(n, n), 5, limit=60)
+        while p.live:
+            p.step()
+    schedule(Plugin(model, 350), 400, 0)
+    assert len(seen) > 100 and len(set(seen)) > 1
+
+
 def test_coverage():
     from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.speculator import Coverage
 
