@@ -152,7 +152,7 @@ def main():
     parser.add_argument("--extra-cases", nargs="+", default=[], metavar="BATCH,POSITION")
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
-    parser.add_argument("--variants", type=int, nargs="+", choices=range(16))
+    parser.add_argument("--variants", type=int, nargs="+", choices=range(64))
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
