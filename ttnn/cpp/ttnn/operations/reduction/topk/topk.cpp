@@ -211,7 +211,7 @@ std::vector<Tensor> post_topk_transform_tensor(
 // indices of a ROW_MAJOR input, sorted by value descending. This composite
 // routes eligible calls through it:
 //
-//   TILE bf16 -> fused untilize+clamp to the lowest finite bf16 (the private
+//   TILE bf16 -> fused untilize+halve+clamp to the lowest finite bf16 (the private
 //   topk_route_prep device op; -inf parity, see below) -> topk_large_indices
 //   on the CLAMPED tensor (k rounded up to a multiple of 16, its own
 //   constraint) -> fused gather of the ORIGINAL (unclamped) values straight
@@ -231,18 +231,18 @@ std::vector<Tensor> post_topk_transform_tensor(
 //   * -inf lanes (the clamp trick): topk_large_indices marks lanes whose
 //     value is exactly bf16 -inf with the sentinel index 0xFFFFFFFF instead
 //     of a real position. The routed path never lets the op see a -inf: the
-//     op's input is first clamped to the lowest FINITE bf16 (bit pattern
-//     0xFF7F, ~-3.39e38), so every lane keeps a REAL stamped source position
-//     and the sentinel never fires. The gather then runs against the
-//     ORIGINAL tensor, so -inf VALUES come back bit-exact. Net: stock/torch
+//     op's input is first halved, then clamped to the lowest FINITE bf16 (bit
+//     pattern 0xFF7F, ~-3.39e38), so every lane keeps a REAL stamped source
+//     position and the sentinel never fires. Halving is exact and keeps the
+//     order of every value from 2^-125 (~2.35e-38) up, and puts the lowest
+//     finite value (-> -1.69e38) strictly above the clamped -inf lanes, so a
+//     finite value always outranks -inf. Smaller magnitudes halve into the
+//     denormal range, which the op compares as zero (it already did so for
+//     denormal inputs). The gather then runs against the ORIGINAL tensor, so
+//     values -- -inf included -- come back bit-exact. Net: stock/torch
 //     parity for both values and indices on -inf rows, and every returned
 //     index is in-range (the op's own -inf width padding can never outrank a
 //     clamped-finite lane, and width >= k_rounded is a predicate invariant).
-//     One documented caveat: a genuine 0xFF7F input element ties with
-//     clamped -inf lanes, so their relative order (and which of them makes
-//     the k cut) follows the op's deterministic-but-unspecified tie order —
-//     inside ttnn.topk's documented non-stable contract (stable=true never
-//     routes).
 //
 // Cost shape: only topk_route_prep and topk_large_indices touch the full
 // input width; every other stage works on [rows, k_rounded <= 2048] tensors
@@ -288,7 +288,6 @@ bool should_route_to_topk_large_indices(
     const uint32_t k,
     const bool largest,
     const bool stable,
-    const bool is_dim_last_idx,
     const bool has_user_indices_tensor,
     const bool has_preallocated_outputs,
     const bool has_sub_core_grids,
@@ -310,10 +309,6 @@ bool should_route_to_topk_large_indices(
     // The routed composite produces interleaved outputs; the stock path raises
     // on sharded output configs. Keep the stock (loud) behavior.
     if (user_memory_config.has_value() && user_memory_config->is_sharded()) {
-        return false;
-    }
-    // Conservative: only route reductions that were already on the last dim.
-    if (!is_dim_last_idx) {
         return false;
     }
     if (k > large_k_route_max_k) {
@@ -382,8 +377,8 @@ bool should_route_to_topk_large_indices(
 // what ttnn::prim::topk would have produced for adjusted_k == k_rounded, so
 // the shared post_topk_transform_tensor handles the rest.
 std::vector<Tensor> run_topk_large_indices_route(const Tensor& transformed_tensor, const uint32_t k_rounded) {
-    // Fused untilize + floor-at-lowest-finite-bf16 (the clamp trick — see the
-    // contract block above). A fused max, like the ttnn::maximum it replaced
+    // Fused untilize + halve + floor-at-lowest-finite-bf16 (the clamp trick — see
+    // the contract block above). A fused max, like the ttnn::maximum it replaced
     // (and unlike ttnn::clamp, whose implicit FLT_MAX upper bound has bf16
     // rounding behavior at +inf we would rather not depend on), cannot
     // perturb +inf lanes. The routing predicate guarantees a TILE-layout
@@ -418,7 +413,6 @@ bool sampling_topk_would_route_to_large_indices(const Tensor& input_tensor, cons
         k,
         /*largest=*/true,
         /*stable=*/false,
-        /*is_dim_last_idx=*/true,
         /*has_user_indices_tensor=*/false,
         /*has_preallocated_outputs=*/false,
         /*has_sub_core_grids=*/false,
@@ -717,7 +711,6 @@ std::vector<Tensor> topk(
             k,
             largest,
             stable,
-            is_dim_last_idx,
             indices_tensor.has_value(),
             preallocated_output_tensors.has_value(),
             sub_core_grids.has_value(),
