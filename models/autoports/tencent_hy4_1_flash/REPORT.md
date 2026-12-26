@@ -110,7 +110,19 @@ log 1226_164659_own32k_decode). Inside the bounds everywhere, and closer to fp32
 | 32,768-36,863 | 2,373 | 0.0066 | 0.035 | 0.93 | 98.4 |
 | all | 17,509 | 0.0082 | 0.039 | 0.93 | 97.4 |
 
-It is one text. Behind a prefilled prompt and with 16 users: queued. Free run at 36,864: 6.36 ms per step.
+It is one text. Free run at 36,864: 6.36 ms per step.
+
+The same text behind a prefilled prompt, one user, paired by position with the run above (fd5149841c9, 1226_171406_own32k_prefill; three repeats of each prompt bit for bit equal):
+
+| Prefilled tokens | Scored behind them | KL prefilled / decode | Difference (95 % interval) | Top-1, % |
+|---|---|---|---|---|
+| 16,384 | 1,122 | 0.0042 / 0.0046 | -0.0005 (+-0.0005) | 98.5 / 98.5 |
+| 20,480 | 1,351 | 0.0093 / 0.0094 | -0.0001 (+-0.0005) | 97.7 / 97.3 |
+| 24,576 | 1,201 | 0.0109 / 0.0103 | +0.0007 (+-0.0007) | 97.5 / 97.9 |
+| 32,768 | 1,121 | 0.0030 / 0.0029 | +0.0001 (+-0.0003) | 98.9 / 99.0 |
+| all | 4,795 | | +0.00005 (+-0.0003) | +0.0 points |
+
+With 16 users and through the verify pass: queued.
 **Not known yet:** accuracy at 131,072; the fp32 reference for 640 own tokens behind 130,432 (own_131k) is running.
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
