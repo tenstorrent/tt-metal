@@ -695,15 +695,17 @@ def _golden_function_quantize(input_tensor, scale, zero_point, *_, axis=None, dt
 ttnn.attach_golden_function(ttnn.quantize, golden_function=_golden_function_quantize)
 
 
-def _golden_function_dequantize(input_tensor, scale, zero_point, *_, axis=None, dtype=None, **__):
+def _golden_function_dequantize(input_tensor, scale, zero_point, *_, axis=None, dtype=None, output_tensor=None, **__):
     import torch
 
     # x = (q - zero_point) * scale; per-channel args broadcast along `axis`.
     scale = _broadcast_quantization_arg(scale, input_tensor, axis)
     zero_point = _broadcast_quantization_arg(zero_point, input_tensor, axis)
     output = (input_tensor - zero_point) * scale
-    # TTNN dequantizes to BFLOAT16 when dtype is omitted.
-    return output.to(ttnn.ttnn_dtype_to_torch_dtype(dtype) if dtype is not None else torch.bfloat16)
+    torch_dtype = (
+        torch.bfloat16 if dtype is None and output_tensor is None else _quantized_output_dtype(dtype, output_tensor)
+    )
+    return output.to(torch_dtype)
 
 
 ttnn.attach_golden_function(ttnn.dequantize, golden_function=_golden_function_dequantize)

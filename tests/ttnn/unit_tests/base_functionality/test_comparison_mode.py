@@ -665,6 +665,20 @@ def test_quantize_goldens_with_preallocated_output_and_tensor_zero_point():
     assert torch.equal(requantize(input_tensor, 1.0, 0, 1.0, zero_point), expected)
 
 
+def test_dequantize_golden_with_preallocated_output_tensor():
+    input_tensor = torch.tensor([[4, 6], [8, 10]], dtype=torch.int32)
+    output_tensor = torch.zeros((2, 2), dtype=torch.float32)
+    dequantize = ttnn.get_golden_function(ttnn.dequantize)
+
+    output = dequantize(input_tensor, 0.5, 2.0, output_tensor=output_tensor)
+    assert output.dtype == torch.float32
+    torch.testing.assert_close(output, torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+
+    # Without dtype or output tensor the golden still defaults to BFLOAT16.
+    default_output = dequantize(input_tensor, 0.5, 2.0)
+    assert default_output.dtype == torch.bfloat16
+
+
 def test_nonzero_golden_packs_count_and_flat_indices_with_masks(expect_error):
     input_tensor = torch.tensor([[[[0.0, 5.0], [0.0, 7.0]]]])
     golden_function = ttnn.get_golden_function(ttnn.nonzero)
