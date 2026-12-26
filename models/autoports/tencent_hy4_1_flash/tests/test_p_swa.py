@@ -124,7 +124,7 @@ def case(m, st, size, fixed, ref, layer, T, start, end, text):
     ringt = D.dram(m, before, swa.LPAGE)
 
     def again(t, a):  # new contents for a DRAM tensor
-        x = torch.from_numpy(np.ascontiguousarray(a).view(np.uint32).view(np.int32).reshape(4, 1, *t.shape[-2:]))
+        x = torch.from_numpy(np.ascontiguousarray(a).view(np.uint32).view(np.int32).reshape(4, 1, *tuple(t.shape)[-2:]))
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(x, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0)), t)
 
     page = D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64)
@@ -147,7 +147,7 @@ def case(m, st, size, fixed, ref, layer, T, start, end, text):
         # where the last run's would hide that a kernel reads too early
         again(ringt, before)
         for name in swa.parked(R):
-            again(stage.t[name], np.full((4, *stage.t[name].shape[-2:]), 0x4B4B4B4B, np.uint32))
+            again(stage.t[name], np.full((4, *tuple(stage.t[name].shape)[-2:]), 0x4B4B4B4B, np.uint32))
         st.fill(np.pad(mem, ((0, 0), (0, 0), (1024, 0))))
         ttnn.generic_op(tensors, program)
         ttnn.synchronize_device(m)
