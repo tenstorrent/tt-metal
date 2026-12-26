@@ -1,0 +1,182 @@
+"""The host's side of speculative decoding (tt/spec/loop.py) on a stand-in for the devices: no boards.
+
+  python tests/test_spec_loop.py [runs]
+
+The stand-in's memory is addressed by position as on the devices: what a pass writes at a position depends on what lies at the one before, rejected rows are really
+written, and the raw keys of the sparse layers' groups have four places. Every token given out must be that of the text without speculation, whatever the drafts,
+the moment at which lines are seen, and the ordinary steps in between; and an ordinary step must always find what it needs."""
+import random
+import sys
+
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
+from models.autoports.tencent_hy4_1_flash.tt.spec import loop as L
+
+mix = lambda *a: hash(a) & 0x7FFFFFFFFFFF
+VOCAB = 120000
+
+
+class Device:
+    """good: chance that a draft is right; slow: chance that a line is not seen yet"""
+
+    def __init__(self, rng, good, slow, seed, rules=True):
+        self.rng, self.good, self.slow, self.seed = rng, good, slow, seed
+        self.h, self.keys, self.feed, self.todo, self.lines, self.limit = {-1: 7}, {}, 0, [], {}, 0
+        self.rows, self.wrong, self.blocks = None, [], 0
+
+    def write(self, pos, tok):
+        """a row of a pass at pos -> its result, the token for pos + 1"""
+        if pos >= L.BLOCK * self.blocks:
+            self.wrong.append(f"written at {pos} with {self.blocks} blocks")
+        self.h[pos] = mix(self.h.get(pos - 1, 0), tok)
+        self.keys[pos // 4 % 4, pos % 4] = (pos, tok)
+        return mix(self.h[pos], self.seed, pos + 1) % VOCAB
+
+    def ordinary(self, pos, tok):
+        self.drain()
+        for q in range(pos // 4 * 4, pos):
+            if self.keys.get((q // 4 % 4, q % 4), (None,))[0] != q:
+                self.wrong.append(f"ordinary step at {pos}: the raw key of {q} is gone")
+        return self.write(pos, tok)
+
+    # ---- what loop.py calls. Things happen when somebody looks, in the order in which they were submitted
+    def block(self, last3, pos, slot, sampling, drafts, limit):
+        self.k = drafts
+        self.todo.append(("block", list(last3), pos, limit))
+
+    def raise_limit(self, limit):
+        self.todo.append(("limit", limit))
+
+    def round(self):
+        self.feed += 1
+        self.todo.append(("round", self.feed))
+        return self.feed
+
+    def line(self, feed, timeout_s):
+        if feed not in self.lines:
+            if timeout_s == 0 and self.rng.random() < self.slow:
+                return None
+            while feed not in self.lines:
+                self.do()
+        return self.lines[feed]
+
+    def drain(self):
+        while self.todo:
+            self.do()
+
+    def do(self):
+        x = self.todo.pop(0)
+        if x[0] == "block":
+            _, last3, pos, self.limit = x
+            self.rows, self.prev = [(pos, last3[2])], last3[1]
+        elif x[0] == "limit":
+            self.limit = x[1]
+        else:
+            rows = [r for r in self.rows if r[0] < self.limit]
+            if not rows:
+                self.wrong.append("a round without rows")
+                rows = self.rows[:1]
+            res = [self.write(*r) for r in rows]
+            acc = 0
+            while acc + 1 < len(rows) and rows[acc + 1][1] == res[acc]:
+                acc += 1
+            p, a = rows[acc][0] + 1, res[acc]
+            prev2, prev = (rows[acc - 1][1] if acc else self.prev), rows[acc][1]
+            d, h, t = [], self.h[p - 1], a
+            for i in range(self.k):  # the drafter: the text as it will be, with mistakes
+                h = mix(h, t)
+                t = mix(h, self.seed, p + 1 + i) % VOCAB
+                if self.rng.random() > self.good:
+                    t = (t + 1 + self.rng.randrange(VOCAB - 1)) % VOCAB
+                d.append(t)
+            self.rows, self.prev = [(p + i, x) for i, x in enumerate([a] + d)], prev
+            line = [prev2, prev, a] + d
+            line += [L.NONE] * (16 - len(line))
+            line[8], line[9] = acc, p & 0xFFFF
+            self.lines[x[1]] = line
+
+
+def text(first, n, seed):
+    h, t = 7, list(first)
+    for q in range(n):
+        h = mix(h, t[q])
+        if q + 1 >= len(t):
+            t.append(mix(h, seed, q + 1) % VOCAB)
+    return t
+
+
+def run(i, break_rule=None):
+    rng = random.Random(i)
+    seed, start = rng.randrange(1 << 40), rng.randrange(3, 300)
+    n = start + rng.randrange(300, 1200)
+    want = text([rng.randrange(VOCAB) for _ in range(start)], n + 40, seed)
+    d = Device(rng, rng.choice([0.0, 0.5, 0.75, 1.0]), rng.choice([0.0, 0.5, 1.0]), seed)
+    s = L.Stream(d, drafts=rng.choice([1, 2, 4, 4]))
+    if break_rule:
+        break_rule(s)
+    bad = []
+    grow = lambda pos: pos // L.BLOCK + 1  # the plugin allocates when it schedules the step that writes there
+    for q in range(start - 1):
+        d.blocks = grow(q)
+        d.write(q, want[q])
+    pos, open_ = start - 1, []  # pos: consumed by the next step
+    while pos < n:
+        if not s.on:
+            for _ in range(rng.randrange(0, 6)):  # ordinary steps: another user was there, or the host sampled
+                d.blocks = grow(pos)
+                t = d.ordinary(pos, want[pos])
+                pos += 1
+                if t != want[pos]:
+                    bad.append(f"ordinary token {pos}")
+            d.blocks = grow(pos)
+            s.start([want[pos - 2], want[pos - 1], want[pos]], pos, 0, Sampling(0.9, 1), blocks=d.blocks)
+        stay = rng.choice([1, 2, 5, 30, 400])
+        for _ in range(min(stay, n - pos)):
+            if grow(pos) > d.blocks:
+                d.blocks = grow(pos)
+                s.blocks(d.blocks)
+            open_.append(s.step())
+            pos += 1
+            if len(open_) > rng.choice([0, 1, 1]):  # async: the token of the step before is read after this one is submitted
+                q = open_.pop(0)
+                if s.token(q) != want[q]:
+                    bad.append(f"token {q}")
+        while open_:
+            q = open_.pop(0)
+            if s.token(q) != want[q]:
+                bad.append(f"token {q}")
+        s.stop()
+    d.drain()
+    return bad + d.wrong, pos - start, s
+
+
+def main(runs):
+    bad = tokens = rounds = 0
+    for i in range(runs):
+        b, n, s = run(i)
+        tokens, rounds = tokens + n, rounds + s.rounds
+        if b:
+            bad += 1
+            if bad < 5:
+                print(f"RES WRONG run {i}: {len(b)}: {b[:3]}")
+    print(f"RES {'ok   ' if not bad else 'WRONG'} {runs} runs, {tokens} tokens of {rounds} rounds read: {bad} runs with mistakes", flush=True)
+    # does the stand-in see a broken rule?
+    seen = {}
+    for name in ("keys", "pages"):
+
+        def broken(s, name=name):
+            def submit(needed=False):
+                while s.on and len(s.way) < L.AHEAD:
+                    top = s._span()
+                    if not ((name == "pages" or top - s.k < s.limit) and (name == "keys" or top <= 4 * (s.v // 4) + 15)):
+                        return
+                    s.way.append(s.dev.round())
+
+            s._submit = submit
+
+        seen[name] = sum(bool(run(i, broken)[0]) for i in range(60))
+        print(f"RES {'ok   ' if seen[name] else 'WRONG'} without the rule about {name}: {seen[name]} of 60 runs with mistakes", flush=True)
+    raise SystemExit(bool(bad or not all(seen.values())))
+
+
+if __name__ == "__main__":
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 400)

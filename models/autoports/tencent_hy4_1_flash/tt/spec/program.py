@@ -170,6 +170,13 @@ class Program:
         put(M.MB_SEED1, (sd >> np.uint64(32)).astype(np.uint32))
         h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None, None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
         ttnn.copy_host_to_device_tensor(h, self.mbox)
+        self.mail = a
+
+    def raise_limit(self, limit):
+        """for the passes submitted from now on (the write takes its place in the queue between programs)"""
+        self.mail[M.MB_LIMIT] = limit
+        h = ttnn.from_torch(torch.from_numpy(self.mail.view(np.int32))[None, None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        ttnn.copy_host_to_device_tensor(h, self.mbox)
 
     def read_logits(self):
         """[8, 120832] of the last pass"""
@@ -451,7 +458,7 @@ class Verify:
     """The pass beside the one-user step (tt/backend.py OneUser) whose state it uses. After a switch in either direction the next step must be a forced one"""
 
     def __init__(self, one, bail=0, drafter=False):
-        self.one, self.m, self.trace, self.dtrace = one, one.m, None, None
+        self.one, self.m, self.trace, self.dtrace, self.rtrace = one, one.m, None, None, None
         body = [x for x in one.d.items if x[0] not in (START, HEAD)]
         self.d = Program(one.d, [x for x in one.d.items if x[0] == START] + body + [x for x in one.d.items if x[0] == HEAD], bail=bail, drafter=drafter)
         if one.loop:
@@ -503,6 +510,33 @@ class Verify:
             self.dtrace = t
         ttnn.execute_trace(self.m, self.dtrace, cq_id=0, blocking=blocking)
 
+    # ---- what tt/spec/loop.py calls, beside block()
+    def round(self):
+        """submits a pass and its drafter, as one trace after capture_round() -> the feed number of the line they publish"""
+        if self.rtrace is None:
+            self.d.run()
+            self.d.draft()
+        else:
+            ttnn.execute_trace(self.m, self.rtrace, cq_id=0, blocking=False)
+        self.one.feed += 1
+        return self.one.feed
+
+    def capture_round(self):
+        """after one untraced round"""
+        t = ttnn.begin_trace_capture(self.m, cq_id=0)
+        self.d.run()
+        self.d.draft()
+        ttnn.end_trace_capture(self.m, t, cq_id=0)
+        self.rtrace = t
+
+    def raise_limit(self, limit):
+        self.d.raise_limit(limit)
+
+    def line(self, feed, timeout_s=10.0):
+        if timeout_s == 0 and self.one.loop.served < feed:
+            return None
+        return self.one.loop.tokens(feed, timeout_s or 1.0)
+
     def header(self):
         """the hub's step header: what the last program left (s.hpp HDR)"""
         return self.d.read()[0, self.d.ix[self.d.r.hub], M.HDR // 4 :][: M.HDR_BYTES // 4]
@@ -518,7 +552,7 @@ class Verify:
     def close(self):
         if self.trace is not None:
             ttnn.release_trace(self.m, self.trace)
-            self.trace = None
-        if self.dtrace:
-            ttnn.release_trace(self.m, self.dtrace)
-        self.dtrace = None
+        for t in (self.dtrace, self.rtrace):
+            if t:
+                ttnn.release_trace(self.m, t)
+        self.trace = self.dtrace = self.rtrace = None

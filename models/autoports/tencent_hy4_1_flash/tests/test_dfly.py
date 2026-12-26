@@ -96,6 +96,30 @@ def run(text, a):
             h = v.header()
             print(f"RES pass of {k + 1} rows and {k} drafts: {(t1 - t0) / 40 * 1e3:.3f} ms, now at position {h[SM.H_POS]} (from {at})", flush=True)
         gave_up("rounds")
+        # the loop: a greedy text by single rows, and the same through tt/spec/loop.py
+        from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
+        from models.autoports.tencent_hy4_1_flash.tt.spec.loop import Stream
+
+        v.capture_round()
+        for sampling in (Sampling(0.0, 0), Sampling(0.9, 1234567)):
+            n, last = 160, [int(x) for x in tok[at : at + 3]]
+            v.block(last, at, 0, sampling)
+            want = [v.tokens(v.step())[0] for _ in range(n)]
+            for k in (4, 2):
+                s, got = Stream(v, drafts=k), []
+                s.start(last, at, 0, sampling, blocks=12)
+                q = s.step()
+                for i in range(n):  # the next step is submitted before the token is read, as by the plugin
+                    if i == 16:
+                        t0 = time.perf_counter()
+                    q, now = s.step(), q
+                    got.append(s.token(now))
+                ms = (time.perf_counter() - t0) / (n - 16) * 1e3
+                s.stop()
+                ttnn.synchronize_device(m)
+                same = next((i for i in range(n) if got[i] != want[i]), n)
+                print(f"RES {sampling.temperature}, {k} drafts: {'ok' if same == n else f'WRONG from token {same}'}: {n} tokens as by single rows; {s.given / s.rounds:.2f} tokens a round, {1e3 / ms:.0f} tokens/s", flush=True)
+        gave_up("loop")
         v.close()
         one.close()
 
