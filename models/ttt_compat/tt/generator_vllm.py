@@ -203,9 +203,9 @@ class HybridAttentionForCausalLM(Generator):
         """
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 
-        # SlidingWindowSpec import intentionally dropped; restore alongside the
+        # sliding_window_layer import intentionally dropped; restore alongside the
         # branch below when re-enabling kv cache groups.
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer
 
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
@@ -252,7 +252,7 @@ class HybridAttentionForCausalLM(Generator):
                     f"{cls.__name__}; expected 'full_attention' or "
                     "'sliding_attention'"
                 )
-            spec_per_layer[name] = FullAttentionSpec(**common)
+            spec_per_layer[name] = full_attention_layer(**common)
         return spec_per_layer
 
     def prefill_forward(self, *args, **kwargs):

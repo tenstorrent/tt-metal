@@ -2032,13 +2032,13 @@ class GLM53StackForCausalLM:
         """worker.py:349-416 / 630-652: one logical full-attention group of latent pages, ``[64, 1, 512]`` bf16 per
         block, so vLLM's admission accounting counts what the stack pages; the device cache is model-owned. The block
         size must be the stack's 64-token page (``--block-size 64``)."""
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer
 
         block_size = int(vllm_config.cache_config.block_size)
         if block_size != BLOCK_SIZE:
             raise ValueError(f"--block-size {block_size} must be {BLOCK_SIZE}: the stack's latent page is 64 tokens")
         return {
-            "glm53_latent": FullAttentionSpec(
+            "glm53_latent": full_attention_layer(
                 block_size=block_size, num_kv_heads=1, head_size=LATENT_DIM, dtype=torch.bfloat16
             )
         }

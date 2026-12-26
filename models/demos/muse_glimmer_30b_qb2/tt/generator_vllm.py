@@ -104,7 +104,7 @@ class MuseGlimmerForConditionalGeneration:
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer, sliding_window_layer
 
         config = vllm_config.model_config.hf_config.text_config
         block_size = vllm_config.cache_config.block_size
@@ -119,9 +119,9 @@ class MuseGlimmerForConditionalGeneration:
         result = {}
         for i, kind in enumerate(config.layer_types):
             spec = (
-                SlidingWindowSpec(**common, sliding_window=config.sliding_window)
+                sliding_window_layer(**common, sliding_window=config.sliding_window)
                 if kind == "sliding_attention"
-                else FullAttentionSpec(**common)
+                else full_attention_layer(**common)
             )
             result[f"model.layers.{i}.self_attn"] = spec
         return result
