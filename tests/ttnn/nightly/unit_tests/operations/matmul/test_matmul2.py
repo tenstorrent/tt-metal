@@ -5,7 +5,6 @@
 import math
 import pytest
 from loguru import logger
-from tt_py_test_utils_common.utility_functions import is_wormhole_b0
 from tt_py_test_utils_common.utility_functions import torch2tt_tensor, tt2torch_tensor
 import torch
 import ttnn
@@ -38,8 +37,6 @@ def test_matmul_1d_in0_batched(
     compute_grid_size = device.compute_with_storage_grid_size()
     if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
         pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
     num_cores = grid_size[0] * grid_size[1]
     K = 128
     in0_shape = [batch, 1, M, K]
@@ -144,8 +141,6 @@ def test_linear_fp32_acc_l1(
     compute_grid_size = device.compute_with_storage_grid_size()
     if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
         pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
     num_cores = grid_size[0] * grid_size[1]
     K = 128
     in0_shape = [batch, 1, M, K]
@@ -366,8 +361,6 @@ def test_matmul_1d_fp32_input_output(
     compute_grid_size = device.compute_with_storage_grid_size()
     if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
         pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
     num_cores = grid_size[0] * grid_size[1]
     K = 128
     in0_shape = [batch, 1, M, K]
@@ -702,8 +695,6 @@ def test_sharded_matmul_2d(
     compute_grid_size = device.compute_with_storage_grid_size()
     if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
         pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
 
     interleaved_mem_config = ttnn.MemoryConfig(
         memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
@@ -1077,8 +1068,6 @@ def test_sharded_matmul_1d_in0(
     compute_grid_size = device.compute_with_storage_grid_size()
     if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
         pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
     num_cores = grid_size[0] * grid_size[1]
     in0_shape = [1, 1, M, K]
     in1_shape = [1, 1, K, N]
