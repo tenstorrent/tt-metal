@@ -238,9 +238,19 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     if (pair == 0) {
         for (uint32_t r = 0; r < 4; ++r) {
             noc_async_write(get_read_ptr(6) + r * 2048, helper(sender, slots + r * payload), 2048);
+#ifdef EARLY_ROWS
+            // Publish the first two rows independently. Rows 2 and 3
+            // remain protected by this barrier and the later read ACKs.
+            if (r < 2) {
+                noc_async_write_barrier();
+                noc_semaphore_inc(helper(sender, get_semaphore(r ? 2 : 6)), 1);
+            }
+#endif
         }
         noc_async_write_barrier();
+#ifndef EARLY_ROWS
         noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+#endif
     }
 #else
     cb_wait_front(6, 2);

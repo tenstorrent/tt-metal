@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Grouped prompt projections with alternating B32 TP exchanges."""
 
+import os
 from pathlib import Path
 
 import ttnn
@@ -23,7 +24,7 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
-def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates):
+def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
@@ -86,6 +87,8 @@ def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_g
                     ("OVERLAP_ROWS", str(int(overlap_rows))),
                     ("STRIPE_PAIRS", str(int(stripe_pairs))),
                     ("WORKER_PAIRS", str(int(bool(worker_gates)))),
+                    ("GROUP_WRITES", str(int(sender_schedule > 0))),
+                    ("EARLY_ROWS", str(int(sender_schedule >= 2))),
                 ],
                 runtime_args=args,
                 config=ttnn.DataMovementConfigDescriptor(
@@ -131,6 +134,7 @@ def _run(
     overlap_rows=False,
     stripe_pairs=None,
     worker_pairs=None,
+    sender_schedule=None,
     scan=None,
 ):
     post = collective is not None
@@ -186,6 +190,12 @@ def _run(
             raise ValueError("Worker receive slots require the four-row paired sender")
         worker_gates = [ttnn.get_global_semaphore_address(s) for s in collective.pool.worker_gates]
         flags.append(("WORKER_PAIRS", "1"))
+    if sender_schedule is None:
+        sender_schedule = int(os.getenv("CASCADE_TP_SENDER_SCHEDULE", "0")) if worker_pairs else 0
+    if sender_schedule not in (0, 1, 2) or (sender_schedule and not worker_pairs):
+        raise ValueError("The packet launch schedule requires worker-pair receivers")
+    if sender_schedule >= 2:
+        flags.append(("EARLY_ROWS", "1"))
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:
@@ -277,7 +287,7 @@ def _run(
         for name, config in cfg.items()
     ]
     if post:
-        desc = _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates)
+        desc = _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule)
     else:
         sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in (0, 1, 4)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -332,6 +342,7 @@ def post(
     overlap_rows=None,
     stripe_pairs=None,
     worker_pairs=None,
+    sender_schedule=None,
 ):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
     if overlap_rows is None:
@@ -352,6 +363,7 @@ def post(
         overlap_rows=overlap_rows,
         stripe_pairs=stripe_pairs,
         worker_pairs=worker_pairs,
+        sender_schedule=sender_schedule,
     )
 
 

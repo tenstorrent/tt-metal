@@ -95,7 +95,7 @@ void kernel_main() {
 #endif
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
-        if (!PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
+        if (EARLY_ROWS || !PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
             auto* gate = (OVERLAP_ROWS && row % 4 == 2)
                              ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4))
                              : local;
@@ -104,6 +104,11 @@ void kernel_main() {
             // on another counter so they cannot masquerade as deposits.
             if (row % 4 == 3) {
                 gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+            }
+#endif
+#if EARLY_ROWS
+            if (row % 4 == 1) {
+                gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
             }
 #endif
             noc_semaphore_wait(gate, 42);
@@ -120,7 +125,9 @@ void kernel_main() {
             const uint64_t dest = safe_get_noc_addr(xy & 255, xy >> 8, buffer + chunk * c, 0);
 #endif
             const uint8_t hops = (link + c) % 2 ? 1 : 2;
-            if (c >= depth) {
+            // The boundary flush retires all writes using the previous
+            // header bank. No further flush is needed within the bank.
+            if (c >= depth && (!GROUP_WRITES || h == 0)) {
                 noc_async_writes_flushed();
             }
             forward[h]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});

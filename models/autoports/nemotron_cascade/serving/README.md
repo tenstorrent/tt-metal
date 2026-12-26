@@ -711,3 +711,17 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   per 32-token row after overlaps, 0.62–1.04 ms at T128 across 52
   blocks, 5.0–8.3 ms at T1024. Default off. Test as above with
   `--compare-workers`.
+* 05:34:29–05:36:31, prompt sender schedule sweep. Estimated 0.12 h
+  including validation, implementation 0.034 h. With direct worker
+  delivery, `CASCADE_TP_SENDER_SCHEDULE=1` retires one four-packet
+  header bank per flush. 21 chunks previously triggered 17 in-loop
+  flushes. Five boundary flushes retain the same header reuse fence,
+  removing 12 waits of at most about one forward/backward payload each
+  without contention, or 2.28 µs of NoC serialization at 32 B/cycle.
+  Schedule 2 additionally publishes rows 0/1 separately. The sender
+  can start after 86,016 B instead of 344,064 B (5.97 µs earlier at
+  the same rate). The later two rows still wait for consumption of
+  earlier ones. Estimate 1 µs per row and a further 2–3 µs per
+  128-token group if proposal 2 pays. Schedule 0 remains the control.
+  Test `--sender-sweep` for all three schedules and the original
+  paired helper, at T128 and T1024. Strict comparison for each.

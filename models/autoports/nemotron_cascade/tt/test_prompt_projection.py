@@ -92,14 +92,14 @@ def exercise(mesh, args):
         finally:
             args.read_noc0, args.multicast, args.striped, args.unicast = saved
 
-    def compare_probe(fn, tensor, ref, label, stages, workers):
+    def compare_probe(fn, tensor, ref, label, stages, workers, suffix="worker pairs"):
         if not (
             args.compare_probe or ((args.compare_stripe or args.compare_workers) and not label.startswith("project"))
         ):
             return
         name = f"{label} striped pairs" if args.compare_stripe else f"{label} grouped probe"
         if args.compare_workers:
-            name = f"{label} worker pairs"
+            name = f"{label} {suffix}"
         print(name, flush=True)
         fn(probe=True)
         torch.testing.assert_close(shards(tensor), ref, atol=0, rtol=0)
@@ -183,7 +183,7 @@ def exercise(mesh, args):
             if not args.fp32:
                 want = want.bfloat16().float()
 
-            def last(timing=None, probe=None):
+            def last(timing=None, probe=None, sender_schedule=None):
                 post(
                     mesh,
                     x,
@@ -195,6 +195,7 @@ def exercise(mesh, args):
                     overlap_rows=False if args.compare_probe and probe is None else probe,
                     stripe_pairs=bool(probe) if args.compare_stripe else None,
                     worker_pairs=bool(probe) if args.compare_workers else None,
+                    sender_schedule=sender_schedule,
                     multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
@@ -215,6 +216,13 @@ def exercise(mesh, args):
             if args.profile:
                 profile(last, stages, 84)
             compare_probe(last, residual, got, f"{case} {kind}", stages, 84)
+            if args.sender_sweep:
+                for schedule, suffix in ((1, "grouped flush"), (2, "early send")):
+
+                    def launch(timer=None, probe=None, mode=schedule):
+                        return last(timer, probe, mode)
+
+                    compare_probe(launch, residual, got, f"{case} {kind}", stages, 84, suffix)
             assert torch.equal(got, shards(residual))
             if not direct:
                 sweep(last, residual, got, f"post {kind}")
@@ -236,6 +244,7 @@ if __name__ == "__main__":
     compare.add_argument("--compare-probe", action="store_true")
     compare.add_argument("--compare-stripe", action="store_true")
     compare.add_argument("--compare-workers", action="store_true")
+    compare.add_argument("--sender-sweep", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)
     mode.add_argument("--direct", action="store_false", dest="multicast")
@@ -248,6 +257,8 @@ if __name__ == "__main__":
     parser.add_argument("--relay-sweep", action="store_true")
     parser.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
+    if args.sender_sweep:
+        args.compare_workers = True
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(
