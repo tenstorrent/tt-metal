@@ -228,14 +228,34 @@ detect_os
 
 # Apply configuration with precedence: arguments > OS detection > default
 # Python version
+#
+# build_metal.sh compiles the ttnn bindings against whichever python3 is on PATH
+# (-DPython3_EXECUTABLE=$(command -v python3)), and a CPython extension only imports on the
+# minor version it was built for. Keep the two in step: where the OS pins a known-good
+# python3 use that version, otherwise follow the interpreter the build will actually use.
+HOST_PYTHON_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+
 if [ -n "$ARG_PYTHON_VERSION" ]; then
     VENV_PYTHON_VERSION="$ARG_PYTHON_VERSION"
 elif [ "$OS_ID" = "ubuntu" ] && [ "$OS_VERSION" = "24.04" ]; then
     VENV_PYTHON_VERSION="3.12"
 elif [ "$OS_ID" = "ubuntu" ] && [ "$OS_VERSION" = "22.04" ]; then
     VENV_PYTHON_VERSION="3.10"
+elif [ -n "$HOST_PYTHON_VERSION" ] && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+    VENV_PYTHON_VERSION="$HOST_PYTHON_VERSION"
 else
     VENV_PYTHON_VERSION="3.10"
+fi
+
+# A mismatch still reachable from here (an explicit --python-version, or an OS-pinned value
+# that does not match this host) builds cleanly and then fails at import with an undefined
+# symbol -- PyObject_Vectorcall, say, which is a static inline in 3.10 and an exported
+# symbol in 3.11 -- and that error names nothing that would lead you back here.
+if [ -n "$HOST_PYTHON_VERSION" ] && [ "$HOST_PYTHON_VERSION" != "$VENV_PYTHON_VERSION" ]; then
+    echo "Warning: python3 on PATH is ${HOST_PYTHON_VERSION}, but this venv will use ${VENV_PYTHON_VERSION}." >&2
+    echo "         build_metal.sh builds the ttnn bindings against python3 on PATH, so importing" >&2
+    echo "         ttnn from this venv will fail with an undefined symbol unless the two agree." >&2
+    echo "         Pass --python-version ${HOST_PYTHON_VERSION}, or put a ${VENV_PYTHON_VERSION} interpreter on PATH before building." >&2
 fi
 
 # Environment directory
