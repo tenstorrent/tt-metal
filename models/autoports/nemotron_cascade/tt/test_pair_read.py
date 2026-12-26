@@ -15,7 +15,7 @@ from . import model
 from .timeline import Timeline
 
 
-def test(mesh, modes, compact):
+def test(mesh, modes, compact, selective):
     tokens = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
     m = model.Model(mesh, 16, 1048576, prefix_slots=128)
     original = model.run
@@ -27,13 +27,17 @@ def test(mesh, modes, compact):
         m.warmup(1, sample=True)
         m._table(torch.tensor([[31]], dtype=torch.int32))
         configurations = [(0, None, 0)]
-        if compact:
+        if selective:
+            configurations = [(1, True, 0), (1, True, 1), (1, True, 2), (1, True, 3), (2, True, 3)]
+        elif compact:
             configurations.extend((modes[0], True, c) for c in (0, 1, 2, 3))
         else:
             configurations.extend((mode, True, 0) for mode in modes)
 
         def run(*args, **kwargs):
-            return original(*args, **kwargs, pair_read=mode, early_collect=early, compact_io=io)
+            family = kwargs.get("mode", args[2] if len(args) > 2 else None)
+            packed = 0 if selective and family in ("MAMBA", "LM_HEAD") else io
+            return original(*args, **kwargs, pair_read=mode, early_collect=early, compact_io=packed)
 
         for mode, early, io in configurations:
             print("compile", mode, early, io, flush=True)
@@ -73,6 +77,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--modes", type=int, nargs="+", default=list(range(5)))
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--selective", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -83,6 +88,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(mesh, args.modes, args.compact)
+        test(mesh, args.modes, args.compact, args.selective)
     finally:
         ttnn.close_mesh_device(mesh)

@@ -88,7 +88,7 @@ def run(
     dense_tiles=None,
     row_multicast=0,
     pipe_gather=0,
-    overlap_gate=0,
+    overlap_gate=None,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -161,6 +161,12 @@ def run(
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     long_prompt = prompt_groups and x.shape[-2] > 128
+    if overlap_gate is None:
+        # Balance two half-row selections with the next group's inverse
+        # and scale only on the measured eight-group prompt path.
+        overlap_gate = int(
+            long_prompt and x.shape[-2] == 1024 and route_pipeline and not partial_layout and batch_router is not False
+        )
     if dense_tiles is None:
         # Keep aligned input tiles in place and retain the 84-tile up
         # column when the same expert occupies this lane in the next wave.
