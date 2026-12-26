@@ -192,7 +192,7 @@ def run(
                 8: (3 << 3) | 32 | 64 | 256,
                 16: (2 << 3) | 32 | 64 | 128 | 256,
             }.get(batch, 1 << 3)
-        if batch == 1 and os.getenv("CASCADE_MAMBA_PACKET", "0") == "1":
+        if batch == 1 and os.getenv("CASCADE_MAMBA_PACKET", "1") == "1":
             # B1 pulls two 32-byte faces from each mixer peer.
             mamba_probe |= 1024
         late_k = ((mamba_probe >> 3) & 3) * 12

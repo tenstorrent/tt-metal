@@ -87,7 +87,7 @@ class Sampler:
         self.row_lut = os.getenv("CASCADE_SAMPLER_ROW_LUT", "1") == "1" if row_lut is None else row_lut
         # One serving profile, still individually overridable for probes.
         # Group maxima only helped on the longer, rank-owned scans.
-        fast = os.getenv("CASCADE_FAST_SAMPLER", "0") == "1"
+        fast = os.getenv("CASCADE_FAST_SAMPLER", "1") == "1"
         bounds = os.getenv("CASCADE_SINGLETON_BOUND", "1,2,4,6,8,16" if fast else "")
         self.singleton_bound = {int(b) for b in bounds.split(",") if b}
         if not self.singleton_bound.issubset((1, 2, 4, 6, 8, 16)):

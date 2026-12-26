@@ -141,10 +141,10 @@ class DeviceGenerator(Generator):
         for batch in batches:
             self.model.warmup(batch, sample=sample)
         prompt = self.model.prompt
-        if self.prefix is not None and os.getenv("CASCADE_PACK_PROMPTS") == "1":
+        if self.prefix is not None and os.getenv("CASCADE_PACK_PROMPTS", "1") == "1":
             from .packed_prompt import PackedPrompt
 
-            self.pack_padding = {int(n) for n in os.getenv("CASCADE_PACK_PADDING", "").split(",") if n}
+            self.pack_padding = {int(n) for n in os.getenv("CASCADE_PACK_PADDING", "3,6,7").split(",") if n}
             if not self.pack_padding.issubset((3, 5, 6, 7)):
                 raise ValueError("CASCADE_PACK_PADDING expects client counts from 3,5,6,7")
             for variant in (prompt.bulk, *prompt.intermediate):

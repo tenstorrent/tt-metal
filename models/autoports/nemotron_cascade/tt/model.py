@@ -90,7 +90,7 @@ class Model:
         self.context = context
         self.traces = {}
         self.rings = {}
-        self.handoff = int(os.getenv("CASCADE_L1_HANDOFF", "0"))
+        self.handoff = int(os.getenv("CASCADE_L1_HANDOFF", "1"))
         if self.handoff not in (0, 1, 2):
             raise ValueError("Invalid residual handoff mode")
         self.ring_pool = CollectivePool(self.mesh, prompt_pairs=grouped)
