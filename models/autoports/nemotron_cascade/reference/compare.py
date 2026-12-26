@@ -63,10 +63,13 @@ def replay(adapter, cache, golden, chunk=4096, resume_at=None):
             end = min(boundary, pos + chunk)
             out = adapter.prefill_forward(tokens[:, :end], [pos], [end], table, cache, empty_slots=[0])
             pos = end
+            print(f"Prefill through {pos} of {start + 1}", flush=True)
     rows = [out[0, 0].float().clone()]
     for i in range(pos, tokens.numel()):
         item = adapter.decode_forward(tokens[:, i : i + 1], torch.tensor([i], dtype=torch.int32), table, cache)
         rows.append(item[0, 0].float().clone())
+        if i % 128 == 0:
+            print(f"Decode position {i}", flush=True)
     adapter.release_request(0)
     return torch.stack(rows)
 
@@ -87,10 +90,11 @@ def main():
         parser.error("Chunk size must be positive")
     torch.set_num_threads(4)
     cfg = AutoConfig.from_pretrained(Weights().path, local_files_only=True)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
-        trace_region_size=16000000,
+        trace_region_size=96000000,
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
