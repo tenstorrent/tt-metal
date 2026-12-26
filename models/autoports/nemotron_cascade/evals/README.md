@@ -105,3 +105,17 @@ The short run's 74,657 uncached inputs divided by the summed TTFTs give an effec
 Estimate for the first short run was 0.42 h plus verification. Actual device wall was 0.119 h including startup and verification, plus recovery. A prior waiting request was canceled before launch to use the updated wrapper. The request queued at 03:52:28 and acquired the device at 04:01:13. Audit and reply diagnostics overlapped with the tail kernel work. Diagnostic scripting and review estimate 0.12 h, actual 03:52:28–04:10:00 including queue and monitoring (0.292 h, overlapping kernel work).
 
 For each completed Pro task, `python review_swe.py "$SNAPSHOT/swe2"` checks trajectory commands against the calls in the relay, hashes the actual patch, identifies command indices worth inspecting and recomputes all required test outcomes. The launcher saves this in `swe_review.json`. This step never issues audit verdicts. The reviewer must check all successful tasks manually, including those with no warnings. Validation on the first paired trial independently matched all 71 calls, both patches and the complete 119-test requirement. Estimate 0.08 h, implementation and validation 04:12:23–04:14:00 (0.027 h).
+
+## Choosing Pro concurrency
+
+Use `python replay_cost.py "$SNAPSHOT/swe2" /tmp/cascade-20261226-evals/work/oracle30/results.jsonl` to replay the measured HTTP lengths and gaps as a cost model. Each smoke trajectory repeats 15 times in alternating order, trying both starting choices. Keep the 30 grader durations in their original frozen order. Charge the solo inter-token latency to single-active steps and a fixed conservative cost to every larger bucket, with one 1,024-token prompt chunk between groups of four decode steps. The serial replay before verifiers takes 197.658 s for two tasks, matching the measured elapsed span of the two HTTP sessions. Estimated 0.1 h, implementation and validation 04:18:15–04:19:54 (0.028 h).
+
+| Concurrent tasks | Seconds at 39.334 ms per batched step | Seconds at 31.784 ms |
+|---:|---:|---:|
+| 1 | 4,634 | 4,634 |
+| 2 | 5,680–6,129 | 5,002–5,369 |
+| 4 | 4,276–4,606 | 3,642–4,043 |
+| 6 | 3,215–3,478 | 2,821–3,077 |
+| 8 | 2,732–2,954 | 2,383–2,630 |
+
+The second scenario assumes the expected 7.55 ms saving from improved batched experts. This simulation omits agent-container startup, resource contention and any decline in prefix hits. Six tasks balance throughput and capacity. Eight would exceed the 1M shared cache if each task required 100,000 prior tokens plus its full 65,536 generation allowance. Concurrent verification can also saturate the host's 16 CPUs.
