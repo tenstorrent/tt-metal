@@ -178,7 +178,17 @@ from 1.89 at 131072. Built behind `PF_EXP=1`; a numpy model of both bodies agree
 
 On the device (595defa5c5b, `PF_EXP=1`): 12.08 ms from 14.98 at 1048064, 1.53 from 1.89 at 131072. Same bits as the exp in use: the
 checksums of full prefills of 4796, 33468 and 131772 tokens (last hidden state; K, V of the suffix in 8 layers), and
-`test_prefill_suffix.py` and `test_prefill_stale.py` pass. Still off: the 14 texts, test_generator and the serve times have not run with it.
+`test_prefill_suffix.py` and `test_prefill_stale.py` pass.
+On by default since then (`PF_EXP=0`: the in-tree form), after these with the served L1 limit (095cfb22727, 24 / 15 / 8 weight slots): the 14 texts'
+9216 hidden states and the checksums at 4796 and 33468 tokens equal bit for bit, test_generator passes (14 of 14 sure first tokens).
+
+| served L1 limit, ms | 128 | 256 | 512 | 4096 | 32768 | 32768 back to back | clock, MHz |
+|---|---|---|---|---|---|---|---|
+| in-tree exp | 24.5 | 36.0 | 63.2 | 523 | 4569 | 4557 | 1017 |
+| short exp | 25.5 | 34.4 | 60.6 | 510 | 4418 | 4415 | 1022 |
+| in-tree exp, old limit (24 / 16 / 9 slots, 595defa5c5b) | 23.6 | 34.0 | 60.1 | 500 | 4413 | 4444 | 1037 |
+
+One run each (medians of 5 up to 512 tokens, one prompt at 4096 and 32768), so differences of 1 ms at 128 tokens mean nothing.
 
 Scores of tokens that are masked afterwards, and what their K holds. Later tokens of a row's own block, padding included: every
 row of a call is rounded up to whole blocks, all 128 K rows of a block are computed in the same chunk (padding is token 0), and the
