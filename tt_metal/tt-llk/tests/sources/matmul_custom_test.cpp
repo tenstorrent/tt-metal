@@ -65,7 +65,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces_B),
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
+            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     // Out of line so the REINIT zone cannot change register allocation of the TILE_LOOP below.
@@ -73,7 +74,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         // mm_no_mop_reinit_short: SDPA re-arms the matmul per subblock after other ops ran in between.
         START_PERF_MEASURE("REINIT")
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
+            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
         sync_reinit_zone<PERF_RUN_TYPE>();
     }();
@@ -93,7 +95,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t j = 0; j < KT_DIM; j++)
                 {
-                    _llk_unpack_AB_matmul_<>(
+                    _llk_unpack_AB_matmul_<0, 0, dest_sync>(
                         L1_ADDRESS(buffer_A[0]),
                         L1_ADDRESS(buffer_B[0]),
                         j,
