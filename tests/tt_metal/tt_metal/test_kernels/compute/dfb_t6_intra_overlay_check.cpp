@@ -31,7 +31,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_buffer.h"
-#include "api/compute/common.h"          // for dummy_pack (TEN-4746 no-write pack ordering)
+#include "api/compute/common.h"          // for dummy_pack (TEN-4746 push ordering)
 #include "api/compute/tile_move_copy.h"  // for dummy_unpack (TEN-4746 unpack pop ordering)
 #include "api/debug/dprint.h"
 #include "ckernel_trisc_common.h"
@@ -127,10 +127,8 @@ void kernel_main() {
 
     DataflowBuffer dfb(dfb::out);
 
-    // dummy_pack's PACR_STRIDE validates a pack-partition bd_table entry; compute_kernel_hw_startup
-    // is what runs llk_pack_init and programs that entry. dummy_unpack is UNPACR_NOP and does not
-    // need a descriptor, but startup is a call-once API that all three TRISC threads must enter
-    // together.
+    // dummy_pack needs no pack init; startup stays for the unpack side (dummy_unpack). It is a call-once API
+    // that all three TRISC threads must enter together.
     compute_kernel_hw_startup(dfb::out, dfb::out);
 
     if constexpr (i_produce) {
@@ -157,7 +155,7 @@ void kernel_main() {
             dfb.reserve_back(num_tiles);
             WAYPOINT("PWD");
             // TEN-4746: pack only pushes here (no PACR since reserve_back), so order push_back after
-            // reserve_back with a no-write dummy pack -- it writes nothing, so the overlay TC sampling
+            // reserve_back with dummy_pack -- it writes nothing, so the overlay TC sampling
             // below is unaffected. On a thread that drives no packer, reserve_back itself blocks the RISC.
             ckernel::dummy_pack(dfb::out);
             dfb.push_back(num_tiles);

@@ -142,15 +142,14 @@ ALWI void pack_block(std::uint32_t ifrom_dst, std::uint32_t icb, std::uint32_t n
 
 // clang-format off
 /**
- * Issues a single no-write packer op: it steps the packer engine only -- no DST is committed to L1 and it
- * does NOT push/advance the CB (the surrounding cb_push_back does that). Call it between cb_reserve_back
+ * Orders the cb_push_back after its cb_reserve_back without packing anything: no DST is committed to L1 and
+ * it does NOT push/advance the CB (the surrounding cb_push_back does that). Call it between cb_reserve_back
  * and cb_push_back when a CB is being pushed but its tile data is not needed.
  *
- * On Quasar this is required: the hardware needs a real packer op between a WAIT_TILES and its PUSH_TILES
- * on the same output CB, or the PUSH can retire before the space is available (TEN-4746 / #48552). This op
- * programs the strided packer to write nothing (PACK_STRIDE_NO_WRITE, all rows masked) and issues one
- * PACR_STRIDE to satisfy that ordering while leaving the output buffer untouched. On WH/BH there is no such
- * ordering requirement and this compiles to a no-op. Each architecture supplies its own llk_pack_dummy();
+ * On Quasar this is required: without it the PUSH_TILES can pass the WAIT_FREE on the same output CB and
+ * retire before the space is available (TEN-4746 / #48552). This op waits on the RISC until that WAIT_FREE
+ * has resolved; it issues nothing to the packer. On WH/BH there is no such ordering requirement and this
+ * compiles to a no-op. Each architecture supplies its own llk_pack_dummy();
  * this helper dispatches to it through PACK(...). This call is only available on the compute engine.
  *
  * This is a temporary workaround, only needed because these kernels drive reserve/push loops directly over
