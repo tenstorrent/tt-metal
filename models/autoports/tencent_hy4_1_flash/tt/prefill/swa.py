@@ -175,7 +175,7 @@ class Swa:
         t = dict(self.t, w=self.fixed.w[layer], const=self.fixed.const[layer], ring=ring, chunk=self.page)
         return [("swa", program(self.l1, self.base, self.defs, t, order.index(layer) * per * 32), [*t.values(), self.l1])]
 
-    def inputs(self, start):
+    def inputs(self, start, end=None):  # end: for the sparse attention only
         import torch, ttnn
 
         x = np.repeat(rope_table(start, self.T)[None, None], 4, 0).view(np.int32)

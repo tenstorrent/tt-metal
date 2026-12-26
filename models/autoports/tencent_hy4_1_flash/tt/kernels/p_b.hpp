@@ -1,6 +1,6 @@
 // Prefill, layer boundary: one tile row of tokens (32), BN hidden tiles and the four streams of them on this core; BM cores per
 // tile row, the first is the root of the three reductions. Offsets from the arena's address come as defines:
-// B_PART bf16 [4 chips][BN]  B_RES fp32 [4 streams][BN] (the residual, stays)  B_WN fp32 [BN]: vectors output norm, next input norm  B_F bf16 [BN][4 streams]  B_OS, B_X fp32 [BN]  B_V bf16 [BN][4]  B_OUT bf16 [BN]
+// B_PART bf16, with B_PART8 bfp8 [4 chips][BN]  B_RES fp32 [4 streams][BN] (the residual, stays)  B_WN fp32 [BN]: vectors output norm, next input norm  B_F bf16 [BN][4 streams]  B_OS, B_X fp32 [BN]  B_V bf16 [BN][4]  B_OUT bf16 [BN]
 // B_K constants of the root, one tile; B_S small tiles and message slots.
 //
 // Scalars per token travel in SFPU planes (4 rows x 8 columns): plane r = tokens 4 r .. 4 r + 3, the value repeated in all columns.
@@ -13,6 +13,11 @@ constexpr uint32_t S_PRE = B_PP, B_POST = B_PP + T32, S_Q = B_S, S_MSG = B_S + T
 // counters in the control block
 enum : uint32_t { BC_GOT = 0x100, BC_DONE = 0x110, BC_STAMP = 0x140 };
 // formats only: C_F32 (to dst), C_B16, C_FW, C_O32, C_O16. Handshakes: H_MSG, H_GO (root: messages are in), H_RED (root: reduced), H_RET, H_L1, H_PAR
+#ifdef B_PART8
+constexpr uint32_t C_PART = 5, TPART = 1088;  // the chips' parts of the output are bfp8
+#else
+constexpr uint32_t C_PART = 1, TPART = T16;
+#endif
 constexpr uint32_t C_F32 = 0, C_B16 = 1, C_FW = 2, C_O32 = 3, C_O16 = 4, H_MSG = 8, H_GO = 9, H_RED = 10, H_RET = 11, H_L1 = 12, H_PAR = 13;
 constexpr uint32_t MSG_BYTES[3] = {1024, 2048, 1024}, RET_BYTES[3] = {1024, 2 * T32, 1024}, RET_AT[3] = {S_SCALE, S_PRE, S_SCALE};
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
