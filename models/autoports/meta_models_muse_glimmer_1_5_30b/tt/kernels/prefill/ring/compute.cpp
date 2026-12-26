@@ -23,7 +23,7 @@
 #include "api/compute/transpose_dest.h"
 
 constexpr uint32_t R = PF_R, L0 = PF_L0;
-constexpr auto LOFI = ckernel::MathFidelity::LoFi, HIFI2 = ckernel::MathFidelity::HiFi2, HIFI4 = ckernel::MathFidelity::HiFi4;
+constexpr auto LOFI = ckernel::MathFidelity::LoFi, HIFI2 = ckernel::MathFidelity::HiFi2, HIFI3 = ckernel::MathFidelity::HiFi3, HIFI4 = ckernel::MathFidelity::HiFi4;
 // tile indices of the arena regions
 constexpr uint32_t X = O_X / 4096, P = O_P / 4096, U = O_U / 4096, WT = O_WT / 4096, RED = O_RED / 4096, SQ = O_SQ / 4096;
 constexpr uint32_t BC = O_BC / 4096, NW = O_NW / 4096, QIN = O_Q / 4096, GIN = O_G / 4096, NUM = O_NUM / 4096;
