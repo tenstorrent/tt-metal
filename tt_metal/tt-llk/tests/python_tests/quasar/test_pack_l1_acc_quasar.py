@@ -6,14 +6,16 @@ from typing import List
 import pytest
 import torch
 from helpers.constraints import is_valid_quasar_dest_mode_conversion
-from helpers.data_format_inference import unpacks_to_dest
+from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    PackGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    PackEffects,
+    get_golden,
 )
 from helpers.llk_params import (
+    DataCopyType,
     DestAccumulation,
     L1Accumulation,
     PackL1AccDst,
@@ -33,7 +35,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     L1_ACC,
@@ -248,54 +254,80 @@ def test_pack_l1_acc_quasar(
         spec_B=stimuli_spec,
     )
 
-    if not is_perf:
-        # Quantize MX input through the source lattice so the golden sees what HW
-        # sees after unpacking from L1. Without this, raw bfloat16 stimuli flow
-        # into PackGolden while HW reads MxInt4-quantized values; per-block
-        # accumulation then amplifies the per-element drift.
-        src_A_golden = (
-            quantize_mx_tensor_chunked(src_A, formats.input_format)
-            if formats.input_format.is_mx_format()
-            else src_A
-        )
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
-        generate_golden = get_golden_generator(PackGolden)
-        full_golden = generate_golden(
-            src_A_golden,
-            formats.output_format,
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        # The kernel copies through SrcA unless it unpacks straight to Dest.
+        golden = get_golden(
+            DataCopySpec(None if unpack_to_dest else DataCopyType.A2D), QUASAR
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
             num_faces=num_faces,
-            input_dimensions=input_dimensions,
             face_r_dim=face_r_dim,
         )
-
-        elements_per_tile = num_faces * face_r_dim * FACE_C_DIM
-        elements_per_block = output_tiles_in_block * elements_per_tile
+        tile_bytes = len(stimuli_A) // tile_cnt
+        tiles = [
+            stimuli_A[tile * tile_bytes : (tile + 1) * tile_bytes]
+            for tile in range(tile_cnt)
+        ]
         if same_tile:
-            # L1 tile b holds block b's tiles summed in pack order. One proxied call (partial t is
-            # tile t of every block) so --stimuli-only caches the whole golden, not the last block.
-            tiles = full_golden.reshape(-1, elements_per_tile)
-            golden_tensor = generate_golden.accumulate_l1(
-                [
-                    tiles[tile::output_tiles_in_block].flatten()
-                    for tile in range(output_tiles_in_block)
-                ],
-                data_format=formats.output_format,
-            )
-        else:
-            # Block b's tiles accumulate onto the same output tiles as every other block.
+            # L1 tile b holds block b's tiles summed in pack order, so partial t
+            # is tile t of every block.
             partials = [
-                full_golden[
-                    block * elements_per_block : (block + 1) * elements_per_block
-                ]
-                for block in range(output_num_blocks)
+                b"".join(tiles[tile::output_tiles_in_block])
+                for tile in range(output_tiles_in_block)
             ]
-            if l1_acc == L1Accumulation.No:
-                partials = partials[-1:]
-            golden_tensor = generate_golden.accumulate_l1(
-                partials, data_format=formats.output_format
+        else:
+            # Block b's tiles accumulate onto the same output tiles as every
+            # other block.
+            starts = [
+                block * output_tiles_in_block for block in range(output_num_blocks)
+            ]
+            partials = [
+                b"".join(tiles[start : start + output_tiles_in_block])
+                for start in starts
+            ]
+        # Without L1 accumulation every partial overwrites, so L1 ends up
+        # holding the last one.
+        if l1_acc == L1Accumulation.No:
+            partials = partials[-1:]
+        # A Float32 input does not name its own register family, so a 16-bit
+        # Dest needs the format the harness configured.
+        dest_format = (
+            None
+            if dest_acc == DestAccumulation.Yes
+            else infer_data_formats(
+                formats.input_format,
+                formats.output_format,
+                dest_acc,
+                unpacking_to_dest=unpack_to_dest,
+            ).unpack_A_dst
+        )
+        for partial in partials:
+            onto = golden_tensor
+            golden_tensor = golden.run(
+                partial,
+                formats.input_format,
+                formats.output_format,
+                dest_acc=dest_acc,
+                dest_format=dest_format,
+                num_faces=num_faces,
+                face_r_dim=face_r_dim,
+                pack=PackEffects(
+                    l1_acc=L1Accumulation.No if onto is None else L1Accumulation.Yes
+                ),
+                l1_acc_onto=onto,
             )
-
-    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -327,9 +359,9 @@ def test_pack_l1_acc_quasar(
             L1_ACC(l1_acc),
         ],
         "variant_stimuli": SeededResultStimuli(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt,
@@ -339,9 +371,11 @@ def test_pack_l1_acc_quasar(
             face_r_dim=face_r_dim,
             tile_dimensions=TILE_DIMENSIONS,
             use_dense_tile_dimensions=True,
+            # No golden under perf or --compile-producer, and nothing reads the
+            # result there.
             result_seed=(
                 None
-                if is_perf
+                if golden_tensor is None
                 else overwrite_seed(golden_tensor, formats.output_format)
             ),
         ),

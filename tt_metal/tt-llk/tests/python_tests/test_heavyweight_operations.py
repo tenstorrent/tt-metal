@@ -40,6 +40,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Op,
     OpConfig,
     Out,
+    PackEffects,
     ReduceGolden,
     ReduceSpec,
     Registers,
@@ -52,6 +53,7 @@ from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
     EltwiseBinaryReuseDestType,
+    L1Accumulation,
     MathFidelity,
     MathOperation,
     ReduceDimension,
@@ -1498,6 +1500,57 @@ def test_a_reduce_refuses_a_scaler_of_more_than_one_tile():
             [torch.ones(TILE), torch.ones(2 * TILE)],
             DataFormat.Float16_b,
             DataFormat.Float16_b,
+        )
+
+
+# ---------------------------------------------------------------------------
+# L1 accumulation
+
+
+def _copy_onto(held, value, out_format=DataFormat.Float16_b):
+    """A copy of a tile of `value`, packed with L1 accumulation onto `held`."""
+    golden = get_golden(DataCopySpec(DataCopyType.A2D), QUASAR)
+    return golden.run(
+        torch.full((TILE,), value),
+        out_format,
+        out_format,
+        pack=PackEffects(l1_acc=L1Accumulation.Yes),
+        l1_acc_onto=torch.full((TILE,), held),
+    ).flatten()
+
+
+def test_l1_acc_adds_the_pack_onto_what_l1_holds():
+    assert _copy_onto(2.0, 1.0).tolist() == [3.0] * TILE
+
+
+def test_l1_acc_rounds_the_sum_to_nearest_even_in_the_l1_format():
+    """1 + 2^-7 + 2^-8 is a tie in Float16_b, so it rounds up to the even
+    mantissa. Truncating would keep 1 + 2^-7."""
+    out = _copy_onto(1.0 + 2**-7, 2**-8)
+    assert out.float().tolist() == [1.0 + 2**-6] * TILE
+
+
+def test_l1_acc_saturates_an_integer_sum():
+    out = _copy_onto(100, 100, out_format=DataFormat.Int8)
+    assert out.tolist() == [127] * TILE
+
+
+@pytest.mark.parametrize(
+    "l1_acc, onto",
+    [(L1Accumulation.Yes, None), (L1Accumulation.No, torch.ones(TILE))],
+    ids=["acc-without-l1", "l1-without-acc"],
+)
+def test_l1_acc_and_the_l1_it_adds_onto_come_together(l1_acc, onto):
+    golden = get_golden(DataCopySpec(DataCopyType.A2D), QUASAR)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="l1_acc_onto"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            torch.ones(TILE),
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            pack=PackEffects(l1_acc=l1_acc),
+            l1_acc_onto=onto,
         )
 
 
