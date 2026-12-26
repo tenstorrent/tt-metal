@@ -933,7 +933,9 @@ void bind_sdpa(nb::module_& mod) {
                 256 rows. With logical_n_tensor it is derived per call on device from the call's rows, under a ceiling
                 derived from the gathered capacity (which sizes the buffers); requires kept blocks only.
             scale (float, optional): defaults to D to the power of -0.5.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): fp32_dest_acc_en=True (Blackhole
+                only) computes in an fp32 DEST with the accurate exponential (exp_approx_mode unset or False): more
+                accurate over long key ranges, slower. Default: 16-bit DEST, fast exponential.
             dim (int): all-gather dimension; must be the sequence dimension (2 or -2).
             multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): all-gather semaphores.
             num_links (int), cluster_axis (int), mesh_device (ttnn.MeshDevice), topology (ttnn.Topology),

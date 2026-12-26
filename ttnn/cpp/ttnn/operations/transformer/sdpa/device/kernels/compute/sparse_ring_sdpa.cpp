@@ -55,7 +55,7 @@ void kernel_main() {
     // One KV region per ring rank (no split KV).
     constexpr uint32_t kv_region_Nt = q_local_padded_Nt;
     static_assert(kv_region_Nt * ring_size == chunk_size_t, "chunk_size_t must span one KV region per ring rank");
-    static_assert(use_streaming_compute, "the resident step runs on the streaming compute path (fp32_dest_acc_en off)");
+    static_assert(use_streaming_compute, "the resident step runs on the streaming compute path");
     // dynamic_local_n: the row-derived compile-time slots hold the gathered capacity's values; the call's per-device
     // tiles, the busiest core's Q block count and whether load balancing runs for the call are the common args at
     // dynamic_args (Q and K/V share the rows).
