@@ -53,9 +53,15 @@ class CascadeForCausalLM:
         if path and os.getenv("CASCADE_PROFILE_DECODE") == "1":
             from ..serving.step_timing import Recorder
 
-            self.recorder = Recorder(path)
+            event_api = None
+            if os.getenv("CASCADE_PROFILE_PREFILL_EVENTS") == "1":
+                import ttnn as event_api
+            self.recorder = Recorder(path, event_api)
         if path and os.getenv("CASCADE_PROFILE_PREFILL") == "1":
             self.timing = Path(path).with_name("prefill_timing.bin").open("wb", buffering=0)
+            from ..serving.step_timing import PrefillCounter
+
+            self.prefill_counts = PrefillCounter(path)
             self.prompt_calls = self.prompt_ns = 0
 
     # Methods inspected by the vLLM registry. The TT runner invokes the separate
@@ -115,6 +121,7 @@ class CascadeForCausalLM:
         self.resident = None
         slots = [self.physical[s] for s in logical]
         readouts = None
+        mask = None
         if self.model_capabilities.get("supports_prefill_sampling_mask"):
             mask = kwargs.get("prefill_sampling_mask", [True] * batch)
             readouts = [
@@ -130,8 +137,24 @@ class CascadeForCausalLM:
             histories=tokens,
             original_lens=kwargs.get("original_prompt_lens"),
         )
+        if self.timing or self.recorder:
+            finished = time.perf_counter_ns()
+            original = kwargs.get("original_prompt_lens")
+            if original is None:
+                original = prompt_lens
+            finals = (
+                sum(mask)
+                if mask is not None
+                else sum(int(end) >= int(n) for end, n in zip(prompt_lens, original, strict=True))
+            )
+            if self.recorder:
+                asynchronous = mask is not None and not mask[-1]
+                mesh = getattr(self.generator.model, "mesh", None) if asynchronous else None
+                self.recorder.finish_prefill(self.total_steps + 1, batch, finals, mesh)
         if self.timing:
-            self.prompt_ns += time.perf_counter_ns() - begin
+            self.prompt_ns += finished - begin
+            restored = self.generator.prefix.tokens if self.generator.prefix is not None else 0
+            self.prefill_counts.update(sampling_params is not None, finals, positions, prompt_lens, original, restored)
             self.prompt_calls += 1
             self.timing.seek(0)
             self.timing.write(struct.pack("<QQ", self.prompt_calls, self.prompt_ns))
@@ -195,13 +218,16 @@ class CascadeForCausalLM:
             self.generator.warmup_decode(self.tt_supported_decode_batch_sizes)
 
     def release_persistent_capture(self):
-        self.generator.close()
+        try:
+            if self.recorder:
+                self.recorder.close()
+        finally:
+            self.generator.close()
         if self.counts:
             self.counts.close()
         if self.timing:
             self.timing.close()
-        if self.recorder:
-            self.recorder.close()
+            self.prefill_counts.close()
         print("Cascade decode counts", json.dumps({"host": self.host_steps, "total": self.total_steps}), flush=True)
 
 

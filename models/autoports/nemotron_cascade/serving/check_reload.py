@@ -3,6 +3,7 @@
 """Check v1 reload and seed ownership with lagging host positions and row moves."""
 
 import os
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -157,7 +158,42 @@ def check_recorder():
         print("Batched decode timing includes overlap, excludes prefill, and detects exposed host delay")
 
 
+def check_accounting():
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        counts = step_timing.PrefillCounter(root / "sampling_counts.bin")
+        counts.update(True, 1, [0, 128], [128, 178], [256, 159], 128)
+        counts.update(False, 1, [128], [256], [256], 128)
+        counts.close()
+        got = step_timing.PREFILL_COUNTS.unpack((root / "prefill_counts.bin").read_bytes())
+        assert got == (1, 1, 1, 287, 19, 128)
+        gate = threading.Event()
+        done = threading.Event()
+
+        def wait(signal):
+            assert signal.wait(5)
+            done.set()
+
+        api = SimpleNamespace(record_event=lambda mesh, cq: gate, event_synchronize=wait)
+        path = root / "step_timing.bin"
+        recorder = step_timing.Recorder(path, event_api=api)
+        recorder.mark(1, b"P")
+        recorder.finish_prefill(1, 1, 0, mesh=object())
+        # The serving thread has returned with an unsignaled device event.
+        assert not done.is_set()
+        recorder.mark(1, b"P")
+        recorder.finish_prefill(1, 1, 1)
+        gate.set()
+        recorder.close()
+        assert done.is_set()
+        first, second = step_timing.prefill_intervals(path)
+        assert first[0] <= second[0] <= second[1] <= first[1]
+        assert not step_timing.read(path)
+        print("Prompt counters and delayed asynchronous completion passed")
+
+
 def main():
+    check_accounting()
     check_recorder()
     check_warmup()
     check_prompt_draw()

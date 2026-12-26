@@ -15,16 +15,73 @@ import statistics
 import struct
 from collections import defaultdict
 from pathlib import Path
+from queue import SimpleQueue
+from threading import Thread
 from time import perf_counter_ns
 
 # Steady clock nanoseconds, next or current step, tag, bucket, active rows, reload.
 EVENT = struct.Struct("<QIcBBB")
 
 
-class Recorder:
+PREFILL_COUNTS = struct.Struct("<6Q")
+
+
+class PrefillCounter:
+    """Cumulative final draws, intermediate rows, processed and restored tokens."""
+
     def __init__(self, path):
+        self.file = Path(path).with_name("prefill_counts.bin").open("wb", buffering=0)
+        self.host = self.device = self.intermediate = self.prompt = self.replayed = 0
+        self.file.write(PREFILL_COUNTS.pack(0, 0, 0, 0, 0, 0))
+
+    def update(self, device, finals, starts, ends, originals, restored):
+        if device:
+            self.device += finals
+        else:
+            self.host += finals
+        self.intermediate += len(starts) - finals
+        for start, end, original in zip(starts, ends, originals, strict=True):
+            end = int(end)
+            prompt = max(0, min(end, int(original)) - start)
+            self.prompt += prompt
+            self.replayed += end - start - prompt
+        self.file.seek(0)
+        self.file.write(
+            PREFILL_COUNTS.pack(self.host, self.device, self.intermediate, self.prompt, self.replayed, restored)
+        )
+
+    def close(self):
+        self.file.close()
+
+
+class Recorder:
+    def __init__(self, path, event_api=None):
         self.file = Path(path).with_name("step_timing.bin").open("wb", buffering=65536)
         self.pending = {}
+        self.event_api = event_api
+        self.error = None
+        if event_api:
+            self.events = SimpleQueue()
+            self.worker = Thread(target=self._collect, daemon=True, name="CascadePrefillEvents")
+            self.worker.start()
+
+    def _collect(self):
+        try:
+            while (request := self.events.get()) is not None:
+                step, event = request
+                self.event_api.event_synchronize(event)
+                self.mark(step, b"E")
+        except Exception as error:
+            self.error = error
+
+    def finish_prefill(self, step, batch, finals, mesh=None):
+        # An intermediate final row returns before the trace completes. The
+        # serving thread only appends an event on CQ0. Its consumer runs
+        # independently and releases the GIL during event_synchronize.
+        watch = self.event_api is not None and mesh is not None
+        self.mark(step, b"F", batch, finals, watch)
+        if watch:
+            self.events.put((step, self.event_api.record_event(mesh, 0)))
 
     def mark(self, step, tag, bucket=0, active=0, reload=False):
         self.file.write(EVENT.pack(perf_counter_ns(), step, tag, bucket, active, reload))
@@ -37,7 +94,40 @@ class Recorder:
         self.mark(self.pending.pop(id(tensor)), b"R")
 
     def close(self):
+        if self.event_api is not None:
+            self.events.put(None)
+            self.worker.join()
         self.file.close()
+        if self.error:
+            raise RuntimeError("Prefill event recorder failed") from self.error
+
+
+def prefill_intervals(path):
+    """Yield (host submission, observed completion) ns. Overlaps are allowed."""
+    starts = []
+    returns = []
+    events = []
+    for t, i, tag, _, _, watch in EVENT.iter_unpack(path.read_bytes()):
+        if tag == b"P":
+            starts.append((i, t))
+        elif tag == b"F":
+            returns.append((i, t, watch))
+        elif tag == b"E":
+            events.append((i, t))
+    if starts and not returns:
+        raise ValueError("This snapshot predates prefill completion logging")
+    pending = iter(events)
+    for (i, begin), (j, end, watch) in zip(starts, returns, strict=True):
+        if watch:
+            event = next(pending, None)
+            if not event or event[0] != i:
+                raise ValueError("Missing asynchronous prefill marker")
+            end = event[1]
+        if i != j or end < begin:
+            raise ValueError("Out-of-order prefill timings")
+        yield begin, end
+    if next(pending, None) is not None:
+        raise ValueError("Unmatched prefill completion")
 
 
 def read(path):
@@ -48,6 +138,8 @@ def read(path):
             # All prompt calls identify the next submitted step, including
             # intermediate chunks for which no output tensor is needed.
             prefill.add(i)
+        elif tag in (b"F", b"E"):
+            continue
         elif tag in (b"D", b"H"):
             if i in starts:
                 raise ValueError(f"Duplicate start for step {i}")

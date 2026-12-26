@@ -481,3 +481,17 @@ retained even when later checks succeed.
   for a 128 KiB NCRISC scratch area. Only the fabric helpers were
   using CB0. No additional tensor L1 reservation, one extra local
   semaphore per worker.
+* 04:26:01, eval occupancy accounting, estimate 0.15 h. Masked prompt
+  chunks can return before device completion. With both profile toggles on,
+  step_timing.bin now records P before a prompt submission and F after
+  adapter return. CASCADE_PROFILE_PREFILL_EVENTS=1 also enqueues a CQ0
+  completion marker after calls ending in an intermediate row. A background
+  thread records E after the event fires. Never wait on the serving thread.
+  Use the union of prefill_intervals over the measured period. This is a
+  host-observed occupancy proxy. For a ~400 ms chunk, target <0.4 ms of
+  submission overhead and <1 ms timestamp error. Calibrate with check_events.
+  A CPU fixture held an unsignaled event open while the caller submitted a
+  second prompt and verified overlap after draining. The prefill_counts.bin
+  counters use six little-endian unsigned 64-bit integers in this order.
+  Final host draws, final device draws, intermediate rows, prompt tokens
+  submitted, generated tokens replayed, restored recurrent tokens.
