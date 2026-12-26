@@ -26,7 +26,8 @@ fixtures=/tmp/cascade-reference
 job=(python job.py --rev "$rev")
 snapshot() {
     local path
-    path=$(grep -m1 '^/tmp/nemotron-cascade-qb2/' "$out/$1.log")
+    path=$(grep -m1 '^/tmp/nemotron-cascade-qb2/' "$out/$1.log") || return 1
+    [[ $path =~ ^/tmp/nemotron-cascade-qb2/[0-9]{8}-[0-9]{6}-${rev:0:11}$ ]] || return 1
     [[ $(head -c 40 "$path/job.log") == "$rev" ]] || return 1
     tail -1 "$path/job.log" | grep -q '^exit 0 elapsed ' || return 1
     echo "$path"
