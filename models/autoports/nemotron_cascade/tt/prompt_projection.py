@@ -222,7 +222,8 @@ def _run(
             flags.append(("PROMPT_DUAL", str(dual)))
             if span != 21:
                 flags.append(("PROMPT_SPAN", str(span)))
-        phase = int(os.getenv("CASCADE_PROMPT_PHASE", "0"))
+        # Issue gamma before the residual to hide its latency at group zero.
+        phase = int(os.getenv("CASCADE_PROMPT_PHASE", "1"))
         if phase not in range(8):
             raise ValueError("Unsupported prompt weight schedule")
         if phase:

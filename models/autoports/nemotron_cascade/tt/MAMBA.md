@@ -970,10 +970,93 @@ Leave `CASCADE_MAMBA_PACKET=0` for the sweep.
 Select DUAL=7 for integration. The last T1024 gather dropped
 52,058 → 40,414 cycles for M, 50,947 → 36,804 for GQA. Group one
 retains a single-NoC first slab to overlap weight reads. This
-predicts 0.232 ms at T128, 2.12 ms at T1024 using FP32 residuals
+predicts 0.233 ms at T128, 2.12 ms at T1024 using FP32 residuals
 without first-layer embedding. Reproduce with
 `CASCADE_PROMPT_DUAL=0 CASCADE_PROMPT_NORM=5 CASCADE_PROMPT_PHASE=0`
 and `tt.test_prompt_projection --cases project --fp32 --length
 128 --benchmark --profile --dual-relay 1 3 7`, then `--length 1024`.
 The additional embedding trial used `--length 128 --embed
 --dual-relay 3 7`.
+
+#### State transfers, weight schedule and shared decay at fc9def41875
+
+The combined job ran for 290.06 s after 2.135 h queued. Medians
+are µs. All eight B16 schedules matched all 392 active user rows
+across the four rank outputs during 32 staggered steps, including
+the solo control, final history and complete state. Reproduce with
+`tt.test_mamba --steps 32 --probe 25 --dump SOLO`, then
+`--batch 16 --stagger --steps 32 --probe 496 --solo SOLO --dump BATCH`,
+then `--batch 16 --stagger --steps 32 --solo SOLO --against BATCH
+--carry-sweep --benchmark`.
+
+| B16 mask | Before TP | 12..16 state cycles | 16..17 barrier cycles |
+|---:|---:|---:|---:|
+| 496 | 118.560 | 33,012 | 18,558 |
+| 8688 | 118.786 | 33,438 | 18,056 |
+| 16880 | 120.174 | 30,587 | 17,120 |
+| 25072 | 120.816 | 31,049 | 18,344 |
+| 33264 | 117.319 | 36,772 | 16,180 |
+| 41456 | 117.974 | 33,723 | 18,570 |
+| 49648 | 117.099 | 36,572 | 15,865 |
+| 57840 | 118.162 | 31,624 | 17,832 |
+
+Keep B16 mask 496. The largest pre-TP saving predicts 0.034 ms
+per step and came with more spread in state completion times.
+
+| PHASE | T128 M | T128 GQA | T1024 M | T1024 GQA |
+|---:|---:|---:|---:|---:|
+| 0 | 78.496 | 60.221 | 460.857 | 415.741 |
+| 1 | 71.702 | 59.591 | 454.826 | 414.112 |
+| 3 | 72.346 | 59.018 | 458.674 | 417.394 |
+| 4 | 71.454 | 59.228 | | |
+| 5 | 72.233 | 59.509 | 454.177 | 414.370 |
+| 7 | 72.620 | 59.715 | 455.999 | 414.921 |
+
+All projections matched the previous stage and B32 results
+exactly. Schedule 1 posts gamma before the first input group.
+The first T128 Mamba scaling marker fell from 18,657 to 7,964
+cycles. Choose 1 for all grouped prompt layers. Projected savings
+0.160 ms at T128 and 0.148 ms at T1024. Reproduce with
+`CASCADE_PROMPT_DUAL=7 CASCADE_PROMPT_PHASE=0` and
+`tt.test_prompt_projection --cases project --fp32 --length 128
+--benchmark --profile --phase-sweep 1 3 4 5 7`, then `--length 1024
+--phase-sweep 1 3 5 7`.
+
+| SSD tokens, layer 2 | Fast control | Share scaled B | Also share W |
+|---:|---:|---:|---:|
+| 31 | 24.912 | 25.430 | 24.815 |
+| 32 | 24.681 | 24.957 | 24.360 |
+| 128 | 59.779 | 59.744 | 58.731 |
+| 256 | 105.721 | 105.344 | 103.146 |
+| 512 | 197.956 | 197.283 | 193.915 |
+| 1024 | 383.345 | 381.003 | 373.298 |
+
+Mode 2 reduced the final T1024 update marker from 6,829 to
+5,101 cycles and readout from 7,887 to 7,091. Overlap with the
+normalization and the following block's convolution reduced the
+gain to 10.047 µs per layer, 0.231 ms for 23 layers. Layer 0
+with prefix reuse confirmed T128 59.817 → 58.347 and T1024
+384.260 → 373.851. All modes passed FP32 and exact checks for
+active outputs, complete state and history, saved prefix,
+interior snapshot and 15 counted T128 lengths. Select mode 2
+on the fast standalone path. Use `CASCADE_SCAN_DECAY=0` for the
+previous fast schedule. `CASCADE_FAST_SCAN=0` still selects the
+unsplit path. Reproduce with `tt.test_mamba_prefill --layer 2
+--length 31 32 128 256 512 1024 --compare-decay 0 1 2 --benchmark`
+and repeat with `--layer 0 --length 1024 --prefix` and
+`--layer 0 --length 128 --prefix --counted`.
+
+#### Next activation relay probe
+
+The dual transfer still spent 40,414 cycles in the T1024 Mamba
+gather. In 7e2a8ac21ca, try sending full tiles both ways (add 8
+to DUAL). Four hops clockwise and five opposite cover all nine
+peers, saving four sets of barrier and semaphore waits per wave.
+Also try three 28-column waves in place of four 21-column waves,
+trading 112 KiB additional live CB2 storage for nine fewer hops
+and two fewer barriers, with ~1.8k cycles extra compute tail.
+Verify grouping by testing 14-column waves as a control.
+Aim to save 4–5k cycles per group or 0.69–0.86 ms/T1024.
+A host coverage check enumerated every source on all live
+rows and both CB halves for all three spans and eight groups.
+Estimate 0.15 h, active 0.05 h.

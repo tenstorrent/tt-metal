@@ -38,7 +38,7 @@ def run(
     push_bc=None,
     pair_carry=None,
     packed_start=None,
-    share_decay=0,
+    share_decay=None,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -91,7 +91,11 @@ def run(
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         return c.x + c.y * 256
 
-    if share_decay and not (share_decay in (1, 2) and lookahead and gather_pipeline and push_bc == 1 and compact):
+    can_share = lookahead and gather_pipeline and push_bc == 1 and compact
+    if share_decay is None:
+        # The split scanner leaves 16 helpers available, one per head.
+        share_decay = int(os.getenv("CASCADE_SCAN_DECAY", "2")) if can_share else 0
+    if share_decay and not (share_decay in (1, 2) and can_share):
         raise ValueError("Shared decay requires compact pipelined scan with unicast B/C and convolution lookahead")
     fp, bf = scan_buffers(length, compact)
     if push_bc:
