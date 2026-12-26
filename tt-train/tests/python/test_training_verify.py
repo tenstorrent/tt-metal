@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The bring-up kit (``ttml.jobs.bringup``) on a small Llama ``transformers`` saves, and on bring-ups that get
+"""Model verification (``ttml.jobs.verify``) on a small Llama ``transformers`` saves, and on model packages that get
 something wrong: a tensor nothing reads, a layout that leaves a parameter out, a preset the model can't split for, a
 preset whose hf_config isn't the model's, an adapter PEFT reads as another projection."""
 
@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 
 from ttml.jobs import register_model_provider, register_preset
-from ttml.jobs.bringup import check_bringup, main
+from ttml.jobs.verify import main, verify_model
 from ttml.models import Llama
 
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
@@ -37,7 +37,7 @@ def _isolate_plugin_env(monkeypatch):
 
 @pytest.fixture(scope="module", autouse=True)
 def _no_open_device(release_metal_env):
-    """Bring-up checks open and close their own device: start and end the module with none open."""
+    """Verification checks open and close their own device: start and end the module with none open."""
     release_metal_env()
     yield
     release_metal_env()
@@ -116,7 +116,7 @@ def no_norm(monkeypatch):
 
 
 def test_a_checkpoint_the_package_builds_passes_the_checks_that_need_no_device(hf_dir):
-    checks = _by_name(check_bringup(hf_dir))
+    checks = _by_name(verify_model(hf_dir))
     assert checks["check_hf takes the checkpoint"].ok and checks["the layout reads every tensor"].ok
     assert checks["the presets' tensor-parallel splits"].ok is None, "no preset covers it"
     assert checks["its presets apply to a job"].ok is None
@@ -128,12 +128,12 @@ def test_a_tensor_nothing_reads_is_reported_naming_it(hf_dir, tmp_path):
     tensors = safetensors_numpy.load_file(str(copy / "model.safetensors"))
     tensors["model.extra.weight"] = np.zeros((4, 4), dtype=ml_dtypes.bfloat16)
     safetensors_numpy.save_file(tensors, str(copy / "model.safetensors"))
-    check = _by_name(check_bringup(copy))["the layout reads every tensor"]
+    check = _by_name(verify_model(copy))["the layout reads every tensor"]
     assert check.ok is False and "['model.extra.weight']" in check.detail
 
 
 def test_a_layout_that_leaves_a_parameter_out_is_reported_naming_its_tensor(hf_dir, no_norm):
-    check = _by_name(check_bringup(hf_dir, model_type=no_norm))["the layout reads every tensor"]
+    check = _by_name(verify_model(hf_dir, model_type=no_norm))["the layout reads every tensor"]
     assert check.ok is False and "['model.norm.weight']" in check.detail
 
 
@@ -154,14 +154,14 @@ def test_the_presets_of_the_model_are_checked(hf_dir, registries):
 
     preset("tiny/one", [1, 1], False)
     preset("tiny/two", [1, 2], True)
-    checks = _by_name(check_bringup(hf_dir))
+    checks = _by_name(verify_model(hf_dir))
     assert (
         checks["the presets' tensor-parallel splits"].ok
         and "[2]" in checks["the presets' tensor-parallel splits"].detail
     )
     assert checks["its presets apply to a job"].detail == "tiny/one, tiny/two"
     preset("tiny/four", [1, 4], True)  # 2 key/value heads don't split over 4 devices
-    check = _by_name(check_bringup(hf_dir))["the presets' tensor-parallel splits"]
+    check = _by_name(verify_model(hf_dir))["the presets' tensor-parallel splits"]
     assert check.ok is False and "divisible by TP size" in check.detail
 
 
@@ -187,10 +187,10 @@ def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
 
     preset("tiny/one", hidden)
     for name in ("my-org/tiny", None):
-        check = _by_name(check_bringup(hf_dir, model_name=name))["its presets apply to a job"]
+        check = _by_name(verify_model(hf_dir, model_name=name))["its presets apply to a job"]
         assert check.ok and check.detail == "tiny/one", name
     preset("tiny/wider", 2 * hidden)
-    check = _by_name(check_bringup(hf_dir, model_name="my-org/tiny"))["its presets apply to a job"]
+    check = _by_name(verify_model(hf_dir, model_name="my-org/tiny"))["its presets apply to a job"]
     assert check.ok is False and f"its config.json has hidden_size {hidden}, not {2 * hidden}" in check.detail
 
 
@@ -206,9 +206,9 @@ def test_the_command_line_reports_and_fails_on_a_failed_check(hf_dir, monkeypatc
         main([str(hf_dir), "--model-options", "[1, 2]"])
 
 
-def test_bringup_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_path, registries, expect_error):
+def test_verify_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_path, registries, expect_error):
     from llama_safetensors_helpers import hf_llama
-    from ttml.jobs.bringup import _off
+    from ttml.jobs.verify import _off
 
     # _off refuses NaN/Inf, shape mismatches, and zero-norm reference logits instead of silently passing.
     ones = np.ones((2, 4), dtype=np.float32)
@@ -225,14 +225,14 @@ def test_bringup_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pa
 
     # Non-tile-aligned / < 32 max_sequence_length, invalid logits_tolerance, and bare-str lora_targets are refused.
     with expect_error(ValueError, "at least 32"):
-        check_bringup(hf_dir, max_sequence_length=16)
+        verify_model(hf_dir, max_sequence_length=16)
     with expect_error(ValueError, "multiple of 32"):
-        check_bringup(hf_dir, max_sequence_length=48)
+        verify_model(hf_dir, max_sequence_length=48)
     for bad_tol in (float("inf"), float("nan"), 0.0, -0.1):
         with expect_error(ValueError, "logits_tolerance"):
-            check_bringup(hf_dir, logits_tolerance=bad_tol)
+            verify_model(hf_dir, logits_tolerance=bad_tol)
     with expect_error(TypeError, "lora_targets"):
-        check_bringup(hf_dir, lora_targets="q_proj")
+        verify_model(hf_dir, lora_targets="q_proj")
 
     # Ignored checkpoint keys (rotary_emb.inv_freq) and tied lm_head.weight are allowed by _unread_tensors.
     with_inv = tmp_path / "with_inv_freq"
@@ -240,7 +240,7 @@ def test_bringup_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pa
     tensors = safetensors_numpy.load_file(str(with_inv / "model.safetensors"))
     tensors["model.layers.0.self_attn.rotary_emb.inv_freq"] = np.zeros((16,), dtype=np.float32)
     safetensors_numpy.save_file(tensors, str(with_inv / "model.safetensors"))
-    assert _by_name(check_bringup(with_inv))["the layout reads every tensor"].ok
+    assert _by_name(verify_model(with_inv))["the layout reads every tensor"].ok
 
     # Hybrid [2, 2] DDP+TP preset checks tp_size=2 (not 4), and tied Llama TP auto-uses VocabParallel.
     tied_dir = tmp_path / "tied_llama"
@@ -260,7 +260,7 @@ def test_bringup_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pa
             "device_config": {"mesh_shape": [2, 2], "enable_ddp": True, "enable_tp": True},
         }
     )
-    tied_checks = _by_name(check_bringup(tied_dir))
+    tied_checks = _by_name(verify_model(tied_dir))
     assert tied_checks["the layout reads every tensor"].ok, tied_checks["the layout reads every tensor"]
     tp_check = tied_checks["the presets' tensor-parallel splits"]
     assert tp_check.ok and "[2]" in tp_check.detail, tp_check
@@ -270,7 +270,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     """Host-only regression tests for all 4 Copilot fixes + provider-options isolation + mesh.open() failure."""
     from ttml.formats import WeightRule
     from ttml.formats.hf import HfLoadPlan, HfSpec
-    from ttml.jobs.bringup import _device_checks, _unread_tensors
+    from ttml.jobs.verify import _device_checks, _unread_tensors
     from ttml.jobs.model import BuiltModel, HfModelProvider, ModelSettings
 
     # 1. HfSpec.aliases (str -> str) + prepare_load(slice_rows) resolve cleanly in _unread_tensors & round_trip.
@@ -410,7 +410,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     ]
     assert np.all(assigned_peft["M/qkv/lora_B"][..., 4:8, :] == 0.0), "unadapted fused lora_B rows must be zeroed"
 
-    # 3. Failing mesh.open() is recorded as FAIL rather than crashing check_bringup.
+    # 3. Failing mesh.open() is recorded as FAIL rather than crashing verify_model.
     bad_mesh = SimpleNamespace(
         fsdp=False,
         dp_size=1,
@@ -434,7 +434,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
             pass
 
     register_model_provider("no_hf_prov", _NonHfProvider)
-    no_hf_checks = _by_name(check_bringup(hf_dir, model_provider="no_hf_prov", max_sequence_length=32))
+    no_hf_checks = _by_name(verify_model(hf_dir, model_provider="no_hf_prov", max_sequence_length=32))
     assert no_hf_checks["check_hf takes the checkpoint"].ok is True
     assert no_hf_checks["the layout reads every tensor"].ok is None
 
@@ -487,7 +487,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
             "training_config": {"sft_config": {"model": {"options": {}}}},
         }
     )
-    nested_checks = _by_name(check_bringup(hf_dir, preset="nested/p150-lora", max_sequence_length=32))
+    nested_checks = _by_name(verify_model(hf_dir, preset="nested/p150-lora", max_sequence_length=32))
     assert nested_checks["its presets apply to a job"].ok is True, nested_checks["its presets apply to a job"]
 
     # Selecting a preset that pins options without provider still inherits those options for a non-hf provider.
@@ -500,25 +500,25 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
 
     register_model_provider("preset_only_prov", _PresetOnlyProvider)
     po_checks = _by_name(
-        check_bringup(hf_dir, preset="nested/p150-other", model_provider="preset_only_prov", max_sequence_length=32)
+        verify_model(hf_dir, preset="nested/p150-other", model_provider="preset_only_prov", max_sequence_length=32)
     )
     assert po_checks["check_hf takes the checkpoint"].ok is True and seen_preset_only == [{"preset_only": "ok"}]
 
     override_checks = _by_name(
-        check_bringup(hf_dir, preset="nested/p150-lora", model_provider="hf", max_sequence_length=32)
+        verify_model(hf_dir, preset="nested/p150-lora", model_provider="hf", max_sequence_length=32)
     )
     assert override_checks["check_hf takes the checkpoint"].ok is True, override_checks["check_hf takes the checkpoint"]
 
 
 def test_plugins_flag_loads_and_reports_bad_plugin(hf_dir, tmp_path, registries, monkeypatch):
-    bad = _by_name(check_bringup(hf_dir, plugins=["nonexistent_bringup_plugin_xyz"]))
+    bad = _by_name(verify_model(hf_dir, plugins=["nonexistent_verify_plugin_xyz"]))
     assert bad["the plug-ins load"].ok is False
 
-    mod_name = f"bringup_plug_{uuid.uuid4().hex[:8]}"
+    mod_name = f"verify_plug_{uuid.uuid4().hex[:8]}"
     (tmp_path / f"{mod_name}.py").write_text("REGISTERED = True\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
-        ok = _by_name(check_bringup(hf_dir, plugins=[mod_name], max_sequence_length=32))
+        ok = _by_name(verify_model(hf_dir, plugins=[mod_name], max_sequence_length=32))
         assert ok["the plug-ins load"].ok is True and mod_name in ok["the plug-ins load"].detail
     finally:
         sys.modules.pop(mod_name, None)
@@ -530,7 +530,7 @@ def test_the_device_checks_pass_on_a_model_ttml_builds(checkpoint, request, rele
     """In bfloat16, and in float32, which the model holds in bfloat16: its export is the checkpoint rounded to it."""
     pytest.importorskip("peft")
     release_metal_env()
-    checks = _by_name(check_bringup(request.getfixturevalue(checkpoint), max_sequence_length=32, on_device=True))
+    checks = _by_name(verify_model(request.getfixturevalue(checkpoint), max_sequence_length=32, on_device=True))
     failed = {name: check.detail for name, check in checks.items() if check.ok is False}
     assert not failed, failed
     for name in (
@@ -549,7 +549,7 @@ def test_the_device_checks_pass_on_a_model_ttml_builds(checkpoint, request, rele
 def test_an_adapter_peft_reads_as_another_projection_fails_the_logits_check(
     hf_dir, tmp_path, monkeypatch, release_metal_env
 ):
-    """A bring-up whose adapters PEFT reads as other projections, the same way on export and on load (as a wrong
+    """A model package whose adapters PEFT reads as other projections, the same way on export and on load (as a wrong
     mapping does), round-trips: only peft's logits tell. Here q_proj's and o_proj's adapters (of one shape) trade
     names."""
     pytest.importorskip("peft")
@@ -576,7 +576,7 @@ def test_an_adapter_peft_reads_as_another_projection_fails_the_logits_check(
     monkeypatch.setattr(peft_io, "export_peft", export_traded)
     monkeypatch.setattr(peft_io, "load_peft", load_traded)
     release_metal_env()
-    checks = _by_name(check_bringup(hf_dir, max_sequence_length=32, lora_targets=("q_proj", "o_proj"), on_device=True))
+    checks = _by_name(verify_model(hf_dir, max_sequence_length=32, lora_targets=("q_proj", "o_proj"), on_device=True))
     assert checks["a PEFT adapter exported from it loads back"].ok, "the round trip can't tell"
     check = checks["its logits with a PEFT adapter match peft's"]
     assert check.ok is False and "off peft's" in check.detail, check
@@ -585,7 +585,7 @@ def test_an_adapter_peft_reads_as_another_projection_fails_the_logits_check(
 @pytest.mark.requires_device
 def test_a_parameter_left_at_its_initial_value_fails_the_build(hf_dir, no_norm, release_metal_env):
     release_metal_env()
-    check = _by_name(check_bringup(hf_dir, model_type=no_norm, max_sequence_length=32, on_device=True))[
+    check = _by_name(verify_model(hf_dir, model_type=no_norm, max_sequence_length=32, on_device=True))[
         "it builds with every parameter loaded"
     ]
     assert check.ok is False and "Llama/ln_fc/gamma" in check.detail
@@ -595,44 +595,44 @@ def _register_custom_provider(name: str):
     """Register an external ModelProvider that accepts a custom HF model_type unknown to ttml.models.check_hf."""
     from ttml.jobs.model import HfModelProvider
 
-    class CustomBringupProvider(HfModelProvider):
+    class CustomModelProvider(HfModelProvider):
         def __init__(self, settings, mesh):
-            # Pretend the checkpoint's custom model_type maps onto Llama underneath (real bring-ups build their own
+            # Pretend the checkpoint's custom model_type maps onto Llama underneath (real model packages build their own
             # AbstractModuleBase + hf_spec). Strip custom options before delegating to HfModelProvider.
             self.custom_options = dict(settings.options)
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
 
-    register_model_provider(name, CustomBringupProvider)
-    return CustomBringupProvider
+    register_model_provider(name, CustomModelProvider)
+    return CustomModelProvider
 
 
-def test_an_external_model_provider_passes_bringup_checks_without_device(hf_dir, tmp_path, registries):
-    """A bring-up package whose model_type is unknown to ttml.models.check_hf registers a ModelProvider and a Preset
-    pinning sft_config.model.provider; check_bringup validates it via --preset, --model-provider, or preset lookup."""
+def test_an_external_model_provider_passes_verify_checks_without_device(hf_dir, tmp_path, registries):
+    """A model package whose model_type is unknown to ttml.models.check_hf registers a ModelProvider and a Preset
+    pinning sft_config.model.provider; verify_model validates it via --preset, --model-provider, or preset lookup."""
     custom_dir = tmp_path / "custom_arch"
     shutil.copytree(hf_dir, custom_dir)
     cfg = json.loads((custom_dir / "config.json").read_text())
-    cfg["model_type"] = "custom_bringup_arch"
+    cfg["model_type"] = "custom_verify_arch"
     (custom_dir / "config.json").write_text(json.dumps(cfg))
 
     # Built-in hf provider refuses the unknown model_type.
-    hf_checks = _by_name(check_bringup(custom_dir))
+    hf_checks = _by_name(verify_model(custom_dir))
     assert hf_checks["check_hf takes the checkpoint"].ok is False
-    assert "custom_bringup_arch" in hf_checks["check_hf takes the checkpoint"].detail
+    assert "custom_verify_arch" in hf_checks["check_hf takes the checkpoint"].detail
 
-    _register_custom_provider("custom_bringup")
+    _register_custom_provider("custom_verify")
     register_preset(
         {
             "preset": {
                 "name": "custom/p150-lora",
                 "models": ["my-org/custom-model"],
-                "hf_config": {"model_type": "custom_bringup_arch", "hidden_size": cfg["hidden_size"]},
+                "hf_config": {"model_type": "custom_verify_arch", "hidden_size": cfg["hidden_size"]},
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
             "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "custom_bringup", "options": {"tag": "v1"}}}},
+            "training_config": {"sft_config": {"model": {"provider": "custom_verify", "options": {"tag": "v1"}}}},
         }
     )
 
@@ -640,9 +640,9 @@ def test_an_external_model_provider_passes_bringup_checks_without_device(hf_dir,
     for kwargs in (
         {"model_name": "my-org/custom-model"},
         {"model_name": "my-org/custom-model", "preset": "custom/p150-lora"},
-        {"model_provider": "custom_bringup", "model_options": {"tag": "v1"}},
+        {"model_provider": "custom_verify", "model_options": {"tag": "v1"}},
     ):
-        checks = _by_name(check_bringup(custom_dir, max_sequence_length=32, **kwargs))
+        checks = _by_name(verify_model(custom_dir, max_sequence_length=32, **kwargs))
         failed = {k: v.detail for k, v in checks.items() if v.ok is False}
         assert not failed, (kwargs, failed)
         assert checks["check_hf takes the checkpoint"].ok
@@ -650,12 +650,12 @@ def test_an_external_model_provider_passes_bringup_checks_without_device(hf_dir,
         assert checks["its presets apply to a job"].ok
 
     # Unknown preset fails cleanly.
-    bad = _by_name(check_bringup(custom_dir, preset="custom/does-not-exist"))
+    bad = _by_name(verify_model(custom_dir, preset="custom/does-not-exist"))
     assert bad["the preset exists"].ok is False
 
     # CLI flags --model-provider, --model-options, and --preset all parse and pass.
     assert main([str(custom_dir), "--model-name", "my-org/custom-model", "--preset", "custom/p150-lora"]) == 0
-    assert main([str(custom_dir), "--model-provider", "custom_bringup", "--model-options", '{"tag": "v1"}']) == 0
+    assert main([str(custom_dir), "--model-provider", "custom_verify", "--model-options", '{"tag": "v1"}']) == 0
 
 
 def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_dir, registries, monkeypatch):
@@ -664,7 +664,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     import ttml
 
     from ttml.jobs import read_config
-    from ttml.jobs.bringup import _AbortStep
+    from ttml.jobs.verify import _AbortStep
 
     events: list[str] = []
     seen_configs: list[dict] = []
@@ -704,7 +704,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     monkeypatch.setattr("ttml.jobs.job.TrainingJob", FakeJob)
     monkeypatch.setattr(ttml.core.distributed, "release_metal_env", lambda: events.append("release"))
 
-    checks = _by_name(check_bringup(hf_dir, max_sequence_length=32, check_reuse=True))
+    checks = _by_name(verify_model(hf_dir, max_sequence_length=32, check_reuse=True))
     reuse = checks["back-to-back TrainingJob runs release the device cleanly"]
     assert reuse.ok is True, reuse.detail
     assert seen_errors == [_AbortStep]
@@ -735,7 +735,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
         }
     )
     seen_configs.clear()
-    full_checks = _by_name(check_bringup(hf_dir, preset="tiny/full-prec", max_sequence_length=32, check_reuse=True))
+    full_checks = _by_name(verify_model(hf_dir, preset="tiny/full-prec", max_sequence_length=32, check_reuse=True))
     assert full_checks["back-to-back TrainingJob runs release the device cleanly"].ok is True
     assert "lora" not in seen_configs[0]["training_config"]["sft_config"]
     assert seen_configs[0]["training_config"]["precision"] == {"master_dtype": "float32"}
@@ -750,7 +750,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
             return super().train()
 
     monkeypatch.setattr("ttml.jobs.job.TrainingJob", FailingSecondJob)
-    bad = _by_name(check_bringup(hf_dir, max_sequence_length=32, check_reuse=True))
+    bad = _by_name(verify_model(hf_dir, max_sequence_length=32, check_reuse=True))
     reuse_bad = bad["back-to-back TrainingJob runs release the device cleanly"]
     assert reuse_bad.ok is False and "leaked tensor from first job" in reuse_bad.detail
     assert events[-2:] == ["cleanup:2", "release"]
@@ -764,27 +764,27 @@ def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path
     custom_dir = tmp_path / "custom_arch_dev"
     shutil.copytree(hf_dir, custom_dir)
     cfg = json.loads((custom_dir / "config.json").read_text())
-    cfg["model_type"] = "custom_bringup_arch"
+    cfg["model_type"] = "custom_verify_arch"
     (custom_dir / "config.json").write_text(json.dumps(cfg))
 
-    _register_custom_provider("custom_bringup_dev")
+    _register_custom_provider("custom_verify_dev")
     register_preset(
         {
             "preset": {
                 "name": "custom-dev/p150-lora",
                 "models": ["my-org/custom-dev"],
-                "hf_config": {"model_type": "custom_bringup_arch", "hidden_size": cfg["hidden_size"]},
+                "hf_config": {"model_type": "custom_verify_arch", "hidden_size": cfg["hidden_size"]},
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 32, "max_tokens_per_device": 64},
             },
             "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "custom_bringup_dev"}}},
+            "training_config": {"sft_config": {"model": {"provider": "custom_verify_dev"}}},
         }
     )
 
     checks = _by_name(
-        check_bringup(
+        verify_model(
             custom_dir,
             model_name="my-org/custom-dev",
             preset="custom-dev/p150-lora",
