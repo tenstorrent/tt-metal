@@ -275,12 +275,12 @@ def repeat(layers, ram, rounds):
         # Two long rows alone on the chips, so each lies on more than three K cores, each pair on a fresh image: the numbers of the sparse layers
         # start again there, and the 1024th and the 2048th (steps 86 and 171) look like counts of a histogram. Ten steps, 18 times. The context
         # is the row's own blocks over and over, but the block it writes, its last one, stands there once. Round 0 only settles what the steps
-        # read of each other. Pair -1 comes before that last block has been written: its values are only printed, they can be anything
+        # read of each other. Every block is written first: a row that reads one nobody wrote gives infinities, and they stay in its window ring
+        # and in what it writes from then on (1226_115157, 1226_120923)
         rng, bad, seen, odd = np.random.default_rng(11), 0, 0, []
-        for pair in range(-1, 12):
-            if pair == 0:
-                for k in range(at, blocks * 256):
-                    step(k)
+        for k in range(at, blocks * 256):
+            step(k)
+        for pair in range(12):
             rows, where = rng.permutation(16)[:2], [4 * int(rng.integers(6000, 7500)), 4 * int(rng.integers(8800, 10300))]
             where = [w - max(0, w % 256 - 244) for w in where]
             pos = np.full(16, -1)
@@ -299,16 +299,16 @@ def repeat(layers, ram, rounds):
                     six.step()
                     x.append(six.read_logits()[rows].copy())
                 x = np.stack(x)
-                if q > 1 and pair >= 0:
+                if q > 1:
                     d = (x != first).any(2)
                     bad, seen = bad + int(d.sum()), seen + d.size
                     if d.any():
                         print(f"RES   rows {rows.tolist()} at {where}, steps {10 * q + 1}-{10 * q + 10} after a load: differ in (step, row) {[(10 * q + 1 + int(i), int(rows[k])) for i, k in np.argwhere(d)]}", flush=True)
                 elif q == 1:
                     first = x
-                    odd += [(pair, int(rows[k])) for k in range(2) if pair >= 0 and not (np.isfinite(x[:, k]).all() and (np.abs(x[:, k]).max(1) > 0).all())]
+                    odd += [(pair, int(rows[k])) for k in range(2) if not (np.isfinite(x[:, k]).all() and (np.abs(x[:, k]).max(1) > 0).all())]
                     for k in range(2):
-                        print(f"RES   pair {pair} row {rows[k]} at {where[k]}: {values(x[:, k])}", flush=True)
+                        print(f"RES   pair {pair} row {rows[k]} at {where[k]}, first step: {values(x[:1, k])}", flush=True)
             print(f"RES step: pair {pair} of 12, rows {rows.tolist()} at {where}", flush=True)
             if stuck(six.d, f"rows at {where}"):
                 return check("two long rows after a load of the image: no wait gave up", False)
