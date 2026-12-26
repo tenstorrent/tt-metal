@@ -2,12 +2,13 @@
   TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=work/ptime python -m ...tests.test_p_time layer:T:text ...      (tools/djob.sh)
   python -m ...tests.test_p_time read file.csv layer:T:text ...   (host; the cases in the order in which they ran)
   TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=2000 (and the two above) python -m ...tests.test_p_time chain T text     (tools/djob.sh)
-  python -m ...tests.test_p_time readchain file.csv file.json      (host)
+  python -m ...tests.test_p_time readchain file.csv file.json T      (host)
 chain: layers 0-5 with their attentions (tests/test_p_chain.py), time by kind of layer and program, and from it the time of 42 layers.
 Each case is tests/test_p_layer.py as it is (from gate x values on), all under one mesh. The table is of the last replay of the trace."""
 import contextlib, os, sys
 import numpy as np
 
+SPARSE = ("keys and state", "scores", "lists", "choice", "sparse attention", "parts", "sum of parts")
 EDGE = ["shuffle out", "boundary", "shuffle in"]
 MLP = ["matmul 1", "glue 1", "shuffle 1", "glue 2", "experts", "sums to bf16", "tilize", "shuffle 2", "add parts", "matmul 2", "matmul 3", "glue 5"]
 
@@ -69,13 +70,14 @@ def chain(T, text):
         test_p_chain.main(0, 5, T, text)
     except SystemExit as e:
         rc = int(e.code or 0)
-    readchain(d + "/.logs/profile_log_device.csv", d + "/chain.json")
+    readchain(d + "/.logs/profile_log_device.csv", d + "/chain.json", T)
     sys.exit(rc)
 
 
-def readchain(path, names_):
+def readchain(path, names_, T):
     """each program's time is from the first core's start to the first core's start of the next, so the parts add up to the whole"""
     import json
+    from models.autoports.tencent_hy4_1_flash.tools.prefill_floor import parts as floors
     from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
 
     lab = [tuple(x) for x in json.load(open(names_))]
@@ -110,14 +112,21 @@ def readchain(path, names_):
         i = seen[k, l, n] = seen.get((k, l, n), 0) + 1
         parts.setdefault(k, {}).setdefault(n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in")), {}).setdefault(l, 0)
         parts[k][n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in"))][l] += span[b]
+    floor, low, att = floors(T), {}, ("swa", *SPARSE)
     n, total, rows = {"start": 1, "dense": 1, "engram": len(L.ENGRAM), "sparse": len(L.DSA) - 1, "sliding": 42 - len(L.DSA)}, 0, {}
     for k, q in parts.items():
         print(f"RES -- {k} ({n[k]} in the model): " + "; ".join(f"{a} {'/'.join(f'{v:.0f}' for v in x.values())}" for a, x in q.items()))
         for a, x in q.items():
             v = n[k] * np.mean(list(x.values())) / 1e3
             a = a if a[-2:] not in (" 1", " 2", " 3") or not a.startswith(("shuffle out", "shuffle in", "boundary")) else a[:-2]
+            a = "attention" if a in att else a
             rows[a], total = rows.get(a, 0) + v, total + v
-    print(f"RES SUMMARY 42 layers from layers 0-5: {total:.1f} ms; by program, ms: " + ", ".join(f"{a} {v:.1f}" for a, v in sorted(rows.items(), key=lambda x: -x[1])))
+            if a in floor and a != "attention" and k in ("sliding", "sparse"):
+                low[a] = low.get(a, 0) + n[k] * floor[a][k == "sparse"] / 1e3
+    low["attention"] = (n["sliding"] * floor["attention"][0] + (n["sparse"] + 1) * floor["attention"][1]) / 1e3
+    print(f"RES SUMMARY 42 layers from layers 0-5: {total:.1f} ms; by program, time / floor / gap, ms (floors: tools/prefill_floor.py; none for the start, the engram layers and layer 0's MLP):")
+    for a, v in sorted(rows.items(), key=lambda x: low.get(x[0], 0) - x[1]):
+        print(f"RES   {a:18s} {v:6.1f} {low[a] if a in low else float('nan'):6.1f} {v - low.get(a, 0):6.1f}")
 
 
 def table(case, ev, mhz):
@@ -160,7 +169,7 @@ if __name__ == "__main__":
     if a[0] == "read":
         read(a[1], a[2:])
     elif a[0] == "readchain":
-        readchain(*a[1:3])
+        readchain(a[1], a[2], int(a[3]))
     elif a[0] == "chain":
         chain(int(a[1]), a[2])
     else:
