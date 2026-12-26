@@ -72,7 +72,7 @@ std::optional<CoreRange> configure_kernels(
 
     std::vector<uint32_t> pcie_bench_compile_args(12, 0);
     if (is_writer) {
-        pcie_bench_compile_args[5] = 0;                     // reserved_0
+        pcie_bench_compile_args[5] = context.device_address.unreserved;  // my_wr_src_addr
         pcie_bench_compile_args[6] = pcie_offset;           // pcie_wr_base
         pcie_bench_compile_args[7] = pcie_size;             // pcie_wr_size
         pcie_bench_compile_args[8] = kernel_transfer_size;  // pcie_wr_transfer_size

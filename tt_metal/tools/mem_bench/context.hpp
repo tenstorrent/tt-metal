@@ -67,7 +67,8 @@ struct Context {
             device_address.cycles = l1_base;
             device_address.rd_bytes = align(device_address.cycles + sizeof(uint32_t), l1_alignment);
             device_address.wr_bytes = align(device_address.rd_bytes + sizeof(uint32_t), l1_alignment);
-            device_address.unreserved = align(device_address.wr_bytes + sizeof(uint32_t), l1_alignment);
+            // L1 buffer for PCIe reads and writes, so it must be PCIe aligned
+            device_address.unreserved = align(device_address.wr_bytes + sizeof(uint32_t), hal::get_pcie_alignment());
         }
         devices = devices_;
         total_size = total_size_;
