@@ -3,6 +3,28 @@
 #include "fabric.hpp"
 #include "attention_prefill_common.hpp"
 
+inline void prefill_barrier(uint32_t core) {
+    if constexpr (cascade_prefill::worker_count == 100) {
+        barrier(core);
+    } else {
+        constexpr uint32_t peers = cascade_prefill::worker_count - 1;
+        auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+        auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        if (core == 0) {
+            noc_semaphore_wait(arrived, peers);
+            noc_semaphore_set(arrived, 0);
+            noc_semaphore_set(ready, 1);
+            noc_semaphore_set_multicast(get_semaphore(1), grid_addr(get_semaphore(1)), peers);
+            noc_async_write_barrier();
+        } else {
+            const uint32_t lo = get_arg_val<uint32_t>(6);
+            noc_semaphore_inc(get_noc_addr(lo & 255, lo >> 8, get_semaphore(0)), 1);
+            noc_semaphore_wait(ready, 1);
+            noc_semaphore_set(ready, 0);
+        }
+    }
+}
+
 void kernel_main() {
     using namespace cascade_prefill;
     const auto core = get_arg_val<uint32_t>(0);
@@ -25,7 +47,7 @@ void kernel_main() {
     noc_async_read_barrier();
     auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(map_base);
     const uint32_t buf = get_write_ptr(2);
-    for (uint32_t row = core * 32; row < length; row += 100 * 32) {
+    for (uint32_t row = core * 32; row < length; row += worker_count * 32) {
         const uint32_t first = start + row;
         const uint32_t rows = minimum(length - row, 32);
         for (uint32_t i = 0; i < 8; ++i) {
@@ -55,17 +77,17 @@ void kernel_main() {
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(22) + level * 32), 0);
         }
     }
-    barrier(core);
+    prefill_barrier(core);
     cb_push_back(0, 1);
 
     const uint32_t total = count(length);
-    for (uint32_t work = core; work < total * lanes; work += 100) {
+    for (uint32_t work = core; work < total * lanes; work += worker_count) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
         if constexpr (lanes > 1) {
-            const uint32_t row = task(i, total) / groups * 32;
+            const uint32_t row = first_row(task(i, total));
             const uint32_t n = active(start + row);
-            const uint32_t pages = (start + minimum(row + 32, length) + 127) / 128;
+            const uint32_t pages = (start + minimum(end_row(task(i, total)), length) + 127) / 128;
             if (lane >= n) {
                 continue;
             }
@@ -105,13 +127,14 @@ void kernel_main() {
         cb_wait_front(8, heads * 4);
         const auto src = get_read_ptr(8);
         const uint32_t tile = task(i, total) * heads * 4;
-        for (uint32_t j = 0; j < heads * 4; ++j) {
+        const uint32_t valid_tiles = minimum(heads * 4, ((length + 31) / 32) * 32 - tile);
+        for (uint32_t j = 0; j < valid_tiles; ++j) {
             noc_async_write_page(tile + j, out, src + j * 2048);
         }
         noc_async_write_barrier();
         cb_pop_front(8, heads * 4);
     }
     if constexpr (lanes > 1) {
-        barrier(core);
+        prefill_barrier(core);
     }
 }

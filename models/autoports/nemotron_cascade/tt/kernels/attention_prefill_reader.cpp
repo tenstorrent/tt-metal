@@ -14,9 +14,7 @@ inline void zero_after(uint32_t tile, uint32_t rows) {
     }
 }
 
-inline void causal_mask(uint32_t first, uint32_t end, uint32_t page) {
-    cb_reserve_back(7, heads * 4);
-    const auto base = get_write_ptr(7);
+inline void make_mask(uint32_t base, uint32_t first, uint32_t end, uint32_t page) {
     auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     for (uint32_t t = 0; t < 4; ++t) {
         for (uint32_t f = 0; f < 4; ++f) {
@@ -30,8 +28,21 @@ inline void causal_mask(uint32_t first, uint32_t end, uint32_t page) {
             }
         }
     }
+}
+
+inline void causal_mask(uint32_t first, uint32_t end, uint32_t page, uint32_t item) {
+    cb_reserve_back(7, heads * 4);
+    const auto base = get_write_ptr(7);
+    const uint32_t split = 8 - (item * heads) % 8;
+    make_mask(base, first, end, page);
+    if (split < heads) {
+        make_mask(base + split * 8192, first + 32, end, page);
+    }
     for (uint32_t h = 1; h < heads; ++h) {
-        noc_async_read(get_noc_addr(base), base + h * 8192, 8192);
+        if (h != split) {
+            const uint32_t source = h > split ? base + split * 8192 : base;
+            noc_async_read(get_noc_addr(source), base + h * 8192, 8192);
+        }
     }
     noc_async_read_barrier();
     cb_push_back(7, heads * 4);
@@ -55,22 +66,23 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[1] = length;
     cb_push_back(3, 1);
     const uint32_t total = count(length);
-    for (uint32_t work = core; work < total * lanes; work += 100) {
+    for (uint32_t work = core; work < total * lanes; work += worker_count) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
         const uint32_t item = task(i, total);
-        const uint32_t row = item / groups * 32;
+        const uint32_t row = first_row(item);
         const uint32_t first = start + row;
-        const uint32_t end = start + minimum(row + 32, length);
+        const uint32_t end = start + minimum(end_row(task(i, total)), length);
         const uint32_t n = active(first);
         if (lane >= n) {
             continue;
         }
-        const uint32_t qtile = row / 32 * 40 + item % groups * heads * 4;
         cb_reserve_back(4, heads * 4);
         const uint32_t qbase = get_write_ptr(4);
         for (uint32_t j = 0; j < heads * 4; ++j) {
-            noc_async_read_page(qtile + j, qkv, qbase + j * 2048);
+            const uint32_t index = minimum(item * heads + j / 4, (length + 31) / 32 * 8 - 1);
+            const uint32_t qtile = index / 8 * 40 + index % 8 * 4 + j % 4;
+            noc_async_read_page(qtile, qkv, qbase + j * 2048);
         }
         noc_async_read_barrier();
         if (end - first < 32) {
@@ -104,7 +116,7 @@ void kernel_main() {
             cb_push_back(5, 16);
             cb_push_back(6, 16);
             if (page * 128 + 128 > first + 1) {
-                causal_mask(first, end, page);
+                causal_mask(first, end, page, item);
             }
         }
     }

@@ -27,12 +27,12 @@ void kernel_main() {
     const uint32_t total = count(length);
     cb_pop_front(3, 1);
     matmul_init(q, k);
-    for (uint32_t work = core; work < total * lanes; work += 100) {
+    for (uint32_t work = core; work < total * lanes; work += worker_count) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
-        const uint32_t row = task(i, total) / groups * 32;
+        const uint32_t row = first_row(task(i, total));
         const uint32_t first = start + row;
-        const uint32_t end = start + minimum(row + 32, length);
+        const uint32_t end = start + minimum(end_row(task(i, total)), length);
         const uint32_t n = active(first);
         if (lane >= n) {
             continue;

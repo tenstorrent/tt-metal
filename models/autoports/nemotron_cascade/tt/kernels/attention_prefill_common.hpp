@@ -9,23 +9,21 @@ static_assert(lanes <= 12 && (lanes == 1 || heads == 1));
 // The first page of each stripe must have a valid key for every query.
 // Otherwise a row with all scores masked starts its max at -infinity.
 constexpr uint32_t active(uint32_t first) { return first / 128 + 1 < lanes ? first / 128 + 1 : lanes; }
-constexpr uint32_t groups = 8 / heads;
+constexpr uint32_t worker_count = PREFILL_WORKERS;
 // A traced single tile can be partially filled. Preserve the static
 // length for larger chunks and for untraced partial dispatches.
 constexpr uint32_t valid_length(uint32_t length, uint32_t valid) {
     return length == 32 && valid > 0 && valid < 32 ? valid : length;
 }
-constexpr uint32_t count(uint32_t length) { return ((length + 31) / 32) * groups; }
-// Pair long traversals with short ones, putting the last, partial wave
-// on the shortest queries to minimize tail imbalance.
+constexpr uint32_t count(uint32_t length) { return (((length + 31) / 32) * 8 + heads - 1) / heads; }
+constexpr uint32_t first_row(uint32_t item) { return item * heads / 8 * 32; }
+constexpr uint32_t end_row(uint32_t item) { return ((item + 1) * heads + 7) / 8 * 32; }
+// Pair descending and ascending waves of traversal lengths. The final
+// partial wave uses the shortest of the remaining queries.
 constexpr uint32_t task(uint32_t i, uint32_t total) {
-    const uint32_t pairs = total / 200;
-    const uint32_t p = i / 200;
-    const uint32_t j = i % 200;
-    if (p >= pairs) {
-        return total - pairs * 100 - 1 - j;
-    }
-    return j < 100 ? total - 1 - 100 * p - j : p * 100 + j - 100;
+    const uint32_t p = i / (2 * worker_count);
+    const uint32_t j = i % (2 * worker_count);
+    return j < worker_count ? total - 1 - worker_count * p - j : p * worker_count + j - worker_count;
 }
 constexpr uint32_t half_row(uint32_t row, uint32_t half) { return (row / 16) * 1024 + half * 512 + (row % 16) * 32; }
 constexpr uint32_t minimum(uint32_t x, uint32_t y) { return x < y ? x : y; }

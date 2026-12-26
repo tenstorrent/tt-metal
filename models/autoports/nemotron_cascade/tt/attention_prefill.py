@@ -20,11 +20,14 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
         raise ValueError("Expected nonempty prefill with 8 Q heads and one local KV head")
     # Share each 128-token KV read across as many heads as possible while
     # maintaining enough independent work to fill the grid.
-    heads = 4 if tiles >= 96 else 2 if tiles >= 48 else 1
+    # A 4096-row chunk has 1024 query tiles. Five per traversal leaves
+    # 205 traversals for two waves on the full 110-core worker grid.
+    heads = 5 if length == 4096 else 4 if tiles >= 96 else 2 if tiles >= 48 else 1
+    width = 11 if heads == 5 else 10
     # Small prompt tiles have too few independent queries to fill the grid.
     # Stripe their KV traversal and combine partial online states in L1.
-    lanes = max(1, 96 // (tiles * (8 // heads)))
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
+    lanes = max(1, 96 // ((tiles * 8 + heads - 1) // heads))
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(width - 1, 9))])
     n = heads
     bf = {0: 1, 1: 16, 2: 8, 3: 1, 4: 8 * n, 5: 32, 6: 32, 7: 8 * n, 8: 8 * n}
     fp = {9: 4 * n, 10: n, 11: n, 12: 4 * n, 13: n, 14: n, 15: 4 * n, 16: n}
@@ -41,16 +44,16 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
                 modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
 
-    def xy(i):
-        c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i))
+    def xy(i, j=None):
+        c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i if j is None else j))
         return c.x + c.y * 256
 
     tensors = [projected, output, *aux, metadata, page_table]
     args = [t.buffer_address() for t in tensors]
-    args[5:5] = [xy(0), xy(9)]
+    args[5:5] = [xy(0), xy(width - 1, 9)]
     rt = ttnn.RuntimeArgs()
-    for i in range(100):
-        rt[i % 10][i // 10] = [i, *args, length]
+    for i in range(width * 10):
+        rt[i % width][i // width] = [i, *args, length]
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
@@ -67,7 +70,13 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
         ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / ("attention_prefill_" + name + ".cpp")),
             core_ranges=cores,
-            defines=[("Q_HEADS", str(heads)), ("BATCH_SIZE", "32"), ("KV_LANES", str(lanes)), ("ATTENTION", "1")],
+            defines=[
+                ("Q_HEADS", str(heads)),
+                ("BATCH_SIZE", "32"),
+                ("KV_LANES", str(lanes)),
+                ("PREFILL_WORKERS", str(width * 10)),
+                ("ATTENTION", "1"),
+            ],
             compile_time_args=[xy(i) for i in range(10)] if name == "writer" else [],
             runtime_args=rt,
             config=config,
