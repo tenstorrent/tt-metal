@@ -19,6 +19,7 @@ from helpers.llk_params import (
 from helpers.matmul_sweep import (
     DEST_RT_CT_BLOCKS,
     MATMUL_CONFIG_AXES,
+    MATMUL_FLOAT16_FORMATS,
     MATMUL_MIXED_B_FIDELITIES,
     MATMUL_MIXED_B_FORMATS,
     MatmulConfig,
@@ -136,7 +137,8 @@ def _perf_matmul_dest_acc_modes(formats):
     return [DestAccumulation.No, DestAccumulation.Yes]
 
 
-# The mixed-B slice (block-float in1) is the one test_matmul sweeps, at its fidelities only.
+# The Float16 and mixed-B (block-float in1) slices are the ones test_matmul sweeps, the
+# mixed-B slice at its fidelities only.
 PERF_MATMUL_PARAMS = [
     (*combination, math_fidelity)
     for formats, fidelities in (
@@ -146,6 +148,7 @@ PERF_MATMUL_PARAMS = [
             ),
             ALL_MATH_FIDELITIES,
         ),
+        (MATMUL_FLOAT16_FORMATS, ALL_MATH_FIDELITIES),
         (MATMUL_MIXED_B_FORMATS, MATMUL_MIXED_B_FIDELITIES),
     )
     for combination in matmul_combos(formats, _perf_matmul_dest_acc_modes)
@@ -272,12 +275,12 @@ def _fits_tiny_perf_tile_shape(cfg) -> bool:
     )
 
 
-def generate_perf_matmul_combinations():
+def generate_perf_matmul_combinations(formats_list=MATH_MATMUL_FORMATS):
     """Regular matmul: dest-filling RT x CT grids, dest occupancy blocks, and mid-fill when they fit dest, with KT in {1, 4}."""
     combinations = []
     bfloat16_formats = {DataFormat.Float16_b, DataFormat.Float32}
 
-    for fmt in MATH_MATMUL_FORMATS:
+    for fmt in formats_list:
         is_fpu_bfloat16 = (
             fmt.input_format in bfloat16_formats
             and fmt.output_format in bfloat16_formats
@@ -332,6 +335,13 @@ def generate_perf_matmul_combinations():
 
 MATH_MATMUL_COMBINATIONS = generate_perf_matmul_combinations()
 
+# The Float16 slice of test_math_matmul: per-tile grid, dest_sync=Half.
+FLOAT16_MATH_MATMUL_COMBINATIONS = [
+    cfg
+    for cfg in generate_perf_matmul_combinations(MATMUL_FLOAT16_FORMATS)
+    if cfg.dest_sync == DestSync.Half
+]
+
 TINY_TILES_MATMUL_COMBINATIONS = [
     cfg
     for cfg in sweep_tiny_tiles_matmul(
@@ -369,6 +379,7 @@ ALL_TEST_PARAMS = list(
             _rows(ALL_MATH_FIDELITIES, MATH_MATMUL_COMBINATIONS, throttle, 1, False)
             for throttle in THROTTLE_LEVELS
         ),
+        _rows(ALL_MATH_FIDELITIES, FLOAT16_MATH_MATMUL_COMBINATIONS, 0, 1, False),
         _rows(ALL_MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS, 0, 1, False),
         _rows(
             ALL_MATH_FIDELITIES,
@@ -418,7 +429,8 @@ def test_perf_math_matmul(
     Regular matmul uses dest-filling RT x CT grids sized to dest capacity, dest
     occupancy blocks (1×N through dest Half, 2×N, 4×1 / 4×2), and half-dest
     mid-fill (2×2, 1×(cap/2), (cap/2)×1) when they fit, with KT in {1, 4} and
-    throttle 0 or 5. Tiny tiles cover ct=1, cap/2, and dest-fill ct. A
+    throttle 0 or 5. A Float16 slice runs the grid at throttle 0 and dest
+    sync Half. Tiny tiles cover ct=1, cap/2, and dest-fill ct. A
     dest-handoff slice repeats dest_index=0 grids (NUM_BLOCKS=4, KT=1,
     throttle=0).
     """

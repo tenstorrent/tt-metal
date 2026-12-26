@@ -1413,22 +1413,44 @@ class MatmulGolden(FidelityMasking):
             return [None]
         return list(range(fidelity_iter_count + 1))
 
+    @staticmethod
+    def _src_register_format(
+        input_format: Optional[DataFormat], data_format: DataFormat
+    ) -> DataFormat:
+        """The format an operand holds in its source register, for the default float path.
+
+        Float16 and Float16_b unpack to source registers unchanged, whatever the output format.
+        Other inputs keep *data_format*: block floats are already bf16 values here, and a
+        Float32 input's source format depends on dest_acc, which this golden is not given.
+        """
+        if input_format in (DataFormat.Float16, DataFormat.Float16_b):
+            return input_format
+        return data_format
+
     def _prepare_fidelity_operands(
         self,
         operand1,
         operand2,
         fidelity_format: DataFormat,
         fidelity_iter: Optional[int],
+        fidelity_format_2: Optional[DataFormat] = None,
     ):
+        """*fidelity_format* is operand1's source format, *fidelity_format_2* operand2's (default: the same)."""
+        if fidelity_format_2 is None:
+            fidelity_format_2 = fidelity_format
         t1 = to_tensor(operand1, fidelity_format)
-        t2 = to_tensor(operand2, fidelity_format)
+        t2 = to_tensor(operand2, fidelity_format_2)
         if fidelity_iter is not None:
             # The Tensix matmul swaps its operands through the source registers (lhs into
             # SrcB, rhs into SrcA) and the fidelity masks are per-source and asymmetric, so
             # feed (rhs, lhs) into the masking and unswap the result -- each operand is then
             # masked as the source register it actually lands in.
             t2, t1 = self._apply_fidelity_masking(
-                fidelity_format, t2, t1, fidelity_iter
+                fidelity_format_2,
+                t2,
+                t1,
+                fidelity_iter,
+                data_format_b=fidelity_format,
             )
         return t1, t2
 
@@ -1560,11 +1582,17 @@ class MatmulGolden(FidelityMasking):
 
         fidelity_iters = self._get_fidelity_iters(math_fidelity)
         res: Optional[torch.Tensor] = None
+        # Operands keep their source-register formats; only the result takes data_format.
+        src_format_1 = self._src_register_format(input_A_format, data_format)
+        src_format_2 = self._src_register_format(input_B_format, data_format)
 
         for fidelity_iter in fidelity_iters:
             t1, t2 = self._prepare_fidelity_operands(
-                operand1, operand2, data_format, fidelity_iter
+                operand1, operand2, src_format_1, fidelity_iter, src_format_2
             )
+            if t1.dtype != torch_format or t2.dtype != torch_format:
+                # Multiply wide, so the product is not first rounded to either source format.
+                t1, t2 = t1.to(torch.float32), t2.to(torch.float32)
             t1, t2 = t1.view(M, K1), t2.view(K2, N)
             if dest_acc == DestAccumulation.No and math_format in (
                 DataFormat.Float16,
