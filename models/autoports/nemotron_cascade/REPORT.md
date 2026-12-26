@@ -1,4 +1,4 @@
-Current item — integrated timing and exact logits at d6654d01b53 | 2026-12-26T04:56:58Z | Next — validation server and short SWE | B1 32768 DRAM 59.61%
+Current item — whole prompt timing with every chunk checked | 2026-12-26T04:58:29Z | Next — qualification server at d6654d01b53 | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -624,3 +624,5 @@ Mean marker interval 0.914 µs.
 Measure joined timing, then compare every raw logit of both cached and cold responses with 3b38f6eebf7. Use the prompt sampling mask on the serving adapter to elide intermediate vocabulary work. Repeat all individual layer and batch checks. Estimate 0.3 h for the integrated jobs, then ~0.5 h live validation. This commit freezes a candidate for service trials with four-way gate, parallel buckets, mixed vocabulary, B16 trimmed union and relays. No changes to the plugin or platform. Further optimizations below apply to later versions only.
 
 * 32c3951a36c T1024 retaining down weights. E1/8 in ms 5.312/5.406→4.739/4.986, with overlapping gathers 4.555/4.777. Repeated rows 4.435/4.436→4.262/4.257→3.979/3.998. All rank data identical vs 128-row groups. Expected ~15.9 ms per 1024 at the full-model level vs 5.2 predicted. Enable both after d6654d01b53. Verify again with four-way routing and the full KV pool.
+
+* Whole prefill attribution estimate 0.3 h development and 1.0 h device at 1M, including controls. Existing growing sweep reads vocabulary logits for every 1024 rows and attributes the last chunk. At ~8 ms per head plus host delivery, that adds ~0.25 s per 32768. Add an independent cold sweep with the normal headless interiors, only one readout and progress boundaries every 16384 tokens. Time all programs on a separate pass and compare every 1024th vocabulary row to the original sweep exactly, summing only the final head. Keep the original per-chunk evidence.

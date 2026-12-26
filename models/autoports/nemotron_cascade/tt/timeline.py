@@ -136,7 +136,7 @@ class Timeline:
             ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
         return trace
 
-    def report(self, batch, context, length=0):
+    def report(self, batch, context, length=0, *, collect=False):
         if not length and self.decode_clocks:
             self.decode_report(batch, context)
         events = list(self.programs(bool(length)))
@@ -152,6 +152,8 @@ class Timeline:
         for (i, stage), cost in zip(events, costs):
             parts[stage] += cost
             layers[i] += cost
+        if collect:
+            return dict(parts), (overhead / self.mhz).tolist()
         print(
             json.dumps(
                 dict(

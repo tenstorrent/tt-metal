@@ -175,6 +175,73 @@ def replay_point(m, timeline, path, table):
     )
 
 
+def whole_prompts(m, tokens, table, expected, timeline):
+    """Time cold prompts with one vocabulary read. Separately sum every marked program.
+
+    Compare the final output of every 1024-token chunk of the instrumented
+    pass with the corresponding unmarked prefix measurement. Earlier heads
+    are independent of the recurrent and paged KV state and do not enter
+    the sum for a longer endpoint.
+    """
+    lengths = [n for n in SPEC["prefill_lengths"] if 1024 <= n <= len(tokens)]
+    for length in lengths:
+        ttnn.synchronize_device(m.mesh)
+        start = time.perf_counter()
+        for pos in range(0, length, 16384):
+            end = min(length, pos + 16384)
+            final = end == length
+            last = m.prompt.prefill(
+                tokens[pos:end], pos, 0, table, project=final, readout=None if final else lambda _: None
+            )
+            if not final:
+                # Bound the queue and report progress during the million-token run.
+                ttnn.synchronize_device(m.mesh)
+                print("whole prefill", end, "of", length, flush=True)
+        elapsed = time.perf_counter() - start
+        torch.testing.assert_close(last, expected[length], rtol=0, atol=0)
+        floor = sum(prefill(length).values()) * 64 / (110 * timeline.mhz * 1e6)
+        print(
+            json.dumps(
+                dict(
+                    whole_length=length, seconds=elapsed, fpu_seconds=floor, util=floor / elapsed, tps=length / elapsed
+                )
+            ),
+            flush=True,
+        )
+
+    totals = {}
+    overhead = [0.0] * 4
+    m._table(table.reshape(1, -1))
+    for pos in range(0, len(tokens), 1024):
+        end = pos + 1024
+        m.prompt.bulk.inputs(tokens[pos:end], pos, 0)
+        ttnn.execute_trace(m.mesh, m.traces["timed", 1024], cq_id=0, blocking=True)
+        torch.testing.assert_close(m.read(32)[-1], expected[end], rtol=0, atol=0)
+        parts, dispatch = timeline.report(1, pos, 1024, collect=True)
+        for kind, us in parts.items():
+            if kind == "vocabulary":
+                totals[kind] = us
+            else:
+                totals[kind] = totals.get(kind, 0) + us
+        overhead = [a + b for a, b in zip(overhead, dispatch, strict=True)]
+        if end in lengths:
+            print(
+                json.dumps(
+                    dict(
+                        timeline_us=totals,
+                        dispatch_us=[v * 1024 / end for v in overhead],
+                        batch=1,
+                        context=0,
+                        length=end,
+                        measured_chunks=end // 1024,
+                    )
+                ),
+                flush=True,
+            )
+        elif end % 16384 == 0:
+            print("timed through", end, flush=True)
+
+
 def run(mesh, options):
     tokens = torch.load(options.tokens, weights_only=True, mmap=True)["tokens"].int().flatten()
     assert tokens.numel() > options.length
@@ -196,6 +263,7 @@ def run(mesh, options):
             timeline.prompt(m, tokens[:128], 0, 0, short)
             if options.point:
                 replay_point(m, timeline, options.point, base)
+        expected = {}
         elapsed = 0
         tick = time.monotonic()
         for pos in range(0, options.length, 1024):
@@ -213,6 +281,8 @@ def run(mesh, options):
             if pos in (0, *SPEC["decode_contexts"]) or end == 1048576:
                 print(json.dumps(dict(context=pos, suffix=1024, seconds=chunk_seconds)), flush=True)
             assert last.isfinite().all()
+            if options.whole:
+                expected[end] = last.clone()
             if point:
                 if timeline:
                     timeline.prompt(m, tokens[pos:end], pos, 19, last)
@@ -241,6 +311,8 @@ def run(mesh, options):
                 # or the redundant last page in prefill latency.
                 restored = m.prompt.prefill(tokens[end - 128 : end], end - 128, 0, base, restore=18)
                 torch.testing.assert_close(last, restored, atol=0, rtol=0)
+        if options.whole:
+            whole_prompts(m, tokens[: options.length], base, expected, timeline)
     finally:
         m.close()
 
@@ -253,10 +325,11 @@ if __name__ == "__main__":
     p.add_argument("--mhz", type=float, required=True)
     p.add_argument("--breakdown", action="store_true")
     p.add_argument("--point", help="Replay the five measured server prompts from this point.jsonl")
+    p.add_argument("--whole", action="store_true", help="Repeat cold prompts, time every program and check every chunk")
     p.add_argument("--detail", action="store_true", help="Include writer milestones for all decode layers")
     p.add_argument("--reps", type=int, default=5)
     options = p.parse_args()
-    if options.point:
+    if options.point or options.whole:
         options.breakdown = True
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
