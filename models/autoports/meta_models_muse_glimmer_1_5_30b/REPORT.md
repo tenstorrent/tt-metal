@@ -199,7 +199,7 @@ blocks passed on in chains. The table by part below is from before the last two.
 | 4096 | 0.51 | 0.193 | 38 % | not sampled |
 | 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
 | 131072 | 21.5 | 8.42 | 39 % | 52 % |
-| 1048576 | 388, an estimate: 440 from single chunks of the build before, less the attention's gain | 193.7 | 50 % | not sampled |
+| 1048576 | 391, an estimate from 512-token chunks timed at 17 starts (440 before) | 193.7 | 49.5 % | 54 % (1233 MHz) |
 
 **The clock:** near the start of a prompt every chip runs at its power limit (114 to 125 W measured, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. There
 only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512

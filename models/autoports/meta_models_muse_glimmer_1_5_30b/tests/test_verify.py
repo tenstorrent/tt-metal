@@ -32,6 +32,7 @@ if __name__ == "__main__":
         v = G.Lane(mesh, 16, None, groups=True, **kw); one = G.Lane(mesh, 1, v.sampler, **kw)
         for l in (v, one):
             l.warmup()
+        acc = Accept(mesh, v.dec, v.sampler, G.SAMPLER_HUB)  # before the traces: they would overwrite it
         for l in (v, one):
             l.capture()
         nb = N // 128 + 1; blocks = 1 + np.random.default_rng(0).permutation(200)[:8 * nb].reshape(8, nb)  # a copy per group
@@ -101,7 +102,6 @@ if __name__ == "__main__":
         tables([16]); v.load(tok, pos, lead); t0 = time.time(); hs = [v.step(True) for _ in range(60)]; ttnn.event_synchronize(hs[-1].event)
         print(f"OUT 16 rows of one request with the sampler: {(time.time() - t0) / 60 * 1e3:.2f} ms/step", flush=True)
         # draws and acceptance: drafts = the plain continuation with one wrong token
-        acc = Accept(mesh, v.dec, v.sampler, G.SAMPLER_HUB)
         for name, par in {"greedy": (0.0, 1, 1.0, 0), "seeded": (1.0, 64, 0.95, (1 << 40) + 7)}.items():
             start = {0: 700, 1: 1400}; text = {}
             for q, p0 in start.items():
