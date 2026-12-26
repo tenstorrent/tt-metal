@@ -34,7 +34,7 @@ def main(a, b, most=0.001):
     lo, hi = interval(d)
     j = np.concatenate
     print(f"all: KL {j(ka).mean():.5f} -> {j(kb).mean():.5f}, {j(d).mean():+.5f} ({lo:+.5f} to {hi:+.5f}), top-1 {100 * j(ta).mean():.2f} -> {100 * j(tb).mean():.2f}, n {len(j(d))}; at most {most}: {'PASS' if hi <= most else 'FAIL'}")
-    return hi > most
+    return int(hi > most)  # the exit code; a numpy bool would always give 1
 
 
 if __name__ == "__main__":
