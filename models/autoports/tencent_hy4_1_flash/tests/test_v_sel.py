@@ -1,6 +1,6 @@
 """The selection for 16 users alone (tt/kernels/v_map.h), all four chips.
 
-  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near | keys] [repeats]
+  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near | clump | keys] [repeats]
 
 Context 4096: every user reads the golden text mixed4k at a position of its own. Longer: golden keys repeated with noise, every user
 with its blocks in an order of its own. ties: 40 different keys only. wide: scores 6 times as large (the cut lies outside the first
@@ -98,6 +98,8 @@ class People:
             key = np.concatenate([key + (rng.standard_normal(key.shape).astype(np.float32) * 0.3 * key.std() if i else 0) for i in range(n)])
         if mode == "ties":
             key = key[rng.integers(0, 40, len(key))]
+        if mode == "clump":  # nearly all of the best groups live on chip 0
+            key[np.arange(len(key)) % 4 != 0] *= 0.3
         content = np.zeros((self.pool, 64, 128), np.float32)
         place = rng.permutation(self.pool - 1)[:nb] + 1
         if T <= T0:
@@ -381,7 +383,8 @@ def check(P, seats, pos, kg, rg, ug):
     for b, n in {0: "a begins", 1: "a keys read", 8: "b begins", 9: "b counted", 10: "b histograms sent", 13: "b short lists ready", 11: "b last cut here", 12: "b lists sent", 16: "t query here", 17: "t scored"}.items():
         v = us(s[:, b] - t0[0, 0, i])
         print(f"RES   K {n:25s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
-    print(f"RES   K noted scores per core {s[:, 14].min()}..{s[:, 14].max()}, (user, core) pairs looked at in full: {s[:, 15].sum()} of {sum(p == last for p, *_ in split(pos[-1], 0))}")
+    full = s[:, 15]
+    print(f"RES   K noted scores per core {s[:, 14].min()}..{s[:, 14].max()}; looks at all scores of one of the {sum(p == last for p, *_ in split(pos[-1], 0))} (user, core) pairs: no room {(full & 255).sum()}, cut below the threshold {(full >> 8 & 255).sum()}, first histogram again {(full >> 16).sum()}")
     print("RES", "FAIL " + "; ".join(sorted(set(fail))[:12]) if fail else "PASS")
     sys.exit(bool(fail))
 

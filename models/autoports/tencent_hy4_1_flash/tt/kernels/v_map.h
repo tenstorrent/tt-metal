@@ -19,14 +19,14 @@ namespace vs {
 using dsa::CAP; using dsa::KEYPAGE; using dsa::PRIOR; using dsa::PTPAGE;
 constexpr uint32_t K = 24, U = 16, BINS = 504, YLO = 0x42B00000, YSH = 12;  // scores -8 .. 7.75 in steps of 1/32; the ends take the rest
 constexpr uint32_t CHUNK = 96, CAPT = K * CHUNK, RINGP = 24, ADRP = 8;      // batches a core keeps; key pages; bucket tiles
-constexpr uint32_t OFFB = 0x40000000;                                       // bucket tiles hold OFFB + 2 x bucket (a plain float for the packer)
+constexpr uint32_t OFFB = 0x40000000;                                       // bucket tiles hold OFFB + 2 x bucket (a plain float for the packer), row 0 + column's maximum << 11
 constexpr uint32_t tag(uint32_t seq, uint32_t k) { return seq << 6 | k; }
 // common runtime args from V_ARG0 on. KEYS: bytes per bank and layer of the keys
 enum Arg : uint32_t { A_VB, A_VU, A_VL, A_CHIP, A_KEY, A_KEYS, A_PT, A_KXY, A_UXY = A_KXY + K, A_LXY = A_UXY + U, A_PART = A_LXY + 2, A_VK, A_END };
 struct Job { uint32_t seq, sub; const volatile uint32_t *pos, *slot; };     // seq from 1, never the same again; pos -1: row not in use
 // K cores, from A_VB. CUT [user]: lo, hi, shift, flags (1 final, 2 tie), tied score, -, -, tag
 constexpr uint32_t CUT = 0, SEGH = 0x200, SEG = 0x210, BUSY = 0x420, STAMPS = 0x440, PT = 0x840, HS = 0x1440, LO = 0x1C40, ADR = 0x2880,
-                   KRING = 0x3080, Q = KRING + RINGP * KEYPAGE, QS = 0x1440, QTAG = 0x140C, SCORES = Q + U * QS, SHORT = SCORES + CHUNK * 256, NSHORT = 512, VB_SIZE = SHORT + NSHORT * 8;
+                   KRING = 0x3080, Q = KRING + RINGP * KEYPAGE, QS = 0x1440, QTAG = 0x140C, SCORES = Q + U * QS, SHORT = SCORES + CHUNK * 256, NSHORT = 640, VB_SIZE = SHORT + NSHORT * 8;
 enum Seg : uint32_t { S_U, S_B0, S_NB, S_PT, S_N, S_REL };                  // user, first batch, batches, its page table entries, groups on this chip, which of the user's cores
 constexpr uint32_t WQ = 4096;                                               // in Q: 4 tiles, then the weight tile
 static_assert(LO + 16 + PRIOR * 4 + CAP * 8 <= ADR && KRING % 64 == 0 && Q % 16 == 0);

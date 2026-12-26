@@ -62,16 +62,21 @@ struct User {
     void cut(uint32_t& cand, uint32_t& need) {
         uint32_t lo = YLO, hi = 0xFFFFFFFF, sh = YSH, tie = 0, v = 0;
         need = PRIOR;
+        bool first = true;  // the first window, open at both ends
         for (uint32_t round = 0; ; ++round) {
             for (uint32_t r = 0; r < cores; ++r) wait_eq(B + HIN + r * 1024 + 1020, tag(seq, round));
             if (!round) st[2] = clock();
             const uint32_t in = B + HX + (round & 1) * 4096, own = in + chip * 1024;
             sum(cores, B + HIN, own);
+            uint32_t low = 0;  // from this bucket on the counts are complete
+            for (uint32_t r = 0; r < cores; ++r) { const uint32_t x = W(B + HIN + r * 1024)[252]; low = x > low ? x : low; }
+            W(own)[252] = low;
             W(own)[255] = tag(seq, round);
             (void)W(own)[255];
             to_chips(own, 1024, false);
             for (uint32_t c = 0; c < 4; ++c) wait_eq(in + c * 1024 + 1020, tag(seq, round));
             if (!round) st[3] = clock();
+            for (uint32_t c = 0; c < 4; ++c) { const uint32_t x = W(in + c * 1024)[252]; low = x > low ? x : low; }
             sum(4, in, B + HTOT);
             // from the top: 16 buckets at a time (pairs of counts in a word), then one by one
             volatile tt_l1_ptr uint32_t* h = W(B + HTOT);
@@ -90,31 +95,35 @@ struct User {
                 if (above + x >= need) break;
                 above += x;
             }
-            const bool first = round == 0, open = first && (b == 0 || b == BINS - 1);
-            const uint32_t from = first && b == 0 ? 0 : lo + (b << sh);
-            const uint32_t end = lo + ((b + 1) << sh);  // the last bucket of a window can reach beyond it
-            if (!(first && b == BINS - 1) && end < hi) hi = end;
-            need -= above;
-            cand = x;
-            lo = from;
-            uint32_t fin = 0;
-            if (x == need) {  // the whole bucket is wanted
-                hi = lo;
-                cand = 0;
-                fin = 1;
-            } else if (x <= CAP && !open && sh <= 14) {
-                fin = 1;
-            } else if (sh == 0) {  // more than CAP equal scores: go on by group number
-                tie = 1;
-                v = lo;
-                lo = 0;
-                hi = 1 << 20;
-                sh = 12;
-            } else {
-                sh = open ? 23 : sh > 8 ? sh - 8 : 0;
-            }
             volatile tt_l1_ptr uint32_t* o = W(B + UCUT);
-            o[0] = lo, o[1] = hi, o[2] = sh, o[3] = fin | tie << 1, o[4] = v, o[5] = round, o[7] = tag(seq, round + 1);
+            const bool again = b < low;
+            const bool open = first && (b == 0 || b == BINS - 1);
+            uint32_t fin = 0;
+            if (!again) {
+                const uint32_t from = first && b == 0 ? 0 : lo + (b << sh);
+                const uint32_t end = lo + ((b + 1) << sh);  // the last bucket of a window can reach beyond it
+                if (!(first && b == BINS - 1) && end < hi) hi = end;
+                need -= above;
+                cand = x;
+                lo = from;
+                if (x == need) {  // the whole bucket is wanted
+                    hi = lo;
+                    cand = 0;
+                    fin = 1;
+                } else if (x <= CAP && !open && sh <= 14) {
+                    fin = 1;
+                } else if (sh == 0) {  // more than CAP equal scores: go on by group number
+                    tie = 1;
+                    v = lo;
+                    lo = 0;
+                    hi = 1 << 20;
+                    sh = 12;
+                } else {
+                    sh = open ? 23 : sh > 8 ? sh - 8 : 0;
+                }
+                first = false;
+            }
+            o[0] = lo, o[1] = hi, o[2] = sh, o[3] = fin | tie << 1 | again << 2, o[4] = v, o[5] = round, o[7] = tag(seq, round + 1);
             (void)o[7];
             // lists come to SELN places: more cores than that wait for theirs
             for (uint32_t r = 0; r < cores && !(fin && r >= SELN); ++r) cut_to(r);
@@ -186,10 +195,10 @@ void item(const Job& J) {
     volatile tt_l1_ptr uint32_t* x = W(B + AX + chip * AXS);
     uint32_t mineG[CAP], k = 0;
     for (uint32_t r = 0; r < u.cores; ++r) {
-        volatile tt_l1_ptr uint32_t* s = src(r);
+        volatile tt_l1_ptr uint32_t* s = src(r) + SELS / 4 - 4;  // header, behind the list
         wait_eq((uint32_t)(s + 3), tag(J.seq, r));
         const uint32_t ns = s[0], na = s[1];
-        s += 4;
+        s -= s[2] / 4;
         for (uint32_t i = 0; i + 4 <= ns; i += 4) {
             const uint32_t p = s[i], q = s[i + 1], y = s[i + 2], v = s[i + 3];
             l[n + i] = p, l[n + i + 1] = q, l[n + i + 2] = y, l[n + i + 3] = v;

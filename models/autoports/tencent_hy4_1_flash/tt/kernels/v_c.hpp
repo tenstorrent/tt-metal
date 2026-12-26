@@ -60,6 +60,7 @@ inline void pair() {
     TTI_SFPSTORE(p_sfpu::LREG0, FP, ADDR_MOD_7, 2 * P);
     TTI_SFPTRANSP(0, 0, 0, 0);
 }
+// their buckets, times 2, and in the first of the four rows the column's maximum << 11 as well
 template <uint32_t P>
 inline void bucket() {
     TTI_SFPLOAD(p_sfpu::LREG0, FP, ADDR_MOD_7, 2 * P);
@@ -71,9 +72,23 @@ inline void bucket() {
     TTI_SFPLOADI(p_sfpu::LREG1, 2, vs::BINS - 1);
     TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG0, 1);
     TTI_SFPSHFT(1, p_sfpu::LREG0, p_sfpu::LREG0, 1);
+    TTI_SFPSTORE(p_sfpu::LREG0, IN, ADDR_MOD_7, 64 + 2 * P);
+    TTI_SFPLOADI(p_sfpu::LREG1, 2, 0);
+    TTI_SFPLOADI(p_sfpu::LREG2, 2, 0);
+    TTI_SFPLOADI(p_sfpu::LREG3, 2, 0);
+    TTI_SFPTRANSP(0, 0, 0, 0);  // the rows to the first row of LREG 0-3, zeros elsewhere
+    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG0, 1);
+    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG2, 1);
+    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG1, 1);  // LREG3 = the larger one
+    TTI_SFPSHFT(10, p_sfpu::LREG3, p_sfpu::LREG3, 1);
+    TTI_SFPSTORE(p_sfpu::LREG3, IN, ADDR_MOD_7, 80 + 2 * P);
+    TTI_SFPTRANSP(0, 0, 0, 0);  // LREG 4-7 back
+    TTI_SFPLOAD(p_sfpu::LREG0, IN, ADDR_MOD_7, 64 + 2 * P);
+    TTI_SFPLOAD(p_sfpu::LREG1, IN, ADDR_MOD_7, 80 + 2 * P);
+    TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);
     TTI_SFPLOADI(p_sfpu::LREG1, 0, vs::OFFB >> 16);
     TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);
-    TTI_SFPSTORE(p_sfpu::LREG0, FP, ADDR_MOD_7, 64 + 2 * P);
+    TTI_SFPSTORE(p_sfpu::LREG0, IN, ADDR_MOD_7, 64 + 2 * P);
 }
 inline void scores() { pair<0>(); pair<1>(); bucket<0>(); bucket<1>(); }
 }  // namespace vscore
