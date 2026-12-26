@@ -177,6 +177,11 @@ struct TensorBindingHandle {
     // num_runtime_field_crta_words are unused).
     bool is_per_node = false;
     uint32_t addr_rta_offset = 0;  // byte offset of this binding's base-address slot within each node's RTA buffer
+    // Byte offset of the node's page check word for the bound tensor within each node's RTA buffer: the word the
+    // device page check reads (the node's bank index for a sharded tensor, and the number of the node's local pages
+    // that hold data for an interleaved tensor).
+    // Set only for an L1 binding of a kernel compiled in LLK debug mode.
+    std::optional<uint32_t> page_check_rta_offset;
 };
 
 // Metal 2.0: per-kernel resolved scratchpad binding.
@@ -436,7 +441,8 @@ public:
                                             bool is_per_node,
                                             uint32_t addr_offset,
                                             uint32_t num_runtime_field_crta_words,
-                                            const LLKMetadata&)>&) const override;
+                                            const LLKMetadata&,
+                                            std::optional<uint32_t> page_check_rta_offset)>&) const override;
     const std::vector<TensorBindingHandle>& tensor_binding_handles() const { return tensor_binding_handles_; }
     void process_scratchpad_binding_handles(const std::function<void(
                                                 const std::string& accessor_name,
@@ -520,6 +526,10 @@ public:
     // Values live in compile_time_args_.
     uint32_t get_compile_time_vararg_count() const override { return compile_time_vararg_count_; }
     void set_compile_time_vararg_count(uint32_t count) { compile_time_vararg_count_ = count; }
+    // Metal 2.0: whether the kernel is compiled in LLK debug mode, as resolved from its KernelSpec (set
+    // post-construction, before compile: it is part of the kernel cache key).
+    std::optional<bool> get_llk_debug_enabled() const override { return llk_debug_enabled_; }
+    void set_llk_debug_enabled(bool enabled) { llk_debug_enabled_ = enabled; }
     const std::vector<std::string>& get_runtime_arg_names() const override { return runtime_arg_names_; }
     const std::vector<std::string>& get_common_runtime_arg_names() const override { return common_runtime_arg_names_; }
     // Metal 2.0: array arguments (set post-construction, before compile: they are part of the kernel
@@ -654,6 +664,8 @@ protected:
     std::vector<PrefetcherPipeBindingHandle> prefetcher_pipe_binding_handles_;
     // Metal 2.0: number of user CTA-vararg words at the start of compile_time_args_.
     uint32_t compile_time_vararg_count_{0};
+    // Metal 2.0: resolved LLK debug mode; std::nullopt follows the LLK asserts runtime option.
+    std::optional<bool> llk_debug_enabled_;
     // Metal 2.0: array arguments (set post-construction, like scratchpads).
     KernelArrayArgs array_args_;
     std::vector<std::vector<std::vector<uint32_t>>> core_to_runtime_args_;

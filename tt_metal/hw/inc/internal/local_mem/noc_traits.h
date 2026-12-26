@@ -70,7 +70,9 @@ struct noc_traits_t<CoreLocalMem<T, AddressType>> {
     }
 };
 
-// Scratchpad: `offset_bytes` is bounds-checked with an assertion.
+// Scratchpad: `offset_bytes` is bounds-checked with an assertion, and a Noc transfer asserts that the bytes it moves at
+// the scratchpad are inside it (see noc_checks_transfer_bytes_v), unless the scratchpad was made with
+// BoundsCheckPolicy::Off.
 template <typename T>
 struct noc_traits_t<Scratchpad<T>> {
     struct src_args_type {
@@ -83,13 +85,13 @@ struct noc_traits_t<Scratchpad<T>> {
 
     template <Noc::AddressType address_type>
     static auto src_addr(const Scratchpad<T>& src, const Noc& noc, const src_args_type& args) {
-        ASSERT(args.offset_bytes < src.size_in_bytes());
+        ASSERT(check_memory_access(src, ByteOffset{args.offset_bytes}) != AccessValidity::Invalid);
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(src.local_mem()) + args.offset_bytes);
     }
     template <Noc::AddressType address_type>
     static auto dst_addr(const Scratchpad<T>& dst, const Noc& noc, const dst_args_type& args) {
-        ASSERT(args.offset_bytes < dst.size_in_bytes());
+        ASSERT(check_memory_access(dst, ByteOffset{args.offset_bytes}) != AccessValidity::Invalid);
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(dst.local_mem()) + args.offset_bytes);
     }
@@ -101,7 +103,8 @@ struct noc_traits_t<Scratchpad<T>> {
     }
 };
 
-// LocalTensorAccessor: the region's extent is not known here, so `offset_bytes` is not bounds-checked.
+// LocalTensorAccessor: in LLK debug mode, a transfer asserts that the bytes it moves at the accessor are in pages that
+// hold tensor data, unless the accessor was made with BoundsCheckPolicy::Off (see noc_checks_transfer_bytes_v).
 template <typename T>
 struct noc_traits_t<LocalTensorAccessor<T>> {
     struct src_args_type {
@@ -133,8 +136,10 @@ inline constexpr bool noc_zero_l1_endpoint_v<CoreLocalMem<T, AddressType>> = tru
 template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v<Scratchpad<T>> = true;
 template <typename T>
-inline constexpr bool is_scratchpad_v<Scratchpad<T>> = true;
-template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v<LocalTensorAccessor<T>> = true;
+template <typename T>
+inline constexpr bool noc_checks_transfer_bytes_v<Scratchpad<T>> = true;
+template <typename T>
+inline constexpr bool noc_checks_transfer_bytes_v<LocalTensorAccessor<T>> = true;
 
 #endif  // !defined(COMPILE_FOR_TRISC)
