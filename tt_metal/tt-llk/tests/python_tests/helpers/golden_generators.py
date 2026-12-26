@@ -5131,6 +5131,10 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         denormal = yf.abs() < torch.finfo(torch.float32).tiny
         yf = torch.where(denormal & ~torch.signbit(yf), 0.0, yf)
         res = xf * torch.log(yf)
+        # The kernel's is_nan then exexp(x) == 0 chain returns 0 for a ±0/subnormal x at any
+        # non-NaN y (including inf, matching torch's xlogy(0, y) = 0); a NaN y stays NaN.
+        x_zero = xf.abs() < torch.finfo(torch.float32).tiny
+        res = torch.where(x_zero & ~torch.isnan(yf), torch.zeros_like(res), res)
         return res.to(x.dtype) if isinstance(x, torch.Tensor) else res.item()
 
     @staticmethod
@@ -5171,10 +5175,21 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         return (t2.to(wide) - t1.to(wide)).to(t1.dtype)
 
     def _pow(self, t1, t2):
-        # pow(a, b) = a ** b, computed in fp32 to mirror the SFPU exp(b*log(a))
-        # path. Default stimuli are positive ([0.1, 1.1]), so no NaN handling is
-        # required for the base here.
-        return (t1.to(torch.float32) ** t2.to(torch.float32)).to(t1.dtype)
+        # pow(a, b) = a**b in fp32, mirroring the SFPU exp(b*log(a)) path.
+        xf = t1.to(torch.float32)
+        yf = t2.to(torch.float32)
+        res = xf**yf
+        # exexp(base)==0 selects ±0 and subnormals (DAZ flushes to 0): pow is 1 at exponent ±0,
+        # 0 for a positive exponent, +inf for a negative one (1/0), matching torch.
+        base_zero = xf.abs() < torch.finfo(torch.float32).tiny
+        override = torch.where(
+            yf == 0,
+            torch.ones_like(res),
+            torch.where(
+                yf > 0, torch.zeros_like(res), torch.full_like(res, float("inf"))
+            ),
+        )
+        return torch.where(base_zero, override, res).to(t1.dtype)
 
     def _right_shift(self, t1, t2):
         # The kernel defines shift amounts outside [0, 31] as producing 0 (see

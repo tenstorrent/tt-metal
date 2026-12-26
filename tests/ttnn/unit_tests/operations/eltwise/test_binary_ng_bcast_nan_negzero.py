@@ -100,13 +100,28 @@ def test_snake_beta_row_bcast(device):
     _assert_match(ttnn.to_torch(out), golden)
 
 
-# These ops mishandle -0.0 and subnormals, so the broadcast flushes them to +0.0.
+# where and atan2 mishandle -0.0 and subnormals, so the broadcast flushes them to +0.0.
 FLUSHED = {
     "where": (lambda c, x: ttnn.where(c, x, ttnn.neg(x)), lambda c, x: torch.where(c != 0, x, -x), [1.0, 2.0]),
-    "pow": (lambda b, x: ttnn.pow(x, b), lambda b, x: torch.pow(x, b), [0.0, 1.0]),
-    "xlogy": (lambda b, x: ttnn.xlogy(x, b), lambda b, x: torch.xlogy(x, b), [1.0, 2.0]),
     "atan2": (lambda b, x: ttnn.atan2(x, b), lambda b, x: torch.atan2(x, b), [0.0]),
 }
+
+# POWER and XLOGY handle signed zeros in the kernel, so the broadcast keeps them unflushed.
+# Signed zeros only: a bf16 Dest round trip flushes a subnormal regardless, so it is no broadcast signal.
+KEPT = {
+    "pow": (lambda b, x: ttnn.pow(x, b), lambda b, x: torch.pow(x, b), [-2.0, 0.0, 1.0, 2.0]),
+    "xlogy": (lambda b, x: ttnn.xlogy(x, b), lambda b, x: torch.xlogy(x, b), [1.0, -1.0, 3.0]),
+}
+
+
+@pytest.mark.parametrize("op, kind", [(op, kind) for op in KEPT for kind in SHAPES])
+def test_bcast_keeps_signed_zero_for_pow_xlogy(device, op, kind):
+    ttnn_op, torch_op, x_vals = KEPT[op]
+    bcast_shape, other_shape = SHAPES[kind]
+    bcast = _pattern(bcast_shape, [-0.0, 0.0])
+    x = _pattern(other_shape, x_vals)
+    out = ttnn.to_torch(ttnn_op(_to_device(bcast, device), _to_device(x, device)))
+    _assert_match(out, _golden(torch_op, bcast, x))
 
 
 # where's only LLK broadcast of the condition is the ternary row kernel.

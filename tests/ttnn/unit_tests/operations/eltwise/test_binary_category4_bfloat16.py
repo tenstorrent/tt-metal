@@ -531,14 +531,13 @@ def _assert_xlogy_class(result, mask, *, allow_nan, allow_pos_inf, allow_neg_inf
 def test_xlogy_nonpositive(device):
     """b <= 0, which the accuracy sweep drops.
 
-    b < 0 takes the kernel's NaN path. Torch returns NaN (and 0 when a == 0).
-    A bfloat16 destination reads that NaN back as +inf on Wormhole and as NaN
-    on Blackhole, so both are accepted and a finite value or a -inf is not.
+    b < 0, a != 0 takes the kernel's NaN path. A bfloat16 destination reads that
+    NaN back as +inf on Wormhole and as NaN on Blackhole, so both are accepted.
+    b < 0, a == 0 returns an exact 0, matching torch's xlogy(0, y) = 0.
 
     b == 0 matches torch's signed inf: +a gives -inf and -a gives +inf, because
-    log(0) is -inf. a == 0 is the exception. Torch returns 0, and 0 * log(0)
-    is the same NaN. Wormhole reads it back as -inf and Blackhole as +inf, so
-    any non-finite value is accepted and a finite one is not.
+    log(0) is -inf. a == 0 is the exception: xlogy(0, 0) = 0, so an exact 0 is
+    required.
     """
     input_a, input_b = pairwise_from_values(binary_grid_values(), binary_grid_values(high=0.0))
     result = ttnn.to_torch(ttnn.xlogy(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
@@ -547,8 +546,18 @@ def test_xlogy_nonpositive(device):
     zero_b = input_b == 0
     assert negative_b.any() and zero_b.any(), "expected both negative b and zero"
     assert (zero_b & (input_a == 0)).any() and (zero_b & (input_a > 0)).any() and (zero_b & (input_a < 0)).any()
+    assert (negative_b & (input_a == 0)).any(), "expected b < 0 with a == 0"
 
-    _assert_xlogy_class(result, negative_b, allow_nan=True, allow_pos_inf=True, allow_neg_inf=False, desc="xlogy b < 0")
+    _assert_xlogy_class(
+        result,
+        negative_b & (input_a != 0),
+        allow_nan=True,
+        allow_pos_inf=True,
+        allow_neg_inf=False,
+        desc="xlogy b < 0, a != 0",
+    )
+    za = result[negative_b & (input_a == 0)]
+    assert bool((za == 0).all()), f"xlogy b < 0, a == 0: expected 0, got {za.reshape(-1)[:8].tolist()}"
     _assert_xlogy_class(
         result,
         zero_b & (input_a > 0),
@@ -565,14 +574,8 @@ def test_xlogy_nonpositive(device):
         allow_neg_inf=False,
         desc="xlogy b == 0, a < 0",
     )
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a == 0),
-        allow_nan=True,
-        allow_pos_inf=True,
-        allow_neg_inf=True,
-        desc="xlogy b == 0, a == 0",
-    )
+    za0 = result[zero_b & (input_a == 0)]
+    assert bool((za0 == 0).all()), f"xlogy b == 0, a == 0: expected 0, got {za0.reshape(-1)[:8].tolist()}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

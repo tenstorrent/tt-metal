@@ -176,6 +176,7 @@ def _run_sfpu_binary_llk_golden(
     mathop,
     prepare_stimuli,
     post_check=None,
+    golden_fixup=None,
     *,
     approx_mode=ApproximationMode.No,
     run_types=(PerfRunType.L1_TO_L1,),
@@ -298,6 +299,8 @@ def _run_sfpu_binary_llk_golden(
     res_from_L1 = configuration.run().result
     assert len(res_from_L1) == len(golden_tensor)
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format_out)
+    if golden_fixup is not None:
+        golden_tensor = golden_fixup(golden_tensor, dest_acc)
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     )
@@ -523,6 +526,19 @@ _DIV_SPECIAL_CASE_LANES = [
     (4, -3.3, -3.3, "one"),
 ]
 
+# pow base lanes in face 0: ±0 / subnormal bases (exexp==0 flushes to 0 -> 1 at exp ±0, 0 for +exp,
+# +inf for -exp) and a negative base with a -0 exponent (|pow| drops the -0 sign -> 1).
+_POW_SUBNORMAL = 1.0e-40
+_POW_SPECIAL_CASE_LANES = [
+    (0, 0.0, -2.0, "inf"),
+    (1, 0.0, 2.0, "zero"),
+    (2, 0.0, 0.0, "one"),
+    (3, -0.0, -0.0, "one"),
+    (4, -2.0, -0.0, "one"),
+    (5, _POW_SUBNORMAL, -2.0, "inf"),
+    (6, _POW_SUBNORMAL, 2.0, "zero"),
+]
+
 
 def _get_valid_float_formats_dest_acc():
     """Resolve all executable float binary format and path variants."""
@@ -559,10 +575,13 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
     """
     torch_format = format_dict[data_format]
     if mathop == MathOperation.SfpuElwpow:
-        # A positive base keeps every exponent real; results stay within [1/8, 8].
+        # Positive bases keep every exponent real; the planted lanes add ±0 / subnormal bases.
         flat = _map_operand_tiles(
             src_A, src0_idx, src1_idx, lambda u: 0.5 + 1.5 * u, lambda u: (u - 0.5) * 6
         )
+        for lane, base, exponent, _ in _POW_SPECIAL_CASE_LANES:
+            flat[src0_idx * MAX_TILE_ELEMENTS + lane] = base
+            flat[src1_idx * MAX_TILE_ELEMENTS + lane] = exponent
         return flat.to(torch_format).reshape(src_A.shape)
     if mathop in (MathOperation.SfpuLogaddexp, MathOperation.SfpuLogaddexp2):
         # Gaps from 0 to 40, the band where the log1p correction matters.
@@ -643,6 +662,29 @@ def _check_div_special_cases(res_tensor):
         assert (
             actual == 1.0
         ), f"x/x special case at lane {lane}: expected 1.0, got {actual}"
+
+
+def _check_pow_special_cases(res_tensor):
+    """A -0 or zero exponent must give exactly 1.0, never NaN."""
+    for lane, _, _, kind in _POW_SPECIAL_CASE_LANES:
+        if kind != "one":
+            continue
+        actual = res_tensor[lane].item()
+        assert (
+            actual == 1.0
+        ), f"pow special case at lane {lane}: expected 1.0, got {actual}"
+
+
+def _fixup_pow_golden(golden_tensor, dest_acc):
+    """Quasar's 16-bit (dest_acc=No) DST keeps the 21f path's NaN for a zero/subnormal
+    base at a negative exponent; a 32-bit DST resolves it to +inf like the golden."""
+    if dest_acc != DestAccumulation.No:
+        return golden_tensor
+    out = golden_tensor.clone()
+    for lane, _, _, kind in _POW_SPECIAL_CASE_LANES:
+        if kind == "inf":
+            out[lane] = float("nan")
+    return out
 
 
 _DIV_FP32_MAX_ULP = 4
@@ -762,9 +804,14 @@ def test_eltwise_binary_sfpu_float_quasar(
     assert (
         format_variant is not None
     ), f"no Quasar SFPU route for {formats} dest_acc={dest_acc}"
-    post_check = (
-        _check_div_special_cases if mathop == MathOperation.SfpuElwdiv else None
-    )
+    golden_fixup = None
+    if mathop == MathOperation.SfpuElwdiv:
+        post_check = _check_div_special_cases
+    elif mathop == MathOperation.SfpuElwpow:
+        post_check = _check_pow_special_cases
+        golden_fixup = _fixup_pow_golden
+    else:
+        post_check = None
     # A 32-bit Dest DIV runs two Newton-Raphson steps in every approximation mode; the
     # default 5% tolerance would also pass the bare LUT seed, so gate it by ULP instead.
     max_ulp = (
@@ -780,6 +827,7 @@ def test_eltwise_binary_sfpu_float_quasar(
         mathop,
         prepare_stimuli=_prepare_float_stimuli,
         post_check=post_check,
+        golden_fixup=golden_fixup,
         approx_mode=approx_mode,
         run_types=run_types,
         loop_factor=loop_factor,

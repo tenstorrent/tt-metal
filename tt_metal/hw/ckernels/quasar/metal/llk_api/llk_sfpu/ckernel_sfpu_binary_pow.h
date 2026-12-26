@@ -31,8 +31,11 @@ namespace sfpu {
  * @return sfpi::vFloat Result of base**pow
  *
  * Special Cases:
- * - base = 0, pow > 0: Returns 0
- * - base = 0, pow < 0: Returns NaN (undefined)
+ * - base = 0 or subnormal, pow > 0: Returns 0
+ * - base = 0 or subnormal, pow < 0: Returns NaN (undefined). Quasar's SFP_STOCH_RND keeps the NaN
+ *   on a bf16 DST (unlike Blackhole, which rounds it to +inf).
+ * - A subnormal base is treated as a zero base at every exponent, so a fractional exponent
+ *   returns 0 or +inf, not the small finite value its true magnitude would give.
  * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
  * - base < 0, pow = non-integer: Returns NaN (complex result)
  * - Overflow/underflow: Clamped to appropriate limits
@@ -124,35 +127,28 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     v_if(sfpi::exexp(y, sfpi::ExponentMode::Biased) >= 255) { y = std::numeric_limits<float>::infinity(); }
     v_endif
 
-    // Post-processing: ensure that special values (e.g. 0**0, -1**0.5, ...) are handled correctly
-    // Check valid base range
+    // Post-processing: ensure that special values (e.g. 0**0, -1**0.5, ...) are handled correctly.
+    // |pow| removes a -0 exponent that convert<vSMag16> would class non-integer; pow(neg, -0) = 1.
+    sfpi::vFloat abs_pow = sfpi::abs(pow);
     auto pow_int = sfpi::convert<sfpi::vSMag16>(
-        pow, sfpi::RoundMode::Nearest);  // int16 should be plenty, since large powers will approach 0/Inf
+        abs_pow, sfpi::RoundMode::Nearest);  // int16 should be plenty, since large powers will approach 0/Inf
     auto pow_rounded = sfpi::convert<sfpi::vFloat>(pow_int, sfpi::RoundMode::Nearest);
 
     v_if(base < 0.0f) {  // negative base
-        // If pow is odd integer then result is negative
-        // If power is even, then result is positive
+        // Odd integer power => negative result, even => positive: shift pow_int's last bit to the sign.
         y = sfpi::setsgn2(y, pow_int);
 
-        // Check for integer power, if it is not then overwrite result with NaN
-        v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
+        v_if(pow_rounded != abs_pow) {  // negative base and non-integer power => set to NaN
             y = std::numeric_limits<float>::quiet_NaN();
         }
         v_endif
     }
     v_endif
 
-    // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
-    // Must follow the negative-base branch: SFPU `<` is sign-bit based, so
-    // v_if(base < 0) classes -0 as negative and would overwrite the 0 with the
-    // complex-result NaN; -0 is a zero, not a negative base.
-    // Fill 0 for every non-zero exponent, then narrow to the negative ones.
-    // v_and tightens the enclosing predicate in place, so it costs one compare
-    // where a second flat v_if would also save and restore the lane mask.
-    // pow == 0 fails the != 0 gate and keeps 1.
-    v_if(absbase == 0.f) {
-        v_if(pow != 0.f) {
+    // exexp==0 selects ±0 and subnormals (all zero bases); |pow|==0 keeps y=1 so pow(0, ±0)=1.
+    v_if(sfpi::exexp(base, sfpi::ExponentMode::Biased) == 0) {
+        y = 1.0f;
+        v_if(abs_pow != 0.f) {
             y = 0.0f;
             v_and(pow < 0.f);
             y = std::numeric_limits<float>::quiet_NaN();
@@ -348,17 +344,15 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
     // Must follow the negative-base branch: SFPU `<` is sign-bit based, so
     // v_if(base < 0) classes -0 as negative and would overwrite the 0 with the
     // complex-result NaN; -0 is a zero, not a negative base.
-    // SFPU `== 0` is bit-exact, so matching -0 needs an abs. Recompute it here
-    // rather than reusing abs_base: that live range would span the log2/exp2 body
-    // and spills this kernel.
+    // A biased exponent of 0 selects ±0 and subnormals; SFPU `== 0` is bit-exact, so it
+    // would miss both -0 and every subnormal base.
     // Fill 0 for every non-zero exponent, then narrow to the negative ones, which
     // IEEE defines as +inf. v_and tightens the enclosing predicate in place, so it
     // costs one compare where a second flat v_if would also save and restore the
     // lane mask. Gating on |pow| lets both signed zeros keep the mainline's 1.
     // Both fills take their sign from y rather than writing a positive constant, because
     // IEEE keeps the sign of a zero base through an odd integer exponent.
-    sfpi::vFloat abs_end = sfpi::abs(base);
-    v_if(abs_end == 0.f) {
+    v_if(sfpi::exexp(base, sfpi::ExponentMode::Biased) == 0) {
         v_if(abs_pow != 0.f) {
             y = sfpi::copysgn(sfpi::vFloat(0.0f), y);
             v_and(pow < 0.f);
