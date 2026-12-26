@@ -58,6 +58,55 @@ def prompt_bytes(data, storage):
     return compulsory, packed
 
 
+def writer_parts(event, point):
+    # Charge each byte once, to the operation consuming it. A negative gap
+    # is possible inside the program because the reader runs concurrently.
+    traffic = point["bytes"]
+    norm = D * 2
+    parts = []
+    for kind in ("MAMBA", "ATTENTION", "MOE", "head"):
+        times = event["writer_us"][kind]
+        is_expert = kind == "MOE"
+        count = {"MAMBA": MAMBA, "ATTENTION": ATTN, "MOE": MOE, "head": 1}[kind]
+        reads = count * norm + (traffic["embedding"] if kind == "MAMBA" else 0)
+        parts.append((kind + " norm and gather", sum(times[:2]), reads))
+        if kind == "head":
+            assert len(times) == 3
+            parts.append(("Vocabulary projection", times[2], traffic["head"]))
+            continue
+        if is_expert:
+            assert len(times) == 11
+            parts.append(("MOE selection", sum(times[2:4]), traffic["router"]))
+            parts.append(("MOE expert projections", sum(times[4:7]), traffic["routed"] + traffic["shared"]))
+        else:
+            assert len(times) == 9
+            first, mixer, last = (
+                ("M in", ("M parameters", "M state"), "M out") if kind == "MAMBA" else ("QKV", ("KV",), "O")
+            )
+            parts.append((kind + " input", times[2], traffic[first]))
+            parts.append((kind + " mixer", times[3], sum(traffic[name] for name in mixer)))
+            parts.append((kind + " output", times[4], traffic[last]))
+        parts.append((kind + " TP and residual", sum(times[-4:]), 0))
+    assert sum(n for _, _, n in parts) == sum(traffic.values())
+    return [(k, t, b * 1e6 / DRAM) for k, t, b in parts]
+
+
+def report_writer(row, point):
+    print(f"\n#### Writer stages at B{row['batch']} after {row['context']}\n")
+    print("| Stage | Time µs | DRAM charged µs | Difference µs |")
+    print("|---|---:|---:|---:|")
+    parts = writer_parts(row, point)
+    parts.append(("Total", sum(v for _, v, _ in parts), sum(t for _, _, t in parts)))
+    for label, us, minimum in parts:
+        print(f"| {label} | {us:.2f} | {minimum:.2f} | {us-minimum:.2f} |")
+    components = [row["writer_us"][mode][-4:] for mode in ("MAMBA", "ATTENTION", "MOE")]
+    values = [sum(items) for items in zip(*components, strict=True)]
+    print(
+        f"\nTP and residual include {values[0]:.2f} µs to publish, {values[1]:.2f} µs waiting, "
+        f"{values[2]:.2f} µs to read contributions and {values[3]:.2f} µs to add and store."
+    )
+
+
 def stages(mark, decode_data, mhz):
     length = mark["length"]
     if length:
@@ -88,6 +137,8 @@ def report(log, mhz):
         if "bytes" in row:
             points[row["batch"], row["context"]] = row
     for row in events:
+        if "writer_us" in row:
+            report_writer(row, points[row["batch"], row["context"]])
         if "timeline_us" in row:
             length, ctx, batch = row["length"], row["context"], row["batch"]
             name = f"Prefill {length} starting at {ctx}" if length else f"Decode B{batch} after {ctx}"
@@ -103,6 +154,11 @@ def report(log, mhz):
         if "experts" in row:
             a, b = prompt_bytes(row, storage)
             print(f"Weight and prior-state floor {a*1e3/DRAM:.3f} ms, {b*1e3/DRAM:.3f} ms with repeated slice reads.")
+            gate, plan, first, rest, save = row["stages_us"]
+            print(
+                f"Expert workers spent {gate:.1f} µs on normalization and routing, {plan:.1f} µs on scheduling, "
+                f"{first:.1f} µs on the first wave, {rest:.1f} µs on remaining waves and {save:.1f} µs on output."
+            )
 
 
 if __name__ == "__main__":
