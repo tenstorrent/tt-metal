@@ -3,6 +3,30 @@
 Scripts: `tools/prefill_floor.py` (FPU and DRAM floors), `tools/prefill_routes.py` (experts stage simulated on the goldens' routes).
 "Floor" is computed, "simulated" and "estimated" are not measurements; measured numbers are in the last section, with their commit.
 
+## Multicasts: the rule, and who breaks it
+
+The rule: while a multicast with path reservation (tt-metal's default) is on its way, no other multicast may pass any router of its tree on
+the same NoC and virtual channel, not even the same core's next one unless the two are linked. Otherwise Blackhole can lose a flit and hang
+the NoC (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE). Two ways to keep it: (a) wait for all acknowledgements,
+then pass a token to the next sender by unicast; data and its flag go as one linked train, and that core issues nothing else on that NoC
+meanwhile; (b) no reservation, which the fault does not touch, but only for multicasts that all run as straight lines and never round the
+edge of the grid: each then waits only for places further right or further down, so no circle of waiting can close. Boxes from different
+senders may not use (b). Unicast counts instead of small multicasts are always allowed.
+
+By reading, 2026-12-26 (trees computed for the 11 x 10 grid; the matmuls are P4's, decode is looked at separately):
+
+| Where, NoC | Which multicasts can meet | Fix | Expected cost |
+|---|---|---|---|
+| p_m_w, 0 | 11 cores of a row, in every step | one sender per row at a time, token; room by unicast counts (P4, 23d9719781a) | to be measured |
+| p_m_h, 1 | the owner of the next step with the count of the last | the same along the column | to be measured |
+| p_k_a, 0 | a head's weights along the rows with a group's inputs down the columns (88 pairs cross); the groups with each other, as their leader sits in row 7 and goes round the edge (22 pairs); each sender with its own next one | (b): the leader moves to row 0, then all are straight lines; no reservation | none, 0.25 us less per multicast |
+| p_k_b, 1 | the master's barrier with its next one | wait for the acknowledgements | about 1 us, three times a layer, on one core |
+| p_d3_s, 0 | senders of a set two halves apart; row flag, block and half flag of one sender; set 2's two boxes; and the three sets, as a sender below its box's first row goes round the edge through all rows of column 0 | (a): one casting core per set in the first row of its box (their trees share no router), three cores make the blocks and hand them over by unicast | none: making takes 44 of 274 us before 2048, 218 of 921 behind it |
+| p_x_work, 0 | none: one sender, both multicasts acknowledged | - | - |
+| p_b, p_d1, p_d2, p_e, p_g, p_park, p_s, p_t | they have no multicast | - | - |
+
+Programs do not meet each other: each ends behind its acknowledgements. The dispatcher's multicasts use another virtual channel.
+
 ## Floors per chip (4 chips, 110 cores, 1.35 GHz, 512 GB/s; dense weights bfp8 at 3 phases, experts bfp4 at 2)
 
 | Chunk | SWA+MoE FPU / DRAM, us | DSA+MoE | DSA+dense | 42 layers, ms: FPU / DRAM / larger per layer |
