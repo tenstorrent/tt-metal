@@ -22,8 +22,9 @@ def main(layer, T, start, end, text):
     g, n, R, rng = Golden(text), end - start, T // 32, np.random.default_rng(0)
     gold = lambda k, a=start, b=end: g.stage(layer, k)[a:b].float().numpy()
     team, perq = dsa2.shape(R)
-    defs, size = dsa2.l1_map(R, end)
-    scored, blocks, layers, sub, slot = dsa2.needed(end), 24, 2, 1, 3
+    defs, size = dsa2.l1_map(R, 4096)
+    size += 4096
+    scored, blocks, layers, sub, slot = (end - 1) // 4 > 511, 24, 2, 1, 3
     nb = -(-end // 256)
     table = np.zeros((16, 4096), np.uint16)
     table[slot, :nb] = 1 + rng.permutation(blocks - 1)[:nb]
@@ -45,15 +46,14 @@ def main(layer, T, start, end, text):
         st = D.Stage(m, size)
         same = lambda a, page: D.dram(m, np.repeat(np.ascontiguousarray(a).reshape(1, -1, page // a.itemsize), 4, 0), page)
         t = dict(qa=same(bf16(dsa.tiles(pad(qn, 1024))), 65536), hw=same(dsa.tiles(pad(hw, 32)), 4096), wq=same(dsa2.weights(I.Source(), layer), dsa2.WPAGE), rope=same(dsa.ropes(start, T)[0], 8192),
-                 ones=same(dsa2.ones(), 2048), sel=same(np.zeros((T, dsa2.LISTPAGE // 4), np.uint32), dsa2.LISTPAGE))  # fmt: skip
+                 ones=same(dsa2.ones(), 2048), sel=same(np.zeros((T, dsa2.LISTPAGE // 4), np.uint32), dsa2.LISTPAGE), chunk=same(dsa.chunk_page(start, end, slot), 4096))  # fmt: skip
         pool = [None, D.dram(m, keys, dsa2.KEYPAGE), None, same(table, dsa.PTPAGE)]
         st.write(mem)
         tt = D.dram(m, tab, 16384)
-        a, b = dsa2.programs(st, 0, defs, t, pool, (0, blocks // 8 * dsa2.KEYPAGE), sub, slot, start, end, 0)
+        a, b = dsa2.programs(st, 0, defs, t, pool, (0, blocks // 8 * dsa2.KEYPAGE), sub)
         ts = [*t.values(), pool[1], pool[3]]
-        if scored:
-            ttnn.generic_op([*ts, st.l1], a)
-            ttnn.generic_op([tt, st.l1], D.shuffle_program(st, tt, pages, dsa2.SHUF, defs["P_SHUF"]))
+        ttnn.generic_op([*ts, st.l1], a)
+        ttnn.generic_op([tt, st.l1], D.shuffle_program(st, tt, pages, size - 4096, defs["P_SHUF"]))
         ttnn.generic_op([*ts, st.l1], b)
         ttnn.synchronize_device(m)
         got = st.read()
@@ -102,14 +102,14 @@ def main(layer, T, start, end, text):
                 gs = g.stage(layer, "index_selected")[start + q].numpy()
                 off.append(511 - int(pick[q, gs[gs >= 0]].sum()))
         print(f"RES chosen sets that are not the exact choice from the device's scores: {wrong} groups; against the golden's choice {np.mean(off):.2f} of 511 differ, at most {max(off)} ({len(off)} tokens)")
-        fails += ["choice"] * bool(wrong) + ["scores"] * bool(e.max() > 0.1)
+        fails += ["choice"] * bool(wrong) + ["scores"] * bool(e.max() > 0.1)  # bfp8 weights and keys alone give up to 0.098 on layer 1 (host)
     st_ = got[:, :, 0x140 // 4 : 0x200 // 4].astype(np.int64)
     on = np.zeros(110, bool)
     on[: len(range(0, n, 32)) * team] = True
     t0 = st_[:, on, 0].min(1)[:, None]
     us = lambda i: np.round((st_[:, on, i].max(1) - t0[:, 0]) / 1350, 1).tolist()
     if scored:
-        print(f"RES us, last core of each chip: queries made {us(33)}, all queries here {us(34)}, scores {us(35)}, scores at the selecting cores {us(16)}, best 511 of the chip {us(17)}, cut over the chips begins {us(18)}, lists in DRAM {us(19)}; L1 {size} bytes")
+        print(f"RES us, last core of each chip: inputs here {us(2)}, first weights {us(32)}, all weights {us(3)}, queries made {us(33)}, all queries here {us(34)}, scores {us(35)}, scores at the selecting cores {us(16)}, best 511 of the chip {us(17)}, cut over the chips begins {us(18)}, lists in DRAM {us(19)}; L1 {size} bytes")
     print("RES", "FAIL" if fails else "PASS", fails[:8])
     sys.exit(bool(fails))
 

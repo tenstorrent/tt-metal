@@ -23,13 +23,15 @@ void encode(const uint32_t* piece, uint32_t k, uint32_t pg, bool zero) {
     (void)*reinterpret_cast<volatile uint8_t*>(pg + 3 * 544 + 16 + k);
 }
 void kernel_main() {
-    const uint32_t B = carg(A_B), base = carg(A_SEQ) << 12, chip = get_arg_val<uint32_t>(1), start = carg(A_START), end = carg(A_END);
+    const uint32_t B = carg(A_B), base = 0, chip = get_arg_val<uint32_t>(1);
+    wait_ge(B + C_CHUNK, 1);
+    const uint32_t start = chunk(B, 0), end = chunk(B, 1), slot = chunk(B, 2);
     const Me me(get_arg_val<uint32_t>(0));
     volatile uint16_t* pt = reinterpret_cast<volatile uint16_t*>(B + P_PT);
     auto place = [&](uint32_t token) { return (uint32_t)pt[(token >> 8) - (start >> 8)]; };
     if (me.k() || me.block() >= 0) {  // the chunk's columns of the slot's page table; DRAM reads: 64 B grid
         const uint32_t off = (start >> 8) * 2, lead = off & 63;
-        noc_async_read(page(carg(A_PT), PTPAGE, carg(A_SLOT), off - lead), B + P_PT, 128);
+        noc_async_read(page(carg(A_PT), PTPAGE, slot, off - lead), B + P_PT, 128);
         noc_async_read_barrier();
         invalidate_l1_cache();
         pt += lead / 2;
@@ -70,7 +72,7 @@ void kernel_main() {
                     noc_async_read(get_noc_addr(B + P_TK + (p >> 1) * T16 + ((row >> 4) * 2 + (p & 1)) * 512 + (row & 15) * 32), B + P_PAGE + 2 * GROUP + t * 256 + p * 32, 32);
                 }
             noc_async_read_barrier();
-            noc_async_write(B + P_PAGE + 2 * GROUP, page(carg(A_PART), PARTPAGE, carg(A_SUB) * 16 + carg(A_SLOT)), PARTPAGE);
+            noc_async_write(B + P_PAGE + 2 * GROUP, page(carg(A_PART), PARTPAGE, carg(A_SUB) * 16 + slot), PARTPAGE);
         }
     }
     if (me.block() >= 0) {
@@ -86,6 +88,16 @@ void kernel_main() {
         pop(H_DONEQ);
         noc_async_write(B + P_QN, page(carg(A_QA), QPAGE, me.q_row()), QPAGE);
     }
+    // the gates of this core's block of the matmul's output, in its order
+    for (uint32_t r = 0, n = 0; r < me.rows(); ++r)
+        for (uint32_t c = 0; c < PD_COLS; ++c) {
+            const uint32_t t = W32(B + TILECOLS)[c];
+            if (t >> 8 != 3) continue;
+            cb_wait_front(H_GATE, 1);
+            noc_async_write(B + P_GN + (n++ % GSLOTS) * T16, page(carg(A_GATE), T16, (me.x * PER + r) * 64 + (t & 255)), T16);
+            noc_async_writes_flushed();
+            cb_pop_front(H_GATE, 1);
+        }
     noc_async_full_barrier();
     W32(B + STAMP_B)[0] = get_timestamp_32b();
 }

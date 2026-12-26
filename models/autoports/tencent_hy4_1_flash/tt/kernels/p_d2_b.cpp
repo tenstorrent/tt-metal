@@ -2,8 +2,9 @@
 // of each of this core's tokens. See p_d2.hpp.
 #include "p_d2.hpp"
 void kernel_main() {
-    const uint32_t B = carg(A_B), base = carg(A_SEQ) << 12;
-    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), carg(A_START), carg(A_END));
+    const uint32_t B = carg(A_B), base = 0;
+    wait_ge(B + C_CHUNK, 1);
+    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1));
     const uint32_t team = me.r * TEAM, mine = B + P_EX + me.chip * PERQ * XS;
     if (!me.on()) return;
     if (me.scored()) {

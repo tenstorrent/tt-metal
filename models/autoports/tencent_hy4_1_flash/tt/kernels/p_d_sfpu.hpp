@@ -79,7 +79,12 @@ inline void scale_n(uint32_t t) {
 template <int i, bool BF>
 sfpi_inline void turn_one() {
     constexpr int p = 2 * i;
-    vFloat x = dst_reg[p], y = dst_reg[p + 1], c = dst_reg[32 + p], s = dst_reg[33 + p];
+    vFloat x = dst_reg[p], y = dst_reg[p + 1];
+    if constexpr (BF) {  // tile 3: 1 / rms, 0 in rows that hold no token
+        v_if(vFloat(dst_reg[96 + plane_of(group_of(p))]) == 0.0f) { x = 0.0f; y = 0.0f; }
+        v_endif;
+    }
+    vFloat c = dst_reg[32 + p], s = dst_reg[33 + p];
     vFloat a = x * c - y * s;
     y = y * c + x * s;
     if constexpr (BF) { a = nearest16(a); y = nearest16(y); }
@@ -127,6 +132,16 @@ inline void pool_group() {
 #undef D_ADD
 }
 inline void pool_groups() { pool_group<0>(); pool_group<1>(); pool_group<2>(); pool_group<3>(); pool_group<4>(); pool_group<5>(); pool_group<6>(); pool_group<7>(); }
+inline void sigmoids(uint32_t n) {
+    for (uint32_t p = 0; p < 32 * n; ++p) {
+        vFloat x = _sfpu_exp_fp32_accurate_<false>(sfpi::min(-vFloat(dst_reg[0]), 80.0f)) + 1.0f;
+        vFloat y = approx_recip(x);
+        y = y * (2.0f - x * y);
+        y = y * (2.0f - x * y);
+        dst_reg[0] = nearest16(y);
+        dst_reg++;
+    }
+}
 inline void head_weights() {  // 1 / sqrt(16 * 128) belongs to them
     for (int p = 0; p < 32; ++p) { dst_reg[0] = vFloat(dst_reg[0]) * 0.022097086912079608f; dst_reg++; }
 }

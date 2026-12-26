@@ -30,7 +30,8 @@ def main(layer, T, start, end, text):
     x, c = g.stage(layer, "attn_in")[start:end].float(), "compressed_indexer."
     junk = lambda *s: (rng.standard_normal(s) * 1e3).astype(np.float32)
     kv = torch.cat([x @ w(k).T for k in ("kv_a_proj_with_mqa.weight", c + "token_key_projection.weight", c + "head_weight_projection.weight")] + [torch.zeros(n, 16)], 1).numpy()
-    ins = {"q_a": np.concatenate([(x @ w("q_a_proj.weight").T).numpy(), junk(T - n, 1024)]), "kv_a": np.concatenate([kv, junk(T - n, 736)])}
+    raw = (x @ w("linear_gate.weight").T).numpy()
+    ins = {"gate": np.concatenate([raw, junk(T - n, 8192)]), "q_a": np.concatenate([(x @ w("q_a_proj.weight").T).numpy(), junk(T - n, 1024)]), "kv_a": np.concatenate([kv, junk(T - n, 736)])}
     P, _ = PL.plan(layer, ["gate", "q_a", "kv_a"], 6, I.offsets(layer))
     cols = max(len(q) for _, q, _ in P)
     defs, size = dsa.l1_map(R, cols)
@@ -46,23 +47,23 @@ def main(layer, T, start, end, text):
         for i, (cx, y) in enumerate(D.GRID):
             for r in range(cx * per, min(R, cx * per + per)):
                 for j, (seg, hf) in enumerate(P[y][1]):
-                    if seg != "gate":
-                        at = (defs["P_IN"] + ((r - cx * per) * cols + j) * 4096) // 4
-                        mem[:, i, at : at + 1024] = tl[seg][r, hf // 32].view(np.uint32)
+                    at = (defs["P_IN"] + ((r - cx * per) * cols + j) * 4096) // 4
+                    for ch in range(4):
+                        mem[ch, i, at : at + 1024] = tl[seg][r, hf // 32 + (64 * ch if seg == "gate" else 0)].view(np.uint32)
         st = D.Stage(m, size)
         same = lambda a, page: D.dram(m, np.repeat(np.ascontiguousarray(a).reshape(1, -1, page // a.itemsize), 4, 0), page)
         ro, rk = dsa.ropes(start, T)
         z = lambda pages, page: same(np.zeros((pages, page // 4), np.uint32), page)
-        t = dict(const=same(dsa.constants(lambda k: w(k).numpy()), 4096), rope=same(ro, 8192), ropek=same(rk, 8192), qa=z(R, dsa.QPAGE), hw=z(R, 4096))
+        t = dict(const=same(dsa.constants(lambda k: w(k).numpy()), 4096), rope=same(ro, 8192), ropek=same(rk, 8192), qa=z(R, dsa.QPAGE), hw=z(R, 4096), gate=z(R * 64, 2048), chunk=same(dsa.chunk_page(start, end, slot), 4096))
         FILL = 0x11223344
         fill = lambda pages, page: same(np.full((pages, page // 4), FILL, np.uint32), page)
         pool = [fill(layers * blocks * 16, dsa.GROUP), fill(layers * blocks, dsa.KEYPAGE), fill(16 * layers, dsa.PARTPAGE), same(table, dsa.PTPAGE)]
         st.write(mem)
-        ttnn.generic_op([*t.values(), *pool, st.l1], dsa.program1(st.l1, 0, defs, t, pool, (blocks * 2 * dsa.GROUP, blocks // 8 * dsa.KEYPAGE), sub, slot, start, end, 0))
+        ttnn.generic_op([*t.values(), *pool, st.l1], dsa.program1(st.l1, 0, defs, t, pool, (blocks * 2 * dsa.GROUP, blocks // 8 * dsa.KEYPAGE), sub))
         ttnn.synchronize_device(m)
         got = st.read()
         back = lambda q: np.stack([ttnn.to_torch(a).numpy().reshape(q.shape[2], -1) for a in ttnn.get_device_tensors(q)]).astype(np.int64).astype(np.uint32)
-        lat, key, part, qa, hw = (back(q) for q in (*pool[:3], t["qa"], t["hw"]))
+        lat, key, part, qa, hw, gate = (back(q) for q in (*pool[:3], t["qa"], t["hw"], t["gate"]))
     f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
     rel = lambda a, b: np.linalg.norm(a - b, axis=-1) / np.linalg.norm(b, axis=-1)
     fails = []
@@ -79,6 +80,8 @@ def main(layer, T, start, end, text):
         rep(name, v[0][:, : 1024 if name[0] == "q" else 16], gold(b), lim)
         if any((u != v[0]).any() for u in v):
             fails.append(name + " chips differ")
+    v = np.concatenate([untile(f32(np.ascontiguousarray(u).view(np.uint16)), R, 64)[:n] for u in gate], 1)
+    rep("gates", v, gold("attn_gate").reshape(n, -1), 4e-3)
     # the pool, read as decode does
     G = np.arange(start // 4, -(-end // 4))
     chip, pg = G % 4, table[slot, G // 64].astype(int) * 16 + (G // 4) % 16

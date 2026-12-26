@@ -75,6 +75,7 @@ void rotate(uint32_t from, uint32_t rope, uint32_t out) {
         tile_regs_acquire();
         load(F32D, from + t * T32, 0);
         load(F32D, rope + t * T32, 1);
+        if (BF) load(F32D, P_ACC, 3);  // 0 in rows behind the end
         SFPU(turn<BF>, 0, VectorMode::RC_custom);
         math_done();
         store(BF ? O16 : O32, out + t * (BF ? T16 : T32), 0);
@@ -100,9 +101,10 @@ void product(uint32_t in, uint32_t m, uint32_t out) {
 
 void kernel_main() {
     B = get_common_arg_val<uint32_t>(A_B);
-    const uint32_t len = get_common_arg_val<uint32_t>(A_END) - get_common_arg_val<uint32_t>(A_START);
     const Me me(get_arg_val<uint32_t>(0));
-    if (!me.q() && !me.k()) return;
+    if (!me.rows()) return;
+    do { ckernel::invalidate_data_cache(); } while (W32(B + C_CHUNK)[0] == 0);
+    const uint32_t len = chunk(B, 1) - chunk(B, 0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(F16, F16, O32);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
     stamp(0);
@@ -157,5 +159,29 @@ void kernel_main() {
         normalise<32, 0, true>(P_QRAW, P_QN, valid(me.q_row()));
         signal(H_DONEQ);
     }
+    // gates: sigmoid
+    begin(F32D);
+    pack_reconfig_data_format(O16);
+    uint32_t src[4], k = 0, n = 0;
+    auto flush = [&]() {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < k; ++i) load(F32D, src[i], i);
+        SFPU(sigmoids, 0, VectorMode::RC_custom, k);
+        math_done();
+        for (uint32_t i = 0; i < k; ++i) {
+            cb_reserve_back(H_GATE, 1);
+            store(O16, P_GN + (n++ % GSLOTS) * T16, i);
+            cb_push_back(H_GATE, 1);
+        }
+        tile_regs_release();
+        k = 0;
+    };
+    for (uint32_t r = 0; r < me.rows(); ++r)
+        for (uint32_t c = 0; c < PD_COLS; ++c) {
+            if (W32(B + TILECOLS)[c] >> 8 != 3) continue;
+            src[k++] = P_IN + (r * PD_COLS + c) * T32;
+            if (k == 4) flush();
+        }
+    if (k) flush();
     stamp(4);
 }

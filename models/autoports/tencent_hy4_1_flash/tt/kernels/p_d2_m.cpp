@@ -2,10 +2,12 @@
 #include "p_d2.hpp"
 void kernel_main() {
     const uint32_t B = carg(A_B);
-    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), carg(A_START), carg(A_END));
     W32(B + STAMP_B)[2] = get_timestamp_32b();
-    if (!me.on()) return;
+    noc_async_read(page(carg(A_CHUNK), T32, 0), B + CHUNK, 64);
+    noc_async_read_barrier();
     invalidate_l1_cache();
+    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1));
+    if (!me.on()) return;
     uint32_t* a = reinterpret_cast<uint32_t*>(B + P_SORT);
     for (uint32_t q = me.q0(); q < me.q1(); ++q) {
         const uint32_t own = me.own(q), out = B + P_LIST + (q - me.q0()) * LISTPAGE;

@@ -67,7 +67,8 @@ inline void mm(uint32_t in0, uint32_t in1, uint32_t i1, uint32_t ct, uint32_t kt
 }
 void kernel_main() {
     B = get_common_arg_val<uint32_t>(A_B);
-    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), get_common_arg_val<uint32_t>(A_START), get_common_arg_val<uint32_t>(A_END));
+    do { ckernel::invalidate_data_cache(); } while (W32(B + C_CHUNK)[0] == 0);
+    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1));
     if (!me.on() || !me.scored()) return;
     compute_kernel_hw_startup<SrcOrder::Reverse>(F16, F8, O32);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));

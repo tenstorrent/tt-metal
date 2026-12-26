@@ -1,9 +1,13 @@
 // Prefill sparse attention, stage 1, NCRISC (NoC 0): constants, raw tiles to the owners of their rows. See p_d.hpp.
 #include "p_d.hpp"
 void kernel_main() {
-    const uint32_t B = carg(A_B), base = carg(A_SEQ) << 12;
+    const uint32_t B = carg(A_B), base = 0;
     const Me me(get_arg_val<uint32_t>(0));
     W32(B + STAMP_A)[0] = get_timestamp_32b();
+    noc_async_read(page(carg(A_CHUNK), T32, 0), B + CHUNK, 64);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    W32(B + C_CHUNK)[0] = 1;
     if (me.q() || me.k())
         for (uint32_t i = 0; i < CPAGES; ++i) noc_async_read(page(carg(A_CONST), T32, i), B + P_CONST + i * T32, T32);
     if (me.k()) {

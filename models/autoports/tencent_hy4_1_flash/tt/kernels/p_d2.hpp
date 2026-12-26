@@ -9,10 +9,12 @@
 constexpr uint32_t R = PD_R, TEAM = 110 / R, PERQ = (32 + TEAM - 1) / TEAM, PRIOR = 511;
 constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096, KEYPAGE = 2176, PTPAGE = 8192, QPAGE = 32 * T16, KRPAGE = 2 * T32, WPAGE = 16 * T8, HEADW = 8;
 constexpr uint32_t XS = 3136, XY = 16, XG = 16 + 2048, LISTPAGE = 1088, KSLOTS = 6;  // exchange: count, 512 scores, 512 local groups
-enum : uint32_t { C_IQ = 0x10, C_SC = 0x20, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, CTL = 0x600 };
-enum : uint32_t { A_B, A_QA, A_HW, A_WQ, A_ROPE, A_ONES, A_KEY, A_PT, A_SEL, A_SLOT, A_START, A_END, A_SEQ };
+enum : uint32_t { CHUNK = 0x80, C_IQ = 0x100, C_SC = 0x110, C_CHUNK = 0x120, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, CTL = 0x1000 };
+enum : uint32_t { A_B, A_QA, A_HW, A_WQ, A_ROPE, A_ONES, A_KEY, A_PT, A_SEL, A_CHUNK };
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6, H_IN = 7, H_W = 8, H_IQ = 9, H_GO = 10, H_L1 = 11, H_KEY = 12, H_SC = 13 };
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
+// the chunk page (start, end, slot, -) is read by NCRISC; the others wait for it
+inline uint32_t chunk(uint32_t b, uint32_t i) { return W32(b + CHUNK)[i]; }
 constexpr uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 struct Me {
     uint32_t r, j, start, end, chip;
