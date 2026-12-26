@@ -65,6 +65,7 @@ def run(
     route_union=False,
     read_noc0=False,
     prompt_groups=False,
+    buffer_wave=False,
     full_cache=False,
     routes=None,
 ):
@@ -96,15 +97,25 @@ def run(
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     if prompt_groups:
         assert mode == "MOE" and batch == 32 and not route_union and collective is None
-        bf = {5: 90, 14: 18, 17: 4, 18: 1, 21: 1, 22: 1, 23: 34, 50: 4}
+        bf = {2: 90, 5: 90, 14: 18, 17: 4, 18: 1, 21: 1, 22: 1, 23: 34, 50: 4}
+        if buffer_wave:
+            bf[3] = 84
+            bf[15] = 90
         fp = {16: 4, 19: 1, 20: 1}
         specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
         specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
     cbs = []
     for i, (n, dtype) in specs.items():
+        if prompt_groups and i == 5:
+            continue
         size = 2048 if dtype == ttnn.bfloat16 else 4096
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
-        cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=[fmt]))
+        formats = [fmt]
+        if prompt_groups and i == 2:
+            # The all-producer barrier retires the packed inputs before
+            # selected expert activations arrive at the same addresses.
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
+        cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if routes is not None:

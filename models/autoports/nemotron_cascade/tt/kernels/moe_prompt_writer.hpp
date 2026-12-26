@@ -98,9 +98,9 @@ inline void norm_router(uint32_t core) {
             cb_pop_front(33, 1);
         }
         if (core < 4) {
-            cb_reserve_back(2, 84);
+            cb_reserve_back(2, 90);
             pull_columns(core, get_read_ptr(50) + 2048 * b, 84, get_write_ptr(2));
-            cb_push_back(2, 84);
+            cb_push_back(2, 90);
             cb_wait_front(10, 1);
         }
         barrier(core);
@@ -109,7 +109,7 @@ inline void norm_router(uint32_t core) {
                 noc_async_read(peer_addr(i, get_read_ptr(10)), get_write_ptr(12) + 4096 * i, 4096);
             }
             noc_async_read_barrier();
-            select_experts(core, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9));
+            select_experts(core, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9), b * 32);
             noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(17) + (b * 32 + core) * 64), 64);
             noc_async_write_barrier();
         }
@@ -153,6 +153,9 @@ inline void prompt_writer(uint32_t core) {
     cb_reserve_back(18, 1);
     auto list = words(get_write_ptr(18));
     list[0] = plan[0];
+#ifdef STAGE_TIMES
+    words(get_write_ptr(36))[20] = plan[0];
+#endif
     for (uint32_t g = 0; g < plan[0]; ++g) {
         list[g + 1] = plan[header + g * stride];
     }
@@ -160,6 +163,9 @@ inline void prompt_writer(uint32_t core) {
     for (uint32_t g = 0; g < plan[0]; ++g) {
         auto wave = plan + header + stride * g;
         const uint32_t width = wave[0] * 15;
+        if (!g) {
+            stamp(6);
+        }
         if (core < 84) {
             rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
             cb_reserve_back(19, 1);
@@ -167,10 +173,13 @@ inline void prompt_writer(uint32_t core) {
             cb_push_back(19, 1);
         }
         barrier(core);
+        if (!g) {
+            stamp(7);
+        }
         if (core < width) {
-            cb_reserve_back(2, 84);
+            cb_reserve_back(2, 90);
             pull_columns(core, get_write_ptr(22), 84, get_write_ptr(2));
-            cb_push_back(2, 84);
+            cb_push_back(2, 90);
             cb_reserve_back(13, 1);
             auto gate = halves(get_write_ptr(13));
             auto values = reinterpret_cast<Halves>(wave + 40) + 32 * (core / 15);
@@ -178,14 +187,26 @@ inline void prompt_writer(uint32_t core) {
                 gate[offset(r)] = values[r];
             }
             cb_push_back(13, 1);
+            if (!g) {
+                stamp(8);
+            }
             cb_wait_front(21, 1);
         }
         barrier(core);
         if (core < 84) {
+            if (!g) {
+                stamp(9);
+            }
             cb_reserve_back(5, 90);
             pull_columns(core, get_read_ptr(21), width, get_write_ptr(5));
             cb_push_back(5, 90);
+            if (!g) {
+                stamp(10);
+            }
             cb_wait_front(20, 1);
+            if (!g) {
+                stamp(11);
+            }
             rearrange(wave, get_read_ptr(20), get_write_ptr(16), 4, true);
             cb_pop_front(20, 1);
         }

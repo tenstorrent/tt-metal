@@ -14,15 +14,28 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, weights, data, index):
+def test(mesh, weights, data, index, buffer):
     x, y = data["hidden"][index : index + 2]
     a = load_layer(mesh, weights, index, "E", 16)
     inp = upload(mesh, x)
     output = upload(mesh, torch.zeros((4, 128, 2688)), True)
     timing = ttnn.to_device(host_tensor(mesh, torch.zeros((100, 32), dtype=torch.int32)), mesh)
 
+    routes = ttnn.to_device(host_tensor(mesh, torch.full((128, 16), -1, dtype=torch.int32)), mesh)
+
     def step(clock=None):
-        run(mesh, 32, x=inp, output=output, timing=clock, prompt_groups=True, **a)
+        run(
+            mesh,
+            32,
+            x=inp,
+            output=output,
+            timing=clock,
+            prompt_groups=True,
+            buffer_wave=buffer,
+            routes=routes if clock is not None else None,
+            read_noc0=options.noc0,
+            **a,
+        )
 
     print("grouped", index, "launch", flush=True)
     step(timing)
@@ -31,6 +44,14 @@ def test(mesh, weights, data, index):
         "median cycles",
         [((ts[:, :84, k] - ts[:, :84, k - 1]) % 2**32).median().item() for k in range(1, 6)],
         flush=True,
+    )
+    print(
+        "groups",
+        ts[0, 0, 20].item(),
+        "buffer",
+        buffer,
+        "stages",
+        [((ts[:, :60, k] - ts[:, :60, k - 1]) % 2**32).median().item() for k in range(7, 12)],
     )
     result = sum(ttnn.to_torch(t).view(128, -1).float() for t in ttnn.get_device_tensors(output))
     gold = y - x
@@ -43,6 +64,38 @@ def test(mesh, weights, data, index):
         float((result - gold).norm() / gold.norm()),
         flush=True,
     )
+    gamma, state = weights.layer(index)
+    actual_ids = ttnn.to_torch(ttnn.get_device_tensors(routes)[0]).view(128, 16)[:, :6].sort(dim=1).values
+
+    def reference(rows, quantize):
+        norm = torch.nn.functional.rms_norm(rows, (2688,), gamma.float(), 1e-5)
+        if quantize:
+            norm = norm.bfloat16().float()
+        scores = (norm @ state["gate.weight"].float().T).sigmoid() + state["gate.e_score_correction_bias"].float()
+        top = scores.topk(7)
+        return top.indices[:, :6].sort(dim=1).values, top.values[:, 5] - top.values[:, 6]
+
+    ids, gap = reference(x, False)
+    rounded, _ = reference(x.bfloat16().float(), True)
+    peak = int(errors.argmax())
+    print(
+        "routing",
+        index,
+        "different fp32",
+        int((actual_ids != ids).any(1).sum()),
+        "different rounded",
+        int((actual_ids != rounded).any(1).sum()),
+        "max row",
+        peak,
+        "margin",
+        gap[peak].item(),
+        "fp32",
+        ids[peak].tolist(),
+        "tt",
+        actual_ids[peak].tolist(),
+        flush=True,
+    )
+    assert (actual_ids >= 0).all()
     # Compare the packed wave against four independent fixed-order unions.
     out = upload(mesh, torch.zeros(4, 32, 2688), True)
     for j, block in enumerate(x.split(32)):
@@ -73,6 +126,8 @@ def test(mesh, weights, data, index):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--layers", type=int, nargs="+", default=[1])
+    p.add_argument("--noc0", action="store_true")
+    p.add_argument("--compare-buffer", action="store_true")
     options = p.parse_args()
     torch.set_num_threads(4)
     dev = ttnn.open_mesh_device(
@@ -85,6 +140,8 @@ if __name__ == "__main__":
         weights = Weights()
         data = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
         for index in options.layers:
-            test(dev, weights, data, index)
+            test(dev, weights, data, index, False)
+            if options.compare_buffer:
+                test(dev, weights, data, index, True)
     finally:
         ttnn.close_mesh_device(dev)

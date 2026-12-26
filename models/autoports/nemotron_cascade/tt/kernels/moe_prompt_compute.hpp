@@ -5,10 +5,10 @@ inline void prompt_compute(uint32_t core) {
     for (uint32_t b = 0; b < 4; b++) {
         normalize(core);
         if (core < 4) {
-            cb_wait_front(2, 84);
+            cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
             router_score();
-            cb_pop_front(2, 84);
+            cb_pop_front(2, 90);
         }
     }
     cb_wait_front(18, 1);
@@ -16,7 +16,7 @@ inline void prompt_compute(uint32_t core) {
     for (uint32_t g = 0; g < groups; g++) {
         const auto width = read_tile_value(18, 0, g + 1) * 15;
         if (core < width) {
-            cb_wait_front(2, 84);
+            cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
             product<2, 3, 84, 4>();
             relu_tile_init();
@@ -36,7 +36,7 @@ inline void prompt_compute(uint32_t core) {
             pack_tile(0, 21);
             cb_push_back(21, 1);
             tile_regs_release();
-            cb_pop_front(2, 84);
+            cb_pop_front(2, 90);
         }
         if (core < 84) {
             cb_wait_front(19, 1);

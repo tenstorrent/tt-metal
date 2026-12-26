@@ -11,7 +11,7 @@ inline int32_t q24(uint32_t bits) {
     return (bits >> 31) ? -v : v;
 }
 
-inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_t dest) {
+inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_t dest, uint32_t first = 0) {
     const auto* raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scores);
     const auto* corr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bias);
     auto* routes = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dest);
@@ -65,7 +65,7 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     routes[14] = routes[15] = 0x3f80;
 #ifdef LOG_ROUTES
     const InterleavedAddrGen<true> trace = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 64};
-    noc_async_write_page(row, trace, dest);
+    noc_async_write_page(first + row, trace, dest);
     noc_async_write_barrier();
 #endif
 }
