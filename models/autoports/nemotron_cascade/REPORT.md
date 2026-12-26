@@ -1,4 +1,4 @@
-Current item — packed expert weights and routing | 2026-12-26T02:50:06Z | Next — joined accuracy and prompt speed | B1 32768 DRAM 28.54% synthetic
+Current item — split NoC reads | 2026-12-26T02:53:27Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -114,3 +114,5 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * d88d2d81a38 → f4182fbdcfd T32 SDPA mixer after 131072 cached tokens 13.55→2.72 ms and at the end of 1M 107.88→20.99 ms per layer. T128 13.58→10.48 and 108.01→83.28 ms. Worst sampled long relative L2 0.001794. The 1M result is for the last block only.
 * b7ee00d23be 128-row grouped MoE matched four B32 calls on every row and rank. Global branch error vs fp32 0.004284, worst individual row 0.10570. Check corrected scores and selected experts on that row. Time 6.228 ms per layer. Median worker cycles 397053 for norm and routing, 95229 scheduling, 251140 first wave, 7554001 remaining waves, 4321 final write.
 * Packed wave buffering estimate 0.25 h. Reuse the 90-tile L1 activation buffer for the up input and down input at disjoint times. Increase up and down weight windows from 24/30 tiles to 84/90. At 230 GB/s, one 90-column wave takes ~135 µs DRAM vs 186 µs measured, an overlap opportunity up to ~1.58 ms per layer at 31 waves. Measure both sizes with the same activation alias.
+* 606ad8a75d8 all 131072 logits equal for a 129-token prompt followed by one step solo, padded, copied across 16 users, and in a staggered batch with different page and slot assignments. Each intermediate residual also matched.
+* Two-network DRAM probe estimate 0.15 h. Split the seven 12-tile K segments across two NoCs in each worker, and compare with splitting columns. Going from 235 to 450 GB/s would save 3.05 ms for 1.5 GB of weights. Even at 400 GB/s, an additional 50 GB/s is worth 0.42 ms. Test the routed, Mamba and head shapes, and short vs many waves.
