@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Diagnose empty simulated-user replies using previously recorded, user-only histories."""
+"""Diagnose empty user and agent replies using their own previous turns from the same task."""
 
 import argparse
 import copy
@@ -16,13 +16,19 @@ from pathlib import Path
 import httpx
 
 
-def simulated_user(payload):
+def persona(payload):
     first = payload["messages"][0]
-    return first["role"] == "system" and first["content"].strip().startswith("# User Simulation Guidelines")
+    if first["role"] == "system":
+        start = first["content"].strip()
+        if start.startswith("# User Simulation Guidelines"):
+            return "user"
+        if start.startswith("<instructions>") and payload.get("temperature") == 1.0:
+            return "agent"
+    return None
 
 
-class UserHistory:
-    """Only replay a user's own previous thoughts on the exact same task transcript."""
+class History:
+    """Only replay the same speaker's own previous thoughts on the exact same task transcript."""
 
     def __init__(self):
         self.sessions = {}
@@ -35,12 +41,14 @@ class UserHistory:
         return json.dumps(list(map(clean, messages)), sort_keys=True)
 
     def restore(self, task, payload):
-        if not simulated_user(payload):
+        side = persona(payload)
+        if not side:
             return 0
         history = payload["messages"]
-        if all(m["role"] != "assistant" for m in history):
-            self.sessions[task] = {}
-        session = self.sessions.get(task, {})
+        session, previous = self.sessions.get((task, side), ({}, []))
+        if len(history) <= len(previous) or self.key(history[: len(previous)]) != self.key(previous):
+            session = {}
+        self.sessions[task, side] = session, history
         restored = 0
         for i, message in enumerate(history):
             if message["role"] != "assistant" or message.get("reasoning") or message.get("reasoning_content"):
@@ -52,42 +60,44 @@ class UserHistory:
         return restored
 
     def save(self, task, payload, message):
-        if not simulated_user(payload):
+        side = persona(payload)
+        if not side:
             return
         reasoning = message.get("reasoning") or message.get("reasoning_content")
         if not reasoning:
             return
         answer = {k: message[k] for k in ("role", "content", "tool_calls") if message.get(k)}
-        self.sessions.setdefault(task, {})[self.key(payload["messages"] + [answer])] = reasoning
+        self.sessions[task, side][0][self.key(payload["messages"] + [answer])] = reasoning
 
 
 def cases(path):
-    history = UserHistory()
+    history = History()
     selected = {}
     with path.open() as source:
         for line in source:
             row = json.loads(line)
             request = row["request"]
-            if row["task"] == "probe" or not simulated_user(request):
+            if row["task"] == "probe" or not persona(request):
                 continue
             task = row["task"]
             full = copy.deepcopy(request)
             n = history.restore(task, full)
             message = row["message"]
             if n and not message.get("content") and not message.get("tool_calls"):
-                selected.setdefault(task, (request, full))
+                selected.setdefault((task, persona(request)), (request, full))
             history.save(task, full, message)
     if not selected:
         raise ValueError("No empty simulated user replies with matched histories")
     return [
-        (task, variant, source | {"temperature": temp, "return_token_ids": True})
-        for task, (request, full) in sorted(selected.items(), key=lambda p: int(p[0]))
+        (task, side + "_" + variant, source | {"temperature": temp, "return_token_ids": True})
+        for (task, side), (request, full) in sorted(selected.items(), key=lambda p: (int(p[0][0]), p[0][1]))
         for variant, source, temp in [
             ("native0", request, 0.0),
             ("native1", request, 1.0),
             ("full0", full, 0.0),
             ("full1", full, 1.0),
         ]
+        if side == "user" or temp == 1.0
     ]
 
 
@@ -97,7 +107,7 @@ def main():
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
     probes = cases(args.file)
-    print("Probe tasks", [task for task, arm, _ in probes if arm == "native0"])
+    print("Probe tasks", [task for task, arm, _ in probes if arm.endswith("_native1")])
     assert all("chat_template_kwargs" not in q and q["top_p"] == 0.95 for _, _, q in probes)
     if args.offline:
         return
