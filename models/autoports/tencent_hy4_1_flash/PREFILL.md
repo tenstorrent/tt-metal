@@ -348,6 +348,40 @@ every fill, so a read that comes before its write would show. What this does not
 The soak (test_p_prompt.py stress=N) now does the same between its chunks: prompts of 2048, 2049 and 2460 tokens besides the first case's,
 garbage first, logits and the slot's whole state compared, and all state that is not the slot's; one chunk in five starts at 2048.
 
+### Qualification of 128, 512 and 2048 for serving (8c3ef958bc6, 26.12. 08:41-09:05)
+
+| Job | What | Result |
+|---|---|---|
+| q_tail | state of 3 fills; 21 decode tails of 52 steps from one state; 2049 and 2460 tokens | all bits equal |
+| q_ch128, q_ch512, q_ch2048 | layers 0-5 chained, mixed4k | residual 4.06e-2, 4.08e-2, 3.85e-2; 13.06, 19.91, 51.73 ms; equal on used memory; ticket sums right |
+| q_mlp | layers 2, 5, 11, four texts, three sizes: choice and weights | 0 tokens wrong in 36 cases |
+| q_bad | a wrong sum on purpose | error at the host after 30.2 s |
+| q_soak | 600 chunks (195, 205, 200) with steps of 1 and 16 users between them, 348 s | no hang; 32 checks equal |
+
+mixed4k and agentic have their first 337 tokens in common: at 128 tokens the four texts are three.
+
+Whole model, sizes 128, 512, 2048, each prompt in the largest chunks that fit (what the backend does at this commit):
+
+| Prompt | Prefill, ms | With the first token, ms | KL to forced decode | KL to fp32: prefilled / forced |
+|---|---|---|---|---|
+| code 129 | 87.2 | 94.8 | 0.0041 | 0.0343 / 0.0323 |
+| reason 300 | 136.6 | 146.2 | 0.0014 | 0.0092 / 0.0111 |
+| code 641 | 345.6 (224.1 as 512 + 128) | 355.8 | 0.0006 | 0.0062 / 0.0056 |
+| agentic 1500 | 348.6 (417.7 with 512) | 360.5 | 0.0024 | 0.0142 / 0.0119 |
+| mixed4k 2460 | 494.6 | 505.9 | 0.0039 | 0.0075 / 0.0087 |
+| mixed4k 3150 | 708.7 | 716.9 | 0.0033 | 0.0843 / 0.0826 |
+
+long32k 8193 (ee330d86fab): 1514.8 ms for four 2048 chunks, repeats equal, no golden there; 7019: 1483.9 ms, KL to forced decode 0.0057,
+to fp32 0.0161 / 0.0229.
+
+A chunk costs what its size costs, however full it is, so the largest that fits is not always the fastest: 513 to 1,024 tokens are faster
+in 512 chunks. Prefill.take() (5b417e6fe10) splits by the measured times; with most=512 for when other users decode, because a 2048 chunk
+holds them up for about 350 ms. The backend does not use it yet.
+
+Not covered: in this soak every prompt met the same kind of garbage each time (corrected in 5b417e6fe10, not run); q_tail covers both kinds
+for 2049 and 2460 tokens, not for 129 and 2048. DRAM: 795 MB and 20.6 MB of traces per chip, 116 above the 700 aimed at, accepted by the
+main session if the pool of 1.5M tokens still fits; free memory with that pool is not measured yet.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
