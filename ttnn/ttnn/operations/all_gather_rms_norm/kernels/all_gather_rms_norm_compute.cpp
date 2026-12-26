@@ -12,9 +12,13 @@
 //     The ex2pe tile (1/RMS broadcast over the tile) goes to the writer, which ships it to the normalize workers.
 //     Equality with stock bit for bit is a hard requirement: keep this a copy of stock's code (same calls, same
 //     order, same CB formats: Float32 xmm2 / accumulate (UnpackToDestFp32) / ex2 / ex2pe, bf16 scaler and eps).
-//     Raw LLK in the accumulate loop (copy_tile / reduce_tile / mul_unary_tile): it IS stock's code; ckl::reduce
+//     Raw LLK in the accumulate loop (copy_tile / reduce_tile / mul_unary_tile): it IS stock's code (regrouped in Perf
+//     1 so the accumulator stays in DEST across STATS_GROUP_BLOCKS blocks — lossless, same adds); ckl::reduce
 //     (ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp) has no form with stock's per-block fp32 accumulator round
 //     trip followed by a x(1/W) multiply in DEST, so using it would change the fp32 rounding sequence.
+//
+//     Raw LLK square for a bf16 x (mul_tiles(cb_in, cb_in, i, i, i)): ckl::eltwise_chain has no BinaryFpu form that
+//     takes one CB tile as both operands; measured win (Perf 1) in the comment at the call site.
 //
 //  2. normalize of this core's range of output tiles (row segments of <= NORM_BLOCK tiles): stock's final pass,
 //       x * ex2pe -> fp32 (dfb_fusion), then * gamma (row broadcast) -> output dtype (no gamma: x * ex2pe -> output).
@@ -28,6 +32,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
@@ -57,6 +62,8 @@ void kernel_main() {
     constexpr uint32_t Wt = get_compile_time_arg_val(15);          // tile-columns of the GATHERED row (stock's Wt)
     constexpr uint32_t inv_w_bits = get_compile_time_arg_val(16);  // bits of 1.0f / W, W = true gathered width
     constexpr uint32_t cb_ex2pe_b = get_compile_time_arg_val(17);  // the broadcast 1/RMS tile, for the writer
+    constexpr uint32_t c_group = get_compile_time_arg_val(18);     // blocks per accumulator group (STATS_GROUP_BLOCKS)
+    constexpr uint32_t fpu_square = get_compile_time_arg_val(19);  // 1: x is bf16 -> FPU x * x; 0: SFPU square
 
     size_t a = 0;
     const uint32_t n_stats_rows = get_arg_val<uint32_t>(a++);
@@ -91,20 +98,56 @@ void kernel_main() {
             dfb_ex2pe_b.push_back(1);
             continue;
 #endif
-            // ---- layernorm_large_tensor.cpp:295-345 (RMSNORM branch) ----
-            for (uint32_t bstart = 0; bstart < Wt; bstart += block_size) {
-                const uint32_t bsize = (Wt - bstart) < block_size ? (Wt - bstart) : block_size;
-                const bool is_first = bstart == 0;
-                const bool final_iter = bstart + bsize == Wt;
-                const auto block_shape =
-                    ckl::IterationShape::tiles(bsize).block_size(block_size, ckl::BlockTailSync::FullBlock);
-                ckl::eltwise_chain(
-                    block_shape,
-                    ckl::CopyTile<in_input, ckl::Dst::D0>{dfb_in},
-                    ckl::Square<ckl::Dst::D0>{},
-                    ckl::PackTile<ckl::output(
-                        cb_xmm2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_xmm2});
+            // ---- layernorm_large_tensor.cpp:295-345 (RMSNORM branch), regrouped (Perf 1) ----
+            // Groups of c_group blocks: the squares of the whole group first (pack fp32 xmm2 per block), then the
+            // group's reductions in stock's order with the fp32 accumulator HELD IN DEST across the group's blocks
+            // instead of packing it to cb_accumulate and unpacking it back (UnpackToDestFp32) every block: fp32 pack
+            // and fp32 unpack-to-dest are both lossless, so DEST holds the same bits before every reduce_tile and the
+            // sum is the same sequence of FPU adds (bit-exact vs stock, test_bit_exact_vs_stock). Measured (Perf 1,
+            // stats-alone ablation): 61.2 -> 39.9 us with the FPU square and the batched reader.
+            constexpr uint32_t group_tiles = c_group * block_size;
+            for (uint32_t g0 = 0; g0 < Wt; g0 += group_tiles) {
+                const uint32_t gn = (Wt - g0) < group_tiles ? (Wt - g0) : group_tiles;
+                const auto group_shape =
+                    ckl::IterationShape::tiles(gn).block_size(block_size, ckl::BlockTailSync::FullBlock);
+                if constexpr (fpu_square == 0) {
+                    ckl::eltwise_chain(
+                        group_shape,
+                        ckl::CopyTile<in_input, ckl::Dst::D0>{dfb_in},
+                        ckl::Square<ckl::Dst::D0>{},
+                        ckl::PackTile<ckl::output(
+                            cb_xmm2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_xmm2});
+                } else {
+                    // FPU square: x * x by ELWMUL (srcA = srcB = the x tile) instead of copy x -> DEST + SFPU square.
+                    // Bypasses ckl::eltwise_chain + ckl::Square (no ckl form takes one CB tile as both operands).
+                    // Same bits for a bf16 x only (host sets fpu_square = x is bf16): x*x has <= 16 significant bits
+                    // and is exact in fp32 DEST both on the SFPU and on the FPU at HiFi4. A fp32 x would be truncated
+                    // to tf32 in srcA (stock squares the full fp32 value on the SFPU), so fp32 keeps the chain above.
+                    // Measured (Perf 1): stats compute-alone 48.0 -> 38.6 us; whole op 169.4 -> 163.7 us.
+                    reconfig_data_format(cb_in, cb_in);
+                    pack_reconfig_data_format(cb_xmm2);
+                    mul_init(cb_in, cb_in);
+                    for (uint32_t bl = 0; bl < gn; bl += block_size) {
+                        const uint32_t bsize = (gn - bl) < block_size ? (gn - bl) : block_size;
+                        dfb_in.wait_front(block_size);
+                        tile_regs_acquire();
+                        for (uint32_t i = 0; i < bsize; ++i) {
+                            mul_tiles(cb_in, cb_in, i, i, i);
+                        }
+                        tile_regs_commit();
+                        dfb_xmm2.reserve_back(block_size);
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < bsize; ++i) {
+                            pack_tile(i, cb_xmm2);
+                        }
+                        tile_regs_release();
+                        dfb_xmm2.push_back(block_size);
+                        dfb_in.pop_front(block_size);
+                    }
+                }
 
+                const bool is_first = g0 == 0;
+                const bool final_iter = g0 + gn == Wt;
                 tile_regs_acquire();
                 if (!is_first) {
                     dfb_accumulate.wait_front(onetile);
@@ -113,27 +156,25 @@ void kernel_main() {
                     copy_tile(cb_accumulate, 0, dst0);
                     dfb_accumulate.pop_front(onetile);
                 }
-                dfb_xmm2.wait_front(static_cast<uint16_t>(block_size));
-
                 reconfig_data_format(cb_scaler, cb_xmm2);
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_xmm2, cb_scaler, cb_accumulate);
-                for (uint32_t i = 0; i < bsize; ++i) {
-                    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_xmm2, cb_scaler, i, 0, dst0);
+                for (uint32_t bstart = 0; bstart < gn; bstart += block_size) {
+                    const uint32_t bsize = (gn - bstart) < block_size ? (gn - bstart) : block_size;
+                    dfb_xmm2.wait_front(static_cast<uint16_t>(block_size));
+                    for (uint32_t i = 0; i < bsize; ++i) {
+                        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_xmm2, cb_scaler, i, 0, dst0);
+                    }
+                    dfb_xmm2.pop_front(static_cast<uint16_t>(block_size));
                 }
-
-                dfb_xmm2.pop_front(static_cast<uint16_t>(block_size));
-
                 const uint32_t pack_cb = final_iter ? cb_ex2 : cb_accumulate;
                 auto& pack_obj = final_iter ? dfb_ex2 : dfb_accumulate;
                 if (final_iter) {
                     binop_with_scalar_tile_init();
                     mul_unary_tile(dst0, inv_w_bits);
                 }
-
                 reduce_uninit();
                 tile_regs_commit();
                 tile_regs_wait();
-
                 pack_obj.reserve_back(onetile);
                 pack_reconfig_data_format(pack_cb);
                 pack_tile(dst0, pack_cb);

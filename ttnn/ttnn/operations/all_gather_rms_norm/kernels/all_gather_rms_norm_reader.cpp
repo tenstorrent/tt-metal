@@ -39,7 +39,9 @@ void kernel_main() {
     constexpr uint32_t block_size = get_compile_time_arg_val(11);
     constexpr uint32_t norm_block = get_compile_time_arg_val(12);
     constexpr uint32_t sem_rinv = get_compile_time_arg_val(13);
-    constexpr auto x_args = TensorAccessorArgs<14>();
+    constexpr uint32_t rd_depth = get_compile_time_arg_val(14);   // stats blocks per read batch (one barrier)
+    constexpr uint32_t in_blocks = get_compile_time_arg_val(15);  // cb_in depth in blocks (>= 2 * rd_depth)
+    constexpr auto x_args = TensorAccessorArgs<16>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t GWt = G * Wt;
@@ -80,35 +82,68 @@ void kernel_main() {
                 dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_scaler);
             generate_bcast_col_scalar(dfb_eps, eps_bits);
         }
+        // Read-ahead (Perf 1): up to rd_depth blocks are read per barrier into cb_in (in_blocks deep), then pushed one
+        // block at a time (a single push never crosses the CB end). Block slot addresses are tracked from the CB base.
+        // Before blocking on a landing counter, everything already read is handed to compute.
+        // /perf-calculator sweep ca1e8c55: batch 4 blocks (16 tiles) 17.5 us vs 22.4 us at one block per barrier.
+        const uint32_t blk_bytes = block_size * x_tile;
+        const uint32_t cb_base = get_write_ptr(cb_in);
+        uint32_t slot = 0;  // next block slot to write (mod in_blocks)
         for (uint32_t s = 0; s < n_stats_rows; ++s) {
             const uint32_t t = stats_row0 + s;
             const uint32_t need = get_arg_val<uint32_t>(need_idx + s);
             volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counters + s * G * 4);
             uint32_t landed_through = 0;  // slices [0, landed_through) known to be in DRAM for this row
+            uint32_t inflight = 0;        // blocks read (issued), not pushed
+            auto drain = [&]() {
+                if (inflight > 0) {
+                    noc_async_read_barrier();
+                    for (uint32_t k = 0; k < inflight; ++k) {
+                        cb_push_back(cb_in, block_size);
+                    }
+                    inflight = 0;
+                }
+            };
             for (uint32_t b0 = 0; b0 < GWt; b0 += block_size) {
                 const uint32_t n = (GWt - b0) < block_size ? (GWt - b0) : block_size;
                 // the block's last slice (and every earlier one) must have landed
                 const uint32_t q_last = (b0 + n - 1) / Wt;
                 if (q_last + 1 > landed_through) {
-                    MaybeDeviceZoneScope("AGR-RD-LAND-WAIT");
+                    bool ready = true;  // already landed? then keep the read-ahead going without a wait
                     for (uint32_t q = landed_through; q <= q_last; ++q) {
                         if (q != p) {
-                            noc_semaphore_wait_min(&cnt[q], need);
+                            invalidate_l1_cache();
+                            if (cnt[q] < need) {
+                                ready = false;
+                            }
+                        }
+                    }
+                    if (!ready) {
+                        drain();  // hand compute everything already read before blocking
+                        MaybeDeviceZoneScope("AGR-RD-LAND-WAIT");
+                        for (uint32_t q = landed_through; q <= q_last; ++q) {
+                            if (q != p) {
+                                noc_semaphore_wait_min(&cnt[q], need);
+                            }
                         }
                     }
                     landed_through = q_last + 1;
                 }
-                cb_reserve_back(cb_in, block_size);
-                uint32_t wptr = get_write_ptr(cb_in);
+                if (inflight == rd_depth) {
+                    drain();
+                }
+                cb_reserve_back(cb_in, (inflight + 1) * block_size);
+                uint32_t wptr = cb_base + slot * blk_bytes;
+                slot = (slot + 1 == in_blocks) ? 0 : slot + 1;
 #ifndef AGR_ABL_STATS_RD
                 for (uint32_t i = 0; i < n; ++i) {
                     noc_async_read(src_addr(t, b0 + i), wptr, x_tile);
                     wptr += x_tile;
                 }
 #endif
-                noc_async_read_barrier();
-                cb_push_back(cb_in, block_size);
+                inflight++;
             }
+            drain();
             // re-arm this row's counters (persistent across calls): subtract what was consumed
             for (uint32_t q = 0; q < G; ++q) {
                 if (q != p) {

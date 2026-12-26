@@ -59,7 +59,9 @@ NUM_SEMS = 2
 # ---- knobs (single source of truth) ----
 STATS_BLOCK_FP32 = 4  # stock's block_size at fp32 DEST (layernorm_op_multi_core.cpp:486): fixed by bit-exactness
 NORM_BLOCK = 4  # normalize tiles per compute block (fp32 DEST half-sync)
-STATS_CB_BLOCKS = 2  # cb_in depth in blocks
+STATS_READ_BATCH = 4  # stats blocks read per barrier (Perf 1, sweep ca1e8c55)
+STATS_CB_BLOCKS = 2 * STATS_READ_BATCH  # cb_in depth in blocks: one batch in compute while the next is read
+STATS_GROUP_BLOCKS = 8  # stats blocks per DEST-held accumulator group (Perf 1; cb_xmm2 holds one whole group)
 NORM_CB_BLOCKS = 2  # cb_xn / cb_gamma / cb_fusion / cb_out depth in blocks
 EX2PE_PAGES = 8  # stock's im4_t
 PORT_CB_BYTES = 112 * 1024  # port chunk CB budget (fabric_all_gather: 4 chunks per batch best)
@@ -426,7 +428,7 @@ def create_mesh_program_descriptor(
         cb(CB_IN, x_dtype, x_tile, STATS_CB_BLOCKS * block_size, worker_set),
         cb(CB_SCALER, ttnn.bfloat16, bf16_tile, 1, worker_set),
         cb(CB_EPS, ttnn.bfloat16, bf16_tile, 1, worker_set),
-        cb(CB_XMM2, interm, i_tile, 2 * block_size, worker_set),
+        cb(CB_XMM2, interm, i_tile, STATS_GROUP_BLOCKS * block_size, worker_set),  # must hold a whole group
         cb(CB_ACCUMULATE, ttnn.float32, f32_tile, 1, worker_set),
         cb(CB_EX2, interm, i_tile, 2, worker_set),
         cb(CB_EX2PE, interm, i_tile, EX2PE_PAGES, worker_set),
@@ -454,6 +456,8 @@ def create_mesh_program_descriptor(
             block_size,
             NORM_BLOCK,
             SEM_RINV,
+            STATS_READ_BATCH,
+            STATS_CB_BLOCKS,
         ]
         + in_ct
         + out_ct
@@ -478,6 +482,10 @@ def create_mesh_program_descriptor(
         GWt,
         _f32_bits(1.0 / W),
         CB_EX2PE_B,
+        STATS_GROUP_BLOCKS,
+        # FPU x*x for a bf16 x (exact: <= 16 significant bits); a fp32 x is truncated to tf32 in srcA, so it keeps
+        # stock's SFPU square (measured: the FPU square differs from stock in 234k elements per chip at fp32)
+        int(x_dtype == ttnn.bfloat16),
     ]
     writer_ct = [CB_EX2PE_B, CB_RINV, CB_OUT, GWt, NORM_BLOCK, SEM_RINV] + out_ct
     port_reader_ct = [CB_CHUNKS, out_page, run_pages, num_banks, group] + in_ct
