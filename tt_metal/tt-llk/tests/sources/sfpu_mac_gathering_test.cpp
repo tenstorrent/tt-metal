@@ -34,9 +34,9 @@ void run_kernel([[maybe_unused]] RUNTIME_PARAMETERS params)
 
 void run_kernel([[maybe_unused]] RUNTIME_PARAMETERS params)
 {
-    // bf16 Dest: the six-instruction body (three SFPLOADs, SFPMAD, SFPSTOCHRND, SFPSTORE).
+    // bf16 Dest: the twelve-instruction two-row body (6 SFPLOAD, 2 SFPMAD, 2 SFPSTOCHRND, 2 SFPSTORE).
     ckernel::sfpu::mac_init<false /*APPROXIMATE*/, false /*is_fp32_dest_acc_en*/, DataFormat::Float16_b>();
-    // fp32 Dest: the five-instruction body, recorded into the same slot.
+    // fp32 Dest: the ten-instruction two-row body, recorded into the same slot.
     ckernel::sfpu::mac_init<false /*APPROXIMATE*/, true /*is_fp32_dest_acc_en*/, DataFormat::Float32>();
 }
 
