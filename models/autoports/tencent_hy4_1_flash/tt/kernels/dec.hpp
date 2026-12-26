@@ -61,7 +61,7 @@ constexpr uint32_t GENS = 8;                                                   /
 constexpr uint32_t C_F = 0, C_N = 8192, CONST_BYTES = 8704;                    // per item: F fp32 2 tiles, then [output norm, next norm] 64 fp32 each
 // root
 constexpr uint32_t GI = 0x6000, FI = 0x9000, O = 0xF000, GS = 0x10000, FS = 0x11000, T = 0x12000, QIN = 0x16000, LX = 0x17000, IDSRC = 0x17C00, MSG = 0x17D00, HCB = 0x18000,
-                   BW = 0x1A000, BEST = 0x1A400, BESTS = 0x1A440, TOK = 0x1A480, LINE = 0x1A4C0, RT = 0x1A800, QWS = 0x20000;   // HCB: per item, base[8] and scale[2] of the next mix
+                   BW = 0x1A000, BEST = 0x1A400, BESTS = 0x1A440, TOK = 0x1A480, LINE = 0x1A4C0, RT = 0x1A800, HIST = 0x1B000, QWS = 0x20000;   // HIST: the last 1024 tokens by feed number. HCB: per item, base[8] and scale[2] of the next mix
 // topk core
 constexpr uint32_t SCORES = 0x6000, TB = 0x7000, TO = 0x8000, TIDS = 0x9000, TBIAS = 0xA000;       // TBIAS: 2048 per MoE layer
 // lanes

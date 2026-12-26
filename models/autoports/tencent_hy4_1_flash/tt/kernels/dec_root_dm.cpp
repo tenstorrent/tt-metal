@@ -70,6 +70,7 @@ void kernel_main() {
             wait_for(B + S_BEST, 4 * heads);
             invalidate_l1_cache();
             *L(B + TOK) = L(pick(B + BESTS, 4, 16))[1];
+            L(B + HIST)[L(B + HDR)[H_FEED] & 1023] = *L(B + TOK);
             const uint32_t plo = get_common_arg_val<uint32_t>(A_PLO), phi = get_common_arg_val<uint32_t>(A_PHI);
             if (plo | phi) engram::publish(B + LINE, L(B + TOK), 1, L(B + HDR)[H_FEED] + 1, plo, phi);
             stamp(B, DM0, it, 0);

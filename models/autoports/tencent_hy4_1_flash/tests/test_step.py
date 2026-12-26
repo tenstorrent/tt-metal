@@ -27,7 +27,7 @@ def engram_add(ck, l, s, v, w={}):
     return np.stack(out)
 
 
-def main(eng):
+def main(eng):  # reads of the L1 buffer are 0.5 GB: few of them
     ck, ok = Checkpoint(), True
     emb, lm = ck.raw("model.embed_tokens.weight"), ck.raw("lm_head.weight").float().numpy()
     items = [(D.START, 1 if eng else 0)] + ([(D.ENG, 1)] if eng else []) + [(D.HEAD, 42)]
@@ -49,14 +49,13 @@ def main(eng):
         d.reload(prompt[-1], pos0, 1, temperature=T, seed=seed)
         d.run()  # compiles; also the first step
         print("RES compiled and run")
-        steps = [d.last(M.TOK)]
-        d.stuck_report()
+        bad = d.stuck_report()
         tr = ttnn.begin_trace_capture(m, cq_id=0)
         d.run()
         ttnn.end_trace_capture(m, tr, cq_id=0)
-        for i in range(1, STEPS):  # one by one, so that the tokens can be read without the loop
-            ttnn.execute_trace(m, tr, cq_id=0, blocking=True)
-            steps.append(d.last(M.TOK))
+        for i in range(1, STEPS):
+            ttnn.execute_trace(m, tr, cq_id=0, blocking=False)
+        steps = d.last(M.HIST, 1024)[1 : STEPS + 1].tolist()
         lg = d.read_logits()
         hdr = d.last(M.HDR, 16 + 256)
         t0 = time.perf_counter()
@@ -65,7 +64,7 @@ def main(eng):
             ttnn.execute_trace(m, tr, cq_id=0, blocking=False)
         ttnn.synchronize_device(m)
         print(f"RES traced loop: {(time.perf_counter() - t0) / n * 1e6:.1f} us per step")
-        bad = d.stuck_report()
+        bad |= d.stuck_report()
         if loop:
             seen = [int(loop.tokens(2 + i)[0]) for i in range(max(0, STEPS - 8), STEPS)]
             print("RES tokens published to the host equal the device's:", seen == [s for s in steps[max(0, STEPS - 8) :]])
