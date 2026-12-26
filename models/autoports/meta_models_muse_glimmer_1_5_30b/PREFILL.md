@@ -232,6 +232,19 @@ at a block's start are then 384 cycles of scores instead of 768: 192 cycles per 
 1048576. Same products in the same order, so the same bits. a, after reading the in-tree users of SFPLOADMACRO: 9 slots, not 8, because
 SETEXP reads the register that a macro's load overwrites: about 300-380 cycles per row.
 
+Measured (05ccfcd0c44), cycles per block and row at 1048064, and ms per 256 tokens there and at 131072:
+
+| score tiles per section | cycles, with transport | compute alone | ms at 1048064 | ms at 131072 |
+|---|---|---|---|---|
+| 4 (before) | 2991 | 2985 | 12.10 | 1.529 |
+| 2 | 2816 | 2810 | 11.39 | 1.442 |
+| 1 | 2873 | 2866 | 11.62 | 1.471 |
+
+2 tiles: 175 cycles gained where 192 were expected, 6 %. The checksums at 4796 and 33468 tokens and `test_prefill_suffix.py` are bit-equal.
+
+Totals with the short exp and 4 tiles, served L1 limit (095cfb22727): 131072 tokens in 22.34 and 22.46 s at 1045 MHz (24.1-24.3 before), FPU
+utilization 37.6 % at 1350 MHz, 48.5 % at the measured clock.
+
 Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
 
 Decode's stall does not occur here, by LLK's order and by the ablation above (2045 cycles without the exp): an MVMUL waits when it adds to the DEST rows of the one
