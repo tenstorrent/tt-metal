@@ -1079,6 +1079,7 @@ class PagedApc:
             pin_frac=float(g("DSV41_TIER_DEV_PIN_FRAC", "0.02")),
             pin_ttl_s=float(g("DSV41_TIER_PIN_TTL_S", "7200")),
             sample=int(g("DSV41_TIER_VICTIM_SAMPLE", "32")),
+            halo_first=g("DSV41_TIER_HALO_FIRST", "1") == "1",
         )
 
     def tier_flush(self, max_blocks=None, budget_s=None):
@@ -1371,6 +1372,7 @@ class PagedApc:
             f"; tier: hits {ts['hits']} ({ts['tokens']} tok; host {ts['host']} ssd {ts['ssd']}; plans {c['tier_plans']} dropped {c['tier_plans_dropped']}), restored {ts['bytes'] / 2**20:.1f} MiB in "
             f"{1e3 * ts['restore_s']:.1f} ms, failed {ts['failed']} partial {ts['partial']}, halo rescue {c['tier_halo_rescue']}, demoted {c['tier_demoted']} blocks + {c['tier_demote_halos']} records "
             f"(queued {c['tier_queued']}, forced evictions {c['tier_forced']}, unpersisted {c['tier_evict_unpersisted']}), pins {c['tier_pins']} refused {c['tier_pin_refused']}, "
+            f"halo-first {c['tier_halo_prio']} blocks, halo evicted before persist a/b {c['tier_halo_evict_unp_a']}/{c['tier_halo_evict_unp_b']}, lookups partial on halo a/b {c.get('lookup_partial_halo_a', 0)}/{c.get('lookup_partial_halo_b', 0)} ({c.get('lookup_lost_tok_halo_a', 0)}/{c.get('lookup_lost_tok_halo_b', 0)} tok), "
             f"retention_shortfall {s.get('retention_shortfall', 0)}, host {s.get('arena_bytes', 0) / 2**30:.2f}/{s.get('arena_capacity', 0) / 2**30:.2f} GiB, ssd {s.get('ssd_bytes', 0) / 2**30:.2f} GiB, "
             f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks, "
             f"flush ticks {ts['ticks']} (idle {ts['tick_idle']}) {ts['tick_blocks']} blocks {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms err {ts['tick_errors']} queue {self.idx.tier_pending()}"

@@ -511,6 +511,10 @@ class BlockIndex:
         row = self._rows[ri]
         row.b_lru.pop(blk.id, None)
         row.free_b.append(blk.halo_b)
+        if why == "lru" and self.tier is not None and not self.tier.disabled and not self.tier.has("b", blk.key):
+            self.counters[
+                "tier_halo_evict_unp_b"
+            ] += 1  # (a record dropped before the write-through read it: a resume point the tier will never have)
         blk.halo_b = -1
         self.counters["ev_halo_b"] += 1
         self._emit("halo_b", ri, [blk.id], why)
@@ -521,6 +525,8 @@ class BlockIndex:
             self._drop_halo_b(ri, blk, why)
         row.a_lru.pop(blk.id, None)
         row.free_a.append(blk.halo_a)
+        if why == "lru" and self.tier is not None and not self.tier.disabled and not self.tier.has("a", blk.key):
+            self.counters["tier_halo_evict_unp_a"] += 1
         blk.halo_a = -1
         self.counters["ev_halo_a"] += 1
         self._emit("halo_a", ri, [blk.id], why)
@@ -632,11 +638,19 @@ class BlockIndex:
 
     # ---- tiered cache (DSV41_TIER; tiercache/DESIGN.md sections 2 and 4, lane T5). Every method below is reached only with a TierStore attached; with none the index is the 0.30.0 one -------------------
     def attach_tier(
-        self, tier, io=None, min_gain=2048, pin_frac=0.02, pin_ttl_s=7200.0, sample=32, pin_max_tokens=65536
+        self,
+        tier,
+        io=None,
+        min_gain=2048,
+        pin_frac=0.02,
+        pin_ttl_s=7200.0,
+        sample=32,
+        pin_max_tokens=65536,
+        halo_first=True,
     ):
         """Attach a ``tier_store.TierStore`` (and the ``LocatedIO`` that moves bytes between it and the device). ``min_gain``: a tier hit must beat the best device hit by this many tokens;
         ``pin_frac``: the most pages of a row that pins may hold (2 % = about 42K tokens a row at B=8); ``pin_ttl_s``: the pin of a request hint (``plan_hit(pin=)``) lasts this long from its last
-        use (<= 0: for good); ``sample``: how many victims the block picker offers the tier's policy; ``pin_max_tokens``: a pin hint (plugin contract: SECONDS, ``plan_hit(pin=)`` / worker
+        use (<= 0: for good); ``sample``: how many victims the block picker offers the tier's policy; ``halo_first``: queued blocks that carry a halo record the tier lacks are read back before the others (DSV41_TIER_HALO_FIRST, default on); ``pin_max_tokens``: a pin hint (plugin contract: SECONDS, ``plan_hit(pin=)`` / worker
         ``mm_pin``) pins the block-aligned prefix of the request up to this many tokens (and as far as the row's pin cap allows). None detaches (the index is then exactly the 0.30.0 one).
         """
         with self._lock:
@@ -652,14 +666,18 @@ class BlockIndex:
             self.pin_cap_blocks = max(1, int(float(pin_frac) * self.caps["pages"] / self.ppc))
             self.pin_ttl_s = float(pin_ttl_s) if float(pin_ttl_s) > 0 else float("inf")
             self.pin_max_tokens = int(pin_max_tokens)
+            self.halo_first = bool(halo_first)
             self._tne = (-1e18, False)  # (time, answer) of ``tier_nonempty``
             self.tier_gen = 0  # bumped by every wipe: a read-back that started before it must not repopulate the tier
             self._tier_q = OrderedDict()  # (row, digest) -> block: write-through queue (commit order, parents first)
+            self._tier_hq = (
+                OrderedDict()
+            )  # (row, digest) hints: queued blocks that carry a halo record the tier lacks, read back FIRST (``halo_first``); ``_tier_q`` stays the authority, stale hints are dropped lazily
             self._pin_hint = OrderedDict()  # req id -> (tokens, ttl_s) of a ``plan_hit(pin=)``, taken at ``bind``
             for k in (
                 "tier_plans", "tier_plan_tokens", "tier_nopages", "tier_done", "tier_failed", "tier_partial", "tier_halo_rescue", "tier_restored_tokens", "tier_forced", "tier_evict_unpersisted",
                 "tier_halo_free", "tier_queued", "tier_demoted", "tier_demote_halos", "tier_demote_fail", "tier_prefetch_fail", "tier_requeued", "tier_flush_wiped", "tier_wipes", "tier_plans_dropped", "tier_pins",
-                "tier_pin_refused", "tier_hits_host", "tier_hits_ssd", "tier_queue_overflow",
+                "tier_pin_refused", "tier_hits_host", "tier_hits_ssd", "tier_queue_overflow", "tier_halo_prio", "tier_halo_evict_unp_a", "tier_halo_evict_unp_b",
             ):  # fmt: skip
                 self.counters.setdefault(k, 0)
 
@@ -845,6 +863,15 @@ class BlockIndex:
         if req.notier or not self._tier_on():
             return
         key = (ri, blk.key)
+        if (
+            self.halo_first
+            and (blk.halo_a >= 0 or blk.halo_b >= 0)
+            and not (
+                (blk.halo_a < 0 or self.tier.has("a", blk.key)) and (blk.halo_b < 0 or self.tier.has("b", blk.key))
+            )
+        ):
+            self._tier_hq[key] = True
+            self._tier_hq.move_to_end(key)
         if key in self._tier_q:
             return
         tier = self.tier
@@ -899,7 +926,20 @@ class BlockIndex:
             return out
         now = self.clock()
         while self._tier_q and (n is None or len(out) < n):
-            (ri, d), blk = self._tier_q.popitem(last=False)
+            hk = None
+            if (
+                self.halo_first and self._tier_hq
+            ):  # a queued block whose halo record the tier lacks goes first (the record is the scarce state: 240 A / 64 B slots a row at B=16)
+                while self._tier_hq:
+                    k0, _ = self._tier_hq.popitem(last=False)
+                    if k0 in self._tier_q and (self._tier_q[k0].halo_a >= 0 or self._tier_q[k0].halo_b >= 0):
+                        hk = k0
+                        break
+            if hk is not None:
+                (ri, d), blk = hk, self._tier_q.pop(hk)
+                self.counters["tier_halo_prio"] += 1
+            else:
+                (ri, d), blk = self._tier_q.popitem(last=False)
             if blk.state != "live" or blk.tpin != 1:
                 if blk.tpin == 1:
                     blk.tpin = 0
@@ -1177,6 +1217,8 @@ class BlockIndex:
             if blk.tpin == 1:
                 blk.tpin = 0
         self._tier_q.clear()
+        if self.tier is not None:
+            self._tier_hq.clear()
         for rid in [r.id for r in self._reqs.values() if r.state == "planned" and r.tsrc is not None]:
             self._drop(rid)
             self._mark_lost(rid)
@@ -2001,6 +2043,7 @@ class BlockIndex:
         if self.tier is not None:
             self.tier_gen += 1
             self._tier_q.clear()
+            self._tier_hq.clear()
             if tiers:
                 self.tier.wipe()
                 self.counters["tier_wipes"] += 1

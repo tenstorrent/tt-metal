@@ -1417,6 +1417,62 @@ def test_tier_nonempty_is_true_for_a_pinned_device_prefix_with_an_empty_tier(mk)
     assert w.idx.tier_nonempty() is True
 
 
+def test_halo_first_reads_the_blocks_that_carry_a_missing_record_ahead_of_the_queue(mk):
+    """t7f: 10 of 14 tier hits of a B=16 hour were degraded because a halo record was evicted from its device slot before the FIFO write-through reached its block. A queued block that carries a record
+    the tier lacks is read first; the chain is completed by the rest of the queue afterwards (tier invariants hold, every restored byte is the device's)
+    """
+    w = mk()
+    t = toks(71, 9300)
+    w.prefill(0, "A", t, flush=False)
+    n = w.idx.tier_pending()
+    ds = w.digests(t)
+    assert n == 18
+    with_halo = [d for d in ds if any(b.halo_a >= 0 for r in w.idx._rows for b in [r.blocks.get(d)] if b is not None)]
+    assert 0 < len(with_halo) < len(ds)  # (halo records only at some blocks)
+    assert w.pa.tier_flush(max_blocks=len(with_halo)) == len(with_halo)
+    assert all(
+        w.tier.has("k", d) and w.tier.has("a", d) for d in with_halo
+    )  # the carriers (and their records) went first
+    plain = [d for d in ds if d not in with_halo]
+    assert not all(w.tier.has("k", d) for d in plain)  # ... the rest of the queue is still waiting
+    assert w.idx.counters["tier_halo_prio"] == len(with_halo)
+    assert w.pa.tier_flush() == len(plain) and w.idx.tier_pending() == 0
+    assert all(w.tier.has("k", d) for d in ds)
+    w.idx.check()
+    t2 = torch.cat([t, toks(72, 900)])
+    w.drop_device()
+    plan = w.plan("B", t2)
+    assert plan.tier and plan.hit_tokens >= 8 * C
+    w.prefill(
+        plan.user, "B", t2, st=plan.hit_tokens, flush=False
+    )  # (check_hit inside: the restored bytes equal what a device hit holds)
+    w.idx.check()
+
+
+def test_halo_first_off_is_the_fifo_queue(mk, monkeypatch):
+    monkeypatch.setenv("DSV41_TIER_HALO_FIRST", "0")
+    w = mk()
+    assert w.idx.halo_first is False
+    t = toks(73, 6200)
+    w.prefill(0, "A", t, flush=False)
+    ds = w.digests(t)
+    assert w.pa.tier_flush(max_blocks=3) == 3
+    assert [w.tier.has("k", d) for d in ds[:3]] == [True] * 3 and not w.tier.has("k", ds[5])  # commit order
+    assert w.idx.counters["tier_halo_prio"] == 0
+
+
+def test_a_halo_record_evicted_before_it_was_written_is_counted(mk):
+    """every device halo slot taken from a block whose record the tier lacks is a resume point the tier will never have"""
+    w = mk(halo_a=3, halo_b=2)
+    for i in range(5):
+        w.prefill(0, f"P{i}", toks(80 + i, 3100), flush=False)
+    c = w.idx.counters
+    assert c["ev_halo_a"] > 0 and c["tier_halo_evict_unp_a"] > 0
+    assert "halo evicted before persist a/b" in w.pa.tier_line()
+    off = mk(tier=False)
+    assert "tier_halo_prio" not in off.idx.counters  # (no tier: nothing added to the index)
+
+
 def test_tenant_salts_never_share_tier_entries(mk):
     w = mk()
     t = toks(77, 3100)

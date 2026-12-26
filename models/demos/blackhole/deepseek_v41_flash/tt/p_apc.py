@@ -879,6 +879,16 @@ class PoneHook(AP.ApcPagedHook):
         super().__init__(apc.idx, apc._key_tokens)
         self.apc = apc
 
+    def _count_partial(self, d):
+        """counters of the lookups whose deepest block lacked a halo record (the tokens lost to the missing record: tier-visible halo loss): ``lookup_partial_halo_a / _b``, ``lookup_lost_tok_halo_a / _b``"""
+        a_depth, depth, anyh, cap = d["a_depth"], d["depth"], d["any_hit"], int(d.get("slot_cap") or 0)
+        lost = dict(a=max(depth - a_depth, 0), b=max(a_depth - max(anyh, cap), 0))
+        c = self.apc.idx.counters
+        for k, v in lost.items():
+            if v > 0:
+                c["lookup_partial_halo_" + k] = c.get("lookup_partial_halo_" + k, 0) + 1
+                c["lookup_lost_tok_halo_" + k] = c.get("lookup_lost_tok_halo_" + k, 0) + v
+
     def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), pin=None):
         if not self.apc.resume_ok():
             self.apc.stats["hits_refused"] = self.apc.stats.get("hits_refused", 0) + 1
@@ -889,6 +899,7 @@ class PoneHook(AP.ApcPagedHook):
         d = self.apc.idx.last_diag if self.apc.idx.diag else None
         if d is not None and d.get("req") == request_id:
             self.apc.log(lookup_line(d, self.apc.idx.protect_live))
+            self._count_partial(d)
         if d is not None and d.get("req") == request_id and branch_record_on():
             planned = int(d.get("xrow") or d.get("hit") or 0)
             depth = int(d.get("depth") or 0)
