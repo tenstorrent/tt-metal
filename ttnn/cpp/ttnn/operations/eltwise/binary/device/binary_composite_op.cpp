@@ -934,8 +934,7 @@ Tensor floor_div(
             t_nan,
             ttnn::multiply(ttnn::sign(input_a, output_mem_config), t_inf, std::nullopt, output_mem_config));
     }
-    Tensor temp = ttnn::multiply(input_a, (1.0f / value_f), std::nullopt, output_mem_config);
-    return ttnn::floor(temp);
+    return ttnn::div(input_a, value, false, "floor", std::nullopt, output_mem_config);
 }
 
 Tensor floor_div(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
