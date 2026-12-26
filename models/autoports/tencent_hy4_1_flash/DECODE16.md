@@ -139,7 +139,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Window attention: query norm as a factor of the scores' exponent, results streamed to the owners, four units scored at once | 0.5 | 0.6 | about 29 us per item | 120 -> 98-102 us alone; layers 2-4 chained 528 -> 492 us per layer at 156 experts (DRAM 316 of it) |
 | Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 1.5 | 530 us per item | whole step passes on 42 layers: 4105 steps, 12559 of 12559 compared rows bit for bit equal in other rows and slots; KL as with one user (3931465b735). 24.0 ms per step to 600 tokens, 26.4 ms to 4096, but with only 4 different texts |
 | Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
-| Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | none in two places (table below); third queued |
+| Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
@@ -222,9 +222,12 @@ When the K cores read the next layer's window (9.4 MB per chip, 18.4 us of the b
 | behind the window item before (as built) | 5.561 | 360.0 | 142.8 | 1226_073823_step16 |
 | when the experts' item starts | 5.633 | 377.5 | 123.2 | 1226_073827_step16 |
 | 35 us later | 6.117 | 433.1 | 122.5 | 1226_073831_step16 |
+| behind the last expert (HY41_KWHEN=1) | 5.540 | 368.1 | 122.5 | 1226_075849_step16 |
 
 The window item gains 20 us either way, the experts lose 18 or 73: reads by others while the readers are busy cost their own time and up to four times
-that. Left to try: behind the last expert.
+that. Behind the last
+expert it costs the experts' item 8 of the 20 us, so 0.02 ms are left at 32K (0.035 at 4K, none at 128K, 0.10 at 1M, one run each; checksums equal).
+Not the default: it would take the same bank time as the guesses, and they are worth more.
 
 **The latency chain: where its time goes, and what is built for it** (times: log 1226_023239_dec16; HY41_SUM is off by default).
 The exchanges between the chips are not what is slow in the tail, the owners' sums are. An owner adds 32 half tiles per half tile of result (10 for the
