@@ -108,17 +108,43 @@ def head(tok):
     sys.exit(not ok)
 
 
+def attn_inputs(g, hc, l, p):
+    """[positions, 4, 3072] streams, post weights and attention inputs of layer l (no engram layer in front), from the golden residuals"""
+    s = g.resid_in(l)[p].numpy()
+    fn, base, scale, n = hc.start(l, True)
+    m = (s.reshape(len(s), -1) @ fn.reshape(8, 12288).T) / np.sqrt((s.astype(np.float64) ** 2).mean((1, 2)) + 1e-5)[:, None]
+    sg = lambda z: 1 / (1 + np.exp(-z))
+    pre, post = sg(m[:, :4] * scale[0] + base[:4]) + 1e-6, 2 * sg(m[:, 4:] * scale[1] + base[4:]) + 1e-6
+    x = np.einsum("pi,pih->ph", pre, s)
+    return s, post, x / np.sqrt((x**2).mean(1, keepdims=True) + 1e-5) * n
+
+
+def keys(ck, l, x, first):
+    """latents [positions, 512] and rotated keys [positions, 64] of an SWA layer from its inputs"""
+    w = lambda n: ck.raw(f"model.layers.{l}.self_attn." + n).float().numpy()
+    y = x.astype(np.float32) @ w("kv_a_proj_with_mqa.weight").T
+    lat, k = y[:, :512], y[:, 512:].astype(np.float64)
+    inv = np.arange(first, first + len(x))[:, None] * 1e4 ** (-np.arange(0, 64, 2) / 64)
+    e, o = k[:, ::2], k[:, 1::2]
+    rot = np.stack([e * np.cos(inv) - o * np.sin(inv), o * np.cos(inv) + e * np.sin(inv)], -1).reshape(len(x), 64)
+    return lat / np.sqrt((lat.astype(np.float64) ** 2).mean(1, keepdims=True) + 1e-5) * w("kv_a_layernorm.weight"), rot
+
+
 def layers(a, b, tok, reps):
     """whole layers a..b chained from the golden input of a, against the golden input of layer b + 1; `reps` passes for the time"""
     global ok
     g, ck = Golden("reason"), Checkpoint()
     hc = D.Hc(ck)
-    s, x, post = g.resid_in(a)[tok].numpy(), g.stage(a, "attn_in")[tok].numpy(), g.stage(a, "attn_hc_post_w")[tok].numpy()
+    s, post, x = (v[0] for v in attn_inputs(g, hc, a, slice(tok, tok + 1)))
     s1 = g.resid_in(b + 1)[tok].numpy()
     items = D.half_layers(range(a, b + 1))
     assert all(k in (D.SWA, D.MOE) for k, _ in items)
     first = max(0, tok - 1023)
-    past = {l: [g.stage(l, n)[first : tok + 1].numpy() for n in ("latent", "k_rot")] for k, l in items if k == D.SWA}
+    past = {l: keys(ck, l, attn_inputs(g, hc, l, slice(first, tok + 1))[2], first) for k, l in items if k == D.SWA}
+    if a == 2:
+        e = [np.linalg.norm(v - g.stage(2, n)[first : tok + 1].numpy()) / np.linalg.norm(v) for v, n in zip(past[2], ("latent", "k_rot"))]
+        print(f"RES host latents and keys of layer 2 against the golden stage: {e[0]:.1e} {e[1]:.1e}")
+        ok &= max(e) < 1e-4
     with mesh("FABRIC_1D_RING") as m:
         d = D.Decode(m, ck, items, bail=30_000_000)
         r = d.r
