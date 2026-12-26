@@ -362,7 +362,9 @@ of single rows:
 Changes between all five programs (one user, 16 users, prefill, pass, drafter): 40 of 40 without a differing logit (1226_145306). A stop of the boards in a test of
 single stages (14:39Z and again 14:59Z, dump dfly_1226_150003) came from the test: it cut the one-user program inside a layer, whose readers then wait for an item that
 is not there; complete programs end with a layer. 20 of 20 repeated starts gave the same logits (1226_150406). In the
-server's code since 6fa4716d2b4, HY41_SPEC=0 by default until a build with it has passed soak and server session. The 16-user sweep and the mixed load are measured on
+server's code since 6fa4716d2b4, HY41_SPEC=0 by default until a build with it has passed soak and server session. Soak passed (1226_151445, 30 min, HY41_SPEC=3): 63,787
+steps of 16 users, 75,581 tokens of one user in 26,696 rounds (2.85 a round, 13.26 ms), 1,809 prompts, 0 wrong. In 15 of its 16 slots the one-user program without drafts
+chooses another token somewhere in 400; whether precision alone explains how early is being counted. The 16-user sweep and the mixed load are measured on
 that build, not on 9ce1b20a885.
 
 One text only; the acceptance here (2.62 and 2.70 tokens a round with 3 drafts) is that of the four texts (2.67 and 2.65). Planned setting: 3 drafts.
