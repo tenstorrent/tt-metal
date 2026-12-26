@@ -36,7 +36,18 @@ class History:
     @staticmethod
     def key(messages):
         def clean(message):
-            return {k: v for k, v in message.items() if v is not None and k not in ("reasoning", "reasoning_content")}
+            result = {k: v for k, v in message.items() if v is not None and k not in ("reasoning", "reasoning_content")}
+            if result.get("tool_calls"):
+                # tau2 redundantly echoes function.name as call.name. Ignore this
+                # one duplicate only when both spellings are identical.
+                calls = []
+                for call in result["tool_calls"]:
+                    value = dict(call)
+                    if "name" in value and value["name"] == value.get("function", {}).get("name"):
+                        del value["name"]
+                    calls.append(value)
+                result["tool_calls"] = calls
+            return result
 
         return json.dumps(list(map(clean, messages)), sort_keys=True)
 
