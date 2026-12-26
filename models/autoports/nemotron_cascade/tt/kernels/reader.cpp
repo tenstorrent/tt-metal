@@ -101,6 +101,37 @@ void kernel_main() {
     }
 #endif
 #ifndef POST_ONLY
+#if defined(COMPACT_IO) && defined(FP32_INPUT)
+    // All of these reads are independent. FP32 tiles have a 1024-byte
+    // face stride, whereas the gamma tile is BF16 with half that stride.
+    if (core < 84) {
+        const InterleavedAddrGen<true> x = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 4096};
+        const InterleavedAddrGen<true> scale = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 2048};
+        if (core < 12) {
+            cb_reserve_back(0, 7);
+            for (uint32_t k = 0; k < 7; k++) {
+                const auto src = x.get_noc_addr(offset + 7 * core + k);
+                const auto dest = get_write_ptr(0) + k * 4096;
+                noc_async_read(src, dest, 64);
+                noc_async_read(src + 1024, dest + 1024, 64);
+            }
+        }
+        cb_reserve_back(49, 1);
+        cb_reserve_back(1, 1);
+        auto src = x.get_noc_addr(offset + core);
+        auto gamma = scale.get_noc_addr(core);
+        noc_async_read(src, get_write_ptr(49), 64);
+        noc_async_read(src + 1024, get_write_ptr(49) + 1024, 64);
+        noc_async_read(gamma, get_write_ptr(1), 32);
+        noc_async_read(gamma + 512, get_write_ptr(1) + 512, 32);
+        noc_async_read_barrier();
+        if (core < 12) {
+            cb_push_back(0, 7);
+        }
+        cb_push_back(49, 1);
+        cb_push_back(1, 1);
+    }
+#else
     if (core < 12) {
 #ifdef EMBED
         embeddings(0, core * 7, 7);
@@ -116,6 +147,7 @@ void kernel_main() {
 #endif
         fetch(1, get_arg_val<uint32_t>(2), core, 1);
     }
+#endif
 #ifdef EARLY_SHARED
     // The two shared slices are available before routing. Their down
     // projection is consumed last to preserve the accumulation order.
@@ -192,6 +224,17 @@ void kernel_main() {
 #ifdef EMBED
     if (core < 84) {
         embeddings(35, core, 1);
+    }
+#elif COMPACT_IO >= 2 && defined(FP32_INPUT)
+    // The norm column remains in its one-tile CB. Its immutable first
+    // row holds this worker's skip contribution for the entire layer.
+    if (core < 84) {
+        cb_reserve_back(35, 1);
+        const auto local = get_noc_addr(get_write_ptr(49));
+        noc_async_read(local, get_write_ptr(35), 64);
+        noc_async_read(local + 1024, get_write_ptr(35) + 1024, 64);
+        noc_async_read_barrier();
+        cb_push_back(35, 1);
     }
 #else
     collective_residual(core);

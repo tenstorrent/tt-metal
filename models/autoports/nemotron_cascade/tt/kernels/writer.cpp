@@ -243,7 +243,13 @@ void kernel_main() {
         const InterleavedAddrGen<true> dst = {
             .bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes_per_tile};
         cb_wait_front(result, 1);
+#if COMPACT_IO == 3 && defined(TP_REDUCE) && defined(FP32_OUTPUT)
+        const auto addr = dst.get_noc_addr(col);
+        noc_async_write(get_read_ptr(result), addr, 64);
+        noc_async_write(get_read_ptr(result) + 1024, addr + 1024, 64);
+#else
         noc_async_write_page(col, dst, get_read_ptr(result));
+#endif
         noc_async_write_barrier();
         cb_pop_front(result, 1);
     }
