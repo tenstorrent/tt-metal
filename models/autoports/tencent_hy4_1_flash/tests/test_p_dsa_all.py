@@ -10,7 +10,7 @@ output, the lists and the state must be the same bits every time. With T, every 
 DSA_EDGE=T:start:end,../..: sequences of chunks of the case's state (its end is the last of all), with and without the lists' shuffle left
 empty for chunks that end by 2048. Every beginning of a sequence runs without a stop over the same garbage both ways: output of its last
 chunk, lists and state must be the same bits, and the shuffles' counts must agree on every core. Then the time of the chunks in EDGE_TIME."""
-import os, sys, threading, time
+import os, sys, threading, time, zlib
 from types import SimpleNamespace
 import numpy as np
 
@@ -335,6 +335,7 @@ def case(m, fixed, layer, T, start, end, text):
     count = pick.sum(1)
     if os.environ.get("DSA_PICKS"):  # against decode's choice, saved by test_dsa.py
         np.savez(f"{os.environ['DSA_PICKS']}/prefill_{layer}_{start}.npz", pick=pick, start=start)
+    print(f"RES checksums, to compare commits: output {zlib.crc32(np.ascontiguousarray(out).tobytes()):08x}, chosen groups {zlib.crc32(np.packbits(pick).tobytes()):08x}")
     off = [511 - int(pick[q, gs[q][gs[q] >= 0]].sum()) for q in range(n) if own[q] > 511]
     pick[np.arange(n), own] = True
     # fp64 on the device's choice, from the golden's queries and latents
