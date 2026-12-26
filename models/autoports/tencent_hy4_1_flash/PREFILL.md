@@ -87,11 +87,22 @@ With a chunk edge as in p_edge (n1_edge), old -> X: 3150 from 256 832.6 -> 601.2
 800.3 -> 583.7; 1500 from 768 685.0 -> 511.4; 641 from 256 272.7 -> 199.9; 7019 from 4864 1566.9 -> 1157.3. KL as in the table below, to
 every digit.
 
-**Idea, not built: the shuffles' tiles as bf8.** 1088 instead of 2048 bytes, four tiles in a packet of 4352: the links' floor at 2048 would
-fall from 121 to about 64 us (out) and from 91 to about 48 us (in), at most 8.4 ms per chunk of 42 layers with two of each per layer.
-Rounding, from the goldens of layers 0, 2, 5, 11 (mixed4k, code, first 2048 tokens): 0.7-1.3 % per token (max 1.8 %), where the MLP half
-alone is off by 4-8 % by the weights' formats. Not included: the partial sums of the chips can be larger than their sum, then the error is
-too. To be decided with the profile of X.
+### What a half layer adds, as bfp8 on its way to the tokens' owners (branch pf-next, e0b6c027fbe; written before any run)
+
+Shuffles out only: 1088 instead of 2048 bytes a tile, four tiles in a packet of 4352 (the fabric's default limit). The glue before packs
+fp32 to bfp8, the boundary reads it; the other half, the normed input to all chips, stays bf16 (it would change the format of all matmuls'
+inputs). P_OUT16=1 gives the old form.
+
+- Expected: the links' part of a shuffle out at 2048 121 -> 64 us, two per layer: 4.8 ms per 2048 chunk of 42 layers, at most. The same for
+  the shuffles in would be 3.6 ms.
+- Rounding, from the goldens: 0.6-0.7 % per token for the sum of the four chips' parts of o_proj (max 0.8 %; layers 2, 5, 11 of mixed4k, 2
+  and 5 of code; 1024 tokens). The parts are not larger than their sum (0.79-0.97 of its norm). For the MLP half only its whole sum was
+  rounded: 0.7-0.9 %. The halves are off by 4-8 % (MLP) already. Expected residual error behind layer 5 at 2048: 3.85e-2 -> at most 3.95e-2.
+- That the packer rounds fp32 to bfp8 to nearest is taken from an issue that quotes the ISA documentation; the chain's errors will show it.
+- Kept only if (rule set by the main session): the KL of prefilled runs to the golden rises by no more than 0.001. Taken as the mean over
+  all 913 scored positions of the 13 cases of n1_edge and n1_soak: 0.0323 on X. A single prompt says less: on X the KL of mixed4k 3150 lies
+  between 0.0798 and 0.0881 when only the chunk edges change.
+- Host checks: L1 0 findings at all sizes; every tile delivered once; stack_build 0 overflow.
 
 ### Sparse attention past position 2048: prediction and plan (2026-12-26 10:40, before n1_lengths ran)
 
