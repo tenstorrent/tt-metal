@@ -3,7 +3,7 @@ divided by /] [NAME=value constructor options of Draft, comma separated]"""
 import sys, time
 import torch, ttnn
 from safetensors.torch import load_file
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft import REF, Rig, check
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft import REF, Rig, check, verdict
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import draft as DR
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
@@ -39,7 +39,7 @@ def marks(dr, chip=0):
 if __name__ == "__main__":
     cfgs, case = sys.argv[1].split(","), sys.argv[2]; sets = [tuple(x.split(",")) for x in sys.argv[3].split("/")] if len(sys.argv) > 3 else [("bfp8",) * 3]
     kw = {k: int(v) if v.isdigit() else v for k, v in (x.split("=") for x in (sys.argv[4].split(",") if len(sys.argv) > 4 else []))}
-    ck = L.Checkpoint(); mesh = open_mesh()
+    ck = L.Checkpoint(); mesh = open_mesh(); res = []
     try:
         g = load_file(f"{REF}tt_goldens/{case}.safetensors"); ctx = load_file(f"{REF}tt_goldens/ctx_agent_requests.safetensors"); feats = load_file(f"{REF}fp32/agent_requests.safetensors")["feats"].float()
         for dt, c in ((d, c) for d in sets for c in cfgs):
@@ -51,7 +51,7 @@ if __name__ == "__main__":
                 for _ in range(n): ttnn.execute_trace(mesh, t, cq_id=0, blocking=False)
                 ttnn.synchronize_device(mesh); ms = (time.perf_counter() - t0) / n * 1e3
             print(f"OUT {case} {c} {dt} {kw}: {ms:.3f} ms per launch, ring {dr.ring >> 10} KB of {dr.room >> 10}", flush=True); marks(dr)
-            rig.load(g, ctx, feats, "A" not in c); ttnn.execute_trace(mesh, t, cq_id=0, blocking=True); check(rig, dr, c, g, ctx); ttnn.release_trace(mesh, t)
+            rig.load(g, ctx, feats, "A" not in c); ttnn.execute_trace(mesh, t, cq_id=0, blocking=True); res.append(check(rig, dr, c, g, ctx)); ttnn.release_trace(mesh, t)
     finally:
         close_mesh(mesh)
-    print("OUT done")
+    print("OUT done"); sys.exit(verdict(res, 0.5))  # one case: the drafts after a first different one differ too (good builds 8-15 of 15)

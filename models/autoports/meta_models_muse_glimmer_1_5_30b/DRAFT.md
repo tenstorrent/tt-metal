@@ -137,6 +137,6 @@ Stage A alone: 0.33 ms per launch.
 | bfp4 head copy (192 MB of DRAM) | -0.33 | -0.32 | yes |
 | LoFi for the weights' products, bfp8 | small, DRAM bound | +0.01 (noise) | no |
 | queries in one flight from the collector; the prep cores' eight multicasts blocked each other for up to 55 us | -0.05 to -0.2 | -0.07 bfp8, -0.08 bfp4 | yes |
-| 1 / rms applied after the first convolution, so the normed input is made while the slices travel (98ef77c5bd2) | -0.02 per layer | none; drafts wrong (0 of 15, residual off by 1.55): rows r and r - 1 need their own rms | no, taken back |
+| 1 / rms applied after the first convolution, so the normed input is made while the slices travel (98ef77c5bd2) | -0.02 per layer | none; wrong besides: the convolution mixes rows r and r - 1, each with its own rms | no |
 | fc, context, convolution kernels, q k v, o in bfp4 too | -0.26 by DRAM | -0.07: the layers are latency bound then | no |
 | LoFi with bfp4 feed-forward and head | -0.1 | -0.02 | yes |

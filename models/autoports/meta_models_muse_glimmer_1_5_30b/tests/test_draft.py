@@ -109,7 +109,7 @@ def attention(rig, dr, g, ctx, hidden):
     q, k, v = (w(x).reshape(16, -1, 128) for x in "qkv")  # [row, head, 128]
     dq = dr.tiles([dr.sd[0]], 364, 32, False)[:, 0].reshape(4, 16, 8, 128).transpose(0, 1).reshape(16, 32, 128); print(f"OUT   q: {err(dq, q / 128**0.5)}, heads {[round(float((dq[:, h] * 128**0.5 - q[:, h]).norm() / q[:, h].norm()), 3) for h in range(32)]}")
     P = DR.PREP
-    dk, dv = (dr.tiles(P, u, 8, False).reshape(4, 8, 16, 8, 32) for u in (256, 240))
+    dk, dv = (dr.tiles(P, u, 8, False).reshape(4, 8, 16, 8, 32) for u in (248, 240))
     for name, x, ref in (("k", dk, k), ("v", dv, v)):  # 32-row tiles read as pairs of 16-row ones: the first of a pair counts
         print(f"OUT   block {name}: {err(x[..., ::2, :].reshape(4, 8, 16, 128).permute(2, 0, 1, 3).reshape(16, 32, 128), ref.repeat_interleave(4, 1))}")
     slots, res = dr.tiles(P, 24, 125, False).reshape(4, 8, 16, 25, 5, 32), []
@@ -138,6 +138,8 @@ def attention(rig, dr, g, ctx, hidden):
 
 
 def check(rig, dr, cfg, g, ctx):
+    """prints the errors; returns (drafts equal to fp32's, drafts, largest mean relative error of the context's K, V and the last residual) as far as cfg has them"""
+    equal, count, resid = 0, 0, 0.0
     same = lambda x: all(torch.equal(x[0], x[c]) for c in range(1, 4))
     hidden = lambda x: x[0].permute(1, 0, 2).reshape(16, -1)  # [cores, rows, 256] -> [rows, 6656]
     if cfg == "A":
@@ -152,15 +154,19 @@ def check(rig, dr, cfg, g, ctx):
                     for j, name in enumerate("kv"):
                         want = torch.stack([ctx[f"{name}{l}"][2 * c + x][s - acc : s] for c in range(4)]); e[j].append(((kv[j] - want).norm(dim=-1) / want.norm(dim=-1)).flatten())
             print(f"OUT   context layer {l}: k {torch.cat(e[0]).mean():.4f} / {torch.cat(e[0]).max():.4f}, v {torch.cat(e[1]).mean():.4f} / {torch.cat(e[1]).max():.4f}", flush=True)
+            resid = max(resid, *(float(torch.cat(x).mean().nan_to_num(float("inf"))) for x in e))
     if "B" in cfg and not cfg.endswith("H"):
         l = dr.layers - 1; y = dr.tiles(rig.st, 464, 8); x = hidden(y); want = g[f"layer{l}." + ("resid_mid" if dr.halves == 1 else "output")].reshape(16, -1).float()
         print(f"OUT   residual after layer {l}{' attention' if dr.halves == 1 else ''}: {err(x, want)}, chips equal {same(y)}, rows {[round(float(v), 3) for v in (x - want).norm(dim=-1) / want.norm(dim=-1)]}", flush=True)
+        resid = max(resid, float(((x - want).norm(dim=-1) / want.norm(dim=-1)).mean().nan_to_num(float("inf"))))
         if dr.halves == 1 and l == 0:
             attention(rig, dr, g, ctx, hidden)
     if cfg.endswith("H"):
         n, rec = rig.n, ttnn.to_torch(ttnn.get_device_tensors(dr.record)[0]).reshape(-1)[48:64].tolist(); G = len(rig.where)
         got = torch.tensor(rec).reshape(G, n)[:, 1:]; want = g["draft"].reshape(G, n - 1); act = g["actual"].reshape(G, n - 1); acc = lambda d: [int((d[i] == act[i]).long().cumprod(0).sum()) for i in range(G)]
         print(f"OUT   drafts equal fp32's {int((got == want).sum())} of {want.numel()}, accepted {acc(got)} against {acc(want)}\nOUT     {got.tolist()}\nOUT     {want.tolist()}")
+        equal, count = int((got == want).sum()), want.numel()
+        x, y = hidden(dr.tiles(rig.st, 464, 8)), g["layer4.output"].reshape(-1, 6656).float(); resid = max(resid, float(((x - y).norm(dim=-1) / y.norm(dim=-1)).mean().nan_to_num(float("inf"))))
         own = [dr.owners[r] for r in range(16) if r % n]; ids = dr.peek(own, 33536 / 1024, 64).to(torch.int64); w = g["cand_ids"].reshape(-1, 16).long(); same = all(torch.equal(ids[0], ids[c]) for c in range(1, 4))
         print(f"OUT   candidates of fp32 found {sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids[0], w)) / w.numel():.3f}, first {float((ids[0][:, 0] == w[:, 0]).float().mean()):.3f}, chips equal {same}")
         sc = dr.peek(own, 83968 / 1024, 2048)[0].to(torch.int64).to(torch.int32).contiguous().view(torch.float32)[:, 256:].reshape(G, n - 1, 16, 16); ws = g["scores_unscaled"].reshape(G, n - 1, 16, 16); I = ids[0].reshape(G, n - 1, 16); W = w.reshape(G, n - 1, 16); d = []
@@ -177,11 +183,22 @@ def check(rig, dr, cfg, g, ctx):
             y = y.reshape(16, -1)[live, : L.VOCAB]; print(f"OUT   logits: {err(y, z)}, scale {float((y * z).sum() / (z * z).sum()):.4f}")
             G = [dr.tiles([dr.owners[r]], 16, 8)[0, 0, 0] for r in live]; print(f"OUT   projection: {err(torch.stack(G), h @ dw['candidate_selector.hidden_projection'].T)}")
             U = torch.stack([dr.tiles([dr.owners[r]], 80, 1)[0, 0, 0, 16:] for r in live]); want = torch.stack([y[i, ids[0][i]] for i in range(len(live))]); print(f"OUT   unary against the logits: {float((U - want).abs().max()):.4f}; true top 16 of the device's logits found {sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids[0], y.topk(16).indices)) / U.numel():.3f}", flush=True)
-        d = torch.tensor(d); print(f"OUT   scores: rms difference {d.square().mean().sqrt():.4f}, largest {d.abs().max():.3f}, spread of the scores {ws.std():.2f}", flush=True)
+        if d:
+            d = torch.tensor(d); print(f"OUT   scores: rms difference {d.square().mean().sqrt():.4f}, largest {d.abs().max():.3f}, spread of the scores {ws.std():.2f}", flush=True)
+    return equal, count, resid
+
+
+def verdict(res, share=0.8, resid=0.2):
+    """exit code: 1 unless `share` of all the drafts equal fp32's and no residual is off by more than `resid` (good builds: 93-98 % of the
+    five cases' 70 drafts, 0.03 in bfp8 and 0.10-0.18 with bfp4)"""
+    e, n, r = sum(x[0] for x in res), sum(x[1] for x in res), max((x[2] if x[2] == x[2] else float("inf") for x in res), default=float("inf"))
+    ok = bool(res) and (n == 0 or e >= share * n) and r <= resid
+    print(f"OUT {'PASS' if ok else 'FAIL'}: {e} of {n} drafts equal fp32's (at least {share:.0%}), largest residual error {r:.3f} (at most {resid})", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    cfgs, cases = sys.argv[1].split(","), sys.argv[2].split(","); ck = L.Checkpoint(); mesh = open_mesh(); ok = True
+    cfgs, cases = sys.argv[1].split(","), sys.argv[2].split(","); ck = L.Checkpoint(); mesh = open_mesh(); res = []
     try:
         rig = Rig(mesh, ck, head=any(c.endswith("H") for c in cfgs)); print("OUT loaded", flush=True)
         prog = {c: rig.draft(c) for c in cfgs}
@@ -192,7 +209,7 @@ if __name__ == "__main__":
                 rig.load(g, ctx, feats, "A" not in c); dr = prog[c]; dr.set_starts(rig.starts)
                 for _ in range(2):  # the second launch checks what a launch leaves behind
                     rig.load_record(); dr.run(); ttnn.synchronize_device(mesh)
-                print(f"OUT {case} {c}: groups {g['groups'].tolist()}, ring {dr.ring >> 10} KB of {dr.room >> 10}", flush=True); check(rig, dr, c, g, ctx)
+                print(f"OUT {case} {c}: groups {g['groups'].tolist()}, ring {dr.ring >> 10} KB of {dr.room >> 10}", flush=True); res.append(check(rig, dr, c, g, ctx))
     finally:
         close_mesh(mesh)
-    print("OUT done")
+    print("OUT done"); sys.exit(verdict(res))

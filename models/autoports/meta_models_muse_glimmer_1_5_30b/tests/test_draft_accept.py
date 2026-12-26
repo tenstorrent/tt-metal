@@ -20,7 +20,7 @@ def inputs(rig, vpos, npos, lead, tok):
 
 
 def run(mesh, file, tag, ks, dtypes):
-    ck = L.Checkpoint(); R = int(os.environ.get("DRAFT_ROWS", 16)); rig = Rig(mesh, ck, dtypes=dtypes, rows=R); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); same = [0, 0]
+    ck = L.Checkpoint(); R = int(os.environ.get("DRAFT_ROWS", 16)); rig = Rig(mesh, ck, dtypes=dtypes, rows=R); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); sums = {k: [0.0, 0.0] for k in ks}
     t = torch.zeros(1, 1, 64, R * PT, dtype=torch.int32)  # every row: block j at physical block j
     for u in range(R):
         for j in range(128): t[0, 0, (j + 4 * u) % 64, u * PT + j // 64] = j
@@ -42,14 +42,20 @@ def run(mesh, file, tag, ks, dtypes):
                 inputs(rig, [-1] * 16, npos, [g * n for g in range(G) for _ in range(n)] + [0] * (16 - R), [int(ids[q]) if j == 0 else 201818 for q in s for j in range(n)] + [201818] * (16 - R)); B.run()
                 rec = ttnn.to_torch(ttnn.get_device_tensors(rig.record)[0]).reshape(-1)[48 : 48 + R].reshape(G, n)[:, 1:].long(); w[i : i + G] = rec[: len(starts) - i]
             res[f"walk_raw_{K}"] = w; act = ids[torch.tensor(starts)[:, None] + torch.arange(1, K + 1)]
-            acc = lambda x: 1 + (x == act).long().cumprod(-1).sum(-1).float().mean(); line.append(f"K {K}: {acc(w):.3f} (fp32 {acc(r[f'walk_raw_{K}']):.3f}), drafts equal {float((w == r[f'walk_raw_{K}']).float().mean()):.3f}")
+            acc = lambda x: 1 + (x == act).long().cumprod(-1).sum(-1).float().mean()
+            for i, x in enumerate((w, r[f"walk_raw_{K}"])): sums[K][i] += float(acc(x))
+            line.append(f"K {K}: {acc(w):.3f} (fp32 {acc(r[f'walk_raw_{K}']):.3f}), drafts equal {float((w == r[f'walk_raw_{K}']).float().mean()):.3f}")
         save_file(res, f"{out}/{name}.safetensors"); print(f"OUT {name}: {T} tokens, {len(starts)} starts, {t1 - t0:.0f} + {time.time() - t1:.0f} s; " + "; ".join(line), flush=True)
+    ok = all(a >= 0.95 * b > 0 for a, b in sums.values())
+    print(f"OUT {'PASS' if ok else 'FAIL'}: tokens per step over fp32's (at least 0.95): " + ", ".join(f"K {k}: {a / max(b, 1e-9):.3f}" for k, (a, b) in sums.items()), flush=True)
+    return ok
+
 
 
 if __name__ == "__main__":
-    mesh = open_mesh()
+    mesh = open_mesh(); ok = []
     try:
         for w in sys.argv[4].split("/") if len(sys.argv) > 4 else ["bfp8,bfp8,bfp8"]:
-            print(f"OUT weights {w}", flush=True); run(mesh, sys.argv[1], sys.argv[2] + "." + "".join(x[-1] if x[0] == "b" else x for x in w.split(",")), [int(k) for k in sys.argv[3].split(",")], tuple(w.split(",")))
+            print(f"OUT weights {w}", flush=True); ok.append(run(mesh, sys.argv[1], sys.argv[2] + "." + "".join(x[-1] if x[0] == "b" else x for x in w.split(",")), [int(k) for k in sys.argv[3].split(",")], tuple(w.split(","))))
     finally: close_mesh(mesh)
-    print("OUT done")
+    print("OUT done"); sys.exit(0 if ok and all(ok) else 1)
