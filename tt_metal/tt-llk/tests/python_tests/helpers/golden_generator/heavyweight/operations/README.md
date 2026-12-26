@@ -267,7 +267,7 @@ read), `into` (slot written), `index` (which entry of `cfg.in_formats` applies).
 | `dest_to_srcB(cfg, source=Dest(), into=Reg.SRC_B, src_format=None)` | `dest` → `srcB` | |
 | `dest_to_l1(cfg, into=Out(), source=Dest())` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
 
-### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, name=None)`
+### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, mov=False, name=None)`
 
 The only factory taking a function. `fn(regs) -> Tensor` supplies the arithmetic
 — the operation's business — while the block decides how the result lands in a
@@ -279,6 +279,7 @@ Dest slot.
 | `reads` | Declared for the trace and `dry_run`; must match what `fn` touches. |
 | `into` | Dest slot. |
 | `accumulate` | Add to Dest's existing contents instead of replacing, and **round to Dest precision on every pass** — the FPU has an accumulate-enable bit, not a wide accumulator. The step's trace name gains `+=`, and `into` joins `reads`. |
+| `mov` | The write is a MOVA2D or MOVB2D. Into a 16-bit Dest it then drops the low bits instead of rounding, on an architecture whose FPU sets `mov_truncates` (Quasar). Elsewhere it rounds like any other write. |
 | `name` | Trace label. Defaults to the operation's name, which is right for the step that *is* the operation; pass it where a chain has a second src-to-Dest step that is something else — the datacopy seeding a reuse-dest chain, or matmul's per-phase, per-K-face writes. |
 
 ### Running
@@ -352,13 +353,13 @@ operation's business and the two genuinely differ.
 
 ```python
 for tile in range(cfg.output_tiles):
-    if direct:   # unpacks_to_dest(...)
+    if direct:   # no data_copy_type, and unpacks_to_dest(...)
         chain.then(self.l1_to_dest(cfg, source=In(0, tile), into=Dest(tile)))
-    else:
+    else:        # SrcB for DataCopyType.B2D, SrcA otherwise
         chain.then(
-            self.l1_to_srcA(cfg, source=In(0, tile)),
-            self.src_to_dest(cfg, lambda regs: regs[Reg.SRC_A],
-                             reads=(Reg.SRC_A,), into=Dest(tile)),
+            unpack(cfg, source=In(0, tile), into=register, index=0),
+            self.src_to_dest(cfg, lambda regs: regs[register],
+                             reads=(register,), into=Dest(tile), mov=True),
         )
     chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
 ```
@@ -369,7 +370,12 @@ One output tile per input tile. A copy folds nothing, so `output_tile_count` ref
 The dataflow with nothing in the middle. The first branch is the one case where
 there is no src register in it at all: a 32-bit input at `dest_acc=Yes` lands
 straight in Dest, where through SrcA a Float32 would lose mantissa and an Int32
-be refused. Worth more than it looks: because
+be refused. A kernel that always copies through a src register, as the
+Quasar datacopy test does, names it with `DataCopySpec(DataCopyType.A2D)` or
+`B2D`, which turns that branch off. The copy is a MOV, so `mov=True`: on Quasar,
+into a 16-bit Dest, it drops the low bits where an FPU result rounds.
+Wormhole and Blackhole round it, since their MOV is unmeasured. Worth more than
+it looks: because
 `dest_to_l1` really packs, a format-converting copy is **requantized onto the
 output lattice**, which a golden that only casts dtypes is not.
 

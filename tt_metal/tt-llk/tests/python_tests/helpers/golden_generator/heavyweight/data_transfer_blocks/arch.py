@@ -152,6 +152,8 @@ class QuasarArch(ArchGolden):
         mantissa_split=(7, 7),
         dest_ties_away=False,
         low_mantissa_src_formats=_QUASAR_LOW_MANTISSA_SRC_FORMATS,
+        # Measured on the Quasar simulator only.
+        mov_truncates=True,
     )
 
     #: Quasar inverts the edge-mask register, so a set bit masks the datum.
