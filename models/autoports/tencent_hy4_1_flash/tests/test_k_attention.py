@@ -93,18 +93,23 @@ def load():
     import glob, json
 
     snap = glob.glob(os.environ.get("HF_HOME", "/home/ttuser/bringup-hy41-opus56/hf") + "/hub/models--tencent--Hy4.1-flash/snapshots/*")[0]
-    name = f"model.layers.{LAYER}.self_attn.kv_b_proj.weight"
-    f = json.load(open(snap + "/model.safetensors.index.json"))["weight_map"][name]
-    kv = safe_open(f"{snap}/{f}", "pt").get_tensor(name).float().numpy().reshape(64, 448, 512)[:, :192]
+    ix = json.load(open(snap + "/model.safetensors.index.json"))["weight_map"]
+
+    def w(n):
+        n = f"model.layers.{LAYER}.self_attn." + n
+        return safe_open(f"{snap}/{ix[n]}", "pt").get_tensor(n).float().numpy()
+
+    kv, sink = w("kv_b_proj.weight").reshape(64, 448, 512), w("learnable_sink_param").reshape(64)
     for t in ("reason", "agentic"):
         g = goldens.Golden(t)
-        out[t] = [g.stage(LAYER, n).numpy() for n in ("latent", "k_rot")] + [g._open(f"stage_{LAYER:02d}").get_slice("q")]
-    return kv, out
+        out[t] = [g.stage(LAYER, n).numpy() for n in ("latent", "k_rot")] + [g._open(f"stage_{LAYER:02d}").get_slice(n) for n in ("q", "attn_heads")]
+    return kv, sink, out
 
 
 def main():
     torch.set_num_threads(8)
-    kvw, G = load()
+    kvw, sink, G = load()
+    heads = {}  # golden outputs of the heads, V . o
     R = len(ROUNDS)
     rng = np.random.default_rng(0)
     slots = [list(rng.permutation(NS)[:B]) for _ in range(R)]  # a row's ring slot
@@ -120,18 +125,19 @@ def main():
             table[r, 4 + 2 * u : 6 + 2 * u] = slots[r][u], (-1 if e is None else e[1])
             if e is None:
                 continue
-            lat, kr, qs = G[e[0]]
+            lat, kr, qs, hs = G[e[0]]
             p = e[1]
+            heads[r, u] = hs[p].numpy()
             rows = np.concatenate([bf16(lat[max(0, p - 1023) : p + 1]), hi_lo(kr[max(0, p - 1023) : p + 1])], 1)
             ring[r * NS + slots[r][u], np.arange(max(0, p - 1023), p) % 1024] = rows[:-1]
             tok[r, u] = rows[-1]
             q = qs[p].numpy()  # [64, 256]
-            qv = np.einsum("hd,hdl->hl", q[:, :192], kvw)
+            qv = np.einsum("hd,hdl->hl", q[:, :192], kvw[:, :192])
             a = max(0, p - 511)
             S = (qv.astype(np.float64) @ lat[a : p + 1].T.astype(np.float64) + q[:, 192:].astype(np.float64) @ kr[a : p + 1].T) / 16
             maxs = max(maxs, np.abs(S).max())
             E = np.exp(S)
-            want[r, u] = E @ lat[a : p + 1] / (1 + E.sum(1, keepdims=True))
+            want[r, u] = E @ lat[a : p + 1] / (np.exp(sink.astype(np.float64))[:, None] + E.sum(1, keepdims=True))
             full = np.concatenate([bf16(qv), hi_lo(q[:, 192:])], 1)  # [64, 640]
             for c in range(4):
                 for w in range(32):
@@ -139,6 +145,10 @@ def main():
                     v = np.concatenate([row[(w % 2) * 256 :][:256], row[512:]])
                     qin[c, w, r, :, u] = v.reshape(12, 32)
     print(f"RES largest |S| {maxs:.1f}; rounds {R}, users {B}, layer {LAYER}, rot_lo {ROT_LO}, {FID}")
+    vo = lambda o: np.einsum("hvl,hl->hv", kvw[:, 192:].astype(np.float64), o)
+    relerr = lambda a, b: np.linalg.norm(a - b, axis=1) / np.linalg.norm(b, axis=1)
+    ref = max(relerr(vo(want[k]), heads[k]).max() for k in heads)
+    print(f"RES expected values of this test against the golden attn_heads: max error per head {ref:.1e}; sink logits {sink.min():.2f} to {sink.max():.2f}")
     T32 = tiles(ring.reshape(R * NS, 32, 32, 640), 32).reshape(R * NS * 32, -1).view(np.int32)  # pages of UNIT bytes
     qt = qin.reshape(4, 32, R * 12, B, 32)
     qt = (qt if B == 1 else tiles(qt, B)).reshape(4, 32, -1)
@@ -161,7 +171,15 @@ def main():
             table[r, 0] = r * NS * 32
             table[r, 1] = kv.buffer_address() + r * 1280
             table[r, 2] = wo.buffer_address() + 16 + r * obytes
-        tab = l1(m, KC, np.broadcast_to(table.reshape(1, 1, -1), (4, 16, table.size)).copy().view(np.uint32))
+        sk = hi_lo(np.exp(sink).reshape(4, 16)).copy().view(np.uint32)  # per chip, behind the table
+        full = np.concatenate([np.broadcast_to(table.reshape(1, 1, -1), (4, 16, table.size)).copy().view(np.uint32), np.repeat(sk[:, None], 16, 1)], 2)
+        tab = l1(m, KC, full)
+        table[:, 3] = tab.buffer_address() + table.size * 4
+        full[:, :, : table.size] = table.reshape(-1).view(np.uint32)
+        ttnn.deallocate(tab)
+        t2 = l1(m, KC, full)
+        assert t2.buffer_address() == table[0, 3] - table.size * 4
+        tab = t2
         kres, wres = l1(m, KC, np.zeros((4, 16, R * 16 + 16), np.uint32)), l1(m, wl, np.zeros((4, 32, R * 4 + 16), np.uint32))
         xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 16
         for h in range(16):  # bucket 16: one W core of a head passes o on to the other
@@ -226,7 +244,7 @@ def main():
         z = np.load(f)
         c = {k: int((z[k] != v).sum()) for k, v in mine.items() if k in z.files}
         print("RES values that differ from the last run of the other bucket:", c)
-    allr = []
+    allr, allh = [], []
     for r, users in enumerate(ROUNDS):
         for u, e in enumerate(users):
             g = o[:, 0::2, r, u].reshape(64, 512)
@@ -236,9 +254,12 @@ def main():
             rel = np.linalg.norm(g - want[r, u], axis=1) / np.linalg.norm(want[r, u], axis=1)
             gain = (g * want[r, u]).sum(1) / (want[r, u] ** 2).sum(1) - 1
             allr.append(rel)
+            allh.append(np.linalg.norm(vo(g) - heads[r, u], axis=1) / np.linalg.norm(heads[r, u], axis=1))
             if B == 1 or r == 0:
                 print(f"RES {e[0]:8s} pos {e[1]:5d}: error per head median {np.median(rel):.1e} max {rel.max():.1e}, mean gain {gain.mean():+.1e}")
-    allr = np.concatenate(allr)
+    allr, allh = np.concatenate(allr), np.concatenate(allh)
+    print(f"RES GOLDEN attn_heads (V . o, host V): relative error per head median {np.median(allh):.1e} p90 {np.quantile(allh, .9):.1e} p99 {np.quantile(allh, .99):.1e} max {allh.max():.1e}")
+    fail += ["reference"] * bool(ref > 1e-4) + ["golden heads"] * bool(allh.max() > (5e-3 if ROT_LO else 5e-2))
     print(f"RES SUMMARY users {B} layer {LAYER} rot_lo {ROT_LO}: relative error per head median {np.median(allr):.1e} p90 {np.quantile(allr, .9):.1e} p99 {np.quantile(allr, .99):.1e} max {allr.max():.1e} over {allr.size}")
     fail += ["error"] * bool(allr.max() > (5e-3 if ROT_LO else 5e-2))
     # times, us after the first W core started to send qv

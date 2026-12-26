@@ -1,5 +1,5 @@
 // K core, compute. Scores S = Q . L^T / 16 of 16 heads x 32 positions, exp, their partial sums; then o = P . L over the
-// window, divided by 1 (the sink) + the sum of all exponentials. Everything in L1 is bf16; DEST and the SFPU are fp32.
+// window, divided by exp(the head's sink logit) + the sum of all exponentials. Everything in L1 is bf16; DEST and the SFPU are fp32.
 // Positions before the start of the text are zeros in the window: they add exp(0) = 1 each, which the divisor takes off.
 #include <cstdint>
 #include "api/compute/common.h"
@@ -96,7 +96,7 @@ inline void exp_sum() {  // tile 0: exp(S / 16); tile 1: its row sums as bf16 hi
     }
 }
 template <uint32_t TILE>
-inline void recip_all(float bias) {  // 1 / (bias + row sum of tile TILE) for its 16 rows, to LREG4-7, which nothing else here uses
+inline void recip_all(float bias) {  // 1 / (bias + row sum of tile TILE, 16 rows, faces 0-2: partial sums and exp(sink)), to LREG4-7, which nothing else here uses
     constexpr uint32_t V = 32 * TILE;
     for (uint32_t g = 0; g < 4; ++g) {
         sfpi::vFloat a = sfpi::dst_reg[V], b = sfpi::dst_reg[V + 1];
@@ -104,6 +104,10 @@ inline void recip_all(float bias) {  // 1 / (bias + row sum of tile TILE) for it
         b = sfpi::dst_reg[V + 8];
         a = a + b;
         b = sfpi::dst_reg[V + 9];
+        a = a + b;
+        b = sfpi::dst_reg[V + 16];
+        a = a + b;
+        b = sfpi::dst_reg[V + 17];
         a = row_sum(a + b) + bias;
         sfpi::vFloat y = sfpi::approx_recip(a);
         y = y * (2.0f - a * y);
@@ -155,7 +159,7 @@ void kernel_main() {
         const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
         const int32_t pos = (int32_t)W(e)[5 + 2 * user];
         if (pos < 0) continue;
-        [[maybe_unused]] const float bias = (float)(pos >= 511 ? 1 : pos - 510);  // 1 - (positions that do not exist)
+        [[maybe_unused]] const float bias = (float)(pos >= 511 ? 0 : pos - 511);  // - (positions that do not exist)
         matmul_block_init(CB_IN0, CB_IN1, 1, 1, 1, 1);
         UNPACK((wait_eq(base + WIN, seq)));
         for (uint32_t i = 0; i < UNITS; ++i) {

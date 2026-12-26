@@ -30,6 +30,7 @@ static_assert(OFF_L % 64 == 0 && OFF_D % 64 == 0);
 
 // common runtime args
 constexpr uint32_t A_BASE = 0, A_TABLE = 1, A_RING = 2, A_CNT_O = 3, A_RES = 4, A_KXY = 5, A_WXY = A_KXY + K;
-// layer table entry (words): first ring page of the layer, L1 address of the token rows, W-side address of o, 0, then
+// layer table entry (words): first ring page of the layer, L1 address of the token rows, W-side address of o, L1 address of the
+// heads' exp(sink) (16 bf16 high, 16 bf16 low), then
 // (slot, position) per row
 constexpr uint32_t ENTRY = 4 + 2 * B;

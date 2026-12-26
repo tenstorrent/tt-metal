@@ -57,6 +57,8 @@ void kernel_main() {
             continue;
         }
         act++;
+        // exp(sink) of the 16 heads goes with the partial sums: third face of the same tile, high and low parts
+        for (uint32_t i = 0; i < 16; ++i) W(T + 1024)[i] = W(W(e)[3])[i];
         const uint32_t p = pos, ip = (p >> 5) & 15, r = p & 31, pg = first + ((p >> 5) & 31);
         // the window, 16 units at window slot p % 512
         for (uint32_t k = 0; k < UNITS; ++k) {
