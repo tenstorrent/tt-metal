@@ -35,6 +35,7 @@ def run(
     gather_pipeline=None,
     fold_norm=None,
     defer_write=False,
+    push_bc=0,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -61,6 +62,8 @@ def run(
         fold_norm = split_norm and gather_pipeline
     if defer_write and not split_norm:
         raise ValueError("Overlapping SSD writes requires dedicated normalization workers")
+    if push_bc not in (0, 1, 2) or (push_bc and not (split_norm and gather_pipeline)):
+        raise ValueError("Early B and C pushes require a pipelined split scan and mode 1 or 2")
     if lookahead is None:
         lookahead = split_norm and compact and length == 128
     if lookahead and not (split_norm and compact):
@@ -78,6 +81,8 @@ def run(
         return c.x + c.y * 256
 
     fp, bf = scan_buffers(length, compact)
+    if push_bc:
+        bf[15] *= 2
     if timing is not None:
         bf[36] = 1
     cbs = []
@@ -141,6 +146,7 @@ def run(
                 + ([("WIDE_CARRY", "1")] if wide_carry else [])
                 + ([("GATHER_PIPELINE", "1")] if gather_pipeline else [])
                 + ([("DEFER_SCAN_WRITE", "1")] if defer_write else [])
+                + ([("PUSH_SCAN_BC", str(push_bc))] if push_bc else [])
                 + ([("SCAN_NORM_GROUP", "1")] if fold_norm else [])
                 + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
                 + ([("COUNTED_SCAN", "1")] if length == 128 else [])

@@ -104,6 +104,25 @@ void kernel_main() {
             cb_wait_front(14, 1);
         }
 #endif
+#ifdef PUSH_SCAN_BC
+        if (core >= 32 && core < 48) {
+            // CB15 on these producers is never advanced. Alternate
+            // destination halves because b-1 still consumes B and C
+            // during its carry update after the second barrier. The
+            // first barrier of b-1 required completed carries for b-2.
+            const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * 2048;
+#if PUSH_SCAN_BC == 1
+            constexpr uint32_t consumers = 16;
+            const uint32_t base = ((core / 4) % 2) * consumers;
+            for (uint32_t i = 0; i < consumers; ++i) {
+                const uint32_t peer = base + (i + core) % consumers;
+                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+            }
+#else
+            exchange(core, get_read_ptr(14), dst, 2048);
+#endif
+        }
+#endif
         if (core < 48) {
 #ifdef SPLIT_SCAN_NORM
             // CB14 on the state worker signals completion of the prior
@@ -136,6 +155,7 @@ void kernel_main() {
             noc_async_read(peer_addr(48, get_read_ptr(16)), get_write_ptr(17), 8192);
 #endif
             noc_async_read(peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
+#ifndef PUSH_SCAN_BC
             for (uint32_t lane = 0; lane < 8; ++lane) {
 #ifdef PREFIX_BROADCAST
                 const uint32_t i = (lane + core) % 8;
@@ -145,6 +165,7 @@ void kernel_main() {
                 const uint32_t peer = 32 + (i / 4) * 8 + (core / 16) * 4 + i % 4;
                 noc_async_read(peer_addr(peer, get_read_ptr(14)), get_write_ptr(15) + peer * 2048, 2048);
             }
+#endif
 #ifndef GATHER_PIPELINE
             noc_async_read_barrier();
             cb_push_back(15, 48);

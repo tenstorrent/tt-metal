@@ -26,6 +26,7 @@ def exercise(
     gather_pipeline=False,
     fold_norm=False,
     defer_write=False,
+    push_bc=0,
 ):
     from transformers import DynamicCache
 
@@ -77,6 +78,7 @@ def exercise(
             gather_pipeline=gather_pipeline,
             fold_norm=fold_norm,
             defer_write=defer_write,
+            push_bc=push_bc,
             timing=timer,
         )
 
@@ -145,6 +147,7 @@ def exercise(
                 gather_pipeline=gather_pipeline,
                 fold_norm=fold_norm,
                 defer_write=defer_write,
+                push_bc=push_bc,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -204,6 +207,7 @@ def exercise(
                 gather_pipeline=gather_pipeline and physical == 128,
                 fold_norm=fold_norm and physical == 128,
                 defer_write=defer_write and physical == 128,
+                push_bc=push_bc if physical == 128 else 0,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -279,6 +283,8 @@ def main():
     p.add_argument("--compare-recommended", action="store_true")
     p.add_argument("--compare-fold", action="store_true")
     p.add_argument("--compare-defer", action="store_true")
+    p.add_argument("--compare-push", type=int, choices=(0, 1, 2), nargs="+", default=[])
+    p.add_argument("--push-defer", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -341,10 +347,12 @@ def main():
                         )
                         for a, b in zip(first, other, strict=True):
                             torch.testing.assert_close(a, b, rtol=0, atol=0)
-                for mode, enabled in (("immediate", args.compare_fold), ("delayed", args.compare_defer)):
-                    if not enabled:
-                        continue
-                    print(f"SSD grouped square accumulation, {mode} output", flush=True)
+                schemes = [
+                    (delay, 0) for delay, enabled in ((False, args.compare_fold), (True, args.compare_defer)) if enabled
+                ]
+                schemes.extend((args.push_defer, push) for push in args.compare_push)
+                for delay, push in schemes:
+                    print(f"SSD grouped square accumulation, {delay=} {push=}", flush=True)
                     other = exercise(
                         dev,
                         i,
@@ -359,7 +367,8 @@ def main():
                         lookahead=96 < n <= 128,
                         gather_pipeline=True,
                         fold_norm=True,
-                        defer_write=mode == "delayed",
+                        defer_write=delay,
+                        push_bc=push,
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
