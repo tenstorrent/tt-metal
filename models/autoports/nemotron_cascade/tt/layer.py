@@ -177,7 +177,7 @@ def run(
         # broadcast dt, relay the outputs and hold the state in full Dst.
         if mamba_probe is None:
             mamba_probe = {
-                1: (3 << 3) | 1,
+                1: (1 << 3) | 1,
                 2: (3 << 3) | 1 | 32,
                 4: (3 << 3) | 1 | 32,
                 6: (2 << 3) | 32 | 64 | 256,
@@ -641,7 +641,9 @@ def run(
     if split is None:
         # Split both the DRAM load and column multicast across the NoCs.
         mixed_prompt = prompt_groups and line_exchange == 4
-        split = int((mode == "LM_HEAD" or mixed_prompt or union_wave) and read_noc0)
+        # B1 recurrent blocks place 4 of every 7 readers on NoC0.
+        # The opposite writer streams the final 12 of 84 K tiles.
+        split = int((mode == "LM_HEAD" or mixed_prompt or union_wave or (mode == "MAMBA" and batch == 1)) and read_noc0)
     if split:
         # Each core still has a dedicated read NoC. Keep the paired BRISC
         # on the opposite NoC so the read and write counters stay private.
