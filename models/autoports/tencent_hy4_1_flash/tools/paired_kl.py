@@ -26,8 +26,10 @@ def line(name, texts, keep=lambda p: np.ones(len(p), bool)):
             return
         mean = d.sum() / n.sum()
         e = 1.96 * np.sqrt(((d - mean * n) ** 2).sum() * len(n) / max(len(n) - 1, 1)) / n.sum()
-        out.append(f"{'KL' if k == 'kl' else 'top-1'} {a.mean():.5f} -> {b.mean():.5f}, {mean:+.5f} +- {e:.5f}")
-    print(f"{name} ({len(a)} positions, {len(n)} blocks): " + "; ".join(out))
+        if k == "top1":
+            tail = f"; first token right after alone {int((b > a).sum())}, before alone {int((a > b).sum())}"
+        out.append(f"{'KL' if k == 'kl' else 'top-1'} {a.mean():.5f} -> {b.mean():.5f}, {mean:+.5f} +- {e:.5f} ({mean - e:+.5f} to {mean + e:+.5f})")
+    print(f"{name} ({len(a)} positions, {len(n)} blocks): " + "; ".join(out) + tail)
 
 
 own = [n for n in names if n.startswith("own_")]
