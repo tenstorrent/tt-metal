@@ -80,8 +80,19 @@ and any may follow any other: a launch leaves only the cache, the record and its
 - The packer writes 16 exponents per face at any tile height, so a bfp8 tile of 8 rows does not fit its page. The context's k, v are packed as
   tiles of 16 rows and the data movement core closes the gaps. (Before: K, V off by more than 100 %; after: 0.9-1.3 %, run draftP2.)
 - The math loops move 16 rows of every face at any tile height. Rows 8-15 of DEST are leftovers of earlier work, which matters where a
-  taller tile is packed: the block's k. They are now cleared (clear_rows.hpp). The expected effect, right drafts for A + B whatever ran
-  before, is not measured yet.
+  taller tile is packed: the block's k, whose stale keys could make exp(score) infinite, which a mask of 0 does not cancel. They are now
+  cleared (clear_rows.hpp). The same test with the same arguments gave 1 of 40 drafts before (draftP2) and 36 of 40 after (draftP4). In between,
+  another order of programs had passed without the fix (draftD1, 26 of 28): what the registers held decided.
+- Keys that went through the norm cannot do this: the largest |score| the gains of the five layers allow is 37, exp overflows above 88.
+
+Run draftP4 (b267b811617, tests/test_draft_pair.py, all bfp8, fp32 taps): 30 launches of the four programs in mixed order, 12 of them from traces
+after 1000 random launches; every repeated case gave the same drafts and residual bit for bit. Rows stored by 16 rows served the block of
+8 and the other way round. 319 of 344 drafts equal fp32's. Persistent L1 of both Drafters: 8064 B per core, measured.
+
+| rows, weights bfp8 / bfp4 / bfp4 LoFi | drafts equal to fp32's, goldens (bfp8) | steps K = 3 / 7 / 15 | uniform | ms per launch, A + B |
+|---|---|---|---|---|
+| 16 | 65 of 70 | 2.77 / 3.50 / 3.96 | 2.95 / 4.22 / 5.31 | 1.90 |
+| 8 | 36 of 40 | 2.77 / 3.51 / - | 2.95 / 4.22 / - | 1.75 |
 - Not covered: a program with stage A alone has no owners, so it needs a Shared of its own (plain lanes).
 
 ## Schedule (us, from the decode program's measured gathers, landings and hand-offs; 650-tile ring = 36 us of DRAM)
@@ -111,8 +122,9 @@ the work up.
 | attention half, feed-forward half, 5 layers | 1.2 | 0.15: one fault, the norms' gains were missing in the convolution kernels' projections |
 | head, candidates, selector, walk, whole program | 1.3 | 0.2: the test re-used a record that already held drafts; the stream kernel was 13 KB too large with stage A in |
 | acceptance on the texts | in the above | 0.1 |
-| speed | 0.8 | open |
+| speed | 0.8 | 0.5 (04:47-05:18Z): 2.83 -> 1.90 ms, most of it by bfp4 weights; ended by the coordinator with ~0.3 ms of idle DRAM left |
 | a fault of my own: the edits for 8 rows (5a15e5dd883) packed the block's k through a CB of 32-row tiles; a format change does not re-program the packer's loop, so rows 16-31 kept old L1. Committed unmeasured with a speed change on top, first blamed on that one. Since then: branch `draft`, tests with exit codes | - | 0.4 |
+| 8 rows and both Drafters on one state | not estimated apart | 2.5 (05:42-08:14Z), ~1.7 of it waits for the boards, one of them after a failed reset. Three faults: the root's tile layout, bfp8 exponents at 8 rows, stale rows in the block's k |
 
 ## Results
 **Against fp32 goldens** (tests/test_draft.py; relative error per row, mean / worst; 1 x 16, 2 x 8, 4 x 4, an empty context, the 2048
