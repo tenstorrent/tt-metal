@@ -87,8 +87,8 @@ std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_runtime
     const uint32_t num_cores = shard_noc_cores.size();
     auto input_shape = input_tensor.padded_shape();
 
-    uint32_t W = input_shape[3], H = input_shape[2], C = input_shape[1];
-    uint32_t stick_size_bytes = W * input_tensor.element_size();
+    uint32_t H = input_shape[2], C = input_shape[1];
+    uint32_t stick_size_bytes = input_tensor.mesh_buffer().aligned_page_size();
 
     auto shard_spec = input_tensor.shard_spec().value();
     uint32_t shard_height = shard_spec.shape[0];
@@ -301,9 +301,10 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
     tt::DataFormat src0_dfb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
     tt::DataFormat dst_dfb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
 
-    uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
+    uint32_t H = input_tensor.logical_shape()[2];
     uint32_t C = input_tensor.logical_shape()[1], N = input_tensor.logical_shape()[0];
-    uint32_t stick_size_bytes = W * input_tensor.element_size();
+    // Copy complete physical rows, including L1 alignment padding, between matching shards.
+    uint32_t stick_size_bytes = input_tensor.mesh_buffer().aligned_page_size();
 
     auto shard_spec = input_tensor.shard_spec().value();
     uint32_t shard_height = shard_spec.shape[0];
