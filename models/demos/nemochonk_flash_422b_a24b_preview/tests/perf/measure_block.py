@@ -172,6 +172,7 @@ def measure_block(
             outputs = []
             times = _traced_times(fn, mesh, outputs)
             assert all(len(times[name]) == PERF_RUNS for name in BLOCK_OPS)
+            result["moe_span_us"] = [ns / 1000 for ns in times["moe_span"]]
             result["op_us"] = {name: median_us(times[name]) for name in BLOCK_OPS}
             result["other_us"] = sum(times["other"]) / PERF_RUNS / 1000
             _exact(actual, _read(mesh, outputs[0], width), name="MoE barrier replay")

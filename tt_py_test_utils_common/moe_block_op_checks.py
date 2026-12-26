@@ -131,71 +131,61 @@ def traced_op_device_times(mesh_device, trace_id, replays: int, ops: dict = BLOC
     return out
 
 
+def _block_times(records, num_chips, replays, ops):
+    # A trace reuses its runtime IDs. Match each program by its ordinal in the
+    # chip's own clock domain, independent of profiler callback arrival order.
+    programs, chips = {}, {}
+    for record in records:
+        rid = record["runtime_id"]
+        if rid:
+            if rid not in programs:
+                sources = [s.replace("\\", "/") for s in record["kernel_sources"]]
+                programs[rid] = next((op for op, path in ops.items() if any(path in s for s in sources)), "other")
+            chips.setdefault(record["chip_id"], []).append(record)
+
+    assert len(chips) == num_chips, f"MoE profiler received {len(chips)} of {num_chips} chips"
+    order = None
+    for chip, rows in chips.items():
+        rows.sort(key=lambda r: r["start_timestamp"])
+        if order is None:
+            order = [r["runtime_id"] for r in rows[: len(programs)]]
+        assert set(order) == programs.keys() and [r["runtime_id"] for r in rows] == order * replays, (
+            f"MoE profiler on chip {chip}: incomplete or stale replay, "
+            f"got {len(rows)} records for {replays} replays of {len(programs)} programs"
+        )
+    names = [programs[rid] for rid in order]
+    chain = [name for name in names if name != "other"]
+    assert chain and chain == list(ops) * chain.count("moe_head"), f"Incomplete or out-of-order MoE block: {names}"
+    head = names.index("moe_head")
+    tail = len(names) - 1 - names[::-1].index("moe_tail")
+    spans, times = [], {name: [] for name in (*ops, "other")}
+    for start in range(0, len(names) * replays, len(names)):
+        spans.append(
+            max(
+                (rows[start + tail]["end_timestamp"] - rows[start + head]["start_timestamp"])
+                / rows[start + head]["frequency"]
+                for rows in chips.values()
+            )
+        )
+        for index, name in enumerate(names, start):
+            times[name].append(max(rows[index]["duration_ns"] for rows in chips.values()))
+    assert min(spans) > 0, f"Invalid MoE replay durations: {spans}"
+    return spans, times, min(r["frequency"] for rows in chips.values() for r in rows)
+
+
 def traced_block_device_times(mesh_device, trace_id, replays: int, ops: dict = BLOCK_OPS):
-    """Longest chip-local MoE block span plus per-op critical-path times over `replays` traced replays.
-
-    For each replay, computes each chip's local `(tail_end - head_start) / frequency` and takes the maximum across
-    all chips (avoiding cross-op arrival-skew double-counting from summing per-op maxima; excludes inter-chip start
-    skew when no MeshBarrier precedes the head). Returns `(e2e_ns, per_op_ns, min_freq_ghz)`.
-    """
+    """Return longest chip-local head-to-tail span, per-program maxima (ns) and minimum clock (GHz)."""
     num_chips = mesh_device.get_num_devices() if hasattr(mesh_device, "get_num_devices") else 1
-    e2e_ns = []
-    per_op = {op: [] for op in ops}
-    per_op["other"] = []
-    min_freq = float("inf")
-    for _ in range(PERF_WARMUP):
-        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-    # A blocking replay may still have profiler records in flight. Drain
-    # an untimed window before matching the reused runtime IDs by chip.
-    profile_realtime_program_merged(
-        mesh_device, lambda: ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-    )
-    for _ in range(replays):
 
-        def one():
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+    def replay(count):
+        for _ in range(count):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
 
-        _, records = profile_realtime_program(mesh_device, one, collect_all=True)
-        # Per-program merged max duration (same critical-path definition as op_device_times)
-        by_prog = {}
-        # Per-chip earliest moe_head start and latest moe_tail end for chip-local block span
-        chip_head_start = {}
-        chip_tail_end = {}
-        chip_head_cnt = {}
-        chip_tail_cnt = {}
-        chip_freq = {}
-        for rec in records:
-            rid = rec["runtime_id"]
-            if not rid:
-                continue
-            srcs = [s.replace("\\", "/") for s in rec["kernel_sources"]]
-            op = next((name for name, path in ops.items() if any(path in s for s in srcs)), "other")
-            entry = by_prog.setdefault(rid, {"op": op, "duration_ns": 0.0})
-            entry["duration_ns"] = max(entry["duration_ns"], rec["duration_ns"])
-            cid = rec["chip_id"]
-            freq = rec["frequency"]
-            min_freq = min(min_freq, freq)
-            if op == "moe_head":
-                chip_head_start[cid] = min(chip_head_start.get(cid, rec["start_timestamp"]), rec["start_timestamp"])
-                chip_head_cnt[cid] = chip_head_cnt.get(cid, 0) + 1
-                chip_freq[cid] = freq
-            elif op == "moe_tail":
-                chip_tail_end[cid] = max(chip_tail_end.get(cid, rec["end_timestamp"]), rec["end_timestamp"])
-                chip_tail_cnt[cid] = chip_tail_cnt.get(cid, 0) + 1
-                chip_freq[cid] = freq
-        for entry in by_prog.values():
-            per_op[entry["op"]].append(entry["duration_ns"])
-        common_chips = set(chip_head_start) & set(chip_tail_end)
-        assert len(common_chips) == num_chips, (
-            f"incomplete RT profiler records: head {len(chip_head_start)}, tail {len(chip_tail_end)}, "
-            f"common {len(common_chips)}, expected {num_chips} chips"
-        )
-        assert len(set(chip_head_cnt.values())) == 1 and chip_head_cnt == chip_tail_cnt, (
-            f"mismatched head/tail record counts across chips (stale replay?): "
-            f"head={set(chip_head_cnt.values())}, tail={set(chip_tail_cnt.values())}"
-        )
-        e2e_ns.append(max((chip_tail_end[c] - chip_head_start[c]) / chip_freq[c] for c in common_chips))
-    return e2e_ns, per_op, min_freq
+    # A blocking trace may still have profiler records in flight. Drain them
+    # before measuring all replays in a single unmerged profiler window.
+    profile_realtime_program(mesh_device, lambda: replay(PERF_WARMUP + 1), collect_all=True)
+    _, records = profile_realtime_program(mesh_device, lambda: replay(replays), collect_all=True)
+    return _block_times(records, num_chips, replays, ops)
 
 
 def median_us(ns_list):

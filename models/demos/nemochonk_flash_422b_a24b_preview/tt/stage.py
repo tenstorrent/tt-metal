@@ -44,12 +44,6 @@ class FlashStage:
             raise ValueError("Unexpected hybrid layer allocation")
         return cls(schedule, layout, forward_chunks)
 
-    @property
-    def combine_landing(self) -> str | None:
-        # Reduce skew at the combine-to-tail boundary on the lower 4x4.
-        # The upper stage and F4 allocations keep the shared block's default.
-        return "shared_flat_cores" if self.forward_chunks == 1 and self.layout.layers[0] == 26 else None
-
     def token_slots(self):
         return self.layout.slots + int(self.forward_chunks == 4)
 

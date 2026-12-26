@@ -109,11 +109,8 @@ def moe_state_dict(w, checkpoint_ids, *, router_ids):
 
 
 class FlashMoE(TtMoEBlockFfn):
-    def __init__(self, mesh, layer, w, *, cache_path=None, combine_landing=None):
-        options = MoEBlockFfnOptions(
-            combine_landing=combine_landing,
-            align_head_to_chunks=True,
-        )
+    def __init__(self, mesh, layer, w, *, cache_path=None):
+        options = MoEBlockFfnOptions(align_head_to_chunks=True)
         # Keep the donor's router order, including its SFPU tie-break. Only
         # the physical order of the expert weights changes.
         rows, cols = mesh.shape

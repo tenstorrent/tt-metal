@@ -63,6 +63,22 @@ M5_MOE_PAIR=5,41 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/galaxy.sh
 
 Use a budget of 10240 to pack the four inputs into one F4 call per layer.
 
+On a cold network filesystem, you can read just the selected layers into the
+OS page cache before opening the Galaxy. This optional step reuses existing
+shards. The loader still checks checkpoint identity and converts missing weights.
+
+```bash
+find "${PREFILL_TTNN_CACHE:?}/mistral_5_flash/4x4_sp0" -type f \
+    \( -path '*/projected-v1/layer_5.local_*.tensorbin' -o -path '*/projected-v1/layer_41.local_*.tensorbin' \) \
+    -print0 | xargs -0 -r -n1 -P4 cat -- >/dev/null
+```
+
+Use the median of 15 synchronized replays for the full call. The shared MoE
+profiler measures five separate device replays after warmup. Each component
+keeps its slowest-chip limit. `moe_span_us` measures from head start to tail
+finish on each chip and takes the maximum per replay. It excludes the input
+gather. Adding component maxima can count the same wait twice.
+
 ## Sparse MLA on InfiniteBench code_debug
 
 Use the original GLM 5.3 prompt text and the Flash tokenizer. A prepared capture has

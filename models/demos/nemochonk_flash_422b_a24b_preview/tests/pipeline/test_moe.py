@@ -116,13 +116,7 @@ def _measure_layer(mesh, stage, root, layer, groups, results, failures):
         folder = runner.ADAPTER.weight_cache_path(tuple(mesh.shape), runner.SP_AXIS)
         if folder is not None:
             folder = claim_routed_cache(folder, ref.ckpt, mesh.arch())
-        moe = FlashMoE(
-            mesh,
-            layer,
-            ref.w[layer],
-            cache_path=folder,
-            combine_landing=stage.combine_landing,
-        )
+        moe = FlashMoE(mesh, layer, ref.w[layer], cache_path=folder)
         width = stage.forward_chunks
         block = moe._block(CHUNK * width, width)
         moe._weights(block)

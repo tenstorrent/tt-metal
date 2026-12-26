@@ -28,13 +28,6 @@ def cfg():
     return load_config((Path(__file__).resolve().parents[1] / "fixtures"))
 
 
-@pytest.mark.parametrize("width", [1, 4])
-def test_stage_moe_placement(cfg, width):
-    top, bottom = (FlashStage.build(cfg, i, forward_chunks=width, users=16) for i in (0, 1))
-    assert top.combine_landing is None
-    assert bottom.combine_landing == ("shared_flat_cores" if width == 1 else None)
-
-
 def test_gdp_projection_order(cfg, expect_error):
     layout = FlashStage.build(cfg, 0, forward_chunks=1, users=16).layout
     indices = _owner_index(layout)

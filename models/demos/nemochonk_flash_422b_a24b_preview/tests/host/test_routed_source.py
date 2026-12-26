@@ -46,6 +46,13 @@ def inputs(monkeypatch):
     return _layer()
 
 
+@pytest.mark.parametrize("layer", [5, 41])
+def test_both_stages_use_shared_combine_planner(inputs, layer):
+    moe = FlashMoE(SimpleNamespace(shape=(4, 4)), layer, inputs)
+    assert moe.options.combine_landing is None
+    assert moe.options.align_head_to_chunks
+
+
 def test_checkpoint_projection_is_order_independent(inputs):
     source = routed_weights.CheckpointExperts(inputs)
     for expert in (511, 0):

@@ -53,7 +53,6 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     op_device_times,
     perf_failure,
     traced_block_device_times,
-    traced_op_device_times,
 )
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -826,11 +825,13 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
     sync()
     y = run()
     ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # (a warm replay)
-    t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
-    ttnn.release_trace(mesh_device, tid)
-    if barrier is not None:
-        barrier.close()
+    try:
+        span, t, _ = traced_block_device_times(mesh_device, tid, PERF_RUNS)
+        t["moe_span"] = span
+    finally:
+        ttnn.release_trace(mesh_device, tid)
+        if barrier is not None:
+            barrier.close()
     if out is not None:
         out.append(y)
     return t

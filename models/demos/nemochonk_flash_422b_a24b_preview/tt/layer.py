@@ -83,12 +83,7 @@ class FlashLayer:
                 sharded=True,
                 row_capacity=norm_rows,
             )
-            self.feed_forward = FlashMoE(
-                mesh,
-                layer,
-                w,
-                combine_landing=stage.combine_landing,
-            )
+            self.feed_forward = FlashMoE(mesh, layer, w)
         elif self.ffn != "none":
             raise ValueError("Unsupported Flash FFN")
 
