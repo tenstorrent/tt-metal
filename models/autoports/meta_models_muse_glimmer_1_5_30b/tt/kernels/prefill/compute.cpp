@@ -169,62 +169,67 @@ void post_norm() {
 struct Seg { uint32_t p0, p1; };
 struct Rows { uint32_t nseg, pos[R], seg_of[R]; Seg seg[R]; } rows[NH];  // a half has R blocks, so at most R segments
 
-// 2^(m - 1) = C0 + C1 m + C2 m^2 on [1, 2), relative error 1.8e-3
-constexpr uint32_t EXP_C2 = 0x3eac3526, EXP_C1 = 0xbc69e658, EXP_C0 = 0x3f2df91e;
+// 2^f = 1 + C1 f + C2 f^2 + C3 f^3 on [-1/2, 1/2], relative error 1.0e-4
+constexpr uint32_t EXP_C1 = 0x3f317afe, EXP_C2 = 0x3e780629, EXP_C3 = 0x3d615102;
 #ifdef TRISC_PACK
-// exp(x), |x| < 88, with 1.4e-3 rms relative error before the bf16 rounding (2.1e-3 after; the exact exp rounded to bf16
-// has 1.7e-3): z = round(256 (x / ln2 + 127)) holds exponent and 8 mantissa bits, a quadratic in m = 1 + frac corrects
-// 1 + frac to 2^frac. Two vectors interleaved, 10 instructions each. Runs on the pack thread.
-inline void fast_exp_init() {  // ADDR_MOD_6 / 7: the pack thread's invariants, dest += 2 / 0
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG12, 0x43b8, 0xaa3b);  // 256 / ln2
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG13, 0x46fe, 0x0000);  // 256 * 127
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG14, EXP_C2 >> 16, EXP_C2 & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, EXP_C1 >> 16);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, EXP_C1 & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, EXP_C0 >> 16);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, EXP_C0 & 0xFFFF);
-    load_replay_buf<NoExec>(0, 20, [] {
-        constexpr uint32_t A = p_sfpu::LREG0, A1 = p_sfpu::LREG1, A2 = p_sfpu::LREG2;
-        constexpr uint32_t B = p_sfpu::LREG3, B1 = p_sfpu::LREG4, B2 = p_sfpu::LREG5;
+// exp(x), |x| < 87, rounded to bf16: 1.66e-3 rms relative error, as the exact exp rounded to bf16 (99 % of the results are
+// the same). t = x / ln2 + 127 = i + f; the integer i shifted into the exponent is 2^(i - 127). Two vectors interleaved, 12
+// instructions each and no stalls. Runs on the pack thread.
+inline void cubic_exp_init() {  // ADDR_MOD_6 / 7: the pack thread's invariants, dest += 2 / 0
+    sfpu::_sfpu_load_config32_(p_sfpu::LREG12, 0x3fb8, 0xaa3b);  // 1 / ln2
+    sfpu::_sfpu_load_config32_(p_sfpu::LREG13, 0x42fe, 0x0000);  // 127
+    sfpu::_sfpu_load_config32_(p_sfpu::LREG14, EXP_C3 >> 16, EXP_C3 & 0xFFFF);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, EXP_C2 >> 16);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, EXP_C2 & 0xFFFF);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, EXP_C1 >> 16);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, EXP_C1 & 0xFFFF);
+    load_replay_buf<NoExec>(0, 24, [] {
+        constexpr uint32_t A = p_sfpu::LREG0, AI = p_sfpu::LREG1, AY = p_sfpu::LREG2;
+        constexpr uint32_t B = p_sfpu::LREG3, BI = p_sfpu::LREG4, BY = p_sfpu::LREG5;
         TTI_SFPLOAD(A, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
         TTI_SFPLOAD(B, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
-        TTI_SFPMAD(A, p_sfpu::LREG12, p_sfpu::LREG13, A, 0);
+        TTI_SFPMAD(A, p_sfpu::LREG12, p_sfpu::LREG13, A, 0);  // t
         TTI_SFPMAD(B, p_sfpu::LREG12, p_sfpu::LREG13, B, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, A, A, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, B, B, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
-        TTI_SFPSHFT(15, 0, A, 1);
-        TTI_SFPSHFT(15, 0, B, 1);
-        TTI_SFPSETEXP(127, A, A1, 1);  // m
-        TTI_SFPSETEXP(127, B, B1, 1);
-        TTI_SFPMAD(A1, p_sfpu::LREG14, p_sfpu::LREG6, A2, 0);
-        TTI_SFPMAD(B1, p_sfpu::LREG14, p_sfpu::LREG6, B2, 0);
-        TTI_SFPMAD(A2, A1, p_sfpu::LREG7, A1, 0);
-        TTI_SFPMAD(B2, B1, p_sfpu::LREG7, B1, 0);
-        TTI_SFPSETEXP(0, A1, A, 2);  // mantissa of 2^frac under the exponent bits of z
-        TTI_SFPSETEXP(0, B1, B, 2);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, A, A, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, B, B, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFPSTORE(A, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-        TTI_SFPSTORE(B, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, A, AI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);  // i
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, B, BI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
+        TTI_SFPCAST(AI, AY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPCAST(BI, BY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPMAD(AY, p_sfpu::LCONST_neg1, A, A, 0);  // f
+        TTI_SFPMAD(BY, p_sfpu::LCONST_neg1, B, B, 0);
+        TTI_SFPSHFT(23, 0, AI, 1);  // 2^(i - 127)
+        TTI_SFPSHFT(23, 0, BI, 1);
+        TTI_SFPMAD(A, p_sfpu::LREG14, p_sfpu::LREG6, AY, 0);
+        TTI_SFPMAD(B, p_sfpu::LREG14, p_sfpu::LREG6, BY, 0);
+        TTI_SFPMAD(AY, A, p_sfpu::LREG7, AY, 0);
+        TTI_SFPMAD(BY, B, p_sfpu::LREG7, BY, 0);
+        TTI_SFPMAD(AY, A, p_sfpu::LCONST_1, AY, 0);
+        TTI_SFPMAD(BY, B, p_sfpu::LCONST_1, BY, 0);
+        TTI_SFPMAD(AY, AI, p_sfpu::LCONST_0, AY, 0);
+        TTI_SFPMAD(BY, BI, p_sfpu::LCONST_0, BY, 0);
+        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, AY, AY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, BY, BY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFPSTORE(AY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+        TTI_SFPSTORE(BY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     });
 }
-inline void fast_exp_face() {
-    TTI_REPLAY(0, 20, 0, 0);
-    TTI_REPLAY(0, 20, 0, 0);
-    TTI_REPLAY(0, 20, 0, 0);
-    TTI_REPLAY(0, 20, 0, 0);
+inline void cubic_exp_face() {
+    TTI_REPLAY(0, 24, 0, 0);
+    TTI_REPLAY(0, 24, 0, 0);
+    TTI_REPLAY(0, 24, 0, 0);
+    TTI_REPLAY(0, 24, 0, 0);
 }
 #endif
 ALWI void exp_init() {
-#if EXP_FAST
-    PACK((fast_exp_init()));
+#if EXP_CUBIC
+    PACK((cubic_exp_init()));
 #else
     exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
 #endif
 }
 ALWI void exp_tiles(uint32_t n) {  // DEST tiles 0..n-1, before they are packed
-#if EXP_FAST
-    PACK(({ for (uint32_t t = 0; t < n; ++t) _llk_math_eltwise_unary_sfpu_params_(fast_exp_face, t, VectorMode::RC); }));
+    if (DBG & 32) return;
+#if EXP_CUBIC
+    PACK(({ for (uint32_t t = 0; t < n; ++t) _llk_math_eltwise_unary_sfpu_params_(cubic_exp_face, t, VectorMode::RC); }));
 #else
     for (uint32_t t = 0; t < n; ++t) exp_packthread_tile<false, false, InputClamping::ClampToNegative, 8, false>(t);
 #endif
@@ -318,7 +323,7 @@ void attend(bool glob) {
             const uint32_t lo = glob ? 0 : (w.seg[g].p0 > 16 ? w.seg[g].p0 - 16 : 0);
             for (uint32_t b = pass ? w.seg[g].p0 : lo; b < (pass ? w.seg[g].p1 : w.seg[g].p0); ++b) {
                 cb_wait_front(CB_KV, 32);
-                if (b % 3 == role % 3) {
+                if (b % 3 == role % 3 && !(DBG & 512)) {  // DBG, ablation: 32 no exp, 64 no scores, 128 no value sums, 256 no row sums, 512 blocks only received
                     uint32_t live = 0, masked = 0;
                     auto mask = [&](uint32_t i, uint32_t t) -> uint32_t {
                         const int32_t e = static_cast<int32_t>(4 * b + t) - static_cast<int32_t>(w.pos[i]);
@@ -333,7 +338,7 @@ void attend(bool glob) {
                         live |= 1u << i;
                         for (uint32_t t = 0; t < 4; ++t) masked |= (mask(i, t) != 0) << i;
                         tile_regs_acquire();
-                        mm<ATT_FID>(CB_A16, CB_KV, Q2 + i * 4, 0, 0, 4, 1, 4, 4, 4);
+                        if (!(DBG & 64)) mm<ATT_FID>(CB_A16, CB_KV, Q2 + i * 4, 0, 0, 4, 1, 4, 4, 4);
                         to_pack();
                         exp_tiles(4);
                         for (uint32_t t = 0; t < 4; ++t) put(t, CB_A16, P4 + i * 4 + t);
@@ -363,14 +368,14 @@ void attend(bool glob) {
                         for (uint32_t i = 0; i < R; ++i) {
                             if (!(live >> i & 1)) continue;
                             tile_regs_acquire();
-                            mm<ATT_FID>(CB_A16, CB_KV, P4 + i * 4, 16, 0, 4, 1, 4, 4, 4);
+                            if (!(DBG & 128)) mm<ATT_FID>(CB_A16, CB_KV, P4 + i * 4, 16, 0, 4, 1, 4, 4, 4);
                             to_pack();
                             for (uint32_t t = 0; t < 4; ++t) put(t, CB_A32, NUM + i * 4 + t);
                             tile_regs_release();
                         }
                         // row sums of the same rounded values: ones have no low mantissa bits, so LoFi equals HiFi2
                         mm_init<LOFI>(CB_A16, CB_A16, 0, 1, 1, 4);
-                        for (uint32_t i = 0; i < R; ++i) {
+                        for (uint32_t i = 0; i < R && !(DBG & 256); ++i) {
                             if (!(live >> i & 1)) continue;
                             tile_regs_acquire();
                             mm<LOFI>(CB_A16, CB_A16, P4 + i * 4, J, 0, 1, 1, 4, 4, 0);
