@@ -40,3 +40,9 @@ One sample per task. Use default thinking, retaining prior reasoning in the serv
 | SWE Pro V1 59.4% | mini-swe-agent 2.1.0 with stock SWE-bench config adapted to /app. Scale's V1 images and run scripts, fresh verifier, required tests are fail-to-pass plus pass-to-pass. Agent sees one base commit. 250 steps, 180 s per shell command, 7,200 s agent, 3,600 s verifier. |
 | Terminal-Bench 2.1 85.3% | mini-swe-agent 2.4.6 stock mini config, 250 steps and 180 s per shell command. The card also names Claude Code 2.1.332, omitted here. Run each pinned task's image and test script via Docker, using CPU, memory and time limits from its task.toml. |
 | τ³ 72.9% | tau2-bench v1.0.1, 200 steps, 10 errors, 7,200 s. Cascade 3 serves the agent, user and any assertion judge. User and judge use temperature 0. Reasoning history is limited to what each client transmits. |
+
+## Input validation
+
+- `python preflight.py <new-log-path>` launched 42 distinct images, 32 Pro and 10 Terminal. Each had a usable shell, each Pro base commit was addressable, and task scripts were present. The local image IDs are in [images.jsonl](images.jsonl). Two concurrent preflight workers ran from 02:15:10 to 02:22:46 UTC. Estimated 0.25 h, actual 0.127 h concurrent with attention work. Remaining local disk was 716 GiB.
+- Both short Pro verifiers passed with their reference patches applied in fresh containers. The public question file remains unavailable. The pinned upstream metadata indicates gated access. The HTTP 401 response states that access is restricted and authentication required.
+- A local loopback fixture terminated a τ³ session with the user stop signal in each of airline, retail and telecom. All three reached the evaluator and returned binary rewards. The short Pro fixture exercised two sequential turns with tool execution and retained assistant reasoning. This validates plumbing only.
