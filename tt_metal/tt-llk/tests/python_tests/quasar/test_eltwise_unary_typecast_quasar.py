@@ -84,9 +84,11 @@ def test_eltwise_unary_typecast_quasar(
 
 
 # Int32 is two's complement in L1 and in Dest (unpack-to-dest copies the bits),
-# so these pairs stage and read back Int32 as two's complement, with negative values. The Int16 pairs keep
-# their stimuli non-negative (the harness has one twos_complement switch for every integer operand and Quasar
-# Int16 stays sign-magnitude in L1), and so do the UInt16 pairs (a negative golden is unrepresentable there).
+# so these pairs stage and read back Int32 as two's complement, with negative values. Int32 -> Int16 also runs
+# negative values: only an Int32 result is decoded as two's complement, so its Int16 result decodes as
+# sign-magnitude, as Quasar stores Int16 in L1. Int16 -> Int32 keeps its stimuli non-negative (the
+# twos_complement switch stages every integer input, and an Int16 input is sign-magnitude in L1), and so do the
+# UInt16 pairs (a negative golden is unrepresentable there).
 _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.Int32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Int32),
@@ -121,20 +123,28 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
         src_A, src_B, formats.input_format, formats.output_format
     )
     endpoints = (formats.input_format, formats.output_format)
-    if DataFormat.Int16 in endpoints or DataFormat.UInt16 in endpoints:
+    if formats.input_format == DataFormat.Int16 or DataFormat.UInt16 in endpoints:
         return values.abs()
     seeds = _INT32_SIGN_SEEDS
-    if formats.input_format == DataFormat.Int32:
-        seeds += (_INT32_MIN,)
-    else:
+    if formats.input_format != DataFormat.Int32:
         seeds += _FLOAT_NEG_ZERO_SEEDS
+    elif formats.output_format != DataFormat.Int16:
+        # INT32_MIN has no Int16 value, so Int32 -> Int16 keeps the in-range sign seeds only.
+        seeds += (_INT32_MIN,)
     flat = values.flatten()
     flat[-len(seeds) :] = torch.tensor(seeds, dtype=flat.dtype)
     return flat.reshape(values.shape)
 
 
 def _run_typecast_tiles(
-    variant, dest_sync, src_A, src_B, tile_cnt, *, twos_complement
+    variant,
+    dest_sync,
+    src_A,
+    src_B,
+    tile_cnt,
+    *,
+    twos_complement,
+    result_twos_complement=None,
 ) -> list:
     """Typecast `tile_cnt` tiles of `src_A` on the resolved Quasar route and return the result."""
     formats = variant.formats
@@ -177,6 +187,7 @@ def _run_typecast_tiles(
                 tile_count_res=tile_cnt,
                 num_faces=num_faces,
                 twos_complement=twos_complement,
+                result_twos_complement=result_twos_complement,
             ),
             "unpack_to_dest": variant.unpack_to_dest,
             "dest_acc": variant.dest_acc,
@@ -218,7 +229,14 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
     golden_tensor = golden_values.to(format_dict[formats.output_format])
 
     res_from_L1 = _run_typecast_tiles(
-        variant, dest_sync, src_A, src_B, tile_cnt_A, twos_complement=True
+        variant,
+        dest_sync,
+        src_A,
+        src_B,
+        tile_cnt_A,
+        twos_complement=True,
+        # Only an Int32 result is two's complement. Int8 and Int16 are sign-magnitude in L1.
+        result_twos_complement=formats.output_format == DataFormat.Int32,
     )
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(

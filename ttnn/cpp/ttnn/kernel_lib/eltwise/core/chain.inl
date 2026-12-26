@@ -1101,6 +1101,12 @@ struct detail::CopyTileImpl : InputStream<DataflowBufferType>, CopyTileTag {
                                 detail::input_idx<Mapping, Wait, Pop, Addressing>(i_flat, ht, wt, row_stride);
         if constexpr (unpacks_to_dest) {
             tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+#if defined(ARCH_QUASAR) && defined(TRISC_UNPACK)
+            // The tile two places on reuses this Dest half. Unpacking it straight to Dest must not start while the
+            // packer is still reading the tile that half held: an 8-bit source unpacks faster than a 32-bit result
+            // packs, and the last four rows of the earlier tile were overwritten before they were packed.
+            TTI_STALLWAIT(ckernel::p_stall::STALL_UNPACK, 0, 0, ckernel::p_stall::PACK0);
+#endif
         }
         copy_tile(Cb, in_idx, to_u32(DstSlot) + slot_offset);
         if constexpr (unpacks_to_dest) {
