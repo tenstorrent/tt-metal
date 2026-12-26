@@ -341,7 +341,7 @@ class Prefill:
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
         if self.draft is not None:
             d["TAP_MASK"] = f"{sum(1 << l for l in TAP_LAYERS)}ull"
-        d |= {"EXP_SHORT": self.fid["EXP"], "SCT": self.fid["SCT"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
+        d |= {"EXP_SHORT": self.fid["EXP"], "EXP_MACRO": int(self.fid["EXP"] == 2), "SCT": self.fid["SCT"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
               "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "SCT", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
@@ -484,7 +484,7 @@ class Prefill:
     @staticmethod
     def source(name):
         rd = lambda n: open(os.path.join(KDIR, n)).read().replace("#pragma once", "")  # noqa: E731
-        return re.sub(r'#include "((?:dm|team|compute)\.hpp)"', lambda m: rd(m[1]), rd(name))
+        return re.sub(r'#include "((?:dm|team|compute|score_exp)\.hpp)"', lambda m: rd(m[1]), rd(name))
 
     def write(self, prog, rows, last_row=None):
         ctrl, lst, last = self.control(prog["plan"], rows, last_row)
