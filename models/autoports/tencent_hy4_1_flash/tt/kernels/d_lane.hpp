@@ -55,7 +55,8 @@ struct LaneSend {
                 all(L + LX3, 16 + CAP * 4, hub_x, hub_y, B + AXIN + ((n3 & 1) * 4 + chip) * AXS, B + C_AX + 16 * chip, true);
                 ++n3;
             }
-            if (reached(L + L_OWN + 64, n4 + N4)) {
+            // a chip without tokens (the first groups of a text) has its sums before its part of the query: not the last then
+            if (x0 && x1 && reached(L + L_OWN + 64, n4 + N4)) {
                 n4 += N4;
                 const uint32_t dst = L + LX4I + chip * X4, cnt = L + l_fab(4, chip);
                 two.send(L + LX4O + ((chip + 2) & 3) * X4, X4, x, y, dst, cnt, 1, 2);
