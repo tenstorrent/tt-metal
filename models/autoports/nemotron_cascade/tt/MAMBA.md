@@ -578,9 +578,9 @@ over 23 layers. Intermediate physical batches keep the original
 
 ## SSD prefill scheduling experiments
 
-All four scheduling changes below are opt-in experiments pending
-device comparisons. The production prefill continues to use the
-original BF16 projections and FP32 recurrent state.
+The scheduling trials below use the same BF16 projections and
+FP32 recurrent state as the original prefill. Measurements and
+default choices follow each set of trials.
 
 * Combine scan, down projection, TP sum and residual at 14b124ac75c.
   For T128, 5.51 MB of down weights plus 1.38 MB of FP32 residuals
@@ -619,3 +619,106 @@ for the joined programs. Test the standalone scan with
 --prefix --counted --length 128` and repeat without `--counted`
 at T1024. These retain the FP32 comparisons and check every active
 output, history and carried state value against the prior schedule.
+
+At 728074a8fa1 the first combined program finished all tests in
+73.01 s (0.020 h), following 6.08 h queued behind other jobs.
+The 6f91b0d91b2 trial took 214.05 s (0.059 h), following 0.53 h
+queued. It exercised the scheduling probes individually and combined.
+All schedules matched the existing standalone scan's active outputs,
+state and history bit for bit, including the 15 live-length cases
+at T128 and the T1024 interior snapshot and restore. Times are
+seven-sample trace medians in µs, 32 calls per trace.
+
+| Standalone layer 0 | T128 | T1024 |
+|---|---:|---:|
+| Existing scan | 93.314 | 665.650 |
+| Separate normalization workers | 79.931 | 559.313 |
+| Separate + full Dst carry | 79.968 | 558.189 |
+| Separate + lookahead | 78.190 | 564.780 |
+| Separate + lookahead + full Dst | 78.417 | 565.001 |
+| Separate + pipelined gather | 75.783 | 528.371 |
+| Separate + lookahead + pipelined gather | 74.185 | 533.289 |
+| Separate + lookahead + pipelined gather + full Dst | 74.357 | 533.894 |
+
+The T1024 last-block gather fell from 3618 to 2268 cycles, near
+the expected 1–2k recovery. With normalization concurrent the state
+writer reached its second barrier 1109 cycles after readout. The
+separate normalization workers needed 4808 cycles after fetching
+their operands. Full Dst saved about 200 cycles of carry, which
+did not help overall. The extra remote fetch for convolution
+lookahead increased steady-state gather by about 335 cycles per
+block and made longer prompts slower. Prefer lookahead at T128
+alone. At 23 layers this selection saves 0.440 ms/T128 and
+3.157 ms/T1024 before any host or server overhead.
+
+For the combined scan and projection test, every rank matched
+the independent programs including the residual and TP sum.
+Each T1024 run checked every 128-aligned interior checkpoint
+and each T128 run covered restored requests with 1, 33, 65,
+95, 97, 127 and 128 live rows. Each column is a trace median
+in µs over seven samples of 12 calls.
+
+| Layer, residual, rows | Independent 728074 | Joined 728074 | Independent 6f91b | Joined with separate norm 6f91b |
+|---|---:|---:|---:|---:|
+| 2 FP32 T128 | 192.148 | 191.643 | 192.634 | 182.329 |
+| 2 FP32 T256 | 361.163 | 360.047 | 361.580 | 341.274 |
+| 2 FP32 T512 | 700.461 | 692.549 | 702.916 | 661.636 |
+| 2 FP32 T1024 | 1379.676 | 1357.412 | 1380.359 | 1304.705 |
+| 0 FP32 T128 | 192.560 | 193.843 | 192.111 | 183.970 |
+| 0 FP32 T1024 | 1368.832 | 1350.932 | 1370.875 | 1299.688 |
+| 2 BF16 T128 | 191.425 | 187.859 | 191.576 | 179.990 |
+| 2 BF16 T256 | 360.812 | 354.318 | 359.538 | 338.958 |
+
+Leave fusion into the post-projection program disabled. The
+0.505 µs gain at T128 fell short of the 10–20 µs forecast.
+Even the 75.654 µs T1024 gain from joining and separating the
+normalization workers is smaller than the standalone scan saving.
+A separate post-projection program also permits independent
+overlap of TP transfers with the following projection group.
+
+The separate layer 2 trial at 92b0ad03c1b confirmed the choices with
+both the FP32 assertions and exact equality against the old schedule.
+
+| Tokens | Old µs | Selected µs |
+|---:|---:|---:|
+| 31 | 30.254 | 26.451 |
+| 32 | 30.278 | 26.594 |
+| 128 | 92.231 | 74.232 |
+| 256 | 173.926 | 139.866 |
+| 512 | 339.604 | 268.916 |
+| 1024 | 669.566 | 527.977 |
+
+Enable the separate normalization workers and the pipelined gather on
+compact prefix-broadcast scans, adding convolution lookahead only at
+physical T128. Set `CASCADE_FAST_SCAN=0` before constructing traces
+to reproduce the prior schedule. Full Dst carry and folding three
+square terms into one SFPU dispatch remain experiments.
+
+## Intermediate decode batches
+
+The projections read 19.44 MB per step and state and history add
+0.534 MB per active user. The corresponding 512 GB/s read floors
+are 40.0, 42.1 and 46.3 µs at B2, B4 and B8, before TP. The 92b0ad03c1b
+sweep targeted 3–6 µs by rebalancing K, moving history expansion
+to the reader and choosing among the previous recurrence variants.
+Rows below are pre-TP medians in µs. The first row uses original
+full-row math, all others use the active-row SFPU path.
+
+| Mask | B2 | B4 | B8 |
+|---:|---:|---:|---:|
+| 8 original | 71.716 | 77.113 | 93.558 |
+| 8 | 72.242 | 78.818 | 92.588 |
+| 25 | 67.795 | 72.003 | 90.219 |
+| 57 | 67.255 | 71.583 | 88.623 |
+| 304 | 69.505 | 74.494 | 91.006 |
+| 312 | 68.178 | 72.584 | 88.629 |
+| 368 | 69.505 | 74.568 | 90.906 |
+| 376 | 68.061 | 72.194 | 87.866 |
+
+Choose 57 for B2/B4 and 376 for B8. All masks matched the B1 solo
+dump on every active row of 32 staggered steps. Each also preserved
+both full caches compared with its original batch schedule. Reproduce
+with `tt.test_mamba --bucket-sweep --steps 32 --solo <B1 dump>` and
+`tt.test_mamba_prefill --layer 2 --length 31 32 128 256 512 1024
+--compare-recommended --benchmark`. Combined estimate 0.14 h, active
+0.06 h plus 196.05 s on the device including JIT and 0.17 h queued.

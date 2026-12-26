@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """32-token state-space duality scan for TP4 Cascade prompts."""
 
+import os
 from pathlib import Path
 
 
@@ -28,10 +29,10 @@ def run(
     compact=True,
     timing=None,
     broadcast_prefix=True,
-    split_norm=False,
-    lookahead=False,
+    split_norm=None,
+    lookahead=None,
     wide_carry=False,
-    gather_pipeline=False,
+    gather_pipeline=None,
     fold_norm=False,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
@@ -51,6 +52,12 @@ def run(
     """
     import ttnn
 
+    if split_norm is None:
+        split_norm = compact and broadcast_prefix and os.getenv("CASCADE_FAST_SCAN", "1") == "1"
+    if gather_pipeline is None:
+        gather_pipeline = split_norm and broadcast_prefix
+    if lookahead is None:
+        lookahead = split_norm and compact and length == 128
     if lookahead and not (split_norm and compact):
         raise ValueError("Convolution lookahead requires compact tiles and dedicated normalization workers")
     if gather_pipeline and not broadcast_prefix:
