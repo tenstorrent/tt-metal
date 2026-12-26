@@ -20,17 +20,24 @@ inline void mamba_collect(uint32_t core, uint32_t base) {
     if (core < 81) {
         cb_wait_front(6, 1);
     }
-    barrier(core);
+    // CB4 has not been touched in this program. Its first two
+    // destinations are distinct, so a producer may publish immediately.
     const uint32_t dst = get_write_ptr(4);
-    if (core < ssm_workers) {
-        const uint32_t lane = core % 32;
-        mamba_pull(lane, base, dst);
+    auto send = [&](uint32_t peer, uint32_t target) {
+        if constexpr (BATCH_SIZE == 16) {
+            noc_async_write(base, peer_addr(peer, target), 1024);
+        } else {
+            noc_async_write(base, peer_addr(peer, target), BATCH_SIZE * 32);
+            noc_async_write(base + 512, peer_addr(peer, target + 512), BATCH_SIZE * 32);
+        }
+    };
+    if (core < 32) {
+        for (uint32_t peer = core; peer < ssm_workers; peer += 32) {
+            send(peer, dst);
+        }
+    } else if (core < 81) {
+        send(core - 32, dst + 2048);
     }
-    if (core <= 48) {
-        const uint32_t field = 32 + core;
-        mamba_pull(field, base, dst + 2048);
-    }
-    noc_async_read_barrier();
     barrier(core);
     if (core < 81) {
         cb_pop_front(6, 1);
@@ -118,7 +125,7 @@ inline void mixer(uint32_t core) {
         const uint32_t buf = get_read_ptr(24);
         auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buf);
         const uint32_t local = get_write_ptr(28);
-        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
+        auto gather_vectors = [&](uint32_t j) {
             cb_reserve_back(18, 10);
             const uint32_t base = get_write_ptr(18);
             for (uint32_t t = 0; t < 8; ++t) {
@@ -134,6 +141,12 @@ inline void mixer(uint32_t core) {
             cb_push_back(18, 10);
             if (j == 0) {
                 stamp(11);
+            }
+        };
+        gather_vectors(core / 32);
+        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
+            if (j + ssm_slices < BATCH_SIZE) {
+                gather_vectors(j + ssm_slices);
             }
             cb_wait_front(11, 4);
             if (j == 0) {

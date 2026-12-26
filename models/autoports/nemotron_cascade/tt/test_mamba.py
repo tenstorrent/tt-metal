@@ -195,7 +195,10 @@ def main():
     parser.add_argument("--dump", help="Save per-rank outputs and final caches for exact comparison")
     parser.add_argument("--against", help="Require exact equality with a previous dump")
     parser.add_argument("--solo", help="Require exact agreement with a one-user dump for each active row")
+    parser.add_argument("--also-stagger", help="Also verify 32 staggered B16 steps against this baseline")
     args = parser.parse_args()
+    if args.also_stagger and (args.all_layers or args.batch != 1 or args.steps < 32 or not args.against):
+        parser.error("Paired replay expects a single B1 layer and a baseline with at least 32 steps")
     if (args.dump or args.against or args.solo) and (args.all_layers or args.steps < 1):
         parser.error("Capture requires one layer and at least one step")
     torch.set_num_threads(2)
@@ -217,6 +220,8 @@ def main():
             exercise(
                 dev, index, args.steps, args.batch, args.benchmark, args.stagger, args.dump, args.against, args.solo
             )
+            if args.also_stagger:
+                exercise(dev, index, 32, 16, args.benchmark, True, against=args.also_stagger, solo=args.against)
     finally:
         ttnn.close_mesh_device(dev)
 
