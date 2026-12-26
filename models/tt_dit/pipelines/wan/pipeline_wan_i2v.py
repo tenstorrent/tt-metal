@@ -253,11 +253,11 @@ class WanPipelineI2V(WanPipeline):
         image = _parse_image_prompts(image_prompt, self._num_frames)[0].image
         default_width, default_height = self._resolutions[0]
 
-        def distance(size: tuple[int, int]) -> float:
+        def distance(size: tuple[int, int]) -> tuple[float, float]:
             w, h = size
             aspect = abs(math.log(w / h / (image.width / image.height)))
             area = abs(math.log(w * h / (default_width * default_height)))
-            return aspect + area
+            return aspect, area
 
         return min(self._resolutions, key=distance)
 
