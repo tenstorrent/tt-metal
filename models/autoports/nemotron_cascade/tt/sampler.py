@@ -107,7 +107,14 @@ class Sampler:
         self.fast_peak = fast_peak
         self.alt_sem = ttnn.create_global_semaphore(mesh, self.workers, 0) if shard_vocab else None
         self.shard_pair = shard_vocab and parallel_rows and os.getenv("CASCADE_SHARD_PAIR", "0") == "1"
-        if self.shard_pair:
+        self.sharded_batches = set()
+        if shard_vocab and parallel_rows:
+            self.sharded_batches = {int(b) for b in os.getenv("CASCADE_SHARD_ROWS", "").split(",") if b}
+            if not self.sharded_batches.issubset((4, 6, 8)):
+                raise ValueError("CASCADE_SHARD_ROWS expects a subset of 4,6,8")
+            if self.shard_pair:
+                self.sharded_batches.add(2)
+        if self.sharded_batches:
             self.partner_gates = [ttnn.create_global_semaphore(mesh, self.workers, 0) for _ in range(2)]
         self.params = ttnn.to_device(_host(mesh, _params([0.0] * 16, [1.0] * 16, [0] * 16)), mesh)
         table = torch.exp2(-torch.arange(4096, dtype=torch.float64) / 4096).mul(1 << 31).round().long().int()
@@ -160,7 +167,7 @@ class Sampler:
         return self.read(ids, 1)[0, 0]
 
     def _sender(self, program, rank, link, batch, ids):
-        pair = self.shard_pair and batch == 2
+        pair = batch in self.sharded_batches
         sharded = (self.shard_vocab and batch == 1) or pair
         first, second = self.partner_gates if pair and link else (self.sem, self.alt_sem)
         core = self.helpers[link]
@@ -179,7 +186,7 @@ class Sampler:
         defines = [("BATCH_SIZE", str(batch))]
         if self.fast_peak:
             defines.append(("FAST_PEAK", "1"))
-        if self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
+        if not sharded and self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         program.kernels = [
             *program.kernels,
@@ -213,7 +220,7 @@ class Sampler:
             fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=2048)
             return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
 
-        pair = self.shard_pair and batch == 2
+        pair = batch in self.sharded_batches
         cbs = [cb(0, self.all_cores, 128 if pair else 32 * batch), cb(1, self.all_cores, 128)]
         parallel = pair or (self.parallel_rows and (batch == 16 or (self.narrow and batch in (6, 8))))
         sem = [
@@ -233,7 +240,7 @@ class Sampler:
             defines.append(("SAMPLE_PROFILE", "1"))
         if self.fast_peak:
             defines.append(("FAST_PEAK", "1"))
-        if self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
+        if not sharded and self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         if self.bank_lut:
             defines.append(("BANK_LUT", "1"))
@@ -241,11 +248,11 @@ class Sampler:
             defines.append(("SCATTER_BINS", "1"))
         if self.histogram == "fused":
             defines.append(("FUSE_HISTOGRAM", "1"))
-        if batch in (4, 6, 8, 16):
-            if self.counted and not sharded and self.histogram == "fused":
+        if not sharded and batch in (4, 6, 8, 16):
+            if self.counted and self.histogram == "fused":
                 defines.append(("COUNT_KEYS", "1"))
             else:
-                if self.near_peak and not sharded and self.histogram == "fused":
+                if self.near_peak and self.histogram == "fused":
                     defines.append(("NEAR_PEAK", "1"))
                 if self.row_lut:
                     defines.append(("ROW_LUT", "1"))
@@ -496,6 +503,27 @@ def probe(
                     torch.testing.assert_close(ttnn.to_torch(device).flatten()[:2].long(), expected, atol=0, rtol=0)
                     torch.testing.assert_close(ttnn.to_torch(dmeta), updated, atol=0, rtol=0)
         print("B2 mixed greedy, singleton, full nucleus and padding passed")
+        for b in (4, 6, 8):
+            for rotation in range(8):
+                temps = [float((i + rotation) % 3 != 0) for i in range(b)]
+                ps = [0.95 if (i + rotation) % 4 < 2 else 1.0e-6 for i in range(b)]
+                seeds = [(1 << 59) + i * 7 for i in range(b)]
+                state.fill_(-1)
+                expected = torch.zeros(b, dtype=torch.long)
+                for i in range(b):
+                    if (rotation + i) % 5:
+                        state[0, i * 2 : i * 2 + 2] = torch.tensor([15 - i, 72 + i + rotation])
+                        expected[i] = oracle(rows[i], temps[i], ps[i], seeds[i], 72 + i + rotation)
+                sampler.set_params(temps, ps, seeds)
+                ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+                sampler.run(logits, ids, meta, b)
+                ttnn.synchronize_device(mesh)
+                pos = state[0, 1::2]
+                pos[pos >= 0] += 1
+                for device, dmeta in zip(ttnn.get_device_tensors(ids), ttnn.get_device_tensors(meta), strict=True):
+                    torch.testing.assert_close(ttnn.to_torch(device).flatten()[:b].long(), expected, atol=0, rtol=0)
+                    torch.testing.assert_close(ttnn.to_torch(dmeta), state, atol=0, rtol=0)
+            print(f"B{b} mixed row rotations passed")
     if parallel_rows and not repeat:
         temperatures = [0.0 if i % 3 == 0 else 1.0 for i in range(16)]
         seeds = [(1 << 60) + i for i in range(16)]

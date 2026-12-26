@@ -41,6 +41,9 @@ struct alignas(32) Scratch {
 #ifdef SAMPLE_PROFILE
     uint32_t timing[32];
 #endif
+#if defined(SHARD_VOCAB) && BATCH_SIZE > 2
+    uint32_t sequence;
+#endif
 };
 static_assert(sizeof(Scratch) <= 128 * 1024);
 static_assert(__builtin_offsetof(Scratch, hist) % 32 == 0);
@@ -336,7 +339,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             // first maximum ID selected above. No mutable RNG state to skip.
             if (!pass && need <= (uint64_t(1) << 40)) {
                 s->result.key = 65536;  // outside all BF16 sort keys
-#ifdef SHARD_VOCAB
+#if defined(SHARD_VOCAB) && BATCH_SIZE <= 2
                 command_sender(3, 64);
 #endif
             } else
@@ -507,7 +510,7 @@ void kernel_main() {
     // unused and large enough at B16 for a private NCRISC scratch page.
 #ifdef PARALLEL_ROWS
 #ifdef SHARD_VOCAB
-    static_assert(BATCH_SIZE == 2 && sizeof(Scratch) <= 128 * 1024);
+    static_assert(BATCH_SIZE % 2 == 0 && BATCH_SIZE <= 8 && sizeof(Scratch) <= 128 * 1024);
 #else
     static_assert(BATCH_SIZE == 6 || BATCH_SIZE == 8 || BATCH_SIZE == 16);
     static_assert(sizeof(Scratch) <= 32 * 1024 * BATCH_SIZE);
@@ -552,7 +555,11 @@ void kernel_main() {
     }
 #endif
     if (!core) {
+#if BATCH_SIZE > 2
+        s->sequence = 0;
+#else
         command_sender(2, s->meta[2 * lane + 1] == 0xffffffffu ? 1 : s->params[lane][0] ? 3 : 2);
+#endif
     }
 #elif defined(SAMPLE_COMPANION)
     noc_semaphore_wait(launch, 1);
@@ -580,7 +587,7 @@ void kernel_main() {
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
 #ifdef SHARD_VOCAB
-            const bool assigned = row == lane;
+            const bool assigned = (row % 2) == lane;
 #else
 #ifdef PARALLEL_ROWS
             const bool mine = ((row / 4) & 1) == lane;
@@ -601,6 +608,13 @@ void kernel_main() {
             s->ids[row] = 0;
         }
     }
+#if defined(SHARD_VOCAB) && BATCH_SIZE > 2
+    if (!core) {
+        // Both lanes finish even when all rows were padding.
+        noc_async_atomic_barrier();
+        command_sender(3, 128);
+    }
+#endif
 #ifdef SAMPLE_COMPANION
     if (!core) {
         noc_semaphore_set(finished, 1);
@@ -612,7 +626,9 @@ void kernel_main() {
         noc_semaphore_set(finished, 0);
         const auto* other = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(0));
 #ifdef SHARD_VOCAB
-        s->ids[1] = other->ids[1];
+        for (uint32_t row = 1; row < BATCH_SIZE; row += 2) {
+            s->ids[row] = other->ids[row];
+        }
 #else
         for (uint32_t row = 4 + get_arg_val<uint32_t>(18); row < BATCH_SIZE; row += 8) {
             s->ids[row] = other->ids[row];

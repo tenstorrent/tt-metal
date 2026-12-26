@@ -11,9 +11,16 @@ inline void command_sender(uint32_t sem, uint32_t inc) {
 inline uint32_t exchange(uint32_t phase, const volatile void* packet, uint32_t bytes) {
     const uint32_t helper = get_arg_val<uint32_t>(16 + lane);
     const uint32_t rank = get_arg_val<uint32_t>(18);
-    // Recycle a pair of mailboxes per lane at B2. The sender cannot
-    // reach phase k+2 until all ranks have consumed phase k.
-    const uint32_t dst = get_arg_val<uint32_t>(6) + (BATCH_SIZE == 2 ? phase % 2 : phase) * 2048;
+    // Recycle a pair of mailboxes per lane. The sender cannot reach
+    // phase k+2 until all ranks have consumed phase k. Count actual
+    // packets across rows, including greedy and early-exit draws.
+#if BATCH_SIZE > 2
+    auto* state = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1 - lane));
+    phase = state->sequence;
+    state->sequence = phase + 1;
+    noc_inline_dw_write(get_noc_addr(helper & 255, helper >> 8, get_write_ptr(0) + 32768 + phase * 32), bytes);
+#endif
+    const uint32_t dst = get_arg_val<uint32_t>(6) + (BATCH_SIZE >= 2 ? phase % 2 : phase) * 2048;
     noc_async_write(addr(packet), get_noc_addr(helper & 255, helper >> 8, get_write_ptr(0) + phase * 512), bytes);
     noc_async_write(addr(packet), peer(0, dst + rank * 512), bytes);
     noc_async_write_barrier();

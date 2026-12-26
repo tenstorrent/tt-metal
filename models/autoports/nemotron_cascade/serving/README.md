@@ -1348,3 +1348,34 @@ generator, actual 0.376 h device shared with the main run ledger.
   simulation matched the original in all 4,096 cases (779 fallback,
   2,889 regular and 428 greedy/singleton). All 272 agentic and
   boundary cases matched the FP64 oracle as well.
+
+### Standalone sampler comparisons
+
+* 13:49:49–13:50:17 UTC, ec156f0a4d8. Elapsed 0.008 h device
+  after 0.27 h queued. Two sharded draws in parallel took 163.05 µs
+  versus 409.86 for full distribution, 162.81 versus 408.27 with the
+  same seeds, logits and position on both rows. Greedy 51.69 versus
+  85.38 µs. Distinct rows and mixed greedy, singleton and full nucleus
+  with padding holes passed, as did position updates and 20 repeated
+  launches on each rank. Gain 246.81 µs versus 180–230 predicted.
+* 13:51:48–13:52:25 UTC, 3c66bfd92d7. Elapsed 0.010 h device after
+  0.19 h queue. Exact selections and position updates everywhere,
+  including the two sides of the special 62/63-key threshold.
+  Agentic means for B4, B6, B8, B16 went from 268.40, 299.99,
+  316.49, 572.30 µs to 232.76, 303.03, 312.99, 545.02. Even one row
+  in the wide fallback can erase gains on all the others. Short full
+  B4 and B6 rose from 387.16 and 406.88 µs to 449.12 and 477.87,
+  repeated all-wide B16 from 792.01 to 982.46. Keep near-peak off.
+* 13:50:29–13:54:36 UTC, estimate 0.16 h through validation, actual
+  0.069 h host including the near-peak analysis. Try multiple
+  sequential draws per lane at `CASCADE_SHARD_ROWS=4,6,8`. Each
+  sender counts actual packets across rows, preserving two alternating
+  mailbox phases through mixtures of 0, 1, 2 and 6 messages per
+  draw. A resident worker issues only its local 512-key shard and
+  reuses loaded logits and exponential tables. With 31 µs replay
+  overhead and 82/163 µs for singleton/full, two or three sequential
+  draws have estimated worst case 295/427 and agentic 170/240 µs at
+  B4/B6, respectively. Four draws at B8 may have little benefit.
+  Profiled and normal descriptor checks passed in 96 rank scenarios,
+  a sender model covered 5,616 payload wakeups plus terminal markers,
+  and 14 worker and sender SFPI builds succeeded.

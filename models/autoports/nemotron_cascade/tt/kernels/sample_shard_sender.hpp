@@ -22,8 +22,20 @@ void kernel_main() {
     fabric.open_finish();
 
     // 1 = all padding, 2 = greedy, 3 = nucleus.
-    auto* mode = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+#if BATCH_SIZE > 2
+    // The worker publishes a size and a distinct payload for each
+    // reduction. A terminal increment of 128 closes this queue. The
+    // queue holds at most four draws with six exchanges per draw.
+    static_assert(BATCH_SIZE <= 8);
+    for (uint32_t phase = 0; phase <= (BATCH_SIZE / 2) * 6; ++phase) {
+        noc_semaphore_wait_min(ready, phase + 1);
+        if (*ready == 128 + phase) {
+            break;
+        }
+        const uint32_t bytes = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(0) + 32768 + phase * 32);
+#else
+    auto* mode = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     noc_semaphore_wait_min(mode, 1);
     const uint32_t count = *mode == 3 ? 6 : *mode - 1;
     for (uint32_t phase = 0; phase < count; ++phase) {
@@ -36,7 +48,8 @@ void kernel_main() {
         }
 #endif
         const uint32_t bytes = phase == 1 ? 512 : (phase == 2 || phase == 3 ? 256 : 32);
-        const uint32_t slot = BATCH_SIZE == 2 ? phase % 2 : phase;
+#endif
+        const uint32_t slot = BATCH_SIZE >= 2 ? phase % 2 : phase;
         const auto dst = safe_get_noc_addr(x, y, buffer + (slot * 4 + rank) * 512, 0);
         const auto sem = safe_get_noc_addr(x, y, get_arg_val<uint32_t>(phase % 2 ? 13 : 1), 0);
         const auto cmd = tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true};
