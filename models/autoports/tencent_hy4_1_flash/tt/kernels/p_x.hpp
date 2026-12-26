@@ -13,7 +13,7 @@ constexpr uint32_t XB = (EXPERT + BURST - 1) / BURST, LAST = EXPERT - (XB - 1) *
 enum : uint32_t {
     C_ROWS = 0x00, C_SCHED = 0x10, C_LIST = 0x20, C_TICKET = 0x30, C_RET = 0x40, C_FREED = 0x50, C_ONE = 0x60, C_HEAD = 0x70,
     FLAGS = 0x80, STAMPS = 0x100, LIST = 0x200, OWNIN = 0x1E00, OWNROW = 0x2600, MAIL = 0x2E00, TOTIN = 0x3000, TOTOUT = 0x3400,
-    STAGE = 0x3480, OWNOUT = 0x3800, HDR = 0x4000, SCR = 0x6000, BRET = 0x7000, BTRL = 0x7200, COORD = 0x7400, HLAND = 0x7800 /* [32] x 16 */, ENT = 0x8000, IDS = 0xC000, WTS = 0xE000
+    STAGE = 0x3480, OWNOUT = 0x3800, HDR = 0x4000, SCR = 0x6000, BRET = 0x7000, BTRL = 0x7200, COORD = 0x7400, HLAND = 0x77F0, ENT = 0x8000, IDS = 0xC000, WTS = 0xE000
 };
 // reader 0: the task counter; sums over the tasks done of their numbers and of the squares; workers that have reported
 enum : uint32_t { C_TASK = C_SCHED, C_SUM = C_ROWS, C_SQ = C_RET, C_ENDS = C_FREED };

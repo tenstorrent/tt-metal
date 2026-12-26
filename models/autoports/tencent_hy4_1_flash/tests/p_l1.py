@@ -571,7 +571,7 @@ def experts(b, P, name, M):
         a("W", "scratch x", i, 0x6000, 128 + m.PCAP * 8 + 32 * 32, w, 2, own=True)
         a("W", "brets", i, 0x7000, 32 * 16, o, 2, own=True)
         a("W", "trailer out", i, 0x7200, 32 * 16, o, 2, own=True)
-        a("W", "hland", i, 0x7800, 512, o, 2, own=True)
+        a("W", "hland", i, 0x77F0, 4, o, 2, own=True)
         for sl in range(m.PSLOTS):
             a("R", ("zero",), i, 0x80 + sl * 16, 16, cp, 1, sync="slot")
             a("W", "flag", i, 0x80 + sl * 16, 16, s, 2, sync="slot")
