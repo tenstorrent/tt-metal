@@ -32,7 +32,7 @@ heavyweight/
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
 │       ├── reduce.py
-│       └── sfpu.py             SfpuGolden and its ops (Typecast)
+│       └── sfpu.py             SfpuGolden and its ops (Typecast, Fill)
 │
 ├── data_transfer_blocks/       what the hardware does to a buffer
 │   ├── data_transfer_blocks.py the façade — one delegation per boundary
@@ -138,7 +138,7 @@ argument fails where it is written:
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 | `ReduceSpec` | `reduce_dim`, `pool_type`, `math_fidelity` (defaults to `LoFi`) and `tilize_ct_dim` (optional) |
-| `SfpuSpec` | `op`, an SFPU op such as `Typecast(src, dst)`, and `unpack_to_dest` (defaults to `True`) |
+| `SfpuSpec` | `op`, an SFPU op such as `Typecast(src, dst)` or `Fill(value)`, and `unpack_to_dest` (defaults to `True`) |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
 three. `Op.EltwiseBinaryReuseDest`, `Op.Reduce` and `Op.Sfpu` have only been checked on

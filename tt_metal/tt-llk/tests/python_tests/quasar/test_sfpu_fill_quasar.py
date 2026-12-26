@@ -8,9 +8,11 @@ import pytest
 import torch
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    UnarySFPUGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Fill,
+    SfpuSpec,
+    get_golden,
 )
 from helpers.llk_params import (
     DataCopyType,
@@ -18,7 +20,6 @@ from helpers.llk_params import (
     DestSync,
     MathOperation,
     UnpackerEngine,
-    format_dict,
 )
 from helpers.param_config import (
     flat_axes,
@@ -29,7 +30,11 @@ from helpers.param_config import (
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
@@ -147,6 +152,7 @@ def test_sfpu_fill_quasar(formats, dest_acc, input_dimensions):
     Since fill ignores input values, the input stimuli are arbitrary —
     typed stimuli are still generated so the unpack path sees a valid buffer.
     """
+    skip_if_direct_golden_unsupported("the heavyweight fill golden")
     is_int_fill = formats.input_format.is_integer()
 
     # Seed for reproducibility
@@ -161,28 +167,18 @@ def test_sfpu_fill_quasar(formats, dest_acc, input_dimensions):
 
     num_faces = 4
 
-    if is_int_fill:
-        # FILL_INT_VALUE must match FILL_INT_VALUE in sfpu_fill_quasar_test.cpp
-        FILL_INT_VALUE = 5
-        num_elements = src_A.numel()
-        golden_tensor = torch.full(
-            (num_elements,),
-            FILL_INT_VALUE,
-            dtype=format_dict[formats.output_format],
-        )
-    else:
-        # FILL_CONST_VALUE must match FILL_CONST = 5.0f in sfpu_fill_quasar_test.cpp
-        FILL_CONST_VALUE = 5.0
-
-        generate_golden = get_golden_generator(UnarySFPUGolden)
-        golden_tensor = generate_golden(
-            MathOperation.Fill,
+    golden_tensor = None
+    if should_compute_direct_golden():
+        # The values sfpu_fill_quasar_test.cpp fills with. Unpacked to Dest,
+        # the input keeps its own format there.
+        fill = Fill(5, formats.input_format) if is_int_fill else Fill(5.0)
+        golden_tensor = get_golden(SfpuSpec(fill), QUASAR).run(
             src_A,
-            formats.output_format,
-            dest_acc,
             formats.input_format,
-            input_dimensions,
-            fill_const_value=FILL_CONST_VALUE,
+            formats.output_format,
+            dest_acc=dest_acc == DestAccumulation.Yes,
+            dest_format=formats.input_format,
+            num_faces=num_faces,
         )
 
     # SFPU tests always use unpack_to_dest=True (format matrix pre-filtered to matched bit-widths)
