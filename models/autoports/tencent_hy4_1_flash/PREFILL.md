@@ -183,6 +183,49 @@ boundary's time is the wait for its constants (norms and F, 16 KB per core and h
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
 
+## Timeline of a traced layer without attention, and what to change
+
+Layer 2, 2048 tokens (mixed4k), traced, device profiler, slowest chip; one run (work/ptime/first.csv, tests/test_p_time.py). The chips
+end at 5.87 to 6.03 ms; the 21 gaps between programs together are 12 us. "Median" is the median core's end. The floor is each program's own: FPU
+cycles, DRAM bytes at 512 GB/s, or bytes on the links. A dash: not calculated.
+
+| Program | Start us | Time us | Median core us | Floor us | Gap us | What the time is |
+|---|---|---|---|---|---|---|
+| o_proj | 0 | 319 | 307 | 254 (FPU) | 65 | |
+| o_proj to bf16 | 319 | 11 | 11 | - | - | |
+| shuffle out | 331 | 321 | 178 | 121 (links) | 200 | lane cores send last |
+| boundary | 653 | 110 | 100 | - | - | mostly the wait for its constants |
+| shuffle in | 763 | 282 | 215 | 91 (links) | 191 | |
+| park | 1045 | 96 | 59 | 49 (DRAM) | 47 | |
+| matmul 1 | 1141 | 135 | 130 | 79 (FPU) | 56 | |
+| glue 1 | 1277 | 39 | 20 | - | - | |
+| shuffle 1 | 1316 | 434 | 403 | 27 (links) | 407 | |
+| glue 2 (choice of 16 experts) | 1750 | 1063 | 13 | - | - | a scan of 64 tokens on each of 32 data movement cores |
+| experts | 2814 | 1804 | 1736 | 995 (DRAM) | 809 | |
+| sums to bf16, tilize | 4618 | 55 | 53 | - | - | |
+| shuffle 2 | 4674 | 376 | 5 | 61 (links) | 315 | |
+| add parts | 5050 | 12 | 11 | - | - | |
+| matmul 2 | 5062 | 51 | 37 | 24 (FPU) | 27 | |
+| matmul 3 | 5114 | 60 | 49 | 24 (FPU) | 36 | |
+| glue 5 | 5175 | 11 | 11 | - | - | |
+| unpark | 5187 | 71 | 48 | 49 (DRAM) | 22 | |
+| shuffle out | 5259 | 388 | 207 | 121 (links) | 267 | |
+| boundary | 5648 | 110 | 100 | - | - | |
+| shuffle in | 5758 | 267 | 205 | 91 (links) | 176 | |
+
+The six shuffles take 2.07 ms against 0.51 ms on the links. The parts measured alone had suggested less because glue 2 had not been
+timed and the shuffles had been taken at 0.31 and 0.26 ms.
+
+Changes by gain per hour (branch prefill-fast; bounds from the table, not results):
+
+| Change | Bound us | Hours | State |
+|---|---|---|---|
+| Choice of experts on the compute threads of all 110 cores | about 1,000 | 1 | written, compiled, not run |
+| Shuffles: only a lane's last packet to a core is counted; the router waits for all its writes at every counted packet (384 per lane before, 34 to 39 now) | 1,560 for all of the gap | 0.5 | written, compiled, not run; how much of the gap this wait is, is not measured |
+| Park and unpark during the shuffles, on data movement cores that are idle there | 167 | 0.7 | written, compiled, not run |
+| Boundary constants read during the shuffle before | below 220 | with the one above | written, compiled, not run |
+| Experts stage nearer to its DRAM floor | 809 | open | after the fix of the counters |
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
