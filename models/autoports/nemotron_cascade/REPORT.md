@@ -1,4 +1,4 @@
-Current item — run 20 Tau3 tasks with Cascade as simulated user | 2026-12-27T22:41:31Z | Next — served speed sweep | B1 32768 DRAM 63.02%
+Current item — measure HTTP speed across all requested prompt lengths | 2026-12-27T23:10:29Z | Next — physical context sweep | B1 32768 DRAM 63.02%
 
 ## Release gates
 
