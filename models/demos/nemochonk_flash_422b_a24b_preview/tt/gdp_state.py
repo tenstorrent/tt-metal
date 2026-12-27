@@ -9,7 +9,6 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT
 
 from .stage import CHUNK
-from .wide import tile_work
 
 E = ttnn.experimental
 _KERNELS = Path(__file__).with_name("kernels") / "gdp_state"
@@ -67,10 +66,10 @@ class GdpSlabs:
         self.slab = state.recurrent
         self.history = state.convolution
         self.layers, self.slots = state.num_layers, state.num_slots
-        self.cores, work = tile_work(self.mesh, 24 + 33)
-        if not all(n == 1 for n in work["count"].values()):
+        n, self.cores, *_ = ttnn.split_work_to_cores(self.mesh.compute_with_storage_grid_size(), 57, row_wise=True)
+        if n != 57:
             raise ValueError("The Flash GDP slab copy requires 57 cores")
-        self.indices = dict(index=work["start"])
+        self.indices = dict(index={c: i for i, c in enumerate(ttnn.corerange_to_cores(self.cores, None, True))})
         self.programs = {}
 
     def _transfer(self, layer, slot, start, record, publish, *, end=0, **tensors):

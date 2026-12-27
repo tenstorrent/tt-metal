@@ -12,6 +12,7 @@ import pytest
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import LONG_CACHE_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -19,7 +20,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import prefix_steps
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import routed_cache, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import routed_cache
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import stored_routed
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits import (
     LAST_FULL_START,
@@ -56,7 +57,7 @@ def _cases():
     ]
 
 
-@stage_mesh(trace_region_size=128 << 20)
+@flash_stage_mesh(trace_region_size=128 << 20)
 @pytest.mark.parametrize("block,i", _cases())
 @pytest.mark.timeout(1800)
 def test_block_perf(mesh_device, device_params, block, i, request):

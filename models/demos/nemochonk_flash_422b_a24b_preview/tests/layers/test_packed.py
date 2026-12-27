@@ -13,11 +13,12 @@ from safetensors.torch import load_file
 import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import isolated_layers, stage_mesh
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import isolated_layers
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.parametrize("layer", [0, 2, 3, 4])
 def test_packed_layer(mesh_device, device_params, layer):
     mesh = mesh_device

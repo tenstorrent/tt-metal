@@ -8,12 +8,10 @@ import os
 from contextlib import contextmanager
 from dataclasses import replace
 
-import pytest
 import torch
 
 import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_x_device_params
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
@@ -50,23 +48,6 @@ def isolated_layers(mesh, indices, *, width, users):
                 layer.attention.release_sparse_mla_overlap_manager()
         release_blocks(mesh)
         weights.ckpt.close()
-
-
-def stage_mesh(test=None, **overrides):
-    size = model_fabric_payload("mistral_5_flash")
-    decorate = pytest.mark.parametrize(
-        "mesh_device,device_params",
-        [
-            pytest.param(
-                (4, 4),
-                torus_x_device_params(fabric_payload_size=size, l1_small_size=FlashConfig.L1_SMALL_SIZE, **overrides),
-                id="4x4-line-ring",
-                marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            )
-        ],
-        indirect=True,
-    )
-    return decorate(test) if test is not None else decorate
 
 
 def check_worker_l1(mesh):

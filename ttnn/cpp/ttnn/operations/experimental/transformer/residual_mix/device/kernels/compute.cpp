@@ -29,7 +29,7 @@ inline sfpi::vFloat add_rounded(sfpi::vFloat a, sfpi::vFloat b) {
 }
 
 template <uint32_t Output>
-inline void flash_read(uint32_t a, uint32_t b, uint32_t c) {
+inline void residual_read(uint32_t a, uint32_t b, uint32_t c) {
     const sfpi::vFloat f0 = __builtin_bit_cast(float, a);
     const sfpi::vFloat f1 = __builtin_bit_cast(float, b);
     const sfpi::vFloat f2 = __builtin_bit_cast(float, c);
@@ -44,7 +44,7 @@ inline void flash_read(uint32_t a, uint32_t b, uint32_t c) {
 }
 
 template <uint32_t Output>
-inline void flash_write(uint32_t keep, uint32_t add) {
+inline void residual_write(uint32_t keep, uint32_t add) {
     const sfpi::vFloat retention = __builtin_bit_cast(float, keep);
     const sfpi::vFloat write = __builtin_bit_cast(float, add);
     for (int i = 0; i < 8; ++i) {
@@ -101,14 +101,15 @@ void kernel_main() {
 #ifdef WRITER
         // The update stays in tile 3 while each stream receives a different scale.
         copy_tile(dfb::src, 3, 3);
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_write, (0), 0, VectorMode::RC, a, u)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_write, (1), 0, VectorMode::RC, b, v)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_write, (2), 0, VectorMode::RC, c, w)));
+        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (0), 0, VectorMode::RC, a, u)));
+        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (1), 0, VectorMode::RC, b, v)));
+        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (2), 0, VectorMode::RC, c, w)));
 #elif defined(SHORTCUT)
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_read, (first_output), 0, VectorMode::RC, a, b, c)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_read, (1), 0, VectorMode::RC, u, v, w)));
+        MATH((
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (first_output), 0, VectorMode::RC, a, b, c)));
+        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (1), 0, VectorMode::RC, u, v, w)));
 #else
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_read, (0), 0, VectorMode::RC, a, b, c)));
+        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (0), 0, VectorMode::RC, a, b, c)));
 #endif
         // Match the explicit BF16 cast's round-to-nearest-even, including exact ties.
         for (uint32_t s = 0; s < outputs; ++s) {

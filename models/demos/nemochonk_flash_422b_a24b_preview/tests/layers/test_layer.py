@@ -10,11 +10,12 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay import replay_input, replay_layer
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import isolated_layers, load_only, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import isolated_layers, load_only
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
@@ -23,7 +24,7 @@ RANK = int(os.getenv("M5_RANK", 0))
 FAMILIES = ((0, 2, 3, 4), (50, 26, 27, 28))[RANK]
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.parametrize(
     "layer",
     [pytest.param(i, id=f"{'family' if i in FAMILIES else 'layer'}{i:02d}") for i in range(26 * RANK, 26 * (RANK + 1))],
@@ -113,13 +114,13 @@ def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
         ref.ckpt.close()
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.skipif(os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") is not None, reason="Requires device state readback")
 def test_terminal_state_matches_full_layer(mesh_device, device_params, monkeypatch):
     _terminal_state_paths(mesh_device, monkeypatch, compare_state=True)
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.skipif(not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"), reason="Compile-only mock mesh regression")
 def test_mock_terminal_state_commands(mesh_device, device_params, monkeypatch):
     _terminal_state_paths(mesh_device, monkeypatch, compare_state=False)

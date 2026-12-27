@@ -7,13 +7,13 @@ from pathlib import Path
 import pytest
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import FlashStage
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.parametrize("forward_chunks", [1, 4])
 def test_state_only(mesh_device, device_params, forward_chunks):
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import migration_stages

@@ -13,6 +13,7 @@ from safetensors.torch import load_file
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.golden import fingerprint
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
@@ -23,7 +24,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay
     replay_layer,
     run_stage_chunk,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_dsa_workspace, isolated_layers, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_dsa_workspace, isolated_layers
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter import FlashAdapter
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
@@ -60,7 +61,7 @@ def isolate(mesh, model, state, cfg, *, prepare_packed=True):
     return failures
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.timeout(5400)
 def test_resident_stage(mesh_device, device_params):
     mesh = mesh_device
@@ -102,7 +103,7 @@ def test_resident_stage(mesh_device, device_params):
         ref.ckpt.close()
 
 
-@stage_mesh
+@flash_stage_mesh
 @pytest.mark.timeout(600)
 def test_mixed_width_warmup(mesh_device, device_params):
     """Warm F1 and all packed prefix shapes with both MoE word slabs resident."""

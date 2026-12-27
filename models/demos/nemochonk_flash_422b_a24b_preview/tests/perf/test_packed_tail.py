@@ -15,9 +15,10 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import forward_metadata_words
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import check_checkpoint
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import allocation, read, resident_stack, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import allocation, read, resident_stack
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import prompt_forwards
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
@@ -26,7 +27,7 @@ def _digest(tensor):
     return hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy()).hexdigest()
 
 
-@stage_mesh(trace_region_size=256 << 20)
+@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(2700)
 @pytest.mark.skipif(not os.getenv("M5_REAL_REPLAY"), reason="requires a recorded prompt with four complete chunks")
 def test_packed_tail(mesh_device, device_params, monkeypatch):

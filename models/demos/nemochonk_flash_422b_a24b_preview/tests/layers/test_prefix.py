@@ -12,6 +12,7 @@ from safetensors.torch import load_file
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.golden import ORIGINAL_PROFILE, checked_record
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import check_checkpoint
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import metrics, within_tolerance
@@ -19,7 +20,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay
     first_chunk_streams,
     replay_input,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import resident_stack, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import resident_stack
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import checkpoint_ids, routing_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
@@ -74,7 +75,7 @@ def _prefix(mesh, layer, state, read, width, records):
     return errors
 
 
-@stage_mesh(trace_region_size=256 << 20)
+@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.parametrize("width", [1, 4], ids=["F1", "F4"])
 @pytest.mark.timeout(5400)
 def test_isolated_prefix(mesh_device, device_params, monkeypatch, width):
