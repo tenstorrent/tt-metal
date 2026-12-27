@@ -56,6 +56,8 @@ def load_layer(mesh, weights, index, kind, capacity):
         args.update(mode="MOE", width=4, up=gate, aux=aux, extra_cbs=moe.cbs())
         if index in wide_layers:
             args["wide_expert"] = True
+        if index in {int(i) for i in os.getenv("CASCADE_EXPERT_PLANES", "").split(",") if i}:
+            args["prompt_expert"] = moe.prompt_weights(mesh, weights.path, index, w)
         return args
     if kind == "M":
         modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -120,6 +122,9 @@ def weight_tiles(m):
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
     )
+    if mask := sum(1 << j for j, l in enumerate(experts) if "prompt_expert" in l):
+        assert all(l.get("wide_expert") for l in experts if "prompt_expert" in l)
+        precise["expert_planes"] = mask
     if planes := len(attention.split_values()):
         precise["value_planes"] = planes
     if any(precise.values()):

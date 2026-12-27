@@ -71,6 +71,7 @@ def run(
     folded=None,
     prompt_up=None,
     prompt_down=None,
+    prompt_expert=None,
     route_union=False,
     union_wave=None,
     trim_union=None,
@@ -165,6 +166,16 @@ def run(
         specs[36] = (1, ttnn.uint32)
     specs.update(extra_cbs or {})
     expert_relay = gate_prefetch = 0
+    paired_expert = prompt_groups and wide_expert and prompt_expert is not None
+    if paired_expert:
+        # Stream both planes in the capacity of the old single-column
+        # FIFO. No column retention between waves in this schedule.
+        assert len(prompt_expert) == 2 and prompt_tp is not None and ablation is None
+        assert expert_burst == 12 and not carry_expert and not grouped_shared
+        assert all(t.dtype == ttnn.bfloat16 and t.shape == aux[0].shape for t in prompt_expert)
+        share_up = page_pack = reader_gather = early_scatter = 0
+        shared_tail &= 2
+        dense_tiles = 1 if x.shape[-2] > 128 or independent_rows else 0
     if wide_expert and batch == 1 and up.shape[-2] == 5376:
         switch = int(os.getenv("CASCADE_GATE_PIPE", "0"))
         if switch not in (0, 1, 2, 3, 4, 5, 6):
@@ -191,6 +202,8 @@ def run(
             expert_relay = int(os.environ.get("CASCADE_EXPERT_RELAY", "0"))
             if expert_relay not in (0, 1, 3, 7, 15, 23, 31):
                 raise ValueError("Unsupported paired expert relay schedule")
+            if paired_expert:
+                expert_relay &= 7
             if expert_relay < 15:
                 early_scatter = reader_gather = 0
             elif x.shape[-2] > 128 or independent_rows:
@@ -707,6 +720,8 @@ def run(
         args.extend(folded)
     if prompt_tp is not None:
         args += [0] * (32 - len(args))
+        if paired_expert:
+            args[15], args[21] = prompt_expert
         if worker_gates:
             # Keep 31/32 for alternate receivers. Worker gates use
             # the same arguments 35–38 as the standalone projection.
@@ -785,6 +800,8 @@ def run(
         defines.extend([("GATE_PLANES", "1"), ("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", "8")])
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
+        if paired_expert:
+            defines.append(("PAIRED_EXPERT_UP", "1"))
         if expert_rows != 32:
             defines.append(("EXPERT_ROWS", str(expert_rows)))
         if os.getenv("CASCADE_ROUTE_FINE", "0") == "1":

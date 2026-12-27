@@ -119,3 +119,21 @@ def cbs():
         15: (30, ttnn.bfloat16),
         16: (1, ttnn.bfloat16),
     }
+
+
+def prompt_weights(mesh, snapshot, index, state):
+    """Two exact checkpoint components, cached as independent TP4 archives."""
+    from .projection_planes import expert_pair
+    from .weight_cache import expert
+
+    planes = None
+
+    def get(i):
+        nonlocal planes
+        if planes is None:
+            planes = expert_pair(state)
+        return planes[i]
+
+    hi = expert(mesh, snapshot, index, "up-k8-high", ttnn.bfloat16, lambda: get(0))
+    lo = expert(mesh, snapshot, index, "up-k8-low", ttnn.bfloat16, lambda: get(1))
+    return hi, lo

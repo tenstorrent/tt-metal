@@ -59,6 +59,28 @@ inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t
 }
 #endif
 
+#ifdef PAIRED_EXPERT_UP
+#if defined(SHARE_UP) || DENSE_TILES & 2 || SHARED_TAIL & 1
+#error "Cannot retain a double up column in 84 tiles"
+#endif
+inline void stream_pair(uint32_t first) {
+    static_assert(expert_up == 3 && expert_up_bytes == 2048);
+    const InterleavedAddrGen<true> high = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 2048};
+    const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(22), .page_size = 2048};
+    for (uint32_t start = 0; start < 84; start += 6) {
+        cb_reserve_back(3, 12);
+        const uint32_t dest = get_write_ptr(3);
+        for (uint32_t j = 0; j < 6; ++j) {
+            const uint32_t page = first + (start + j) * 15;
+            noc_async_read_page(page, high, dest + j * 4096);
+            noc_async_read_page(page, low, dest + j * 4096 + 2048);
+        }
+        noc_async_read_barrier();
+        cb_push_back(3, 12);
+    }
+}
+#endif
+
 inline void prompt_reader(uint32_t core) {
     using namespace prompt_moe;
 #ifdef EXPERT_BURST
@@ -141,9 +163,13 @@ inline void prompt_reader(uint32_t core) {
             } else
 #endif
             {
+#ifdef PAIRED_EXPERT_UP
+                stream_pair(first);
+#else
                 for (uint32_t k = 0; k < 84; k += burst) {
                     fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, burst, 15);
                 }
+#endif
             }
         }
         if (core < 84) {
@@ -200,9 +226,13 @@ inline void prompt_reader(uint32_t core) {
 #endif
         if (column < wave[0] * 15 && !skip_up) {
             const uint32_t first = wave[2 + column / 15] * 1260 + column % 15;
+#ifdef PAIRED_EXPERT_UP
+            stream_pair(first);
+#else
             for (uint32_t k = 0; k < 84; k += burst) {
                 fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, burst, 15);
             }
+#endif
         }
         if (core < 84) {
             for (uint32_t i = skip_down; i < wave[0]; ++i) {

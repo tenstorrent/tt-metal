@@ -22,16 +22,23 @@ def check_precision(data):
     # Earlier snapshots predate the optional low K planes. Require
     # the complete known schema for each version of the record.
     fields = {"history", "attention", "experts", "gate_input", "gate_weights"}
+    paired = fields | {"key_planes", "folded", "prompt_m", "prompt_m_up", "prompt_a", "score_cross"}
     if not isinstance(data, dict) or set(data) not in (
         fields,
         fields | {"key_planes"},
         fields | {"key_planes", "folded"},
-        fields | {"key_planes", "folded", "prompt_m", "prompt_m_up", "prompt_a", "score_cross"},
-        fields | {"key_planes", "folded", "prompt_m", "prompt_m_up", "prompt_a", "score_cross", "value_planes"},
+        paired,
+        paired | {"value_planes"},
+        paired | {"expert_planes"},
+        paired | {"value_planes", "expert_planes"},
     ):
         raise ValueError("Incomplete precision descriptor")
     if not all(type(n) is int for n in data.values()) or not (
         0 <= data["history"] <= MAMBA
+        and (
+            "expert_planes" not in data
+            or (0 < data["expert_planes"] < 1 << MOE and data["expert_planes"].bit_count() <= data["experts"])
+        )
         and 0 <= data["attention"] <= 4
         and 0 <= data.get("key_planes", 0) <= ATTN
         and ("value_planes" not in data or 1 <= data["value_planes"] <= data["key_planes"])
@@ -152,6 +159,10 @@ def split_work(length, precision, start=0):
         + precision.get("value_planes", 0)
     )
     values["experts"] += precision["experts"] * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
+    if length >= 128:
+        values["experts"] += (
+            precision.get("expert_planes", 0).bit_count() * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
+        )
     values["router"] += (precision["gate_input"] + 2 * precision["gate_weights"]) * rows * 84 * 4
     return values
 

@@ -234,7 +234,22 @@ inline void prompt_compute(uint32_t core) {
                 } else
 #endif
                 {
+#ifdef PAIRED_EXPERT_UP
+                    tile_regs_acquire();
+                    matmul_init(2, expert_up);
+                    for (uint32_t k = 0; k < 84; k += 6) {
+                        cb_wait_front(expert_up, 12);
+                        for (uint32_t j = 0; j < 6; ++j) {
+                            matmul_tiles(2, expert_up, k + j, 2 * j, 0);
+                            matmul_tiles(2, expert_up, k + j, 2 * j + 1, 0);
+                            matmul_tiles(60, expert_up, k + j, 2 * j, 0);
+                            matmul_tiles(60, expert_up, k + j, 2 * j + 1, 0);
+                        }
+                        cb_pop_front(expert_up, 12);
+                    }
+#else
                     product<2, expert_up, 84, 4>();
+#endif
                 }
             }
 #endif

@@ -50,7 +50,12 @@ def prompt_bytes(data, storage):
     # One recurrent state and one copy of the prefix KV. The expert
     # population is the observed union across all rows of this chunk.
     values = decode(1, data["context"], [6] * MOE, **storage)
-    values["routed"] = expert_bytes(data["experts"], storage["up_tile"], storage["down_tile"])
+    up = storage["up_tile"]
+    mask = storage.get("precision", {}).get("expert_planes", 0) if data["length"] >= 128 else 0
+    if mask:
+        up = [(up if isinstance(up, int) else up[i]) * (1 + ((mask >> i) & 1)) for i in range(MOE)]
+        values["shared"] = expert_bytes([2] * MOE, up, storage["down_tile"])
+    values["routed"] = expert_bytes(data["experts"], up, storage["down_tile"])
     compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
     if data["length"] >= 128:
         p = storage.get("precision", {})
@@ -69,9 +74,7 @@ def prompt_bytes(data, storage):
             extra.append(count - used - 2)
         return extra
 
-    packed = compulsory + expert_bytes(
-        excess("up_slices"), storage["up_tile"], storage["down_tile"], down_unions=excess("down_slices")
-    )
+    packed = compulsory + expert_bytes(excess("up_slices"), up, storage["down_tile"], down_unions=excess("down_slices"))
     return compulsory, packed
 
 
