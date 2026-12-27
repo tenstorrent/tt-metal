@@ -3,6 +3,23 @@
 `ttnn.experimental.moe_block.routed_experts_combine`: the MoE block's routed experts and its combine, fused into one
 op that runs both at the same time.
 
+## Packed input
+
+Pass the `PackedExpertRows` handle from `sparse_dispatch_2d`. Each expert's token index
+selects a page in dispatch's packed DRAM allocation. A full segment uses 64 bytes of
+exponents and 1,024 bytes of mantissas. A half segment reads the aligned 64-byte exponent
+plane and 512 mantissas. The unpacker starts at column 0 or 16 according to the segment.
+A gather puts the exponent planes of 32 rows before the mantissa planes in L1. Fast tilize
+then produces the same BFP8 compute tiles as the standalone expert's BF16 reader.
+
+The activation and gate/up weight readers share DRAM. When both multiple row tiles and
+multiple weight reads are in flight, the activation reader limits outstanding reads within
+each 32-row gather and hands it off immediately when complete. For half-width
+segments the reader overlaps two groups using separate NoC transaction IDs. This
+lets the unpacker consume one group while the next is still arriving. Full-width
+gathers with a single weight read use one completion barrier per batch.
+The gate/up, down and combine computations are unchanged.
+
 ## What it does
 
 After the dispatch, every chip holds the token rows routed to its experts. This op:
@@ -41,8 +58,9 @@ addition is not associative, so summing the same rows in a different order can g
 bits: without care, the op would not be bit-reproducible.
 
 `combine_snap` (a power of two q; on by default, q = 2^-14) turns every weighted row into whole multiples of q, and the
-accumulators sum those as int32 counts of q: the SFPU rounds each term v to round(v / q) (ties to even) as a
-sign-magnitude int32, and the packer adds it into the token's sum in L1 with its INT32 L1 accumulation
+accumulators sum those as int32 counts of q: the SFPU rounds each term v to round(v / q) (ties away from zero: a
+term exactly halfway between two counts goes to the one of larger magnitude) as a sign-magnitude int32, and the packer
+adds it into the token's sum in L1 with its INT32 L1 accumulation
 ([tt-isa-documentation, packer accumulation](https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/Packers/Accumulation.md)).
 Integer adds are exact, so the result is the same in any arrival order, up to (2^31 - 1) q (2^17 at q = 2^-14; the
 fp32 sums of multiples of q this replaced were exact only below 2^24 q). Past that the L1 add saturates at
@@ -56,16 +74,24 @@ With `combine_snap` 0 the sums are fp32 (FP32 L1 accumulation), order-dependent 
 * **Flat expert cores**: run the experts (`flat_routed_expert/README.md`). Their y writers hand each output row to a
   port, or to an accumulator when the token lives on this chip.
 * **Ports**: one per fabric direction and link, next to that link's Ethernet core. A port sends its rows over the
-  fabric to their home chips and returns flow-control messages for the rows its own chip consumed.
+  fabric to their home chips and returns credits or slot grants to source chips.
 * **Accumulators**: A per chip; token t is summed on accumulator t % A. Each has a reader (collects the landed rows),
   a compute kernel (the weighted sum, `kernels/compute/accumulator_compute.cpp`) and a writer (the output rows).
+  Every real token gets exactly top_k rows (the router's top-k), so a token is written out as soon as its top_k-th row
+  has been added, while other tokens' rows still land: output rows go out in the order tokens finish, not token order.
+  Padding tokens get no rows; they are written last, as zero rows, once every row of the call is in.
 
 The planner (`combine_auto`) picks the arrangement that fits the L1 the experts leave free:
 
 * accumulators on cores of their own, or on the ports' cores;
 * the landing slots in the accumulators' L1, or in the free L1 of the flat expert cores (`CombineLanding`);
-* flow control by **rings** (each accumulator gives every source chip a ring of slots and returns credits as it
-  consumes them) or by a **shared landing** (each accumulator grants single slots to sources on demand).
+* flow control by **rings** (one dedicated ring per source chip) or by **shared landing** (the accumulator grants
+  individual slots to sources on demand).
+
+On 16 and 32 chips, a dedicated ring of depth `d` starts with `a = min(3, d)` explicit credits and `d - a` implicit
+slots. The accumulator then issues one credit for each of the first `rows - a` rows it consumes. This keeps the
+initial capacity at `d` and the total explicit credit count at `rows`. The source can finish waiting for the last
+credit snapshot while the accumulator consumes the final `a` rows. The accumulator still waits for every row.
 
 ## Compile-time configuration
 

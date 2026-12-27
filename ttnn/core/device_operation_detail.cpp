@@ -15,10 +15,10 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/small_vector.hpp>
 
 #include "ttnn/distributed/types.hpp"
@@ -234,6 +234,39 @@ std::vector<MeshCoordinate> extract_tensor_coordinates_impl(
         }
     }
     return tensor_coordinates;
+}
+
+MeshCoordinateRangeSet launch_ranges_impl(
+    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    bool uniform_storage) {
+    TT_FATAL(mesh_device != nullptr, "launch_ranges_impl needs the MeshDevice the op launches on");
+    // A mesh that several hosts share ([RING,RING] seam stage): every process launches on the chips it drives and
+    // the co-owners launch on theirs. A tensor allocated on the whole mesh still lists every coordinate, so the remote
+    // ones are dropped here; a program factory would otherwise ask for a device this process does not have.
+    const bool shared_mesh = mesh_device->get_devices().size() != mesh_device->num_devices();
+    MeshCoordinateRangeSet ranges;
+    if (uniform_storage || tensors.empty()) {
+        // Every tensor has a shard on every chip, or there is no tensor (a creation op such as prim::full or
+        // RandDeviceOperation; one whose attributes restrict its output to some chips leaves the others to its program
+        // factory): the op launches on the whole mesh, on a shared mesh on every chip this process owns.
+        if (!shared_mesh) {
+            ranges.merge(MeshCoordinateRange(mesh_device->shape()));
+            return ranges;
+        }
+        for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
+            if (mesh_device->is_local(coord)) {
+                ranges.merge(MeshCoordinateRange(coord, coord));
+            }
+        }
+        return ranges;
+    }
+    for (const auto& coord : extract_tensor_coordinates_impl(tensors, mesh_device)) {
+        if (!shared_mesh || mesh_device->is_local(coord)) {
+            ranges.merge(MeshCoordinateRange(coord, coord));
+        }
+    }
+    return ranges;
 }
 
 std::vector<std::uint32_t> compute_tensor_alias_signature(

@@ -1032,6 +1032,7 @@ void generate_causal_sliding_window_mask(
                         fill_custom_diagonal_tile_bfp4<tile_bytes>(
                             noc, dfb, in_mask_tile_id, leading_diagonal_offset, trailing_diagonal_offset);
                     }
+                    break;
             }
         }
     }

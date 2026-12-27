@@ -7,13 +7,15 @@
 #include <cmath>
 #include <filesystem>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/experimental/quasar/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -37,8 +39,10 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(output.dtype());
     uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
 
+    // Quasar unpacks Int32 only to Dest (SrcA/SrcB hold no 32-bit integer), which needs a 32-bit Dest.
     bool fp32_llk_acc = a.dtype() == DataType::FLOAT32 || a.dtype() == DataType::FP8_E4M3 ||
-                        output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B;
+                        output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B ||
+                        a.dtype() == DataType::INT32;
 
     int32_t num_tiles = output.physical_volume() / TILE_HW;
 
@@ -99,7 +103,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     const uint32_t num_leftover_Y = input_y - (input_y / TILE_HEIGHT * TILE_HEIGHT);
 
     const uint32_t num_input_tiles = num_tiles_per_block;
-    assert(num_input_tiles > 0);
+    TT_FATAL(num_input_tiles > 0, "tilize_with_val_padding: a row must contain at least one tile");
     const uint32_t num_output_tiles = num_tiles_per_block;
 
     uint32_t packed_pad_value = detail::get_packed_value(a, operation_attributes.pad_value);
@@ -181,6 +185,15 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(compute_config);
     if (fp32_llk_acc) {
         compute_hw.unpack_modes.emplace(IN, tt::tt_metal::UnpackMode::UnpackToDest);
+    }
+    if (a.device()->arch() == tt::ARCH::QUASAR) {
+        if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+            compute_hw.enable_32_bit_dest = true;
+        }
+        // Quasar unpacks Int32 only into DEST.
+        if (a.dtype() == DataType::INT32) {
+            compute_hw.unpack_modes.emplace(IN, tt::tt_metal::UnpackMode::UnpackToDest);
+        }
     }
     KernelSpec compute{
         .unique_id = COMPUTE,

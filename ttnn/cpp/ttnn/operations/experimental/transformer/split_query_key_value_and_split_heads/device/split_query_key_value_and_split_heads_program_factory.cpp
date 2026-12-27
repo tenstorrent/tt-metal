@@ -5,8 +5,8 @@
 #include "split_query_key_value_and_split_heads_device_operation.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -71,8 +71,16 @@ ttnn::device_operation::ProgramArtifacts SplitFusedQKVAndSplitHeadsProgramFactor
     // Parallelize ashape[0] (B) across rows
     uint32_t num_cores_x = ashape[2] / TILE_HEIGHT;
     uint32_t num_cores_y = ashape[0];
-    TT_ASSERT(num_cores_x <= compute_with_storage_grid_size.x);
-    TT_ASSERT(num_cores_y <= compute_with_storage_grid_size.y);
+    TT_FATAL(
+        num_cores_x <= compute_with_storage_grid_size.x,
+        "num_cores_x ({}) should be at most compute_with_storage_grid_size.x ({}) but isn't",
+        num_cores_x,
+        compute_with_storage_grid_size.x);
+    TT_FATAL(
+        num_cores_y <= compute_with_storage_grid_size.y,
+        "num_cores_y ({}) should be at most compute_with_storage_grid_size.y ({}) but isn't",
+        num_cores_y,
+        compute_with_storage_grid_size.y);
     CoreCoord core_range = {num_cores_x, num_cores_y};
 
     ////////////////////////////////////////////////////////////////////////////

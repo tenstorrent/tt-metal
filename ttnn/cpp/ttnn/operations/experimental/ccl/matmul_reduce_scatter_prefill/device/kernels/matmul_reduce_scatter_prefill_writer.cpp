@@ -7,7 +7,8 @@
 // cb_finished is staging (same L1 address on every core and chip); entry e of this core sits in
 // slot e mod depth_handoff. An entry is one wave of a block: its rows x cols tiles are dense at the front of the slot.
 // start / relay: one mailbox increment to the port (direction, link of this core); the slot is popped (FIFO) once that
-// port acks (program-local consumed_fwd / consumed_bwd). fin: the valid tiles go to the output with one write barrier.
+// port acks (program-local consumed_fwd / consumed_bwd). fin: the valid tiles go to the output (a split output: by
+// column, to its two tensors) with one write barrier.
 // Signalling never waits on consumption: a pop is forced only when every slot is outstanding.
 //
 // Raw-API note (design "Helpers considered and rejected"): the handoff is many-to-one with per-producer acks; no
@@ -37,11 +38,14 @@ void kernel_main() {
     constexpr uint32_t chunk_n = get_compile_time_arg_val(ct::CHUNK_N);
     constexpr uint32_t block_m = get_compile_time_arg_val(ct::BLOCK_M);
     constexpr uint32_t block_n = get_compile_time_arg_val(ct::BLOCK_N);
+    constexpr uint32_t split_n_tiles = get_compile_time_arg_val(ct::SPLIT_N_TILES);  // the first output's width
     constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
+    constexpr auto out_hi_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t KIND_FWD = mrs::kind::FWD, KIND_BWD = mrs::kind::BWD, KIND_FIN = mrs::kind::FIN;
     constexpr uint32_t consumed_fwd_id = mrs::sem::CONSUMED_FWD, consumed_bwd_id = mrs::sem::CONSUMED_BWD;
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(mrs::writer_common::OUT_ADDR);
+    const uint32_t out_hi_addr = get_common_arg_val<uint32_t>(mrs::writer_common::OUT_HI_ADDR);
     // chunk-local origin of my per-core block
     const uint32_t row0 = get_arg_val<uint32_t>(mrs::writer_rt::ROW0);
     const uint32_t col0 = get_arg_val<uint32_t>(mrs::writer_rt::COL0);
@@ -71,6 +75,16 @@ void kernel_main() {
         cb_push_back(cb_zero, 1);
     }
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
+    const auto out_hi = TensorAccessor(out_hi_args, out_hi_addr, tile_bytes);
+    // output tile (row, col): the first output holds columns [0, split_n_tiles), the second the rest
+    auto out_noc_addr = [&](uint32_t row, uint32_t col) -> uint64_t {
+        if constexpr (split_n_tiles == out_n_tiles) {
+            return out.get_noc_addr(row * out_n_tiles + col);
+        } else {
+            return col < split_n_tiles ? out.get_noc_addr(row * split_n_tiles + col)
+                                       : out_hi.get_noc_addr(row * (out_n_tiles - split_n_tiles) + col - split_n_tiles);
+        }
+    };
     volatile tt_l1_ptr uint32_t* consumed_fwd =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(consumed_fwd_id));
     volatile tt_l1_ptr uint32_t* consumed_bwd =
@@ -108,10 +122,11 @@ void kernel_main() {
             const uint32_t m_valid_w = wave_valid(valid_ext(block_m, chunk_m, im, row0), row_off, (wave >> 16) & 0xFF);
             const uint32_t n_valid_w = wave_valid(valid_ext(block_n, chunk_n, in, col0), col_off, cols);
             for (uint32_t i = 0; i < m_valid_w; ++i) {
-                const uint32_t page = (im * chunk_m + row0 + row_off + i) * out_n_tiles + in * chunk_n + col0 + col_off;
+                const uint32_t row = im * chunk_m + row0 + row_off + i;
+                const uint32_t col = in * chunk_n + col0 + col_off;
                 cb_wait_front(cb_finished, outstanding * P + i * cols + n_valid_w);
                 for (uint32_t j = 0; j < n_valid_w; ++j) {
-                    noc_async_write(slot + (i * cols + j) * tile_bytes, out.get_noc_addr(page + j), tile_bytes);
+                    noc_async_write(slot + (i * cols + j) * tile_bytes, out_noc_addr(row, col + j), tile_bytes);
                 }
             }
             cb_wait_front(cb_finished, (outstanding + 1) * P);

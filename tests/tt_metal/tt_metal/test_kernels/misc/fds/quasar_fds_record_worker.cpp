@@ -6,8 +6,8 @@
 // change at all, so nothing downstream could observe it. Unique burst values sidestep that instead
 // of trying to detect it.
 //
-// The release cadence must comfortably exceed this kernel's polling period, or values would be
-// overwritten between reads; the host picks the cadence with that in mind.
+// A capture replaces the one before, so values released faster than this kernel polls are missed;
+// it records the ones it sees until the last of the burst, which every model must deliver.
 
 #include <cstdint>
 #include "api/compile_time_args.h"
@@ -15,6 +15,7 @@
 #include "overlay/fds_signalling.hpp"
 #include "quasar_fds_common.h"
 
+using fds_auto_pacing::kBurstValueBase;
 using fds_auto_pacing::kTokenArmed;
 using fds_auto_pacing::kTokenRecorded;
 
@@ -43,9 +44,10 @@ void kernel_main() {
     // skipped because the mode switch to auto dispatch may put an idle zero on the wire, and the
     // session go value is skipped in case that switch briefly re-presents it; the burst
     // deliberately uses neither.
+    constexpr uint32_t final_value = kBurstValueBase + burst_length - 1;
     uint32_t recorded = 0;
     uint32_t last_value = 0;
-    for (uint32_t i = 0; i < poll_iterations && recorded < burst_length; i++) {
+    for (uint32_t i = 0; i < poll_iterations && last_value != final_value && recorded < burst_length; i++) {
         const uint32_t value = overlay::FdsNeo::fds_read_de_status(go_inst);
         if (value != 0 && value != kSessionGo && value != last_value) {
             status[kSlotFirstValue + recorded] = value;
@@ -54,10 +56,11 @@ void kernel_main() {
         }
     }
 
+    const bool saw_final = last_value == final_value;
     status[kSlotRecordedCount] = recorded;
-    fds_kernel::finish(status, l1_address, num_slots, (recorded == burst_length) ? kComplete : kTimeoutBurst);
+    fds_kernel::finish(status, l1_address, num_slots, saw_final ? kComplete : kTimeoutBurst);
 
-    if (recorded == burst_length) {
+    if (saw_final) {
         overlay::FdsNeo::fds_done(kTokenRecorded);
     }
 }

@@ -10,8 +10,8 @@
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include "impl/host_api/temp_quasar_api.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -178,6 +178,122 @@ TEST_F(ProgramSpecTestQuasar, CPU_UnpackToDestModePlacedAtDfbIdSlot) {
     EXPECT_EQ(built_config.unpack_to_dest_mode.size(), env_->get_device_properties().num_dataflow_buffers());
     EXPECT_EQ(built_config.unpack_to_dest_mode[impl.get_dfb_handle("dfb_1")], UnpackToDestMode::UnpackToDestFp32);
     EXPECT_EQ(built_config.unpack_to_dest_mode[impl.get_dfb_handle("dfb_0")], UnpackToDestMode::Default);
+}
+
+// ============================================================================
+// SFPU-pipeline opt-in (uses_sfpu_pipeline_dfbs -> DFB_SFPU_PIPELINE)
+// ============================================================================
+// This one is not a precision knob: with it false, TRISC3 compiles no DFB ops
+// at all, so a DFB that expects TRISC3 to post or ack credit waits forever.
+// The flag is derived from the same two lists RegisterDataflowBuffers turns
+// into a DFB's unpack_on_trisc3 / pack_on_trisc3, and these pin that it stays
+// off unless one of them names a DFB.
+
+namespace {
+
+// The compute kernel in MakeMinimalValidProgramSpec consumes "dfb_0".
+constexpr const char* kComputeKernel = "compute_kernel";
+
+// Copies rather than moves: the assignment is in a loop, so moving would hand a
+// moved-from value to a second compute kernel.
+ProgramSpec SpecWithCompute2xx(const std::optional<ComputeHardwareConfig::Compute2XXConfig>& cfg) {
+    ProgramSpec spec = MakeMinimalValidProgramSpec();
+    for (auto& kernel : spec.kernels) {
+        if (kernel.is_compute_kernel()) {
+            std::get<ComputeHardwareConfig>(kernel.hw_config).config_2xx = cfg;
+        }
+    }
+    return spec;
+}
+
+bool EmitsSfpuPipelineDefine(const Program& program) {
+    bool found = false;
+    program.impl().get_kernel_by_spec_name(kComputeKernel)->process_defines([&](const auto& k, const auto&) {
+        if (k == "DFB_SFPU_PIPELINE") {
+            found = true;
+        }
+    });
+    return found;
+}
+
+const experimental::quasar::QuasarComputeConfig& BuiltQuasarConfig(
+    const Program& program, experimental::quasar::QuasarComputeConfig& storage) {
+    storage = std::get<experimental::quasar::QuasarComputeConfig>(
+        program.impl().get_kernel_by_spec_name(kComputeKernel)->config());
+    return storage;
+}
+
+}  // namespace
+
+TEST_F(ProgramSpecTestQuasar, CPU_SfpuPipelineOffWithoutConfig2xx) {
+    Program program(*mesh_device_, SpecWithCompute2xx(std::nullopt));
+
+    experimental::quasar::QuasarComputeConfig built;
+    EXPECT_FALSE(BuiltQuasarConfig(program, built).uses_sfpu_pipeline_dfbs);
+    EXPECT_FALSE(EmitsSfpuPipelineDefine(program));
+}
+
+TEST_F(ProgramSpecTestQuasar, CPU_SfpuPipelineOffWhenBothListsEmpty) {
+    Program program(*mesh_device_, SpecWithCompute2xx(ComputeHardwareConfig::Compute2XXConfig{}));
+
+    experimental::quasar::QuasarComputeConfig built;
+    EXPECT_FALSE(BuiltQuasarConfig(program, built).uses_sfpu_pipeline_dfbs);
+    EXPECT_FALSE(EmitsSfpuPipelineDefine(program));
+}
+
+TEST_F(ProgramSpecTestQuasar, CPU_SfpuPipelineOnForConsumedDfb) {
+    Program program(
+        *mesh_device_,
+        SpecWithCompute2xx(
+            ComputeHardwareConfig::Compute2XXConfig{.sfpu_pipeline_consumed_dfbs = {DFBSpecName{"dfb_0"}}}));
+
+    experimental::quasar::QuasarComputeConfig built;
+    EXPECT_TRUE(BuiltQuasarConfig(program, built).uses_sfpu_pipeline_dfbs);
+    EXPECT_TRUE(EmitsSfpuPipelineDefine(program));
+}
+
+// The produced list needs a DFB the compute kernel actually binds as a producer: the
+// hardware-config validation rejects an entry the kernel does not produce.
+TEST_F(ProgramSpecTestQuasar, CPU_SfpuPipelineOnForProducedDfb) {
+    NodeCoord node{0, 0};
+
+    ProgramSpec spec;
+    spec.name = "test_program";
+
+    auto compute = MakeMinimalGen2ComputeKernel(kComputeKernel);
+    auto dm = MakeMinimalGen2DMKernel("dm_kernel");
+
+    auto dfb = MakeMinimalDFB("dfb_out");
+    dfb.data_format_metadata = tt::DataFormat::Float16_b;
+
+    compute.dfb_bindings.push_back(ProducerOf(DFBSpecName{"dfb_out"}, "out0"));
+    dm.dfb_bindings.push_back(ConsumerOf(DFBSpecName{"dfb_out"}, "in0"));
+
+    std::get<ComputeHardwareConfig>(compute.hw_config).config_2xx =
+        ComputeHardwareConfig::Compute2XXConfig{.sfpu_pipeline_produced_dfbs = {DFBSpecName{"dfb_out"}}};
+
+    spec.kernels = {compute, dm};
+    spec.dataflow_buffers = {dfb};
+    spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {kComputeKernel, "dm_kernel"})};
+
+    Program program(*mesh_device_, spec);
+
+    experimental::quasar::QuasarComputeConfig built;
+    EXPECT_TRUE(BuiltQuasarConfig(program, built).uses_sfpu_pipeline_dfbs);
+    EXPECT_TRUE(EmitsSfpuPipelineDefine(program));
+}
+
+// The two shapes compile different TRISC3 images, so they must not share a cached binary.
+TEST_F(ProgramSpecTestQuasar, CPU_SfpuPipelineChangesTheKernelHash) {
+    Program off(*mesh_device_, SpecWithCompute2xx(ComputeHardwareConfig::Compute2XXConfig{}));
+    Program on(
+        *mesh_device_,
+        SpecWithCompute2xx(
+            ComputeHardwareConfig::Compute2XXConfig{.sfpu_pipeline_consumed_dfbs = {DFBSpecName{"dfb_0"}}}));
+
+    EXPECT_NE(
+        off.impl().get_kernel_by_spec_name(kComputeKernel)->compute_hash(),
+        on.impl().get_kernel_by_spec_name(kComputeKernel)->compute_hash());
 }
 
 }  // namespace

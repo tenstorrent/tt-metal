@@ -343,7 +343,8 @@ ttnn::device_operation::ProgramArtifacts MatmulUnifiedProgramFactory::create_pro
     if (plan.fp32_dest_acc_en) {
         // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode. The partials are
         // reloaded with a data copy into DST, so unpack them straight to DST and keep fp32 precision;
-        // fp32 operands feed the FPU and go through SrcA/SrcB.
+        // fp32 operands feed the FPU and go through SrcA/SrcB. On Quasar the kernel wraps the copy in
+        // tile_regs_borrow/return, so the to-dest reload and the matmul's SrcA/SrcB unpacks don't share a section.
         auto is_32bit = [](tt::DataFormat format) {
             return format == tt::DataFormat::Float32 || format == tt::DataFormat::Int32 ||
                    format == tt::DataFormat::UInt32;

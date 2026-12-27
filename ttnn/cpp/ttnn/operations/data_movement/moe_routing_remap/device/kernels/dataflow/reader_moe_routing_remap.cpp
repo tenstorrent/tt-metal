@@ -5,31 +5,27 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 
 void kernel_main() {
-    constexpr uint32_t routing_weights_dfb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t local_weights_idxs_dfb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t num_cluster_experts = get_compile_time_arg_val(2);
-    constexpr uint32_t num_non_zero_per_device = get_compile_time_arg_val(3);
-    constexpr uint32_t weight_datum_size_bytes = get_compile_time_arg_val(4);
+    constexpr uint32_t num_cluster_experts = get_arg(args::num_cluster_experts);
+    constexpr uint32_t num_non_zero_per_device = get_arg(args::num_non_zero_per_device);
+    constexpr uint32_t weight_datum_size_bytes = get_arg(args::weight_datum_size_bytes);
 
     constexpr uint32_t routing_weights_page_size_bytes = weight_datum_size_bytes * num_cluster_experts;
 
-    constexpr auto routing_weights_args = TensorAccessorArgs<5>();
-
     using weight_addr_t = tt::data_movement::common::ByteSizeAddressType<weight_datum_size_bytes>::type;
 
-    const auto routing_weights_base_address = get_arg_val<uint32_t>(0);
-    const auto device_weights_count_offset = get_arg_val<uint32_t>(1);
+    const auto device_weights_count_offset = get_arg(args::device_weights_count_offset);
 
-    const auto routing_weights_addrgen = TensorAccessor(routing_weights_args, routing_weights_base_address);
+    const auto routing_weights_addrgen = TensorAccessor(tensor::routing_weights);
 
     Noc noc;
-    DataflowBuffer routing_weights_dfb(routing_weights_dfb_id);
-    DataflowBuffer local_weights_idxs_dfb(local_weights_idxs_dfb_id);
+    DataflowBuffer routing_weights_dfb(dfb::routing_weights);
+    DataflowBuffer local_weights_idxs_dfb(dfb::local_weights_idxs);
 
     routing_weights_dfb.reserve_back(1);
     const uint32_t routing_weights_l1_addr = routing_weights_dfb.get_write_ptr();
@@ -47,9 +43,12 @@ void kernel_main() {
     auto local_weight_idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(local_weights_idxs_l1_addr);
 
     noc.async_read_barrier();
+    // Mask off the IEEE-754 sign bit so -0.0 (bf16 0x8000 / fp32 0x80000000) is treated as zero.
+    constexpr weight_addr_t magnitude_mask =
+        static_cast<weight_addr_t>(static_cast<weight_addr_t>(~weight_addr_t{0}) >> 1);
     for (uint32_t i = 0, weight_offset_count = 0, device_weights_count = 0; i < num_cluster_experts; ++i) {
         const auto& val = routing_weights_ptr[i];
-        if (val != 0) {
+        if ((val & magnitude_mask) != 0) {
             if (weight_offset_count < device_weights_count_offset) {
                 ++weight_offset_count;
             } else {

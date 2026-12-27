@@ -9,13 +9,13 @@
 
 #include "device_fixture.hpp"
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "dispatch/memcpy.hpp"
 #include <impl/debug/dprint_server.hpp>
@@ -73,6 +73,10 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, HostHugepagePcieLoopback) {
     TT_FATAL(device->is_mmio_capable(), "Host hugepage test requires an MMIO-capable device");
 
     auto& cluster = MetalContext::instance().get_cluster();
+    if (cluster.get_soc_desc(device->id()).get_cores(CoreType::PCIE, CoordSystem::TRANSLATED).empty()) {
+        GTEST_SKIP() << "The SOC descriptor has no PCIe core, so the kernel's PCIe NoC endpoint names no tile";
+    }
+
     const ChipId mmio_device_id = cluster.get_associated_mmio_device(device->id());
     const uint16_t channel = cluster.get_assigned_channel_for_device(device->id());
 

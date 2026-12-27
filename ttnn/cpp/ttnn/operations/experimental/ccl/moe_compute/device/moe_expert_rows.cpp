@@ -9,10 +9,10 @@
 #include <cmath>
 #include <limits>
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "moe_compute_device_operation.hpp"
 #include "moe_expert_rows_plan.hpp"
@@ -158,17 +158,17 @@ void MoEExpertRowsDeviceOperation::validate_on_program_cache_miss(
 }
 
 MoEExpertRowsDeviceOperation::spec_return_value_t MoEExpertRowsDeviceOperation::compute_output_specs(
-    const operation_attributes_t& args, const tensor_args_t& /*tensor_args*/) {
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& shape = args.shape;
     const uint32_t rows = std::min(shape.tokens * shape.top_k, shape.local_experts * shape.tokens);
     const auto rows_spec = tt::tt_metal::TensorSpec(
         ttnn::Shape({rows, shape.hidden_size}),
         tt::tt_metal::TensorLayout(
             DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), ttnn::DRAM_MEMORY_CONFIG));
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.input_tensor.device()).dram_alignment();
     const uint32_t table_bytes =
-        expert_rows::table_layout(
-            shape.tokens, shape.top_k, shape.local_experts, tt::tt_metal::hal::get_dram_alignment())
-            .bytes;
+        expert_rows::table_layout(shape.tokens, shape.top_k, shape.local_experts, dram_alignment).bytes;
     const auto table_spec = tt::tt_metal::TensorSpec(
         ttnn::Shape({1, table_bytes / kBf16Bytes}),
         tt::tt_metal::TensorLayout(
@@ -193,6 +193,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     std::vector<ttnn::Tensor>& tensor_return_value) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* mesh_device = tensor_args.input_tensor.device();
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*mesh_device);
     const auto& shape = args.shape;
     const uint32_t hidden_tiles = shape.hidden_tiles();
     const uint32_t intermediate_tiles = shape.intermediate_tiles();
@@ -337,8 +338,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"mask_words", static_cast<uint32_t>(all_mask.size())},
         {"sem_entries", sem_entries},
         {"sem_table", sem_table},
-        {"l1_alignment", tt::tt_metal::hal::get_l1_alignment()},
-        {"dram_alignment", tt::tt_metal::hal::get_dram_alignment()},
+        {"l1_alignment", device_properties.node_local_mem_alignment()},
+        {"dram_alignment", device_properties.dram_alignment()},
         {"routing_own_mapping", routing.own_mapping},
         {"routing_source_mappings", routing.source_mappings},
         {"routing_token_ids", routing.token_ids},
@@ -356,10 +357,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"w2_slice_tiles", layout.w2_slice_tiles},
     };
     std::vector<uint32_t> reader_ct_pos;
-    tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_indices_tensor.buffer()).append_to(reader_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_scores_tensor.buffer()).append_to(reader_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_mapping_tensor.buffer()).append_to(reader_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*table_tensor.buffer()).append_to(reader_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.expert_indices_tensor.mesh_tensor()).append_to(reader_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.expert_scores_tensor.mesh_tensor()).append_to(reader_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.expert_mapping_tensor.mesh_tensor()).append_to(reader_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(table_tensor.mesh_tensor()).append_to(reader_ct_pos);
 
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_ct = {
         {"cb_activated", cb_activated},
@@ -391,8 +392,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"chunk_piece_max", plan.chunk_piece_max},
     };
     std::vector<uint32_t> writer_ct_pos;
-    tt::tt_metal::TensorAccessorArgs(*tensor_args.input_tensor.buffer()).append_to(writer_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*rows_tensor.buffer()).append_to(writer_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.input_tensor.mesh_tensor()).append_to(writer_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(rows_tensor.mesh_tensor()).append_to(writer_ct_pos);
 
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs compute_ct = {
         {"block_tiles", plan.block_tiles},
@@ -477,10 +478,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         }
         tt::tt_metal::KernelDescriptor::RTArgList reader_args;
         reader_args.push_back(member.bank);
-        reader_args.push_back(tensor_args.expert_indices_tensor.buffer());
-        reader_args.push_back(tensor_args.expert_scores_tensor.buffer());
-        reader_args.push_back(tensor_args.expert_mapping_tensor.buffer());
-        reader_args.push_back(table_tensor.buffer());
+        reader_args.push_back(tensor_args.expert_indices_tensor.mesh_tensor());
+        reader_args.push_back(tensor_args.expert_scores_tensor.mesh_tensor());
+        reader_args.push_back(tensor_args.expert_mapping_tensor.mesh_tensor());
+        reader_args.push_back(table_tensor.mesh_tensor());
         reader_args.append(
             {layer_weights[0],
              layer_weights[1],
@@ -499,8 +500,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         desc.kernels[kRowsReaderKernelIdx].emplace_runtime_args(member.core, reader_args);
 
         tt::tt_metal::KernelDescriptor::RTArgList writer_args;
-        writer_args.push_back(tensor_args.input_tensor.buffer());
-        writer_args.push_back(rows_tensor.buffer());
+        writer_args.push_back(tensor_args.input_tensor.mesh_tensor());
+        writer_args.push_back(rows_tensor.mesh_tensor());
         writer_args.append(
             {member.activated_columns,
              member.first_column,

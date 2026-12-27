@@ -4,8 +4,8 @@
 
 // The expert rows path's placement program, on the combine cores: place.cpp writes moe_compute's outputs from the rows
 // and the routing table; with a combine, rows_combine.cpp sends every routed row to the combine output.
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "moe_compute_device_operation.hpp"
 #include "moe_compute_program_factory.hpp"
@@ -49,7 +49,10 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
     const uint32_t top_k = tensor_args.tilize_expert_indices_tensor.logical_shape()[-1];
     const uint32_t local_experts = tensor_args.matmul_w0_w1_tensor.logical_shape()[2];
     const uint32_t height_shards = args.num_token_parallel_cores, width_shards = args.num_data_parallel_cores;
-    const PlaceLayout place = place_layout(tokens, top_k, local_experts);
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*mesh_device);
+    const uint32_t dram_alignment = device_properties.dram_alignment();
+    const PlaceLayout place =
+        place_layout(tokens, top_k, local_experts, device_properties.node_local_mem_alignment(), dram_alignment);
     TT_FATAL(
         table.buffer()->size() >= place.table.bytes,
         "moe_compute expert rows placement program: routing table is {} B, expected {}",
@@ -108,17 +111,17 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
         {"grid_h", grid.y},
         {"program_cores", static_cast<uint32_t>(cores.size())},
         {"row_bytes", row_bytes},
-        {"dram_alignment", tt::tt_metal::hal::get_dram_alignment()},
+        {"dram_alignment", dram_alignment},
         {"scratch_e_t", place.scratch_e_t},
         {"scratch_activation", place.scratch_activation},
         {"scratch_count_row", place.scratch_count_row},
         {"scratch_table", place.scratch_table},
     };
     std::vector<uint32_t> place_ct_pos;
-    tt::tt_metal::TensorAccessorArgs(*row_buffer.buffer()).append_to(place_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*e_t_out.buffer()).append_to(place_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*activation_out.buffer()).append_to(place_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*table.buffer()).append_to(place_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(row_buffer.mesh_tensor()).append_to(place_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(e_t_out.mesh_tensor()).append_to(place_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(activation_out.mesh_tensor()).append_to(place_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(table.mesh_tensor()).append_to(place_ct_pos);
     desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
         .kernel_source = std::string(kKernelDir) + "place.cpp",
         .core_ranges = core_set,
@@ -132,12 +135,12 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
     });
     for (uint32_t core_index = 0; core_index < cores.size(); ++core_index) {
         tt::tt_metal::KernelDescriptor::RTArgList place_args;
-        place_args.push_back(row_buffer.buffer());
-        place_args.push_back(e_t_out.buffer());
-        place_args.push_back(activation_out.buffer());
-        place_args.push_back(counts_out.buffer());
-        place_args.push_back(double_buffer.buffer());
-        place_args.push_back(table.buffer());
+        place_args.push_back(row_buffer.mesh_tensor());
+        place_args.push_back(e_t_out.mesh_tensor());
+        place_args.push_back(activation_out.mesh_tensor());
+        place_args.push_back(counts_out.mesh_tensor());
+        place_args.push_back(double_buffer.mesh_tensor());
+        place_args.push_back(table.mesh_tensor());
         place_args.append({core_index / width_shards, core_index % width_shards, core_index});
         place_args.append(virtual_coords.xs);
         place_args.append(virtual_coords.ys);
@@ -156,7 +159,7 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
         output.buffer()->page_size(),
         row_bytes);
     const uint32_t senders = cores.size();
-    const CombineLayout layout = combine_layout(tokens, top_k, hidden_size, senders);
+    const CombineLayout layout = combine_layout(tokens, top_k, hidden_size, senders, dram_alignment);
     create_cb(desc, core_set, kCombineScratchCb, layout.bytes, tt::DataFormat::UInt32, layout.bytes);
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs combine_ct = {
         {"cb_scratch", kCombineScratchCb},
@@ -166,7 +169,7 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
         {"row_stride", layout.row_stride},
         {"batch_rows", layout.batch_rows},
         {"sender_rows_max", layout.sender_rows_max},
-        {"dram_alignment", tt::tt_metal::hal::get_dram_alignment()},
+        {"dram_alignment", dram_alignment},
         {"top_k", top_k},
         {"local_experts", local_experts},
         {"scratch_head", layout.scratch_head},
@@ -200,9 +203,9 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
         combine_defines.emplace_back("COMBINE_FABRIC", "1");
     }
     std::vector<uint32_t> combine_ct_pos;
-    tt::tt_metal::TensorAccessorArgs(*output.buffer()).append_to(combine_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*row_buffer.buffer()).append_to(combine_ct_pos);
-    tt::tt_metal::TensorAccessorArgs(*table.buffer()).append_to(combine_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(combine_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(row_buffer.mesh_tensor()).append_to(combine_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(table.mesh_tensor()).append_to(combine_ct_pos);
     TT_FATAL(
         desc.kernels.size() == kCombineKernelIdx,
         "moe_compute expert rows placement program: the combine is kernel {}, expected {}",
@@ -221,7 +224,7 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
             },
     });
     auto& combine_kernel = desc.kernels.back();
-    combine_kernel.emplace_common_runtime_args({output.buffer(), row_buffer.buffer(), table.buffer()});
+    combine_kernel.emplace_common_runtime_args({output.mesh_tensor(), row_buffer.mesh_tensor(), table.mesh_tensor()});
     for (uint32_t sender = 0; sender < senders; ++sender) {
         tt::tt_metal::KernelDescriptor::RTArgList combine_args;
         combine_args.push_back(sender);

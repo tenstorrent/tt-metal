@@ -9,20 +9,37 @@
 #include <limits>
 #include <set>
 
-#include "tt-metalium/allocator.hpp"
+#include "tt-metalium/mesh/allocator.hpp"
 #include "tt-metalium/workload/specification/kernel_spec.hpp"
 #include "tt-metalium/experimental/device.hpp"
-#include "tt-metalium/buffer_types.hpp"
-#include "tt-metalium/hal.hpp"
-#include "tt-metalium/kernel_types.hpp"
-#include "tt-metalium/mesh_device.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/discovery/hal.hpp"
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include <internal/mesh_device.hpp>
 
 namespace ttnn::operations::matmul::utilities {
+
+bool fused_bias_sharded_like_dram_width_sharded_in1(
+    const tt::tt_metal::TensorSpec& bias_spec, const tt::tt_metal::TensorSpec& in1_spec) {
+    const auto is_dram_width_sharded = [](const tt::tt_metal::MemoryConfig& memory_config) {
+        return memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
+               memory_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED &&
+               memory_config.shard_spec().has_value();
+    };
+    if (!is_dram_width_sharded(bias_spec.memory_config()) || !is_dram_width_sharded(in1_spec.memory_config())) {
+        return false;
+    }
+    const auto& bias_shard_spec = bias_spec.memory_config().shard_spec().value();
+    const auto& in1_shard_spec = in1_spec.memory_config().shard_spec().value();
+    return bias_shard_spec.grid == in1_shard_spec.grid && bias_shard_spec.orientation == in1_shard_spec.orientation &&
+           bias_shard_spec.shape[1] == in1_shard_spec.shape[1] &&
+           bias_spec.tile().get_width() == in1_spec.tile().get_width();
+}
 
 uint32_t get_estimated_size_of_cbs(
     uint32_t per_core_M,
@@ -566,15 +583,20 @@ std::vector<DramBankReaderAssignment> get_dram_bank_reader_assignments(
                         continue;
                     }
                     // All readers address the bank by allocator bank id on the same NOC and therefore target the same
-                    // firmware-approved endpoint. Place additional readers near the bank's primary
-                    // reader to minimize NOC hops without routing one NOC to multiple endpoints.
-                    // This factory shares one logical reader placement across the mesh, as it
-                    // already does for primary readers. Use a representative chip for the hop
-                    // heuristic; bank addressing still uses each executing chip's allocator table.
-                    const uint32_t cost = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                        &device, coord, candidate, primary_workers[bank], noc);
-                    // Equal-cost candidates use the same endpoint and hop count. Keep the first candidate in ascending
-                    // x/y scan order so that the assignment is deterministic without adding a second routing objective.
+                    // firmware-approved endpoint. Rank candidates by the route the bank's data takes to them: NOC0
+                    // delivers a read response from the endpoint east, then south. No worker row or column lies
+                    // between the endpoint and the primary reader, so hops from the primary to a candidate equal the
+                    // endpoint -> candidate route length minus a fixed per-bank amount. Counting hops the other way
+                    // (candidate -> primary) favours the core just north of the primary, which the data reaches only
+                    // by wrapping south round the whole column, through column links other banks' readers use too.
+                    // Hops are measured on the chip at `coord`; differently harvested chips can get different extra
+                    // readers, and the program factory then builds one program per chip.
+                    const uint32_t hops = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                        &device, coord, primary, candidate, noc);
+                    // Ties: prefer the primary's own row (fewest rows south of it), so the bank's stream stays on
+                    // its row segment; then the first candidate in ascending x/y scan order (deterministic).
+                    const uint32_t rows_south = (y + worker_grid.y - primary.y) % worker_grid.y;
+                    const uint32_t cost = hops * worker_grid.y + rows_south;
                     if (cost < best_cost) {
                         found = true;
                         best_cost = cost;

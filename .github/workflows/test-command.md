@@ -57,7 +57,7 @@ concurrency:
   group: "gh-aw-${{ github.workflow }}-${{ github.event.issue.number }}"
 
 engine: copilot
-model: claude-sonnet-5
+model: claude-sonnet-5.5
 
 # Cost backstop, matching the skills-reviewer workflows. `/test` is invoked by hand, so
 # spend scales with how often developers reach for it rather than with repo activity —
@@ -525,6 +525,10 @@ post-steps:
       finish_ok=1
 
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   mentions: false
   add-comment:
     # Exactly one report per invocation: what was selected, why, and links to the runs.

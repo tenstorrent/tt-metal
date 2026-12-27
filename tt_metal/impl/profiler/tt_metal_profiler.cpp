@@ -2,14 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 #include <core_descriptor.hpp>
-#include <device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
-#include <host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include "impl/profiler/profiler.hpp"
-#include <mesh_workload.hpp>
-#include <mesh_command_queue.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/profiler/tt_metal_profiler.hpp"
 #include <algorithm>
 #include <chrono>
@@ -33,26 +34,26 @@
 #include <queue>
 
 #include <tt_stl/assert.hpp>
-#include "buffer.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdev/profiler_common.h"
 #include "context/context_types.hpp"
 #include "context/metal_context.hpp"
 #include "context/metal_env_accessor.hpp"
-#include "kernel_types.hpp"
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
 #include "llrt.hpp"
 #include "llrt/hal.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include "mesh_device.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
-#include "profiler_optional_metadata.hpp"
+#include "tt-metalium/observability/profiler/profiler_optional_metadata.hpp"
 #include "profiler_analysis.hpp"
 #include "profiler_paths.hpp"
 #include "profiler_state.hpp"
 #include "impl/profiler/profiler_types.hpp"
 #include "profiler_state_manager.hpp"
-#include "program.hpp"
+#include "tt-metalium/workload/program.hpp"
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "kernels/kernel.hpp"
@@ -60,7 +61,7 @@
 #include "rtoptions.hpp"
 #include "tracy/Tracy.hpp"
 #include "tracy/TracyTTDevice.hpp"
-#include <distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include <llrt/tt_cluster.hpp>
@@ -1059,6 +1060,23 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
             const CoreCoord curr_core = device->virtual_core_from_logical_core(core, CoreType::ETH);
             virtual_cores.push_back(curr_core);
         }
+        // The idle ethernet firmware flushes its ERISC0 buffer like the active one, but its zones are only read
+        // when TT_METAL_DEVICE_PROFILER_IDLE_ETH or the RISC-V counter capture asks for them, on Blackhole only.
+        const bool read_idle_eth = env.get_rtoptions().get_profiler_do_idle_eth_cores() ||
+                                   env.get_rtoptions().get_profiler_riscv_pmc_enabled();
+        if (read_idle_eth && env.get_hal().get_arch() != tt::ARCH::BLACKHOLE) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                log_warning(
+                    tt::LogMetal, "TT_METAL_DEVICE_PROFILER_IDLE_ETH reads idle ethernet cores on Blackhole only");
+            }
+        } else if (read_idle_eth) {
+            for (const CoreCoord& core : device->get_inactive_ethernet_cores()) {
+                const CoreCoord curr_core = device->virtual_core_from_logical_core(core, CoreType::ETH);
+                virtual_cores.push_back(curr_core);
+            }
+        }
     }
 
     if (env.get_rtoptions().get_profiler_do_dispatch_cores()) {
@@ -1071,7 +1089,14 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
         }
     }
 
-    return virtual_cores;
+    // A dispatch core type of ETH puts the idle ethernet cores in the dispatch pool too.
+    std::vector<CoreCoord> unique_cores;
+    for (const CoreCoord& core : virtual_cores) {
+        if (std::find(unique_cores.begin(), unique_cores.end(), core) == unique_cores.end()) {
+            unique_cores.push_back(core);
+        }
+    }
+    return unique_cores;
 }
 
 void ReadDeviceProfilerResults(

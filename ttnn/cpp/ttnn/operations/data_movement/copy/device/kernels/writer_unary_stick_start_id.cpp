@@ -7,20 +7,18 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t stick_size = get_arg_val<uint32_t>(1);
-    uint32_t num_sticks = get_arg_val<uint32_t>(2);
-    uint32_t start_id = get_arg_val<uint32_t>(3);
-    uint32_t num_shards = get_arg_val<uint32_t>(4);
+    uint32_t stick_size = get_arg(args::stick_size);
+    uint32_t num_sticks = get_arg(args::num_sticks);
+    uint32_t start_id = get_arg(args::start_id);
+    uint32_t num_shards = get_arg(args::num_shards);
 
-    constexpr uint32_t dfb_id_out0 = get_compile_time_arg_val(0);
-    constexpr auto dst_args = TensorAccessorArgs<2>();
-    DataflowBuffer dfb_out0(dfb_id_out0);
+    DataflowBuffer dfb_out0(dfb::out0);
 
     Noc noc;
-    const auto s0 = TensorAccessor(dst_args, dst_addr);
+    const auto s0 = TensorAccessor(tensor::dst);
 
 #ifdef BACKWARDS
     uint32_t end_id = start_id - num_sticks;

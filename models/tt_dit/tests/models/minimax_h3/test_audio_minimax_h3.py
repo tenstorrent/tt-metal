@@ -39,6 +39,7 @@ from ....parallel.config import ParallelFactor
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import resolve_mesh_preset
 from ....utils.check import assert_quality
+from ....utils.tracing import Tracer
 from .common import build_audio_decoder, load_config, psnr, weights_subdir
 
 # The vocoder needs extra L1 scratch, as the LTX audio tests do.
@@ -480,7 +481,7 @@ def test_audio_decode_traced(mesh_device):
         f"PERF audio_decode_5s untraced {untraced_s:.4f} s | traced {traced_s:.4f} s "
         f"-> {untraced_s / traced_s:.2f}x"
     )
-    decoder.release_trace()
+    Tracer.release_all()
 
     assert psnr_db > 60.0, f"traced output diverges from untraced: PSNR {psnr_db:.2f} dB"
 
@@ -635,16 +636,14 @@ def test_audio_decode_t_parallel(mesh_device, num_latent_frames):
     baseline_out = None
     baseline_s = None
     results = []
-    # Run the pipeline's own CCL preset (Ring, two links on 4x8) so the gate exercises production settings;
-    # an unlisted mesh shape (1x32) has no preset and keeps the single-link line.
-    preset = resolve_mesh_preset(tuple(mesh_device.shape), required=False)
-    num_links = preset.get("num_links", 1)
-    topology = preset.get("topology", ttnn.Topology.Linear)
-    logger.info(f"CCL for the sharded decoders: num_links={num_links}, topology={topology}")
+    # Run the pipeline's own CCL links (two on 4x8) on the fabric's topology so the gate exercises production
+    # settings; an unlisted mesh shape (1x32) has no preset and keeps a single link.
+    num_links = resolve_mesh_preset(tuple(mesh_device.shape), required=False).get("num_links", 1)
+    logger.info(f"CCL for the sharded decoders: num_links={num_links}")
 
     for factor, axis in factors:
         pc = None if factor <= 1 else ParallelFactor(factor=factor, mesh_axis=axis)
-        ccl = None if pc is None else CCLManager(mesh_device, num_links=num_links, topology=topology)
+        ccl = None if pc is None else CCLManager(mesh_device, num_links=num_links)
         try:
             decoder = _build(mesh_device, config, converted, pc, ccl)
             out = decoder(latents)

@@ -18,6 +18,7 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "internal/debug/stack_usage.h"
+#include "internal/profiler/riscv_pmc.hpp"
 
 #include <kernel_includes.hpp>
 
@@ -34,7 +35,9 @@ uint32_t _start() {
     {
         DeviceZoneScopedMainChildN("IDLE-ERISC-KERNEL");
         WAYPOINT("K");
+        RiscvPmcBegin();
         kernel_main();
+        RiscvPmcEnd();
         WAYPOINT("KD");
         if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
             WAYPOINT("NKFW");

@@ -10,7 +10,7 @@
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "padded_slice_device_operation_types.hpp"
 #include "padded_slice_rm_program_factory.hpp"
 #include "padded_slice_tile_program_factory.hpp"
@@ -44,6 +44,7 @@ ttnn::experimental::prim::PaddedSliceDeviceOperation::tensor_return_value_t padd
     const ttnn::Shape& padded_slice_end,
     const ttnn::Shape& step,
     const MemoryConfig& output_mem_config,
-    const std::optional<Tensor>& preallocated_output = std::nullopt);
+    const std::optional<Tensor>& preallocated_output = std::nullopt,
+    const std::optional<float>& pad_value = std::nullopt);
 
 }  // namespace ttnn::prim

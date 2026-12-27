@@ -17,29 +17,31 @@ import random
 import sys
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import os
 import numpy as np
 import torch
 import ttml
 import ttnn
+from ttml.common.config import TrainingConfig
 from ttml.common.schedulers import CosineAnnealingScheduler, LambdaScheduler, LinearScheduler, SequentialScheduler
 from ttml import checkpointing
 from ttml.common.utils import (
     build_causal_mask,
     create_optimizer,
     deallocate_tensors,
-    no_grad,
+    get_tt_metal_runtime_root,
     resolve_pad_token_id,
     round_up_to_tile,
-    validate_clip_grad_norm,
+    validate_precision,
 )
 from ttml.modules import RunMode
 
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
+from .tool_calling import tool_response_texts
 
 if TYPE_CHECKING:
     from .rollout_batch_source import RolloutBatchSource, ScoredRolloutBatch
@@ -64,12 +66,15 @@ class RolloutBatch:
             log pi_old(a_t | s_t): the full-vocab log_softmax of logits / temperature
             (unscaled at temperature 0), without top_k/top_p. Padding positions are don't-care; the
             trainer masks them out.
+        loss_mask: [B, max_completion_length] float32, or None to train on all completion tokens.
+            1.0 on a sampled token, 0.0 on a tool-response token.
     """
 
     weight_version: int
     prompts: List[List[int]]
     completions: List[List[int]]
     logprobs: np.ndarray
+    loss_mask: Optional[np.ndarray] = None
 
 
 class RolloutSampler(ABC):
@@ -103,15 +108,16 @@ class RolloutSampler(ABC):
 class RolloutBackend:
     sampler: str
     in_process: bool
-    sync: bool
     weight_push_before_training: bool
+    num_command_queues: int = 1
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(
-        sampler="ttml", in_process=True, sync=True, weight_push_before_training=False
+    "ttml_in_process_sync": RolloutBackend(sampler="ttml", in_process=True, weight_push_before_training=False),
+    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True),
+    "ttt_remote_async": RolloutBackend(
+        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
     ),
-    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, sync=True, weight_push_before_training=True),
 }
 
 
@@ -127,12 +133,14 @@ def build_rollout_sampler(
     model_source: Optional[str] = None,
     mesh_device: Any = None,
     remote_rollout: Optional[RemoteRolloutConfig] = None,
+    multi_turn: Optional[MultiTurnConfig] = None,
+    tools: Sequence[Callable[..., str]] = (),
 ) -> RolloutSampler:
     """Build the :class:`RolloutSampler` named by ``source``.
 
     ``"ttml"`` builds a :class:`TTMLRolloutSampler` that generates with
     ``model`` and ``tokenizer`` (the trainer's own) on the already-open device.
-    ``"ttt"`` builds a :class:`TTTRolloutSampler` for the Llama ``model_source``
+    ``"ttt"`` builds a :class:`TTTRolloutSampler` for ``model_source``
     on the already-open ``mesh_device``, configured by ``remote_rollout``.
     """
     if source == "ttml":
@@ -142,12 +150,12 @@ def build_rollout_sampler(
             model, tokenizer, max_completion_length, temperature, completions_per_prompt, batch_layout
         )
     if source == "ttt":
-        from .remote_rollout.llama_ttt_presets import bf16_attn_bfp8_mlp_optimizations, llama_stop_and_pad
+        from .remote_rollout.ttt_presets import bf16_attn_bfp8_mlp_optimizations, stop_and_pad
         from .remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
 
         if model_source is None or mesh_device is None or remote_rollout is None:
             raise ValueError("rollout sampler 'ttt' needs model_source, mesh_device and remote_rollout")
-        stop_token_ids, pad_token_id = llama_stop_and_pad(model_source)
+        stop_token_ids, pad_token_id = stop_and_pad(model_source)
         return TTTRolloutSampler(
             mesh_device=mesh_device,
             model_source=model_source,
@@ -162,20 +170,43 @@ def build_rollout_sampler(
             temperature=temperature,
             top_k=remote_rollout.top_k,
             top_p=remote_rollout.top_p,
+            seed=remote_rollout.seed,
             dummy_weights=True,
+            multi_turn=multi_turn,
+            tools=tools,
         )
     raise ValueError(f"unknown rollout sampler {source!r}")
 
 
 @dataclass
 class RemoteRolloutConfig:
-    """Rollout rank settings for rollout_backend="ttt_remote_sync"."""
+    """Rollout rank settings for rollout_backend="ttt_remote_sync" and "ttt_remote_async"."""
 
     mesh_shape: List[int]
     max_batch_size: int
     max_seq_len: int
     top_k: int = 32
     top_p: float = 1.0
+    # ttt_remote_async: scored batches buffered on each rank.
+    rollout_queue_capacity: int = 2
+    # Seed of the on-device sampling; get_grpo_config sets training_config.seed when the yaml has no key.
+    seed: Optional[int] = None
+
+
+@dataclass
+class MultiTurnConfig:
+    """Multi-turn tool-calling rollouts, from the grpo_config.multi_turn yaml section."""
+
+    max_turns: int
+    max_tool_response_chars: int = 2048
+
+    def __post_init__(self) -> None:
+        if self.max_turns < 1:
+            raise ValueError(f"grpo_config.multi_turn: 'max_turns' must be >= 1 (got {self.max_turns}).")
+        if self.max_tool_response_chars < 1:
+            raise ValueError(
+                f"grpo_config.multi_turn: 'max_tool_response_chars' must be >= 1 (got {self.max_tool_response_chars})."
+            )
 
 
 @dataclass
@@ -183,8 +214,8 @@ class GRPOConfig:
     epsilon: float
     # Number of completions resident on a single device within one micro-batch.
     # The across-mesh micro-batch size is per_device_train_batch_size *
-    # num_devices, and the per micro-batch prompt count is derived from it (see
-    # GRPOTrainer.train).
+    # num_devices. The generation batch must hold whole prompt groups; a group
+    # can span micro-batches (see GRPOTrainer._prompt_batches).
     per_device_train_batch_size: int
     num_iterations: int
     # Number of micro-batches per generation (effective) batch and per optimizer
@@ -195,8 +226,8 @@ class GRPOConfig:
     gradient_accumulation_steps: int
     # Metrics are accumulated every step and emitted every ``logging_steps``
     # steps as an interval-mean (except ``min_completion_len``,
-    # ``max_completion_len`` and ``logprob_mismatch_max``, ``lr`` where minimum,
-    # maximum, last value is emitted respectively).
+    # ``max_completion_len``, ``logprob_mismatch_max``, ``rollout_staleness_max`` and ``tis_weight_max``, ``lr`` where
+    # minimum, maximum, last value is emitted respectively).
     logging_steps: int
     output_dir: str
     checkpointing: bool
@@ -209,7 +240,18 @@ class GRPOConfig:
     # Which engine generates rollouts and how they reach the trainer (see ROLLOUT_BACKENDS above).
     # "ttml_in_process_sync": TTMLRolloutSampler with the trainer's policy model, same process.
     # "ttt_remote_sync": tt-transformers on rank 1 of a 2-rank tt-run job, on request.
+    # "ttt_remote_async": tt-transformers on rank 1, generating and scoring continuously with the newest pushed weights.
     rollout_backend: str
+    # Token aggregation of the clipped surrogate; values follow TRL's ``loss_type``:
+    #   "grpo"    -> divide each completion's token sum by its length, then average over completions.
+    #   "dr_grpo" -> divide the token sum of all completions by completions * ``max_completion_length``.
+    loss_type: str = "grpo"
+    # How the loss corrects the gap between the rollout log-probs and the trainer's (see GRPO_TRAINER.md):
+    #   "ppo-is"        -> the PPO ratio is pi / pi_rollout.
+    #   "decoupled-tis" -> the trainer recomputes pi_prox once per generation batch; the PPO ratio is pi / pi_prox,
+    #                      and each token's loss is multiplied by min(pi_prox / pi_rollout, tis_cap).
+    importance_sampling: str = "ppo-is"
+    tis_cap: float = 2.0
     # LR schedule; values follow TRL's ``lr_scheduler_type``:
     #   "constant"             -> flat at base_lr; ``warmup_steps`` is ignored.
     #   "constant_with_warmup" -> linear warmup, then flat at base_lr.
@@ -237,13 +279,26 @@ class GRPOConfig:
     # num_generations. Kept only so older configs that still set it construct
     # without error; the trainer ignores any value provided here.
     batch_size: Optional[int] = None
-    # ttt_remote_sync: push the policy weights to the rollout rank at a generation-batch boundary
-    # once N optimizer steps have passed since the last push.
+    # ttt_remote_sync and ttt_remote_async: push the policy weights to the rollout rank at a
+    # generation-batch boundary once N optimizer steps have passed since the last push.
     weight_sync_every: int = 1
-    # ttt_remote_sync: rollout rank settings, from the top-level remote_rollout_config yaml section.
+    # ttt_remote_sync and ttt_remote_async: rollout rank settings, from the top-level
+    # remote_rollout_config yaml section.
     remote_rollout: Optional[RemoteRolloutConfig] = None
+    # ttt_remote_async: drop a batch generated with weights more than max_staleness optimizer steps older than
+    # the policy. None means weight_sync_every.
+    max_staleness: Optional[int] = None
+    # The YAML's training_config.precision block (master_dtype, reduce_dtype) as a dict; get_grpo_config reads it from
+    # there. The trainer applies it once, right after the model is built and before its weights or a trainer
+    # checkpoint load, so fp32 master weights resume unrounded and the optimizer state follows the stored dtype.
+    # None means no block, as in create_optimizer: the parameters keep their dtype and no reduce dtype is stored.
+    precision: Optional[dict] = None
+    # Multi-turn tool-calling rollouts (ttt_remote_* only), from the grpo_config.multi_turn yaml section.
+    multi_turn: Optional[MultiTurnConfig] = None
 
     def __post_init__(self) -> None:
+        validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
+
         # num_generations is the GRPO group size: each prompt must produce at least
         # one completion to form a group (advantages are computed within a group,
         # and the loss normalizes by the completion count). A value <= 0 yields
@@ -259,8 +314,10 @@ class GRPOConfig:
         # the dataset loop. Fail fast at config-construction time.
         for _name, _val in (
             ("per_device_train_batch_size", self.per_device_train_batch_size),
+            ("num_iterations", self.num_iterations),
             ("gradient_accumulation_steps", self.gradient_accumulation_steps),
             ("prompts_to_train", self.prompts_to_train),
+            ("max_completion_length", self.max_completion_length),
         ):
             if _val <= 0:
                 raise ValueError(f"grpo_config: '{_name}' must be > 0 (got {_val}).")
@@ -286,6 +343,8 @@ class GRPOConfig:
                 f"grpo_config: 'lr_scheduler_type' must be one of {sorted(_allowed_lr_scheduler)} "
                 f"(got {self.lr_scheduler_type!r})."
             )
+        if self.loss_type not in ("grpo", "dr_grpo"):
+            raise ValueError(f"grpo_config: 'loss_type' must be one of ['dr_grpo', 'grpo'] (got {self.loss_type!r}).")
         # ``min_lr_rate`` is a fraction of base_lr (TRL semantics). Only
         # consulted by "cosine_with_min_lr"; still validate the range so a
         # misconfigured yaml fails at construction rather than silently.
@@ -311,12 +370,41 @@ class GRPOConfig:
                 f"grpo_config: 'rollout_backend' must be one of {list(ROLLOUT_BACKENDS)} "
                 f"(got {self.rollout_backend!r})."
             )
+        if self.importance_sampling not in ("ppo-is", "decoupled-tis"):
+            raise ValueError(
+                "grpo_config: 'importance_sampling' must be one of ['decoupled-tis', 'ppo-is'] "
+                f"(got {self.importance_sampling!r})."
+            )
+        if self.importance_sampling == "decoupled-tis" and not (math.isfinite(self.tis_cap) and self.tis_cap > 0.0):
+            raise ValueError(f"grpo_config: 'tis_cap' must be a finite number > 0 (got {self.tis_cap}).")
         if self.weight_sync_every < 1:
             raise ValueError(f"grpo_config: 'weight_sync_every' must be >= 1 (got {self.weight_sync_every}).")
         if self.backend.in_process and self.weight_sync_every != 1:
             raise ValueError(
                 f"grpo_config: 'weight_sync_every' does not apply to rollout_backend={self.rollout_backend!r}, "
                 f"which shares the trainer's model (got {self.weight_sync_every})."
+            )
+        if self.max_staleness is None:
+            self.max_staleness = self.weight_sync_every
+        if self.max_staleness < 0:
+            raise ValueError(f"grpo_config: 'max_staleness' must be >= 0 (got {self.max_staleness}).")
+        if self.rollout_backend == "ttt_remote_async":
+            if self.weight_sync_every % self.num_iterations != 0:
+                raise ValueError(
+                    "grpo_config: rollout_backend='ttt_remote_async' needs 'weight_sync_every' to be a multiple of "
+                    f"'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because the "
+                    "trainer pushes weights only between generation batches."
+                )
+            if self.max_staleness < self.weight_sync_every - self.num_iterations:
+                raise ValueError(
+                    f"grpo_config: max_staleness={self.max_staleness} < weight_sync_every - num_iterations="
+                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend='ttt_remote_async': "
+                    "training waits for a fresh batch from inference, and inference waits for new weights from "
+                    "training, forever. 'max_staleness' >= 'weight_sync_every' - 'num_iterations' is required."
+                )
+        if self.multi_turn is not None and self.backend.sampler != "ttt":
+            raise ValueError(
+                f"grpo_config: 'multi_turn' needs a ttt_remote_* rollout_backend (got {self.rollout_backend!r})."
             )
         if not self.backend.in_process and self.remote_rollout is None:
             raise ValueError(
@@ -367,19 +455,32 @@ class GRPOConfig:
         return ROLLOUT_BACKENDS[self.rollout_backend]
 
 
-def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
+def get_grpo_config(yaml_config: dict) -> GRPOConfig:
     """Build a :class:`GRPOConfig` from a top-level YAML config dict.
 
     Looks for ``training_config.grpo_config`` in ``yaml_config`` and constructs
-    a :class:`GRPOConfig` from it. ``output_dir`` defaults to an empty string so
-    callers can fill it in once they have picked a run directory.
+    a :class:`GRPOConfig` from it. ``output_dir`` is ``grpo_config.output_dir`` when the YAML sets it; otherwise
+    ``<TT_METAL_RUNTIME_ROOT>/generated/tt-train/grpo_run/<UTC time>``.
+    The run's ``training_config.precision`` block, if any, becomes ``GRPOConfig.precision``.
     """
     tc = yaml_config.get("training_config", {})
     grpo_section = tc.get("grpo_config")
     if grpo_section is None:
         raise ValueError("training_config must contain a 'grpo_config' section")
     fields = dict(grpo_section)
-    fields.setdefault("output_dir", output_dir)
+    if not fields.get("output_dir"):
+        fields["output_dir"] = os.path.join(
+            get_tt_metal_runtime_root(),
+            "generated/tt-train/grpo_run",
+            datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
+        )
+
+    # The precision block has one place in the YAML, next to the optimizer it is applied with.
+    if "precision" in fields:
+        raise ValueError(
+            "grpo_config: 'precision' belongs under training_config.precision, next to training_config.optimizer."
+        )
+    fields["precision"] = tc.get("precision")
 
     # Backwards-compatibility shim for the transition period.
     # ``micro_batch_size`` was renamed to ``per_device_train_batch_size``. Accept
@@ -401,7 +502,14 @@ def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
 
     remote_section = yaml_config.get("remote_rollout_config")
     if remote_section is not None:
+        remote_section = {"seed": TrainingConfig(yaml_config).seed, **remote_section}
         fields.setdefault("remote_rollout", RemoteRolloutConfig(**remote_section))
+
+    if "multi_turn" in fields:
+        multi_turn = fields.pop("multi_turn")
+        if not isinstance(multi_turn, dict):
+            raise ValueError("grpo_config: 'multi_turn' must be a section; remove it for single-turn rollouts.")
+        fields["multi_turn"] = MultiTurnConfig(**multi_turn)
 
     return GRPOConfig(**fields)
 
@@ -424,6 +532,9 @@ _CSV_BASE_COLUMNS = (
     "rollout_wait_s",
     "weight_sync_time_s",
     "rollout_weight_version",
+    "rollouts_dropped",
+    "rollout_staleness_mean",
+    "rollout_staleness_max",
     "logprob_mismatch_mean",
     "logprob_mismatch_max",
     "clip_frac",
@@ -433,7 +544,7 @@ _CSV_BASE_COLUMNS = (
 # Metric keys that carry per-step sample payloads (not scalars) and should
 # never be forwarded to the CSV or to wandb as scalars. Kept as a module-level
 # constant so both the CSV writer and the wandb sink agree.
-_NON_CSV_KEYS = frozenset({"completions", "prompts", "rewards"})
+_NON_CSV_KEYS = frozenset({"completions", "prompts", "rewards", "tool_responses"})
 
 
 class _MetricStats:
@@ -465,6 +576,8 @@ _AGG_POLICY: dict[str, str] = {
     "max_completion_len": "max",
     "lr": "last",
     "logprob_mismatch_max": "max",
+    "rollout_staleness_max": "max",
+    "tis_weight_max": "max",
 }
 
 
@@ -894,6 +1007,7 @@ def layout_microbatch(
     prompts: List[List[int]],
     completions: List[List[int]],
     pad_token: int,
+    loss_mask_rows: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Right-padded next-token layout for one micro-batch.
 
@@ -901,7 +1015,7 @@ def layout_microbatch(
     prediction: ``inputs[i, :L] = seq[:-1]`` and ``targets[i, :L] = seq[1:]``
     with ``L = len(seq) - 1``; pad tokens fill ``[L, Tp)``. Completion token
     ``j`` is therefore predicted at column ``len(prompts[i]) - 1 + j``, which is
-    where ``mask`` is 1.0. ``Tp`` is the tile-rounded max ``L`` over the
+    where ``mask`` is 1.0, or ``loss_mask_rows[i, j]``. ``Tp`` is the tile-rounded max ``L`` over the
     micro-batch. Padding only on the right means a plain causal mask keeps real
     tokens from attending to pads.
 
@@ -922,7 +1036,7 @@ def layout_microbatch(
         L = len(seq) - 1
         inputs[i, :L] = np.asarray(seq[:-1], dtype=np.uint32)
         targets[i, :L] = np.asarray(seq[1:], dtype=np.uint32)
-        mask[i, len(p) - 1 : len(p) - 1 + len(c)] = 1.0
+        mask[i, len(p) - 1 : len(p) - 1 + len(c)] = 1.0 if loss_mask_rows is None else loss_mask_rows[i, : len(c)]
     return inputs, targets, mask, Tp
 
 
@@ -971,17 +1085,20 @@ def place_old_nlog_probs(
 
 def clipping_stats(
     old_np: np.ndarray, new_np: np.ndarray, mask_np: np.ndarray, adv_np: np.ndarray, eps: float
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Per completion token: ``|log pi - log pi_old|``, and whether the clipped term is the minimum (zero gradient).
+) -> np.ndarray:
+    """Per completion token: whether the clipped term is the minimum (zero gradient).
 
     ``old_np`` / ``new_np`` are ``[B, Tp]`` negative log-probs, ``mask_np`` the completion mask, ``adv_np`` ``[B]``.
     """
-    log_ratio = old_np - new_np
-    ratio = np.exp(log_ratio)
+    ratio = np.exp(old_np - new_np)
     adv = adv_np[:, None]
     clipped = ((ratio > 1.0 + eps) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
-    tokens = mask_np > 0
-    return np.abs(log_ratio[tokens]), clipped[tokens]
+    return clipped[mask_np > 0]
+
+
+def compute_tis_weights(old_np: np.ndarray, prox_np: np.ndarray, mask_np: np.ndarray, cap: float) -> np.ndarray:
+    """Per token ``min(pi_prox / pi_rollout, cap)`` from ``[B, Tp]`` negative log-probs; 0 where ``mask_np`` is 0."""
+    return np.minimum(np.exp(np.clip(old_np - prox_np, -20.0, 20.0)), cap) * mask_np
 
 
 def save_checkpoint(
@@ -1035,11 +1152,23 @@ def save_checkpoint(
 
 
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
-    if config.backend.sampler == "ttt" and transformer_config.model_type != "llama":
+    if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
-            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} supports Llama models only, "
+            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} supports Llama and Qwen3 models only, "
             f"got model_type={transformer_config.model_type!r}."
         )
+    if config.multi_turn is not None and transformer_config.model_type != "qwen3":
+        raise ValueError(
+            "GRPOTrainer: grpo_config.multi_turn supports Qwen3 models only, "
+            f"got model_type={transformer_config.model_type!r}."
+        )
+    # Only Llama reads dropout_prob; Qwen3 has no dropout.
+    if (
+        config.importance_sampling == "decoupled-tis"
+        and transformer_config.model_type == "llama"
+        and transformer_config.dropout_prob > 0.0
+    ):
+        raise ValueError("GRPOTrainer: importance_sampling='decoupled-tis' does not support a model with dropout.")
     if config.backend.in_process:
         return
     if getattr(device_config, "enable_fsdp", False):
@@ -1066,6 +1195,7 @@ class GRPOTrainer:
         optimizer_dict: Optional[dict] = None,
         callbacks: Optional[List[Any]] = None,
         reward_funcs: Optional[List[Callable[..., List[float]]]] = None,
+        tools: Sequence[Callable[..., str]] = (),
     ) -> None:
         """
         Args:
@@ -1077,6 +1207,10 @@ class GRPOTrainer:
                 with checkpoints.
             dataset_func: Zero-argument callable that returns the training
                 dataset. The trainer calls it once, in the constructor.
+            config: The run's :class:`GRPOConfig`. Its ``precision`` block is
+                applied once, right after the model is built and before its
+                weights or a trainer checkpoint load.
+            tools: Functions the model can call; needs ``config.multi_turn``.
 
         The trainer opens the device and builds the policy model and tokenizer
         (``self.model`` / ``self.tokenizer``) with
@@ -1092,18 +1226,31 @@ class GRPOTrainer:
         With ``rollout_backend="ttt_remote_sync"`` the same script runs on both tt-run ranks. Rank
         1 only opens the rollout mesh and builds its :class:`RolloutSampler`
         and RPC server; it never calls ``dataset_func``, and ``train()``
-        serves rollouts there.
+        serves rollouts there. In ``ttt_remote_async`` mode rank 1 also calls
+        ``dataset_func`` and generates and scores its batches in a loop.
         """
         if optimizer_dict is None:
             raise ValueError("GRPOTrainer: 'optimizer_dict' is required.")
+        if not isinstance(optimizer_dict, dict) or "type" not in optimizer_dict:
+            raise ValueError(
+                "GRPOTrainer: 'optimizer_dict' must be the optimizer's own dict, with a 'type' key. A whole config "
+                "would apply its training_config.precision a second time, after the weights load; that block belongs "
+                "in GRPOConfig.precision."
+            )
         if not callable(dataset_func):
             raise TypeError("GRPOTrainer: 'dataset_func' must be a zero-argument callable returning the dataset.")
         _validate_remote_inputs(config, transformer_config, device_config, model_source)
 
         self._init_rewards(reward_func, reward_funcs)
+        tools = list(tools)
+        if (config.multi_turn is None) != (not tools):
+            raise ValueError("GRPOTrainer: 'tools' and grpo_config.multi_turn go together; set both or neither.")
+        if len({tool.__name__ for tool in tools}) != len(tools):
+            raise ValueError("GRPOTrainer: two tools have the same name.")
 
         # Constructor inputs (immutable during ``train``).
         self.config = config
+        self.tools: List[Callable[..., str]] = tools
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source
@@ -1140,11 +1287,11 @@ class GRPOTrainer:
         self._rollout_mesh: Any = None
         self._rollout_server: Any = None
 
-        init_distributed_training(config)
+        init_distributed_training(config, device_config)
         if is_rollout_rank(config):
             # Rank 0 is blocked waiting for the handshake, terminating processes on a failure before handshake.
             with exit_on_error():
-                self._init_remote_rollout()
+                self._init_remote_rollout(device_config, dataset_func)
         else:
             self._build_policy(transformer_config, device_config, dataset_func)
 
@@ -1164,7 +1311,9 @@ class GRPOTrainer:
                 self.callbacks.append(GRPOMonitor(cfg))
 
         if cfg.backend.in_process:
-            self.model, self.tokenizer = setup_ttml_model(transformer_config, device_config, self.model_source)
+            self.model, self.tokenizer = setup_ttml_model(
+                transformer_config, device_config, self.model_source, precision=self.config.precision
+            )
             self._batch_layout = resolve_batch_layout()
             self.rollout_sampler = build_rollout_sampler(
                 cfg.backend.sampler,
@@ -1177,31 +1326,55 @@ class GRPOTrainer:
             )
             self._setup(dataset_func())
         else:
-            from .remote_rollout.mpi_rollout import MPIRolloutClient
-            from .remote_rollout.weight_bridge import TTT_RANK, HostWeightBridge
-
             # Rank 1 is blocked waiting for the handshake, terminating processes on a failure before handshake.
             with exit_on_error():
                 autograd_ctx = ttml.autograd.AutoContext.get_instance()
                 autograd_ctx.initialize_distributed_context(*sys.argv)
-                self.model, self.tokenizer = setup_ttml_model(transformer_config, device_config, self.model_source)
+                self.model, self.tokenizer = setup_ttml_model(
+                    transformer_config,
+                    device_config,
+                    self.model_source,
+                    cfg.backend.num_command_queues,
+                    precision=self.config.precision,
+                )
                 self._batch_layout = resolve_batch_layout()
-                bridge = HostWeightBridge.init_sender(mesh=autograd_ctx.get_device(), peer_rank=TTT_RANK)
-                self._rollout_client = MPIRolloutClient(peer_rank=TTT_RANK, bridge=bridge)
+                self._rollout_client = self._build_rollout_client(autograd_ctx.get_device())
             try:
                 self._setup(dataset_func())
             except BaseException:
                 self._rollout_client.shutdown()
                 raise
 
-    def _init_remote_rollout(self) -> None:
-        from .remote_rollout.mpi_rollout import MPIRolloutServer
-        from .remote_rollout.weight_bridge import TTML_RANK, HostWeightBridge
+    def _build_rollout_client(self, mesh_device: Any) -> Any:
+        from .remote_rollout.async_rollout import AsyncRolloutClient
+        from .remote_rollout.mpi_rollout import MPIRolloutClient
+        from .remote_rollout.rollout_queue import RolloutQueue
+        from .remote_rollout.threaded_weight_bridge import ThreadedWeightBridge
+        from .remote_rollout.weight_bridge import TTT_RANK, HostWeightBridge
 
+        cfg = self.config
+        match cfg.rollout_backend:
+            case "ttt_remote_sync":
+                bridge = HostWeightBridge.init_sender(mesh=mesh_device, peer_rank=TTT_RANK)
+                return MPIRolloutClient(peer_rank=TTT_RANK, bridge=bridge)
+            case "ttt_remote_async":
+                return AsyncRolloutClient(
+                    bridge=ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=mesh_device),
+                    queue=RolloutQueue.consumer(
+                        peer_rank=TTT_RANK,
+                        capacity=cfg.remote_rollout.rollout_queue_capacity,
+                        num_generations=cfg.num_generations,
+                    ),
+                )
+        raise ValueError(f"unsupported rollout_backend {cfg.rollout_backend!r}")
+
+    def _init_remote_rollout(self, device_config: Any, dataset_func: Callable[[], Any]) -> None:
         cfg = self.config
         rr = cfg.remote_rollout
         self._rollout_mesh = ttnn.open_mesh_device(
-            mesh_shape=ttnn.MeshShape(*rr.mesh_shape), offset=ttnn.MeshCoordinate(0, 0)
+            mesh_shape=ttnn.MeshShape(*rr.mesh_shape),
+            offset=ttnn.MeshCoordinate(0, 0),
+            num_command_queues=cfg.backend.num_command_queues,
         )
         self.rollout_sampler = build_rollout_sampler(
             cfg.backend.sampler,
@@ -1211,11 +1384,55 @@ class GRPOTrainer:
             max_completion_length=cfg.max_completion_length,
             temperature=cfg.temperature,
             completions_per_prompt=cfg.num_generations,
+            multi_turn=cfg.multi_turn,
+            tools=self.tools,
         )
-        bridge = HostWeightBridge.init_receiver(
-            mesh=self._rollout_mesh, peer_rank=TTML_RANK, submeshes=self.rollout_sampler.submeshes
-        )
-        self._rollout_server = MPIRolloutServer(peer_rank=TTML_RANK, bridge=bridge, sampler=self.rollout_sampler)
+        self._rollout_server = self._build_rollout_server(device_config, dataset_func)
+
+    def _build_rollout_server(self, device_config: Any, dataset_func: Callable[[], Any]) -> Any:
+        from transformers import AutoTokenizer
+
+        from .remote_rollout.async_rollout import AsyncRolloutServer
+        from .remote_rollout.mpi_rollout import MPIRolloutServer
+        from .remote_rollout.rollout_queue import RolloutQueue
+        from .remote_rollout.threaded_weight_bridge import ThreadedWeightBridge
+        from .remote_rollout.weight_bridge import TTML_RANK, HostWeightBridge
+        from .rollout_batch_source import InProcessRolloutBatchSource
+
+        cfg = self.config
+        match cfg.rollout_backend:
+            case "ttt_remote_sync":
+                bridge = HostWeightBridge.init_receiver(
+                    mesh=self._rollout_mesh, peer_rank=TTML_RANK, submeshes=self.rollout_sampler.submeshes
+                )
+                return MPIRolloutServer(peer_rank=TTML_RANK, bridge=bridge, sampler=self.rollout_sampler)
+            case "ttt_remote_async":
+                dataset = dataset_func()
+                if len(dataset) == 0:
+                    raise ValueError(f"GRPOTrainer: rollout_backend={cfg.rollout_backend!r} needs a non-empty dataset.")
+                ttml.autograd.AutoContext.get_instance().initialize_distributed_context(*sys.argv)
+                self.tokenizer = AutoTokenizer.from_pretrained(self.model_source, trust_remote_code=True)
+                num_devices = device_config.total_devices() if device_config.enable_ddp else 1
+                prompts, extra_columns, batch_prompts = self._prompt_batches(dataset, self.tokenizer, num_devices)
+                return AsyncRolloutServer(
+                    bridge=ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=self.rollout_sampler.submeshes),
+                    queue=RolloutQueue.producer(
+                        peer_rank=TTML_RANK,
+                        capacity=cfg.remote_rollout.rollout_queue_capacity,
+                        num_generations=cfg.num_generations,
+                    ),
+                    rollout_batch_source=InProcessRolloutBatchSource(
+                        sampler=self.rollout_sampler,
+                        prompts=prompts,
+                        extra_columns=extra_columns,
+                        batch_prompts=batch_prompts,
+                        tokenizer=self.tokenizer,
+                        reward_funcs=self.reward_funcs,
+                        num_generations=cfg.num_generations,
+                        max_completion_length=cfg.max_completion_length,
+                    ),
+                )
+        raise ValueError(f"unsupported rollout_backend {cfg.rollout_backend!r}")
 
     def _init_rewards(
         self,
@@ -1264,6 +1481,9 @@ class GRPOTrainer:
         completions_batch_len: int,
         eps: float,
         ddp_world_size: int = 1,
+        loss_type: str = "grpo",
+        max_completion_length: Optional[int] = None,
+        tis_weights: Optional[ttml.autograd.Tensor] = None,
     ) -> ttml.autograd.Tensor:
         """Compute the clipped GRPO surrogate loss.
 
@@ -1275,7 +1495,8 @@ class GRPOTrainer:
         normalise by the *per-device* completion count instead
         (``completions_batch_len / ddp_world_size``); the gradient averaging then
         restores the intended global-mean gradient. ``ddp_world_size`` is 1 when
-        DDP is disabled, leaving the single-device path unchanged.
+        DDP is disabled, leaving the single-device path unchanged. ``tis_weights``, when given, multiplies the term of
+        each token (decoupled TIS).
         """
         B_local, Tp = nlog_probs_old.shape()
         ratio = ttml.ops.unary.exp(nlog_probs_old - nlog_probs_new)
@@ -1285,10 +1506,17 @@ class GRPOTrainer:
         surr2 = clipped_ratio * adv_ttml
         surr = ttml.ops.binary.min(surr1, surr2)
 
-        # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1)
         mask_val = mask.get_value()
-        tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
-        weight_tt = ttml.autograd.create_tensor(ttnn.div(mask_val, tokens_per_completion), requires_grad=False)
+        if loss_type == "dr_grpo":
+            # Constant weight: w[i,t] = mask[i,t] / max_completion_length
+            weight_val = ttnn.multiply(mask_val, 1.0 / max_completion_length)
+        else:
+            # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1)
+            tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
+            weight_val = ttnn.div(mask_val, tokens_per_completion)
+        if tis_weights is not None:
+            weight_val = ttnn.multiply(weight_val, tis_weights.get_value())
+        weight_tt = ttml.autograd.create_tensor(weight_val, requires_grad=False)
 
         weighted_surr = surr * weight_tt
         weighted_surr_4d = ttml.ops.reshape.reshape(weighted_surr, [1, 1, B_local, Tp])
@@ -1309,11 +1537,39 @@ class GRPOTrainer:
         pad_token = resolve_pad_token_id(tokenizer)
 
         optimizer = create_optimizer(tt_model, self.optimizer_dict)
-        if grpo_cfg.use_clip_grad_norm:
-            validate_clip_grad_norm(tt_model)
 
         num_devices = self._batch_layout.num_shards
+        prompts, extra_columns, generation_batch_prompts = self._prompt_batches(dataset, tokenizer, num_devices)
+        completions_per_microbatch = grpo_cfg.per_device_train_batch_size * num_devices
+        total_prompts = len(prompts)
+        from .rollout_batch_source import build_rollout_batch_source
 
+        # Publish outputs onto self for the per-batch helpers.
+        self._pad_token = int(pad_token)
+        self._optimizer = optimizer
+        self._completions_per_microbatch = completions_per_microbatch
+        self._num_generation_batches = total_prompts // generation_batch_prompts
+        self._monitor_cb = next((cb for cb in self.callbacks if isinstance(cb, GRPOMonitor)), None)
+        self.rollout_batch_source = build_rollout_batch_source(
+            grpo_cfg,
+            sampler=self.rollout_sampler,
+            client=self._rollout_client,
+            prompts=prompts,
+            extra_columns=extra_columns,
+            batch_prompts=generation_batch_prompts,
+            tokenizer=tokenizer,
+            reward_funcs=self.reward_funcs,
+        )
+        total_optimizer_steps = self._num_generation_batches * grpo_cfg.num_iterations
+        self._lr_scheduler = _build_lr_scheduler(optimizer, grpo_cfg, total_optimizer_steps)
+
+    def _prompt_batches(
+        self, dataset: Any, tokenizer: Any, num_devices: int
+    ) -> Tuple[List[List[int]], Dict[str, list], int]:
+        """Check the batch sizes and tokenize the prompts; returns (prompts, extra_columns, generation_batch_prompts)."""
+        from .rollout_batch_source import tokenize_prompts
+
+        grpo_cfg = self.config
         # Derive the across-mesh micro-batch size (in completions), the per
         # micro-batch prompt count, and the generation (effective) batch size up
         # front, and validate the divisibility relationships so misconfigurations
@@ -1324,10 +1580,11 @@ class GRPOTrainer:
         # ``per_device_train_batch_size`` is the number of completions resident
         # on a single device within one micro-batch, so the whole mesh handles
         # ``completions_per_microbatch = per_device_train_batch_size *
-        # num_devices`` completions per micro-batch. The per micro-batch prompt
-        # count is ``completions_per_microbatch // num_generations``. By
-        # construction ``completions_per_microbatch`` is divisible by
-        # ``num_devices``, so each micro-batch always shards evenly along axis 0.
+        # num_devices`` completions per micro-batch. By construction
+        # ``completions_per_microbatch`` is divisible by ``num_devices``, so each
+        # micro-batch always shards evenly along axis 0. A prompt's group may span
+        # micro-batches: the advantages are computed on the host over the whole
+        # generation batch, so only the generation batch must hold whole groups.
         #
         # The generation (effective) batch spans ``gradient_accumulation_steps``
         # micro-batches: each batch generates ``grad_accum`` times the per
@@ -1345,46 +1602,35 @@ class GRPOTrainer:
             raise ValueError(f"gradient_accumulation_steps must be positive, got {grad_accum}")
         if grpo_cfg.num_generations <= 0:
             raise ValueError(f"num_generations must be positive, got {grpo_cfg.num_generations}")
-        completions_per_microbatch = grpo_cfg.per_device_train_batch_size * num_devices
-        if completions_per_microbatch % grpo_cfg.num_generations != 0:
+        completions_per_batch = grpo_cfg.per_device_train_batch_size * num_devices * grad_accum
+        if completions_per_batch % grpo_cfg.num_generations != 0:
             raise ValueError(
-                f"per_device_train_batch_size * num_devices ({grpo_cfg.per_device_train_batch_size} * "
-                f"{num_devices} = {completions_per_microbatch}) must be divisible by "
-                f"num_generations ({grpo_cfg.num_generations}) so the per micro-batch prompt count is an integer"
+                f"per_device_train_batch_size * num_devices * gradient_accumulation_steps "
+                f"({grpo_cfg.per_device_train_batch_size} * {num_devices} * {grad_accum} = {completions_per_batch}) "
+                f"must be divisible by num_generations ({grpo_cfg.num_generations}) so the generation batch "
+                "holds whole prompt groups"
             )
-        prompts_per_microbatch = completions_per_microbatch // grpo_cfg.num_generations
-        generation_batch_prompts = prompts_per_microbatch * grad_accum
+        generation_batch_prompts = completions_per_batch // grpo_cfg.num_generations
 
         total_prompts = min(int(grpo_cfg.prompts_to_train), len(dataset))
         if total_prompts % generation_batch_prompts != 0:
             raise ValueError(
                 f"prompts_to_train ({total_prompts}) must be divisible by the generation batch size "
-                f"(prompts_per_microbatch * gradient_accumulation_steps = {prompts_per_microbatch} * "
-                f"{grad_accum} = {generation_batch_prompts}) to avoid a ragged final batch that can break "
-                "micro-batch sharding"
+                f"(completions per batch / num_generations = {completions_per_batch} / "
+                f"{grpo_cfg.num_generations} = {generation_batch_prompts}) to avoid a ragged final batch that can "
+                "break micro-batch sharding"
             )
-        from .rollout_batch_source import build_rollout_batch_source, tokenize_prompts
-
-        prompts, extra_columns = tokenize_prompts(dataset, tokenizer, total_prompts)
-
-        # Publish outputs onto self for the per-batch helpers.
-        self._pad_token = int(pad_token)
-        self._optimizer = optimizer
-        self._completions_per_microbatch = completions_per_microbatch
-        self._monitor_cb = next((cb for cb in self.callbacks if isinstance(cb, GRPOMonitor)), None)
-        self.rollout_batch_source = build_rollout_batch_source(
-            grpo_cfg,
-            sampler=self.rollout_sampler,
-            client=self._rollout_client,
-            prompts=prompts,
-            extra_columns=extra_columns,
-            batch_prompts=generation_batch_prompts,
-            tokenizer=tokenizer,
-            reward_funcs=self.reward_funcs,
-        )
-        self._num_generation_batches = total_prompts // generation_batch_prompts
-        total_optimizer_steps = self._num_generation_batches * grpo_cfg.num_iterations
-        self._lr_scheduler = _build_lr_scheduler(optimizer, grpo_cfg, total_optimizer_steps)
+        prompts, extra_columns = tokenize_prompts(dataset, tokenizer, total_prompts, tools=self.tools)
+        remote = grpo_cfg.remote_rollout
+        if remote is not None:
+            # With multi_turn, each turn decodes all rows for the largest row limit.
+            needed = max(map(len, prompts)) + grpo_cfg.max_completion_length * (2 if grpo_cfg.multi_turn else 1)
+            if needed > remote.max_seq_len:
+                raise ValueError(
+                    f"remote_rollout_config.max_seq_len ({remote.max_seq_len}) must be >= {needed}: the longest "
+                    f"prompt + {'2 x ' if grpo_cfg.multi_turn else ''}max_completion_length."
+                )
+        return prompts, extra_columns, generation_batch_prompts
 
     # -- phase helpers -------------------------------------------------------
     #
@@ -1427,6 +1673,7 @@ class GRPOTrainer:
         self.metrics["min_completion_len"] = min(lens) if lens else 0
         self.metrics["max_completion_len"] = max(lens) if lens else 0
         self.metrics["rollout_weight_version"] = rollout.weight_version
+        self.metrics["rollouts_dropped"] = scored.rollouts_dropped
 
         cfg = self.config
         if cfg.log_completions and cfg.num_completions_to_print > 0:
@@ -1435,32 +1682,47 @@ class GRPOTrainer:
             self.metrics["completions"] = [
                 self.tokenizer.decode(c, skip_special_tokens=True) for c in rollout.completions[:k]
             ]
+            self.metrics["tool_responses"] = tool_response_texts(
+                self.tokenizer, rollout.completions[:k], None if rollout.loss_mask is None else rollout.loss_mask[:k]
+            )
             self.metrics["rewards"] = rewards[:k].tolist()
 
-    def _record_clipping_stats(
-        self, micro_batch_logprobs: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
-    ) -> None:
-        """Write ``logprob_mismatch_{mean,max}`` and ``clip_frac`` over every completion token of the step.
+    def _record_clipping_stats(self, micro_batch_logprobs: List[Tuple[np.ndarray, ...]]) -> None:
+        """Write ``logprob_mismatch_{mean,max}``, ``clip_frac``, ``ppo_kl`` and the decoupled TIS metrics over every
+        completion token of the step.
 
-        Each entry is one micro-batch's ``(old_np, new_np, mask_np, adv_np)``, as :func:`clipping_stats` takes them.
+        Each entry is one micro-batch's ``(old_np, ppo_old_np, new_np, mask_np, adv_np, tis_np)``; ``ppo_old_np`` is
+        the PPO ratio's ``pi_old`` and ``tis_np`` is ``None`` with ``"ppo-is"``.
         """
-        stats = [clipping_stats(*mb, self.config.epsilon) for mb in micro_batch_logprobs]
-        mismatch = np.concatenate([m for m, _ in stats])
-        clipped = np.concatenate([c for _, c in stats])
+        eps = self.config.epsilon
+        mismatch = np.concatenate([np.abs(o - n)[m > 0] for o, _, n, m, _, _ in micro_batch_logprobs])
+        clipped = np.concatenate([clipping_stats(p, n, m, a, eps) for _, p, n, m, a, _ in micro_batch_logprobs])
+        ppo_kl = np.concatenate([(n - p)[m > 0] for _, p, n, m, _, _ in micro_batch_logprobs])
         self.metrics["logprob_mismatch_mean"] = float(mismatch.mean()) if mismatch.size else 0.0
         self.metrics["logprob_mismatch_max"] = float(mismatch.max()) if mismatch.size else 0.0
         self.metrics["clip_frac"] = float(clipped.mean()) if clipped.size else 0.0
+        self.metrics["ppo_kl"] = float(ppo_kl.mean()) if ppo_kl.size else 0.0
+        if self.config.importance_sampling == "decoupled-tis":
+            gap = np.concatenate([np.abs(o - p)[m > 0] for o, p, _, m, _, _ in micro_batch_logprobs])
+            w = np.concatenate([t[m > 0] for _, _, _, m, _, t in micro_batch_logprobs])
+            self.metrics["prox_mismatch_mean"] = float(gap.mean()) if gap.size else 0.0
+            self.metrics["tis_weight_mean"] = float(w.mean()) if w.size else 1.0
+            self.metrics["tis_weight_max"] = float(w.max()) if w.size else 1.0
+            self.metrics["tis_truncated_frac"] = float((w >= self.config.tis_cap).mean()) if w.size else 0.0
 
     def _compute_advantages(self, rewards_np: np.ndarray) -> np.ndarray:
         """Group-relative advantages on host (per-prompt mean subtracted)."""
         return compute_advantages_host(rewards_np, self.config.num_generations)
 
-    def _optimize(self, batch: RolloutBatch, advantages_np: np.ndarray) -> None:
+    def _optimize(
+        self, batch: RolloutBatch, advantages_np: np.ndarray, prox_nlogs: Optional[List[np.ndarray]] = None
+    ) -> None:
         """Per-micro-batch forward-with-grad + GRPO loss + backward.
 
         ``pi_old`` comes from ``batch.logprobs`` (the sampler's per-token
         ``log pi_old``) and stays on the host until its micro-batch runs, so it
-        is fixed across ``num_iterations`` passes. Accumulates gradients across
+        is fixed across ``num_iterations`` passes. With ``prox_nlogs`` (decoupled TIS), ``pi_old`` is
+        ``prox_nlogs[i]`` and each token gets the weight of :func:`compute_tis_weights`. Accumulates gradients across
         the whole generation batch; does NOT call ``optimizer.step()`` — that is
         ``_apply_gradients``.
         """
@@ -1470,16 +1732,26 @@ class GRPOTrainer:
         self._optimizer.zero_grad()
         mb = self._completions_per_microbatch
         global_len = len(batch.completions)
+        loss_mask = batch.loss_mask
         micro_batch_logprobs = []
         for i, (p, c) in enumerate(iter_micro_batch(batch.prompts, batch.completions, mb)):
             rows = slice(i * mb, i * mb + len(c))
-            inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token)
+            loss_mask_rows = None if loss_mask is None else loss_mask[rows]
+            inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
+            ppo_old_np, tis_np = old_np, None
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
-            self._compute_loss_and_backward(nlog_new, mask_np, old_np, advantages_np[rows], global_len)
             new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
+            if prox_nlogs is not None:
+                if len(prox_nlogs) == i:  # First pass: the weights are still those of pi_prox.
+                    prox_nlogs.append(new_np)
+                ppo_old_np = prox_nlogs[i]
+                tis_np = compute_tis_weights(old_np, ppo_old_np, mask_np, self.config.tis_cap)
+            self._compute_loss_and_backward(
+                nlog_new, mask_np, ppo_old_np, advantages_np[rows], global_len, tis_np=tis_np
+            )
             deallocate_tensors([nlog_new])
-            micro_batch_logprobs.append((old_np, new_np, mask_np, advantages_np[rows]))
+            micro_batch_logprobs.append((old_np, ppo_old_np, new_np, mask_np, advantages_np[rows], tis_np))
         self._record_clipping_stats(micro_batch_logprobs)
 
     def _compute_policy_nlog_probs(self, inputs: np.ndarray, targets: np.ndarray) -> ttml.autograd.Tensor:
@@ -1497,6 +1769,7 @@ class GRPOTrainer:
         old_np: np.ndarray,
         adv_slice: np.ndarray,
         global_len: int,
+        tis_np: Optional[np.ndarray] = None,
     ) -> None:
         """One autograd transaction: upload advantages, ``pi_old`` and the
         completion mask, build the clipped GRPO surrogate on ``nlog_new``,
@@ -1516,6 +1789,12 @@ class GRPOTrainer:
             mask_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16, self._batch_layout.mapper
         )
         mask.set_requires_grad(False)
+        tis = None
+        if tis_np is not None:
+            tis = ttml.autograd.Tensor.from_numpy(
+                tis_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16, self._batch_layout.mapper
+            )
+            tis.set_requires_grad(False)
 
         new_val = nlog_new.get_value()
         nlog_old = ttml.autograd.Tensor.from_numpy(old_np, new_val.layout, new_val.dtype, self._batch_layout.mapper)
@@ -1532,10 +1811,13 @@ class GRPOTrainer:
             global_len,
             self.config.epsilon,
             ddp_world_size=self._batch_layout.grad_sync_world_size,
+            loss_type=self.config.loss_type,
+            max_completion_length=self.config.max_completion_length,
+            tis_weights=tis,
         )
         loss.backward(retain_graph=False)
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        deallocate_tensors([nlog_old, mask, adv_ttml, loss])
+        deallocate_tensors([nlog_old, mask, adv_ttml, loss, tis])
 
     def _apply_gradients(self) -> None:
         """Grad sync + ``on_before_optimizer_step`` + optional grad clip +
@@ -1545,13 +1827,14 @@ class GRPOTrainer:
         Ordering:
           1. Grad sync (FSDP / parallelism-context DDP / named-mesh DDP).
           2. Callback ``on_before_optimizer_step`` fires (sees unclipped grads).
-          3. ``ttml.core.clip_grad_norm`` AFTER grad sync so every rank clips
-             the identical reduced grads. Guarded by ``config.use_clip_grad_norm``.
+          3. ``ttml.core.clip_grad_norm`` AFTER grad sync, so replicated grads
+             match on every rank and every rank clips by the norm of the whole
+             model (FSDP shards included). Guarded by ``config.use_clip_grad_norm``.
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
         if self._batch_layout.fsdp_enabled:
-            ttml.sync_gradients(self.model.parameters(), axis_names=self._batch_layout.fsdp_sync_axes)
+            ttml.sync_gradients(self.model.parameters())
         elif self._batch_layout.ddp_context_enabled:
             # Parallelism-context DDP (Llama): a parallelism context
             # is initialized, so use its gradient sync. ``sync_gradients`` would
@@ -1565,7 +1848,7 @@ class GRPOTrainer:
             # primitive FSDP uses. The loss normalization divides by
             # ``grad_sync_world_size`` (= the "dp" axis size here), matched to
             # this reduction.
-            ttml.sync_gradients(self.model.parameters(), axis_names=("dp",))
+            ttml.sync_gradients(self.model.parameters())
 
         for cb in self.callbacks:
             self._time_callback(cb, "on_before_optimizer_step", self)
@@ -1649,6 +1932,7 @@ class GRPOTrainer:
             self._rollout_server.serve_forever()
         finally:
             self._rollout_server = None
+            self.rollout_sampler.close()
             self.rollout_sampler = None
             gc.collect()
             ttnn.close_mesh_device(self._rollout_mesh)
@@ -1662,6 +1946,8 @@ class GRPOTrainer:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
                 advantages_np = self._compute_advantages(scored.rewards)
+                # The forward pass of the first mini-epoch gives pi_prox.
+                prox_nlogs = [] if self.config.importance_sampling == "decoupled-tis" else None
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:
@@ -1672,9 +1958,12 @@ class GRPOTrainer:
                             "reward_time_s": 0.0,
                             "rollout_wait_s": 0.0,
                             "weight_sync_time_s": 0.0,
+                            "rollouts_dropped": 0,
                         }
                         self._step_start_time = time.perf_counter()
-                    self._optimize(scored.rollout, advantages_np)
+                    staleness = self.global_step - scored.rollout.weight_version
+                    self.metrics["rollout_staleness_mean"] = self.metrics["rollout_staleness_max"] = staleness
+                    self._optimize(scored.rollout, advantages_np, prox_nlogs)
                     self._apply_gradients()
                     self.global_step += 1
                     self._publish_step_metrics()

@@ -58,11 +58,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
                 // Underflow, including subnormals.
                 y = 0.0f;
             }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return y;
 }
@@ -112,7 +112,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // SFPSTORE truncates fp32→bf16; round explicitly so the bf16 result matches
     // a faithful nearest-even rounding of the fp32 mathematical value, and so
@@ -124,6 +124,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
 sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
     return _sfpu_exp2_bf16_(x, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
 }
+
+// Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
+inline constexpr bool exp2_bf16_whole_tile = false;
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_exp2() {

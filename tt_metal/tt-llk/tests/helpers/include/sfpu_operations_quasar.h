@@ -5,8 +5,11 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
+#include "experimental/ckernel_sfpu_csa_index_remap.h"
+#include "experimental/llk_sfpu/ckernel_sfpu_add_rsqrt.h"
 #include "llk_defs.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
 
@@ -26,6 +29,7 @@
 #include "llk_sfpu/ckernel_sfpu_celu.h"
 #include "llk_sfpu/ckernel_sfpu_clamp.h"
 #include "llk_sfpu/ckernel_sfpu_comp.h"
+#include "llk_sfpu/ckernel_sfpu_cumprod.h"
 #include "llk_sfpu/ckernel_sfpu_cumsum.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
 #include "llk_sfpu/ckernel_sfpu_dropout.h"
@@ -49,11 +53,13 @@
 #include "llk_sfpu/ckernel_sfpu_identity.h"
 #include "llk_sfpu/ckernel_sfpu_isinf_isnan.h"
 #include "llk_sfpu/ckernel_sfpu_lgamma.h"
+#include "llk_sfpu/ckernel_sfpu_log1p.h"
 #include "llk_sfpu/ckernel_sfpu_logical_not.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_polygamma.h"
 #include "llk_sfpu/ckernel_sfpu_prelu.h"
+#include "llk_sfpu/ckernel_sfpu_quick_gelu.h"
 #include "llk_sfpu/ckernel_sfpu_rand.h"
 #include "llk_sfpu/ckernel_sfpu_rdiv.h"
 #include "llk_sfpu/ckernel_sfpu_recip.h"
@@ -89,6 +95,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_power.h"
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "llk_sfpu/llk_math_unary_max_min_sfpu_entry.h"
 
 // Binary SFPU op headers (consumed by the binary dispatchers below). The op is
 // selected via the LLK ckernel::BinaryOp enum (reused like Blackhole; the
@@ -111,10 +118,12 @@
 #include "llk_sfpu/ckernel_sfpu_binary_pow.h"       // calculate_sfpu_binary_pow / sfpu_binary_pow_init
 #include "llk_sfpu/ckernel_sfpu_binary_remainder.h" // calculate_sfpu_binary_remainder / calculate_remainder_int32
 #include "llk_sfpu/ckernel_sfpu_clamped_silu_glu.h" // calculate_clamped_silu_glu (silu(min(gate, 10)) * clamp(up, -10, 10))
+#include "llk_sfpu/ckernel_sfpu_copy_dest_rows.h"   // copy_dest_band / copy_dest_row (row-granular Dest copies)
 #include "llk_sfpu/ckernel_sfpu_copy_dest_values.h" // copy_dest_value / copy_dest_value_init (Dest-to-Dest copy)
 #include "llk_sfpu/ckernel_sfpu_div_int32.h"        // calculate_div_int32 / div_init (int32 / int32 -> fp32)
 #include "llk_sfpu/ckernel_sfpu_div_int32_floor.h"  // calculate_div_int32_trunc / calculate_div_int32_floor
 #include "llk_sfpu/ckernel_sfpu_gcd.h"              // calculate_gcd / calculate_gcd_init
+#include "llk_sfpu/ckernel_sfpu_geglu_tanh.h"       // calculate_geglu_tanh (gelu_tanh(gate) * up)
 #include "llk_sfpu/ckernel_sfpu_int_sum.h"          // add_int (Dest tile += the next tile) / sum_int_init
 #include "llk_sfpu/ckernel_sfpu_isclose.h"          // calculate_sfpu_isclose / isclose_init
 #include "llk_sfpu/ckernel_sfpu_lcm.h"              // calculate_lcm / calculate_lcm_init
@@ -122,11 +131,90 @@
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"       // calculate_sfpu_logaddexp2 / calculate_sfpu_logaddexp2_init
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"       // calculate_logsigmoid (x, exp(-x) -> logsigmoid(x))
 #include "llk_sfpu/ckernel_sfpu_mask.h"             // calculate_mask / calculate_mask_posinf / calculate_int_mask
+#include "llk_sfpu/ckernel_sfpu_moe_gate_sqrt_softplus.h" // calculate_moe_gate_sqrt_softplus_add_bias
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"        // _mul_int32_ (int mul)
 #include "llk_sfpu/ckernel_sfpu_quant.h"            // quant_family / quant_family_init (quant/requant/dequant)
 #include "llk_sfpu/ckernel_sfpu_shift.h"            // calculate_binary_left_shift / right / logical right
 #include "llk_sfpu/ckernel_sfpu_situ_glu.h"         // calculate_situ_glu (softcapped gate * sigmoid(gate) * softcapped up)
 #include "llk_sfpu/llk_math_eltwise_binary_sfpu_macros.h"
+
+// Fused BF16 backward kernels (<op>_bw_tile), dispatched as BinaryOp::<OP>_BW. To add one, include
+// its header here and list it in SFPU_BW_BF16_OPS.
+#include "llk_sfpu/ckernel_sfpu_abs_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_acos_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_asin_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_asinh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_atanh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_cosh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_elu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_erf_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_erfinv_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_exp2_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_expm1_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardshrink_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardsigmoid_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardswish_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardtanh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_leaky_relu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log10_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log1p_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log2_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log_sigmoid_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_logit_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_multigammaln_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_reciprocal_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_relu6_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_relu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_rsqrt_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_selu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_sigmoid_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_silu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_sinh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_softplus_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_softshrink_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_sqrt_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_square_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_tanh_bw_bf16.h"
+
+// X(BinaryOp enumerator, kernel name): calculate_<name>_bw_bf16.
+#define SFPU_BW_BF16_OPS(X)          \
+    X(ABS_BW, abs)                   \
+    X(ACOS_BW, acos)                 \
+    X(ASIN_BW, asin)                 \
+    X(ASINH_BW, asinh)               \
+    X(ATANH_BW, atanh)               \
+    X(COSH_BW, cosh)                 \
+    X(ELU_BW, elu)                   \
+    X(ERF_BW, erf)                   \
+    X(ERFINV_BW, erfinv)             \
+    X(EXP2_BW, exp2)                 \
+    X(EXPM1_BW, expm1)               \
+    X(HARDSHRINK_BW, hardshrink)     \
+    X(HARDSIGMOID_BW, hardsigmoid)   \
+    X(HARDSWISH_BW, hardswish)       \
+    X(HARDTANH_BW, hardtanh)         \
+    X(LEAKY_RELU_BW, leaky_relu)     \
+    X(LOG_BW, log)                   \
+    X(LOG10_BW, log10)               \
+    X(LOG1P_BW, log1p)               \
+    X(LOG2_BW, log2)                 \
+    X(LOG_SIGMOID_BW, log_sigmoid)   \
+    X(LOGIT_BW, logit)               \
+    X(MULTIGAMMALN_BW, multigammaln) \
+    X(RECIPROCAL_BW, reciprocal)     \
+    X(RELU_BW, relu)                 \
+    X(RELU6_BW, relu6)               \
+    X(RSQRT_BW, rsqrt)               \
+    X(SELU_BW, selu)                 \
+    X(SIGMOID_BW, sigmoid)           \
+    X(SILU_BW, silu)                 \
+    X(SINH_BW, sinh)                 \
+    X(SOFTPLUS_BW, softplus)         \
+    X(SOFTSHRINK_BW, softshrink)     \
+    X(SQRT_BW, sqrt)                 \
+    X(SQUARE_BW, square)             \
+    X(TANH_BW, tanh)
 
 // Ternary SFPU op headers (consumed by the ternary dispatchers below).
 // To add a new Quasar ternary SFPU op:
@@ -134,6 +222,11 @@
 // 2. Add the SfpuType enumerator if it is not there.
 // 3. Add the `if constexpr` branch in call_ternary_sfpu_operation_quasar()
 //    and init_ternary_sfpu_operation_quasar().
+#include "llk_sfpu/ckernel_sfpu_addcdiv.h"
+#include "llk_sfpu/ckernel_sfpu_addcmul.h"
+#include "llk_sfpu/ckernel_sfpu_lerp.h"
+#include "llk_sfpu/ckernel_sfpu_mac.h"
+#include "llk_sfpu/ckernel_sfpu_snake_beta.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/llk_math_eltwise_ternary_sfpu_macros.h"
 
@@ -148,8 +241,14 @@
 #define RAND_SEED 0x12345678u
 #endif
 
+// Per-face iterations of the unary harness; the SFPU_TEST_ITERATIONS template parameter overrides it.
+#ifndef SFPU_TEST_ITERATIONS
+#define SFPU_TEST_ITERATIONS SFPU_ITERATIONS
+#endif
+
 namespace test_utils
 {
+
 using namespace ckernel;
 using namespace ckernel::math;
 using namespace ckernel::sfpu;
@@ -157,9 +256,52 @@ using namespace ckernel::sfpu;
 template <auto>
 inline constexpr bool unhandled_op = false;
 
+template <sfpi::DataLayout L>
+using layout_c = std::integral_constant<sfpi::DataLayout, L>;
+
+// Calls fn(layout_c<L>{}) with the explicit SFPLOAD/SFPSTORE layout of a float Dest: F32 on a 32-bit Dest, else F16a or
+// F16b by the family's exponent width. A family with no explicit layout gets Default (HW-implied).
+template <bool EN_32BIT_DEST, typename Fn>
+inline void dispatch_dest_float_layout(const DataFormat family, Fn&& fn)
+{
+    if constexpr (EN_32BIT_DEST)
+    {
+        fn(layout_c<sfpi::DataLayout::F32> {});
+    }
+    else
+    {
+        switch (family)
+        {
+            case DataFormat::Float16:
+            case DataFormat::MxFp4_2x_A:
+                fn(layout_c<sfpi::DataLayout::F16a> {});
+                break;
+            case DataFormat::Float16_b:
+            case DataFormat::MxFp4_2x_B:
+                fn(layout_c<sfpi::DataLayout::F16b> {});
+                break;
+            default:
+                fn(layout_c<sfpi::DataLayout::Default> {});
+                break;
+        }
+    }
+}
+
+// SFPU_COMPUTE_API_KERNELS (set by the test, and by every perf id) sends exp, square and float ADD through
+// calculate_exponential / calculate_square / calculate_sfpu_binary, the kernels exp_tile / square_tile /
+// add_binary_tile call, which take the HW-implied (Default) Dest format. Without it they go through the op types
+// with an explicit layout.
+// It also sends sigmoid and silu through the init-function overload of llk_math_eltwise_unary_sfpu_init (sigmoid_init as
+// init_func) and calculate_sigmoid / calculate_silu.
+#ifdef SFPU_COMPUTE_API_KERNELS
+inline constexpr bool kComputeApiKernels = true;
+#else
+inline constexpr bool kComputeApiKernels = false;
+#endif
+
 // Mirrored by EMA_ALPHA_BITS / EMA_BETA_BITS in helpers/sfpu_dispatch_constants.py.
 inline constexpr std::uint32_t kEmaAlphaBits = 0x3F19999Au; // 0.6f
-inline constexpr std::uint32_t kEmaBetaBits  = 0x3ECCCCCDu; // 0.4f
+inline constexpr std::uint32_t kEmaBetaBits  = 0x3ECCCCCCu; // 1.0f - 0.6f, as ttnn.ema derives beta
 
 // Dropout defaults (p = 0, so x * 2.0) match sfpu_dispatch_constants.py; SFPU_DROPOUT_PARAMS overrides them.
 #ifdef SFPU_DROPOUT_PROBABILITY
@@ -172,8 +314,19 @@ constexpr std::uint32_t kDropoutSeed        = 0xDEADBEEFu;
 constexpr std::uint32_t kDropoutScaleBits   = 0x40000000u; // scale = 2.0f
 #endif
 
+// Softplus defaults (beta = 1, threshold = 20) match UnarySFPUGolden._softplus; SFPU_SOFTPLUS_PARAMS overrides them.
+#ifdef SOFTPLUS_TEST_BETA
+constexpr std::uint32_t kSoftplusBetaBits           = SOFTPLUS_TEST_BETA;
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = SOFTPLUS_TEST_BETA_RECIP;
+constexpr std::uint32_t kSoftplusThresholdBits      = SOFTPLUS_TEST_THRESHOLD;
+#else
+constexpr std::uint32_t kSoftplusBetaBits           = 0x3F800000u; // 1.0f
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = 0x3F800000u; // 1.0f
+constexpr std::uint32_t kSoftplusThresholdBits      = 0x41A00000u; // 20.0f
+#endif
+
 /**
- * @brief Seed the PRNG for dropout with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
+ * @brief Seed dropout's hash stream with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
  *
  * @tparam APPROX Whether to use the approximate path (dropout has none).
  * @param seed Seed handed to dropout_init.
@@ -249,13 +402,22 @@ inline constexpr bool is_isinf_isnan_op(SfpuType op)
     return op == SfpuType::isinf || op == SfpuType::isposinf || op == SfpuType::isneginf || op == SfpuType::isnan || op == SfpuType::isfinite;
 }
 
+// Ops whose init below is the Compute API's whole *_tile_init, which runs _llk_math_eltwise_sfpu_init_ itself.
+inline constexpr bool unary_sfpu_init_runs_sfpu_init(SfpuType op)
+{
+    return is_isinf_isnan_op(op) || op == SfpuType::hardmish || op == SfpuType::hardshrink || op == SfpuType::threshold ||
+           op == SfpuType::power_iterative || op == SfpuType::i0 || op == SfpuType::bitwise_and || op == SfpuType::bitwise_or ||
+           op == SfpuType::bitwise_xor || op == SfpuType::tiled_prod;
+}
+
 /**
  * @brief Run the per-operation init step for a Quasar unary SFPU op.
  *
  * @tparam OPERATION The SFPU operation type (compile-time `SfpuType` constant).
+ * @tparam EMA_OUT_TILE_DELTA Ema only: 0 writes in place (the fused path); EMA_OUTPUT_TILE_DELTA is `ema_init`'s.
  * @note Pair with @ref call_unary_sfpu_operation_quasar for the calculate step.
  */
-template <SfpuType OPERATION, bool is_fp32_dest_acc_en, bool APPROX = false>
+template <SfpuType OPERATION, bool is_fp32_dest_acc_en, bool APPROX = false, std::uint32_t EMA_OUT_TILE_DELTA = 0>
 void init_unary_sfpu_operation_quasar()
 {
     if constexpr (OPERATION == SfpuType::gelu)
@@ -270,13 +432,22 @@ void init_unary_sfpu_operation_quasar()
     {
         init_square();
     }
+    // exp/recip/rsqrt_tile_init run the op's init callback, which re-runs the common SFPU init before its constants.
+    else if constexpr (OPERATION == SfpuType::exponential)
+    {
+        exp_init<APPROX, 0x3F800000, true /* CLAMP_NEGATIVE */, is_fp32_dest_acc_en>();
+    }
     else if constexpr (OPERATION == SfpuType::rsqrt)
     {
-        _init_rsqrt_<APPROX>();
+        rsqrt_init<APPROX>();
+    }
+    else if constexpr (OPERATION == SfpuType::add_rsqrt || OPERATION == SfpuType::add_rsqrt_scaled)
+    {
+        init_add_rsqrt<APPROX>();
     }
     else if constexpr (OPERATION == SfpuType::reciprocal)
     {
-        _init_reciprocal_<APPROX>();
+        recip_init<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (is_zero_comp_op(OPERATION))
     {
@@ -286,13 +457,44 @@ void init_unary_sfpu_operation_quasar()
     {
         init_signbit();
     }
+    else if constexpr (is_isinf_isnan_op(OPERATION) || OPERATION == SfpuType::sigmoid || OPERATION == SfpuType::silu)
+    {
+        if constexpr (kComputeApiKernels && (OPERATION == SfpuType::sigmoid || OPERATION == SfpuType::silu))
+        {
+            // signbit's init overwrites macro sequence 0 with a sequence the sigmoid / silu macro cannot work from (and rewrites the
+            // macro control register). The test therefore fails unless the overload init below programs the macro itself, whatever
+            // ran before it in the module.
+            init_signbit();
+            // The init-function overload, with sigmoid_init as init_func: it programs the SFPLOADMACRO sequence (sigmoid_silu_macro_init) before init_func.
+            ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>([] { ckernel::sfpu::sigmoid_init<false>(); });
+        }
+        else
+        {
+            // What SFPU_UNARY_INIT(<op>) expands to in the Compute API's *_tile_init, so the bare init's dispatch to isinf_isnan_init or
+            // sigmoid_silu_macro_init is what runs.
+            ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>();
+        }
+    }
     else if constexpr (OPERATION == SfpuType::typecast)
     {
         init_typecast();
     }
-    else if constexpr (is_trig_op(OPERATION))
+    // The trig *_tile_init calls take the op's own init with the kernel's APPROX.
+    else if constexpr (OPERATION == SfpuType::sine)
     {
-        init_trigonometry<OPERATION, is_fp32_dest_acc_en>();
+        sine_init<APPROX>();
+    }
+    else if constexpr (OPERATION == SfpuType::cosine)
+    {
+        cosine_init<APPROX>();
+    }
+    else if constexpr (OPERATION == SfpuType::acosh || OPERATION == SfpuType::asinh)
+    {
+        init_inverse_hyperbolic<APPROX, is_fp32_dest_acc_en>();
+    }
+    else if constexpr (OPERATION == SfpuType::atanh)
+    {
+        init_atanh<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (OPERATION == SfpuType::tan)
     {
@@ -318,6 +520,10 @@ void init_unary_sfpu_operation_quasar()
     {
         cumsum_init<APPROX>();
     }
+    else if constexpr (OPERATION == SfpuType::cumprod)
+    {
+        cumprod_init<APPROX>();
+    }
     else if constexpr (OPERATION == SfpuType::softplus)
     {
         softplus_init<is_fp32_dest_acc_en>();
@@ -341,11 +547,16 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::mish)
     {
-        mish_init<APPROX>();
+        mish_init<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (OPERATION == SfpuType::hardshrink)
     {
-        hardshrink_init();
+        // The Compute API's hardshrink_tile_init / threshold_tile_init expressions, so the bare init's dispatch is what runs.
+        SFPU_UNARY_INIT(hardshrink);
+    }
+    else if constexpr (OPERATION == SfpuType::threshold)
+    {
+        SFPU_UNARY_INIT(threshold);
     }
     else if constexpr (OPERATION == SfpuType::hardtanh)
     {
@@ -414,11 +625,37 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::power_iterative)
     {
-        power_init();
+        // What SFPU_UNARY_INIT(power) expands to in the Compute API's power_iterative_tile_init, so the bare init's dispatch to power_init is what runs.
+        ::ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::power>();
     }
-    else if constexpr (OPERATION == SfpuType::log)
+    else if constexpr (OPERATION == SfpuType::log || OPERATION == SfpuType::log_with_base || OPERATION == SfpuType::log10)
     {
-        log_init<APPROX, false /* FAST_APPROX */, is_fp32_dest_acc_en>();
+        // The test's approximation mode selects log's FAST_APPROX path.
+        log_init<APPROX, APPROX /* FAST_APPROX */, is_fp32_dest_acc_en>();
+    }
+    else if constexpr (OPERATION == SfpuType::log1p)
+    {
+        log1p_init<APPROX, false /* FAST_APPROX */, is_fp32_dest_acc_en>();
+    }
+    else if constexpr (OPERATION == SfpuType::quick_gelu)
+    {
+        quick_gelu_init();
+    }
+    else if constexpr (OPERATION == SfpuType::gelu_tanh)
+    {
+        // APPROX selects gelu_tanh_tile's fast template path.
+        if constexpr (APPROX)
+        {
+            gelu_tanh_fast_init();
+        }
+        else
+        {
+            gelu_tanh_init<is_fp32_dest_acc_en>();
+        }
+    }
+    else if constexpr (OPERATION == SfpuType::gelu_derivative)
+    {
+        gelu_derivative_polynomial_init<APPROX>();
     }
     else if constexpr (OPERATION == SfpuType::digamma)
     {
@@ -434,7 +671,7 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
-        erfinv_init<APPROX>();
+        erfinv_init<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
@@ -495,15 +732,16 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::bitwise_and)
     {
-        bitwise_and_init();
+        // The Compute API's bitwise_*_tile_init expression, so the bare init's dispatch is what runs.
+        SFPU_UNARY_INIT(bitwise_and);
     }
     else if constexpr (OPERATION == SfpuType::bitwise_or)
     {
-        bitwise_or_init();
+        SFPU_UNARY_INIT(bitwise_or);
     }
     else if constexpr (OPERATION == SfpuType::bitwise_xor)
     {
-        bitwise_xor_init();
+        SFPU_UNARY_INIT(bitwise_xor);
     }
     // fmod / remainder read the divisor and its reciprocal from the programmable constants, set
     // here to 2.0 / 0.5 as in the Blackhole harness.
@@ -529,7 +767,8 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::tiled_prod)
     {
-        tiled_prod_init();
+        // The Compute API's tiled_prod_tile_init expression, so the bare init's dispatch to tiled_prod_init is what runs.
+        SFPU_UNARY_INIT(tiled_prod);
     }
     else if constexpr (OPERATION == SfpuType::alt_complex_rotate90)
     {
@@ -546,12 +785,14 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::rand)
     {
+#ifndef RAND_NO_INIT
         init_rand<APPROX>(static_cast<std::uint32_t>(RAND_SEED));
+#endif
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {
-        // In place: the harness packs the tile it hands the functor (dst + 1 is in test_sfpu_ema_quasar.py).
-        init_ema<0 /*OUT_TILE_DELTA*/>();
+        // ema_init's callback; the caller has already run _llk_math_eltwise_sfpu_init_, the rest of ema_init.
+        init_ema<EMA_OUT_TILE_DELTA>();
         ema_load_alpha_beta(kEmaAlphaBits, kEmaBetaBits);
     }
     else if constexpr (OPERATION == SfpuType::dropout)
@@ -594,8 +835,8 @@ void call_zero_comp_operation_quasar(std::uint32_t dst_index, DataFormat sfpu_fo
     switch (sfpu_format)
     {
         case DataFormat::Int32:
-            SFPU_UNARY_CALL_TINY_TILE(
-                DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_zero_comp, (false, DataFormat::Int32, OPERATION, ITERATIONS), dst_index, vector_mode);
+            // Two's complement, as the *_tile_int32 compute API calls.
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_comp_int, (false, OPERATION, ITERATIONS), dst_index, vector_mode);
             break;
         case DataFormat::Int16:
             SFPU_UNARY_CALL_TINY_TILE(
@@ -700,6 +941,20 @@ void call_signbit_operation_quasar(std::uint32_t dst_index, DataFormat sfpu_form
     }
 }
 
+// Fixed row ranges for fill_rows / fill_rows_ct, since the fuser cannot pass them. Between them they cut a band at
+// each of its first and last rows (lo = 3 and 1, hi = 1 and 3), fill whole bands and cross the face-pair boundary.
+// Keep in sync with FILL_ROWS_FUSER_RANGE / FILL_ROWS_CT_FUSER_RANGE in helpers/golden_generators.py.
+inline constexpr std::uint32_t FILL_ROWS_FUSER_BEGIN    = 3;
+inline constexpr std::uint32_t FILL_ROWS_FUSER_END      = 21;
+inline constexpr std::uint32_t FILL_ROWS_CT_FUSER_BEGIN = 9;
+inline constexpr std::uint32_t FILL_ROWS_CT_FUSER_END   = 31;
+
+// add_rsqrt_scaled's INPUT_SCALE (about 1/3) and csa_index_remap_offset's ROW_OFFSET, since the fuser cannot
+// pass template arguments. Keep in sync with ADD_RSQRT_INPUT_SCALE_BITS / CSA_INDEX_REMAP_ROW_OFFSET in
+// helpers/sfpu_dispatch_constants.py.
+inline constexpr std::uint32_t ADD_RSQRT_FUSER_INPUT_SCALE      = 0x3EAAAAABu;
+inline constexpr std::uint32_t CSA_INDEX_REMAP_FUSER_ROW_OFFSET = 32773;
+
 /**
  * @brief Apply a Quasar unary SFPU op in-place on one Dest tile.
  *
@@ -713,9 +968,10 @@ void call_signbit_operation_quasar(std::uint32_t dst_index, DataFormat sfpu_form
  * @tparam TILE_SHAPE Dest footprint used to locate the tile.
  * @param dst_index Destination tile index operated on (already offset by DST_INDEX).
  * @param sfpu_format SFPU math format used by format-dependent ops such as comp, signbit and fill.
- * @param first Whether this tile starts a fresh top-to-bottom accumulation chain; only cumsum
- *        and ema read it. Defaults to true so each tile is independent.
- * @param fill_const_value Constant written by fill; other operations ignore it.
+ * @param first Whether this tile starts a fresh top-to-bottom accumulation chain; only cumsum,
+ *        cumprod and ema read it. Defaults to true so each tile is independent.
+ * @param fill_const_value Constant written by fill, fill_rows and fill_rows_ct, and the addend of add_rsqrt and
+ *        add_rsqrt_scaled; other operations ignore it.
  * @param idx_addr reshuffle_rows only: L1 address of the row mask minus its 16-byte header.
  * @tparam vector_mode Which faces of the tile to process. Reductions over the whole tile walk it their own way.
  * @note Must be preceded by @ref init_unary_sfpu_operation_quasar for the same op.
@@ -739,13 +995,14 @@ void call_unary_sfpu_operation_quasar(
 {
     static_assert(
         TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 ||
-            (OPERATION != SfpuType::cumsum && OPERATION != SfpuType::ema && OPERATION != SfpuType::reshuffle_rows && OPERATION != SfpuType::sum_int_col &&
-             OPERATION != SfpuType::sum_int_row && OPERATION != SfpuType::tiled_prod),
+            (OPERATION != SfpuType::cumsum && OPERATION != SfpuType::cumprod && OPERATION != SfpuType::fill_rows && OPERATION != SfpuType::fill_rows_ct &&
+             OPERATION != SfpuType::ema && OPERATION != SfpuType::reshuffle_rows && OPERATION != SfpuType::sum_int_col && OPERATION != SfpuType::sum_int_row &&
+             OPERATION != SfpuType::tiled_prod && OPERATION != SfpuType::csa_index_remap && OPERATION != SfpuType::csa_index_remap_offset),
         "This Quasar unary SFPU operation requires 32x32 tiles");
     constexpr std::uint32_t kReluThresholdBits = 0x40A00000u; // 5.0f
     if constexpr (OPERATION == SfpuType::abs)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_abs, (APPROX, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_abs, (APPROX, ITERATIONS, is_fp32_dest_acc_en), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::abs_int32)
     {
@@ -773,15 +1030,29 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::exponential)
     {
-        SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            calculate_exponential,
-            (APPROX, is_fp32_dest_acc_en, false, ITERATIONS),
-            dst_index,
-            vector_mode,
-            p_sfpu::kCONST_1_FP16B);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_exponential,
+                (APPROX, is_fp32_dest_acc_en, false /*SCALE_EN*/, ITERATIONS, true /* CLAMP_NEGATIVE */),
+                dst_index,
+                vector_mode,
+                p_sfpu::kCONST_1_FP16B);
+        }
+        else
+        {
+            // sfpu_format is the Dest family; pick the explicit SFPLOAD/SFPSTORE layout for it.
+            dispatch_dest_float_layout<is_fp32_dest_acc_en>(
+                sfpu_format,
+                [&](auto l)
+                {
+                    ckernel::sfpu::dest_op_t<ckernel::op::Exp<APPROX>, decltype(l)::value, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                        dst_index, vector_mode);
+                });
+        }
     }
     else if constexpr (OPERATION == SfpuType::gelu)
     {
@@ -789,7 +1060,32 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::relu)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_relu_, (ITERATIONS), dst_index, vector_mode);
+        if (sfpu_format == DataFormat::Int32)
+        {
+            // relu_tile_int32's expression: the vInt branch of _relu_min_ against 0.
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                _relu_min_,
+                (sfpi::vInt, APPROX, ITERATIONS, std::uint32_t),
+                dst_index,
+                vector_mode,
+                0u /* threshold */);
+        }
+        else
+        {
+            // relu_tile runs relu_min with a zero threshold.
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                _relu_min_,
+                (sfpi::vFloat, APPROX, ITERATIONS, std::uint32_t),
+                dst_index,
+                vector_mode,
+                0 /* threshold */);
+        }
     }
     else if constexpr (OPERATION == SfpuType::lrelu)
     {
@@ -798,27 +1094,69 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::relu_min)
     {
-        SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            _relu_min_,
-            (sfpi::vFloat, APPROX, ITERATIONS, std::uint32_t),
-            dst_index,
-            vector_mode,
-            kReluThresholdBits /* threshold: 5.0f */);
+        if (sfpu_format == DataFormat::Int32)
+        {
+            // relu_min_tile_int32: the threshold comes from SFPU_RELU_MIN_INT_THRESHOLD (two's complement).
+#ifdef SFPU_RELU_MIN_INT_THRESHOLD
+            constexpr std::uint32_t RELU_MIN_INT_THRESHOLD = SFPU_RELU_MIN_INT_THRESHOLD;
+#else
+            constexpr std::uint32_t RELU_MIN_INT_THRESHOLD = 5u;
+#endif
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                relu_clamp_int,
+                (APPROX, true /* IS_LOWER_BOUND */, ITERATIONS),
+                dst_index,
+                vector_mode,
+                RELU_MIN_INT_THRESHOLD);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                _relu_min_,
+                (sfpi::vFloat, APPROX, ITERATIONS, std::uint32_t),
+                dst_index,
+                vector_mode,
+                kReluThresholdBits /* threshold: 5.0f */);
+        }
     }
     else if constexpr (OPERATION == SfpuType::relu_max)
     {
-        SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            _relu_max_,
-            (sfpi::vFloat, APPROX, ITERATIONS, std::uint32_t),
-            dst_index,
-            vector_mode,
-            kReluThresholdBits /* threshold: 5.0f */);
+        if (sfpu_format == DataFormat::Int32)
+        {
+            // relu_max_tile_int32: the threshold comes from SFPU_RELU_MAX_INT_THRESHOLD (two's complement).
+#ifdef SFPU_RELU_MAX_INT_THRESHOLD
+            constexpr std::uint32_t RELU_MAX_INT_THRESHOLD = SFPU_RELU_MAX_INT_THRESHOLD;
+#else
+            constexpr std::uint32_t RELU_MAX_INT_THRESHOLD = 5u;
+#endif
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                relu_clamp_int,
+                (APPROX, false /* IS_LOWER_BOUND */, ITERATIONS),
+                dst_index,
+                vector_mode,
+                RELU_MAX_INT_THRESHOLD);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                _relu_max_,
+                (sfpi::vFloat, APPROX, ITERATIONS, std::uint32_t),
+                dst_index,
+                vector_mode,
+                kReluThresholdBits /* threshold: 5.0f */);
+        }
     }
     else if constexpr (OPERATION == SfpuType::reciprocal)
     {
@@ -827,7 +1165,14 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::sqrt)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_sqrt_, (true /* APPROX */, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_sqrt,
+            (APPROX, ITERATIONS, is_fp32_dest_acc_en, false /* FAST_APPROX */),
+            dst_index,
+            vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::tanh)
     {
@@ -835,20 +1180,85 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::sigmoid)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_sigmoid_, (ITERATIONS), dst_index, vector_mode);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_sigmoid, (ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_sigmoid_, (ITERATIONS), dst_index, vector_mode);
+        }
     }
     else if constexpr (OPERATION == SfpuType::silu)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_silu_, (ITERATIONS), dst_index, vector_mode);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_silu, (ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_silu_, (ITERATIONS), dst_index, vector_mode);
+        }
     }
     else if constexpr (OPERATION == SfpuType::rsqrt)
     {
         SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_rsqrt, (APPROX, ITERATIONS, is_fp32_dest_acc_en), dst_index, vector_mode);
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_rsqrt,
+            (APPROX, ITERATIONS, is_fp32_dest_acc_en, false /* FAST_APPROX */),
+            dst_index,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::add_rsqrt)
+    {
+        // rsqrt(x + addend), the Compute API defaults (no input scale, no fast mode, the default store).
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_add_rsqrt,
+            (APPROX, ITERATIONS, is_fp32_dest_acc_en, false /*FAST_APPROX*/),
+            dst_index,
+            vector_mode,
+            __builtin_bit_cast(std::uint32_t, fill_const_value));
+    }
+    else if constexpr (OPERATION == SfpuType::add_rsqrt_scaled)
+    {
+        // rsqrt(x * ADD_RSQRT_FUSER_INPUT_SCALE + addend) with every other knob non-default too.
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_add_rsqrt,
+            (APPROX, ITERATIONS, is_fp32_dest_acc_en, true /*FAST_APPROX*/, true /*typed_bf16_store*/, ADD_RSQRT_FUSER_INPUT_SCALE),
+            dst_index,
+            vector_mode,
+            __builtin_bit_cast(std::uint32_t, fill_const_value));
+    }
+    else if constexpr (OPERATION == SfpuType::csa_index_remap || OPERATION == SfpuType::csa_index_remap_offset)
+    {
+        // As csa_index_remap<ROW_OFFSET> calls it: one RC_custom pass of 32 iterations over the whole tile.
+        constexpr std::uint32_t row_offset = OPERATION == SfpuType::csa_index_remap ? 0 : CSA_INDEX_REMAP_FUSER_ROW_OFFSET;
+        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, _csa_index_remap_, (32 /*ITERATIONS*/, row_offset), dst_index, VectorMode::RC_custom);
     }
     else if constexpr (OPERATION == SfpuType::square)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_square, (ITERATIONS), dst_index, vector_mode);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_square, (ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            dispatch_dest_float_layout<is_fp32_dest_acc_en>(
+                sfpu_format,
+                [&](auto l)
+                {
+                    ckernel::sfpu::dest_op_t<ckernel::op::Square, decltype(l)::value, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                        dst_index, vector_mode);
+                });
+        }
     }
     else if constexpr (is_trig_op(OPERATION))
     {
@@ -890,12 +1300,52 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::negative)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_negative_, (false, ITERATIONS), dst_index, vector_mode);
+        if (sfpu_format == DataFormat::Int32)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_negative_int_, (false, ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_negative_, (false, ITERATIONS), dst_index, vector_mode);
+        }
+    }
+    else if constexpr (OPERATION == SfpuType::log1p)
+    {
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_log1p,
+            (APPROX, false /* FAST_APPROX */, is_fp32_dest_acc_en, ITERATIONS),
+            dst_index,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::quick_gelu)
+    {
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_quick_gelu, (APPROX, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::gelu_tanh)
+    {
+        // APPROX selects gelu_tanh_tile's fast template path.
+        if constexpr (APPROX)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_gelu_tanh_fast, (is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_gelu_tanh, (is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+        }
+    }
+    else if constexpr (OPERATION == SfpuType::gelu_derivative)
+    {
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_gelu_derivative_polynomial, (APPROX, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::softplus)
     {
-        // Softplus params beta / (1/beta) / threshold as fp32 bit patterns, matching the
-        // UnarySFPUGolden._softplus reference defaults (beta = 1.0, threshold = 20.0).
         SFPU_UNARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
@@ -904,24 +1354,48 @@ void call_unary_sfpu_operation_quasar(
             (false, is_fp32_dest_acc_en, ITERATIONS),
             dst_index,
             vector_mode,
-            static_cast<std::uint32_t>(0x3F800000),  // beta = 1.0 (fp32)
-            static_cast<std::uint32_t>(0x3F800000),  // 1/beta = 1.0 (fp32)
-            static_cast<std::uint32_t>(0x41A00000)); // threshold = 20.0 (fp32)
+            kSoftplusBetaBits,
+            kSoftplusBetaReciprocalBits,
+            kSoftplusThresholdBits);
     }
     else if constexpr (OPERATION == SfpuType::clamp)
     {
-        // Clamp bounds fixed to [-1.0, +1.0] as fp32 bit patterns (matching the UnarySFPUGolden._clamp
-        // reference). Extra args are forwarded to the per-face functor call.
-        SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            calculate_clamp,
-            (false, ITERATIONS),
-            dst_index,
-            vector_mode,
-            static_cast<std::uint32_t>(0xBF800000),  // min = -1.0 (fp32)
-            static_cast<std::uint32_t>(0x3F800000)); // max = +1.0 (fp32)
+        if (sfpu_format == DataFormat::Int32)
+        {
+            // clamp_tile_int32: bounds from SFPU_CLAMP_INT32_MIN / _MAX (two's complement).
+#ifdef SFPU_CLAMP_INT32_MIN
+            constexpr std::uint32_t CLAMP_INT32_MIN = SFPU_CLAMP_INT32_MIN;
+            constexpr std::uint32_t CLAMP_INT32_MAX = SFPU_CLAMP_INT32_MAX;
+#else
+            constexpr std::uint32_t CLAMP_INT32_MIN = static_cast<std::uint32_t>(-1000);
+            constexpr std::uint32_t CLAMP_INT32_MAX = 1000u;
+#endif
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_clamp_int32,
+                (false, ITERATIONS),
+                dst_index,
+                vector_mode,
+                CLAMP_INT32_MIN,
+                CLAMP_INT32_MAX);
+        }
+        else
+        {
+            // Clamp bounds fixed to [-1.0, +1.0] as fp32 bit patterns (matching the UnarySFPUGolden._clamp
+            // reference). Extra args are forwarded to the per-face functor call.
+            SFPU_UNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_clamp,
+                (false, ITERATIONS),
+                dst_index,
+                vector_mode,
+                static_cast<std::uint32_t>(0xBF800000),  // min = -1.0 (fp32)
+                static_cast<std::uint32_t>(0x3F800000)); // max = +1.0 (fp32)
+        }
     }
     else if constexpr (OPERATION == SfpuType::unary_max || OPERATION == SfpuType::unary_min)
     {
@@ -931,12 +1405,13 @@ void call_unary_sfpu_operation_quasar(
 #else
         constexpr std::uint32_t UNARY_MAX_MIN_FLOAT_SCALAR = 0x00000000; // 0.0 (fp32)
 #endif
+        static_assert(ITERATIONS == 8, "unary_max_tile / unary_min_tile run the kernel with its default ITERATIONS");
         SFPU_UNARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
             TILE_SHAPE,
             calculate_unary_max_min,
-            (OPERATION == SfpuType::unary_max /* IS_MAX_OP */, DataFormat::Float32, APPROX, ITERATIONS),
+            (OPERATION == SfpuType::unary_max /* IS_MAX_OP */, APPROX),
             dst_index,
             vector_mode,
             UNARY_MAX_MIN_FLOAT_SCALAR);
@@ -950,19 +1425,28 @@ void call_unary_sfpu_operation_quasar(
         constexpr std::uint32_t UNARY_MAX_MIN_INT32_SCALAR = 1000;
 #endif
 #ifdef SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE
-        constexpr bool UNARY_MAX_MIN_SIGN_MAGNITUDE = true;
-#else
-        constexpr bool UNARY_MAX_MIN_SIGN_MAGNITUDE = false;
-#endif
+        // A sign-magnitude Int32 Dest has no compute API route.
         SFPU_UNARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
             TILE_SHAPE,
             calculate_unary_max_min,
-            (OPERATION == SfpuType::unary_max_int32 /* IS_MAX_OP */, DataFormat::Int32, APPROX, ITERATIONS, UNARY_MAX_MIN_SIGN_MAGNITUDE),
+            (OPERATION == SfpuType::unary_max_int32 /* IS_MAX_OP */, DataFormat::Int32, APPROX, ITERATIONS, true /* SIGN_MAGNITUDE_FORMAT */),
             dst_index,
             vector_mode,
             UNARY_MAX_MIN_INT32_SCALAR);
+#else
+        static_assert(ITERATIONS == 8, "unary_max_int32_tile / unary_min_int32_tile run the kernel with its default ITERATIONS");
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_unary_max_min_int32,
+            (OPERATION == SfpuType::unary_max_int32 /* IS_MAX_OP */, false /* IS_UINT */, APPROX),
+            dst_index,
+            vector_mode,
+            UNARY_MAX_MIN_INT32_SCALAR);
+#endif
     }
     else if constexpr (is_zero_comp_op(OPERATION))
     {
@@ -974,27 +1458,51 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::typecast)
     {
-        if constexpr (TYPECAST_IN_FORMAT == DataFormat::Float32 && TYPECAST_OUT_FORMAT == DataFormat::UInt16)
-        {
-            // Dedicated TTI kernel: names the FP32 load and UInt16 store formats explicitly
-            // rather than letting HW imply them (implied SrcA/SrcB formats are always disabled,
-            // see _llk_math_srcAB_hw_configure_).
-            // Walks Dest through ADDR_MOD_7 + _incr_counters_ instead of ADDR_MOD_6.
-            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_typecast_fp32_to_uint16_, (ITERATIONS), dst_index, vector_mode);
-        }
-        else
-        {
-            // Same functor typecast_tile uses. UInt16 → Float32 is dispatched inside
-            // calculate_typecast to _calculate_typecast_uint16_to_fp32_.
-            SFPU_UNARY_CALL_TINY_TILE(
-                DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_typecast, (TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT, ITERATIONS), dst_index, vector_mode);
-        }
+        // typecast_tile's functor for every pair; it dispatches UInt16 -> Float32 inside calculate_typecast.
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_typecast,
+            (TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT, is_fp32_dest_acc_en, ITERATIONS),
+            dst_index,
+            vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::cumsum)
     {
         // Whole-tile op: the accumulation chain spans all 32 tile rows and crosses the face-pair
         // boundary, so it runs once per tile (RC_custom), not once per face.
         SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_cumsum, (APPROX, ITERATIONS), dst_index, VectorMode::RC_custom, first);
+    }
+    else if constexpr (OPERATION == SfpuType::cumprod)
+    {
+        // The cumsum walk with a product step: once per tile (RC_custom), carry seeded 1.0 when first.
+        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_cumprod, (APPROX), dst_index, VectorMode::RC_custom, first);
+    }
+    else if constexpr (OPERATION == SfpuType::fill_rows)
+    {
+        // Once per tile (VectorMode::None), rows FILL_ROWS_FUSER_BEGIN .. FILL_ROWS_FUSER_END - 1.
+        SFPU_UNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            _calculate_fill_rows_,
+            (APPROX),
+            dst_index,
+            VectorMode::None,
+            FILL_ROWS_FUSER_BEGIN,
+            FILL_ROWS_FUSER_END,
+            fill_const_value);
+    }
+    else if constexpr (OPERATION == SfpuType::fill_rows_ct)
+    {
+        SFPU_UNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            _calculate_fill_rows_ct_,
+            (APPROX, FILL_ROWS_CT_FUSER_BEGIN, FILL_ROWS_CT_FUSER_END),
+            dst_index,
+            VectorMode::None,
+            fill_const_value);
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {
@@ -1099,7 +1607,14 @@ void call_unary_sfpu_operation_quasar(
     else if constexpr (OPERATION == SfpuType::hardshrink)
     {
         SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_hardshrink, (APPROX, ITERATIONS), dst_index, vector_mode, 0x3f000000u /* lambda = 0.5f */);
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_hardshrink,
+            (APPROX, ITERATIONS, is_fp32_dest_acc_en),
+            dst_index,
+            vector_mode,
+            0x3f000000u /* lambda = 0.5f */);
     }
     else if constexpr (OPERATION == SfpuType::hardtanh)
     {
@@ -1213,8 +1728,21 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::power_iterative)
     {
+#ifdef SFPU_POWER_ITERATIVE_EXPONENT
+        constexpr std::uint32_t POWER_ITERATIVE_EXPONENT = SFPU_POWER_ITERATIVE_EXPONENT;
+#else
+        constexpr std::uint32_t POWER_ITERATIVE_EXPONENT = 3u;
+#endif
+#ifdef SFPU_POWER_ITERATIVE_RUNTIME_EXPONENT
+        // Read back through a volatile, so the kernel cannot fold the exponent and takes the path a
+        // runtime exponent takes.
+        volatile std::uint32_t runtime_exponent = POWER_ITERATIVE_EXPONENT;
+        const std::uint32_t exponent            = runtime_exponent;
+#else
+        constexpr std::uint32_t exponent = POWER_ITERATIVE_EXPONENT;
+#endif
         SFPU_UNARY_CALL_TINY_TILE(
-            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_unary_power_iterative, (APPROX, ITERATIONS), dst_index, vector_mode, 3u /* exponent */);
+            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_unary_power_iterative, (APPROX, ITERATIONS), dst_index, vector_mode, exponent);
     }
     else if constexpr (OPERATION == SfpuType::log)
     {
@@ -1223,15 +1751,42 @@ void call_unary_sfpu_operation_quasar(
             is_fp32_dest_acc_en,
             TILE_SHAPE,
             calculate_log,
-            (APPROX, false /* FAST_APPROX */, false /* HAS_BASE_SCALING */, is_fp32_dest_acc_en, ITERATIONS),
+            (APPROX, APPROX /* FAST_APPROX */, false /* HAS_BASE_SCALING */, is_fp32_dest_acc_en, ITERATIONS),
             dst_index,
             vector_mode,
             0u /* log_base_scale_factor (unused: HAS_BASE_SCALING = false) */);
     }
+    else if constexpr (OPERATION == SfpuType::log_with_base)
+    {
+        // log2 through the exact base-two path, as ttnn.log2 calls it; the golden is torch.log2.
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_log,
+            (APPROX, APPROX /* FAST_APPROX */, true /* HAS_BASE_SCALING */, is_fp32_dest_acc_en, ITERATIONS, true /* IS_BASE_TWO */),
+            dst_index,
+            vector_mode,
+            0x3fb8aa3bu /* 1 / ln(2) */);
+    }
+    else if constexpr (OPERATION == SfpuType::log10)
+    {
+        // log10 as ttnn.log10 calls it: the generic base-scaling path; the golden is torch.log10.
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_log,
+            (APPROX, APPROX /* FAST_APPROX */, true /* HAS_BASE_SCALING */, is_fp32_dest_acc_en, ITERATIONS),
+            dst_index,
+            vector_mode,
+            0x3ede5bd9u /* 1 / ln(10) */);
+    }
     // Special-function family.
     else if constexpr (OPERATION == SfpuType::digamma)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_digamma, (APPROX, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_digamma, (APPROX, ITERATIONS, is_fp32_dest_acc_en), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::erf)
     {
@@ -1244,11 +1799,12 @@ void call_unary_sfpu_operation_quasar(
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
         // calculate_erfinv fixes its own per-face ITERATIONS = 8, as on Blackhole.
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_erfinv, (APPROX), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_erfinv, (APPROX, is_fp32_dest_acc_en), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_i0, (APPROX, ITERATIONS), dst_index, vector_mode);
+        static_assert(ITERATIONS == 8, "i0_tile runs calculate_i0 with its default ITERATIONS");
+        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_i0, (APPROX), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::i1)
     {
@@ -1508,9 +2064,35 @@ alignas(4) inline constexpr std::uint8_t RESHUFFLE_ROWS_FUSER_MASK[ckernel::sfpu
     1,  2,  31, 31, 100, 8,  9, 15, 16, 255, 20, 21, 22, 64,  7,  0,
 };
 
+// Fixed band / row pairs for BinaryOp::COPY_DEST_ROWS / COPY_DEST_ROW, since the fuser cannot pass them.
+// COPY_DEST_ROWS copies band 1 to band 6 (across the face-pair boundary). COPY_DEST_ROW makes the copies below in
+// order: every from_row % 4 and to_row % 4 arm of the SFPTRANSP path, and the same-lane-group path for each of the
+// four groups; no pair overwrites a later pair's source.
+// Keep in sync with COPY_DEST_ROWS_FUSER_BANDS / COPY_DEST_ROW_FUSER_ROWS in helpers/golden_generators.py.
+inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_IN_BAND  = 1;
+inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_OUT_BAND = 6;
+inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_ROWS[][2] = {
+    {5, 18},
+    {9, 1},
+    {0, 15},
+    {3, 20},
+    {14, 29},
+    {28, 6},
+    {4, 24},
+    {10, 30},
+    {7, 27},
+};
+
 constexpr bool quasar_binary_op_is_max_min(ckernel::BinaryOp op)
 {
     return op == ckernel::BinaryOp::MAX || op == ckernel::BinaryOp::MIN;
+}
+
+constexpr bool quasar_binary_op_is_bw_bf16(ckernel::BinaryOp op)
+{
+#define SFPU_BW_BF16_MATCH(ENUM, NAME) op == ckernel::BinaryOp::ENUM ||
+    return SFPU_BW_BF16_OPS(SFPU_BW_BF16_MATCH) false;
+#undef SFPU_BW_BF16_MATCH
 }
 
 constexpr bool quasar_binary_op_is_quant(ckernel::BinaryOp op)
@@ -1566,7 +2148,8 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
 {
     if constexpr (BCAST_TYPE != BroadcastType::NONE)
     {
-        init_binary_bcast<OP, BCAST_TYPE>();
+        // sfpu_bcast_{col,row}_init programs nothing; each bcast call records its own replay.
+        _sfpu_binary_bcast_init_<BCAST_TYPE>();
     }
     else if constexpr (OP == BinaryOp::MUL)
     {
@@ -1577,14 +2160,83 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // Forwards APPROXIMATION_MODE to _init_reciprocal_ (LUT-only vs Newton).
         sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::DIV>();
     }
+    else if constexpr (OP == BinaryOp::XLOGY)
+    {
+        // Programs the log constants in vConstFloatPrgm0-2.
+        sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::XLOGY>();
+    }
     else if constexpr (quasar_binary_op_is_max_min(OP))
     {
         _init_binary_max_min_();
     }
     else if constexpr (quasar_binary_op_is_quant(OP))
     {
-        // One op-templated quant kernel; DEQUANT's caller passes bits of -zero_point.
-        quant_family_init<quant_variant_of<OP>(), SIGN_MAGNITUDE_FORMAT>(zero_point);
+        // quant/requant/dequant_tile_init; DEQUANT's caller passes bits of -zero_point.
+        constexpr auto variant = quant_variant_of<OP>();
+        if constexpr (variant == ckernel::sfpu::QuantVariant::Quant)
+        {
+            quant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT>(zero_point);
+        }
+        else if constexpr (variant == ckernel::sfpu::QuantVariant::Requant)
+        {
+            requant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT>(zero_point);
+        }
+        else
+        {
+            dequant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT>(zero_point);
+        }
+    }
+    // The 8-bit quantization.h entry points, through the *_tile_init wrappers' init macro. The function
+    // reference drops requant_init's default arguments, so out_zero_point is passed explicitly.
+    else if constexpr (OP == BinaryOp::QUANT_UINT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8), zero_point);
+    }
+    else if constexpr (OP == BinaryOp::QUANT_INT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int8), zero_point);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_UINT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32, sfpu::requant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8), zero_point, 0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32, sfpu::requant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int8), zero_point, 0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32,
+            sfpu::requant_init,
+            (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, true /*INT8_INPUT*/),
+            zero_point,
+            0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN_UINT8_OUT)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32,
+            sfpu::requant_init,
+            (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8, true /*INT8_INPUT*/),
+            zero_point,
+            0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN_INT8_OUT)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32,
+            sfpu::requant_init,
+            (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int8, true /*INT8_INPUT*/),
+            zero_point,
+            0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::DEQUANT_INT8)
+    {
+        // dequant_int8_tile_init: the caller passes the bits of -(zero_point + 128).
+        SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, true /*INT8_INPUT*/), zero_point);
     }
     else if constexpr (OP == BinaryOp::ATAN2)
     {
@@ -1653,6 +2305,14 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     {
         situ_glu_init();
     }
+    else if constexpr (OP == BinaryOp::GEGLU_TANH)
+    {
+        geglu_tanh_init();
+    }
+    else if constexpr (OP == BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+    {
+        moe_gate_sqrt_softplus_init();
+    }
     else if constexpr (OP == BinaryOp::ADD_TOP_ROW)
     {
         init_add_top_row();
@@ -1671,13 +2331,24 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     {
         calculate_gcd_init();
     }
+    else if constexpr (OP == BinaryOp::BITWISE_AND || OP == BinaryOp::BITWISE_OR || OP == BinaryOp::BITWISE_XOR)
+    {
+        // The Compute API's binary_bitwise_tile_init expression (it programs the kernel's ADDR_MOD_6).
+        SFPU_BINARY_INIT_FN_NO_ARGS(bitwise_and, sfpu::binary_bitwise_init);
+    }
     // RSHFT / LSHFT / LOGICAL_RSHFT need no init beyond the shared SFPU one.
+    else if constexpr (OP == BinaryOp::ERF_BW)
+    {
+        // erf_bw_tile_init's kernel step (the other <op>_bw_tile_init need only the shared SFPU init).
+        init_erf_bw_bf16();
+    }
     else if constexpr (OP == BinaryOp::LOGSIGMOID)
     {
         // logsigmoid_tile_init: loads the polynomial tail d6..d8 into vConstFloatPrgm0..2.
         logsigmoid_init<APPROXIMATION_MODE>();
     }
-    // ADD / SUB / GT / LT / LE / GE / COPY_DEST / RESHUFFLE_ROWS are stateless — no init.
+    // ADD / SUB / GT / LT / LE / GE / COPY_DEST / RESHUFFLE_ROWS / MUL_SM_SHIFT23 / NEXTAFTER / NEXTAFTER_BF16 /
+    // COPY_DEST_ROWS / COPY_DEST_ROW are stateless — no init.
 }
 
 /**
@@ -1690,9 +2361,8 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
  * @tparam OP The binary op (compile-time `ckernel::BinaryOp` constant).
  * @tparam DST_SYNC Destination synchronization mode used for bounds checking.
  * @tparam is_fp32_dest_acc_en Whether Dest is in FP32 mode.
- * @tparam dst_rounding_mode Controls bf16 narrowing for ADD/SUB results. Default truncates;
- *         NearestEven applies software RNE before the store. Ignored for MUL (no narrowing)
- *         and DIV (always rounds RNE regardless). No-op when is_fp32_dest_acc_en is true.
+ * @tparam dst_rounding_mode bf16 narrowing for ADD/SUB/RSUB: Default truncates, NearestEven rounds in
+ *         software. MUL (never narrows) and DIV (always RNE) reject anything else; fp32 Dest ignores it.
  * @tparam ITERATIONS Number of SFPU loop iterations.
  * @tparam SIGN_MAGNITUDE_FORMAT Int32 Dest holds SMAG32 (quant family, ADD/MUL, signed comparisons, GCD and LCM).
  *         Must match the init step.
@@ -1720,12 +2390,14 @@ template <
     ckernel::BroadcastType BCAST_TYPE          = ckernel::BroadcastType::NONE,
     ckernel::trisc::DstTileShape TILE_SHAPE    = ckernel::trisc::DstTileShape::Tile32x32,
     VectorMode vector_mode                     = VectorMode::RC>
-void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t src1_tile, std::uint32_t dst_tile, [[maybe_unused]] DataFormat math_format)
+__attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
+    std::uint32_t src0_tile, std::uint32_t src1_tile, std::uint32_t dst_tile, [[maybe_unused]] DataFormat math_format)
 {
     static_assert(
-        TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::MUL || OP == BinaryOp::DIV ||
-            OP == BinaryOp::GT || OP == BinaryOp::LT || OP == BinaryOp::LE || OP == BinaryOp::GE || OP == BinaryOp::ATAN2 || OP == BinaryOp::COPY_DEST ||
-            OP == BinaryOp::GCD || OP == BinaryOp::LCM || quasar_binary_op_is_quant(OP) || quasar_binary_op_is_max_min(OP),
+        TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::RSUB || OP == BinaryOp::MUL ||
+            OP == BinaryOp::MUL_SM_SHIFT23 || OP == BinaryOp::DIV || OP == BinaryOp::GT || OP == BinaryOp::LT || OP == BinaryOp::LE || OP == BinaryOp::GE ||
+            OP == BinaryOp::ATAN2 || OP == BinaryOp::COPY_DEST || OP == BinaryOp::GCD || OP == BinaryOp::LCM || quasar_binary_op_is_quant(OP) ||
+            quasar_binary_op_is_max_min(OP),
         "This Quasar binary SFPU operation requires 32x32 tiles");
 
     if constexpr (BCAST_TYPE != BroadcastType::NONE)
@@ -1733,18 +2405,40 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "binary_bcast requires 32x32 tiles");
         static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "binary_bcast does not implement NearestEven rounding");
         LLK_ASSERT(math_format != DataFormat::Int32, "binary_bcast supports float formats only");
-        SFPU_BINARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_binary_bcast, (OP, BCAST_TYPE), src0_tile, src1_tile, dst_tile, VectorMode::None);
+        SFPU_BINARY_CALL(
+            DST_SYNC, is_fp32_dest_acc_en, _calculate_sfpu_binary_bcast_full_tile_, (OP, BCAST_TYPE), src0_tile, src1_tile, dst_tile, VectorMode::None);
     }
     else if constexpr (OP == BinaryOp::ADD)
     {
         if (math_format == DataFormat::Int32)
         {
+            if constexpr (kComputeApiKernels)
+            {
+                SFPU_BINARY_CALL_TINY_TILE(
+                    DST_SYNC,
+                    is_fp32_dest_acc_en,
+                    TILE_SHAPE,
+                    calculate_add_int,
+                    (false /*APPROXIMATION_MODE*/, ITERATIONS, DataFormat::Int32, 0 /*INSTRUCTION_MODE*/, SIGN_MAGNITUDE_FORMAT),
+                    src0_tile,
+                    src1_tile,
+                    dst_tile,
+                    vector_mode);
+            }
+            else
+            {
+                ckernel::sfpu::dest_op_t<ckernel::op::Add<>, SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>::
+                    template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
+            }
+        }
+        else if constexpr (kComputeApiKernels)
+        {
             SFPU_BINARY_CALL_TINY_TILE(
                 DST_SYNC,
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
-                calculate_add_int,
-                (false, ITERATIONS, DataFormat::Int32, 0, SIGN_MAGNITUDE_FORMAT),
+                calculate_sfpu_binary,
+                (APPROXIMATION_MODE, BinaryOp::ADD, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
                 src0_tile,
                 src1_tile,
                 dst_tile,
@@ -1752,16 +2446,20 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         }
         else
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                calculate_sfpu_binary,
-                (APPROXIMATION_MODE, BinaryOp::ADD, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
-                src0_tile,
-                src1_tile,
-                dst_tile,
-                vector_mode);
+            dispatch_dest_float_layout<is_fp32_dest_acc_en>(
+                math_format,
+                [&](auto l)
+                {
+                    constexpr sfpi::DataLayout layout = decltype(l)::value;
+                    // The op tag picks the math from an explicit layout. The HW-implied layout names no register width, so
+                    // its bf16 rounding is spelled out here.
+                    using Math = std::conditional_t<
+                        layout == sfpi::DataLayout::Default,
+                        ckernel::sfpu::AddFloatMath<!is_fp32_dest_acc_en && dst_rounding_mode == ckernel::DstRoundingMode::NearestEven>,
+                        ckernel::sfpu::math_for_t<ckernel::op::Add<dst_rounding_mode>, layout>>;
+                    ckernel::sfpu::SfpuDestOp<Math, layout, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                        src0_tile, src1_tile, dst_tile, vector_mode);
+                });
         }
     }
     else if constexpr (OP == BinaryOp::SUB)
@@ -1772,7 +2470,21 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
             is_fp32_dest_acc_en,
             TILE_SHAPE,
             calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::SUB, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+            (APPROXIMATION_MODE, BinaryOp::SUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            vector_mode);
+    }
+    else if constexpr (OP == BinaryOp::RSUB)
+    {
+        // Float path only (dst = src1 - src0); int RSUB is BinaryOp::RSUB_INT32.
+        SFPU_BINARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_sfpu_binary,
+            (APPROXIMATION_MODE, BinaryOp::RSUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
             dst_tile,
@@ -1830,6 +2542,21 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
             dst_tile,
             vector_mode);
     }
+    else if constexpr (OP == BinaryOp::MUL_SM_SHIFT23)
+    {
+        // sign * ((|a| * |b|) >> 23), the requant rescale.
+        LLK_ASSERT(math_format == DataFormat::Int32, "mul_int32 sm_shift23 supports Int32 only");
+        SFPU_BINARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            _mul_int32_sm_shift23_,
+            (false, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            vector_mode);
+    }
     else if constexpr (OP == BinaryOp::MUL)
     {
         if (math_format == DataFormat::Int32)
@@ -1847,12 +2574,14 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         }
         else
         {
+            // Through the same wrapper mul_binary_tile calls, so these tests cover it.
+            static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "MUL does not narrow, so it implements Default rounding only");
             SFPU_BINARY_CALL_TINY_TILE(
                 DST_SYNC,
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
-                calculate_sfpu_binary,
-                (APPROXIMATION_MODE, BinaryOp::MUL, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+                calculate_sfpu_binary_mul,
+                (APPROXIMATION_MODE, BinaryOp::MUL, ITERATIONS, is_fp32_dest_acc_en),
                 src0_tile,
                 src1_tile,
                 dst_tile,
@@ -1861,16 +2590,30 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     }
     else if constexpr (OP == BinaryOp::DIV)
     {
+        // Through the same wrapper div_binary_tile calls, so these tests cover it.
+        static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "DIV always rounds RNE on a 16-bit Dest, so it implements Default rounding only");
         SFPU_BINARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
             TILE_SHAPE,
-            calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::DIV, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+            calculate_sfpu_binary_div,
+            (APPROXIMATION_MODE, BinaryOp::DIV, ITERATIONS, is_fp32_dest_acc_en),
             src0_tile,
             src1_tile,
             dst_tile,
             vector_mode);
+    }
+    else if constexpr (OP == BinaryOp::XLOGY || OP == BinaryOp::NEXTAFTER || OP == BinaryOp::NEXTAFTER_BF16)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_sfpu_binary,
+            (APPROXIMATION_MODE, OP, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
     }
     else if constexpr (OP == BinaryOp::ATAN2)
     {
@@ -2020,16 +2763,119 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     }
     else if constexpr (quasar_binary_op_is_quant(OP))
     {
-        SFPU_BINARY_CALL_TINY_TILE(
+        // quant/requant/dequant_tile's functors.
+        constexpr auto variant = quant_variant_of<OP>();
+        if constexpr (variant == ckernel::sfpu::QuantVariant::Quant)
+        {
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_quant_int32,
+                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
+        }
+        else if constexpr (variant == ckernel::sfpu::QuantVariant::Requant)
+        {
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_requant_int32,
+                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, false /* INT8_INPUT */),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
+        }
+        else
+        {
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_dequant_int32,
+                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, false /* INT8_INPUT */),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
+        }
+    }
+    // The 8-bit quantization.h entry points, as each *_tile wrapper calls them. UInt8 output shares
+    // the Int32 kernels; OUTPUT_FORMAT only changes the init.
+    else if constexpr (OP == BinaryOp::QUANT_UINT8)
+    {
+        SFPU_BINARY_CALL(
             DST_SYNC,
             is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            quant_family,
-            (quant_variant_of<OP>(), ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+            calculate_quant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
             src0_tile,
             src1_tile,
             dst_tile,
-            vector_mode);
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::QUANT_INT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC, is_fp32_dest_acc_en, calculate_quant_int32_int8_pack, (APPROXIMATION_MODE, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_UINT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_requant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC, is_fp32_dest_acc_en, calculate_requant_int32_int8_pack, (APPROXIMATION_MODE, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN || OP == BinaryOp::REQUANT_INT8_IN_UINT8_OUT)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_requant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, true /*INT8_INPUT*/),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN_INT8_OUT)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_requant_int32_int8_pack,
+            (APPROXIMATION_MODE, ITERATIONS, true /*INT8_INPUT*/),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::DEQUANT_INT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_dequant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, true /*INT8_INPUT*/),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
     }
     else if constexpr (OP == BinaryOp::FMOD)
     {
@@ -2150,6 +2996,27 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         // gate = src0, up = src1; the betas are the kernel's compile-time Kimi config.
         SFPU_BINARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_situ_glu, (is_fp32_dest_acc_en, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
     }
+    else if constexpr (OP == BinaryOp::GEGLU_TANH)
+    {
+        // gate = src0, up = src1; is_fp32_dest_acc_en selects the in-kernel BF16 round.
+        SFPU_BINARY_CALL(
+            DST_SYNC, is_fp32_dest_acc_en, calculate_geglu_tanh, (is_fp32_dest_acc_en, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+    {
+        // x = src0, bias = src1: the kernel writes the score over src0 and the key over src1 and ignores
+        // dst_tile, so only out = src1 matches the compute API's moe_gate_sqrt_softplus_add_bias_tile.
+        LLK_ASSERT(dst_tile == src1_tile, "MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS needs out = in1");
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_moe_gate_sqrt_softplus_add_bias,
+            (ITERATIONS, is_fp32_dest_acc_en),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
     else if constexpr (OP == BinaryOp::ADD_TOP_ROW)
     {
         // One call per tile (VectorMode::None, Blackhole's RC_custom): the kernel reaches the top
@@ -2189,6 +3056,39 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
             src1_tile,
             dst_tile,
             VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::COPY_DEST_ROWS)
+    {
+        // Kernel ABI (in, out, unused, in_band, out_band), as copy_dest_rows passes it; src1_tile is ignored.
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            copy_dest_band,
+            (APPROXIMATION_MODE, is_fp32_dest_acc_en),
+            src0_tile,
+            dst_tile,
+            dst_tile,
+            VectorMode::None,
+            COPY_DEST_ROWS_FUSER_IN_BAND,
+            COPY_DEST_ROWS_FUSER_OUT_BAND);
+    }
+    else if constexpr (OP == BinaryOp::COPY_DEST_ROW)
+    {
+        // Kernel ABI (in, out, unused, from_row, to_row), as copy_dest_row passes it; src1_tile is ignored.
+        for (const auto& rows : COPY_DEST_ROW_FUSER_ROWS)
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                copy_dest_row,
+                (APPROXIMATION_MODE, is_fp32_dest_acc_en),
+                src0_tile,
+                dst_tile,
+                dst_tile,
+                VectorMode::None,
+                rows[0],
+                rows[1]);
+        }
     }
     else if constexpr (OP == BinaryOp::RESHUFFLE_ROWS)
     {
@@ -2284,6 +3184,27 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         LLK_ASSERT(dst_tile == src0_tile && src1_tile == src0_tile + 1, "Mask requires adjacent inputs and an in-place output");
         SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_int_mask, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::RC);
     }
+    else if constexpr (quasar_binary_op_is_bw_bf16(OP))
+    {
+        // The Compute API's <op>_bw_tile(idst): one call per tile (VectorMode::None) reads x from
+        // tile idst and grad from the tile after it (dst_reg[32 + d]) and writes grad * f'(x) over
+        // x, so the fuser's ITERATIONS and vector_mode do not apply. <op>_bw_tile_init is the
+        // generator's _llk_math_eltwise_sfpu_init_ alone.
+        static_assert(!is_fp32_dest_acc_en, "The fused backward kernels evaluate a BF16 Dest");
+        LLK_ASSERT(dst_tile == src0_tile && src1_tile == src0_tile + 1, "bw: x at src0, grad at src0 + 1, result in place");
+        LLK_ASSERT(
+            (src1_tile < trisc::get_dest_max_tiles<DST_SYNC, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>()), "bw: grad tile exceeds max dest tiles");
+#define SFPU_BW_BF16_CALL(ENUM, NAME)                                                                                                 \
+    if constexpr (OP == BinaryOp::ENUM)                                                                                               \
+    {                                                                                                                                 \
+        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_##NAME##_bw_bf16, (32 /*ITERATIONS*/), src0_tile, VectorMode::None); \
+    }                                                                                                                                 \
+    else
+        SFPU_BW_BF16_OPS(SFPU_BW_BF16_CALL)
+        {
+        }
+#undef SFPU_BW_BF16_CALL
+    }
     else if constexpr (OP == BinaryOp::LOGSIGMOID)
     {
         // logsigmoid(x) = -softplus(-x): src0 holds x, src1 holds exp(-x), which the caller computes
@@ -2327,6 +3248,11 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     }
 }
 
+// addcmul, addcdiv, lerp, mac and snake_beta take the Dest float format as a template argument and accept Float32 and
+// Float16_b only; the kernels branch on is_fp32_dest_acc_en, so the format follows the Dest precision.
+template <bool is_fp32_dest_acc_en>
+inline constexpr DataFormat ternary_float_format = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+
 /**
  * @brief Initialize shared SFPU state and the selected Quasar ternary operation.
  *
@@ -2341,6 +3267,32 @@ void init_ternary_sfpu_operation_quasar()
     if constexpr (OPERATION == SfpuType::where)
     {
         _llk_math_eltwise_ternary_sfpu_init_<OPERATION>();
+    }
+    else if constexpr (OPERATION == SfpuType::lerp)
+    {
+        // The Compute API's lerp_tile_init expression.
+        SFPU_TERNARY_INIT_FN(lerp, sfpu::lerp_init, (APPROX));
+    }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // The Compute API's mac_tile_init expression. Its recording starts at replay slot 0, which the bank-0 FPU
+        // recordings and sfpi's own replay also use, so it must run immediately before the calculate step.
+        SFPU_TERNARY_INIT_FN(mac, sfpu::mac_init, (APPROX, is_fp32_dest_acc_en, ternary_float_format<is_fp32_dest_acc_en>));
+    }
+    else if constexpr (OPERATION == SfpuType::addcmul)
+    {
+        // The Compute API's addcmul_tile_init expression: no per-op init beyond the shared one.
+        SFPU_TERNARY_INIT(addcmul);
+    }
+    else if constexpr (OPERATION == SfpuType::addcdiv)
+    {
+        // The Compute API's addcdiv_tile_init expression: programs the reciprocal's Newton constant.
+        SFPU_TERNARY_INIT_FN(addcdiv, sfpu::init_addcdiv, (APPROX));
+    }
+    else if constexpr (OPERATION == SfpuType::snake_beta)
+    {
+        // The Compute API's snake_beta_tile_init expression: programs the reciprocal's Newton constant.
+        SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROX));
     }
     else
     {
@@ -2360,6 +3312,8 @@ void init_ternary_sfpu_operation_quasar()
  * @param src1_tile Second operand tile index; the true value for where.
  * @param src2_tile Third operand tile index; the false value for where.
  * @param dst_tile Result tile index, which may alias an input.
+ * @param math_format Dest encoding. Int32 makes where load/store Dest as INT32; other formats and ops ignore it.
+ * @param value fp32 bit pattern of the scalar addcmul and addcdiv multiply src1 by; other ops ignore it.
  * @tparam vector_mode Faces to process; defaults to the whole tile.
  * @note Call @ref init_ternary_sfpu_operation_quasar for the same op before this function.
  */
@@ -2372,12 +3326,122 @@ template <
     ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32,
     VectorMode vector_mode                  = VectorMode::RC>
 void call_ternary_sfpu_operation_quasar(
-    const std::uint32_t src0_tile, const std::uint32_t src1_tile, const std::uint32_t src2_tile, const std::uint32_t dst_tile)
+    const std::uint32_t src0_tile,
+    const std::uint32_t src1_tile,
+    const std::uint32_t src2_tile,
+    const std::uint32_t dst_tile,
+    [[maybe_unused]] DataFormat math_format    = DataFormat::Float32,
+    [[maybe_unused]] const std::uint32_t value = 0x40000000u /* 2.0f */)
 {
     if constexpr (OPERATION == SfpuType::where)
     {
-        SFPU_TERNARY_CALL_TINY_TILE(
-            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_where, (APPROX, ITERATIONS), src0_tile, src1_tile, src2_tile, dst_tile, vector_mode);
+        if (math_format == DataFormat::Int32)
+        {
+            SFPU_TERNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_where,
+                (DataFormat::Int32, APPROX, ITERATIONS),
+                src0_tile,
+                src1_tile,
+                src2_tile,
+                dst_tile,
+                vector_mode);
+        }
+        else
+        {
+            SFPU_TERNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_where,
+                (DataFormat::Float32, APPROX, ITERATIONS),
+                src0_tile,
+                src1_tile,
+                src2_tile,
+                dst_tile,
+                vector_mode);
+        }
+    }
+    else if constexpr (OPERATION == SfpuType::lerp)
+    {
+        // The Compute API's lerp_tile expression: out = src0 + src2 * (src1 - src0).
+        static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "lerp addresses Dest in 32x32 tiles");
+        SFPU_TERNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_lerp,
+            (APPROX, is_fp32_dest_acc_en, ternary_float_format<is_fp32_dest_acc_en>, ITERATIONS),
+            src0_tile,
+            src1_tile,
+            src2_tile,
+            dst_tile,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // The Compute API's mac_tile expression: out = src0 * src1 + src2. The recorded body fixes the tiles to
+        // (0, 1, 2) -> 0, so the indices are checked but otherwise ignored by the kernel.
+        static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "mac addresses Dest in 32x32 tiles");
+        SFPU_TERNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_mac,
+            (APPROX, is_fp32_dest_acc_en, ternary_float_format<is_fp32_dest_acc_en>, ITERATIONS),
+            src0_tile,
+            src1_tile,
+            src2_tile,
+            dst_tile,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::addcmul)
+    {
+        // The Compute API's addcmul_tile expression: out = src0 + value * src1 * src2.
+        static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "addcmul addresses Dest in 32x32 tiles");
+        SFPU_TERNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_addcmul,
+            (APPROX, is_fp32_dest_acc_en, ternary_float_format<is_fp32_dest_acc_en>, ITERATIONS),
+            src0_tile,
+            src1_tile,
+            src2_tile,
+            dst_tile,
+            vector_mode,
+            value);
+    }
+    else if constexpr (OPERATION == SfpuType::addcdiv)
+    {
+        // The Compute API's addcdiv_tile expression: out = src0 + value * src1 / src2.
+        static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "addcdiv addresses Dest in 32x32 tiles");
+        SFPU_TERNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_addcdiv,
+            (APPROX, is_fp32_dest_acc_en, ternary_float_format<is_fp32_dest_acc_en>, ITERATIONS),
+            src0_tile,
+            src1_tile,
+            src2_tile,
+            dst_tile,
+            vector_mode,
+            value);
+    }
+    else if constexpr (OPERATION == SfpuType::snake_beta)
+    {
+        // The Compute API's snake_beta_tile expression: out = x + sin^2(alpha * x) / beta, with x, alpha and beta in
+        // src0, src1 and src2.
+        static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "snake_beta addresses Dest in 32x32 tiles");
+        SFPU_TERNARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_snake_beta,
+            (APPROX, is_fp32_dest_acc_en, ternary_float_format<is_fp32_dest_acc_en>, ITERATIONS),
+            src0_tile,
+            src1_tile,
+            src2_tile,
+            dst_tile,
+            vector_mode);
     }
     else
     {

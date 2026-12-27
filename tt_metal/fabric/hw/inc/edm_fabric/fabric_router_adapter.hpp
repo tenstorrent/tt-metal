@@ -176,7 +176,7 @@ public:
 
     template <bool enable_deadlock_avoidance, uint8_t EDM_TO_DOWNSTREAM_NOC, bool stateful_api, bool increment_pointers>
     FORCE_INLINE void send_payload_non_blocking_from_address_with_trid(
-        uint32_t source_address, size_t size_bytes, uint8_t trid) {
+        uintptr_t source_address, size_t size_bytes, uint8_t trid) {
         send_payload_from_address_with_trid_impl<
             enable_deadlock_avoidance,
             EDM_TO_DOWNSTREAM_NOC,
@@ -294,7 +294,7 @@ private:
 
     template <bool enable_deadlock_avoidance, uint8_t EDM_TO_DOWNSTREAM_NOC, bool stateful_api, bool increment_pointers>
     FORCE_INLINE void send_payload_from_address_with_trid_impl(
-        uint32_t source_address, size_t size_bytes, uint8_t trid) {
+        uintptr_t source_address, size_t size_bytes, uint8_t trid) {
         ASSERT(size_bytes <= this->buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(source_address))));

@@ -8,8 +8,8 @@
 #include <vector>
 #include "outbound_socket_service_sync_device_operation.hpp"
 
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
@@ -267,8 +267,16 @@ ttnn::Tensor outbound_socket_service_sync_impl(
     OperationType::operation_attributes_t attrs;
     attrs.page_size = static_cast<uint32_t>(backing.mesh_buffer().page_size());
     attrs.num_pages = static_cast<uint32_t>(backing.mesh_buffer().num_pages());
+    attrs.metadata_size_bytes =
+        metadata.has_value() ? static_cast<uint32_t>(metadata->logical_shape()[-1] * sizeof(uint32_t)) : 0;
     std::vector<ttnn::Tensor> extra_backings;
     if constexpr (std::is_same_v<ServiceT, ttnn::D2DStreamServiceSender>) {
+        // The persistent sender would otherwise reuse the previous transfer's live count.
+        TT_FATAL(
+            service.get_packed_chunks() == 1 || attrs.metadata_size_bytes == service.get_metadata_size_bytes(),
+            "outbound_socket_service_sync: packed D2D requires the full metadata record ({} B), got {} B",
+            service.get_metadata_size_bytes(),
+            attrs.metadata_size_bytes);
         const auto& backings = service.get_backing_tensors();
         TT_FATAL(
             extra_inputs.size() + 1 == backings.size(),
@@ -284,8 +292,6 @@ ttnn::Tensor outbound_socket_service_sync_impl(
         TT_FATAL(extra_inputs.empty(), "outbound_socket_service_sync: extra inputs are D2D-only");
     }
     attrs.scratch_cb_index = 0;
-    attrs.metadata_size_bytes =
-        metadata.has_value() ? static_cast<uint32_t>(metadata->logical_shape()[-1] * sizeof(uint32_t)) : 0;
     attrs.metadata_only = metadata_only;
     if (metadata.has_value()) {
         // The service sized its metadata buffer (D2D) or ring slot (D2H) for its configured size,

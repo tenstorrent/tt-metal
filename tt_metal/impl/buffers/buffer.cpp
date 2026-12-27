@@ -2,15 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
-#include <buffer.hpp>
-#include <buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <device.hpp>
-#include <graph_tracking.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include <enchantum/enchantum.hpp>
-#include <math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/reflection.hpp>
 #include <algorithm>
 #include <atomic>
@@ -26,10 +26,9 @@
 #include "impl/allocator/allocator.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include <internal/service/service_core_manager.hpp>
-#include "tt-metalium/mesh_device.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tracy/Tracy.hpp"
-#include <tt-metalium/allocator.hpp>
 
 #include "impl/emulation/emule_live_ranges.hpp"
 #include "impl/buffers/buffer_impl.hpp"
@@ -844,16 +843,40 @@ DeviceAddr Buffer::page_size() const { return impl_->page_size_; }
 
 uint32_t Buffer::num_pages() const { return page_size() == 0 ? 0 : size() / page_size(); }
 
-uint32_t Buffer::num_dev_pages() const {
-    if (!is_sharded(impl_->buffer_layout_)) {
-        return this->num_pages();
+std::optional<uint32_t> num_nodes_with_data(
+    TensorMemoryLayout buffer_layout,
+    const std::optional<ShardSpecBuffer>& shard_spec,
+    const std::optional<BufferDistributionSpec>& buffer_distribution_spec) {
+    if (!is_sharded(buffer_layout)) {
+        return std::nullopt;
     }
+    if (buffer_distribution_spec.has_value()) {
+        return buffer_distribution_spec->num_cores_with_data();
+    }
+    TT_FATAL(shard_spec.has_value(), "A sharded buffer needs a shard spec or a buffer distribution spec");
+    return shard_spec->tensor_shard_spec.grid.num_cores();
+}
+
+uint32_t num_dev_pages(
+    uint32_t num_pages,
+    TensorMemoryLayout buffer_layout,
+    const std::optional<ShardSpecBuffer>& shard_spec,
+    const std::optional<BufferDistributionSpec>& buffer_distribution_spec) {
+    if (!is_sharded(buffer_layout)) {
+        return num_pages;
+    }
+    const uint32_t num_nodes = num_nodes_with_data(buffer_layout, shard_spec, buffer_distribution_spec).value();
     // Prefer the distribution spec: ShardSpecBuffer assumes one shard per node, which undercounts a node holding
     // several.
-    if (impl_->buffer_distribution_spec_.has_value()) {
-        return impl_->buffer_distribution_spec_->max_num_dev_pages_per_core() * num_cores().value();
+    if (buffer_distribution_spec.has_value()) {
+        return buffer_distribution_spec->max_num_dev_pages_per_core() * num_nodes;
     }
-    return impl_->shard_spec_->num_pages() * this->num_cores().value();
+    return shard_spec->num_pages() * num_nodes;
+}
+
+uint32_t Buffer::num_dev_pages() const {
+    return tt::tt_metal::num_dev_pages(
+        this->num_pages(), impl_->buffer_layout_, impl_->shard_spec_, impl_->buffer_distribution_spec_);
 }
 
 HalMemType BufferImpl::memory_type() const {
@@ -911,13 +934,7 @@ ShardSpecBuffer Buffer::shard_spec() const {
 }
 
 std::optional<uint32_t> Buffer::num_cores() const {
-    if (!is_sharded(impl_->buffer_layout_)) {
-        return std::nullopt;
-    }
-    if (impl_->buffer_distribution_spec_.has_value()) {
-        return impl_->buffer_distribution_spec_.value().num_cores_with_data();
-    }
-    return impl_->shard_spec_->tensor_shard_spec.grid.num_cores();
+    return num_nodes_with_data(impl_->buffer_layout_, impl_->shard_spec_, impl_->buffer_distribution_spec_);
 }
 
 DeviceAddr BufferImpl::translate_page_address(const Buffer& self, DeviceAddr offset, uint32_t bank_id) const {

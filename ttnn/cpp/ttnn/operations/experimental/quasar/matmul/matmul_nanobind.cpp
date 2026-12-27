@@ -15,7 +15,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/matmul_device_operation.hpp"
@@ -849,7 +849,7 @@ void py_module(nb::module_& mod) {
             memory_config(ttnn.MemoryConfig, optional): the memory configuration of the output tensor. Defaults to `None`, which will result in using ttnn.DRAM_MEMORY_CONFIG.
             dtype (ttnn.DataType): the data type of the output tensor. Defaults to `None`.
             program_config (ttnn.MatmulProgramConfig): the program configuration for the matmul operation. Defaults to `None`.
-            activation (str or ttnn.UnaryWithParam, optional): the activation function to be applied. When using sharded tensors, the :attr:`fused_activation` parameter of the :attr:`program_config` should be used instead. Defaults to `None`.
+            activation (str or ttnn.UnaryWithParam, optional): the activation function to be applied. When using sharded tensors, the :attr:`fused_activation` parameter of the :attr:`program_config` should be used instead. If the :attr:`program_config` has a :attr:`fused_activation`, only that activation is applied: an `activation` that is the same is ignored with a warning, and a different one is an error. Defaults to `None`.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig): the compute kernel configuration for the matmul operation. Defaults to `None`.
             core_grid (ttnn.CoreGrid): the grid on which to distribute the sharded tensor on (writes to the cores L1s). Defaults to `None`.
             output_tile (List of [int], optional): Specifies the output tile configuration. Defaults to `None`.
@@ -978,7 +978,7 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output tensor. Defaults to `None`, which will result in using `ttnn.DRAM_MEMORY_CONFIG`.
             dtype (ttnn.DataType, optional): the data type of the output tensor. Defaults to `None`.
             program_config (MatmulProgramConfig, optional): the program configuration for the matmul operation. Defaults to `None`.
-            activation (str or ttnn.UnaryWithParam, optional): the activation function to be applied. Defaults to `None`. When using sharded tensors, the :attr:`fused_activation` parameter of the :attr:`program_config` should be used instead.
+            activation (str or ttnn.UnaryWithParam, optional): the activation function to be applied. Defaults to `None`. When using sharded tensors, the :attr:`fused_activation` parameter of the :attr:`program_config` should be used instead. If the :attr:`program_config` has a :attr:`fused_activation`, only that activation is applied: an `activation` that is the same is ignored with a warning, and a different one is an error.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration for the matmul operation. Defaults to `None`.
             core_grid (ttnn.CoreGrid, optional): the grid on which to distribute the sharded tensor on (writes to the cores L1s). Defaults to `None`.
             output_tile (List of [int], optional): Specifies the output tile configuration. Defaults to `None`.
@@ -1045,7 +1045,7 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output tensor. Defaults to `None`, which will result in using `ttnn.DRAM_MEMORY_CONFIG`.
             dtype (ttnn.DataType, optional): the data type of the output tensor. Defaults to `None`.
             program_config (MatmulProgramConfig, optional): the program configuration for the matmul operation. Defaults to `None`.
-            activation (str or ttnn.UnaryWithParam, optional): the activation function to be applied. Defaults to `None`. When using sharded tensors, the :attr:`fused_activation` parameter of the :attr:`program_config` should be used instead.
+            activation (str or ttnn.UnaryWithParam, optional): the activation function to be applied. Defaults to `None`. When using sharded tensors, the :attr:`fused_activation` parameter of the :attr:`program_config` should be used instead. If the :attr:`program_config` has a :attr:`fused_activation`, only that activation is applied: an `activation` that is the same is ignored with a warning, and a different one is an error.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration for the matmul operation. Defaults to `None`.
             core_grid (ttnn.CoreGrid, optional): the grid on which to distribute the sharded tensor on (writes to the cores L1s). Defaults to `None`.
             output_tile (List of [int], optional): Specifies the output tile configuration. Defaults to `None`.
@@ -1158,143 +1158,6 @@ void py_module(nb::module_& mod) {
             nb::arg("output_tile") = nb::none(),
             nb::arg("optional_output_tensor") = nb::none()));
 
-    ttnn::bind_function<"sparse_matmul", "ttnn.experimental.quasar.">(
-        mod,
-        R"doc(
-        Returns the matrix product of two tensors. Based on `is_input_a_sparse`, `is_input_b_sparse` and the sparsity tensor, some parts of the output computation is skipped.
-
-        The two input tensors must be be tiled and each have a rank of 4.
-        The sparsity tensor must be a rank 4 tensor in row major layout.
-
-        Based on the input tensor shapes and `is_input_a_sparse` and `is_input_b_sparse` values, the output tensor shape is computed. See the supported modes table below.
-
-        Args:
-            input_tensor_a (ttnn.Tensor): the first tensor to be multiplied. Needs to be on the device.
-            input_tensor_b (ttnn.Tensor): the second tensor to be multiplied. Needs to be on the device.
-        Keyword Args:
-            sparsity (ttnn.Tensor): the sparsity tensor containing the mask values. Needs to be on the device. The data type must be bfloat16.
-            program_config (ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig): the program configuration for the matmul operation. Only this config type is supported. ``mcast_in0`` must be set to True.
-            nnz (int, optional): the number of non-zero values in the sparsity tensor. If not provided, it will be inferred from the sparsity tensor at runtime. If provided, it **must** be exactly equal to the number of non-zero entries in `sparsity` (i.e. `nnz == count_nonzero(sparsity)`). It is the user's responsibility to set this value correctly. If the equality condition is not met, the kernel will hang (deadlock) on device, since the receiver and compute kernels loop exactly `nnz` times while the sender only multicasts once per non-zero sparsity entry. Because `count_nonzero(sparsity)` is data-dependent and only known at runtime, this cannot be validated on the host; the mismatch is asserted on-device (failing loudly under watcher) but otherwise results in a hang.
-            is_input_a_sparse (bool, optional): boolean indicating whether `input_tensor_a` is sparse. Defaults to `False`. Together with `is_input_b_sparse`, it determines how the sparsity tensor is interpreted. See the supported modes table below.
-            is_input_b_sparse (bool, optional): boolean indicating whether `input_tensor_b` is sparse. Defaults to `True`. Together with `is_input_a_sparse`, it determines how the sparsity tensor is interpreted. See the supported modes table below.
-            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output tensor. Defaults to `None`, which will result in using ttnn.DRAM_MEMORY_CONFIG.
-            dtype (ttnn.DataType, optional): the data type of the output tensor. Defaults to `None`.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration for the matmul operation. Defaults to `None`.
-            core_grid (ttnn.CoreGrid, optional): the grid on which to distribute the sharded tensor on (writes to the cores L1s). Defaults to `None`.
-            output_tile (List of [int], optional): Specifies the output tile configuration. Defaults to `None`.
-            optional_output_tensor (ttnn.Tensor, optional): User provided on-device output tensor where the result of matmul is to be written. Defaults to `None`.
-
-        Returns:
-            ttnn.Tensor: the output tensor with sparse results.
-
-        Supported Modes
-            .. list-table::
-                :header-rows: 1
-
-                * - is_input_a_sparse
-                  - is_input_b_sparse
-                  - input_tensor_a shape
-                  - input_tensor_b shape
-                  - sparsity shape
-                  - nnz
-                  - output shape
-                * - True
-                  - True
-                  - [1, E, M, K]
-                  - [1, E, K, N]
-                  - [1, 1, 1, E]
-                  - None or 0 ≤ nnz ≤ E
-                  - [1, E, M, N]
-                * - False
-                  - True
-                  - [A, B, M, K]
-                  - [1, E, K, N]
-                  - [A, B, 1, E]
-                  - None or 0 ≤ nnz ≤ A * B * E
-                  - [A, B, 1, E, M, N]
-                * - True
-                  - False
-                  - [A, E, M, K]
-                  - [1, E, K, N]
-                  - [1, 1, A, E]
-                  - None or 0 ≤ nnz ≤ A * E
-                  - [A, E, M, N]
-                * - False
-                  - False
-                  - Invalid
-                  - --
-                  - --
-                  - --
-                  - --
-
-        .. warning::
-            When `nnz` is provided, it **must** equal `count_nonzero(sparsity)` exactly. Passing an `nnz`
-            that does not match the actual number of non-zero entries in `sparsity` will cause the kernel to
-            **hang (deadlock)** on device. Setting `nnz` correctly is the user's responsibility. This
-            condition cannot be checked on the host because `count_nonzero(sparsity)` is data-dependent and
-            only known at runtime; it is validated on-device and will fail loudly (assert) when watcher is
-            enabled, but otherwise manifests as a hang. If you cannot guarantee the exact count, omit `nnz`
-            so it is inferred from the sparsity tensor at runtime.
-
-        Note:
-            The input tensors support the following data types and layouts:
-
-            .. list-table:: input_tensor_a
-                :header-rows: 1
-
-                * - dtype
-                  - layout
-                * - BFLOAT4_B, BFLOAT8_B, BFLOAT16, FLOAT32
-                  - TILE
-
-            .. list-table:: input_tensor_b
-                :header-rows: 1
-
-                * - dtype
-                  - layout
-                * - BFLOAT4_B, BFLOAT8_B, BFLOAT16, FLOAT32
-                  - TILE
-
-            .. list-table:: sparsity
-                :header-rows: 1
-
-                * - dtype
-                  - layout
-                * - BFLOAT16
-                  - ROW_MAJOR
-
-        Memory Support:
-            The supported memory configurations for the two input tensors are program config dependent, as described below:
-
-            .. list-table:: Supported Memory Configurations
-                :header-rows: 1
-
-                * - Config
-                  - Input A
-                  - Input B
-                * - ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig with (mcast_in0=True)
-                  - Interleaved (L1/DRAM)
-                  - Interleaved (L1/DRAM)
-        )doc",
-        ttnn::overload_t(
-            &sparse_matmul,
-            nb::arg("input_tensor_a"),
-            nb::arg("input_tensor_b"),
-            nb::kw_only(),
-            nb::arg("sparsity"),
-            nb::arg("program_config"),
-            nb::arg("nnz") = nb::none(),
-            nb::arg("is_input_a_sparse") = false,
-            nb::arg("is_input_b_sparse") = true,
-            nb::arg("memory_config") = nb::none(),
-            nb::arg("dtype") = nb::none(),
-            nb::arg("compute_kernel_config") = nb::none(),
-            nb::arg("core_grid") = nb::none(),
-            nb::arg("output_tile") = nb::none(),
-            nb::arg("optional_output_tensor") = nb::none(),
-            nb::arg("global_cb") = nb::none(),
-            nb::arg("sub_device_id") = nb::none()));
-
     // Bind MatmulParams for descriptor-based operations
     nb::class_<ttnn::prim::qsr::MatmulParams>(mod, "MatmulParams")
         .def(nb::init<>())
@@ -1325,7 +1188,24 @@ void py_module(nb::module_& mod) {
             "compute_output_specs",
             &ttnn::prim::qsr::MatmulDeviceOperation::compute_output_specs,
             nb::arg("operation_attributes"),
-            nb::arg("tensor_args"));
+            nb::arg("tensor_args"))
+        .def_static(
+            "invoke",
+            [](const ttnn::Tensor& input_tensor_a,
+               const ttnn::Tensor& input_tensor_b,
+               const std::optional<ttnn::Tensor>& bias,
+               const ttnn::prim::qsr::MatmulParams& attributes) {
+                return ttnn::prim::qsr::matmul(input_tensor_a, input_tensor_b, bias, std::nullopt, attributes);
+            },
+            nb::arg("input_tensor_a"),
+            nb::arg("input_tensor_b"),
+            nb::arg("bias") = nb::none(),
+            nb::arg("attributes"),
+            R"doc(
+        Testing only, not part of the public API; use ttnn.experimental.quasar.matmul instead.
+
+        Calls ttnn::prim::qsr::matmul directly so tests can run a program config's factory with a fused bias.
+    )doc");
 
     // MatmulMultiCoreReuseOptimizedProgramFactory has been ported to the Metal 2.0 host API
     // (create_program_artifacts). Its legacy ProgramDescriptor create_descriptor entry point and the
@@ -1340,39 +1220,15 @@ void py_module(nb::module_& mod) {
     // (create_program_artifacts). Its legacy ProgramDescriptor create_descriptor entry point and the
     // pybind-only core_range_set parameter were removed by the port (mirrors the reuse_optimized port).
 
-    // Bind MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory for descriptor creation
-    nb::class_<ttnn::prim::qsr::MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory>(
-        mod, "MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory")
-        .def_static(
-            "create_descriptor",
-            [](const ttnn::prim::qsr::MatmulParams& operation_attributes,
-               const ttnn::prim::qsr::MatmulInputs& tensor_args,
-               std::vector<ttnn::Tensor>& tensor_return_value,
-               const std::optional<CoreRangeSet>& core_range_set) {
-                return ttnn::prim::qsr::MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory::create_descriptor(
-                    operation_attributes, tensor_args, tensor_return_value, core_range_set);
-            },
-            nb::arg("operation_attributes"),
-            nb::arg("tensor_args"),
-            nb::arg("tensor_return_value"),
-            nb::arg("core_range_set") = std::nullopt);
+    // The two DRAM-sharded factories have been ported to the Metal 2.0 host API (create_program_artifacts); tests
+    // run them through MatmulDeviceOperation.invoke. The classes stay bound for matmul_select_program_factory.
+    [[maybe_unused]] const auto dram_sharded_factory =
+        nb::class_<ttnn::prim::qsr::MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory>(
+            mod, "MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory");
 
-    // Bind MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory for descriptor creation
-    nb::class_<ttnn::prim::qsr::MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory>(
-        mod, "MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory")
-        .def_static(
-            "create_descriptor",
-            [](const ttnn::prim::qsr::MatmulParams& operation_attributes,
-               const ttnn::prim::qsr::MatmulInputs& tensor_args,
-               std::vector<ttnn::Tensor>& tensor_return_value,
-               const std::optional<CoreRangeSet>& core_range_set) {
-                return ttnn::prim::qsr::MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory::create_descriptor(
-                    operation_attributes, tensor_args, tensor_return_value, core_range_set);
-            },
-            nb::arg("operation_attributes"),
-            nb::arg("tensor_args"),
-            nb::arg("tensor_return_value"),
-            nb::arg("core_range_set") = std::nullopt);
+    [[maybe_unused]] const auto batched_dram_sharded_factory =
+        nb::class_<ttnn::prim::qsr::MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory>(
+            mod, "MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory");
 
     // Bind select_program_factory for Python-side factory dispatch
     mod.def(

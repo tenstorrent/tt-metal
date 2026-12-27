@@ -281,7 +281,7 @@ python tests/sweep_framework/load_ttnn_ops_data_v2.py --schema ttnn_ops_v6 recon
 1. `TTNN_MASTER_JSON_PATH` env var (if set and file exists)
 2. `model_tracer/traced_operations/ttnn_operations_master.json` (default)
 
-In CI, each run type sets `TTNN_MASTER_JSON_PATH` to point at its scoped artifact (e.g., `*_lead_models.json` or `*_model_traced.json`). For local development, writing to the default path means the sweep framework picks it up automatically.
+In CI, `reconstruct-manifest` writes the scoped JSON to the default path, so `TTNN_MASTER_JSON_PATH` is not needed. For local development, writing to the default path means the sweep framework picks it up automatically.
 
 **Important:** `reconstruct-manifest` only includes configs for the models listed in each target entry's `model:` field. If a trace contains 20 models but the target lists only `[whisper]`, only whisper's configs are included in the output.
 
@@ -364,11 +364,7 @@ registry:
 
 ### Current traces
 
-| trace_id | hardware | models | configs | status |
-|---|---|---|---|---|
-| 1 | p150b (Blackhole) | whisper | 318 | active |
-| 35 | tt-galaxy-wh (Wormhole, 32 cards) | deepseek_v3 | 323 | active |
-| 538 | n300 (Wormhole) | 19 models (all tt_transformers + vision + audio) | 7,030 | active |
+See `model_tracer/trace_selection_registry.yaml` for the current trace list and status.
 
 ---
 
@@ -380,20 +376,21 @@ The trace selection registry drives two scheduled CI run types in `.github/workf
 
 ```
 generate-master-json-from-db (ubuntu-latest, DB access)
-  ├── reconstruct-manifest ... lead_models  → ttnn_operations_master_lead_models.json
-  └── reconstruct-manifest ... model_traced → ttnn_operations_master_model_traced.json
-       ↓ artifacts
+  ├── reconstruct-manifest ... lead_models  → model_tracer/traced_operations/ttnn_operations_master.json
+  └── reconstruct-manifest ... model_traced → model_tracer/traced_operations/ttnn_operations_master.json
+       (only the step matching the run type executes)
+       ↓ artifact: ttnn-operations-master-json
 ttnn-generate-sweeps (hardware runner, no DB access)
-  ├── lead_models run:   TTNN_MASTER_JSON_PATH=*_lead_models.json
+  ├── lead_models run:
   │     sweeps_parameter_generator.py --model-traced lead --suite-name model_traced
-  └── model_traced run:  TTNN_MASTER_JSON_PATH=*_model_traced.json
-        sweeps_parameter_generator.py --model-traced all
+  └── model_traced run:
+        sweeps_parameter_generator.py --model-traced all --suite-name model_traced
 ```
 
 | Run type | Schedule | Scope | Results pushed to DB |
 |---|---|---|---|
 | `lead_models` | 2 AM UTC daily | `lead_models` targets only | Yes |
-| `model_traced` | 3 AM UTC daily | All targets | No |
+| `model_traced` | 3 AM UTC daily | `model_traced` targets only | No |
 
 **To add a model to a CI run:**
 1. Trace the model and load into DB

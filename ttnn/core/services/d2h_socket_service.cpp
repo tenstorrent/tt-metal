@@ -18,22 +18,23 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <internal/service/service_core_manager.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/memory_pin.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "socket_service_common.hpp"
 #include "tensor/tensor_ops.hpp"
@@ -395,8 +396,12 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
         const auto& tcoords = topology.mesh_coords();
         coords.assign(tcoords.begin(), tcoords.end());
     } else {
+        // Metadata-only (layer acks): every chip this process drives. On a mesh several hosts share ([RING,RING]
+        // seam stage) the co-owners' chips are theirs; each host builds its own service if it needs one.
         for (const auto& c : distributed::MeshCoordinateRange(mesh_device_->shape())) {
-            coords.push_back(c);
+            if (mesh_device_->is_local(c)) {
+                coords.push_back(c);
+            }
         }
     }
 
@@ -494,7 +499,8 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
     }
 
     std::vector<uint32_t> zero_word{0};
-    const uint32_t termination_bytes = kTerminationWords * hal::get_l1_alignment();
+    const uint32_t termination_bytes =
+        kTerminationWords * tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
     std::vector<uint32_t> zero_termination(termination_bytes / sizeof(uint32_t), 0);
     for (const auto& coord : coords) {
         auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
@@ -519,7 +525,8 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
             mesh_device_.get(), CoreRangeSet(worker_range), /*initial_value=*/0, BufferType::L1));
 
         if (cfg_.metadata_size_bytes > 0) {
-            const uint32_t l1_align = hal::get_l1_alignment();
+            const uint32_t l1_align =
+                tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
 
             const DeviceAddr aligned_shard_size =
                 tt::align(static_cast<DeviceAddr>(cfg_.metadata_size_bytes), static_cast<DeviceAddr>(l1_align));
@@ -533,7 +540,7 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
                 .bottom_up = std::nullopt,
                 .sub_device_id = std::nullopt,
             };
-            distributed::MeshBufferConfig worker_metadata_mesh = distributed::ReplicatedBufferConfig{
+            distributed::ReplicatedBufferConfig worker_metadata_mesh{
                 .size = aligned_shard_size * static_cast<DeviceAddr>(num_workers_),
             };
             metadata_worker_buffer_ =
@@ -545,7 +552,8 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
     }
 
     if (cfg_.metadata_size_bytes > 0) {
-        const uint32_t l1_align = hal::get_l1_alignment();
+        const uint32_t l1_align =
+            tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
         metadata_slot_stride_ = static_cast<uint32_t>(
             tt::align(static_cast<DeviceAddr>(cfg_.metadata_size_bytes), static_cast<DeviceAddr>(l1_align)));
         if (cfg_.metadata_ring) {
@@ -941,11 +949,12 @@ void D2HStreamService::write_termination_word(uint32_t word) {
         return;
     }
     std::vector<uint32_t> one_word{1};
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
     for (const auto& [coord, addr] : termination_addrs_) {
         auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
         const CoreCoord chosen = service_cores_.at(coord);
-        tt::tt_metal::detail::WriteToDeviceL1(
-            d, chosen, static_cast<uint32_t>(addr + word * hal::get_l1_alignment()), one_word);
+        tt::tt_metal::detail::WriteToDeviceL1(d, chosen, static_cast<uint32_t>(addr + word * l1_alignment), one_word);
     }
 }
 
@@ -1019,13 +1028,16 @@ std::shared_ptr<const StreamSenderCoordTable> D2HStreamService::get_sender_coord
     TT_FATAL(shape.dims() == 2, "D2HStreamService::get_sender_coord_table: expects a 2D mesh");
     return sender_coord_table_cache_.get(shape[0], shape[1], [this](uint32_t row, uint32_t col, auto& table) {
         const distributed::MeshCoordinate coord(row, col);
-        table.data_ready_addrs.push_back(static_cast<uint32_t>(get_data_ready_counter_addr(coord)));
-        table.service_cores.push_back(get_service_core(coord));
+        // A service on part of the mesh (a seam host's own chips) holds zeros elsewhere; the op skips those.
+        const bool covered = service_cores_.contains(coord);
+        table.participates.push_back(covered ? 1 : 0);
+        table.data_ready_addrs.push_back(covered ? static_cast<uint32_t>(get_data_ready_counter_addr(coord)) : 0u);
+        table.service_cores.push_back(covered ? get_service_core(coord) : CoreCoord{0, 0});
         if (!metadata_input_addrs_.empty()) {
-            table.metadata_addrs.push_back(static_cast<uint32_t>(get_metadata_addr(coord)));
+            table.metadata_addrs.push_back(covered ? static_cast<uint32_t>(get_metadata_addr(coord)) : 0u);
         }
         if (!termination_addrs_.empty()) {
-            table.termination_addrs.push_back(static_cast<uint32_t>(get_termination_addr(coord)));
+            table.termination_addrs.push_back(covered ? static_cast<uint32_t>(get_termination_addr(coord)) : 0u);
         }
     });
 }

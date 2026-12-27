@@ -10,10 +10,10 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::operations::data_movement {
 
@@ -23,11 +23,15 @@ bool is_fast_path_input(const Tensor& t) {
 }
 
 tt::tt_metal::ShardSpec synthesize_fold_output_shard_spec(
-    const Tensor& input_tensor, tt::tt_metal::TensorMemoryLayout layout, uint32_t rows, uint32_t cols) {
+    const Tensor& input_tensor,
+    tt::tt_metal::TensorMemoryLayout layout,
+    uint32_t rows,
+    uint32_t cols,
+    tt::tt_metal::BufferType buffer_type) {
     // COL_MAJOR input now yields column-wise H/W CoreRangeSet (documented via fold COL_MAJOR H/W shrink test).
     auto* device = input_tensor.device();
     return common::synthesize_output_shard_spec(
-        device->compute_with_storage_grid_size(),
+        common::shard_synthesis_grid(device, buffer_type),
         static_cast<uint64_t>(rows),
         static_cast<uint64_t>(cols),
         layout,
@@ -140,7 +144,12 @@ Fold::spec_return_value_t Fold::compute_output_specs(
                       s.shape[1] *= patch_size;
                       return s;
                   }()
-                : synthesize_fold_output_shard_spec(input_tensor, input_tensor.memory_config().memory_layout(), out_N * out_H * out_W, out_C);
+                : synthesize_fold_output_shard_spec(
+                      input_tensor,
+                      input_tensor.memory_config().memory_layout(),
+                      out_N * out_H * out_W,
+                      out_C,
+                      input_tensor.memory_config().buffer_type());
         out_mem_config = MemoryConfig(
             input_tensor.memory_config().memory_layout(), input_tensor.memory_config().buffer_type(), output_spec);
     }

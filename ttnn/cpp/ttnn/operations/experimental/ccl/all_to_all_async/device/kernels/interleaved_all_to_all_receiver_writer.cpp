@@ -4,49 +4,33 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
-
-using address_t = uint32_t;
+#include "experimental/kernel_args.h"
 
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t my_ring_id = get_compile_time_arg_val(0);
-constexpr uint32_t ring_size = get_compile_time_arg_val(1);
-constexpr uint32_t num_pages_per_packet = get_compile_time_arg_val(2);
-constexpr uint32_t chunk_granularity = get_compile_time_arg_val(3);
-constexpr uint32_t chunk_num_tiles = get_compile_time_arg_val(4);
-constexpr uint32_t num_chunks_per_shard = get_compile_time_arg_val(5);
-constexpr uint32_t page_size = get_compile_time_arg_val(6);
-constexpr uint32_t cb_id = get_compile_time_arg_val(7);
+constexpr uint32_t my_ring_id = get_arg(args::my_ring_id);
+constexpr uint32_t num_pages_per_packet = get_arg(args::num_pages_per_packet);
+constexpr uint32_t page_size = get_arg(args::page_size);
 
 void kernel_main() {
-    size_t arg_idx = 0;
-
-    address_t output_buffer_addr = get_arg_val<address_t>(arg_idx++);
-    uint32_t in_row_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t in_col_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_row_device_stride = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_col_device_stride = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_shard_row_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_shard_col_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_row_start = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_col_start = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_row_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_col_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t num_pages_per_packet = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t remote_device_ring_id = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t input_shard_row_tiles = get_arg(args::input_shard_row_tiles);
+    uint32_t input_shard_col_tiles = get_arg(args::input_shard_col_tiles);
+    uint32_t out_row_start = get_arg(args::out_row_start);
+    uint32_t out_col_start = get_arg(args::out_col_start);
+    uint32_t out_col_tiles = get_arg(args::out_col_tiles);
+    uint32_t remote_device_ring_id = get_arg(args::remote_device_ring_id);
 
     uint32_t out_row_end = out_row_start + input_shard_row_tiles;
     uint32_t out_col_end = out_col_start + input_shard_col_tiles;
 
-    constexpr auto output_tensor_args = TensorAccessorArgs<8>();
-    auto output_tensor_addrgen = TensorAccessor(output_tensor_args, output_buffer_addr);
+    auto output_tensor_addrgen = TensorAccessor(tensor::output);
 
     Noc noc_obj;
-    CircularBuffer cb(cb_id);
+    DataflowBuffer cb(dfb::data);
 
     if (my_ring_id == remote_device_ring_id) {
         // Follows same logic as sender reader for local copy.

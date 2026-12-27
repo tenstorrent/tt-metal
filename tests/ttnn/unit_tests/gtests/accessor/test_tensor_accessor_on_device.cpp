@@ -11,12 +11,14 @@
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tests/ttnn/unit_tests/gtests/accessor/common.hpp"
 
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/api/ttnn/distributed/api.hpp"
@@ -120,7 +122,7 @@ static void test_single_core_reshard(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
 
@@ -197,7 +199,7 @@ static void test_multi_core_copy(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
 
@@ -307,7 +309,7 @@ static void test_multi_core_interleaved_copy(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
     Tensor output_tensor_device = ttnn::distributed::get_device_tensors(output_tensor_cpu).front();
@@ -399,7 +401,7 @@ static void test_single_core_copy(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
 
@@ -469,7 +471,7 @@ static void test_single_core_copy_abstract_wrapper(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
     Tensor output_tensor_device = ttnn::distributed::get_device_tensors(output_tensor_cpu).front();
@@ -554,7 +556,7 @@ static void test_single_core_copy_num_contiguous_pages(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
     Tensor output_tensor_device = ttnn::distributed::get_device_tensors(output_tensor_cpu).front();
@@ -967,6 +969,34 @@ TEST_P(InterleavedAccessorTestsUnalignedPageSizeOnDevice, SingleCoreCopyAllPages
 INSTANTIATE_TEST_SUITE_P(
     InterleavedAccessorTests,
     InterleavedAccessorTestsUnalignedPageSizeOnDevice,
+    testing::Values(BufferType::DRAM, BufferType::L1));
+
+// num_contiguous_pages for a sharded accessor whose page size isn't aligned: consecutive pages in a bank start
+// get_bank_page_stride() (the aligned page size) apart, so a copy by runs would also copy the padding between them.
+// It must return runs of 1 page.
+class ShardedAccessorTestsUnalignedPageSizeOnDevice : public GenericMeshDeviceFixture,
+                                                      public ::testing::WithParamInterface<BufferType> {};
+
+TEST_P(ShardedAccessorTestsUnalignedPageSizeOnDevice, SingleCoreCopyAllPagesNumContiguousPages) {
+    // One shard of 32 rows of 500 bfloat16: 32 consecutive pages of 1000 bytes in one bank.
+    constexpr uint32_t page_size = 500 * sizeof(bfloat16);
+    ASSERT_NE(page_size % mesh_device_->allocator()->get_alignment(GetParam()), 0u)
+        << "the page size must be unaligned";
+    const CopyParams params{
+        .tensor_shape = tt::tt_metal::Shape{32, 500},
+        .layout = Layout::ROW_MAJOR,
+        .dtype = DataType::BFLOAT16,
+        .buffer_type = GetParam(),
+        .input_shard_spec =
+            NdShardSpec{.shard_shape = tt::tt_metal::Shape{32, 500}, .grid = NodeRangeSet(NodeRange({0, 0}, {0, 0}))},
+    };
+    test_single_core_copy_num_contiguous_pages<bfloat16>(
+        params, mesh_device_.get(), /*is_interleaved=*/false, /*explicit_page_size=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ShardedAccessorTests,
+    ShardedAccessorTestsUnalignedPageSizeOnDevice,
     testing::Values(BufferType::DRAM, BufferType::L1));
 
 TEST_P(InterleavedAccessorTestsCopyOnDevice, MultiCoreCopyAllPages) {

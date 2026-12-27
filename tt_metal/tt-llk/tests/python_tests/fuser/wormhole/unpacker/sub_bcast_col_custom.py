@@ -69,13 +69,14 @@ class SubBcastColCustomUnpacker(Unpacker):
         block: BlockData,
     ) -> str:
         ct_dim = block.block_cols
+        block_float = compute_unit.unpack_A_src.is_block_float()
         buffer_a = compute_unit.src_a.cpp_name
         buffer_b = compute_unit.src_b.cpp_name
         return (
-            f"_llk_unpack_AB_sub_bcast_col_custom_("
+            f"_llk_unpack_AB_sub_bcast_col_custom_<{str(block_float).lower()}>("
             f"L1_ADDRESS({buffer_a}[{block.tile_id_src_a}]), "
             f"L1_ADDRESS({buffer_b}[{block.tile_id_src_b}]), "
-            f"{ct_dim});\n"
+            f"{ct_dim}, {compute_unit.src_a.tile_size});\n"
         )
 
     def uninit(

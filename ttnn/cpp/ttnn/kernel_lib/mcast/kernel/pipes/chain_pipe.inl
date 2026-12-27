@@ -81,6 +81,7 @@ FORCE_INLINE void ChainLink<NOC_ID, DataReadyBinding, ConsumerReadyBinding, Sign
     // wait_for_successor() proved the previous relay has read this source. Keep it stable until
     // the next successor ack; incoming data_ready and pipe destruction do not modify it.
     signal_source.set(value);
+    value_landed(signal_source.value());  // the NoC reads the cell as the relay source
     signal_source.relay_unicast(noc, data_ready, args.successor_x, args.successor_y);
 }
 
@@ -107,14 +108,18 @@ template <
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void
 ChainSenderPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::send(
-    uint32_t src_l1, uint32_t dst_l1, uint32_t size_bytes) {
+    uint32_t src_l1, uint32_t dst_l1, uint32_t size_bytes, uint32_t value) {
+    ASSERT(value >= VALID);
+    if constexpr (SIGNAL == DataReadySignal::Counter) {
+        ASSERT(value == VALID);
+    }
     const bool forward = link_.has_successor();
     const bool local_copy = link_.args.includes_sender && src_l1 != dst_l1;
     if (forward) {
         link_.wait_for_successor();
         link_.write_successor(src_l1, dst_l1, size_bytes);
         link_.noc.async_writes_flushed();
-        link_.publish(link_.sender_signal_value(VALID));
+        link_.publish(link_.sender_signal_value(value));
     }
     if (local_copy) {
         link_.noc.async_write(
@@ -191,7 +196,6 @@ template <
     typename ConsumerReadyBinding,
     typename SignalSourceBinding,
     DataReadySignal SIGNAL>
-template <bool PAYLOAD>
 FORCE_INLINE uint32_t
 ChainReceiverPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::consume_(
     uint32_t round) {
@@ -201,12 +205,8 @@ ChainReceiverPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSour
         link_.data_ready.wait_min(round + 1);
         value = round + 1;
     } else {
-        if constexpr (PAYLOAD) {
-            link_.data_ready.wait(VALID);
-        } else {
-            link_.data_ready.wait_min(VALID);
-            value = link_.data_ready.value();
-        }
+        link_.data_ready.wait_min(VALID);  // a payload or a signal may carry a value above VALID; forward it
+        value = link_.data_ready.value();
         link_.data_ready.set(INVALID);
     }
     return value;
@@ -222,7 +222,7 @@ template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void
 ChainReceiverPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::receive_and_forward(
     uint32_t dst_l1, uint32_t size_bytes, uint32_t round) {
-    const uint32_t value = consume_<true>(round);
+    const uint32_t value = consume_(round);
     if (link_.has_successor()) {
         link_.wait_for_successor();
         link_.write_successor(dst_l1, dst_l1, size_bytes);
@@ -243,7 +243,7 @@ template <
 FORCE_INLINE uint32_t
 ChainReceiverPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::receive_signal(
     uint32_t round) {
-    const uint32_t value = consume_<false>(round);
+    const uint32_t value = consume_(round);
     if (link_.has_successor()) {
         link_.wait_for_successor();
         link_.publish(value);

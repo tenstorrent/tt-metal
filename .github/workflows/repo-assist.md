@@ -80,12 +80,15 @@ mcp-servers:
       - ask_question
 
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   mentions: false
   add-comment:
     max: 10
     target: "*"
     hide-older-comments: true
-    github-token: ${{ secrets.CODEOWNERS_GROUP_ANALYSIS_PAT }}
   create-pull-request:
     # Ready-for-review PRs are required so that tt-metal's pr-gate.yaml runs
     # build-artifact.yaml automatically. Draft PRs do not trigger pr-gate by design.

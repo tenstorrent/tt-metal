@@ -13,25 +13,18 @@
 #include "ttnn/operations/transformer/sdpa/device/block_cyclic_layout.hpp"  // ttnn::prim::BlockCyclicLayout (shared)
 #include "ttnn/operations/ccl/ccl_host_types.hpp"                           // ttnn::ccl::Topology
 #include "ttnn/operations/ccl/shared_with_host/snake_ring.hpp"
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/global_semaphore.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 
 namespace ttnn::operations::experimental::indexer_score {
 
 // Work-unit knobs (elements, tile-aligned; SDPAProgramConfig analogue).
-// One unit = q_chunk rows x k_chunk keys; heads stream in head_group blocks.
+// One unit = q_chunk rows x k_chunk keys, all heads resident.
 struct IndexerScoreProgramConfig {
     std::size_t q_chunk_size = 32;
-    std::size_t k_chunk_size = 32;
-    std::size_t head_group_size = 1;  // heads resident at once; 1 always fits L1, raise for perf (0 = all)
+    std::size_t k_chunk_size = 256;  // capped at T, or at one SP shard on the fused ring
 };
-
-// Resolve head_group_size to a concrete head count (0 = all Hi). Single-sourced so validate and the
-// factory can't drift on the "0 = all" contract.
-inline uint32_t resolve_head_group(const IndexerScoreProgramConfig& cfg, uint32_t Hi) {
-    return cfg.head_group_size == 0 ? Hi : static_cast<uint32_t>(cfg.head_group_size);
-}
 
 // Shared type (sp, chunk_local) with sparse_sdpa / sparse_sdpa_msa — see block_cyclic_layout.hpp; the
 // indexer reader reads K in logical order via this invP (reader_indexer_score.cpp).
@@ -88,12 +81,11 @@ struct operation_attributes_t {
     std::optional<uint32_t> tp_axis() const {
         return seq_shard_axes.size() >= 2 ? std::optional<uint32_t>(seq_shard_axes[1]) : std::nullopt;
     }
-    // ReLU on each per-head q.kT before the gate-mul. true = DSA/GLM (relu(q.k)*w); false = raw dot (M3 MSA).
-    // Compile-time, so the true path is byte-identical to before.
+    // ReLU on each per-head q.kT before the gate. true = DSA/GLM (relu(q.k)*w); false = raw dot (M3 MSA).
+    // Compile-time.
     bool apply_relu{true};
     // Output groups. 1 = sum ALL Hi heads -> [B,1,Sq,T] (DSA/GLM). G>1 = partition into G groups of Hi/G,
-    // sum within each -> [B,G,Sq,T] (M3 per-GQA-group). Compile-time (G==1 byte-identical). G>1 needs all
-    // heads resident (head_group_size 0 or Hi) and the full-strip path (k_chunk_size>=64).
+    // sum within each -> [B,G,Sq,T] (M3 per-GQA-group). Compile-time.
     uint32_t num_groups{1};
     // Block-max-pool width in keys. 0 = no pooling -> [B,G,Sq,T]. >0 = max over each block -> [B,G,Sq,T/bs]
     // (M3 block selection). Compile-time (block_tiles = block_size/TILE_WIDTH; bs==0 byte-identical). >0 needs
@@ -121,6 +113,9 @@ struct operation_attributes_t {
     // captured op instance. Only the per-REQUEST user id needs a tensor.
     uint32_t index_cache_num_layers{1};
     uint32_t index_cache_layer_idx{0};
+    // block_max_output only: the maxima are produced only for dispatches whose valid length (in whole tiles) is at
+    // least this, the length from which their consumer reads them (0: always). NOT hashed: a runtime arg.
+    uint32_t block_max_from_length{0};
     // Runtime KV length: the valid prefix this dispatch (rest masked). NOT hashed, so growing kv_len <= T
     // reuses ONE program. grid/work-split/output width stay keyed on the hashed T. nullopt == T.
     std::optional<uint32_t> kv_len{std::nullopt};
@@ -167,6 +162,11 @@ struct tensor_args_t {
     // mirroring TtIndexer's own host formula. Mutually exclusive with the scalar cache_batch_idx.
     std::optional<Tensor> cache_batch_idx_tensor{std::nullopt};
     bool has_cache_slot_metadata() const { return cache_batch_idx_tensor.has_value(); }
+    // Fused ring only: [B, 1, Sq, T/32] bf16 row-major DRAM tensor that also receives the maximum of each 32-key
+    // block of every score row (the block maxima topk_large_indices' two-level selection takes as
+    // block_max_tensor). Entries past ceil(kv_len/32) are not written.
+    std::optional<Tensor> block_max_output{std::nullopt};
+    bool has_block_max_output() const { return block_max_output.has_value(); }
 };
 
 using tensor_return_value_t = Tensor;
