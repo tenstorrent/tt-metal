@@ -1,8 +1,8 @@
-**Status:** current item: build b11 (4574b6c4316: three defects fixed, shorter 32-row cycle): soak against plain decoding, all short checks | started: 2026-12-27T00:02Z | next: gated evals, GPQA-198 and Omniscience on b11, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: findings of the second review (server crashes, structured output, reply log) and build b12 with them | started: 2026-12-27T00:33Z | next: all short checks, the gated evals, GPQA-198 and Omniscience on b12, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it); every gate is measured again on the build with the fix.
+Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b12.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
@@ -26,6 +26,7 @@ Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect 
 | b8 | d8c63fe5ca2 | **22/22** | 8/10 [49.0, 94.3]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **135 ± 10 tok/s, first token 26.5 ms** (25.7 to 27.6), 40 requests; on natural text 158 ± 12 tok/s, 26.8 ms | prefill: 2-tile score sections, shorter exp, KV chains (all bit-equal); logit_bias and min_p served beside speculation, checked live (serve/host_params.py); determinism probe passed, 14 of 14; cold first token 0.26 / 1.05 / 4.45 s at 2K / 8K / 32K; mixed load: 15 users 22.0 tok/s each with one 32K arrival (first token 4.95 s), 12 users 8.95 with four at once (5.0 to 19.9 s), worst 5 s 5.6 |
 | b9 | 85c7ccb2847 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **140 ± 9 tok/s, first token 27.5 ms** (26.0 to 29.9), 40 requests; on natural text 156 ± 12, 27.3 ms | KV blocks spread over the DRAM banks; a request's length limit matched by row; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.06 / 4.51 s at 2K / 8K / 32K; mixed load as b8 (21.7 and 8.8 tok/s, worst 5 s 5.6); **16 users at 32K on the used server 47.0 tok/s each, 36.5 before** |
 | b10 | 01da36d90d3 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **135 ± 8 tok/s, first token 26.8 ms** (25.3 to 28.2), 40 requests; on natural text 177 ± 16, 27.3 ms | speculation for up to 16 users; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.07 / 4.55 s at 2K / 8K / 32K; mixed load: 15 users 27.3 tok/s each with one 32K arrival (first token 5.3 s), 12 users 12.6 with four at once (5.3 to 21.5 s), worst 5 s **6.8** (5.6 before) |
+| b11 | 4574b6c4316 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited | **118 ± 8 tok/s, first token 29.9 ms** (26.2 to 38.5), 40 requests; on natural text 156 ± 13, 29.1 ms | the three storage and prefix defects fixed, a shorter 32-row cycle; determinism probe passed; **soak: 315 of 315 replies equal to plain decoding** (serve/soak.py); cold first token 0.27 / 1.10 / 4.64 s at 2K / 8K / 32K; mixed load: 15 users 28.0 tok/s each with one 32K arrival (first token 5.4 s), 12 users 12.5 with four at once (5.4 to 21.6 s), worst 5 s 5.8. A review used the host's CPU from 00:12 to 00:33Z, during the speed runs. Not kept: a request can end the server |
 
 The 128/128 rates of b2 to b7 are means of 5 requests. With speculation (b4 on) one request runs at 77 to 587 tok/s, depending on how predictable its reply is, so 5 requests cannot tell 113 from 135: b7 and b8 have the same decode
 code. From b8 on: 40 requests, ± the standard error. The first token does not have this problem.
@@ -127,6 +128,14 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 | 131072 | 22.95 | 8.43 | 37 % |
 
 ## Defects found and fixed in the model
+- **Requests that ended the server** (found 2026-12-27 by a second review that drove the whole vLLM server over the stand-in; every one shown there on b11, fixed for b12):
+  - a request that comes to the last positions of its context under speculation: a proposal could be left that no cycle had room to check, and an assertion stopped the engine. Such a step now runs plain in the one-row lane (f19de98601f, tests/test_one_token.py);
+  - a greedy request with `min_tokens` after some others: its step moves to the host sampler, and the verify step got logits where it needed ids (f19de98601f);
+  - `n` > 1 with a seed near 2^63: the second choice's seed did not fit; seed -2 gave the second choice none (plugin 64e7ba4). `logprob_token_ids` ended in a 500; it is refused with a 400 now (plugin 0d0fea4).
+- **Structured output was ignored without a word, forced tool calls were not enforced** (every build b1 to b11; same review, fixed in 2cf5a9fa499). `response_format`, `structured_outputs`, `tool_choice` "required" or a named tool now hold for the whole reply, with thinking on or off, or
+  the request gets a 400. The same rewrite of serve/muse_parsers.py makes a stream add up to the complete reply however it is cut (cut tool calls leaked into the text, quoted tool tags cut an answer short). On 2442 recorded replies of the evals the old and the new parser give the same message.
+  tests/test_constrained_serving.py: 92 of 92 on the stand-in, 4 of 92 before.
+- **The reply log stopped for good at the first write error** (fixed in 94bb2be4772): it retries, holds at most 64 MB, and says how many replies it dropped.
 - **A prompt could be computed over a shared prefix that was not written yet** (every build b1 to b10, with and without speculation; found 2026-12-26 22:16Z by a review of the code, fixed in d520eb6281f). A prefill call can hold the rest of prompt A and a
   new prompt C with the same beginning. vLLM hashes A's blocks when it schedules them, so C gets a prefix hit on blocks that A writes in this very call, and the plugin puts new requests first: C read them before they were written. C's
   reply, and the blocks of it that stay in the prefix cache, were computed from what the blocks held before, possibly another request's K, V. It needs two requests with a common beginning of more than a chunk (4096 tokens) that start close together while others decode:
@@ -177,6 +186,10 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 - A request group whose last rows are idle did not store its new K, V in block 0 (positions below 128). Not reachable from the server; fixed in 34d0fe80ae8.
 
 ## Faults found in the setup
+- **Servers took their decode and drafter kernels from the main checkout, not from their snapshot** (found 2026-12-27 01:50Z, fixed in 548b62ac21c). `tt/decode.py` and `tt/draft.py` named kernels by a relative path, which tt-metal looks up in the working folder and then
+  in the installed checkout. Tests start in the snapshot and got its kernels; servers start in their run folder. Found because b10, served once more after b11 was merged, ran its host code with b11's drafter kernels and hung in the warm-up (tt-triage: a row owner waiting for a flag nobody sends).
+  Checked for each of the 23 server runs before it: the commit the main checkout stood at when the server started had the same decode and drafter kernels as the served commit. So the served results above stand. An edit not yet committed at that moment would not show in this check.
+- **No board reset after that hang** (fixed in 548b62ac21c): the stopped server ended with code 1, which the job runner took for a failed test. The next job hung in its set-up and was ended by the watchdog.
 - Harbor's network sidecar replayed a connection's earlier requests when a reply took over 15 s, so agents continued from an old,
   shorter history (26 of 130 requests of b2's SWE-bench Pro short). It would have hit all of DeepSWE. Fixed and shown fixed on a slow
   mock server (evals/EVALS.md). That b2 result is void and is measured again on the next build.
@@ -262,7 +275,7 @@ Expected cycle 22-23 ms (verify of 16 rows 19.5 measured, drafter 2.65 from its 
 
 **Snapshots were not sealed** (found 2026-12-26 04:52Z). Device jobs run from a snapshot of a commit, but kernels that include their headers as
 "models/autoports/...hpp" took them from the working tree, so until 2af886df0f5 a job could mix a commit's kernels with later headers. Fixed in
-tools/snapshot.sh. Every number of the final tables is measured again on the final build from a sealed snapshot.
+tools/snapshot.sh for headers; servers still took the kernels themselves from the main checkout until 548b62ac21c (Faults found in the setup). Every number of the final tables is measured again on the final build from a sealed snapshot.
 
 ## Decisions of build b5
 - **8-row attention tiles on** (sdpa8): 16 users 18.89 / 22.50 / 35.06 / 175.3 -> 16.59 / 20.10 / 31.26 / 151.0 ms per step at 4K / 32K / 131K / 1M; 1 user
@@ -311,12 +324,14 @@ Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE r
 ## Changes outside the model folder
 tt-metal: none by this run. `git diff bringup-base` also shows 43 deleted files of `models/demos/muse_glimmer_30b*`: they come from the setup commit 13cbb50ad31, not from this run.
 
-vllm-tt-plugin, after its base 431a5cb621b1; each is off by default and turned on by this model's `model_capabilities` or its own answer object:
+vllm-tt-plugin, after its base 431a5cb621b1; each new behaviour is off by default and turned on by this model's `model_capabilities` or its own answer object, the two bug fixes apply always:
 
 | commit | what | effect here |
 |---|---|---|
 | 3022e08 | a pending ordinary decode may say `host_answered`: the plugin does not block on it when submitting | the first token no longer waits for the first speculation cycle, about 22 ms |
 | 477313a | `spec_last_positions`: the model is told where each request ends | no cycle runs on after `max_tokens`: up to 18 ms less before the next request's first token |
+| 64e7ba4 | the seeds of `n` > 1 choices stay inside int64 and never take the value that means "no seed" | `n` > 1 with any seed works; a bug fix, for every model |
+| 0d0fea4 | `logprob_token_ids` is refused where the model has no block contract for it | a 400 in place of an error inside the server; a bug fix, for every model |
 | d00476f | `spec_serves_logit_bias_min_p`: such requests are accepted while speculation is on and decoded without drafts, sampled on the host | API feature kept; on the CPU stand-in 71 completions equal those of a launch without speculation. In the builds since b8, checked there on the boards (serve/host_params.py). While such a request runs, nobody in its steps speculates |
 
 The plugin's AGENTS.md (section 6) asks for a person's approval of every new model capability. The run's rules allow such switches here; before a pull request to the plugin the two new keys
@@ -336,7 +351,8 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 - 8 to 16 users at the full context at once do not fit: the KV pool holds 1048576 tokens in all.
 - With 9 to 16 users each gets one draft per cycle, so speculation gains less than with fewer users, and least at short contexts.
 - Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (about 50 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
-  keep their seeds, but a draw made on the host may pick another token than the device's draw would.
+  keep their seeds, but a draw made on the host may pick another token than the device's draw would. The same holds beside requests with `logprobs`, `top_k` outside 1 to 64, `min_tokens`, `bad_words`, `allowed_token_ids` or structured output.
+- Structured output: a schema that xgrammar cannot enforce gets a 400. A forced tool call cannot be combined with `continue_final_message` (400). `pattern` and length limits of string tool parameters are not enforced. `parallel_tool_calls: false` holds for forced calls only, not under `tool_choice` "auto".
 - A reply that ends by itself (not by `max_tokens`) may leave one speculation cycle running, up to 20 ms, before the next prompt starts.
 - Under a stream of long prompts the running users share the device with the prefill: 5.6 tokens/s in the worst 5 s, above the target of 5 but not by much.
 - Prefill runs at the chips' 125 W power limit, at about 1000 to 1050 of 1350 MHz; cooler or higher-limited boards would be faster, none were tried.
