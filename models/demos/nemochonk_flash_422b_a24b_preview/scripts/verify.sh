@@ -49,7 +49,7 @@ PY
 # Keep one pytest process per device configuration. Check each constituent suite in the XML.
 run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_flat_routed_expert_host test_flat_gather test_kv_chunk_table test_prefill_chunk test_prefill_producer_forwards test_prefill_runner_forwards test_glm_packed_cache_slots test_kda_migration_stages" python -m pytest \
     "$pkg/tests/host" tests/ttnn/unit_tests/operations/experimental/moe_block/flat_routed_expert/test_flat_routed_expert_host.py \
-    "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py" \
+    "$donor/moe_block/test_routed_weights.py" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py" \
     "$common/test_prefill_chunk.py::test_packed_pipeline" "$common/test_prefill_producer_forwards.py::test_4x4_producer" \
     "$common/test_prefill_runner_forwards.py::test_default_output_hook_keeps_last_kv_layer" \
     "$donor/test_glm_packed_cache_slots.py::test_packed_cache_slots_match_runtime" \

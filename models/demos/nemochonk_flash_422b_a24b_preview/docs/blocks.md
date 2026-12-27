@@ -79,7 +79,7 @@ measurements always run again.
 The [limits](../tests/perf/block_limits.py) distinguish device time, trace time
 and MoE program time. The F1 MoE ceiling applies to any complete 2,560-token chunk.
 Route imbalance can change how many rows the slowest chip processes. Compare against
-both original and stored weights. The [converter](../tt/routed_weights.py) uses only
+both original and stored weights. The [converter](../../deepseek_v3_d_p/tt/moe_block/routed_weights.py) uses only
 checkpoint weights and the standard transposed BFP4_B packing groups of 16 outputs.
 The stored-weight result isolates kernel error. Only the checkpoint result qualifies
 model accuracy. The long-context cases in `test_blocks.py` use synthetic prefixes.

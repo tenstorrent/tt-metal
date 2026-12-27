@@ -8,6 +8,7 @@ import torch
 
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     _expected_placement,
+    checkpoint_ids,
     expert_counts,
     owner_loads,
     packed_route_rows,
@@ -88,7 +89,7 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
     from types import SimpleNamespace
 
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as ffn
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import build_moe
 
     mesh = SimpleNamespace(shape=(4, 4))
     weights = _router_fixture()
@@ -106,10 +107,10 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
     )
     monkeypatch.setattr(ffn.moe_block_utils, "plan_moe_head", lambda *args: SimpleNamespace(ok=False))
 
-    first, other = (FlashMoE(mesh, i, weights) for i in (0, 2))
-    second = FlashMoE(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
-    assert not torch.equal(first.checkpoint_ids, second.checkpoint_ids)
-    assert torch.equal(*(op.checkpoint_ids[op.host_sd["router_to_expert"]] for op in (first, second)))
+    first, other = (build_moe(mesh, i, weights) for i in (0, 2))
+    second = build_moe(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
+    assert not torch.equal(checkpoint_ids(first), checkpoint_ids(second))
+    assert torch.equal(*(checkpoint_ids(op)[op.host_sd["router_to_expert"]] for op in (first, second)))
     # A different adapter can share mesh and options but need another layout.
     other.model_config = type("OtherConfig", (first.model_config,), {})
     try:
@@ -127,41 +128,25 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
 def test_checkpoint_router_and_flat_sources_share_the_blaze_chip_order():
     from types import SimpleNamespace
 
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import build_moe
 
     mesh = SimpleNamespace(shape=(4, 4))
     original = torch.arange(512)
     w = _router_fixture()
-    op = FlashMoE(mesh, 5, w)
+    op = build_moe(mesh, 5, w)
     # Checkpoint groups run down SP before moving to the next TP column.
     checkpoint = original.view(4, 4, 32).transpose(0, 1).flatten()
     assert op.options.align_head_to_chunks
     assert not type(op.options)().align_head_to_chunks
     assert op.dims.router.remap_experts
-    assert torch.equal(op.checkpoint_ids.sort().values, original)
-    assert not torch.equal(op.checkpoint_ids, checkpoint)
+    assert torch.equal(checkpoint_ids(op).sort().values, original)
+    assert not torch.equal(checkpoint_ids(op), checkpoint)
     slots = op.host_sd["router_to_expert"]
-    assert torch.equal(op.checkpoint_ids[slots], checkpoint)
+    assert torch.equal(checkpoint_ids(op)[slots], checkpoint)
     gate = op.host_sd["gate_weights"]
     assert torch.equal(gate["weight"], w["gate.weight"][checkpoint])
     assert torch.equal(gate["e_score_correction_bias"], w["router_biases"][checkpoint])
-    for expert, expected in zip(op.host_sd["routed_expert_weights"], op.checkpoint_ids.tolist(), strict=True):
-        assert expert.source is op.source and expert.expert == expected
-
-
-def test_placement_separates_correlated_experts_and_handles_ties(expect_error):
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import expert_placement
-
-    gate = torch.eye(32, dtype=torch.bfloat16).repeat_interleave(16, dim=0)
-    order = expert_placement(gate, 16)
-    assert torch.equal(order, expert_placement(gate, 16))
-    assert torch.equal(order.sort().values, torch.arange(512))
-    # Each group of 16 identical gate rows is split across all 16 owners.
-    assert torch.equal(order.view(16, 32) // 16, torch.arange(32).expand(16, 32))
-    with expect_error(ValueError, "per chip"):
-        expert_placement(gate, 15)
-    with expect_error(ValueError, "Nonfinite"):
-        expert_placement(gate.fill_(torch.nan), 16)
+    assert all(e.source.source is w["experts"] for e in op.host_sd["routed_expert_weights"])
 
 
 @pytest.mark.parametrize("live", [1, 32, 160, 161, 640, 641, 2559, 2560])

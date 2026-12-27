@@ -9,8 +9,8 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
+from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import CheckpointExperts
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference, clamped_relu2
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import CheckpointExperts
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
@@ -19,7 +19,7 @@ def test_two_projection_experts(device, request, split_down_k):
     fw = flat_weights_module()
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[5])
     request.addfinalizer(ref.ckpt.close)
-    experts = CheckpointExperts(ref.w[5])
+    experts = CheckpointExperts(ref.w[5]["experts"], ref.w[5]["routed_expert_down_proj.weight"])
     weights = [tuple(experts.weight(e, k).T.contiguous() for k in ("w1", "w2")) for e in (0, 511)]
     # Keep all 32 local slots. Alternate two real checkpoint projections across them.
     gids = list(range(31)) + [511]

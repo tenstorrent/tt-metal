@@ -18,13 +18,13 @@ from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION, CheckpointExperts
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.cache import cached_reference
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.mesh_traffic import moe_traffic
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import routed_owner_cost
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE, moe_forward_kwargs
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import ROUTED_CONVERSION, CheckpointExperts
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import build_moe, moe_forward_kwargs
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
@@ -67,32 +67,20 @@ def check_routed_traffic(layout):
     return cost["weight_bytes"]
 
 
-class StoredExperts:
-    """The donor's TT BFP4_B storage reference, dequantized only for selected experts."""
+def checkpoint_ids(moe):
+    """Map the shared block's physical expert IDs back to checkpoint order."""
+    return torch.tensor([expert.expert for expert in moe.host_sd["routed_expert_weights"]])
 
-    def __init__(self, source):
-        self.source = source
 
+class StoredExperts(CheckpointExperts):
     def weight(self, expert, projection):
-        weight = self.source.weight(expert, projection)
-        if isinstance(self.source, CheckpointExperts):
-            # Reference calls visit each selected matrix once in expert order.
-            self.source.pairs.pop(expert)
-        return _bfp4_round_trip(weight)
-
-
-def verify_packing(experts):
-    """Check every matrix, including experts the current chunk does not select."""
-    for expert in range(experts.source.n):
-        for name in ("w1", "w2"):
-            if not torch.equal(_bfp4_round_trip(experts.weight(expert, name)), experts.weight(expert, name)):
-                raise ValueError(f"BFP4_B pack changed projected expert {expert} {name}")
+        return _bfp4_round_trip(super().weight(expert, projection))
 
 
 def stored_routed(ref, layer, shortcut, routes, *, cache=None):
     def project():
         weights = ref.w[layer]
-        stored = {**weights, "experts": StoredExperts(CheckpointExperts(weights))}
+        stored = {**weights, "experts": StoredExperts(weights["experts"], weights["routed_expert_down_proj.weight"])}
         gated = ref.component(layer, "latent_down")(None, shortcut)
         result = ref.component(layer, "latent_up")(None, ref._experts(stored, gated, routes))
         return (result.contiguous(),)
@@ -102,9 +90,10 @@ def stored_routed(ref, layer, shortcut, routes, *, cache=None):
     # Use the same validated checkpoint identity as the stage's persistent tensorbins.
     base = hashlib.sha256(f"{ROUTED_CONVERSION} {layer} {ref.dtype}".encode())
     base.update((cache / "identity.json").read_bytes())
-    root = Path(__file__).resolve().parents[1]
-    for file in ("tt/routed_weights.py", "reference/model.py", "reference/weights.py"):
-        base.update((root / file).read_bytes())
+    from models.demos.nemochonk_flash_422b_a24b_preview.reference import model, weights
+
+    for module in (inspect.getmodule(CheckpointExperts), model, weights):
+        base.update(Path(module.__file__).read_bytes())
     # Changes to routing probes and replay tests do not invalidate the CPU weight projection.
     for fn in (stored_routed, StoredExperts, _bfp4_round_trip):
         base.update(inspect.getsource(fn).encode())
@@ -248,7 +237,8 @@ def checkpoint_case(mesh, case, request):
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
     request.addfinalizer(ref.ckpt.close)
     request.addfinalizer(lambda: release_blocks(mesh))
-    op = FlashMoE(mesh, layer, ref.w[layer], cache_path=routed_cache(mesh, ref.ckpt))
+    cache = routed_cache(mesh, ref.ckpt)
+    op = build_moe(mesh, layer, ref.w[layer], cache_path=cache)
 
     def upload(t):
         return chunk_to_device(mesh, t[None, None], (2, 3))
@@ -265,7 +255,7 @@ def checkpoint_case(mesh, case, request):
     def check(joint, read):
         block = op._block(CHUNK)
         ids, bits = check_placement(block.last_head, live=live, return_weights=True)
-        selected = routes.gather(1, op.checkpoint_ids[ids])
+        selected = routes.gather(1, checkpoint_ids(op)[ids])
         assert (selected > 0).all()
         torch.testing.assert_close(bits.to(torch.int16).view(torch.bfloat16).float(), selected, atol=0.003, rtol=0.005)
         # A dominant shared expert can hide a broken dispatch.
@@ -273,7 +263,7 @@ def checkpoint_case(mesh, case, request):
         only_shared = read(op(zero, shared_input=y, actual_isl=live))[:live]
         only_routed = read(op(x, shared_input=zero, actual_isl=live))[:live]
         check_block("shared", only_shared, sh)
-        packed = stored_routed(ref, layer, sc, routes, cache=op.cache)
+        packed = stored_routed(ref, layer, sc, routes, cache=cache)
         check_block("routed vs stored weights", only_routed, packed)
 
         # Rotate partial chunks onto different SP rows, including the last tile.
@@ -353,7 +343,7 @@ def gather_weights(mesh, tmp_path, monkeypatch):
     try:
         w = ref.w[5]
         root = claim_routed_cache(tmp_path, ref.ckpt, mesh.arch())
-        op = FlashMoE(mesh, 5, w, cache_path=root)
+        op = build_moe(mesh, 5, w, cache_path=root)
 
         def sources():
             return [
@@ -370,7 +360,7 @@ def gather_weights(mesh, tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(w["experts"], "weight", reject)
             assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
-        op.cache = None
+        op.host_source_cache = None
         assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
         return [tuple(w["experts"].weight(i, k).T.contiguous() for k in ("w1", "w2")) for i in (0, 511)]
     finally:
