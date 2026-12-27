@@ -35,10 +35,10 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.attn_res.assertions import assert_bit_identical
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
 from tt_py_test_utils_common.device_params import get_updated_device_params
+from tt_py_test_utils_common.measure.determinism import check_determinism
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 NUM_USERS = 2
 NUM_LAYERS = 3

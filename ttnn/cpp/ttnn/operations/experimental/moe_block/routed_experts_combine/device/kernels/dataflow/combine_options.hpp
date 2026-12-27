@@ -13,6 +13,7 @@
 //                                          | finished output rows (no separate accumulator writer)
 //   per_chip_accumulator_table             | the accumulators sit on different cores on each chip: a port looks a home
 //                                          | chip's accumulator cores up in a DRAM table (else one list for every chip)
+//   early_ring_credits                    | initial dedicated ring slots granted explicitly, capped by depth
 //   shared_landing                         | rows land in slots each accumulator grants to sources on demand (else in
 //                                          | per-source rings with credits)
 //   shared_landing_grants_per_source       | shared landing: grants a source may hold at an accumulator at once (1 off)
@@ -37,6 +38,7 @@ namespace combine_options {
 constexpr bool accumulators_on_ports = get_named_compile_time_arg_val(combine_names::kAccumulatorsOnPorts) != 0;
 constexpr bool per_chip_accumulator_table =
     get_named_compile_time_arg_val(combine_names::kPerChipAccumulatorTable) != 0;
+constexpr uint32_t early_ring_credits = get_named_compile_time_arg_val(combine_names::kEarlyRingCredits);
 constexpr bool shared_landing = get_named_compile_time_arg_val(combine_names::kSharedLanding) != 0;
 constexpr uint32_t shared_landing_grants_per_source =
     get_named_compile_time_arg_val(combine_names::kSharedLandingGrantsPerSource);

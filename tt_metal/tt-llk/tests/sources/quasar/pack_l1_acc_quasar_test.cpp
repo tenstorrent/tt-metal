@@ -149,6 +149,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t INPUT_NUM_BLOCKS          = params.INPUT_NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     // Every thread opens both zones even when it has no work here: the rendezvous waits for all four.
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -168,8 +169,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             const DataFormat math_format = static_cast<DataFormat>(formats.math);
             _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
-            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
-                num_faces * TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape);
         }
         PROFILER_SYNC();
     }

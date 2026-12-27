@@ -49,7 +49,7 @@ inline void calculate_geglu_tanh(
         w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
         vFloat gate_n = gate_x;
         v_if(gate_x < 0.0f) { gate_n = gate_n * w; }
-        v_endif;
+        v_endif
         vFloat w1 = w + 1.0f;
         vFloat num = gate_n;
         vFloat up_x = dst_reg[up_tile_idx * dst_tile_size];

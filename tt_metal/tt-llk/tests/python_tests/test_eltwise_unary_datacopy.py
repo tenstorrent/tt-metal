@@ -143,8 +143,8 @@ def get_datacopy_input_dimensions(dest_acc, dest_sync, tile_dimensions):
 # Production reissues copy_tile_init before every tile when one loop alternates
 # copies with other ops (layernorm welford's per-tile copy_init). Same-format
 # Float16_b and Float32 copies over a multi-block input carry the per-tile
-# reissue: three variants, Float16_b at both dest_acc modes (separate datacopy
-# paths) and Float32 (unpack-to-dest with 32-bit dest). Everything else inits once.
+# reissue at both dest_acc modes: Float16_b (separate datacopy paths) and Float32
+# (SrcA with a 16-bit Dest, unpack-to-dest with a 32-bit Dest). Everything else inits once.
 REINIT_PER_TILE_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
 
 

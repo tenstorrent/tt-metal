@@ -45,5 +45,6 @@ ttnn::Tensor ttml_minimal_matmul_row_reduce_scatter_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     bool transpose_a,
     bool transpose_b,
-    bool bidirectional);
+    bool bidirectional,
+    const std::optional<ttnn::GlobalSemaphore>& barrier_semaphore);
 }

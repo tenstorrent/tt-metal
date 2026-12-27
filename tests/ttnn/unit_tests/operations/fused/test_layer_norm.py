@@ -222,6 +222,42 @@ def test_layer_norm_welford_fp32_single_tile_after_nan_op(device, w):
     assert_output_accuracy(torch_output_tensor, output_tensor, use_welford=True)
 
 
+@run_for_blackhole("Blackhole takes the FP32 two-pass statistics by default")
+@pytest.mark.parametrize("w", [128, 1024])
+@pytest.mark.parametrize("offset", [100, 1000])
+def test_layer_norm_fp32_large_row_mean_default_config(device, w, offset):
+    # The default config must not lose variation below a large row mean.
+    torch.manual_seed(0)
+    torch_input_tensor = torch.randn((32, w), dtype=torch.float32) + offset
+    torch_output_tensor = torch.nn.functional.layer_norm(torch_input_tensor.double(), [w], eps=1e-5)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    output_tensor = ttnn.to_torch(ttnn.layer_norm(input_tensor, epsilon=1e-5)).double()
+
+    assert (output_tensor - torch_output_tensor).abs().max().item() < 1e-2
+
+
+@run_for_blackhole("Blackhole takes the FP32 two-pass statistics by default")
+@pytest.mark.parametrize("provide_reciprocal", [False, True])
+def test_layer_norm_fp32_large_row_mean_default_config_wide(device, provide_reciprocal):
+    # Rows this wide stream through L1; the two-pass path then needs the reciprocal table.
+    torch.manual_seed(0)
+    w, offset = 16384, 100
+    torch_input_tensor = torch.randn((32, w), dtype=torch.float32) + offset
+    torch_output_tensor = torch.nn.functional.layer_norm(torch_input_tensor.double(), [w], eps=1e-5)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    recip_tensor = create_recip_tensor(device, w, provide_reciprocal)
+    output_tensor = ttnn.to_torch(ttnn.layer_norm(input_tensor, epsilon=1e-5, recip_tensor=recip_tensor)).double()
+
+    max_error = (output_tensor - torch_output_tensor).abs().max().item()
+    if provide_reciprocal:
+        assert max_error < 1e-2
+    else:
+        # Without the table the call still runs, on the tile reducer.
+        assert max_error < 0.2
+
+
 @pytest.mark.parametrize("tile_shape", [(16, 32), (32, 16)])
 def test_layer_norm_welford_off_default_tile(device, tile_shape, expect_error):
     """LayerNorm rejects tile shapes unsupported by its CB and LLK layout."""

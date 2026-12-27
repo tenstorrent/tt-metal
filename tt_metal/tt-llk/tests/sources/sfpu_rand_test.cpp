@@ -23,7 +23,12 @@ std::uint32_t math_sync_tile_dst_index = 0;
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-        formats.unpack_A_src, formats.unpack_A_src, formats.unpack_A_dst, formats.unpack_A_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+        formats.unpack_A_src,
+        formats.unpack_A_src,
+        formats.unpack_A_dst,
+        formats.unpack_A_dst,
+        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
+        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES));
     _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
     _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(

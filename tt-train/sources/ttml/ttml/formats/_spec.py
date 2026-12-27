@@ -19,7 +19,6 @@ selectively skip transforms (e.g. skipping :class:`RopePermute` when targeting `
 from __future__ import annotations
 
 import math
-import operator
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,47 +27,32 @@ from typing import Any, Literal
 import ml_dtypes
 import numpy as np
 
-from ttml.common.utils import permute_proj_rows, unpermute_proj_rows
+from ttml.common.utils import (
+    BF16_DTYPE as _BF16,
+    FLOAT_INPUT_DTYPES as _FLOAT_DTYPES,
+    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
+    classify_canonical_shape as _classify_canonical_shape,
+    native_dtype as _native_dtype,
+    permute_proj_rows,
+    unpermute_proj_rows,
+    validate_names as _validate_names,
+    validate_positive_int,
+    validate_rope_shape,
+)
 
 PathLike = str | os.PathLike[str]
 CombineKind = Literal["single", "concat_rows", "concat_cols", "stack_dim0"]
 _COMBINE_KINDS: frozenset[str] = frozenset({"single", "concat_rows", "concat_cols", "stack_dim0"})
-_BF16 = np.dtype(ml_dtypes.bfloat16)
-_FLOAT_DTYPES = frozenset({np.dtype(np.float32), _BF16, np.dtype(np.float16)})
-_NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 
-def _native_dtype(dt: np.dtype) -> np.dtype:
-    return dt if dt.byteorder in ("=", "|") else dt.newbyteorder("=")
-
-
-def validate_positive_int(value: Any, *, what: str) -> int:
-    """Validate that *value* is a positive integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
-    if isinstance(value, (bool, np.bool_)):
-        raise TypeError(f"{what} must be int, not bool")
-    try:
-        num = operator.index(value)
-    except TypeError:
-        raise TypeError(f"{what} must be int, got {type(value).__name__}") from None
-    if num <= 0:
-        raise ValueError(f"{what} must be positive, got {num}")
-    return num
+def _require_iterable(values: Any, *, what: str) -> None:
+    if isinstance(values, _NON_SEQ_ITERABLES) or not isinstance(values, Iterable):
+        raise TypeError(f"{what}, got {type(values).__name__}")
 
 
 def validate_str_iterable(values: Any, *, source: str, item_desc: str = "strings") -> tuple[str, ...]:
     """Validate *values* as an iterable of non-empty ``str`` items (rejecting bare ``str``/``bytes``)."""
-    if isinstance(values, (str, bytes, bytearray)):
-        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
-    if not isinstance(values, Iterable):
-        raise TypeError(f"{source} must be an iterable of {item_desc}, got {type(values).__name__}")
-    result: list[str] = []
-    for item in values:
-        if not isinstance(item, str):
-            raise TypeError(f"{source} elements must be str, got {type(item).__name__}")
-        if not item:
-            raise ValueError(f"{source} elements must be non-empty strings")
-        result.append(item)
-    return tuple(result)
+    return _validate_names(values, source=source, item_desc=item_desc, reject_non_seq=False)
 
 
 def resolve_root(
@@ -197,17 +181,15 @@ class RopePermute(TensorTransform):
             object.__setattr__(self, "rotary_dim", rdim)
 
     def _check_shape(self, shape: tuple[int, ...]) -> tuple[int, ...]:
-        if len(shape) not in (1, 2):
-            raise ValueError(f"RopePermute applies to 1-D or 2-D tensors, got shape {shape}")
-        rows = shape[0]
-        if rows % self.num_heads != 0:
-            raise ValueError(f"RopePermute: rows {rows} not divisible by num_heads {self.num_heads}")
-        per_head = rows // self.num_heads
-        if self.rotary_dim is None:
-            if per_head % 2 != 0:
-                raise ValueError(f"RopePermute: rows per head {per_head} must be even")
-        elif self.rotary_dim > per_head:
-            raise ValueError(f"RopePermute: rotary_dim {self.rotary_dim} exceeds rows per head {per_head}")
+        validate_rope_shape(
+            shape,
+            self.num_heads,
+            self.rotary_dim,
+            error_cls=ValueError,
+            prefix="RopePermute: ",
+            heads_name="num_heads",
+            max_ndim=2,
+        )
         return shape
 
     def forward_shape(self, shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -328,8 +310,7 @@ def _apply_shape_transforms(
 def _normalize_transforms(transforms: Any, *, owner: str) -> tuple[TensorTransform, ...]:
     if isinstance(transforms, TensorTransform):
         return (transforms,)
-    if isinstance(transforms, _NON_SEQ_ITERABLES) or not isinstance(transforms, Iterable):
-        raise TypeError(f"{owner}: transforms must be an iterable of TensorTransform, got {type(transforms).__name__}")
+    _require_iterable(transforms, what=f"{owner}: transforms must be an iterable of TensorTransform")
     result = tuple(transforms)
     for tr in result:
         if not isinstance(tr, TensorTransform):
@@ -350,10 +331,7 @@ class TensorRef:
             raise TypeError(f"TensorRef.name must be str, got {type(self.name).__name__}")
         if not self.name:
             raise ValueError("TensorRef.name must be non-empty")
-        if isinstance(self.shape, _NON_SEQ_ITERABLES) or not isinstance(self.shape, Iterable):
-            raise TypeError(
-                f"{self.name}: TensorRef.shape must be an iterable of positive ints, got {type(self.shape).__name__}"
-            )
+        _require_iterable(self.shape, what=f"{self.name}: TensorRef.shape must be an iterable of positive ints")
         shape = tuple(validate_positive_int(dim, what=f"{self.name}: tensor shape dims") for dim in self.shape)
         if len(shape) not in (1, 2, 3):
             raise ValueError(f"{self.name}: expected a 1-D, 2-D, or 3-D tensor shape, got {shape}")
@@ -412,9 +390,8 @@ class GroupLayout:
     def __post_init__(self) -> None:
         if isinstance(self.tensors, TensorRef):
             tensors = (self.tensors,)
-        elif isinstance(self.tensors, _NON_SEQ_ITERABLES) or not isinstance(self.tensors, Iterable):
-            raise TypeError(f"GroupLayout.tensors must be an iterable of TensorRef, got {type(self.tensors).__name__}")
         else:
+            _require_iterable(self.tensors, what="GroupLayout.tensors must be an iterable of TensorRef")
             tensors = tuple(self.tensors)
         if not tensors:
             raise ValueError("GroupLayout requires at least one TensorRef")
@@ -488,8 +465,7 @@ class WeightRule:
         combine: CombineKind | None = None,
     ) -> WeightRule:
         """Convenience constructor for 1 TTML <-> N target (e.g. fused ``qkv_linear``, ``w_gate_up``, stacked EP)."""
-        if isinstance(targets, _NON_SEQ_ITERABLES) or not isinstance(targets, Iterable):
-            raise TypeError(f"WeightRule.fuse targets must be an iterable of TensorRef, got {type(targets).__name__}")
+        _require_iterable(targets, what="WeightRule.fuse targets must be an iterable of TensorRef")
         refs = tuple(targets)
         if not refs:
             raise ValueError("WeightRule.fuse requires at least one target TensorRef")
@@ -513,10 +489,7 @@ class WeightRule:
         combine: CombineKind | None = None,
     ) -> WeightRule:
         """Convenience constructor for N TTML <-> 1 target (target fuses tensors TTML holds separately)."""
-        if isinstance(ttml_tensors, _NON_SEQ_ITERABLES) or not isinstance(ttml_tensors, Iterable):
-            raise TypeError(
-                f"WeightRule.split ttml_tensors must be an iterable of TensorRef, got {type(ttml_tensors).__name__}"
-            )
+        _require_iterable(ttml_tensors, what="WeightRule.split ttml_tensors must be an iterable of TensorRef")
         refs = tuple(ttml_tensors)
         if not refs:
             raise ValueError("WeightRule.split requires at least one TTML TensorRef")
@@ -536,8 +509,7 @@ class WeightRule:
 
 def validate_rules(rules: Any, *, source: str = "rules") -> tuple[WeightRule, ...]:
     """Validate that *rules* is a non-empty iterable of :class:`WeightRule` with unique TTML and target names."""
-    if isinstance(rules, _NON_SEQ_ITERABLES) or not isinstance(rules, Iterable):
-        raise TypeError(f"{source} must be an iterable of WeightRule, got {type(rules).__name__}")
+    _require_iterable(rules, what=f"{source} must be an iterable of WeightRule")
     materialized = tuple(rules)
     if not materialized:
         raise ValueError(f"{source} must contain at least one WeightRule")
@@ -592,24 +564,18 @@ def check_canonical_shape(
     TTML stores 1-D logical tensors as ``[1, ..., 1, cols]`` (rank >= 2), 2-D tensors as ``[1, ..., rows, cols]``
     (rank >= 2), and 3-D dim-0 stacked tensors as ``[D, 1, ..., rows, cols]`` (rank >= 3).
     """
-    if isinstance(expected_shape, _NON_SEQ_ITERABLES) or not isinstance(expected_shape, Iterable):
-        raise TypeError(
-            f"{name}: expected_shape must be an iterable of positive ints, got {type(expected_shape).__name__}"
-        )
+    _require_iterable(expected_shape, what=f"{name}: expected_shape must be an iterable of positive ints")
     expected = tuple(validate_positive_int(dim, what=f"{name}: expected_shape dims") for dim in expected_shape)
     ndim = len(expected)
     if ndim not in (1, 2, 3):
         raise ValueError(f"{name}: expected a 1-D, 2-D, or 3-D expected_shape, got {expected}")
-    if isinstance(canonical_shape, _NON_SEQ_ITERABLES) or not isinstance(canonical_shape, Iterable):
-        raise TypeError(
-            f"{name}: canonical_shape must be an iterable of positive ints, got {type(canonical_shape).__name__}"
-        )
+    _require_iterable(canonical_shape, what=f"{name}: canonical_shape must be an iterable of positive ints")
     shape = tuple(validate_positive_int(dim, what=f"{name}: canonical_shape dims") for dim in canonical_shape)
     if ndim == 3:
         if allow_row_padding:
             raise ValueError(f"{name}: allow_row_padding is not supported for 3-D stacked tensors")
-        depth, rows, cols = expected
-        if len(shape) < 3 or shape[0] != depth or any(d != 1 for d in shape[1:-2]) or shape[-2:] != (rows, cols):
+        if len(shape) < 3 or shape[0] != expected[0] or _classify_canonical_shape(expected, shape) == "mismatch":
+            depth, rows, cols = expected
             raise RuntimeError(
                 f"{name}: canonical shape {shape} does not match expected stacked ({depth}, ..., {rows}, {cols})"
             )
@@ -617,17 +583,13 @@ def check_canonical_shape(
     expected_2d = (1, expected[0]) if ndim == 1 else expected
     if len(shape) < 2:
         raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
-    if len(shape) > 2:
-        if any(dim != 1 for dim in shape[:-2]):
-            raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
-        shape_2d = shape[-2:]
-    else:
-        shape_2d = shape
-    if ndim == 1 or not allow_row_padding:
-        if shape_2d != expected_2d:
-            raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
-    elif expected_2d[0] > shape_2d[0] or expected_2d[1] != shape_2d[1]:
-        raise RuntimeError(f"{name}: canonical shape {shape} cannot hold expected 2-D {expected_2d}")
+    if len(shape) > 2 and any(dim != 1 for dim in shape[:-2]):
+        raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
+    can_pad = ndim == 2 and allow_row_padding
+    if _classify_canonical_shape(expected_2d, shape, allow_row_padding=can_pad) == "mismatch":
+        if can_pad:
+            raise RuntimeError(f"{name}: canonical shape {shape} cannot hold expected 2-D {expected_2d}")
+        raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
 
 
 def _promoted_dtype(blocks: list[np.ndarray]) -> np.dtype | None:
@@ -647,11 +609,8 @@ def _normalize_skip(
 ) -> tuple[type[TensorTransform], ...]:
     if isinstance(skip_transforms, type):
         types: tuple[Any, ...] = (skip_transforms,)
-    elif isinstance(skip_transforms, _NON_SEQ_ITERABLES) or not isinstance(skip_transforms, Iterable):
-        raise TypeError(
-            f"skip_transforms must be an iterable of TensorTransform subclasses, got {type(skip_transforms).__name__}"
-        )
     else:
+        _require_iterable(skip_transforms, what="skip_transforms must be an iterable of TensorTransform subclasses")
         types = tuple(skip_transforms)
     for cls in types:
         if not (isinstance(cls, type) and issubclass(cls, TensorTransform)):

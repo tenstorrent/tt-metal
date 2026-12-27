@@ -374,7 +374,7 @@ def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
     monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
     monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
     assert prefetch.cache_dir_suffix(dev_1x1) == "_prefetch_sd_n3_b3"
-    assert prefetch.cache_dir_suffix(dev_multi) == ""
+    assert prefetch.cache_dir_suffix(dev_multi) == "_prefetch_sd_n3_b3"
 
     # Widths divisible by 3*32=96 receive an NdShardSpec MemoryConfig; non-divisible widths stay on DRAM.
     captured = {}
@@ -393,11 +393,9 @@ def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
         prefetch.weight_memory_config_for_load(dev_1x1, (1, 1, 2880, 5120), ttnn.bfloat8_b, grouped=False)
         == ttnn.DRAM_MEMORY_CONFIG
     )
-    # Multi-device meshes always stay on DRAM_MEMORY_CONFIG.
-    assert (
-        prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
-        == ttnn.DRAM_MEMORY_CONFIG
-    )
+    # Multi-device meshes (e.g. 1x8 TP=8) also load directly into per-device NdShardSpec MemoryConfig.
+    mem_multi = prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+    assert mem_multi.nd_shard_spec == ("nd", (1, 128, 2880, 384), True, 3)
 
 
 def test_tp8_mx_expert_intermediate_padding_preserves_swiglu():
@@ -1306,3 +1304,207 @@ def test_indexed_decode_topk_signal_and_single_wait_contract(monkeypatch):
     # 3. Opt-out flag cleanly disables indexed decode.
     monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "0")
     assert prefetch.indexed_decode_enabled() is False
+
+
+def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
+    """W5.1: multi-device TP=8 meshes load NdShardSpec weights natively, relayout per-device shards
+    via get_device_tensors + ShardTensorToMesh(dim=0), and replicate mask slots via ReplicateTensorToMesh."""
+    import torch
+
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "4")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    dev_1x8 = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+    assert prefetch._multi_device(dev_1x8) is True
+    assert prefetch.cache_dir_suffix(dev_1x8) == "_prefetch_sd_n4_b4"
+
+    # 1. Native NdShardSpec weights on 1x8: prepare_* reserves rings with 0 _relayout calls and 0 warnings.
+    warned = []
+    monkeypatch.setattr(prefetch, "_warn_once", lambda key, msg: warned.append((key, msg)))
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+
+    def _forbid_relayout(*args, **kwargs):
+        raise AssertionError("unexpected relayout")
+
+    monkeypatch.setattr(prefetch, "_relayout", _forbid_relayout)
+
+    def _nd_weight(shape, dtype):
+        return SimpleNamespace(
+            shape=shape,
+            padded_shape=shape,
+            dtype=dtype,
+            device=lambda: dev_1x8,
+            memory_config=lambda: SimpleNamespace(nd_shard_spec=("nd", shape)),
+        )
+
+    exp_w = SimpleNamespace(
+        gate_proj=_nd_weight((1, 128, 2880, 384), ttnn.bfloat16),
+        up_proj=_nd_weight((1, 128, 2880, 384), ttnn.bfloat16),
+        down_proj=_nd_weight((1, 128, 384, 2880), ttnn.bfloat16),
+    )
+    attn_w = SimpleNamespace(
+        wqkv=_nd_weight((1, 1, 2880, 640), ttnn.bfloat16),
+        o_proj=_nd_weight((512, 3072), ttnn.bfloat16),
+    )
+    prefetch.prepare_expert_weights(exp_w)
+    prefetch.prepare_attention_weights(attn_w)
+    assert prefetch.weight_fits_sparse_prefetch(exp_w.gate_proj) is True
+    assert prefetch.ensure_started(dev_1x8) is True
+    assert warned == []
+
+    # 2. Multi-device _relayout fallback (e.g. TopKRouter DRAM weight): preserves each device's distinct shard.
+    monkeypatch.undo()
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "4")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    shards = [torch.full((64, 128), float(rank), dtype=torch.bfloat16) for rank in range(8)]
+    captured_as_tensor = {}
+    updated_topologies = []
+
+    def _fake_as_tensor(tensor, **kwargs):
+        captured_as_tensor["tensor"] = tensor
+        captured_as_tensor["kwargs"] = kwargs
+        return SimpleNamespace(
+            shape=tensor.shape,
+            memory_config=lambda: kwargs["memory_config"],
+            update_tensor_topology=lambda topo: updated_topologies.append(topo),
+        )
+
+    from_device_calls = []
+    monkeypatch.setattr(ttnn, "from_device", lambda w: (from_device_calls.append(w), ("host", w))[-1])
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda h: shards if h[0] == "host" else [])
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
+    monkeypatch.setattr(ttnn, "ShardTensorToMesh", lambda dev, dim: ("shard_mesh", dev, dim))
+    monkeypatch.setattr(ttnn, "as_tensor", _fake_as_tensor)
+    monkeypatch.setattr(
+        prefetch,
+        "_weight_memory_config",
+        lambda dev, shape, *, grouped, nodes=None: SimpleNamespace(nd_shard_spec=("nd", shape, grouped)),
+    )
+
+    orig_topology = ("orig_topology", "Shard(-1)")
+    dram_router_w = SimpleNamespace(
+        shape=(64, 128),
+        padded_shape=(64, 128),
+        dtype=ttnn.bfloat16,
+        device=lambda: dev_1x8,
+        memory_config=lambda: SimpleNamespace(nd_shard_spec=None),
+        tensor_topology=lambda: orig_topology,
+    )
+    relaid = prefetch._relayout(dram_router_w, grouped=False)
+    assert relaid.memory_config().nd_shard_spec == ("nd", (64, 128), False)
+    assert captured_as_tensor["tensor"].shape == (8 * 64, 128)
+    assert captured_as_tensor["kwargs"]["mesh_mapper"] == ("shard_mesh", dev_1x8, 0)
+    assert updated_topologies == [orig_topology]
+    assert from_device_calls == [dram_router_w]
+    for rank in range(8):
+        assert torch.all(captured_as_tensor["tensor"][rank * 64 : (rank + 1) * 64] == float(rank))
+
+    # 2b. Fallback relayout preserves padded dimensions (e.g. BF16 TP=8 gate/up logical N=360, padded N=384)
+    # and restores original mesh topology.
+    padded_shards = [torch.zeros((1, 2, 64, 360), dtype=torch.bfloat16) for _ in range(8)]
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda w: padded_shards)
+    updated_topologies.clear()
+    padded_gate_w = SimpleNamespace(
+        shape=(1, 2, 64, 360),
+        padded_shape=(1, 2, 64, 384),
+        dtype=ttnn.bfloat16,
+        device=lambda: dev_1x8,
+        memory_config=lambda: SimpleNamespace(nd_shard_spec=None),
+        tensor_topology=lambda: ("gate_topology", "Shard(-1)"),
+    )
+    relaid_gate = prefetch._relayout(padded_gate_w, grouped=True)
+    assert relaid_gate.memory_config().nd_shard_spec == ("nd", (1, 2, 64, 384), True)
+    assert updated_topologies == [("gate_topology", "Shard(-1)")]
+
+    # 2c. Non-MX TP=8 down_proj (logical K=360, N=2880) tile-aligns K to 384 in _weight_memory_config.
+    monkeypatch.undo()
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+    captured_shard_shapes = []
+    monkeypatch.setattr(ttnn, "Shape", lambda s: (captured_shard_shapes.append(list(s)), s)[-1])
+    monkeypatch.setattr(ttnn, "NdShardSpec", lambda shape, grid, orient, strat: ("nd_spec", shape))
+    monkeypatch.setattr(ttnn, "MemoryConfig", lambda buf, spec: SimpleNamespace(nd_shard_spec=spec))
+    monkeypatch.setattr(ttnn, "CoreCoord", lambda x, y: (x, y))
+    monkeypatch.setattr(ttnn, "CoreRange", lambda a, b: (a, b))
+    monkeypatch.setattr(ttnn, "CoreRangeSet", lambda s: s)
+    down_cfg = prefetch.weight_memory_config_for_load(dev_1x8, (1, 128, 360, 2880), ttnn.bfloat16, grouped=True)
+    assert down_cfg != ttnn.DRAM_MEMORY_CONFIG
+    assert captured_shard_shapes == [[128, 384, 1440]]
+
+    # 3. Persistent DRAM mask slots replicate across all 8 devices via ReplicateTensorToMesh.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
+    mask_mappers = []
+    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda dev: ("replicate_mesh", dev))
+    monkeypatch.setattr(
+        ttnn,
+        "from_torch",
+        lambda t, **kw: (mask_mappers.append(kw.get("mesh_mapper")), SimpleNamespace(is_allocated=lambda: False))[-1],
+    )
+    session = prefetch._Session(dev_1x8)
+    session.next_mask_slot((1, 1, 1, 128), ttnn.bfloat16)
+    assert mask_mappers == [("replicate_mesh", dev_1x8), ("replicate_mesh", dev_1x8)]
+
+
+def test_gpt_oss_120b_tp8_projection_prefetch_coverage(monkeypatch):
+    """Audit all 7 GPT-OSS-120B TP=8 per-device projections across 4-node, 2-node, and Saturn 3-node grids."""
+    mxfp4 = getattr(ttnn, "mxfp4", None)
+    mxfp8 = getattr(ttnn, "mxfp8_e4m3", None)
+    if mxfp4 is None or mxfp8 is None:
+        pytest.skip("MX dtypes not available in this build")
+
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("QSR_NATIVE_MXFP4", "1")
+    monkeypatch.setenv("BF8_AS_MXFP8P", "1")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+    monkeypatch.setattr(prefetch, "is_quasar", lambda: True)
+    monkeypatch.setattr(
+        prefetch,
+        "_weight_memory_config",
+        lambda dev, shape, *, grouped, nodes=None: SimpleNamespace(nd_shard_spec=("nd", shape, grouped, nodes)),
+    )
+
+    dev_1x8 = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+
+    # All 7 per-device projections of GPT-OSS-120B TP=8 (with TP=8 360->384 intermediate & o_proj padding).
+    projections = {
+        "wqkv": ((1, 1, 2880, 640), ttnn.bfloat8_b, False),
+        "o_proj": ((512, 3072), ttnn.bfloat8_b, False),
+        "router": ((2880, 128), ttnn.bfloat16, False),
+        "gate_proj": ((1, 128, 2880, 384), ttnn.bfloat4_b, True),
+        "up_proj": ((1, 128, 2880, 384), ttnn.bfloat4_b, True),
+        "down_proj": ((1, 128, 384, 2880), ttnn.bfloat4_b, True),
+        "lm_head": ((2880, 32768), ttnn.bfloat8_b, False),
+    }
+
+    def _prefetched_set(nodes: int) -> set[str]:
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", str(nodes))
+        return {
+            name
+            for name, (shape, dtype, grouped) in projections.items()
+            if prefetch.weight_memory_config_for_load(dev_1x8, shape, dtype, grouped=grouped) != ttnn.DRAM_MEMORY_CONFIG
+        }
+
+    # 2-node grid (2x1): all 6 decoder-layer projections prefetch (lm_head exceeds 1 MiB ring by 32 KiB).
+    assert _prefetched_set(2) == {"wqkv", "o_proj", "router", "gate_proj", "up_proj", "down_proj"}
+    # Saturn 3-node grid (1x3): all 3 MoE expert projections + o_proj (>98% of 120B weight bytes) prefetch.
+    assert _prefetched_set(3) == {"o_proj", "gate_proj", "up_proj", "down_proj"}
+    # 4-node grid (2x2 / 4x1): all 6 power-of-two-width projections including 128E router and lm_head prefetch
+    # (down_proj has N=2880 -> 90 tiles, which is divisible by 2 and 3 but not 4).
+    assert _prefetched_set(4) == {"wqkv", "o_proj", "router", "gate_proj", "up_proj", "lm_head"}

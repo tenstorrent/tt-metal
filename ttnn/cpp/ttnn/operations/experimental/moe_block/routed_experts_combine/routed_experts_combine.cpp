@@ -37,7 +37,6 @@ struct CombineState {
     ttnn::Tensor out, bar, hcache;
     std::optional<ttnn::Tensor> lut;
     std::optional<tt::tt_metal::TensorSpec> arena_spec;
-    std::optional<ttnn::Tensor> y;  // the flat expert's y (never written with the L1 hand-off)
     uint32_t rows_cap = 0;
 };
 
@@ -63,6 +62,7 @@ fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m,
     cfg.x_packed = true;  // The first arena plan precedes the combine handoff configuration.
     cfg.activation = routed_activation_code(dims.routed_expert_activation);  // (the model's, from the resources)
     cfg.down_fp32 = true;
+    cfg.y_l1 = true;  // Select the streaming block size before reserving the flat and combine arenas.
     return cfg;
 }
 
@@ -171,7 +171,7 @@ CombineState make_state(
     const CombineL1Plan l1 = plan_routed_experts_combine_l1(res, m, layout, combine, group, head_port);
     s.flat_config = l1.flat;
     s.flat = fre::ensure_flat_routed_expert_resources(res, s.flat_config);
-    s.flat_config = fre::with_combine_overlap(s.flat_config, *s.flat.plan, true);
+    s.flat_config = fre::with_combine_overlap(s.flat_config, *s.flat.plan);
     s.free_cores = l1.free_cores;
     s.handoff.writers = fre::flat_y_writers(*s.flat.plan);
     s.plan = l1.plan;
@@ -183,8 +183,7 @@ CombineState make_state(
                 (fo->schedule_page_offset == f0.schedule_page_offset &&
                  fo->dynamic_counts_offset == f0.dynamic_counts_offset &&
                  fo->gate_up_arena_bytes == f0.gate_up_arena_bytes &&
-                 fo->relay_landing_offset == f0.relay_landing_offset && fo->relay_arena_bytes == f0.relay_arena_bytes &&
-                 fo->arena_tiles == f0.arena_tiles),
+                 fo->x_feeder_arena_bytes == f0.x_feeder_arena_bytes && fo->arena_tiles == f0.arena_tiles),
             "routed_experts_combine: the flat expert's arena differs from the one the landing pool was planned on");
     }
     const uint32_t S = s.plan->home_tokens, W = s.plan->row_elements;
@@ -210,8 +209,6 @@ CombineState make_state(
     s.out = res.persistent_tensor(
         "routed_experts_combine/out", rm_spec(ttnn::Shape({1, 1, S, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
     s.rows_cap = rows_cap;
-    s.y = res.persistent_tensor(
-        "routed_experts_combine/y", rm_spec(ttnn::Shape({rows_cap, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
     if (s.plan->per_chip_accumulator_table) {
         const auto& lut16 = s.plan->accumulator_table;
         std::vector<uint32_t> words((lut16.size() + 1) / 2, 0);
@@ -335,8 +332,9 @@ ttnn::Tensor routed_experts_combine(
                 .down_weights = down_weights,
                 .done_words = st.flat.done_words,
                 .arena = arena ? *arena : *own,
-                .words = st.flat.relay_words,
-                .output = *st.y,
+                // The fused writer hands each row directly to the combine in L1. Its unused
+                // DRAM accessor needs a row of the right width, not a worst-case expert output.
+                .output = st.out,
                 .token_index = token_index}});
     if (own) {
         own->deallocate(true);

@@ -17,7 +17,7 @@
     mkdir -p generated/test_reports
     ENABLE_NIGHTLY_TT_TRAIN_TESTS=1 build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter=*NIGHTLY_*
   skus:
-    bh_p100:
+    bh_p100a_civ2_viommu:
       timeout: 55
     bh_p150b_civ2:
       timeout: 40
@@ -33,7 +33,7 @@
   ai_summary:
     authoritative_job_status: true
   skus:
-    bh_p100:
+    bh_p100a_civ2_viommu:
       timeout: 60
     # bh_p150b_civ2 is used for merge gate test
   owner_id: U07K00A281X # Kevin Wu
@@ -108,7 +108,7 @@
   cmd: |
     python -m pytest tt-train/tests/python
   skus:
-    # Not on bh_p100: this is the same suite as on bh_p150b_civ2, and the p100 C++ jobs test the kernels on its grid.
+    # Not on bh_p100a_civ2_viommu: same suite as on bh_p150b_civ2; the C++ jobs test the kernels on its grid.
     bh_p150b_civ2:
       timeout: 45
   owner_id: U07K00A281X # Kevin Wu
