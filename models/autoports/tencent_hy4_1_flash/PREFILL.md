@@ -340,6 +340,30 @@ Time of the sparse attention layer, traced, 50 runs, against runs of the old ker
 - p_fab as queued could not show this: of its lengths up to 4096 only 4096 itself chooses groups, in its second half. Changed before it ran (74a572c204b): three short turns more, 3072+128 (40 rounds), 3072+512 (30), 2048+2048 (20), only the turn timed, **the same rule: more than 0.5 % slower, beyond two standard errors, and A goes out.**
 - Expected if the 36 us are real: 128 tokens 0.43 of 62 ms = 0.7 % slower, above the limit (the edge is off there and cannot help); 512 and 2048 not slower, since the edge saves more than A costs (0.6 and 6 ms a chunk).
 
+**p_aedge, 27.12. 09:41 to 09:43Z (rc 0, 79 s): pass.** Two sequences, 8 chunk edges (2048, 512 and 128 tokens, ends inside a tile row, lists sent and not sent): 0 words differ, 0 counts disagree; the last chunk, 2048 to 4096, again c7e61ad0 / 3a60657e.
+Its time on layer 5: 5,377 us traced (old 5,345 and 5,361); with load 5,504 to 5,563 (old 5,454 to 5,484). Again slower, about 1 %, again not in turns.
+
+**The rule for A, set by the coordinator at 09:41Z, before any number of p_fab; it replaces "the same rule" for the turns above:**
+- The lengths from position 0, 1,040,384 included: unchanged, none slower by more than 0.5 %, 131,072 faster by at least 2 %.
+- Turns, each timed alone: 128 and 512 tokens behind 3,072, 32,768 and 126,976, and 2,048 behind 2,048. None slower by more than 1.0 % beyond two standard errors.
+- The total prefill time of round 1's real requests, computed from these times, is lower by at least 1 %. If one is missed, A goes out.
+- 128 behind 3,072 between 0.5 and 1.0 % slower: written down here as the price of A.
+- Reason given: a turn right behind 3K is A's worst case, and a served agent's turn mostly starts far behind it.
+
+My addition, also before any number: the build under test holds the fused edge too, which alone saves about 2 % of a 2048 chunk and could carry the total over its 1 % with an A that gains nothing. So the same limits have to hold for A alone (edge off, P_FUSE=0) as well. Jobs, all at 769214eb2dc: p_fab_a (A alone), p_fab (merged build), p_fab_1m (merged build, 1,040,384).
+
+The weights, counted before the times: tests/p_turns.py on the evals' request logs (build 1ad471a7b39), every request in tests/p_turns.txt. SWE-bench Pro: 838 requests, 968,934 tokens to prefill in 128 / 719 / 403 chunks of 128 / 512 / 2048; Terminal-Bench: 333 requests, 765,633 tokens, 41 / 257 / 363 chunks. Both together, requests by cached start and new tokens:
+
+| Cached start | 1 to 128 | 129 to 512 | 513 to 1,024 | 1,025 to 2,048 | 2,049 to 4,096 | more |
+|---|---|---|---|---|---|---|
+| 0 | 0 | 0 | 7 | 8 | 4 | 13 |
+| 1 to 4,096 | 1 | 3 | 18 | 11 | 13 | 2 |
+| 4,097 to 16,384 | 3 | 37 | 32 | 39 | 49 | 6 |
+| 16,385 to 65,536 | 32 | 207 | 171 | 166 | 97 | 13 |
+| 65,537 and more | 8 | 92 | 47 | 55 | 30 | 7 |
+
+925 of the 1,171 requests (79 %) start behind 16,384 tokens, 80 (7 %) at 4,096 or before. The judging script was tried on three made-up sets of times with known answers (A good, near turns 1.5 % slower, gain of 0.4 %): pass, fail, fail.
+
 **p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
 weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
 The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
