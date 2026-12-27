@@ -21,7 +21,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple as fused_ple
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 ROWS = [int(r) for r in os.environ.get("QWEN38_PLR_ROWS", "1,2,3,4,5,6").split(",") if r]
 TIMING = os.environ.get("QWEN38_PLR_TIMING", "1") != "0"

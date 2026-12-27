@@ -16,10 +16,19 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dram_sharded_weight_memory_config
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_in, gr_span, halfprog, row_ccl, split_routed, transient_l1
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
+    gdn_in,
+    gr_span,
+    halfprog,
+    row_ccl,
+    split_routed,
+    transient_l1,
+)
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 TP, ROWS, B, H, L = 4, 4, 4, 2560, 640  # ROWS: set by the test
 EPS = 1e-6

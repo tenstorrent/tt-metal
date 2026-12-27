@@ -121,7 +121,8 @@ def consumer(
     """``(consumer, best)``: the head as the ``gr_span.Consumer`` of the final mixer's read, and the ``[1, 1, rows, 16]``
     uint32 ROW_MAJOR pages it fills: per row the largest logit's fp32 bits and its position among the device's columns.
     ``held``: these blocks come from L1; with ``fill`` this call puts the last region's there. ``depth``: blocks of the stream buffer.
-    ``top``: pages ``[1, 1, rows, top]`` instead, per row the ``top`` largest logits as words that sort like them (:func:`entries`)."""
+    ``top``: pages ``[1, 1, rows, top]`` instead, per row the ``top`` largest logits as words that sort like them (:func:`entries`).
+    """
 
     mesh, cores = span.mesh, span.beside
     if top is not None and (top % 16 or not 16 <= top <= TOP_MAX):
@@ -156,13 +157,25 @@ def consumer(
             own_set = halfprog.core_set([c for c in cores if runs[c].noc == way])
             stream_rt = [(c, [run.bank, run.first, run.groups, run.step, *kept]) for _, c, run in own]
             stream = fp.data_kernel(
-                source("stream"), own_set, [IN_FLIGHT, len(regions) - 1 if fill else len(CB_HELD)], stream_rt, processor=1, noc=way, defines=defines
+                source("stream"),
+                own_set,
+                [IN_FLIGHT, len(regions) - 1 if fill else len(CB_HELD)],
+                stream_rt,
+                processor=1,
+                noc=way,
+                defines=defines,
             )
             stream.common_runtime_args = [weight.buffer_address(), hub_noc.x, hub_noc.y, started_count]
             pick_rt = [(c, [i, run.column, run.groups, run.step * lm_head.NC]) for i, c, run in own]
             pick_ct = [rows, span.rows, len(cores), *([] if top is None else [top]), *fp.accessor_args(out)]
             pick = fp.data_kernel(
-                source("pick" if top is None else "pick_top"), own_set, pick_ct, pick_rt, processor=0, noc=1 - way, defines=defines
+                source("pick" if top is None else "pick_top"),
+                own_set,
+                pick_ct,
+                pick_rt,
+                processor=0,
+                noc=1 - way,
+                defines=defines,
             )
             pick.common_runtime_args = [out.buffer_address(), *(v for p in first for v in (p.x, p.y))]
             kernels += [stream, pick]

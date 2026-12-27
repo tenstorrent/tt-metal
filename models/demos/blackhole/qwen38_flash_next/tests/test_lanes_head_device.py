@@ -18,7 +18,9 @@ from models.demos.blackhole.qwen38_flash_next.tests import test_gr_span_device a
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_span, lanes_head, lm_head, transient_l1
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 TP, B, H = 4, 4, 2560
 TOP = lanes_head.TOP_MAX
@@ -113,10 +115,14 @@ def test_lanes_head(mesh_device, rows_of_tile):
         consumer, lists = lanes_head.consumer(res, head, rows, top=TOP)
         call(residual, injection, consumer=consumer)
         for d, (page, one) in enumerate(zip(ttnn.get_device_tensors(lists), ttnn.get_device_tensors(best))):
-            words, one = ttnn.to_torch(page).reshape(rows, TOP).long() & 0xFFFFFFFF, ttnn.to_torch(one).reshape(rows, -1)
+            words, one = ttnn.to_torch(page).reshape(rows, TOP).long() & 0xFFFFFFFF, ttnn.to_torch(one).reshape(
+                rows, -1
+            )
             assert bool((words[:, :-1] > words[:, 1:]).all())  # descending, every id once
             values, ids = lanes_head.entries(words)
-            assert torch.equal(values[:, 0].view(torch.int32), one[:, 0].int()) and torch.equal(ids[:, 0], one[:, 1].long())
+            assert torch.equal(values[:, 0].view(torch.int32), one[:, 0].int()) and torch.equal(
+                ids[:, 0], one[:, 1].long()
+            )
             for r in range(rows):
                 own, scale = logits[r].roll(977 * d), float(logits[r].std())
                 assert float((own[ids[r]] - values[r].double()).abs().max()) < 0.05 * scale

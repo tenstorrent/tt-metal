@@ -209,9 +209,9 @@ void kernel_main() {
         pack_reconfig_data_format(cb_coefficient);
         tile_regs_acquire();
         copy_init(cb_gate);
-        copy_tile(cb_gate, 0, 0);  // magnitude chain on dst 0
+        copy_tile(cb_gate, 0, 0);                                     // magnitude chain on dst 0
         gate_magnitude<row_sfpu>(0, clamp_min_bits, clamp_max_bits);  // |gate|, clamp, sqrt
-        copy_tile(cb_gate, 0, 1);  // direction on dst 1
+        copy_tile(cb_gate, 0, 1);                                     // direction on dst 1
         sign_tile_init();
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sign, (APPROX, sfpu_iter), 1, sfpu_vm, 1));
         mul_binary_tile_init();

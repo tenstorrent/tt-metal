@@ -42,12 +42,17 @@ UP_BYTES, DOWN_BYTES = 160 * 576, 80 * 576  # a unit's gate/up and down tiles
 GUESSES_MAX = 64
 # experts of the guess: in the program before (after LOAD_AFTER cycles), beside the router
 PRELOADED, READ_AHEAD = 16, 0
-PRELOADED_LONG = 29  # with more than SHORT_ROWS rows, whose down tiles lie in the L1 that the caller spares (:func:`preload`)
+PRELOADED_LONG = (
+    29  # with more than SHORT_ROWS rows, whose down tiles lie in the L1 that the caller spares (:func:`preload`)
+)
 LOAD_AFTER, ROUTER_AFTER = 8 * 1350, 4 * 1350
 AHEAD_BLOCKS = 4  # of the next program's weight, read while the router runs
 AHEAD_AFTER = 72  # cores of the rectangle that have their units when the next program's weight starts
 SHARE_HELD = 3  # of 4: the share of the other units for a core that has some of the guess
-SHARE_BASE, SHARE_ROW = 16, 6  # with more than SHORT_ROWS rows, the share of a core of row y: the NoC serves the last rows first
+SHARE_BASE, SHARE_ROW = (
+    16,
+    6,
+)  # with more than SHORT_ROWS rows, the share of a core of row y: the NoC serves the last rows first
 DOWN_STREAM = 40  # of a shared core's 80 down tiles, the ones in L1 at a time
 SHARED_COLUMNS = {4: 3, 8: 2, 16: 1}  # and of its three gate, up and scalar columns, by the height of the rows' tiles
 SHORT_ROWS = 8  # up to this many rows run on 8 x 32 tiles, more on 16 x 32 (kernels/expert_rows.h)
@@ -105,7 +110,9 @@ def forget(guesses: list) -> None:
     compile_args = [len(guesses), GUESSES_MAX, size, *fp.accessor_args(guesses[0])]
     kernel = _kernel("forget.cpp", _set([(0, 0)]), compile_args, [], ttnn.WriterConfigDescriptor(), [], runtime)
     cb = fp.cb_descriptor(0, U32, size, 1, _set([(0, 0)]))
-    fp.run_program([guesses[0], *guesses], fp.program_descriptor([kernel], cbs=[cb]))  # an op has an input and an output
+    fp.run_program(
+        [guesses[0], *guesses], fp.program_descriptor([kernel], cbs=[cb])
+    )  # an op has an input and an output
 
 
 @dataclass(frozen=True)
@@ -219,7 +226,9 @@ def preload(w_gate_up, w_down, guess, free, rows: int = SHORT_ROWS, spare=None) 
             for config in (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
         ]
 
-    return Loading(cores, build, (guess, w_gate_up, w_down, up, down), up, down, plan, (up, down) if down is not spare else (up,))
+    return Loading(
+        cores, build, (guess, w_gate_up, w_down, up, down), up, down, plan, (up, down) if down is not spare else (up,)
+    )
 
 
 @dataclass(frozen=True)

@@ -43,10 +43,11 @@ constexpr uint32_t CORES = get_named_compile_time_arg_val("cores"), TOKENS = get
 constexpr uint32_t FIRST_TOKEN = get_named_compile_time_arg_val("first_token"),
                    FIRST_BLOCK = FIRST_TOKEN / 32;  // of the tensors: a call may take a part of the slab
 constexpr uint32_t FACE_ROWS = 16;
-constexpr uint32_t HALVES = TOKENS / FACE_ROWS;  // halves of row tiles, the unit of the input rows' and the sums' owners
+constexpr uint32_t HALVES =
+    TOKENS / FACE_ROWS;  // halves of row tiles, the unit of the input rows' and the sums' owners
 constexpr uint32_t halves_of(uint32_t core) { return HALVES / CORES + (core < HALVES % CORES); }
-// An owner's halves (half h is on core h % CORES), two by two, make its blocks: tiles whose upper faces are one half's and
-// whose lower faces the next one's, the last perhaps without
+// An owner's halves (half h is on core h % CORES), two by two, make its blocks: tiles whose upper faces are one half's
+// and whose lower faces the next one's, the last perhaps without
 constexpr uint32_t blocks_of(uint32_t core) { return (halves_of(core) + 1) / 2; }
 constexpr uint32_t BLOCKS_MAX = blocks_of(0);
 constexpr uint32_t half_at(uint32_t core, uint32_t i) { return i * CORES + core; }  // an owner's i-th
@@ -55,13 +56,13 @@ constexpr uint32_t HALF_EXPONENTS = 32, HALF_MANTISSAS = 512, MANTISSAS = 2 * HA
 
 // circular buffers
 constexpr uint32_t cb_x = 0, cb_acc = 1, cb_land = 2, cb_acc_rm = 3,
-                   cb_sum = 18;                       // one allocation: phase 1 (then input rows) | phase 2
-constexpr uint32_t cb_rows = 5;                       // input rows | phase 2
-constexpr uint32_t cb_last = 20;                      // phase 1: input rows
+                   cb_sum = 18;   // one allocation: phase 1 (then input rows) | phase 2
+constexpr uint32_t cb_rows = 5;   // input rows | phase 2
+constexpr uint32_t cb_last = 20;  // phase 1: input rows
 constexpr uint32_t cb_faces = 21, cb_faces_rm = 22, cb_read = 23, cb_untilized = 24;  // phase 0
-constexpr uint32_t cb_rm = 4;                         // phase 1: input rows on their way to cb_x
-constexpr uint32_t cb_act = 7, cb_out = 16;           // one allocation: phase 1 | phase 2, finished tiles
-constexpr uint32_t OUT_PAGE = 1280;                   // bfp8 tiles at a pitch that fills cb_act
+constexpr uint32_t cb_rm = 4;                // phase 1: input rows on their way to cb_x
+constexpr uint32_t cb_act = 7, cb_out = 16;  // one allocation: phase 1 | phase 2, finished tiles
+constexpr uint32_t OUT_PAGE = 1280;          // bfp8 tiles at a pitch that fills cb_act
 constexpr uint32_t cb_w = 6, cb_score = 8, cb_h = 9, cb_ctl = 10, cb_cmd = 11;
 constexpr uint32_t cb_shared = 12, cb_table = 13;  // one allocation: phase 2 | the job table of the start
 constexpr uint32_t cb_gate = 14, cb_sync = 15, cb_scratch = 17, cb_packed = 19;

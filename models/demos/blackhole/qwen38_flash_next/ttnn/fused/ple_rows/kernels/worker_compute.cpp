@@ -152,8 +152,8 @@ void kernel_main() {
         hifi4::mul_init(CB_NORM, CB_T);
         hifi4::mul(CB_NORM, CB_T, b, (TAPS - 1) * BRANCHES + b, 0);
         silu_tile_init();
-        MATH((SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, ITERS), 0, VectorMode::R)));
+        MATH((
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, ITERS), 0, VectorMode::R)));
         copy_init(CB_GATED);
         copy_tile(CB_GATED, b, 1);
         copy_init(CB_X);

@@ -25,7 +25,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     VOCAB_SIZE,
 )
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 
 def _replay_us(mesh, run, count):

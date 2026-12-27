@@ -177,13 +177,16 @@ def prepare(mesh, rows: int = ROWS_MAX) -> None:
 
 def line_program(mesh, line, kernels, cbs, semaphores, core, links=(LINK,)):
     """The mesh program of a fused program whose hub ``core`` drives the device line itself: ``kernels(rank, backward,
-    forward)`` builds a rank's kernels from the fabric connection arguments of its two directions (of each of ``links`` in turn)."""
+    forward)`` builds a rank's kernels from the fabric connection arguments of its two directions (of each of ``links`` in turn).
+    """
 
     program = ttnn.MeshProgramDescriptor()
     for rank, (coordinate, node) in enumerate(line.ranks()):
         seed = fp.program_descriptor(kernels(rank, [], []), cbs=cbs, semaphores=semaphores)
         connect = lambda peer: [  # noqa: E731
-            arg for link in links for arg in ttnn.setup_fabric_connection(mesh, node, line.nodes[peer], link, seed, core)
+            arg
+            for link in links
+            for arg in ttnn.setup_fabric_connection(mesh, node, line.nodes[peer], link, seed, core)
         ]
         backward = connect(rank - 1) if rank > 0 else []
         forward = connect(rank + 1) if rank + 1 < TP_SIZE else []

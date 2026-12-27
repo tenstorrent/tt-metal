@@ -27,7 +27,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import LM_HEAD_CHUNK_COLUMNS
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head as lh
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 DIES = MESH_SHAPE[1]
 K = lh.HIDDEN

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // lanes_head, NCRISC: this core's column groups out of its bank, IN_FLIGHT reads of a block at a time.
-// Compile-time args: 0 IN_FLIGHT, 1 the CB_HELD that is filled here (2: none; the others are full).  Common runtime args: 0 weight address, 1-2 gr_span's hub (x, y), 3 its started
-// count. Runtime args: 0 bank, 1 first group in the bank, 2 groups, 3 groups from one to the next, 4-5 the first blocks in either CB_HELD.
+// Compile-time args: 0 IN_FLIGHT, 1 the CB_HELD that is filled here (2: none; the others are full).  Common runtime
+// args: 0 weight address, 1-2 gr_span's hub (x, y), 3 its started count. Runtime args: 0 bank, 1 first group in the
+// bank, 2 groups, 3 groups from one to the next, 4-5 the first blocks in either CB_HELD.
 
 #include "api/dataflow/dataflow_api.h"
 #include "lanes_head.h"

@@ -52,7 +52,9 @@ def _pages(x):
 
 
 def _parameters(top_k, top_p, min_p, temperature, seed=0):
-    return Qwen38SamplingParameters(temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=0.0, seed=seed)
+    return Qwen38SamplingParameters(
+        temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=0.0, seed=seed
+    )
 
 
 @pytest.mark.parametrize("filters", FILTERS)
@@ -95,7 +97,9 @@ def test_the_pass_emits_the_rows_distribution():
         result = sr.decide(pages, (100, 7, 7), policy, table, [stream.next_bits() for _ in range(ROWS)])
         first = 100 if result.accepted else result.token
         count[first] = count.get(first, 0) + 1
-    chi = sum((count.get(i, 0) - draws * w / row.total) ** 2 / (draws * w / row.total) for i, w in zip(row.ids, row.weights))
+    chi = sum(
+        (count.get(i, 0) - draws * w / row.total) ** 2 / (draws * w / row.total) for i, w in zip(row.ids, row.weights)
+    )
     assert set(count) <= set(row.ids) and chi < 25, (count, chi)
 
 
@@ -133,7 +137,9 @@ def test_sampled_rows(mesh_device):
             pages = _pages(_logits(case, rng))
             signed = torch.where(pages >= 1 << 31, pages - (1 << 32), pages).to(torch.int32)
             candidates = _up(mesh, signed, ttnn.uint32, rm, dim=0)
-            likely = [int(sr.decide([p[0, r:r + 1] for p in pages], (), policy, weights, [0]).token) for r in range(ROWS)]
+            likely = [
+                int(sr.decide([p[0, r : r + 1] for p in pages], (), policy, weights, [0]).token) for r in range(ROWS)
+            ]
             for wrong in range(ROWS):
                 ids = [token if r != wrong else 77 for r, token in enumerate(likely[: ROWS - 1])]
                 drafts = torch.full((1, 1, 1, 32), -1.0)

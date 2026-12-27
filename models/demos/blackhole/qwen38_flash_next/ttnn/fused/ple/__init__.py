@@ -1199,9 +1199,7 @@ def _pair_norms_rows(module, key, query, rows: int):
     ttnn.deallocate(s)
     module.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
     weights = module.weights
-    norms = normalize_lanes(
-        key, gathered, weights.norm_key, rows, second=query, second_weight=weights.norm_query
-    )
+    norms = normalize_lanes(key, gathered, weights.norm_key, rows, second=query, second_weight=weights.norm_query)
     ttnn.deallocate(gathered)
     norms.update_tensor_topology(key.tensor_topology())
     return norms

@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// lanes_head, BRISC, for a sampler: pick.cpp with each row's `top` largest logits in place of the largest. An entry is one
-// word, the logit's rank << 16 | 0xFFFF - id, so a larger word is a larger logit and among equals the lower id. Every
-// core keeps its own sorted list a row; core r < rows merges row r's lists into row r's page, `top` entries, descending.
-// Compile-time args: 0 rows, 1 rows of a tile, 2 cores, 3 top, then TensorAccessorArgs output.  Runtime args as pick.cpp's.
+// lanes_head, BRISC, for a sampler: pick.cpp with each row's `top` largest logits in place of the largest. An entry is
+// one word, the logit's rank << 16 | 0xFFFF - id, so a larger word is a larger logit and among equals the lower id.
+// Every core keeps its own sorted list a row; core r < rows merges row r's lists into row r's page, `top` entries,
+// descending. Compile-time args: 0 rows, 1 rows of a tile, 2 cores, 3 top, then TensorAccessorArgs output.  Runtime
+// args as pick.cpp's.
 
 #include "../../kernels/settle.h"
 #include "api/dataflow/dataflow_api.h"

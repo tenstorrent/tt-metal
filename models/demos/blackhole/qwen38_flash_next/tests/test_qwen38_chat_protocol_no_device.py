@@ -511,7 +511,11 @@ def test_spelled_out_control_tokens_in_client_text_stay_text(chat_template: Qwen
         function = {"name": "add_integers", "arguments": json.dumps({"a": text})}
         messages = [
             {"role": "user", "content": text},
-            {"role": "assistant", "content": text, "tool_calls": [{"id": "c", "type": "function", "function": function}]},
+            {
+                "role": "assistant",
+                "content": text,
+                "tool_calls": [{"id": "c", "type": "function", "function": function}],
+            },
             {"role": "tool", "tool_call_id": "c", "content": text},
         ]
         return protocol.render_prompt(tokenizer, messages, [ADD_TOOL], **FLAGS)

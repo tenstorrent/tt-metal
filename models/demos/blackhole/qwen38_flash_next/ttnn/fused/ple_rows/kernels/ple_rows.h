@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// ple_rows: the PLE injection of the verify's four rows as one program (ttnn/fused/ple_rows/__init__.py has the math and
-// the data flow).  Constants shared by its kernels.
+// ple_rows: the PLE injection of the verify's four rows as one program (ttnn/fused/ple_rows/__init__.py has the math
+// and the data flow).  Constants shared by its kernels.
 #pragma once
 
 #include <cstdint>
@@ -14,7 +14,8 @@ constexpr uint32_t TAPS = 4, HISTORY = 9, DILATION = 3;
 constexpr uint32_t ROW16 = 32, HALF16 = ROWS * ROW16, HALF32 = 2 * HALF16;  // a row, the valid rows, of one face
 constexpr uint32_t S16 = 2 * HALF16, S32 = 2 * HALF32;                      // short tiles: ROWS x 32
 constexpr uint32_t T16 = 2048, T32 = 4096, FACE16 = 512, FACE32 = 1024;
-constexpr uint32_t SLICE_BYTES = WORKERS * S16;  // a device's embedding rows: per tile the rows of face 0, then of face 1
+constexpr uint32_t SLICE_BYTES =
+    WORKERS * S16;  // a device's embedding rows: per tile the rows of face 0, then of face 1
 
 // A worker's weights [K tile][branch] of the key projection's four columns, then [K tile] of the value's: blocks of
 // BLOCK tiles, each in BANKS runs of RUN tiles.

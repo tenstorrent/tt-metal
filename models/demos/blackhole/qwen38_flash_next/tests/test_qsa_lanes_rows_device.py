@@ -21,7 +21,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
     transient_l1,
 )
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 TP, ROWS, TOPK = 4, 4, 512
 DIM, HEADS, CACHE, QG_WIDTH, QG_FIRST, SHARES = 256, 6, 65536, 3840, 8, 4
@@ -196,7 +198,10 @@ def test_attend_with_out_projection(tp_harness, lanes):
             errors = []
             for device, got in enumerate(read(packed)):
                 got = (
-                    got.reshape(TP, -1)[:, : total * 640].reshape(TP, 20, 2, total, 16).permute(3, 0, 1, 2, 4).reshape(total, 2560)
+                    got.reshape(TP, -1)[:, : total * 640]
+                    .reshape(TP, 20, 2, total, 16)
+                    .permute(3, 0, 1, 2, 4)
+                    .reshape(total, 2560)
                 )
                 expected = want @ out[device]
                 errors += ((got.double() - expected).norm(dim=1) / expected.norm(dim=1)).tolist()

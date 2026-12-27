@@ -20,7 +20,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_rows, gr_
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl, split_routed, transient_l1
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 ROWS = split_routed.SHORT_ROWS
 
@@ -127,7 +129,15 @@ def test_expert_rows_staged(tp_harness, rows):
             loading = expert_rows.preload(gate_up, down, guess, res.beside, rows, res.spare)
             load(loading)
             expert_rows.expert_rows(
-                None, weights.split_router, gate_up, down, *shared, guess=guess, tile_output=False, loaded=loading, **common
+                None,
+                weights.split_router,
+                gate_up,
+                down,
+                *shared,
+                guess=guess,
+                tile_output=False,
+                loaded=loading,
+                **common,
             )
             loading.release()
             return read()
@@ -150,7 +160,9 @@ def test_expert_rows_staged(tp_harness, rows):
             first = None
             for call in range(3):  # no expert of the guess, then those of the last call
                 got = experts()
-                logger.info(f"RESULT {distinct} distinct rows, call {call}: error {off(got):.2e}, the bound's {before:.2e}")
+                logger.info(
+                    f"RESULT {distinct} distinct rows, call {call}: error {off(got):.2e}, the bound's {before:.2e}"
+                )
                 assert off(got) < max(1.3 * before, 5e-3)
                 first = got if first is None else first
             expert_rows.forget([guess])

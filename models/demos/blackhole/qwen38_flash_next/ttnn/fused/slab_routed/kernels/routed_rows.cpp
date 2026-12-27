@@ -31,7 +31,8 @@ void kernel_main() {
                : i < STORE_ROWS + MORE_ROWS ? more + (i - STORE_ROWS) * ROW_BYTES
                                             : last + (i - STORE_ROWS - MORE_ROWS) * ROW_BYTES;
     };
-    // Half h of the tile rows (their upper or lower faces) is on core h % CORES: two in flight, each untilized by compute
+    // Half h of the tile rows (their upper or lower faces) is on core h % CORES: two in flight, each untilized by
+    // compute
     const uint32_t halves = halves_of(core), faces = get_write_ptr(cb_faces), faces_rm = get_write_ptr(cb_faces_rm);
     constexpr uint32_t FACES_BYTES = 1024;
     const auto read_half = [&](uint32_t i) {

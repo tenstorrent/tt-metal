@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// The first blocks of a boundary program's weights into gdn_in.WeightAhead's region, as the experts' program leaves them.
-// Runtime args: WeightAhead.args, then the number of blocks.
+// The first blocks of a boundary program's weights into gdn_in.WeightAhead's region, as the experts' program leaves
+// them. Runtime args: WeightAhead.args, then the number of blocks.
 #include "models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_in/kernels/weight_ahead.h"
 
 void kernel_main() {

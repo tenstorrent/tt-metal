@@ -78,7 +78,9 @@ def _shares(pages: Sequence[Pages], workers: int) -> list[list[list[int]]]:
         _check(run.source, run.first, run.count)
         _check(run.target, run.to, run.count)
         todo.append([run.source.buffer_address(), run.target.buffer_address(), run.first, run.to, run.count, size])
-    todo.sort(key=lambda run: -run[4] * run[5])  # taken from the end: a worker full of small runs leaves its bytes to the rest
+    todo.sort(
+        key=lambda run: -run[4] * run[5]
+    )  # taken from the end: a worker full of small runs leaves its bytes to the rest
     left = sum(run[4] * run[5] for run in todo)
     shares: list[list[list[int]]] = []
     for worker in range(workers):

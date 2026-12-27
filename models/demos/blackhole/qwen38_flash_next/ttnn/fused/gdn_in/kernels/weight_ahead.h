@@ -28,11 +28,13 @@ constexpr uint32_t TRID = 15;  // of the reads that start() leaves under way
 
 // `blocks` blocks as units of this kind of worker.
 constexpr uint32_t units(uint32_t bank, uint32_t blocks) {
-    return blocks >= BLOCKS ? (bank == EVERY_BANK ? BANKS : BLOCKS) : bank == EVERY_BANK ? blocks * BANKS / BLOCKS : blocks;
+    return blocks >= BLOCKS     ? (bank == EVERY_BANK ? BANKS : BLOCKS)
+           : bank == EVERY_BANK ? blocks * BANKS / BLOCKS
+                                : blocks;
 }
 
-// Asks for unit j.  `from`: the worker's first column in `bank`, or with EVERY_BANK its run's address in each; `to`: the
-// region.
+// Asks for unit j.  `from`: the worker's first column in `bank`, or with EVERY_BANK its run's address in each; `to`:
+// the region.
 FORCE_INLINE void ask(uint32_t bank, uint32_t from, uint32_t to, uint32_t j) {
     if (bank == EVERY_BANK) {
         bulk_read(get_noc_addr_from_bank_id<true>(j, from), to + j * RUN_BYTES, RUN_BYTES);
@@ -56,8 +58,8 @@ FORCE_INLINE void start(uint32_t bank, uint32_t from, uint32_t to, uint32_t bloc
     noc_async_read_set_trid(0);
 }
 
-// The units after those of `started` blocks, one after another; none is started once stop() holds.  No other read of this
-// RISC may be under way but start()'s.
+// The units after those of `started` blocks, one after another; none is started once stop() holds.  No other read of
+// this RISC may be under way but start()'s.
 template <typename Stop>
 FORCE_INLINE void load(uint32_t bank, uint32_t from, uint32_t to, uint32_t started, Stop&& stop) {
     uint32_t j = units(bank, started);

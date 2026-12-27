@@ -51,8 +51,8 @@ constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t share_qk = get_compile_time_arg_val(2);
 constexpr uint32_t no_qk_tile = 8;
-constexpr uint32_t head_tiles = 4;                                // 128 / 32
-constexpr uint32_t qk_tiles = 2 * head_tiles;                     // the q and k tiles of the item's key head
+constexpr uint32_t head_tiles = 4;             // 128 / 32
+constexpr uint32_t qk_tiles = 2 * head_tiles;  // the q and k tiles of the item's key head
 // conv tiles per item: the item's own q/k tile (share_qk, if any) or all eight, then its v tiles
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles;  // state tiles per item
 constexpr uint32_t eps_bits = 0x358637BD;                         // 1e-6f: l2 norm eps and RMS_NORM_EPS

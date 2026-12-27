@@ -76,7 +76,8 @@ void kernel_main() {
 #endif
     // the k rows' tiles: their pages have the rows only
     cb_reserve_back(CB_KROW, HEAD_TILES * USERS);
-    const uint32_t krow = get_write_ptr(CB_KROW), delta = get_write_ptr(CB_DELTA_IN), state = get_write_ptr(CB_STATE_IN);
+    const uint32_t krow = get_write_ptr(CB_KROW), delta = get_write_ptr(CB_DELTA_IN),
+                   state = get_write_ptr(CB_STATE_IN);
     for (uint32_t u = 0; u < USERS; ++u) {
         const uint32_t lane = lane_of(u), own_item = lane * ITEMS + item;
 #if defined(SOLVE_HELD)
@@ -113,8 +114,7 @@ void kernel_main() {
         }
         for (uint32_t f = 0; f < 2; ++f) {
             const uint32_t from = f * FACE16 + own_row, to = f * RUN16;
-            noc_async_read(
-                projected.get_noc_addr(Z_TILE0 + head * HEAD_TILES + block, from), z + u * S16 + to, RUN16);
+            noc_async_read(projected.get_noc_addr(Z_TILE0 + head * HEAD_TILES + block, from), z + u * S16 + to, RUN16);
             noc_async_read(projected.get_noc_addr(A_TILE, from), ab + 2 * u * S16 + to, RUN16);
             noc_async_read(projected.get_noc_addr(B_TILE, from), ab + (2 * u + 1) * S16 + to, RUN16);
         }
@@ -211,8 +211,7 @@ void kernel_main() {
             for (uint32_t f = 0; f < 2; ++f) {
                 const uint32_t first = slots_of(u) + t * TAPS * S16 + f * RUN16;
                 noc_async_write(first, window.get_noc_addr(page, f * FACE16), RUN16);
-                noc_async_write(
-                    first + HISTORY * S16, window.get_noc_addr(page, f * FACE16 + HISTORY * ROW), RUN16);
+                noc_async_write(first + HISTORY * S16, window.get_noc_addr(page, f * FACE16 + HISTORY * ROW), RUN16);
             }
         }
     }

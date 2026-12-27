@@ -17,7 +17,9 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, download_shards, upload
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple as fused_ple
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 CALLS = 12
 # the model's kernel-config ring (gdn_core.worker_l1_size(): + RING_GROWTH)

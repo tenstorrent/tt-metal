@@ -115,7 +115,8 @@ void kernel_main() {
         stream_down(get_common_arg_val<uint32_t>(4), guess, get_arg_val<uint32_t>(ARG_FIRST), guess_units);
     }
 
-    const uint32_t units = (marked(rec + REC_COUNT) - 1) * INTER_TILES, first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
+    const uint32_t units = (marked(rec + REC_COUNT) - 1) * INTER_TILES,
+                   first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
     const uint32_t last = unit_at(get_arg_val<uint32_t>(ARG_SHARE + 1), units);
     cb_reserve_back(CB_CTL, 1);
     words(get_write_ptr(CB_CTL))[0] = first;

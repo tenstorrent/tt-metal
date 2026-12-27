@@ -4,8 +4,8 @@
 
 // Slab routing, writer: the scores tile's and the index tile's first top_k columns as ROW_MAJOR rows (bf16, uint16),
 // and this tile row's word of every local expert's token mask (masks page e, word t: bit r = token 32 t + r is routed
-// to e).  With pad_rows a row whose page of the real-row column holds 0 is padding: its scores are zero (the reduce reads
-// none of its expert rows) and it is in no mask, so no expert's weights are read for it.
+// to e).  With pad_rows a row whose page of the real-row column holds 0 is padding: its scores are zero (the reduce
+// reads none of its expert rows) and it is in no mask, so no expert's weights are read for it.
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 void kernel_main() {

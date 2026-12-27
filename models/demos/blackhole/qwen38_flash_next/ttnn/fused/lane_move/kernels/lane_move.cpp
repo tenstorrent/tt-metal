@@ -4,9 +4,10 @@
 // lane_move (data movement only): whole pages of DRAM-interleaved tensors to pages of others, and at most one tile row
 // whose rows 0 .. 2 are rows of three other tile rows (the rest zero).  Every run names its own buffers.
 // Compile-time args: 0 CB of the staging buffer, 1 staging bytes, 2 the runs the argument list has room for.
-// Runtime args: 0 runs, then 6 per run (source address, target address, first source page, first target page, pages, page
-// bytes), and after the room for all runs the tile row: tiles (0: none), target address, first target page, then (source
-// address, source row) for each of the three rows.  Its sources' tiles start at page 0 and their rows are among 0 .. 3.
+// Runtime args: 0 runs, then 6 per run (source address, target address, first source page, first target page, pages,
+// page bytes), and after the room for all runs the tile row: tiles (0: none), target address, first target page, then
+// (source address, source row) for each of the three rows.  Its sources' tiles start at page 0 and their rows are among
+// 0 .. 3.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -67,7 +68,8 @@ static void gather_rows(uint32_t stage, uint32_t arg) {
                 for (uint32_t face = 0; face < 2; ++face) {
                     const auto* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                         heads + t * HEADS + (2 * k + face) * HEAD + row * ROW);
-                    auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + t * TILE + face * FACE + k * ROW);
+                    auto* out =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + t * TILE + face * FACE + k * ROW);
                     for (uint32_t w = 0; w < ROW / 4; ++w) {
                         out[w] = in[w];
                     }

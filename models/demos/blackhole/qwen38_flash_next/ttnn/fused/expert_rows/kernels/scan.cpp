@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // expert_rows scan core c (both data-movement RISCs): NCRISC hands compute the four K quarters of router column c and
-// sends the summed logits, 32 per row, to the rows' cores: PARTS cores a row, core r PARTS + p with the p-th part of row
-// r's 512 experts, NCRISC and BRISC half of it each.  Both send their top 10 to the row's first core, whose BRISC merges
-// the lists and writes the row's experts, logits and largest logit into the leader's record and softmax inputs.  NCRISC
-// on core 0 leads: it opens the program, builds the union once every row is in and multicasts the record (expert_rows.h)
-// to the rectangle; last it writes the next pass's guess.  Compile-time args: 0 rows, 1 multicast rectangles, then
-// TensorAccessorArgs guess.  Runtime args: 0 scan core index, with EXPERT_AHEAD 1-3 the region (0: none), bank
-// and address of the weight BRISC reads ahead. Common runtime args: 0 started (helpers) count, 1-2 started (front) count / calls, 3-4
-// started (rectangle) count / calls addresses, 5 guess page, 6.. the scan cores', the shared cores' and the rectangle's
-// NoC (x, y), then the multicast rectangles over it, then the cores' shares (expert_rows.h).
+// sends the summed logits, 32 per row, to the rows' cores: PARTS cores a row, core r PARTS + p with the p-th part of
+// row r's 512 experts, NCRISC and BRISC half of it each.  Both send their top 10 to the row's first core, whose BRISC
+// merges the lists and writes the row's experts, logits and largest logit into the leader's record and softmax inputs.
+// NCRISC on core 0 leads: it opens the program, builds the union once every row is in and multicasts the record
+// (expert_rows.h) to the rectangle; last it writes the next pass's guess.  Compile-time args: 0 rows, 1 multicast
+// rectangles, then TensorAccessorArgs guess.  Runtime args: 0 scan core index, with EXPERT_AHEAD 1-3 the region (0:
+// none), bank and address of the weight BRISC reads ahead. Common runtime args: 0 started (helpers) count, 1-2 started
+// (front) count / calls, 3-4 started (rectangle) count / calls addresses, 5 guess page, 6.. the scan cores', the shared
+// cores' and the rectangle's NoC (x, y), then the multicast rectangles over it, then the cores' shares (expert_rows.h).
 #include "expert_rows.h"
 #include "../../split_routed/kernels/router_select.h"
 
@@ -90,8 +90,7 @@ FORCE_INLINE void merge_row(uint32_t r, uint32_t scratch) {
 // Words [first, last) at `from` to the record's.
 FORCE_INLINE void cast_record(uint32_t from, uint32_t first, uint32_t last) {
     settle(from + (last - first - 1) * 4);
-    cast_to(
-        rect_first + 2 * RECT_CORES, rects, from, get_write_ptr(CB_REC) + first * 4, (last - first) * 4);
+    cast_to(rect_first + 2 * RECT_CORES, rects, from, get_write_ptr(CB_REC) + first * 4, (last - first) * 4);
 }
 #if defined(EXPERT_AHEAD)
 FORCE_INLINE void cast_flag(uint32_t semaphore) {
@@ -106,7 +105,8 @@ FORCE_INLINE uint64_t guess_page() {
     return TensorAccessor(args, get_common_arg_val<uint32_t>(5)).get_noc_addr(0);
 }
 
-// Before any core may write here: the guess, and the columns beside the logits that the softmax reads (exp of -1e30 is 0).
+// Before any core may write here: the guess, and the columns beside the logits that the softmax reads (exp of -1e30 is
+// 0).
 FORCE_INLINE void lead_prepare() {
     noc_async_read(guess_page(), get_write_ptr(CB_SCRATCH) + GUESS_AT, PAGE_BYTES);
     noc_async_read_barrier();

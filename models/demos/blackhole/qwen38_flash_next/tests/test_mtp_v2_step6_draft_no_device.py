@@ -939,7 +939,9 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
     inputs = source_segment(MTP_V2_SOURCE, functions["write_verify_inputs"])
     assert inputs.endswith("return write_verify_ple_rows(model, verify, tokens, pulled=pulled)")
     ple_rows = source_segment(MTP_V2_SOURCE, functions["write_verify_ple_rows"])
-    assert "ple.host_words(tokens, ple_state.token_context)" in ple_rows and "verify.ple_rows.embedding_rows" in ple_rows
+    assert (
+        "ple.host_words(tokens, ple_state.token_context)" in ple_rows and "verify.ple_rows.embedding_rows" in ple_rows
+    )
     assert "verify.token_row" not in ple_rows and "verify.draft_lanes" not in ple_rows  # assembled on device
     exported = {
         "forward_draft",

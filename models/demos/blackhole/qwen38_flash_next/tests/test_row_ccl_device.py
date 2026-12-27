@@ -19,7 +19,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 TP = row_ccl.TP_SIZE
 SLICE = row_ccl.SLICE_TILES * 32

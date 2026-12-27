@@ -4266,7 +4266,9 @@ class Qwen38TracedChain:
                 chain.narrow_trace_id = model.capture_prefill_chunk(
                     narrow_state,
                     state,
-                    guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat narrow {label}"),
+                    guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(
+                        phase=f"chat narrow {label}"
+                    ),
                     cq_id=0,
                     mtp=None if chain_mtp is None else chain_mtp.long_chunk_extension,
                     split=True,

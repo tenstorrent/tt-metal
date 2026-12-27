@@ -28,7 +28,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl, transient_l1
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 ROWS, TP, HEADS, DIM = 4, 4, 12, 128
 PASSES = 6

@@ -15,7 +15,9 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, replay_trace, upload
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple as fused_ple
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 HIDDEN = 2560
 
@@ -219,7 +221,9 @@ def test_ple_norms_against_float(mesh_device):
         check("normalize", fused_ple.normalize(x, gathered, w), expected[:, :1])
         check("group_norm_composed", fused_ple.group_norm_composed(x, gathered, w, compute), expected[:, :1])
     gathered = _gather(fused_ple.stats_pair(*first), first[0])
-    check("normalize_pair", fused_ple.normalize_pair(*first, gathered, *weights), torch.cat([e[:, :1] for e in want], 1))
+    check(
+        "normalize_pair", fused_ple.normalize_pair(*first, gathered, *weights), torch.cat([e[:, :1] for e in want], 1)
+    )
     gathered = _gather(fused_ple.stats_lanes(blocks[0], rows, second=blocks[1]), blocks[0])
     out = fused_ple.normalize_lanes(blocks[0], gathered, weights[0], rows, second=blocks[1], second_weight=weights[1])
     check("normalize_lanes", out, torch.cat(want, 1))

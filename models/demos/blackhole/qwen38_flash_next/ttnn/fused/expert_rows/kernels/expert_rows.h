@@ -31,18 +31,18 @@ constexpr uint32_t SEM_READ = 14;                  // the leader: rectangle core
 
 constexpr uint32_t RECT_X = 10, RECT_CORES = 80, SCAN_CORES = 16, SHARED_CORES = 5, TOP_K = 10, K_QUARTERS = 4;
 constexpr uint32_t OUT_TILES = 80, K_TILES = 80, RUN_TILES = 20, GU_ROWS = 5, INTER_TILES = 5, BANKS = 8;
-constexpr uint32_t DOWN_STREAM = EXPERT_DOWN_STREAM;  // tiles of a shared core's down buffer
+constexpr uint32_t DOWN_STREAM = EXPERT_DOWN_STREAM;        // tiles of a shared core's down buffer
 constexpr uint32_t SHARED_COLUMNS = EXPERT_SHARED_COLUMNS;  // of its gate, up and scalar columns, the ones in L1
 // a unit's gate/up chunk: the four K quarters of its gate column, then of its up column
 constexpr uint32_t GU_CHUNK = 2 * K_TILES, GU_DEPTH = EXPERT_DEPTH;
 // the columns of one expert that a core multiplies at once
 constexpr uint32_t PIECE = EXPERT_PIECE;
-// a down chunk: 16 output columns, tile (b, s) = column 8 (2 c + s) + b, PIECE pages each, the first `width` of them the
-// K tiles of the columns the core has of the expert; a core's part of one expert fills the buffer once
+// a down chunk: 16 output columns, tile (b, s) = column 8 (2 c + s) + b, PIECE pages each, the first `width` of them
+// the K tiles of the columns the core has of the expert; a core's part of one expert fills the buffer once
 constexpr uint32_t DOWN_CHUNKS = 5, DOWN_PAIR = 2, DOWN_COLUMNS = BANKS * DOWN_PAIR;
 constexpr uint32_t DOWN_CHUNK = DOWN_COLUMNS * PIECE;
-// The rows' tiles are EXPERT_TILE_ROWS x 32 (16, 8 for up to 8 rows, or 4 for up to 4 staged ones: the rows of face 0, then of face 1): less to
-// unpack, less L1 and less to land than 32-row tiles.
+// The rows' tiles are EXPERT_TILE_ROWS x 32 (16, 8 for up to 8 rows, or 4 for up to 4 staged ones: the rows of face 0,
+// then of face 1): less to unpack, less L1 and less to land than 32-row tiles.
 #ifndef EXPERT_TILE_ROWS
 #define EXPERT_TILE_ROWS 16
 #endif
@@ -66,7 +66,8 @@ constexpr uint32_t PADDING = 0xF149F2CAu;  // -1e30f: exp 0 in the softmax
 // before the leader learns that it runs):
 // - every row's experts, the experts to stream and, as the mark, their number + 1;
 // - the rows' softmax weights (a row of the leader's CB_WTS tile each);
-// - the cores' landing slots: word REC_SLOT + i the active cores before core i, entry RECT_CORES all of them.  The units
+// - the cores' landing slots: word REC_SLOT + i the active cores before core i, entry RECT_CORES all of them.  The
+// units
 //   are 5 u + j over the record's union.
 constexpr uint32_t REC_IDS = 0, REC_STRIDE = 12, REC_UNION = REC_IDS + 16 * REC_STRIDE, REC_COUNT = REC_UNION + 160;
 constexpr uint32_t REC_WEIGHTS = 368, REC_WEIGHT_STRIDE = 16, REC_SLOT = REC_WEIGHTS + 17 * REC_WEIGHT_STRIDE;
@@ -85,9 +86,10 @@ constexpr uint32_t GUESSES = EXPERT_GUESSES, GUESS_BYTES = (GUESSES * 4 + 63) / 
 constexpr uint32_t PAGE_BYTES = GUESS_BYTES + EXPERTS;
 constexpr uint32_t ARG_ENTRY = 0, ARG_FIRST = 1, ARG_UNITS = 2, ARG_LOADED = 3, ARG_SHARE = 4;
 // EXPERT_AHEAD: cores of this program, and idle ones, read the next program's weight (gdn_in/kernels/weight_ahead.h):
-// AHEAD_BLOCKS blocks while the router runs, the others from when AHEAD_AFTER cores of the rectangle have read their units (the leader says so; earlier it would hold up the
-// other cores' reads) until the output columns are complete: a rectangle core's own, or for any other core that of the
-// rectangle core which names it (ARG_PARTNER: present or not, NoC x, y).
+// AHEAD_BLOCKS blocks while the router runs, the others from when AHEAD_AFTER cores of the rectangle have read their
+// units (the leader says so; earlier it would hold up the other cores' reads) until the output columns are complete: a
+// rectangle core's own, or for any other core that of the rectangle core which names it (ARG_PARTNER: present or not,
+// NoC x, y).
 constexpr uint32_t ARG_AHEAD = 6, ARG_PARTNER = ARG_AHEAD + 3;
 
 // The leader shares out the 5 U units of the union (less the guesses): core i has the units between its two shares of

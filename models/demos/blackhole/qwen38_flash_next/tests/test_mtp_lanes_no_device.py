@@ -1094,8 +1094,10 @@ def _import_world(fake, monkeypatch, gdn_weights, lanes: int, position: int, con
             target.copy_(bf16_randn(1, 1, 32, 128))
         qsa.sync_verify_raw_history_from_ring(generic, verify, position=position)
         lane_state = qsa.allocate_lane_state(lanes, kv_scratch_rows=KV_SCRATCH_ROWS)
-        return generic, verify, SimpleNamespace(
-            attention_state=lane_state, attention_rows=qsa.allocate_lane_verify_state(lanes)
+        return (
+            generic,
+            verify,
+            SimpleNamespace(attention_state=lane_state, attention_rows=qsa.allocate_lane_verify_state(lanes)),
         )
 
     backbone, alignment = index_layer(300), index_layer(400)
@@ -1173,9 +1175,7 @@ def test_lane_import_lands_the_chain_state_in_one_lane(fake, monkeypatch, gdn_we
             assert bool((untouched == 7).all())
             blocks = layer.attention_state.compressed_index_cache.torch_shards()[d]
             tiles = slice(kept // 128 * 32, -(-position // 128) * 32)
-            assert torch.equal(
-                blocks[lane, :, tiles], generic.compressed_index_cache.torch_shards()[d][0, :, tiles]
-            )
+            assert torch.equal(blocks[lane, :, tiles], generic.compressed_index_cache.torch_shards()[d][0, :, tiles])
             assert bool((blocks[others] == 7).all() and (blocks[lane, :, : tiles.start] == 7).all())
             assert bool((blocks[lane, :, tiles.stop :] == 7).all())
             raw = layer.attention_rows.raw_history.torch_shards()[d][0]
@@ -1194,26 +1194,28 @@ def test_lane_carry_restores_the_chain_between_two_passes(fake, monkeypatch, gdn
     lane, position, boundary = 2, 160, 128
     world = _import_world(fake, monkeypatch, gdn_weights, 4, position, (11, 7))
     generic, alignment = world.states["generic"], world.states["alignment"]
-    ple_tensor = lambda seed: FakeTensor(  # noqa: E731
-        [bf16_randn(1, 9, 4, 640) * seed for _ in range(TP)], BF16, TILE
-    )
+    ple_tensor = lambda seed: FakeTensor([bf16_randn(1, 9, 4, 640) * seed for _ in range(TP)], BF16, TILE)  # noqa: E731
     history = FakeTensor([bf16_randn(1, 1, 32, 2560) for _ in range(TP)], BF16, TILE)
     chunk = SimpleNamespace(
         layers=[SimpleNamespace(attention=SimpleNamespace(history=history)), SimpleNamespace(attention=None)]
     )
     chunk.layers[layer_module.PLE_CHECKPOINT_LAYER].ple = SimpleNamespace(history=ple_tensor(1))
     recurrent = generic.layers[0].attention.recurrent
-    monkeypatch.setattr(mtp_lanes, "_carry_tensors", lambda g, c: (
-        [recurrent], [history], c.layers[layer_module.PLE_CHECKPOINT_LAYER].ple.history
-    ))
-    zeros = lambda like: FakeTensor(  # noqa: E731
-        [torch.zeros_like(s) for s in like.torch_shards()], like.dtype, TILE
+    monkeypatch.setattr(
+        mtp_lanes,
+        "_carry_tensors",
+        lambda g, c: ([recurrent], [history], c.layers[layer_module.PLE_CHECKPOINT_LAYER].ple.history),
     )
+    zeros = lambda like: FakeTensor([torch.zeros_like(s) for s in like.torch_shards()], like.dtype, TILE)  # noqa: E731
     ple = chunk.layers[layer_module.PLE_CHECKPOINT_LAYER].ple.history
     carry = mtp_lanes.Qwen38TTNNLaneCarry(zeros(recurrent), zeros(history), zeros(ple))
     carry.save(generic, chunk)
     mtp_lanes.import_lane_state(world.model, world.verify, lane, **world.states, position=position, ple_context=(1, 2))
-    caches = [t for state in (generic.layers[1].attention, alignment) for t in (state.packed_kv_cache, state.compressed_index_cache)]
+    caches = [
+        t
+        for state in (generic.layers[1].attention, alignment)
+        for t in (state.packed_kv_cache, state.compressed_index_cache)
+    ]
     state = [recurrent, history, ple, *caches]
     want = [[shard.clone() for shard in tensor.torch_shards()] for tensor in state]
     for tensor in state:

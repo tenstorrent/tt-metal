@@ -139,7 +139,9 @@ class Mixer:
         for tensor in (*self.gamma.values(), self.constants):
             ttnn.deallocate(tensor)
 
-    def __call__(self, embedding, residual, *, lanes: bool = False, single: bool = False, beside=(), valid_rows: int = 0):
+    def __call__(
+        self, embedding, residual, *, lanes: bool = False, single: bool = False, beside=(), valid_rows: int = 0
+    ):
         """``embedding`` [1, 1, R, 640] and branch-major ``residual`` [1, 4, R, 640], bf16 tiles with R = 1 row or 32 of
         which the first four (``lanes``: eight, on the lanes' form) count -> [1, 4, R, 640] bf16 in DRAM (the rows past them
         zero; ``valid_rows`` above eight: sixteen). ``single``: only the first row counts, whatever the tile's height, and the result is a whole tile's.
@@ -198,7 +200,10 @@ class Mixer:
         inputs = (embedding, residual, self.gamma[rows], self.constants, self.weights)
         reader_ct = [rows, weight_tile] + [a for t in inputs for a in fp.accessor_args(t)]
         reader_rt = [
-            (ttnn.CoreCoord(*c), [j, *(t.buffer_address() for t in inputs), hub_noc.x, hub_noc.y, self.started[0], first])
+            (
+                ttnn.CoreCoord(*c),
+                [j, *(t.buffer_address() for t in inputs), hub_noc.x, hub_noc.y, self.started[0], first],
+            )
             for j, c in enumerate(self.workers)
         ]
         shared = [
@@ -225,13 +230,17 @@ class Mixer:
             ]
             hub_rt = [rank, self.constants.buffer_address(), state.slots_addr, stride, *state.data_addr]
             hub_rt += [state.seq_addr, *self.started, *rect]
-            return shared + more + [
-                fp.writer_kernel(
-                    KERNELS["worker_writer"], workers, [rows, *fp.accessor_args(out)], writer_rt, defines=sized
-                ),
-                fp.reader_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, hub_rt + backward)], defines=sized),
-                fp.writer_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, hub_rt + forward)], defines=sized),
-            ]
+            return (
+                shared
+                + more
+                + [
+                    fp.writer_kernel(
+                        KERNELS["worker_writer"], workers, [rows, *fp.accessor_args(out)], writer_rt, defines=sized
+                    ),
+                    fp.reader_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, hub_rt + backward)], defines=sized),
+                    fp.writer_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, hub_rt + forward)], defines=sized),
+                ]
+            )
 
         return row_ccl.line_program(mesh, line, kernels, cbs + more_cbs, semaphores + more_semaphores, hub_core)
 

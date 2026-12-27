@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// Reads of weights: many large ones at once, more than the DRAM banks serve at a time.  Their requests wait in the NoC's
-// routers, and whatever shares their virtual channel waits behind them: they have one of their own, apart from the small
-// writes, increments and reads between cores (NOC_UNICAST_WRITE_VC) that programs wait for.  Data-movement kernels only.
+// Reads of weights: many large ones at once, more than the DRAM banks serve at a time.  Their requests wait in the
+// NoC's routers, and whatever shares their virtual channel waits behind them: they have one of their own, apart from
+// the small writes, increments and reads between cores (NOC_UNICAST_WRITE_VC) that programs wait for.  Data-movement
+// kernels only.
 #pragma once
 
 #include <cstdint>

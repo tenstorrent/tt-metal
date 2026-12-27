@@ -172,7 +172,9 @@ def _hub(make, file: str, source, rank: int, landing: int, counters, connections
         runtime.append(
             (HUBS[link], [rank, link, source.buffer_address(), landing, *counters, *targets, *connections[link]])
         )
-    return make(fp.kernel_source(NAME, file), _set(HUBS), fp.accessor_args(source), runtime, defines=[*route(), *slots(mesh)])
+    return make(
+        fp.kernel_source(NAME, file), _set(HUBS), fp.accessor_args(source), runtime, defines=[*route(), *slots(mesh)]
+    )
 
 
 def mesh_program(mesh, kernels, cbs, semaphores) -> "ttnn.MeshProgramDescriptor":

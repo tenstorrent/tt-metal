@@ -1430,7 +1430,9 @@ def import_lane_state(
 
     def raw_history(ring, rows_state) -> None:
         tiles = lane_move.page_count(rows_state.raw_history) // verify.lanes
-        rows.append(lane_move.Rows(rows_state.raw_history, lane * tiles, tiles, tuple((ring, row) for row in ring_rows)))
+        rows.append(
+            lane_move.Rows(rows_state.raw_history, lane * tiles, tiles, tuple((ring, row) for row in ring_rows))
+        )
 
     for chain, state in zip(generic.layers, verify.layers):
         if isinstance(state.attention_state, qsa_module.Qwen38TTNNQSALaneState):
@@ -1499,9 +1501,7 @@ class Qwen38TTNNLaneCarry:
                 count = lane_move.page_count(tensor)
                 at = index * count
                 runs.append(
-                    lane_move.Pages(tensor, kept, 0, at, count)
-                    if save
-                    else lane_move.Pages(kept, tensor, at, 0, count)
+                    lane_move.Pages(tensor, kept, 0, at, count) if save else lane_move.Pages(kept, tensor, at, 0, count)
                 )
         return runs
 
@@ -1547,9 +1547,7 @@ def load_lane_carry(
         raise ValueError(f"a pass starts at a positive multiple of {CHUNK_ROWS}, got {position!r}")
     context = model.allocated_context
     pages = _cache_pages(verify, generic, alignment, lane, 0, position, context, to_lane=False) if caches else []
-    lane_move.move(
-        generic.layers[0].attention.recurrent, pages + carry._pages(generic, chunk_state, save=False)
-    )
+    lane_move.move(generic.layers[0].attention.recurrent, pages + carry._pages(generic, chunk_state, save=False))
     generic.position.reset(position, 0)
 
 

@@ -20,7 +20,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 from models.demos.blackhole.qwen38_flash_next.ttnn import gr
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_fold, gr_head, gr_read, gr_recip_last
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 BRANCHES, HIDDEN, TP = gr.RESIDUAL_BRANCHES, gr.HIDDEN_SIZE, gr.TP_SIZE
 PCC_MIN = 0.999

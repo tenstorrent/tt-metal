@@ -25,7 +25,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_verify_mixer_timing_dev
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 ALLOCATED_CONTEXT = int(os.environ.get("QWEN38_TKW_ALLOC", "131072"))
 TIMING = not os.environ.get("TT_METAL_WATCHER")

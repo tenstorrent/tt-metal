@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // ple_rows worker j, NCRISC: the residual rows of its tile column, its gammas and taps, the history rows that the
-// convolution's taps read, then its weights, DEPTH blocks in flight.  Compile-time args: accessors (residual, constants,
-// history, weights, ones).  Runtime args: 0 j, 1-5 those addresses, 6-7 hub NoC, 8 the hub's started count.
+// convolution's taps read, then its weights, DEPTH blocks in flight.  Compile-time args: accessors (residual,
+// constants, history, weights, ones).  Runtime args: 0 j, 1-5 those addresses, 6-7 hub NoC, 8 the hub's started count.
 
 #include "api/dataflow/dataflow_api.h"
 #include "ple_rows.h"
@@ -23,8 +23,7 @@ void kernel_main() {
     const auto history = TensorAccessor(history_args, get_arg_val<uint32_t>(3));
     const auto weights = TensorAccessor(weight_args, get_arg_val<uint32_t>(4));
     const auto ones = TensorAccessor(ones_args, get_arg_val<uint32_t>(5));
-    noc_semaphore_inc(
-        get_noc_addr(get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8)), 1);
+    noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8)), 1);
 
     constexpr uint32_t SMALL = 15;  // the transaction id of everything but the weights
     noc_async_read_set_trid(SMALL);
@@ -51,8 +50,7 @@ void kernel_main() {
         const uint32_t to = weight_l1 + i % DEPTH * BLOCK * T16;
         for (uint32_t run = 0; run < BANKS; ++run) {
             const uint32_t bank = (run + j) % BANKS;
-            noc_async_read(
-                weights.get_noc_addr((j * BLOCKS + i) * BLOCK + bank), to + bank * RUN * T16, RUN * T16);
+            noc_async_read(weights.get_noc_addr((j * BLOCKS + i) * BLOCK + bank), to + bank * RUN * T16, RUN * T16);
         }
     };
     for (uint32_t i = 0; i < DEPTH; ++i) {
@@ -70,7 +68,8 @@ void kernel_main() {
     cb_push_back(CB_T, TAPS * BRANCHES);
     cb_reserve_back(CB_ONE, 1);
     cb_push_back(CB_ONE, 1);
-    // tap t of row r reads window row r + t x DILATION: the history's first HISTORY rows, then this pass's (the writer's)
+    // tap t of row r reads window row r + t x DILATION: the history's first HISTORY rows, then this pass's (the
+    // writer's)
     volatile tt_l1_ptr uint32_t* from = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     volatile tt_l1_ptr uint32_t* to = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots);
     for (uint32_t t = 0; t + 1 < TAPS; ++t) {

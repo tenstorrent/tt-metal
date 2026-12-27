@@ -22,7 +22,8 @@ FORCE_INLINE uint64_t at_core(uint32_t core, uint32_t addr) {
 }
 
 void kernel_main() {
-    constexpr uint32_t rows = get_compile_time_arg_val(0), cores = get_compile_time_arg_val(1), parts = cores - PART_FIRST;
+    constexpr uint32_t rows = get_compile_time_arg_val(0), cores = get_compile_time_arg_val(1),
+                       parts = cores - PART_FIRST;
     constexpr uint32_t tile_rows = HEADS * rows;
     constexpr uint32_t lane_rows = get_compile_time_arg_val(2);
     constexpr auto out_args = TensorAccessorArgs<3>();
@@ -41,7 +42,9 @@ void kernel_main() {
         for (uint32_t t = 0; t < sums_tiles(parts); ++t) {
             for (uint32_t done = 0; done < TILE_BF16; done += MEM_ZEROS_SIZE) {
                 noc_async_read(
-                    get_noc_addr(MEM_ZEROS_BASE), get_write_ptr(CB_LAND) + (parts + t) * TILE_BF16 + done, MEM_ZEROS_SIZE);
+                    get_noc_addr(MEM_ZEROS_BASE),
+                    get_write_ptr(CB_LAND) + (parts + t) * TILE_BF16 + done,
+                    MEM_ZEROS_SIZE);
             }
         }
     }

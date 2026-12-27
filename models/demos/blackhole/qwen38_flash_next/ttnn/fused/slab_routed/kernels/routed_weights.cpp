@@ -250,7 +250,8 @@ void kernel_main() {
     } else {
         noc_semaphore_wait_min(phase, 1);
     }
-    const uint32_t halves = halves_of(core), blocks = blocks_of(core), land = get_write_ptr(cb_land) + LAND_FIRST * MESSAGE;
+    const uint32_t halves = halves_of(core), blocks = blocks_of(core),
+                   land = get_write_ptr(cb_land) + LAND_FIRST * MESSAGE;
     const auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync + SYNC_ARRIVED);
     const auto command = [&](uint32_t word) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cmd)) = word;
@@ -373,7 +374,8 @@ void kernel_main() {
                     for (uint32_t j = 0; j < 2 && 2 * block + j < halves; ++j) {
                         const uint32_t h = half_at(core, 2 * block + j), page = (FIRST_BLOCK + h / 2) * HIDDEN + column;
                         for (uint32_t i = 0; i < HALF; ++i) {
-                            noc_async_read(partial.get_noc_addr(page + i, h % 2 * 1024), dst + i * 2048 + j * 1024, 1024);
+                            noc_async_read(
+                                partial.get_noc_addr(page + i, h % 2 * 1024), dst + i * 2048 + j * 1024, 1024);
                         }
                     }
                     ++final_half;

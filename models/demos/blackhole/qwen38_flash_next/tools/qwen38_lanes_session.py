@@ -83,7 +83,8 @@ class _Conversation:
 
     def goes_on_in(self, ids: Sequence[int]) -> bool:
         """Whether ``ids`` is a later turn: longer, and token for token the whole prompt before it.  The prompt's last token
-        may differ: a template closes the thinking block there that the prompt left open, and nothing kept has read it."""
+        may differ: a template closes the thinking block there that the prompt left open, and nothing kept has read it.
+        """
 
         said = self.prompt[:-1]
         return len(ids) > len(self.prompt) and tuple(ids[: len(said)]) == said
@@ -704,9 +705,7 @@ class Qwen38LanesSession:
             if going_on:
                 return max(going_on, key=lambda lane: held[lane].position)
         width = min(width for width in self.buckets if width > free[0])
-        return min(
-            (lane for lane in free if lane < width), key=lambda lane: held[lane].served if lane in held else -1
-        )
+        return min((lane for lane in free if lane < width), key=lambda lane: held[lane].served if lane in held else -1)
 
     def admit(
         self,
@@ -799,9 +798,7 @@ class Qwen38LanesSession:
 
         # A text prompt runs whole in the passes, and its first token comes from the last row of the last one; the last
         # token of an image prompt, and one that would need a pass of its own, takes a decode step.
-        whole = (
-            vision is None and chain.first_token_trace_id is not None and chain.last_token_joins(len(suffix), start)
-        )
+        whole = vision is None and chain.first_token_trace_id is not None and chain.last_token_joins(len(suffix), start)
         chunked = None
         if vision is not None and (
             session.prefill_mode != "chunked" or session.chunk_prefill_rows(len(suffix) - 1) < CHUNK_PREFILL_MIN_ROWS

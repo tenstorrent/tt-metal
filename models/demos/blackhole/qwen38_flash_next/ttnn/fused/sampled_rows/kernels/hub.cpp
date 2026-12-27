@@ -5,12 +5,12 @@
 // this device's largest logits of every row -> one exchange -> each row's distribution in integer weights -> how many
 // drafts are accepted and the token behind them -> the outputs of greedy_rows' hub, for these ids.
 //
-// The law (ttnn/fused/sampled_rows/__init__.py `decide` is its mirror).  A row's candidates are its top_k largest logits
-// (among equals the lower id first) with weights w = table[(largest - logit) x 1024], 0 past the table; its nucleus is the
-// longest prefix whose every entry has (sum before it) <= top_p x (sum of all) and w >= min_weight; S is the prefix's
-// sum.  Row j accepts draft j iff n_j x S < w(draft) x 2^24 for the next 24-bit draw n_j.  The first row that does not
-// emits a token drawn from its nucleus without the draft; with every draft accepted the last row emits one drawn from
-// its nucleus: the first entry whose prefix sum x 2^24 exceeds draw x sum.  All of it in exact integers.
+// The law (ttnn/fused/sampled_rows/__init__.py `decide` is its mirror).  A row's candidates are its top_k largest
+// logits (among equals the lower id first) with weights w = table[(largest - logit) x 1024], 0 past the table; its
+// nucleus is the longest prefix whose every entry has (sum before it) <= top_p x (sum of all) and w >= min_weight; S is
+// the prefix's sum.  Row j accepts draft j iff n_j x S < w(draft) x 2^24 for the next 24-bit draw n_j.  The first row
+// that does not emits a token drawn from its nucleus without the draft; with every draft accepted the last row emits
+// one drawn from its nucleus: the first entry whose prefix sum x 2^24 exceeds draw x sum.  All of it in exact integers.
 // Compile-time args: 0 rows, 1 cb, 2 vocabulary per device, 3 sentinel (float bits), 4 table page entries, accessors
 //   (lanes, drafts, accept tile, accept lane, accept index, next token, policy, table of weights, embedding table,
 //   embedding, candidates, statistics, state).

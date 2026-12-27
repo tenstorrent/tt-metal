@@ -20,7 +20,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_block as qb
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused.qsa_block import score_merge
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 BLOCKS = 8192
 SHORT, LONG, REPS = 10, 60, 5

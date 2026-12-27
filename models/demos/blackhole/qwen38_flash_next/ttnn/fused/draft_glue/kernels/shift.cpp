@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // draft_glue.commit, a tile column of the PLE history: tokens 0 .. held - 1 of `history` <- tokens a + 1 .. a + held of
-// [history | fresh], with the accept count a of a fp32 scalar tile.  A token's BRANCHES rows are a tile row of their own,
-// of which only these rows hold values.  Everything is read before anything is written.
-// Compile-time args: 0 cb, 1 held, 2 tiles of a token, accessors (accepted, history, fresh).  Runtime args: the three
-// buffers, 3 the column.
+// [history | fresh], with the accept count a of a fp32 scalar tile.  A token's BRANCHES rows are a tile row of their
+// own, of which only these rows hold values.  Everything is read before anything is written. Compile-time args: 0 cb, 1
+// held, 2 tiles of a token, accessors (accepted, history, fresh).  Runtime args: the three buffers, 3 the column.
 
 #include "api/dataflow/dataflow_api.h"
 

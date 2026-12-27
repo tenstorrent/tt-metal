@@ -48,8 +48,7 @@ void kernel_main() {
             }
         }
         settle(line + STAT_RUN - 4);
-        noc_async_write(
-            line, get_noc_addr(hx, hy, slot + (place[i] * WORKERS + j) * STAT_RUN), STAT_RUN);
+        noc_async_write(line, get_noc_addr(hx, hy, slot + (place[i] * WORKERS + j) * STAT_RUN), STAT_RUN);
         cb_pop_front(CB_SUMS, tiles);
     }
     noc_async_write_barrier();

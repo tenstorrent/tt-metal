@@ -22,7 +22,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_attend as qa
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 CACHE = 16384  # a 16K context: the full selection draws its rows from all of it
 QG_FIRST = 8

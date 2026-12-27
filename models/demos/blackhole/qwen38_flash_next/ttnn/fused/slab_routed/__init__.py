@@ -94,7 +94,9 @@ def _layout(tokens: int, count: int, core_set):
 
     tile = fp.TILE_BYTES
     blocks_max = (-(-(tokens // 16) // count) + 1) // 2
-    rows_max = -(-(tokens // 16) // count) * 16  # input rows a core keeps: every token's with the 15 others of its tiles' faces
+    rows_max = (
+        -(-(tokens // 16) // count) * 16
+    )  # input rows a core keeps: every token's with the 15 others of its tiles' faces
     jobs_max = -(
         -(tokens * TOP_K // 32 + SPLIT_EXPERTS) // count
     )  # one job more than full ones per expert at most, dealt evenly
@@ -138,7 +140,14 @@ def _layout(tokens: int, count: int, core_set):
         raw(23, 64, 2),
         raw(24, 64),
     ]  # fmt: skip
-    return cbs, dict(jobs_max=jobs_max, h_rows=h_rows, x_pages=arena // tile[BFP8], part_tiles=PART_TILES, stream_tiles=STREAM_TILES, weight_tiles=WEIGHT_TILES)
+    return cbs, dict(
+        jobs_max=jobs_max,
+        h_rows=h_rows,
+        x_pages=arena // tile[BFP8],
+        part_tiles=PART_TILES,
+        stream_tiles=STREAM_TILES,
+        weight_tiles=WEIGHT_TILES,
+    )
 
 
 def _run(tensors, first: int, tokens: int, cores, grid, core_set) -> None:

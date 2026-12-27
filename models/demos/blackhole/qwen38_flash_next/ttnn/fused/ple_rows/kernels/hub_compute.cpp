@@ -3,8 +3,8 @@
 //
 // ple_rows hub, compute (HiFi4, fp32 dest): the statistics summed over the mesh's workers (row i of a tile is worker
 // i's run; tile = quantity x DEVICES + device), then per (row, branch), in row 0 of a tile:
-//   gate = D rsqrt(K / n + eps) rsqrt(Q / n + eps) n^-1/2,  coefficient c = sigmoid(sign(gate) sqrt(max(|gate|, 1e-6))),
-//   the gated value's reciprocal rms rsqrt(c^2 V / n + eps).
+//   gate = D rsqrt(K / n + eps) rsqrt(Q / n + eps) n^-1/2,  coefficient c = sigmoid(sign(gate) sqrt(max(|gate|,
+//   1e-6))), the gated value's reciprocal rms rsqrt(c^2 V / n + eps).
 // Compile-time args: 0 1 / n, 1 eps, 2 n^-1/2 (float bits).
 
 #include <cstdint>

@@ -150,7 +150,7 @@ void kernel_main() {
         read_bytes(position_in, stage, 128, 0, 0, stage_position_row);
         read_bytes(offsets_in, stage, 128, 0, 0, stage_offsets_row);
         read_bytes(shift_in, stage, 128, 0, 0, stage_shift_row);
-        read_bytes(tile_templates, stage, bf16_tile_bytes, 0, 0, stage_tile);              // zero tile
+        read_bytes(tile_templates, stage, bf16_tile_bytes, 0, 0, stage_tile);  // zero tile
         noc.async_read_barrier();
     }
 

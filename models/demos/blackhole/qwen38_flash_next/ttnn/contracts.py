@@ -98,7 +98,9 @@ MIN_SLAB_ROWS = 2 * LONG_CHUNK_ROWS
 MAX_SLAB_ROWS = 64 * LONG_CHUNK_ROWS
 DEFAULT_SLAB_ROWS = 16 * LONG_CHUNK_ROWS  # the vLLM adapter's default slab
 WIDE_SLAB_ROWS = 4 * DEFAULT_SLAB_ROWS  # the second slab form of a chain with the default slab
-NARROW_SLAB_ROWS = DEFAULT_SLAB_ROWS // 8  # the third, on a server with lanes: the few rows of a conversation's next turn
+NARROW_SLAB_ROWS = (
+    DEFAULT_SLAB_ROWS // 8
+)  # the third, on a server with lanes: the few rows of a conversation's next turn
 SLAB_ROWS_RULE = (
     f"a multiple of {SLAB_ROW_STEP} in {MIN_SLAB_ROWS}..{MAX_SLAB_ROWS} (the MoE serves the multiples of 256; "
     f"{MAX_SLAB_ROWS} rows is the largest slab measured to serve)"

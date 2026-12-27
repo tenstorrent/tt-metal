@@ -290,7 +290,8 @@ def load(residual):
 
 def down(resident, gathered_stats, gamma_rows, weight, reference, *, epsilon: float, memory_config=L1):
     """``(partial, normalized)``: this device's part of the low rank, ``[1, 1, T, 352]`` bfp8 (ten rank tiles, the injection tile), and the
-    normalized rows the ``up`` program takes, in the place of :func:`load`'s ``resident``.  ``reference``: the residual."""
+    normalized rows the ``up`` program takes, in the place of :func:`load`'s ``resident``.  ``reference``: the residual.
+    """
 
     mesh, tile_rows, normalized = resident.device(), _rows_tiles(reference), resident
     columns, layout, most = RANK_TILES + 1, _slice_layout(mesh, tile_rows), -(-tile_rows // _groups(mesh))

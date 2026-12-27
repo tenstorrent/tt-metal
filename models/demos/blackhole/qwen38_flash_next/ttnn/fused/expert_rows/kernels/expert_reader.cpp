@@ -85,7 +85,8 @@ void kernel_main() {
     }
     noc_semaphore_wait_min(flag(SEM_ROUTE), 1);  // the writer has cleared the record's marks
     volatile tt_l1_ptr uint32_t* rec = words(get_write_ptr(CB_REC));
-    const uint32_t units = (marked(rec + REC_COUNT) - 1) * INTER_TILES, first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
+    const uint32_t units = (marked(rec + REC_COUNT) - 1) * INTER_TILES,
+                   first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
     stream(
         unit_at(get_arg_val<uint32_t>(ARG_SHARE + 1), units) - first,
         [&](uint32_t u, uint32_t to) {

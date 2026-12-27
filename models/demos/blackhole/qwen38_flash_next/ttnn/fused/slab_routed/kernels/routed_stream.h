@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The jobs' W0 and W1 columns into cb_w, WEIGHT_SLOTS batches in flight: from DRAM, or from the core of the chain's job before;
-// and on to the core of the job after.  `step` never blocks for long.
+// The jobs' W0 and W1 columns into cb_w, WEIGHT_SLOTS batches in flight: from DRAM, or from the core of the chain's job
+// before; and on to the core of the job after.  `step` never blocks for long.
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 #include "routed_common.h"
@@ -111,7 +111,9 @@ struct Stream {
                     noc_async_write(base + s * batch_bytes, noc_of(to, dst), batch_bytes);
                     // behind the batch on the same path; the slots lie at the same addresses on every core
                     noc_semaphore_inc(
-                        noc_of(to, get_semaphore(get_named_compile_time_arg_val("sem_landed") + (dst - base) / batch_bytes)),
+                        noc_of(
+                            to,
+                            get_semaphore(get_named_compile_time_arg_val("sem_landed") + (dst - base) / batch_bytes)),
                         1);
                     noc_async_writes_flushed();  // the slot may be read into again
                     state[s] = FREE;

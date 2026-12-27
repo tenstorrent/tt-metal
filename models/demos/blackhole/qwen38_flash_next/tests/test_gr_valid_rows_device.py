@@ -19,7 +19,9 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, HIDDEN_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 LAYER_INDEX = 0
 SHORT, LONG, REPS = 8, 40, 5

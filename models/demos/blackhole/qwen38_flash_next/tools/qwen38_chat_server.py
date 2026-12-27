@@ -2415,7 +2415,9 @@ def main() -> int:
     # The MTP admission decides on the live allocator at the chain's open; the table estimate below is the no-device
     # fallback, logged for the record and never a refusal before the mesh opens.
     # The device acceptance (QWEN38_MTP_DEVICE_ACCEPT=0: off) also captures the device-decided sampled form.
-    mtp_device_accept = device_accept_switch(drafts=args.mtp) and mtp_sampled  # a server without the split verify ignores it
+    mtp_device_accept = (
+        device_accept_switch(drafts=args.mtp) and mtp_sampled
+    )  # a server without the split verify ignores it
     # With --mtp the mesh opens a second command queue: the fused and device-decided pass loops read the verify lanes
     # there while the draft runs, so the next pass's PLE rows 0-1 are looked up under the draft.
     mtp_ple_early = args.mtp is not None

@@ -7,7 +7,8 @@
 // tile,
 //   6 lanes, then TensorAccessorArgs query, kv, lists, qg.
 // Runtime args: 0 query, 1 kv, 2 lists, 3 qg addresses, 4 lane, 5 p, 6-7 the shares of the
-// union (of ATTEND_SHARES) before this part's and its own, 8 the blocks of a chunk it reads (bits), 9.. the last MERGES / 2 merges' NoC (x, y).
+// union (of ATTEND_SHARES) before this part's and its own, 8 the blocks of a chunk it reads (bits), 9.. the last MERGES
+// / 2 merges' NoC (x, y).
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "attend.h"
@@ -122,7 +123,8 @@ void kernel_main() {
             }
         };
         ask(0);
-        // while they are on their way, the masks: -inf at the row's columns 4 e .. 4 e + 3 it does not see, for every head
+        // while they are on their way, the masks: -inf at the row's columns 4 e .. 4 e + 3 it does not see, for every
+        // head
         for (uint32_t c = 0; c < mine; ++c) {
             const uint32_t* entries = chunk_entries(lists_l1, c);
             volatile tt_l1_ptr uint32_t* mask = words_at(masks + c * TILE_BF16);

@@ -3,10 +3,10 @@
 //
 // ple_rows hub (NCRISC backward, BRISC forward on the device line, row_ccl's landing slots and call counters): two
 // rounds.  0: this device's embedding rows, packed by both RISCs from the host's row-major pages, to every device, and
-// every device's to the workers.  1: the workers' statistics, whose sums over the mesh give the scales (hub_compute.cpp)
-// for the workers.  Compile-time args: accessors (embedding rows, ones).  Runtime args: 0 rank, 1 embedding rows, 2
-// ones, 3 slots, 4 slot stride, 5-6 arrival counters (per parity), 7 call counter, 8 started count, 9 started calls,
-// 10-13 the workers' NoC rectangle, then the fabric connection.
+// every device's to the workers.  1: the workers' statistics, whose sums over the mesh give the scales
+// (hub_compute.cpp) for the workers.  Compile-time args: accessors (embedding rows, ones).  Runtime args: 0 rank, 1
+// embedding rows, 2 ones, 3 slots, 4 slot stride, 5-6 arrival counters (per parity), 7 call counter, 8 started count, 9
+// started calls, 10-13 the workers' NoC rectangle, then the fabric connection.
 
 #include "../../row_ccl/kernels/row_ccl.h"
 #include "../../kernels/started.h"
@@ -115,7 +115,8 @@ void kernel_main() {
     const uint32_t tiles = get_write_ptr(CB_STATS);
     for (uint32_t q = 0; q < QUANTITIES; ++q) {
         for (uint32_t d = 0; d < DEVICES; ++d) {  // worker i's run is row i of a tile's left faces
-            const uint32_t from = landing(1) + d * stride + q * WORKERS * STAT_RUN, tile = tiles + (q * DEVICES + d) * T32;
+            const uint32_t from = landing(1) + d * stride + q * WORKERS * STAT_RUN,
+                           tile = tiles + (q * DEVICES + d) * T32;
             noc_async_read(here(from), tile, FACE32);
             noc_async_read(here(from + FACE32), tile + 2 * FACE32, WORKERS * STAT_RUN - FACE32);
         }

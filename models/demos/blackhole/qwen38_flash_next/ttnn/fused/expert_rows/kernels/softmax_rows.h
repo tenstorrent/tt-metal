@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// The softmax over columns 0..15 of the first rows of face 0, in the 32-bit dest by one SFPU pass: tile `dst` the logits,
-// tile dst + 1 each row's largest in the same columns.  Four rows by the eight even (or odd) columns are one vector, so
-// a row's sum is its two vectors added and rotated along the row.
+// The softmax over columns 0..15 of the first rows of face 0, in the 32-bit dest by one SFPU pass: tile `dst` the
+// logits, tile dst + 1 each row's largest in the same columns.  Four rows by the eight even (or odd) columns are one
+// vector, so a row's sum is its two vectors added and rotated along the row.
 #pragma once
 #include <cstdint>
 

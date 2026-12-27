@@ -221,8 +221,8 @@ void kernel_main() {
     wait_round(counter(1), call + 1);
     GR_SPAN_MARK(8);
     // Row j of a tile is worker j's.  One run each: rank q's first 16 are face 0 of tile q, the last four of every rank
-    // share face 2 of tile 0.  More: runs 2 t and 2 t + 1 of rank q fill the left and the right faces of its tile t, whose
-    // rows from WORKERS on are not live
+    // share face 2 of tile 0.  More: runs 2 t and 2 t + 1 of rank q fill the left and the right faces of its tile t,
+    // whose rows from WORKERS on are not live
     cb_reserve_back(CB_STATS, DEVICES * STAT_TILES);
     const uint32_t tiles = get_write_ptr(CB_STATS), stats = landing(1);
     for (uint32_t q = 0; q < DEVICES; ++q) {
@@ -242,7 +242,10 @@ void kernel_main() {
     for (uint32_t h = 0; h < STAT_RUNS; ++h) {
         noc_async_write_barrier();
         noc_async_write_multicast(
-            get_read_ptr(CB_RECIP_OUT) + h / 2 * T32 + h % 2 * FACE32, mcast(12, land_recip + h * STAT_RUN), STAT_RUN, workers);
+            get_read_ptr(CB_RECIP_OUT) + h / 2 * T32 + h % 2 * FACE32,
+            mcast(12, land_recip + h * STAT_RUN),
+            STAT_RUN,
+            workers);
     }
     set_flag(2);
     GR_SPAN_MARK(9);

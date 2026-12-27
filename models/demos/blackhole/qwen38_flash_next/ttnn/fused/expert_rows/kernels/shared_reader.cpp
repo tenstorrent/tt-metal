@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // expert_rows shared core j, reader (NCRISC): the shared expert's gate column j, up column 5 + j and scalar column 10
-// (80 BF8 K tiles each; SHARED_COLUMNS of them in L1 at a time), then K tile j of its 80 down columns in the compute's down order. Common runtime args: 0
-// shared gate/up/scalar, 1 shared down addresses.
+// (80 BF8 K tiles each; SHARED_COLUMNS of them in L1 at a time), then K tile j of its 80 down columns in the compute's
+// down order. Common runtime args: 0 shared gate/up/scalar, 1 shared down addresses.
 #include "expert_rows.h"
 
 void kernel_main() {

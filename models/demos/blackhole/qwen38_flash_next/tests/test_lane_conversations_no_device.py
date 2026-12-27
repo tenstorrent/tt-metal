@@ -62,7 +62,9 @@ class World:
             chat.committed = [*chat.committed, *suffix]
             chat.ple_context = tuple(chat.committed[-2:])
 
-        def prefill_chunked(tokens, following, stop, vision, *, between_chunks, event_rows, at_boundary, after_last_row):
+        def prefill_chunked(
+            tokens, following, stop, vision, *, between_chunks, event_rows, at_boundary, after_last_row
+        ):
             start = len(chat.committed)
             assert chain.chunk_states_at == start
             calls.append(("prefill", start, start + len(tokens)))

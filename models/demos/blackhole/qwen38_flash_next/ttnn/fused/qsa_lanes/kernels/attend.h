@@ -5,7 +5,8 @@
 // h * R + j of ONE query tile row, and its cores share the lane's union of selected KV blocks (union.cpp): a KV row is
 // read once per lane, and a row that did not select it has -inf in the mask.  Roles of a lane's core p (kernels run on
 // every core and take their roles from p):
-// - part: its share of the union's blocks, in chunks of 8 (32 KV rows): S = Q K^T / 16 + mask, its row maxima to the lane's
+// - part: its share of the union's blocks, in chunks of 8 (32 KV rows): S = Q K^T / 16 + mask, its row maxima to the
+// lane's
 //   lead, then with the lane's row maxima m*: P = exp(S - m*), O_t = P V_t (t < 8) and L^T = 1 x P^T.
 // - lead (p = LEAD): waits until all N cores have started (their writes land in each other's buffers), releases them,
 // and
@@ -19,7 +20,8 @@
 
 constexpr uint32_t CB_QROWS = 0, CB_KVROWS = 1, CB_MASK = 2, CB_ONES = 3, CB_MSTAR = 4, CB_LISTS = 5, CB_FLAGC = 6;
 constexpr uint32_t CB_FLAGW = 7, CB_LAND = 8, CB_GATE = 9, CB_MLAND = 10, CB_SCRATCH = 11, CB_SCALER = 12;
-constexpr uint32_t CB_Q = 16, CB_V = 17, CB_K = 24, CB_S = 18, CB_P = 19, CB_O = 20, CB_OUT = 21, CB_SM = 22, CB_MAX = 23;
+constexpr uint32_t CB_Q = 16, CB_V = 17, CB_K = 24, CB_S = 18, CB_P = 19, CB_O = 20, CB_OUT = 21, CB_SM = 22,
+                   CB_MAX = 23;
 constexpr uint32_t SEM_GO = 0, SEM_MAX = 1, SEM_LAND = 3;
 constexpr uint32_t SEM_SLOT = 4, SEM_HALF = 5;  // KV chunks whose slot is free, chunks whose second half has landed
 constexpr uint32_t SEM_O = 6;                   // the partial tiles are ready: the reader sends half of them
@@ -33,8 +35,8 @@ constexpr uint32_t PART_FIRST = MERGES;
 constexpr uint32_t PART_FIRST = 0;
 #endif
 constexpr uint32_t LIST_HEADER = 16, MAX_SLOT_BYTES = 64;
-constexpr uint32_t SHARED_FROM = 2;    // blocks a part from which on the union is split by the parts' shares
-constexpr uint32_t KV_SLOTS = ATTEND_KV_SLOTS;       // chunks in CB_KVROWS
+constexpr uint32_t SHARED_FROM = 2;             // blocks a part from which on the union is split by the parts' shares
+constexpr uint32_t KV_SLOTS = ATTEND_KV_SLOTS;  // chunks in CB_KVROWS
 // CB_MLAND: on a merge the maxima of its parts, on the lead those of the merges behind them, on every core m* last
 template <uint32_t parts>
 constexpr uint32_t LEAD_SLOTS = (parts + MERGES - 1) / MERGES;
@@ -88,7 +90,8 @@ constexpr uint32_t PARTS_A_TILE = 32;
 constexpr uint32_t sums_tiles(uint32_t parts) { return (parts + PARTS_A_TILE - 1) / PARTS_A_TILE; }
 
 // Of `part`'s partial tiles the four from `first` on, each with the row sums, to the merges of the same numbers;
-// `at_merge`(merge, address) their NoC address. Only the rows of the heads' tile, and of the sums' (L^T: a row of them).
+// `at_merge`(merge, address) their NoC address. Only the rows of the heads' tile, and of the sums' (L^T: a row of
+// them).
 template <uint32_t tile_rows, uint32_t parts, typename At>
 FORCE_INLINE void send_partials(uint32_t o, uint32_t land, uint32_t part, uint32_t first, At&& at_merge) {
     constexpr uint32_t upper = (tile_rows < 16 ? tile_rows : 16) * 32, count = MERGES / 2;
@@ -118,7 +121,8 @@ FORCE_INLINE void send_partials(uint32_t o, uint32_t land, uint32_t part, uint32
 }
 
 // The blocks of a chunk whose bit in `which` is set: each entry's four KV rows (or zeros) to its place in the slot at
-// `slot`; the caller barriers.  The two halves of a chunk are read on the two NoCs: on one, the cores far along it starve.
+// `slot`; the caller barriers.  The two halves of a chunk are read on the two NoCs: on one, the cores far along it
+// starve.
 template <typename Tensor>
 FORCE_INLINE void read_blocks(
     const Tensor& kv, uint32_t lane_first, const uint32_t* entries, uint32_t which, uint32_t slot) {

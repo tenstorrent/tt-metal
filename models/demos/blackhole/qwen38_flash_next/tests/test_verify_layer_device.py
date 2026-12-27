@@ -52,9 +52,14 @@ def test_verify_layer(tp_harness):
     span.pack_in_l1()
     constants = first.attention.allocate_rows_constants(ROWS)
     chain = [
-        (layer, mtp_v2._allocate_layer_verify_state(layer, ROWS, constants, moe_rows=ROWS), layer.allocate_generic_state())
+        (
+            layer,
+            mtp_v2._allocate_layer_verify_state(layer, ROWS, constants, moe_rows=ROWS),
+            layer.allocate_generic_state(),
+        )
         for layer in layers
     ]
+
     def upload(host, dtype, dim=None, layout=ttnn.TILE_LAYOUT):
         mapper = ttnn.ReplicateTensorToMesh(mesh) if dim is None else ttnn.ShardTensorToMesh(mesh, dim=dim)
         return ttnn.from_torch(

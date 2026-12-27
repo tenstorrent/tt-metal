@@ -28,8 +28,8 @@ constexpr uint32_t TAPS = 4, HISTORY = 3;  // FIR taps; the window is HISTORY + 
 #define SOLVE_LANES 1
 #endif
 constexpr uint32_t LANES = SOLVE_LANES;
-// More than two users share the cores of two: a core has the same item of USERS users, CORE_LANES apart.  Its buffers hold
-// them one behind the other (the item's constants once), and its kernels take every step for all of them in turn.
+// More than two users share the cores of two: a core has the same item of USERS users, CORE_LANES apart.  Its buffers
+// hold them one behind the other (the item's constants once), and its kernels take every step for all of them in turn.
 constexpr uint32_t CORE_LANES = LANES < 2 ? LANES : 2, USERS = LANES / CORE_LANES;
 
 constexpr uint32_t S16 = ROWS * 64, S32 = ROWS * 128, T16 = 2048, T32 = 4096;  // short and full tiles, bf16 and fp32

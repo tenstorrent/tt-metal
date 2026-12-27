@@ -62,7 +62,9 @@ def test_lane_layer(tp_harness):
     counts = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
     counts[..., :LANES] = torch.tensor([3, 2, 4, 1][:LANES])
     state.attention_rows.lane_buffers.counts = upload(counts, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-    ids = torch.tensor([785, 3974, 13876, 38835, 16, 488, 220, 17, 641, 279, 7167, 315, 32, 4285, 2272, 374][:TOTAL])  # short texts' tokens
+    ids = torch.tensor(
+        [785, 3974, 13876, 38835, 16, 488, 220, 17, 641, 279, 7167, 315, 32, 4285, 2272, 374][:TOTAL]
+    )  # short texts' tokens
     rows = torch.zeros(1, 4, 32, 2560)
     rows[0, :, :TOTAL] = tp_harness.checkpoint.tensor_rows(EMBEDDING_NAME, ids).float()
     residual, start = (upload(rows.to(torch.bfloat16), ttnn.bfloat16, 3) for _ in range(2))

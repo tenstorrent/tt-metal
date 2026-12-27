@@ -8,9 +8,9 @@
 #include "streams.h"
 
 // Every core of the slice reads a share of the block (barrier the reads) and `share` sends it to the other
-// cores, one by one: overlapping multicasts wait for each other's paths five times as long.  The writers do it, on the NoC
-// without the row reads. Runtime arguments from `arg`: this core's place in the slice, then the slice's cores (NoC x | y <<
-// 16).
+// cores, one by one: overlapping multicasts wait for each other's paths five times as long.  The writers do it, on the
+// NoC without the row reads. Runtime arguments from `arg`: this core's place in the slice, then the slice's cores (NoC
+// x | y << 16).
 struct WeightBlock {
     static constexpr uint32_t CORES = get_named_compile_time_arg_val("groups");
     uint32_t cb, tiles, arg, self, l1, flag_addr;

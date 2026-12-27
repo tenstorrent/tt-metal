@@ -19,7 +19,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_block as qb
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 CACHE = 4096
 BLOCKS = CACHE // qsa.COMPRESS_RATIO

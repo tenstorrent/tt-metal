@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // GR up, compute: for this member's row tiles the low rank: the sum of the devices' partials, silu on the rank tiles, 2
-// sigmoid(x) on the injection tile.  Then per row tile of the group the gates sigmoid(low rank x weight), their product with
-// the normalized tiles (in L1 since the down program), and the group sum over the branches, packed bf16.  The SFPU
+// sigmoid(x) on the injection tile.  Then per row tile of the group the gates sigmoid(low rank x weight), their product
+// with the normalized tiles (in L1 since the down program), and the group sum over the branches, packed bf16.  The SFPU
 // is the packer thread's alone, so the FPU goes on with the next tiles meanwhile.
 #include "slices_compute.h"
 #include "sigmoid_polynomial.h"

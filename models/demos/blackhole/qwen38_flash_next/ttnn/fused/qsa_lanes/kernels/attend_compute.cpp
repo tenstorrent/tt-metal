@@ -31,7 +31,8 @@ ALWI void load(uint32_t cb, uint32_t tile, uint32_t dst) {
     copy_tile(cb, tile, dst);
 }
 
-// The 32 KV rows at the front of CB_KVROWS as tiles: a row's V half to CB_V, which keeps every chunk's, its K half to CB_K.
+// The 32 KV rows at the front of CB_KVROWS as tiles: a row's V half to CB_V, which keeps every chunk's, its K half to
+// CB_K.
 ALWI void tilize_chunk() {
     cb_reserve_back(CB_V, V_TILES);
     cb_reserve_back(CB_K, V_TILES);

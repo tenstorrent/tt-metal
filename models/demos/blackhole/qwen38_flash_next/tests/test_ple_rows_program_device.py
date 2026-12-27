@@ -22,7 +22,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple_rows
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 R, B, H = 4, 4, HIDDEN_SIZE
 
@@ -87,7 +89,9 @@ def test_ple_rows(tp_harness):
         got = _whole(residual)[0]
         errors = off(got[:, :R], want), off(_whole(state.normalized)[0], normalized)
         before = off(_whole(old)[0], want), off(_whole(chain.normalized)[0], normalized)
-        logger.info(f"RESULT pass {index}: errors {errors[0]:.2e} {errors[1]:.2e}, the chain's {before[0]:.2e} {before[1]:.2e}")
+        logger.info(
+            f"RESULT pass {index}: errors {errors[0]:.2e} {errors[1]:.2e}, the chain's {before[0]:.2e} {before[1]:.2e}"
+        )
         # a gate near zero goes through a square root: the injection is as sharp as the dot product there, in both forms
         assert errors[0] < max(8e-3, 1.2 * before[0]) and errors[1] < max(5e-3, 1.2 * before[1])
         assert not got[:, R:].any()

@@ -26,7 +26,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
 )
 from models.ttt_compat.tt.ccl import tt_all_reduce
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 LAYER_INDEX = 0
 SHORT, LONG, REPS = 8, 40, 5

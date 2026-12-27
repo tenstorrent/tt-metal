@@ -247,7 +247,10 @@ UNION_SHARES = 4  # cores per (lane, device list) of the union: a share is the b
 MAX_ROWS = 4  # an entry's mask has four token bits per row
 MAX_PARTS = 80  # the cores of a lane's attention at most
 MERGES = 8  # the merge cores of a lane; the next core leads
-KV_SLOTS, APART_KV_SLOTS = 3, 2  # a core's chunks of cache rows in flight; of one lane's parts, that seldom have three, and beside four lanes' router
+KV_SLOTS, APART_KV_SLOTS = (
+    3,
+    2,
+)  # a core's chunks of cache rows in flight; of one lane's parts, that seldom have three, and beside four lanes' router
 # one lane's parts by grid row: DRAM answers the first rows' cores last, and the largest share must not need another chunk
 PART_SHARES = (32, 32, 36, 36, 40)
 # and the blocks of a chunk that the reader fetches over its NoC (the writer the others over its own)
@@ -534,7 +537,9 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
     ]  # fmt: skip
     both = (fp.reader_kernel, fp.writer_kernel)
     fixed = [
-        make(_source("lists_pack.cpp"), sets["pack"], [score_bytes, *acc(scores), *acc(ids)], pack_args, defines=defines)
+        make(
+            _source("lists_pack.cpp"), sets["pack"], [score_bytes, *acc(scores), *acc(ids)], pack_args, defines=defines
+        )
         for make in both
     ] + [
         make(
@@ -585,7 +590,9 @@ def select_blocks(queries, keys, positions, *, lanes: int, rows: int, blocks: in
 
     kw = dict(lanes=lanes, rows=rows, blocks=blocks)
     total = lanes * rows  # more than SELECT_ROWS: a landing core's two rows are of one lane
-    if (total <= SELECT_ROWS or total <= SELECT_ROWS_MAX and rows % 2 == 0) and lane_ccl.serves(queries.device(), total):
+    if (total <= SELECT_ROWS or total <= SELECT_ROWS_MAX and rows % 2 == 0) and lane_ccl.serves(
+        queries.device(), total
+    ):
         scores = block_scores(queries, keys, positions, lane_blocks=lane_blocks, own=True, **kw)
         ids = ttnn.experimental.topk_large_indices(scores, k=TOPK)
         out = select_union(scores, ids, positions, **kw)
@@ -716,7 +723,11 @@ def attend(
         fp.cb_descriptor(8, BF16, bf16, 1, others),
     ]
     of_merges = {i: (dtype, page, 1) for i, (dtype, page, _) in sizes.items()} if apart else sizes
-    cbs += [fp.cb_descriptor(i, *size, own) for own, all_ in ((merging, of_merges), (others, sizes)) for i, size in all_.items()]
+    cbs += [
+        fp.cb_descriptor(i, *size, own)
+        for own, all_ in ((merging, of_merges), (others, sizes))
+        for i, size in all_.items()
+    ]
     acc = fp.accessor_args
     addresses = [query.buffer_address(), kv_cache.buffer_address(), unions.buffer_address(), qg.buffer_address()]
     places = [(c, i // parts, i % parts) for i, c in enumerate(cores)]
@@ -734,7 +745,18 @@ def attend(
             [rows, parts, int(query.shape[2]), lane_rows, lists, qg_first, lanes]
             + [*acc(query), *acc(kv_cache), *acc(unions), *acc(qg)],
             [
-                (c, [*addresses, u, p, *share(p), READER_BLOCKS[min(int(c.y), len(READER_BLOCKS) - 1)], *lane_nocs[u][MERGES : 2 * MERGES], *ends("reader", c)])
+                (
+                    c,
+                    [
+                        *addresses,
+                        u,
+                        p,
+                        *share(p),
+                        READER_BLOCKS[min(int(c.y), len(READER_BLOCKS) - 1)],
+                        *lane_nocs[u][MERGES : 2 * MERGES],
+                        *ends("reader", c),
+                    ],
+                )
                 for c, u, p in places
             ],
             defines=defines,

@@ -15,8 +15,9 @@ constexpr uint32_t BRANCHES = 4;
 #ifndef GR_SPAN_ROWS
 #define GR_SPAN_ROWS 4
 #endif
-constexpr uint32_t ROWS = GR_SPAN_ROWS;  // 4, 8 or 16: the valid rows of every tile; the rows past them are never exported
-constexpr uint32_t WORKERS = 20;         // worker j owns local hidden tile column j of all four residual branches
+constexpr uint32_t ROWS =
+    GR_SPAN_ROWS;                  // 4, 8 or 16: the valid rows of every tile; the rows past them are never exported
+constexpr uint32_t WORKERS = 20;   // worker j owns local hidden tile column j of all four residual branches
 constexpr uint32_t REDUCERS = 11;  // workers 0..10 also reduce partial column tile c (10 rank tiles, 1 injection tile)
 constexpr uint32_t RANK_TILES = 10;
 constexpr uint32_t GROUPS = 3;  // the partial's columns in groups of BRANCHES dest tiles (the last holds 3)

@@ -62,7 +62,7 @@
 
 using namespace tt::tt_fabric::linear::experimental;
 
-constexpr uint32_t phase_runtime_args = 6;  // before the consumers' coordinates
+constexpr uint32_t phase_runtime_args = 6;              // before the consumers' coordinates
 constexpr uint32_t PHASE_RT_ARGS = phase_runtime_args;  // the name the kernels ported from the PR use
 #ifndef GR_ROWS
 #define GR_ROWS 1

@@ -17,11 +17,7 @@ void kernel_main() {
     const auto read = [&](uint32_t r) {
         noc_async_read_set_trid(1 + r % AHEAD);
         read_pages(
-            residual,
-            (branch * tile_rows + first + r) * hidden + offset,
-            slice,
-            base + r * slice * bytes,
-            bytes);
+            residual, (branch * tile_rows + first + r) * hidden + offset, slice, base + r * slice * bytes, bytes);
     };
     for (uint32_t r = 0; r < AHEAD && r < count; ++r) {
         read(r);

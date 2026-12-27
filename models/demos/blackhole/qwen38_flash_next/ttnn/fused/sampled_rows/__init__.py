@@ -72,7 +72,9 @@ class Policy(NamedTuple):
     @classmethod
     def of(cls, *, top_k: int, top_p: float, min_p: float) -> "Policy":
         if not 1 <= top_k <= TOP or not 0 < top_p <= 1 or not 0 <= min_p <= 1:
-            raise ValueError(f"{NAME} takes top_k 1..{TOP}, top_p in (0, 1], min_p in [0, 1]: {top_k}, {top_p}, {min_p}")
+            raise ValueError(
+                f"{NAME} takes top_k 1..{TOP}, top_p in (0, 1], min_p in [0, 1]: {top_k}, {top_p}, {min_p}"
+            )
         share = math.ceil(top_p * 2**32)  # up: entries that sum to just top_p do not cut the next one
         cuts = int(share < 1 << 32)
         return cls(top_k, share if cuts else 0, cuts, max(1, math.ceil(min_p * WEIGHT_ONE)))
@@ -133,7 +135,9 @@ class Decision(NamedTuple):
         return row
 
 
-def decide(pages: Sequence[torch.Tensor], drafts: Sequence[int], policy: Policy, table, draws: Sequence[int]) -> Decision:
+def decide(
+    pages: Sequence[torch.Tensor], drafts: Sequence[int], policy: Policy, table, draws: Sequence[int]
+) -> Decision:
     """The program's decision: ``pages`` the devices' ``[rows, TOP]`` words, ``draws`` the pass's 24-bit draws."""
 
     weights, totals = [], []

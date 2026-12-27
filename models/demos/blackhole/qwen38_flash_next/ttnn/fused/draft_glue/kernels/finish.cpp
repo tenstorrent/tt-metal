@@ -24,7 +24,8 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* words(uint32_t at) {
 }
 
 void kernel_main() {
-    const uint32_t scalars = get_write_ptr(cb), ids = scalars + 4 * grain, row = ids + lanes * 4, tile = row + row_bytes;
+    const uint32_t scalars = get_write_ptr(cb), ids = scalars + 4 * grain, row = ids + lanes * 4,
+                   tile = row + row_bytes;
     const auto position = TensorAccessor(position_args, get_arg_val<uint32_t>(6));
     noc_async_read(TensorAccessor(accept_args, get_arg_val<uint32_t>(0)).get_noc_addr(0), scalars, 4);
     noc_async_read(TensorAccessor(next_args, get_arg_val<uint32_t>(1)).get_noc_addr(0), scalars + grain, 4);

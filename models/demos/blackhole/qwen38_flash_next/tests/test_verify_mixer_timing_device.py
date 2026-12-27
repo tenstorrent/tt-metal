@@ -40,7 +40,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan, row_ccl
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPEInputs, Qwen38TTNNRoPETable
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 ITERATIONS = 8
 REPLAYS = 7

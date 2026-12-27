@@ -19,7 +19,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_gdn_in_rows_device impo
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_rows, qsa_rows_attend, row_ccl
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh"
+)
 
 ROWS, TP, HEADS, DIM, ENTRIES, TOPK = 4, 4, 6, 256, 2080, 512
 CACHE, NO_ENTRY = 32768, 0xFFFFFFFF

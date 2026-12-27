@@ -1431,7 +1431,9 @@ class Qwen38TTNNMoE:
         if not self.stages_experts or weights.split_router.dtype != ttnn.bfloat8_b:
             return None
         run = lambda core: split_routed.router_run(core, weights.split_router_plan)
-        loading = fused.expert_rows.preload(packed_w0_w1, packed_w2, self.expert_guess, span.beside, self.rows, span.spare)
+        loading = fused.expert_rows.preload(
+            packed_w0_w1, packed_w2, self.expert_guess, span.beside, self.rows, span.spare
+        )
         return fused.gr_span.Preload(weights.split_router, split_routed.ROUTER_RUN_BYTES, run, loading)
 
     def lanes_prediction(self, span):
@@ -1883,7 +1885,9 @@ class Qwen38TTNNMoE:
         """
 
         phase_observer("before-routed-dispatch")
-        wide = self.split and self.rows > DEFAULT_SLAB_ROWS  # a short slab's output rows are few enough to go through DRAM
+        wide = (
+            self.split and self.rows > DEFAULT_SLAB_ROWS
+        )  # a short slab's output rows are few enough to go through DRAM
         hidden_rows = (
             full_hidden
             if wide  # untilized as they come

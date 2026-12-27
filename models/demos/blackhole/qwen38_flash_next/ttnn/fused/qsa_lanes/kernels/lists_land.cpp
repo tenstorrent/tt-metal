@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// qsa_lanes select, landing core g (lists.h, NCRISC): the four lists of each of its rows; without a row it only counts the call.
-// Compile-time args: none.  Runtime args: 0 rank, 1 landing addresses, 2-4 lane_ccl's counters, 5-6 the first hub's NoC
-// (x, y), 7 its started count, 8 its first row in the lane, 9 the lane's cores (0: no row), 10.. their NoC (x, y): a quarter
-// for each device's list.
+// qsa_lanes select, landing core g (lists.h, NCRISC): the four lists of each of its rows; without a row it only counts
+// the call. Compile-time args: none.  Runtime args: 0 rank, 1 landing addresses, 2-4 lane_ccl's counters, 5-6 the first
+// hub's NoC (x, y), 7 its started count, 8 its first row in the lane, 9 the lane's cores (0: no row), 10.. their NoC
+// (x, y): a quarter for each device's list.
 #include "../../kernels/settle.h"
 #include "../../lane_ccl/kernels/lane_ccl.h"
 #include "lists.h"
@@ -16,7 +16,8 @@ void kernel_main() {
     counters.load(2);
     const uint32_t call = counters.call();
     if (cores != 0) {
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_PIECES)), LAND_ROWS * PACKERS * 2);
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_PIECES)), LAND_ROWS * PACKERS * 2);
     }
     counters.wait(call, devices - 1);
     if (cores != 0) {

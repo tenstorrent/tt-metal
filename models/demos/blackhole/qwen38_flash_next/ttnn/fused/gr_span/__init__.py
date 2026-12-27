@@ -148,7 +148,9 @@ class Resources:
             self._slots, self.packed = None, row_ccl.packed_partial(mesh)
         else:  # landing slots, counters and packed partial of its own: row_ccl's hold a verify's rows
             grid = mesh.compute_with_storage_grid_size()
-            everywhere = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+            everywhere = ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
+            )
             self._slots = row_ccl._new_family(mesh, rows, transient_l1.group(mesh), everywhere)
             self.packed = fp.allocate(
                 (1, 1, TP_SIZE, row_ccl.slot_bytes(rows) // 2),
