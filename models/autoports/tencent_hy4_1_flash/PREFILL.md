@@ -360,7 +360,18 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 **p_dsaends (paths 11, 12, 13), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases (path 11), open.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. Either two keys have the same score bit for bit there, and the rule is wrong, or a wrong group is chosen: not known yet. P5 is to show it from the scores of the boards, against the exact choice over all groups, and with the old kernels beside it (p_dsaends2). The new scoring is not merged while this is open; without proof by 11:30Z wave 1 is the edge alone.
 The other four pass: all scores equal behind 1,047,552 tokens (11), scores nine times as wide, -87 to 85 (13), and stage 3 with lists of 4,200 groups at 512 and at 128 tokens (12).
 
-**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case. The kind is older than A: the table of known misses below has two with the kernels before it, 0.12 and 0.122 on layer 5. How often it happens is being counted on the host.
+**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case. The kind is older than A: the table of known misses below has two with the kernels before it, 0.12 and 0.122 on layer 5. How often it happens, counted on the host from the number formats alone (P5; no kernel in it, so the new scoring cannot cause it), layers 0, 1 and 5:
+
+| Context | Tokens counted | With a group more than 0.1 from the cut | Largest |
+|---|---|---|---|
+| 2,048 to 4,096, mixed4k's own keys | 6,144 | 0 | 0.075 |
+| 12,288 to 14,336, made-up keys | 6,144 | 4 | 0.125 |
+| 30,720 to 32,768, made-up keys | 6,144 | 3 | 0.122 |
+| 129,024 to 131,072, made-up keys | 6,144 | 9 | 0.164 |
+
+- A thin tail: 16 of the 18,432 tokens behind longer contexts, about 1 in 1,150, one group each, on layers 1 and 5, none beyond 0.2. In the case above 2 of 453 tokens (0.106, 0.101).
+- Limits of the count: one text, long contexts with made-up keys only, layers 2 and 11 not counted.
+- Not shown: that old and new kernels choose the same groups in the very case above. Shown for the same place on layer 5, and for layer 1 behind 30,720 and 129,024.
 
 **The rule for A, set by the coordinator at 09:41Z, before any number of p_fab; it replaces "the same rule" for the turns above:**
 - The lengths from position 0, 1,040,384 included: unchanged, none slower by more than 0.5 %, 131,072 faster by at least 2 %.
