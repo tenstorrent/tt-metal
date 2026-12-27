@@ -157,17 +157,36 @@ def served(tok, recs, total, lo=16384):
     return ids[:total], mask[:total], f"{note}; cut at {min(total, len(ids))} of {len(ids)}, temperature 0.9"
 
 
+PROMPTS = {  # folders, endings, seed, question
+    "": (["tech_reports", "docs", "tt_metal/api"], (".md", ".rst", ".hpp", ".h"), 20261226,
+         "The files above come from one repository. Name the three places where a document and a header disagree or leave out something a "
+         "kernel author must know, quote the lines, and say what you would change."),
+    "own_131k_b": (["ttnn/cpp/ttnn/operations", "tt_metal/programming_examples", "tt_metal/hw/inc", "ttnn/tutorials"], (".cpp", ".hpp", ".h", ".md", ".py"), 20261227,
+                   "The files above come from one repository. In the style of the operations shown there, write a new device operation for interleaved "
+                   "tensors in tile layout: `masked_scale(input, mask, factor)`, which returns input * factor where the mask is not zero and input "
+                   "elsewhere. Give the complete code of every file: the reader, compute and writer kernels, the program factory with several cores, "
+                   "the operation's checks and output spec, the Python binding, and a pytest file with at least five cases. After each file explain which "
+                   "of the files above you followed and why, and name the mistakes that are easiest to make there."),
+    # only if the reply to own_131k_b has fewer than 1500 tokens
+    "own_131k_b2": (["ttnn/cpp/ttnn/operations", "tt_metal/programming_examples", "tt_metal/hw/inc", "ttnn/tutorials"], (".cpp", ".hpp", ".h", ".md", ".py"), 20261228,
+                    "The files above come from one repository. Write a tool in Python, with the complete code, that reads the kernels among these files and "
+                    "checks for each circular buffer that what is reserved, pushed, waited for and popped fits together. Explain the parser, the rules and "
+                    "their limits, show its output for six of the kernels above, and add unit tests for every rule."),
+}  # fmt: skip
+
+
 def long_prompt(tok, name, total, reply):
-    """One user turn: files of the base commit, then the question. Exactly total - reply tokens, <think> included."""
-    names = subprocess.run(["git", "-C", texts.REPO, "ls-tree", "-r", "--name-only", texts.BASE, "tech_reports", "docs", "tt_metal/api"],
+    """One user turn: files of the base commit, then the question. Exactly total - reply tokens, <think> included. No file twice: what an
+    earlier prompt or long32k used is left out."""
+    where, ends, seed, ask = PROMPTS.get(name, PROMPTS[""])
+    names = subprocess.run(["git", "-C", texts.REPO, "ls-tree", "-r", "--name-only", texts.BASE, *where],
                            capture_output=True, text=True, check=True).stdout.splitlines()  # fmt: skip
-    names = [n for n in names if n.endswith((".md", ".rst", ".hpp", ".h"))]
-    ask = ("The files above come from one repository. Name the three places where a document and a header disagree or leave out something a "
-           "kernel author must know, quote the lines, and say what you would change.")  # fmt: skip
+    old = {f[0] for f in texts.LONG_FILES} | ({f for n in ("own_131k", "own_131k_b") if n != name and os.path.exists(f"{OUT}/{n}_prompt.json") for f in json.load(open(f"{OUT}/{n}_prompt.json"))["files"]} if name != "own_131k" else set())
+    names = [n for n in names if n.endswith(ends) and (name == "own_131k" or n not in old)]
     marks = {"open": "Read these files.\n\n", "close": "\n\n" + ask}
     wrap = lambda body: tok.text([{"role": "user", "content": marks["open"] + body + marks["close"]}], None, True)
     want, parts, used, n = total - reply, [], [], len(tok.enc(wrap("")))
-    for f in np.random.default_rng(20261226).permutation(names):
+    for f in np.random.default_rng(seed).permutation(names):
         t = texts.repo_file(str(f))
         if t and 1500 < len(t) < 60000:
             parts.append(f"=== {f}\n{t.rstrip()}\n\n")
@@ -191,6 +210,7 @@ def long_prompt(tok, name, total, reply):
 
 
 def ask(tok, name, port):
+    assert not os.path.exists(f"{OUT}/{name}.json"), f"{name} has its reply already: one run, no second draw"
     z = json.load(open(f"{OUT}/{name}_prompt.json"))
     body = dict(model="tencent/Hy4.1-flash", prompt=z["ids"], max_tokens=z["reply"], temperature=0.9, top_p=1.0, return_token_ids=True)
     q = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -199,6 +219,7 @@ def ask(tok, name, port):
     assert c["prompt_token_ids"] in (None, z["ids"]) and o, "the server used other prompt ids"
     ids, mask = np.array(z["ids"] + o), np.array([0] * len(z["ids"]) + [1] * len(o))
     write(tok, name, f"{OUT}/{name}_prompt.json", "-", ids, mask, f"ids as served; finish_reason {c['finish_reason']}, temperature 0.9")
+    print(f"reply {len(o)} tokens, {c['finish_reason']}")
 
 
 def calib(tok, log, by, items, out):
