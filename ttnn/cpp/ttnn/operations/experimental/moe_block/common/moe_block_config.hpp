@@ -45,7 +45,6 @@ struct RouterSpec {
     RouterScoreFunc score_func = RouterScoreFunc::Sigmoid;
     float route_scale = 1.0f;  // routed_scaling_factor
     uint32_t fold = 1;  // proxy: candidates num_experts x fold, candidate c is expert c / fold (the MoE head only)
-    bool remap_experts = false;  // keep router order for top-K and map the selected ids to physical expert slots
 
     void check() const;  // TT_FATAL on an invalid field
     bool operator==(const RouterSpec&) const = default;

@@ -41,10 +41,6 @@ void RouterSpec::check() const {
 
 void MoEModelDims::check() const {
     const uint32_t E = num_experts, K = top_k;
-    TT_FATAL(
-        !router.remap_experts || E <= config_detail::TILE * config_detail::TILE,
-        "moe_block: {} experts exceed the one-tile router permutation",
-        E);
     TT_FATAL(K > 0 && K <= E, "moe_block: top_k {} must be in (0, {}]", K, E);
     TT_FATAL(
         emb_dim > 0 && emb_dim % config_detail::TILE == 0,

@@ -71,7 +71,6 @@ HeadShape head_shape_of(
     shape.top_k = dims.top_k;
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
-    shape.remap_experts = dims.router.remap_experts;
     shape.nongated =
         dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Relu2Softcap;
     shape.gate_up_holds_dest =
@@ -531,8 +530,7 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free,
-    const std::vector<uint32_t>& router_to_expert) {
+    std::optional<int64_t> l1_free) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
     TT_FATAL(
@@ -545,8 +543,7 @@ MoEHeadWeights prepare_moe_head_weights(
         to_floats(down, "moe_head"),
         latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
         to_floats(router_weight, "moe_head"),
-        to_floats(router_bias, "moe_head"),
-        router_to_expert);
+        to_floats(router_bias, "moe_head"));
     return MoEHeadWeights{
         .w = device_weights.w,
         .w_router = device_weights.router_w,

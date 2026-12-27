@@ -6,8 +6,6 @@
 // router's weight, bias and expert index tensors.
 #include "head_chip_program.hpp"
 
-#include <algorithm>
-
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
 tt::tt_metal::TensorSpec HeadModel::weight_spec() const {
@@ -35,8 +33,7 @@ HeadDeviceWeights prepare_head_weights(
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b,
-    const std::vector<uint32_t>& router_to_expert) {
+    const std::vector<float>& router_b) {
     using tt::tt_metal::DataType;
     using tt::tt_metal::Layout;
     const auto& sizing = *model.sizing;
@@ -61,19 +58,6 @@ HeadDeviceWeights prepare_head_weights(
         latent,
         hidden_dim);
     const uint32_t router_candidates = shape.router_candidates;
-    const uint32_t experts = router_candidates / shape.fold;
-    TT_FATAL(
-        router_to_expert.size() == (shape.remap_experts ? experts : 0),
-        "moe_head: expected {} router_to_expert entries, got {}",
-        shape.remap_experts ? experts : 0,
-        router_to_expert.size());
-    if (shape.remap_experts) {
-        std::vector<bool> seen(experts);
-        for (uint32_t id : router_to_expert) {
-            TT_FATAL(id < experts && !seen[id], "moe_head: router_to_expert is not a permutation, invalid slot {}", id);
-            seen[id] = true;
-        }
-    }
     TT_FATAL(
         router_w.size() == size_t(router_candidates) * hidden_dim && router_b.size() == router_candidates,
         "moe_head: the router must be [E {}, H {}]",
@@ -92,9 +76,8 @@ HeadDeviceWeights prepare_head_weights(
         ttnn::Shape({router_candidates, 32}),
         tt::tt_metal::TensorLayout(
             DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
-    const uint32_t index_rows = router_candidates + (shape.remap_experts ? 32 : 0);
     const tt::tt_metal::TensorSpec index_spec(
-        ttnn::Shape({index_rows, 32}),
+        ttnn::Shape({router_candidates, 32}),
         tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
@@ -212,9 +195,7 @@ HeadDeviceWeights prepare_head_weights(
         ttnn::distributed::from_host_shards(to_mesh_order(std::move(router_shards), model.topology()), mesh.shape())
             .to_device(&mesh, ttnn::DRAM_MEMORY_CONFIG);
     std::vector<float> bias(size_t(router_candidates) * 32);
-    // One additional tile per layer holds the permutation. The top-K keys still carry their original ids.
-    std::vector<uint16_t> expert_index(size_t(index_rows) * 32);
-    std::copy(router_to_expert.begin(), router_to_expert.end(), expert_index.begin() + size_t(router_candidates) * 32);
+    std::vector<uint16_t> expert_index(size_t(router_candidates) * 32);
     for (uint32_t expert = 0; expert < router_candidates; ++expert) {
         for (uint32_t lane = 0; lane < 32; ++lane) {
             bias[size_t(expert) * 32 + lane] = router_b[expert];

@@ -1629,7 +1629,7 @@ bool SharedExpertSizing::final_rows() const {
 // the router cores / the routing exchange
 
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first, bool remap_experts) {
+    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first) {
     // (bytes; the 16 B entries: flags / CB pages kFlagBytes each)
     constexpr size_t kBiasRegion = 4, kArrivalsRegion = 5;  // (layout's "bias" and "arr")
     Regions layout = {
@@ -1650,10 +1650,6 @@ std::pair<Regions, int64_t> router_layout(
         {"route", 32 * 4 * 2},
         {"msync", kFlagBytes},  // (the PACK -> MATH word: router_math_sync_offset)
     };
-    if (remap_experts) {
-        // Keep the permutation live across all iterations and row blocks, outside the planner's scratch.
-        layout.emplace_back("remap", kBf16TileBytes);
-    }
     if (arrivals_first) {
         std::swap(layout[kBiasRegion], layout[kArrivalsRegion]);
     }

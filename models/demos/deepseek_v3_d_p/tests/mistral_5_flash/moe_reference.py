@@ -542,7 +542,6 @@ def _checkpoint_forward(mesh, moe, layer, inputs, *, measure, serving):
         width=width,
         routed_conversion=ROUTED_CONVERSION,
         routed_weight_format="bfloat4_b",
-        remapped_slots=moe.dims.router.remap_experts,
         down_ksplit=layout["down_ksplit"],
         down_workers=layout["down_core_count"],
         combine_landing=moe.options.combine_landing or "default",

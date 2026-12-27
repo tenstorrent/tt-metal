@@ -105,8 +105,6 @@ void bind_moe_head(nb::module_& mod) {
 
         Keyword args:
             resources, dtypes, accumulators, l1_free: as moe_head.
-            router_to_expert: when remap_experts is set, the physical slot for each expert in router order.
-                Selection and normalization use the original router order. Supply a permutation of [0, num_experts).
 
         Returns:
             MoEHeadWeights (device tensors).
@@ -122,8 +120,7 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("resources"),
         nb::arg("dtypes"),
         nb::arg("accumulators"),
-        nb::arg("l1_free") = nb::none(),
-        nb::arg("router_to_expert") = std::vector<uint32_t>{});
+        nb::arg("l1_free") = nb::none());
 
     ttnn::bind_function<"moe_head", "ttnn.experimental.moe_block.">(
         mod,

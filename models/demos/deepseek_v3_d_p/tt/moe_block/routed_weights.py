@@ -5,7 +5,6 @@
 
 from functools import cached_property
 
-import numpy as np
 import torch
 
 ROUTED_CONVERSION = "projected-v1"
@@ -74,33 +73,6 @@ def round_projection(weight):
     if not torch.isfinite(weight).all():
         raise ValueError("Nonfinite expert weight")
     return _closest_grid(weight.float())[0].reshape_as(weight).to(weight.dtype)
-
-
-def expert_placement(gate, chips):
-    """Spread experts with similar router rows across equal-capacity chips.
-
-    The largest positive cosines identify pairs likely to activate together. Use
-    the eighth power so many weak matches do not dominate a close match. This
-    is checkpoint-only, with stable checkpoint and chip order for equal costs.
-    """
-    if gate.ndim != 2 or not gate.numel() or chips <= 0 or len(gate) % chips:
-        raise ValueError("Expected a gate matrix with the same number of experts per chip")
-    rows = torch.nn.functional.normalize(gate.detach().float(), dim=1)
-    similarity = rows @ rows.T
-    similarity.fill_diagonal_(0)
-    costs = np.maximum(similarity.numpy(), 0) ** 8
-    if not np.isfinite(costs).all():
-        raise ValueError("Nonfinite expert similarity")
-    capacity = len(gate) // chips
-    placement = np.empty((chips, capacity), dtype=np.int64)
-    used = np.zeros(chips, dtype=np.int32)
-    score = np.zeros((chips, len(gate)))
-    for expert in np.argsort(-costs.max(axis=1), kind="stable"):
-        chip = np.argmin(np.where(used < capacity, score[:, expert], np.inf))
-        placement[chip, used[chip]] = expert
-        used[chip] += 1
-        score[chip] += costs[expert]
-    return torch.from_numpy(placement.ravel())
 
 
 class CheckpointExperts:

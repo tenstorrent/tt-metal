@@ -155,15 +155,6 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
         args.w.tensor_spec() == model.weight_spec(),
         "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
     check_dram(args.x, "x");
-    const auto& index = args.router_index;
-    const auto& router = attrs.config.shape;
-    const uint32_t index_rows = router.router_candidates + (router.remap_experts ? 32 : 0);
-    TT_FATAL(
-        index.dtype() == DataType::UINT16 && index.layout() == Layout::TILE &&
-            index.logical_shape()[-2] == index_rows && index.logical_shape()[-1] == 32,
-        "moe_head: expected the router indices to be uint16 TILE [{}, 32], got {}",
-        index_rows,
-        index.logical_shape());
     if (args.shared_input) {
         const auto& shared = *args.shared_input;
         const auto& shape = attrs.config.shape;
