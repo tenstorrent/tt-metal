@@ -16,8 +16,10 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    Op,
+    Dest,
+    EltwiseBinaryReuseDestSpec,
     Reg,
+    ReuseDestLayout,
     Step,
     get_golden,
 )
@@ -162,7 +164,7 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     )
 
 
-def _dest_to_srca_unnarrowed(cfg, source=Reg.DEST, into=Reg.SRC_A, src_format=None):
+def _dest_to_srca_unnarrowed(cfg, source=Dest(), into=Reg.SRC_A, src_format=None):
     """A golden Dest-to-SrcA step that keeps every Dest bit, where the move keeps what a source register holds."""
 
     def run(regs):
@@ -190,7 +192,8 @@ NARROWING_REL_GAP = 2.0**-20
     input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
+    # Two passes run both SyncHalf sections; one pass is kept.
+    loop_factor=[1, 2],
 )
 def test_eltwise_binary_reuse_dest_quasar(
     formats,
@@ -288,7 +291,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
-            Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
+            EltwiseBinaryReuseDestSpec(mathop, math_fidelity, reuse_dest_type), QUASAR
         )
         # Packed once and shared, as the eltwise and matmul tests do. The
         # golden reads these images and the StimuliConfig writes the same bytes
@@ -313,8 +316,9 @@ def test_eltwise_binary_reuse_dest_quasar(
                 )
             ),
             dest_acc=dest_acc,
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
+            layout=ReuseDestLayout(
+                inner_dim=inner_dim, output_tiles_in_block=output_tiles_in_block
+            ),
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
@@ -484,18 +488,21 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
     input_dimensions,
     output_dimensions,
 ):
-    test_eltwise_binary_reuse_dest_quasar(
-        formats,
-        mathop,
-        reuse_dest_type,
-        math_fidelity,
-        dest_sync,
-        tile_dimensions,
-        input_dimensions,
-        output_dimensions,
-        [PerfRunType.L1_TO_L1],
-        1,
-    )
+    # The ids carry no loop_factor, so one id runs the one-pass form and the two-pass form that
+    # runs both SyncHalf sections.
+    for loop_factor in (1, 2):
+        test_eltwise_binary_reuse_dest_quasar(
+            formats,
+            mathop,
+            reuse_dest_type,
+            math_fidelity,
+            dest_sync,
+            tile_dimensions,
+            input_dimensions,
+            output_dimensions,
+            [PerfRunType.L1_TO_L1],
+            loop_factor,
+        )
 
 
 # 32-bit Dest. A Float16_b Dest operand then reaches its source register as Tf32 while the L1 operand stays

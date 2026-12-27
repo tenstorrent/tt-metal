@@ -68,6 +68,9 @@ void ValidateNodeBounds(const ProgramSpec& spec, const CoreCoord& compute_grid_s
     for (const auto& pipe : spec.advanced_options.prefetcher_pipe_parameters) {
         check_target_nodes(pipe.receivers, "PrefetcherPipeParameter", pipe.unique_id.get());
     }
+    for (const auto& mux : spec.advanced_options.fabric_muxes) {
+        check_target_nodes(mux.node, "FabricMuxSpec", mux.unique_id.get());
+    }
 }
 
 // Does the WorkUnit have enough cores to run all of its kernels?

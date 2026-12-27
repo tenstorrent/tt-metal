@@ -12,6 +12,10 @@
 using namespace sfpi;
 
 namespace ckernel::sfpu {
+
+// The compute API (signbit_tile, signbit_tile_int32) calls these kernels once per face on this architecture.
+inline constexpr bool signbit_whole_tile = false;
+
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_signbit() {
     // This uses SFPLOADMACRO to achieve a throughput of 1 cycle per input row.

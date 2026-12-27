@@ -390,10 +390,10 @@ TEST_F(RouterTurnSetTest, ExtraPortRoleAndCapabilityCannotDisagree) {
         validate_facing_role_consistency(RoutingDirection::Z, EdgeCapability::INTERMESH, ZPortRole::EXPRESS_CHORD));
     EXPECT_ANY_THROW(
         validate_facing_role_consistency(RoutingDirection::Z, EdgeCapability::INTRAMESH_EXPRESS, ZPortRole::NONE));
-    EXPECT_ANY_THROW(validate_facing_role_consistency(
-        RoutingDirection::Z, EdgeCapability::INTRAMESH_EXPRESS, ZPortRole::INTERMESH_BOUNDARY));
+    EXPECT_ANY_THROW(
+        validate_facing_role_consistency(RoutingDirection::Z, EdgeCapability::INTRAMESH_EXPRESS, ZPortRole::BOUNDARY));
 
-    EXPECT_EQ(z_role_of(chip_with_z(EdgeCapability::INTERMESH)), ZPortRole::INTERMESH_BOUNDARY);
+    EXPECT_EQ(z_role_of(chip_with_z(EdgeCapability::INTERMESH)), ZPortRole::BOUNDARY);
     EXPECT_EQ(z_role_of(chip_with_z(EdgeCapability::INTRAMESH_EXPRESS)), ZPortRole::EXPRESS_CHORD);
     EXPECT_EQ(z_role_of(chip_with_z(std::nullopt)), ZPortRole::NONE);
 }

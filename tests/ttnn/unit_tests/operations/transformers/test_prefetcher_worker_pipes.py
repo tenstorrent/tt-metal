@@ -276,7 +276,7 @@ def test_worker_pipes_command_list_moves_pipes(device, expect_error):
     """
     layout = _Layout(device, recv_per_reader=1)
     dtype, per_core_n = _TWO_TENSORS[0]
-    ring_size = _ring_size([layout.entry_size(dtype, per_core_n)])
+    ring_size = _ring_size(device, [layout.entry_size(dtype, per_core_n)])
     _space, pipes = _make_pipes(device, layout, ring_size)
     _moved_space, moved = _make_pipes(device, layout, ring_size)
     assert moved[0].buffer_address() != pipes[0].buffer_address()

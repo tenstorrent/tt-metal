@@ -1030,6 +1030,13 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Compute kernel sentinel: the reconfig calls it records across a sequence of op inits.
+  - filter: "LLKMeshDeviceFixture.TensixComputeKernelSentinel"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Every typecast pair. The filter avoids the SingleCoreSfpu prefix so the
   # emulator nightly keeps it out of its SFPU op sweep section.
   - filter: "*.TensixSfpuTypecast/*"
@@ -1064,6 +1071,15 @@ unit_tests_llk:
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # Scalar reduce, with 32x32 and 16x32 tiles. The one tile suites are Blackhole only.
+  # LLK asserts on, so the unpack_AB tile shape checks run on the 16x32 tiles.
+  - filter: "MulReduceScalarTests/*:MulReduceScalarTinyTileTests/*:SumReduceScalar*"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+      TT_METAL_LLK_ASSERTS: 1
 
   # Eltwise binary on LLKMeshDeviceFixtureSlowDispatchOnly. Single-tile,
   # multi-tile, dest-acc, with-dest-reuse, and dest reuse through SrcA and

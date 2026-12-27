@@ -24,10 +24,9 @@ stick*/sticks* unit cases, which cover remainders and idle lanes); total volume 
 exchange scales with kernel size). Cases print their banner BEFORE running so a hang names the
 case in flight; OOM/ERROR are caught per-case.
 
-Cases tagged sim_skip=... are auto-skipped when TT_METAL_SIMULATOR is set (craq-sim AND the ZeBu
-emulator both set it); the tag text records the evidence: craq-sim artifacts (fail/hang on the sim
-only, exact on RTL) and unsupported formats. QPOOL_NO_SIM_SKIP=1 forces them all to run -- do that
-on the emulator.
+Every case runs on every target. A case tagged expect_fail=<text> is a known Quasar failure, on the
+simulator and on silicon alike: it still runs, a result containing <text> is reported as XFAIL and does
+not fail the test, and any other result (a pass included) fails it. Other archs ignore the tag.
 
 Run via plain pytest. QPOOL_ONLY=name1,name2 runs a subset. The suite also passes on WH silicon
 (the quasar op runs there), which serves as the cross-check leg.
@@ -40,6 +39,7 @@ import torch
 
 import ttnn
 from loguru import logger
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.pool_quasar_test_utils import (
     _build_input,
@@ -219,24 +219,24 @@ def _run_cases(device, cases):
         wanted = set(only.split(","))
         cases = [c for c in cases if c[0] in wanted]
     results = {}
+    quasar = is_quasar()
     for name, kwargs in cases:
         kwargs = dict(kwargs)
-        sim_skip = kwargs.pop("sim_skip", None)
-        if sim_skip and os.environ.get("TT_METAL_SIMULATOR") and not os.environ.get("QPOOL_NO_SIM_SKIP"):
-            results[name] = f"PASS (SIM-SKIP: {sim_skip})"
-            logger.info(f"QPOOL-MATRIX: {name}: {results[name]}")
-            continue
+        expect_fail = kwargs.pop("expect_fail", None)
         try:
-            results[name] = _run_case(device, **kwargs)
+            results[name] = msg = _run_case(device, **kwargs)
         except RuntimeError as e:
             msg = str(e)
             kind = "OOM" if ("Out of Memory" in msg or "beyond max L1" in msg) else "ERROR"
             results[name] = f"{kind}: {msg.splitlines()[0][:140]}"
+        if expect_fail and quasar:
+            kind = "XFAIL" if expect_fail in msg and not msg.startswith("PASS") else "NOT XFAIL"
+            results[name] = f"{kind} (expected {expect_fail!r}): {results[name]}"
         logger.info(f"QPOOL-MATRIX: {name}: {results[name]}")
     logger.info("\nQPOOL-MATRIX SUMMARY:")
     for name, _ in cases:
         logger.info(f"  {name:24s} {results[name]}")
-    failures = {n: r for n, r in results.items() if not r.startswith("PASS")}
+    failures = {n: r for n, r in results.items() if not r.startswith(("PASS", "XFAIL"))}
     assert not failures, f"{len(failures)}/{len(cases)} cases failed: {sorted(failures)}"
 
 
@@ -244,23 +244,13 @@ def _run_cases(device, cases):
 def test_qpool_c_sweep(device):
     for c in C_VALUES:
         assert c % 8 == 0, f"C={c}: ROW_MAJOR sharding needs 16B-aligned rows (C % 8 == 0 for bf16)"
-    # C >= 128 drops to the 32-stick single-core base, and C >= 384 is skipped on the SIMULATOR:
-    # the open craq-sim halo bug corrupts/stalls above the ~24KB volume class (proven
-    # threading-independent — identical failure at num_threads=1; run those on silicon/emulator).
-    c_values = C_VALUES
-    if os.environ.get("TT_METAL_SIMULATOR"):
-        skipped = [c for c in c_values if c >= 384]
-        c_values = [c for c in c_values if c < 384]
-        if skipped:
-            logger.info(f"QPOOL-SWEEP: skipping {skipped} on the sim (craq-sim volume corruption class)")
-    cases = [(f"C{c}", dict(channels=c, in_h=16 if c < 128 else 8, in_w=8 if c < 128 else 4)) for c in c_values]
+    # C >= 128 drops to the 32-stick single-core base to bound the volume.
+    cases = [(f"C{c}", dict(channels=c, in_h=16 if c < 128 else 8, in_w=8 if c < 128 else 4)) for c in C_VALUES]
     _run_cases(device, cases)
 
 
 MATRIX_CASES = [
     # kernel-size ladder @ C=64 (7/8/9 are chunked large kernels; single-core to bound halo volume).
-    # sim_skip cases fail identically at num_threads=1 on craq-sim but pass exact-PCC on WH
-    # silicon (verified 2026-09-01, full matrix) — same open sim bug class as the C>=384 sweep skips.
     # Windows of <= 8 sticks with more than 16 channels (k2x2_s2 and the two cases after it): on Quasar a face
     # shorter than 16 rows loses channels 16..31 of every 32-channel tile.
     (
@@ -284,6 +274,11 @@ MATRIX_CASES = [
     ("wide_4x32", dict(in_h=4, in_w=32)),
     # natural wide reduction: C=280 = 9 tiles > the 8-tile cap -> three 3-tile c-blocks
     ("wide_c280_3blocks", dict(channels=280, in_h=8, in_w=4, cores=1)),
+    # large window over several c-blocks: 2 chunks x 3 c-blocks per window, 8 output sticks per thread
+    (
+        "k7x7_s1_c280_large_3blocks",
+        dict(channels=280, in_h=8, in_w=4, kernel=(7, 7), stride=(1, 1), padding=(3, 3), cores=1),
+    ),
     # avg pool: basic + chunked large kernel (7x7 window = 49 rows -> 32 + 17-row PARTIAL chunk,
     # exercising the partial-chunk stale-tail fill on the avg path); padding=0 (see _run_case)
     ("avg_k3x3_s1", dict(pool="avg", kernel=(3, 3), stride=(1, 1), padding=(0, 0), cores=1)),
@@ -302,9 +297,8 @@ MATRIX_CASES = [
 # Special-case axes from the regular WH/BH unit test (tests/.../pool/test_maxpool2d.py) at
 # craq-sim-feasible sizes: the unit test's shapes are model-scale (600x600, C=32768), far beyond
 # the functional sim, so each AXIS is kept and the geometry shrunk (single-core, NHW % 32 == 0).
-# All 12 cases pass exact-PCC on WH silicon (2026-09-01). sim_skip evidence: HANG/MISMATCH is
-# bit-identical at num_threads=1 (threading exonerated); bf8b is a Metal-2.0 runtime gap on the
-# quasar path (program_spec.cpp:1731 is_data_format_supported TT_FATAL), fine on WH.
+# All 12 cases pass exact-PCC on WH silicon (2026-09-01). bf8b fails DFB format validation on Quasar
+# (is_data_format_supported), fine on WH.
 UNIT_CASES = [
     ("ceil_k3x3_s2_b4", dict(batch=4, in_h=8, in_w=4, stride=(2, 2), ceil_mode=True, cores=1)),
     (
@@ -322,7 +316,6 @@ UNIT_CASES = [
             dilation=(2, 1),
             ceil_mode=True,
             cores=1,
-            sim_skip="craq-sim HANG (T=1-identical)",
         ),
     ),
     ("asym_k3x5_s2x1", dict(kernel=(3, 5), stride=(2, 1), padding=(1, 2), cores=1)),
@@ -335,7 +328,6 @@ UNIT_CASES = [
             stride=(4, 4),
             padding=(3, 1),
             cores=1,
-            sim_skip="craq-sim HANG (T=1-identical)",
         ),
     ),
     (
@@ -347,7 +339,6 @@ UNIT_CASES = [
             stride=(2, 2),
             padding=(7, 7),
             cores=1,
-            sim_skip="craq-sim HANG (T=1-identical)",
         ),
     ),
     (
@@ -394,7 +385,6 @@ UNIT_CASES = [
             padding=(0, 0),
             shard="width",
             grid_yx=(1, 2),
-            sim_skip="craq-sim HANG (whole-window max class; avg twin passes on sim, exact on WH)",
         ),
     ),
     ("stick1_1core", dict(in_h=8, in_w=4, kernel=(8, 4), stride=(1, 1), padding=(0, 0), cores=1)),
@@ -406,7 +396,6 @@ UNIT_CASES = [
             in_w=4,
             stride=(3, 4),
             cores=1,
-            sim_skip="craq-sim HANG at T=4 (uneven lane split); exact on ZeBu RTL at T=4 (pcc=1.0, 2026-09-04) and on WH -- sim artifact",
         ),
     ),
     (
@@ -417,7 +406,6 @@ UNIT_CASES = [
             in_w=4,
             stride=(4, 4),
             cores=1,
-            sim_skip="craq-sim HANG at T=4 (uneven lane split); exact on ZeBu RTL at T=4 (pcc=1.0, 2026-09-04) and on WH -- sim artifact",
         ),
     ),  # 6 sticks: 2,2,1,1
     (
@@ -428,7 +416,6 @@ UNIT_CASES = [
             in_w=4,
             stride=(4, 4),
             cores=1,
-            sim_skip="craq-sim HANG at T=4 (uneven lane split); exact on ZeBu RTL at T=4 (pcc=1.0, 2026-09-04) and on WH -- sim artifact",
         ),
     ),
     # Output-DFB entry count = sticks x 16-wide faces; 2 sticks x 3 faces (48 channels per core) is
@@ -494,7 +481,6 @@ UNIT_CASES = [
             stride=(6, 4),
             shard="width",
             grid_yx=(1, 2),
-            sim_skip="craq-sim HANG at T=4 (uneven lane split); exact on ZeBu RTL at T=4 (pcc=1.0, 2026-09-04) and on WH -- sim artifact",
         ),
     ),
     # Per-stick scalars (avg with !one_scalar_per_core: count_include_pad=False with padding, or
@@ -508,7 +494,6 @@ UNIT_CASES = [
             padding=(1, 1),
             count_include_pad=False,
             cores=1,
-            sim_skip="craq-sim HANG at T=4 (uneven lane split); exact on ZeBu RTL at T=4 (pcc=0.99996, 2026-09-04) and on WH -- sim artifact",
         ),
     ),
     (
@@ -522,7 +507,6 @@ UNIT_CASES = [
             padding=(0, 0),
             ceil_mode=True,
             cores=1,
-            sim_skip="craq-sim HANG at T=4 (uneven lane split); exact on ZeBu RTL at T=4 (pcc=0.99995, 2026-09-04) and on WH -- sim artifact",
         ),
     ),
     # TILE output layout runs single-lane by policy (the tiled-output path is not lane-aware: at
@@ -567,7 +551,7 @@ UNIT_CASES = [
             out_layout="tile",
         ),
     ),
-    ("bf8b_k3x3", dict(dtype="bf8b", cores=1, sim_skip="Metal-2.0 DFB bfp8 unsupported (program_spec.cpp:1731)")),
+    ("bf8b_k3x3", dict(dtype="bf8b", cores=1, expect_fail="is_data_format_supported")),
     (
         "bf8b_k7x7_large",
         dict(
@@ -576,7 +560,7 @@ UNIT_CASES = [
             stride=(2, 2),
             padding=(3, 3),
             cores=1,
-            sim_skip="Metal-2.0 DFB bfp8 unsupported (program_spec.cpp:1731)",
+            expect_fail="is_data_format_supported",
         ),
     ),
 ]
@@ -629,7 +613,7 @@ DRAM_SLICED_CASES = [
             in_w=16,
             dtype="bf8b",
             dram_slice=("height", 2),
-            sim_skip="Metal-2.0 DFB bfp8 unsupported (dfb.cpp:111 is_data_format_supported), as bf8b_k3x3",
+            expect_fail="is_data_format_supported",
         ),
     ),
     # DRAM input with no slice config: the op picks the slicing (one slice at this size -> the L1 path)
@@ -662,3 +646,24 @@ def test_qpool_matrix(device):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_qpool_unit_cases(device):
     _run_cases(device, UNIT_CASES)
+
+
+def test_qpool_expect_fail_reporting(monkeypatch, expect_error):
+    # Every case runs; only the expected failure is tolerated, and only on Quasar.
+    ran = []
+
+    def fake_run_case(device, result="PASS", **kwargs):
+        ran.append(result)
+        return result
+
+    monkeypatch.setattr(f"{__name__}._run_case", fake_run_case)
+    monkeypatch.setattr(f"{__name__}.is_quasar", lambda: True)
+    monkeypatch.delenv("QPOOL_ONLY", raising=False)
+    _run_cases(None, [("ok", dict()), ("known", dict(result="ERROR: known bug", expect_fail="known bug"))])
+    assert ran == ["PASS", "ERROR: known bug"]
+    for result in ("PASS", "MISMATCH"):
+        with expect_error(AssertionError, "known"):
+            _run_cases(None, [("known", dict(result=result, expect_fail="known bug"))])
+    monkeypatch.setattr(f"{__name__}.is_quasar", lambda: False)
+    with expect_error(AssertionError, "known"):
+        _run_cases(None, [("known", dict(result="ERROR: known bug", expect_fail="known bug"))])
