@@ -81,7 +81,7 @@ def defines(items, bail=0):
         raise ValueError("HY41_SUM: 0 or 1 (the default); HY41_ROT: 1 or 4 (the default); see DECODE16.md")
     d = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
     d += [("HAS_DSA", str(2 * int(any(k == DSA for k, _ in items))))]  # 2: all users at once (1 was the deleted first version)
-    return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), ("U_SUM", os.environ.get("HY41_SUM", "1")), ("U_ROT", os.environ.get("HY41_ROT", "4"))] + [("V_COUNT", "1")] * (os.environ.get("HY41_COUNT") == "1")
+    return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), *([("U_GWRONG", "1")] if os.environ.get("HY41_GUESS_WRONG") == "1" else []), ("U_SUM", os.environ.get("HY41_SUM", "1")), ("U_ROT", os.environ.get("HY41_ROT", "4"))] + [("V_COUNT", "1")] * (os.environ.get("HY41_COUNT") == "1")
 
 
 class Decode16:

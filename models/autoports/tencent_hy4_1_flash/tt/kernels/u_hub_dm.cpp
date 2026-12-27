@@ -161,7 +161,7 @@ void kernel_main() {
                     while (entry(B, j, ntab)[T_KIND] != MOE) ++j;
                     volatile tt_l1_ptr uint16_t *to = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + guess_at(moe)),
                                                 *best = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + GBEST + entry(B, j, ntab)[T_SUB] * 32);
-                    for (uint32_t i = 0; i < GPLACE / 2; ++i) { const uint32_t v = best[i]; to[i] = v <= 512 ? v : 0; }  // bounded here, so for readers and compute kernels alike
+                    for (uint32_t i = 0; i < GPLACE / 2; ++i) { const uint32_t v = best[i]; to[i] = v == 0 || v > 512 ? 0 : U_GWRONG ? ((v - 1) ^ 256) + 1 : v; }  // bounded here, so for readers and compute kernels alike
                     (void)to[GPLACE / 2 - 1];
                 }
                 bcast(UNI, UNI_BYTES + 2 * GPLACE, S_ID, moe);
@@ -178,9 +178,11 @@ void kernel_main() {
                     const uint32_t sub = entry(B, it, ntab)[T_SUB];
                     volatile tt_l1_ptr uint16_t *s = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + GSCORE + sub * 1024),
                                                 *g = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + guess_at(moe - 1)), *to = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + GBEST + sub * 32);
-                    uint32_t hits = 0;
-                    for (uint32_t k = 0; k < GN; ++k) hits += g[k] && (uni[(g[k] - 1u) >> 5] >> ((g[k] - 1u) & 31) & 1);
+                    uint32_t hits = 0, given = 0;
+                    for (uint32_t k = 0; k < GN; ++k) given += g[k] != 0, hits += g[k] && (uni[(g[k] - 1u) >> 5] >> ((g[k] - 1u) & 31) & 1);
                     L(B + GHITS)[it % ntab] = hits;
+                    volatile tt_l1_ptr uint32_t* sum = L(B + GSUM);
+                    sum[0] = sum[0] + hits; sum[1] = sum[1] + given - hits; sum[2] = sum[2] + (given == 0); sum[3] = sum[3] + 1;
                     for (uint32_t i = 0; i < 512; ++i) { const uint32_t v = s[i]; s[i] = v - (v >> 4); }
                     for (uint32_t u = 0; u < U; ++u)
                         for (uint32_t j = 0; j < 16; ++j)

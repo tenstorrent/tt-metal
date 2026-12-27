@@ -13,6 +13,11 @@ namespace d16 {
 constexpr uint32_t GN{U_GUESS};
 constexpr uint32_t GAT = UNI + UNI_BYTES, GPLACE = 32;                                  // up to 16 guesses of 16 bits
 constexpr uint32_t GSCORE = 0xF7000, GBEST = GSCORE + 42 * 1024, GEND = GBEST + 42 * 32, GHITS = 0xF6400;  // hub: scores, the best of each layer, hits (tests)
+constexpr uint32_t GSUM = GHITS + 512;  // hub, sums since the program was loaded: guesses needed, guesses not needed, items without a guess, items (tests)
+// U_GWRONG (tests): the hub hands out other experts than the best, so that nearly all guesses are wrong
+#ifndef U_GWRONG
+#define U_GWRONG 0
+#endif
 static_assert(GN <= 16 && GN % 4 == 0 && GAT + 2 * GPLACE <= K && GEND <= EVR);
 inline uint32_t guess_at(uint32_t round) { return GAT + (round & 1) * GPLACE; }
 inline uint32_t bits_of(uint32_t v) {

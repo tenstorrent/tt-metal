@@ -47,8 +47,11 @@ void kernel_main() {
     const volatile tt_l1_ptr uint32_t* uni = L(B + UNI);
     uint32_t xbase = 0;
 #if U_GUESS
-    static_assert(SLOTS_E >= GN / 4 * XB);
-    uint32_t mine = 0;  // 0: the guesses of this item not looked at, 1: they are the list, 2: over
+    // More guesses than the ring holds are allowed: the rest waits for room like any expert, and attention's weights go on meanwhile (below).
+    // Counted since the load of the program, for the tests: cnt[1] guesses that found the ring full, cnt[2] other experts that did, cnt[3] items whose guesses
+    // were all asked for before the set was there, cnt[4] after it
+    uint32_t mine = 0;  // 0: the guesses of this item not looked at, 1: they are the list
+    uint32_t full = NQ;
     auto early = [&]() { invalidate_l1_cache(); return mine == 1 && !reached(B + S_ID, round + 1); };
 #endif
     while (si < items || xi < items || fly || e < n) {
@@ -61,8 +64,14 @@ void kernel_main() {
             if (e < n && !later && cb_pages_reservable_at_back(SE, x.fly + 1)) {
                 issue(x, xbase + list[e] * EXPERT + p * BURST, p == XB - 1 ? LAST : BURST);
                 if (++p == XB) p = 0, ++e;
+#if U_GUESS
+                if (e == n && p == 0 && mine == 1) ++cnt[early() ? 3 : 4];
+#endif
                 continue;
             }
+#if U_GUESS
+            if (e < n && !later && e != full) full = e, ++cnt[mine == 1 ? 1 : 2];
+#endif
             if (si < items && cb_pages_reservable_at_back(SS, s.fly + 1)) {
                 volatile tt_l1_ptr uint32_t* t = entry(B, item0 + si, ntab);
                 issue(s, t[T_STATIC] + sp * BURST, BURST);
@@ -93,6 +102,7 @@ void kernel_main() {
                 const volatile tt_l1_ptr uint16_t* g = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(B + guess_at(round));
                 xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
                 n = e = 0;
+                full = NQ;
                 for (uint32_t k = reader; k < GN; k += 4) if (g[k]) list[n++] = g[k] - 1;
                 mine = 1;
                 continue;
@@ -108,6 +118,7 @@ void kernel_main() {
             rest_of(uni, reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(B + guess_at(round)), reader, [&](uint32_t j, uint32_t low, uint32_t) { list[n++] = 32 * j + __builtin_ctz(low); });
             step = 16;
             mine = 0;
+            full = NQ;
 #else
             const uint32_t j = step - 1;
             for (uint32_t b = uni[j]; b; b &= b - 1, ++rank)
