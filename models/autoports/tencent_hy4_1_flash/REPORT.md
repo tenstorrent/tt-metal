@@ -1,4 +1,4 @@
-Status: current: final build b65827b9127 (prefill wave 1 and item 8, one user ring + dsa + page, fitted experts, drafter off): decode times on real pages, then soak | started at: 2026-12-27T16:57:00Z | next: soak in its final form, prefill table, then round 2 on the server: all gates and evals | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
+Status: current: one user's decode times on real pages and prefill of a million tokens on the final build b65827b9127 (soak passed) | started at: 2026-12-27T18:09:12Z | next: round 2 on the server: all gates and evals | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -455,6 +455,16 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 
 ## Stability
 
+**Final build b65827b9127: PASS, 30 minutes** (1227_171537_soak, 2026-12-27 17:35-18:09Z, tests/test_soak.py of f9296ff232a, seed 5, drafter off): 75,039 steps of 16 users, 7,237 of one, 772 stretches, 1,639 prompts, 97 of them whole ones with
+1,351 steps between their calls, 0 wrong tokens, longest wait 24 ms, no wait gave up, logits behind the 9 whole prompts looked at finite. New in this form: every slot samples at temperature 1 with its own seed, each slot's first 32 tokens in either program are taken behind freshly read
+prompts and every later stretch has to begin with them, and the references have to hold at least 20 different tokens in 256 (16 users: 20 to 93 in all 16 slots; one user: 41 to 102 in the 10 slots that ran 256 steps in one stretch, the other 6 were compared over shorter ones).
+Why the form changed: a short soak (1227_145733, 3 minutes) failed on that count alone, slot 2 of the one-user program with 14 different tokens under greedy decoding. Same prompt, same build, freshly read: the same 14 (1227_170309), so the text repeats itself; on the final
+build's prefill the reply is another one (30 different tokens; against fp32 KL 0.0070, top-1 98.8 %). The limit of 20 was not changed.
+
+**A stop, most probably of the host, not proven** (1227_165714_real16, final build, 17:04Z, a test and not the server): the 16-user measurement stood still in its second round and the watchdog ended it after 300 s. There was no dump. In those ten minutes two CPU passes of the fp32
+reference ran beside it and the host swapped 12,000 pages a second in and out; in tests a wait for the host's lookup rows gives up after 0.22 s, and after that the program can stand for good (DECODE16.md). The server's waits have no such limit. The same measurement on a quiet host, with a dump prepared, ran
+through all 16 rounds with 0 late rows and no wait given up. Rule from this: nothing heavy runs beside the boards.
+
 **One user's faster decode (02914c3a3f8: ring 56 + 8, faster choice of groups, page read; with prefill wave 1 and the adapter's fix): 30 minutes, printed PASS, does not count until it is shown that its tokens varied** (2026-12-27 13:01-13:35Z, log 1227_125723_spec): 71,283 steps of 16 users, 8,566 of one, 1,663
 prompts, 0 wrong, longest wait 29 ms, no wait gave up. The final build is soaked again.
 Why it does not count (14:52Z): the soak compares a build with itself, and neither its log nor saved data say how many different tokens the reference held. A run at 14:41Z (1227_134238_spec, test builds `eng`, `englate` and
@@ -557,7 +567,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - On long text that the model reads rather than writes, above all chat headers and user text behind a long session, its predictions change with rounding of any kind (chunk size, cached or fresh prompt, batch): KL around 1 between two correct ways, also in fp32 with noise of 7e-4. Tokens the model writes agree to 0.0003-0.006. See Accuracy.
 - Prefill's sums over the experts do not depend on the order in which contributions arrive as long as partial sums stay below 8. Bound measured: 6.01, in layer 8 with one text (p_fbig1; largest sum 5.97). Other layers and texts were not measured with the bound;
   above 8 two reads of one prompt could differ in last bits. No repeat in any test or soak so far has differed. A constant that is exact below 16 is prepared (X_BIG 12), not tested, not in.
-- Host memory: about 90 GB that no process owns have gone since this run began (available with nothing running: 205 GB on 12-25, about 120 after the first day, about 110 since; sar). The likely holder is the board driver, by what is known of it from other hosts, not shown here;
+- Host memory: about 115 GB that no process owns have gone since this run began (available with nothing running: 205 GB on 12-25, about 120 after the first day, 89 at 18:09Z on 12-27, so about 115 gone by now; sar). The likely holder is the board driver, by what is known of it from other hosts, not shown here;
   a reboot is expected to give it back and was not possible during the run. A server with its lookup tables and the evals' containers fits in what is left; watch it on a host that opens the boards hundreds of times between reboots.
 - **The fitted 4-bit experts are not in the repository.** They are 84 GB in `work/gptq/gptq2` on this host, the images made from them 86 GB in `work/weights`. Copy one of the two folders to serve elsewhere; without them the server stops at the start and
   names the commands. Fitting them again takes a server for the calibration text and about 8 h of CPUs (README.md, "Weights"), gives other bits, and has to pass section 4 again. `HY41_EXPERTS=plain` needs only the original weights.
