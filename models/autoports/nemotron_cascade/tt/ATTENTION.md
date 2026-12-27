@@ -1102,3 +1102,87 @@ ATTENTION layer. No exponent or tree order changed.
 Device time 00:13:54–00:18:03 UTC, 0.069 h after 0.085 h queued.
 Analysis and selection 00:16:52–00:18:39 UTC (0.030 h including
 waiting for the remaining sparse cases, 0.03 h estimated).
+
+### Remaining bitwise opportunities at one million tokens
+
+Piecewise trapezoids through the measured fixed-peak T1024 times
+at prefix 8,193 through 1,047,552 above, with zero cost at prefix
+zero for sizing, sum to about 398 s for 1,024 chunks and six
+attention layers. Adding 110 ms per chunk for the rest of the
+forward pass (109.864 ms headless at short prefix on 296a33e7a88)
+gives ~511 s. This is an estimate using synthetic KV pages.
+It omits serving overhead and the dependence of stationary maxima
+on the prompt. A further 5% end-to-end improvement needs about
+25.5 s, or 8.3 ms per mixer on the last T1024 assuming a linear
+gain with prefix length.
+
+* There are 768 four-head stripes in seven waves on 110 workers.
+  Two workers split a single four-head task. The last wave is
+  already close to full. On 845e86d6bb7 removing the KV reads
+  saved just 0.142 ms before the recent math reductions. The
+  measured read-only time of 88.085 ms is still well below
+  127.055 ms. Changing KV reuse alone is unlikely to help.
+* The existing schedule overlaps three QK products and one PV
+  product with four exponential passes. Consider scaling the
+  old stationary state on PACK while MATH runs the next PV,
+  storing the scaled state separately and using L1 accumulation
+  for the addition. Both operations must round independently.
+  At most 3/4 of a 14.45 ms PV floor remains to hide, and removing
+  two SFPU instructions across five tiles saves up to 4.52 ms of
+  issue. This requires five extra FP32 tile writes per head per
+  page, about 9.04 ms at 32 bytes/cycle per core. If serialized
+  this leaves 6.3 ms before the stationarity fraction, branch
+  and format costs. Four PV tiles leave only four free slots
+  for those five tiles. With the earlier 84% illustrative
+  stationarity rate this looks like less than 5 ms. It would
+  need a different synchronization schedule to hide those writes.
+* Two separately rounded operations center and scale a vector.
+  A load macro folding two of the four load, arithmetic and
+  store instructions would save 3.62 ms at ideal issue across
+  268,435,456 vectors. Folding one load into the max comparison
+  would save another 1.81 ms. Immediate offsets already saved
+  8.19 ms of the earlier 22.69 ms exposed by the two skip tests.
+  The old issue gap is therefore mostly gone.
+
+These are sizing estimates with overlapping costs. No single
+bitwise alternative above looks likely to recover 8.3 ms. Leave
+corrected unity off. At 1M its extrapolated ~37 s saving comes
+with changed BF16 activations and higher short-context costs,
+without a clear FP32 gain. No joined cross-arithmetic or corrected
+packed-prompt comparison was performed. All selected defaults
+above use the original factors.
+
+Estimate 0.09 h. Design review, calculations and draft from
+00:23:15–00:28:32 UTC, 0.088 h overlapping the queue.
+
+### Exact exponent reconstruction decision
+
+Run `20261227-003135-becf7444117` with `CASCADE_UNITY=0`,
+`CASCADE_FIXED_PEAK=1` and `test_attention_scale --reps 1`.
+All three algorithms gave raw maximum absolute error 3.795e−8,
+relative error 7.435e−8 and zero BF16 differences on 409,600
+inputs. A further 409,600 boundary inputs, including 131,072 near
+the normal to subnormal transition, matched the original FP32 bits
+on every rank. All 40 four-rank attention comparisons were exact,
+including zero query, gains 40 and 32,000 and an unaligned prefix.
+The following medians use three samples in ms.
+
+| Prefix | T | Original | Late | Early | Original repeat |
+|---:|---:|---:|---:|---:|---:|
+| 32,768 | 128 | 0.932 | 0.924 | 0.930 | 0.934 |
+| 8,193 | 1,024 | 2.436 | 2.425 | 2.456 | 2.440 |
+| 32,768 | 1,024 | 5.640 | 5.589 | 5.579 | 5.624 |
+| 131,072 | 1,024 | 18.046 | 17.885 | 17.897 | 18.104 |
+| 262,144 | 1,024 | 34.155 | 33.732 | 33.752 | 34.177 |
+| 1,047,552 | 1,024 | 127.028 | 125.533 | 125.489 | 127.341 |
+
+The midpoint control gives incremental savings of 1.651 ms late
+and 1.696 ms early, near the one-instruction 1.81 ms estimate.
+The same trapezoid estimate gives 5.11 and 5.15 s respectively
+for the cold 1M prompt, about 1%. Keep the 22-instruction
+implementation. The 21-instruction alternatives remain isolated
+to the tests. Neither went through joined qualification.
+
+Board 00:31:35–00:32:12 UTC, 0.010 h after 0.226 h queued.
+Analysis and documentation 00:32:12–00:32:52 UTC, ~0.011 h
+against 0.02 h estimated.
