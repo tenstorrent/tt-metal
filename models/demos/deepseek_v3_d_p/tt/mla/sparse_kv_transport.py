@@ -196,6 +196,7 @@ class SparseKvTransport:
         block_cyclic_chunk_local: int,
         cache_batch_idx: Optional[int] = None,
         compact: bool = False,
+        separate_kv: bool = False,
         prefetch=None,
     ) -> ttnn.Tensor:
         """Attend to selected rows with the TP split on sequence.
@@ -279,6 +280,7 @@ class SparseKvTransport:
             idx,
             v_dim=v_dim,
             kv_format=kv_format,
+            separate_kv=separate_kv,
             scale=scale,
             k_chunk_size=k_chunk,
             cache_batch_idx=cache_batch_idx,

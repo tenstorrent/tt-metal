@@ -228,6 +228,7 @@ class FlashDsa(SparseKvTransport):
             indices,
             v_dim=256,
             kv_format=cache.kvpe.format.sparse_sdpa_format,
+            separate_kv=True,
             scale=256**-0.5,
             block_cyclic_chunk_local=CHUNK // self.sp_factor,
             compact=compact,

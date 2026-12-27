@@ -258,7 +258,7 @@ def _pack_scaled_fp8_kv(latent, scales, rope):
     return raw.view(torch.float8_e4m3fn)
 
 
-def test_sparse_sdpa_golden_decodes_packed_scaled_fp8_kv():
+def test_sparse_sdpa_golden_decodes_packed_scaled_fp8_kv(expect_error):
     torch.manual_seed(16)
     latent_dim, rope_dim, tokens = 512, 64, 3
     latent = torch.randn(1, 1, tokens, latent_dim).to(torch.float8_e4m3fn)
@@ -283,8 +283,10 @@ def test_sparse_sdpa_golden_decodes_packed_scaled_fp8_kv():
     # The same storage holds independent V and K. Check both sets of per-block scales
     # and the default 256-wide softmax scale against a direct two-key reference.
     q = query[..., :256]
-    separate = golden(q, packed, indices, 256, kv_format=fmt)
-    prefix = golden(q, packed[..., :528], indices, 256, kv_format=fmt)
+    with expect_error(ValueError, "sparse KV width"):
+        golden(q, packed, indices, 256, kv_format=fmt)
+    separate = golden(q, packed, indices, 256, kv_format=fmt, separate_kv=True)
+    prefix = golden(q, packed[..., :528], indices, 256, kv_format=fmt, separate_kv=True)
     torch.testing.assert_close(prefix, separate, rtol=0, atol=0)
     v, k = logical[0, 0, :, :512].chunk(2, dim=-1)
     scores = q[0, :, 0] @ k[[0, 2]].T * (256**-0.5)

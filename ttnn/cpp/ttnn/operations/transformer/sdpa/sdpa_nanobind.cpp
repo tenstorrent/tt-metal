@@ -471,9 +471,10 @@ void bind_sdpa(nb::module_& mod) {
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
 
         Keyword args:
-            kv_format (SparseKVFormat): storage format of `kv`. With SCALED_FP8 and K_DIM = v_dim = 256, the
-                512 FP8 columns store [V | K]. Pass the full 656-byte row or its 528-byte prefix through the scales.
-                This case requires BF16 queries without an attention sink.
+            kv_format (SparseKVFormat): storage format of `kv`.
+            separate_kv (bool): With SCALED_FP8, read independent [V | K] vectors followed by the scales.
+                K and V must both have width v_dim. Any trailing BF16 RoPE tiles are ignored.
+                Requires BF16 queries without an attention sink. Defaults to False (one shared latent).
             attention_sink (ttnn.Tensor, optional): [1, 1, 1, H] unpadded interleaved ROW_MAJOR BF16
                 tensor in DRAM. One scalar per head, shared across tokens. As in classic SDPA, the sink
                 is multiplied by scale and contributes only to the softmax denominator. DeepSeek-V4
@@ -517,7 +518,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("separate_kv") = false);
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,
