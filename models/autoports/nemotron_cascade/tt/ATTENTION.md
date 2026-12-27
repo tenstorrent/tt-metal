@@ -2004,3 +2004,233 @@ and traffic reported above. At B1/32768 each selected layer adds
 06:03:18–06:07:58 UTC, .078 h. The standalone test additionally
 checks the fourth plane's exact projection agreement and inactive
 cache sentinels.
+
+### Device matrix for compensated gathers
+
+cf89e8255c1, Dec 27 06:16:13–06:18:34 UTC. Exit 0 in 141.03 s
+(.039 h). All four scalar gather modes and the original auto
+selector passed exact equality on all four ranks at every active
+count in every tested bucket. The tests included shuffled page
+tables, sparse placements, independently computed B1 controls and
+byte comparisons of the entire prefilled cache, including the unused
+zero page. The table gives per-layer µs for L12 at precision mode
+4 with split K, FP32 TP, relay 11 and return 3. Balanced inputs
+have initial positions 641, 642 and so on. In the mixed portion
+the left operand of each slash is the bucket width, the right the
+number of active rows. Parentheses around a bucket indicate the
+balanced test.
+
+| Bucket or mixed | 0 | 1 | 2 | 3 | 0 repeat |
+|---|---:|---:|---:|---:|---:|
+| (16) | 155.72 | 189.00 | 142.90 | 165.64 | 155.06 |
+| (8) | 121.91 | 117.96 | 118.03 | 115.93 | 122.57 |
+| (6) | 118.32 | 113.47 | 113.80 | 112.09 | 117.75 |
+| (4) | 115.24 | 110.90 | 109.92 | 109.78 | 115.11 |
+| (2) | 112.13 | 109.93 | 107.50 | 105.42 | 112.69 |
+| (1) | 106.30 | 103.79 | 101.92 | 99.11 | 106.45 |
+| 1/1 | 105.68 | 103.48 | 101.13 | 97.86 | 105.59 |
+| 2/2 | 113.11 | 108.30 | 107.16 | 105.28 | 111.69 |
+| 2/1 | 112.01 | 108.13 | 106.53 | 103.69 | 112.12 |
+| 4/4 | 113.18 | 111.45 | 108.60 | 106.89 | 113.83 |
+| 4/3 | 113.33 | 109.62 | 107.61 | 105.50 | 113.63 |
+| 6/6 | 118.64 | 114.15 | 113.54 | 111.32 | 118.77 |
+| 6/5 | 115.25 | 110.18 | 109.22 | 107.59 | 115.33 |
+| 8/8 | 121.89 | 118.02 | 118.86 | 115.78 | 122.20 |
+| 8/7 | 119.73 | 115.58 | 115.14 | 112.94 | 119.49 |
+| 16/16 | 159.10 | 188.04 | 145.79 | 169.47 | 159.34 |
+| 16/15 | 159.27 | 189.66 | 145.28 | 168.87 | 158.94 |
+
+Gather 3 won for B1–B8, gather 2 for B16 in all 17 tests.
+`CASCADE_ATTENTION_GATHER=auto` now applies that selector.
+The scalar settings remain available. The original auto measurements
+used 3 only at B1 and 2 elsewhere. The change to the selector does
+not change any scalar kernel.
+
+Cold T1024 control, V on writer, paired-reader, V on writer and
+control times were 2130.02, 2123.04, 2122.62, 2127.44 and 2131.72 µs.
+T128 in the same order gave 241.81, 265.44, 242.61, 241.31 and
+243.07 µs. All outputs, projections and cache writes were exact.
+No consistent cold advantage for paired readers was seen, and
+V on writer had slightly better long-context throughput.
+
+The CPU controls and note preparation at 47e6a896843 continued
+through 06:09:39 (.028 h since 06:07:58). The following device
+queue wait to 06:16:13 took .109 h, separate from the test itself.
+
+5fb083873a1 applied the selector after the measurement. Estimate
+.02 h for the choice. Review and commit 06:18:34–06:19:24 UTC,
+.014 h.
+
+### Query and key grid timing
+
+e8cce12f3ea ran 06:19:39–06:21:45 UTC (.035 h versus an
+estimate of .067 h), with a .004 h gap after the selector
+change. This snapshot kept gather 3 at B1 and 2 at B16.
+`tt.test_attention_precision` used `--teacher` with exact L5
+at 1M, `--layers 12 19 --sizes 1024 128 32 16 1 --modes 4
+--split-key --decode-prefix 641 --verify-joins --query-bits
+0 4 4 3 --key-bits 0 0 4 0`. V used the writer. A full
+T1024 agreed exactly with eight T128 calls at the maximum
+context for each row in the table. All cold prompt widths,
+packed and partial writes, K low components, TP ranks and B1
+versus B16 on the same positions agreed exactly within each
+precision setting.
+
+| Q/K bits | L5 post, 1M | L12 post, cold | L19 post, cold | L5 mixer ms | L12 T1024 µs | T128 µs | B1 µs | B16 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0/0 | .000268 | .002412 | .002807 | 151.627 | 2126.20 | 239.00 | 104.35 | 156.63 |
+| 4/0 | .000232 | .001457 | .001498 | 149.179 | 2147.29 | 249.96 | 100.03 | 143.89 |
+| 4/4 | .000222 | .001169 | .000752 | 158.638 | 2156.92 | 242.20 | 100.41 | 143.80 |
+| 3/0 | .000228 | .001475 | .001307 | 149.968 | 2148.47 | 243.15 | 98.87 | 142.78 |
+
+The 4/4 option reduced the relative T1024 post error at every
+probe layer. The final mixer cost 7.01 ms extra versus control,
+about 22 s on a cold 1M prompt if it scales linearly. Raw
+high-plane K error increased from .001649 to .020595 on L5.
+Its two-plane reconstruction reached .000051 and the subsequent
+score product benefited from the shared grid. Rounding just Q
+helps, though less on L19. The additional degree of freedom
+is the fifth key bit and a local third query.
+
+### Rounded query and the fifth K bit
+
+e31a67d400b compared 4/5 with a four-product score, 4/5 with
+a three-product score and 3/5 with a three-product score. The
+three-product kernel combines both query planes only for the
+small K component. The main K term keeps both products at
+full precision. The fixture, checks and cold sizes match the
+previous table. Add `--query-bits 4 4 3 --key-bits 5 5 5
+--round-query 0 1 1` in place of the earlier bit grid.
+
+| Q/K bits, products | L5 post, 1M | L12 post, cold | L19 post, cold | L5 mixer ms | L12 T1024 µs | T128 µs | B1 µs | B16 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4/5, four | .00022204 | .0011771 | .0007318 | 161.637 | 2156.39 | 241.52 | 100.15 | 143.33 |
+| 4/5, three | .00022214 | .0011843 | .0007492 | 150.576 | 2167.64 | 243.80 | 100.18 | 143.72 |
+| 3/5, three | .00022348 | .0011798 | .0007527 | 150.381 | 2162.29 | 240.86 | 100.08 | 143.51 |
+
+All three configurations passed exact cache, TP and split-join
+checks within configuration. The fifth K bit reduced reconstructed
+L5 error to .00004389, with high-plane error .01028244. At 4/5
+the three-product path saves an estimated 34 s per cold 1M
+across six layers. This uses linear growth from zero to the
+measured 11.061 ms delta at the last of 1024 chunks. The same
+estimate across 17 cold prompts is .16 h. The added post error
+on L5 was .00000010. Keep four query bits, pending full-model
+checks. K35 estimated .05 h and ran 06:47:16–06:48:42 UTC
+(.024 h), with .015 h to the next run.
+
+Parallel preparation included .238 h between the last query
+trial and 06:36:00, and .124 h from 06:39:52 to K35, including
+queue waits and review. The max observer at 5d6dc37f56d ended
+on a descriptor allocation error after position 1048224 in
+`collective.py`, before any tensors for the inherited controls
+were saved. Its .243 h run overlapped that interval. Initial
+triage took .012 h at 06:45:33. The descriptor correction is
+tracked with the observer.
+
+### Compensated V and independent NoC streams
+
+aa6c74bae36 ran 06:49:35–06:51:44 UTC in 129.03 s (.036 h
+versus .05 h estimated). Add `--split-value --probe-v` and
+use `--sizes 1024 512 256 128 32 16 8 6 4 2 1 --query-bits
+4 4 --key-bits 5 5 --round-query 0 1`. All 11 sizes passed
+on L12 and L19 for both arithmetic modes. Checks include exact
+cache and output comparison across splits, independent ranks
+and inactive slots. Both T1024 results agreed exactly with
+eight T128 appends at 1M. The estimated added L5 mixer time
+was 30–50 ms. The actual additions were 23.897 ms for four
+products and 44.734 ms for three. Four products improved
+accuracy and reduced the T1024 latency for this schedule. The
+timing reversal is reproducible between rounds of the writer
+test. T128 and the short 641-position measurements are shown
+separately.
+
+| Q/K products | L5 post, 1M | L12 post, cold | L19 post, cold | L5 mixer ms | L12 T1024 µs | T128 µs | B1 µs | B16 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| four | .00021974 | .0006469 | .0005288 | 185.534 | 2178.15 | 242.94 | 101.70 | 151.51 |
+| three | .00021987 | .0006609 | .0005523 | 195.310 | 2187.55 | 244.50 | 101.36 | 150.62 |
+
+| Q/K products | Last chunk size | V on writer, ms | V on reader, ms | V on writer repeat, ms |
+|---|---:|---:|---:|---:|
+| four | 1024 | 186.115 | 283.611 | 185.739 |
+| four | 128 | 27.691 | 30.717 | 27.699 |
+| three | 1024 | 196.118 | 275.815 | 196.372 |
+| three | 128 | 26.190 | 35.104 | 26.066 |
+
+Reconstructed V on L5 improved from .0016210 to .0001592.
+Full four-product Q4K5 with low V reduced cold post error on L12
+by 45.0% and L19 by 27.7%. The smaller L5 gain at 1M suggests
+checking inherited conditional errors again once the long teacher
+is saved. Across all six layers the estimated incremental TTFT
+per cold 1M is 73.4 s versus full Q4K5 with only one V plane or
+107.4 s versus three-product Q4K5 with only one V plane. These
+correspond to about .35 h or .51 h for 17 cold requests.
+
+### GQA decode stream controls
+
+ab8a0157dc3 added `tt.test_attention_streams` at 06:36:00–
+06:39:52 UTC. Estimated .06 h, actual .064 h. Four 256-byte
+planes at 32768 tokens cost 32 MiB/chip/layer, or 65.536 µs
+at 512 GB/s. B16 multiplies those numbers by 16, with independent
+randomly permuted physical pages. An additional V plane costs
+16.384 µs at B1 and 262.144 µs at B16. Across all six layers
+at 80% bandwidth the corresponding added times would be .123 ms
+and 1.966 ms. The shape makes stream balance important. At B1
+the 257 pages including the new append are spread across 96
+workers, and most workers read just three pages. Moving V to
+the other NoC spends a large fraction of that time waiting for
+the initial Q transfer. The stagger control instead varies
+the bank selected by each worker on the same NoC.
+
+**Cross-rank sharing bound.** Even an ideal halving of four-plane
+DRAM traffic can save only 32.768 µs/layer at B1 under the DRAM
+floor, or 41 µs/layer if both versions sustain 80%. Transferring
+the remote half of the cache in the latter interval calls for
+409.6 GB/s per rank, beyond the direct links. A distinct mapping
+could exchange the 4096-byte query with its paired rank and
+use the still-free lower half of each tile for eight more heads.
+To preserve the exact virtual merge tree, one rank could own
+leaves 0–31 and 64–79 and the other leaves 32–63 and 80–95.
+Only 48 workers would then source memory in parallel. Two
+partial numerators with their maxima and sums would have to
+cross back for a final local merge. With an estimated 12–25 µs
+of exchange delay and lower worker occupancy there is little
+margin over the local method. This is a bound only. The benefit
+would grow at larger batches.
+
+**Randomized page timing.** ab8a0157dc3 ran from 07:07:01
+to 07:07:53 (.014 h, estimate .02 h) after a .255 h wait
+including analysis and documentation from the previous test.
+`tt.test_attention_streams --modes 00 45 45r 45v 45rv`
+used mode 4, FP32 TP and auto gather. All rank and cross-batch
+checks passed exactly. All times below are traced complete
+decoder-layer timings in µs, excluding host conversion. Each timing
+is the median of five averages over 16 paired replays.
+
+| Q/K bits | Score products | V planes | B1 | B16 |
+|---|---:|---:|---:|---:|
+| 0/0 | 3 | 1 | 178.167 | 1055.595 |
+| 4/5 | 4 | 1 | 179.034 | 1077.352 |
+| 4/5 | 3 | 1 | 178.822 | 1055.863 |
+| 4/5 | 4 | 2 | 210.190 | 1409.978 |
+| 4/5 | 3 | 2 | 208.894 | 1389.506 |
+
+For the four-product score, low V adds .187 ms at B1 and
+1.996 ms at B16 across six such layers, close to the full
+bandwidth estimate at B16. At B1 with three products and
+two V planes, activating the independent V writer above
+one page per worker cost 193.178 µs versus 208.894 before
+and 209.374 after. Staggering the same-NoC reads alone
+cost 207.662 µs. This suggests an all-layer gain near 96 µs
+at 32768. Projection overheads and cache writes are included.
+
+3ecd51c4c74 permits the same change in the integrated layer,
+using `CASCADE_GQA_B1_STREAM=1`. The selector only affects split
+V with batch size one. Valid settings are 1 through 8 pages per
+worker, with the unchanged threshold of 8 when unspecified.
+The reader and writer compile with the same constant. The
+earlier reader-only regime still covers contexts 0 through
+12287, even with the new setting. A host C++17 test extracted
+the exact selector and verified all contexts 0 through 1048576
+with each of the eight possible thresholds. Staging, hook and
+host check 07:07:53–07:09:31 (.027 h versus .04 h estimated).
