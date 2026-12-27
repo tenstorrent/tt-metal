@@ -779,6 +779,10 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
     One user to usual pass: -3.49 by the choices, -4.98 on the boards; moved to usual: -3.95 and -6.13. So the choices have the right direction and about two thirds of the size, and 5.0 was asked. What the rest is, was not found.
     The table also says that the jump does not come from layer 14, where the latents part first: that expert moves the token by 0.02 and 0.12. It comes from experts chosen in layers 15 to 25, and the groups hardly count.
     One run each; the base of this arithmetic moves by about 1.2 between runs.
+  - **The routers have no fault there** (08:06Z, 1227_073812_spec, old build; `work/spec/judge_8197.py`). Scores computed on the host from what each program's router had, fp64, gate weights bf16 as the boards hold them (the checkpoint's
+    own values). Layers 1, 2, 8 and 14, usual pass, moved pass and one user: largest error of a score 2.2e-4 (limit 4e-4). The 16 chosen are the best of the host's scores in 11 of the 12 cases; in the twelfth (moved pass, layer 8,
+    145 for 191) the host's gap is 3.8e-5, below twice the error of 1.8e-4. So the programs choose differently because their inputs differ, and every one chooses rightly by its own.
+    For information, the layers which were not judged: among all 41 the largest error is 5.5e-4 (one user, layer 37), and 4e-4 is exceeded in 8 of the 123 cases, in none of them with another choice than the host's.
   - **The exchange was not complete, one last test, written down before it runs (08:00Z).** Only 8197's own choices were exchanged. Each program has also computed the rows 8192 to 8196 itself, with its own experts and groups, and
     their latents and keys go into 8197. So: the choices of all layers at 8192 to 8197 are read from the boards (old build, usual pass and one-user program), and all of them are exchanged together in the formats' arithmetic, usual
     pass and one user side by side in one run. Four such runs, with 3, 4, 5 and 6 threads. The bar stays 5.0: the mean over the four runs of the change in log odds at 8197, one user minus usual pass, has to reach it (the mean,
