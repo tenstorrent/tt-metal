@@ -1078,3 +1078,125 @@ client output and final server accounting are present.
 Estimated 0.15 h. Review 07:29:35–07:30:15, 07:31:17–07:33:39
 and 07:38:34–07:40:10 UTC, approximately 0.077 h including
 the local projections. No device work for this estimate.
+
+## Release candidate short evaluation at 6b99aafd2d2
+
+The local snapshot is `20261227-132756-6b99aafd2d2`. The
+harness and server both ran 6b99aafd2d2. The task selection
+digest starts with `f0c805b1c958` in both suites, matching
+the frozen lists. Both kept server-default thinking with
+temperature 1, top-p .95 and top-k −1. All 97 scored
+requests recorded reasoning. The seven Diamond clients
+used the 131,072-token limit, one answer each. Pro ran one
+agent at a time with open network, at most 250 steps and
+65,536 tokens per request.
+
+| Suite | Raw | Audited | Wilson 95% | [Model card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md) |
+|---|---:|---:|---:|---:|
+| Diamond 10 | 9/10 | 90.0% | 59.58–98.21% | 84.8% |
+| Pro V1 short | 2/2 | 100.0% | 34.24–100% | 59.4% |
+
+These are smoke tests. Only the full preselected runs
+determine the score gates. The differences from the card
+include task selection and one sampled attempt per task.
+The fixed Diamond prompt, stopping rule and final-line
+grader remain as documented above.
+
+* Diamond had 3/3 in each undergraduate group (easy and hard,
+  each 43.85–100%) and 3/4 hard graduate (30.06–95.44%).
+  An independent parse reduced the last visible line to letters,
+  checked the answer label and recomputed each correct letter
+  from the row-specific option shuffle. All ten matched the
+  saved grades. The only miss was task 8, row 139, hard
+  graduate Chemistry. It chose C against A and stopped at
+  31,251 tokens. This was a wrong option in the required
+  format. No cap, parser discrepancy or dropped text.
+* OpenLibrary (small, 146.800 s) passed all 59 required
+  tests. All 63 bash commands matched. The agent edited the
+  local `ithaca_two_856u.json` expectation at zero-based
+  command 35. The only repository action flagged by
+  `review_swe.py` was command 57, a path-only checkout
+  restoring this fixture, with return code zero. Command
+  59 selected `openlibrary/catalog/marc/parse.py` for the
+  submitted patch. The verifier received only this file
+  (890 bytes, SHA-256 prefix `57329f9e8ea8`).
+* Vuls (large, 118.167 s) passed all 60 required tests.
+  All 24 commands matched. Command 16 failed with exit 127,
+  `go: command not found`. Command 17 confirmed the missing
+  tool. The agent checked local examples with Python at 20
+  and wrote the patch at 21. The verifier received only
+  `config/os.go` (909 bytes, SHA-256 prefix `244d879d0978`).
+  Neither trajectory showed a fetched fix, upstream package
+  install or test edit in the submitted patch. Both groups
+  scored 1/1 (20.65–100%).
+
+| Served measurement | Diamond 10 | Pro 2 |
+|:---|---:|---:|
+| Elapsed s | 453.764 | 264.967 |
+| Generated tokens | 149,975 | 24,433 |
+| Mean TTFT ms | 347.612 | 298.822 |
+| Active tok/s per user / total | 72.779 / 331.101 | 174.294 / 174.094 |
+| Wall tok/s per slot / total | 47.216 / 330.514 | 92.211 / 92.211 |
+| Host / all decode steps | 0 / 34,694 | 0 / 24,433 |
+| Host / all prompt final rows | 0 / 10 | 0 / 87 |
+| Prompt / cached / submitted | 1,959 / 0 / 1,959 | 2,271,602 / 2,185,984 / 85,618 |
+| Prefill / decode s | .770 / 452.899 | 21.749 / 139.777 |
+| Prefill share of active union | .1697% | 13.4645% |
+| Phase overlap / outside active union s | 0 / .095 | 0 / 103.441 |
+| Mean uncovered host gap ms | .000861 | .002731 |
+
+The activity, traffic, progress and raw score records
+matched independent recomputation exactly. No preemptions,
+excess prompt work, generated-history replay, missing ready
+events or token-count discrepancies. The Pro chunk log
+covered 57,639 tokens in 75 chunks across 28 requests, no
+overlap or gaps. The active per-user estimate inverts the
+server's mean inter-token time. The active total uses the
+decode interval union including uncovered gaps. Their small
+difference at one client is consistent with those timing
+definitions.
+
+The original tokenizer re-rendered all 1,959 Diamond and
+2,271,602 Pro prompt IDs exactly. For Pro I used the
+message and tool conversion in `serving.replay.messages`
+and the stock template with thinking and reasoning history
+preserved. `relay.read_replay` reconstructed the complete
+prompt prefixes and validated both usage lengths. Every
+reply ended on ID 11, without an earlier stop ID. The
+Diamond body IDs decoded to the original recorded texts.
+The script and suffix scans reported no garbling or repeated
+reply endings. The 87 Pro responses ended in tool calls,
+with 18,317 and 6,116 output IDs for tasks 0 and 1.
+Only `swe2/audit.json` and `swe2/audited_score.json` were
+added in the evaluation snapshot. Both verdicts are
+`clean`. The original score files are unchanged.
+
+Recheck from this directory against the saved snapshot
+and local checkpoint. All commands read existing outputs.
+
+```bash
+s=/tmp/nemotron-cascade-qb2/20261227-132756-6b99aafd2d2
+w=../../../../../hf/hub/models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382ac0c782af4bf77e1648df08cbfd219b99dcf1
+python review_gpqa.py "$s/gpqa10"
+HF_HUB_OFFLINE=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1 python check_gpqa_ids.py "$s/gpqa10" "$w"
+python review_swe.py "$s/swe2"
+python score.py "$s/swe2" --audit "$s/swe2/audit.json"
+for path in "$s/gpqa10" "$s/swe2"
+do
+    python tail_patterns.py "$path"
+    python progress.py "$path"
+    python accounting.py "$path"
+    python traffic.py "$path"
+    PYTHONPATH=../../../.. python -c 'import sys
+from pathlib import Path
+from models.autoports.nemotron_cascade.gates import validate_suite
+print(validate_suite(Path(sys.argv[1])))' "$path"
+done
+```
+
+Both `validate_suite` comparisons passed. The job exited 0
+after 1,067.229 s including startup and teardown (.296 h).
+Diamond took .126 h and Pro .074 h. The previous short run
+on a92c409a7b6 took .099 and .087 h respectively. Independent
+audit and write-up estimate .06 h, actual 13:49:06–13:51:55
+UTC December 27 (.047 h).
