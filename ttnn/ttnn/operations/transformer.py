@@ -274,7 +274,7 @@ def _preprocess_sparse_sdpa_golden_inputs(function_args, function_kwargs):
             raise ValueError("Block-cyclic sparse SDPA comparison requires the query's mesh device")
         function_kwargs["_ttnn_sparse_sdpa_mesh_shape"] = tuple(int(dimension) for dimension in mesh_device.shape)
 
-    if function_kwargs.get("kv_format") == SparseKVFormat.SCALED_FP8:
+    if function_kwargs.get("kv_format") in (SparseKVFormat.SCALED_FP8, SparseKVFormat.SCALED_FP8_VK):
         if len(function_args) > 1:
             packed_kv = ttnn.decorators.to_torch_for_comparison(function_args[1], preserve_fp8_bytes=True)
             function_args[1] = packed_kv

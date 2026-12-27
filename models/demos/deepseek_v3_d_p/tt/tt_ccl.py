@@ -231,12 +231,12 @@ class TT_CCL:
         resources["next"] = 1 - index
         return resources["pairs"][index]
 
-    def preallocate_fused_rmsnorm_resources(self, shape, dtype, weight, cluster_axis, num_links):
+    def preallocate_fused_rmsnorm_resources(self, shape, dtype, weight, cluster_axis, num_links, *, row_capacity=None):
         """Create get_fused_rmsnorm_resources' entry for a TILE input of this shape, at model construction."""
         x = ttnn.empty(
             shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
+        self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links, row_capacity)
         ttnn.deallocate(x)
 
     def _fused_rmsnorm_entry(self, x, weight, cluster_axis, num_links, row_capacity=None):
@@ -566,19 +566,18 @@ class TT_CCL:
         compact rows into it), overwriting it before sparse SDPA consumes it. Layers run serially, so one
         stable-address buffer per cache representation is sufficient for the model.
         """
-        import torch
-
         key = self.sparse_kv_gather_key(seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout)
         if key not in self.mla_sparse_kv_gather_buffers:
             rows = self.mla_sparse_kv_gather_rows.get(key)
             assert rows is not None, f"no layer reserved a sparse KV gather buffer for {key}"
-            self.mla_sparse_kv_gather_buffers[key] = ttnn.from_torch(
-                torch.zeros(1, 1, rows, row_width),
+            # Both transports overwrite every row read by sparse SDPA. Allocate
+            # directly on device to avoid staging the entire scratch in FP32.
+            self.mla_sparse_kv_gather_buffers[key] = ttnn.empty(
+                (1, 1, rows, row_width),
                 device=self.mesh_device,
                 layout=layout,
                 dtype=dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
         return self.mla_sparse_kv_gather_buffers[key]
 

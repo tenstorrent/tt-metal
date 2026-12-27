@@ -74,11 +74,18 @@ void validate_specs(const SparseKvDispatchInputs& t) {
     if (t.replay_buffer.has_value()) {
         check_dram_interleaved(*t.replay_buffer, "replay_buffer");
     }
+    // SCALED_FP8_VK needs the two 256-byte vectors and four FP32 scales, without the BF16 RoPE suffix.
+    constexpr uint32_t vk_width = 2 * 256 + 4 * sizeof(float);
+    const auto src = t.input_tensor.logical_shape()[3];
+    const auto dst = t.output_tensor.logical_shape()[3];
+    const bool same_row =
+        src == dst && t.output_tensor.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size();
+    const bool vk_prefix =
+        t.input_tensor.dtype() == DataType::FP8_E4M3 && src == vk_width + 64 * sizeof(uint16_t) && dst == vk_width;
     TT_FATAL(
-        t.output_tensor.dtype() == t.input_tensor.dtype() &&
-            t.output_tensor.logical_shape()[3] == t.input_tensor.logical_shape()[3] &&
-            t.output_tensor.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size(),
-        "sparse_kv_dispatch output rows must match the input's: dtype {} vs {}, width {} vs {}",
+        t.output_tensor.dtype() == t.input_tensor.dtype() && (same_row || vk_prefix),
+        "sparse_kv_dispatch output rows must match the input's width or its scaled VK prefix: dtype {} vs {}, width {} "
+        "vs {}",
         t.output_tensor.dtype(),
         t.input_tensor.dtype(),
         t.output_tensor.logical_shape()[3],

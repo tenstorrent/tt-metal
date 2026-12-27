@@ -27,7 +27,9 @@ struct SparseSDPAParams {
     // The remap configuration is compile-time; T is part of the program hash for this path.
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt;
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
-    bool has_scaled_kv() const { return kv_format == transformer::SparseKVFormat::SCALED_FP8; }
+    bool has_separate_kv() const { return kv_format == transformer::SparseKVFormat::SCALED_FP8_VK; }
+    bool has_scaled_kv() const { return kv_format == transformer::SparseKVFormat::SCALED_FP8 || has_separate_kv(); }
+    uint32_t latent_width() const { return has_separate_kv() ? 2 * v_dim : v_dim; }
     // Worker cores: sub_core_grids, or all cores of the first subdevice.
     tt::tt_metal::CoreRangeSet worker_core_grid;
     // Output placement: interleaved, in DRAM (default) or L1.
