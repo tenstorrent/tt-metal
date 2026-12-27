@@ -1434,3 +1434,16 @@ cycles. Test delivering 4, 8, 12 or all 16 tiles from the
 readout worker before the barrier, with an extra 64 KiB
 for alternating destinations. Target 1–2k cycles per block,
 17–35 ms at 32,768. Estimate 0.15 h, active 0.04 h.
+
+Select `CASCADE_SCAN_RELEASE=8` by default for physical lengths
+from 128 with the shared pair-carry pipeline, retaining 0 as
+the original control. Mode 8 keeps the direct dependency between
+the prior carry and the next dt construction. The additional
+overlap changed the layer 0 T1024 median by less than 0.04%.
+Counted tails still iterate only the required number of blocks.
+The one-block T32 path keeps its original schedule.
+
+For B16 timing, keep reader arrival stamps 26–30. Drop the
+reader-end diagnostic 31 whose flush timing was ambiguous.
+No consumer depends on timer data. The worker array of 32 words
+fits the shared 128-byte timing CB.

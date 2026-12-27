@@ -150,7 +150,6 @@ inline void mamba_writeback(uint32_t core) {
         mamba_drain_item<true>(core, j);
     }
     noc_async_write_barrier();
-    stamp(31);
 #else
     const InterleavedAddrGen<true> state = {
         .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 3), .page_size = 4096};

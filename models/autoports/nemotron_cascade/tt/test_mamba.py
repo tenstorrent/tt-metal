@@ -183,7 +183,7 @@ def exercise(
             for begin in (0, 32, 64):
                 lanes = ts[:, begin : begin + 32]
                 if (probe >> 24) & 7:
-                    for stage in (26, 27, 28, 29, 30, 31):
+                    for stage in (26, 27, 28, 29, 30):
                         d = (lanes[:, :, stage] - lanes[:, :, 10] + 2**31) % 2**32 - 2**31
                         print(f"SSM workers {begin} reader {stage} from 10 median {d.median()} max {d.max()}")
                 if not ((probe >> 20) & 7):

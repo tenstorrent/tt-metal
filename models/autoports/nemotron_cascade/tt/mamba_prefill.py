@@ -40,7 +40,7 @@ def run(
     packed_start=None,
     share_decay=None,
     scan_overlap=0,
-    scan_release=0,
+    scan_release=None,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -100,6 +100,12 @@ def run(
         share_decay = int(os.getenv("CASCADE_SCAN_DECAY", "2")) if can_share else 0
     if share_decay and not (share_decay in (1, 2) and can_share):
         raise ValueError("Shared decay requires compact pipelined scan with unicast B/C and convolution lookahead")
+    if scan_release is None:
+        # With multiple time blocks, send the next X, B, C and dt
+        # during this readout. Alternate the readout and carry inputs
+        # so that only the first block requires two grid barriers.
+        pipeline_capable = length >= 128 and share_decay == 2 and pair_carry and defer_write and not scan_overlap
+        scan_release = int(os.getenv("CASCADE_SCAN_RELEASE", "8")) if pipeline_capable else 0
     counted = length == 128 or (length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "1") == "1")
     if scan_overlap and not (scan_overlap in (1, 2, 3) and share_decay == 2 and pair_carry and defer_write):
         raise ValueError("Scan overlap requires shared decay matrix, paired carry and deferred writes")
