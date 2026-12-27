@@ -47,8 +47,11 @@ python -m pytest "$pkg/tests/mistral_5_flash/host" -q
 
 For repeat runs, point `PREFILL_TTNN_CACHE` at the same private, writable
 directory for both stages and widths. Keep it separate from the temporary results
-and kernel caches. The embedding, dense FFN, multi-update KDA, direct attention and indexer reuse the TTNN cache. Routed weights alone use about 5.91 GiB of BFP4_B per MoE layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint, mesh,
-expert order and conversion version. Use a separate directory for a new checkpoint.
+and kernel caches. The embedding, dense FFN, multi-update KDA, direct attention
+and indexer reuse TTNN caches. Routed weights use about 5.91 GiB of BFP4_B per
+MoE layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint,
+mesh, expert order and conversion version. Keep the original checkpoint available
+for the remaining parameters. Use a separate directory for a new checkpoint.
 
 For iteration, [select one affected test](blocks.md#local-iteration).
 For qualification on an idle Galaxy, `bash "$pkg/scripts/mistral_5_flash/verify.sh" "$work/blocks"` runs host checks,
