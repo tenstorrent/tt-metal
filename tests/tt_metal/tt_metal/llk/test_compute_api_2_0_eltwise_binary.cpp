@@ -15,7 +15,8 @@
 // add_reuse_dest_tiles<DEST_TO_SRCA>(B)), and four Float32 cases at a 32-bit Dest, where the buffer is Float32 on its
 // way straight to Dest and Tf32 on its way into Src: S6 (the copies unpack to Dest, the adds unpack the same buffer
 // into Src), add_reuse_dest with Dest as SrcA and as SrcB (B then comes through either unpacker), and _reconfig (S1 add
-// with reconfig_data_format_srca / srcb of both operands between the init and the tiles).
+// with reconfig_data_format_srca / srcb of both operands between the init and the tiles). Also Blackhole only: S1 add
+// with a Float32 output from a 16-bit Dest (_fp16b_f32out); the Quasar packer has no such conversion.
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -30,7 +31,7 @@ struct BinaryCase {
     bool full_sync;
     bool fp32;
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // A and B L1 format
-    bool f32_out = false;                            // Float32 output (fp32 Dest only), tight tolerance
+    bool f32_out = false;                            // Float32 output; tight tolerance at a 32-bit Dest
     bool tile = false;                               // the tile forms instead of the block forms
     bool reconfig = false;                           // Blackhole: reconfig both Src formats after the init
 };
@@ -90,6 +91,9 @@ std::vector<BinaryCase> bh_binary_cases() {
     cases.push_back({1, 3, false, true, F32});
     cases.push_back({1, 4, false, true, F32});
     cases.push_back({.s = 1, .op = 0, .full_sync = false, .fp32 = true, .fmt = F32, .reconfig = true});
+    // A Float32 output from a 16-bit Dest: the Blackhole packer widens Float16_b. The Quasar packer has no such
+    // conversion, and the Quasar pack inits refuse the output at compile time.
+    cases.push_back({1, 0, false, false, tt::DataFormat::Float16_b, true});
     return cases;
 }
 
@@ -140,7 +144,7 @@ void run_binary_case(distributed::MeshDevice& device, const BinaryCase& c) {
         const Operand oa = random_operand(c.fmt, n, 1000 + 100 * c.s + 10 * run + c.op);
         const Operand ob = random_operand(c.fmt, b_tiles, 2000 + 100 * c.s + run);
         io.inputs = {oa.l1, ob.l1};
-        if (c.fmt != tt::DataFormat::Float16_b) {
+        if (c.fmt != tt::DataFormat::Float16_b || c.f32_out) {
             io.in_formats = {c.fmt, c.fmt};
         }
         io.fp32_l1 = c.f32_out;  // output DFB Float32; in_formats keep the inputs on the Src path
@@ -184,7 +188,7 @@ void run_binary_case(distributed::MeshDevice& device, const BinaryCase& c) {
                 const std::uint32_t w = got[2 * i] | (std::uint32_t{got[2 * i + 1]} << 16);
                 float g = 0;
                 std::memcpy(&g, &w, 4);
-                ASSERT_NEAR(g, want[0][i], 2.5e-3f) << "elem " << i;
+                ASSERT_NEAR(g, want[0][i], c.fp32 ? 2.5e-3f : 0.02f) << "elem " << i;
             }
             continue;
         }
