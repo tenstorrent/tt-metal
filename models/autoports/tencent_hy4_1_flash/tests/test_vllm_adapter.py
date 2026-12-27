@@ -233,6 +233,28 @@ def test_seeds_use_all_64_bits_and_only_the_position():
     assert a != b and a != c and a == solo(p, 20, seed=5, chunk=256)
 
 
+def test_nothing_continues_a_chunk_that_failed(d):
+    """a call that raises in the middle has overwritten part of the window: the same call again must not run on it"""
+    p = prompt(1500)
+    d.m.prefix.known = lambda digest: False  # no snapshot to restart from either
+    seen, real = [], d.fake.prefill
+
+    def fails_once(slot, tokens, start, end, want, sampling):
+        seen.append((start, end))
+        if len(seen) == 2:
+            raise OSError("boards")
+        return real(slot, tokens, start, end, want, sampling)
+
+    d.fake.prefill = fails_once
+    with pytest.raises(OSError):
+        d.add(0, p, chunk=512)
+    st = d.m.slots[0]
+    assert len(seen) == 2 and st.written == seen[1][0] > 0
+    with pytest.raises(RuntimeError, match="seated again"):
+        d.chunk(0, *seen[1], final=False)
+    assert len(seen) == 2
+
+
 # ---- the stand-in notices broken rules ----
 
 

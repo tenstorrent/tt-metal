@@ -292,7 +292,9 @@ class Hy41FlashForCausalLM:
         window = np.full(end - start + 2, PAD_ID, np.int32)
         have = min(start, 2)
         window[2 - have :] = ids[start - have : end]
+        st.prefilling = False  # if the call raises, the slot's window is partly overwritten: nothing may continue it
         result = self.backend.prefill(slot, window, start, end, want, sampling)
+        st.prefilling = True
         st.written = end
         self.counts["prefill_chunks"] += 1
         self.counts["prefill_tokens"] += end - start
