@@ -39,10 +39,11 @@ def run(so, feeds, gap_s):
         tab = E.Tables(ram=False, populate=False, keep_warm=0)
         lp = E.TokenLoop(tab, [], [(0, 0, 0, 0, 0)] * 4)
         rng, got = np.random.default_rng(0), dict(right=0, wrong=0, gone=0, timeout=0)
+        lines = rng.integers(0, 120000, (7, 16)).astype(np.int32)  # few, so that the tables' pages are in memory after the first round
         lp.reload(1, rng.integers(0, 120000, (16, 3)).astype(np.int32), [1] * 16)
         lp.play(1)
         for seq in range(2, feeds + 2):
-            tok, out = rng.integers(0, 120000, 16).astype(np.int32), []
+            tok, out = lines[seq % len(lines)], []
 
             def read():
                 try:

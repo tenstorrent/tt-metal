@@ -1,4 +1,4 @@
-Status: current: accuracy at 131072 with one and 16 users, prefill paths and soak of the first eval round's build (drafter off) | started at: 2026-12-26T23:25:00Z | next: session 6 with the gated evals; drafter: moved search window, soak | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: soak of the first eval round's build with the fixed token reader (1ad471a7b39, drafter off) | started at: 2026-12-27T00:37:00Z | next: session 6 with the gated evals; drafter: soak with crossings of 2,048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -297,6 +297,12 @@ asked for. The branch's garbage-first test passed (1226_*_p_dsabfr_b, chunks of 
 (d5da20123ad); the prefill paths are run again on it. Whole prompts showed less for bf8 alone, 4.7 to 6.1 ms; why the chain shows more is not known, so read it as 5 to 7. Whole branch, without the server: 32,768 tokens
 5.01 -> 4.90 s, 131,072 tokens 24.46 -> 23.96 s. Uneven edges (1226_*_p_dsaedge3, 8 sequences of chunks of 2048, 512 and 128, one of them with a single token behind 2048, up to position 4,096): 0 words differ; it passed two
 minutes after the merge, which should have waited for it.
+
+**The first soak of the first eval round's build (d5da20123ad) FAILED after 11 minutes (1226_234850_soak, rc 1; 14,481 steps of 16 users, 378 prompts, 0 wrong tokens before): the host reported the tokens of feed 17,675 as gone.**
+A fault in served code, in every build before 1ad471a7b39: the reader (tt/engram/engram.cpp, eng_loop_tokens) looked first at the feed's place and then whether the feed had been served. If it lost its CPU between the two and the
+feed arrived meanwhile, it took it for one that is gone, raised, and the server would have ended for all users. That it was this and not another fault follows by elimination: the caller was two feeds ahead at most, not 256, and the
+feed was not a reload. Fix: the two looks in the other order, the clock before both; nothing on the devices changes. tests/test_engram_gap.py (host only) puts a pause of 2 ms between the looks: old order 369 of 400 feeds reported gone,
+new order 0 of 400; as shipped 0 of 20,000. The first round's build is therefore 1ad471a7b39 = d5da20123ad + this fix, and its soak starts anew. The results on d5da20123ad above hold for it: same kernels, programs and weights.
 
 Soaks up to 0c4763cf7d0 took their pages from the first 4,096 of a pool of that size; the server's pool has 6,144, so group numbers of more than 16 bits had been used only in the server. From a3e5333907b on the soak takes
 its pages from all over the server's pool.
