@@ -222,30 +222,50 @@ Same bits (tests/test_prefill_pack.py): 12 random calls of 3 to 16 rows, some be
 | 32768-33508 | 741 | 0.0025 | 0.0123 | 98.11% |
 | all | 2080 | 0.0015 | 0.0066 | 98.65% |
 
-## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-26, attention in 8-row tiles as in builds b5 to b7)
-Floor: bytes each chip must read per step / 512 GB/s: weights 7.088 GB = 13.84 ms, plus 34816 B per user, layer and 128 tokens of context (39 of 52 layers: 2048 tokens at most).
+## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-27, 6ba61a64948 = build b14)
+Floor: bytes each chip must read per step / 512 GB/s: weights 7.088 GB = 13.84 ms, plus 34816 B per user, layer and 128 tokens of context (39 of 52 layers: 2048 tokens at most). tests/test_decode_model.py time 1 4 8 16.
 
-| rows | 4096 | 32768 | 131072 | 1048512 |
-|---|---|---|---|---|
-| 1 | 14.13 (0.985) | 14.32 (0.986) | 15.01 (0.985) | 21.74 (0.972) |
-| 4 | 14.46 (0.976) | 15.30 (0.975) | 18.92 (0.932) | 44.8 (0.959) |
-| 8 | 15.43 (0.934) | 17.07 (0.937) | 22.71 (0.943) | 79.9 (0.903) |
-| 16 | 16.59 (0.903) | 20.10 (0.903) | 31.26 (0.928) | 151.0 (0.863) |
-| floor, 1 / 16 rows | 13.91 / 15.0 | 14.11 / 18.1 | 14.79 / 29.0 | 21.13 / 130.4 |
+| rows | 128 | 4096 | 32768 | 131072 | 1048512 |
+|---|---|---|---|---|---|
+| 1 | 14.07 (0.984) | 14.13 (0.985) | **14.32 (0.986)** | 15.00 (0.986) | 21.72 (0.973) |
+| 4 | 14.19 (0.977) | 14.46 (0.978) | 15.27 (0.978) | 18.82 (0.938) | 44.69 (0.962) |
+| 8 | 14.87 (0.933) | 15.44 (0.935) | 17.01 (0.942) | 22.71 (0.944) | 80.07 (0.901) |
+| 16 | 15.90 (0.874) | 16.39 (0.916) | 19.69 (0.924) | 30.86 (0.941) | 150.1 (0.869) |
+| floor, 1 / 16 rows | 13.85 / 13.90 | 13.92 / 15.02 | 14.12 / 18.19 | 14.80 / 29.05 | 21.13 / 130.4 |
 
-The gap at 16 rows by part, worked out from these times and a probe of the reads, not measured part by part (DESIGN.md):
+The rows share KV blocks where the pool is smaller than rows x context; the bytes read per step are those of separate requests. The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
 
-| ms | 131K | 1M |
+**The gap by part, 32768, measured** (time stamps in the kernels, MUSE_MARKS and MUSE_STALL): it adds up to the whole gap.
+
+| ms per step: time / floor | 1 row | 16 rows |
 |---|---|---|
-| floor: weights + KV | 29.0 | 130.4 |
-| the rest of the step that no read hides (the gap at 4K) | 1.6 | 1.6 |
-| KV read slower than 512 GB/s | 0.6 | 18.7 |
-| step | 31.3 | 150.7 |
+| 39 sliding-window layers | 10.07 / 9.91 (258 us each / 254) | 11.49 / 10.58 (295 us each / 271) |
+| 13 full-attention layers | 3.51 / 3.51 (270 / 270) | 7.31 / 6.91 (562 / 531) |
+| head and the start of a step | 0.74 / 0.70 | 0.88 / 0.70 |
+| step | 14.32 / 14.12 | 19.68 / 18.19 |
+| time the weight streams stand still, without the time the KV reads need | 0.04 | 1.2 |
 
-At 1M the KV comes at 441 GB/s where the probe reads 502; cause unknown. 1 row: 0.2 to 0.6 ms above its floor at every context.
+At 1 row the weight streams never wait: what is left is DRAM at 510 instead of 512 GB/s and 5 us at the start. At 16 rows they wait 23 us per layer for ring space, because the stages of a layer that need no weights are longer than what the ring (755 KB per core) has read ahead.
 
-The timing rows share KV blocks where the pool is smaller than rows x context; the bytes read per step are those of separate requests.
-The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
+The stages of one sliding-window layer (layer 24), us. They run one after another; the weights of a stage are read ahead into the ring, so a stage can take less than its DRAM time. "Matmul": its tile products at the measured rate of the kernel (34 and 36 cycles per tile of 8 and 16 rows, HiFi3).
+
+| stage | 1 row | 16 rows | own floor, DRAM | matmul, 1 / 16 rows |
+|---|---|---|---|---|
+| activations gathered to the 26 stream cores | 2.8 | 11.6 | - | - |
+| q, k, v, gate | 14.1 | 11.2; runs while they arrive | 31.8 | 15.9 / 16.8 |
+| attention: heads, norms, RoPE, KV blocks, sums, back to the streams | 21.8 | 32.8 | 2.3 / 18.5 (KV, read ahead) | - |
+| o | 6.7 | 7.1 | 14.1 | 6.5 / 6.9 |
+| all-reduce over 4 chips | 8.4 | 43.6 (the KV reads for the next layers use the NoC meanwhile) | - | - |
+| norm and residual | 14.7 | 21.6 | - | - |
+| gathered | 2.8 | 11.9 | - | - |
+| gate, up | 86.8, waits for its weights | 56.4, a third of it on helper cores | 137.9 | 63.6 / 44 |
+| gathered | 27.8, most of it waiting for the last core's weights | 14.9 | - | - |
+| down | 36.4, waits for its weights | 44.5 | 68.9 | 31.8 / 33.7 |
+| all-reduce | 4.0 | 12.7 | - | - |
+| norm and residual | 23 | 16 | - | - |
+| layer | 249.6 | 284.3 | 253 / 271 with KV | |
+
+At 1M, 16 rows, the KV comes at 441 GB/s where a probe of the same reads gets 502; cause unknown (DESIGN.md).
 
 Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
 0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
