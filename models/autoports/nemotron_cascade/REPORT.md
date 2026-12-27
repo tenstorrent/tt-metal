@@ -1,4 +1,4 @@
-Current item — run Diamond and diagnose the repeated answer at index 26 | 2026-12-27T15:18:31Z | Next — 30 SWE Pro tasks | B1 32768 DRAM 63.02%
+Current item — run 30 SWE Pro tasks and audit passes | 2026-12-27T16:43:57Z | Next — Terminal-Bench 2.1 | B1 32768 DRAM 63.02%
 
 ## Release gates
 
