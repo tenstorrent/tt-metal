@@ -31,30 +31,42 @@ def _layout(frames=8, height=24, width=42, audio=60):
 
 
 @pytest.mark.parametrize(
-    ("shape", "longer"), [({}, 0), ({"frames": 2, "audio": 300}, 0), ({"height": 48, "width": 84}, 0), ({}, 512)]
+    ("shape", "longer", "request_fits"),
+    [
+        ({}, 0, False),
+        ({"frames": 2, "audio": 300}, 0, False),
+        ({"frames": 72}, 0, True),
+        ({"height": 48, "width": 84}, 0, False),
+        ({}, 8192, True),
+    ],
 )
-def test_every_sound_row_is_on_the_last_column_and_no_other_row_is(shape, longer):
+def test_the_picture_is_on_the_first_columns_and_every_sound_row_on_the_last(shape, longer, request_fits):
     layout = _layout(**shape)
-    shortest = sound_column_length(layout.token_tags, SP)
+    shortest = sound_column_length(layout, SP)
     assert padded_sequence_length(shortest, SP) == shortest
     geometry = build_sound_column_geometry(layout, sp_factor=SP, padded_len=shortest + longer)
-    tags = geometry.permute_metadata(layout.token_tags)
-    last = geometry.padded_len // SP * (SP - 1)
-    assert len(tags) == geometry.padded_len == shortest + longer and geometry.seq_len == layout.sequence_length
-    assert (tags[:last] != 2).all() and (tags[last:] == 2).all()
-    assert geometry.logical_n == last + len(layout.audio_indices)
+    start = geometry.padded_len // SP * (SP - 1)
+    first, last = geometry.row_source[:start], geometry.row_source[start:]
+    target = layout.video_indices[layout.num_condition_video_rows :]
+    assert len(geometry.row_source) == geometry.padded_len and geometry.seq_len == layout.sequence_length
+    assert (layout.token_tags[first] != 2).all() and not torch.isin(last, target).any()
     # each packed row is where the outputs read it
     rows = torch.arange(layout.sequence_length)
     assert torch.equal(geometry.permute_metadata(rows)[geometry.untile_index], rows)
+    assert geometry.untile_index.max() + 1 == geometry.logical_n
+    # the request fills the last column, the prompt first; what does not fit stays with the picture
+    left = first[~torch.isin(first, target)]
+    assert (len(left) == 0) == request_fits
+    request = rows[~torch.isin(rows, target) & (layout.token_tags != 2)]
+    assert request_fits or (geometry.logical_n == geometry.padded_len and torch.equal(left, request[-len(left) :]))
     # the rows left over before the last column repeat the clip's own picture, from its first row to its last
-    spare = geometry.row_source[layout.sequence_length - len(layout.audio_indices) : last]
-    target = layout.video_indices[layout.num_condition_video_rows :]
+    spare = first[len(left) + len(target) :]
     assert torch.isin(spare, target).all() and (len(spare) < 2 or (spare[0], spare[-1]) == (target[0], target[-1]))
 
 
 def test_a_length_the_rows_do_not_fit_is_refused(expect_error):
     layout = _layout()
-    padded_len = sound_column_length(layout.token_tags, SP) - 1024
+    padded_len = sound_column_length(layout, SP) - 1024
     with expect_error(ValueError, "do not fit"):
         build_sound_column_geometry(layout, sp_factor=SP, padded_len=padded_len)
 
@@ -194,7 +206,8 @@ def test_the_length_goes_in_steps_and_warmup_keeps_the_packed_order(pipeline, ex
         geometry = pipeline._sound_column_geometry(layout)
         assert geometry.padded_len % 1024 == 0
         column = geometry.padded_len // SP
-        repeats = (SP - 1) * column - int((layout.token_tags != 2).sum())
+        first = geometry.row_source[: (SP - 1) * column]
+        repeats = len(first) - len(first.unique())
         assert 0 <= repeats < 0.1 * (len(layout.video_indices) - layout.num_condition_video_rows)
     pipeline.max_sequence_length = 1024
     with expect_error(ValueError, "over 1024"):

@@ -157,9 +157,10 @@ LORA_STRENGTH_ENV = "MINIMAX_H3_LORA_STRENGTH"
 VIDEO_SHIFT_ENV = "MINIMAX_H3_VIDEO_SHIFT"
 AUDIO_SHIFT_ENV = "MINIMAX_H3_AUDIO_SHIFT"
 
-#: Off when unset. A ref2va Turbo pipeline's second adapter, for its sound rows alone: they run through the reference
-#: model (`transformer_ref`) with this file at 1.0, and the text and picture rows through the picture model
-#: (`transformer`) with `MINIMAX_H3_LORA_PATH`, as a job without a voice does. See `sound_column.py`.
+#: Off when unset. A ref2va Turbo pipeline's second adapter, for its sound: those rows run through the reference
+#: model (`transformer_ref`) with this file at 1.0, and the clip's picture through the picture model (`transformer`)
+#: with `MINIMAX_H3_LORA_PATH`, as a job without a voice does. Prompt and given pictures go where there is room. See
+#: `sound_column.py`.
 SOUND_LORA_PATH_ENV = "MINIMAX_H3_SOUND_LORA_PATH"
 
 #: The video shift an adapter runs at where it is not the checkpoint's, by file stem: LightX2V's fl2v 4-step 768p

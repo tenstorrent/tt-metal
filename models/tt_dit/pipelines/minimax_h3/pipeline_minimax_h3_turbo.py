@@ -353,7 +353,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         # Warmup forces a length to compile its programs, which are the packed order's; its clip is thrown away.
         if self.sound_lora_path is None or self._force_bucket is not None or self._force_pad_to is not None:
             return None
-        padded_len = sound_column_length(layout.token_tags, self.sp_factor)
+        padded_len = sound_column_length(layout, self.sp_factor)
         if self.max_sequence_length is not None and padded_len > self.max_sequence_length:
             raise ValueError(f"{padded_len} rows with the sound's own column are over {self.max_sequence_length}")
         return build_sound_column_geometry(layout, sp_factor=self.sp_factor, padded_len=padded_len)
