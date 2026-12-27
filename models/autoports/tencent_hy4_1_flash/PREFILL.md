@@ -334,6 +334,12 @@ The four FAILs of p_aclock stay as they are: its cases did not take that path.
 
 Lowest score on the boards so far: -11.36 (layer 1, 129,024 tokens before, old form; new form -11.31, each only from the last portion, the one still in L1); it was -11.11. The limit for "nothing scored" stays at -96.
 
+**p_afresh, 27.12. 09:37 to 09:38Z (rc 0, 87 s): the bits pass, the time raises a question.** 8 runs over other garbage in two cases, half of them behind another chunk: 0 words differ in output, lists, latents, keys and unfinished group, nothing written outside; output and groups as the old kernels' (c7e61ad0 / 3a60657e, 7652d726 / f4928501).
+Time of the sparse attention layer, traced, 50 runs, against runs of the old kernels on another day (not in turns): 5,396 us against 5,345 to 5,361 (2048 tokens behind 2048), 1,438 against 1,402 (512 behind 3072). About +36 us a layer, by 12 sparse layers 0.4 to 0.6 ms a chunk; where the context is short there is nothing to cut off yet.
+
+- p_fab as queued could not show this: of its lengths up to 4096 only 4096 itself chooses groups, in its second half. Changed before it ran (74a572c204b): three short turns more, 3072+128 (40 rounds), 3072+512 (30), 2048+2048 (20), only the turn timed, **the same rule: more than 0.5 % slower, beyond two standard errors, and A goes out.**
+- Expected if the 36 us are real: 128 tokens 0.43 of 62 ms = 0.7 % slower, above the limit (the edge is off there and cannot help); 512 and 2048 not slower, since the edge saves more than A costs (0.6 and 6 ms a chunk).
+
 **p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
 weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
 The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
