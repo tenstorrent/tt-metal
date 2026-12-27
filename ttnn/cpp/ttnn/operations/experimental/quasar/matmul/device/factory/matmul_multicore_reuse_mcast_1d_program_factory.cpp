@@ -3668,7 +3668,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     const bool out_resident = output_is_sharded && !untilize_out;
     const bool partials_on_out = out_resident && interm0_data_format == output_data_format;
     const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
-        device.arch(), untilize_out, in0_transpose_tile);
+        device.arch(),
+        untilize_out,
+        in0_transpose_tile,
+        {in0_CB_tiles, in1_CB_tiles, bias_tensor.has_value() ? out_block_w : 0});
 
     uint32_t in3_block_tiles = out_block_w;
     uint32_t in3_CB_tiles = in3_block_tiles;
@@ -4769,7 +4772,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     const bool out_resident = output_is_sharded && !untilize_out;
     const bool partials_on_out = out_resident && interm0_data_format == output_data_format;
     const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
-        device.arch(), untilize_out, in0_transpose_tile);
+        device.arch(),
+        untilize_out,
+        in0_transpose_tile,
+        {in0_resident ? 0 : in0_CB_tiles, in1_CB_tiles, bias_tensor.has_value() ? out_block_w : 0});
 
     uint32_t in3_block_tiles = out_block_w;
     uint32_t in3_CB_tiles = in3_block_tiles;

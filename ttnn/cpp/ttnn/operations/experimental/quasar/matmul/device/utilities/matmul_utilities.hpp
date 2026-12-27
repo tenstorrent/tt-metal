@@ -5,6 +5,7 @@
 #pragma once
 
 #include <bit>
+#include <initializer_list>
 #include <optional>
 #include <vector>
 
@@ -71,9 +72,30 @@ uint32_t get_interleaved_tile_stride(const tt::tt_metal::distributed::MeshDevice
  * Engines per node the fused-bias matmul compute kernel (bmm_large_block_zm_fused_bias_activation_metal2.cpp) runs
  * on: every engine of a Quasar node, one elsewhere. One also where the kernel cannot deal its output subblocks to
  * the engines: it untilizes into a DFB (whole rows of a block, not subblocks), or it transposes in0 through a DFB
- * that only it reads and writes.
+ * that only it reads and writes. One as well where a ring in `shared_ring_tiles` (the entries of each DFB the kernel
+ * consumes from a data-movement kernel) is too large to share between engines: see engines_for_shared_rings.
  */
-uint32_t get_compute_num_threads(tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile);
+uint32_t get_compute_num_threads(
+    tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile, std::initializer_list<uint32_t> shared_ring_tiles);
+
+/**
+ * The largest ring, in tiles, that an ALL binding from a data-movement producer to several engines has run with on
+ * the Quasar emulator. With such a binding the producer is credited from the engines' pops; with a ring of 256
+ * tiles that credit was lost, and the program did not finish (the producer waits for room, or in its kernel-exit
+ * drain), with no error. Nothing between 128 and 256 was run. ttsim credits any ring, so it does not show this.
+ * Mirrors DFB_SHARED_RING_MAX_TILES (tt_metal/hw/ckernels/quasar/metal/llk_io/llk_io.h), which a kernel built with
+ * LLK asserts checks on its first wait.
+ */
+constexpr uint32_t QUASAR_SHARED_RING_MAX_TILES = 128;
+
+/**
+ * The engines per node a compute kernel can run on when it reads the listed rings through an ALL binding from a
+ * data-movement producer: `engines` when every ring holds at most QUASAR_SHARED_RING_MAX_TILES tiles, one
+ * otherwise (one engine shares its counter with the producer and has no such limit). A property of the binding,
+ * not of an op: for any factory that binds several engines ALL on a data-movement kernel's ring (the Quasar matmul
+ * and conv2d). List each ring's entries; 0 for a ring the program does not have.
+ */
+uint32_t engines_for_shared_rings(uint32_t engines, std::initializer_list<uint32_t> shared_ring_tiles);
 
 /**
  * Sets the KernelSpec of that kernel, or of the blank kernel that stands in for it on a node without work, to

@@ -110,8 +110,17 @@ uint32_t get_interleaved_tile_stride(const tt::tt_metal::distributed::MeshDevice
     return tt::align(tile_size, noc_dram_read_alignment);
 }
 
-uint32_t get_compute_num_threads(tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile) {
-    return arch == tt::ARCH::QUASAR && !untilize_into_dfb && !in0_transpose_tile ? 4 : 1;
+uint32_t get_compute_num_threads(
+    tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile, std::initializer_list<uint32_t> shared_ring_tiles) {
+    return arch == tt::ARCH::QUASAR && !untilize_into_dfb && !in0_transpose_tile
+               ? engines_for_shared_rings(4, shared_ring_tiles)
+               : 1;
+}
+
+uint32_t engines_for_shared_rings(uint32_t engines, std::initializer_list<uint32_t> shared_ring_tiles) {
+    return std::ranges::all_of(shared_ring_tiles, [](uint32_t tiles) { return tiles <= QUASAR_SHARED_RING_MAX_TILES; })
+               ? engines
+               : 1;
 }
 
 void bind_compute_engines(

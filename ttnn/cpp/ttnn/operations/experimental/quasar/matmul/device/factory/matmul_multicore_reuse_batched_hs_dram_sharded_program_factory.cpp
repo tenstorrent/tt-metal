@@ -216,7 +216,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     // partials sit on the same tiles when they have the output's format.
     const bool partials_on_out = interm0_data_format == output_data_format;
     const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
-        device.arch(), /*untilize_into_dfb=*/false, /*in0_transpose_tile=*/false);
+        device.arch(),
+        /*untilize_into_dfb=*/false,
+        /*in0_transpose_tile=*/false,
+        {in0_num_entries, in1_num_entries, bias_tensor.has_value() ? in3_block_tiles : 0});
 
     // Page sizes for DRAM reads
     uint32_t in1_buffer_page_size, in1_buffer_num_pages;

@@ -191,7 +191,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     const bool out_resident = output_is_sharded && !untilize_out;
     const bool partials_on_out = out_resident && interm0_data_format == output_data_format;
     const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
-        device.arch(), untilize_out, in0_transpose_tile);
+        device.arch(), untilize_out, in0_transpose_tile, {in0_CB_tiles, in1_CB_tiles});
 
     // Compute kernel args
     uint32_t in0_num_subblocks = (per_core_M_per_batch / out_subblock_h);

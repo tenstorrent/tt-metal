@@ -263,7 +263,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
 
     uint32_t out_block_tiles = per_core_M * per_core_N_compute;
     const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
-        device.arch(), untilize_out, /*in0_transpose_tile=*/false);
+        device.arch(),
+        untilize_out,
+        /*in0_transpose_tile=*/false,
+        {in0_num_entries, in1_num_entries, bias.has_value() ? per_core_N_compute : 0});
     // Whole rounds of the engines' subblocks, so each engine's blocks stay inside the ring.
     uint32_t out_num_entries = tt::round_up(out_block_tiles, compute_threads * out_subblock_h * out_subblock_w);
 
