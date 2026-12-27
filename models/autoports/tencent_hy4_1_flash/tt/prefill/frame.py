@@ -21,7 +21,7 @@ from . import shuffle as S
 from ..weights import layout as L
 from .constants import boundary_constants, planes
 from .constants import tiles as tiles32
-from .device import FULL, GRID, Stage, bcbs, boundary_program, compute, dm, dram, kernel, shuffle_program
+from .device import FULL, GRID, Stage, bcbs, boundary_program, compute, dm, dram, edge_program, kernel, shuffle_program
 from .place import send_nocs
 from .plan import Chunk, plan
 
@@ -307,14 +307,23 @@ def constants(hc, m):
     return dram(m, np.repeat(np.stack(b)[None], 4, 0), PAGE)
 
 
+# one program for an edge's two exchanges and its boundary, where they have room beside each other: at these chunk sizes. P_FUSE=128,512,2048
+# for all, 0 for none. 128: gains nothing in the chain (p_ffuse2)
+FUSE = tuple(int(v) for v in os.environ.get("P_FUSE", "512,2048").split(","))
+
+
 class Edge:
     """between two halves of a layer: the output's parts to the tokens' owners, the boundary, the next normed input to every chip.
     out_at: layout of the output (OUT, tiles of OUTB bytes), ending at `end`, None at the start of the model or behind an engram layer; home: of the next
     matmul's inputs (6 tiles per step), None in front of an engram layer; loads: [(offset, bytes)] of the images the last shuffle brings;
-    t: step number"""
+    t: step number. fuse: all of it in one program (device.edge_program): then everything it reads or writes lies apart, from what the
+    first exchange sends to what the last one brings"""
 
-    def __init__(self, f, out_at, end, home, t, loads=()):
+    def __init__(self, f, out_at, end, home, t, loads=(), fuse=False):
         self.f, R = f, f.R
+        self.fuse = fuse and bool(out_at and home)
+        if self.fuse:
+            return self._apart(out_at, end, home, t, loads)
         g, n = S.groups(R)
         d = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_PART=end)
         part = OUTB if out_at else S.T16  # without an output there are zeros
@@ -348,6 +357,31 @@ class Edge:
             self.tab2, self.pages2, self.where2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
             assert self.scratch + self.pages2 * PAGE + 16 * 4096 <= f.top
 
+    def _apart(self, out_at, end, home, t, loads):
+        """the places of a fused edge, steps t to t + 2 as with three programs"""
+        f, R = self.f, self.f.R
+        g, n = S.groups(R)
+        self.loads, last = loads, t + 2
+        low = min(out_at(r, k)[1] for r in range(R) for k in range(96))
+        f.region(f"source {t}", low, end - low, t, last)
+        self.d = d = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_PART=end)
+        if OUTB == S.T8:
+            d["B_PART8"] = 1
+        self.most = S.packet(OUTB)
+        f.region(f"B_PART {t}", end, 4 * n * OUTB, t, last)
+        for i, (o, b) in enumerate(loads):
+            f.region(f"image {i} {t}", o, b, t, last)
+        f.region(f"next home {t}", home, -(-16 // S.ROWS) * S.per(R) * 6 * 2048, t, t + 3)
+        make = lambda out: S.both(S.to_owner(R, 96, out_at, S.boundary(R, end, OUTB, part=True), OUTB), S.to_all(R, 96, S.boundary(R, out), S.mm_home(R, 6, home)), f.xyl, g, most=self.most)
+        self.pages = make(0).shape[2] * 4 // PAGE  # does not depend on the places
+        self.scratch = f.top - self.pages * PAGE - 16 * 4096
+        f.region(f"scratch {t}", self.scratch, self.pages * PAGE + 16 * 4096, t, last)
+        for k, v in dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_K=4096).items():
+            d[k] = f.fit(f"{k} {t}", v, t, last)
+        d["B_X"] = d["B_OS"]  # the outputs are read for the last time in front of the second reduction, the next input is written behind it
+        x, self.where = S.packed(make(d["B_OUT"]))
+        self.tab = dram(f.m, x, PAGE)
+
     def _side(self, defs=(), park=None, consts=None, index=0):
         """side work of a shuffle: see p_side.hpp"""
         return list(defs), [t.buffer_address() if t is not None else 0 for t in (park, consts)] + [index], side_words(self.f.R)
@@ -358,6 +392,12 @@ class Edge:
         for _, w, at in images:  # the shuffle reads B_OUT while they arrive: their places have to be known when this edge is laid out
             assert any(o <= at and at + image_bytes(w) <= o + b for o, b in self.loads), f"image at {at:#x} was not announced"
         f, l1 = self.f, self.f.st.l1
+        if self.fuse:
+            assert not (park and unpark)
+            d, t = (park or unpark).side(bool(park)) if park or unpark else ([], None)
+            side = self._side([("SIDE_CONSTS", 1), *d], t, consts, index)
+            p = edge_program(f.st, f.R, self.d, CTL, self.scratch, self.tab, self.pages, self.where, images, side, self.most)
+            return [("edge", p, [self.tab, consts, *(i[0] for i in images), *([t] if t is not None else []), l1])]
         out, early = [], self.tab1 is not None
         if early:
             d, t = unpark.side(False) if unpark else ([], None)

@@ -98,11 +98,11 @@ def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None, side=
 HS = (8, 9, 10, 11, 12, 13)  # handshakes: one small page each
 
 
-def bcbs(cores, part8=False):
-    """boundary: format-only buffers and handshakes, outside the shared block (13 KB per core)"""
+def bcbs(cores, part8=False, more=()):
+    """boundary: format-only buffers and handshakes, outside the shared block (13 KB per core); more: handshakes besides HS"""
     f = lambda i, d: ttnn.CBDescriptor(total_size=ttnn.Tile((32, 32)).get_tile_size(d), core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=ttnn.Tile((32, 32)).get_tile_size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
     h = lambda i: ttnn.CBDescriptor(total_size=32, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
-    return [f(0, ttnn.float32), f(1, ttnn.bfloat16), f(2, ttnn.bfloat16), f(3, ttnn.float32), f(4, ttnn.bfloat16)] + [f(5, ttnn.bfloat8_b)] * part8 + [h(i) for i in HS]
+    return [f(0, ttnn.float32), f(1, ttnn.bfloat16), f(2, ttnn.bfloat16), f(3, ttnn.float32), f(4, ttnn.bfloat16)] + [f(5, ttnn.bfloat8_b)] * part8 + [h(i) for i in (*HS, *more)]
 
 
 def boundary_map(R, res, scratch):
@@ -122,6 +122,37 @@ def compute(fid, full=False, dst32=()):
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
     return c
+
+
+def edge_program(st, R, defs, ctl, scratch, table, pages, where, images, side, most):
+    """a block's output to the tokens' owners, the boundary, the next input to every chip, in one program: table, pages, where: of
+    shuffle.both; images: as for shuffle_program; side: the defines and three common arguments of p_side.hpp and its words;
+    most: bytes in the larger exchange's packets, a slot of the lanes' rings"""
+    lanes, (g, n), xy = list(S.FREE_LANES), S.groups(R), {c: noc(st.m, c) for c in GRID}
+    sdefs, args, words = side
+    common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages, len(images)] + [v for t, k, o in images for v in (t.buffer_address(), k, o)]
+    pkt, d = [("S_PACKET", most), *[("S_RING", S.RING)] * bool(S.RING)], [("FUSED", 1), *defs.items(), ("B_CTL", ctl), *sdefs, ("SIDE_ARGS", len(common))]
+    common += args
+    pkt += [("S_TWO", 1), ("LANES_AT", len(common))]
+    common += [xy[c][0] | xy[c][1] << 8 for c in lanes]
+    members = {GRID[i]: (j, q) for q in g for j, i in enumerate(q)}
+    rest = [c for c in GRID if c not in lanes]
+    assert not set(members) & set(lanes) and {k for k, _ in sdefs}.isdisjoint(defs)
+    msg = {c: [words[GRID.index(c)], j] + [xy[GRID[i]][0] | xy[GRID[i]][1] << 8 for i in q] for c, (j, q) in members.items()}
+
+    def build(c):
+        ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [255] for x in lanes}, common, pkt),
+              kernel("p_be_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in lanes}, common, [("LANE", 1), *pkt]),
+              kernel("p_be_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)], x in members] for x in rest}, common, pkt)]  # fmt: skip
+        for cores, extra in (([x for x in members if members[x][0] == 0], [("ROOT", 1)]), ([x for x in members if members[x][0]], [])):
+            ks += [kernel("p_b_dm.cpp", crs(cores), dm(0, 1), {x: msg[x] for x in cores}, common, d + extra),
+                   kernel("p_b_c.cpp", crs(cores), compute("HiFi4", True, (0,)), {}, common, d + extra)]  # fmt: skip
+        p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members)), "B_PART8" in defs, (14, 15)))
+        for i, x in enumerate(lanes):
+            connect(st.m, p, x, c, i % 2, 0, (1 + i // 2 * 2,))
+        return p
+
+    return per_chip(build)
 
 
 def boundary_program(st, R, defs, ctl, consts, index, loaded=False):
