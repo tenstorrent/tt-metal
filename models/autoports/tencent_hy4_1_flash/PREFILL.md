@@ -499,6 +499,8 @@ paths 1 to 7 are judged, 10 and 11 as weakly as before.
 independent of the order as long as they stay below 8. An earlier note that no text comes near was wrong: in layer 8 about 1 % of the contributions are 2 or more, up to 7.0, and the
 largest bound on a sum is 6.35 (all 9,656 tokens; 6.27 in the 160 tokens with the largest sums of mixed4k and of reason); 24 random orders changed 0 of 983,040 values on each. A text past 8 would change last bits between
 two runs, not accuracy. The build of the first round keeps the constant 6. The next one gets 12 (exact below 16, grid 2^-20), after P4's test of layers 8 and 1 with both constants and the paired KL.
+By calculation 12 is enough in all 41 layers (largest sums 6.35 in layer 8, 4.94 in layer 31, limit 16; every bf16 value below 16 lies on the grid), so prefill needs no constant per layer as
+decode's fp32 parts do.
 
 ### The chunk of 128 tokens once more: where the rest of the 66 ms could come from (26.12., on paper)
 
