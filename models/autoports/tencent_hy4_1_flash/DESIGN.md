@@ -263,3 +263,17 @@ On this test's blocks, ms per step (middle of three):
 | 1,048,576 | 8.445 | 7.015 | 6.837 | -0.178 |
 
 The limits were 0.05 ms at 32,768 and no context slower by more than 0.02. These are not the real pages of the table above; that table is still ring + dsa. The soak of the build is still to come.
+
+**Result for (a), run 1227_124957 of 865dc0f8481 (ring + dsa, without `page`): it ends here, not built.** ms per step, middle of three rounds, and the growth as a share of delay x 41 items:
+
+| ids later by | 32,768 | growth | share | 131,072 | growth | share |
+|---|---|---|---|---|---|---|
+| 0 | 6.164 | | | 6.491 | | |
+| 1 us | 6.194 | 0.030 | 0.73 | 6.519 | 0.028 | 0.68 |
+| 2 us | 6.225 | 0.061 | 0.74 | 6.547 | 0.056 | 0.68 |
+| 4 us | 6.284 | 0.121 | 0.74 | 6.601 | 0.110 | 0.67 |
+
+The bound at 32,768 is 0.030 ms per us x 2.0 us = 0.061 ms, below 0.08. The 2.0 us decide this: with the first figure, 3.3 us, it would be 0.10 ms and the rule would have said build. 3.3 us cannot be had with today's order of the 16 (above, written before the run); of the 2.0 us, 1.2 are measured and 0.8 are an estimate.
+At 131,072 the share at 2 us is also below the rule's 0.7. The bound takes it that sooner ids save per us what later ones cost, which this run does not show.
+
+16-user kernels, compiled on the host from d1f450664e9 (last build compared) and from 02914c3a3f8 (with `page`): 15 kernels, 32 binaries, all equal by SHA-256.
