@@ -168,9 +168,9 @@ class Decode:
         st, hub, h0, sc, pc, sd = self.st, HUBS, [HUBS[0]], self.strip_cores, PREP, self.sd
         end, off, out = {}, {}, []
 
-        def cb(size, cores, *fmts, at=0):  # at: the least address
+        def cb(size, cores, *fmts):
             size = -(-size // 64) * 64
-            at = max(at, *(end.get(c, 0) for c in cores))
+            at = max(end.get(c, 0) for c in cores)
             end.update({c: at + size for c in cores})
             for f in fmts:
                 off[f.buffer_index] = at
@@ -295,9 +295,15 @@ class Decode:
             shared = [fd(39, ttnn.float32, 4096)] if self.joint and self.rows == 16 else []
             assert not shared or 9 * self.joint // 4 * 4096 <= (208 - WIDE * 8) * t16
             def act_h(k, cores):
+                # the program places a buffer by its own cores' ends: bring them level (number 23 is a buffer of the stream cores only)
                 at = max(end.get(c, 0) for c in cores)
+                for e in {end.get(c, 0) for c in cores} - {at}:
+                    low = [c for c in cores if end.get(c, 0) == e]
+                    assert not set(low) & set(st)
+                    cb(at - e, low, fd(23, ttnn.uint8, 64))
                 for cs, more in (([c for c in cores if c not in sd], []), ([c for c in cores if c in sd], shared)):
-                    cb(k * t16, cs, fd(2, ttnn.bfloat16, t16, td), *more, at=at)
+                    cb(k * t16, cs, fd(2, ttnn.bfloat16, t16, td), *more)
+                    assert off[2] == at
             act_h(208, sc)
             inner = [c for c in sd if c not in sc]
             if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
