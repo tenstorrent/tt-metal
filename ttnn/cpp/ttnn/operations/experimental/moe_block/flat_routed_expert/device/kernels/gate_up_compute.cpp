@@ -34,6 +34,9 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
+#if defined(ARCH_BLACKHOLE) && defined(TRISC_UNPACK)
+#include "experimental/llk_unpack_AB_custom_mm_api.h"
+#endif
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
@@ -92,12 +95,21 @@ uint32_t first_unit_offset = 0;
 // pair, with half-width units the tile of its first unit.
 FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) { return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset; }
 
+// Blackhole: the unpacker walks an x block's K tiles in hardware (one MOP a row tile, one instruction a weight tile),
+// so the unpack thread keeps up with a two-row matmul. Column passes keep the matmul's own unpack: their weight rows
+// are wider than the pass.
+#ifdef ARCH_BLACKHOLE
+constexpr bool hardware_k_walk = col_pass_units == 0;
+#else
+constexpr bool hardware_k_walk = false;
+#endif
+
 uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 uint32_t col_pass_width = 0;       // the column-pass width the matmul is set up for
 uint32_t x_blocks_freed = 0;       // x blocks popped (column-pass ring wrap tracking)
 
 FORCE_INLINE void matmul_rows_init(uint32_t rows) {
-    if (rows != matmul_rows) {
+    if (!hardware_k_walk && rows != matmul_rows) {  // (the hardware K walk is set up for one row tile)
         matmul_block_init(x_cb, weight_cb, false, row_width, rows, x_block_k_tiles);
         matmul_rows = rows;
     }
@@ -140,7 +152,8 @@ FORCE_INLINE void free_weight_block() {
 // at w_index (row-major, row_width tiles a K row). All K steps go in one matmul_block_k call, which saves the per-step
 // call overhead (bit-identical to a matmul_block a step). A full sub-block or pass uses the compile-time row count FULL
 // so the LLK can unroll its loops; a short last one uses the runtime count in an out-of-line copy, which keeps the
-// common path's code small for the TRISCs' instruction fetch.
+// common path's code small for the TRISCs' instruction fetch. With the hardware K walk: a row tile at a time, over all
+// K steps, on both threads (bit-identical too).
 __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     matmul_block_k(
         x_cb, weight_cb, x_index, w_index, 0, false, row_width, rows, x_block_k_tiles, x_block_k_tiles, row_width);
@@ -148,7 +161,16 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
 
 template <uint32_t FULL>
 FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
-    if (rows == FULL) [[likely]] {
+    if constexpr (hardware_k_walk) {
+#ifdef ARCH_BLACKHOLE
+        UNPACK((llk_unpack_AB_custom_mm<false /*read_transposed*/, true /*full_in0*/>(
+            x_cb, weight_cb, x_index, w_index, x_block_k_tiles, row_width, rows)));
+        for (uint32_t row = 0; row < rows; ++row) {
+            MATH((matmul_block_math_dynamic_throttle<true /*row_mop*/>(
+                x_cb, weight_cb, row * row_width, false, row_width, 1, x_block_k_tiles)));
+        }
+#endif
+    } else if (rows == FULL) [[likely]] {
         matmul_block_k(
             x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
     } else {
@@ -348,7 +370,15 @@ void kernel_main() {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
-    matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    if constexpr (hardware_k_walk) {
+#ifdef ARCH_BLACKHOLE
+        matmul_block_init<true /*row_mop*/>(x_cb, weight_cb, false, row_width, 1, x_block_k_tiles);
+        UNPACK((llk_unpack_AB_custom_mm_init<false /*transpose*/, false /*clear_src*/, true /*full_in0*/>(
+            x_cb, weight_cb, row_width)));
+#endif
+    } else {
+        matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    }
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {

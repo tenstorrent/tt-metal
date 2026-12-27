@@ -97,7 +97,7 @@ inline void _llk_unpack_AB_compressed_custom_mm_mop_config_()
  *                    clear_src of the math init, which gives back the first cleared bank.
  * @param unpB_face_r_dim: Activation rows per face, 1, 2, 4 or 8. Sets unpacker 1's X end.
  * @note Call this before @ref _llk_unpack_AB_compressed_custom_mm_, and again after any other op has run, in
- *       particular one that writes SrcB, SCRATCH_SEC0-2 or those GPRs (a custom_mm execute rewrites SCRATCH_SEC0/1):
+ *       particular one that writes SrcB, SCRATCH_SEC0-2 or those GPRs (a custom_mm execute rewrites SCRATCH_SEC0/1, with full_in0 SEC2 too):
  *       the execute relies on all of them and sets none.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_.
  */

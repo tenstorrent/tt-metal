@@ -37,6 +37,12 @@ inline constexpr hal::Operation custom_mm_unpack_b_face1_no_wrap = hal::unpack::
     .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
 });
 
+// A whole [32, 32] in0 tile into SrcB rows 0 to 63, no counter increments, set dvalid.
+inline constexpr hal::Operation custom_mm_unpack_b_full = hal::unpack::Unpacker1.operation().transfer(hal::unpack::Transfer {
+    .context = hal::unpack::Context::explicit_context(0 /*configuration_context*/, 0 /*address_counter_context*/),
+    .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid,
+});
+
 } // namespace hal_lib
 
 // CUSTOM_MM
@@ -48,9 +54,24 @@ inline constexpr hal::Operation custom_mm_unpack_b_face1_no_wrap = hal::unpack::
 // kt_dim: any integer of 1 or more
 // fidelity: LoFi only
 // throttle: not supported
+//
+// With full_in0 the unpack half alone takes [32, 32] in0 tiles and any rt_dim, one in0 tile-row after the other, each over all
+// k-tiles. Its math half is _llk_math_matmul_ with rt_dim 1 and k_steps = kt_dim, once an in0 tile-row; that one walks
+// the fidelity phases and throttles, so neither limit above applies.
 
+template <bool full_in0 = false>
 inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
 {
+    if constexpr (full_in0)
+    {
+        // Five instructions, as the sequence below, so the replay layout is the same. SrcB steps by its base address: the
+        // face counters would not reach the next tile of a bfp format, whose exponents sit in front of its faces.
+        hal::run(hal_lib::custom_mm_unpack_a);      // Also set dvalid
+        hal::run(hal_lib::custom_mm_unpack_b_full); // Also set dvalid
+        hal::cfg::add_scratch<hal::cfg::Thcon[hal::cfg::Reg3].Base_address, hal::cfg::Sec::S0, hal::cfg::ScratchSec::S0>();
+        hal::cfg::add_scratch<hal::cfg::Thcon[hal::cfg::Reg3].Base_address, hal::cfg::Sec::S1, hal::cfg::ScratchSec::S2, hal::cfg::WrcfgCompletion::Wait>();
+        return;
+    }
     // Unpack SrcA (in1, full tile, uses CFGSHIFTMASK to manipulate L1 addr and keeps SrcA addr fixed at 0)
     hal::run(hal_lib::custom_mm_unpack_a); // Also set dvalid
 
@@ -85,6 +106,7 @@ inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
 // TT_MOP has a 7-bit loop count.
 constexpr std::uint32_t CUSTOM_MM_MAX_MOP_ITERATIONS = 128;
 
+template <bool full_in0 = false>
 inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, const bool post1)
 {
     LLK_ASSERT(ct_dim >= 1 && ct_dim <= CUSTOM_MM_MAX_CT_DIM, "custom_mm: ct_dim must be 1 to 34");
@@ -93,7 +115,7 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
         [post1]
         {
             // Full unpack (both SrcA and SrcB)
-            _llk_unpack_AB_custom_mm_iter_insns(post1);
+            _llk_unpack_AB_custom_mm_iter_insns<full_in0>(post1);
 
             // Loop 8 times to fill up the replay buffer
             for (std::uint32_t i = 0; i < 8; i++)
@@ -192,23 +214,27 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
  * @tparam transpose: Transpose the SrcA read, values = <true/false>
  * @tparam clear_src: Zero both SrcB banks once here, values = <true/false>. Power only. No default: it must match the
  *                    clear_src of the math init, which gives back the first cleared bank.
- * @param unpB_face_r_dim: Activation rows per face, 1, 2, 4 or 8. Sets unpacker 1's X end.
+ * @tparam full_in0: Activation tiles are [32, 32] instead of [{1, 2, 4, 8}, 32], values = <true/false>; not with clear_src
+ * @param unpB_face_r_dim: Activation rows per face, 1, 2, 4 or 8 (16 with full_in0). Sets unpacker 1's X end.
  * @param unpA_dst_format: Unpack destination format of the weights (SrcA); Bfp4_b selects a tuned sequence.
  * @param ct_dim: Output width in tiles, 1 to 34.
  * @param unpA_num_faces: Faces in a weight tile: 4 for [32, 32], 2 for [32, 16] ([16, 32] with transpose). Sets
  *                        unpacker 0's X end.
  * @note Call this before @ref _llk_unpack_AB_custom_mm_, and again after any other op has run, in particular one
  *       that writes SrcB: the execute does not reprogram the MOP, and the SrcB clear happens only here.
- * @note On the math thread, pair with @ref _llk_math_custom_mm_init_, giving it the same face count.
+ * @note On the math thread, pair with @ref _llk_math_custom_mm_init_, giving it the same face count; with full_in0,
+ *       with @ref _llk_math_matmul_init_ for rt_dim 1.
  */
-template <bool transpose, bool clear_src>
+template <bool transpose, bool clear_src, bool full_in0 = false>
 inline void _llk_unpack_AB_custom_mm_init_(
     const std::uint32_t unpB_face_r_dim,
     const std::uint32_t unpA_dst_format,
     const std::uint32_t ct_dim         = 1,
     const std::uint32_t unpA_num_faces = TILE_NUM_FACES)
 {
+    static_assert(!(full_in0 && clear_src), "custom_mm: full in0 tiles fill SrcB, there is nothing to clear");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(unpA_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
+    LLK_ASSERT(!full_in0 || unpB_face_r_dim == FACE_R_DIM, "custom_mm: full_in0 needs [32, 32] in0 tiles");
     namespace cfg = hal::cfg;
     namespace adc = hal::counters::adc;
     // Within-face transpose on or off: one RMWCIB with a compile-time value.
@@ -218,7 +244,8 @@ inline void _llk_unpack_AB_custom_mm_init_(
     const std::uint32_t unpA_x_end = unpA_num_faces * FACE_R_DIM * FACE_C_DIM - 1;
     // UnpB unpacks [{1, 2, 4, 8}, 32] tiles which only have top two faces and only a single face per instruction
     // so a single instruction only unpacks unpB_face_r_dim rows
-    const std::uint32_t unpB_x_end = unpB_face_r_dim * FACE_C_DIM - 1;
+    // (full_in0: one instruction for the whole tile)
+    const std::uint32_t unpB_x_end = (full_in0 ? TILE_NUM_FACES : 1) * unpB_face_r_dim * FACE_C_DIM - 1;
     adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = unpA_x_end}}.for_clients<adc::Client::Unpacker0>());
     adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = unpB_x_end}}.for_clients<adc::Client::Unpacker1>());
 
@@ -226,7 +253,7 @@ inline void _llk_unpack_AB_custom_mm_init_(
     // More details under tt-metal#38518
     const bool post1 = unpA_dst_format == to_underlying(DataFormat::Bfp4_b);
 
-    _llk_unpack_AB_custom_mm_mop_config_(ct_dim, post1);
+    _llk_unpack_AB_custom_mm_mop_config_<full_in0>(ct_dim, post1);
 
     if constexpr (clear_src)
     {
@@ -252,6 +279,7 @@ constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
  * Splits kt_dim into ceil(kt_dim / CUSTOM_MM_MAX_KT_PER_WALK) SrcB face walks whose lengths differ by at most one.
  * Each walk sets the SrcB base, waits for its UNPACRs to issue and resets the counters. The SrcA base carries over.
  *
+ * @tparam full_in0: As at the init; SrcB then steps by its base address and tile_size_b (SCRATCH_SEC2), not the counters
  * @param bank: Cfg state bank of the unpack thread, through which the SrcA/SrcB base addresses and SCRATCH_SEC0/1 are written.
  * @param address_a: L1 address of the first weight tile (SrcA), in 16-byte words.
  * @param address_b: L1 address of the first activation tile (SrcB), in 16-byte words.
@@ -262,6 +290,7 @@ constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
  * @param inner_increment: SrcA address step from the last tile of a k-row to the next k-row, in 16-byte words.
  * @param kt_dim: Inner dimension in tiles, 1 or more.
  */
+template <bool full_in0 = false>
 inline void _llk_unpack_AB_custom_mm_run_(
     const hal::cfg::StateBank bank,
     std::uint32_t address_a,
@@ -282,6 +311,11 @@ inline void _llk_unpack_AB_custom_mm_run_(
     bank.write<hcfg::Scratch::val, hcfg::Sec::S0>(block_increment);
     // inner_increment moves to next tile_row (next inner_dim)
     bank.write<hcfg::Scratch::val, hcfg::Sec::S1>(inner_increment);
+    if constexpr (full_in0)
+    {
+        // step to the next activation tile
+        bank.write<hcfg::Scratch::val, hcfg::Sec::S2>(tile_size_b);
+    }
 
     // Split kt_dim into near-equal walks; the first kt_dim % num_walks take one extra k-tile
     const std::uint32_t num_walks  = (kt_dim + CUSTOM_MM_MAX_KT_PER_WALK - 1) / CUSTOM_MM_MAX_KT_PER_WALK;
@@ -327,6 +361,7 @@ inline void _llk_unpack_AB_custom_mm_run_(
  *
  * @tparam read_transposed: Walk the weight tiles column by column (ct_dim tiles with a stride of kt_dim, then the
  *                          next tile) instead of row by row, values = <true/false>
+ * @tparam full_in0: As at the init, values = <true/false>
  * @param base_address_a: L1 address of the weights (SrcA), in the 16-byte-word encoding of L1_ADDRESS().
  * @param base_address_b: L1 address of the activations (SrcB), in the same encoding.
  * @param tile_index_a: First weight tile to read.
@@ -336,10 +371,13 @@ inline void _llk_unpack_AB_custom_mm_run_(
  *                     the dense two-face in0 stride, see @ref _llk_unpack_AB_custom_mm_run_.
  * @param kt_dim: Inner dimension in tiles, 1 or more.
  * @param ct_dim: Output width in tiles; must match the init, whose MOP bakes it in.
+ * @param rt_dim: Activation tile-rows (kt_dim tiles each, one after the other); 1 unless full_in0.
  * @note Call @ref _llk_unpack_AB_custom_mm_init_ first.
- * @note On the math thread, pair with @ref _llk_math_custom_mm_.
+ * @note full_in0 rewrites SCRATCH_SEC2, which pack_untilize's init sets on the pack thread: do not mix the two in a kernel.
+ * @note On the math thread, pair with @ref _llk_math_custom_mm_; with full_in0, with one @ref _llk_math_matmul_ of
+ *       rt_dim 1 and k_steps = kt_dim per activation tile-row.
  */
-template <bool read_transposed = false>
+template <bool read_transposed = false, bool full_in0 = false>
 inline void _llk_unpack_AB_custom_mm_(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,
@@ -348,8 +386,10 @@ inline void _llk_unpack_AB_custom_mm_(
     const std::uint32_t tile_size_a,
     const std::uint32_t tile_size_b,
     const std::uint32_t kt_dim,
-    const std::uint32_t ct_dim)
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim = 1)
 {
+    LLK_ASSERT(full_in0 || rt_dim == 1, "custom_mm: rt_dim must be 1 unless full_in0");
     const hal::cfg::StateBank bank      = hal::cfg::state_bank();
     const std::uint32_t block_increment = read_transposed ? kt_dim * tile_size_a : tile_size_a;
     const std::uint32_t inner_increment = read_transposed ? -(((ct_dim - 1) * kt_dim) - 1) * tile_size_a : tile_size_a;
@@ -361,5 +401,14 @@ inline void _llk_unpack_AB_custom_mm_(
     hal_lib::wait_for_next_context(1);
     hal_lib::reset_config_context();
 
-    _llk_unpack_AB_custom_mm_run_(bank, address_a, address_b, tile_size_b, block_increment, inner_increment, kt_dim);
+    // One pass over the weights per activation tile-row (each ends with all contexts free again)
+    _llk_unpack_AB_custom_mm_run_<full_in0>(bank, address_a, address_b, tile_size_b, block_increment, inner_increment, kt_dim);
+    if constexpr (full_in0)
+    {
+        for (std::uint32_t r = 1; r < rt_dim; r++)
+        {
+            _llk_unpack_AB_custom_mm_run_<full_in0>(
+                bank, address_a, address_b + r * kt_dim * tile_size_b, tile_size_b, block_increment, inner_increment, kt_dim);
+        }
+    }
 }
