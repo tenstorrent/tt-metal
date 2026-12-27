@@ -48,6 +48,39 @@ inline constexpr rwc::MathCounter matmul_reset_ab_f_release {.src_a = rwc::Set(0
 
 } // namespace hal_lib
 
+namespace ckernel::math
+{
+// MOP Template 0 zmask widths and per-fidelity 32-bit last-phase masks for the linear-dest fast path.
+// High 16 bits are programmed once via MOP_CFG in matmul_configure_mop (persistent mop_zmask_hi16).
+inline constexpr std::uint32_t MOP_T0_MAX_ZMASK_LO_BITS = 16;
+inline constexpr std::uint32_t MOP_T0_MAX_ZMASK_BITS    = 32;
+// HiFi3: 3 phases/tile, bit set on every 3rd phase (bits 2, 5, 8, ..., 29) -> up to 10 tiles (30 bits) per MOP run.
+inline constexpr std::uint32_t HIFI3_LAST_PHASE_MASK = 0x24924924u;
+// HiFi4: 4 phases/tile, bit set on every 4th phase (bits 3, 7, 11, ..., 31) -> up to 8 tiles (32 bits) per MOP run.
+inline constexpr std::uint32_t HIFI4_LAST_PHASE_MASK = 0x88888888u;
+
+// O(1) row-release zmask for contiguous LoFi/HiFi2 Template 0 blocks whose release bits fit in zmask_lo16.
+// For any block with reuse_a (rut_dim >= t_dim) and (t_dim - 1) * (rut_dim + 1) <= 16, t_dim <= 4 (4x4 has bits 4, 9, 14).
+inline constexpr std::uint32_t matmul_t0_row_release_mask(const std::uint32_t t_dim, const std::uint32_t rut_dim)
+{
+    const std::uint32_t stride = rut_dim + 1;
+    std::uint32_t mask         = 0;
+    if (t_dim >= 2)
+    {
+        mask = 1u << rut_dim;
+    }
+    if (t_dim >= 3)
+    {
+        mask |= 1u << (rut_dim + stride);
+    }
+    if (t_dim >= 4)
+    {
+        mask |= 1u << (rut_dim + 2 * stride);
+    }
+    return mask;
+}
+} // namespace ckernel::math
+
 inline constexpr bool matmul_row_mop_supports_tile(
     const std::uint32_t in0_tile_r_dim,
     const std::uint32_t in0_tile_c_dim,
@@ -90,14 +123,16 @@ inline constexpr bool matmul_use_linear_dst(
     {
         return true;
     }
-    const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
+    const bool is_in0_16x32     = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
+    const std::uint32_t rut_dim = (ct_dim >= rt_dim) ? ct_dim : rt_dim;
+    const bool is_narrow_srca   = (srca_fmt != 0xffu) && ((srca_fmt & 0x3u) >= 2u);
     // On DestSync::SyncHalf with k=1 and Float32 output, eliminating per-tile set_dst_write_addr (SETC16)
     // removes the 1-cycle inter-tile FPU gap that eases MVMUL/Packer Dest-bank contention when Math runs at
     // <= 32 MVMUL cycles/tile (matching the 32-cycle Float32 Packer):
     // - HiFi4 (64 cyc/tile): always Math-bound; enable for all supported tiles.
     // - HiFi3 (48 cyc/tile full, 12 cyc/tile partial_face): skip only 2-face 16x32 (24 cyc/tile).
-    // - HiFi2 (32 cyc/tile full): enable for > 8 tiles, <= 16x32 tiles, and ct_dim >= 3 on <=1-byte SrcA formats.
-    // - LoFi (16 cyc/tile): enable for ct_dim >= 3 or > 8 tiles.
+    // - HiFi2 (32 cyc/tile full): enable for > 8 tiles, <= 16x32 tiles, and rut_dim >= 2 on <=1-byte SrcA formats.
+    // - LoFi (16 cyc/tile): enable for rut_dim >= 3, rut_dim >= 2 on <=1-byte SrcA formats, or > 8 tiles.
     if constexpr (math_fidelity == MathFidelity::HiFi4)
     {
         return true;
@@ -108,12 +143,11 @@ inline constexpr bool matmul_use_linear_dst(
     }
     else if constexpr (math_fidelity == MathFidelity::HiFi2)
     {
-        const bool is_narrow_srca = (srca_fmt != 0xffu) && ((srca_fmt & 0x3u) >= 2u);
-        return (num_tiles > 8) || is_in0_16x32 || ((ct_dim >= 3) && is_narrow_srca);
+        return (num_tiles > 8) || is_in0_16x32 || ((rut_dim >= 2) && is_narrow_srca);
     }
     else
     {
-        return (ct_dim >= 3) || (num_tiles > 8);
+        return (rut_dim >= 3) || ((rut_dim >= 2) && is_narrow_srca) || (num_tiles > 8);
     }
 }
 
@@ -590,6 +624,9 @@ inline void matmul_configure_mop(
                 const std::uint32_t row_release_op = reuse_a ? hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::B>.operation()
                                                              : hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::A>.operation();
                 hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(replay_op), hal::mop::otherwise(row_release_op)));
+                // Preload mop_zmask_hi16 = 0 once so blocks with count <= 32 and row-release bits in [0..15]
+                // (including 4x4, 8x2, 5x3) run in a single Template 0 MOP call with MaskHigh::Preset.
+                hal::mop::Runner<hal::mop::MopTemplate::Template0>::configure_mask_high<0>();
                 return;
             }
             else if constexpr (math_fidelity == MathFidelity::HiFi2)
@@ -599,13 +636,17 @@ inline void matmul_configure_mop(
                 hal::mop::program(hal::mop::foreach_mask_bit(
                     hal::mop::if_clear(replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>, replay_op, tile_release_op),
                     hal::mop::otherwise(row_release_op)));
+                hal::mop::Runner<hal::mop::MopTemplate::Template0>::configure_mask_high<0>();
                 return;
             }
             else
             {
-                // HiFi3 (HIFI3_LAST_PHASE_MASK, 5 tiles/call) and HiFi4 (HIFI4_LAST_PHASE_MASK, 4 tiles/call).
+                // HiFi3 (HIFI3_LAST_PHASE_MASK, 10 tiles/call) and HiFi4 (HIFI4_LAST_PHASE_MASK, 8 tiles/call).
+                constexpr std::uint32_t phase_mask =
+                    (math_fidelity == MathFidelity::HiFi3) ? ckernel::math::HIFI3_LAST_PHASE_MASK : ckernel::math::HIFI4_LAST_PHASE_MASK;
                 hal::mop::program(hal::mop::foreach_mask_bit(
                     hal::mop::if_clear(replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>), hal::mop::otherwise(replay_op, tile_release_op)));
+                hal::mop::Runner<hal::mop::MopTemplate::Template0>::configure_mask_high<phase_mask>();
                 return;
             }
         }
@@ -759,13 +800,6 @@ inline constexpr bool matmul_throttle_drives_phases()
 
 namespace ckernel::math
 {
-// MOP Template 0 zmask width and per-fidelity last-phase masks for the linear-dest fast path.
-inline constexpr std::uint32_t MOP_T0_MAX_ZMASK_BITS = 16;
-// HiFi3: 3 phases/tile, bit set on every 3rd phase (bits 2, 5, 8, 11, 14) -> up to 5 tiles (15 bits) per MOP run.
-inline constexpr std::uint32_t HIFI3_LAST_PHASE_MASK = 0x4924u;
-// HiFi4: 4 phases/tile, bit set on every 4th phase (bits 3, 7, 11, 15) -> up to 4 tiles (16 bits) per MOP run.
-inline constexpr std::uint32_t HIFI4_LAST_PHASE_MASK = 0x8888u;
-
 // Throttle level of the MOP the last _llk_math_matmul_init_ programmed; 0 when it programmed the unthrottled MOP.
 // Only that init programs the matmul MOP, so an op that reprograms the MOP needs a fresh init before _llk_math_matmul_.
 static std::uint32_t matmul_mop_throttle_level = 0;
@@ -1153,16 +1187,13 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                 {
                     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
                     const std::uint32_t count = t_dim * rut_dim + (t_dim - 1);
-                    if (count <= math::MOP_T0_MAX_ZMASK_BITS)
+                    // With mop_zmask_hi16 preloaded to 0 at init, any block with count <= 32 and all row-release bits
+                    // inside [0..15] (last release bit is count - rut_dim - 1, covering every ct*rt <= 16 block
+                    // including 4x4, 8x2, 5x3) runs in a single MOP call.
+                    if ((count <= math::MOP_T0_MAX_ZMASK_BITS) && ((count - rut_dim) <= math::MOP_T0_MAX_ZMASK_LO_BITS))
                     {
-                        std::uint32_t mask = 0;
-                        if (t_dim > 1)
-                        {
-                            for (std::uint32_t r = 0; r < t_dim - 1; r++)
-                            {
-                                mask |= (1u << ((r + 1) * (rut_dim + 1) - 1));
-                            }
-                        }
+                        LLK_ASSERT(t_dim <= 4, "matmul linear dst: single-MOP row-release mask requires t_dim <= 4");
+                        const std::uint32_t mask = math::matmul_t0_row_release_mask(t_dim, rut_dim);
                         for (std::uint32_t k = 0; k < k_steps; k++)
                         {
                             hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(count /*count*/, mask /*mask*/);
@@ -1186,7 +1217,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                                 while (rem > 0)
                                 {
                                     const std::uint32_t chunk = rem > math::MOP_T0_MAX_ZMASK_BITS ? math::MOP_T0_MAX_ZMASK_BITS : rem;
-                                    hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk /*count*/, 0 /*mask*/);
+                                    hal::mop::Runner<hal::mop::MopTemplate::Template0>::run_with_runtime_count<0 /*mask*/, hal::mop::MaskHigh::Preset>(
+                                        chunk /*count*/);
                                     rem -= chunk;
                                 }
                                 if (t < t_dim - 1)
@@ -1216,7 +1248,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             while (rem > 0)
                             {
                                 const std::uint32_t chunk = rem > math::MOP_T0_MAX_ZMASK_BITS ? math::MOP_T0_MAX_ZMASK_BITS : rem;
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk /*count*/, 0 /*mask*/);
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run_with_runtime_count<0 /*mask*/, hal::mop::MaskHigh::Preset>(
+                                    chunk /*count*/);
                                 rem -= chunk;
                             }
                             hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();
@@ -1241,8 +1274,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             for (std::uint32_t rut = 0; rut < rut_dim; rut += max_chunk_tiles)
                             {
                                 const std::uint32_t chunk_tiles = (rut_dim - rut > max_chunk_tiles) ? max_chunk_tiles : (rut_dim - rut);
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(
-                                    phases * chunk_tiles /*count*/, phase_mask /*mask*/);
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run_with_runtime_count<phase_mask, hal::mop::MaskHigh::Preset>(
+                                    phases * chunk_tiles /*count*/);
                             }
                             if (t < t_dim - 1)
                             {
@@ -1269,8 +1302,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             for (std::uint32_t rut = 0; rut < rut_dim; rut += max_chunk_tiles)
                             {
                                 const std::uint32_t chunk_tiles = (rut_dim - rut > max_chunk_tiles) ? max_chunk_tiles : (rut_dim - rut);
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(
-                                    phases * chunk_tiles /*count*/, phase_mask /*mask*/);
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run_with_runtime_count<phase_mask, hal::mop::MaskHigh::Preset>(
+                                    phases * chunk_tiles /*count*/);
                             }
                             hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();
                         }

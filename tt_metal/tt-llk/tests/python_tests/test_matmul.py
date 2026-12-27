@@ -1171,3 +1171,103 @@ def test_matmul_unpack_reconfig_after_init(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Post-init reconfig_data_format matmul mismatch against golden"
+
+
+MATH_ZMASK32_CASES = [
+    # (dest_sync, ct_dim, rt_dim, kt_dim)
+    pytest.param(DestSync.Full, 4, 4, 2, id="full-4x4"),
+    pytest.param(DestSync.Full, 8, 2, 2, id="full-8x2"),
+    pytest.param(DestSync.Full, 2, 8, 2, id="full-2x8"),
+    pytest.param(DestSync.Full, 5, 3, 2, id="full-5x3"),
+    pytest.param(DestSync.Full, 16, 1, 2, id="full-16x1"),
+    pytest.param(DestSync.Full, 1, 16, 2, id="full-1x16"),
+    pytest.param(DestSync.Half, 2, 1, 2, id="half-2x1"),
+    pytest.param(DestSync.Half, 1, 2, 2, id="half-1x2"),
+    pytest.param(DestSync.Half, 2, 2, 2, id="half-2x2"),
+    pytest.param(DestSync.Half, 1, 8, 2, id="half-1x8"),
+    pytest.param(DestSync.Half, 2, 4, 2, id="half-2x4"),
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize("math_fidelity", ALL_MATH_FIDELITIES)
+@pytest.mark.parametrize("dest_sync,ct_dim,rt_dim,kt_dim", MATH_ZMASK32_CASES)
+def test_matmul_math_zmask32_blocks(math_fidelity, dest_sync, ct_dim, rt_dim, kt_dim):
+    """Verify 32-bit preset MOP_CFG zmask paths across all math fidelities.
+
+    Covers:
+    - LoFi/HiFi2 single-MOP blocks with count in [17..32] (4x4, 8x2, 5x3)
+    - HiFi3 (10 tiles/call) and HiFi4 (8 tiles/call) 32-bit phase-mask chunking (8x2, 2x8, 16x1, 1x16)
+    - SyncHalf !reuse_a linear-dest blocks unlocked by rut_dim >= 3 (1x8, 2x4)
+    """
+    formats = input_output_formats([DataFormat.Bfp8_b])[0]
+    torch_format = format_dict[formats.output_format]
+    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+
+    spec = StimuliSpec.uniform(low=0.0, high=1.0)
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_A_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_B_dimensions,
+        spec_A=spec,
+        spec_B=spec,
+    )
+    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+
+    generate_golden = get_golden_generator(MatmulGolden)
+    golden_tensor = generate_golden(
+        src_A,
+        src_B,
+        formats.output_format,
+        math_fidelity,
+        input_A_dimensions=input_A_dimensions,
+        input_B_dimensions=input_B_dimensions,
+        tilize=True,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+    )
+
+    configuration = TestConfig(
+        "sources/matmul_test.cpp",
+        formats,
+        templates=[
+            MATH_FIDELITY(math_fidelity),
+            DEST_SYNC(dest_sync),
+            THROTTLE_LEVEL(),
+            MATMUL_ROW_MOP(),
+            LOOP_FACTOR(1),
+            UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            DEST_INDEX(),
+            PARTIAL_FACE(),
+            IN_TILE_DIMS(),
+            NUM_BLOCKS(),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_tile_count(rt_dim, ct_dim, kt_dim)),
+            UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+            NUM_TILES_IN_BLOCK(rt_dim * ct_dim),
+            CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
+        ],
+        variant_stimuli=StimuliConfig(
+            src_A.flatten(),
+            formats.input_format,
+            src_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=matmul_dims.output_tile_cnt,
+        ),
+        dest_acc=DestAccumulation.No,
+    )
+
+    res_from_L1 = configuration.run().result
+    assert len(res_from_L1) == len(golden_tensor)
+    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    assert passed_test(
+        golden_tensor, res_tensor, formats.output_format
+    ), "32-bit zmask matmul mismatch against golden"
