@@ -854,3 +854,145 @@ teardown (0.265 h). Diamond took 0.099 h against the earlier
 0.107 h and Pro 0.087 h against 0.081 h. Audit including
 monitoring and write-up 01:13:30–01:19:30 UTC, about 0.10 h
 against an estimate of 0.07 h.
+
+## Full Diamond at a92c409a7b6, 2026-12-27 UTC
+
+**156 of 198 correct (78.79%, Wilson 95% 72.57–83.91%).
+Missed the gate of 159 by three.** This is 6.01 percentage
+points below the [Cascade 3 card's 84.8%](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md),
+which lies 0.89 points above the upper end of the interval.
+The card gives no sampling uncertainty for its score.
+There were 40 valid wrong options, one formatting miss and one
+capped reply. Even if both exceptional replies had been correct,
+the 40 wrong options alone exceed the gate's allowance of 39.
+All 198 first attempts count, with the unchanged grader.
+
+| Subset | Correct | Wilson 95% |
+|---|---:|---:|
+| Physics | 75/86 | 78.53–92.71% |
+| Chemistry | 70/93 | 65.62–82.92% |
+| Biology | 11/19 | 36.28–76.86% |
+| Easy undergraduate | 45/52 | 74.73–93.32% |
+| Hard undergraduate | 52/62 | 72.79–91.00% |
+| Hard graduate | 57/82 | 58.86–78.42% |
+| Post-graduate | 1/1 | 20.65–100% |
+| Unrated | 1/1 | 20.65–100% |
+
+### Fixed setup and prompt checks
+
+Snapshot `20261227-012758-a92c409a7b6` pins server and harness
+to the same revision. `serving/settings.py compare` matched the
+short run's settings exactly. No model overrides. Default thinking
+and history retention, temperature 1, top-p 0.95 and top-k disabled.
+Seven clients, one direct user message, one draw with no request
+seed, no tools, streaming including raw IDs and a 131,072 output
+limit. The limit follows the [Cascade 2 predecessor's protocol](#new-fixed-diamond-protocol-from-14794e973b1).
+Cascade 3's card omits GPQA prompt wording, answer permutation,
+extraction rule, response limit, trial count, seeds and serving
+configuration. Our tested build uses four Blackhole chips and
+the precision and sampling paths documented in the model report.
+
+Recreated all 198 questions and answer permutations offline from
+`Idavidrein/gpqa` at `83022cefff930aea54f654c0b282e74b9eeda5c6`,
+`gpqa_diamond/train`, with the frozen order and option seed
+20261226. Each request matched the reconstructed message and
+manifest hash. The sampling fields were identical across requests.
+All questions and options were nonempty. Two pairs of distractors
+were identical in the source data, choices C/D at task 6 (row 89)
+and A/C at task 104 (row 126). Task 6 selected B when A was
+correct. Task 104 answered correctly. At task 119 (row 191)
+a pair differed only in case and the selected letter matched the
+key. No alternative answer labels or source normalization were used.
+
+`check_gpqa_ids.py` verified all 48,163 prompt IDs against the
+checkpoint tokenizer and all 3,098,641 generated IDs against the
+stream usage and decoded text. The six control IDs per prompt
+were 10, 11, 10, 11, 10, 12. Each of 197 normal stops had a
+single closing thought ID 13 followed later by terminal ID 11.
+Only the length stop lacked both. All 198 returned HTTP 200.
+`review_gpqa.py` reproduced the run's audit. A separate check
+reconstructed the shuffled correct position, split the final
+line at its colon and checked the label and letter independently
+of the grader regex. All 198 verdicts agreed. After clean shutdown
+`gates.validate_suite` reproduced the original score exactly.
+No template, response parser or transport discrepancy was found.
+
+### Flagged records and gap
+
+Indices refer to the zero-based positions in the frozen long run.
+
+* Task 26 was the sole length stop, after 131,072 IDs in reasoning.
+  Its 2,981-token prompt was the only multi-chunk prompt. All four
+  source options have 1,182–1,198 characters. No input was truncated.
+  `tail_patterns.py` found a 46-ID period starting at output offset
+  34,352 and continuing for 96,720 IDs to the cap. The corresponding
+  text suffix has period 100 and length 210,261 characters. No
+  other reply matched the trailing repetition test. The exact
+  ID stream is available for the independent FP32 diagnosis.
+* Task 173 stopped after 114,858 IDs. Its answer contained the
+  correct letter C after a sentence on the same line. The direct
+  prompt says to end with `Answer: X`. The frozen extractor also
+  requires that label to begin a line, so this reply is a miss.
+  The card does not specify its extraction rule.
+* Tasks 8 and 66 stopped after 38,285 and 7,195 IDs. Each has two
+  Cyrillic spans in reasoning only. Their starting generated ID
+  offsets are 11,432 and 17,671 for 8, and 3,045 and 3,056 for 66.
+  Both chose a wrong letter in the accepted format. Both tasks
+  also raised the script flag on 65950df9335. The raw IDs decode
+  to exactly the logged text. No replacement characters or leaked
+  template markers were found.
+
+| Generated IDs per reply | Correct | Total IDs |
+|---|---:|---:|
+| 1–1,024 | 19/22 | 12,744 |
+| 1,025–8,192 | 71/83 | 352,290 |
+| 8,193–32,768 | 56/65 | 1,067,752 |
+| 32,769–65,536 | 8/20 | 901,059 |
+| 65,537–131,072 | 2/8 | 764,796 |
+
+The 28 longest replies consumed 53.76% of all output IDs and
+contributed 18 of the 42 misses. These groups describe observed
+outcomes. Length also varies with task difficulty. The ten prompts
+shared with the short run had identical request fields and input
+IDs, with separate sampled histories. Nine were correct here.
+Long task 31 (short task 4) chose incorrectly here. Against
+65950df9335's earlier 65,536-token run on the same 198 IDs,
+135 passed both times, 25 failed both, 21 improved and 17
+regressed. Four of the earlier nine capped questions now passed.
+Different samples, model builds, cap and concurrency prevent
+attributing that difference to a single change.
+
+### Served activity
+
+| Metric | Diamond 198 |
+|---|---:|
+| Wall s | 6,113.647 |
+| Generated | 3,098,641 |
+| Mean TTFT ms | 102.833 |
+| Active tok/s per user / total | 75.798 / 508.096 |
+| Wall tok/s per slot / total | 72.406 / 506.840 |
+| Host / all decode steps | 0 / 483,974 |
+| Host / all prompt final rows | 0 / 198 |
+| Prompt / cached / fresh | 48,163 / 0 / 48,163 |
+| Prefill / decode s | 11.149 / 6,097.212 |
+| Prefill share of active union | 0.1825% |
+| Overlap / idle s | 0.208 / 5.493 |
+| Mean uncovered host gap ms | 0.001924 |
+
+After teardown, reprocessing the timing stream and traffic logs
+matched `accounting.json` and `traffic.json`. The marker stream
+counted 3,098,640 active decode rows, one fewer than generated
+IDs. That difference equals the single capped request, as in
+the earlier run with nine caps. Client and server generation
+counts agree. All 483,974 steps have ready events. Seven users
+were active for 423,513 steps. No host sampling, preemptions,
+prompt recompute, replayed history, request timeout or abort.
+All 2,981 multi-chunk input tokens were covered once in three
+chunks.
+
+The job ran 01:27:58–03:14:13 UTC (6,375.32 s or 1.771 h
+including startup and shutdown). Answer wall was 1.698 h vs
+the earlier 2.16–2.58 h scheduling estimate. The measured
+aggregate rate was 506.84 tok/s vs the projected 385.79.
+Independent audit and documentation 03:14:30–03:18:10 UTC,
+about 0.061 h against an estimate of 0.09 h.
