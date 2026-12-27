@@ -377,6 +377,9 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 
 - **Prefill time of round 1's 1,171 requests with these times: 398.5 to 393.1 s, 1.35 +- 0.32 % less** (SWE-bench Pro 1.20, Terminal-Bench 1.58): the limit of 1 % is met.
 - 32,768: the clocks (95 us a pass at 32K, 543 at 131K, straight lines, 12 layers) give 29 to 33 ms if passes near the start cost nothing, 10 ms if they cost 60 us each; 131,072 comes out at 750 to 775 either way. So a cost near the start explains 2,048 and 32,768 together; not shown yet.
+  Against it (P5, 10:25Z): at start 0 the scoring program returns before any of A's code runs, in all four passes; the chunk 0 to 2,048 on layer 5 took 3,034 and 3,039 us old, 3,067 and 3,036 with A, where 3.25 ms would need +270 a layer; the fastest rounds of 2,048 are 246.1 and 246.3 ms, the mean is carried by a few rounds of -9.5 to -20 ms.
+  A cost there is behind 2,048: scores 733 and 735 us old, 780 and 780 with A for the four passes, about +46 a layer, 0.55 ms a chunk (0.2 %). A gains nothing up to about 12K (4 us a pass at 12,032, 67 at 26,624, 95 at 30,720), so P5 expects 20 to 24 ms at 32,768; the 4.8 +- 6.6 are not explained.
+- Beside p_fab_b, expectations written before they run: p_acost0 (each program and pass at start 0, layers 5 and 1; P5 expects 0 +- 3 us a pass, I had expected about 60), p_acost2 (behind 2,048), p_acost32 (the pass at 32,256). p_fab_same: the new build on both sides, 40 rounds of 2,048 and 20 of 512: the test's own bias has to be 0 within two standard errors, else its small differences count for nothing.
 - 2,048, decided by the coordinator before more data: 60 more rounds, and 20 more at 512, A alone, pooled with these, nothing left out, the same limit (job p_fab_b, 88797ebc63b, tests/p_turns.py pool). Beside it P5's clocks of the stage at start 0. Misses the pooled result, A goes out, unless the cost in passes with nothing to choose is removed and p_fab_a repeated as a whole.
 - Logits: first reading: the test runs a turn again from the same start without restoring the rings; the decode step behind a turn of 512 stands at start + 512, where start - 512 was. That position is masked, but its page is read as a whole tile row, and K is packed in bfp8 with 16 tokens on one exponent. To be proved by p_fturn (0f0a3ea9d21): only that position put back, the rings from a snapshot, the start read anew. In the server every start other than 0 loads the rings from a snapshot (generator_vllm._prefill_row).
 
@@ -527,6 +530,8 @@ limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dr
 | about 200 | 699 | 2.4 | 3.8 | 4.2 |
 | 540 | 1,408 | 1.2 | 7.4 | 11.4 |
 | 1,500 | 3,449 | 1.1 | 20.6 | 34.9 |
+
+**Item 2, expected gain stated anew, 27.12. 10:25Z, before p_hclock (P5, by replay, nothing measured):** hand-over alone 6.4 ms a 2048 chunk at 450 groups a row and 0.10 s on a 32K prompt, with the masks 9.4 ms and 0.145 s; at 540 groups 7.4 and 11.4 ms a chunk. That is if every microsecond of the stage arrives. At 32,768+512 A's saving did (1.14 ms by the clocks, 1.26 +- 0.33 measured), at 126,976+512 only 60 % (6.5 and 3.89 +- 0.50). With 60 %: 3.8 and 5.6 ms a chunk, 0.06 and 0.09 s, and the hand-over alone would miss its 5 ms. The limits of p_hclock stay; 30,720+2,048 in p_fab_b shows what arrives in a full chunk.
 
 **Item 2, limits of its own jobs, set 27.12. 08:26Z before any has run** (branch dsa-h3 e0566dce09c, P5; host checks pass): all three changes together at most 1,304 us at 540 groups, and 200 groups not above
 699 us by more than the scatter of two runs. The masks stay only if they alone save at least 50 us at 540 groups (replay: 83) and cost nothing at 200. Output equal to d5da20123ad's bit for bit in eight
