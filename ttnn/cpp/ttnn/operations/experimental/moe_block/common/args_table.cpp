@@ -278,16 +278,13 @@ void set_args_table_common_in_block(tt::tt_metal::KernelDescriptor& kernel, uint
     set_named_compile_time_arg(kernel, moe_block_args_names::kCommonAt, at);
 }
 
-void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t at, uint32_t words) {
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerPageSender, 1);
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerAt, at);
+void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t words) {
     set_named_compile_time_arg(kernel, moe_block_args_names::kPeerWords, words);
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerCb, cb);
 }
 
 void set_args_table_compute_reads_page(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t common_at) {
     set_named_compile_time_arg(kernel, moe_block_args_names::kComputeReadsPage, 1);
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerCb, cb);
+    set_named_compile_time_arg(kernel, moe_block_args_names::kBlockCb, cb);
     set_named_compile_time_arg(kernel, moe_block_args_names::kCommonAt, common_at);
 }
 
@@ -368,20 +365,24 @@ std::vector<ProgramAddresses::TableKernel> table_kernels(
 }
 
 std::vector<ProgramAddresses::ArenaCb> arena_backed_cbs(
-    const tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::Buffer* arena) {
+    const tt::tt_metal::Program& program,
+    const tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::Buffer* arena) {
     for (const auto& k : desc.kernels) {
         TT_FATAL(
             k.buffer_bindings.empty() && k.common_buffer_bindings.empty(),
             "moe_block: kernel {} has buffer bindings no cache hit rewrites",
             k.kernel_source);
     }
+    // circular_buffers() allocates a wrapper per CB. Resolve descriptor indices once on a cache miss.
+    const auto cbs = program.circular_buffers();
     std::vector<ProgramAddresses::ArenaCb> out;
     for (uint32_t i = 0; i < desc.cbs.size(); ++i) {
         const auto& cb = desc.cbs[i];
         TT_FATAL(cb.tensor == nullptr, "moe_block: CB {} is backed by a tensor no cache hit re-points", i);
         if (cb.buffer != nullptr) {
             TT_FATAL(cb.buffer == arena, "moe_block: CB {} is backed by a buffer that is not the arena", i);
-            out.push_back(ProgramAddresses::ArenaCb{.index = i, .offset = cb.address_offset});
+            out.push_back(ProgramAddresses::ArenaCb{.handle = cbs.at(i)->id(), .offset = cb.address_offset});
         }
     }
     return out;
@@ -417,9 +418,8 @@ void write_program_addresses(
         return;
     }
     TT_FATAL(arena != nullptr, "moe_block: the program has CBs on the arena, the call has no arena");
-    const auto cbs = program.circular_buffers();
     for (const auto& cb : addresses.arena_cbs) {
-        tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cbs[cb.index]->id(), *arena, cb.offset);
+        tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb.handle, *arena, cb.offset);
     }
 }
 

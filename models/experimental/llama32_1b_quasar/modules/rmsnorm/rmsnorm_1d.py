@@ -78,6 +78,7 @@ class RMSNorm1DConfig:
     decode_out_sharded: bool = True  # If True, output stays sharded (only valid if in_sharded=True)
     decode_program_config: ttnn.LayerNormShardedMultiCoreProgramConfig | None = None
     decode_memory_config: ttnn.MemoryConfig | None = None
+    prefill_memory_config: ttnn.MemoryConfig | None = None  # Prefill output placement (None: same as the input)
 
     # Input memory configs (optional, for prepare_input_tensor)
     decode_input_memcfg: ttnn.MemoryConfig | None = None
@@ -264,7 +265,7 @@ class RMSNorm1D(LightweightModule):
             epsilon=cfg.eps,
             weight=self.weight,
             program_config=None,
-            memory_config=None,
+            memory_config=cfg.prefill_memory_config,
             compute_kernel_config=cfg.compute_kernel_config,
         )
 
@@ -309,6 +310,7 @@ class RMSNorm1D(LightweightModule):
             tt_stats,
             epsilon=cfg.eps,
             weight=self.weight_distributed,
+            memory_config=cfg.prefill_memory_config,
             compute_kernel_config=cfg.compute_kernel_config,
         )
         tt_stats.deallocate(True)

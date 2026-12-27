@@ -39,7 +39,6 @@
 #include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
-#include <tt-umd/tt_device/simulation_tt_device.hpp>
 #include <tt-umd/simulation/simulation_server_protocol.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
@@ -70,11 +69,11 @@ bool is_in_core_memory(
     uint64_t memory_size = 0;
     switch (core.core_type) {
         case tt::CoreType::TENSIX:
-        case tt::CoreType::WORKER: memory_size = soc_desc.worker_l1_size; break;
+        case tt::CoreType::WORKER: memory_size = soc_desc.get_worker_l1_size(); break;
         case tt::CoreType::ETH:
         case tt::CoreType::ACTIVE_ETH:
-        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.eth_l1_size; break;
-        case tt::CoreType::DRAM: memory_size = soc_desc.dram_bank_size; break;
+        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.get_eth_l1_size(); break;
+        case tt::CoreType::DRAM: memory_size = soc_desc.get_dram_bank_size(); break;
         default: return false;
     }
     return (addr < memory_size) && (size <= (memory_size - addr));
@@ -246,17 +245,15 @@ Cluster::Cluster(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
 
     this->initialize_device_drivers();
 
+#if defined(TT_UMD_BUILD_SIMULATION)
     if (this->target_type_ == tt::TargetDevice::Simulator) {
-        // A simulation server's directory doesn't say whether its host runs ttsim or an RTL build; the served
-        // devices do.
-        const auto chip_ids = this->driver_->get_target_device_ids();
-        auto* simulation_device =
-            chip_ids.empty()
-                ? nullptr
-                : dynamic_cast<umd::SimulationTTDevice*>(this->driver_->get_chip(*chip_ids.begin())->get_tt_device());
+        // A simulation server's directory doesn't say whether its host runs ttsim or an RTL build; the connection UMD
+        // opened does.
+        const auto connection = this->driver_->get_simulation_connection();
         rtoptions.set_simulation_backend_is_ttsim(
-            simulation_device != nullptr && simulation_device->backend_type() == umd::SimulationBackendType::TTSIM);
+            connection.has_value() && connection->backend == umd::SimulationBackendType::TTSIM);
     }
+#endif
 
     this->initialize_ethernet_cores_router_mode();
 
@@ -337,7 +334,7 @@ void Cluster::validate_harvesting_masks() const {
     // Metal expects all chips to have same number of harvested cores for a given core type
     std::optional<HarvestingMasks> harvesting_mask_tracker = std::nullopt;
     for (const auto device_id : this->user_exposed_chip_ids()) {
-        HarvestingMasks masks = sdesc_per_chip_.at(device_id).harvesting_masks;
+        HarvestingMasks masks = sdesc_per_chip_.at(device_id).get_harvesting_masks();
         if (!harvesting_mask_tracker.has_value()) {
             harvesting_mask_tracker = masks;
         } else {
@@ -449,10 +446,9 @@ void Cluster::assign_mem_channels_to_devices(
 }
 
 void Cluster::get_metal_desc_from_tt_desc() {
-    // UMD leaves device_descriptor_file_path empty when it uses an arch-default soc descriptor (silicon, or a ttsim
-    // image that ships no soc_descriptor.yaml); only then is it set, on a copy (public field on tt::umd::SocDescriptor),
-    // for metal_SocDescriptor's dram_views YAML load. A descriptor UMD loaded from a YAML, as for IP clients'
-    // silicon, keeps its own path.
+    // UMD has no device descriptor path when it uses an arch-default soc descriptor (silicon, or a ttsim image that
+    // ships no soc_descriptor.yaml); only then does metal_SocDescriptor read its dram_views from Metal's YAML. A
+    // descriptor UMD loaded from a YAML, as for IP clients' silicon, keeps its own path.
     std::string default_dram_metadata_yaml;
     if (this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) {
         default_dram_metadata_yaml = get_soc_description_file(this->arch_, this->target_type_, rtoptions_);
@@ -476,10 +472,11 @@ void Cluster::get_metal_desc_from_tt_desc() {
         }
     }
     for (const auto& id : this->driver_->get_target_device_ids()) {
-        tt::umd::SocDescriptor umd_soc = this->driver_->get_soc_descriptor(id);
+        const tt::umd::SocDescriptor& umd_soc = this->driver_->get_soc_descriptor(id);
+        std::optional<std::string> dram_metadata_yaml_path;
         if ((this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) &&
-            umd_soc.device_descriptor_file_path.empty()) {
-            umd_soc.device_descriptor_file_path = default_dram_metadata_yaml;
+            umd_soc.get_device_descriptor_file_path().empty()) {
+            dram_metadata_yaml_path = default_dram_metadata_yaml;
         }
         const bool fully_backed =
             emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.dram_bank_size);
@@ -492,6 +489,7 @@ void Cluster::get_metal_desc_from_tt_desc() {
             this->get_cluster_desc()->get_board_type(id),
             this->target_type_ == TargetDevice::Silicon ? read_mrisc_noc2axi_ports(this->driver_->get_tt_device(id))
                                                         : std::nullopt,
+            dram_metadata_yaml_path,
             dram_view_size_limit);
         if (dram_view_size_limit.has_value()) {
             log_info(
@@ -547,7 +545,7 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
             mock_cluster_desc = get_mock_cluster_desc(rtoptions_);
             device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
                 .chip_type = tt::umd::ChipType::SIMULATION,
-                .num_host_mem_ch_per_mmio_device = 1,
+                .num_host_mem_ch_per_mmio_device = std::nullopt,  // As on silicon, sized from the topology.
                 .cluster_descriptor = mock_cluster_desc.get(),
                 .simulator_directory = rtoptions_.get_simulator_path(),
                 .serve_simulation_devices_over_sockets = rtoptions_.get_simulator_serve_over_sockets(),
@@ -556,7 +554,7 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
         } else {
             device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
                 .chip_type = tt::umd::ChipType::SIMULATION,
-                .num_host_mem_ch_per_mmio_device = 1,
+                .num_host_mem_ch_per_mmio_device = std::nullopt,  // As on silicon, sized from the topology.
                 .target_devices = simulator_target_devices(rtoptions_.get_simulator_path(), this->arch_),
                 .simulator_directory = rtoptions_.get_simulator_path(),
                 .serve_simulation_devices_over_sockets = rtoptions_.get_simulator_serve_over_sockets(),
@@ -1062,9 +1060,6 @@ static void check_quasar_rocc_window_read(
 void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core, uint64_t addr) const {
     const ChipId chip_id = core.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
-    check_quasar_rocc_window_read(
-        this->arch_, soc_desc.get_coord_at(core, CoordSystem::TRANSLATED).core_type, core, addr, size_in_bytes);
-
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
         TT_FATAL(this->hal_ != nullptr, "HAL must be set before host NOC sanitization");
         tt::watcher_sanitize_host_noc_read(
@@ -1081,6 +1076,7 @@ void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core,
             size_in_bytes);
     }
     tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
+    check_quasar_rocc_window_read(this->arch_, core_coord.core_type, core, addr, size_in_bytes);
 
     if (this->use_dma_read(chip_id, size_in_bytes, addr)) {
         this->driver_->dma_read_from_device(mem_ptr, size_in_bytes, core.chip, core_coord, addr);
@@ -1161,9 +1157,6 @@ void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr
     const unsigned int size_in_bytes = sizeof(uint32_t);
     int chip_id = target.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
-    check_quasar_rocc_window_read(
-        this->arch_, soc_desc.get_coord_at(target, CoordSystem::TRANSLATED).core_type, target, addr, size_in_bytes);
-
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
         TT_FATAL(this->hal_ != nullptr, "HAL must be set before host NOC sanitization");
         tt::watcher_sanitize_host_noc_read(
@@ -1180,6 +1173,7 @@ void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr
             size_in_bytes);
     }
     tt::umd::CoreCoord target_coord = soc_desc.get_coord_at(target, CoordSystem::TRANSLATED);
+    check_quasar_rocc_window_read(this->arch_, target_coord.core_type, target, addr, size_in_bytes);
     this->driver_->read_from_device_reg(mem_ptr, target.chip, target_coord, addr, size_in_bytes);
 }
 

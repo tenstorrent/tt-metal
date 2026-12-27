@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "cmath_common.h"
+#include "hal/counters/rwc.h"
 #include "sfpi.h"
 #include "sfpu/common.h"
 #include "tensor_shape.h"
@@ -52,17 +53,19 @@ __attribute__((always_inline)) inline void repeat(Body&& body)
 template <std::size_t Vectors>
 inline void step_vectors()
 {
+    namespace rwc = hal::counters::rwc;
+
     constexpr std::size_t rows = Vectors << 1; // Physical row
 
     // INCRWC Increment field has max value of 15
     constexpr std::size_t full      = rows / 15;
     constexpr std::size_t remainder = rows % 15;
 
-    detail::repeat<full, full>([] { TTI_INCRWC(0, 15, 0, 0); });
+    detail::repeat<full, full>([] { rwc::set<rwc::MathCounter {.dest = rwc::Increment(15)}>(); });
 
     if constexpr (remainder > 0)
     {
-        TTI_INCRWC(0, remainder, 0, 0);
+        rwc::set<rwc::MathCounter {.dest = rwc::Increment(remainder)}>();
     }
 }
 
@@ -81,17 +84,19 @@ inline void step_vectors()
 template <std::size_t Faces>
 inline void step_faces()
 {
+    namespace rwc = hal::counters::rwc;
+
     constexpr std::size_t rows = (Faces * 8) << 1; // Physical row
 
     // SETRWC Dest field has max value of 15
     constexpr std::size_t full      = rows / 15;
     constexpr std::size_t remainder = rows % 15;
 
-    detail::repeat<full, full>([] { TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 15, 0, 0, p_setrwc::SET_D); });
+    detail::repeat<full, full>([] { rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(15)}>(); });
 
     if constexpr (remainder > 0)
     {
-        TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, remainder, 0, 0, p_setrwc::SET_D);
+        rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(remainder)}>();
     }
 }
 

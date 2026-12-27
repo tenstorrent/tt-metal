@@ -24,6 +24,7 @@ from test_eltwise_binary import (
     get_eltwise_binary_transpose,
     get_mixed_input_formats,
     get_mixed_math_fidelities,
+    get_per_tile_reconfig,
 )
 
 PERF_LOOP_FACTOR = 32
@@ -97,6 +98,7 @@ def test_perf_eltwise_binary(
         dest_acc, DestSync.Half, formats, tile_dimensions
     ),
     acc_to_dest=get_eltwise_binary_perf_acc_to_dest,
+    per_tile_reconfig=get_per_tile_reconfig,
 )
 def test_perf_eltwise_binary_mixed_formats(
     perf_report,
@@ -109,6 +111,7 @@ def test_perf_eltwise_binary_mixed_formats(
     tile_dimensions,
     input_dimensions,
     acc_to_dest,
+    per_tile_reconfig,
 ):
     _run_eltwise_binary_test(
         dest_acc,
@@ -122,6 +125,7 @@ def test_perf_eltwise_binary_mixed_formats(
         input_dimensions,
         tile_dimensions,
         acc_to_dest,
+        per_tile_reconfig=per_tile_reconfig,
         run_types=ALL_PERF_RUN_TYPES,
         loop_factor=PERF_LOOP_FACTOR,
         is_perf=True,

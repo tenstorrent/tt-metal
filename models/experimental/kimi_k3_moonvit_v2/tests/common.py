@@ -345,7 +345,7 @@ def random_patches(config: MoonViTConfig, grid_thws: list[tuple[int, int, int]],
 
 
 def build_reference(weights: str) -> KimiK3VisionModel:
-    """bf16, eval mode, as the checkpoint runs (upstream RMSNorm eps follows the input dtype)."""
+    """bf16, eval mode, as the checkpoint runs."""
     path = checkpoint_path()
     if weights == REAL_MARK and path is None:
         pytest.skip(f"set ${CHECKPOINT_ENV} to a Kimi-K3 checkpoint folder")

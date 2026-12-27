@@ -5,8 +5,9 @@
 
 #include "api/alignment.h"
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp"
@@ -35,51 +36,41 @@ FORCE_INLINE void copy_one_element(uint32_t dst_l1_addr, uint32_t src_l1_addr) {
 }  // namespace
 
 void kernel_main() {
-    uint32_t index = 0;
-    const uint32_t src_addr = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(index++);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
 
-    const uint32_t aD = get_arg_val<uint32_t>(index++);
-    const uint32_t aN = get_arg_val<uint32_t>(index++);
-    const uint32_t aC = get_arg_val<uint32_t>(index++);
-    const uint32_t aHt = get_arg_val<uint32_t>(index++);
-    const uint32_t aND = get_arg_val<uint32_t>(index++);
+    const uint32_t aD = get_arg(args::aD);
+    const uint32_t aN = get_arg(args::aN);
+    const uint32_t aC = get_arg(args::aC);
+    const uint32_t aHt = get_arg(args::aHt);
+    const uint32_t aND = get_arg(args::aND);
 
-    const uint32_t src_addr_b = get_arg_val<uint32_t>(index++);
-    const uint32_t bD = get_arg_val<uint32_t>(index++);
-    const uint32_t bN = get_arg_val<uint32_t>(index++);
-    const uint32_t bC = get_arg_val<uint32_t>(index++);
-    const uint32_t bHt = get_arg_val<uint32_t>(index++);
-    const uint32_t bND = get_arg_val<uint32_t>(index++);
+    const uint32_t bD = get_arg(args::bD);
+    const uint32_t bN = get_arg(args::bN);
+    const uint32_t bC = get_arg(args::bC);
+    const uint32_t bHt = get_arg(args::bHt);
+    const uint32_t bND = get_arg(args::bND);
 
-    const uint32_t cHt = get_arg_val<uint32_t>(index++);
-    const uint32_t cC = get_arg_val<uint32_t>(index++);
-    const uint32_t cND = get_arg_val<uint32_t>(index++);
-    const uint32_t current_block_start = get_arg_val<uint32_t>(index++);
-    const uint32_t rows_per_tile = get_arg_val<uint32_t>(index++);
-    const uint32_t row_width_elements = get_arg_val<uint32_t>(index++);
-    const uint32_t page_size_a_arg = get_arg_val<uint32_t>(index++);
-    const uint32_t page_size_b_arg = get_arg_val<uint32_t>(index++);
-    const uint32_t alignment_a = get_arg_val<uint32_t>(index++);
-    const uint32_t alignment_b = get_arg_val<uint32_t>(index++);
-    const uint32_t tiles_per_row = get_arg_val<uint32_t>(index++);
-    const uint32_t stride_size_bytes = get_arg_val<uint32_t>(index++);
+    const uint32_t cHt = get_arg(args::cHt);
+    const uint32_t cC = get_arg(args::cC);
+    const uint32_t cND = get_arg(args::cND);
+    const uint32_t current_block_start = get_arg(args::current_block_start);
+    const uint32_t rows_per_tile = get_arg(args::rows_per_tile);
+    const uint32_t row_width_elements = get_arg(args::row_width_elements);
+    const uint32_t alignment_a = get_arg(args::alignment_a);
+    const uint32_t alignment_b = get_arg(args::alignment_b);
+    const uint32_t tiles_per_row = get_arg(args::tiles_per_row);
+    const uint32_t stride_size_bytes = get_arg(args::stride_size_bytes);
 
-    constexpr auto cb_id_src = tt::CBIndex::c_0;
-    constexpr auto cb_id_src_b = tt::CBIndex::c_1;
-    constexpr auto src_args = TensorAccessorArgs<0, 0>();
-    constexpr auto src_b_args =
-        TensorAccessorArgs<src_args.next_compile_time_args_offset(), src_args.next_common_runtime_args_offset()>();
+    constexpr auto cb_id_src = dfb::in_a;
+    constexpr auto cb_id_src_b = dfb::in_b;
 
     Noc noc;
-    CircularBuffer cb_src(cb_id_src);
-    CircularBuffer cb_src_b(cb_id_src_b);
+    DataflowBuffer cb_src(cb_id_src);
+    DataflowBuffer cb_src_b(cb_id_src_b);
 
     constexpr uint32_t tile_hw = get_tile_hw(cb_id_src);
     constexpr uint32_t element_size_a = get_tile_size(cb_id_src) / tile_hw;
     constexpr uint32_t element_size_b = get_tile_size(cb_id_src_b) / tile_hw;
-    const uint32_t element_size_aligned_a = align(element_size_a, alignment_a);
-    const uint32_t element_size_aligned_b = align(element_size_b, alignment_b);
     const uint32_t row_width_bytes_a = row_width_elements * element_size_a;
 
     const uint32_t outHt = cHt;
@@ -88,18 +79,9 @@ void kernel_main() {
     const uint32_t outD = (aD > bD) ? aD : bD;
     const uint32_t outND = cND;
 
-#if SRC_BCAST
-    const uint32_t page_size_a = element_size_aligned_a;
-    const uint32_t page_size_b = align(page_size_b_arg, alignment_b);
-#else
-    const uint32_t page_size_a = align(page_size_a_arg, alignment_a);
-    const uint32_t page_size_b = element_size_aligned_b;
-#endif
-
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto src = TensorAccessor(src_args, src_addr, page_size_a);
-    const auto src_b = TensorAccessor(src_b_args, src_addr_b, page_size_b);
+    // The tensor bindings carry each row-major operand's aligned page size, refreshed on every dispatch.
+    const auto src = TensorAccessor(tensor::src_a);
+    const auto src_b = TensorAccessor(tensor::src_b);
 
     const uint32_t s_h_a = (aHt == 1) ? 0 : 1;
     const uint32_t s_c_a = (aC == 1) ? 0 : aHt;

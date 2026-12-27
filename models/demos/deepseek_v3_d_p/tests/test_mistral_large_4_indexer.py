@@ -15,7 +15,7 @@ index-key cache), and compared per chunk with a single causal prefill on the CPU
 
 Layers: 0 (full, RoPE), 3 (full, NoPE), and 16 -> 17 (full, then a shared layer that reuses 16's top-k), from the
 model's ``indexer_types``, ``no_rope_layers`` and ``kv_source_layers``. The 16 -> 17 window is also the ML4 MLA block's
-determinism owner (``test_ml4_mla_full_shared_is_deterministic``: tests/measure/determinism.py's check_determinism).
+determinism owner (``test_ml4_mla_full_shared_is_deterministic``: tt_py_test_utils_common/measure/determinism.py's check_determinism).
 
 Weights are synthetic, under HF names. The hidden state has a per-row scale and offset (bias of q_input_norm,
 std 0.3): on plain randn rows a missing q_input_norm barely moves the selection (measured on the oracle, recall
@@ -43,8 +43,6 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.ml4_cases import (
     INDEXER_CHUNKS,
@@ -59,6 +57,8 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
+from tt_py_test_utils_common.measure.accuracy import measure_accuracy
+from tt_py_test_utils_common.measure.determinism import check_determinism
 
 _SP_AXIS, _TP_AXIS = 0, 1
 

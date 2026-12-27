@@ -17,7 +17,9 @@
 #include "autograd/tensor.hpp"
 #include "benchmark_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/common/glu/glu_activation.hpp"
 #include "ops/moe_ffn_swiglu_op.hpp"
+#include "test_utils/moe_group_capacity.hpp"
 #include "test_utils/random_data.hpp"
 
 namespace {
@@ -108,7 +110,8 @@ double time_avg_us(uint32_t num_warmup, uint32_t num_measure, ttnn::distributed:
 // Timing loop
 // ---------------------------------------------------------------------------
 
-CaseResult run_case(const Case& c, uint32_t num_warmup, uint32_t num_measure) {
+CaseResult run_case(
+    const Case& c, const ttml::metal::GluActivation& activation, uint32_t num_warmup, uint32_t num_measure) {
     auto* device = &ttml::autograd::ctx().get_device();
 
     auto& rng_global = ttml::autograd::ctx().get_generator();
@@ -133,7 +136,7 @@ CaseResult run_case(const Case& c, uint32_t num_warmup, uint32_t num_measure) {
 
     // Forward-only.
     auto do_forward = [&]() {
-        const auto out = ttml::ops::moe_ffn_swiglu_fw(grouped_fwd, offsets_tensor, w_gate, w_up, w_down);
+        const auto out = ttml::ops::moe_ffn_swiglu_fw(grouped_fwd, offsets_tensor, w_gate, w_up, w_down, activation);
         ttml::autograd::ctx().reset_graph();
     };
 
@@ -155,7 +158,7 @@ CaseResult run_case(const Case& c, uint32_t num_warmup, uint32_t num_measure) {
     };
     auto do_fwd_bwd = [&]() {
         clear_grads();
-        const auto out = ttml::ops::moe_ffn_swiglu_fw(grouped_fb, offsets_tensor, w_gate, w_up, w_down);
+        const auto out = ttml::ops::moe_ffn_swiglu_fw(grouped_fb, offsets_tensor, w_gate, w_up, w_down, activation);
         out->set_grad(ttml::core::ones_like(out->get_value()));
         out->backward();
         ttml::autograd::ctx().reset_graph();
@@ -207,6 +210,15 @@ std::vector<uint32_t> uniform_counts(uint32_t E, uint32_t tokens, uint32_t K) {
     return counts;
 }
 
+// Trailing slack, in tile-rows, that makes T_cap equal the buffer moe_group allocates on this device for `tokens`
+// tokens with top-K routing: that buffer's rows minus the rows the experts' slots already occupy.
+uint32_t moe_group_slack_tiles(const std::vector<uint32_t>& counts, uint32_t tokens, uint32_t K) {
+    constexpr uint32_t kTile = 32U;
+    const auto E_local = static_cast<uint32_t>(counts.size());
+    const uint32_t t_cap = ttml::test_utils::moe_group_capacity_rows(E_local, K, tokens);
+    return (t_cap - compute_offsets(counts).back()) / kTile;
+}
+
 // ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
@@ -233,15 +245,43 @@ void print_footer() {
 
 }  // namespace
 
-int main() {
+// Optional arguments, in any order: "silu" or "swigluoai" picks the experts' activation (silu by default, swigluoai
+// with its default alpha and limit); one other argument runs only the cases whose name contains it. It fails when
+// that argument matches no case, which is also what a mistyped activation does.
+int main(int argc, char** argv) {
     try {
         constexpr uint32_t num_warmup = 3U;
         constexpr uint32_t num_measure = 10U;
+        constexpr auto usage = "usage: moe_ffn_swiglu_benchmark [silu|swigluoai] [part of a case name]";
+        std::string filter;
+        std::string activation_name = "silu";
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "silu" || arg == "swigluoai") {
+                activation_name = arg;
+            } else if (filter.empty()) {
+                filter = arg;
+            } else {
+                fmt::print(stderr, "Two case filters given: '{}' and '{}'\n{}\n", filter, arg, usage);
+                return 1;
+            }
+        }
+        const auto activation = ttml::metal::glu_activation_from_name(
+            activation_name, ttml::metal::kSwigluOaiDefaultAlpha, ttml::metal::kSwigluOaiDefaultLimit);
 
         const tt::tt_metal::distributed::MeshShape mesh(1, 1);
         ttml::autograd::ctx().open_device(mesh);
 
-        fmt::print("MoE FFN SwiGLU benchmark — warmup={} measure={}\n", num_warmup, num_measure);
+        fmt::print(
+            "MoE FFN SwiGLU benchmark — activation={} warmup={} measure={}\n",
+            activation_name,
+            num_warmup,
+            num_measure);
+
+        // MiniMax-M3.1 slice: one device's share of a layer with 128 experts and top-K=4 under EP=8.
+        // H=6144, I=3072, E_local=16: 128 rows per expert at 4096 tokens, 256 at 8192.
+        const auto m31_4k = uniform_counts_ep(/*E_local=*/16, /*tokens=*/4096, /*K=*/4, /*E_global=*/128);
+        const auto m31_8k = uniform_counts_ep(/*E_local=*/16, /*tokens=*/8192, /*K=*/4, /*E_global=*/128);
 
         // Cases. Names follow `<H>x<I>_<E>e_<dispatch>_<batch>tok`.
         // Total token count = batch_size · sequence (a synthetic value here).
@@ -297,11 +337,33 @@ int main() {
              14336,
              uniform_counts(8, 4096, 2),
              /*slack_tiles=*/136U},
+
+            // MiniMax-M3.1 slice (see m31_4k / m31_8k above), slots tile-aligned and no trailing slack.
+            {"m31_e16_g128_uniform_4ktok", 16, 6144, 3072, m31_4k},
+            {"m31_e16_g128_uniform_8ktok", 16, 6144, 3072, m31_8k},
+            {"m31_e16_g128_skewed40_8ktok",
+             16,
+             6144,
+             3072,
+             skewed_counts_ep(/*E_local=*/16, /*tokens=*/8192, /*K=*/4, /*hot=*/0.4F, /*E_global=*/128)},
+            // Same slice with T_cap as large as the buffer moe_group allocates for that token count.
+            {"m31_e16_g128_uniform_4ktok_cap", 16, 6144, 3072, m31_4k, moe_group_slack_tiles(m31_4k, 4096, 4)},
+            {"m31_e16_g128_uniform_8ktok_cap", 16, 6144, 3072, m31_8k, moe_group_slack_tiles(m31_8k, 8192, 4)},
         };
+
+        const auto selected = [&filter](const Case& c) { return c.name.find(filter) != std::string::npos; };
+        if (std::none_of(cases.begin(), cases.end(), selected)) {
+            fmt::print(stderr, "No case name contains '{}'\n{}\n", filter, usage);
+            ttml::autograd::ctx().close_device();
+            return 1;
+        }
 
         print_header();
         for (const auto& c : cases) {
-            const auto r = run_case(c, num_warmup, num_measure);
+            if (!selected(c)) {
+                continue;
+            }
+            const auto r = run_case(c, activation, num_warmup, num_measure);
             print_row(c.name, r);
         }
         print_footer();

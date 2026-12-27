@@ -22,8 +22,8 @@ class MoEIntermediates:
     gate_logits: Optional[torch.Tensor] = None            # (dispatch_group_size * seq_len_per_chip, num_routed_experts)
     expert_token_counts: Optional[torch.Tensor] = None    # (num_dispatch_groups, 1, num_routed_experts)
     expert_region_offsets: Optional[torch.Tensor] = None  # (num_dispatch_groups, dispatch_group_size, num_routed_experts)
-    dispatched_buffer: Optional[torch.Tensor] = None      # (num_dispatch_groups, dispatch_group_size, experts_per_chip, max_tokens, routed_emb_dim)
-    metadata: Optional[torch.Tensor] = None               # (num_dispatch_groups, dispatch_group_size, experts_per_chip, max_tokens, metadata_len)
+    dispatched_buffer: Optional[torch.Tensor] = None      # (num_dispatch_groups, dispatch_group_size, max_dispatch_buffer_token_size, routed_emb_dim)
+    metadata: Optional[torch.Tensor] = None               # (num_dispatch_groups, dispatch_group_size, max_dispatch_buffer_token_size, 3)
     expert_outputs: Optional[torch.Tensor] = None         # Same shape as dispatched_buffer
     shared_output: Optional[torch.Tensor] = None          # (dispatch_group_size, seq_len_per_chip, emb_dim)
     combined_output: Optional[torch.Tensor] = None        # (dispatch_group_size, seq_len_per_chip, num_experts_per_tok, routed_emb_dim)

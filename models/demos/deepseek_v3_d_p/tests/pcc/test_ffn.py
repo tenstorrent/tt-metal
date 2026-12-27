@@ -391,32 +391,8 @@ def test_ffn_fused_rows_position_invariant(mesh_device, device_params, num_links
             )
 
 
-# GLM-5.3's dense layers on the [RING, RING] 4x4 stage, one 2,560-token chunk (640 rows a SP chip), the fused TP collectives
-# (all_gather_minimal_matmul_async for gate/up, matmul_reduce_scatter_prefill for down): the forward's device time, each
-# program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
-# Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
-FFN_PERF_SAMPLES = 7
-FFN_RING_RING_4X4_CEILING_US = 485
-
-
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
-@pytest.mark.timeout(900)
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [
-        pytest.param(
-            (4, 4),
-            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4",
-        )
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
-    require_high_power("[RING, RING] 4x4 dense FFN perf")
-    require_realtime_profiler("dense FFN perf")
-    tp_axis, rows = 1, PREFILL_CHUNK_TOKENS_PER_CHIP
+def _glm_fused_ffn(mesh_device, device_params, rows):
+    tp_axis = 1
     emb_dim, hidden_dim = GLM53Config.EMB_SIZE, GLM53Config.INTERMEDIATE_SIZE
     torch.manual_seed(0)
     tt_model = TtFfn(
@@ -444,6 +420,65 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
+    return tt_model, tt_input
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_ffn_packed_prefix_matches_full(mesh_device, device_params):
+    """A change of pack height must not perturb the inputs to the next MoE router."""
+    chunk = PREFILL_CHUNK_TOKENS_PER_CHIP
+    model, x = _glm_fused_ffn(mesh_device, device_params, 4 * chunk)
+    model.prepare_fused(4 * chunk)
+    full = model(x, packed=True)
+    for count in (1, 2, 3):
+        rows = count * chunk
+        prefix = ttnn.slice(x, (0, 0), (rows, x.shape[-1]))
+        y = model(prefix, packed=True)
+        for ref, got in zip(ttnn.get_device_tensors(full), ttnn.get_device_tensors(y)):
+            assert torch.equal(ttnn.to_torch(ref)[:rows], ttnn.to_torch(got)), f"{count} live chunks"
+        ttnn.deallocate(y)
+        ttnn.deallocate(prefix)
+
+
+# GLM-5.3's dense layers on the [RING, RING] 4x4 stage, one 2,560-token chunk (640 rows a SP chip), the fused TP collectives
+# (all_gather_minimal_matmul_async for gate/up, matmul_reduce_scatter_prefill for down): the forward's device time, each
+# program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
+# Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
+FFN_PERF_SAMPLES = 7
+FFN_RING_RING_4X4_CEILING_US = 485
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
+    require_high_power("[RING, RING] 4x4 dense FFN perf")
+    require_realtime_profiler("dense FFN perf")
+    rows = PREFILL_CHUNK_TOKENS_PER_CHIP
+    tt_model, tt_input = _glm_fused_ffn(mesh_device, device_params, rows)
 
     def run():
         ttnn.deallocate(tt_model(tt_input))

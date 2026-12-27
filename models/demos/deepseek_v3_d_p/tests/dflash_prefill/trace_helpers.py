@@ -9,7 +9,7 @@ from contextlib import ExitStack
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 
 def _meta_scalar(mesh_device, val: int):
