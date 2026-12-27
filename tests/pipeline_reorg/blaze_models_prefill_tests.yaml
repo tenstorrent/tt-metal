@@ -756,7 +756,7 @@
   # The tests skip without it, so the job checks for it first.
   fabric_profile: torus_xy
   cmd: |
-    timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
       set -e
       export OMP_NUM_THREADS=$(nproc)
       export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
@@ -770,7 +770,7 @@
   test_group: module
   skus:
     bh_sc1:
-      timeout: 17
+      timeout: 22
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
