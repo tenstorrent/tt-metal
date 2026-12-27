@@ -316,6 +316,20 @@ Expected from old stamps: an exchange of 1 KB per chip takes about 3.3 us (the h
 Likely cause, to be shown by the next run: the kernels keep their running counts in L1, `qx` signals the root 4 times per attention item (S_QIN) and every other build 32 times, and the test ran one step of each build without loading the L1 image in between. The builds behind `qx` then wait for signals that never come, give up after 0.22 s and go on with old data; their rows went to the slot that all variants read. The server never does this: one build per process, and the image is loaded whenever the program changes.
 `qx` is out; the q split stays "not done" with its bound on paper (0.206 ms less an exchange of about 0.14 ms). Next run, rules as above: `eng` alone, a new image before every build's step, compile steps in a slot of their own, the state checked behind each; at its end one step of `qx` and one of the default build in the same L1, to see which waits give up.
 
+**Result (1227_161552, 16:33Z, kernels 1524f7d37ca, test 1b0361aca64; PASS): `eng` is right in every bit and saves 0.01 to 0.02 ms. It is out: the switch stays, off.** The baseline gives 113 to 149 different tokens on the text and 92 to 138 in the free steps, all logits finite.
+
+| ms per step (median of 3 x 240) | 4,096 | 32,768 | 131,072 | 1,048,576 |
+|---|---|---|---|---|
+| ring + dsa + `page` | 5.946 | 5.985 | 6.307 | 6.809 |
+| `engfake`: without waiting for the rows (bound) | -0.013 | -0.014 | -0.019 | -0.020 |
+| `eng` | -0.010 | -0.012 | -0.017 | -0.020 |
+| `englate`: every other step the late way | -0.005 | -0.006 | -0.008 | -0.010 |
+
+Limits: 0.08 ms for `engfake` and 0.05 ms for `eng`, both at 32,768. Tokens, all logits of 256 steps, 256 free tokens, and the steps behind a prefill and on a snapshot are equal at all four contexts, for `eng` (all rows early) and `englate` (half of them late). The paper bound of 0.14 ms counted the projections as if the step waited for all of their time; it does not.
+
+**What broke 1227_134238.** Shown at the end of the same run: `qx` on a new L1 image is right (0 waits given up, logits equal). The default build stepped behind it in the same L1 gives up 832 waits, its logits are not all finite, and its window rows are wrong in 29 of 30 layers; on a new image it is right again. So it is the running counts in L1, as supposed. The first waits listed (by core, not by time) are the W cores' on S_OL, the lanes' exchanges, which `qx` counts differently too; S_QIN, named above, is not confirmed as the first. In 1227_134238 `engfake` and `eng+log` were compiled behind `qx` in this way, in the slot that all variants read. That run itself was not repeated.
+Earlier comparisons (1227_105850, 1227_111516, 1227_111908) also ran one step per build without a new image. They stand: their baselines gave 110 to 169 different tokens on the text, and every compared step ran on a new image.
+
 ### Do the soak's own tokens vary? Rules (decided by the coordinator), 14:58Z, before the run
 The 30-minute soak of 02914c3a3f8 compared the build with itself and never counted its tokens, so it does not count until shown. A short soak on the head comes first (3 minutes, seed 7 and prompts as in the long one: by the same choices on a stand-in for the boards all 16 slots of the 16-user program hold 256 tokens after stretch 35, the first of the one-user program after stretch 62).
 - Every slot has at least 20 different tokens in its first 256: the soak stays as it is.
