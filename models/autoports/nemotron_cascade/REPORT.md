@@ -1,4 +1,4 @@
-Current item — replay the recorded agent trajectory and compare HTTP logits | 2026-12-27T13:45:44Z | Next — full Diamond | B1 32768 DRAM 63.02%
+Current item — run all 198 Diamond questions | 2026-12-27T13:56:04Z | Next — 30 SWE Pro tasks | B1 32768 DRAM 63.02%
 
 ## Release gates
 
