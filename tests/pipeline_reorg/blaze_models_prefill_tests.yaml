@@ -107,6 +107,67 @@
   sp_config: sc1
 
 
+- name: "(Mistral-5-Flash-422B) CPU contracts, replay and cache geometry"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+      unset PREFILL_HF_MODEL
+      F=models/demos/deepseek_v3_d_p/tests/mistral_5_flash
+      unset M5_CHECKPOINT M5_BLOCK_INPUTS M5_DSA_TRACE M5_FULL_TABLE
+      C=models/demos/common/prefill/tests
+      python3 -m pytest "$F" --ignore="$F/layers" --ignore="$F/pipeline" \
+        --ignore="$F/test_migration_device.py" --ignore="$F/test_dsa_reference.py" \
+        "$C/test_prefill_registry.py::test_two_stage_profile" \
+        "$C/test_prefill_producer_forwards.py::test_4x4_producer" \
+        "$C/test_prefill_producer_forwards.py::test_recurrent_turns_preserve_every_committed_token" \
+        "$C/test_prefill_producer_forwards.py::test_recurrent_validator_rejects_capped_prefix" \
+        "$C/test_prefill_chunk.py::test_packed_pipeline" \
+        "$C/test_prefill_runner_forwards.py::test_request_loop_returns_each_slots_served_extent" \
+        "$C/test_prefill_producer_kv_error_bars.py::test_a_model_off_the_mla_path_rejects_bars" \
+        -q --tb=short -rs | tee /tmp/flash_contracts.out
+      grep -qE "[0-9]+ passed" /tmp/flash_contracts.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_contracts.out
+    '
+  test_type: mistral_5_flash_contracts
+  test_tags: [mistral_5_flash, kv_cache]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 10
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash-422B) checkpoint CPU reference, direct MQA and sparse transitions"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+      unset PREFILL_HF_MODEL
+      F=models/demos/deepseek_v3_d_p/tests/mistral_5_flash
+      export M5_CHECKPOINT="${M5_CHECKPOINT:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}"
+      test -r "$M5_CHECKPOINT/params.json"
+      python3 -m pytest "$F/test_dsa_reference.py" \
+        -q --tb=short -rs | tee /tmp/flash_checkpoint.out
+      grep -qE "[0-9]+ passed" /tmp/flash_checkpoint.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_checkpoint.out
+    '
+  test_type: mistral_5_flash_checkpoint
+  test_tags: [mistral_5_flash, kv_cache]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 10
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
 # ===== Kimi-K3-2.8T ====================================================================================
 
 - name: "(Kimi-K3-2.8T) contract gates, KDA 5k, MLA chunked 10k@5k and 55k@5k + K3.1 sparse MLA 5k"
@@ -1811,6 +1872,64 @@
     bh_sc1:
       timeout: 15
       tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+# The exact 7,680-token snapshot and 1,044,480-token performance prompt have different metadata.
+# Each leg runs the same prompt through the F1 and packed manifests with a prebuilt weight cache.
+- name: "(Mistral-5-Flash-422B) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, F1 and F4, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
+    fi
+    cd "$TT_METAL_HOME"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
+    runner=models/demos/common/prefill/runners/ci/run_multirank_pcc.sh
+    bash "$runner" mistral_5_flash sc1_4x4
+    exec bash "$runner" mistral_5_flash sc1_4x4 --variant packed
+  test_type: m5_prefill_runner
+  test_tags: [mistral_5_flash, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 60
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash-422B) disaggregated prefill 2x[4,4] perf 1M@2.5k, F1 and F4, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
+    fi
+    cd "$TT_METAL_HOME"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
+    export PREFILL_REQUIRE_BASELINE=1
+    export PREFILL_PERF_MISSES=$(mktemp)
+    runner=models/demos/common/prefill/runners/ci/run_multirank_pcc.sh
+    bash "$runner" mistral_5_flash sc1_4x4_perf
+    bash "$runner" mistral_5_flash sc1_4x4_perf --variant packed
+    if [ -s "$PREFILL_PERF_MISSES" ]; then cat "$PREFILL_PERF_MISSES"; exit 1; fi
+  test_type: m5_prefill_runner
+  test_tags: [mistral_5_flash, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 60
+      tier: 1
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: models

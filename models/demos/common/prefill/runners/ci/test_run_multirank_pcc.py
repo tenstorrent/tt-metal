@@ -375,9 +375,14 @@ class MultirankPccHarnessTests(unittest.TestCase):
             (cache / "mistral_large_4_bh_16dev/4x4/layer_0.tensorbin").touch()
             flash = cache / "mistral_5_flash/4x4_sp0"
             flash.mkdir(parents=True)
-            (flash / "layer_0.tensorbin").touch()
+            (flash / "identity.json").touch()
         golden = root / "golden"
+        (checkpoint / "params.json").touch()
         golden.mkdir()
+        if model == "mistral_5_flash":
+            n = 1044480 if config == "sc1_4x4_perf" else 7680
+            (golden / "metadata.json").write_text('{"token_ids":[' + "0," * (n - 1) + "0]}")
+            (golden / "manifest.json").touch()
         harness = metal / "run_multirank_pcc.sh"
         shutil.copyfile(HARNESS, harness)
         perf_gate = metal / "models/demos/common/prefill/runners/ci/perf_gate.py"
@@ -460,7 +465,11 @@ class MultirankPccHarnessTests(unittest.TestCase):
                         config=config,
                         hosts=self.SC4_HOSTS[:1],
                         args=("--variant", "packed") if packed else (),
-                        extra_env={"TEST_TPS": "1000" if perf else "", "TEST_READY_RANKS": "2"},
+                        extra_env={
+                            "TEST_TPS": "1000" if perf else "",
+                            "TEST_READY_RANKS": "2",
+                            "PREFILL_REQUIRE_BASELINE": "0" if perf else None,
+                        },
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     runner = self.one_record(records, "runner")["env"]
@@ -476,6 +485,30 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     else:
                         self.assertNotIn("PREFILL_PCC_GOLDEN_LEN", producer)
                         self.assertEqual(producer["PREFILL_STANDALONE_CHUNKED_PCC"], "0.99")
+
+    def test_missing_flash_recording_fails_on_worker_before_launch(self):
+        result, records = self.run_harness(
+            "mistral_5_flash",
+            config="sc1_4x4",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"PREFILL_TRACE_DIR": "/missing/flash reference"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing mistral_5_flash input /missing/flash reference/metadata.json", result.stderr)
+        self.assertFalse(any(r["kind"] == "runner" for r in records))
+
+    def test_flash_perf_rejects_a_repeated_token_pool(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "metadata.json").write_text('{"token_ids":[1,2]}')
+            result, records = self.run_harness(
+                "mistral_5_flash",
+                config="sc1_4x4_perf",
+                hosts=self.SC4_HOSTS[:1],
+                extra_env={"PREFILL_TRACE_DIR": folder},
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected 1044480 Flash token IDs, found 2", result.stderr)
+        self.assertFalse(any(r["kind"] == "runner" for r in records))
 
     def test_ml4_gates_every_layers_kv_error_bars_and_no_other_leg_sets_them(self):
         result, records = self.run_harness("mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
@@ -794,7 +827,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
     def test_a_leg_without_a_baseline_fails_after_reporting_it(self):
-        """K3's, K3.1's, GLM-5.3's and ML4's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
+        """K3, K3.1, GLM-5.3 and both Mistral models require performance baselines (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
         baseline for <config><variant> the run fails, naming the key, after printing what it measured; accuracy-only legs
         still run without a baseline."""
         cases = (
@@ -805,6 +838,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 "kimi_k3 sc1_packed",
             ),
             ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
+            ("mistral_5_flash", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_5_flash sc1_4x4_perf"),
+            (
+                "mistral_5_flash",
+                dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"]),
+                "mistral_5_flash sc1_4x4_perf_packed",
+            ),
             ("mistral_large_4", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4_perf"),
             (
                 "glm53",
