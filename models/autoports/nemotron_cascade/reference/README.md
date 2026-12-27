@@ -785,6 +785,57 @@ python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 2400 --id
 python -m "$A.gpqa_cohort" "$G" "$Q" --compare "$Q/adapter"
 ```
 
+#### Conditional CPU results
+
+The seven sequential processes ran from 03:16:15 to 03:52:22 UTC
+on December 27. Elapsed 0.602 h against 0.58–0.92 h estimated.
+The teacher uses six CPU threads at nice 15. Generation times
+exclude Python startup and scoring. With the recovered runtime
+from a6ffecbc913, `--check` matched all 156 code files in the
+archived `tt` folder. Loading a newer source tree with different
+runtime files correctly stopped the check. The diagnostic used
+the committed version with its own Python package search path.
+A mock receiver verified all 78,126 decode inputs, the completion
+mask of each prefill and the alignment of scored rows.
+
+| Task | FP32 seconds | Top choice agrees with observed /128 | Observed letter probability | Stop probability | Outside p=.95 |
+|---|---:|---:|---:|---:|---:|
+|120|25.39|99|0.99999582|0.99996797|0|
+|25|25.81|117|0.99998944|0.99975354|0|
+|38|63.77|97|0.99999193|0.99999058|0|
+|47|54.79|112|0.99999980|0.99986220|0|
+|162|285.41|121|0.99999786|0.99993345|0|
+|168|494.39|125|0.99999996|0.99999691|0|
+|26|1170.96|125|n/a|n/a|1|
+
+FP32 selects the same answer letter in all six uncapped responses
+given the captured histories, including the three wrong letters.
+This only tests the final selection conditioned on the work
+already done. It cannot establish whether sampling an independent
+FP32 response would reach the same conclusion.
+
+At index 34323 in the capped response, 29 positions before the
+exact repetition, the recorded token has probability 0.03754994.
+The most likely token has 0.95946832, so the recorded token
+falls outside the FP32 nucleus. Once the repetition starts, all
+46 first-period IDs are FP32 top choices. In the second period
+44 of 46 are top choices. The other two are ranked second, at
+indices 34398 and 34442 with probabilities 0.303058 and 0.349992.
+Maximum EOS mass over the whole window was 6.36e-10. Conditional
+FP32 thus strongly favors continuing the repeated content once
+present.
+
+The paired adapter replay at a6ffecbc913 finished in 952.22 s
+(0.265 h against 0.13 to 0.25 h estimated). The adapter returned
+all 78,126 sampled positions to the host for teacher forcing.
+Across 896 scored logit vectors the device agreed on 884 top
+choices with mean KL 0.001852 and p95 0.009065. At the precursor
+the TT top probability was 0.943465 and the captured ID had
+probability 0.053227, inside the TT nucleus. The FP32 top
+probability alone exceeds 0.95. This demonstrates a local
+sampling boundary change, without identifying a unique cause
+of the later repetition.
+
 ## Maximum-context checkpoint record
 
 The maximum run uses f7c125c738a with `--threads 8` and
@@ -823,3 +874,211 @@ The resumed segment took 46,233.75 seconds for layers 20 through 51
 and output generation. Total elapsed compute time was 89,854.40
 seconds (24.96 hours) against a 25-hour estimate, excluding the
 restart interval.
+
+### Investigating the maximum-context miss
+
+All 1,048,576 IDs, 385 predictor positions and the 351-row scoring
+mask in `max.pt` matched the frozen `max-trajectory.pt`. The
+`resume.pt` state is the FP32 output of layer 42 for every input
+token. Its recorded checkpoint path and all input IDs matched.
+Atomic checkpointing retained only the last attention boundary.
+All 385 × 131072 final logits were finite. Indices are zero-based.
+
+The a92c409a7b6 comparison observed 306/351 matches with mean and
+p95 KL 0.0440984 and 0.2015232. The following diagnostics address
+causation only. They use the same trajectory and score mask.
+
+* Starting the final nine layers from the exact last 16,384 rows
+  at layer 42 but zeroing every recurrent state at that boundary
+  gave just 276/351 matches (KL 0.163705 and 0.728326) on FP32.
+  A similarly truncated early pass produced 7.05% relative L2
+  error in the last 1,024 outputs of layer 0 alone. Although
+  short memory is common, many Mamba heads preserve information
+  from much earlier positions. A fresh suffix without the saved
+  state is unsuitable for attribution.
+* `max_layers.py` recovers layers 0 through 4 on the full sequence.
+  Layer 5 projects K and V for all positions, then computes attention
+  on the last 4,096 query rows only. Right-aligned suffix masks on
+  blocks of 1,024 queries matched full causal FP32 SDPA bit-for-bit
+  in a 4,096-row control. The final group uses the saved layer 42
+  output and reruns layers 43 through 51 from position zero.
+* `max_mamba.py` takes each observed device residual as input to
+  one FP32 block. It restores all three convolution history rows and
+  all 64 FP32 recurrent matrices at the suffix boundary. A sequential
+  CPU control packed a 128-row step with the device layout, unpacked
+  it, then ran 896 further rows identically to the original HF cache.
+  Both the residual and terminal state were exact. The first
+  development test found a Python wrapper that accepted keyword-only
+  arguments while the installed HF call uses five positional inputs.
+  The corrected wrapper delegates to the same `chunk_scan` used to
+  produce the original teacher. Reported errors are relative to the
+  branch change. This avoids hiding an error behind the skip connection.
+  `state_change` uses the net change from saved to final state as
+  its denominator. The reported carry drift compares a product of
+  FP32 exponential values to a single double-precision exponential
+  of the summed block exponents. It isolates the rounding of carry
+  factors under the CPU model. The actual state errors also include
+  convolution, projection and other rounding differences.
+* `tt.max_tail` replaces the first 43 layers by a direct FP32 upload
+  of their stored output at every position. The nine remaining
+  layers start with fresh state at position zero. The prompt uses
+  1,023 full 1,024-row chunks and 512 and 128 rows, then 384
+  single-user decode inputs. An orchestration test with a simulated
+  receiver checked every input position and all 385 readouts with
+  and without intermediate captures. The real `--capture` run
+  used the same compute programs for the final 16,384 rows and
+  observed their DRAM results after each layer. Attention pages
+  cannot affect this control since all six attention layers are
+  upstream of the injected checkpoint.
+
+Commands use original full precision checkpoint `W` and the directory
+`D=/tmp/cascade-reference` containing both `max.pt` and `resume.pt`.
+Choose a fresh output directory for each CPU recovery.
+
+```sh
+R=models.autoports.nemotron_cascade.reference
+nice -n 10 python -u -m "$R.max_layers" "$W" "$D" "$D/window-control" --window 16384 --threads 6
+nice -n 15 python -u -m "$R.max_layers" "$W" "$D" "$D/all-boundaries" --threads 8
+python models/autoports/nemotron_cascade/job.py --rev 6d433e08702 --timeout 600 --idle 180 -- \
+    python -m models.autoports.nemotron_cascade.tt.max_tail "$D" --capture --expert-precision tail
+nice -n 19 python -u -m "$R.max_mamba" "$W" "$D/long.pt" "$LONG_CAPTURE" --count 1408 --threads 2 > "$D/local-long.log"
+nice -n 15 python -u -m "$R.max_mamba" "$W" "$D/max.pt" "$MAX_CAPTURE" --threads 4
+```
+
+The initial CPU scripts ran directly from the diagnostic directory
+and are reproduced by 446345ff7ef and b257f76b430. The early 16K
+window test saved only the last 1,024 residual rows. The reusable
+script saves every available row up to the last 16,384. Neither
+script modifies the saved trajectory or teacher.
+
+| Post-42 injection at 6d433e08702 | Time including startup | Top choice /351 | KL mean | KL p95 |
+|---|---:|---:|---:|---:|
+| Current mixed head, BFP8_B tail experts | 84.02 s |337|0.001742|0.005399|
+| Current mixed head, BF16 tail experts | 103.27 s |342|0.000881|0.001921|
+
+These isolate computation after layer 42. The difference from
+the full adapter KL is substantial in both variants. This narrows
+the search to errors already present by that layer. These are
+conditional measurements, with no separate acceptance test.
+
+#### Local controls and propagated suffix
+
+The 32K fixture capture at 8df9c01ca0f matched all 50,462,720
+logits. Its final 1,408 layer residuals per block allowed direct
+comparisons after restoring the convolution and recurrent states.
+Over the 23 Mamba blocks the largest decode branch relative L2
+error was 0.00877, peak row 0.03237, and worst terminal state
+relative L2 error 0.002098. The largest absolute drift attributable
+to rounding the carry exponentials in CPU FP32 was 3.59e-6.
+The worst expert row had a relative branch error of 0.49815 in
+layer 38. The local control took 136.81 s on two CPU threads.
+
+`max_routes.py` uses observed incoming residuals and CPU RMS
+normalization. It counts top-six expert set changes induced solely
+by rounding the normalized input to BF16. At 32K, 99 of 8,832
+rows changed. In 20 of 23 expert layers the row with the largest
+local branch error coincides with such a change. Adding a second
+projection of the rounded-away normalized input, itself rounded
+to BF16, then summing both logits in FP32 reduced the number of
+changes to zero in this CPU control. Both matrix products used FP32
+accumulation. This tests a sensitivity hypothesis independently of
+the device's router implementation.
+
+`max_mamba.py --save-boundary 1024` saves new states computed on
+the captured TT inputs up to the last 1,024 rows. It starts from
+actual device history and state at the beginning of the capture.
+`max_reconstruct.py` consumes these states at each Mamba layer,
+logical device K,V up to that boundary only, and the original
+token IDs. It regenerates all 1,024 suffix rows through every
+layer in FP32, including fresh K,V for the entire suffix. This
+approximates how much error would persist if only the most
+recent inputs were computed in higher precision. The Mamba
+state at the boundary is estimated by independently projecting
+the captured residuals. The earlier recorded context can still
+affect every output through the state and attention history.
+
+```sh
+nice -n 19 python -m "$R.max_routes" "$W" "$LONG_CAPTURE" "$D/local-long.log"
+nice -n 18 python -m "$R.max_mamba" "$W" "$D/long.pt" "$LONG_CAPTURE" \
+    --count 1408 --threads 2 --kind linear_attention --save-boundary 1024 --boundary-dir "$D/long-b"
+nice -n 18 python -m "$R.max_reconstruct" "$W" "$D/long.pt" "$LONG_CAPTURE" "$D/long-b" --threads 3
+nice -n 15 python -u -m "$R.max_mamba" "$W" "$D/max.pt" "$MAX_CAPTURE" \
+    --threads 4 --save-boundary 1024 --boundary-dir "$D/max-b" > "$D/local-max.log"
+nice -n 15 python -m "$R.max_routes" "$W" "$MAX_CAPTURE" "$D/local-max.log"
+nice -n 15 python -m "$R.max_reconstruct" "$W" "$D/max.pt" "$MAX_CAPTURE" "$D/max-b" \
+    --threads 4 --resume "$D/resume.pt"
+```
+
+The 32K state preparation took 33.11 s. The propagated suffix
+took 166.83 s, yielding 354/358 matches, KL 0.001798 and p95
+0.000295, compared with 354/358, 0.002478 and 0.000762 for the
+actual adapter. Relative L2 drift from the actual adapter in
+the last residual was 0.08793.
+
+The maximum-context capture from 8df9c01ca0f also matched all
+50,462,720 adapter logits at a92c409a7b6. Reconstructing each
+individual layer with its saved inputs took 360.32 s on four
+CPU threads. Among Mamba layers the largest branch relative L2
+error was 0.01445 on the 16,000 prefill rows and 0.01306 on the
+384 decode rows, both at layer 32. The largest individual decode
+row error was 0.03174 and the largest terminal state error was
+0.001886. The largest change from rounding the exponential
+carry products in FP32 was 9.25e-6. The largest expert branch
+row error was 0.54193 at layer 47. Rounding only the router
+input changed 104 of 8,832 selected expert sets including the
+peak row in 20 of 23 MoE layers. Splitting the input into two
+BF16 pieces removed all of those changes in this CPU calculation.
+
+Propagating only the last 1,024 tokens in FP32 starting from
+the estimated earlier state took 466.56 s on four threads.
+This produced 310 of 351 matches and KL 0.039256 mean, 0.178768
+p95. Relative to the exact layer 42 checkpoint, the reconstructed
+residual had relative L2 error 0.090606 against 0.097570 for the
+device on those rows. The two reconstructions differed at layer
+51 by relative L2 0.12131. Because the latest 1,024 rows were
+recomputed entirely in FP32, this shows the importance of
+errors inherited through attention and recurrence. It does
+not distinguish their separate effects. Improvements to the
+last few decode steps alone are unlikely to restore the target.
+
+#### Mamba precision sensitivity
+
+The layer 0 suffix experiment holds the device state at
+1,032,192 fixed. The loss below is relative L2 error of the
+branch update over the following 16,384 positions versus a
+local FP32 recomputation with identical inputs. This explains
+the precision choice for the opt-in experiment. It does not
+test end-to-end position accuracy.
+
+| CPU BF16 rounding location | Flag | Relative error |
+|---|---|---:|
+| Normalized activation | n | 0.000572 |
+| Input projection result | p | 0.001242 |
+| Convolution output | c | 0.001010 |
+| Matrix operands inside SSD | s | 0.000686 |
+| Gate product before group norm | g | 0.000836 |
+| Group norm output | m | 0.000774 |
+| Each output projection partial | t | 0.001163 |
+| All seven | npcsgmt | 0.002462 |
+| Original device branch | actual | 0.002458 |
+| Two BF16 components at p, c, s, m and FP32 elsewhere | d | 0.00000284 |
+
+The single-flag controls are independent and do not add linearly.
+The combined rounding model captures the error scale, with
+different per-row errors from the device. The last row
+still differs from the full-sequence residual by relative L2
+0.000386 across the suffix because it inherits the saved device
+state. The precision trial uses a high BF16 operand and a second
+BF16 operand representing its residual. It performs projections
+on both and keeps FP32 values between projection, convolution,
+gating and recurrence. Flag `w` models that choice with CPU
+matmuls, including both terms at the normalized input. It
+omits device-specific FPU and SFPU effects. The CPU decomposition
+tested in the table took 131.75 s with two CPU threads.
+Reproduce with the output directory from
+`max_layers.py` as the last positional argument.
+
+```sh
+nice -n 15 python -u -m "$R.max_components" "$W" "$MAX_CAPTURE" "$D/all-boundaries" \
+    --layers 0 --threads 2 --variants npcsgmt n p c s g m t d csg np npcsgm sg csgm
+```
