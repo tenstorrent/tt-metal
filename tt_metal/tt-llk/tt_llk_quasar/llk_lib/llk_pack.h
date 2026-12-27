@@ -30,8 +30,14 @@ constexpr std::uint32_t PACK_MOP_OUTER_LOOP_LO_SHIFT = 9;
  *        stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param num_tiles: Number of tiles to pack at a time.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param clr_dvalid: Release Dest inline with ClrDatValid=1 on the final PACR of the block. Contract: hardware
+ *        dest-dvalid sync scheme with DstSync::SyncHalf only; exactly one _llk_pack_ call per Dest section, with no
+ *        per-launch num_tiles override (the init-time block is replayed as-is); Dest is not zeroed and the SW dest bank
+ *        id is not toggled, so do not follow it with _llk_pack_dest_dvalid_section_done_ or mix it with an
+ *        accumulating producer on the same thread.
  */
-inline void _llk_pack_mop_config_(const std::uint8_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
+inline void _llk_pack_mop_config_(
+    const std::uint8_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape, const bool clr_dvalid = false)
 {
     const std::uint32_t MOP_OUTER_LOOP = num_tiles;
     const std::uint32_t MOP_INNER_LOOP =
@@ -43,6 +49,36 @@ inline void _llk_pack_mop_config_(const std::uint8_t buf_desc_id, const std::uin
 
     const std::uint32_t src_tile_idx_inc  = tensor_shape.total_num_faces() < NUM_FACES ? tiny_face_stride(tensor_shape) : 1;
     const std::uint32_t incr_to_next_face = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, src_tile_idx_inc);
+
+    if (clr_dvalid)
+    {
+        // Release Dest (ClrDatValid) inline on the final PACR of the block: no trailing STALLWAIT/ZEROACC/CLEARDVALID.
+        if (src_tile_idx_inc == 1 && MOP_INNER_LOOP == 1)
+        {
+            // Full tile (or dense tiny tile): fuse the source tile increment into the PACR.
+            ckernel_template temp(MOP_OUTER_LOOP, 1, TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/));
+            temp.set_last_outer_loop_instr(TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*ClrDatValid*/));
+            temp.program_bank0_sw_cntl(instrn_buffer);
+        }
+        else
+        {
+            // Strided tiny tiles: flatten tiles*faces so ClrDatValid fires only on the very last PACR.
+            const std::uint32_t total_faces = MOP_OUTER_LOOP * MOP_INNER_LOOP;
+            const std::uint32_t pack_last   = TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*ClrDatValid*/);
+            if (total_faces == 1)
+            {
+                ckernel_template temp(1, 1, pack_last);
+                temp.program_bank0_sw_cntl(instrn_buffer);
+            }
+            else
+            {
+                ckernel_template temp(1, total_faces - 1, pack_instrn, incr_to_next_face);
+                temp.set_end_op(pack_last);
+                temp.program_bank0_sw_cntl(instrn_buffer);
+            }
+        }
+        return;
+    }
 
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn, incr_to_next_face);
     temp.program_bank0_sw_cntl(instrn_buffer);
@@ -57,16 +93,17 @@ inline void _llk_pack_mop_config_(const std::uint8_t buf_desc_id, const std::uin
  *        stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @param num_tiles: Number of tiles to pack at a time.
+ * @param clr_dvalid: Inline Dest release on the last PACR, see @ref _llk_pack_mop_config_ for the contract.
  * @note @ref _llk_pack_ is the matching execute call on this thread.
  */
-inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = NUM_TILES)
+inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = NUM_TILES, const bool clr_dvalid = false)
 {
     // Clear all sub-counters (TILE, FACE, ROW) to wipe residual state a prior op
     // (e.g. strided pack_untilize) may have left behind.
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
 
-    _llk_pack_mop_config_(buf_desc_id, num_tiles, tensor_shape);
+    _llk_pack_mop_config_(buf_desc_id, num_tiles, tensor_shape, clr_dvalid);
 }
 
 /**
@@ -75,7 +112,8 @@ inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& t
  * @param start_math_dest_tile_idx: The tile index into the math destination register that the packer starts packing from.
  * @param start_l1_tile_idx: The tile index into the L1 output buffer that the packer starts packing into.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
- * @param num_tiles: Per-launch tile count override (1..1023), or 0 to use the count programmed by init.
+ * @param num_tiles: Per-launch tile count override (1..1023), or 0 to use the count programmed by init. Must be 0 after
+ *        an init with clr_dvalid=true (the block is flattened into the MOP and cannot be resized per launch).
  * @note Call @ref _llk_pack_init_ with matching template args before this function.
  */
 inline void _llk_pack_(
