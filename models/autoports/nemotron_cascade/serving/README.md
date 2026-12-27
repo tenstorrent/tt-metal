@@ -2847,3 +2847,58 @@ Fifteen SFPI compiles included grouped and standalone writers.
   BF16 key passed host round-trip checks. Isolated trials
   estimated 0.45 h, joined verification 0.12 h. Expect 2–15 µs
   additional time per step, with no larger device payload.
+
+### Opt-in full-precision TP partials
+
+Dec 27, 03:59–04:10 UTC. Estimated 0.75–1.00 h, spent 0.18 h
+on design, implementation, offline checks and the test fixture.
+Integrated device accuracy and timing remain separate measurements.
+At a36e63d7167, `CASCADE_TP_FP32=1` keeps rank-local projection
+outputs in FP32 through the fused residual add. The default remains
+BF16 partials. Normal FP32 residuals, paired prompt workers and
+rank-owned grouped reduction are required. Alternate all-gather
+experiments and unfused prompt expert reduction are incompatible.
+
+At 32k, layer 0 Mamba and layer 1 expert branch relative errors
+were .002315 and .002280. A simple independent-rounding model
+with partial norm energy equal to branch norm energy removes
+.00166 in quadrature, predicting .00161 and .00156 locally.
+At the median branch errors .006509 and .014573 the same model
+predicts .00629 and .01448. This estimate ignores covariance,
+routing sensitivity and accumulated error. It gives no guarantee
+of improvement at one million tokens.
+
+At B1 each link carries a local payload of 5,376 B instead of
+2,688 B once in each direction. Allowing three remote readbacks
+gives about 0.19 µs extra per layer at 43.2 GB/s. The extra
+packet and synchronization may cost 0.8–2 µs per layer or
+0.04–0.10 ms per decode step. Grouped T128 changes 147 to 210
+4 KiB local packet issues per link, an extra 258,048 B, or
+5.97 µs per layer at that rate. Added byte-hops per link total
+344,064 B. Estimated additional latency is 0.8–1.3 ms at T128
+and 6–9 ms at T1024.
+
+* Worker L1 offsets 65536–98303 and 98304–131071 are reserved
+  for projected tiles and incoming reduction tiles. CB62 carries
+  one projected tile in decode/T32. Grouped prompts widen CB6.
+  CB34 always unpacks directly into FP32 destinations.
+* Decode including T32 gives each incoming rank its own x=10
+  receiver and uses alternating 172,032-byte sites. Grouped
+  senders allocate helper-only CB63, 168 tiles, announcing its
+  address on the link semaphore before worker publication.
+  The owning rank receives one full tile per peer per worker,
+  then broadcasts its FP32 answer. The fixed sum order stays
+  rank 0, 1, 2, 3, then skip.
+* Offline SFPI compiled 63 objects including paired senders,
+  embedded and FP32 residuals, low-part router, grouped and
+  one-tile probes. Mock descriptor checks covered 1,344 prompt
+  workers plus both sites for widths 1, 2, 4, 6, 8, 16 and 32.
+  The C++ grouped sender with a host fabric stub matched 13,440
+  payloads and 18,816 directed hops. These checks do not verify
+  hardware ordering or model quality.
+* `python -m models.autoports.nemotron_cascade.tt.test_tp_partials`
+  selects FP32 partials in its own pool and checks fixed-point
+  synthetic projections against exact binary32 sums. Both
+  residual input formats, alternating signs, every rank and
+  every active output are checked before and after traces.
+  Each reported interval covers two projections.
