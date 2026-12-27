@@ -201,6 +201,19 @@ A decode step on the device's stored state, against fp32 on the same state (text
 
 This does not contain the error of the stored state itself. That is known only where a full fp32 pass exists: KL 0.0012, 0.0030, 0.0016 behind 16K, 24K, 32K and 0.0049 +-0.0020 behind 130K. Beyond 131K it is not measured.
 
+**Open, 01:18Z: single large misses in text the model only reads.** Every program agrees there with the others and not with fp32. All stored positions with fp32 beside them (own_swe32k, own_131k, a text of 1M; 8K to 1M);
+"sure": fp32 has p above 0.9; "missed": the devices have that token below 0.5.
+
+| | fp32 sure, and the text goes on that way: missed | fp32 sure of another token: missed | KL above 1 |
+|---|---|---|---|
+| next token written by the model (5,183 positions) | 0 of 3,504 | 0 of 31 | 1 (1.1) |
+| text the model reads: prompt, tool replies (1,222) | 2 of 120 | 64 of 246 | 437 |
+
+In read text fp32's first choice is the text's next token at only 3 to 39 % of the positions (79 to 97 % in text the model wrote), so much of this is a distance between two meaningless predictions; that explains the KL, not the
+real misses (8,221 of a source file, KL 10; 130,340 of own_131k, KL 8.8; 25,030 of own_swe32k, KL 2.8). The bounds here are set for tokens the model writes, as the accuracy skill asks, and nothing in those points to a fault, so
+the first eval round is not held back. What it cannot show: whether a prompt position read wrongly changes a later reply. Running: the number formats alone, simulated on fp32's arithmetic, over the same tokens; 6,912 positions of
+source files at 28K and 127K on the devices.
+
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
