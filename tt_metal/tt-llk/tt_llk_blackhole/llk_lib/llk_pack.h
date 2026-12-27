@@ -339,7 +339,7 @@ inline void pack_init_apply(
             hal::counters::adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<hal::counters::adc::Client::Packers>()>();
     }
 
-    // Clear byte 3 (bits 24..31) of THCON_SEC0_REG1_L1_Dest_addr once during init (LV-02).
+    // Clear byte 3 (bits 24..31) of THCON_SEC0_REG1_L1_Dest_addr once during init so SyncFull can use 24-bit RMWCIB0..2.
     hal::cfg::write<hal::cfg::Access::TensixCfgUnit, L1DestAddrHi8, hal::cfg::Sec::S0, 0>();
 }
 } // namespace llk_pack_internal_bh
@@ -503,8 +503,8 @@ inline void _llk_pack_uninit_()
 /**
  * @brief Pack one tile from the destination register to an L1 address.
  *
- * Selects the source dest tile, programs the L1 destination address, runs the packer MOP, and resets
- * the Z counters afterward.
+ * Selects the source dest tile, programs the L1 destination address, and runs the packer MOP
+ * (plus a trailing Z-counter reset in SyncHalf).
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
@@ -529,13 +529,33 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
 
-    LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
-    LLK_ASSERT((address >> 24) == 0, "L1 address must fit in 24 bits for RMWCIB0..2");
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_internal_bh::L1DestAddrLo24, hal::cfg::Sec::S0>(address);
-
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    hal::nop::thread();
+    if constexpr (Dst == DstSync::SyncFull)
+    {
+        // In SyncFull, Pack executes uncontended while Unpack and Math wait on MATH_PACK.
+        // Programming L1_Dest_addr via 3 single-cycle RMWCIB writes (after set_dst_write_addr so
+        // STALL_CFG cannot slip past SEMWAIT(TDMA | SYNC)) avoids SETDMAREG + STALLWAIT + WRCFG + DMANOP,
+        // and all PackModes rewind Y/Z on tile close so no trailing SETADCZW is needed.
+        LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+        LLK_ASSERT((address >> 24) == 0, "L1 address must fit in 24 bits for RMWCIB0..2");
+        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_internal_bh::L1DestAddrLo24, hal::cfg::Sec::S0>(address);
 
-    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+    }
+    else
+    {
+        // In SyncHalf, Pack runs concurrently with Unpack and Math on the opposite Dest half.
+        // Keep the single-WRCFG + trailing SETADCZW cadence so Pack does not shift into L1 bank,
+        // Dest port, or Matrix Unit (ZEROACC) arbitration stalls against concurrent Unpack/Math.
+        hal_lib::program_packer_destination(address);
+
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+
+        {
+            hal_lib::AdcMutexGuard<mutex_ADC> guard;
+            hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}
+                                        .for_clients<hal::counters::adc::Client::Packers>()>(); // reset z counters
+        }
+    }
 }

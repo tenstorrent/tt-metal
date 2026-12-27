@@ -148,6 +148,42 @@ inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
 #endif
 }
 
+// Build a 16-bit DataFormat membership bitmap from a constexpr predicate (avoids branch/cold-fetch codegen).
+template <bool (*Pred)(std::uint32_t)>
+constexpr std::uint32_t data_format_mask()
+{
+    std::uint32_t mask = 0;
+    for (std::uint32_t fmt = 0; fmt < 16u; ++fmt)
+    {
+        if (Pred(fmt))
+        {
+            mask |= (1u << fmt);
+        }
+    }
+    return mask;
+}
+
+inline constexpr std::uint32_t A_FORMAT_MASK     = data_format_mask<IS_A_FORMAT>();
+inline constexpr std::uint32_t BFP_A_FORMAT_MASK = data_format_mask<IS_BFP_A_FORMAT>();
+
+struct ExpThreshold
+{
+    std::uint32_t enable;
+    std::uint32_t threshold;
+};
+
+// Workaround for HW bug: tenstorrent/budabackend#1394
+// After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
+// Zero out values too small to represent in EXP_A:
+//   EXP_BIAS_B = 127, EXP_BIAS_A = 15, EXP_MIN_A = 1 - EXP_BIAS_A = -14
+//   EXP_B - EXP_BIAS_B >= EXP_MIN_A  ==>  EXP_B >= 113
+// IS_BFP_A_FORMAT (Bfp8, Bfp4, Bfp2) as a bit test avoids GCC moving one of the two RMW encodings out of line.
+constexpr ExpThreshold fp32_to_bfp_a_exp_threshold(const std::uint32_t pack_dst_format)
+{
+    const std::uint32_t enable = (BFP_A_FORMAT_MASK >> (pack_dst_format & 0xFu)) & 1u;
+    return {.enable = enable, .threshold = enable * 113u};
+}
+
 /**
  * @brief Configure packer exponent thresholding for the current destination and output formats.
  *
@@ -166,20 +202,7 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 
     if constexpr (is_fp32_dest_acc_en)
     {
-        // Workaround for HW bug: tenstorrent/budabackend#1394
-        // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
-        // Zero out values too small to represent in EXP_A.
-        //
-        // For a given EXP_B number to be representable in EXP_A, it must satisfy:
-        // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
-        //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
-        //   EXP_B - 127 >= -14
-        //   EXP_B >= 113
-        // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
-        //
-        // IS_BFP_A_FORMAT (Bfp8, Bfp4, Bfp2) as a bit test: with a branch, GCC moves one of the two RMW encodings out of line.
-        const std::uint32_t enable    = (0x080Cu >> (pack_dst_format & 0xFu)) & 1u;
-        const std::uint32_t threshold = enable * 113u;
+        const auto [enable, threshold] = fp32_to_bfp_a_exp_threshold(pack_dst_format);
 
         // Exp_threshold_en and Exp_threshold share one CFG word: one grouped RMW.
         cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(enable), cfg::set<R1.Exp_threshold, cfg::Sec::S0>(threshold));
@@ -225,9 +248,9 @@ inline void set_packer_config(
     const bool read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
     const bool read_unsigned = pack_dst_format == to_underlying(DataFormat::UInt8);
 
-    // Branchless round_10b_mant (GEN-04: bit tests avoid cold-fetch branch detour on Float16_b/Float32 dest_acc:Yes)
+    // Branchless round_10b_mant: bit tests avoid cold-fetch branch detours on Float16_b/Float32 with FP32 dest acc.
     const std::uint32_t is_fp8_e4m3_dst = ((pack_dst_format & 0x1Fu) == to_underlying(DataFormat::Fp8_e4m3)) ? 1u : 0u;
-    const std::uint32_t is_not_a_format = ((0x0c0eu >> (pack_src_format & 0xfu)) & 1u) ^ 1u;
+    const std::uint32_t is_not_a_format = ((A_FORMAT_MASK >> (pack_src_format & 0xfu)) & 1u) ^ 1u;
     const std::uint32_t fp8_round       = is_not_a_format & is_fp8_e4m3_dst;
     std::uint32_t round_10b_mant        = 0;
     if constexpr (is_fp32_dest_acc_en)
@@ -313,8 +336,7 @@ inline void configure_pack(
 
     if constexpr (is_fp32_dest_acc_en)
     {
-        const std::uint32_t exp_enable    = (0x080Cu >> (pack_output_dst_format & 0xFu)) & 1u;
-        const std::uint32_t exp_threshold = exp_enable * 113u;
+        const auto [exp_enable, exp_threshold] = fp32_to_bfp_a_exp_threshold(pack_output_dst_format);
         cfg::write<cfg::Access::TensixCfgUnit>(
             cfg::set<R1.Pack_L1_Acc, cfg::Sec::S0, 0>(),
             cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(exp_enable),
