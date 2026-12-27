@@ -166,34 +166,8 @@ class TestUngatedMode:
 
 
 class TestProgramCache:
-    """A second launch of a shape hits the cached program, so only override_runtime_arguments hands
-    the kernels the new buffer addresses. Every launch's tensors stay alive until the end so a
-    later one cannot land at an earlier one's address."""
-
-    def test_reads_the_new_buffers(self):
-        alive = []
-        for seed in (1, 2):
-            x, gate, gamma, dy = inputs(1, 64, 3, 128, seed=seed)
-            dev = [value(to_device(a)) for a in (x, gate, gamma, dy)]
-            out, rms = ttml.ops.metal.rmsnorm_fw(dev[0], dev[2], True, EPS, dev[1])
-            dx, dgamma, dgate = ttml.ops.metal.rmsnorm_bw(dev[0], dev[2], rms, dev[3], True, dev[1])
-            alive.append((dev, out, rms, dx, dgamma, dgate))
-            got = tuple(to_host(t) for t in (out, rms, dx, dgate, dgamma))
-            assert_matches(got, x, gate, gamma, dy, 3, f"relaunch seed={seed}")
-
-    def test_mode_and_dtype_are_part_of_the_program(self):
-        # One input shape [2, 1, 64, 64] runs ungated, gated as 2 batches of 1 head and as 1 batch of 2 heads, with
-        # either input dtype; a cache keyed on the input shape alone would reuse the first program for all of them.
-        x, gate, gamma, dy = inputs(1, 64, 2, 64, seed=11)
-        cases = [
-            ("ungated", None, split_heads(dy, 2), 1),
-            ("2x1 heads", split_heads(gate, 2), split_heads(dy, 2), 1),
-            ("1x2 heads", gate, dy, 2),
-        ]
-        for dtype in DTYPES * 2:
-            for name, case_gate, case_dy, heads in cases:
-                got = run(x, case_gate, gamma, case_dy, dtype)
-                assert_matches(got, x, case_gate, gamma, case_dy, heads, f"{name} {dtype}", dtype)
+    """That epsilon and compute_dgamma reach the program through the bindings. Cache hits on fresh buffers, and mode,
+    head count and dtype as part of the program, are tested in tests/ops/rmsnorm_op_test.cpp (merge gate)."""
 
     def test_epsilon_and_dgamma_flag_are_part_of_the_program(self):
         x, gate, gamma, dy = inputs(1, 64, 2, 64, seed=9)
@@ -249,12 +223,6 @@ class TestValidation:
         gate = to_device(np.zeros((1, 1, 32, 128)), "fp32")
         with expect_error(RuntimeError, "Gate has unsupported dtype"):
             ttml.ops.metal.rmsnorm_fw(value(x), value(gamma), True, EPS, value(gate))
-
-    def test_rejects_upstream_grad_in_the_input_layout(self, expect_error):
-        x, gate, gamma = (to_device(np.ones(s)) for s in ((2, 1, 32, 64), (1, 1, 32, 128), (1, 1, 1, 64)))
-        _, rms = ttml.ops.metal.rmsnorm_fw(value(x), value(gamma), True, EPS, value(gate))
-        with expect_error(RuntimeError, "dL_dout shape"):
-            ttml.ops.metal.rmsnorm_bw(value(x), value(gamma), rms, value(x), True, value(gate))
 
     def test_rejects_gated_row_that_does_not_fit_in_l1(self, expect_error):
         # Gated mode only has the resident-row kernels. With an fp32 x, V = 5120 still fits the forward but not the

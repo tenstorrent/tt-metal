@@ -42,7 +42,6 @@ class MistralLarge4Config:
 
     # Core dimensions
     EMB_SIZE = 6144  # hidden_size
-    USE_FUSED_PREFILL_RMSNORM = True
     # The dense FFN (layer 0) fuses its TP gather and reduce-scatter into its matmuls, as GLM-5.3's.
     FUSE_DENSE_FFN_TP_COLLECTIVES = True
     FABRIC_PAYLOAD_SIZE = EMB_SIZE  # max fabric packet payload; must stay in sync with migration code

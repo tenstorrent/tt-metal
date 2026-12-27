@@ -1175,7 +1175,10 @@ public:
             (cq_core_type == tt::CoreType::DISPATCH)
                 ? tt_metal::MetalContext::instance().hal().get_dev_size(
                       tt_metal::HalProgrammableCoreType::DISPATCH, tt_metal::HalL1MemAddrType::BASE)
-                : tt_metal::MetalContext::instance().get_cluster().get_soc_desc(this->device_->id()).worker_l1_size;
+                : tt_metal::MetalContext::instance()
+                      .get_cluster()
+                      .get_soc_desc(this->device_->id())
+                      .get_worker_l1_size();
         if (fd_kernels_on_same_core) {
             TT_FATAL(
                 l1_buf_base + cmd_cb_bytes + dispatch_buffer_size <= dispatch_l1_size,

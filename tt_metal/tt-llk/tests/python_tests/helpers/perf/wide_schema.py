@@ -81,6 +81,10 @@ DB_SCHEMA = [
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
+    # tile_cnt counts tiles, not calls. perf_pack_quasar (pack_quasar_test.cpp) packs and unpacks a block per
+    # _llk_pack_ / _llk_unpack_unary_operand_ call, while WH/BH perf_pack and the other Quasar perf kernels issue
+    # one call per tile, so per-call overhead is spread over a block in perf_pack_quasar rows. Stored cycles are
+    # raw loop totals; the per-tile divisor is loop_factor * tile_cnt.
     Column("tile_cnt", "int64", True, "key"),
     # configuration
     Column("acc_to_dest", "bool", True, "configuration"),
@@ -202,6 +206,7 @@ DB_SCHEMA = [
     Column("sdpa_input_tile_offset", "int64", True, "configuration"),
     Column("sdpa_row_stride", "int64", True, "configuration"),
     Column("sfpu_bcast_dim", "string", True, "configuration"),
+    Column("sfpu_bcast_normalize", "string", True, "configuration"),
     Column("sign_magnitude", "bool", True, "configuration"),
     Column("sfpu_reduce_dispatch", "string", True, "configuration"),
     Column("signal_granularity", "int64", True, "configuration"),
@@ -210,6 +215,7 @@ DB_SCHEMA = [
     Column("srca_reuse_count", "int64", True, "configuration"),
     Column("sfploadmacro", "string", True, "configuration"),
     Column("stable_sort", "string", True, "configuration"),
+    Column("stochastic_rounding", "string", True, "configuration"),
     Column("ternary_scalar_bits", "int64", True, "configuration"),
     Column("throttle_level", "int64", True, "configuration"),
     Column("tilize", "string", True, "configuration"),

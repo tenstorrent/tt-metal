@@ -109,7 +109,7 @@ const std::vector<UmdKvDramView>& umd_dram_views_for(tt::ChipId chip_id) {
         return it->second;
     }
     const tt::umd::SocDescriptor& soc = umd_read_cluster()->get_soc_descriptor(chip_id);
-    std::string dram_metadata_yaml_path = umd_metal_soc_yaml_path(soc.arch);
+    std::string dram_metadata_yaml_path = umd_metal_soc_yaml_path(soc.get_arch());
     metal_SocDescriptor metal_soc(
         soc,
         tt::BoardType::UNKNOWN,

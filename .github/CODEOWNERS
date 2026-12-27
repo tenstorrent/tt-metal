@@ -469,6 +469,7 @@ ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/**/CMakeLists.txt @tensto
 ttnn/cpp/ttnn/operations/experimental/deepseek/ @tenstorrent/cse-developer-ttnn
 ttnn/cpp/ttnn/operations/experimental/deepseek/**/CMakeLists.txt @tenstorrent/cse-developer-ttnn @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/diagnostics/ @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT @smohammadiTT @tcolacoTT @ctr-nradojevicTT
+ttnn/cpp/ttnn/operations/experimental/diagnostics/**/CMakeLists.txt @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT @smohammadiTT @tcolacoTT @ctr-nradojevicTT @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/experimental_nanobind.cpp @mbezuljTT @ppetrovicTT @pavlepopovic @tenstorrent/metalium-developers-ops-leads
 ttnn/cpp/ttnn/operations/experimental/fused_msda/ @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
 ttnn/cpp/ttnn/operations/experimental/fused_msda/**/CMakeLists.txt @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT @tenstorrent/metalium-developers-infra
@@ -531,7 +532,7 @@ ttnn/cpp/ttnn/operations/reduction/**/CMakeLists.txt @tenstorrent/metalium-devel
 ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/ @tenstorrent/metalium-developers-gdn
 ttnn/cpp/ttnn/operations/transformer/sdpa/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/transformer/sdpa_decode/ @tenstorrent/metalium-developers-sdpa
-ttnn/sources.cmake @mbezuljTT @ppetrovicTT @pavlepopovic
+ttnn/sources.cmake @tenstorrent/metalium-developers-ttnn-core @tenstorrent/metalium-developers-ops-leads
 ttnn/ttnn/operations/binary* @tenstorrent/metalium-developers-eltwise
 ttnn/ttnn/operations/complex* @tenstorrent/metalium-developers-eltwise
 ttnn/ttnn/operations/ternary* @tenstorrent/metalium-developers-eltwise
@@ -564,7 +565,7 @@ tests/nightly/t3000/ccl/test_ring_joint_attention.py @tenstorrent/metalium-devel
 tests/nightly/tg/ccl/test_all_reduce.py @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/tg/ @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/tg/ccl/test_ring_joint_attention.py @tenstorrent/metalium-developers-sdpa
-tests/sweep_framework/ @stevendae @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar @pavlejosipovic
+tests/sweep_framework/ @stevendae @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar
 tests/sweep_framework/sweep_utils/adaptive_pool2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/conv2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/conv_transpose2d_common.py @tenstorrent/metalium-developers-convolutions
@@ -632,6 +633,7 @@ tests/ttnn/unit_tests/operations/experimental/indexed_page_cache/ @tenstorrent/m
 tests/ttnn/unit_tests/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/integration_tests/deepseek_moe/ @tenstorrent/metalium-developers-ds-prefill
 tt_py_test_utils_common/moe_block_op_checks.py @tenstorrent/metalium-developers-ds-prefill
+tt_py_test_utils_common/measure/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 tests/ttnn/unit_tests/operations/experimental/indexer_fused/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
@@ -918,7 +920,7 @@ tools/tt-triage.py @tenstorrent/metalium-developers-triage
 # docs
 docs/Makefile @tenstorrent/metalium-developers-infra
 docs/realtime_profiler_architecture.md @mo-tenstorrent @akerteszTT @yusufbashiTT
-docs/source/tt-metalium/* @bbradelTT @pavlejosipovic @aczajkowskiTT @ntarafdar
+docs/source/tt-metalium/* @bbradelTT @aczajkowskiTT @ntarafdar
 docs/source/tt-metalium/tt_metal/apis/kernel_apis* @bbradelTT @pavlejosipovic @aczajkowskiTT @ntarafdar
 docs/source/tt-metalium/tt_metal/apis/kernel_apis/data_movement/ @abhullar-tt @rtawfik01 @vvukomanovicTT @atatuzunerTT
 docs/source/ttnn/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @aczajkowskiTT

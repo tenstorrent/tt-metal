@@ -11,6 +11,11 @@
 using namespace sfpi;
 
 namespace ckernel::sfpu {
+
+// calculate_signbit and calculate_signbit_int32 can cover a whole tile in one call (ITERATIONS = 32). The compute
+// API (signbit_tile, signbit_tile_int32) reads this trait to pick that call over one call per face.
+inline constexpr bool signbit_whole_tile = true;
+
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_signbit() {
     // This uses SFPLOADMACRO to achieve a throughput of 1 cycle per input row.
@@ -27,10 +32,17 @@ inline void calculate_signbit() {
     constexpr int offset = 0;
 
 #ifndef DISABLE_SFPLOADMACRO
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        int a = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-        TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset | (a >> 2));
+    // Rows alternate between LREG0 and LREG1. Two rows per pass, so that every word is a compile-time constant
+    // and the loop unrolls for any ITERATIONS. ADDR_MOD_6 on the SFPLOADMACRO steps Dest by one SFPU vector
+    // (dest += 2, two Dest rows) per word, so 8 words cover a face and 32 the tile: a call with ITERATIONS = 32
+    // walks a whole tile, the step carrying across the face boundaries.
+#pragma GCC unroll 16
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
+    }
+    if constexpr (ITERATIONS & 1) {
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
     }
     TTI_SFPNOP;
     TTI_SFPNOP;
@@ -60,7 +72,7 @@ inline void calculate_signbit_int32() {
     constexpr int offset = 0;
 
 #ifndef DISABLE_SFPLOADMACRO
-#pragma GCC unroll 8
+#pragma GCC unroll 32
     for (int d = 0; d < ITERATIONS; d++) {
         constexpr int a = p_sfpu::LREG0;
         TTI_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::INT32, ADDR_MOD_6, offset | (a >> 2));

@@ -11,14 +11,14 @@ This layer is the single source of truth for the manifest's data schema, the dev
 The Model & Type Registry layer has three closely coupled responsibilities:
 
 1. **Define the schema (`ManifestFacts`):** Plain, reflectable C++ structs, enums, and sum types (`std::variant`) representing the entire manifest. Because serialization and downstream type generation reflect directly over these types, the code model *is* the schema—there is no parallel schema file to keep in sync.
-2. **Constrain and bridge device types (`RegisteredTypes`):** A single compile-time list of every C++ type that can live in a device L1 region or stream register. At write time, region wrappers refuse any unregistered type; at decode time, downstream stages map a type name back to the real type to interpret raw captured bytes.
+2. **Constrain and bridge device types (`RegisteredTypes`):** A single compile-time list of every C++ type that the manifest can name for a captured L1 region or stream register. At write time, region wrappers refuse any unregistered type; at decode time, downstream stages map a type name back to the real type to interpret raw captured bytes.
 3. **Provide canonical addressing and region traversal:** Reversible path formatters/parsers for cross-references (routers, channels, regions) and canonical walkers (`for_each_router_region`, `for_each_arch_area`) so every producer and consumer agrees on which regions exist, where they live, and in what order they appear.
 
 ```mermaid
 flowchart TD
     subgraph REG["Type Registry"]
         RT["RegisteredTypes<br/>(scalars, raw bytes, device enums,<br/>device structs &amp; PacketHeaderTypes)"]
-        CHK["Compile-time guards<br/>trivially copyable · unique names ·<br/>explicit template args · all packet headers"]
+        CHK["Compile-time guards<br/>trivially copyable · unique names ·<br/>explicit template args"]
         RT --- CHK
     end
 
@@ -113,6 +113,7 @@ Cross-references (for example, a router path like `M0/C7/E0` or a sender channel
 
 ## Extending This Layer
 
+- **Adding a packet header type:** Add its type and configuration to the catalog in `packet_header_types.hpp`. For a header stored in router ring buffer slots, add the entry to `ROUTER_RING_BUFFER_PACKET_HEADER_TYPES`. That entry joins `PacketHeaderTypes` and `RegisteredTypes` and needs a packet header interpreter and a path decoder. For a header outside router ring buffers, append the entry when defining `PACKET_HEADER_TYPES`. All catalog entries can be named in `FabricInfo`.
 - **Supporting a new device C++ type:** Add `T` to `RegisteredTypes` in `fabric_manifest_type_registry.hpp`. Compile-time checks immediately validate trivial copyability and name uniqueness. If `T` is a template instantiation whose argument equals its default, add an explicit type-name specialization alongside the existing ones.
 - **Adding a new per-ERISC field:** Add the member to the appropriate fields struct in `fabric_manifest_model.hpp` (using `std::optional<L1At<T>>` / `std::optional<StreamReg<T>>` for device regions, or a scalar/flag/enum for parameters) and add its matching entry to `SourceTable` (see [KERNEL_INPUTS.md](KERNEL_INPUTS.md)).
 - **Adding a new structural field or topology property:** Add the member to the relevant struct in `fabric_manifest_model.hpp`. Reflection propagates it to serialization automatically; if it introduces a new readable region outside per-ERISC fields or architecture areas, add it to `for_each_router_region`.

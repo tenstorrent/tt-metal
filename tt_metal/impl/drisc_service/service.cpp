@@ -244,7 +244,7 @@ const tt::llrt::RunTimeOptions& runtime_options() {
 
 metal_SocDescriptor soc_descriptor(tt::umd::Cluster& cluster, ChipId chip) {
     const tt::umd::SocDescriptor& soc = cluster.get_soc_descriptor(chip);
-    TT_FATAL(soc.arch == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
+    TT_FATAL(soc.get_arch() == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
     std::string dram_metadata_yaml_path =
         get_soc_description_file(tt::ARCH::BLACKHOLE, tt::TargetDevice::Silicon, runtime_options());
     return metal_SocDescriptor(

@@ -86,7 +86,7 @@ def math_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -> 
         if operation.dest_sync == DestSync.Half:
             code += (
                 "_llk_sync_advance_dest_section_<ckernel::TRISC_ID, "
-                f"{config.dest_acc.cpp_enum_value}, p_stall::WAIT_SFPU, p_stall::MATH>();\n"
+                f"{config.dest_acc.cpp_enum_value}>();\n"
             )
         return code
     if config.skip_sync:

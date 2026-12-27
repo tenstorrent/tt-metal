@@ -100,6 +100,31 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
         a.padded_shape());
 }
 
+ttsl::hash::hash_t SoftmaxDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // Tripwire: a new SoftmaxParams field must be hashed below (or its exclusion explained here).
+    static_assert(
+        reflect::size<operation_attributes_t>() == 8,
+        "SoftmaxParams gained or lost a field: add it to compute_program_hash, then update this count.");
+    // The hash is taken before validate_on_program_cache_miss runs, and the residency plan is only defined for an
+    // input that passes it (an empty or host tensor has no geometry to plan), so the same checks run here first.
+    validate_on_program_cache_miss(operation_attributes, tensor_args);
+    // `resident` is a request; the program is built from what the factory resolves it to, which also depends on
+    // the L1 that is free at the time of the call. Hashing the resolved modes keeps a program whose rings no
+    // longer fit from being reused after L1 has filled up, and lets requests that resolve alike share a program.
+    return ttsl::hash::hash_objects_with_default_seed(
+        ttsl::hash::type_hash<SoftmaxDeviceOperation>,
+        operation_attributes.output_mem_config,
+        operation_attributes.dim_h,
+        operation_attributes.compute_kernel_config,
+        operation_attributes.has_explicit_compute_kernel_config,
+        operation_attributes.numeric_stable,
+        operation_attributes.fast_and_approximate_mode,
+        operation_attributes.threads,
+        SoftmaxProgramFactory::select_residency(operation_attributes, tensor_args),
+        tensor_args);
+}
+
 TensorSpec SoftmaxDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     // Keep the input's page config and alignment: the factory schedules the input's physical tiles.
@@ -126,15 +151,19 @@ Tensor softmax(
     bool numeric_stable,
     bool fast_and_approximate_mode,
     const ThreadPlan& threads,
-    bool dim_h) {
+    bool dim_h,
+    bool has_explicit_compute_kernel_config,
+    SoftmaxResident resident) {
     return ttnn::device_operation::launch<SoftmaxDeviceOperation>(
         SoftmaxParams{
             .output_mem_config = output_mem_config,
             .dim_h = dim_h,
             .compute_kernel_config = compute_kernel_config,
+            .has_explicit_compute_kernel_config = has_explicit_compute_kernel_config,
             .numeric_stable = numeric_stable,
             .fast_and_approximate_mode = fast_and_approximate_mode,
             .threads = threads,
+            .resident = resident,
         },
         SoftmaxInputs{.input = input_tensor});
 }

@@ -25,7 +25,7 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
 # galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
-  gptoss120b) MODEL_CONFIGS="sc1" ;;
+  gptoss120b|minimax_m3) MODEL_CONFIGS="sc1" ;;
   mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
@@ -70,9 +70,6 @@ sc4_rr_layout() {
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
   # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
   # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
-  # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
-  # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
-  RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
   PRODUCER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2;"
 }
 
@@ -148,6 +145,7 @@ PP_CACHE_CHECKPOINT=""
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
+EXPECTED_MEDIA_REFS=""
 # A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
 KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
@@ -176,6 +174,9 @@ case "${MODEL}" in
     ;;
   llama31)
     source "${TT_METAL_HOME}/models/demos/llama_3p1_8b_d_p/scripts/ci/runner_config.sh"
+    ;;
+  minimax_m3)
+    source "${TT_METAL_HOME}/models/demos/minimax_m3/scripts/ci/runner_config.sh"
     ;;
   glm53)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm53_prefill_runner_kv}"
@@ -236,8 +237,6 @@ case "${MODEL}" in
           PP_RANKS=1
           SC1_NUM_LAYERS=38
           RUNNER_ENV+=" export PREFILL_FABRIC_MODE=2d_torus_xy;"
-          # The same unfused norm as the SC4 [RING,RING] stages.
-          RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
         elif [ "${CONFIG}" = sc4_rr ]; then
           sc4_rr_layout
         fi
@@ -254,23 +253,31 @@ case "${MODEL}" in
     # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
     # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
     # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
-    # Tier-2 weights: the adapter reads GLM-5.3's checkpoint and TTNN cache and never builds or writes a cache
-    # (builds_missing_weight_cache=False), with seeded synthetic loop gates. Perf only: GLM-5.4 has no golden, and a
-    # looped model builds no KV chunk table. The prompt is the GLM-5.3 CI golden's 1M tokens.
+    # Use the released BF16 checkpoint and learned loop gates on both scales. The adapter verifies the
+    # matching GLM-5.4 cache, which includes MTP. GLM-5.3's trace supplies only the 1M prompt tokens.
+    if [[ -z "${GLM54_HF_MODEL:-}" && -z "${PREFILL_HF_MODEL:-}" ]]; then
+      GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+    fi
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/glm54.json"
     PERF_ONLY=1
     READY_RANKS=4
     MTP_ENV=""
-    for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS TT_GLM53_MTP_TTNN_CACHE; do
+    for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
       MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
     done
     # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
+    for key in GLM54_HF_MODEL PREFILL_HF_MODEL TT_GLM54_PREFILL_TTNN_CACHE PREFILL_TTNN_CACHE; do
+      if [[ -v "$key" ]]; then
+        assignment=" export ${key}=$(printf '%q' "${!key}");"
+        RUNNER_ENV+="$assignment"
+        PRODUCER_ENV+="$assignment"
+      fi
+    done
     REQUEST_LEN=1044480
-    # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
     # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
     # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
     # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
@@ -282,14 +289,11 @@ case "${MODEL}" in
     # request and the stall watchdog (blaze_models_prefill_tests.yaml).
     TABLE_WAIT_DEFAULT=1500
     if [ "${SCALE}" = sc1 ]; then
-      # One galaxy: the whole model on a single 8x4 stage, one rank (no D2D boundary), same manifest, 1M context,
-      # prompt, MTP and checks as sc4. Slots: 5, the most one galaxy holds at the 1M context with every layer's KV
-      # on it (measured on bh-glx-120-c02u02, dff6b4908f2: 268 MiB/bank DRAM free after trace capture at 5, a
-      # slot costs 237 MiB/bank, and 6 runs out of DRAM during trace capture). As on GLM-5.3's sc1 the leg opens the
-      # slots and times one request. Ready ~360-425 s after launch; the 204-chunk request takes ~77 s.
+      # One 8x4 stage holds every layer's KV, so use fewer slots than the SC4 manifest.
+      # Both layouts reserve all slots and time one 1M request with the same MTP settings and checks.
       # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
       READY_RANKS=1
-      SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
+      SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
     fi
     ;;
   kimi_k3)
@@ -1043,6 +1047,14 @@ if [ "${PROD_RC}" -eq 0 ]; then
   fi
 fi
 
+MEDIA_GATE_RC=0
+if [ -n "${EXPECTED_MEDIA_REFS}" ] && [ "${PROD_RC}" -eq 0 ]; then
+  SPLICED_REFS=$( (grep -rhoE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
+  MEDIA_GATE=PASS
+  [ "${SPLICED_REFS}" -eq "${EXPECTED_MEDIA_REFS}" ] || { MEDIA_GATE=FAIL; MEDIA_GATE_RC=1; }
+  echo "MEDIA GATE ${MEDIA_GATE}: the runner spliced ${SPLICED_REFS} media refs, expected ${EXPECTED_MEDIA_REFS}" | tee -a "${GATE_LOG}"
+fi
+
 PERF_GATE_RC=0
 if [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
   # The summary normally runs in the EXIT trap, after this point; force it early so the gate has
@@ -1180,6 +1192,9 @@ if [ "${RUNNER_RC}" -ne 0 ]; then
 fi
 if [ "${PCC_GATE_RC}" -ne 0 ]; then
   exit "${PCC_GATE_RC}"
+fi
+if [ "${MEDIA_GATE_RC}" -ne 0 ]; then
+  exit "${MEDIA_GATE_RC}"
 fi
 if [ "${PERF_GATE_RC}" -ne 0 ]; then
   # A job running several launches sets PREFILL_PERF_MISSES to a file it checks after the last one: a launch whose

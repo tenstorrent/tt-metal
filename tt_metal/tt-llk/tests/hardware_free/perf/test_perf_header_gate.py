@@ -526,7 +526,7 @@ def test_runner_selection_skips_blaze_and_follows_real_helper(tmp_path, monkeypa
 
 
 # Run mode, not a sweep parameter: published, deliberately never in the catalog.
-NOT_A_SWEEP_COLUMN = {"speed_of_light"}
+NOT_A_SWEEP_COLUMN = {"speed_of_light", "accounting_version"}
 
 
 def _published_test_columns(module_filename: str) -> set:

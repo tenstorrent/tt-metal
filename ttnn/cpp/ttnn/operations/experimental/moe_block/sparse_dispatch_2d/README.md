@@ -156,7 +156,14 @@ Kimi** or **192 for GLM**. Only the source row pieces travel over fabric.
 The host checks the worker grid, virtual coordinates and arena capacity. Each wave
 covers up to 64 owner rows. All 64 workers publish readiness, including idle workers in
 the last wave. Every port waits for that wave's counter before reading its packed pages.
-Unsupported geometries fail at program creation.
+
+Dispatch runs in one device launch. Each worker can track 16 wave counters and
+160 landing pages, with one page per source chip per wave. On 8×4, 32 source chips
+leave room for five waves of 64 rows each. A 20,480-token GLM forward has 640 rows
+per chip. The kernels process rows 0–319, then reuse the same L1 pages for rows
+320–639. The fabric connections stay open and the route plan is read once.
+Both passes use the original route indices and write to disjoint slots of one
+packed DRAM tensor. A short final pass encodes only the waves it needs.
 
 Only the packed pages need to stay live for forwarding. Each worker reuses up to two
 BF16 input pieces, so it can read the next piece while the packer converts the current one.
@@ -169,9 +176,20 @@ are mantissas. The [packer](https://github.com/tenstorrent/tt-isa-documentation/
 clears the sign of a zero magnitude, so a valid mantissa cannot equal `0x80`.
 Once all four words have changed, the piece is ready because
 [Blackhole orders each stream](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Ordering.md).
-Ports can forward from L1 while workers write packed rows to DRAM. The last increment on each link
-requests a fabric flush. After all links and workers signal, workers scan once more, drain
-the queue and fence their DRAM writes.
+Ports can forward from L1 while workers write packed rows to DRAM.
+
+Program semaphore addresses can differ between hosts in the same mesh. Opposite
+ports exchange start and completion signals through their persistent READY words,
+which have the same L1 address on both chips. Each exchange consumes one increment.
+The completion signal flushes the preceding writes on that link. After receiving it,
+the port increments its own chip's completion counter over the local NoC.
+
+Before reusing any pages, workers wait for every incoming link to flush and every
+local port reader to finish its forwarding reads and clear its manifest counters.
+Workers then scan once more and fence their DRAM writes.
+Once all workers have reset the page markers, ports exchange readiness with their
+neighbors and can send the next pass. Readiness and completion use separate
+cumulative counters so a late reader cannot be mistaken for a ready worker.
 
 ### State and caching
 
@@ -212,5 +230,7 @@ port cores and semaphore words are computed once per resources object.
 Run `scripts/run_safe_pytest.sh models/demos/deepseek_v3_d_p/tests/moe_block/test_dispatch_paths.py`
 on Blackhole ring × ring meshes. The Kimi K3.1 and GLM 5.3 cases check native double rounding
 and negative values that round to zero at the completion markers. They also check that
-owners and destinations have identical payloads. The Kimi 10,240-token case also covers
+owners and destinations have identical payloads. GLM at 15,360 and 20,480 tokens covers
+partial and full second passes. The final two rows check reuse of a previously written
+page and a route that changes between passes. The Kimi 10,240-token case also covers
 idle links, four-hop routes, untouched chips on single-hop routes and replay with changed data.

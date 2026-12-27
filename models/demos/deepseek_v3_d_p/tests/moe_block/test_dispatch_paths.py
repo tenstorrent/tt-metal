@@ -96,6 +96,9 @@ def test_completion(case, mesh_device, device_params):
         bench.BlockCase("kimi_k3_1", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
         bench.BlockCase("glm53", "8x4", 2560),
         bench.BlockCase("glm53", "8x4", 5120),
+        # A short final pass and a full second pass on the 32-chip mesh.
+        bench.BlockCase("glm53", "8x4", 15360, chunks=tuple((i, i * 5120, (i + 1) * 5120) for i in range(3))),
+        bench.BlockCase("glm53", "8x4", 20480, chunks=tuple((i, i * 5120, (i + 1) * 5120) for i in range(4))),
     ]
 )
 def test_model_codec(case, mesh_device, device_params):
@@ -107,7 +110,10 @@ def test_model_codec(case, mesh_device, device_params):
     arena = ttnn.allocate_tensor_on_device(block.arena_spec, mesh_device)
     chips = mesh_device.get_num_devices()
     words = torch.zeros(chips, 1, 1, 1, slots // chips, 1 if chips <= 16 else 2, dtype=torch.int32)
-    words[0, ..., 0] = 1 << 1  # Route chip 0's rows to chip 1.
+    # Route even rows and the final pair to chip 1. In the second pass one row
+    # reuses a previously written page and the other needs its new route.
+    words[0, ..., ::2, 0] = 1 << 1
+    words[0, ..., -2:, 0] = 1 << 1
     route = _mesh(mesh_device, words.flatten(-2), ttnn.uint32)
     # In a group with a 1.0 maximum, 38.25/64 rounds to 38.5/64 in E8M6
     # and then 39/64 under the shared exponent. This distinguishes BFP8
@@ -123,11 +129,16 @@ def test_model_codec(case, mesh_device, device_params):
     # Negative zero and tiny negatives must pack to zero, never the 0x80 sentinel.
     groups[:, 12::2] = -0.0
     groups[:, 13::2] = -(2**-16)
+    expected = torch.stack((expected, -expected, -expected))
     expected.view(-1, 16)[:, 12:] = 0
-    x = ttnn.from_torch(row.repeat(1, 1, slots // chips, 1), device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
+    # A stale landing page would still have the original sign.
+    rows = row.repeat(1, 1, slots // chips, 1)
+    rows[0, 0, -2:].neg_()
+    x = ttnn.from_torch(rows, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
     packed = ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, block.resources, arena=arena)
     # The source and destination must both hold the same packed representation.
     for shard in ttnn.get_device_tensors(packed.storage)[:2]:
         received = ttnn.to_torch(shard).view(torch.int32).reshape(slots, -1)
-        decoded = inputs.unpack_rows(received[[0, slots // chips - 1]], width)
-        assert torch.equal(decoded.view(torch.int16), expected.expand_as(decoded).view(torch.int16))
+        owner_rows = received[: slots // chips]
+        decoded = inputs.unpack_rows(owner_rows[[0, -2, -1]], width)
+        assert torch.equal(decoded.view(torch.int16), expected.view(torch.int16))

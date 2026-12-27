@@ -268,7 +268,7 @@ Forward composite_forward(const Case& c, const Inputs& in, const bool cast_input
 }
 
 Grads composite_backward(const Case& c, const Inputs& in, Saved saved) {
-    // out = y * silu(gate) is SwiGLU gating with up = y: the op's dL_dlinear1 is dgate and its dL_dgate is du.
+    // out = y * silu(gate) is SwiGLU gating with up = y.
     auto [dgate, du] = ttml::metal::swiglu_elemwise_bw(in.gate, saved.y.value(), in.dL_dout);
     saved.y.reset();
     // [B, 1, T, H*V] -> [B, H, T, V] -> [B*H, 1, T, V]
