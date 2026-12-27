@@ -86,18 +86,20 @@ ttsl::SmallVector<int> generate_reduce_dim(
 
 namespace {
 
-// Whether `output` of an N/C reduction is shaped like the whole padding tiles of `input` in H or W.
-bool spans_padded_hw(const ttnn::Tensor& output, const ttnn::Tensor& input) {
+// Whether the data of an N/C reduction's `output` goes past the input's in H or W and takes up the input's padding
+// there, which then counts as data. Padding in the output's outer dims makes no difference.
+bool output_data_covers_hw_padding(const ttnn::Tensor& output, const ttnn::Tensor& input) {
     const auto& padded = input.padded_shape();
     const auto& logical = input.logical_shape();
     const auto& output_padded = output.padded_shape();
-    if (logical.rank() < 2 || output_padded.rank() < 2) {
+    const auto& output_logical = output.logical_shape();
+    if (logical.rank() < 2 || output_logical.rank() < 2) {
         return false;
     }
     const auto& tile = input.tensor_spec().tile();
-    const bool has_padding_tiles =
-        padded[-1] - logical[-1] >= tile.get_width() || padded[-2] - logical[-2] >= tile.get_height();
-    return has_padding_tiles && output_padded[-1] == padded[-1] && output_padded[-2] == padded[-2];
+    return (output_logical[-1] > logical[-1] || output_logical[-2] > logical[-2]) && output_padded[-1] == padded[-1] &&
+           output_padded[-2] == padded[-2] && output_padded[-1] - output_logical[-1] < tile.get_width() &&
+           output_padded[-2] - output_logical[-2] < tile.get_height();
 }
 
 }  // namespace
@@ -110,8 +112,7 @@ std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
     if (!dm::has_non_default_tile_padding(input)) {
         return std::nullopt;
     }
-    // An output that has the padding tiles as padding too takes the result through a temporary instead.
-    if (output == nullptr || dm::has_non_default_tile_padding(*output) || !spans_padded_hw(*output, input)) {
+    if (output == nullptr || !output_data_covers_hw_padding(*output, input)) {
         return dm::with_default_tile_padding(input, sub_core_grids);
     }
     // The output's own data covers the padded H and W, so the input's does too: view the padding as data, or a fill of

@@ -245,13 +245,23 @@ def test_nc_reduction_with_a_partial_last_tile(device, op, output_width):
 
 
 @pytest.mark.parametrize("op", ["fast_reduce_nc", "prod"])
-def test_nc_reduction_with_outer_padding_and_padding_as_output_data(device, op):
-    """The output's data covers the input's padding columns, and the reduced dim is padded too: the columns keep their
-    values, the padded entry of the reduced dim is left out."""
+@pytest.mark.parametrize(
+    "padded_shape, output_padded_shape",
+    [
+        ([1, 3, 64, 128], [1, 1, 64, 128]),
+        ([1, 3, 64, 96], [1, 1, 64, 96]),
+        ([1, 2, 64, 128], [2, 1, 64, 128]),
+        ([1, 3, 64, 128], [2, 1, 64, 128]),
+    ],
+    ids=["outer_and_padding_tiles", "outer_and_partial_tile", "output_outer", "both_outer"],
+)
+def test_nc_reduction_with_outer_padding_and_padding_as_output_data(device, op, padded_shape, output_padded_shape):
+    """The output's data covers the input's padding columns, and an outer dim of the input or the output is padded too:
+    the columns keep their values, the padded entries of the outer dim are left out."""
     torch.manual_seed(0)
     x = (torch.rand([1, 2, 64, 70]) + 0.5).bfloat16()
-    padded = _padded(device, x, [1, 3, 64, 128])
-    output = _plain(device, torch.zeros([1, 1, 64, 128]), ttnn.bfloat16)
+    padded = _padded(device, x, padded_shape)
+    output = _padded_output(device, [1, 1] + output_padded_shape[2:], output_padded_shape, ttnn.bfloat16)
     expected = _plain(device, torch.zeros([1, 1, 64, 70]), ttnn.bfloat16)
     if op == "prod":
         ttnn.prod(padded, output, dims=[1])
