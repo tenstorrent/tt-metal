@@ -1,4 +1,4 @@
-Status: current: accuracy on text that repeats a long document: the logits change with prefill's chunk size (KL 1.6 to 12 at two places of long32k put behind itself, first choice changes; 0.0008 on own_131k_b); fp32 is being computed to see whether it is a defect; beside it the tests of one user's ring 56+8 and faster choice of groups | started at: 2026-12-27T11:50:00Z | next: soak of the decode changes, prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.75 (6.37 ms per step, floor 4.80; target 0.5)
+Status: current: accuracy on text that repeats a long document: the logits change with prefill's chunk size (KL 1.6 to 12 at two places of long32k put behind itself, first choice changes; 0.0008 on own_131k_b); fp32 is being computed to see whether it is a defect; beside it the page read and the soak of one user's faster decode | started at: 2026-12-27T11:50:00Z | next: soak of the decode changes, prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.78 (6.16 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -18,7 +18,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
-| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.73 | 1400bec6376 (6.55 ms; faster since, see below) |
+| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.78 | bc549f4121c (6.16 ms; soak still to come) |
 | Users at once | 16 | 16 | 9ce1b20a885 |
 | Context per request | 131072 at least, 1048576 where accuracy holds | served at 1,048,576: 1,040,384 tokens read in 272 s, 4 of 4 facts found; accuracy at 131,072 on the edge of the bound, see 4 | 1ad471a7b39 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
@@ -26,19 +26,20 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 ## 1. Decode
 
-DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. Contexts from 32K on repeat a user's real blocks through the page table: all
-keys are read and scored, so the times hold, but it is not real long text.
+DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. In the 16-user table contexts from 32K on repeat a user's real blocks
+through the page table: all keys are read and scored, but at 1M real pages can be slower (one user: 8.54 instead of 7.81 ms on the build before).
 
-One user, fitted experts (78ad3dfeef9, 2026-12-27 09:24Z, log 1227_092042_spec, `tests/test_gap.py`: 3 x 200 free steps at each context, the first 131,072 tokens real text, 1M by the page table; to be repeated on the final build).
-The free steps were greedy; sampled steps (T = 1, 1227_105850_spec) take the same time within 0.02 ms, so loops in greedy text do not matter here. That run
-has 8.34 ms at 1M on this build, not 7.81; which one holds on pages that do not repeat is being measured:
+One user, fitted experts, ring 56 + 8 and the faster choice of groups (default since bc549f4121c; run 1227_111516_spec, `tests/test_one_ab.py`, 2026-12-27 12:34Z: 256 sampled free steps at each context, three turns, every
+block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 logits equal the build before in all 256 steps on text and 256 free steps at every context. To be repeated on the final build:
 
-| Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before (1400bec6376) |
+| Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before, same run |
 |---|---|---|---|---|---|
-| 4096 | 6.27 | 4.79 | 0.76 | 159 | 6.49 |
-| 32768 | 6.37 | 4.80 | 0.75 | 157 | 6.55 |
-| 131072 | 6.73 | 4.84 | 0.72 | 149 | 6.91 |
-| 1048576 | 7.81 | 5.18 | 0.66 | 128 | 8.29 |
+| 4096 | 6.14 | 4.79 | 0.78 | 163 | 6.24 |
+| 32768 | 6.16 | 4.80 | 0.78 | 162 | 6.33 |
+| 131072 | 6.52 | 4.84 | 0.74 | 153 | 6.75 |
+| 1048576 | 6.95 | 5.18 | 0.75 | 144 | 8.54 |
+
+Earlier tables had 7.81 and 8.34 ms at 1M for the build before: both were on blocks repeated through the page table, which is faster than real pages.
 
 16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
 step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
