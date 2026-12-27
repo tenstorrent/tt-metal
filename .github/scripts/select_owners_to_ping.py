@@ -279,6 +279,9 @@ class SlackDirectory:
             slack_token=os.environ.get("SLACK_BOT_TOKEN", ""),
         )
 
+    def seed_full_name(self, login: str, name: str) -> None:
+        self._full_names.setdefault(login, name)
+
     # -- GitHub full name (the workflow's first matching key) ------------------
     def full_name(self, login: str) -> str:
         if login in self._full_names:
@@ -429,6 +432,20 @@ class Selector:
             team, _, members = entry.partition(":")
             if team and team not in self._team_to_members:
                 self._team_to_members[team] = members
+        self.seed_full_names()
+
+    def seed_full_names(self) -> None:
+        """Take the owners' GitHub names from INDIVIDUALS, which has them as login|name, to save the lookups.
+
+        find-teams falls back to the login when it has no name; those are still looked up.
+        """
+        for pattern_group in split_nonempty(self.individuals, "§"):
+            head = pattern_group.rpartition(":")[0]
+            for pair in head.partition(":")[2].split(","):
+                login, _, name = pair.partition("|")
+                name = name.strip()
+                if login and name and name != login:
+                    self.directory.seed_full_name(login, name)
 
     # -- exclusion predicates (identical semantics to the bash helpers) --------
     def is_moreh_member(self, username: str) -> bool:

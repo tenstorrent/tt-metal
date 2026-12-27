@@ -2845,7 +2845,7 @@ jobs:
               # Nobody to thread under: post a short parent so admins still see it.
               python3 .github/scripts/codeowners_slack.py report --channel "$SLACK_CHANNEL" \
                 --report-file "$ADMIN_REPORT_FILE" \
-                --pr-url "https://github.com/${{ github.repository }}/pull/$PR_NUMBER" --pr-title "$PR_TITLE"
+                --pr-url "https://github.com/${{ github.repository }}/pull/$PR_NUMBER" --pr-title="$PR_TITLE"
             fi
           elif [ "$SEND_SLACK" = "true" ] && [ -z "$SELECTED_OWNERS" ] && [ -z "$SELECTED_SLACK_GROUPS" ]; then
             echo "Slack notification enabled but no pending owners or groups to notify"
