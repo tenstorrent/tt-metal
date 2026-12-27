@@ -2924,9 +2924,15 @@ addition.
 * The in-tree TT-LLK heavyweight operations README describes
   SrcA weight with four high fraction bits, SrcB input with
   six high fraction bits and 16-wide MVMUL. I modeled an
-  extra alignment step within the high × high phase. With
-  e the maximum sum of the operands' base-two exponents in
-  one such dot product, round each high product nearest
+  extra alignment step within the high × high phase. Gate
+  probes on layers 1, 22 and 38 at e54310a25c6 distinguish
+  groups of eight terms within a 16-wide face. On those
+  three layers, alignment over eight terms gives error
+  correlation above .999, compared with .668, .659 and
+  .676 when spanning sixteen terms. The eight-tap synthetic
+  probe alone cannot distinguish the two group sizes.
+  With e the maximum sum of the operands' base-two exponents
+  in each group of eight, round each high product nearest
   with ties away from zero at quantum 2^(e−10). The other
   terms here are exact. Inputs have at most seven significant
   bits and the low weights' product is an exact multiple of
@@ -2960,3 +2966,34 @@ addition.
   waits. Estimated 0.30 h for localization and replay,
   including a paired BF16 control. Board probes submitted
   by the run lead took 6.0 s, 9.0 s and 28.0 s respectively.
+
+
+### Staging the next group's FP32 projections
+
+Dec 27 04:47–04:52 UTC, estimated 0.22 h including validation,
+0.08 h spent on implementation and host tests. With 42 columns
+per sender, three 4096-byte unicast tiles per worker cost at
+least 11.95 µs per group at 43.2 GB/s. The T1024 overlap
+bounds savings from that transfer at 83.63 µs per layer.
+Expect 20–45 µs, or about 1.0–2.3 ms over the 52 layers.
+Keep the option off until validated.
+
+* With `CASCADE_TP_FP32_PRIME=1`, each worker may stage its
+  next three unicast tiles after sender retirement of input
+  slots 0–2. Slot 3 independently carries outgoing answers.
+  A worker withholds permission to send until all three
+  remote answers arrived, their stores retired and the local
+  sender released slot 3. This keeps the original network
+  and receiver reuse order. The first group is unchanged.
+* Only applies to FP32 partials with multi-group experts or
+  pipelined posts. The latter already compute the next
+  projection before summing the current group. A nonpipelined
+  post cannot gather its next activation until the writer
+  finishes the current group.
+* Twelve offline Blackhole SFPI compiles passed at T256,
+  T512 and T1024, covering expert writers and narrow and both
+  wide post exchanges. Mock checks covered 21,504 descriptor
+  placements and 9,408 worker groups using the C++ writer
+  with a simulated local sender. Run
+  `CASCADE_TP_FP32=1 python -m models.autoports.nemotron_cascade.tt.test_prompt_links --settings prime --lengths 256 512 1024`
+  for full, partial and repeated trace comparisons.

@@ -5,8 +5,10 @@
 The in-tree tt_metal/tt-llk/tests/python_tests/helpers/golden_generator/
 heavyweight/operations/README.md documents a 16-wide MVMUL with a 4-bit
 fraction on SrcA (weights) and 6 bits on SrcB (activation). Here we test
-an additional inferred alignment step inside that instruction. The common
-exponent is the maximum sum of input exponents. Each high-phase product
+an additional inferred alignment step for each half of that instruction.
+Gate captures from layers 1, 22 and 38 support independent eight-product
+groups inside the 16-wide face. Each group's common exponent is the maximum
+sum of input exponents. Each high-phase product
 rounds to the nearest aligned product with halfway cases away from zero.
 See serving/README.md for its derivation and hardware checks. This is
 not a general emulation of Blackhole matmul.
@@ -28,7 +30,13 @@ def high_phase(x, w):
     exponent.masked_fill_(product == 0, -1000)
     # Zero groups have no products to align. Use an arbitrary finite
     # quantum to keep division well-defined in entirely inactive groups.
-    shared = exponent.amax(dim=2, keepdim=True)
+    # The synthetic pair cannot distinguish group width 8 from 16.
+    # With all terms nonzero, each half aligns independently.
+    if exponent.shape[2] > 8:
+        pieces = exponent.split(8, dim=2)
+        shared = torch.cat([t.amax(dim=2, keepdim=True).expand_as(t) for t in pieces], dim=2)
+    else:
+        shared = exponent.amax(dim=2, keepdim=True)
     shared.masked_fill_(shared == -1000, 10)
     quantum = torch.exp2((shared - 10).float())
     aligned = product.sign() * torch.floor(product.abs() / quantum + 0.5) * quantum
@@ -36,14 +44,14 @@ def high_phase(x, w):
 
 
 def eight_tap_partials(values, coefficients):
-    """Integer operands [-127,127] scaled by 1/32, two in the first K16 face."""
+    """Integer operands [-127,127] scaled by 1/32, two in the first K8 group."""
     assert values.shape[2] == coefficients.shape[1] == 8
     assert values.abs().max() <= 127 and coefficients.abs().max() <= 127
     assert torch.equal(values, values.trunc()) and torch.equal(coefficients, coefficients.trunc())
     # Input has at most six fraction bits, so its low part vanishes.
     # All weights' low-part products are integers, exact even with
     # high-phase quantum 4 reduced by the next four-bit shift. The
-    # other six terms are alone in their K16 faces. All intermediate
+    # other six terms are alone in their K8 groups. All intermediate
     # sums fit exactly in binary32 at this scale.
     ideal = values @ coefficients
     projected = ideal.clone()

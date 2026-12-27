@@ -12,6 +12,7 @@ import torch
 
 import ttnn
 
+from .attention import projection_mode
 from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
@@ -27,7 +28,14 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     out = upload(mesh, torch.zeros_like(x), dtype=ttnn.float32)
     meta = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
     if not expert:
-        mixed = upload(mesh, torch.randn(4, length, 1024).bfloat16(), True)
+        values = torch.randn(4, length, 1024)
+        wide_input = (layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32) or (
+            layer["mode"] == "ATTENTION" and projection_mode() == 2
+        )
+        if wide_input:
+            high = values.bfloat16().float()
+            values = torch.cat((high, values - high), dim=-1)
+        mixed = upload(mesh, values.bfloat16(), True)
 
     def valid(n):
         host = torch.zeros(1, 32, dtype=torch.int32)
@@ -67,6 +75,11 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     valid(length)
     trials = []
     for label in settings:
+        if ring.pool.fp32_partials:
+            if label not in ("owner2", "prime"):
+                raise ValueError("FP32 partials use owner2 or prime")
+            trials.append(dict(CASCADE_TP_OWNER="2", CASCADE_TP_FP32_PRIME=str(int(label == "prime"))))
+            continue
         spec = label.removeprefix("owner").split(",") if label.startswith("owner") else ["0"]
         if len(spec) not in (1, 4, 6):
             raise ValueError("Expected ownerMODE[,step,early,granule[,first,second]]")
@@ -165,7 +178,8 @@ def test(mesh, options):
             x = base.repeat(length // 128, 1)
             if length > 128:
                 x[128:] += 0.12 * torch.randn_like(x[128:]) * base.std()
-            benchmark(mesh, ring, layer, idx, x, ["0,0,0", *options.settings], options.reps)
+            control = "owner2" if pool.fp32_partials else "0,0,0"
+            benchmark(mesh, ring, layer, idx, x, [control, *options.settings], options.reps)
 
 
 if __name__ == "__main__":
@@ -176,7 +190,7 @@ if __name__ == "__main__":
         "--settings",
         nargs="+",
         required=True,
-        help="owner1, owner2 or lead,balance,store[,chunk[,rotate[,first,second]]] schedules to compare to the control",
+        help="Use prime for FP32 partials, otherwise owner1, owner2 or lead,balance,store[,chunk[,rotate[,y0,y1]]]",
     )
     parser.add_argument("--reps", type=int, default=9)
     options = parser.parse_args()

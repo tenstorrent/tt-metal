@@ -147,6 +147,12 @@ def _ring(
         if not owner or step or early or groups > 8:
             raise ValueError("FP32 partials need owner reduction without early or stepped publication")
         sender_flags.append(("TP_FP32", "1"))
+        if groups > 1 and os.getenv("CASCADE_TP_FP32_PRIME", "0") == "1":
+            # The reader gathers next group's columns under PIPE_POST.
+            # The expert accumulator already holds all output groups.
+            # A nonpipelined post gathers on its writer, so cannot prime.
+            if expert_writers is not None or "PIPE_POST" in dict(kernels[1].defines):
+                writer_flags.append(("TP_FP32_PRIME", str(groups)))
         # In grouped programs CB6 contains only the final projected
         # tiles. Both CB6 and CB34 can use the worker's spare shard.
         views = []

@@ -38,6 +38,24 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     constexpr uint32_t ticket = 0;
     const uint32_t stage = base;
 #endif
+#if TP_FP32_PRIME
+    static_assert(TP_FP32 && TP_FP32_PRIME <= 8);
+    const auto stage_inputs = [&]() {
+        cb_wait_front(6, 4);
+        for (uint32_t step = 0; step < 3; ++step) {
+            const uint32_t delta = step == 0 ? 1 : step == 1 ? 3 : 2;
+            const uint32_t source = get_read_ptr(6) + ((rank + delta) % 4) * tile_bytes;
+            noc_async_write(source, helper(sender, stage + step * payload + col * tile_bytes), tile_bytes);
+        }
+    };
+    if (!group) {
+        stage_inputs();
+        noc_async_write_barrier();
+    }
+#ifndef EXPERT_TP
+    stamp(6);
+#endif
+#else
 #if TP_OWNER_EARLY && (defined(EXPERT_TP) || POST_GRANULE == 1)
     // The producer emits one tile at a time. Keep the read pointer
     // at row zero until all three remote inputs have been staged.
@@ -64,6 +82,7 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     }
 #endif
     noc_async_write_barrier();
+#endif
     noc_semaphore_inc(helper(sender, get_semaphore(6)), permit);
 
 #ifdef TP_FP32
@@ -118,6 +137,16 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     noc_semaphore_inc(helper(sender, get_semaphore(2)), permit);
 #ifndef EXPERT_TP
     stamp(10);
+#endif
+#if TP_FP32_PRIME
+    if (group + 1 < TP_FP32_PRIME) {
+        // Every input packet has left slots 0..2 on our link, and
+        // slot 3 independently holds the current outgoing broadcast.
+        // Stage the next group now. Keep its permit until the store
+        // barrier below has retired these writes and all peer replies.
+        noc_semaphore_wait_min(done, ticket + 2 * group + 1);
+        stage_inputs();
+    }
 #endif
     // The next group can only be issued after this rank's
     // broadcast arrived. Its FP32 reply then proves the peer has
