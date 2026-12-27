@@ -410,9 +410,18 @@ bool has_non_default_tile_padding(const ttnn::Tensor& tensor);
 // tile grid are a prefix of its pages and copying that prefix in order is already right.
 bool padding_tiles_precede_data(const ttnn::Tensor& tensor);
 
-// Rebuilds a tensor with non-default tile padding on the default tile grid of its logical shape; other tensors are
-// returned as they are.
-ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor);
+// Rebuilds a tensor with non-default tile padding on the default tile grid of its logical shape, on sub_core_grids when
+// given; other tensors are returned as they are.
+ttnn::Tensor with_default_tile_padding(
+    const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+
+// The readers of the binary broadcast and ternary ops walk an operand by the output's tile grid. Whether `operand` has
+// whole padding tiles that such an op has to rebuild first. An operand of the output's shape does only if they come
+// before its data tiles, and not when a preallocated `output` is padded the same way, as in place. A smaller operand
+// always does, since the readers take the dims to broadcast from its padded shape. Fails when the output's grid can be
+// neither the default one nor the operand's.
+bool broadcast_operand_needs_rebuild(
+    const ttnn::Tensor& operand, const ttnn::Shape& output_shape, const std::optional<ttnn::Tensor>& output);
 
 // transpose and permute take an INT32 pad value as the int32's bit pattern carried in the float, which is how the
 // INT32 max/min reductions pass their sentinels. Converts a numeric pad value, as a Python caller gives it, to that

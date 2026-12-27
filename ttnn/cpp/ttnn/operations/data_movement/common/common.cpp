@@ -756,7 +756,16 @@ bool has_non_default_tile_padding(const ttnn::Tensor& tensor) {
         tile.get_width() != tt::constants::TILE_WIDTH) {
         return false;
     }
-    return tensor.padded_shape() != default_tile_padded_shape(tensor);
+    // The usual case, decided without building a TensorSpec: no outer padding, and less than a tile of it in H and W.
+    const auto& logical = tensor.logical_shape();
+    const auto& padded = tensor.padded_shape();
+    const int rank = static_cast<int>(logical.rank());
+    if (rank >= 2 && padded.rank() == logical.rank() && padded[-1] - logical[-1] < tile.get_width() &&
+        padded[-2] - logical[-2] < tile.get_height() &&
+        std::equal(padded.cbegin(), padded.cend() - 2, logical.cbegin())) {
+        return false;
+    }
+    return padded != default_tile_padded_shape(tensor);
 }
 
 bool padding_tiles_precede_data(const ttnn::Tensor& tensor) {
@@ -788,8 +797,36 @@ bool padding_tiles_precede_data(const ttnn::Tensor& tensor) {
     return false;
 }
 
-ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor) {
-    return has_non_default_tile_padding(tensor) ? ttnn::reshape(tensor, tensor.logical_shape()) : tensor;
+ttnn::Tensor with_default_tile_padding(
+    const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    if (!has_non_default_tile_padding(tensor)) {
+        return tensor;
+    }
+    return ttnn::reshape(
+        tensor,
+        tensor.logical_shape(),
+        /*memory_config=*/std::nullopt,
+        /*pad_value=*/std::nullopt,
+        TileReshapeMapMode::CACHE,
+        sub_core_grids);
+}
+
+bool broadcast_operand_needs_rebuild(
+    const ttnn::Tensor& operand, const ttnn::Shape& output_shape, const std::optional<ttnn::Tensor>& output) {
+    if (operand.logical_shape() != output_shape) {
+        return has_non_default_tile_padding(operand);
+    }
+    if (output.has_value() && operand.padded_shape() != output->padded_shape()) {
+        TT_FATAL(
+            !padding_tiles_precede_data(*output),
+            "An output with whole padding tiles, padded shape {} for the logical shape {}, needs the inputs of its "
+            "shape to be padded the same way, but one has the padded shape {}",
+            output->padded_shape(),
+            output->logical_shape(),
+            operand.padded_shape());
+    }
+    const bool padded_like_output = output.has_value() && operand.padded_shape() == output->padded_shape();
+    return !padded_like_output && padding_tiles_precede_data(operand);
 }
 
 uint32_t pack_scalar_into_uint32(DataType dtype, float value) {

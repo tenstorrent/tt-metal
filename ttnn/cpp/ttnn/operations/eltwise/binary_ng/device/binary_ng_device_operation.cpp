@@ -7,6 +7,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_dtype_policy.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
@@ -887,6 +888,34 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
             rtol,
             atol,
             equal_nan);
+    }
+
+    // The readers without a broadcast step each operand by its own tile grid; the others use the output's.
+    if (input_tensor_a.logical_shape() != input_tensor_b.logical_shape()) {
+        namespace dm = ttnn::operations::data_movement;
+        const auto broadcast_shape = operations::binary_ng::compute_broadcasted_output(
+            input_tensor_a.logical_shape(), input_tensor_b.logical_shape());
+        const bool rebuild_a = dm::broadcast_operand_needs_rebuild(input_tensor_a, broadcast_shape, output_tensor);
+        const bool rebuild_b = dm::broadcast_operand_needs_rebuild(input_tensor_b, broadcast_shape, output_tensor);
+        if (rebuild_a || rebuild_b) {
+            return binary_ng(
+                rebuild_a ? dm::with_default_tile_padding(input_tensor_a, resolved_sub_core_grids) : input_tensor_a,
+                rebuild_b ? dm::with_default_tile_padding(input_tensor_b, resolved_sub_core_grids) : input_tensor_b,
+                binary_op_type,
+                output_dtype,
+                memory_config,
+                output_tensor,
+                fast_and_approximate_mode,
+                lhs_activations,
+                rhs_activations,
+                post_activations,
+                scalar_value,
+                sub_core_grids,
+                sub_device_id,
+                rtol,
+                atol,
+                equal_nan);
+        }
     }
 
     auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
