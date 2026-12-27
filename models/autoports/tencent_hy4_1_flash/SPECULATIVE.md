@@ -736,6 +736,25 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
     The groups of layer 1 likewise, from the program's own index query, head weights and keys, with the limits of `tests/test_v_sel.py`: scores within 0.05 x max(1, 4 x largest head weight), and the 511 groups are the best of the
     host's scores except within 2.5 x the largest error of the cut. If the query or the scores cannot be had from the boards, this part is not met, and what is missing is said here.
   - Condition 3 stays: at least 5.0 between the usual pass and one user, with all exchanges read from the boards together.
+  - **Condition 3: does not hold** (07:56Z). The formats' arithmetic on the CPU, over the 1M text up to 8197, with the experts and groups of all layers at 8197 as read from the boards (old build). Log odds of the text's token:
+
+    | choices at 8197 | log odds | p |
+    |---|---:|---:|
+    | its own | -0.21 | 0.447 |
+    | usual pass | -2.10 | 0.109 |
+    | one user | 1.39 | 0.800 |
+    | moved pass | 1.85 | 0.864 |
+    | one user, but layer 14's expert as in the usual pass (176 for 41) | 1.41 | 0.804 |
+    | usual pass, but layer 14's expert as with one user | -1.98 | 0.121 |
+    | experts of the usual pass, groups of one user | -2.25 | 0.095 |
+    | experts of one user, groups of the usual pass | 1.55 | 0.825 |
+    | usual pass up to layer 14, one user behind it | 1.44 | 0.808 |
+    | usual pass up to layer 25, one user behind it | -1.34 | 0.208 |
+
+    One user to usual pass: -3.49 by the choices, -4.98 on the boards; moved to usual: -3.95 and -6.13. So the choices have the right direction and about two thirds of the size, and 5.0 was asked. What the rest is, was not found.
+    The table also says that the jump does not come from layer 14, where the latents part first: that expert moves the token by 0.02 and 0.12. It comes from experts chosen in layers 15 to 25, and the groups hardly count.
+    One run each; the base of this arithmetic moves by about 1.2 between runs.
+  - **So by the rule HY41_SPEC=3 stays blocked by 8197**, whatever the router's inputs say. They are still read: whether a program has a fault there also concerns the one-user program, which is served.
   - If 1, the question in place of 2, and 3 all hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide, with the fitted experts and the build that ships, about HY41_SPEC=3. If not, it stays blocked.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
 - An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
