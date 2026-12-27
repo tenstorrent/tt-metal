@@ -19,7 +19,7 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH, FlashSt
 def test_native_schedule(cfg, expect_error):
     assert Counter(cfg["ffn_layer_types"]) == {"moe": 36, "none": 12, "dense": 4}
     assert [n for pair in cfg["block_sublayer_indices"] for n in pair if n is not None] == list(range(92))
-    p = json.loads(((Path(__file__).resolve().parents[1] / "fixtures") / "params.json").read_text())
+    p = json.loads(((Path(__file__).resolve().parent / "fixtures") / "params.json").read_text())
     p["hybrid_layer_pattern"] = p["hybrid_layer_pattern"][:-1]
     with expect_error(ValueError, "Unexpected Flash sublayer schedule"):
         normalize(p)
@@ -145,11 +145,20 @@ def test_flash_moe_config_and_fabric(cfg, monkeypatch):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_all_block_sweep(cfg, rank):
     from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_block_cases
+    from models.demos.deepseek_v3_d_p.tests.kda.perf.test_layer_perf import FLASH_KDA_US
+    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import FLASH_MOE_US, FLASH_TRACE_US
+    from models.demos.deepseek_v3_d_p.tests.pcc.test_ffn import FLASH_FFN_US
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import FLASH_DSA_US
 
     jobs = list(flash_block_cases(cfg, rank))
     assert len(set(jobs)) == len(jobs)
     assert Counter(k for k, _ in jobs) == {"ffn": 2, "moe": 18, "gdp": 20, "dsa": 6}
-    assert sum({"gdp": 2, "dsa": 4}.get(k, 1) for k, _ in jobs) == 84
+    assert FLASH_FFN_US == 800 and FLASH_TRACE_US == 2650
+    assert FLASH_MOE_US == {"moe_head": 350, "sparse_dispatch_2d": 110, "routed_experts_combine": 2050, "moe_tail": 120}
+    assert FLASH_KDA_US == {0: 1320, 1600: 1360}
+    assert FLASH_DSA_US == {0: 1300, 51200: 1950, 512000: 4950, 1044480: 7200}
+    probes = {"gdp": FLASH_KDA_US, "dsa": FLASH_DSA_US}
+    assert sum(len(probes[k]) if k in probes else 1 for k, _ in jobs) == 84
     assert [i for k, i in jobs if k in {"gdp", "dsa"}] == list(range(rank * 26, (rank + 1) * 26))
     assert [i for k, i in jobs if k == "ffn"] == ([50, 51] if rank else [0, 1])
     for k, i in jobs:

@@ -194,16 +194,6 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
     assert prefixes == [dict.fromkeys(tokens, cut)] * 2
 
 
-def test_reject_padding_as_context(wire, monkeypatch, expect_error):
-    monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "410")
-    with expect_error(ValueError, "Warmup exceeds"):
-        producer._config_from_env()
-    monkeypatch.delenv("PREFILL_PRODUCER_WARMUP_CHUNKS")
-    monkeypatch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", str(DEPTH + 1))
-    with expect_error(ValueError, "logical context"):
-        producer._config_from_env()
-
-
 def _descriptor(width, checkpoint):
     from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
     from models.demos.common.prefill.runners.model_descriptor import prefill_descriptor

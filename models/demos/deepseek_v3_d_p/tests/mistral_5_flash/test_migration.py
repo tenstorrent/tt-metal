@@ -19,13 +19,30 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashCo
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH
 
 
-def test_table(tmp_path, cfg, monkeypatch):
+@pytest.mark.parametrize(
+    "users,depth,width",
+    [(2, 2560 + 32, 1)]
+    + (
+        [
+            pytest.param(FlashConfig.MAX_USERS, DEPTH, width, marks=pytest.mark.timeout(1200), id=f"full-f{width}")
+            for width in (1, 4)
+        ]
+        if os.getenv("M5_FULL_TABLE") == "1"
+        else []
+    ),
+)
+def test_table(tmp_path, cfg, monkeypatch, users, depth, width):
     from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import check_hybrid_table
 
-    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parents[1] / "fixtures"))
-    table, _ = verify_table(tmp_path, users=2, depth=2560 + 32)
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parent / "fixtures"))
+    table, records = verify_table(tmp_path, users=users, depth=depth, width=width)
+    if depth == DEPTH:
+        assert sum(r["entries"] for r in records) == 807_232 * users
+        assert all(r["owners"] == 16 for r in records)
     layout = KvLayout(cfg, range(52), 1048576, 16)
-    check_hybrid_table(table, "mistral_5_flash", layout.dsa, layout.gdp, kv_bytes=32 * 704, indexed=True, window=28160)
+    check_hybrid_table(
+        table, "mistral_5_flash", layout.dsa, layout.gdp, kv_bytes=32 * 704, indexed=True, window=28160, users=users
+    )
     assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
     assert [layout.extent(i) for i in range(4)] == [1048576] * 2 + [28160, 28160]
     assert [layout.segments(i) for i in (2, 3)] == [80, 440]
@@ -263,13 +280,3 @@ def test_incomplete_migration_window(expect_error):
             decode_layer(3, length, None, None, start=offset)
     with expect_error(ValueError, "missing or malformed page"):
         decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])
-
-
-@pytest.mark.uncollect_if(pred=lambda **_: os.getenv("M5_FULL_TABLE") != "1")
-@pytest.mark.timeout(1200)
-@pytest.mark.parametrize("width", [1, 4])
-def test_all_slots(tmp_path, width):
-    # The private F4 scratch is never exported.
-    _, records = verify_table(tmp_path, users=FlashConfig.MAX_USERS, depth=DEPTH, width=width)
-    assert sum(r["entries"] for r in records) == 807_232 * FlashConfig.MAX_USERS
-    assert all(r["owners"] == 16 for r in records)

@@ -1,17 +1,22 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise chronological chunk state and mandatory CPU records without a checkpoint."""
+"""Check reference inputs, recording, resumption and replay with small tensors."""
 
 import json
 from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash import golden
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.graph import Step
+from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.retokenize_prompt import convert_prompt
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import value_projections
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers import resident_replay as resident
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
 
 
@@ -162,3 +167,126 @@ def test_checkpoint_rejects_incompatible_modes(tmp_path, expect_error):
     for args in (dict(checkpoint_layers=1), dict(resume=True), dict(checkpoint_layers=-1, layer_tail_chunks=1)):
         with expect_error(ValueError, "Layer checkpoints"):
             golden.record(tmp_path, tmp_path / "out", [1], 1, **args)
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_first_chunk_streams_preserve_lane_row_and_column_order(monkeypatch, width, expect_error):
+    monkeypatch.setattr(resident, "CHUNK", 8)
+    x = torch.arange(width * 8 * 3 * 5632).view(width, 8, 3, 5632)
+    rows = torch.cat([x[:, 2 * r : 2 * r + 2].flatten(0, 1) for r in range(4)])
+    packed = rows.transpose(0, 1).unsqueeze(0)
+    for live in (1, 5, 8):
+        assert torch.equal(resident.first_chunk_streams(packed, width, live), x[:, :live])
+    for w, n in ((2, 8), (width, 0), (width, 9), (5 - width, 5)):
+        with expect_error(ValueError, "complete device chunks"):
+            resident.first_chunk_streams(packed, w, n)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_replay_enters_at_tokens_or_current_seam(tmp_path, rank, monkeypatch):
+    start = resident.CHUNK
+    chunk = PrefillChunk(11, start, start + 2)
+    rows = torch.arange(6 * 5632, dtype=torch.float32).reshape(6, -1)
+    if rank:
+        # Only the current boundary is present. A hard-coded chunk zero must fail.
+        save_file({"in": rows}, tmp_path / f"{start}-L26.safetensors")
+    loaded = []
+
+    def upload(tensor, **kwargs):
+        loaded.append((kwargs["mesh_mapper"], kwargs["layout"]))
+        return tensor
+
+    fake = SimpleNamespace(
+        from_torch=upload,
+        ShardTensor2dMesh=lambda mesh, mesh_shape, dims: dims,
+        uint32="uint32",
+        bfloat16="bf16",
+        TILE_LAYOUT="tile",
+        ROW_MAJOR_LAYOUT="row",
+    )
+    monkeypatch.setattr(resident, "ttnn", fake)
+    stage = SimpleNamespace(layout=SimpleNamespace(layers=list(range(26 * rank, 26 * (rank + 1)))))
+    state = object()
+
+    def forward(x, carry, *, chunks, prefix_lengths, after_layer):
+        assert state is carry and chunks == [chunk] and prefix_lengths == {11: start}
+        if rank:
+            assert loaded == [((2, 3), "tile")]
+            expected = rows.reshape(2, 3, 5632).transpose(0, 1)
+            assert torch.equal(x[0, :, :2], expected)
+        else:
+            assert loaded == [((2, None), "row")]
+            assert x.shape == (1, 1, resident.CHUNK)
+            assert x.flatten()[:4].tolist() == [8, 5, 8, 5]
+        for i in stage.layout.layers:
+            after_layer(i, x)
+        return x, {11: start + 2}
+
+    model = SimpleNamespace(stage=stage, forward=forward)
+    seen = []
+    resident.run_stage_chunk(None, model, state, tmp_path, chunk, [8, 5], lambda layer, _: seen.append(layer))
+    assert seen == list(stage.layout.layers)
+
+
+def test_value_controls_use_transposed_weights_and_independent_fp8_groups(expect_error):
+    import ttnn
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import fp8_roundtrip
+
+    g = torch.Generator().manual_seed(19)
+    weight = torch.randn(256, 64, generator=g).bfloat16()
+    weight[128:] *= 32
+    streams = torch.randn(12, 64, generator=g).bfloat16()
+    ref = SimpleNamespace(
+        H=64,
+        S=3,
+        w={23: {"attention.wv.weight": weight}},
+        component=lambda layer, name: lambda ctx, x: x[::3] - x[1::3] * 0.2,
+    )
+    values = value_projections(ref, 23, streams)
+    norm = streams[::3].float() - streams[1::3].float() * 0.2
+    incoming = norm @ weight.float().T
+    packed = ttnn.from_torch(weight.T.contiguous().float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    projection = (norm.bfloat16().float() @ ttnn.to_torch(packed).float()).bfloat16().float()
+    assert not torch.equal(projection, incoming)
+    torch.testing.assert_close(values["incoming"], incoming)
+    torch.testing.assert_close(values["projection"], projection)
+    for actual, target in [("cache_only", incoming), ("packed", projection)]:
+        torch.testing.assert_close(values[actual], torch.cat([fp8_roundtrip(t) for t in target.chunk(2, dim=1)], dim=1))
+    with expect_error(ValueError, "complete residual streams"):
+        value_projections(ref, 23, streams[:-1])
+
+
+class Tokenizer:
+    def __init__(self, words):
+        self.words = words
+
+    def decode(self, ids, *, skip_special_tokens):
+        assert not skip_special_tokens
+        return " ".join(self.words[i] for i in ids)
+
+    def encode(self, text, *, add_special_tokens):
+        assert not add_special_tokens
+        return SimpleNamespace(ids=[self.words.index(w) for w in text.split()])
+
+
+def test_long_performance_prompt_uses_flash_vocabulary():
+    source = Tokenizer(["blue", "red", "yellow"])
+    flash = Tokenizer(["yellow", "blue", "red"])
+    result = convert_prompt([2, 1, 0], source, flash, 3, count=2)
+    assert result["perf_only"] and result["n_prompt_tokens"] == 2
+    assert result["token_ids"] == [0, 2]
+    assert result["derived_from"]["flash_token_count"] == 3
+    assert result["derived_from"]["token_ids_sha256"] == token_hash([0, 2])
+
+
+def test_long_performance_prompt_rejects_bad_inputs(expect_error):
+    source = Tokenizer(["blue", "red", "red"])
+    flash = Tokenizer(["red", "blue"])
+    with expect_error(ValueError, "round trip"):
+        convert_prompt([2], source, flash, 2, count=1)
+    with expect_error(ValueError, "need 2"):
+        convert_prompt([1], source, flash, 2, count=2)
+    with expect_error(ValueError, "outside"):
+        convert_prompt([0], source, flash, 1, count=1)
+    with expect_error(ValueError, "nonempty"):
+        convert_prompt([], source, flash, 2, count=1)

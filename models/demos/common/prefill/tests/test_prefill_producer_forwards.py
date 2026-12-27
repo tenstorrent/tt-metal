@@ -19,14 +19,13 @@ from models.demos.common.prefill.prefill_chunk import (
     EMPTY_CHUNK,
     MediaRef,
     PrefillChunk,
-    decode_forward_metadata,
     decode_media_refs,
     metadata_size_bytes,
     pad_chunks,
     validate_chunks,
 )
 from models.demos.common.prefill.runners import prefill_producer as producer
-from models.demos.common.prefill.tests.producer_inputs import fixed_forwards, manifest_producer, run
+from models.demos.common.prefill.tests.producer_inputs import checked_payload, fixed_forwards, manifest_producer, run
 
 C = 1024
 MAX_SEQ_LEN = 8 * C
@@ -183,10 +182,7 @@ def test_packed_payload(env):
         producer.ChunkPush(1, 3, 3 * C + 96, 3 * C + 500, 3 * C + 500),
         producer.ChunkPush(0, 0, 0, C, 2 * C),
     ]
-    rows, mtp, metadata = producer._forward_payload(pushes, pools.__getitem__)
-    assert mtp is None
-    assert rows.shape == (sp, 1, forward_chunks * C // sp)
-    chunks = decode_forward_metadata(list(struct.unpack(f"<{len(metadata) // 4}i", metadata)), forward_chunks)
+    chunks, rows, _ = checked_payload(pushes, pools, forward_chunks)
     # Runs ending in a partial chunk go last, whole, so its pad rows fall past the MoE dispatch loop's bound and each
     # slot's chunks stay one run.
     pushes = [pushes[2], pushes[0], pushes[1]]
@@ -581,7 +577,7 @@ def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkey
         ("mistral_5_flash_4x4_packed", "mistral_5_flash", 4),
     ],
 )
-def test_4x4_producer(profile, model, width, expect_error):
+def test_4x4_producer(profile, model, width, expect_error, monkeypatch):
     """The 1M context and the decode handoff end at different cuts in the last physical chunk."""
     manifests = Path(__file__).resolve().parents[3] / "deepseek_v3_d_p/tt/runners/manifests"
     with manifest_producer(manifests / f"{profile}.json") as env:
@@ -609,6 +605,18 @@ def test_4x4_producer(profile, model, width, expect_error):
         if cfg.logical_context_tokens:
             with expect_error(ValueError, "logical context"):
                 fixed_forwards([cfg.logical_context_tokens + 1])
+            # A physical cache can extend beyond the model's context. Neither a warm-up
+            # nor a declared slot length may consume the alignment padding.
+            with monkeypatch.context() as patch:
+                patch.setenv(
+                    "PREFILL_PRODUCER_WARMUP_CHUNKS", str(cfg.logical_context_tokens // producer.CHUNK_SIZE + 1)
+                )
+                with expect_error(ValueError, "Warmup exceeds"):
+                    producer._config_from_env()
+                patch.delenv("PREFILL_PRODUCER_WARMUP_CHUNKS")
+                patch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", str(cfg.logical_context_tokens + 1))
+                with expect_error(ValueError, "logical context"):
+                    producer._config_from_env()
 
 
 @pytest.mark.parametrize("forward_chunks", [1, 4])

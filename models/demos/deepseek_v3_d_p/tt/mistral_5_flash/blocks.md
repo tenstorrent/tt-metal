@@ -10,7 +10,7 @@ Run the affected host contract first, then the smallest device test that exercis
 the change. For a DSA edit, start with the rotated chunk case on one stage.
 
 ```bash
-python -m pytest "$pkg/tests/mistral_5_flash/host/test_sparse_transition.py" -q
+python -m pytest "$pkg/tests/mistral_5_flash/test_dsa_reference.py" -q
 M5_RANK=0 bash "$launcher" --half top -- \
     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked \
     -k "mistral_5_flash and 4x4" -q
@@ -218,5 +218,5 @@ These figures exclude weights, shared workspaces and traces. Verify allocation,
 last-slot retirement and reuse on both stages before increasing the slot limit.
 
 For a full host address audit run
-`M5_FULL_TABLE=1 python -m pytest "$pkg/tests/mistral_5_flash/host/test_migration.py::test_all_slots"`.
+`M5_FULL_TABLE=1 python -m pytest "$pkg/tests/mistral_5_flash/test_migration.py::test_table" -k full`.
 Both widths use all 64 slots at 1M. The smaller table case runs with the ordinary host tests.
