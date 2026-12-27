@@ -691,6 +691,25 @@ the block; layer 2 also at 512; six rounds, every second one in reverse; plain e
 - Largest errors: layer 2 4.7e-3 to 5.2e-3, layer 8 5.3e-3 to 6.2e-3; the new order raises one of them (layer 8, first half, 5.3e-3 to 5.5e-3) and lowers the others or leaves them.
 - p_fmixar, 13:38Z (2432dbd04f1, rc 0): item 8 with the buffers placed as in the chain: same bits both runs (2560bb8a), 1,678 and 1,719 us, errors of the sums mean 3.4e-3, max 5.3e-3 on one chip, no token over 1e-2.
 - **p_fmixrep and p_fmixch, 13:38 to 13:43Z (2432dbd04f1, both rc 0): item 8's board tests are through.** 4,000 tokens in calls of 2048: state equal in 6 fills, and 8 times 52 decode steps from it equal. Six layers in turns with the old order, 6 rounds: 1.04 ms faster in the median, mean 0.99 +- 0.15 (range 0.39 to 1.43); times 8 that is an estimate of 8.4 ms a chunk (95 %: 5.0 to 10.4), where 227 us a layer from p_fmix2 suggest about 9. Residual behind six layers 3.140e-02 against 3.143e-02; 51,288 tasks, no sum wrong. Before the merge: paired KL (at most +0.0008) and the 16 path cases, both queued.
+- **p_fpairs, 15:16 to 15:23Z (12dfb846614, rc 0, 428 s): whole prompts with pairs keep all limits.** long32k, repeated beyond its end; pairs and single chunks in turns on one opening:
+
+| Tokens | Pairs | Single, ms | Saved, ms | KL between the ways, one position |
+|---|---|---|---|---|
+| 2,048 / 2,049 / 4,096 / 4,097 | 0 | 238.5 / 284.2 / 499.5 / 541.4 | -1.3 +- 1.5 / -0.1 +- 1.4 / 0.1 +- 3.0 / -0.4 +- 1.3 | 0, all bits equal |
+| 6,000 | 1 | 766.6 | 21.3 +- 2.8 | 0.90 |
+| 6,144 | 1 | 770.1 | 20.0 +- 2.3 | 0.026 |
+| 8,192 | 1 | 1,045.7 | 17.1 +- 2.2 | 0.33 |
+| 32,768 | 7 | 4,746.2 | **140.6 +- 7.9** (expected 140 to 170, limit 100) | 0.019 |
+| 131,072 | 31 | 23,294 | 553.6 +- 7.9 | 1.49, another first token (text repeated 4 times) |
+
+  Each way gives the same bits in every round. 0.90 at 6,000 behind a single pair is large. That single positions of read-only text part like this from rounding alone is plausible (512 against 256 + 256 did), not shown for pairs: hence the next test.
+- **p_fpairrep, 15:23 to 15:27Z (12dfb846614, rc 0, 202 s):** second halves of 1,951 and 351 tokens, garbage in front, six fills and eight decode tails: state and logits equal in every bit.
+- **p_fpairrows, asked for by the coordinator (15:24Z), written before it runs (tests/test_p_pair_rows.py, pf-pc2 e9b1ea523e9): are pairs only different, or worse?** The rows left for decode against fp32's (long32k's first 8,192 tokens, goldens long32k_8k/rows_8192), all 42 layers, single chunks and pairs, another text over the same rows before each way.
+  - Limits: per kind of row (latents, rotated, group keys, window rows) and per half of the pair, the layers' median of (median error with pairs / without) at most 1.02, no layer above 1.10. The largest errors are printed without a limit. One missed: item 5 is out.
+  - fp32 has only the last 512 window rows, and the ring keeps 1,024 positions. So three cuts: as served (pair at 2,048), pair at 4,096 (window rows in its second half), pair of 2,048 + 512 at 6,144 (window rows in its first half).
+  - For scale, no limit: logits at 6,000 and 8,192 in chunks of 512 and in pairs against single 2,048; KL from fp32 over 512 forced positions behind 8,192.
+  - The comparison itself, checked on the host: noise passes; one layer 15 % worse, rows one token late, zeros, another token's rows and all layers 3 % worse are found, each in the right half.
+- **p_pair_on, written before it runs: item 5's paired KL on own_swe32k** behind 16,384, 20,480, 24,576 and 32,768 tokens against item 8's run mixon_ (single chunks). Upper end of the 95 % interval at most +0.0008. All 4,795 scored positions stand behind at least one pair; the short own_* prompts have none and are left out, they would only dilute it.
 - **p_fpair3, 14:31 to 14:33Z (8a59de37998, rc 0, 136 s): item 5's stage passes.**
   - Saved on layer 2, both halves together with all parking: **506 +- 29 us** of 5,689 (20 rounds of traces). Needed 357, expected 526 to 566. In it are two switches of 109 us; inside a chain it is one a layer.
   - Pieces, median us: switch 109, join 45, sums 82, part 96. Experts of a pair 2.71 to 2.83 ms a chip, of one half 1.63 to 1.77.
