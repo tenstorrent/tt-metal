@@ -11,6 +11,13 @@ rule written down beforehand it keeps the switch off. The last test for it was n
 | 2 users, 4,096, tokens/s each | 87.7 | 110.3 | no server, 45c2d316280 |
 | 3 users and more | the 16-user program | the same: turns would be slower | |
 
+**What leaving it off costs** (0c4763cf7d0, 2026-12-26, before the later fixes; not measured since): 254.8 tokens/s at 128/128 against 160.8 as served without it (1ad471a7b39; the same build without drafts gave 156.5), and 215 to 232
+tokens/s on real text against 155 to 160. With three and more users it costs nothing.
+
+**With the switch off nothing of it is there.** By reading: every use of it in `tt/backend.py` stands behind `HY41_SPEC`; `tt/spec` is not even imported, so no weights, no L1 image in DRAM, no trace, no kernels. `tests/test_spec_off.py`
+(host) goes through start, prompt, steps, snapshots and end with stand-ins and checks it, with the switch on as the control. What is left: three tests of a Python value per step (about 0.05 us), and in the lookup loop's library a
+mode 3 and one bool a row, which are checked only when rows are reloaded. No memory or trace region is reserved for it. The served speed agrees: 161.5 tokens/s before the drafter was in the backend (9ce1b20a885), 160.8 with it in and off.
+
 **Shown**
 - The tokens are those of the pass run row by row: 30 streams with 2 to 4 drafts, two users in 16 cases, and soaks. Last ones: 9c9cdc187cb, fitted experts, two users in turns, 30 and 10 minutes, 1,605 prompts, 0 wrong.
 - On text the model wrote the pass is as close to fp32 as the one-user program (9c9cdc187cb, fitted experts). Four own texts, 11,188 positions: KL +0.00002 +-0.00024; of 5,704 tokens fp32 is sure of, neither loses one.
@@ -31,6 +38,15 @@ the choices, but that they are all of it is not shown. On the current build the 
 2. then, with the experts and the build that ship, `tests/spec_sure.py` on read text: the pass must not lose sure tokens significantly more often than the one-user program (exact sign test, p below 0.05 blocks). On the model's own
    text this is passed;
 3. a soak and a server session of that build with the switch on. For two users the server session has never been run.
+
+**Not run on 9c9cdc187cb, withdrawn on 2026-12-27; to be run first by whoever turns it on:**
+
+| Run | What it would show |
+|---|---|
+| `tests/test_spec_far.py forks` | the pass on the text of 1M tokens at 32,768 to the table's end, on the same prefilled state as fp32's rows: KL and top-1 there, and how many cuts of the group choice lie outside the first window |
+| `tests/test_spec.py 0-41 mixed4k groups ram` | whether the pass chooses more groups wrongly than the one-user program, against fp32 arithmetic with the boards' formats: the control for own_quantum's KL of +0.0012, whose cause was not found |
+| `tests/test_spec.py 0-41 mixed4k parts ram` | time stamps of the sparse attention's way back, whether 0.4 ms a round can be had there. Speed only |
+| `tests/test_spec_read.py`, then `tests/spec_sure.py own long read=..` | 6,912 positions of read text with the fitted experts: does the pass lose sure tokens there |
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -865,6 +881,20 @@ Bar on the boards, fixed before the first run: two users on real text at 4K at 0
 
 Spent before this: 1.6 h (bound), about 3 h (pass), about 2 h (reference, acceptance, design). Order: drafter against the reference, loop, serving; off by default until the
 API tests and the same-text check pass. It speeds up one user only: at 16 users the experts are most of the step and grow with every row.
+
+**Estimated and actual, whole feature** (agent time as far as it was noted; the rest is time on the clock, most of it in the board queue; per item in HOURS.md)
+
+| Item | Estimated, h | Actual, h |
+|---|---:|---|
+| Bound: is it worth it | 1.5 | 1.6 |
+| Verify pass, up to 8 rows | 5 | 1.2, and 2.1 waiting for the boards |
+| Sparse layers with 4 rows in one job, first checks back | 2 | 1.5, and 2.5 waiting |
+| Drafter's reference, acceptance, design | 2 | 2 |
+| Drafter's kernels, loop, engram rows, backend | 7-8.5 | 2.8 with the queue |
+| Two users in turns | 1.0 | 0.65 on the clock |
+| Is the pass good enough: partings, large steps, long text | - | not timed; 15:14-18:05Z on the clock |
+| Batches in parts, end of the table, clock of slow rounds (defects and an instrument) | - | 0.45, 0.3; the clock not timed |
+| Position 8197: rules, noise runs, read-backs, exchanges | - | not timed; on the clock from the evening of the 26th to 09:10Z on the 27th |
 
 ## Uncertain
 - **own_quantum from 2048 on:** the pass's KL is 0.00116 higher than the one-user program's (+-0.00061; 0.01952 against 0.01836, 2,048 positions). **Cause not found.** The four texts together are inside the bounds
