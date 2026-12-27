@@ -23,6 +23,9 @@ def variants(root, schedules):
     for name in schedules:
         if name in result:
             continue
+        if name == "b1":
+            result[name] = root
+            continue
         path = Path.cwd() / f"streams-{name}"
         shutil.copytree(root, path)
         src = path / "attention_dataflow.hpp"
@@ -71,6 +74,8 @@ def measure(mesh, pool, weights, x, pages, table, context, batch, mode, paths):
 
     expected = None
     for name, directory in paths:
+        if any(s == "b1" for s, _ in paths):
+            os.environ["CASCADE_GQA_B1_STREAM"] = "1" if name == "b1" else "8"
         layer.KERNELS = directory
         pair()
         obs = download(output, 2688)[:, :batch]
@@ -133,7 +138,9 @@ if __name__ == "__main__":
     p.add_argument(
         "--modes", nargs="+", choices=("00", "44", "45", "45r", "45v", "45rv"), default=["00", "45", "45r", "45rv"]
     )
-    p.add_argument("--schedules", nargs="+", choices=("writer", "reader", "stagger"), default=["writer", "stagger"])
+    p.add_argument(
+        "--schedules", nargs="+", choices=("writer", "reader", "stagger", "b1"), default=["writer", "stagger"]
+    )
     p.add_argument("--test-batch", action="store_true")
     p.add_argument("--index", type=int, default=12)
     args = p.parse_args()

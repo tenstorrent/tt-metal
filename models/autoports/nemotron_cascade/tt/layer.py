@@ -760,6 +760,12 @@ def run(
                 defines.append(("SPLIT_KEY", "1"))
                 if split_value:
                     defines.append(("SPLIT_VALUE", "1"))
+                    if batch == 1 and mode == "ATTENTION":
+                        threshold = int(os.getenv("CASCADE_GQA_B1_STREAM", "8"))
+                        if threshold not in range(1, 9):
+                            raise ValueError("CASCADE_GQA_B1_STREAM expects 1..8 pages per worker")
+                        if threshold != 8:
+                            defines.append(("GQA_B1_STREAM", str(threshold)))
         if attention_mode == 4:
             defines.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
             if qbits := query_bits():
