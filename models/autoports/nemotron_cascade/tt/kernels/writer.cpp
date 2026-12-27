@@ -245,6 +245,48 @@ void kernel_main() {
 #if GQA_GATHER & 1
     cascade_attention::collect_both(core);
 #else
+#ifdef GATE_PREFETCH
+    // Both planes are published by CB50. Read the gate workers'
+    // operands in small prefixes while the up workers take a full
+    // rotated set. None of the source buffers is reused at B1.
+    if (core < 84) {
+        cb_wait_front(50, 1);
+    }
+    barrier(core);
+    {
+        const uint32_t chunk = core >= 96 ? GATE_PREFETCH : 84;
+        const auto base = get_read_ptr(50);
+        const auto low = get_read_ptr(61);
+        for (uint32_t start = 0; start < 84; start += chunk) {
+            cb_reserve_back(2, chunk);
+            cb_reserve_back(60, chunk);
+            const auto first = get_write_ptr(2);
+            const auto second = get_write_ptr(60);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                const auto offset = core >= 96 ? j : (j + core) % 84;
+                const auto peer = peer_addr(start + offset, base);
+                const auto lpeer = peer_addr(start + offset, low);
+                const auto dest = first + offset * 2048;
+                const auto tail = second + offset * 2048;
+#if EXPERT_ROWS == 8
+                constexpr uint32_t face = 256;
+#else
+                constexpr uint32_t face = 512;
+#endif
+                noc_async_read_one_packet(peer, dest, 32);
+                noc_async_read_one_packet(peer + 512, dest + face, 32);
+                noc_async_read_one_packet(lpeer, tail, 32);
+                noc_async_read_one_packet(lpeer + 512, tail + face, 32);
+            }
+            noc_async_read_barrier();
+            cb_push_back(60, chunk);
+            cb_push_back(2, chunk);
+        }
+        if (core < 84) {
+            cb_pop_front(50, 1);
+        }
+    }
+#else
     collect<50, 84, 2>(core);
 #if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV)
     collect<61, 84, 60>(core);
@@ -270,6 +312,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(60, 84);
     }
+#endif
 #endif
 #if SHARED_IO >= 3
     // The unconditional NoC read barrier in collect also retires CB54.

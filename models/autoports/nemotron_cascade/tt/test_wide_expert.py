@@ -43,7 +43,7 @@ def bench(mesh, step, repeats):
 
 
 @torch.inference_mode()
-def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights):
+def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights, pipelines):
     x = torch.load(folder / f"residual-{index-1}.pt", mmap=True, weights_only=True)[-1024:]
     layer = load_layer(mesh, weights, index, "E", 16)
     block = cpu.block(index)
@@ -79,7 +79,11 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights):
         paths = [(precise, relay, 32) for precise, relay in options]
         if n <= 16:
             paths.extend((True, 0, h) for h in heights if h == 16 or n == 1)
-        for precise, relay, height in paths:
+        programs = [(precise, relay, h, 0) for precise, relay, h in paths]
+        if n == 1:
+            programs.extend((True, 0, h, k) for h in (heights or [32]) for k in pipelines)
+        for precise, relay, height, pipeline in programs:
+            os.environ["CASCADE_GATE_PIPE"] = str(pipeline)
             os.environ["CASCADE_EXPERT_ROWS"] = str(height)
             os.environ["CASCADE_EXPERT_RELAY"] = str(relay)
             layer["wide_expert"] = precise
@@ -131,6 +135,7 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights):
                         precise=precise,
                         relay=relay,
                         height=height,
+                        pipeline=pipeline,
                         us=us,
                         errors=int((~same).sum()),
                         rel=float(error.norm() / denom.norm()),
@@ -156,6 +161,7 @@ if __name__ == "__main__":
     p.add_argument("--widths", type=int, nargs="+", default=[1024, 128, 32, 16, 1])
     p.add_argument("--relays", type=int, nargs="+", default=[])
     p.add_argument("--heights", type=int, choices=[8, 16], nargs="+", default=[])
+    p.add_argument("--pipelines", type=int, nargs="+", default=[])
     args = p.parse_args()
     torch.set_num_threads(3)
     os.environ["CASCADE_EXPERT_PRECISION"] = "bf16"
@@ -182,6 +188,7 @@ if __name__ == "__main__":
                 sorted(set(args.widths), reverse=True),
                 args.relays,
                 args.heights,
+                args.pipelines,
             )
     finally:
         ttnn.close_mesh_device(dev)

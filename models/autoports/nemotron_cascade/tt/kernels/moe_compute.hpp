@@ -76,6 +76,12 @@ inline void router_score() {
     tile_regs_acquire();
     matmul_init(2, 3);
     for (uint32_t k = 0; k < 84; k += 6) {
+#ifdef GATE_PREFETCH
+        if (k % GATE_PREFETCH == 0) {
+            cb_wait_front(2, k + GATE_PREFETCH);
+            cb_wait_front(60, k + GATE_PREFETCH);
+        }
+#endif
         cb_wait_front(3, 12);
         for (uint32_t j = 0; j < 6; j++) {
             matmul_tiles(2, 3, k + j, 2 * j, 0);
@@ -122,10 +128,15 @@ inline void router_score() {
 }
 
 inline void expert_math(uint32_t core) {
-    cb_wait_front(2, 84);
-#ifdef WIDE_EXPERT
-    cb_wait_front(60, 84);
+#ifdef GATE_PREFETCH
+    if (core < 96)
 #endif
+    {
+        cb_wait_front(2, 84);
+#ifdef WIDE_EXPERT
+        cb_wait_front(60, 84);
+#endif
+    }
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
 #ifdef EARLY_SHARED
     constexpr uint32_t up_width = 90;

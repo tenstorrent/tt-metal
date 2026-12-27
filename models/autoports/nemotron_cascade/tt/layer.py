@@ -161,7 +161,15 @@ def run(
         # page, including the attention reader's counters at words 27–31.
         specs[36] = (1, ttnn.uint32)
     specs.update(extra_cbs or {})
-    expert_relay = 0
+    expert_relay = gate_prefetch = 0
+    if wide_expert and batch == 1 and up.shape[-2] == 5376:
+        switch = int(os.getenv("CASCADE_GATE_PIPE", "0"))
+        if switch not in (0, 1, 2, 3, 4, 5, 6):
+            raise ValueError("Unsupported gate pipeline setting")
+        if switch:
+            assert not gate_publish and not shared_io and decode_cut is None
+            gate_prefetch = (0, 84, 12, 6, 12, 12, 6)[switch]
+            gate_publish = (0, 0, 0, 0, 1, 3, 3)[switch]
     if wide_expert:
         assert mode == "MOE" and x.dtype == ttnn.float32 and not ids
         assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
@@ -802,6 +810,9 @@ def run(
         defines.append(("UNION_LOG", "1"))
     if union_shared:
         defines.append(("UNION_SHARED", str(union_shared)))
+    if gate_prefetch:
+        assert early_shared and early_collect and pair_read == 1 and not decode_ring
+        defines.append(("GATE_PREFETCH", str(gate_prefetch)))
     if gate_publish:
         assert early_shared and split_gate and not shared_io and not decode_ring
         assert gate_publish in (1, 2, 3) and decode_cut is None
