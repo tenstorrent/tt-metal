@@ -8,6 +8,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/socket_api.h"
 #include "api/tensor/tensor_accessor.h"
+#include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
@@ -31,6 +32,13 @@ constexpr uint32_t output_args_crta_idx = 0;
 // Offsets are in bytes from the base of handshake page 0.
 constexpr uint32_t DEST_VALID_OFFSET = 0;
 constexpr uint32_t DEST_OUTPUT_ADDR_OFFSET = 4;
+
+// The fabric header takes NoC-0 coordinates and flips Wormhole's DRAM ones to the router's NoC itself; the accessor's
+// address is already in this NoC's coordinates, and unconverted every DRAM page would land on the mirrored core.
+template <typename Accessor>
+FORCE_INLINE uint64_t output_noc_addr(const Accessor& accessor, uint32_t page) {
+    return tt::tt_fabric::linear::addrgen_detail::get_noc_address(accessor, page);
+}
 
 FORCE_INLINE void fabric_write_page(
     tt::tt_fabric::WorkerToFabricEdmSender& fabric_connection,
@@ -142,7 +150,7 @@ void kernel_main() {
                     fabric_connection,
                     data_packet_header_addr,
                     l1_base + b * bank_region_bytes,
-                    output_addr_gen.get_noc_addr(head),
+                    output_noc_addr(output_addr_gen, head),
                     count * output_page_size);
             }
             cb_pop_front(data_cb_id, 1);
@@ -154,7 +162,7 @@ void kernel_main() {
             cb_wait_front(data_cb_id, 1);
             uint32_t l1_read_addr = get_read_ptr(data_cb_id);
             for (uint32_t j = 0; j < num_pages_per_packet; ++j) {
-                uint64_t out_noc_addr = output_addr_gen.get_noc_addr(page_index);
+                uint64_t out_noc_addr = output_noc_addr(output_addr_gen, page_index);
                 fabric_write_page(
                     fabric_connection, data_packet_header_addr, l1_read_addr, out_noc_addr, output_page_size);
                 l1_read_addr += socket_page_size;
@@ -167,7 +175,7 @@ void kernel_main() {
             cb_wait_front(data_cb_id, 1);
             uint32_t l1_read_addr = get_read_ptr(data_cb_id);
             for (uint32_t j = 0; j < num_pages_remainder; ++j) {
-                uint64_t out_noc_addr = output_addr_gen.get_noc_addr(page_index);
+                uint64_t out_noc_addr = output_noc_addr(output_addr_gen, page_index);
                 fabric_write_page(
                     fabric_connection, data_packet_header_addr, l1_read_addr, out_noc_addr, output_page_size);
                 l1_read_addr += socket_page_size;
@@ -179,7 +187,7 @@ void kernel_main() {
         // Large pages: each output page spans multiple fabric packets (one CB entry per packet).
         uint32_t page_index = page_start_offset;
         for (uint32_t i = 0; i < num_pages; ++i) {
-            uint64_t out_noc_addr = output_addr_gen.get_noc_addr(page_index);
+            uint64_t out_noc_addr = output_noc_addr(output_addr_gen, page_index);
             for (uint32_t j = 0; j < num_whole_packets_per_page; ++j) {
                 cb_wait_front(data_cb_id, 1);
                 uint32_t l1_read_addr = get_read_ptr(data_cb_id);

@@ -53,6 +53,12 @@
 #
 #   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --serve
 #
+# --prefill: instead of the decode, tests/prefill/test_prefill_pipeline.py: the prefill of all 78 layers, 0-39 on this
+# host and 40-77 on the other, timed against prompt length (GLM53_LENGTHS, GLM53_LENGTHS_REPEATS). Each host needs its
+# layers in the prefill weight cache:
+#
+#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --prefill
+#
 # GLM53_FABRIC=ring: the 8-chip columns as rings (the torus-Y descriptor) instead of lines; not with --split.
 #
 # The demo's settings pass through the environment (GLM53_TP, GLM53_DECODE_LAYERS, GLM53_LAYERS_PER_STAGE,
@@ -76,6 +82,12 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
       --pmoe) pmoe=1 ;;
       --link-check) export GLM53_MULTIHOST_RUN=link ;;
       --serve) export GLM53_MULTIHOST_RUN=serve ;;
+      --prefill)
+        export GLM53_MULTIHOST_RUN=prefill GLM53_FABRIC=ring
+        # A virtual channel of its own for the traffic between the Galaxies takes router buffers from the collectives
+        # (a chunk: 1.12 s against 0.78 s). Without it that traffic must not meet the collectives: it does not here, an
+        # activation moves only while both ends wait for it.
+        export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${TT_METAL_FABRIC_DISABLE_INTERMESH_VC:-1} ;;
       *) echo "unknown argument $arg" >&2; exit 2 ;;
     esac
   done
@@ -173,5 +185,8 @@ if [ "${GLM53_MULTIHOST_RUN:-}" = link ]; then
 fi
 if [ "${GLM53_MULTIHOST_RUN:-}" = serve ]; then
   exec "$TT_METAL_HOME/python_env/bin/python" -m models.experimental.glm53.demo.server
+fi
+if [ "${GLM53_MULTIHOST_RUN:-}" = prefill ]; then
+  TEST=models/experimental/glm53/tests/prefill/test_prefill_pipeline.py
 fi
 exec "$TT_METAL_HOME/python_env/bin/python" -m pytest -s -p no:cacheprovider "$TEST"

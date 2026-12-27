@@ -38,6 +38,7 @@ FIRST = int(os.environ.get("GLM53_PREFILL_FIRST_LAYER", 0))
 LENGTHS = [int(n) for n in os.environ.get("GLM53_LENGTHS", "1024,2048,4096,8192,16384,32768,65536").split(",")]
 REPEATS = int(os.environ.get("GLM53_LENGTHS_REPEATS", 3))
 CHUNK = 5120
+LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 2))  # fabric links a direction; dispatch has cores for 2 of 4
 CACHE_LEN = 122880  # whole chunks, and a multiple of 12 banks x 32 rows x 32 chips
 MESH = (8, 4)
 REPO = Path(__file__).resolve().parents[5]
@@ -98,6 +99,7 @@ def test_prefill_lengths(mesh_device):
     adapter = get_adapter("glm_5_3_wh")
     hf_config = adapter.load_hf_config()
     hf_config.max_seq_len = CACHE_LEN
+    hf_config.mla_ccl_num_links = LINKS
     params = PrefillRunParams(
         mesh_shape=MESH,
         num_layers=LAYERS,
@@ -108,7 +110,7 @@ def test_prefill_lengths(mesh_device):
         chunk_size=CHUNK,
         num_users=1,
         capacity_factor=8,
-        num_links=1,
+        num_links=LINKS,
         gate_mode_name=adapter.default_gate_mode,
         kv_only_last_layer=False,
         weight_cache_path=adapter.weight_cache_path(MESH),

@@ -824,7 +824,8 @@ class ttMLA:
         ), f"active_seq_len ({self.active_seq_len}) must divide SP factor ({self.sp_factor})"
         self.active_seq_len_local = self.active_seq_len // self.sp_factor
 
-        self.ccl_num_links = 2 if self._is_blackhole else 1  # Blackhole trains 2 fabric routing planes, others 1
+        # Fabric links a direction for attention's collectives: the config's, else 2 on Blackhole and 1 elsewhere
+        self.ccl_num_links = getattr(config, "mla_ccl_num_links", None) or (2 if self._is_blackhole else 1)
 
         # The TP high-bandwidth all-gathers operate on the fixed prefill chunk, never on the full
         # growing KV-cache. Allocate their worst-case outputs once at construction and share them
