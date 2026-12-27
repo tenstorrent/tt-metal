@@ -553,7 +553,7 @@ the step belong to the same step. The kernels always write these clocks, in the 
   three small parts share a row. The raw numbers go to work/long/real16_*.npz before they are evaluated, and an error in the evaluation fails the run without ending it: `test_real16.py parts FILE` repeats it without the boards.
 - Added time on the boards: about 0.5 minutes for all four contexts.
 
-**The stop of 1227_165714_real16 (4K, temperature 1), read from the code and older dumps; written 17:16Z, before the rerun.** Greedy round 24.969 ms (24.123 at 16:45Z), then silence for 300 s, ended by the queue's watchdog, no dump. The kernels of the decode steps are those of the good run: between b0012edd6df and b54cc2d04c0 only
+**The stop of 1227_165714_real16 (4K, temperature 1), read from the code and older dumps; written 17:15Z, before the rerun.** Greedy round 24.969 ms (24.123 at 16:45Z), then silence for 300 s, ended by the queue's watchdog, no dump. The kernels of the decode steps are those of the good run: between b0012edd6df and b54cc2d04c0 only
 p_x_work.cpp and tt/prefill/frame.py changed under tt/.
 - **Not every wait has a limit.** HY41_BAIL covers the waits for counts and tags. Two kinds have none: the reader's loop for the experts' ids (u_read.cpp:57, `S_ID`) and the handshakes through circular buffers (`take`, u_dm.hpp:93). In 1227_094838_cold0 (host's row late) exactly these stand: of the 32 W cores of all four chips 128 readers in
   that loop and 128 kernels in `take`; all others had finished the step (items 92, the W cores 69). So after one limit has run out a step can stand for good.
