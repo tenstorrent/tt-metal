@@ -114,7 +114,7 @@ _OUTPUT_CLAMP_RANGE = {
 _INT32_SIGN_SEEDS = (-1, 1, -2, 0)
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
-_UINT16_OVERFLOW_SEEDS = (65535, 65536, 70000, _INT32_MAX)
+_INT32_OVERFLOW_SEEDS = (127, 128, 255, 256, 65535, 65536, 70000, _INT32_MAX)
 # A float source that rounds to zero from below must store 0, not the sign-magnitude -0 (INT32_MIN once
 # converted to two's complement).
 _FLOAT_NEG_ZERO_SEEDS = (-0.0, -0.3)
@@ -130,8 +130,8 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
     if formats.input_format == DataFormat.Int32:
         if formats.output_format != DataFormat.Int16:
             seeds += (_INT32_MIN,)
-        if formats.output_format == DataFormat.UInt16:
-            seeds += _UINT16_OVERFLOW_SEEDS
+        if formats.output_format in _OUTPUT_CLAMP_RANGE:
+            seeds += _INT32_OVERFLOW_SEEDS
     elif not formats.input_format.is_integer():
         seeds += _FLOAT_NEG_ZERO_SEEDS
     flat = values.flatten()
