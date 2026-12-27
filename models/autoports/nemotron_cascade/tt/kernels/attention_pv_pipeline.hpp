@@ -10,7 +10,7 @@ namespace ckernel::sfpu {
 // add/subtract and residual instructions as split_probability<5,0>.
 // Keep the coarse grid in place and put its residual at +2 tiles.
 inline void split_two_probabilities() {
-    constexpr uint32_t body = 15;
+    constexpr uint32_t body = 14;
     load_replay_buf<Exec>(0, body, [] {
         constexpr auto mode = InstrModLoadStore::DEFAULT;
         constexpr uint32_t low = 2 * 64;  // Raw DEST rows in two FP32 tiles.
@@ -25,10 +25,11 @@ inline void split_two_probabilities() {
         TTI_SFPSTORE(p_sfpu::LREG1, mode, ADDR_MOD_7, 0);
         TTI_SFPSTORE(p_sfpu::LREG0, mode, ADDR_MOD_7, 2);
         TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG3, p_sfpu::LREG1, 1);
-        TTI_SFPSTORE(p_sfpu::LREG1, mode, ADDR_MOD_7, low);
+        // Increment with the two SFPU stores. INCRWC issues on
+        // MATH, which is simultaneously executing the matmul MOP.
+        TTI_SFPSTORE(p_sfpu::LREG1, mode, ADDR_MOD_6, low);
         TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG0, 1);
-        TTI_SFPSTORE(p_sfpu::LREG0, mode, ADDR_MOD_7, low + 2);
-        TTI_INCRWC(0, 4, 0, 0);
+        TTI_SFPSTORE(p_sfpu::LREG0, mode, ADDR_MOD_6, low);
     });
     for (uint32_t i = 1; i < 32; ++i) {
         TTI_REPLAY(0, body, 0, 0);
@@ -86,6 +87,7 @@ inline void pipelined_output(uint32_t h, uint32_t out) {
             tile_regs_commit();
 
             // PACK owns only 4..7 while the FPU operates on 0..3.
+            PACK((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, true>()));
             PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                 DST_SYNC_MODE, DST_ACCUM_MODE, split_two_probabilities, 4, VectorMode::None)));
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));

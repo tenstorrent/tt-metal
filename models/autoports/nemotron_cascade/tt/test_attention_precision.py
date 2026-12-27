@@ -437,7 +437,13 @@ def max_teacher(mesh, pool, weights, args):
                 mixed = upload(mesh, torch.full((4, n, m_width), -37.0), True)
                 print("PV pipeline", overlap, flush=True)
                 mix()
-                torch.testing.assert_close(download(mixed, m_width), baseline, atol=0, rtol=0)
+                trial = download(mixed, m_width)
+                if not torch.equal(trial, baseline):
+                    diff = (trial.float() - baseline.float()).abs().view(4, n, 2, 8, 128)
+                    per_head = diff.permute(2, 3, 0, 1, 4).reshape(16, -1)
+                    print("PV mismatch counts", (per_head != 0).sum(1).tolist(), flush=True)
+                    print("PV mismatch maxima", per_head.amax(1).tolist(), flush=True)
+                torch.testing.assert_close(trial, baseline, atol=0, rtol=0)
                 samples = []
                 for _ in range(5):
                     ttnn.synchronize_device(mesh)
