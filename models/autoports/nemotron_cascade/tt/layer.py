@@ -645,10 +645,10 @@ def run(
     if wide_post:
         defines.append(("WIDE_POST", "1"))
     if wide_mamba or (wide_projection and width == 81):
-        from .mamba import face_bits
+        from .mamba import face_bits, face_k
 
         if bits := face_bits():
-            defines.append(("FACE_SPLIT_BITS", str(bits)))
+            defines.extend([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))])
     if wide_mamba:
         defines.append(("MAMBA_WIDE", "1"))
     if precise_router:

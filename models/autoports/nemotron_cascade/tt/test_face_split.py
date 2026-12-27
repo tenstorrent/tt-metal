@@ -14,6 +14,7 @@ from ..reference.goldens import Checkpoint
 from . import prompt_projection
 from .collective import CollectivePool
 from .layer import Weights, upload
+from .mamba import face_k
 from .model import load_layer
 from .sampler import Sampler
 from .test_prompt_projection import shards
@@ -26,7 +27,7 @@ def quantize(x, bits):
     if not bits:
         high = x.bfloat16().float()
     else:
-        grouped = x.reshape(*x.shape[:-1], -1, 16)
+        grouped = x.reshape(*x.shape[:-1], -1, face_k())
         exponent = torch.frexp(grouped.abs().amax(-1, keepdim=True)).exponent
         q = torch.exp2((exponent - bits - 1).float().clamp_min(-126))
         high = (torch.round(grouped / q) * q).reshape_as(x)
@@ -61,7 +62,7 @@ def exercise(mesh, args):
     for bits in args.bits:
         with patch.dict(os.environ, CASCADE_FACE_SPLIT_BITS=str(bits)):
             for i in args.layer:
-                print(f"split_bits={bits} layer={i}", flush=True)
+                print(f"split_k={face_k()} split_bits={bits} layer={i}", flush=True)
                 identity(mesh, weights, i, bits, up)
                 prompt(mesh, pool, weights, i, args.length, [], args.profile)
                 if args.steps:

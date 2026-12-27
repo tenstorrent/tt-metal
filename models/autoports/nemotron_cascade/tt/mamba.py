@@ -54,6 +54,14 @@ def face_bits():
     return n
 
 
+def face_k():
+    """Projection activation group size for nonzero face_bits()."""
+    n = int(os.getenv("CASCADE_FACE_SPLIT_K", "16"))
+    if n not in (8, 16):
+        raise ValueError("Expected CASCADE_FACE_SPLIT_K in (8, 16)")
+    return n
+
+
 def wide(index):
     """Select the full-precision history and mixer for specified Mamba layers."""
     policy = os.getenv("CASCADE_WIDE_MAMBA", "")

@@ -60,7 +60,7 @@ def run(
     """
     import ttnn
 
-    from .mamba import face_bits
+    from .mamba import face_bits, face_k
 
     wide = aux[2].dtype == ttnn.float32
     bits = face_bits() if wide else 0
@@ -226,7 +226,7 @@ def run(
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("MAMBA_WIDE", "1")] if wide else [])
-                + ([("FACE_SPLIT_BITS", str(bits))] if bits else [])
+                + ([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
