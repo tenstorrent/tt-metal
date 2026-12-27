@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 08:41:42 UTC
+### Accounting through 2026-12-27 10:18:09 UTC
 
-$1,406.7094 API-equivalent · 2,696,010,506 tokens
+$1,496.8527 API-equivalent · 2,870,072,499 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -346,8 +346,22 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | replay full paired dense projections against the 1M reference | 22392602 | 22082883 | 0 | 33610 | 22426212 | 12.6553 | 0.2633 |
 | isolate attention probability error and improve dense operand alignment | 5786978 | 5757821 | 0 | 8795 | 5795773 | 2.8882 | 0.0438 |
 | validate 256, 512 and 1024 row programs against FP32 layer inputs | 3866676 | 3852886 | 0 | 4868 | 3871544 | 1.8462 | 0.0662 |
-| verify paired-down maximum-context replay and measure first-token timing | 3517172 | 3509360 | 0 | 2957 | 3520129 | 1.5845 | 0.2474 |
-| Total (elapsed) | 2691561851 | 2671607660 | 0 | 4448655 | 2696010506 | 1406.7094 | 31.0295 |
+| verify paired-down maximum-context replay and measure first-token timing | 3517172 | 3509360 | 0 | 2957 | 3520129 | 1.5845 | 0.2477 |
+| attribute the remaining 1M drift and test the revised probability products | 10873732 | 10657466 | 0 | 13812 | 10887544 | 6.5456 | 0.0712 |
+| test clipped BF16 expert pairs and audit prefix arithmetic | 2134184 | 2108346 | 0 | 6002 | 2140186 | 1.2901 | 0.0244 |
+| check clipped expert accuracy on QB2 and compare paired KV latency | 16763606 | 16647385 | 0 | 23118 | 16786724 | 8.5134 | 0.1209 |
+| fix folded table lookup at sampled batch growth and validate host IDs | 12706494 | 12635305 | 0 | 18449 | 12724943 | 6.3616 | 0.0796 |
+| diagnose a large matched-expert error and test the entire coefficient decoder | 10078080 | 9972692 | 0 | 18208 | 10096288 | 5.5605 | 0.0450 |
+| integrate paired experts with original Q15 and B16 ring schedule | 19583237 | 19469507 | 0 | 31928 | 19615165 | 9.9748 | 0.0786 |
+| verify bulk arithmetic on counted continuations and full 1M positions | 9557923 | 9514134 | 0 | 14085 | 9572008 | 4.7194 | 0.0341 |
+| cross-check prompt and decode floor accounting on the joint build | 27586281 | 27488488 | 0 | 40171 | 27626452 | 13.3846 | 0.2823 |
+| hold 1M KV and recurrent history fixed across paired decode variants | 17326134 | 17099285 | 0 | 22590 | 17348724 | 9.5581 | 0.2078 |
+| pair decode QKV to reduce attention sensitivity on reused histories | 11589635 | 11535717 | 0 | 16992 | 11606627 | 5.7253 | 0.0662 |
+| preserve all routing coefficients across device BF16 copy | 11361758 | 11219074 | 0 | 16852 | 11378610 | 6.3032 | 0.0680 |
+| validate five-bit attention scores and paired decode against fixed histories | 9027348 | 8960784 | 0 | 16755 | 9044103 | 4.7870 | 0.0963 |
+| replay 1M with corrected Q16 and compare ten decode settings | 10023398 | 9976156 | 0 | 14378 | 10037776 | 4.9435 | 0.3845 |
+| extend paired expert coverage through layer 17 to reduce 1M KL | 5191072 | 5168853 | 0 | 5771 | 5196843 | 2.4761 | 0.0485 |
+| Total (elapsed) | 2865364733 | 2844060852 | 0 | 4707766 | 2870072499 | 1496.8527 | 32.6372 |
 
 <!-- cost end -->
 
@@ -651,3 +665,22 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * Ten options on the shared prefix including the control, plus a repeated control and one cold start. First logit fixed, original replay logits must match cold on every row. Estimate .48 h with 384 steps per choice, 1M prefill and JIT. 47e7faec2e0 second overlap check estimate .025 h, only opt in if exact and fast enough.
 * 09f963af848 .0189 h. All 11 widths consistent at both Q and K precisions. At 5×5 L5 post .00018372→.00018329, L12 .00057192→.00056191, L19 .00046184→.00046013. L12 query .00004112→.0000298 with +5.71 µs at T1024, +1.57 µs at T128, +.44 µs at B1 through 641. Use clipped grids. 47e7faec2e0 overlap .0058 h failed with identical 2,902,393 mismatches. Every fourth head exact. Third trial fcb24b950d2 .025 h projected, zero accumulator after upper-half direct copy.
 * 8e6d1a0e208 preliminary 1M cold control. 339/351 top-1 within bounds for the first time. Mean KL .0099094 and worst bucket p95 .0560962 meet bounds, global p95 .0471889 **missed**. 42 rows above .020, largest .25855 at the final prefill position. Restored original exactly matched cold. .45 h estimate to repeat with eight paired expert layers, compact and clipped up and down. At four paired BF16 layers interaction errors on L6,8 fall, but L10 onward has 100–250 ppm unpaired expected branch error. Matched paired compact errors on L1/3 were 40–53 ppm. Target this additional error upstream of L12/19 by including four more layers. 8 × 4 × 130 × 1260 × 1088 = 5,702,860,800 bytes per rank vs 5,367,398,400 now, leaving ~810 MB on adapter. Cost ~1.1 s per additional projection millisecond over 1024 chunks. Time and accuracy decide jointly. No change to the independent short prompt.
+
+#### Matched 1M histories
+
+8e6d1a0e208, 20261227-095318, 1342.27 s (.373 h) including initial compile. 973.363 s for cold prefill and forced output. The teacher includes the whole prompt boundary, 351 scored positions and 34 unscored. Every restored run received the same 1,048,064 saved positions and 128-row suffix, then 384 teacher steps. The first logits matched in all ten cases. Same input and output position mask as every prior attempt. The original replay matched all logits. Each restored run took 9.98–10.33 s. Of 36 KL misses above .020 with the early recurrent pairs, 34 also miss with no paired decode. Changing only decode precision fails to clear the p95 threshold. The early pairs gave the smallest p95 at .088 ms projected step cost. Keep those for the next integrated control.
+
+| Decode projection pairs | Match /351 | Mean KL | p95 KL | Worst bucket p95 | KL above .020 |
+|---|---:|---:|---:|---:|---:|
+| None | 339 | .0099094 | .0471889 | .056096 | 42 |
+| Folded output | 340 | .0092273 | .050711 | .054711 | 36 |
+| Attention outputs | 341 | .0091138 | .047078 | .066694 | 35 |
+| Early recurrent 0,2,4 | 341 | .0090466 | .045106 | .056537 | 36 |
+| Early recurrent and attention outputs | 341 | .0108217 | .076742 | .091861 | 34 |
+| QKV | 341 | .0095820 | .047182 | .057395 | 34 |
+| QKV and O | 341 | .0089836 | .047296 | .066704 | 34 |
+| Early recurrent, paired attention 5,12 | 341 | .0090304 | .045225 | .066378 | 35 |
+| Early recurrent, paired attention all | 341 | .0094828 | .045836 | .066664 | 34 |
+| All recurrent and attention | 341 | .0093585 | .049271 | .066753 | 36 |
+
+* fcb24b950d2, 20261227-101540 .0200 h. Clearing the lower accumulator after the upper copies fixed every mismatch. Last T1024 246.417→232.683→246.475 ms, saving 13.76 ms/layer against the estimated 15–22. Project 42.3 s at 1M. Results exact across all tested widths and joins including the last eight pages. Enable in the integrated candidate, T1024 only. See [attention controls](tt/ATTENTION.md).

@@ -1,6 +1,6 @@
 # Device jobs
 
-495 completed wrappers, 77 nonzero exits, 10 reset notices, 30.1016 h inside the job command.
+521 completed wrappers, 85 nonzero exits, 11 reset notices, 31.6656 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -505,4 +505,30 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261227-080154 | 3e7237b5135 | shell wrapper | 0.29699 | 1 | — |
 | 20261227-081943 | 3ecd51c4c74 | tt.context_sweep | 0.07307 | 0 | — |
 | 20261227-082407 | 58aba1f5eb3 | shell wrapper | 0.28477 | 1 | — |
-| 20261227-084112 | a23d6fa9cbd | tt.test_attention_precision | — | — | — |
+| 20261227-084112 | a23d6fa9cbd | tt.test_attention_precision | 0.01945 | 0 | — |
+| 20261227-084223 | c42cd1f8fa5 | serving.validate | 0.17978 | -9 | reset notice |
+| 20261227-085453 | 22cb79d1d35 | tt.test_max_scan | 0.01195 | 0 | — |
+| 20261227-085536 | 5f4f930b56f | tt.test_wide_expert | 0.01222 | 1 | — |
+| 20261227-085620 | 5f4f930b56f | tt.test_wide_expert | 0.02640 | 0 | — |
+| 20261227-085756 | a6bdf7a225e | shell wrapper | 0.05029 | 0 | — |
+| 20261227-090057 | 536d8ac1794 | tt.test_wide_expert | 0.01278 | 0 | — |
+| 20261227-090143 | 7dc4aa8c940 | tt.test_attention_precision | 0.03167 | 0 | — |
+| 20261227-090338 | 8e63e0fbf96 | shell wrapper | 0.01167 | 1 | — |
+| 20261227-090420 | 7b2806be14a | shell wrapper | 0.33144 | 1 | — |
+| 20261227-092413 | a8b50a9548b | shell wrapper | 0.07501 | 0 | — |
+| 20261227-092844 | 01ee66405df | tt.test_wide_expert | 0.02751 | 0 | — |
+| 20261227-093023 | 869d0dd5bfc | tt.test_shared_prefill | 0.05585 | 1 | — |
+| 20261227-093345 | d3880361621 | tt.sampler | 0.00500 | 0 | — |
+| 20261227-093403 | 4f22cdcc908 | serving.validate | 0.09058 | 0 | — |
+| 20261227-093929 | cad92264d55 | tt.test_wide_expert, tt.test_route_codec | 0.01028 | 1 | — |
+| 20261227-094007 | dad5497894e | tt.test_shared_prefill | 0.05780 | 0 | — |
+| 20261227-094335 | 8e63e0fbf96 | shell wrapper | 0.03001 | 0 | — |
+| 20261227-094523 | 5842fe2fc5e | tt.test_attention_precision | 0.00695 | 1 | — |
+| 20261227-094548 | fd43eef50f5 | tt.test_decode_pairs | 0.04779 | 0 | — |
+| 20261227-094841 | 02e4ceaec5e | tt.test_decode_pairs | 0.02834 | 0 | — |
+| 20261227-095023 | 551c6f99b62 | shell wrapper | 0.02362 | 0 | — |
+| 20261227-095148 | 09f963af848 | tt.test_attention_precision | 0.01889 | 0 | — |
+| 20261227-095256 | 47e7faec2e0 | tt.test_attention_precision | 0.00583 | 1 | — |
+| 20261227-095318 | 8e6d1a0e208 | tt.test_decode_trajectory | 0.37285 | 0 | — |
+| 20261227-101540 | fcb24b950d2 | tt.test_attention_precision | 0.02001 | 0 | — |
+| 20261227-101652 | 8ed01796649 | tt.test_decode_trajectory | — | — | — |
