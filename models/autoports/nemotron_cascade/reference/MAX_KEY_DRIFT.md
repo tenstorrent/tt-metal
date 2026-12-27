@@ -9,7 +9,7 @@ KL(FP32 || adapter) in float64 on 8e6d1a0e208, 20261227-095318,
 are 1048191, 1048312, 1048366, 1048337, 1048224, 1048218,
 1048375, 1048225, 1048432, 1048474, 1048343 and 1048473.
 Their original KL scores range from 0.07981 to 0.25855.
-All work below was offline CPU analysis on at most three
+This 12-row analysis ran offline on at most three
 threads with nice 17. No token, layer or benchmark score
 was changed.
 
@@ -357,3 +357,123 @@ against the initial 0.65 h estimate, including implementation,
 checks, waiting for the captured suffix and documentation.
 The CPU work was concurrent with the device jobs in the
 main report. There was no separate device allocation.
+
+## Correcting the same early segment at every attention layer
+
+The previous source analysis selected large KL rows. This
+control evaluates all 351 scored rows of the million-token
+trajectory. Its purpose is to test whether the earliest cache
+errors alone explain the long-context discrepancy.
+
+I used the 269cf256a5a capture and the same 1,024-row host
+reconstruction as the earlier controls. At each of layers
+5, 12, 19, 26, 33 and 42 I substituted only logical K and V
+positions 0–32,767. Layer 5 uses the original K and V saved by
+`max_layers`. Layer 12 uses `teacher-12.pt`. Reprojecting the
+first 32,768 hidden rows from `middle/full11.pt` matched both
+layer 12 tensors exactly. From that checkpoint I ran the first
+32,768 rows of layers 12 through 41 in FP32 and projected each
+later K and V from its own input. Causality makes this leading
+segment independent of subsequent positions.
+
+`reference.max_initial_kv` at a7798234e7b checks each of the
+12 substitutions and verifies the 1,014,784 positions from
+32,768 through 1,047,551 bit for bit against the logical
+high-plus-low device cache before invoking the existing
+`max_reconstruct.attention` implementation. Mamba history
+and recurrent state at position 1,047,552 are exactly the
+same observed tensors as in the unchanged-prefix control.
+Every suffix operation, including projection of Q, K and V
+for the final 1,024 tokens, runs on CPU in FP32. The original
+golden, score mask and earlier checkpoint files are unchanged.
+This is a conditional diagnostic. It does not model correcting
+intermediate activations at every later position or rerunning
+the long device prefill.
+
+Before any substitution the relative errors for all five
+suffix blocks through layer 4 exactly match the previous
+two-layer replay. The K and V errors below are relative L2
+for the original device cache using the FP32 leading segment
+as denominator. The last column compares the observed device
+residual with the new reconstruction after each attention
+layer, using the latter as denominator.
+
+| Layer | Leading K error | Leading V error | Suffix relative error versus captured TT residual |
+| --- | --- | --- | --- |
+| 5 | 0.0009183 | 0.0018658 | 0.0007177 |
+| 12 | 0.0004028 | 0.0061059 | 0.0034128 |
+| 19 | 0.0019583 | 0.0216866 | 0.0167374 |
+| 26 | 0.0093379 | 0.0476885 | 0.0342003 |
+| 33 | 0.0059585 | 0.0506080 | 0.0250909 |
+| 42 | 0.0162050 | 0.0693090 | 0.0376590 |
+
+The KL values use FP32 teacher probabilities and float64
+reductions in nats over the original score mask. The shared
+count is the intersection of rows exceeding .020 in both
+the indicated run and the six-layer intervention. The 128-position
+buckets have 112, 128, 110 and 1 scored positions. The second
+has the largest p95 in the six-layer run.
+
+| Path | Top 1 matches / 351 | Mean KL | p95 KL | Worst 128-position bucket p95 | Rows above .020 | Shared with six-layer arm | Top 1 differences from six-layer arm |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| First 32,768 positions, all six layers | 339 | 0.0101287 | 0.0487816 | 0.0833790 | 32 | 32 | 0 |
+| TT capture | 341 | 0.0090466 | 0.0451060 | 0.0565371 | 36 | 24 | 10 |
+| FP32 suffix, earlier KV unchanged | 339 | 0.0087843 | 0.0440040 | 0.0433400 | 36 | 23 | 11 |
+| All earlier positions, layers 5 and 12 | 340 | 0.0095703 | 0.0480517 | 0.0821826 | 31 | 29 | 1 |
+
+Comparing each post-layer-42 residual directly to the original
+million-row teacher checkpoint gives the following errors.
+
+| Path | Relative L2 post42, 1,024 rows | Last 385 rows |
+| --- | --- | --- |
+| First 32,768 positions, all six layers | 0.0372556 | 0.0359718 |
+| TT capture | 0.0415687 | 0.0407569 |
+| FP32 suffix, earlier KV unchanged | 0.0413808 | 0.0392438 |
+| All earlier positions, layers 5 and 12 | 0.0378802 | 0.0360960 |
+
+The six-layer intervention lowers hidden-state error by
+10% across 1,024 rows, yet mean KL and p95 both increase
+relative to the unchanged-prefix CPU reconstruction. Thirteen
+of the 36 rows above .020 fall below it and nine new rows
+exceed it. The total number of top-1 matches is unchanged
+despite changes in 11 top choices. The earlier full-history
+intervention at layers 5 and 12 alone yields a similar p95
+and shares 350 of 351 top choices with the six-layer run.
+The two interventions differ in both depth and length, so
+their difference cannot isolate layers 19–42.
+
+I would keep the same leading-cache policy. This measurement
+does not support spending additional compute on a prefix-only
+cache correction. An improvement to early layer arithmetic
+could also affect later cache rows and Mamba state, which
+this substitution explicitly leaves fixed. This is a diagnostic
+on captured data and contributes no new gate result.
+
+Reproduction from the checkout root uses the original local
+weights snapshot as `W`. The two commands run in sequence with
+five CPU threads and nice 16. The output directory must be
+fresh. The run above used `/tmp/cascade-reference/early57`.
+The preparation step started while the CLI was being assembled
+and used the same `prepare` implementation as the committed file.
+
+```bash
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=5 MKL_NUM_THREADS=5 OPENBLAS_NUM_THREADS=1
+R=models.autoports.nemotron_cascade.reference
+D=/tmp/cascade-reference
+Y=/tmp/nemotron-cascade-qb2/20261227-105449-269cf256a5a
+P=$(mktemp -d "$D/early.XXXXXXXX")
+nice -n 16 python -m "$R.max_initial_kv" "$W" "$D/max-diag" "$P" > "$P/prepare.log"
+nice -n 16 python -m "$R.max_initial_kv" "$W" "$D/max-diag" "$P" \
+  --captures "$Y" --boundaries "$D/recompute52" --oracle "$D/oracle56" > "$P/replay.log"
+```
+
+| Item | Estimated h | Actual s | Actual h | Peak RSS, MiB |
+| --- | --- | --- | --- | --- |
+| Regenerate leading K and V | 0.20 | 712.15 | 0.1978 | 10632 |
+| Suffix and controls | 0.14 | 456.52 | 0.1268 | 11774 |
+
+I estimated 0.45 agent-hours including implementation and
+analysis. This took 0.35 hours from 11:34 to 11:55 UTC on
+2026-12-27, overlapping the serving work. The table gives
+the wall time inside each CPU program. No device time was
+requested for this diagnostic.
