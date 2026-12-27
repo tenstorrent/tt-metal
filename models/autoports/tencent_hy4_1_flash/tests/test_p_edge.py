@@ -57,6 +57,33 @@ def wait_on(l1, chip, us):
     ttnn.generic_op([l1, l1], per_chip(lambda c: ttnn.ProgramDescriptor(kernels=[common.kernel(WAIT, [(0, 0)], rt={(0, 0): [us * 1350 if c == chip else 0]})], semaphores=[], cbs=[])))
 
 
+def trace_back(R, e3, e1, home, size, a0, x0, a1, x1):
+    """which next inputs are wrong and what stands there instead: made wrong (the source's output differs between the forms) or delivered wrong
+    (a chip's copy differs from the source's output, which stays in L1), for both forms; the first few with their place and bytes"""
+    tiles, q = [(r, k) for r in range(R) for k in range(96)], lambda r: r // (R // 4)
+    to = S.mm_home(R, 6, home, size)
+    get = lambda x, c, i, o: x[c, i, o : o + size]
+    s3, s1 = S.boundary(R, e3.d["B_OUT"], size), S.boundary(R, e1.d["B_OUT"], size)
+    made = [(r, k) for r, k in tiles if (get(x0, q(r), *s3(r, k)) != get(x1, q(r), *s1(r, k))).any()]
+    print(f"RES   made differently: {len(made)} of {len(tiles)} tiles", flush=True)
+    if made:
+        n = sum((get(x0, q(r), *s3(r, k)) != get(x1, q(r), *s1(r, k))).reshape(-1, 64).any(1).astype(int) for r, k in made)
+        print(f"RES     rows {sorted({r for r, _ in made})}; tile columns {sorted({k for _, k in made})}; tiles that differ in each 64 bytes of a tile {n.tolist()}")
+    for r, k in made[:8]:
+        a, b = get(x0, q(r), *s3(r, k)), get(x1, q(r), *s1(r, k))
+        at = np.flatnonzero(a != b)
+        print(f"RES     row {r} tile {k} chip {q(r)} core {s1(r, k)[0]}: {at.size} bytes, {at[0]} to {at[-1]}, as before the program {(b == get(a1, q(r), *s1(r, k)))[at].mean():.2f}; three {a[at[:6]].tolist()} one {b[at[:6]].tolist()}")
+    for name, src, a, x in (("three programs", s3, a0, x0), ("one program", s1, a1, x1)):
+        bad = [(c, r, k) for r, k in tiles for c in range(4) if (get(x, c, *to(r, k)) != get(x, q(r), *src(r, k))).any()]
+        hop = np.bincount([(c - q(r)) % 4 for c, r, _ in bad], minlength=4).tolist()
+        print(f"RES   {name}: {len(bad)} of {4 * len(tiles)} copies differ from their source; by chips to the right of it {hop}; rows {sorted({r for _, r, _ in bad})}; tile columns {sorted({k for *_, k in bad})}", flush=True)
+        for c, r, k in bad[:12]:
+            v, w = get(x, c, *to(r, k)), get(x, q(r), *src(r, k))
+            at = np.flatnonzero(v != w)
+            print(f"RES     row {r} tile {k} chip {q(r)} core {src(r, k)[0]} -> chip {c} core {to(r, k)[0]} at {to(r, k)[1]:#x}: {at.size} bytes, {at[0]} to {at[-1]}; "
+                  f"as the source before the program {(v == get(a, q(r), *src(r, k)))[at].mean():.2f}, as the place before {(v == get(a, c, *to(r, k)))[at].mean():.2f}")
+
+
 def main(sizes, rounds):
     ck, taken, bad, control = Checkpoint(), np.zeros(6, np.int64), [], np.zeros((4, 110, F.IMG // 4), np.uint32)
     lane = [F.GRID.index(c) for c in S.FREE_LANES]
@@ -139,9 +166,12 @@ def main(sizes, rounds):
                     print(f"RES {name} T {T}, chip 2 {'late' if late else 'in time'}: bytes that differ from three programs {diff}; written outside its regions {stray}; next inputs written {moved}", flush=True)
                     if any(diff.values()) or stray or not moved:
                         bad.append((T, name, late))
+                    if diff["next inputs"]:
+                        trace_back(R, e3, e1, home, S.T16, a0, x0, a1, x1)
                 c = count() - c0
                 taken += c.sum((0, 1))
                 print(f"RES {name} T {T} paths taken in 3 runs: " + "; ".join(f"{k} {v}" for k, v in zip(COUNTS, c.sum((0, 1)))), flush=True)
+                run(pm, turn)  # every program once before the traces
                 tids = {}
                 for k, ps in (("three programs", p3), ("one program", p1), ("three, moved lanes", pm)):
                     t = ttnn.begin_trace_capture(m, cq_id=0)
