@@ -25,6 +25,9 @@ rows that choose share a batch: two prompts end just before it, 0 is a failure.
 
 A stop is reported by name with HY41_BAIL (waits give up after so many cycles), else by the backend with HY41_TRIAGE.
 
+What everything is compared with has to be worth it: at the end the tokens that each slot is held against (its first run in either program) are counted, and fewer than FEW different ones in the first 256, or fewer than 256
+tokens in every slot of a program, is a failure, as are logits behind a whole prompt that are not finite. A broken state gives one token for ever and is equal to itself (1227_134238).
+
   HY41_BAIL=300000000 tools/djob.sh -n soak -t 2400 -- python -u tests/test_soak.py MINUTES [seed] [most rows of a stretch]"""
 import json, os, sys, time
 import numpy as np, ttnn
@@ -37,6 +40,7 @@ IDS = "/home/ttuser/bringup-hy41-opus56/work/own/own_131k_prompt.json"
 LENGTHS = [38076, 27058, 300, 1940, 2049, 5000, 9100, 17000, 33000, 12000, 1988, 130, 2460, 24000, 3500, 641]
 EDGE = 2048  # from this position on a row chooses 511 groups; rows before it attend to all
 CALL = 2048  # tokens of one prefill call of the server
+FEW = 20  # different tokens in 256 that a slot's own reference has to hold
 MOST = 400  # steps of a stretch; with the window's 511 positions inside the ring of 1024
 
 
@@ -270,6 +274,14 @@ def main(minutes, seed, most):
                 say += 60
                 print(f"RES {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wholes} whole ones with {between} steps between their calls, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         read_late()
+        for B in (1, 16):
+            n = {s: len(set(r[:256].tolist())) for (p, s), r in sorted(ref.items()) if p == B and len(r) >= 256}
+            low = {s: ref[B, s][:12].tolist() for s, k in n.items() if k < FEW}
+            wrong += len(low) + (not n)
+            print(f"RES {'WRONG' if low or not n else 'ok   '} program of {B}: different tokens in the first 256 that a slot is compared with, by slot: {n}; below {FEW}: {low}", flush=True)
+        bad = [s for s, x in far.items() if not np.isfinite(x).all()]
+        wrong += len(bad)
+        print(f"RES {'WRONG' if bad else 'ok   '} logits behind {len(far)} whole prompts finite, not in slots {bad}", flush=True)
         look("at the end")
         if spec:
             c = b.stats()
