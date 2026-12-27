@@ -1,4 +1,4 @@
-Current item — short Diamond and SWE Pro | 2026-12-27T13:27:55Z | Next — teacher replay, task and API audit | B1 32768 DRAM 63.02%
+Current item — replay the recorded agent trajectory and compare HTTP logits | 2026-12-27T13:45:44Z | Next — full Diamond | B1 32768 DRAM 63.02%
 
 ## Release gates
 
