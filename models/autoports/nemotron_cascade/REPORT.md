@@ -1,4 +1,4 @@
-Current item — select the single-page gather and account for HTTP teacher logits | 2026-12-26T23:53:58Z | Next — physical profile with matched 128-token prompts | B1 32768 DRAM 67.00%
+Current item — matched physical profile and eval traffic floors | 2026-12-27T00:01:12Z | Next — merged default adapter and serving qualification | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 22:40:30 UTC
+### Accounting through 2026-12-27 00:01:12 UTC
 
-$967.0356 API-equivalent · 1,871,146,464 tokens
+$1,017.1472 API-equivalent · 1,968,074,620 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -264,7 +264,15 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | pin final job sequence and model defaults | 7936183 | 7875765 | 0 | 17509 | 7953692 | 4.3340 | 0.1444 |
 | overlap routed page gathers with the current expert up projection | 5908688 | 5864443 | 0 | 11094 | 5919782 | 3.1435 | 0.0816 |
 | distribute short-prompt expert weight reads across workers | 4143385 | 4117463 | 0 | 8316 | 4151701 | 2.1870 | 0.1025 |
-| Total (elapsed) | 1868087696 | 1855329381 | 0 | 3058768 | 1871146464 | 967.0356 | 21.0095 |
+| validate the five-layer expert format in vLLM | 16381153 | 16289133 | 0 | 22567 | 16403720 | 8.1545 | 0.1665 |
+| bind served traffic accounting to observed checkpoint formats | 10117754 | 10000425 | 0 | 24581 | 10142335 | 5.9220 | 0.1638 |
+| verify five-layer experts, packed RMS and targeted score transfers together | 5345650 | 5313192 | 0 | 10626 | 5356276 | 2.8100 | 0.0531 |
+| compile all page schedules before measuring their traces | 3344571 | 3332208 | 0 | 3267 | 3347838 | 1.5625 | 0.0536 |
+| GPQA-10 and SWE-bench Pro short tasks on c6f141e3fee | 21721007 | 21597847 | 0 | 52726 | 21773733 | 11.7335 | 0.3502 |
+| compare prompt schedules and replay the compressed server over HTTP | 3005709 | 2994617 | 0 | 2887 | 3008596 | 1.4021 | 0.0852 |
+| test next-wave packing in the full 128-token trace | 22613381 | 22511101 | 0 | 39642 | 22653023 | 11.4084 | 0.3521 |
+| select the single-page gather and account for HTTP teacher logits | 14224853 | 14130445 | 0 | 17782 | 14242635 | 7.1187 | 0.1205 |
+| Total (elapsed) | 1964841774 | 1951498349 | 0 | 3232846 | 1968074620 | 1017.1472 | 22.3545 |
 
 <!-- cost end -->
 
@@ -1666,3 +1674,7 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 | All | 27 | 36.0382 | 35.8241 | 36.0067 | 35.8018 | 35.7780 |
 
 * 7d495cba25f 35.007 s. A designated output rank per row gathers peer BF16 inputs, reduces with the original local FP32 accumulation order and broadcasts the FP32 result. Measured T1024 direct 481.75→348.41 µs, Mamba output 516.73→386.90, GQA output 518.27→387.42. T128 direct 70.90→53.44, Mamba 87.48→79.44 and GQA 87.95→79.64. Verify packed and regular full-model traces including experts before selection.
+
+### Matched profile and eval traffic
+
+* c6f141e3fee. Estimate .08 h device for a measured-prefix trial through 32768 with the same five input sequences as HTTP. Test how much of 43.612 ms is explained by device prefill, and compare union-dependent B16 demand. Estimate .15 h analysis to sum every device step's compulsory reads using actual occupied slots, histories and distinct experts in each eval. Compare with server decode intervals including exposed host gaps. This is a lower bound on executed traffic. The registered 50% gate continues to use only the requested B1 physical case.
