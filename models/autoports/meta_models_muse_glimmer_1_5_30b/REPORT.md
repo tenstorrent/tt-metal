@@ -1,17 +1,17 @@
-**Status:** current item: long evals on build b14: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300), after its speed sweeps | started: 2026-12-27T05:36Z | next: accuracy at 524K, the final tables | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
+**Status:** current item: GPQA (198) and Omniscience (300) on build b14; every gate is met on it | started: 2026-12-27T07:24Z | next: why a served 1M-token prompt takes 521 s and not 391, the reply that ran into the cap, accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b14.
+All measured on build b14 (6ba61a64948) with the settings it ships with.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
-| API parameter tests | 22/22, no waivers | 22/22 | **met** | 01da36d90d3 |
-| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.5 % (14.31 ms per step) | **met** | 01da36d90d3, measured offline |
-| Served 128/128, 1 user: tokens/s | at least 21.1 | 135 ± 8 | **met** | 01da36d90d3 |
-| Served 128/128, 1 user: first token | at most 94 ms | 26.8 ms (25.3 to 28.2) | **met** | 01da36d90d3 |
-| DeepSWE v1.1, 20 tasks | at least 11 | 15, the same after the audit | **met** | 01da36d90d3 |
-| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 01da36d90d3 |
+| API parameter tests | 22/22, no waivers | 22/22 | **met** | 6ba61a64948 |
+| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.6 % (14.32 ms per step) | **met** | 6ba61a64948, measured offline |
+| Served 128/128, 1 user: tokens/s | at least 21.1 | 123 ± 7 | **met** | 6ba61a64948 |
+| Served 128/128, 1 user: first token | at most 94 ms | 27.8 ms (25.9 to 30.8) | **met** | 6ba61a64948 |
+| DeepSWE v1.1, 20 tasks | at least 11 | 17, the same after the audit | **met** | 6ba61a64948 |
+| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 6ba61a64948 |
 
 ## Served builds
 | build | commit | API tests | GPQA-10 | SWE-bench Pro short | 128/128, 1 user | note |
@@ -131,18 +131,19 @@ GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the s
 At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users got 64.7 tokens/s each on b10 at 4K (a cycle of 28.0 ms, 1.81
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
 
-**128 in / 128 out, 1 user, warm:** first token 26.5 to 27.5 ms (b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
-itself. 135 to 140 +- 9 tokens/s with speculation; the plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
-and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
+**128 in / 128 out, 1 user, warm:** first token 27.8 ms on b14 (25.9 to 30.8; 26.5 to 27.5 on b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
+itself. 123 +- 7 tokens/s with speculation on b14 (135 to 140 +- 9 on b8 to b10; the cycles are not longer, the unseeded replies differ, so the difference is within what drafts that fit more or less well make); on natural text 156 +- 10. The plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
+and 47.6 ms to the first token; measured 2.9 x the first and 0.58 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
 
-**First token at 1 user, cold:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
+**First token at 1 user, cold, b14:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
 
 | tokens in | first token, s | floor, s | share |
 |---|---|---|---|
-| 2048 | 0.259 | 0.109 | 42 % |
-| 8192 | 1.054 | 0.407 | 39 % |
-| 32768 | 4.45 | 1.69 | 38 % |
-| 131072 | 22.95 | 8.43 | 37 % |
+| 2048 | 0.268 | 0.109 | 41 % |
+| 8192 | 1.089 | 0.407 | 37 % |
+| 32768 | 4.61 | 1.69 | 37 % |
+| 131072 | 23.2 | 8.43 | 36 % |
+| 1047552 | 521 | 193.8 | 37 % |
 
 **Short prompts share a prefill chunk (3fb34a3e534, build b13).** A chunk of 512 tokens takes 60 ms and one of 128 takes 24, and the generator ran one prompt per chunk. Now the ends of up to 4 prompts run in one chunk (tt/packing.py) and
 their logits in one head of 4 rows. Expected 59 ms for 4 prompts of 128 tokens; measured from call to first tokens, through the generator:
