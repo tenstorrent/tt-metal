@@ -392,3 +392,22 @@ once and four rows attend to it. Units of 16 would need 160 KB for the rows' par
 Estimated 31 at 131K; hours 1.0 / 0.6. tests/test_verify.py (29 cases up to 1M, rejected drafts written before, idle rows): bits of one-row steps.
 Drafter: 2.83 ms per launch (DRAFT.md). Expected ms per token at 1 user, K = 15, 4.07 tokens per cycle: 5.7 at 4K, 8.0 at 131K; at 1M 25
 against 23.2 of plain decoding, so near the longest contexts a request should decode plainly.
+
+**The rows of a unit as one tile, 2026-12-27 03:05Z** (tt/kernels/decode/attend_unit.hpp, `MUSE_JOINT`). In the full-attention layers from 8192 tokens on, 4 rows of a request shared their K, V reads, but the compute went over them one
+after another and unpacked every K, V tile four times: about 1560 cycles per block and row, where the products need 384. Now the 4 rows are one tile of 32 rows: 32-row products (HiFi3, the same order of additions per element), the
+scores' exp on the pack thread while the FPU works on the next two token tiles (DEST in two halves, each with a semaphore), and zeros instead of a shorter range for the tokens behind a row's own position. Same bits as one-row steps
+(tests/test_verify.py). The compute is then faster than the reads of every 4 rows, so 8 rows of a request share them.
+
+| 16 rows, 1 request, without sampler and drafter, ms per step | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| row by row | 16.41 | 17.18 | 20.30 | 48.23 |
+| 4 rows as one tile, reads shared by 4 | 16.41 | 17.01 | 19.90 | 46.92 |
+| reads shared by 8 (**kept**) | 16.41 | 16.80 | 18.64 | 34.52 |
+| reads shared by 16, KV ring of 4 blocks instead of 5 | 16.41 | 16.78 | 18.65 | 36.08 |
+| shared by 8, no K, V read at all | 15.70 | 16.22 | 17.79 | 33.56 |
+| the same without exp | 15.69 | 15.98 | 17.07 | 27.48 |
+
+Expected 0.5 / 2.1 / 17 ms less at 32K / 131K / 1M; the first bound left out that the reads, once per 4 rows, would bind next. L1: with the drafter's buffers the sums (72 KB) have no room of their own; they lie in ACT_H, which the SDPA
+cores do not need from the attention's activations to the feed-forward's.
+Not built: an exp by SFPLOADMACRO as in prefill. The SFPU keeps 4 templates, which gives 18 to 20 issue slots for two vectors instead of 28: at most 0.3 ms at 131K and 2.5 at 1M, with 1 or 2 users only; 1.5 h. The 32-row lane keeps
+the row by row attention: its L1 is full, and the reads bind there (at most 1.7 ms of 32 at 131K with 8 users).
