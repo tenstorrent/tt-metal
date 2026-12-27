@@ -23,7 +23,9 @@ Subcommands:
   carry NEW_BODY_FILE OLD_BODY_FILE
           The summary step rewrites the bot comment on every run. Copy the record
           block from the old body into the new one (in place) so earlier pings are
-          not lost.
+          not lost. Run it for a first comment too, with an empty old body: the
+          summary holds file names and labels from the PR, and this defuses any
+          record block they spell out.
 
 Failures here only ever lose the record, never the ping: every error path logs a
 warning and exits 0.
@@ -69,6 +71,11 @@ def extract_pings(body: str) -> list[dict]:
     return pings if isinstance(pings, list) else []
 
 
+def defused(summary: str) -> str:
+    """A fresh summary with the marker of a record block made plain text, so that only this script can write one."""
+    return summary.replace(BLOCK_OPEN, "&lt;" + BLOCK_OPEN[1:])
+
+
 def render_block(pings: list[dict]) -> str:
     # One entry per line keeps the raw comment readable. `>` is escaped so no
     # value can close the HTML comment early; `>` is still valid JSON.
@@ -102,12 +109,15 @@ def carry(new_path: str, old_path: str) -> int:
     try:
         with open(old_path, encoding="utf-8") as fh:
             pings = extract_pings(fh.read())
-        if not pings:
-            return 0
         with open(new_path, encoding="utf-8") as fh:
             new_body = fh.read()
+        safe_body = defused(new_body)
+        if pings:
+            safe_body = with_pings(safe_body, pings)
+        if safe_body == new_body:
+            return 0
         with open(new_path, "w", encoding="utf-8") as fh:
-            fh.write(with_pings(new_body, pings))
+            fh.write(safe_body)
         log(f"Carried {len(pings)} codeowners ping record entries into the updated comment")
     except OSError as exc:
         log(f"::warning::Could not carry the codeowners ping record forward ({exc})")

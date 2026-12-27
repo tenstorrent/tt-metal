@@ -1663,14 +1663,14 @@ jobs:
           # Most recent comment with our marker, posted by us or the old PAT user.
           EXISTING_COMMENT_ID=$(echo "$ALL_COMMENTS" | jq -r '[.[] | select((.user.login == "github-actions[bot]" or .user.login == "tenstorrent-github-bot") and (.body | contains("CodeOwners-Workflow-Bot")))] | sort_by(.created_at) | reverse | .[0].id')
 
-          # The summary is regenerated from scratch, so copy the hidden
-          # codeowners-ping-record block across from the comment it replaces.
+          # The summary is regenerated from scratch, so copy the hidden codeowners-ping-record block across from the
+          # comment it replaces. Without one this still runs: it defuses a block spelled out in a file name.
+          OLD_COMMENT_FILE=$(mktemp)
           if [ -n "$EXISTING_COMMENT_ID" ] && [ "$EXISTING_COMMENT_ID" != "null" ]; then
-            OLD_COMMENT_FILE=$(mktemp)
             echo "$ALL_COMMENTS" | jq -r --argjson id "$EXISTING_COMMENT_ID" '.[] | select(.id == $id) | .body' > "$OLD_COMMENT_FILE"
-            python3 .github/scripts/codeowners_ping_record.py carry "$RUNNER_TEMP/codeowners_comment.md" "$OLD_COMMENT_FILE"
-            rm -f "$OLD_COMMENT_FILE"
           fi
+          python3 .github/scripts/codeowners_ping_record.py carry "$RUNNER_TEMP/codeowners_comment.md" "$OLD_COMMENT_FILE"
+          rm -f "$OLD_COMMENT_FILE"
 
           # Use jq to properly escape the comment for JSON (use temp file for large comments)
           TEMP_JSON_FILE=$(mktemp)
