@@ -493,3 +493,15 @@ the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Bl
 - current item: serve build b9 (KV blocks spread over the banks), all short checks and a sweep on the used server | started: 2026-12-26T16:35Z
 - current item: drafter for up to 8 users (room for 8 groups, a race in its head), 32-row speculation program | started: 2026-12-26T17:36Z
 - current item: serve build b10 (speculation for up to 16 users, faster norms), all short checks and the full sweep | started: 2026-12-26T19:14Z
+- current item: long evals on build b10: DeepSWE (20), Terminal-Bench (10), Omniscience (300), GPQA (198) | started: 2026-12-26T19:58Z
+- current item: three defects of all builds so far fixed (storage at multiples of 8192, shared prefixes within a prefill call, dead streams); full checks on the build with the fixes | started: 2026-12-26T21:53Z
+- current item: build b11 (4574b6c4316: three defects fixed, shorter 32-row cycle): soak against plain decoding, all short checks | started: 2026-12-27T00:02Z
+- current item: findings of the second review (server crashes, structured output, reply log) and build b12 with them | started: 2026-12-27T00:33Z
+- current item: short prompts share a prefill chunk (first token at 2 to 16 users), then build b13 with it | started: 2026-12-27T02:26Z
+- current item: attention of a request's rows as one tile, its K, V read once for all of them (speculation at 131K and 1M) | started: 2026-12-27T03:05Z
+- current item: build b14 (a request's rows as one attention tile, the window's start), all short checks | started: 2026-12-27T04:48Z
+- current item: long evals on build b14: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300), after its speed sweeps | started: 2026-12-27T05:36Z
+- current item: GPQA (198) and Omniscience (300) on build b14; every gate is met on it | started: 2026-12-27T07:24Z
+- current item: the DeepSWE reply that ran into the cap (replay on b14) and the 131K sweep with 2 to 7 users | started: 2026-12-27T08:37Z
+- current item: the global attention's products at HiFi2 in prefill (13 % less time per chunk at 1M, 5.6 % at 131K, 1.3 % at 32K): paired accuracy | started: 2026-12-27T09:24Z
+- current item: build b15 (534fa47e450: global and sliding attention's products with K and V at HiFi2 in prefill; 1M prompt 453 and 458 s for 513 and 518): short checks, sweeps, then the gated evals again; the tables below are b14's until they are done | started: 2026-12-27T10:43Z
