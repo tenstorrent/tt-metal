@@ -2997,3 +2997,55 @@ Keep the option off until validated.
   with a simulated local sender. Run
   `CASCADE_TP_FP32=1 python -m models.autoports.nemotron_cascade.tt.test_prompt_links --settings prime --lengths 256 512 1024`
   for full, partial and repeated trace comparisons.
+
+### Full-precision transport timing
+
+The BF16 control at 281f2cbc966 matched the aligned projection
+and half-away pack exactly on all 85,542,912 values. Its
+mathematical-product difference count was 84,771,088 with
+maximum absolute error .350586, versus .0078125 for FP32.
+Separate hardware runs on identical seeded data give the
+per-projection medians below, dividing each paired trace
+interval by two. The projection-only estimate in the last
+column assumes the same transfer delta in all 52 layers.
+
+| Active rows | BF16 µs | FP32 µs | Added ms per 52 |
+|---|---:|---:|---:|
+| 1 | 36.504 | 37.326 | 0.043 |
+| 2 | 37.376 | 38.058 | 0.035 |
+| 4 | 37.447 | 39.271 | 0.095 |
+| 6 | 43.890 | 41.784 | −0.109 |
+| 8 | 38.892 | 43.493 | 0.239 |
+| 16 | 43.020 | 51.526 | 0.442 |
+| 32 | 51.710 | 67.306 | 0.811 |
+| 128 | 78.005 | 96.249 | 0.949 |
+| 256 | 131.970 | 163.520 | 1.641 |
+| 512 | 216.891 | 277.483 | 3.151 |
+| 1024 | 389.028 | 499.743 | 5.757 |
+
+B6 control samples ranged 39.49–50.36 µs. The negative
+difference is within the trial variation. The projected B1
+and T128 cost fit the prior estimates of .04–.10 and .8–1.3
+ms. T1024 is just below the projected 6–9 ms.
+
+At 898e64a031f, priming succeeded on all partial and full
+expert cases, all ranks and repeated alternating traces.
+Paired saving medians over seven repetitions, in µs, with a
+positive number denoting a gain.
+
+| Length | M0 compensated | A5 | E1 compensated | E22 |
+|---|---:|---:|---:|---:|
+| 256 | −1.515 | 0.581 | −2.587 | 1.186 |
+| 512 | −0.497 | 0.415 | 15.115 | −7.334 |
+| 1024 | 11.769 | −0.034 | −11.728 | 1.443 |
+
+No program approached the 20–45 µs target at T1024, and
+most differences are small compared with timing variation.
+Leave `CASCADE_TP_FP32_PRIME` disabled. The prior split
+receiver, readback and dual-sender data put another B1
+helper schedule below 0.4 µs per layer, or .021 ms per step.
+
+Control 05:03:00 UTC, 27.01 s on device, priming comparison
+05:10:04 UTC, 47.01 s on device. From 04:47 to 05:11 elapsed
+0.40 h, about 0.12 h active including device trials versus
+0.22 h estimated. Device jobs scheduled by the run lead.
