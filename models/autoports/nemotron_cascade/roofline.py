@@ -48,6 +48,23 @@ def check_precision(data):
         ):
             raise ValueError("Inconsistent page precision profile")
         return
+    if isinstance(data, dict) and any(k in data for k in ("decode_m_up", "decode_m_down", "decode_o")):
+        base = {k: v for k, v in data.items() if k not in ("decode_m_up", "decode_m_down", "decode_o")}
+        check_precision(base)
+        up, down, o = data.get("decode_m_up"), data.get("decode_m_down"), data.get("decode_o")
+        if (
+            type(up) is not int
+            or type(down) is not int
+            or "prompt_m" not in base
+            or not 0 <= up <= base["history"] - base["folded"]
+            or not 0 <= down <= base["history"]
+            or type(o) is not int
+            or not 0 <= o <= ATTN
+            or (o and base["attention"] != 4)
+            or not up + down + o
+        ):
+            raise ValueError("Invalid decode projection plane counts")
+        return
     if isinstance(data, dict) and "pv_planes" in data:
         base = {k: v for k, v in data.items() if k != "pv_planes"}
         check_precision(base)
@@ -148,7 +165,7 @@ def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
 
 
 def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048, precision=None):
-    history = paired = keys = values = folded = 0
+    history = paired = keys = values = folded = extra_up = extra_down = extra_o = 0
     if precision is not None:
         check_precision(precision)
         history = precision["history"]
@@ -156,18 +173,21 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         keys = precision.get("key_planes", 0)
         values = precision.get("value_planes", 0)
         folded = precision.get("folded", 0)
+        extra_up = precision.get("decode_m_up", 0)
+        extra_down = precision.get("decode_m_down", 0)
+        extra_o = precision.get("decode_o", 0)
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
     return {
         "embedding": batch * (D * 2 + folded * 2592 * 4),
         "rms": (MAMBA + ATTN + MOE + 1 - folded) * D * 2,
-        "M in": (MAMBA - folded) * 2592 * D * 2,
+        "M in": (MAMBA - folded + extra_up) * 2592 * D * 2,
         "M parameters": MAMBA * (48 * 7 * 32 * 2 + 2 * 1024 * 4),
         "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2) + history * batch * 1536 * 3 * 2,
-        "M out": MAMBA * 1024 * D * 2,
+        "M out": (MAMBA + extra_down) * 1024 * D * 2,
         "QKV": ATTN * 1280 * D * 2,
         "KV": (2 * ATTN + keys + values) * batch * context * 128 * 2,
-        "O": ATTN * 1024 * D * 2,
+        "O": (ATTN + extra_o) * 1024 * D * 2,
         "router": MOE * (128 * D * 2 + 128 * 4) + paired * 128 * D * 2,
         "shared": expert_bytes([SHARED] * MOE, up_tile, down_tile),
         "routed": expert_bytes(unions, up_tile, down_tile),

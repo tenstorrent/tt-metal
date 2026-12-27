@@ -95,7 +95,7 @@ def load_layer(mesh, weights, index, kind, capacity):
 
 
 def weight_tiles(m, *, page=False):
-    from .projection_planes import page_layers
+    from .projection_planes import decode_pairs, page_layers
 
     layers = page_layers(m.layers, m.page_planes) if page else m.layers
     pairs = [layer["aux"][:2] for layer in layers if layer["mode"] == "MOE"]
@@ -129,6 +129,25 @@ def weight_tiles(m, *, page=False):
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
     )
+    # Decoding consumes the same columns regardless of which subset
+    # of paired planes is used for an independent prompt page.
+    decode_up = decode_down = decode_o = 0
+    for i, l in enumerate(m.layers):
+        if l["mode"] == "MOE":
+            continue
+        assert l["dense_index"] == i
+        hi, lo = decode_pairs(i, folded=(i == 0 and m.folded is not None))
+        for used, key in ((hi, "prompt_up"), (lo, "prompt_down")):
+            if used:
+                assert key in l and size(l[key]) == 2048
+        if l["mode"] == "MAMBA":
+            decode_up += int(hi)
+            decode_down += int(lo)
+        else:
+            assert l["mode"] == "ATTENTION" and not hi
+            decode_o += int(lo)
+    if decode_up or decode_down or decode_o:
+        precise.update(decode_m_up=decode_up, decode_m_down=decode_down, decode_o=decode_o)
     if mask := sum(1 << j for j, l in enumerate(experts) if "prompt_expert" in l):
         assert all(l.get("wide_expert") for l in experts if "prompt_expert" in l)
         from .projection_planes import clipped_experts

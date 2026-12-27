@@ -20,10 +20,10 @@ def decode_pairs(index, *, folded=False):
     if index is None:
         return False, False
 
-    def selected(key):
-        return index in {int(i) for i in os.getenv(key, "").split(",") if i}
+    def selected(ids):
+        return index in {int(i) for i in ids.split(",") if i}
 
-    return not folded and selected("CASCADE_DECODE_UP"), selected("CASCADE_DECODE_DOWN")
+    return not folded and selected(os.getenv("CASCADE_DECODE_UP", "")), selected(os.getenv("CASCADE_DECODE_DOWN", ""))
 
 
 def page_layers(layers, selection):
