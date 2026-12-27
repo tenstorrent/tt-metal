@@ -9,13 +9,15 @@ inline constexpr unsigned kStagingPackets = 24;
 inline constexpr unsigned kStepWordBytes = 16;
 inline constexpr unsigned kPacketCountBytes = 4 * kStepWordBytes;
 
-// One K half spans two panels. Each set bit owns one seven-tile share.
+// One K half spans two panels. Each set bit owns one equal share.
 inline constexpr unsigned kColumns = 11;
 inline constexpr unsigned kPanelColumns = kColumns / 2;
 inline constexpr unsigned kShareTiles = 7;
 inline constexpr unsigned kPanelTiles = 4 * kShareTiles;
 inline constexpr unsigned kHalfTiles = 2 * kPanelTiles;
 inline constexpr unsigned kRectangular = 0b10111011110;
+inline constexpr unsigned kCompactShareTiles = 3;
+inline constexpr unsigned kCompactHalfTiles = __builtin_popcount(kRectangular) * kCompactShareTiles;
 
 // Fold row zero down the right edge. Its last two cores sit between the
 // four ports and five output workers on the top row.
@@ -47,9 +49,20 @@ constexpr bool valid_panels(unsigned mask) {
 }
 static_assert(valid_panels(kRectangular) && valid_panels(kFolded));
 
-constexpr unsigned packet_pages(unsigned mask, unsigned tiles_per_packet) {
-    return mask ? (kShareTiles + 1) / 2 : tiles_per_packet;
+constexpr bool panel_layout(unsigned mask, unsigned half_tiles) {
+    return half_tiles == kHalfTiles || (mask == kRectangular && half_tiles == kCompactHalfTiles);
 }
+
+constexpr bool split_share(unsigned mask, unsigned share_tiles) { return mask && share_tiles == kShareTiles; }
+
+constexpr unsigned packet_pages(unsigned mask, unsigned share_tiles, unsigned tiles_per_packet) {
+    return split_share(mask, share_tiles) ? (kShareTiles + 1) / 2 : tiles_per_packet;
+}
+
+static_assert(packet_pages(kRectangular, kCompactShareTiles, 3) == 3);
+static_assert(packet_pages(kRectangular, kShareTiles, 3) == 4);
+static_assert(packet_pages(kFolded, kShareTiles, 3) == 4);
+static_assert(packet_pages(0, kShareTiles, 3) == 3);
 
 constexpr bool is_short_projection(unsigned mask, unsigned blocks, unsigned steps) {
     return mask == kRectangular && blocks == 1 && steps == 4;

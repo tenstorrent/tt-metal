@@ -28,6 +28,11 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // Two projections per expert. The up projection uses relu(16*tanh(up/16)) squared.
+    bool relu2_softcap = false;
+    // The 1,536 x 7,168 two-matrix layout can split down K across eight cores.
+    // This changes the packed weights, and requires a row-major output.
+    bool split_down_k = false;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }

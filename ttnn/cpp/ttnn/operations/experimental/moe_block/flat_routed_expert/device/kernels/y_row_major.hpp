@@ -76,6 +76,7 @@ template <uint32_t in_flight>
 struct State<true, in_flight> {
     uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0, trailer_writers = 0;
     uint32_t cached_table_page = 0xFFFFFFFF;
+    uint32_t table_cur = 0, table_prefetched = 0xFFFFFFFF;
     uint32_t dest_x[kMaxDestinations], dest_y[kMaxDestinations], dest_first_slot[kMaxDestinations];
     uint32_t dest_slots[kMaxDestinations], dest_landed[kMaxDestinations];
     uint64_t dest_noc[kMaxDestinations];             // the destination's NoC address of L1 address 0
@@ -206,7 +207,10 @@ struct RowMajorYWriter {
         const uint32_t rows = tokens_left < 32 ? tokens_left : 32;
         const uint32_t first_row = schedule.first_row[issue_entry] + entry_row;
         if constexpr (hands_off) {
-            const UnitIssued unit = issue_handoff_unit(source, first_row, rows);
+            const uint32_t next_page = tokens_left > 32                     ? first_row / 32 + 1
+                                       : issue_entry + 1 < schedule.entries ? schedule.first_row[issue_entry + 1] / 32
+                                                                            : 0xFFFFFFFFu;
+            const UnitIssued unit = issue_handoff_unit(source, first_row, rows, next_page);
             if (unit == UnitIssued::None) {
                 return false;
             }
@@ -287,7 +291,7 @@ private:
     enum class UnitIssued { None, PartOfTile, WholeTile };
 
     // The L1 hand-off of the current row tile's next unit: its next rows while their destinations have granted slots.
-    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows) {
+    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows, uint32_t next_page) {
         namespace fmt = combine_formats;
         using namespace combine_handoff;
         auto& state = handoff;
@@ -303,8 +307,38 @@ private:
             return UnitIssued::WholeTile;
         }
         // this tile's table page: (destination, header word) per row
-        const uint32_t page = first_row / 32, table_l1 = state.words + kWordsTablePageBytes;
-        if (page != state.cached_table_page) {
+        const uint32_t page = first_row / 32;
+        uint32_t table_l1 = state.words + kWordsTablePageBytes;
+        if constexpr (flat_options::down_ksplit > 1) {
+            // While distributing a tile's rows, read the next page under its
+            // own transaction ID. The extra page fits after the trailers in
+            // the existing hand-off region (kWriterWordsRows in combine_host).
+            constexpr uint32_t kTableReadTrid = 9;
+            constexpr uint32_t next_slot = kWordsTrailerStageBytes + in_flight * 32 * fmt::kTrailerBytes;
+            static_assert(next_slot + kTablePageBytes <= 192 * 64);
+            uint32_t table_buf[2] = {table_l1, state.words + next_slot};
+            if (page != state.cached_table_page) {
+                const auto table = TensorAccessor(flat_acc::y_table, state.table_address, kTablePageBytes);
+                noc_async_read_barrier_with_trid(kTableReadTrid, y_noc);  // (the read-ahead, if any, has landed)
+                if (state.table_prefetched != page) {                     // (not the page read ahead: read it now)
+                    noc_async_read_set_trid(kTableReadTrid, y_noc);
+                    noc_async_read(table.get_noc_addr(page), table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                    noc_async_read_set_trid(0, y_noc);
+                    noc_async_read_barrier_with_trid(kTableReadTrid, y_noc);
+                }
+                state.table_cur ^= 1;
+                state.cached_table_page = page;
+                if (next_page != 0xFFFFFFFFu) {
+                    noc_async_read_set_trid(kTableReadTrid, y_noc);
+                    noc_async_read(
+                        table.get_noc_addr(next_page), table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                    noc_async_read_set_trid(0, y_noc);
+                }
+                state.table_prefetched = next_page;
+            }
+            table_l1 = table_buf[state.table_cur];
+
+        } else if (page != state.cached_table_page) {
             const auto table = TensorAccessor(flat_acc::y_table, state.table_address, kTablePageBytes);
             noc_async_read(table.get_noc_addr(page), table_l1, kTablePageBytes);
             noc_async_read_barrier();

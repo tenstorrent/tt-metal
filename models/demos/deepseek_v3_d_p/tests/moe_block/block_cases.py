@@ -30,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_impl import (
     moe_block_split_rows,
     moe_block_words_slab,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -315,6 +316,61 @@ def _bfp4_round_trip(w: torch.Tensor) -> torch.Tensor:
     return ttnn.to_torch(t).T.to(torch.bfloat16)
 
 
+def _flash_weights(chips):
+    """Use the stage's BFP4_B storage reference and one chip's pool of two-matrix experts."""
+    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_latent_weights
+
+    cfg = FlashConfig
+    h, latent, intermediate = cfg.EMB_SIZE, cfg.ROUTED_EXPERT_HIDDEN_SIZE, cfg.MOE_INTERMEDIATE_SIZE
+    g = torch.Generator().manual_seed(27)
+
+    def expert(width):
+        return {
+            "up_proj": (torch.randn(intermediate, width, generator=g) * width**-0.5).bfloat16(),
+            "down_proj": (torch.randn(width, intermediate, generator=g) * intermediate**-0.5).bfloat16(),
+        }
+
+    count = cfg.NUM_ROUTED_EXPERTS
+    pool = [{name: _bfp4_round_trip(w) for name, w in expert(latent).items()} for _ in range(count // chips)]
+    return {
+        "gate_weights": _bf16_gate(count, h, g),
+        "routed_expert_weights": [pool[e % len(pool)] for e in range(count)],
+        "shared_expert_weights": expert(h),
+        "latent_weights": create_latent_weights(h, latent, seed=3456),
+    }
+
+
+def _flash_shared_input(x):
+    """Different from the shortcut on every row, independent of the padding mask."""
+    return x.flip(-1)
+
+
+def _flash_reference(x, sd):
+    """Flash FP32 MoE with biased selection, unbiased combine and a separate shared input."""
+    from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import clamped_relu2, rms_norm
+
+    cfg = FlashConfig
+    gate, latent = sd["gate_weights"], sd["latent_weights"]
+    x = x.float()
+    logits = x @ gate["weight"].float().T
+    ids = (logits + gate["e_score_correction_bias"]).topk(cfg.NUM_EXPERTS_PER_TOKEN).indices
+    weights = logits.gather(1, ids).sigmoid()
+    weights = weights / weights.sum(-1, keepdim=True) * cfg.ROUTE_SCALE
+
+    def expert(p, rows):
+        up = rows @ p["up_proj"].float().T
+        return clamped_relu2(up, cfg.ACTIVATION_TANH_CLAMP_SCALE) @ p["down_proj"].float().T
+
+    z = x @ latent["down_proj"].float().T
+    acc = torch.zeros_like(z)
+    for e in torch.unique(ids).tolist():
+        tok, k = (ids == e).nonzero(as_tuple=True)
+        values = expert(sd["routed_expert_weights"][e], z[tok])
+        acc.index_add_(0, tok, values * weights[tok, k, None])
+    routed = rms_norm(acc, latent["norm"], 1e-5, torch.float32) @ latent["up_proj"].float().T
+    return routed + expert(sd["shared_expert_weights"], _flash_shared_input(x))
+
+
 def _ml4_weights(chips):
     """Random bf16 weights; the routed experts one chip's worth repeated on every chip (128 distinct experts of
     3 x 6144 x 6144 would take the host ~29 GB), the router bias omitted (Mistral Large 4 has none)."""
@@ -401,6 +457,8 @@ class BlockModel:
     layer: int = 1  # (the layer index the random-weight block is built as)
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
+    shared_input: Callable[[torch.Tensor], torch.Tensor] | None = None
+    payload_floor: int = 0
 
     def state_dict(self, chips: int) -> dict:
         """weights(chips), reused while the process asks for the same (model, chips) (one entry kept: the host holds one
@@ -414,7 +472,9 @@ class BlockModel:
     def mesh_params(self, trace_region: int = 64 << 20) -> dict:
         width = getattr(self.cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or self.cfg.EMB_SIZE
         return dict(
-            fabric_payload_size=moe_block_fabric_payload(width, moe_block_split_rows(self.cfg)),
+            fabric_payload_size=max(
+                self.payload_floor, moe_block_fabric_payload(width, moe_block_split_rows(self.cfg))
+            ),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             # (the model's L1_SMALL_SIZE, else the block's words' slab and the allocator's 64 B alignment; + the perf
             # test's barrier: its all-gathers' semaphores go in L1_SMALL - DSv4.1's mesh opened with exactly the block's
@@ -426,6 +486,17 @@ class BlockModel:
 
 
 MODELS = {
+    "mistral_5_flash": BlockModel(
+        "mistral_5_flash",
+        FlashConfig,
+        _flash_weights,
+        _flash_reference,
+        pcc=0.99,
+        nrmse=0.10,
+        layer=5,
+        shared_input=_flash_shared_input,
+        payload_floor=FlashConfig.FABRIC_PAYLOAD_SIZE,
+    ),
     "glm53": BlockModel("glm53", GLM53Config, _glm_weights, _glm_reference, pcc=0.982, layer=6, x_scale=0.5),
     "kimi_k3": BlockModel("kimi_k3", KimiK3Config, _k3_weights, _k3_reference, pcc=0.965, weka=True),
     # K3.1: K3's MoE through K3.1's adapter, with K3.1's L1_SMALL_SIZE

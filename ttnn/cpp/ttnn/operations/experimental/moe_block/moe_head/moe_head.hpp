@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "ttnn/tensor/types.hpp"
 
@@ -69,14 +70,15 @@ struct MoEHeadWeights {
     Tensor w;             // the engine's per-core W regions, bank-sharded (DRAM)
     Tensor w_router;      // W_r^T [E, H / TP] a chip, bf16 TILE
     Tensor router_bias;   // [E, 32] fp32 TILE
-    Tensor router_index;  // [E, 32] uint16 TILE
+    Tensor router_index;  // [E, 32] uint16 TILE plus one optional [32, 32] expert permutation
 };
 
 // The weights in the head's layouts, from host tensors (float32 or bf16, row-major, any rank with these trailing
-// dims): gate / up [Is, H] (the shared expert's), down [H, Is], latent_down [Hr, H] (a latent model), router_weight
-// [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's positions).
+// dims): gate / up [Is, H] (gate absent for nongated experts), down [H, Is], latent_down [Hr, H] (a latent model),
+// router_weight [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's
+// positions).
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
+    const std::optional<Tensor>& gate,
     const Tensor& up,
     const Tensor& down,
     const std::optional<Tensor>& latent_down,
@@ -85,7 +87,8 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free = std::nullopt);
+    std::optional<int64_t> l1_free = std::nullopt,
+    const std::vector<uint32_t>& router_to_expert = {});
 
 // The head's planned layout, programs' host model and persistent words on the block's resources (made once; a call
 // only reads them). l1_free: the free L1 a core the head plans on (default: measured on the mesh now, as
@@ -140,6 +143,7 @@ MoEHeadOutputs moe_head(
     uint32_t split = 0,
     const std::optional<Tensor>& metadata = std::nullopt,
     uint32_t live_chunks = 0,
-    bool allow_grouping = true);
+    bool allow_grouping = true,
+    const std::optional<Tensor>& shared_input = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

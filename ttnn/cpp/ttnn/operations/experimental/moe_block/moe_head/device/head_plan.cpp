@@ -67,7 +67,8 @@ std::string cores_check(
     const uint32_t tp_size = shape.tp_size, links = shape.links, grid_rows = shape.grid[1];
     const bool ring = shape.ring && tp_size > 2;
     const uint32_t expert_tiles = shape.router_candidates / 32;
-    const auto [router_offsets, router_bytes] = router_layout(tp_size, expert_tiles, shape.top_k, shape.row_blocks > 1);
+    const auto [router_offsets, router_bytes] =
+        router_layout(tp_size, expert_tiles, shape.top_k, shape.row_blocks > 1, shape.remap_experts);
     arena = std::max(arena, router_bytes);
     if (router_bytes > arena_cap) {
         return "router cores' arena " + kilobytes(router_bytes) + " KB > " + kilobytes(arena_cap) + " KB";
@@ -377,7 +378,8 @@ ReduceScatterPlan make_reduce_scatter_plan(const HeadShape& shape, const HeadLay
         port_packet_tiles(layout.k_step_tiles, shape.payload),
         layout.compact_reduce_scatter_zones,
         !shape.gate_up_holds_dest,
-        shape.tokens_per_chip() / 32 / layout.row_chunks);
+        shape.tokens_per_chip() / 32 / layout.row_chunks,
+        shape.nongated);
 }
 
 SharedExpertSizing size_shared_expert(
@@ -402,6 +404,7 @@ SharedExpertSizing size_shared_expert(
     sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
     sizing_args.whole_k_families = layout.whole_k_families;
     sizing_args.segment_steps = layout.segment_steps;
+    sizing_args.nongated = shape.nongated;
     return SharedExpertSizing(sizing_args, scatter);
 }
 
@@ -471,7 +474,9 @@ std::pair<double, Parts> head_cost(
     int64_t gate_up_width = 0;  // (the busiest column's gate / up and latent tiles)
     for (uint32_t column = 0; column < sizing.column_pairs.size(); ++column) {
         gate_up_width = std::max<int64_t>(
-            gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
+            gate_up_width,
+            (shape.nongated ? 1 : 2) * sizing.column_pairs[column] +
+                (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
     const int64_t down_width = sizing.max_down_column_tiles;
     const double gate_up_us =
@@ -548,6 +553,14 @@ std::pair<double, Parts> head_cost(
         {"se", round_us(shared_expert_us)},
         {"chain", round_us(router_stage_us)},
         {"wring", int64_t(sizing.w_ring_slots)},
+        {"engine_weight_bytes", sizing.w_packed_tiles * sizing.w_tile_bytes},
+        {"engine_weight_reads", sizing.w_ring_slots ? row_chunks : 1},
+        {"shared_input_step_bytes", sizing.shared_input_step_bytes(shape.row_blocks)},
+        // Critical-path tile products before the cost model adds rounds,
+        // transport and other overhead. Count the widest column in each phase.
+        {"up_tile_products", row_chunks * row_tiles_per_core * hidden_tiles * gate_up_width},
+        {"down_tile_products", row_chunks * row_tiles_per_core * shared_expert_tiles * down_width},
+        {"router_tile_products", row_chunks * row_tiles_per_core * expert_tiles_per_column * hidden_tiles_per_chip},
     };
     return {total_us, parts};
 }
