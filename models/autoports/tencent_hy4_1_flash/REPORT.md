@@ -178,7 +178,7 @@ A decode step on the device's stored state, against fp32 on the same state (text
 
 This does not contain the error of the stored state itself. That is known only where a full fp32 pass exists: KL 0.0012, 0.0030, 0.0016 behind 16K, 24K, 32K and 0.0049 +-0.0020 behind 130K. Beyond 131K it is not measured.
 
-**Second text at 131,072, fixed 2026-12-27 00:25Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
+**Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
 
