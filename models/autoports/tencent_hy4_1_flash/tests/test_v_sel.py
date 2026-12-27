@@ -499,7 +499,7 @@ def check(P, seats, pos, kg, rg, ug, before=0):
     print(f"RES   K b cycles to count a batch: {b[0] / max(b[2], 1):.0f} without notes ({b[2]:.0f} batches), {b[1] / max(b[3], 1):.0f} with ({b[3]:.0f})")
     print(f"RES   K noted scores per core {s[:, 14].min()}..{s[:, 14].max()}; looks at all scores of one of the {sum(p == last for p, *_ in split(pos[-1], 0))} (user, core) pairs: no notes {(full & 255).sum()}, cut below the threshold {(full >> 8).sum()}")
     # ties does not take these ways of the K cores (0 at 32K and 256K, 2026-12-27); each of these modes is there for one of them
-    if mode := {"same": "no notes", "clump": "cut below the threshold"}.get(a[2] if len(a) > 2 else ""):
+    if mode := {"same": "no notes", "clump": "cut below the threshold"}.get("".join(sys.argv[3:4])):
         fail += [f"no core took the way: {mode}"] * (not ((full & 255) if mode == "no notes" else (full >> 8)).sum())
     print("RES", "FAIL " + "; ".join(sorted(set(fail))[:12]) if fail else "PASS")
     sys.exit(bool(fail))
