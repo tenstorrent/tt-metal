@@ -214,6 +214,16 @@ real misses (8,221 of a source file, KL 10; 130,340 of own_131k, KL 8.8; 25,030 
 the first eval round is not held back. What it cannot show: whether a prompt position read wrongly changes a later reply. Running: the number formats alone, simulated on fp32's arithmetic, over the same tokens; 6,912 positions of
 source files at 28K and 127K on the devices.
 
+6,912 positions of source files in own_131k's prompt against the full fp32 pass, on the first round's build (1227_011512_files_r1): large differences, in both directions alike, and no worse at the far end.
+
+| behind | KL mean, median | same first choice | first choice is the text's token: fp32, devices | log p of the text's token, devices - fp32 |
+|---|---|---|---|---|
+| 28,672 | 1.00, 0.040 | 78.6 % | 43.0 %, 42.2 % | +0.05 +-0.08 |
+| 126,976 | 0.79, 0.023 | 81.7 % | 49.0 %, 49.5 % | +0.07 +-0.08 |
+
+The text's own token has p above 0.9 in fp32 and below 0.5 on the devices at 63 positions, the other way round at 62. Names copied from more than 8,192 tokens back are missed no more often (23 of 709 sure ones) than those from
+at most 512 back (30 of 675). So the devices read such text as well as fp32 does, but not like fp32: an error of their size decides between two readings. Whether the number formats alone give this size is being computed.
+
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
