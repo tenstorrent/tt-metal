@@ -25,9 +25,12 @@ def tiles(tensor, columns, ranks=range(4)):
 class Suffix:
     """Run traces up to the last full set of blocks, then observe the same programs."""
 
-    def __init__(self, model, length, count):
+    def __init__(self, model, length, count, early=0):
         self.m = model
         self.first = length - count
+        assert 0 <= early <= self.first and early % 1024 == 0
+        self.early = torch.empty((12, early, 2688), dtype=torch.float32)
+
         self.offset = 0
         self.execute = ttnn.execute_trace
         self.operations = {}
@@ -87,6 +90,24 @@ class Suffix:
         continuation = bool(options)
         start = self.offset
         self.offset += n
+        if start < self.early.shape[1]:
+            # Sample the first attention block and the representations
+            # arriving at the second one. Keep whole leading chunks and
+            # all channels without hard-coding any particular key IDs.
+            assert n == 1024 and not head and not continuation
+            for index, value, desc in self.programs(n, head, continuation):
+                if index is None:
+                    ttnn.generic_op(value, desc)
+                elif index < len(self.early):
+                    shard = ttnn.get_device_tensors(value)[0]
+                    self.early[index, start : self.offset].copy_(ttnn.to_torch(shard).view(n, 2688))
+            print("Observed leading chunk through", self.offset, flush=True)
+            if self.offset == self.early.shape[1]:
+                for index, rows in enumerate(self.early):
+                    assert torch.isfinite(rows).all()
+                    torch.save(rows.clone(), f"early-{index}.pt")
+                print("Saved all leading residuals", flush=True)
+            return
         if start < self.first:
             assert self.offset <= self.first
             return self.execute(mesh, trace, **kwargs)
@@ -164,7 +185,7 @@ def run(mesh, args):
         gold = torch.load(args.golden, mmap=True, weights_only=True)
         length = gold["tokens"].numel()
         assert length % 128 == 0 and (length - args.count) % 1024 == 0 and 1024 <= args.count <= length
-        capture = Suffix(m, length, args.count)
+        capture = Suffix(m, length, args.count, args.early)
         with patch.object(ttnn, "execute_trace", capture):
             result = replay(adapter, cache, gold, 1024)
         torch.save(result, "observed.pt")
@@ -183,6 +204,7 @@ if __name__ == "__main__":
     p.add_argument("golden", type=Path)
     p.add_argument("control", type=Path)
     p.add_argument("--count", type=int, default=16384)
+    p.add_argument("--early", type=int, default=0, help="Observe layers 0..11 on this many leading rows")
     options = p.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
