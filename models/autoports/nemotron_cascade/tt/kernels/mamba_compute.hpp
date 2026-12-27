@@ -552,7 +552,11 @@ inline void group_norm(uint32_t core) {
     sfpu_mul_bcast_col(1, 0, vectors);
     mul_weight();
 #ifdef MAMBA_WIDE
-#ifdef FACE_SPLIT_BITS
+#ifdef SCAN_OUTPUT_BITS
+    // With a second post-projection weight plane, use the matching K8
+    // grid here and preserve the separate causal W grid inside SSD.
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (bands, SCAN_OUTPUT_BITS), 1, vectors));
+#elif defined(FACE_SPLIT_BITS)
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (bands), 1, vectors));
 #else
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_mamba_row, (bands), 1, vectors));
