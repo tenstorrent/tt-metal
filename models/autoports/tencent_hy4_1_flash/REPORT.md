@@ -1,4 +1,4 @@
-Status: current: soaks of 9c9cdc187cb with the drafter and the fitted experts | started at: 2026-12-27T06:42:00Z | next: prefill in two waves (12:00Z and 18:00Z), final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: prefill, wave 1 (scoring of the sparse attention, one program per edge) and the stage that reads the experts once for two halves; the drafter is off, final | started at: 2026-12-27T07:40:00Z | next: prefill in two waves (12:00Z and 18:00Z), final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -12,7 +12,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 | Gate | Needed | Measured so far | Met | Commit |
 |---|---|---|---|---|
 | API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 1ad471a7b39, drafter off; 0c4763cf7d0, drafter on |
-| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 254.8 tok/s, first token 83 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 0c4763cf7d0, drafter on |
+| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 160.8 tok/s, first token 84 ms (100 requests, random prompts, drafter off as shipped): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 1ad471a7b39 |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | first round: 4 audited, 8 raw | yes, on this build | 1ad471a7b39, drafter off |
 | Terminal-Bench 2.1, 10 tasks | >= 3 solved | first round: 8 audited, 9 raw, of 10 | yes, on this build | 1ad471a7b39, drafter off |
 
@@ -54,7 +54,7 @@ stood here before (21.64 / 22.32 / 33.68 from 32K on) had other blocks in the pa
 Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
 tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).
 
-Speculative decoding with the checkpoint's own drafter (`HY41_SPEC=3`, off until its open question is answered, see "Open"): 207 tok/s at 700 tokens and 206 at 2,300
+Speculative decoding with the checkpoint's own drafter (`HY41_SPEC=3`, off in this run, see section 4): 207 tok/s at 700 tokens and 206 at 2,300
 for one user at temperature 0.9, against about 160 without (measured on the boards, one text, 4 seeds; not yet through the server).
 
 ## 2. Prefill
@@ -286,7 +286,13 @@ tokens the test can hardly fail: the pass alone loses at most 2.7e-4 of the sure
 groups 0.99; the weights' formats alone 0.45 to 0.74, depending on the number of CPU threads. Rules committed before each run (SPECULATIVE.md); state 2026-12-27 07:55Z:
 - Random errors of the programs' size do not explain it: 0 of 12 continuations of fp32 tip over; in 0 of 120 pairs of runs does any of 46 sure positions move by the 5.0 in log odds that lie between the two programs (largest 4.61).
 - Read back from the devices, the event comes back exactly (-1.90, 3.08, 4.23 in log odds). The programs choose other experts from layer 1 on, each time at the cut; every choice read is the 16 best of the program's own scores.
-- Exchanging all these choices at 8,197 in the formats' arithmetic moves the token by 3.49 of the 5.0 needed: **not met, so the drafter stays off.** A last test exchanges the choices of 8,192 to 8,196 as well, same bar, end 14:00Z.
+- Exchanging all these choices at 8,197 in the formats' arithmetic moves the token by 3.49 of the 5.0 needed. The last test exchanged those of 8,192 to 8,196 as well (09:08Z, 3236a4a0d8a): 4.37, **not met, so the drafter is off in this
+  run, final.** Its four runs are in effect one number (3 and 4 threads give the same bits, 5 and 6 too), so they say nothing about scatter; it is missed by 0.63, less than the 1.2 by which single runs have moved. It shows neither that the
+  choices are the whole cause nor that they are not.
+- No fault was found in the choices themselves, one-user program included (old build, plain experts): routers of layers 1, 2, 8 and 14 within 2.2e-4 of the host's scores (limit 4e-4), 11 of 12 cases the host's best 16, the twelfth a tie below
+  the resolution; groups of layer 1 the 511 best of the device's own scores in all three. In the layers without a limit 8 of 123 router cases are above 4e-4 (largest 5.5e-4), none with another choice.
+- What it costs: 128/128 160.8 instead of 254.8 tok/s, real text 155-160 instead of 215-232 (0c4763cf7d0, before two fixes of the pass). `HY41_SPEC=3 HY41_SPEC_USERS=2` turns it on; SPECULATIVE.md says what has to be shown first.
+- For it: on five model-written texts with the fitted experts KL +0.00003 +-0.00013, 0 of 17,828 sure tokens lost by either program; soaks with 0 wrong tokens.
 - On the current build (9c9cdc187cb) the token is not lost: pass 0.81, one user 0.93 with the plain experts; with the fitted ones it is even in all three (0.46 to 0.56). This does not unblock it.
 - On the model's own text the pass is as accurate as one user with the fitted experts: four own texts KL 0.0114, top-1 96.23 %; own_swe32k behind 16,384 tokens, 15,820 positions: KL +0.00026 +-0.00021, top-1 97.69 % for both, right
   alone 67 against 67.
@@ -390,7 +396,8 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 
 **Soak of 9c9cdc187cb with the drafter (2 users in turns) and the fitted experts, 2026-12-27 06:42-07:14Z (1227_062016_spec): PASS.** 55,360 steps of 16 users, 61,564 of one, 1,283 prompts, 126 whole streams, 51,722 rounds of the
 drafter (2.81 tokens each; 407 starts with two users in turns), 0 wrong tokens, longest wait 36 ms. 0 of 211,536 cuts of the group choice lay outside the usual window. A second soak of 10 min that forces batches in parts (`HY41_SPEC_UNITS=40`, 77,318 further parts; 07:14-07:27Z): PASS, 0 wrong in 13,584 + 16,912 steps and 322
-prompts; one round of the drafter took 1,268 ms (mean 13.5), cause being looked for. Started although two item checks are failed at their first limits
+prompts; one round of the drafter took 1,268 ms (mean 13.5). Very likely the soak's own memory read: in a third soak (dd11913cc82, 6 min, seed 3, PASS, 0 wrong) the two longest rounds (2,468 and 1,674 ms) stand
+right behind such reads of 2,441 and 1,645 ms and contain 0.1 ms of waiting for the boards; three of 121 to 148 ms within one second are not explained, the longest wait for a line was 19.5 ms. Started although two item checks are failed at their first limits
 (formats and a near tie, see the table of failed item checks); both are about accuracy, not stability.
 
 Soak (`tests/test_soak.py`): one and 16 users in turns, new prompts in between, whole prompts read again in calls of 2048 with steps of 16 users between the calls; every token, and the logits behind whole
@@ -523,7 +530,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   | real, 8K to 1,047,808 at 8 lengths, not forced | 179 of 14,720 with the fix (1.2 %; not counted without) | 0 of 64, and 200 tokens by rounds as single rows | the same (bf654be3850, 1226_212812_spec; its rc 1 is only the wrong count of groups) |
 
   With both fixes a reply runs to the very end of the context by rounds: 511 tokens up to number 1,048,576 the same as single rows (`tests/test_spec_end.py` on bf654be3850, 1226_212815_spec; before, they differed from 1,048,080).
-  The one-user and 16-user programs do not contain the code. The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; they are repeated on the build with the fix.
+  The one-user and 16-user programs do not contain the code. The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; not repeated, the drafter is off in this run.
 - **Second fault at the end of a 1M context, in every build so far:** a cached start inside the last 2,048 tokens that is no multiple of 2048, with a long rest behind it, chose a chunk whose size reaches past 1,048,576; an
   assertion then ended the server (no wrong data). Fixed: `Prefill.take` knows the start and leaves such sizes out; `tests/test_p_take.py` (host) sees the fault without it and none with it.
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
