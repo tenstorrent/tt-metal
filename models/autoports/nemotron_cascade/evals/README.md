@@ -996,3 +996,85 @@ the earlier 2.16–2.58 h scheduling estimate. The measured
 aggregate rate was 506.84 tok/s vs the projected 385.79.
 Independent audit and documentation 03:14:30–03:18:10 UTC,
 about 0.061 h against an estimate of 0.09 h.
+
+## Planning the compensated build's final runs
+
+December 27 UTC. These are planning estimates on four earlier
+records. The previous timings and scores above remain the actual
+measurements. To reproduce the forecast, run `wall_projection.py`
+from this folder with the following four suite directories in
+order under `/tmp/nemotron-cascade-qb2`.
+
+| Prior suite | Slots now | Old s | Output tokens logged | Avg context per generated token | Base h | Slower h |
+|---|---:|---:|---:|---:|---:|---:|
+| 20261227-012758-a92c409a7b6/gpqa198 | 7 | 6113.65 | 3,098,641 | 22,971 | 2.480 | 2.820 |
+| 20261226-060709-d6654d01b53/swe30 | 6 | 13852.15 | 2,115,645 | 87,040 | 2.927 | 3.729 |
+| 20261226-060709-d6654d01b53/terminal | 1 | 3649.40 | 405,138 | 66,064 | 2.975 | 3.030 |
+| 20261226-141753-db4ecd5fea7/tau | 6 | 2028.62 | 550,514 | 14,566 | 0.645 | 0.856 |
+| Combined, excluding startup, audit and teardown | | | | | 9.027 | 10.435 |
+
+The base estimate uses 5.2, 8.13, 11.52, 14.50, 17.28 and
+25 ms for buckets 1, 2, 4, 6, 8 and 16. Intermediate bucket
+times come from 0aeb4a3b377 at 4096. Short B1 and B16 values
+are targets for planning. Each active token pays for all four
+KV planes at all six layers, assuming 80% of 512 GB/s. Charging
+every prior token separately slightly overstates the cost where
+the base already includes a short context. Prompt throughput
+is 3000 submitted tokens/s. The slower estimate uses 7 ms at
+B1, an additional 2 ms for larger buckets, 65% KV bandwidth
+and 1500 submitted prompt tokens/s. Both assume unchanged
+task lengths and reuse. Sampling and queue time can vary,
+especially during concurrent prefill. For Diamond, Pro and τ³,
+the measured count by active rows and the measured idle time
+are preserved. These estimates ignore potential overlap between
+decode and prompt work. A twelve-hour slot provides some margin
+for new trajectory lengths, plus startup and accounting.
+
+The Terminal forecast changes from four workers to one.
+Agent commands and verification retain their previous time
+outside HTTP. The seven truncated trajectories keep their
+entire old elapsed time, including verification. The other
+three use B1 generation and their logged cache hit counts.
+The old relay missed six complete replies and one request
+continued across the boundary. It logged 405,138 of 534,176
+tokens counted on the server. The step counter recorded 173,367,
+with 173,365 decode steps inside the timestamp window. The
+forecast prints that mismatch and accounts for the two
+unobserved steps separately. It never derives serial time
+from the concurrent Terminal step distribution. No original
+benchmark, accounting or validation result is changed.
+
+**Deadline checks.** The largest forecast elapsed time per
+task with the slower assumptions, including time outside
+HTTP and assuming full model occupancy, is 3690 s for GPQA,
+5592 s for Pro and 3105 s for τ³. The GPQA stream uses a
+7200 s HTTP inactivity timeout. Mini-swe-agent and τ³ keep
+their 5400 s model-call setting, and Pro and τ³ keep the
+7200 s worker limit. At six users, four 65,536-token τ³ replies
+alone exhaust a worker at 27.47 ms/step. Extra turns, retries,
+or unusually large tool outputs remain a risk.
+
+Terminal's ten published agent deadlines total 12,900 s.
+With all verifier deadlines also exhausted the total is
+25,800 s before setup, below its 28,800 s suite allowance.
+The server startup allowance is 1200 s per launch. On earlier
+partial records, task 9 already has 13 s less than the slower
+projection when verification time is included. Tasks 6 and
+2 have only 91 and 95 s of estimated margin. They all had
+unfinished calls. These are indicators of risk. Completion
+of a timed-out trajectory cannot be predicted from the log.
+Keep every task's original deadline and verifier unchanged.
+
+The launcher grants GPQA198, Pro30, Terminal10 and τ³ 20,
+15, 8 and 8 hours respectively, pooled if launched together.
+The separate 600 s log-inactivity watchdog remains active.
+The prior server logs printed throughput every ten seconds
+during generation. The largest timestamp gaps were 212 s
+for Diamond, 380 s for the combined d6654 run and 130 s for
+τ³ on db4. A stalled command or a silent verifier could
+still hit this watchdog. Do not count the suite until both
+client output and final server accounting are present.
+
+Estimated 0.15 h. Review 07:29:35–07:30:15, 07:31:17–07:33:39
+and 07:38:34–07:40:10 UTC, approximately 0.077 h including
+the local projections. No device work for this estimate.
