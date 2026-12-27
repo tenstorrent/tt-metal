@@ -1,4 +1,4 @@
-Current item — verify shipping precision through 32768 on adapter and layer tests | 2026-12-27T12:36:24Z | Next — check preemption and prefix isolation | B1 32768 DRAM 63.02%
+Current item — check preemption and prefix isolation on shipping defaults | 2026-12-27T12:43:05Z | Next — measure maximum-context cold and restored accuracy | B1 32768 DRAM 63.02%
 
 ## Release gates
 
