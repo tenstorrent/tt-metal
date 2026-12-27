@@ -10,8 +10,15 @@
 
 void kernel_main() {
 #ifdef TP_FP32
-    static_assert(TP_SPLIT_RX && !TP_DUAL);
     constexpr uint32_t payload = 42 * 128 * BATCH_SIZE;
+#ifdef TP_TINY
+    static_assert(!TP_DUAL && BATCH_SIZE <= 2 && payload * 4 <= 172032);
+#ifdef TP_SPLIT_RX
+#error "Tiny payloads have one receive counter per link"
+#endif
+#else
+    static_assert(TP_SPLIT_RX && !TP_DUAL);
+#endif
 #else
     constexpr uint32_t payload = 42 * 64 * BATCH_SIZE;
 #endif
@@ -63,7 +70,23 @@ void kernel_main() {
 #endif
     }
 #else
+#if TP_HEADERS
+    // The outgoing helper owns this slab. Remote packets arrive on
+    // other helpers. Keep a distinct header for each send until close.
+    static_assert(TP_FP32 && TP_SPLIT_RX && BATCH_SIZE >= 4 && BATCH_SIZE <= 16);
+    static_assert(payload + 2 * chunks * sizeof(PACKET_HEADER_TYPE) <= 172032);
+    static_assert(payload % alignof(PACKET_HEADER_TYPE) == 0);
+    auto* stored = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(buffer + payload);
+    // A prior launch at another width may have staged model data
+    // here. Do not leave it in reserved header bytes.
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + payload);
+    for (uint32_t i = 0; i < 2 * chunks * sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); ++i) {
+        words[i] = 0;
+    }
+    constexpr uint32_t cap = chunks;
+#else
     constexpr uint32_t cap = TP_GROUPED ? 6 : 4;
+#endif
     constexpr uint32_t depth = chunks < cap ? chunks : cap;
     volatile PACKET_HEADER_TYPE* forward[depth];
     volatile PACKET_HEADER_TYPE* backward[depth];
@@ -79,8 +102,13 @@ void kernel_main() {
         backward[h]->to_noc_fused_unicast_write_atomic_inc(cmd, size);
     };
     for (uint32_t i = 0; i < depth; ++i) {
+#if TP_HEADERS
+        forward[i] = stored + 2 * i;
+        backward[i] = stored + 2 * i + 1;
+#else
         forward[i] = PacketHeaderPool::allocate_header();
         backward[i] = PacketHeaderPool::allocate_header();
+#endif
         prepare(i, i);
     }
     fabric.open_finish();
@@ -96,8 +124,12 @@ void kernel_main() {
         const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
         auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* header) {
             conn.wait_for_empty_write_slot();
+#if TP_HEADERS == 2
+            conn.send_current_slot_non_blocking(buffer + chunk * c, size, (uint32_t)header);
+#else
             conn.send_payload_without_header_non_blocking_from_address(buffer + chunk * c, size);
             conn.send_payload_flush_non_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+#endif
         };
         send(fabric.get_forward_connection(), forward[h]);
         send(fabric.get_backward_connection(), backward[h]);

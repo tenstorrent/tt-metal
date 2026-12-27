@@ -7,6 +7,10 @@ projection arithmetic. This diagnostic preserves both results.
 """
 
 import argparse
+import os
+import statistics
+import time
+from unittest.mock import patch
 
 import torch
 
@@ -20,7 +24,7 @@ from .test_prompt_projection import benchmark, shards
 from .tp_alignment import eight_tap_partials
 
 
-def probe(mesh, pool, width, taps, coefficients, down):
+def probe(mesh, pool, width, taps, coefficients, down, *, packets=False):
     rows = max(width, 32)
     ring = Collective(mesh, min(width, 32), pool)
     values = torch.randint(-127, 128, (4, rows, 1024)).float()
@@ -85,8 +89,75 @@ def probe(mesh, pool, width, taps, coefficients, down):
     benchmark(mesh, step, f"two alternating {label} projections", width)
     check()
 
+    if not packets or width > 16:
+        return
 
-def exercise(mesh, bf16_control=False):
+    def verify(scale):
+        for sign, skip, output in zip(signs, skips, outputs, strict=True):
+            got = shards(output)[:, :width]
+            expected = (scale * sign * projected.sum(0) + skip)[:width].expand(4, -1, -1)
+            torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+    modes = (0, 1, 0) if width <= 2 else (0, 2, 4, 0)
+    rings, traces = [], []
+    times = [[] for _ in modes]
+    for mode in modes:
+        with patch.dict(os.environ, CASCADE_TP_FP32_PACKETS=str(mode)):
+            ring = Collective(mesh, width, pool)
+        rings.append(ring)
+        step()
+        verify(1)
+    try:
+        for ring in rings:
+            ttnn.synchronize_device(mesh)
+            trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                step()
+            finally:
+                ttnn.end_trace_capture(mesh, trace, cq_id=0)
+            traces.append(trace)
+        for r in range(12):
+            for j in range(len(traces)):
+                i = (r + j) % len(traces)
+                ring = rings[i]
+                # Before each timed run, reuse both sites with the
+                # signs reversed. Detect stale outputs and inboxes.
+                mixed.reverse()
+                step()
+                mixed.reverse()
+                verify(-1)
+                ttnn.synchronize_device(mesh)
+                start = time.perf_counter()
+                for _ in range(32):
+                    ttnn.execute_trace(mesh, traces[i], cq_id=0, blocking=False)
+                ttnn.synchronize_device(mesh)
+                elapsed = (time.perf_counter() - start) * 1e6 / 64
+                if r:
+                    times[i].append(elapsed)
+                verify(1)
+    finally:
+        for trace in traces:
+            ttnn.release_trace(mesh, trace)
+    for mode, t in zip(modes, times, strict=True):
+        gain = statistics.median((a + b) / 2 - c for a, b, c in zip(times[0], times[-1], t, strict=True))
+        print(
+            "packet",
+            width,
+            "mode",
+            mode,
+            "us",
+            round(statistics.median(t), 3),
+            "gain",
+            round(gain, 3),
+            "samples",
+            [round(x, 3) for x in t],
+            flush=True,
+        )
+
+
+def exercise(mesh, bf16_control=False, packets=False):
+    if bf16_control and packets:
+        raise ValueError("Packet comparison uses FP32 partials")
     pool = CollectivePool(mesh, prompt_pairs=True, fp32_partials=not bf16_control)
     sampler = Sampler(mesh)
     print("L1", pool.buf.buffer_address(), sampler.recv.buffer_address(), flush=True)
@@ -96,12 +167,13 @@ def exercise(mesh, bf16_control=False):
     weights[:, taps, :] = coefficients / 32
     down = upload(mesh, weights, True)
     for width in (1, 16, 32, 128, 1024, 2, 4, 6, 8, 256, 512):
-        probe(mesh, pool, width, taps, coefficients, down)
+        probe(mesh, pool, width, taps, coefficients, down, packets=packets)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bf16-control", action="store_true", help="Use the original BF16 exchange and packing")
+    parser.add_argument("--packets", action="store_true", help="Compare FP32 decode packet schedules")
     args = parser.parse_args()
     torch.set_num_threads(2)
     torch.manual_seed(1243)
@@ -113,6 +185,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        exercise(mesh, args.bf16_control)
+        exercise(mesh, args.bf16_control, args.packets)
     finally:
         ttnn.close_mesh_device(mesh)

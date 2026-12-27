@@ -3126,3 +3126,37 @@ the initial weight transfer. Bit 2 overlaps FP32 residual reads
 with relay writes before publishing CB35. The embedding path
 keeps its existing read barriers. Only pipelined wide posts with
 modes 3 and 4 use the probe. Sixteen offline SFPI builds passed.
+
+
+### FP32 decode packets
+
+Dec 27 05:35–05:39 UTC, 0.18 h estimated with validation.
+The cddc2024ed9 development profile reports B1/B16 TP waits
+of 225.59/935.90 µs per step at context 4096. The smaller
+rows fit a single receiver. Two links × 42 × 128 B gives only
+10,752 B per single-user TP contribution. Eliminating the six
+helper notifications per layer may save 10–35 µs per step after
+the extra reads at the shared receiver. At B16 we transmit
+21 chunks in each direction on each link, requiring 17 header
+reuse fences in the current sender. Avoiding those fences and
+the preparation of 34 headers in the transport loop could save
+~1.2–3.8 µs per layer or 60–200 µs per step. At B6, four reuse
+fences suggest about 20–50 µs per step over 52 layers.
+
+* Optional CASCADE_TP_FP32_PACKETS=0..5 only affects FP32
+  decode. Bit 1 packs four rank slots onto one helper per
+  link at B1 and B2, using separate addresses and counters
+  on the two alternating sites.
+* At B4/B6/B8/B16 values 2 and 4 both precompute distinct
+  packet headers for each send. Both reuse the unused end of
+  an outgoing link's 172,032-byte slab. Incoming data remains
+  on separate helpers. Value 2 issues payload and header
+  commands explicitly, 4 uses the combined API. Add one to
+  also change B1 and B2.
+* Host checks exercised 56,448 worker placements and all
+  sender and receiver coordinates with alternating sites and
+  writer layouts. Twelve Blackhole SFPI builds passed.
+  Run `tt.test_tp_alignment --packets` for aligned synthetic
+  comparisons on both sites plus the timing sweep, with
+  opposite signed inputs immediately before each timed run
+  and a second control trace for each width.

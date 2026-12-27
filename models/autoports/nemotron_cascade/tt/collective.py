@@ -128,12 +128,19 @@ class Collective:
             if not requested.issubset(valid_widths):
                 raise ValueError("Split TP receive requires a subset of 2,4,6,8,16")
             split_rx = batch in requested
+        self.tiny = False
+        self.headers = 0
         if self.pool.fp32_partials:
             if transport or rank_sum or batch not in (1, *valid_widths, 32):
                 raise ValueError("FP32 partials require normal send and sum on a compiled batch width")
             # The slab per rank and link reaches 172032 bytes at T32.
             # Put each rank on its own helper and only use two sites.
-            split_rx = True
+            packets = int(os.getenv("CASCADE_TP_FP32_PACKETS", "0"))
+            if packets not in range(6):
+                raise ValueError("Use CASCADE_TP_FP32_PACKETS=0..5")
+            self.tiny = batch <= 2 and bool(packets & 1)
+            self.headers = packets >> 1 if 4 <= batch <= 16 else 0
+            split_rx = not self.tiny
             self.readback = 2 if batch <= 8 else 1
         if split_rx:
             if self.pool.rows != 32 or len(self.pool.worker_gates) != 4:
@@ -169,6 +176,8 @@ class Collective:
             compile_time_args=[self.chunk],
             defines=([("TP_SPLIT_RX", "1")] if self.split_rx else [])
             + ([("TP_FP32", "1")] if self.pool.fp32_partials else [])
+            + ([("TP_TINY", "1")] if self.tiny else [])
+            + ([("TP_HEADERS", str(self.headers))] if self.headers else [])
             + [
                 ("BATCH_SIZE", str(self.batch)),
                 ("TP_DUAL", str(int(direction != 0))),
@@ -255,6 +264,13 @@ class Collective:
         buf, sem = self.pool.buf, self.pool.sem
         all_cores = self.workers.merge(_grid(10, 2 * site, 10, 2 * site + 1))
         base, gate = buf.buffer_address(), ttnn.get_global_semaphore_address(sem)
+        if self.tiny:
+            # Four small rank slots and a single counter per link fit
+            # in the same site slab as split receive. Keep the two
+            # sites disjoint even when changing widths between steps.
+            assert self.pool.fp32_partials and self.batch in (1, 2) and self.payload * 4 <= 172032
+            base += site * 172032
+            gate = ttnn.get_global_semaphore_address(self.pool.worker_gates[2 + site])
         if self.split_rx:
             # Incoming ranks have separate y coordinates. Avoid the payloads
             # and counters of ordinary decode. Each worker owns 344064 bytes.
