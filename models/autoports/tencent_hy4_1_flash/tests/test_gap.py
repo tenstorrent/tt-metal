@@ -82,8 +82,7 @@ def main(out, todo):
                 u.step()
                 ttnn.execute_trace(m, short, cq_id=0, blocking=False)
                 w = words((0,))[0, d.ix[d.r.root]]
-                it = int(w[(M.STATE + 28) // 4]) - cuts[0]  # START of the short one; the head is the item before it
-                u.feed += 1
+                it = int(w[(M.STATE + 28) // 4]) - cuts[0]  # START of the short one; the head is the item before it. It has no head and publishes no feed
                 at = lambda i, k: int(w[(M.STAMPS + (i % 4) * 64) // 4 + k])
                 between.append([at(it - 1, 0), at(it, 8), at(it, 9)])
             x = np.array(between, np.int64)

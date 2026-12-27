@@ -100,7 +100,7 @@ L1 needs stated, inputs announced by a semaphore count, buffers reused by stage 
 | Boundary (owners, root) | partial sums of o_proj or of the MoE outputs from the W cores | updated streams on the owners; next layer input x on every W core |
 
 ## The gap to the floor, one user: where a step's time goes
-Rules, written down on 2026-12-27 at 09:20Z before the first run (`tests/test_gap.py`):
+Rules, written down on 2026-12-27 at 09:14Z before the first run (`tests/test_gap.py`):
 - Build: the commit in the log, fitted experts (the default). Text: 131,072 tokens of the 1M text read by prefill; 1,048,576 repeats these blocks 8 times. Then the cut among the groups is always a tie, so 131,072 is run a second time
   from 8 copies of 16,384 tokens, to see what ties cost.
 - Measured step: median of 3 times 200 free steps on the host's clock. An item lasts from the last item's output sent by the root to its own output sent; the head ends with the token chosen; "between steps" goes on to the next step's
