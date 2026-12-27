@@ -239,9 +239,13 @@ prompts, compared with the first pass. One wrong token or a wait that gives up f
 Prefill's paths that no test had judged one by one (125cdc9e685, 1226_215557_p_paths; the kernels read for them, list in PREFILL.md): prompts of 6 to 135 tokens, last chunks with 6 to 64 real tokens, chunks of 128
 and 512 behind 32,768, starts at 256, 6,400, 7,168 and 7,936 as behind a cached prefix. Prefilled against forced decode KL 0.0000 to 0.0035, against fp32 as close as decode (0.0006 to 0.031 on
 code, 0.0031 to 0.0070 on own_swe32k), repeats bit for bit equal where a prompt ran more than once (the five own_swe32k prompts ran once). The job ended with rc 1, not complete: its last case, own_131k at 130,304 (later portions of scores, wrap of the score ring, against
-fp32), found no reference logits on disk, so that path is not judged yet; it is repeated when the reference is there. Paired over the 3,508 positions of the own_swe32k cases, prefilled minus forced decode is -0.00007 (95% -0.00040 to +0.00027). Also open until then: a chunk
+fp32), found no reference logits on disk, so that path is not judged yet; it was repeated on the merged build, see below. Paired over the 3,508 positions of the own_swe32k cases, prefilled minus forced decode is -0.00007 (95% -0.00040 to +0.00027). Also open until then: a chunk
 of 512 that needs a second portion of scores (from 39,936). One token repeated 120 and 2,100 times ran without a stop and with equal repeats, but its next token is certain whatever is attended to, so equal scores at the cut
 are not judged by it. No kernel counts its paths yet: that a case takes its path is concluded from its lengths. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
+
+On the first eval round's build (d5da20123ad, 1226_224148_p_paths_in, rc 0) all 16 cases ran, every own_* prompt twice with the same bits. Short prompts and short last chunks: prefilled against forced decode KL 0.0000 to
+0.0041; own_swe32k against fp32 0.0031 to 0.0066. The two at 131,072 (later portions of scores, second portion of a 512 chunk), judged on the host against own_131k: 130,500 tokens, 501 positions: KL 0.0140, top-1 95.4;
+130,660 tokens, 401 positions: KL 0.0142, top-1 94.3 (limit KL 0.020; the 95.0 of top-1 is set for the four own_* texts together). Time: 32,868 tokens 4.92 s, 130,500 tokens 22.89 s.
 
 Prefill's sparse attention with memory filled with garbage first (d16a5624f62, 1226_203751_p_dsafresh3, one layer, chunk of 2048): 8 runs, alone and behind another chunk, all the same bits, 0 words written outside the
 chunks' blocks, no value that is not finite; per token against fp64 on the device's choice median 0.0071, max 0.011. This was the first pass of this test on the present kernels.
