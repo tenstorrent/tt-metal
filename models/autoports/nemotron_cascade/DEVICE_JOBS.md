@@ -1,6 +1,6 @@
 # Device jobs
 
-468 completed wrappers, 74 nonzero exits, 10 reset notices, 28.3661 h inside the job command.
+495 completed wrappers, 77 nonzero exits, 10 reset notices, 30.1016 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -478,4 +478,31 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261227-064935 | aa6c74bae36 | tt.test_attention_precision | 0.03584 | 0 | — |
 | 20261227-065144 | 672814df8dc | tt.test_wide_expert | 0.01500 | 0 | — |
 | 20261227-065239 | 5fb083873a1 | tt.test_rows_joint | 0.07168 | 0 | — |
-| 20261227-065657 | 4ab5657b06c | tt.test_wide_expert | — | — | — |
+| 20261227-065657 | 4ab5657b06c | tt.test_wide_expert | 0.01750 | 0 | — |
+| 20261227-065800 | 2eae6342a94 | shell wrapper | 0.06084 | 0 | — |
+| 20261227-070140 | e2e2fc27d4e | tt.test_scan_face | 0.03028 | 0 | — |
+| 20261227-070329 | 99a21b007b4 | tt.test_wide_expert | 0.01667 | 0 | — |
+| 20261227-070429 | 4e38efda017 | tt.test_scan_face | 0.04223 | 0 | — |
+| 20261227-070701 | ab8a0157dc3 | tt.test_attention_streams | 0.01445 | 0 | — |
+| 20261227-070754 | 4052874b1ec | tt.max_suffix | 0.06473 | 0 | — |
+| 20261227-071147 | aa6c74bae36 | tt.test_attention_precision | 0.01361 | 0 | — |
+| 20261227-071236 | aa6c74bae36 | tt.test_attention_precision | 0.01111 | 0 | — |
+| 20261227-071317 | 0aeb4a3b377 | tt.test_rows_joint | 0.11585 | 0 | — |
+| 20261227-072014 | 2eae6342a94 | shell wrapper | 0.04556 | 0 | — |
+| 20261227-072258 | 2eae6342a94 | tt.test_page_schedules | 0.03112 | 0 | — |
+| 20261227-072451 | e6b7ec2c96f | shell wrapper | 0.05140 | 0 | — |
+| 20261227-072756 | ab8a0157dc3 | tt.test_attention_streams | 0.01695 | 0 | — |
+| 20261227-072857 | 3ecd51c4c74 | tt.test_attention_streams | 0.01139 | 0 | — |
+| 20261227-072938 | 2eae6342a94 | tt.test_max_scan | 0.03501 | 0 | — |
+| 20261227-073145 | e6b7ec2c96f | shell wrapper | 0.28142 | 1 | — |
+| 20261227-074838 | 3ecd51c4c74 | shell wrapper | 0.05751 | 0 | — |
+| 20261227-075205 | 626492e9586 | tt.test_wide_expert | 0.01639 | 0 | — |
+| 20261227-075305 | c42cd1f8fa5 | shell wrapper | 0.05807 | 0 | — |
+| 20261227-075634 | 3d13e5aaa13 | tt.test_attention_streams | 0.02361 | 0 | — |
+| 20261227-075759 | b725d88bfaf | tt.test_wide_expert | 0.03668 | 0 | — |
+| 20261227-080011 | 2882b1d29ae | tt.test_wide_schedule | 0.01111 | 0 | — |
+| 20261227-080052 | 53c5624d17f | tt.test_attention_streams | 0.01723 | 0 | — |
+| 20261227-080154 | 3e7237b5135 | shell wrapper | 0.29699 | 1 | — |
+| 20261227-081943 | 3ecd51c4c74 | tt.context_sweep | 0.07307 | 0 | — |
+| 20261227-082407 | 58aba1f5eb3 | shell wrapper | 0.28477 | 1 | — |
+| 20261227-084112 | a23d6fa9cbd | tt.test_attention_precision | — | — | — |

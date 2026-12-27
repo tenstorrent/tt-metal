@@ -1,4 +1,4 @@
-Current item — verify paired-down maximum-context replay and measure first-token timing | 2026-12-27T08:26:50Z | Next — combine state readout, attention and gate corrections | B1 32768 DRAM 62.67%
+Current item — attribute the remaining 1M drift and test the revised probability products | 2026-12-27T08:41:42Z | Next — API timing on shared KV, joint precision build | B1 32768 DRAM 62.67%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 06:57:50 UTC
+### Accounting through 2026-12-27 08:41:42 UTC
 
-$1,331.5085 API-equivalent · 2,552,523,747 tokens
+$1,406.7094 API-equivalent · 2,696,010,506 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -330,8 +330,24 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | measure paired block-floating input weights for early experts | 2162513 | 2144556 | 0 | 5304 | 2167817 | 1.2136 | 0.0225 |
 | trace sensitive attention sources against complete FP32 histories | 17566218 | 17318979 | 0 | 24914 | 17591132 | 9.9021 | 0.2280 |
 | reuse diagnostic descriptors and validate 32K history | 6936694 | 6858609 | 0 | 8869 | 6945563 | 3.7229 | 0.0602 |
-| validate overlapping router and paired KV schedules before integrated replay | 11529182 | 11473862 | 0 | 13537 | 11542719 | 5.5736 | 0.1194 |
-| Total (elapsed) | 2548291625 | 2529552111 | 0 | 4232122 | 2552523747 | 1331.5085 | 29.2985 |
+| validate overlapping router and paired KV schedules before integrated replay | 11529182 | 11473862 | 0 | 13537 | 11542719 | 5.5736 | 0.1195 |
+| integrate measured decode savings and validate first-layer folding | 9874665 | 9843740 | 0 | 10119 | 9884784 | 4.5897 | 0.1203 |
+| integrate folded input, paired KV and earliest compact experts | 14254864 | 14071056 | 0 | 15979 | 14270843 | 7.7380 | 0.1651 |
+| compare batch and prompt schedules at higher precision | 1840802 | 1835185 | 0 | 2881 | 1843683 | 0.8942 | 0.0930 |
+| verify paired lookup continuation and full-page scheduler | 5424905 | 5405513 | 0 | 4205 | 5429110 | 2.4855 | 0.0673 |
+| bound compact down projections and verify earlier full-page staging | 2597798 | 2547568 | 0 | 6251 | 2604049 | 1.6709 | 0.0735 |
+| validate paired expert down accuracy and shared KV replay | 2317845 | 2279808 | 0 | 4974 | 2322819 | 1.4152 | 0.0308 |
+| select expert relay by page completeness and test accuracy at 1M | 7187702 | 7118799 | 0 | 12482 | 7200184 | 3.8980 | 0.0419 |
+| overlap batched expert gates with activation gathers | 29208818 | 29063604 | 0 | 39668 | 29248486 | 14.3739 | 0.2890 |
+| improve maximum-context precision with paired weights through L17 and all dense prompt projections | 7050012 | 7008403 | 0 | 14406 | 7064418 | 3.7125 | 0.0425 |
+| account for precision and speed by prompt width | 8116381 | 7980911 | 0 | 15207 | 8131588 | 4.8844 | 0.0533 |
+| reduce expert multiplier error using the actual distribution of selected scores | 11417437 | 11324010 | 0 | 24586 | 11442023 | 6.2605 | 0.0848 |
+| relay paired B16 expert activations on horizontal rings | 8415569 | 8374002 | 0 | 15545 | 8431114 | 4.3039 | 0.0485 |
+| replay full paired dense projections against the 1M reference | 22392602 | 22082883 | 0 | 33610 | 22426212 | 12.6553 | 0.2633 |
+| isolate attention probability error and improve dense operand alignment | 5786978 | 5757821 | 0 | 8795 | 5795773 | 2.8882 | 0.0438 |
+| validate 256, 512 and 1024 row programs against FP32 layer inputs | 3866676 | 3852886 | 0 | 4868 | 3871544 | 1.8462 | 0.0662 |
+| verify paired-down maximum-context replay and measure first-token timing | 3517172 | 3509360 | 0 | 2957 | 3520129 | 1.5845 | 0.2474 |
+| Total (elapsed) | 2691561851 | 2671607660 | 0 | 4448655 | 2696010506 | 1406.7094 | 31.0295 |
 
 <!-- cost end -->
 
@@ -595,3 +611,4 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * Per-position analysis .007 h, 1M over 351 selected outputs. KL > .020 on 46/33/33 rows for 5d6dc37f56d, e6b7ec2c96f and 3e7237b5135. The last two share 22 such rows and 7 top-1 misses. None of the 140 most confident teacher outputs missed top-1. Position 1048191, from the final prefill logit itself, has maximum KL .2680 and .3128 respectively. This precedes every teacher decode step.
 * a8b50a9548b .018 h through commit. Verified the fixture directory produced by trajectory_layers and added the 156-layer extension to the pending hardware job. Derived geometry from the original agent. Each prefix shares its exact starting position and the same target rows.
 * [3ecd51c4c74 integrated device measurements](measurements/3ecd51c4c74.md), 20261227-081943 .0731 h. B1 4096 5.1195 ms 62.04%, 32768 5.6169 ms 62.67%. Real prefix with all key and value planes, paired prompt inputs on L1/3 and early Mamba and all attention projections. B16 4096 24.6574 ms 64.45%, 32768 30.3874 ms 68.09%. Against cddc2024ed9, B1 at 32768 saves .1881 ms despite +.1694 ms read cost. The selection phase fell .516→.218 ms. The B16 read floor at 32768 increased 3.2095 ms, wall increased 3.0018 ms. B1 32768 nonoverlapped excess from marked families .7243/.6245/.7014/.0208 ms recurrent, attention, experts and vocabulary. T128 54.042 ms including final logits, experts account for 39.928 ms vs .813 ms useful FPU floor. T4096 .705681 s, T32768 6.097868 s with one projection per chunk, 5.94 and 6.74% useful FPU. Extra precision work raises T32768 floor from .410865 to .985458 s. Full profile and one head per prompt on final candidate.
+* 58aba1f5eb3 20261227-082407, 1025.16 s (.285 h). The replay of the 1048064 prefix matched cold logits, **missed** 335/351 with mean KL .0112901, p95 .0486907. Bucket p95 .030995/.081691/.025918/.000700. Paired down and width-specific dense weights did not solve the defect. 2,235,613,184 contiguous bytes/rank remained free. The 1M CPU history reconstruction using 14f0682a647 finished layer 5 in 15227.69 s (4.23 h), reproducing the last 4096-row attention calculation exactly. Remaining CPU work through L18 concurrent. 7b2806be14a paired probability trial queued, compare full masked statistics and preserve original cold outputs for diagnostics.
