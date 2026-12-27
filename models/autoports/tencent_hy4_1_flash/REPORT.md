@@ -1,4 +1,4 @@
-Status: current: GPQA Diamond, 198 questions (report only), on the build that ships, a4b9b169314; all four gates met on it | started at: 2026-12-27T22:43:30Z | next: MMLU-Pro 500, 128/128 once more, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: MMLU-Pro, 500 questions (report only), on the build that ships, a4b9b169314; all four gates met on it, GPQA Diamond 90.9 % | started at: 2026-12-27T23:34:48Z | next: 128/128 once more, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -204,7 +204,7 @@ That leaves out the error of the stored state, which is known up to 131K only (K
 | **Terminal-Bench 2.1, 10 tasks (gate)** | 7 of 10 raw; **5 of 10 audited**; all 10 graded; 402 requests, 0 errors, 1,003,695 tokens; 383 of 402 requests start from a cached prefix (15,479,552 tokens from the cache, 851,115 read) | raw 40-89 %, audited 24-76 % | 5,847 s, 4 at once | 0 of 526,671 | **a4b9b169314** |
 | SWE-bench Pro V1, 10 tasks (gate), first round | 8 of 10 raw; **4 of 10 audited** (a pass that fetched anything from a forge or package index counts as failed); 838 requests, 0 errors, 214,724 tokens; 824 of 838 requests start from a cached prefix | raw 49-94 %, audited 17-69 % | 3,666 s, 4 at once | 0 of 156,095 | 1ad471a7b39, drafter off |
 | Terminal-Bench 2.1, 10 tasks (gate), first round | 9 of 10 raw; **8 of 10 audited**; one task was never graded (grader timed out) and counts as not solved here; 333 requests, 0 errors, 948,489 tokens; 315 of 333 requests start from a cached prefix | raw 60-98 %, audited 49-94 % | 5,538 s, 4 at once | 0 of 515,784 | 1ad471a7b39, drafter off |
-| GPQA Diamond, 198 | not run | | | | |
+| GPQA Diamond, 198 (report only) | 180 of 198 = 90.9 %; 2 cut off at the length limit without an answer; 0 errors, 2,008,683 tokens. Biology 15 of 19, chemistry 82 of 93, physics 83 of 86 | 86.1-94.2 % | 3,077 s, 16 at once | 0 of 148,870 | **a4b9b169314** |
 | MMLU-Pro, 500 seeded | not run | | | | |
 
 SWE-bench Pro on the build that ships: the audit takes off qutebrowser, where the model looked at the upstream repository. The two failures are the same tasks as in the first round (flipt, webclients). No task was cut off, no request failed.
