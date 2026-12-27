@@ -32,7 +32,7 @@ Inspect `replies.jsonl`, `trajectory.json` and test logs for every solved Pro in
 
 ## Comparison with the [model card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md)
 
-One sample per task. Use default thinking, retaining prior reasoning in the server template. The card's recommended temperature is 1.0, top-p 0.95 and top-k disabled. The card omits prompt variants, full task lists, per-turn limits, number of trials and timeout settings. This harness allows 65,536 generated tokens per turn. Agent containers have outbound network access and no host mounts. The task selection, agent prompts and verifier paths below are local choices.
+One sample per task. Use default thinking, retaining prior reasoning in the server template. The card's recommended temperature is 1.0, top-p 0.95 and top-k disabled. The card omits prompt variants, full task lists, per-turn limits, number of trials and timeout settings. Agent turns allow 65,536 generated tokens. Diamond requests allow 131,072 under the [current protocol](#new-fixed-diamond-protocol-from-14794e973b1). Agent containers have outbound network access and no host mounts. The task selection, agent prompts and verifier paths below are local choices.
 
 | Reference | Configuration and differences |
 |---|---|
@@ -69,11 +69,23 @@ Plan 25 minutes plus verification for the short set, then five hours plus verifi
 From the tt-metal checkout root, use the server commit under test. The launcher pins the current harness commit before waiting for the shared job lock. Specify `--harness` to repeat a previous evaluator exactly. The launcher is available from 5b9ae84c0ce. The selected server commit may predate it.
 
 ```bash
-python models/autoports/nemotron_cascade/evals/launch.py --rev "$SERVER_COMMIT" swe2
-python models/autoports/nemotron_cascade/evals/launch.py --rev "$SERVER_COMMIT" swe30 terminal tau
+runner=models/autoports/nemotron_cascade/evals/launch.py
+for suite in gpqa10 swe2 gpqa198 swe30 terminal tau
+do
+    HF_HUB_OFFLINE=1 python "$runner" --rev "$SERVER_COMMIT" --harness "$SERVER_COMMIT" "$suite"
+done
 ```
 
-Each invocation passes through `job.py`. The runner exports the model folder, then the launcher exports the committed evaluator to a separate `harness/` directory. It compares frozen task lists and runs the snapshot's `serving/serve.sh --prefix`. Default user counts are 1, 6, 1 and 6 for the four suites above. The server keeps its normal thinking configuration. Each suite stores its reply log, trajectories, metric snapshots, settings, outcomes and provisional score under the snapshot's suite name. Audit every passing SWE case as above before reporting a final score. The exit trap signals only the server process it started. The launcher checks for remaining containers belonging to the unique run label after the job runner returns, including after a watchdog kill. The idle limit is 600 s to accommodate slow independent grading jobs. The hard limit includes startup time and the trial caps.
+Use separate snapshots for long jobs. A shared server is available for
+development, but an incomplete suite causes a nonzero outer exit.
+The gate checker requires the underlying job to have exited cleanly.
+An incomplete simulated-user trial in a shared job would invalidate
+the snapshot for otherwise complete gated suites. Keep the same
+default settings on every qualified server. Do not add environment
+overrides to restate the defaults. The offline dataset option above
+assumes the authorized pinned dataset is present in the cache.
+
+Each invocation passes through `job.py`. The runner exports the model folder, then the launcher exports the committed evaluator to a separate `harness/` directory. It compares frozen task lists and runs the snapshot's `serving/serve.sh --prefix`. The six respective user counts are 7, 1, 7, 6, 1 and 6. The server keeps its normal thinking configuration. Each suite stores its reply log, trajectories, metric snapshots, settings, outcomes and provisional score under the snapshot's suite name. Audit every passing SWE case as above before reporting a final score. The exit trap signals only the server process it started. The launcher checks for remaining containers belonging to the unique run label after the job runner returns, including after a watchdog kill. The idle limit is 600 s to accommodate slow independent grading jobs. The hard limit includes startup time and the trial caps.
 
 Launcher estimate 0.15 h, actual 03:21:44–03:25:03 UTC (0.055 h). A local loopback server exercised both short Docker tasks, metric snapshots, 4 logged replies, the sampling counter delta, scoring and server teardown with a 72748bd7944 model snapshot and 5b9ae84c0ce harness. No model generations entered these checks.
 
@@ -420,7 +432,7 @@ During the 289.061 s measured run, mean first-token time was 254.75 ms. Active o
 
 Expected 0.08 h from the earlier pair plus startup. Actual measurement 0.080 h, complete device session 13:41:56–13:49:48 UTC (0.131 h). Status monitoring and manual review 13:41:56–13:50:00 (0.134 h overlapping the run). Additional review code and diagnostics 13:12:43–13:13:16, 13:16:07–13:16:18 and 13:25:21–13:25:49 (0.020 h against 0.04 h estimated).
 
-## Reproducible GPQA Diamond inputs
+## Reproducible GPQA Diamond inputs and historical 64K trials
 
 The original ten Record IDs and seeded 198-row permutation in `tasks.json` are unchanged. On December 26 at 14:17:56 UTC, `datasets.load_dataset("Idavidrein/gpqa", "gpqa_diamond", split="train", revision="83022cefff930aea54f654c0b282e74b9eeda5c6")` succeeded through the standard library using the user-confirmed login. The first launcher supporting these inputs is f501db147e7.
 
@@ -433,7 +445,7 @@ python models/autoports/nemotron_cascade/evals/launch.py --rev db4ecd5fea7 --har
 
 One zero-shot streamed chat request per problem, thinking at the model default, temperature 1, top-p 0.95, top-k disabled and up to 65,536 output tokens. Each prompt requests exactly one final Answer line with a choice A through D. The grader checks only the final answer content, excludes reasoning and accepts the existing final-line formats including optional bold markup and parentheses. No retries or judged interpretation of malformed answers. The reference is 84.8% on the [model card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md). The local prompt, answer shuffling, deterministic task order, single attempt, cap, streaming API, exact extraction rule and concurrency are choices where the card lacks a matching protocol.
 
-Run the ten tasks at once. Use 14 concurrent users for 198. Their combined maximum generated length is 917,504 tokens, leaving 131,072 of the shared million-token KV pool for prompts and alignment. From the kit's Nemotron median outputs by level, approximate 100,500 generated tokens across the short set and 2.08M across all 198 before allowing for the long tail. At 200–350 aggregate tokens/s the median-based work estimate is 5–8 minutes for ten and 1.7–2.9 hours for all 198. A few long replies and JIT make these underestimates. Allow about 15–45 minutes for the short test and refine the full-suite estimate after seeing actual answer lengths.
+The original protocol ran ten tasks at once and used 14 concurrent users for 198. The 14 clients had a combined maximum generated length of 917,504 tokens, leaving 131,072 of the shared million-token KV pool for prompts and alignment. From the kit's Nemotron median outputs by level, approximate 100,500 generated tokens across the short set and 2.08M across all 198 before allowing for the long tail. At 200–350 aggregate tokens/s the median-based work estimate is 5–8 minutes for ten and 1.7–2.9 hours for all 198. A few long replies and JIT make these underestimates. Allow about 15–45 minutes for the short test and refine the full-suite estimate after seeing actual answer lengths.
 
 Estimate 0.08 h for the integration, actual 14:17:46–14:20:26 UTC (0.044 h) including commits and testing alongside the τ³ startup. Both launcher choices, all 208 question constructions and final-line grading checks passed. An isolated loopback fixture exercised 10 and 198 streaming responses at 10 and 14 concurrent users. Every call had the requested content, usage, TTFT and finish reason. These were client tests without a model or score.
 
@@ -721,3 +733,50 @@ captures 23:06:43–23:07:34, then check live prompts 23:11:57–23:12:19
 and run full checker 23:17:46–23:18:01 (0.024 h vs 0.05 h).
 Pro audit, timing extraction and reporting 23:18:08–23:19:04 and
 23:20:33–23:20:49 then 23:22:26–23:23:33 (0.039 h vs 0.07 h).
+
+## Long-run readiness review, 2026-12-27 UTC
+
+The c6f141e3fee short server used an experiment override. Its results
+are historical. Final qualification requires the server's committed
+defaults, the same settings capture for API, speed and every gated
+evaluation, and the same load-time weight formats as the physical run.
+The checked script retains both thinking flags from the standard
+server. Only `serving/api.sh` adds the request-level thinking override.
+
+Local checks at 00:19–00:23 UTC passed `check_disconnect.py`,
+`check_tau.py`, `validate.py --check-images` and
+`HF_HUB_OFFLINE=1 python check_gpqa_stream.py --bench 512`.
+This included both agent versions, all 20 selected simulator IDs,
+all 208 loopback prompts and the stop-bearing stream packets.
+The image check queried only the 42 selected local images. All
+42 image names and digests matched `images.jsonl`. There was
+426 GiB free in the snapshot filesystem. These checks used no
+live model requests and changed no sampling or scoring rules.
+
+| Suite | Slots | Agent or request bound | Outer job hard bound incl. startup |
+|---|---:|---|---:|
+| Diamond 10 | 7 | 131,072 output tokens | 22,800 s |
+| Short Pro | 1 | 7,200 s agent, 3,600 s verifier | 22,800 s |
+| Diamond 198 | 7 | 131,072 output tokens | 73,200 s |
+| Pro 30 | 6 | 7,200 s agent, 3,600 s verifier | 55,200 s |
+| Terminal 10 | 1 | 12,900 s sum of agent caps, same for verifiers | 30,000 s |
+| τ³ 20 | 6 | 7,200 s per task | 30,000 s |
+
+Agent model calls have a 5,400 s timeout. The local relay and
+Diamond streaming client allow 7,200 s per transport operation.
+The launcher also keeps a 600 s idle watchdog on each job. A
+fully silent isolated verifier exceeding that window could trigger
+the watchdog before the verifier deadline. Previous maximum oracle
+times were 423.49 s on Pro and 147.66 s on Terminal. No deadline
+or watchdog was extended.
+
+At the c6f141e3fee seven-client smoke rate of 385.79 output tokens/s,
+replaying the old 2,994,400-ID aggregate would take 2.16 h.
+If the nine previously capped questions used the additional 65,536
+IDs each, with all else fixed, this would rise to 2.58 h. This
+calculation is for scheduling only. The actual replies, occupancy,
+lengths and generation rate can differ. Each question receives
+one new attempt at the full configured cap.
+
+Estimated 0.10 h, review, preflight and documentation
+00:19:34–00:22:55 UTC, about 0.056 h, overlapping queued kernel work.

@@ -62,6 +62,23 @@ class Fixture(BaseHTTPRequestHandler):
             )
 
 
+def check_images():
+    from trials import docker
+
+    with Path(__file__).with_name("images.jsonl").open() as stream:
+        original = list(map(json.loads, stream))
+    frozen = {row["id"]: row for row in original}
+    assert len(frozen) == len(original) == 42
+    selected = jobs("swe2") + jobs("swe30") + jobs("terminal")
+    assert len(selected) == len(frozen) and {row["id"] for row in selected} == frozen.keys()
+    names = [row["image"] for row in selected]
+    observed = docker("image", "inspect", "--format", "{{.Id}}", *names).splitlines()
+    for task, digest in zip(selected, observed, strict=True):
+        row = frozen[task["id"]]
+        assert task["image"] == row["image"] and digest == row["digest"], task["id"]
+    print("All 42 local Pro and Terminal images match the frozen digests", flush=True)
+
+
 def validate(docker):
     assert [len(jobs(s)) for s in ("swe2", "swe30", "terminal", "tau")] == [2, 30, 10, 20]
     assert not set(TASKS["swe"]["short"]) & set(TASKS["swe"]["long"])
@@ -124,4 +141,10 @@ def validate(docker):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--docker", action="store_true")
-    validate(p.parse_args().docker)
+    p.add_argument(
+        "--check-images", action="store_true", help="Check all frozen local image IDs without launching them"
+    )
+    options = p.parse_args()
+    if options.check_images:
+        check_images()
+    validate(options.docker)
