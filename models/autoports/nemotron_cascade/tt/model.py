@@ -131,7 +131,7 @@ def weight_tiles(m, *, page=False):
     )
     # Decoding consumes the same columns regardless of which subset
     # of paired planes is used for an independent prompt page.
-    decode_up = decode_down = decode_o = 0
+    decode_up = decode_down = decode_o = decode_qkv = 0
     for i, l in enumerate(m.layers):
         if l["mode"] == "MOE":
             continue
@@ -144,10 +144,11 @@ def weight_tiles(m, *, page=False):
             decode_up += int(hi)
             decode_down += int(lo)
         else:
-            assert l["mode"] == "ATTENTION" and not hi
+            assert l["mode"] == "ATTENTION"
+            decode_qkv += int(hi)
             decode_o += int(lo)
-    if decode_up or decode_down or decode_o:
-        precise.update(decode_m_up=decode_up, decode_m_down=decode_down, decode_o=decode_o)
+    if decode_up or decode_down or decode_o or decode_qkv:
+        precise.update(decode_m_up=decode_up, decode_m_down=decode_down, decode_o=decode_o, decode_qkv=decode_qkv)
     if mask := sum(1 << j for j, l in enumerate(experts) if "prompt_expert" in l):
         assert all(l.get("wide_expert") for l in experts if "prompt_expert" in l)
         from .projection_planes import clipped_experts

@@ -743,8 +743,8 @@ def run(
             if not (wide_mamba or attention_mode == 4) or not clipped_planes():
                 raise ValueError("Decode pairs require wide Mamba or mode-4 GQA and clipped paired prompt weights")
             if pair_up:
-                if not wide_mamba:
-                    raise ValueError("Paired decode input is only implemented for Mamba")
+                # The input on both Mamba and GQA is 84 K tiles.
+                # Their 81 and 40 N tiles only change the DRAM stride.
                 if prompt_up is None or prompt_up.shape[-2] != 5376:
                     raise ValueError("Missing paired decode input projection")
                 up = prompt_up

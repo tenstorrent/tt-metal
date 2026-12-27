@@ -9,7 +9,7 @@
 namespace ckernel::sfpu {
 template <int bands>
 inline void split_attention_output() {
-#ifdef CLIP_DENSE
+#if defined(CLIP_DENSE) && (!defined(DECODE_PAIR_UP) || defined(DECODE_PAIR_DOWN))
     split_face_row<bands, 6>();
 #elif defined(FACE_SPLIT_BITS)
     split_face_row<bands>();

@@ -66,7 +66,15 @@ def prompt_bytes(data, storage):
     compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
     # The shared traffic template includes decode-only projection
     # weight copies. Charge the prompt's own paired columns below.
-    compulsory -= D * 2 * (2592 * p.get("decode_m_up", 0) + 1024 * (p.get("decode_m_down", 0) + p.get("decode_o", 0)))
+    compulsory -= (
+        D
+        * 2
+        * (
+            1280 * p.get("decode_qkv", 0)
+            + 2592 * p.get("decode_m_up", 0)
+            + 1024 * (p.get("decode_m_down", 0) + p.get("decode_o", 0))
+        )
+    )
     if data["length"] >= 128:
         compulsory += (
             D * 2 * (2592 * p.get("prompt_m_up", 0) + 1024 * p.get("prompt_m", 0) + 2304 * p.get("prompt_a", 0))

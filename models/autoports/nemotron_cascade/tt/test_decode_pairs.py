@@ -83,7 +83,7 @@ def probe(mesh, pool, weights, data, index, batches):
             launch(6)
             launch(7)
 
-        choices = (0, 2) if attn or not index else (0, 1, 2, 3)
+        choices = (0, 2) if not index else (0, 1, 2, 3)
         for mask in choices:
             with patch.dict(
                 os.environ,

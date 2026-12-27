@@ -48,9 +48,10 @@ def check_precision(data):
         ):
             raise ValueError("Inconsistent page precision profile")
         return
-    if isinstance(data, dict) and any(k in data for k in ("decode_m_up", "decode_m_down", "decode_o")):
-        base = {k: v for k, v in data.items() if k not in ("decode_m_up", "decode_m_down", "decode_o")}
+    if isinstance(data, dict) and any(k in data for k in ("decode_m_up", "decode_m_down", "decode_o", "decode_qkv")):
+        base = {k: v for k, v in data.items() if k not in ("decode_m_up", "decode_m_down", "decode_o", "decode_qkv")}
         check_precision(base)
+        qkv = data.get("decode_qkv", 0)
         up, down, o = data.get("decode_m_up"), data.get("decode_m_down"), data.get("decode_o")
         if (
             type(up) is not int
@@ -60,8 +61,10 @@ def check_precision(data):
             or not 0 <= down <= base["history"]
             or type(o) is not int
             or not 0 <= o <= ATTN
-            or (o and base["attention"] != 4)
-            or not up + down + o
+            or type(qkv) is not int
+            or not 0 <= qkv <= ATTN
+            or ((o or qkv) and base["attention"] != 4)
+            or not up + down + o + qkv
         ):
             raise ValueError("Invalid decode projection plane counts")
         return
@@ -165,7 +168,7 @@ def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
 
 
 def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048, precision=None):
-    history = paired = keys = values = folded = extra_up = extra_down = extra_o = 0
+    history = paired = keys = values = folded = extra_up = extra_down = extra_o = extra_qkv = 0
     if precision is not None:
         check_precision(precision)
         history = precision["history"]
@@ -175,6 +178,7 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         folded = precision.get("folded", 0)
         extra_up = precision.get("decode_m_up", 0)
         extra_down = precision.get("decode_m_down", 0)
+        extra_qkv = precision.get("decode_qkv", 0)
         extra_o = precision.get("decode_o", 0)
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
@@ -185,7 +189,7 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         "M parameters": MAMBA * (48 * 7 * 32 * 2 + 2 * 1024 * 4),
         "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2) + history * batch * 1536 * 3 * 2,
         "M out": (MAMBA + extra_down) * 1024 * D * 2,
-        "QKV": ATTN * 1280 * D * 2,
+        "QKV": (ATTN + extra_qkv) * 1280 * D * 2,
         "KV": (2 * ATTN + keys + values) * batch * context * 128 * 2,
         "O": (ATTN + extra_o) * 1024 * D * 2,
         "router": MOE * (128 * D * 2 + 128 * 4) + paired * 128 * D * 2,

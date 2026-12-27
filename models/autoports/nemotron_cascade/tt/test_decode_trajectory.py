@@ -30,7 +30,11 @@ def controls(model):
         "attention": ([], attention),
         "early": (recurrent[1:3], recurrent[:3]),
         "both": (recurrent[1:3], recurrent[:3] + attention),
-        "dense": (recurrent[1:], recurrent + attention),
+        "qkv": (attention, []),
+        "gqa": (attention, attention),
+        "early_qkv": (recurrent[1:3] + attention[:2], recurrent[:3] + attention[:2]),
+        "wide": (recurrent[1:3] + attention, recurrent[:3] + attention),
+        "dense": (recurrent[1:] + attention, recurrent + attention),
     }
 
 
