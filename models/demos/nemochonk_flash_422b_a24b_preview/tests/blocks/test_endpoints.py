@@ -2,21 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Real BF16 embedding and validation head with first, pad and last IDs."""
-import os
 
 import torch
 
 import ttnn
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.validation_head import ValidationHead
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashEmbedding
 
 
 @stage_mesh
-def test_wide_endpoints(mesh_device, device_params):
+def test_wide_endpoints(mesh_device, device_params, layer_reference):
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[])
+    ref = layer_reference()
     vocab = ref.cfg["vocab_size"]
     embed = FlashEmbedding(mesh, vocab_size=vocab, emb_dim=ref.H, torch_weight=ref.embed_weight(), sp_axis=0, tp_axis=1)
     g = torch.Generator().manual_seed(226)

@@ -93,26 +93,29 @@ def test_flat_gather_layout(mesh):
 def test_flat_gather_device(mesh, rounds, per):
     """Two rounds on fresh tensors (a model gathers every layer: the second hits the program cache); per: gather in
     batches of that many experts (gather_batches, the sources of a batch only), else all at once."""
-    fw = flat_weights_module()
     lay = _lay(mesh)
     fm = flat_face_map(H, I, E, lay)
     kept = []  # (the rounds' sources stay allocated: each round's at other addresses)
     for seed in range(1, rounds + 1):
-        kept += _device_round(mesh, fw, lay, fm, seed, per)
+        weights = [tuple(m.to(torch.bfloat16) for m in w) for w in _weights(seed)]
+        kept += check_device_gather(mesh, lay, fm, weights, per)
     for t in kept:
         ttnn.deallocate(t)
 
 
-def _device_round(mesh, fw, lay, fm, seed, per=None):
-    W = [tuple(m_.to(torch.bfloat16) for m_ in w) for w in _weights(seed)]
+def check_device_gather(mesh, lay, fm, weights, per=None, *, all_chips=False):
+    """Compare the two packed regions with the host layout, returning sources for address-reuse tests."""
+    fw = flat_weights_module()
+    stride = len(weights[0])
+    tiles = weights[0][0].numel() // (32 * 32)
     dt = ttnn.bfloat4_b
     rep = ttnn.ReplicateTensorToMesh(mesh)
     srcs = [
         ttnn.from_torch(m_.reshape(1, 1, *m_.shape), dtype=dt, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
-        for w in W
+        for w in weights
         for m_ in w
     ]
-    regions, dregs = fw.flat_weight_regions(W, lay)
+    regions, dregs = fw.flat_weight_regions(weights, lay)
     banks = lay["dram_banks"]
     for name, regs in (("w_gu", regions), ("w_d", dregs)):
         want = fw.bank_sharded([regs], banks, dt, mesh, replicate=True)
@@ -120,12 +123,14 @@ def _device_round(mesh, fw, lay, fm, seed, per=None):
         if per is None:
             gather(mesh, srcs, fm[name], dst)
         else:
-            for e0, e1, sub in gather_batches({name: fm[name]}, (H // 32) * (I // 32), E, per):
+            for e0, e1, sub in gather_batches({name: fm[name]}, tiles, len(weights), per, nongated=stride == 2):
                 rows, m = sub[name]
-                gather(mesh, srcs[3 * e0 : 3 * e1], m, dst, pages=rows)
-        a = ttnn.to_torch(ttnn.get_device_tensors(dst)[0])
+                gather(mesh, srcs[stride * e0 : stride * e1], m, dst, pages=rows)
         b = ttnn.to_torch(ttnn.get_device_tensors(want)[0])
-        assert torch.equal(a, b), f"{name}: {int((a != b).sum())} values differ from the weight prep"
+        chips = ttnn.get_device_tensors(dst)
+        for chip in chips if all_chips else chips[:1]:
+            a = ttnn.to_torch(chip)
+            assert torch.equal(a, b), f"{name}: {int((a != b).sum())} values differ from the weight prep"
         ttnn.deallocate(dst)
         ttnn.deallocate(want)
     return srcs

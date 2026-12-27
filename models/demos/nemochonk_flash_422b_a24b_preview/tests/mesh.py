@@ -20,6 +20,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt import decoder
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter import FlashAdapter
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.weight_cache import claim_routed_cache
+from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
 
 def routed_cache(mesh, checkpoint):
@@ -77,6 +78,12 @@ def allocation(mesh):
     ttnn.synchronize_device(mesh)
     view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     return (view.total_bytes_allocated_per_bank, view.total_bytes_free_per_bank, mesh.num_program_cache_entries())
+
+
+def check_block(name, actual, expected, *, pcc=0.99, slice_dim=None):
+    assert_accurate(
+        expected.float(), actual.float(), name=name, pcc_threshold=pcc, nrmse_threshold=0.10, slice_dim=slice_dim
+    )
 
 
 def read(t):

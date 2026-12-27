@@ -12,11 +12,10 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import prefix_chunk_input
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device, prefix_chunk_input
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, write_chunk_metadata
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import transport_traces
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import global_ids, transport_traces
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import selected_rows
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.dsa_attention import FlashDsa
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.indexer import SPARSE_DISPATCH_FROM
@@ -26,16 +25,12 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
 
 @stage_mesh(trace_region_size=128 << 20)
-def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, expect_error):
+def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, expect_error, layer_reference):
     # The two stage processes cover both trace widths without rebuilding the same 1M history.
     rank = int(os.environ["M5_RANK"])
     width = (1, 4)[rank]
     mesh = mesh_device
-    ref = NemoChonkReference(
-        os.environ["M5_CHECKPOINT"],
-        layers=FlashConfig.DSA_LAYERS[rank * 6 : (rank + 1) * 6],
-    )
-    request.addfinalizer(ref.ckpt.close)
+    ref = layer_reference(*FlashConfig.DSA_LAYERS[rank * 6 : (rank + 1) * 6])
     stage_config = FlashStage.build(ref.cfg, rank, forward_chunks=width, users=16)
     depth = stage_config.layout.padded_extent
     slots = stage_config.token_slots()
@@ -207,20 +202,6 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
 
     # Partial chunks use eager metadata. Compare the end of a direct request
     # with the shorter prefill cut when the serving path reserves 64 tokens.
-    selected = []
-    finalize = att.indexer.finalize_distribution
-
-    def capture(local, state):
-        indices = finalize(local, state)
-        selected.append(
-            ttnn.to_torch(indices, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(0, 1)))
-            .reshape(CHUNK, -1)
-            .int()
-            .clone()
-        )
-        return indices
-
-    monkeypatch.setattr(att.indexer, "finalize_distribution", capture)
     for slot in reversed(owners):
         x = read(inputs[slot, 0])
         for end in (DEPTH + 1, tail + CHUNK):
@@ -232,19 +213,13 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
             # Give ignored tokens a different value in every replay.
             padded = x.clone()
             padded[:, :, count:] = 17 if expected_rows is None else -23
-            dev = ttnn.from_torch(
-                padded,
-                device=mesh,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3)),
-            )
-            result = att(dev, cache, slot=slot, start=tail, end=end)
+            dev = chunk_to_device(mesh, padded, (2, 3))
+            with selected_rows(att) as selected:
+                result = att(dev, cache, slot=slot, start=tail, end=end)
             actual = read(result).reshape(CHUNK, -1)[:count]
+            ids = global_ids(mesh, selected.pop()).reshape(CHUNK, -1)[:count]
             ttnn.deallocate(result)
             ttnn.deallocate(dev)
-            assert len(selected) == 1
-            ids = selected.pop()[:count]
             assert (ids >= 0).all() and (ids <= torch.arange(tail, end)[:, None]).all()
             assert (ids.sort(1).values.diff(dim=1) > 0).all()
             assert ids.min() < tail - CHUNK

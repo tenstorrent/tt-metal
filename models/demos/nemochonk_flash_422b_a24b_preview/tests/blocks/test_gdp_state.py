@@ -14,7 +14,6 @@ from models.demos.common.prefill.prefill_chunk import INVALID_SLOT
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS, FlashGDP
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
@@ -104,11 +103,10 @@ def test_gdp_dynamic_state(mesh_device, device_params):
 
 
 @stage_mesh(trace_region_size=128 << 20)
-def test_gdp_relay_trace(mesh_device, device_params, request):
+def test_gdp_relay_trace(mesh_device, device_params, layer_reference):
     """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[0])
-    request.addfinalizer(ref.ckpt.close)
+    ref = layer_reference(0)
     stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
     state = StageState.allocate(mesh, stage)
     block = FlashGDP(mesh, ref.w[0], stage.layout, eps=ref.eps)

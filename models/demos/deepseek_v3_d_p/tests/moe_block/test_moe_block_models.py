@@ -997,30 +997,36 @@ def _landing_params(stages=None):
     return out
 
 
-@pytest.mark.parametrize(
-    "model, mesh, mesh_device, device_params",
-    _landing_params({m: ("4x4",) for m in ("glm53", "kimi_k3_1", "mistral_large_4_stage", "mistral_5_flash")}),
-    indirect=["mesh_device", "device_params"],
+@_parametrize(
+    [BlockCase(m, "4x4", 2560) for m in ("glm53", "kimi_k3_1", "mistral_large_4_stage")]
+    + [c for c in CASES if c.model == "mistral_5_flash" and c.pad is None]
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
-def test_head_plan_weight_traffic(model, mesh, mesh_device, device_params):
+def test_head_plan_weight_traffic(case, mesh_device, device_params):
     """Read the actual 4x4 shared-engine packing without running any kernels."""
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
+    model = case.model
     m = MODELS[model]
+    flash = model == "mistral_5_flash"
+    width = len(case.chunks) if case.chunks else 1
     try:
-        ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer)
-        block = ffn._block(2560)
+        opts = mbf.MoEBlockFfnOptions(align_head_to_chunks=flash)
+        ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, options=opts)
+        block = ffn._block(case.chunk, width)
         plan = block.head_fit.planned[0]
         d = ffn.dims
         assert plan.parts["engine_weight_reads"] in (1, plan.layout.row_chunks)
-        assert plan.parts["shared_input_step_bytes"] == (2 * 11 * 2048 if model == "mistral_5_flash" else 0)
+        assert plan.parts["shared_input_step_bytes"] == (2 * 11 * 2048 if flash and width == 1 else 0)
+        if flash:
+            assert block.resources.config.forward_chunks == block.row_blocks == width
+            assert block.splits == plan.layout.row_chunks == plan.parts["engine_weight_reads"] == 1
         assert block.dtypes.shared_weights == ttnn.bfloat8_b
         assert block.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
         assert block.dtypes.routed_weights == ttnn.bfloat4_b
         # Up and down, plus gate on the gated models. Count the TP shard
         # of the latent projection. K3.1 has padded passes in this layout.
-        matrices = 2 if model == "mistral_5_flash" else 3
+        matrices = 2 if flash else 3
         width = matrices * d.shared_expert_hidden_dim + (d.latent_dim or 0)
         logical_bytes = (d.emb_dim // 32) * (width // 4 // 32) * 1088
         packed_bytes = plan.parts["engine_weight_bytes"]

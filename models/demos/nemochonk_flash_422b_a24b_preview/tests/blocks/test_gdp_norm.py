@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Keep the KDA gate and check the GDP order, row selection and per-head weights."""
-from time import perf_counter
 
 import torch
 
 import ttnn
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import compute_config
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 
 @stage_mesh(trace_region_size=16 << 20)
@@ -61,20 +61,11 @@ def test_gdp_norm(mesh_device, device_params, expect_error):
         err = (got - expect).norm() / expect.norm()
         print("Flash gate", first, silu, "error", float(err))
         assert err < 0.01
-        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-        y = run(**kwargs)
-        ttnn.end_trace_capture(mesh, tid, cq_id=0)
-        try:
-            ttnn.synchronize_device(mesh)
-            t = perf_counter()
-            for _ in range(25):
-                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(mesh)
-            print("Flash gate us", 1e6 * (perf_counter() - t) / 25)
-            for chip in ttnn.get_device_tensors(y):
+        with TracedStep(mesh, lambda: run(**kwargs), compile_runs=0) as trace:
+            trace.capture()
+            trace.replay()
+            for chip in ttnn.get_device_tensors(trace.output):
                 torch.testing.assert_close(ttnn.to_torch(chip).float(), got, rtol=0, atol=0)
-        finally:
-            ttnn.release_trace(mesh, tid)
         if first:
             for stride, offset in ((0, 0), (step, step), (7, 0)):
                 with expect_error(RuntimeError, "stride must divide"):

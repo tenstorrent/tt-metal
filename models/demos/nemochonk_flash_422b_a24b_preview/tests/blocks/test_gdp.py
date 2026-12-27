@@ -3,28 +3,28 @@
 
 """Feed real Flash activations to K3.1's direct recurrence on the 40 unique head owners."""
 
-import os
 
 import torch
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDA_PREP_OUTPUT_BF16_MASK
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference, l2norm
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.gdp_reference import local_recurrence, scan_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import read_gdp
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_block, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS, FlashGDP, gate_and_norm
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import FlashStage
 
 
 @stage_mesh
-def test_gdp_owners(mesh_device, device_params):
+def test_gdp_owners(mesh_device, device_params, layer_reference):
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[0])
+    ref = layer_reference(0)
     stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=1)
     owners = torch.full((4, 4, 3), 40)
     for head in range(40):
@@ -93,9 +93,9 @@ def test_gdp_owners(mesh_device, device_params):
 
 
 @stage_mesh
-def test_flash_gdp_full(mesh_device, device_params):
+def test_flash_gdp_full(mesh_device, device_params, layer_reference):
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[0])
+    ref = layer_reference(0)
     stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
     layout = stage.layout
     block = FlashGDP(mesh, ref.w[0], layout, eps=ref.eps)
@@ -108,13 +108,7 @@ def test_flash_gdp_full(mesh_device, device_params):
         ids = torch.randint(0, ref.cfg["vocab_size"], (2560,), generator=generator)
         h = ref.embed_weight()[ids].float().repeat_interleave(3, dim=0)
         x = ref.component(0, "attn_norm")(ctx, h).bfloat16()
-        device_x = ttnn.from_torch(
-            x[order][None, None],
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
-        )
+        device_x = chunk_to_device(mesh, x[order][None, None], (2, 3))
         y = block.forward_slot(device_x, slabs, layer=0, slot=1, start=start, length=length)
         history, carry = slabs.gdp.read(0, 1, start + length, start + length)[:2]
         actual = (
@@ -125,18 +119,12 @@ def test_flash_gdp_full(mesh_device, device_params):
         actual = actual[torch.tensor(order).argsort()][:length]
         expected = ref.component(0, "attention")(ctx, x[:length].float())
         rec, conv = read_gdp(layout, history, carry)
-        checks = []
         for label, a, b, threshold in (
             ("projection", actual, expected, 0.99),
             ("carry", rec, ctx.state.rec, 0.995),
             ("conv", conv, ctx.state.conv, 0.995),
         ):
-            pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
-            error = ((a - b).norm() / b.norm()).item()
-            print("Flash GDP full", start, label, pcc, error)
-            checks.append(pcc >= threshold and error <= 0.10)
-        assert all(checks)
-    ref.ckpt.close()
+            check_block(f"GDP {label} at {start}", a, b, pcc=threshold)
 
 
 @stage_mesh

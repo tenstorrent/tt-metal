@@ -1,15 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 
 import torch
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_block, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import global_ids
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import selected_rows
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.dsa_attention import FlashDsa
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import AttentionCache
 
@@ -27,23 +29,16 @@ def _check_projected_rows(block, x, device_input, weights):
         for name, got in (("wq", rows(query)), ("wv", v), ("wk", k)):
             expected = x.float() @ weights[f"attention.{name}.weight"].T.float()
             expected = expected.view_as(got)
-            rel = (got - expected).flatten(1).norm(dim=1) / expected.flatten(1).norm(dim=1)
-            assert torch.all(rel <= 0.10), (name, rel.tolist())
-            x1, x2 = got.flatten(1), expected.flatten(1)
-            pcc = torch.nn.functional.cosine_similarity(
-                x1 - x1.mean(dim=1, keepdim=True), x2 - x2.mean(dim=1, keepdim=True), dim=1
-            )
-            assert torch.all(pcc >= 0.995), (name, pcc.tolist())
+            check_block(name, got, expected, pcc=0.995, slice_dim=0)
     finally:
         ttnn.deallocate(query)
         ttnn.deallocate(kv)
 
 
 @stage_mesh
-def test_two_chunks(mesh_device, device_params, request, monkeypatch):
+def test_two_chunks(mesh_device, device_params, request, monkeypatch, layer_reference):
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[3])
-    request.addfinalizer(ref.ckpt.close)
+    ref = layer_reference(3)
     block = FlashDsa(
         mesh,
         ref.cfg,
@@ -55,6 +50,8 @@ def test_two_chunks(mesh_device, device_params, request, monkeypatch):
         slots=2,
     )
     request.addfinalizer(block.release_sparse_mla_overlap_manager)
+    index = block.indexer
+    assert index._idx_wq_b.dtype == index._idx_wk.dtype == ttnn.bfloat16
     cache = AttentionCache.allocate(mesh, extent=5120, layers=1, slots=2)
     gathered = AttentionCache.allocate(mesh, extent=5120, layers=1, slots=2)
     assert cache.kvpe.storage.dtype == ttnn.fp8_e4m3 and cache.kvpe.storage.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -79,21 +76,22 @@ def test_two_chunks(mesh_device, device_params, request, monkeypatch):
     for start, length in ((0, 2560), (2560, 2560), (0, 672), (672, 2560), (3232, 641)):
         order = rotate_chunk_tokens(list(range(2560)), start, 4)
         x = torch.randn(2560, 5632, dtype=torch.bfloat16, generator=g)
-        dev = ttnn.from_torch(
-            x[order].view(1, 1, 2560, -1),
-            device=mesh,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3)),
-        )
+        dev = chunk_to_device(mesh, x[order][None, None], (2, 3))
         if (start, length) in ((0, 2560), (672, 2560)):
             _check_projected_rows(block, x[order], dev, ref.w[3])
         # Keep an independent cache with the original TP gather. Compare all
         # 16 shards, the slot not written and the tail cleared for D-gen.
+        full = length == 2560 and start % 2560 == 0
         with monkeypatch.context() as baseline:
             baseline.setattr(block, "_direct_kv_write", False)
             ttnn.deallocate(block.write_kv(dev, gathered, 1, start, start + length))
-        out = block(dev, cache, slot=1, start=start, end=start + length)
+            if full:
+                baseline.setattr(index, "_sequence_sharded_keys", False)
+                index.write_k(
+                    dev, 640, start, cache_user_id=1, index_kbuf=gathered.index_key, actual_end=start + length
+                )
+        with selected_rows(block if full else None) as picks:
+            out = block(dev, cache, slot=1, start=start, end=start + length)
         assert torch.equal(read_pages(cache.kvpe.storage), read_pages(gathered.kvpe.storage))
         got = (
             ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3)))
@@ -103,11 +101,20 @@ def test_two_chunks(mesh_device, device_params, request, monkeypatch):
         got = got[torch.tensor(order).argsort()][:length]
         ctx = ref.chunk_context(3, start, length, state)
         ids = ref.component(3, "indexer")(ctx, x[:length].float())
+        if full:
+            assert picks[0].dtype == ttnn.uint32
+            selected = global_ids(mesh, picks.pop()).reshape(length, -1)
+            recall = assert_index_selection(ids, selected, start_pos=start, recall_threshold=0.95)
+            assert recall.min() >= 0.925
+            # The former TP gather reduces in a different order. Compare each BFP8_B key and every untouched row.
+            direct, previous = (read_pages(t.index_key)[1].float() for t in (cache, gathered))
+            rows = previous.norm(dim=-1)
+            assert int((rows > 0).sum()) == start + length
+            assert torch.equal(direct[rows == 0], previous[rows == 0])
+            assert ((direct - previous).norm(dim=-1) / rows.clamp_min(1e-12)).max() <= 0.10
+            assert torch.corrcoef(torch.stack([direct.flatten(), previous.flatten()]))[0, 1] >= 0.99
         expected = ref.component(3, "attention")(ctx, x[:length].float(), ids)
-        error = (got - expected).norm() / expected.norm()
-        pcc = torch.corrcoef(torch.stack([got.flatten(), expected.flatten()]))[0, 1]
-        print("Flash DSA", start, pcc.item(), error.item())
-        assert pcc >= 0.99 and error <= 0.10
+        check_block(f"DSA at {start}", got, expected)
         if start == 672:
             # Global rows [3200,3360) map to the second local stripe of SP1/TP0.
             for tensor in (cache.kvpe.storage, cache.index_key):
