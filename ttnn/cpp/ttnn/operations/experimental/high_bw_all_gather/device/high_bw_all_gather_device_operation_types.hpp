@@ -28,7 +28,6 @@ struct HighBwAllGatherParams {
     bool linearized_mesh_ring = false;
     // Full-mesh mode only: mesh axis outermost in the gathered (stripe) order; 0 = row-major.
     uint32_t full_mesh_outer_axis = 0;
-    bool gather_row_prefix = false;
 
     // Fabric setup info
     tt::tt_fabric::FabricConfig fabric_config = tt::tt_fabric::FabricConfig::DISABLED;

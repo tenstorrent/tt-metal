@@ -505,8 +505,6 @@ class SparseKvTransport:
             **slot_meta_kwargs,
             **extent_kwargs,
         )
-        if raw and output.shape[-1] < storage.shape[-1]:
-            gather_kwargs["gather_row_prefix"] = True
         # Externally scheduled resources (#54740): when the caller is overlapping index selection with
         # this gather, the gather runs on its own sub-device core grid and signals through the two
         # semaphores instead of owning the whole compute rectangle. None = the standalone path.

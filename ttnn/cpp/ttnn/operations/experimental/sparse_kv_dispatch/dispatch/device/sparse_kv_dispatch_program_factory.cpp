@@ -679,9 +679,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     const uint32_t n_cores = static_cast<uint32_t>(all_cores.size());
 
     // geometry
-    const uint32_t page_stride = t.input_tensor.buffer()->aligned_page_size();
-    const uint32_t row_bytes = t.output_tensor.buffer()->aligned_page_size();
-    TT_FATAL(row_bytes <= page_stride, "sparse_kv_dispatch row exceeds the source page size");
+    const uint32_t row_bytes = t.input_tensor.buffer()->aligned_page_size();
     const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     uint32_t B = 0;
     while (slot_rows_offset(B + 1) + (B + 1) * row_bytes <= max_payload) {
@@ -699,16 +697,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     const bool has_batch = t.batch_index_tensor.has_value();
     const uint32_t owner_blocks = tt::div_up(p.max_rows / p.stripe_chunk, N);
     // Stamped arrivals (dispatch_common.hpp): packets land without the router's per-packet write flush, which
-    // serialises every link. The stamp needs 16 B in the destination padding. A compact transfer never
-    // writes back to the wider source row. A packet must be one NoC burst (Blackhole: 256 x 64 B,
+    // serialises every link. The stamp sits in row padding, so it needs 16 B of it (both tensors: the stamp also
+    // reaches the output's rows, in their padding). A packet must be one NoC burst (Blackhole: 256 x 64 B,
     // noc_parameters.h): the router's local write is then a single NoC packet, whose flits land in order, so the
     // trailer stamp lands last. Blackhole only (Wormhole's burst is 8 KB).
     bool seq = false;
     {
-        const uint32_t logical = t.output_tensor.logical_shape()[-1] * t.output_tensor.element_size();
+        const uint32_t logical = std::max(
+            t.input_tensor.logical_shape()[-1] * t.input_tensor.element_size(),
+            t.output_tensor.logical_shape()[-1] * t.output_tensor.element_size());
         constexpr uint32_t kMaxNocBurstBlackhole = 16384;
         seq = t.input_tensor.device()->arch() == tt::ARCH::BLACKHOLE && max_payload <= kMaxNocBurstBlackhole &&
-              row_bytes >= logical + kStampTrailerBytes;
+              row_bytes >= logical + 16 && t.output_tensor.buffer()->aligned_page_size() == row_bytes;
     }
     // The planner's line sets (one a dealt unit): the whole groups' share, plus 4 for the adaptive cold split (at most
     // ~2 units a planner) and the split hot groups. The kernel splits only within this.
@@ -850,7 +850,6 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"pool", pool},
         {"stage", stage},
         {"row_bytes", row_bytes},
-        {"page_stride", page_stride},
         {"stripe", p.stripe_chunk},
         {"cb_ctrl", kCtrl},
         {"cb_stage", kStage},

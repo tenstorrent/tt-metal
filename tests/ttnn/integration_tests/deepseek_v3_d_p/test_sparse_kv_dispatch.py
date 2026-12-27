@@ -320,50 +320,6 @@ def _case_exact(mesh_device, fabric, kv_fmt, slabs, picks):
         logger.info(f"{fabric} call {call}: every entry reads its row, nothing else written")
 
 
-def _case_vk(mesh_device, fabric):
-    """Check both packet sizes and landing pitches in one program cache, including local copies and partial packets."""
-    n = mesh_device.get_num_devices()
-    maximum = 4 * n * STRIPE
-    cache, width, dtype = _cache(mesh_device, 2, maximum, "fp8", seed=54)
-    assert width == 656 and dtype == ttnn.fp8_e4m3
-    dispatch = Dispatch(mesh_device, maximum, width, dtype)
-    prefix = ttnn.empty(
-        (1, 1, dispatch.output.shape[2], 528), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device
-    )
-
-    def read(tensor):
-        raw = ttnn.to_torch(tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-        return raw.contiguous().view(torch.uint8).reshape(n, -1, tensor.shape[2], tensor.shape[-1]).clone()
-
-    initial = read(cache)
-    reference = initial.transpose(0, 1).reshape(2, maximum, width)
-    rng = np.random.default_rng(54)
-    picks = np.full((n, STRIPE, TOPK), maximum, dtype=np.int64)
-    for chip in range(n):
-        valid = 1 + 5 * chip
-        picks[chip, :, :valid] = rng.integers(0, maximum, size=(STRIPE, valid))
-    # Fill the final destination to the exact limit, leaving sparse writes elsewhere.
-    picks[-1].fill(maximum)
-    picks[-1, :, : maximum // STRIPE] = rng.permutation(maximum).reshape(STRIPE, -1)
-    plan = dispatch.plan(_indices(mesh_device, picks), chunk_start=maximum - n * STRIPE)
-    landing = _landing(mesh_device, plan, picks, maximum)
-    assert all(pages.numel() == (1 + 5 * chip) * STRIPE for chip, (pages, _, _) in enumerate(landing[:-1]))
-    assert torch.equal(landing[-1][0].sort().values, torch.arange(maximum))
-    for output, slot in ((dispatch.output, 1), (prefix, 0), (dispatch.output, 0), (prefix, 1)):
-        live = output.shape[-1]
-        poison = _poison(mesh_device, output)
-        untouched = read(poison).squeeze(1)
-        ttnn.copy(poison, output)
-        dispatch(cache, plan, slot=slot, output_tensor=output)
-        actual = read(output).squeeze(1)
-        for chip, (pages, rows, _) in enumerate(landing):
-            assert torch.equal(actual[chip, pages], reference[slot, rows, :live]), (chip, slot, live)
-            other = torch.ones(actual.shape[1], dtype=torch.bool)
-            other[pages] = False
-            assert torch.equal(actual[chip, other], untouched[chip, other]), (chip, slot, live)
-    assert torch.equal(read(cache), initial)
-
-
 def _case_parts(mesh_device, fabric, split_slabs, replay, slabs, sp_axis):
     """part=PREFIX sends exactly the needed rows of blocks before the plan's split block, REST the others: each alone
     into a poisoned buffer (its rows exact, every other page still poison), then PREFIX + REST == ALL.
@@ -825,14 +781,6 @@ def test_dispatch_rejects(mesh_device, expect_error):
         with expect_error(RuntimeError, error):
             d(kw.pop("input", cache), plan, **kw)
 
-    # Truncating the 656-byte scaled FP8 row must preserve all four scales.
-    fp8, _, dtype = _cache(mesh_device, 1, max_rows, "fp8", seed=6)
-    no_scales = ttnn.empty(
-        (1, 1, d.output.shape[2], 512), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device
-    )
-    with expect_error(RuntimeError, "output rows must match"):
-        d(fp8, plan, output_tensor=no_scales)
-
 
 def _traced_us(mesh_device, fn, n=10):
     fn()
@@ -946,7 +894,6 @@ _FULL = {
             for r in ("no_replay", "replay_model", "replay")
         ]
         + [("exact", dict(kv_fmt="bf16", slabs=4, picks=300))]
-        + ([("vk", {})] if f == "torus_x" else [])
         + [("patterns", dict(pattern=p)) for p in ("one_owner", "routing_ties", "edges")]
         for f in ("torus_x", "torus_y", "mesh_2d")
     },
@@ -955,7 +902,6 @@ _FULL = {
 
 _CASES = {
     "exact": _case_exact,
-    "vk": _case_vk,
     "parts": _case_parts,
     "traced": _case_traced,
     "patterns": _case_patterns,

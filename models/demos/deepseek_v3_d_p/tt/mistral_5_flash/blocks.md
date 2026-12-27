@@ -200,7 +200,7 @@ at these depths, so comparing buffer sizes measures a different effect.
 
 The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
 need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
-count for either width. Each scratch row occupies 576 aligned bytes, or 180 MiB per
+count for either width. Each scratch row occupies 704 aligned bytes, or 220 MiB per
 chip for 327,680 rows. This excludes persistent state and indexer scores.
 
 Flash uses [sparse MQA](../../reference/mistral_5_flash/model.py) with independent K and V projections.
@@ -209,15 +209,8 @@ sum. Flash needs distinct fields for these operations. The shared [sparse SDPA](
 op uses `SCALED_FP8` for both. The [direct-MQA block](../mla/direct_mqa.py) passes
 `separate_kv=True` explicitly. The default keeps absorbed MLA even for equal widths.
 The Flash input contains 256 E4M3 values, 256 E4M3 keys and four FP32
-scales. The value read starts at zero and the score reads K at byte 256. Both
-transports copy this 528-byte prefix. The persistent cache adds 128 unused RoPE
-bytes for the common 656-byte row and 704-byte D-gen pitch.
-
-The order is a packing choice. For an equivalent check with a padded query,
-pack `[K, V]` with zero RoPE, pad Q to `[Q, 0₂₅₆, 0₆₄]`, keep
-the scale at 1/16 and take output channels 256–511. The direct path skips
-the padded dot product and unused output channels. Compact scratch saves
-40 MiB per chip at 327,680 rows, independent of the order of K and V.
+scales. The remaining 128 RoPE bytes are unused. Gather and dispatch carry the
+same 656-byte row as the cache, with a 704-byte aligned page.
 
 ### Preparing a new capture
 
