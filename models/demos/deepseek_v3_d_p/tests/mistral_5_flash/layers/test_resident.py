@@ -19,7 +19,6 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
     checked_record,
 )
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import (
     first_chunk_streams,
     replay_input,
@@ -37,6 +36,7 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
     routing_ids,
     within_tolerance,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, LAYERS_PER_STAGE
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage

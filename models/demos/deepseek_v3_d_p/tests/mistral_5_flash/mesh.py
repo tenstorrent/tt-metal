@@ -6,15 +6,14 @@
 
 import os
 from contextlib import contextmanager
-from dataclasses import replace
 
 import torch
 
 import ttnn
-from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
+from models.demos.common.prefill.adapter import get_adapter
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import check_worker_l1
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import routed_cache
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import STAGE, check_worker_l1
 from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
@@ -51,26 +50,6 @@ def isolated_layers(mesh, indices, *, width, users):
                 layer.attention.release_sparse_mla_overlap_manager()
         release_blocks(mesh)
         weights.ckpt.close()
-
-
-def stage_params(rank, width):
-    return PrefillRunParams(
-        mesh_shape=(4, 4),
-        num_layers=26,
-        first_layer_idx=rank * 26,
-        is_first_rank=rank == 0,
-        is_last_rank=rank == 1,
-        max_seq_len=1064960,
-        chunk_size=2560,
-        num_users=16,
-        capacity_factor=2,
-        num_links=2,
-        gate_mode_name="DEVICE_FP32",
-        kv_only_last_layer=rank == 1,
-        weight_cache_path=None,
-        tp_shard_kv=True,
-        forward_chunks=width,
-    )
 
 
 def check_dsa_workspace(model):
@@ -112,8 +91,9 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
     adapter = get_adapter("mistral_5_flash")
     cfg = adapter.load_hf_config()
     folder = adapter.weight_cache_path(tuple(mesh.shape))
-    p = replace(
-        stage_params(0 if full_rank is None else full_rank, width),
+    p = STAGE.params(
+        0 if full_rank is None else full_rank,
+        width,
         use_trace=width == 1 or packed_trace,
         num_users=users,
         weight_cache_path=folder,

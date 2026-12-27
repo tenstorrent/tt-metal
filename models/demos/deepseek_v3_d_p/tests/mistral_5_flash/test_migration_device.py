@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage

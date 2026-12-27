@@ -15,7 +15,7 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_checkpoint, tp_axis_is_wrapped
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import tp_axis_is_wrapped
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     deallocate_state,
@@ -26,6 +26,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     upload_slab,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_checkpoint, recorded_layer
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates, device_scalar
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
@@ -315,8 +316,11 @@ def test_synthetic_kimi_k3_perf(
 FLASH_KDA_US = {0: 1320, 1600: 1360}
 
 
+checkpoint_layer = pytest.fixture(recorded_layer)
+
+
 @flash_checkpoint("gdp", 2)
-def test_checkpoint_layer_perf(mesh_device, device_params, layer, flash_layer):
+def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_layer):
     import hashlib
 
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
@@ -327,7 +331,7 @@ def test_checkpoint_layer_perf(mesh_device, device_params, layer, flash_layer):
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 
-    block, values = flash_layer
+    block, values = checkpoint_layer
     state = block.stage.allocate_caches(mesh_device)
     chunk = block.stage.layout.chunk
     x = chunk_to_device(mesh_device, values["attn_norm"].bfloat16()[None, None], [2, 3])

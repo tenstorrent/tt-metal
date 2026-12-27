@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Test cases are model modules. Importing the registry must not load any model."""
+
+import json
+from dataclasses import dataclass, replace
+from importlib import import_module
+from pathlib import Path
+
+
+def get_case(name):
+    return import_module(f"{__name__}.{name}")
+
+
+@dataclass(frozen=True)
+class StageProfile:
+    """Independent pins for a two-stage Galaxy. Production parameters come from its runner manifest."""
+
+    name: str
+    layers: tuple[int, int]
+    slots: int
+    planes: int
+    relay: bool
+    verify: bool
+    payload: int
+    small_l1: int
+    capacity: int
+    gate: str
+    widths: tuple[int, ...] = (1,)
+
+    def env(self, width=1):
+        if width not in self.widths:
+            raise ValueError(f"{self.name} has no F{width} manifest")
+        suffix = "_packed" if width > 1 else ""
+        path = Path(__file__).resolve().parents[2] / "tt/runners/manifests" / f"{self.name}_4x4{suffix}.json"
+        return json.loads(path.read_text(encoding="utf-8"))["env"]
+
+    def params(self, rank, width=1, **overrides):
+        from models.demos.common.prefill.adapter import PrefillRunParams
+        from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+
+        env = self.env(width)
+        return replace(
+            PrefillRunParams(
+                mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
+                first_layer_idx=sum(self.layers[:rank]),
+                num_layers=self.layers[rank],
+                is_first_rank=rank == 0,
+                is_last_rank=rank == 1,
+                kv_only_last_layer=rank == 1,
+                max_seq_len=int(env["PREFILL_MAX_SEQ_LEN"]),
+                chunk_size=int(env["PREFILL_CHUNK_SIZE"]),
+                num_users=int(env["PREFILL_NUM_USERS"]),
+                capacity_factor=self.capacity,
+                num_links=2,
+                gate_mode_name=self.gate,
+                weight_cache_path=None,
+                sp_axis=SP_AXIS,
+                tp_axis=TP_AXIS,
+                tp_shard_kv=env["PREFILL_TP_SHARD_KV"] == "1",
+                use_trace=env["PREFILL_USE_TRACE"] == "1",
+                forward_chunks=width,
+            ),
+            **overrides,
+        )

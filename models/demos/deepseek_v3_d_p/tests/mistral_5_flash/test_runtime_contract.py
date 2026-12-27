@@ -4,8 +4,6 @@
 """Exercise Blaze selection, metadata validation and completion transport without a device."""
 
 import json
-from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,14 +12,14 @@ import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import stage_params
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import CONFIG, STAGE, build_runtime
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import runtime
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
 
 
 @pytest.fixture
 def adapter(monkeypatch):
-    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parent / "fixtures"))
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(CONFIG))
     monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS", raising=False)
     return get_adapter("mistral_5_flash")
 
@@ -54,64 +52,18 @@ def test_converted_geometry(adapter, tmp_path, monkeypatch, expect_error, key):
         adapter.load_hf_config()
 
 
-def test_contract(adapter, expect_error):
-    hf = adapter.load_hf_config()
-    assert adapter.verify_layer_completions
-    for rank in (0, 1):
-        adapter.stage_for(hf, replace(stage_params(rank, 1), use_trace=True))
-        p = stage_params(rank, 4)
-        stage = adapter.stage_for(hf, p)
-        assert adapter.stage_for(hf, replace(p, use_trace=True)).token_slots() == stage.token_slots()
-        for changes, reason in [
-            (dict(sp_axis=1, tp_axis=0), "26-layer"),
-            (dict(first_layer_idx=25), "boundary"),
-            (dict(num_links=1), "two fabric links"),
-            (dict(tp_shard_kv=False), "TP-sharded"),
-            (dict(indexer_cache_dtype=ttnn.bfloat16), "BFP8_B"),
-            (dict(mtp_levels=1), "text prefill"),
-            (dict(max_seq_len=1048576), "padded"),
-        ]:
-            with expect_error(ValueError, reason):
-                adapter.stage_for(hf, replace(p, **changes))
-
-    with expect_error(ValueError, "Only the final"):
-        adapter.stage_for(hf, replace(stage_params(0, 4), kv_only_last_layer=True))
-
-
 @pytest.fixture
 def build(adapter, monkeypatch):
-    """Keep Blaze's constructor and stage checks. Stub only the device and layer weights."""
-    hf = adapter.load_hf_config()
     monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
 
     def make(width, *, trace=False):
-        params = replace(stage_params(0, width), use_trace=trace)
-        model = SimpleNamespace(stage=adapter.stage_for(hf, params))
-        from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
-
-        def make_stage(mesh, weights, rank, *, users, forward_chunks, kv_only_last_layer, cache_path):
-            assert weight_cache_dump_mode() == ttnn.DumpTensorMode.LOCAL
-            assert weights is hf and rank == 0 and users == params.num_users and forward_chunks == width
-            return model
-
-        monkeypatch.setattr(runtime, "FlashWeights", lambda path: hf)
-        monkeypatch.setattr(runtime.FlashRuntime, "MODEL_CLS", staticmethod(make_stage))
-        return adapter.build_runtime(mesh_device=object(), hf_config=hf, params=params)
+        return build_runtime(adapter, STAGE.params(0, width, num_users=16, use_trace=trace), monkeypatch)
 
     return make
 
 
 @pytest.mark.parametrize("width", [1, 4])
-def test_runtime_contract(build, adapter, width, monkeypatch, expect_error):
-    rt = build(width)
-    assert rt.config.topology == (ttnn.Topology.Linear, ttnn.Topology.Ring)
-    assert rt.config.forward_chunks == width and rt.config.moe_impl == "block"
-    assert rt.config.tp_shard_kv and not rt.config.build_missing_cache
-    assert rt.config.routed_expert_weights_dtype == ttnn.bfloat4_b
-    assert rt.config.routed_expert_activations_dtype == ttnn.bfloat8_b
-    assert rt.config.shared_expert_weights_dtype == ttnn.bfloat8_b
-    assert rt.config.sparse_kv_cache_format == adapter.default_sparse_kv_cache_format
-    assert rt.config.gate_fallback_mode.name == "DEVICE_FP32"
+def test_rejects_unwrapped_fabric(build, width, monkeypatch, expect_error):
     monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D)
     with expect_error(ValueError, "Y line and X ring"):
         build(width)

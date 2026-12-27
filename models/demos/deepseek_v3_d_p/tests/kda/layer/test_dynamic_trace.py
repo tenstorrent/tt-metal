@@ -7,7 +7,6 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     KIMI_K3_CONVOLUTION_NRMSE,
@@ -20,6 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reference_case,
     to_sp_input,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
 from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 

@@ -6,7 +6,6 @@
 Return a fresh dictionary for every ``pytest.param`` so cases cannot share mutable fixture state.
 """
 
-import os
 import re
 from pathlib import Path
 
@@ -243,57 +242,18 @@ def assert_requested_tp_wrap_was_realized(mesh_device) -> None:
         )
 
 
-def flash_stage_mesh(test=None, **overrides):
-    size = model_fabric_payload("mistral_5_flash")
+def stage_mesh_4x4(test=None, *, payload, l1_small_size, name, **overrides):
+    """Build an independent Y-line × X-ring stage with the model’s production packet and L1 split."""
     decorate = pytest.mark.parametrize(
         "mesh_device,device_params",
         [
             pytest.param(
                 (4, 4),
-                torus_x_device_params(fabric_payload_size=size, l1_small_size=FlashConfig.L1_SMALL_SIZE, **overrides),
-                id="4x4-line-ring",
+                torus_x_device_params(fabric_payload_size=payload, l1_small_size=l1_small_size, **overrides),
+                id=name,
                 marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             )
         ],
         indirect=True,
     )
     return decorate(test) if test is not None else decorate
-
-
-def flash_block_cases(cfg, rank):
-    """Use the recorded decoder schedule for full sweeps on each tray half."""
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
-
-    layout = FlashStage.build(cfg, rank, forward_chunks=1, users=FlashConfig.MAX_USERS).layout
-    for i in layout.layers:
-        yield ("dsa" if i in layout.dsa else "gdp"), i
-        kind = cfg["ffn_layer_types"][i]
-        if kind != "none":
-            yield {"dense": "ffn", "moe": "moe"}[kind], i
-
-
-def flash_checkpoint(kind, *layers):
-    """One isolated block or all its instances, using the same line × ring fixture as the layer tests."""
-    if os.getenv("M5_SWEEP_BLOCKS") == "1":
-        from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-
-        cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
-        layers = [i for op, i in flash_block_cases(cfg, int(os.environ["M5_RANK"])) if op == kind]
-
-    def decorate(fn):
-        fn = pytest.mark.parametrize("layer", [pytest.param(i, id=f"{kind}{i}") for i in layers])(fn)
-        fn = pytest.mark.uncollect_if(
-            pred=lambda **_: not (os.getenv("M5_CHECKPOINT") and os.getenv("M5_BLOCK_INPUTS"))
-        )(fn)
-        return flash_stage_mesh(trace_region_size=128 << 20)(pytest.mark.timeout(1800)(fn))
-
-    return decorate
-
-
-def check_worker_l1(mesh):
-    """Verify the effective per-core split once, outside the timed window."""
-    main, small = (
-        ttnn.get_memory_view(mesh, kind).total_bytes_per_bank for kind in (ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL)
-    )
-    print(f"Flash worker L1 main={main} small={small} total={main + small}", flush=True)
-    assert small == FlashConfig.L1_SMALL_SIZE

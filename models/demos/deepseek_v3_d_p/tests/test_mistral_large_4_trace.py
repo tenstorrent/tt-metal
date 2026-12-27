@@ -55,7 +55,6 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import MESH_SHAPE, ML4_STAGE_4X4
 from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
     ADAPTER,
     MOCK,
@@ -65,6 +64,7 @@ from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
     rows_to_mesh,
     trace_reader,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import MESH_SHAPE, ML4_STAGE_4X4
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
