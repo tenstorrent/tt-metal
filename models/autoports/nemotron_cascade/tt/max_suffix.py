@@ -97,10 +97,14 @@ def run(mesh, args):
     try:
         pages = adapter.get_max_tokens_all_users() // 128 + 16
         cache = adapter.allocate_kv_cache((pages, 1, 128, 128), None, 6)
-        adapter.generator.prepare_traces([1], sample=False)
         m = adapter.generator.model
-        m._trace(1, True)
+        # Observation materializes DRAM residuals, creating eight new
+        # programs with persistent storage. Warm both layouts before
+        # capturing any of the ordinary adapter traces.
+        m.warmup(1, sample=False)
         m._forward(1, observe=lambda *_: None)
+        adapter.generator.prepare_traces([1], sample=False)
+        m._trace(1, True)
         gold = torch.load(args.golden, mmap=True, weights_only=True)
         length = gold["tokens"].numel()
         assert length % 128 == 0 and (length - args.count) % 1024 == 0 and 1024 <= args.count <= length
