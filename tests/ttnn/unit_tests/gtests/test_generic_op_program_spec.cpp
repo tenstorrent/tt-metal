@@ -9,7 +9,6 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <optional>
@@ -825,9 +824,6 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramSpecSemaphoresStartAtZeroOnEve
 // Both DFBs sit on the tensors' own L1 shards, as in ttnn's sharded typecast. A later call with new tensors, made
 // while the first ones still exist so that their shards are elsewhere, moves the DFBs to the new tensors' shards.
 TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramSpecShardedTypecastOnBorrowedBuffers) {
-    if (this->device_->arch() == tt::ARCH::QUASAR && std::getenv("TT_METAL_SIMULATOR") != nullptr) {
-        GTEST_SKIP() << "ttsim's Quasar model cannot pack bfloat16 into float32 yet";
-    }
     const ttnn::Shape shape{1, 1, 2 * tt::constants::TILE_HEIGHT, 2 * tt::constants::TILE_WIDTH};
     const CoreRangeSet cores(CoreRange(CoreCoord{0, 0}, CoreCoord{1, 0}));
     const uint32_t tiles_per_core = 2;
@@ -881,7 +877,13 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramSpecShardedTypecastOnBorrowedB
                       {"per_core_block_dim", tiles_per_core},
                       {"in_data_format", static_cast<uint32_t>(tt::DataFormat::Float16_b)},
                       {"out_data_format", static_cast<uint32_t>(tt::DataFormat::Float32)}},
-                 .hw_config = m2::ComputeHardwareConfig{},
+                 // A FLOAT32 output takes a 32-bit Dest, as in ttnn::typecast: Quasar's packer can't write a 16-bit
+                 // Dest into a Float32 tile. The self-looped float32 output then needs an unpack mode.
+                 .hw_config =
+                     m2::ComputeHardwareConfig{
+                         .enable_32_bit_dest = true,
+                         .unpack_modes = {{m2::DFBSpecName{"out"}, m2::UnpackMode::UnpackToSrc}},
+                     },
              }},
         .dataflow_buffers =
             {{.unique_id = m2::DFBSpecName{"in"},

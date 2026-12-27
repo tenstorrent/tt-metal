@@ -65,19 +65,27 @@ This time, instead of 2 DRAM buffers to copy data out and back, we will create 3
 
 Data preparation and upload is the same as before. For this example, buffer 0 will be filled with random values, and buffer 1 will be filled with a constant of -1 just for demonstration purposes. The data is then uploaded to the device asynchronously like before.
 
+The host data is row-major, but each page of a device buffer holds one 32x32 tile, stored as four 16x16 faces. ``tilize_nfaces`` converts both inputs to this tiled layout before the upload. Here each input is treated as a matrix that is one tile high and ``n_tiles`` tiles wide. ``a_data`` stays row-major for the final check. See :ref:`Tiles<Tiles>` for the tile layout.
+
 .. code-block:: cpp
 
+    // Each input is a row-major matrix that is one tile high and n_tiles tiles wide.
+    constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+    constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
     constexpr float val_to_add = -1.0f;
     std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<float> distribution(0.0f, 1.0f);
-    std::vector<bfloat16> src0_data(elements_per_tile * n_tiles);
-    std::vector<bfloat16> src1_data(elements_per_tile * n_tiles, bfloat16(val_to_add));
+    std::vector<bfloat16> a_data(elements_per_tile * n_tiles);
+    std::vector<bfloat16> b_data(elements_per_tile * n_tiles, bfloat16(val_to_add));
     for(auto& val : a_data) {
         val = bfloat16(distribution(rng));
     }
+    // Convert both inputs to the tiled layout.
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
     // Upload the data from host to the device.
-    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_data, false);
-    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_data, false);
+    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_tiled, false);
+    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_tiled, false);
 
 Circular buffers
 ----------------
@@ -273,12 +281,13 @@ Then the host program sets the kernel arguments and launches the program. There 
 Download the result and verify output
 -------------------------------------
 
-Finally, we download the result and verify the output. Again we read the data into a vector and wait for the transfer to finish. The result is then compared to the expected output. Note that we use a loose tolerance for the comparison because of the nature of bfloat16.
+Finally, we download the result and verify the output. Again we read the data into a vector and wait for the transfer to finish. The result comes back in the tiled layout, so ``untilize_nfaces`` converts it back to row-major. The result is then compared to the expected output. Note that we use a loose tolerance for the comparison because of the nature of bfloat16.
 
 .. code-block:: cpp
 
     std::vector<bfloat16> result_vec;
     distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+    result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
     constexpr float eps = 1e-2f; // loose tolerance because of the nature of bfloat16
     TT_FATAL(result_vec.size() == a_data.size(), "Result vector size mismatch");

@@ -14,6 +14,7 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -41,8 +42,10 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
     tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(output.dtype());
     uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
+    // Quasar unpacks Int32 only to Dest (SrcA/SrcB hold no 32-bit integer), which needs a 32-bit Dest.
     bool fp32_llk_acc = a.dtype() == DataType::FLOAT32 || a.dtype() == DataType::FP8_E4M3 ||
-                        output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B;
+                        output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B ||
+                        a.dtype() == DataType::INT32;
 
     const auto* src0_buffer = &a.mesh_buffer();
     const auto* dst_buffer = &output.mesh_buffer();
@@ -140,6 +143,15 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(compute_config);
     if (fp32_llk_acc) {
         compute_hw.unpack_modes.emplace(MC_INPUT_DFB, UnpackMode::UnpackToDest);
+    }
+    if (a.device()->arch() == tt::ARCH::QUASAR) {
+        if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+            compute_hw.enable_32_bit_dest = true;
+        }
+        // Quasar unpacks Int32 only into DEST.
+        if (a.dtype() == DataType::INT32) {
+            compute_hw.unpack_modes.emplace(MC_INPUT_DFB, UnpackMode::UnpackToDest);
+        }
     }
     const char* compute_src = "ttnn/cpp/ttnn/operations/experimental/quasar/tilize/device/kernels/compute/tilize.cpp";
     auto make_compute = [&](const KernelSpecName& id, uint32_t nblocks_per_core_arg) {

@@ -75,12 +75,11 @@ def test_to_layout_tile(ttnn_mesh_device, reset_seeds, shape, dt, in_mem, out_me
 @pytest.mark.parametrize("shape, dt, in_mem, out_mem", UNTILIZE_CASES)
 def test_to_layout_row_major(ttnn_mesh_device, reset_seeds, shape, dt, in_mem, out_mem):
     mesh = ttnn_mesh_device
-    if U.is_quasar() and dt == "bfp8":
-        dt = "bf16"  # Quasar has no block-float DFB formats (its set is MX)
+    U.xfail_bf8_on_quasar(dt)
     x_torch = U.torch_rand(shape, dtype=torch.float32 if dt == "fp32" else torch.bfloat16)
-    x = U.to_tt_mem(x_torch, mesh, in_mem, dtype=U.DTYPES[dt])
+    x = U.to_tt_mem(x_torch, mesh, in_mem, dtype=U.bf8_dtype(dt))
     ref = U.seen(x, x_torch, mesh)  # bfp8 sources: the quantized values are what must survive
-    # bfloat8_b can't be ROW_MAJOR: the model untilized those into bf16.
+    # Block-float formats (bfloat8_b and its MX stand-ins) can't be ROW_MAJOR: the model untilized those into bf16.
     kwargs = {"dtype": ttnn.bfloat16} if dt == "bfp8" else {}
     out = U.op("to_layout")(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=U.resolve_memcfg(out_mem, mesh), **kwargs)
     assert out.layout == ttnn.ROW_MAJOR_LAYOUT

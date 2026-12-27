@@ -30,7 +30,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -183,12 +182,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
@@ -202,7 +201,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (!unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
         // SFPU uses ADDR_MOD_7 and leaves the datacopy MOP's ADDR_MOD_0/1 and bank 0 alone, so both inits stay in INIT.
         // The scalar binops need no init of their own: binop_with_scalar_tile_init is SFPU_UNARY_INIT(unused).
@@ -292,7 +291,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;

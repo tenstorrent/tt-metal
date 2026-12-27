@@ -30,15 +30,34 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence, TypeVar
 
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
-from ._layouts import Transform, transform_from_json
+from ._layouts import FusedSegments, Transform, fused_from_json, transform_from_json
+from ._safetensors import ITEMSIZE, pread_all
 from ._topology import Label
+
+_T = TypeVar("_T")
+
+
+def alias_map(items: Iterable[tuple[str, Iterable[str], _T]], prefix: str = "") -> dict[str, _T]:
+    """Map every primary key and any tied alias from ``live_keys`` (matching and stripped of ``prefix``) to its value.
+    A primary key wins over an alias; among aliases, the first seen wins."""
+    mapping: dict[str, _T] = {}
+    cut = len(prefix)
+    for key, live_keys, value in items:
+        if key.startswith(prefix):
+            mapping[key[cut:]] = value
+        for alias in live_keys:
+            if alias.startswith(prefix):
+                mapping.setdefault(alias[cut:], value)
+    return mapping
+
 
 FORMAT = "ttml-dcp"
 VERSION = 1
@@ -77,6 +96,10 @@ class Entry:
     # Per dim, how many shards the mesh axes other than the tensor's FSDP axis split it into at save: the TP split,
     # which decides the row order of a fused weight (FSDP splits rows already in canonical order).
     tp_split: tuple[int, ...] = field(kw_only=True)
+    # A fused weight's declared segments (names and sizes, in row order), at every TP size; None unless the tensor is a
+    # declared fused weight or one of its optimizer moments.
+    # Load refuses a live tensor whose declaration differs (``check_fused_segments_match``).
+    fused: FusedSegments | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -99,15 +122,11 @@ class Index:
     writer_software: dict = field(default_factory=dict)
     format: str = FORMAT
     version: int = VERSION
+    trainable_only: bool = False
 
     def live_key_map(self) -> dict[str, str]:
         """Every live name any entry was seen under, mapped to its entry key."""
-        mapping: dict[str, str] = {}
-        for key, entry in self.entries.items():
-            mapping[key] = key
-            for live in entry.live_keys:
-                mapping.setdefault(live, key)
-        return mapping
+        return alias_map((key, entry.live_keys, key) for key, entry in self.entries.items())
 
     def to_json(self) -> dict:
         label_ids: dict[Label, int] = {}
@@ -121,6 +140,7 @@ class Index:
             "checkpoint_id": self.checkpoint_id,
             "created": self.created,
             "writer_software": self.writer_software,
+            "trainable_only": bool(self.trainable_only),
             "world": self.world,
             "files": [
                 {
@@ -160,10 +180,13 @@ class Index:
                     raise CheckpointError(
                         f"index entry {key!r}: chunk file {chunk.file} is not one of the index's {len(files)} files"
                     )
+        trainable_only = value.get("trainable_only", False)
+        if type(trainable_only) is not bool:
+            raise CheckpointError(f"index trainable_only {trainable_only!r} is not a bool")
         scalars = {key: _scalar_from_json(v) for key, v in value["scalars"].items()}
         return Index(
             checkpoint_id=str(value["checkpoint_id"]),
-            world=dict(value["world"]),
+            world=_checked_world(value["world"]),
             files=files,
             entries=entries,
             scalars=scalars,
@@ -171,6 +194,7 @@ class Index:
             writer_software=dict(value["writer_software"]),
             format=FORMAT,
             version=version,
+            trainable_only=trainable_only,
         )
 
 
@@ -213,6 +237,8 @@ def _entry_to_json(entry: Entry, label_id: int) -> dict:
     if entry.state_path:
         value["state_path"] = list(entry.state_path)
     value["tp_split"] = list(entry.tp_split)
+    if entry.fused is not None:
+        value["fused"] = entry.fused.to_json()
     return value
 
 
@@ -250,6 +276,20 @@ def _transform(key: str, value: Any, global_shape: tuple[int, ...], canonical_sh
     return transform
 
 
+def _fused(key: str, value: Any, global_shape: tuple[int, ...]) -> FusedSegments:
+    """An entry's fused segments, checked against its global shape: the dim within its rank, the sizes summing to
+    that dim's extent."""
+    try:
+        fused = fused_from_json(value)
+    except LayoutError as err:
+        raise CheckpointError(f"index entry {key!r}: {err}") from None
+    if fused.dim >= len(global_shape) or sum(fused.sizes) != global_shape[fused.dim]:
+        raise CheckpointError(
+            f"index entry {key!r}: fused segments {fused.describe()} do not fit its global shape {list(global_shape)}"
+        )
+    return fused
+
+
 def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
     # Boxes are built unchecked (``Box``), so every shape and box an index holds is checked here.
     global_shape = _shape(key, "global_shape", value["global_shape"])
@@ -269,16 +309,33 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         crc_values = [int(c, 16) for c in crcs]
     except (TypeError, ValueError):
         raise CheckpointError(f"index entry {key!r}: malformed crc32 column") from None
-    chunks = [
-        ChunkRecord(
-            box=Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i]),
-            file=files[i],
-            data_offset=int(data_offsets[i]),
-            nbytes=int(nbytes[i]),
-            crc32=crc_values[i],
+    dtype = str(value["dtype"])
+    itemsize = ITEMSIZE.get(dtype)
+    chunks = []
+    for i in range(n):
+        box = Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i])
+        offset = int(data_offsets[i])
+        if offset < 0:
+            raise IncompleteCheckpointError(
+                f"index entry {key!r}: chunk at {list(box.offsets)} has negative data_offset {offset}"
+            )
+        chunk_nbytes = int(nbytes[i])
+        if itemsize is not None:
+            expected_nbytes = box.volume * itemsize
+            if chunk_nbytes != expected_nbytes:
+                raise CheckpointError(
+                    f"index entry {key!r}: chunk at {list(box.offsets)} records {chunk_nbytes} bytes, expected "
+                    f"{expected_nbytes} for shape {list(box.sizes)} of {dtype}"
+                )
+        chunks.append(
+            ChunkRecord(
+                box=box,
+                file=files[i],
+                data_offset=offset,
+                nbytes=chunk_nbytes,
+                crc32=crc_values[i],
+            )
         )
-        for i in range(n)
-    ]
     tp_split = value["tp_split"]
     if (
         not isinstance(tp_split, list)
@@ -293,10 +350,11 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         )
     canonical_shape = _shape(key, "canonical_shape", value["canonical_shape"], ndim)
     transform = _transform(key, value["transform"], global_shape, canonical_shape)
+    fused = _fused(key, value["fused"], global_shape) if "fused" in value else None
     return Entry(
         key=key,
         role=str(value["role"]),
-        dtype=str(value["dtype"]),
+        dtype=dtype,
         layout=str(value["layout"]),
         global_shape=global_shape,
         canonical_shape=canonical_shape,
@@ -307,6 +365,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         param_ref=value.get("param_ref"),
         state_path=tuple(value.get("state_path", [])),
         tp_split=tuple(tp_split),
+        fused=fused,
     )
 
 
@@ -562,6 +621,14 @@ def _refuse_staging(directory: str) -> None:
         )
 
 
+def _checked_world(world) -> dict:
+    """The index's record of the saving group, which ``load`` reads the group size of."""
+    size = world["group_size"]
+    if type(size) is not int or size < 1:
+        raise ValueError(f"the saving group's size is {size!r}, not a positive int")
+    return dict(world)
+
+
 def read_index(directory: str) -> Index:
     """The checkpoint's index as an ``Index``, the format's in-memory form, for inspecting a checkpoint without
     touching a device. A staging directory or one without a readable index is an ``IncompleteCheckpointError``."""
@@ -637,3 +704,30 @@ def read_user_header(directory: str) -> dict:
 def data_file_name(world_rank: int, mesh_id: int, coord: Sequence[int]) -> str:
     """``data/w000_m0_d1-2.safetensors`` for world rank 0, mesh 0, coordinate (1, 2)."""
     return f"{DATA_DIR}/w{int(world_rank):03d}_m{int(mesh_id)}_d{'-'.join(str(int(c)) for c in coord)}.safetensors"
+
+
+def open_data_file(ckpt_dir: str, record: FileRecord) -> tuple[int, int, str]:
+    """Open one safetensors data file, verify its size and header length, and return ``(fd, data_start, path)``."""
+    path = os.path.join(ckpt_dir, record.path)
+    if not os.path.isfile(path):
+        raise CheckpointError(f"data file {path} listed in the index is missing")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
+        if size != record.nbytes:
+            raise IncompleteCheckpointError(
+                f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
+                "truncated or corrupt"
+            )
+        if size < 8:
+            raise IncompleteCheckpointError(f"data file {path} is {size} bytes; too short for a safetensors header")
+        # The data section starts after the 8-byte header length and the header, which readers do not need to parse.
+        (length,) = struct.unpack("<Q", pread_all(fd, 8, 0))
+        if 8 + length > size:
+            raise IncompleteCheckpointError(
+                f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
+            )
+        return fd, 8 + length, path
+    except BaseException:
+        os.close(fd)
+        raise

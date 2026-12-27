@@ -7,6 +7,8 @@
 // Built once a configuration (make_head_model, head_model.cpp). Internal to moe_head.
 #pragma once
 
+#include <array>
+
 #include "head_program_common.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -17,7 +19,6 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 
 // A gather ring a chip.
 struct GatherRing {
-    uint32_t position = 0;
     std::optional<Coord> next, previous;
     std::array<std::vector<Coord>, 2> schedule;  // [forward, backward]: (position, part)
     std::array<std::vector<uint32_t>, 2> links;  // fabric link indices a direction (empty: no port traffic)
@@ -29,7 +30,6 @@ struct GatherRing {
 struct GatherChip {
     GatherRing gather_ring;
     std::vector<std::tuple<XDirection, uint32_t, CoreCoord>> ports;  // (direction, link, logical core), plan order
-    std::vector<CoreCoord> copy;
     CoreCoord port(XDirection direction, uint32_t link) const {
         for (const auto& [port_direction, port_link, core] : ports) {
             if (port_direction == direction && port_link == link) {
@@ -64,44 +64,56 @@ public:
     uint32_t payload = 0;
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
+    uint32_t weight_banks = 0;
+    std::vector<uint32_t> weight_region_offsets;  // tiles from the start of the region's DRAM bank
+    uint32_t weight_bank_pages = 0;
+    tt::tt_metal::TensorSpec weight_spec() const;
     // gather
-    uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
-    // a shard's x segments (x_segment_steps K steps each): the gather sends a shard segment by segment (K-step-major),
-    // the watcher counts each segment ready and the engine processes the segments in segment_order - its own shard's,
-    // then each arrival wave's shards interleaved a segment at a time - so a peer shard's first steps are worked on
-    // while its later ones are still on the wire
+    uint32_t k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
+    // The engine processes all passes of a segment before advancing to the next
+    // one. A gather can release smaller groups of steps without changing this order.
     uint32_t x_segments_per_shard = 1, x_segment_steps = 0;
+
+    uint32_t x_gather_steps() const {
+        constexpr uint32_t steps_per_pair = 2;
+        if (x_segments_per_shard > 1) {
+            // In a single chunk the final segment directly gates the down projection.
+            // Release each step of a pair as it lands. With more chunks, keep the
+            // pair together to avoid extra notifications on the shared link.
+            return sizing->row_chunks == 1 && x_segment_steps == steps_per_pair ? 1 : x_segment_steps;
+        }
+        // For short shards, release the first half early when both halves
+        // contain complete X0/X1 pairs.
+        const bool split = x_segment_steps <= sizing->engine_columns && x_segment_steps % (2 * steps_per_pair) == 0;
+        return split ? x_segment_steps / 2 : x_segment_steps;
+    }
+
     std::map<Coord, GatherChip> chips;
     CoreCoord watcher;
     std::map<std::pair<uint32_t, uint32_t>, XDirection> ties;  // (from, to) of a ring's far side -> the fabric's way
     // router
     std::vector<CoreCoord> router_cores;
-    // the routing planner's cores: the router cores, then (row blocks) planner-only cores - an instance on
-    // the core and RISC instance_slot(instance) gives
+    static constexpr std::array<const char*, 5> planner_word_keys = {"calls_p", "go", "parts", "ex", "rows"};
+    // Router cores precede dedicated planner cores in the grid list. Assign
+    // instances to the dedicated cores first, one BRISC per core.
     std::vector<CoreCoord> planner_cores;
-    uint32_t num_planner_only_cores = 0;  // planner-only cores (planner_cores past the router cores)
-    // an instance's planner core (planner_cores index) and RISC (head_sizing planner_slot)
-    std::pair<uint32_t, uint32_t> instance_slot(uint32_t instance) const {
-        const auto slot = planner_slot(instance, u32(router_cores.size()), num_planner_only_cores);
-        return {slot.router ? slot.core : u32(router_cores.size()) + slot.core, slot.risc};
+    uint32_t num_planner_only_cores = 0;
+    uint32_t instance_core(uint32_t instance) const {
+        return instance < num_planner_only_cores ? u32(router_cores.size()) + instance
+                                                 : instance - num_planner_only_cores;
     }
-    // the instance on planner_cores[core]'s RISC risc, or -1
-    int32_t instance_at(uint32_t core, uint32_t risc) const {
-        for (uint32_t instance = 0; instance < planner_instances; ++instance) {
-            if (instance_slot(instance) == std::make_pair(core, risc)) {
-                return int32_t(instance);
-            }
-        }
-        return -1;
+    int32_t instance_at(uint32_t core) const {
+        const uint32_t routers = u32(router_cores.size());
+        const uint32_t instance = core < routers ? core + num_planner_only_cores : core - routers;
+        return instance < planner_instances ? int32_t(instance) : -1;
     }
-    // instance 0's core: the routing packets' arrival counters, the planners' parts
-    CoreCoord first_planner_core() const { return planner_cores[instance_slot(0).first]; }
-    uint32_t router_row_tiles = 0, router_k_tiles = 0, expert_tiles = 0, top_k = 0, router_cores_per_link = 1;
+    CoreCoord first_planner_core() const { return planner_cores[instance_core(0)]; }
+    uint32_t router_row_tiles = 0, router_k_tiles = 0, expert_tiles = 0, top_k = 0;
     // router iterations (HeadLayout.router_iterations): the router stage over router_row_tiles_per_iteration =
     // router_row_tiles / router_iterations of my owned row tiles at a time, one router core each
     uint32_t router_iterations = 1, router_row_tiles_per_iteration = 0;
     Regions router_offsets;
-    int64_t router_bytes = 0, logits_partials_bytes = 0;
+    bool buffered_logits = false;
     // the mailbox words
     uint32_t handoff_bytes = 16, logits_words_offset = 0, port_words = 1, zone_words_offset = 0, mailbox_words = 0;
     // routing
@@ -110,13 +122,10 @@ public:
     int64_t routing_header_padded_bytes = 0, expert_count_block_bytes = 0, instance_block_bytes = 0,
             routing_slot_capacity_bytes = 0, max_payload_bytes = 0;
     std::vector<int64_t> planner_bases;  // the planner instances' regions, arena offsets
-    // row blocks: an earlier block's planner (no token): its instances' regions past the router's bytes, its caps
-    std::vector<int64_t> idle_planner_bases;
-    uint32_t idle_rows_capacity = 0, idle_entries_capacity = 0;
     int64_t port_routing_offset = 0;
     int64_t x_gather_cb_offset = 0,
             x_gather_cb_bytes = 0;  // the x-gather packet staging on the port cores (kXGatherCb), arena offset / bytes
-    uint32_t max_x_packets = 0, max_y_packets = 0;
+    uint32_t max_y_packets = 0;
     PortLuts luts;
     std::map<uint32_t, std::map<SendKey, std::vector<uint32_t>>> serves;  // per chip index
     int64_t arena_bytes = 0;  // the arena's bytes a core (the engine's, grown to the router cores')
@@ -139,32 +148,11 @@ public:
     // head_words' order
     static uint32_t word_index(const std::string& name) {
         static const std::vector<std::string> names = {
-            "mbox",
-            "arr",
-            "xg",
-            "rt",
-            "slot_words",
-            "sfree",
-            "ra_c",
-            "ra_p",
-            "ra_s",
-            "yhello",
-            "ewords",
-            "valid",
-            "rit"};
+            "mbox", "arr", "xg", "rt", "slot_words", "ra_c", "ra_p", "ra_s", "yhello", "ewords", "valid", "rit"};
         const auto found = std::find(names.begin(), names.end(), name);
         TT_FATAL(found != names.end(), "moe_head: no persistent words '{}'", name);
         return u32(found - names.begin());
     }
-    Coord coord_of_position(const Coord& row_chip, uint32_t ring_position) const {
-        for (const auto& [candidate_coord, gather_chip] : chips) {
-            if (candidate_coord.first == row_chip.first && gather_chip.gather_ring.position == ring_position) {
-                return candidate_coord;
-            }
-        }
-        TT_THROW("moe_head: no chip at position {}", ring_position);
-    }
-    uint32_t position(const Coord& chip_coord) const { return chips.at(chip_coord).gather_ring.position; }
     // the Y hello (routing_exchange_y_sender): a chip with a remote Y destination sends one to its first Y direction's
     // neighbour (the row the BRISC's fabric connection reaches) and waits for the ones that land on it. The row it
     // sends to, if any:
@@ -193,27 +181,16 @@ public:
     CoreRangeSet engine_cores() const {
         return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(sizing->engine_columns - 1, sizing->engine_rows - 1)));
     }
-    CoreRangeSet column_cores(const std::vector<uint32_t>& columns) const {  // (these engine columns' cores)
-        std::vector<CoreRange> ranges;
-        ranges.reserve(columns.size());
-        for (uint32_t column : columns) {
-            ranges.emplace_back(CoreCoord(column, 0), CoreCoord(column, sizing->engine_rows - 1));
-        }
-        return CoreRangeSet(ranges);
-    }
+    // All chips use the same mover column. Persistent words use logical row order,
+    // independent of the virtual NoC order used to assign links.
     std::vector<CoreCoord> all_ports() const {
-        std::set<std::pair<size_t, size_t>> port_cells;
-        for (const auto& [_, gather_chip] : chips) {
-            for (const auto& [direction, link, core] : gather_chip.ports) {
-                port_cells.insert({core.x, core.y});
-            }
+        std::vector<CoreCoord> ports;
+        ports.reserve(2 * gather_links);
+        for (const auto& [direction, link, core] : chip({0, 0}).ports) {
+            ports.push_back(core);
         }
-        std::vector<CoreCoord> out;
-        out.reserve(port_cells.size());
-        for (const auto& [x, y] : port_cells) {
-            out.emplace_back(x, y);
-        }
-        return out;
+        std::sort(ports.begin(), ports.end(), [](const CoreCoord& a, const CoreCoord& b) { return a.y < b.y; });
+        return ports;
     }
 
     // ---- the x gather ----
@@ -224,13 +201,7 @@ public:
         }
         return ties.at({from, to});
     }
-    struct PortPlan {
-        std::optional<Coord> peer, upstream;
-        std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> mine;  // (shard, part, upstream base, packets)
-        uint32_t upstream_increments = 0, expected_increments = 0;
-    };
     uint32_t chunk_packets(uint32_t link, uint32_t part) const;
-    PortPlan port_plan(const Coord& coord, XDirection direction, uint32_t link) const;
     std::pair<
         std::vector<uint32_t>,
         std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>>>
@@ -242,22 +213,31 @@ public:
     std::vector<uint32_t> ranks(const Coord& coord) const;
     std::vector<uint32_t> tables(const Coord& coord) const;
     // ---- the router cores ----
-    std::vector<uint32_t> port_layout(uint32_t link) const;
-    // logits_first: the ports send the logits ahead of the x gather (meshes of up to 8 chips: x first only
-    // with one router iteration - with several, every iteration's logits wait behind the whole gather's sends and the
-    // matmul cores' router phase stalls; traced head, x first vs logits first: M3 2x4 5120 (4 iterations) 1179 vs
-    // 1050 us, M3 2560 (2) 623 vs 527, GLM-5.3 5120 (4) 1075 vs 1047. Latent on a ring the same - logits first only
-    // with several iterations: K3 carve packed 5120 (2) 862 vs 778 us, 10240 1790 vs 1562; with one, x first stays
-    // ahead: K3.1 2560 395 vs 404)
-    bool logits_first() const {
-        if (mesh_rows * mesh_columns <= 8) {
-            return router_iterations > 1;
-        }
-        if (config.shape.latent && ring) {
-            return router_iterations > 1;
-        }
-        return true;
+    RouterLogitsLayout logits_layout(uint32_t destinations) const {
+        return {router_row_tiles_per_iteration, gather_links, destinations};
     }
+    // Start scoring the largest prefix up to half a row that costs no extra packets.
+    uint32_t logits_prefix_tiles() const {
+        if (tp_size < 2 || !max_payload_bytes) {
+            return 0;
+        }
+        const auto packets = [&](uint32_t tiles) {
+            return head_math::ceil_div(int64_t(tiles) * kFp32TileBytes, max_payload_bytes);
+        };
+        const auto whole = packets(expert_tiles);
+        for (uint32_t prefix = expert_tiles / 2; prefix > 0; --prefix) {
+            if (packets(prefix) + packets(expert_tiles - prefix) == whole) {
+                return prefix;
+            }
+        }
+        return 0;
+    }
+    bool sends_logits(uint32_t link) const { return link < router_row_tiles_per_iteration; }
+    // With multiple iterations, sending X first stalls the router behind the gather.
+    // Traced head before grouped X release, X first vs logits first (us):
+    // M3 2x4 5120 (4 iterations) 1179 vs 1050, 2560 (2) 623 vs 527, GLM 5.3 5120 (4) 1075 vs 1047.
+    // K3 on the ring carve 5120 (2) 862 vs 778, 10240 1790 vs 1562. K3.1 2560 (1) favored X first, 395 vs 404.
+    bool logits_first() const { return router_iterations > 1 || (num_chips > 8 && !(config.shape.latent && ring)); }
     XDirection direction_toward(uint32_t from, uint32_t to) const {
         return ring ? ring_direction(from, to) : (to > from ? XDirection::Forward : XDirection::Backward);
     }
@@ -269,7 +249,6 @@ public:
     std::vector<uint32_t> destinations(uint32_t from, XDirection direction) const;
     std::vector<uint32_t> arrival_order(uint32_t receiver) const;
     // ---- the routing exchange ----
-    std::map<uint32_t, XDirection> x_directions(const Coord& chip_coord) const;
     SendKey sender(uint32_t source_chip, uint32_t destination_chip) const;
     std::map<SendKey, std::vector<uint32_t>> serve(const Coord& chip_coord) const;
     CoreCoord core_of(const Coord& chip_coord, const SendKey& key) const {

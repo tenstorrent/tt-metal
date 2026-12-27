@@ -28,7 +28,8 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
 /**
  * @brief Executes a ternary per-lane where select over DEST tiles.
  *
- * Dispatches @c calculate_where face-by-face via the ternary params wrapper.
+ * Calls @c calculate_where once through the ternary params wrapper; it takes a @c VectorMode argument,
+ * so it walks the faces itself.
  * Per-lane result: @c out = (cond != 0) ? true_val : false_val.
  *
  * @tparam APPROXIMATE   Unused for where; kept for API parity with other SFPU ops.

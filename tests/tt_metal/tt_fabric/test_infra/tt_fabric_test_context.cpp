@@ -1032,6 +1032,7 @@ void TestContext::add_host_rdma_traffic_config(
                 .stimulus_core = fixture_->get_virtual_core_from_logical_core(src_logical_core),
                 .dst_node = dst_node_id,
                 .dst_chip = control_plane.get_physical_chip_id_from_fabric_node_id(dst_node_id),
+                .dst_coord = dst_coord,
                 .receiver_core = fixture_->get_virtual_core_from_logical_core(dst_logical_core),
                 .receiver_ring_base = static_cast<uint32_t>(receiver_config.target_address),
                 .receiver_ring_bytes = receiver_config.payload_buffer_size,

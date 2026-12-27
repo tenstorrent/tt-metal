@@ -241,8 +241,9 @@ def _parse_unary_op(value: Any) -> Any:
 
 
 def _is_unary_with_param_dict(value: Any) -> bool:
-    """Check for a UnaryWithParam dict {type: 'UnaryWithParam', value: 'UnaryWithParam(op_type=UnaryOpType::SILU, ...)'}."""
-    return isinstance(value, dict) and value.get("type") == "UnaryWithParam"
+    """Check for a UnaryWithParam dict {type: 'UnaryWithParam', value: 'UnaryWithParam(op_type=UnaryOpType::SILU, ...)'}.
+    Activations read back from float-only configs (conv2d, matmul) trace as type 'FloatUnaryWithParam'."""
+    return isinstance(value, dict) and value.get("type") in ("UnaryWithParam", "FloatUnaryWithParam")
 
 
 def _parse_unary_with_param(value: Any) -> Any:

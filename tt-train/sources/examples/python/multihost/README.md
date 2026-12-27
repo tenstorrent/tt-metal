@@ -67,7 +67,7 @@ Defines the hardware topology and connectivity of the distributed system using t
 
 mesh_descriptors {
   name: "M0"
-  arch: WORMHOLE_B0
+  arch: BLACKHOLE
   device_topology { dims: [ 1, 8 ] }
   host_topology   { dims: [ 1, 1 ] }
   channels {
@@ -78,7 +78,7 @@ mesh_descriptors {
 
 mesh_descriptors {
   name: "M1"
-  arch: WORMHOLE_B0
+  arch: BLACKHOLE
   device_topology { dims: [ 1, 8 ] }
   host_topology   { dims: [ 1, 1 ] }
   channels {

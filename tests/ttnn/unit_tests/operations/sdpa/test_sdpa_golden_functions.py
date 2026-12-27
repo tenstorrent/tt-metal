@@ -607,6 +607,26 @@ def test_ring_joint_golden_cross_attention_uses_only_logical_keys():
     torch.testing.assert_close(output, expected)
 
 
+def test_ring_joint_golden_concat_heads_and_v_in_row_layouts():
+    torch.manual_seed(11)
+    query = torch.randn(1, 2, 5, 4)
+    key = torch.randn(1, 2, 5, 4)
+    value = torch.randn(1, 2, 5, 3)
+
+    golden = ttnn.get_golden_function(ttnn.transformer.ring_joint_scaled_dot_product_attention)
+    expected, _, _ = golden(query, key, value, is_causal=False)
+    output, _, _ = golden(
+        query,
+        key,
+        value.transpose(1, 2).reshape(1, 1, 5, 6),
+        is_causal=False,
+        output_concat_heads=True,
+        v_heads_in_row=True,
+    )
+
+    torch.testing.assert_close(output, expected.transpose(1, 2).reshape(1, 1, 5, 6))
+
+
 def test_sdpa_decode_golden_uses_padded_per_head_sink():
     torch.manual_seed(7)
     batch, heads, dim, seq = 2, 2, 4, 3

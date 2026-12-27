@@ -26,6 +26,7 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ....models.transformers.minimax_h3.agmm_config import agmm_pins
 from ....models.transformers.minimax_h3.attention_minimax_h3 import MiniMaxH3Attention, prepare_rope_tables
 from ....models.transformers.minimax_h3.token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from ....models.transformers.minimax_h3.transformer_block_minimax_h3 import MiniMaxH3TransformerBlock
@@ -46,6 +47,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_BUCKET_LADDE
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
 from ....utils.check import assert_quality
+from ....utils.device_constants import WORMHOLE_COMPUTE_GRID
 from ....utils.tensor import bf16_tensor, bf16_tensor_2dshard, from_torch, local_device_to_torch
 from ....utils.test import skip_if_unsupported_num_links
 from .common import (
@@ -614,6 +616,18 @@ def test_minimax_h3_transformer_dynamic_length_rejects_trace(
     )
     with expect_error(RuntimeError, "eager-only"):
         tt_model(**inputs.tt, traced=True)
+
+
+def test_agmm_pins_optional_layer_missing_on_wormhole(expect_error) -> None:
+    """VSA's gate projection has no Wormhole pin: an optional lookup returns None, a required one raises."""
+    kwargs = dict(
+        full_grid=ttnn.CoreCoord(*WORMHOLE_COMPUTE_GRID),
+        num_links=2,
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi2),
+    )
+    assert agmm_pins(5376, 1792, required=False, **kwargs) is None
+    with expect_error(ValueError, r"no pinned AGMM blocking for \(K, N\)=\(5376, 1792\)"):
+        agmm_pins(5376, 1792, **kwargs)
 
 
 # ---- full-depth run with the real checkpoint ----
@@ -1474,10 +1488,10 @@ def test_minimax_h3_transformer_block_vsa_perf(
 
     sizes = _packed_sizes(duration_s, CALIBRATED_FOX_PROMPT_NUM_TOKENS)
     seq_len = sizes["seq_len"]
-    segments = (sizes["num_text"], 0, sizes["num_audio"])
     frame = sizes["grid_h"] * sizes["grid_w"]
     grid = (sizes["num_video"] // frame, sizes["grid_h"], sizes["grid_w"])
-    rung = select_bucket(vsa_min_padded_len(segments, grid, sp_factor), MINIMAX_H3_BUCKET_LADDER_4X8)
+    segments = (sizes["num_text"], 0, sizes["num_audio"], grid)
+    rung = select_bucket(vsa_min_padded_len(segments, sp_factor), MINIMAX_H3_BUCKET_LADDER_4X8)
     logger.info(f"{duration_s:g}s @ {sizes['height']}x{sizes['width']}: seq_len {seq_len}, rung {rung}, {attention}")
 
     num_timesteps = 2
@@ -1487,8 +1501,9 @@ def test_minimax_h3_transformer_block_vsa_perf(
     adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + tags.clamp(min=0)
 
     geometry = None
+    vsa_config = MiniMaxH3VSAConfig(sparsity=VSA_SPARSITY)
     if attention == "vsa":
-        geometry = build_vsa_geometry(segments, grid, sp_factor=sp_factor, padded_len=rung)
+        geometry = build_vsa_geometry(segments, sp_factor=sp_factor, padded_len=rung)
         position_ids = geometry.permute_metadata(position_ids[:seq_len])
         adaln_indices = geometry.permute_metadata(adaln_indices[:seq_len])
 
@@ -1510,7 +1525,7 @@ def test_minimax_h3_transformer_block_vsa_perf(
         ccl_manager=ccl_manager,
         parallel_config=parallel_config,
         is_fsdp=is_fsdp,
-        vsa_config=MiniMaxH3VSAConfig(sparsity=VSA_SPARSITY) if geometry is not None else None,
+        vsa_config=vsa_config if geometry is not None else None,
     )
     torch_block = TorchMiniMaxH3Block(**REAL_BLOCK_CONFIG).to(torch.float32)
     tt_block.load_torch_state_dict(torch_block.state_dict())
@@ -1522,7 +1537,7 @@ def test_minimax_h3_transformer_block_vsa_perf(
         prepass = VSAPrepass(
             rung=rung,
             sp_factor=sp_factor,
-            sparsity=VSA_SPARSITY,
+            config=vsa_config,
             num_heads=REAL_BLOCK_CONFIG["num_attention_heads"] // tp_factor,
             head_dim=ATTENTION_HEAD_DIM,
             mesh_device=mesh_device,
@@ -1535,7 +1550,7 @@ def test_minimax_h3_transformer_block_vsa_perf(
         # Timed again once warm.
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
-        geometry = build_vsa_geometry(segments, grid, sp_factor=sp_factor, padded_len=rung)
+        geometry = build_vsa_geometry(segments, sp_factor=sp_factor, padded_len=rung)
         host_ms["build_vsa_geometry"] = (time.perf_counter() - t0) * 1e3
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()

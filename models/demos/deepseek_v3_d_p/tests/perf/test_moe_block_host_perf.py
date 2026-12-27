@@ -17,7 +17,7 @@ One MoE layer through the model adapter (TtMoEBlockFfn, the model's seeded rando
   the full Galaxy they skip.
 
 Host time from measure_host (untraced fastest of 10 after 10 warm-up, traced one replay, CPU clock held), gated
-two-sided against TARGETS_MS ± MARGIN[mode]; the traced output must match the untraced one. Per-op device time of the
+against a two-sided band around TARGETS_MS. The traced output must match the untraced one. Per-op device time of the
 same calls is test_moe_block_models.py::test_moe_block_perf (BLOCK_US).
 
     python3 -m pytest models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py -k "8x4"
@@ -64,32 +64,32 @@ class MoEPerfCase:
         return f"{self.model}-{self.mesh}-{self.chunk}{packed}"
 
 
+K3_PACKED_10K = MoEPerfCase("kimi_k3", "xy4", 10240, forward_chunks=4)
 CASES = [
     MoEPerfCase("kimi_k3", "8x4", 5120),
     MoEPerfCase("kimi_k3_1", "xy4", 2560),
-    *(MoEPerfCase("kimi_k3", "xy4", 2560 * f, forward_chunks=f) for f in (2, 4)),
+    MoEPerfCase("kimi_k3", "xy4", 5120, forward_chunks=2),
+    K3_PACKED_10K,
     MoEPerfCase("glm53", "8x4", 5120),
+    MoEPerfCase("mistral_large_4", "8x4", 5120),
+    MoEPerfCase("minimax_m4", "8x4", 5120),
     *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
-# Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
-# fastest run, traced the mean of the runs. A case without targets only reports. Re-centred on the moe_block
-# CI legs where a case moved 1% or more: the mean of two runs.
-# Where main and the core placement (down banks, port spread, credit batch) both moved a case: main's target plus
-# the placement's own change (the same for the flat expert kernels' re-centre).
+# Host ms per MoE layer on a 14 kW Galaxy (fastest untraced, one traced replay).
+# K3 10k keeps a 5% traced band. Routed experts varied by 292 us across Blaze
+# runs 51779685758 and 51782756275 while the head varied by 1 us.
+# Cases without targets only report measurements.
 TARGETS_MS = {
-    # (carve: less the local moe_head A/B of port groups by packet headers where it saved 5 us or more)
-    # (carve: less the local moe_head A/B of deferred relay finishes where it saved 5 us or more)
-    # (carve: less the local moe_head A/B of half-sync DEST where it saved 5 us or more)
-    "kimi_k3-8x4-5120": (2.11, 2.03),
-    # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
-    # gather, port polls once a packet group, mixed gate / up passes: -167 / -396 us)
-    "kimi_k3_1-xy4-2560": (3.06, 3.00),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.69, 3.59),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.33, 5.15),
-    "glm53-8x4-5120": (1.26, 1.20),
-    "glm53-xy4-2560": (1.37, 1.30),
-    "glm53-xy4-5120-packed-2560@0-2560@2560": (1.78, 1.68),
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.87, 2.77),
+    "kimi_k3-8x4-5120": (1.84, 1.76),
+    "kimi_k3_1-xy4-2560": (2.85, 2.80),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.24, 3.14),
+    K3_PACKED_10K.id: (4.53, 4.22),
+    "glm53-8x4-5120": (1.02, 0.95),
+    "glm53-xy4-2560": (1.25, 1.19),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (1.57, 1.50),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.32, 2.21),
+    "mistral_large_4-8x4-5120": (1.44, 1.35),
+    "minimax_m4-8x4-5120": (2.45, 2.38),
 }
 
 
@@ -163,7 +163,8 @@ def test_moe_block_host_perf(request, case, mesh_device, device_params):
     results = {}
     for mode in MODES:
         measured, target = min(samples[mode]), targets[mode]
-        results[mode] = (samples[mode], measured, target, MARGIN[mode])
+        margin = 0.05 if case == K3_PACKED_10K and mode == "traced" else MARGIN[mode]
+        results[mode] = (samples[mode], measured, target, margin)
         emit_perf_metrics(
             f"{case.id.replace('-', '_')}_moe_block_{mode}",
             f"{label} ({mode})",
@@ -179,8 +180,8 @@ def test_moe_block_host_perf(request, case, mesh_device, device_params):
                 "samples_ms": samples[mode],
                 "measured_ms": measured,
                 "target_ms": target,
-                "margin_pct": MARGIN[mode] * 100.0,
-                "within_band": target is not None and band_failure(mode, measured, target, MARGIN[mode]) is None,
+                "margin_pct": margin * 100.0,
+                "within_band": target is not None and band_failure(mode, measured, target, margin) is None,
             },
         )
     gate(label, results, trace_pcc)

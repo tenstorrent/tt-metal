@@ -19,32 +19,48 @@ the ordinary op.
 
 Limits:
 
-* Device trace is not supported. Each sparse_matmul waits for its mask with a host synchronize, and a weight
-  that is not yet in the two-node layout is read back to the host, both of which a trace region rejects. The
-  demo turns trace off when either switch is set.
+* Device trace capture is supported when ``zero_sync_enabled()`` is True (the default on runtimes with hardware op
+  signals). Set ``GPT_OSS_PREFETCH_ZERO_SYNC=0`` to fall back to host synchronization, which disables trace capture.
 * A matmul over pipes keeps each receiver's slice of C, and its partial sums, for every row of A. A tall A (a long
   prefill) therefore runs in chunks of rows sized so both buffers fit the dataflow-buffer extent and the L1 budget;
   the outputs are joined. The sizing rounds the slice up to the planner's four compute threads and counts bf16 (or
   fp32) partial sums. It is a bound, not the planner's own check: a shape it admits can still be refused there.
-* Weights should be prepared up front (``prepare_*``): that moves each once, and reserves the pipes' ring before
-  the pipes exist. A weight first seen by a matmul call is moved then, once, and its original stays allocated.
-* Multi-device meshes use the ordinary ops: the relayout reads a weight back without a mesh composer, which
-  only works on one device.
+* Weights should be loaded directly into ``weight_memory_config_for_load(...)`` (zero-copy native ``NdShardSpec``
+  caching) and registered up front via ``prepare_*`` so each weight reserves the pipes' ring before the pipes exist.
+  Multi-device meshes (e.g. ``1x8`` TP=8) use the same per-device ``NdShardSpec`` layout on every chip; any weight not
+  loaded natively is relaid out per device via ``get_device_tensors`` + ``ShardTensorToMesh``.
 """
 
 from __future__ import annotations
 
 import os
 
+import torch
 from loguru import logger
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_compute_grid_size
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import is_mx_dtype, resolve_quasar_dtype
 
 NUM_PREFETCH_NODES = 2
+_NODES_ENV = "GPT_OSS_PREFETCH_NODES"
+_DRAM_BANKS_ENV = "GPT_OSS_PREFETCH_DRAM_BANKS"
+_ZERO_SYNC_ENV = "GPT_OSS_PREFETCH_ZERO_SYNC"
+_INDEXED_DECODE_ENV = "GPT_OSS_PREFETCH_INDEXED_DECODE"
+_MASK_SLOTS_ENV = "GPT_OSS_PREFETCH_MASK_SLOTS"
+_DEFAULT_MASK_RING_SLOTS = 128
+_OP_SIGNAL_ID = 0
+_MAX_TILE_INDEX_LIST = 16  # face_width of a 32x32 tile (sparse_matmul TILE indices limit)
 _TILE = 32
 # Two K-blocks have to sit in the pipe while the matmul still has L1 for its own buffers.
 _RING_BUDGET = 1 << 20
+# Default ring expansion target: 16 K-blocks (capped at 512 KiB by default so 3 MiB Saturn L1 keeps
+# >2.5 MiB headroom) lets the Dispatch-Engine pusher batch multi-block runs (half_ring = 8 vs 1 at 2
+# blocks, measured 1.60x faster / -37.5% cycles on qsr_perf). Override via GPT_OSS_PREFETCH_RING_BLOCKS.
+_RING_BLOCKS_ENV = "GPT_OSS_PREFETCH_RING_BLOCKS"
+_DEFAULT_RING_BLOCKS = 16
+_DEFAULT_RING_EXPANSION_CAP = _RING_BUDGET // 2
 _MAX_IN0_BLOCK_W = 2
 
 _SPARSE_FLAG = "PREFETCH_WITH_SPARSE_MATMUL"
@@ -79,6 +95,135 @@ def experimental_matmul_prefetch_enabled() -> bool:
     return _flag(_EXPERIMENTAL_FLAG)
 
 
+def zero_sync_enabled() -> bool:
+    """Whether ``sparse_matmul`` orders masks via hardware op signals + persistent DRAM slots.
+
+    Enabled by default when ``signal_tensor_prefetcher`` and ``queue_tensor_prefetcher_wait_for_signal``
+    are available so prefetched decode needs zero host ``synchronize_device`` calls and can be trace-captured.
+    Set ``GPT_OSS_PREFETCH_ZERO_SYNC=0`` to fall back to host synchronization.
+    """
+    raw = os.environ.get(_ZERO_SYNC_ENV, "").strip().lower()
+    if raw in {"0", "false", "no"}:
+        return False
+    return hasattr(ttnn.experimental, "signal_tensor_prefetcher") and hasattr(
+        ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal"
+    )
+
+
+def indexed_decode_enabled() -> bool:
+    """Whether B=1 MoE decode routes via ``ttnn.topk(..., prefetcher_signal_id=...)`` + ``INDEX_LIST``.
+
+    Enabled by default on Quasar when sparse prefetch and zero-sync op signals are active so B=1
+    decode skips mask staging/scatter and runs compact ``[1, k, ...]`` expert tensors.
+    Set ``GPT_OSS_PREFETCH_INDEXED_DECODE=0`` to fall back to mask-mode decode.
+    """
+    raw = os.environ.get(_INDEXED_DECODE_ENV, "").strip().lower()
+    if raw in {"0", "false", "no"}:
+        return False
+    return is_quasar() and sparse_matmul_prefetch_enabled() and zero_sync_enabled()
+
+
+def index_signal_id() -> int:
+    """Op signal id raised by ``ttnn.topk(..., prefetcher_signal_id=...)`` for indexed decode."""
+    return _OP_SIGNAL_ID
+
+
+def ensure_started(device) -> bool:
+    """Ensure the Tensor prefetcher is running on ``device`` (needed before ``topk(prefetcher_signal_id=...)``)."""
+    _ensure_started(device)
+    return True
+
+
+def weight_fits_sparse_prefetch(weight) -> bool:
+    """True when ``weight`` can run over sparse prefetcher pipes."""
+    if not sparse_matmul_prefetch_enabled():
+        return False
+    device = weight.device()
+    if weight.memory_config().nd_shard_spec is not None:
+        return True
+    return _width_fits(weight, nodes=num_prefetch_nodes(device))
+
+
+def mark_indices_signaled(device, indices, signal_id: int = _OP_SIGNAL_ID) -> None:
+    """Record that ``indices`` was written by an op (e.g. ``ttnn.topk``) that already raised ``signal_id``."""
+    session = _sessions.get(id(device))
+    if session is None:
+        session = _Session(device)
+        _sessions[id(device)] = session
+    session.ready_indices.pop(id(indices), None)
+    session.signaled_indices[id(indices)] = (indices, signal_id)
+
+
+def clear_indices_state(device, indices) -> None:
+    """Drop pending/ready signal state for ``indices`` after its MoE decode projections finish."""
+    session = _sessions.get(id(device))
+    if session is None:
+        return
+    session.signaled_indices.pop(id(indices), None)
+    session.ready_indices.pop(id(indices), None)
+
+
+def _mask_ring_slots() -> int:
+    raw = os.environ.get(_MASK_SLOTS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_MASK_RING_SLOTS
+    slots = int(raw)
+    if slots < 1:
+        raise ValueError(f"{_MASK_SLOTS_ENV} must be >= 1, got {slots}")
+    return slots
+
+
+def cache_dir_suffix(device) -> str:
+    """Suffix isolating receiver-contiguous prefetch weight caches from ordinary DRAM caches."""
+    sparse = sparse_matmul_prefetch_enabled()
+    dense = experimental_matmul_prefetch_enabled()
+    if not (sparse or dense):
+        return ""
+    mode = ("s" if sparse else "") + ("d" if dense else "")
+    nodes = num_prefetch_nodes(device)
+    banks = _dram_banks(device, nodes=nodes)
+    return f"_prefetch_{mode}_n{nodes}_b{banks}"
+
+
+def weight_memory_config_for_load(device, shape: tuple[int, ...], dtype, *, grouped: bool):
+    """MemoryConfig for loading a weight directly into receiver-contiguous DRAM layout.
+
+    Returns ``NdShardSpec`` DRAM MemoryConfig when prefetching is enabled for this weight kind and
+    the per-device ``shape`` fits the current node/ring budget (on both single-chip and multi-device
+    meshes). Passing this to ``ttnn.as_tensor`` stores and reloads the sharded layout natively in
+    ``TT_CACHE_PATH``, eliminating the ``_relayout()`` host round-trip in ``prepare_*``.
+    """
+    enabled = sparse_matmul_prefetch_enabled() if grouped else experimental_matmul_prefetch_enabled()
+    if not enabled:
+        return ttnn.DRAM_MEMORY_CONFIG
+    nodes = num_prefetch_nodes(device)
+    effective_dtype = resolve_quasar_dtype(dtype) if is_quasar() else dtype
+    if not _width_fits_shape(shape, effective_dtype, nodes=nodes):
+        return ttnn.DRAM_MEMORY_CONFIG
+    return _weight_memory_config(device, shape, grouped=grouped, nodes=nodes)
+
+
+def num_prefetch_nodes(device=None) -> int:
+    """Number of compute nodes receiving prefetched weight shards.
+
+    Controlled by ``GPT_OSS_PREFETCH_NODES`` (default ``NUM_PREFETCH_NODES`` = 2):
+    an integer >= 1 (e.g. 3 for Saturn 1x3, 8/16/32 for fast QSR ttsim) or
+    ``auto``/``max`` to use every compute core on ``device``.
+    """
+    raw = os.environ.get(_NODES_ENV, "").strip().lower()
+    if not raw:
+        return NUM_PREFETCH_NODES
+    if raw in {"auto", "max"}:
+        if device is None:
+            raise ValueError(f"{_NODES_ENV}={raw!r} requires a device to resolve the compute grid")
+        grid = get_compute_grid_size(device)
+        return max(int(grid.x) * int(grid.y), 1)
+    nodes = int(raw)
+    if nodes < 1:
+        raise ValueError(f"{_NODES_ENV} must be >= 1, got {nodes}")
+    return nodes
+
+
 class _Session:
     def __init__(self, device):
         self.device = device
@@ -91,74 +236,208 @@ class _Session:
         self.required_ring = 0
         self.receivers: list[tuple[int, int]] = []
         self.grid: tuple[int, int] = (1, 1)
+        self.mask_rings: dict[tuple[tuple[int, ...], object], list] = {}
+        self.mask_cursors: dict[tuple[tuple[int, ...], object], int] = {}
+        self.signaled_indices: dict[int, tuple[object, int]] = {}
+        self.ready_indices: dict[int, object] = {}
+
+    def next_mask_slot(self, shape: tuple[int, ...], dtype):
+        """Return the next persistent DRAM ROW_MAJOR mask slot for ``(shape, dtype)``.
+
+        Slots are allocated once during eager warmup and kept allocated until ``stop()``, so their
+        device addresses never change or get reused during trace capture / replay.
+        """
+        key = (shape, dtype)
+        ring = self.mask_rings.get(key)
+        if ring is None:
+            num_slots = _mask_ring_slots()
+            zeros = torch.zeros(shape, dtype=torch.bfloat16)
+            mesh_kwargs = {"mesh_mapper": ttnn.ReplicateTensorToMesh(self.device)} if _multi_device(self.device) else {}
+            ring = [
+                ttnn.from_torch(
+                    zeros,
+                    device=self.device,
+                    dtype=dtype,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    **mesh_kwargs,
+                )
+                for _ in range(num_slots)
+            ]
+            self.mask_rings[key] = ring
+            self.mask_cursors[key] = 0
+        idx = self.mask_cursors[key]
+        self.mask_cursors[key] = (idx + 1) % len(ring)
+        return ring[idx]
+
+    def release_masks(self) -> None:
+        for ring in self.mask_rings.values():
+            for slot in ring:
+                if slot.is_allocated():
+                    slot.deallocate(True)
+        self.mask_rings.clear()
+        self.mask_cursors.clear()
+        self.signaled_indices.clear()
+        self.ready_indices.clear()
+
+
+def _stage_mask_zero_sync(device, session: _Session, mask):
+    """Copy a 1-row sparsity mask into a persistent DRAM slot and order the prefetcher with an op signal."""
+    shape = tuple(int(d) for d in mask.shape)
+    slot = session.next_mask_slot(shape, mask.dtype)
+    ttnn.copy(mask, slot)
+    ttnn.experimental.signal_tensor_prefetcher(device, _OP_SIGNAL_ID)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, _OP_SIGNAL_ID, capture_into_trace=True)
+    return slot
+
+
+def _order_indices_zero_sync(device, session: _Session, indices) -> None:
+    """Order an ``INDEX_LIST`` prefetch request behind the op that wrote ``indices``, with zero host sync.
+
+    - If ``mark_indices_signaled`` was called (e.g. ``ttnn.topk(..., prefetcher_signal_id=s)``), the first
+      projection queues a single ``queue_tensor_prefetcher_wait_for_signal(s, capture_into_trace=True)``
+      and marks ``indices`` ready; subsequent projections reusing the same unmodified ``indices`` buffer
+      skip both signal and wait because the prefetcher FIFO executes strictly in order.
+    - Otherwise (standalone caller), emits ``signal_tensor_prefetcher`` + ``wait_for_signal``.
+    """
+    key = id(indices)
+    if session.ready_indices.get(key) is indices:
+        return
+    pending = session.signaled_indices.get(key)
+    if pending is not None and pending[0] is indices:
+        _, sig_id = session.signaled_indices.pop(key)
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, sig_id, capture_into_trace=True)
+        session.ready_indices[key] = indices
+        return
+    ttnn.experimental.signal_tensor_prefetcher(device, _OP_SIGNAL_ID)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, _OP_SIGNAL_ID, capture_into_trace=True)
+
+
+def _align_mxfp4_input_a(input_a, weight, kwargs):
+    """On Quasar, MXFP4 matmuls use the 2x-packed SrcB path which requires both operands in MXFP4.
+
+    When casting ``input_a`` to MXFP4, preserve its original dtype as the output ``dtype`` unless
+    the caller already specified ``dtype`` or ``optional_output_tensor`` so outputs are not
+    silently quantized to FP4.
+    """
+    mxfp4 = getattr(ttnn, "mxfp4", None)
+    if mxfp4 is not None and weight.dtype == mxfp4 and input_a.dtype != mxfp4:
+        if kwargs.get("dtype") is None and kwargs.get("optional_output_tensor") is None:
+            kwargs["dtype"] = input_a.dtype
+        return ttnn.typecast(input_a, mxfp4), True
+    return input_a, False
 
 
 def sparse_matmul(input_a, input_b, **kwargs):
     """``ttnn.sparse_matmul``, or the same call over prefetcher pipes when the flag is set."""
-    if not sparse_matmul_prefetch_enabled():
-        return ttnn.sparse_matmul(input_a, input_b, **kwargs)
-    device = input_a.device()
-    if _multi_device(device):
-        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
-        return ttnn.sparse_matmul(input_a, input_b, **kwargs)
-    weight = _as_grouped_weight(input_b)
-    caller_config = kwargs.pop("program_config")
-    program_config = _sparse_program_config(caller_config, weight)
-    _ensure_started(device)
-    pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
-    # The prefetcher reads the mask from device memory on its own schedule, after this call has returned, not in
-    # command-queue order. A mask this function makes (a DRAM copy or a per-group slice) must therefore stay
-    # allocated until the device is idle, or a later allocation can reuse its address and the prefetcher reads
-    # another mask: the number of experts then differs from nnz and the kernels deadlock.
-    temporaries = []
-    sparsity = kwargs.pop("sparsity")
-    moved = _dram_mask(sparsity)
-    if moved is not sparsity:
-        temporaries.append(moved)
-    sparsity = moved
-    # The mask may have been written by an earlier op (a repeat, a slice, the copy above) that has not run yet.
-    # The prefetcher reads it as soon as the request is queued, so it must be complete first.
-    ttnn.synchronize_device(device)
-    groups = 1
-    for i in range(len(input_a.shape) - 2):
-        groups *= input_a.shape[i]
-    if groups == 1 or kwargs.get("is_input_a_sparse", False):
-        out = _sparse_matmul_in_row_chunks(
-            input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs
-        )
+    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b, kwargs)
+    try:
+        if not sparse_matmul_prefetch_enabled():
+            return ttnn.sparse_matmul(input_a, input_b, **kwargs)
+        device = input_a.device()
+        weight = _as_grouped_weight(input_b)
+        if weight is None:
+            return ttnn.sparse_matmul(input_a, input_b, **kwargs)
+        caller_config = kwargs.pop("program_config")
+        program_config = _sparse_program_config(caller_config, weight)
+        _ensure_started(device)
+        session = _sessions[id(device)]
+        if session.pipes is None:
+            _reserve_ring(device, _expert_ring_bytes(weight))
+        pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
+        sparsity = kwargs.pop("sparsity")
+        groups = 1
+        for i in range(len(input_a.shape) - 2):
+            groups *= input_a.shape[i]
+
+        if zero_sync_enabled():
+            indices = kwargs.get("indices")
+            if indices is not None:
+                kwargs.pop("nnz", None)
+                _order_indices_zero_sync(device, session, indices)
+                return _sparse_matmul_in_row_chunks(
+                    input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs
+                )
+            if groups == 1 or kwargs.get("is_input_a_sparse", False):
+                staged = _stage_mask_zero_sync(device, session, sparsity)
+                return _sparse_matmul_in_row_chunks(
+                    input_a, weight, staged, caller_config, program_config, pipes, device, kwargs
+                )
+            a_shape = input_a.shape
+            nnz = _split_nnz(kwargs.pop("nnz", None), groups)
+            outs = []
+            for g in range(groups):
+                a_g = ttnn.slice(input_a, [0, g, 0, 0], [1, g + 1, a_shape[-2], a_shape[-1]])
+                row = ttnn.slice(sparsity, [0, 0, g, 0], [1, 1, g + 1, sparsity.shape[-1]])
+                s_g = _stage_mask_zero_sync(device, session, row)
+                row.deallocate(True)
+                outs.append(
+                    ttnn.sparse_matmul(
+                        a_g,
+                        weight,
+                        sparsity=s_g,
+                        nnz=nnz,
+                        program_config=program_config,
+                        prefetcher_pipes=pipes,
+                        **kwargs,
+                    )
+                )
+                a_g.deallocate(True)
+            out = ttnn.concat(outs, dim=1, memory_config=kwargs.get("memory_config"))
+            for o in outs:
+                o.deallocate(True)
+            return out
+
+        # Legacy host-sync fallback (GPT_OSS_PREFETCH_ZERO_SYNC=0 or older runtime without op signals).
+        temporaries = []
+        if kwargs.get("indices") is not None:
+            kwargs.pop("nnz", None)
+        else:
+            moved = _dram_mask(sparsity)
+            if moved is not sparsity:
+                temporaries.append(moved)
+            sparsity = moved
+        ttnn.synchronize_device(device)
+        if groups == 1 or kwargs.get("is_input_a_sparse", False):
+            out = _sparse_matmul_in_row_chunks(
+                input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs
+            )
+            _release_after_idle(device, temporaries)
+            return out
+        # Over pipes the op reads one sparsity page, so each batch of input A (one tile group of tokens, with its own
+        # mask row) is a separate call, and the weights stream once per group.
+        a_shape = input_a.shape
+        nnz = kwargs.pop("nnz", None)
+        nnz = _split_nnz(nnz, groups)
+        slices = []
+        for g in range(groups):
+            a_g = ttnn.slice(input_a, [0, g, 0, 0], [1, g + 1, a_shape[-2], a_shape[-1]])
+            row = ttnn.slice(sparsity, [0, 0, g, 0], [1, 1, g + 1, sparsity.shape[-1]])
+            s_g = _dram_mask(row)
+            temporaries += [a_g, row, s_g]
+            slices.append((a_g, s_g))
+        ttnn.synchronize_device(device)  # every mask is written before any request reads it
+        outs = []
+        for a_g, s_g in slices:
+            outs.append(
+                ttnn.sparse_matmul(
+                    a_g,
+                    weight,
+                    sparsity=s_g,
+                    nnz=nnz,
+                    program_config=program_config,
+                    prefetcher_pipes=pipes,
+                    **kwargs,
+                )
+            )
+        out = ttnn.concat(outs, dim=1, memory_config=kwargs.get("memory_config"))
+        for o in outs:
+            o.deallocate(True)
         _release_after_idle(device, temporaries)
         return out
-    # Over pipes the op reads one sparsity page, so each batch of input A (one tile group of tokens, with its own
-    # mask row) is a separate call, and the weights stream once per group.
-    a_shape = input_a.shape
-    nnz = kwargs.pop("nnz", None)
-    nnz = _split_nnz(nnz, groups)
-    slices = []
-    for g in range(groups):
-        a_g = ttnn.slice(input_a, [0, g, 0, 0], [1, g + 1, a_shape[-2], a_shape[-1]])
-        row = ttnn.slice(sparsity, [0, 0, g, 0], [1, 1, g + 1, sparsity.shape[-1]])
-        s_g = _dram_mask(row)
-        temporaries += [a_g, row, s_g]
-        slices.append((a_g, s_g))
-    ttnn.synchronize_device(device)  # every mask is written before any request reads it
-    outs = []
-    for a_g, s_g in slices:
-        outs.append(
-            ttnn.sparse_matmul(
-                a_g,
-                weight,
-                sparsity=s_g,
-                nnz=nnz,
-                program_config=program_config,
-                prefetcher_pipes=pipes,
-                **kwargs,
-            )
-        )
-    out = ttnn.concat(outs, dim=1, memory_config=kwargs.get("memory_config"))
-    for o in outs:
-        o.deallocate(True)
-    _release_after_idle(device, temporaries)
-    return out
+    finally:
+        if cast_a and input_a.is_allocated():
+            input_a.deallocate(True)
 
 
 def _sparse_matmul_in_row_chunks(input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs):
@@ -242,49 +521,58 @@ def _dram_mask(mask):
 
 def experimental_matmul(input_a, input_b, **kwargs):
     """``ttnn.matmul``, or ``ttnn.experimental.quasar.matmul`` with no program config over pipes."""
-    if not experimental_matmul_prefetch_enabled():
-        return ttnn.matmul(input_a, input_b, **kwargs)
-    weight = prepare_dense_weight(input_b)
-    if weight.memory_config().nd_shard_spec is None:
-        return ttnn.matmul(input_a, input_b, **kwargs)
-    return _experimental(ttnn.experimental.quasar.matmul, input_a, weight, **kwargs)
+    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b, kwargs)
+    try:
+        if not experimental_matmul_prefetch_enabled():
+            return ttnn.matmul(input_a, input_b, **kwargs)
+        weight = prepare_dense_weight(input_b)
+        if weight.memory_config().nd_shard_spec is None:
+            return ttnn.matmul(input_a, input_b, **kwargs)
+        return _experimental(ttnn.experimental.quasar.matmul, input_a, weight, **kwargs)
+    finally:
+        if cast_a and input_a.is_allocated():
+            input_a.deallocate(True)
 
 
 def experimental_linear(input_a, input_b, **kwargs):
     """``ttnn.linear``, or ``ttnn.experimental.quasar.linear`` with no program config over pipes."""
-    if not experimental_matmul_prefetch_enabled():
-        return ttnn.linear(input_a, input_b, **kwargs)
-    weight = prepare_dense_weight(input_b)
-    if weight.memory_config().nd_shard_spec is None:
-        return ttnn.linear(input_a, input_b, **kwargs)
-    return _experimental(ttnn.experimental.quasar.linear, input_a, weight, **kwargs)
+    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b, kwargs)
+    try:
+        if not experimental_matmul_prefetch_enabled():
+            return ttnn.linear(input_a, input_b, **kwargs)
+        weight = prepare_dense_weight(input_b)
+        if weight.memory_config().nd_shard_spec is None:
+            return ttnn.linear(input_a, input_b, **kwargs)
+        return _experimental(ttnn.experimental.quasar.linear, input_a, weight, **kwargs)
+    finally:
+        if cast_a and input_a.is_allocated():
+            input_a.deallocate(True)
 
 
 def prepare_expert_weights(weights):
-    """Move gate/up/down onto the two-node receiver-contiguous layout when sparse prefetch is on."""
+    """Move gate/up/down onto the receiver-contiguous layout when sparse prefetch is on."""
     if not sparse_matmul_prefetch_enabled():
         return weights
     device = weights.gate_proj.device()
-    if _multi_device(device):
-        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
-        return weights
+    installed_fields = []
     for field in ("gate_proj", "up_proj", "down_proj"):
-        _install(weights, field, grouped=True)
-    _ensure_started(device)
-    _reserve_ring(device, _expert_ring_bytes(weights.gate_proj))
+        if _install(weights, field, grouped=True):
+            installed_fields.append(field)
+    if installed_fields:
+        _ensure_started(device)
+        for field in installed_fields:
+            _reserve_ring(device, _expert_ring_bytes(getattr(weights, field)))
     return weights
 
 
 def prepare_attention_weights(weights):
-    """Move QKV and the output projection onto the two-node layout when experimental prefetch is on."""
+    """Move QKV and the output projection onto the receiver-contiguous layout when experimental prefetch is on."""
     if not experimental_matmul_prefetch_enabled():
         return weights
-    if _multi_device(weights.wqkv.device()):
-        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
-        return weights
     for field in ("wqkv", "o_proj"):
-        _install(weights, field, grouped=False)
-        _reserve_ring(getattr(weights, field).device(), _dense_ring_bytes(getattr(weights, field)))
+        if _install(weights, field, grouped=False):
+            weight = getattr(weights, field)
+            _reserve_ring(weight.device(), _dense_ring_bytes(weight))
     return weights
 
 
@@ -293,18 +581,17 @@ def prepare_dense_weight(weight):
     if not experimental_matmul_prefetch_enabled():
         return weight
     if weight.memory_config().nd_shard_spec is not None:
-        return weight
-    if _multi_device(weight.device()):
-        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
+        _reserve_ring(weight.device(), _dense_ring_bytes(weight))
         return weight
     cached = _prepared_dense.get(id(weight))
     if cached is not None and cached[0] is weight:
         return cached[1]
-    if not _width_fits(weight):
+    nodes = num_prefetch_nodes(weight.device())
+    if not _width_fits(weight, nodes=nodes):
         _warn_once(
-            f"dense {_shape(weight)}",
+            f"dense {_shape(weight)} nodes={nodes}",
             f"PREFETCH_WITH_EXPERIMENTAL_MATMUL: leaving weight {_shape(weight)} on DRAM. "
-            f"N must be a multiple of {NUM_PREFETCH_NODES * _TILE} and two K-blocks of one node's "
+            f"N must be a multiple of {nodes * _TILE} and two K-blocks of one node's "
             f"slice must fit in {_RING_BUDGET} bytes.",
         )
         return weight
@@ -322,6 +609,7 @@ def stop(device=None) -> None:
         if session is None or not session.started:
             continue
         ttnn.experimental.stop_tensor_prefetcher(session.device)
+        session.release_masks()
         session.started = False
         session.pipes = None
         session.space = None
@@ -338,8 +626,9 @@ def _experimental(op, input_a, weight, **kwargs):
         kwargs["memory_config"] = _interleaved(memory_config)
     device = input_a.device()
     _ensure_started(device)
+    nodes = num_prefetch_nodes(device)
     n_tiles = _padded_shape(weight)[-1] // _TILE
-    per_core_n = n_tiles // NUM_PREFETCH_NODES
+    per_core_n = n_tiles // nodes
     pipes = _ensure_pipes(device, _dense_ring_bytes(weight))
     # Each receiver holds its slice of C, and its partial sums, for every row of A at once, so a tall A runs in
     # chunks of rows that fit, and the outputs are joined.
@@ -368,47 +657,73 @@ def _experimental(op, input_a, weight, **kwargs):
     return out
 
 
-def _install(container, field: str, *, grouped: bool) -> None:
+def _install(container, field: str, *, grouped: bool) -> bool:
     old = getattr(container, field)
     if old.memory_config().nd_shard_spec is not None:
-        return
-    if not _width_fits(old):
-        raise RuntimeError(
-            f"{field} {_shape(old)} cannot be split across {NUM_PREFETCH_NODES} prefetch nodes: "
-            f"N must be a multiple of {NUM_PREFETCH_NODES * _TILE}"
+        return True
+    nodes = num_prefetch_nodes(old.device())
+    if not _width_fits(old, nodes=nodes):
+        flag = _SPARSE_FLAG if grouped else _EXPERIMENTAL_FLAG
+        _warn_once(
+            f"{field} {_shape(old)} nodes={nodes}",
+            f"{flag}: leaving {field} {_shape(old)} on DRAM. "
+            f"N must be a multiple of {nodes * _TILE} and two K-blocks of one node's "
+            f"slice must fit in {_RING_BUDGET} bytes.",
         )
+        return False
     new = _relayout(old, grouped=grouped)
     object.__setattr__(container, field, new)
     old.deallocate(True)
+    return True
 
 
 def _as_grouped_weight(weight):
     if weight.memory_config().nd_shard_spec is not None:
         return weight
-    if not _width_fits(weight):
-        raise RuntimeError(
-            f"PREFETCH_WITH_SPARSE_MATMUL: weight {_shape(weight)} cannot be split across "
-            f"{NUM_PREFETCH_NODES} nodes"
+    nodes = num_prefetch_nodes(weight.device())
+    if not _width_fits(weight, nodes=nodes):
+        _warn_once(
+            f"sparse {_shape(weight)} nodes={nodes}",
+            f"{_SPARSE_FLAG}: leaving weight {_shape(weight)} on DRAM. "
+            f"N must be a multiple of {nodes * _TILE} and two K-blocks of one node's "
+            f"slice must fit in {_RING_BUDGET} bytes.",
         )
+        return None
     return _relayout(weight, grouped=True)
 
 
 def _relayout(weight, *, grouped: bool):
+    device = weight.device()
+    padded_shape = tuple(int(d) for d in _padded_shape(weight))
+    if _multi_device(device):
+        shards = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(ttnn.from_device(weight))]
+        stacked = torch.cat(shards, dim=0)
+        relaid = ttnn.as_tensor(
+            stacked,
+            device=device,
+            dtype=weight.dtype,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
+            memory_config=_weight_memory_config(device, padded_shape, grouped=grouped),
+        )
+        relaid.update_tensor_topology(weight.tensor_topology())
+        return relaid
     host = ttnn.to_torch(weight)
     return ttnn.as_tensor(
         host,
-        device=weight.device(),
+        device=device,
         dtype=weight.dtype,
         layout=ttnn.TILE_LAYOUT,
-        memory_config=_weight_memory_config(weight.device(), host.shape, grouped=grouped),
+        memory_config=_weight_memory_config(device, padded_shape, grouped=grouped),
     )
 
 
-def _weight_memory_config(device, shape, *, grouped: bool):
-    banks = _dram_banks(device)
-    k = int(shape[-2])
-    n = int(shape[-1])
-    n_per_node = n // NUM_PREFETCH_NODES
+def _weight_memory_config(device, shape, *, grouped: bool, nodes: int | None = None):
+    n_nodes = num_prefetch_nodes(device) if nodes is None else nodes
+    banks = _dram_banks(device, nodes=n_nodes)
+    k = -(-int(shape[-2]) // _TILE) * _TILE
+    n = -(-int(shape[-1]) // _TILE) * _TILE
+    n_per_node = n // n_nodes
     dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
     shard_shape = (
         [int(shape[-3]), k, n_per_node] if grouped and len(shape) >= 3 and int(shape[-3]) > 1 else [k, n_per_node]
@@ -423,11 +738,12 @@ def _weight_memory_config(device, shape, *, grouped: bool):
 
 
 def _sparse_program_config(program_config, weight, per_core_m=None):
-    """The caller's 1D config, placed on the two prefetch nodes with a K block the pipe can hold."""
-    cols, rows = _receiver_grid(weight.device())
+    """The caller's 1D config, placed on the prefetch nodes with a K block the pipe can hold."""
+    nodes = num_prefetch_nodes(weight.device())
+    cols, rows = _receiver_grid(weight.device(), nodes=nodes)
     n_tiles = _padded_shape(weight)[-1] // _TILE
     k_tiles = _padded_shape(weight)[-2] // _TILE
-    per_core_n = n_tiles // NUM_PREFETCH_NODES
+    per_core_n = n_tiles // nodes
     in0_block_w = _in0_block_w(
         1 if program_config is None else getattr(program_config, "in0_block_w", 1),
         k_tiles,
@@ -472,12 +788,41 @@ def _in0_block_w(requested: int, k_tiles: int, per_core_n: int, dtype) -> int:
     return block
 
 
+def _ring_blocks_target() -> tuple[int, int]:
+    """Return ``(target_blocks, expansion_cap_bytes)`` for sizing PrefetcherPipe rings."""
+    raw = os.environ.get(_RING_BLOCKS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_RING_BLOCKS, _DEFAULT_RING_EXPANSION_CAP
+    blocks = int(raw)
+    if blocks < 2:
+        raise ValueError(f"{_RING_BLOCKS_ENV} must be >= 2, got {blocks}")
+    return blocks, min(_RING_BUDGET, _MAX_DFB_BYTES)
+
+
+def _ring_bytes_for_block(block_bytes: int) -> int:
+    """Size a pipe ring to an even multiple of ``block_bytes`` (>= 2 blocks) within the ring cap.
+
+    With only 2 K-blocks, ``tensor_prefetcher_pusher`` clamps ``max_run_blocks = half_ring = 1``
+    and stalls on per-block credit polling. Expanding up to 16 K-blocks (capped at 512 KiB by
+    default, or ``_RING_BUDGET`` when overridden) eliminates that stall without eating into the
+    2-block minimum for large BF16 blocks.
+    """
+    target, cap = _ring_blocks_target()
+    even_blocks = max(2, (min(target, cap // block_bytes) // 2) * 2)
+    return block_bytes * even_blocks
+
+
 def _expert_ring_bytes(weight) -> int:
+    nodes = num_prefetch_nodes(weight.device())
     n_tiles = _padded_shape(weight)[-1] // _TILE
     k_tiles = _padded_shape(weight)[-2] // _TILE
-    per_core_n = n_tiles // NUM_PREFETCH_NODES
+    per_core_n = n_tiles // nodes
     block = _in0_block_w(_MAX_IN0_BLOCK_W, k_tiles, per_core_n, weight.dtype)
-    return _block_bytes(block, per_core_n, weight.dtype) * 2
+    return max(
+        _ring_bytes_for_block(_block_bytes(k_block, per_core_n, weight.dtype))
+        for k_block in range(1, block + 1)
+        if k_tiles % k_block == 0
+    )
 
 
 def _l1_budget(device) -> int:
@@ -501,7 +846,7 @@ def _partial_tile_bytes(kwargs, c_dtype=None) -> int:
         return _FP32_TILE_BYTES
     if config is None or getattr(config, "packer_l1_acc", True):
         return _BF16_TILE_BYTES
-    if c_dtype is None or c_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+    if c_dtype is None or c_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b) or is_mx_dtype(c_dtype):
         return _BF16_TILE_BYTES
     return _tile_bytes(c_dtype)
 
@@ -534,9 +879,10 @@ def _sparse_chunk_tiles(rows_tiles: int, per_core_n: int, c_dtype, partial_tile_
     return _chunk_tiles(rows_tiles, per_core_n, _tile_bytes(c_dtype), partial_tile_bytes, l1_budget)
 
 
-def _dense_ring_bytes(weight) -> int:
-    per_core_n = (_padded_shape(weight)[-1] // _TILE) // NUM_PREFETCH_NODES
-    return _block_bytes(1, per_core_n, weight.dtype) * 2
+def _dense_ring_bytes(weight, nodes: int | None = None) -> int:
+    n_nodes = num_prefetch_nodes(weight.device()) if nodes is None else nodes
+    per_core_n = (_padded_shape(weight)[-1] // _TILE) // n_nodes
+    return _ring_bytes_for_block(_block_bytes(1, per_core_n, weight.dtype))
 
 
 def _reserve_ring(device, ring_bytes: int) -> None:
@@ -548,11 +894,8 @@ def _multi_device(device) -> bool:
     return hasattr(device, "get_num_devices") and device.get_num_devices() > 1
 
 
-_MULTI_DEVICE_MESSAGE = "prefetch switches are ignored on a multi-device mesh: weights stay on the ordinary ops"
-
-
 def _sparse_ring_bytes(program_config, dtype) -> int:
-    return _block_bytes(program_config.in0_block_w, program_config.per_core_N, dtype) * 2
+    return _ring_bytes_for_block(_block_bytes(program_config.in0_block_w, program_config.per_core_N, dtype))
 
 
 def _ensure_started(device) -> None:
@@ -577,19 +920,17 @@ def _ensure_pipes(device, ring_bytes: int):
                 f"prefetcher pipes were created with a {session.ring_bytes} byte ring; this matmul needs {ring_bytes}"
             )
         return session.pipes
-    receivers, (cols, rows) = _receivers(device)
-    banks = _dram_banks(device)
-    if banks == 1:
-        bank_to_receivers = [(0, _core_ranges(receivers))]
-    else:
-        bank_to_receivers = [(bank, _core_ranges([receivers[bank]])) for bank in range(banks)]
+    nodes = num_prefetch_nodes(device)
+    receivers, (cols, rows) = _receivers(device, nodes=nodes)
+    banks = _dram_banks(device, nodes=nodes)
+    bank_to_receivers = [(bank, _core_ranges(cores)) for bank, cores in _bank_to_receivers(receivers, banks)]
     receiver_domain = _core_ranges(receivers)
     session.space = ttnn.experimental.create_prefetcher_pipe_space(
         device,
         sender_cores=ttnn.CoreRangeSet(set()),
         receiver_domain=receiver_domain,
         ring_size=ring_bytes,
-        max_receivers_per_pipe=max(receivers.num_cores() for _, receivers in bank_to_receivers),
+        max_receivers_per_pipe=max(cores.num_cores() for _, cores in bank_to_receivers),
         num_dram_senders=2 * banks,
     )
     session.pipes = ttnn.experimental.create_prefetcher_pipes_for_tensor_prefetcher(
@@ -599,45 +940,80 @@ def _ensure_pipes(device, ring_bytes: int):
     session.receivers = receivers
     session.grid = (cols, rows)
     logger.info(
-        f"gpt-oss prefetch: {NUM_PREFETCH_NODES} compute nodes on grid {cols}x{rows}, "
+        f"gpt-oss prefetch: {nodes} compute nodes on grid {cols}x{rows}, "
         f"{banks} DRAM bank(s), ring {ring_bytes} bytes"
     )
     return session.pipes
 
 
-def _receivers(device) -> tuple[list[tuple[int, int]], tuple[int, int]]:
-    cols, rows = _receiver_grid(device)
+def _bank_to_receivers(receivers: list[tuple[int, int]], banks: int) -> list[tuple[int, list[tuple[int, int]]]]:
+    """Pair each DRAM bank with its strided receivers matching ROUND_ROBIN_1D slab placement."""
+    if banks < 1 or len(receivers) % banks != 0:
+        raise ValueError(
+            f"prefetch topology requires uniform receivers per bank: {len(receivers)} receivers vs {banks} banks"
+        )
+    per_bank = len(receivers) // banks
+    return [(bank, [receivers[bank + slab * banks] for slab in range(per_bank)]) for bank in range(banks)]
+
+
+def _receivers(device, nodes: int | None = None) -> tuple[list[tuple[int, int]], tuple[int, int]]:
+    cols, rows = _receiver_grid(device, nodes=nodes)
     cores = [(x, y) for y in range(rows) for x in range(cols)]
     return cores, (cols, rows)
 
 
-def _receiver_grid(device) -> tuple[int, int]:
+def _receiver_grid(device, nodes: int | None = None) -> tuple[int, int]:
+    n = num_prefetch_nodes(device) if nodes is None else nodes
     grid = get_compute_grid_size(device)
-    if grid.x >= NUM_PREFETCH_NODES:
-        return NUM_PREFETCH_NODES, 1
-    if grid.y >= NUM_PREFETCH_NODES:
-        return 1, NUM_PREFETCH_NODES
-    raise RuntimeError(f"prefetch uses {NUM_PREFETCH_NODES} compute nodes; this device grid is {grid.x}x{grid.y}")
+    max_x, max_y = int(grid.x), int(grid.y)
+    for cols in range(min(n, max_x), 0, -1):
+        if n % cols == 0:
+            rows = n // cols
+            if rows <= max_y:
+                return cols, rows
+    raise RuntimeError(f"prefetch uses {n} compute nodes; no rectangle fits device grid {max_x}x{max_y}")
 
 
-def _dram_banks(device) -> int:
+def _dram_banks(device, nodes: int | None = None) -> int:
+    n = num_prefetch_nodes(device) if nodes is None else nodes
     dram = device.dram_grid_size()
-    banks = max(int(dram.x), 1)
-    # Two nodes share one bank when the device has a single DRAM channel, and take one bank each
-    # when it has more. Extra banks stay unused so the shard map matches the two receivers.
-    return min(banks, NUM_PREFETCH_NODES)
+    available = max(int(dram.x), 1)
+    raw = os.environ.get(_DRAM_BANKS_ENV, "").strip()
+    if raw:
+        banks = int(raw)
+        if not (1 <= banks <= available):
+            raise ValueError(f"{_DRAM_BANKS_ENV}={banks} out of range for device with {available} DRAM bank(s)")
+        if n % banks != 0:
+            raise ValueError(
+                f"{_DRAM_BANKS_ENV}={banks} must divide {n} prefetch compute nodes "
+                "for uniform receiver-contiguous pipes"
+            )
+        return banks
+    # TensorPrefetcherManager requires every DRAM bank in the topology to serve the exact same
+    # number of receivers (total_receivers % num_banks == 0). Pick the largest divisor of `n`
+    # that fits the device's DRAM bank count (e.g. 2 on 2-bank 2-node, 3 on 3/8/12-bank 3-node,
+    # 1 on 2-bank 3-node, and 8 on 8-bank 32 GiB ttsim with 8/16/32 nodes).
+    for banks in range(min(available, n), 0, -1):
+        if n % banks == 0:
+            return banks
+    return 1
 
 
 def _core_ranges(cores: list[tuple[int, int]]):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
 
 
-def _width_fits(weight) -> bool:
-    n = _padded_shape(weight)[-1]
-    if n % (NUM_PREFETCH_NODES * _TILE) != 0:
+def _width_fits_shape(shape, dtype, *, nodes: int) -> bool:
+    n = int(shape[-1])
+    if n % (nodes * _TILE) != 0:
         return False
-    per_core_n = (n // _TILE) // NUM_PREFETCH_NODES
-    return _block_bytes(1, per_core_n, weight.dtype) * 2 <= _RING_BUDGET
+    per_core_n = (n // _TILE) // nodes
+    return _block_bytes(1, per_core_n, dtype) * 2 <= _RING_BUDGET
+
+
+def _width_fits(weight, nodes: int | None = None) -> bool:
+    n_nodes = num_prefetch_nodes(weight.device()) if nodes is None else nodes
+    return _width_fits_shape(_padded_shape(weight), weight.dtype, nodes=n_nodes)
 
 
 def _padded_shape(weight):
@@ -653,10 +1029,25 @@ def _block_bytes(k_tiles: int, n_tiles: int, dtype) -> int:
 
 
 def _tile_bytes(dtype) -> int:
+    """Packed 32x32 tile size in bytes, matching tt::tile_size(DataFormat) in data_format.hpp."""
     if dtype == ttnn.bfloat8_b:
         return 1088
     if dtype == ttnn.bfloat4_b:
         return 576
+    if dtype == getattr(ttnn, "float32", None):
+        return 4096
+    if dtype in (getattr(ttnn, "mxfp4", None), getattr(ttnn, "mxint4", None)):
+        return 544
+    if dtype == getattr(ttnn, "mxint2", None):
+        return 288
+    if dtype in (
+        getattr(ttnn, "mxfp8_e4m3", None),
+        getattr(ttnn, "mxfp8_e5m2", None),
+        getattr(ttnn, "mxint8", None),
+        getattr(ttnn, "mxfp6_e3m2", None),
+        getattr(ttnn, "mxfp6_e2m3", None),
+    ):
+        return 1056
     return 2048
 
 

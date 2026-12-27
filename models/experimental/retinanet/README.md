@@ -48,6 +48,15 @@ pytest models/experimental/retinanet/tests/perf/test_perf.py
   runs on one core. The decoder narrows the large levels to the 1000 anchors with the highest
   class logit before the final top-k, which gives the same candidates.
 
+### Minimum requirements
+
+| | Value |
+|---|---|
+| Chips | 1 (Blackhole P100) |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
+| Peak DRAM | 238.1 MiB, one 1x3x512x512 image |
+| Layers | full depth: the 2 cores run the whole model, `RETINANET_NUM_LAYERS` is not needed |
+
 ## Testing
 
 - Use the following command to run every PCC test:

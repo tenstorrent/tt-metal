@@ -40,7 +40,7 @@ namespace umd {
 class ClusterDescriptor;
 class TTDevice;
 struct CoreCoord;
-}
+}  // namespace umd
 
 namespace llrt {
 class RunTimeOptions;
@@ -197,7 +197,7 @@ public:
     // Whether a protected ring family covers this node along the given dimension. Ring state is only
     // derived for meshes with express links, so check express_routing_enabled before relying on this.
     // Per-node by design: answers false for a leaf. Never wire this into
-    // need_deadlock_avoidance_support -- that flag also gates first-level ACK and the credit path, so
+    // FabricContext::axis_has_protected_ring -- that flag also gates first-level ACK and the credit path, so
     // a per-node answer would elide the guard on leaf chips. The per-mesh axis query below is the one
     // that feeds it.
     bool has_protected_ring(FabricNodeId fabric_node_id, RoutingDimension dimension) const;
@@ -265,6 +265,11 @@ public:
     // Number of routing planes usable for workload traffic in a given direction: the live (post-health-check)
     // routing plane count minus any planes that have been reserved.
     size_t get_num_usable_routing_planes(FabricNodeId fabric_node_id, RoutingDirection routing_direction) const;
+
+    // The routing plane count every router of this fabric shares: the fewest live planes in any direction, across all
+    // hosts. A link beyond it carries no fabric traffic (VC2 over an inter-domain domain routes on exactly this many).
+    // nullopt when no router has an N/S/E/W port (every mesh is one chip): the control plane then bounds no plane.
+    std::optional<size_t> get_domain_routing_plane_count() const;
 
     // Reserve `num_reserved` routing planes in `routing_direction` from `fabric_node_id` so they are excluded
     // from the usable count. Not intended as a query API. Set semantics: the latest call wins, so repeated
@@ -398,6 +403,7 @@ public:
         MeshId src_mesh_id, MeshId dst_mesh_id) const;
 
     // Getters
+    const tt_metal::FabricSettings& get_fabric_settings() const { return config_; }
     FabricConfig get_fabric_config() const { return config_.fabric_config; }
     FabricReliabilityMode get_fabric_reliability_mode() const { return config_.reliability_mode; }
     FabricTensixConfig get_fabric_tensix_config() const { return config_.fabric_tensix_config; }
@@ -485,6 +491,10 @@ private:
     // map[mesh_fabric_id][direction] has the number of live routing planes in that direction
     std::map<FabricNodeId, std::unordered_map<RoutingDirection, size_t>>
         router_port_directions_to_num_routing_planes_map_;
+
+    // min over every host's router_port_directions_to_num_routing_planes_map_ N/S/E/W counts; 0 until computed, max if
+    // no router has one
+    size_t domain_routing_plane_count_ = 0;
 
     // map[mesh_fabric_id][direction] has the number of reserved routing planes in that direction
     std::map<FabricNodeId, std::unordered_map<RoutingDirection, size_t>>
@@ -591,6 +601,8 @@ private:
         tt_fabric::FabricConfig fabric_config,
         tt_fabric::FabricReliabilityMode reliability_mode);
     void trim_ethernet_channels_not_mapped_to_live_routing_planes();
+    // Collective: every host calls it once the live plane counts are final.
+    void compute_domain_routing_plane_count();
 
     void validate_mesh_connections(MeshId mesh_id) const;
     void validate_mesh_connections() const;

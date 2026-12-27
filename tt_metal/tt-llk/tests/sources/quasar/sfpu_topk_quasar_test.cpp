@@ -57,7 +57,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t FULL_RT_DIM = params.FULL_RT_DIM;
     const std::uint32_t FULL_CT_DIM = params.FULL_CT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
     const int NUM_TOPK_PIPELINE_EXECUTIONS = FULL_RT_DIM;
@@ -178,7 +177,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t FULL_RT_DIM = params.FULL_RT_DIM;
     const std::uint32_t FULL_CT_DIM = params.FULL_CT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     const int NUM_TOPK_PIPELINE_EXECUTIONS = FULL_RT_DIM;
     const int NUM_VALUE_TILES_PER_ROW      = FULL_CT_DIM / NUM_STAGES;
@@ -221,10 +219,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 for (int current_tile_pair_idx = 0; current_tile_pair_idx < num_pairs; ++current_tile_pair_idx)
                 {
-                    // The datacopy addrmod/MOP depend only on the constant row count, not on
+                    // The datacopy addrmod/MOP depend only on the constant tile shape, not on
                     // the per-stage format, so configure once per pair. The SFPU topk ops below may
                     // reprogram bank0, so this stays inside the pipeline loop.
-                    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+                    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(ckernel::DEFAULT_TENSOR_SHAPE /*32x32*/);
 
                     for (Stage stage : {Stage::Values, Stage::Indices})
                     {
@@ -368,7 +366,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t FULL_RT_DIM = params.FULL_RT_DIM;
     const std::uint32_t FULL_CT_DIM = params.FULL_CT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
