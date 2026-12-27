@@ -9,7 +9,7 @@ while [ $# -gt 0 ]; do case $1 in -t) T=$2; shift 2;; -w) W=$2; shift 2;; -n) N=
 cd $CK; source python_env/bin/activate
 export TT_METAL_HOME=$CK PYTHONPATH=$CK${PYTHONPATH:+:$PYTHONPATH} ARCH_NAME=blackhole
 export TT_METAL_CACHE=${TT_METAL_CACHE:-/home/ttuser/bringup-hy41-opus56/.cache/tt-metal-cache}
-LOG=$WORK/logs/$(date -u +%m%d_%H%M%S)_$N.log
+LOG=$WORK/logs/$(date -u +%m%d_%H%M%S)_$N.log; [ -e "$LOG" ] && LOG=${LOG%.log}.$$.log; : >"$LOG"  # two jobs queued in the same second
 exec 9>$WORK/jobs/device.lock
 # The queue: a ticket per waiting job, class.arrival.pid, taken in that order. Class 0: DJOB_FIRST=1 (for the job the most work
 # depends on; not for routine runs), and every job that has waited 15 minutes. Class 1: the others.
