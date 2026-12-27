@@ -25,7 +25,8 @@ Tensor high_bw_all_gather(
     uint32_t gathered_slab_global,
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
-    uint32_t full_mesh_outer_axis) {
+    uint32_t full_mesh_outer_axis,
+    bool gather_row_prefix) {
     return ttnn::prim::high_bw_all_gather(
         input_tensor,
         output_tensor,
@@ -43,7 +44,8 @@ Tensor high_bw_all_gather(
         gathered_slab_global,
         ready_semaphore,
         data_valid_semaphore,
-        full_mesh_outer_axis);
+        full_mesh_outer_axis,
+        gather_row_prefix);
 }
 
 }  // namespace ttnn::operations::experimental::high_bw_all_gather

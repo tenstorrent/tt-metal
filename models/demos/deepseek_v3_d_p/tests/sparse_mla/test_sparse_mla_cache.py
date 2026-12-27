@@ -249,6 +249,7 @@ def test_glm53_persistent_indexer_indices_are_replaced_without_deallocation(monk
 
         def __call__(self, hidden, *args, indexer_indices, **kwargs):
             nonlocal latest_full
+            assert kwargs["kv_record"] is None
             if self.mode == "full":
                 assert indexer_indices is None
                 latest_full = full_outputs[self.layer_idx]

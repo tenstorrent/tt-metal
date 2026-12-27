@@ -225,12 +225,12 @@ class TT_CCL:
         resources["next"] = 1 - index
         return resources["pairs"][index]
 
-    def preallocate_fused_rmsnorm_resources(self, shape, dtype, weight, cluster_axis, num_links):
+    def preallocate_fused_rmsnorm_resources(self, shape, dtype, weight, cluster_axis, num_links, *, row_capacity=None):
         """Create get_fused_rmsnorm_resources' entry for a TILE input of this shape, at model construction."""
         x = ttnn.empty(
             shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
+        self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links, row_capacity)
         ttnn.deallocate(x)
 
     def _fused_rmsnorm_entry(self, x, weight, cluster_axis, num_links, row_capacity=None):

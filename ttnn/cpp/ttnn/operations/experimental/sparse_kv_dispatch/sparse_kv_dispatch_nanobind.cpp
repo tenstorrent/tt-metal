@@ -111,9 +111,9 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
 
             Args:
                 input_tensor: The KVPE cache, sharded over its rows (dim 2) across every chip.
-                output_tensor: The compact buffer (``sparse_kv_dispatch_create_output_buffer``), with the input's row
-                    page, for every distinct row a chip's top-k names (its query rows x top-k bound them); rows past a
-                    smaller buffer are dropped.
+                output_tensor: The compact buffer with the input's row width. A 656-byte FP8_E4M3 cache also
+                    accepts 528-byte SCALED_FP8_VK output rows to omit RoPE. Rows beyond the output capacity
+                    are dropped.
                 table: This chip's ``sparse_kv_plan`` table.
                 rank_table: ``sparse_kv_plan``'s rank table: where each row lands.
                 inbox: One slot per chip, [1, 1, chips, ``sparse_kv_dispatch_inbox_slot_bytes`` / 4] uint32.

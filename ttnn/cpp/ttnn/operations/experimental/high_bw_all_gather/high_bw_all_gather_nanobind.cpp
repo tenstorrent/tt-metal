@@ -110,6 +110,8 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
                     outermost in the gathered order: ``0`` (default) gathers rank ``r * cols + c``
                     row-major, ``1`` gathers rank ``c * rows + r`` column-major. Pass the SP axis when the
                     shards are SP-major, e.g. a TP-deduplicated cache with SP on mesh axis 1.
+                gather_row_prefix: Allow a narrower ROW_MAJOR output. Gather only the first
+                    output-width elements of each input row, independently of the number of rows.
         )doc",
         &high_bw_all_gather,
         nb::arg("input_tensor").noconvert(),
@@ -129,7 +131,8 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
         nb::arg("gathered_slab_global") = 0,
         nb::arg("ready_semaphore") = nb::none(),
         nb::arg("data_valid_semaphore") = nb::none(),
-        nb::arg("full_mesh_outer_axis") = 0);
+        nb::arg("full_mesh_outer_axis") = 0,
+        nb::arg("gather_row_prefix") = false);
 }
 
 }  // namespace ttnn::operations::experimental::high_bw_all_gather::detail

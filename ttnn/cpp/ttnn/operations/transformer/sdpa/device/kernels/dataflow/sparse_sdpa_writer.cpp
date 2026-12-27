@@ -135,7 +135,7 @@ void kernel_main() {
     // K response-data load over both NoC links. Indices live in the reader's shared cb_idx
     // scratch; the kv accessor + row size mirror the reader.
     constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;
-    constexpr uint32_t latent_row_bytes = vDHt * tt::constants::TILE_WIDTH;
+    constexpr uint32_t latent_row_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::LATENT_WIDTH);
     const auto kv = TensorAccessor(kv_args, kv_addr);
     // Q: rows [16, 32) of each 32-head block, on this NoC, into the block the reader reserved.
     constexpr uint32_t q_elem_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::Q_ELEM_BYTES);
@@ -274,8 +274,8 @@ void kernel_main() {
                     bc_slab_stride_gap,
                     fused_dequant,
                     packed_row_bytes,
-                    latent_row_bytes>(
-                    noc, kv, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
+                    latent_row_bytes,
+                    k_dim>(noc, kv, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
             } else {
                 sparse_sdpa::trid_ring_gather<
                     block_cyclic,
