@@ -101,6 +101,17 @@ def read(t):
     return torch.stack([ttnn.to_torch(c) for c in ttnn.get_device_tensors(t)])
 
 
+def load_only(monkeypatch, ids):
+    """Limit checkpoint reads without changing stage numbering or state strides."""
+    load = decoder.FlashDecoderStage._load_layers
+
+    def subset(model, weights, layers, cache):
+        assert set(ids) <= set(layers)
+        return load(model, weights, ids, cache)
+
+    monkeypatch.setattr(decoder.FlashDecoderStage, "_load_layers", subset)
+
+
 @contextmanager
 def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_trace=False):
     check_worker_l1(mesh)
@@ -115,16 +126,9 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
         weight_cache_path=folder,
     )
     if full_rank is None:
-        # Keep the normal cache layout. The first four layers span GDP, dense, DSA and MoE.
-        layer_init = decoder.FlashLayer
-
-        def first_four(m, c, s, i, w, **options):
-            return layer_init(m, c, s, i, w, **options) if i < 4 else None
-
-        monkeypatch.setattr(decoder, "FlashLayer", first_four)
+        # GDP, dense, DSA and MoE on the production cache geometry.
+        load_only(monkeypatch, range(4))
     rt = adapter.build_runtime(mesh_device=mesh, hf_config=cfg, params=p)
-    if full_rank is None:
-        rt.model.layers = rt.model.layers[:4]
     try:
         for layer in rt.model.layers:
             if not layer.dsa:

@@ -12,9 +12,11 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
+from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay import replay_input, replay_layer
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import load_only, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
@@ -48,11 +50,12 @@ def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
     """Same input on disjoint slots. Verify the writes via the producer's view of the migration table."""
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import gdp_block
 
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[51])
+    ref = FlashWeights(os.environ["M5_CHECKPOINT"])
     try:
-        stage = FlashStage.build(ref.cfg, 1, forward_chunks=4, users=8)
+        load_only(monkeypatch, [51])
+        decoder = FlashDecoderStage(mesh, ref, 1, users=8, forward_chunks=4, kv_only_last_layer=True)
+        stage, (last,) = decoder.stage, decoder.layers
         state = StageState.allocate(mesh, stage)
-        last = FlashLayer(mesh, ref.cfg, stage, 51, ref.w[51])
         read = live_table(mesh, stage, state, ref.cfg) if compare_state else None
         rng = torch.Generator().manual_seed(516)
         parts = [replay_input(mesh, torch.randn((3 * 97, 5632), generator=rng)) for _ in range(4)]
@@ -96,14 +99,17 @@ def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
                         patch.setattr(gdp_block, "output_projection", unexpected)
                         patch.setattr(last, "after", unexpected)
                         patch.setattr(last, "feed_forward", unexpected)
-                    out = last(
+                    taps = []
+                    out, updated = decoder.forward(
                         parts[0] if len(request) == 1 else packed,
                         state,
                         chunks=chunks,
                         prefix_lengths=prefixes,
                         on_write=lambda *args: acks.append(args),
-                        state_only=only,
+                        after_layer=None if only else lambda layer, _: taps.append(layer),
                     )
+                assert taps == ([] if only else [51])
+                assert updated == {slot + (4 if only else 0): end for slot, end in expected.items()}
                 assert (out is None) == only
                 assert acks == [(51, lane, c) for lane, c in enumerate(chunks) if not c.is_empty]
             if compare_state:
