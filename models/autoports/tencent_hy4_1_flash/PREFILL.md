@@ -298,7 +298,8 @@ the low end is the drop rule of the item or half of the model, the high end the 
   served (paths 9, 11, 12, 13, 15). One hour is left for one repair; what fails is taken out.
 - Fitted experts (HY41_EXPERTS=gptq2): prefill reads the 512 experts only through the backend's one Weights object and the same offsets, so the variable reaches it (read in the code, not run).
   Its own copies (shared experts' and layer 0's down, attention) come from the checkpoint; those weights are the same in both images. If gptq2 is served, today's prefill runs the 16 path
-  cases on it once: that judges prefill on these weights and gives the checksums for the merged build. P4 counts the adders' largest sums again with them (6.35 of 8 today).
+  cases on it once: that judges prefill on these weights and gives the checksums for the merged build. The adders' largest sums with them, by calculation (P4; the 1,500 tokens with the
+  largest contributions of 9,656): layer 8 6.24 (6.35 today), layer 31 5.29 (4.94), limit 8: the choice of weights changes nothing here. The other layers, at most 3.64 today, were not counted.
 
 **Measured tonight, new**
 
