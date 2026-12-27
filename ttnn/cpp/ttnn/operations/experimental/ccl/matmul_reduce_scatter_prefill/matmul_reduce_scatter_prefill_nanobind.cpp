@@ -44,6 +44,7 @@ nb::dict last_plan_dict() {
     const detail::Plan& plan = recorded->plan();
     out["xblock"] = plan.resident ? "resident" : "stream";
     out["schedule"] = schedule_name(recorded->kind);
+    out["math_fidelity"] = nb::cast(recorded->math_fidelity).attr("name");
     out["kb"] = plan.kb;
     out["depths"] = nb::make_tuple(plan.depths[0], plan.depths[1]);
     out["super_block"] = plan.super_block;
