@@ -494,26 +494,43 @@ def run(
             assert batch_router
             # The decisions at CB16 live on the first 16 workers. Gate
             # workers 84..99 have no live decisions or sums yet.
-            specs[16] = (42, ttnn.float32)
-            router_alias = 16
+            if prompt_tp is not None and prompt_tp.pool.worker_gates:
+                # Do not grow the accumulator CB globally for the gate
+                # workers. Their private TP slab is idle during routing.
+                spill = prompt_tp
+                specs[60] = (84, ttnn.bfloat16)
+            else:
+                specs[16] = (42, ttnn.float32)
+                router_alias = 16
         elif not alias_down and specs[5][0] >= 84:
             router_alias = 5
         elif specs[15] == (90, ttnn.bfloat16):
             router_alias = 15
         else:
             specs[60] = (84, ttnn.bfloat16)
+    worker_offsets = {}
+    if spill is not None:
+        # Worker cores occupy x0..9 only. Decode transmit/receive runs
+        # on x10. B1 emits CB34 after both low products retire.
+        worker_offsets[60] = 98304 if early_shared else 131072
+        if wide_expert and prompt_groups:
+            # Only the final TP reduction writes CB6/34 at +64/96 KiB,
+            # after the final wave barrier and CB16 publication. Keep
+            # the live normalized rows here until the last gather.
+            worker_offsets.update({61: 65536, 58: 315392})
+            assert specs[61][0] <= 32 and specs[60][0] == 90 and specs[58][0] <= 6
+        end = 0
+        for cb, offset in sorted(worker_offsets.items(), key=lambda item: item[1]):
+            assert offset >= end and specs[cb][1] == ttnn.bfloat16
+            end = offset + specs[cb][0] * 2048
+            assert end <= 344064
     cbs = []
     for i, (n, dtype) in specs.items():
-        if i == 60 and spill is not None:
-            # The helper column is outside these workers. B1 phases
-            # reuse the low input for down, then for CB34 after the
-            # worker finishes its local down product and emits it.
-            start = 98304 if early_shared else 131072
-            assert n * 2048 + start <= 344064
+        if i in worker_offsets:
             view = ttnn.cb_descriptor_from_sharded_tensor(
-                60, spill.pool.buf, address_offset=start, total_size=n * 2048, core_ranges=cores
+                i, spill.pool.buf, address_offset=worker_offsets[i], total_size=n * 2048, core_ranges=cores
             )
-            view.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=60, data_format=dtype, page_size=2048)]
+            view.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=2048)]
             cbs.append(view)
             continue
         if reuse_qkv and i == 4:
@@ -600,8 +617,10 @@ def run(
         defines.append(("ROUTER_LO", "1"))
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
-        if spill is not None:
-            defines.append(("EXPERT_SLAB", "1"))
+    if worker_offsets:
+        # The generic cache key does not encode the offset in the slab.
+        for cb, offset in worker_offsets.items():
+            defines.append((f"EXPERT_OFFSET_{cb}", str(offset)))
     if mamba_probe:
         assert mode == "MAMBA"
         defines.append(("MAMBA_PROBE", str(mamba_probe)))
