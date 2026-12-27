@@ -13,19 +13,19 @@ def attention(L, start=0):
     return loc + glob
 
 
-def floor(L, fid="HiFi2", att_fid=None, start=0, chunk=512, wbytes=1088, cores=110, clk=1.35e9, bw=510e9):
+def floor(L, fid="HiFi2", att_fid="HiFi3", kv_fid="HiFi2", start=0, chunk=512, wbytes=1088, cores=110, clk=1.35e9, bw=510e9):
     rows = -(-L // 32)
-    att_fid = att_fid or fid  # fidelity of everything but the feed-forward
+    # fid: the feed-forward's fidelity, att_fid: the attention's weights' (q, k, v, gate, o), kv_fid: the products with K and V. The defaults are the program's
     fpu = lambda n, f: n * CYC[f] / cores / clk  # noqa: E731
     n = -(-L // chunk)
     dram = n * MM_ROW * 52 * wbytes / bw
     kv = sum(34816 * (13 * (start + c * chunk) / 128 + 39 * min((start + c * chunk) / 128, 16)) for c in range(n)) / bw
-    return {"fpu_mm": rows * 52 * (fpu(ATT_ROW, att_fid) + fpu(MM_ROW - ATT_ROW, fid)), "fpu_att": fpu(attention(L, start), att_fid), "weights": dram, "kv": kv}
+    return {"fpu_mm": rows * 52 * (fpu(ATT_ROW, att_fid) + fpu(MM_ROW - ATT_ROW, fid)), "fpu_att": fpu(attention(L, start), kv_fid), "weights": dram, "kv": kv}
 
 
 if __name__ == "__main__":
-    for att_fid in ("HiFi2", "HiFi3"):
-        print(f"feed-forward HiFi2, attention {att_fid}: ms, FPU weight matmuls | FPU attention | weight reads | KV reads | floor")
+    for kv_fid in ("HiFi2", "HiFi3"):
+        print(f"feed-forward HiFi2, attention's weights HiFi3, products with K and V {kv_fid}: ms, FPU weight matmuls | FPU attention | weight reads | KV reads | floor")
         for L in (128, 4096, 32768, 131072, 1048576):
-            f = floor(L, att_fid=att_fid, chunk=min(L, 512))
+            f = floor(L, kv_fid=kv_fid, chunk=min(L, 512))
             print(f"{L:8d} | " + " | ".join(f"{f[k] * 1e3:10.1f}" for k in f) + f" | {max(f['fpu_mm'] + f['fpu_att'], f['weights'] + f['kv']) * 1e3:10.1f}")

@@ -232,7 +232,7 @@ class Prefill:
         self.max_pos, self.last = max_pos, last
         self.layers = sorted(weights) if layers is None else layers
         self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
-        self.fid = {"QKVG": "HIFI3", "O": "HIFI3", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI3", "EXP": int(os.environ.get("PF_EXP", 2)), "SCT": int(os.environ.get("PF_SCT", 2)), "CHAIN": int(os.environ.get("PF_CHAIN", 3)), "DBG": int(os.environ.get("PF_DBG", 0))}
+        self.fid = {"QKVG": "HIFI3", "O": "HIFI3", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": int(os.environ.get("PF_EXP", 2)), "SCT": int(os.environ.get("PF_SCT", 2)), "CHAIN": int(os.environ.get("PF_CHAIN", 3)), "DBG": int(os.environ.get("PF_DBG", 0))}
         self.fid |= dict(p.split("=") for p in os.environ.get("PF_FID", "").split(",") if p) | (fid or {})  # PF_FID: ATT=HIFI4,O=HIFI4
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.rep = rep

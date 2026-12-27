@@ -76,7 +76,7 @@ try:
             return time.time() - t0, clock(t0, time.time())
 
         def report(what, sec, clk):
-            f = floor(N, att_fid="HiFi3"); fpu = f["fpu_mm"] + f["fpu_att"]
+            f = floor(N); fpu = f["fpu_mm"] + f["fpu_att"]
             print(f"LONG {N} tokens, {what}: {sec:.2f} s, clock {clk:.0f} MHz; FPU floor {fpu:.2f} s at 1350 MHz: utilization {100 * fpu / sec:.1f} %, "
                   f"at the measured clock {100 * fpu * 1350 / clk / sec:.1f} %; weight reads {f['weights']:.2f} s, KV reads {f['kv']:.2f} s", flush=True)  # fmt: skip
 
@@ -88,7 +88,7 @@ try:
                         ttnn.synchronize_device(mesh); t0 = time.time()
                         pf.submit([(ids[:n], a, table)], 0)
                         ttnn.synchronize_device(mesh); ms.append((time.time() - t0) * 1e3)
-                    f = {k: v * 1e3 for k, v in floor(n, att_fid="HiFi3", start=a, chunk=n).items()}
+                    f = {k: v * 1e3 for k, v in floor(n, start=a, chunk=n).items()}
                     fpu, dram = f["fpu_mm"] + f["fpu_att"], f["weights"] + f["kv"]
                     print(f"LONG {n} tokens at {a}: median {sorted(ms)[4]:.1f} min {min(ms):.1f} ms; floor {max(fpu, dram):.1f} (FPU {f['fpu_mm']:.1f} + {f['fpu_att']:.1f}, DRAM {f['weights']:.1f} + {f['kv']:.1f})", flush=True)
             starts = []
