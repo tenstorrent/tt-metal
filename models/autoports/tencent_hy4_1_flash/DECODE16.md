@@ -344,6 +344,21 @@ Not measured at all so far: any step time with guesses. What passed with them: l
 4. A soak of 30 minutes with it: 0 wrong, no stop. All through by 17:30Z, otherwise it does not ship.
 Estimate: 2.5 h, half of it waiting for the boards; gain 0.60 ms (8) or 1.0 ms (16) of 21.4 at 32K.
 
+**Rule 1, result (10:01Z): explained, and it is not the guessing.** The commit and arguments of 1226_074220 (1120bb6bed0, HY41_SPARSE=2, `0-9 speed`), tables pushed out of the page cache:
+
+| Run | Guesses | What happened |
+|---|---|---|
+| 1227_091442_cold8 | 8 | stands in the 4th step, silent for 84 s, no page fault for 60 s, dumped, ended |
+| 1227_094838_cold0 | none | the same: silent for 86 s, no page fault for 60 s |
+
+The first waits given up are the same in both dumps, core by core and value by value (work/hang/cold8.an, cold0.an). On all four chips the hub's is the host's row of the lookup tables: wanted feed 7, had 6.
+Every other core that gave up waits for something of the 4th step. The row came after all (the flag stands at 9 in both dumps), but later than the 222 ms, and the process had taken 2,065 pages from the disk by then.
+A wait that gives up lets the step go on with what is there; after that the step never ends, and the host waits for its token without a word: that is the silence.
+It is also the picture of 1226_112107_g8. Not proven: that the page cache was cold at 07:42 on that day; the disk's record of that hour (430,000 more pages read than usual) says so.
+Consequences: only tests can stop like this, as served builds wait without a limit; tests of whole layers read the tables from RAM (`ram`), and test_guess.py does too.
+The code of the guesses, read against the defects found since: no value returned by an atomic is used, no new arrival flag, no loopback multicast that changes a word its own core writes. The tag of the lists that old
+data could equal (fixed in ae79d5b618d) was in that build, with and without guesses.
+
 Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
 - 1226_112107_g8: **shown from its dump** (work/hang/g8.1.npz). On all four chips the hub's first wait that gave up is the one for the host's engram
   rows of the 4th step (item 72 since the start): wanted feed 7, had 6, and the step's header says 7. Every other core's first wait is for that item or a
@@ -353,7 +368,7 @@ Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
   than the 222 ms after which waits give up in tests; served builds wait without a limit.
   Why it was late: the test read the lookup tables from the disk. The rows of just these steps read again past the page cache: 125-223 ms a
   feed over 48 steps, the 6th 223 (238 measured on the day).
-- 1226_074220_step16: **not shown**. Same test, same guesses, tables also from the disk, no dump. The queue's watchdog ended it after 150 s without a line
+- 1226_074220_step16: **not shown on that day, explained on 2026-12-27 by the same run with a cold page cache (rule 1 above)**. As it was known then: Same test, same guesses, tables also from the disk, no dump. The queue's watchdog ended it after 150 s without a line
   (last kernel compiled 08:13:14, killed 08:15:46). It is not certain that it stood: that version of the test printed nothing during its 3840 steps. On an empty
   page cache these touch 986,000 different pages of the tables: 153 s at the 0.155 ms a page measured today, about 30 s on an idle disk, and the steps
   themselves take 31 s. So about 185 s of silence are possible, and 85 s were seen that hour without guesses (1226_073823). A run of the same commit and arguments with
