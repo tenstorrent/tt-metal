@@ -395,6 +395,21 @@ the block; layer 2 also at 512; six rounds, every second one in reverse; plain e
 - Changed against P4's earlier rule, which wanted another layer and another text (layer 5 of "code"): that text has 1,899 tokens and cannot fill a chunk. Layer 8 on the second half of mixed4k is another layer with other
   tokens, but not another text.
 
+**Result, 27.12. 09:22 to 09:24Z (rc 0, 127 s): both items pass.** Six rounds in turns on one opening, slowest chip, mean and standard error of the difference, us a layer:
+
+| Saved by | Layer 2 | Layer 8 | Mean | Rule |
+|---|---|---|---|---|
+| double chunk, order as served | 605 +- 25 | 737 +- 43 | 671 | |
+| double chunk, MIX=79 on both sides | 600 +- 19 | 704 +- 29 | **652** | at least 475: passed |
+| MIX=79, tokens 0 to 2047 | 145 +- 20 | 206 +- 23 | 176 | |
+| MIX=79, tokens 2048 to 4095 | 169 +- 11 | **171 +- 20** | 170 | at least 50 on layer 8: passed; slowest with it 1815, fastest without 1912 |
+| MIX=79, 4096 tokens | 309 +- 28 | 344 +- 30 | 327 | |
+| MIX=79, 512 tokens | 36 +- 7 | - | | all six rounds positive: on at 512, too |
+
+- Largest errors: layer 2 4.7e-3 to 5.2e-3, layer 8 5.3e-3 to 6.2e-3; the new order raises one of them (layer 8, first half, 5.3e-3 to 5.5e-3) and lowers the others or leaves them.
+- Item 8, by calculation with 40 expert layers: about 7 ms a chunk at 2048, 0.11 s at 32K; 1.4 ms at 512. Item 5: 652 less 86 to 126 us of parking, 7 pairs at 32K: 0.15 to 0.16 s. Two layers and one text.
+- Item 5 is on again: the stage by 14:00Z, on top of item 8. My earlier fear that item 8 would eat its gain was wrong: the double chunk gains from the order as much as its two halves together.
+
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
 limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
 
