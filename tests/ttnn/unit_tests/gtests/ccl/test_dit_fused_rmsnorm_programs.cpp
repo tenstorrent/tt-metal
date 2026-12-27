@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The fused distributed RMSNorm runs one program on all chips of its all-gather path, on rings and lines.
+// The fused distributed RMSNorm builds one program for all chips of its all-gather path, on rings and lines.
 
 #include <gtest/gtest.h>
 

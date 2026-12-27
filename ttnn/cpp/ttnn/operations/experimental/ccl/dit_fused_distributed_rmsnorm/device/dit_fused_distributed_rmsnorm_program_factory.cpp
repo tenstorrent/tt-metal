@@ -408,6 +408,16 @@ CoreCoord placed_core(const CoreCoord& grid_size, uint32_t index) {
     return CoreCoord(index % grid_size.x, index / grid_size.x);
 }
 
+std::vector<CoreCoord> forwarder_cores_of(const Tensor& input_tensor, const DitFusedDistributedRmsnormSizing& sizing) {
+    const auto grid_size = input_tensor.device()->compute_with_storage_grid_size();
+    std::vector<CoreCoord> cores;
+    cores.reserve(sizing.num_forwarders);
+    for (uint32_t f = 0; f < sizing.num_forwarders; f++) {
+        cores.push_back(placed_core(grid_size, sizing.num_workers + f));
+    }
+    return cores;
+}
+
 bool fuses_rope(const DitFusedDistributedRmsnormInputs& tensor_args) {
     return tensor_args.transformation_mat.has_value() && tensor_args.rope_cos.has_value() &&
            tensor_args.rope_sin.has_value();
@@ -460,7 +470,10 @@ constexpr uint32_t kRouteWords = 6;
 
 // The forwarder run args that differ between chips: ring index, routes, and the connections of each forwarder.
 KernelRunArgs chip_run_args(
-    const DitFusedDistributedRmsnormParams& args, const Tensor& input_tensor, const ttnn::MeshCoordinate& coord) {
+    const DitFusedDistributedRmsnormParams& args,
+    const Tensor& input_tensor,
+    const ttnn::MeshCoordinate& coord,
+    const std::vector<CoreCoord>& forwarder_cores) {
     auto* mesh_device = input_tensor.device();
     const uint32_t device_index =
         ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, coord, args.cluster_axis);
@@ -494,11 +507,9 @@ KernelRunArgs chip_run_args(
     };
 
     // Each forwarder's connections are on its own routing plane: forwarder f uses link f.
-    const auto sizing = compute_sizing(args, input_tensor);
-    const auto grid_size = mesh_device->compute_with_storage_grid_size();
     const auto self = mesh_device->get_fabric_node_id(coord);
-    for (uint32_t f = 0; f < sizing.num_forwarders; f++) {
-        const auto core = placed_core(grid_size, sizing.num_workers + f);
+    for (uint32_t f = 0; f < forwarder_cores.size(); f++) {
+        const auto& core = forwarder_cores[f];
         std::vector<uint32_t> words;
         for (const auto& neighbor : {forward_coord, backward_coord}) {
             words.push_back(neighbor.has_value() ? 1u : 0u);
@@ -639,11 +650,7 @@ std::pair<ProgramSpec, ProgramRunArgs> build_program(
     for (uint32_t w = 0; w < num_workers; w++) {
         worker_cores.push_back(placed_core(grid_size, w));
     }
-    std::vector<CoreCoord> forwarder_cores;
-    forwarder_cores.reserve(num_forwarders);
-    for (uint32_t f = 0; f < num_forwarders; f++) {
-        forwarder_cores.push_back(placed_core(grid_size, num_workers + f));
-    }
+    const std::vector<CoreCoord> forwarder_cores = forwarder_cores_of(input_tensor, sizing);
 
     CoreRangeSet worker_core_set;
     for (const auto& c : worker_cores) {
@@ -1412,7 +1419,7 @@ std::pair<ProgramSpec, ProgramRunArgs> build_program(
         forwarder_spec.scratchpad_bindings.push_back(
             ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
 
-        KernelRunArgs forwarder_run_args = chip_run_args(args, input_tensor, mesh_coordinate);
+        KernelRunArgs forwarder_run_args = chip_run_args(args, input_tensor, mesh_coordinate, forwarder_cores);
         forwarder_run_args.common_runtime_arg_values.emplace("num_tile_rows", num_tile_rows);
         std::vector<CoreCoord> worker_virtual(num_workers);
         for (uint32_t i = 0; i < num_workers; i++) {
@@ -1515,11 +1522,14 @@ DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload(
             continue;
         }
         add_program(range);
+        const auto forwarder_cores =
+            forwarder_cores_of(tensor_args.input, compute_sizing(resolved_args, tensor_args.input));
         // Set once: cache hits do not touch these args, so they keep their values.
         for (const auto& coord : range) {
             if (coord != range.start_coord()) {
                 ProgramRunArgs values;
-                values.kernel_run_args.push_back(chip_run_args(resolved_args, tensor_args.input, coord));
+                values.kernel_run_args.push_back(
+                    chip_run_args(resolved_args, tensor_args.input, coord, forwarder_cores));
                 workload.update_program_run_args_for_device(range, coord, values);
             }
         }
@@ -1533,6 +1543,17 @@ void DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments(
     const DitFusedDistributedRmsnormInputs& tensor_args,
     std::vector<Tensor>& tensor_return_value) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
+    if (!is_local_norm(operation_attributes)) {
+        // Before any program changes: a program with per-device run args cannot run where they are not supported.
+        for (const auto& [range, program] : cached_workload.workload.get_programs()) {
+            TT_FATAL(
+                range.shape().mesh_size() == 1 ||
+                    tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*tensor_args.input.device(), range),
+                "dit_fused_distributed_rmsnorm: the cached program of range {} has per-device runtime args, which are "
+                "not supported now (light-metal capture?): clear the program cache first",
+                range);
+        }
+    }
     ProgramRunArgs run_args;
     for (const auto& [name, mesh_tensor] : program_tensors(operation_attributes, tensor_args, tensor_return_value)) {
         run_args.tensor_args.emplace(name, *mesh_tensor);

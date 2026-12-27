@@ -16,7 +16,7 @@
 namespace ttnn::experimental::prim {
 
 // One program per range. On the all-gather path the chips differ in the forwarder's ring index, fabric routes and
-// fabric connections, which are per-device run args.
+// fabric connections, which are per-device run args; where those are not supported, each chip has its own program.
 struct DitFusedDistributedRmsnormMeshWorkloadFactory {
     struct shared_variables_t {};
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
