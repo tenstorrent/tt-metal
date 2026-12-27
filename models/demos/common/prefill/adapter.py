@@ -209,8 +209,8 @@ class PrefillModelAdapter(ABC):
         cache_path; None: the caller must give it."""
         return None
 
-    def moe_block_expert_chips(self, layer_idx: int, num_chips: int) -> Optional[list[int]]:
-        """The MoE block chip (SP row * TP + TP column) of each checkpoint expert of a layer, the same number on every
+    def moe_block_expert_chips(self, layer_idx: int, sp: int, tp: int) -> Optional[list[int]]:
+        """The MoE block chip (SP row * tp + TP column) of each checkpoint expert of a layer, the same number on every
         chip; None: the TtMoe cache's own placement."""
         return None
 

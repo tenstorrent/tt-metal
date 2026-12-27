@@ -92,11 +92,11 @@ class KimiK31Adapter(KimiK3Adapter):
         """None: K3.1's callers give its TtMoe cache as cache_path."""
         return None
 
-    def moe_block_expert_chips(self, layer_idx: int, num_chips: int):
+    def moe_block_expert_chips(self, layer_idx: int, sp: int, tp: int):
         """With TT_PREFILL_BALANCED_EXPERTS=1, the placement in kimi_k3_1_expert_chips.txt, which spreads the experts
         that are picked most over the 16 chips of a 4x4 stage (scripts/fit_expert_placement.py). A layer the file does
         not list, and any other stage size, keeps the cache's placement."""
-        if os.environ.get("TT_PREFILL_BALANCED_EXPERTS", "0") != "1" or num_chips != 16:
+        if os.environ.get("TT_PREFILL_BALANCED_EXPERTS", "0") != "1" or (sp, tp) != (4, 4):
             return None
         return _expert_chips().get(layer_idx)
 

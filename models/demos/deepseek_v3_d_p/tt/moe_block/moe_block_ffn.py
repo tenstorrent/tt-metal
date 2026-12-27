@@ -33,7 +33,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -223,41 +223,32 @@ def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None):
     return srcs
 
 
-def placed_host_tensor(mesh_shape, cache_order, expert_order, load, le: int, sp_axis: int = 0):
-    """Local expert le of every chip under expert_order, as one host tensor made of the cache's shards.
-
-    cache_order: the experts as the cache holds them (block_order_perm). load(le): the shards of the cache's local expert
-    le, in device order. A cache file holds every chip's shard, so a host of a multi-host mesh finds all of them too.
-    """
-    n_chips = mesh_shape[0] * mesh_shape[1]
-    epc = len(cache_order) // n_chips
-    device_order = to_mesh_order(list(range(n_chips)), mesh_shape, sp_axis)  # device position -> the block's chip
+def placed_sources(mesh, layer_idx: int, epc: int, cache, expert_order, sp_axis: int = 0):
+    """device_sources for a layer whose experts are placed by expert_order instead of where the cache has them: a
+    function of the local experts to load. A cache file holds every chip's shard, so a host that owns part of the mesh
+    finds all of them too; the files stay mapped, and are opened once, for as long as the function lives."""
+    n_chips = mesh.shape[0] * mesh.shape[1]
+    device_order = to_mesh_order(list(range(n_chips)), mesh.shape, sp_axis)  # device position -> the block's chip
     position = {chip: i for i, chip in enumerate(device_order)}
-    slot = torch.argsort(cache_order)  # expert -> its slot in the cache
-    shards = []
-    for chip in device_order:
-        src_chip, src_le = divmod(int(slot[expert_order[chip * epc + le]]), epc)
-        shards.append(load(src_le)[position[src_chip]])
-    return ttnn.from_host_shards(shards, ttnn.MeshShape(*mesh_shape))
+    slot = torch.argsort(block_order_perm(mesh, epc, sp_axis))  # expert -> its slot in the cache
 
+    @lru_cache(maxsize=None)
+    def shards(proj, le):
+        path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}")
+        assert "BFLOAT4_B" in path.name, f"flat_gather copies bfp4 faces: {path.name}"
+        return ttnn.get_device_tensors(ttnn.load_tensor(str(path)))
 
-def placed_sources(mesh, layer_idx: int, epc: int, cache, experts, expert_order, sp_axis: int = 0):
-    """device_sources for a layer whose experts are placed by expert_order instead of where the cache has them."""
-    cache_order = block_order_perm(mesh, epc, sp_axis)
-    srcs, files = [], {}
+    def sources(experts):
+        srcs = []
+        for le in experts:
+            cached = [divmod(int(slot[expert_order[chip * epc + le]]), epc) for chip in device_order]
+            for proj in ("gate", "up", "down"):
+                placed = [shards(proj, src_le)[position[src_chip]] for src_chip, src_le in cached]
+                t = ttnn.from_host_shards(placed, ttnn.MeshShape(*mesh.shape))
+                srcs.append(ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        return srcs
 
-    def load(proj, le):
-        if (proj, le) not in files:
-            path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}")
-            assert "BFLOAT4_B" in path.name, f"flat_gather copies bfp4 faces: {path.name}"
-            files[proj, le] = ttnn.get_device_tensors(ttnn.load_tensor(str(path)))  # (mapped: read when copied)
-        return files[proj, le]
-
-    for le in experts:
-        for proj in ("gate", "up", "down"):
-            t = placed_host_tensor(tuple(mesh.shape), cache_order, expert_order, partial(load, proj), le, sp_axis)
-            srcs.append(ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
-    return srcs
+    return sources
 
 
 class TtMoEBlockFfn:
@@ -301,7 +292,7 @@ class TtMoEBlockFfn:
         if self.host_sd is not None:
             return False, torch.arange(E)
         get = getattr(self.adapter, "moe_block_expert_chips", None)
-        chips = get(self.layer_idx, n_chips) if get is not None else None
+        chips = get(self.layer_idx, *sp_tp(self.mesh.shape, self.options.sp_axis)) if get is not None else None
         if chips is None:
             return False, block_order_perm(self.mesh, E // n_chips, self.options.sp_axis)
         counts = torch.bincount(torch.as_tensor(chips), minlength=n_chips).tolist()
@@ -443,6 +434,8 @@ class TtMoEBlockFfn:
                 assert (
                     cache is not None
                 ), f"MoE block: {type(self.adapter).__name__} gives its TtMoe cache as cache_path"
+            if self.placed:
+                sources = placed_sources(self.mesh, self.layer_idx, epc, cache, self.expert_order, self.options.sp_axis)
         for n in dst:
             pages = (int(dst[n].shape[-2]) // 32) * (int(dst[n].shape[-1]) // 32)
             got = sum(int(sub[n][0].numel()) for _, _, sub in batches)
@@ -454,10 +447,6 @@ class TtMoEBlockFfn:
             srcs = (
                 sources(range(e0, e1))
                 if sources is not None
-                else placed_sources(
-                    self.mesh, self.layer_idx, epc, cache, range(e0, e1), self.expert_order, self.options.sp_axis
-                )
-                if self.placed
                 else device_sources(self.mesh, self.layer_idx, epc, cache, experts=range(e0, e1))
             )
             t2 = time.time()
@@ -478,7 +467,7 @@ class TtMoEBlockFfn:
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
         logger.info(
-            f"MoE block layer {self.layer_idx}: {n_srcs} tensorbins to DRAM {t_load:.0f} s, gather {t_gather:.1f} s "
+            f"MoE block layer {self.layer_idx}: {n_srcs} source tensors to DRAM {t_load:.0f} s, gather {t_gather:.1f} s "
             f"in {len(batches)} batches ({cache})"
         )
         return gidx, dst["w_gu"], dst["w_d"]

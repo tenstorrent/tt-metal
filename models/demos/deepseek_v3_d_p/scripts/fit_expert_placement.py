@@ -25,10 +25,11 @@ ROW_COL_WEIGHT = 0.25
 
 
 def picks_per_window(ids: np.ndarray, num_experts: int, window: int) -> np.ndarray:
-    """[windows, experts]: how often each window of tokens picks each expert, as a share of the window's picks."""
-    n = max(1, len(ids) // window)
-    picks = [np.bincount(w.reshape(-1), minlength=num_experts) / w.size for w in np.array_split(ids, n)]
-    return np.stack(picks)
+    """[windows, experts]: how often each window of tokens picks each expert, as a share of the window's picks. The
+    tokens past the last whole window are left out; a shorter prompt is one window."""
+    starts = range(0, max(1, len(ids) - window + 1), window)
+    picks = [ids[s : s + window] for s in starts]
+    return np.stack([np.bincount(w.reshape(-1), minlength=num_experts) / w.size for w in picks])
 
 
 def chip_loads(picks: np.ndarray, chips: np.ndarray, num_chips: int) -> np.ndarray:
@@ -37,23 +38,23 @@ def chip_loads(picks: np.ndarray, chips: np.ndarray, num_chips: int) -> np.ndarr
     return loads.T
 
 
-def imbalance(loads: np.ndarray) -> float:
+def imbalance(loads: np.ndarray, weights=None) -> float:
     """The busiest chip's load over the average chip's, averaged over the windows."""
-    return float((loads.max(1) / loads.mean(1)).mean())
+    return float(np.average(loads.max(1) / loads.mean(1), weights=weights))
 
 
-def cost(loads: np.ndarray, sp: int, tp: int) -> float:
+def cost(loads: np.ndarray, weights: np.ndarray, sp: int, tp: int) -> float:
     grid = loads.reshape(-1, sp, tp)
     rows, cols = grid.mean(2).max(1), grid.mean(1).max(1)
-    return float(((loads.max(1) + ROW_COL_WEIGHT * (rows + cols)) / loads.mean(1)).mean())
+    return float(np.average((loads.max(1) + ROW_COL_WEIGHT * (rows + cols)) / loads.mean(1), weights=weights))
 
 
-def fit(picks: np.ndarray, sp: int, tp: int, swaps: int = 15000, seed: int = 0) -> np.ndarray:
+def fit(picks: np.ndarray, weights: np.ndarray, sp: int, tp: int, swaps: int = 15000, seed: int = 0) -> np.ndarray:
     """The chip (SP row * tp + TP column) of each expert: most picked first onto the least loaded chip, then random swaps
     of two experts, kept when they lower the cost."""
     num_chips, num_experts = sp * tp, picks.shape[1]
     per_chip = num_experts // num_chips
-    mean = picks.mean(0)
+    mean = np.average(picks, axis=0, weights=weights)
     chips, total, count = np.empty(num_experts, int), np.zeros(num_chips), np.zeros(num_chips, int)
     for e in np.argsort(-mean):
         chip = min((c for c in range(num_chips) if count[c] < per_chip), key=lambda c: total[c])
@@ -61,7 +62,7 @@ def fit(picks: np.ndarray, sp: int, tp: int, swaps: int = 15000, seed: int = 0) 
         total[chip] += mean[e]
         count[chip] += 1
     loads = chip_loads(picks, chips, num_chips)
-    best = cost(loads, sp, tp)
+    best = cost(loads, weights, sp, tp)
     rng = np.random.default_rng(seed)
     for _ in range(swaps):
         a, b = rng.integers(num_experts, size=2)
@@ -71,7 +72,7 @@ def fit(picks: np.ndarray, sp: int, tp: int, swaps: int = 15000, seed: int = 0) 
         delta = picks[:, a] - picks[:, b]
         loads[:, p] -= delta
         loads[:, q] += delta
-        new = cost(loads, sp, tp)
+        new = cost(loads, weights, sp, tp)
         if new < best:
             best, chips[a], chips[b] = new, q, p
         else:
@@ -90,11 +91,12 @@ def load_picks(routing_dir: Path, layer: int, args) -> np.ndarray:
 
 def fit_layer(layer: int, args) -> tuple[int, np.ndarray, list[float]]:
     sources = [load_picks(d, layer, args) for d in args.routing]
-    most = max(len(s) for s in sources)
-    picks = np.concatenate([s[np.arange(most) % len(s)] for s in sources])
-    chips = fit(picks, args.sp, args.tp)
-    checked = [picks] + [load_picks(d, layer, args) for d in args.check]
-    return layer, chips, [imbalance(chip_loads(p, chips, args.sp * args.tp)) for p in checked]
+    picks = np.concatenate(sources)
+    weights = np.concatenate([np.full(len(s), 1 / len(s)) for s in sources])
+    chips = fit(picks, weights, args.sp, args.tp)
+    num_chips = args.sp * args.tp
+    checks = [imbalance(chip_loads(load_picks(d, layer, args), chips, num_chips)) for d in args.check]
+    return layer, chips, [imbalance(chip_loads(picks, chips, num_chips), weights), *checks]
 
 
 def main():
