@@ -97,7 +97,7 @@ def _measure_block(mesh, device_params, block, i, request):
 
         values, source = load_inputs(inputs, root, i)
         stage = FlashStage.build(ref.cfg, i // 26, forward_chunks=1, users=16)
-        layer = FlashLayer(mesh, ref.cfg, stage, i, ref.w[i])
+        layer = FlashLayer(mesh, ref.cfg, stage, i, ref.w[i], cache_path=routed_cache(mesh, ref.ckpt))
 
         def report(start, fn, target=None, **options):
             row, _ = measure_block(mesh, fn, block, target, start=start, payload_bytes=payload, **options)

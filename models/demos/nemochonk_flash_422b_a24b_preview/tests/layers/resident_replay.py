@@ -18,28 +18,18 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
 def first_chunk_streams(composed, width, live):
-    """Undo the row and TP packing for independent users starting at token zero.
-
-    Each SP row holds 640 tokens per lane. Each TP column holds one 1,408-wide
-    slice of each of three residual streams. An offset chunk needs a rotation
-    and must use its position map instead.
-    """
-    if width not in (1, 4) or not 0 < live <= CHUNK or composed.numel() != width * CHUNK * 3 * 5632:
+    """Restore each lane from the four SP rows for chunks starting at zero."""
+    if width not in (1, 4) or not 0 < live <= CHUNK or composed.shape != (1, 3, width * CHUNK, 5632):
         raise ValueError("Expected one or four complete device chunks and a nonempty live prefix")
-    return (
-        composed.reshape(4, width, CHUNK // 4, 4, 3, 1408)
-        .transpose(0, 1)
-        .reshape(width, CHUNK, 4, 3, 1408)[:, :live]
-        .transpose(2, 3)
-        .reshape(width, live, 3, 5632)
-    )
+    rows = composed.reshape(3, 4, width, CHUNK // 4, 5632)
+    return rows.permute(2, 1, 3, 0, 4).reshape(width, CHUNK, 3, 5632)[:, :live]
 
 
 def replay_input(mesh, rows, *, dtype=ttnn.bfloat16):
     n = rows.shape[0] // 3
     # Only the live prefix is scored. A causal layer cannot use the repeated suffix.
-    rows = rows.reshape(n, 3, 4, 1408).repeat((CHUNK + n - 1) // n, 1, 1, 1)[:CHUNK]
-    packed = rows.transpose(1, 2).reshape(1, 1, CHUNK, -1)
+    rows = rows.reshape(n, 3, 5632).repeat((CHUNK + n - 1) // n, 1, 1)[:CHUNK]
+    packed = rows.transpose(0, 1).unsqueeze(0).contiguous()
     return ttnn.from_torch(
         packed,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),

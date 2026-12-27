@@ -23,15 +23,14 @@ void kernel_main() {
 #else
     constexpr uint32_t outputs = 1;
 #endif
-    for (uint32_t i = start; i < start + count; ++i) {
+    for (uint32_t i = start; i < start + count * TILE_STRIDE; i += TILE_STRIDE) {
         dst.wait_front(outputs);
 #ifdef SHORTCUT
         noc.async_write(dst, out, bytes, {.offset_bytes = 0}, {.page_id = i});
         noc.async_write(dst, shortcut, bytes, {.offset_bytes = bytes}, {.page_id = i});
 #else
-        const uint32_t base = (i / LOCAL_TILES) * (outputs * LOCAL_TILES) + i % LOCAL_TILES;
         for (uint32_t s = 0; s < outputs; ++s) {
-            noc.async_write(dst, out, bytes, {.offset_bytes = s * bytes}, {.page_id = base + s * LOCAL_TILES});
+            noc.async_write(dst, out, bytes, {.offset_bytes = s * bytes}, {.page_id = i + s * PLANE_TILES});
         }
 #endif
         noc.async_write_barrier();

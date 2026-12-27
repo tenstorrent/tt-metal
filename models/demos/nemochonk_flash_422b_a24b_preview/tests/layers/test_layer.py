@@ -11,15 +11,13 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay import replay_input, replay_layer
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import load_only, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import isolated_layers, load_only, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 RANK = int(os.getenv("M5_RANK", 0))
 FAMILIES = ((0, 2, 3, 4), (50, 26, 27, 28))[RANK]
@@ -32,18 +30,8 @@ FAMILIES = ((0, 2, 3, 4), (50, 26, 27, 28))[RANK]
 )
 def test_isolated_layer(mesh_device, device_params, layer):
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
-    model = None
-    try:
-        stage = FlashStage.build(ref.cfg, RANK, forward_chunks=1, users=1)
-        state = StageState.allocate(mesh, stage)
-        model = FlashLayer(mesh, ref.cfg, stage, layer, ref.w[layer])
-        replay_layer(mesh, model, state, live_table(mesh, stage, state, ref.cfg))
-    finally:
-        if model is not None and model.dsa:
-            model.attention.release_sparse_mla_overlap_manager()
-        release_blocks(mesh)
-        ref.ckpt.close()
+    with isolated_layers(mesh, [layer], width=1, users=1) as ((model,), state, cfg):
+        replay_layer(mesh, model, state, live_table(mesh, model.stage, state, cfg))
 
 
 def _terminal_state_paths(mesh, monkeypatch, *, compare_state):

@@ -21,11 +21,10 @@ void kernel_main() {
 #else
     constexpr uint32_t inputs = 3;
 #endif
-    for (uint32_t i = start; i < start + count; ++i) {
-        const uint32_t base = (i / LOCAL_TILES) * (3 * LOCAL_TILES) + i % LOCAL_TILES;
+    for (uint32_t i = start; i < start + count * TILE_STRIDE; i += TILE_STRIDE) {
         src.reserve_back(inputs);
         for (uint32_t s = 0; s < 3; ++s) {
-            noc.async_read(streams, src, bytes, {.page_id = base + s * LOCAL_TILES}, {.offset_bytes = s * bytes});
+            noc.async_read(streams, src, bytes, {.page_id = i + s * PLANE_TILES}, {.offset_bytes = s * bytes});
         }
 #ifdef WRITER
         noc.async_read(update, src, bytes, {.page_id = i}, {.offset_bytes = 3 * bytes});

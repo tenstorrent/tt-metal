@@ -14,18 +14,22 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
+from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import check_dispatch_boundaries
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read, resident_stack, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import (
     check_projections,
     projection_plans,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.generate import LastToken
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
     STAGE_LENGTHS,
     boundary_requests,
     input_row,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.validation_head import ValidationHead
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.indexer import SPARSE_DISPATCH_FROM
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
 
@@ -66,6 +70,28 @@ def _eager_control(rt, state, x, chunks, metadata):
     return result
 
 
+def _check_endpoints(rt):
+    """Exercise all three planes on the production embedding and the validation readout."""
+    mesh, ref = rt.mesh_device, NemoChonkReference(rt.weights.ckpt, layers=[])
+    vocab = ref.cfg["vocab_size"]
+    ids = torch.randint(0, vocab, (CHUNK,), generator=torch.Generator().manual_seed(226))
+    ids.view(4, -1)[:, :3] = torch.tensor([0, 11, vocab - 1])
+    out = rt.model.embed(rt.make_forward_input([ids.tolist()], [0]))
+    read_logit, gamma, weight = ref.head_weights()
+    sample = torch.linspace(0, vocab - 1, 1024).long()
+    head = ValidationHead(mesh, read_logit, gamma, ref.eps, weight[sample])
+    assert head.compute.math_fidelity == ttnn.MathFidelity.HiFi4 and head.compute.fp32_dest_acc_en
+    token = LastToken(mesh, head, len(sample))
+    streams = ttnn.to_torch(out, mesh_composer=token.composer)[0].transpose(0, 1)
+    assert torch.equal(streams, rt.weights.embed_weight()[ids].unsqueeze(1).expand(-1, 3, -1))
+    logits = ttnn.to_torch(head(out), mesh_composer=token.composer).reshape(CHUNK, -1)
+    expected = ref.final_norm(streams.reshape(-1, ref.H).float()) @ weight[sample].float().T
+    assert logits.dtype == torch.float32 and (logits - expected).norm() / expected.norm() <= 0.02
+    token.row = CHUNK // 4 - 32
+    token.capture(FlashConfig.NUM_LAYERS - 1, out)
+    assert token.predict(3, 31) == logits[-1].argmax().item()
+
+
 @stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(1800)
 def test_trace(mesh_device, device_params, monkeypatch):
@@ -73,6 +99,7 @@ def test_trace(mesh_device, device_params, monkeypatch):
     events = []
     generator = torch.Generator().manual_seed(37881)
     with resident_stack(mesh, monkeypatch, users=4) as (rt, state, read_state):
+        _check_endpoints(rt)
         vocab_size = rt.weights.cfg["vocab_size"]
         meta = _metadata_msg(mesh, (0, 0, CHUNK))
         eager_meta = _metadata_msg(mesh, (2, 0, CHUNK))
