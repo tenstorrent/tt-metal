@@ -913,15 +913,15 @@ def sparse_sdpa_golden(
     scale = q.shape[-1] ** -0.5 if scale is None else scale
     cache_batch_idx = int(_scalar(cache_batch_idx, 0))
     fmt = getattr(kv_format, "name", kv_format)
-    if fmt in ("SCALED_FP8", "SCALED_FP8_VK"):
+    if fmt == "SCALED_FP8":
         if packed_kv is not None:
             kv = packed_kv
-        if fmt == "SCALED_FP8_VK":
-            if q.shape[-1] != 256 or v_dim != 256 or attention_sink is not None:
-                raise ValueError("SCALED_FP8_VK requires separate 256-wide K and V and no sink")
-            # Score only K. The same leading value field feeds sparse_mla's PV contraction.
-            kv = _unpack_scaled_fp8_kv(kv, 512, 0 if kv.shape[-1] == 528 else 64)[..., :512]
-            q = torch.nn.functional.pad(q, (256, 0))
+        if q.shape[-1] == v_dim == 256 and kv.shape[-1] in (528, 656):
+            if attention_sink is not None:
+                raise ValueError("Separate K and V do not support an attention sink")
+            # [V | K] uses both halves of the scaled field. Score only K and ignore the optional RoPE tail.
+            kv = _unpack_scaled_fp8_kv(kv[..., :528], 2 * v_dim, 0)
+            q = torch.nn.functional.pad(q, (v_dim, 0))
         else:
             kv = _unpack_scaled_fp8_kv(kv, int(v_dim), q.shape[-1] - int(v_dim))
     kvpe = kv[cache_batch_idx, 0]

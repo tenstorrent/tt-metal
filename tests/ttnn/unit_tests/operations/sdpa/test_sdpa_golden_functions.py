@@ -275,14 +275,14 @@ def test_sparse_sdpa_golden_decodes_packed_scaled_fp8_kv():
     indices = torch.tensor([[[[0, 2], [1, 0xFFFFFFFF]]]], dtype=torch.int64)
 
     golden = ttnn.get_golden_function(ttnn.transformer.sparse_sdpa)
-    actual = golden(query, packed, indices, latent_dim, kv_format=ttnn.transformer.SparseKVFormat.SCALED_FP8)
+    fmt = ttnn.transformer.SparseKVFormat.SCALED_FP8
+    actual = golden(query, packed, indices, latent_dim, kv_format=fmt)
     expected = golden(query, logical, indices, latent_dim, kv_format=ttnn.transformer.SparseKVFormat.BF16)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     # The same storage holds independent V and K. Check both sets of per-block scales
     # and the default 256-wide softmax scale against a direct two-key reference.
     q = query[..., :256]
-    fmt = ttnn.transformer.SparseKVFormat.SCALED_FP8_VK
     separate = golden(q, packed, indices, 256, kv_format=fmt)
     prefix = golden(q, packed[..., :528], indices, 256, kv_format=fmt)
     torch.testing.assert_close(prefix, separate, rtol=0, atol=0)

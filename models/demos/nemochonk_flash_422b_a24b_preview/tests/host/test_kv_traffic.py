@@ -35,15 +35,15 @@ def test_multicast_once_per_edge(destinations, path):
     assert work["peak_dram_bytes"] == (1408 if 0 in destinations else 704)
 
 
-@pytest.mark.parametrize("vk_only,width,capacity", [(False, 704, 10), (True, 576, 12)])
-def test_packet_capacity_and_partial_slots(vk_only, width, capacity):
+@pytest.mark.parametrize("width,capacity", [(704, 10), (576, 12)])
+def test_packet_capacity_and_partial_slots(width, capacity):
     # Pick rows owned by chip 0 on a single lane to exercise the partial
     # packet. Every row goes to chips 1 and 2 and follows the same links.
     keys = [i for i in range(160) if (i * 2654435761 >> 21) & 1]
     for count in (1, capacity - 1, capacity, capacity + 1, 2 * capacity, 2 * capacity + 1):
         masks = np.zeros(160, dtype=np.uint16)
         masks[keys[:count]] = (1 << 1) | (1 << 2)
-        result = dispatch_cost(masks, scaled_fp8_vk=vk_only)
+        result = dispatch_cost(masks, row_bytes=width)
         assert result["row_bytes"] == width and result["page_stride"] == 704
         assert result["rows_per_packet"] == capacity
         assert result["peak_rows"] == count and result["lane"] == 1
@@ -76,7 +76,7 @@ def test_each_owner_and_both_lanes_across_processing_windows():
 def test_profile_counts_compact_rows_before_renumbering():
     ids = np.broadcast_to(np.arange(2048, dtype=np.int32), (16, 160, 2048))
     assert "dispatch" not in dsa_row_counts(ids, 2560)
-    source = dsa_row_counts(ids, 512000, dispatch_payload=7232, scaled_fp8_vk=True)
+    source = dsa_row_counts(ids, 512000, dispatch_payload=7232, row_bytes=576)
     assert source["dispatch"]["rows_per_packet"] == 12
     assert source["global_distinct"] == 2048
     # 16 destinations for each distinct row, 15 remote tree edges.

@@ -56,7 +56,7 @@ run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_
 TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa test_prepare_chunk_recurrence" python -m pytest \
     "$pkg/tests/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
     tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py \
-    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_vk or scaled_fp8_kv or compact_gdp"
+    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_kv or compact_gdp"
 run_half() {
     local half=$1
     export M5_RANK=$2

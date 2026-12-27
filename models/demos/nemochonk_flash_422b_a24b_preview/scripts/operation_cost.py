@@ -14,7 +14,7 @@ import math
 import numpy as np
 
 from ..tt.model_config import FlashConfig
-from .kv_traffic import dispatch_cost
+from .kv_traffic import ROW_BYTES, dispatch_cost
 from .roofline import CHUNK, DEPTH, KDA_SPILL_MIB, MIB
 
 GRID = 12 * 10
@@ -27,7 +27,7 @@ LOFI_OPS_PER_CYCLE = 4096  # ttnn/operations/experimental/kda/kda_performance_mo
 PHASES = {"LoFi": 1, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
 
 
-def dsa_row_counts(indices, prior_kv, *, dispatch_payload=None, scaled_fp8_vk=False):
+def dsa_row_counts(indices, prior_kv, *, dispatch_payload=None, row_bytes=ROW_BYTES):
     """Count rows the Flash planner deduplicates on each 4×4 destination.
 
     Use the eager layer's global top-k, before compact renumbering. Owner i
@@ -66,7 +66,7 @@ def dsa_row_counts(indices, prior_kv, *, dispatch_payload=None, scaled_fp8_vk=Fa
         global_distinct=int(np.count_nonzero(requests)),
     )
     if dispatch_payload is not None:
-        result["dispatch"] = dispatch_cost(requests, payload_bytes=dispatch_payload, scaled_fp8_vk=scaled_fp8_vk)
+        result["dispatch"] = dispatch_cost(requests, payload_bytes=dispatch_payload, row_bytes=row_bytes)
     return result
 
 

@@ -96,24 +96,24 @@ def measure_block(
     if attention is not None:
         picks = global_ids(mesh, selected.pop())
         compact = attention._full_layer_dispatches(start, None)
-        vk_only = attention._sparse_kv_gather_buffer.shape[-1] == 528
+        scratch = attention._sparse_kv_gather_buffer
         counts = dsa_row_counts(
             picks.numpy(),
             start,
             dispatch_payload=payload_bytes if compact else None,
-            scaled_fp8_vk=vk_only,
+            row_bytes=scratch.buffer_aligned_page_size(),
         )
         # Match the real ordered global top-k before compact renumbering and
         # the returned tensor. Per-link traffic alone cannot prove parity.
         # Both transfers to the host already happened outside the timed loop.
         result.update(
             kv_transfer="dispatch" if compact else "overlap",
-            scratch_rows=attention._sparse_kv_gather_buffer.shape[2],
+            scratch_rows=scratch.shape[2],
             kv_rows=counts,
             historical_rows_chip0=counts["historical"][0],
             topk_sha256=tensor_digest(picks),
             output_sha256=tensor_digest(actual),
-            vk_packets=vk_only,
+            vk_packets=scratch.shape[-1] == 528,
         )
         if start:
             assert min(counts["historical"]) > 2 * picks.shape[-1], "Collapsed DSA history"
