@@ -396,6 +396,98 @@ def max_teacher(mesh, pool, weights, args):
             decode_history(mesh, pool, layer, cache, mapping, args)
 
 
+def ragged(mesh, pool, layer, x, seed, args):
+    """Compare mixed rows and sparse slot maps to single-query launches on shuffled pages."""
+    positions = [1023, 0, 128, 1, 127, 896, 641, 895, 512, 129, 636, 383, 320, 1022, 7, 224]
+    rng = torch.Generator().manual_seed(353)
+    sizes = [p // 128 + 1 for p in positions]
+    count = sum(sizes)
+    maps = torch.zeros(16, 8192, dtype=torch.int32)
+    names = ("k", "v", "k_low") if args.split_key else ("k", "v")
+    # Keep page 0 as a canary for any writes from inactive slots.
+    pages = {name: torch.zeros(4, count + 1, 128, 128, dtype=torch.bfloat16) for name in names}
+    order = torch.randperm(count, generator=rng) + 1
+    for i, partition in enumerate(order.split(sizes)):
+        maps[i, : sizes[i]] = partition
+        for name in names:
+            pages[name][:, partition] = seed[name][:, : sizes[i] * 128].reshape(4, -1, 128, 128)
+    cache = [upload(mesh, pages[name], True) for name in names]
+    buffers = {b: Collective(mesh, b, pool) for b in (1, 2, 4, 6, 8, 16)}
+
+    def launch(b, users, selected, timed):
+        output = upload(mesh, torch.full((32, 2688), float("nan")), dtype=ttnn.float32)
+        row = torch.as_tensor(selected)
+        index = torch.as_tensor(users)
+        state = torch.full((16, 2), -1, dtype=torch.int32)
+        absolute = [positions[i] for i in users]
+        state[row, 0] = (15 - index).int()
+        state[row, 1] = torch.tensor(absolute, dtype=torch.int32)
+        table = torch.zeros_like(maps)
+        table[row] = maps[index]
+        data = torch.zeros(32, 2688)
+        data[row] = x[absolute]
+        inputs = upload(mesh, data, dtype=ttnn.float32)
+        metadata = ttnn.to_device(host_tensor(mesh, state.view(1, 32)), mesh)
+        mapping = ttnn.to_device(host_tensor(mesh, table), mesh)
+
+        def pair():
+            for site in (0, 1):
+                run(
+                    mesh,
+                    b,
+                    x=inputs,
+                    output=output,
+                    aux=cache,
+                    metadata=metadata,
+                    pages=mapping,
+                    collective=buffers[b],
+                    site=site,
+                    **layer,
+                )
+
+        pair()
+        got = download(output, 2688)[:, row]
+        assert torch.isfinite(got).all() and torch.equal(got, got[:1].expand_as(got))
+        us = timing(mesh, pair, b) if timed else None
+        if timed:
+            torch.testing.assert_close(download(output, 2688)[:, row], got, rtol=0, atol=0)
+        return got[0], us
+
+    os.environ["CASCADE_ATTENTION_GATHER"] = "0"
+    solo = torch.cat([launch(1, [i], [0], False)[0] for i in range(16)])
+    for b in (1, 2, 4, 6, 8, 16):
+        # Test every occupancy without changing placement across variants.
+        placement = torch.randperm(b, generator=rng)
+        for mode in [*args.gathers, "auto"]:
+            os.environ["CASCADE_ATTENTION_GATHER"] = str(mode)
+            for active in range(b, 0, -1):
+                users = list(range(active))
+                timed = active in (b, max(1, b - 1))
+                observed, us = launch(b, users, placement[:active], timed)
+                if not torch.equal(observed.view(torch.int32), solo[users].view(torch.int32)):
+                    raise AssertionError((b, active, mode, (observed - solo[users]).abs().max().item()))
+                if timed:
+                    print("ragged us", b, active, mode, us, flush=True)
+            for t, name in zip(cache, names, strict=True):
+                torch.testing.assert_close(download(t, 128).view_as(pages[name]), pages[name], atol=0, rtol=0)
+        print("exact for all occupancies", b, flush=True)
+
+
+def cold(mesh, pool, layer, x, ref, index, n, mode, seed, args):
+    expected = None
+    for stream, peer in ((0, 0), (1, 0), (0, 1), (1, 0), (0, 0)):
+        os.environ["CASCADE_GQA_V_WRITER"] = str(stream)
+        os.environ["CASCADE_GQA_SHARE"] = str(peer)
+        result = measure(mesh, pool, layer, x, ref, index, n, mode, seed, True, args)
+        if expected is None:
+            expected = result
+        else:
+            for key in expected:
+                torch.testing.assert_close(result[key], expected[key], atol=0, rtol=0)
+        print("cold exact", n, stream, peer, flush=True)
+    return expected
+
+
 def exercise(mesh, args):
     pool = CollectivePool(mesh, prompt_pairs=True, fp32_partials=True)
     sampler = Sampler(mesh)
@@ -417,7 +509,10 @@ def exercise(mesh, args):
                     if gather is not None:
                         print("gather", gather, flush=True)
                         os.environ["CASCADE_ATTENTION_GATHER"] = str(gather)
-                    result = measure(mesh, pool, layer, x, ref, i, n, mode, seed, i == args.layers[0], args)
+                    if args.cold and n in (128, 1024):
+                        result = cold(mesh, pool, layer, x, ref, i, n, mode, seed, args)
+                    else:
+                        result = measure(mesh, pool, layer, x, ref, i, n, mode, seed, i == args.layers[0], args)
                     if expected is None:
                         expected = result
                     else:
@@ -436,6 +531,8 @@ def exercise(mesh, args):
                     else:
                         torch.testing.assert_close(result["y"], decode[:n], atol=0, rtol=0)
             print("exact across tested prompt widths and decode buckets", i, mode, flush=True)
+            if args.ragged:
+                ragged(mesh, pool, layer, x, seed, args)
 
 
 if __name__ == "__main__":
@@ -453,7 +550,13 @@ if __name__ == "__main__":
     parser.add_argument("--gathers", type=int, nargs="+", choices=range(4))
     parser.add_argument("--probe-v", action="store_true")
     parser.add_argument("--probe-peers", action="store_true")
+    parser.add_argument("--cold", action="store_true")
+    parser.add_argument("--ragged", action="store_true")
     args = parser.parse_args()
+    if args.cold and (not args.split_key or not {1024, 128}.issubset(args.sizes)):
+        parser.error("--cold requires --split-key and both T128 and T1024")
+    if args.ragged and (not args.gathers or max(args.sizes) != 1024):
+        parser.error("--ragged requires a gather trial with a T1024 prefix")
     if args.probe_peers and (not args.teacher or not args.split_key or args.probe_v):
         parser.error("--probe-peers requires --teacher, --split-key and no --probe-v")
     if args.probe_v and (not args.teacher or not args.split_key):
