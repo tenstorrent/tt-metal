@@ -495,6 +495,21 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 
   The same position read again the same way gives the same bits. All five ways predict the text's own next token badly here (-log p 9.2 to 9.3 in the mean, entropy of the distribution 1.5): these are the chat header and the tool descriptions, which the model only reads. In the first copy fp32 does the same (first 256 tokens: 4.6 in the mean over 24 positions; the first choice at token 98 is "bash" with p 1.00 where the text has "name").
   Working hypothesis, not shown: on text the model only reads its distribution is unstable, and rounding of any kind moves it. What decides: fp32 on the same positions under noise of our size (the goldens' agent), p_ftlay (the layer where 512 and 256 + 256 part), and p_ftwrit: the same ways on tokens the model WROTE behind prompts that hold a stretch twice (end026, end030, own_swe32k) and on 128 tokens of our own answer behind long32k twice; bar set before the run: KL mean at most 0.005 between any two ways. Beside it the same ways on read text of the FIRST copy (28,929 to 29,184): if the pairs are as far apart there, repetition is not the reason.
+- **p_ftlay, 12:10 to 12:22Z (rc 0; 5347d53c67b, code of the merge): where 512 and 256 + 256 part. In the experts of layer 1, by rounding, and the same in the first copy; there is no layer where they jump apart.** Same 512 tokens behind the same state, the second 256 compared; relative difference of the residual per token, median (90 %):
+
+  | Behind | 8,192 (first copy) | 32,768 (128 tokens of the first copy's end, 128 of copy 2) | 126,976 (copy 4) |
+  |---|---|---|---|
+  | layer 0, and layer 1's attention | 0, equal bit for bit | 0, equal | 0, equal |
+  | layer 1's experts (the first difference) | 0.00077 (0.0010) | 0.00068 (0.0009) | 0.00075 (0.0010) |
+  | layer 5 | 0.006 (0.022) | 0.006 (0.022) | 0.007 (0.025) |
+  | layer 16 | 0.014 (0.028) | 0.013 (0.025) | 0.015 (0.028) |
+  | layer 20 | 0.032 (0.083) | 0.034 (0.090) | 0.053 (0.097) |
+  | layer 25 | 0.077 (0.17) | 0.076 (0.23) | 0.16 (0.31) |
+  | layer 40 | 0.11 (0.36) | 0.083 (0.36) | 0.37 (0.75) |
+
+  Groups that differ of 511, mean: none in layers 0 and 1 in all three cases (what P5 read from the code holds on the boards), 1.2 / 1.6 / 2.5 in layer 5, 7.3 / 15 / 45 in layer 25, 17 / 28 / 129 in layer 33. The lists follow the residuals, they do not start the difference.
+  Read text against written text, groups that differ in layer 33, mean: behind 8,192 (no repeat at all) 18.9 on the 198 tokens the model reads and 8.3 on the 58 it wrote; behind 32,768 50.0 on the 128 read (all of copy 2) and 6.3 on the 128 written (all of the first copy, so repeat and reading are not separate there).
+  So the kernels' share is 0.07 to 0.08 % once, in the experts, whose rounding depends on which tokens are computed together; the model's layers 17 to 30 make it 100 to 500 times larger. Whether fp32 does that too with noise of 0.0007 behind layer 1's experts is what the goldens' agent measures. Past 126,976 it grows about three times as much; length or repeat, not separate here.
 - **p_flook, 12:03 to 12:10Z (rc 0, 459 s): the position 0.98 nats off in path 9 is a token the model wrote, and it tips.** Text: own_swe32k's first 7,424 tokens 141 times, then the text goes on; positions 1,048,515 to 1,048,574 scored; all by decode, or with a few tokens about 1,700 positions earlier taken by prefill instead, the rest by decode:
 
   | Taken by prefill, behind 1,046,784 | KL mean over 60 | Largest | At token 9,193 of the text |
