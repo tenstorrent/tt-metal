@@ -524,6 +524,7 @@ tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the m
   14 short texts: 0.00209 / 0.00392 / 99.25 -> 0.00238 / 0.00399 / 99.10, within the bounds.
   Whole prompts, HiFi3 -> HiFi2, in turns (two rounds of two runs, 2026-12-27): 32768 tokens 4.39, 4.48, 4.52, 4.53 -> 4.31, 4.36, 4.46, 4.46 s (-1.8 %); 131072 tokens 21.89, 21.98, 22.39, 22.38 -> 21.64, 21.75, 21.62, 21.60 s (-2.3 %, expected -3 %).
   The board's state moves these times by up to 6 % (clock 959 to 1007 MHz here; 4.28 s at 1022 MHz on 2026-12-26), so only runs in turns compare. 1048576 tokens, the same day but not in turns: 513, 518 -> 453, 458 s (-11.7 %, expected -11 %). Accuracy of the new default: long32k 2080 positions 0.00132 / 0.00554 / 99.28, long128k 4075 positions 0.00123 / 0.00596 / 99.04.
+  The drafter reads features that this prefill computes, so its drafts could have got worse: tokens per user and cycle over the soak's 315 requests (the same prompts, 92,597 tokens) 2.297 on b14, 2.286 on b15; over the sweep 2.67 and 2.75 (unseeded). No effect on served decode.
 - One pass over the KV blocks per 512 tokens instead of two (plan 4x1): expected up to 34 J less per chunk at 1M; measured 220 J and 438 ms against 206 and 414. Its buffers leave a KV ring of 4 blocks instead of 6 and the cores wait; most of the "blocks only received" energy is what the chips use while they wait. Dropped. Estimated 0.3 h, took 0.2 h.
 - Earlier guess (499432b1142), power limit "not proven": now settled for this load.
 
