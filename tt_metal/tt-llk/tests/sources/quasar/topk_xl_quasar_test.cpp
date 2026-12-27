@@ -11,8 +11,8 @@
 // Flows, by TOPK_XL fields:
 //   sort_mode == Columns  K = 1024: early-exit sorts, fused merge, column rebuild; packs the fused (key-encoded) tile.
 //   fused_e2e             runtime chunk-id stamp, fused merge/rebuild, one row-major global split per 32-chunk
-//                         segment. More than 32 chunks: the second segment builds at Dest tile 2 * tps, ends
-//                         ascending, is split with seg_base = 32 * K, and is merged unfused into the first.
+//                         segment. More than 32 chunks: each later segment builds at Dest tile 2 * tps, ends
+//                         ascending, is split with seg_base = segment * 32 * K, and is merged unfused into the first.
 //   fused_reduce          column-major stamp, fused merge/rebuild, then the generic separate_indices<group_id>.
 //   index_op == RowMajor  classic: stamp, sort, row-major split per chunk, unfused merge/rebuild, mark -inf indices.
 //   index_op == Separate / RemoveMsb, one chunk: stamp, sort in TOPK_XL_ASCENDING, generic split or value blanking.
@@ -70,7 +70,6 @@ constexpr std::uint32_t NUM_SEGMENTS   = FUSED_E2E ? (TOPK_XL_NUM_CHUNKS + SEGME
 static_assert(!COLUMNS || (TOPK_XL_K == 1024 && TOPK_XL_NUM_CHUNKS >= 2), "the column body is a K = 1024 multi-chunk flow");
 static_assert(!SORT_MODE_EARLY_EXIT || (TERMINAL && TOPK_XL_K >= 1024), "the early-exit sort is a single-chunk K >= 1024 flow");
 static_assert(!TERMINAL || TOPK_XL_NUM_CHUNKS == 1, "the terminal index ops are single-chunk");
-static_assert(NUM_SEGMENTS <= 2, "the harness merges at most two fused segments");
 static_assert(!MOVE_SEGMENT || (TERMINAL && INDEX_OP_SEPARATE && TOPK_XL_K == 2048), "the segment move is a K = 2048 Separate flow");
 static_assert(!PRESORTED || SORT_MODE_DISPATCH, "a presorted stimulus replaces the dispatch sort only");
 
@@ -102,7 +101,6 @@ constexpr std::uint32_t OUTPUT_TILES_PER_ROW = ((COLUMNS || (TERMINAL && INDEX_O
 // per rebuild (not the column rebuild). The row epilogue's rebuilds are counted on the last chunk.
 constexpr std::uint32_t chunk_srcb_valids(const std::uint32_t chunk)
 {
-    const bool last = chunk + 1 == TOPK_XL_NUM_CHUNKS;
     if constexpr (COLUMNS)
     {
         return 0;
@@ -111,7 +109,7 @@ constexpr std::uint32_t chunk_srcb_valids(const std::uint32_t chunk)
     {
         const std::uint32_t segment = chunk / SEGMENT_CHUNKS;
         const bool merges           = chunk != segment_first_chunk(segment);
-        const bool segment_merge    = last && NUM_SEGMENTS > 1;
+        const bool segment_merge    = segment > 0 && chunk == segment_last_chunk(segment);
         return LOCAL_SORT_SRCB_VALIDS + (merges ? 1 : 0) + (segment_merge ? 1 : 0);
     }
     else if constexpr (FUSED_REDUCE)
@@ -274,7 +272,7 @@ inline void merge_stage_init()
     {
         if constexpr (FUSED)
         {
-            llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<FUSED>();
+            llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<FUSED, K>();
         }
         else
         {
@@ -347,13 +345,15 @@ inline void fused_e2e_row()
             copy_chunk(slot);
             llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init();
             llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt<K>(slot, chunk % SEGMENT_CHUNKS);
-            if (chunk == first)
+            // Match TTNN's reduce_segmented_row: full fused init only on the row's first chunk, and
+            // reinit_fused_after_stamp for every subsequent chunk including segments entered after an unfused merge.
+            if (segment == 0 && chunk == first)
             {
                 llk_math_eltwise_unary_sfpu_topk_xl_init<K, true /*fused*/>();
             }
             else
             {
-                llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp();
+                llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp<K>();
             }
             if constexpr (!PRESORTED)
             {
@@ -361,7 +361,8 @@ inline void fused_e2e_row()
             }
             if (chunk != first)
             {
-                merge_and_rebuild<true /*FUSED*/>(base, last_ascending && chunk == last);
+                llk_math_eltwise_unary_sfpu_topk_xl_merge<K, true /*fused*/>(base);
+                llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, true /*fused*/>(base, last_ascending && chunk == last);
             }
         }
 
@@ -378,7 +379,7 @@ inline void fused_e2e_row()
 
         if (segment > 0)
         {
-            merge_and_rebuild<false /*FUSED*/>(0 /*base*/, TOPK_XL_ASCENDING);
+            merge_and_rebuild<false /*FUSED*/>(0 /*base*/, TOPK_XL_ASCENDING && segment + 1 == NUM_SEGMENTS);
         }
     }
 }

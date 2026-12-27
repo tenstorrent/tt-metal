@@ -881,12 +881,14 @@ def test_topk_xl_fused_e2e_single_chunk(K, presorted):
     _run_test_topk(K, num_chunks=1, fused_e2e=True, presorted=presorted)
 
 
-# More than 32 chunks: two fused segments, the second built at Dest tile 2 * tps (K = 2048: tiles 4-7), split with
-# seg_base = 32 * K and merged unfused into the first (incoming operand at rows 256-511 for K = 2048).
+# More than 32 chunks: two or more fused segments, each later segment built at Dest tile 2 * tps (K = 2048: tiles 4-7),
+# split with seg_base = segment * 32 * K and merged unfused into the first (incoming operand at rows 256-511 for K = 2048).
+# The 3-segment K = 1024 case (66 chunks = 32 + 32 + 2) exercises re-entering fused phases via
+# reinit_fused_after_stamp() immediately after Segment 1's unfused merge.
 @pytest.mark.quasar
 @parametrize(
-    K=[512, 2048],
-    num_chunks=lambda K: [40, 64] if K == 512 else [33],
+    K=[512, 1024, 2048],
+    num_chunks=lambda K: [40, 64] if K == 512 else ([66] if K == 1024 else [33]),
     presorted=PRESORTED,
 )
 def test_topk_xl_fused_segmented(K, num_chunks, presorted):

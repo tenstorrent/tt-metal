@@ -207,10 +207,16 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
  * next topk_xl_local_sort or topk_xl_rebuild.
  *
- * On Quasar, from K = 1024, topk_xl_local_sort, the fused topk_xl_merge and
- * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
- * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
- * relies on its own SFPLOADMACRO setup must run its init again after them.
+ * On Quasar, when not built with -DDISABLE_SFPLOADMACRO, this init
+ * unconditionally programs the SFPLOADMACRO templates, sequences, and control
+ * for the selected layout (both fused and unfused for all K), records the fused
+ * len32 macro body into Replay Bank 0 when fused, and clobbers LREG0. The sort,
+ * merge, and rebuild phases rely on that setup instead of reprogramming macros
+ * per call. Call this full init after any other SFPLOADMACRO or Replay Bank 0
+ * user (and re-run that op's init after TopK XL); the topk_xl_reinit_* /
+ * topk_large_indices_reinit_fused_after_stamp helpers cache the last TopK macro
+ * mode and only reprogram on TopK fused/unfused switches, so they do not
+ * restore macros overwritten by another SFPLOADMACRO user.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -423,12 +429,19 @@ ALWI void topk_xl_pack_supplied_indices(
  * them) and clobbers LREG0.
  *
  * On Quasar it reprograms the ALU format of the local sort and rebuild
- * transposes instead. Call it after any FPU init, not only
- * topk_xl_copy_tile_init, which Quasar does not have.
+ * transposes and, when not built with -DDISABLE_SFPLOADMACRO, switches the
+ * cached TopK SFPLOADMACRO setup to fused or unfused if the previous TopK mode
+ * differed (clobbering LREG0 when it reprograms). Call it after any FPU init or
+ * a TopK fused/unfused mode switch. After another SFPLOADMACRO or Replay Bank 0
+ * user, call full topk_xl_init instead.
  */
-template <bool fused = true>
+template <bool fused = true, std::uint32_t K = 1024>
 ALWI void topk_xl_reinit_mop_after_copy() {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused, K>()));
+#else
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused>()));
+#endif
 }
 
 /**
@@ -442,6 +455,11 @@ ALWI void topk_xl_reinit_mop_after_copy() {
  * ADDR_MODs and SFPU index-tracking state stay live across copy_tile_init.
  * Supplied-index packing init clears index tracking; after that call, use the full
  * topk_xl_init<K, false>() instead of this helper.
+ *
+ * On Quasar it restores the transpose ALU format and switches the cached TopK
+ * SFPLOADMACRO setup to unfused if the previous TopK mode differed (clobbering
+ * LREG0 when it reprograms), when not built with -DDISABLE_SFPLOADMACRO. After
+ * another SFPLOADMACRO user, call full topk_xl_init<K, false>() instead.
  *
  * NOT restored: ADDR_MOD_4. copy init does not touch it, but
  * topk_xl_add_lsb_indices_init reprograms it to +16 while unfused rebuild
@@ -642,8 +660,16 @@ ALWI void topk_xl_separate_indices_row_major_advance_chunk_base() {
 
 // topk_large_indices survivor epilogue, dispatched to MATH, the conventional thread for SFPU work. A row split
 // across MATH and PACK runs the same routines on PACK instead, through the *_at_split entries below.
+// On Quasar, reinit_fused_after_stamp restores the transpose ALU format and switches the cached TopK SFPLOADMACRO
+// setup back to fused if the previous TopK mode differed (clobbering LREG0 when it reprograms), when not built
+// with -DDISABLE_SFPLOADMACRO. After another SFPLOADMACRO or Replay Bank 0 user, call full topk_xl_init<K, true>().
+template <std::uint32_t K = 1024>
 ALWI void topk_large_indices_reinit_fused_after_stamp() {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp<K>()));
+#else
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
+#endif
 }
 
 ALWI void topk_large_indices_mark_neginf_indices_init() {
