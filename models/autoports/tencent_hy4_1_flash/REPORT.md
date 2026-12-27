@@ -305,7 +305,22 @@ groups 0.99; the weights' formats alone 0.45 to 0.74, depending on the number of
 
 **Second text at 131,072, result (2026-12-27 11:54Z, f5d825f7d0f, fitted experts, one user, log 1227_100104_spec): the check FAILED, by one position.** own_131k_b behind 127,744, 3,072 positions, all
 its own tokens: top-1 94.987 +-0.97 % (2,918 of 3,072; the bound of 95.0 needs 2,919), KL mean 0.0138 +-0.0018 (bound 0.020: met), max 0.86. Not repeated, no positions chosen. Of the 154 misses 130 lie where fp32's
-first two choices are less than 0.4 nats apart (422 positions), 24 at 0.4 to 1.6 (824), none beyond (1,826). How much of it the weight formats alone cause is being computed. The rule it was judged by:
+first two choices are less than 0.4 nats apart (422 positions), 24 at 0.4 to 1.6 (824), none beyond (1,826). The rule it was judged by is below.
+
+**Cause (fp32 with the boards' formats on the same 3,071 positions, rows before 128,000 exact, 2026-12-27 14:17Z):** the 4-bit experts.
+
+| Formats | KL to fp32 | top-1, % | Misses |
+|---|---|---|---|
+| stored rows (latents, K/V) only | 0.0013 | 98.53 | 45 |
+| dense weights only | 0.0025 | 98.11 | 58 |
+| fitted 4-bit experts only | 0.0101 | 96.22 | 116 |
+| all as shipped | 0.0110 | 95.96 | 124 |
+| all, with plain 4-bit experts | 0.0160 | 95.80 | 129 |
+| the boards | 0.0138 | 94.99 | 154 |
+
+The remaining 0.0028 +- 0.0005 are older rows computed in these formats, or arithmetic; being separated. **Fix considered and not made in this run: 8-bit experts in some layers.** Free DRAM holds 5 layers (453 MB per chip each), worth about 0.0012 KL and 4 to 8 of
+the 154 misses if layers count alike (the text's own standard error is 12), for +0.14 ms per step with one user, +1.2 ms with 16, +1.2 to 1.7 ms per layer and chunk of 2,048; 8 h, 16 h at the 90th percentile, in three programs. The check stays failed.
+
 
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
