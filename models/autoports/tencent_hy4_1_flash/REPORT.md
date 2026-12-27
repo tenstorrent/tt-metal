@@ -318,10 +318,11 @@ text's own tokens have -log p 9.3 in fp32): between 2048 / 512 / 256 / 128 / dec
 number: if fp32's own swing under noise no larger than the boards' errors is at least half of that, it is the model's; below a fifth, our defect.
 - **fp32 against fp32, exact rows before the last chunk (work/logs/edge_chain.log):** noise of 7e-4 in one place, behind layer 1, moves the same stretch by KL 0.68 and 0.73, two seeds against each other 0.84, first choice the same 76 %. Noise of 1e-3 to
   1.6e-3 on every layer: 0.69 to 0.99, seeds 0.98 to 1.16. Rounding to bf16 alone: 0.98. At 1e-2 (state errors still 0.56 of the boards'): 1.34 and 1.48. On the 384 positions just before, written by the model, the same noise gives 0.0007 to 0.0027.
-- **Result by the rule: the model's own sensitivity** (0.7 to 1.2 against 0.8 to 1.1). fp32 also amplifies layer by layer as the boards do: one kick of 7e-4 is 0.034 behind layer 25 and 0.05 behind layer 33, boards 0.076; differing groups of 511 in layers
-  25 / 29 / 33: fp32 7 / 15 / 18, boards 15 / 25 / 28. No layer of the boards jumps; repetition is not needed for it either (read text in the first copy differs as much, 1.1 to 2.0).
+- **Result by the rule: the model's own sensitivity** (0.7 to 1.2 against 0.8 to 1.1). fp32 also amplifies layer by layer as the boards do. Median difference
+  behind layers 5 / 16 / 20 / 25 / 40: boards 0.006 / 0.013 / 0.034 / 0.076 / 0.083; fp32 with 3e-3 on every layer 0.006 / 0.012 / 0.018-0.025 / 0.062 / 0.068-0.079 (its two seeds: KL 1.07); one kick of 7e-4 stays 4 to 13 times
+  smaller up to layer 20 and reaches 0.034 / 0.054-0.059, because the boards round anew in every layer. No layer of the boards jumps; repetition is not needed for it either (read text in the first copy differs as much, 1.1 to 2.0).
 - **Tokens the model wrote** (what is sampled in use): five ways differ by KL 0.0003 (own_swe32k) and 0.0011 (behind a repeated session, 66,344 on): met at 0.005. end026 0.0057 and end030 0.0054: **missed**, limit unchanged; fp32 under noise there is being computed.
-- **Not shown:** fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
+- **Not shown:** why the boards are 1.35 to 1.98 from fp32 itself, when noise of 1e-2 moves fp32 by 1.34 and 1.48; the 4-bit weights are the likely rest, not tested yet. fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
 
