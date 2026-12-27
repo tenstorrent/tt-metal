@@ -332,7 +332,15 @@ positions, KL up to 0.0131 (limit 0.01, so that control counts as failed): at po
 rounding decides. With the other expert taken there the short run gives the long run's state to 1.5e-6. Near ties of this kind are in every fp32 pass; both sides
 are valid. The scored positions near 131,072 have no second run.
 
+`own_131k_b` (128,000 tokens of prompt, a reply of 3,072): the first 2,304 tokens computed alone agree, KL mean 7.6e-6, max 5.7e-3 (limits 1e-4 and 1e-2). The
+served tokens' nll is 0.790; 0.794 +- 0.016 is expected of tokens drawn from fp32 at T 0.9.
+
 `make_goldens.py ids NAME=FILE --rows P` also keeps what attention holds of the rows before P; `behind` continues other replies from them.
+Checked on `own_131k_b`, the reply continued from the rows before 128,000 (10 minutes) against the long pass: KL mean 1.2e-4 and 1.6e-4 in two runs, max 0.023,
+top-1 99.6 to 99.7 %. That misses the 1e-4 `on_state.py --check` asks for; 6 layers alone gave 7e-7. What is known of it: one layer at a time, layers 0 to 12
+add 1e-7 to 5e-7 (rounding), so the kept rows are right; from layer 13 on single rows jump and later rows read them. One of the first four jumps is a near tie
+at the cut of the sparse attention's groups (3e-7 apart), the others were not traced. Noise of 3e-7 on the embeddings, between two continuations, gives 1.5e-5, a
+tenth, so rounding of the input alone does not account for all of it. Good enough for the boards' bound (KL 0.020), not for differences below about 1e-3.
 
 ### The token after a finished JSON reply (2026-12-27)
 In Terminal-Bench some replies go on with `</arg_value>` or `</think>` after their JSON. Does the original model do that? 34 replies without such a token
