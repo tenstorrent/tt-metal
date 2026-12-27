@@ -10,6 +10,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/start_delay.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/output_writer.hpp"
@@ -78,7 +79,7 @@ void kernel_main() {
         const bool active = block < row_blocks;
         if constexpr (has_shared && !skip_padding) {
             if (block == 0 && start_delay != 0) {
-                riscv_wait(start_delay);
+                wait_start_delay(start_delay);
             }
             read_shared(aux_address + block * shared_stride, first_column);
         }
@@ -92,7 +93,7 @@ void kernel_main() {
             first_row = first_owned_row(padding_args, block);
             live_mask = active ? live_row_tile_mask(padded_rows, first_row, owned_row_tiles) : 0;
             if (has_shared && block == 0 && live_mask != 0 && start_delay != 0) {
-                riscv_wait(start_delay);
+                wait_start_delay(start_delay);
             }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
