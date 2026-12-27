@@ -13,8 +13,8 @@ class FlashConfig:
     # The combine needs 3,104 bytes and router logits need one 4,096-byte tile.
     # K3.1's 7,232-byte profile gave the shortest 512K DSA trace on both trays.
     FABRIC_PAYLOAD_SIZE = 7232
-    # With 576-byte scratch pages both 4x4 stages favor dispatch from
-    # 174,080 prior tokens on code_debug. The score kernel uses the populated length.
+    # Both stages dispatch from 174,080 prior tokens. The score kernel
+    # uses the populated length, including the current 2,560-token chunk.
     TWO_LEVEL_FROM = 176_640
     MOE_IMPL = "block"
     # Two MoE word slabs plus DSA and GDP collectives. A mixed 0–3
