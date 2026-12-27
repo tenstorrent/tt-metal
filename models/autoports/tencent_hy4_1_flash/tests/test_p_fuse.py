@@ -6,7 +6,8 @@ Layers 0 .. last from the token ids. Both chains share weights, attentions and L
   - the residual, the post weights or what the attentions keep (rings, sparse pool) differ in one bit, first program by program, then as
     traces: every size behind every other one, on L1 full of garbage (but the control words), and with chip 2 held back 2 ms,
   - a fused chain has no fused edge, or a core's flags at a lane are not as many as the programs the lane has seen (p_be_rd.cpp),
-  - a path of the fused edge was never taken (S_CNT of p_s.hpp), over all sizes.
+  - a path of the fused edge was never taken (S_CNT of p_s.hpp), over all sizes. The smallest one also runs with a ring of one packet, for the
+    path of a full ring.
 Times: both traces in turns on the host's clock."""
 import itertools, sys, time
 from types import SimpleNamespace
@@ -50,10 +51,15 @@ def main(last, text, sizes, rounds):
             for fuse, k in enumerate(KINDS):
                 F.FUSE = (T,) * fuse
                 chains[T, k] = C.Chain(m, fixed, W, T, st.l1, SIZE, att, page)
+            if T == min(sizes):  # with a ring that is always full: no chunk fills one of 15 packets
+                S.RING = 1
+                ring = C.Chain(m, fixed, W, T, st.l1, SIZE, att, page)
+                S.RING = 0
             names = [[p[1] for p in chains[T, k].progs] for k in KINDS]
             print(f"RES T {T}: {len(names[0])} programs with {names[0].count('boundary')} boundaries, {len(names[1])} with {names[1].count('edge')} fused edges", flush=True)
             if "edge" in names[0] or "edge" not in names[1]:
                 bad.append((T, "edges"))
+        chains[min(sizes), "ring of one packet"] = ring
         host = Tables(ram=False)
         clear = [(t, ttnn.from_torch(ttnn.to_torch(ttnn.get_device_tensors(t)[0]) * 0, dtype=t.dtype, layout=t.layout, mesh_mapper=ttnn.ReplicateTensorToMesh(m))) for t in kept]
         rng, mem = np.random.default_rng(1), np.zeros((4, 110, SIZE // 4), np.uint32)
@@ -90,6 +96,7 @@ def main(last, text, sizes, rounds):
             ready(T, k)
             chains[T, k].run(None, lambda l, name: print(f"T {T} {k}: layer {l} {name}", flush=True))
             check("program by program", T, k)
+        del chains[min(sizes), "ring of one packet"]
         for c in chains.values():
             c.trace()
         # every size behind every other: behind 128 fewer cores have had a boundary than behind the others
