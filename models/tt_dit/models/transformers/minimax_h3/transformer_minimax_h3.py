@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -98,9 +99,27 @@ class MiniMaxH3TimestepEmbedding(Module):
         super().__init__()
         self.linear_1 = Linear(in_channels, hidden_dim, bias=True, mesh_device=mesh_device, dtype=ttnn.float32)
         self.linear_2 = Linear(hidden_dim, out_dim, bias=True, mesh_device=mesh_device, dtype=ttnn.float32)
+        self.split_weights = os.environ.get("MINIMAX_H3_EXACT_TIME_EMBED", "0") == "1"
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        return self.linear_2(ttnn.silu(self.linear_1(x)))
+        return self._linear(self.linear_2, ttnn.silu(self._linear(self.linear_1, x)))
+
+    def _linear(self, layer: Linear, x: ttnn.Tensor) -> ttnn.Tensor:
+        """`layer(x)`, or with `MINIMAX_H3_EXACT_TIME_EMBED=1` the same product with the weight in two parts.
+
+        A float32 matmul reads about 11 significant bits of each operand, at any fidelity. `temb` at time 0 is a small
+        rest of large terms, so the cut weights alone put it 7% off, the same way in every clip. The bfloat16 weight
+        plus a second product with what it left out keeps the bits.
+        """
+        if not self.split_weights:
+            return layer(x)
+        weight = layer.weight.data
+        high = ttnn.typecast(weight, ttnn.bfloat16)
+        low = ttnn.subtract(weight, ttnn.typecast(high, ttnn.float32))
+        parts = [
+            ttnn.matmul(x, part, compute_kernel_config=layer.compute_config, dtype=ttnn.float32) for part in (high, low)
+        ]
+        return ttnn.add(ttnn.add(parts[0], parts[1]), layer.bias.data)
 
 
 @dataclass

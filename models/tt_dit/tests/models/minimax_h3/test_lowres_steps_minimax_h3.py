@@ -22,6 +22,7 @@ from PIL import Image
 import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
+from ....models.transformers.minimax_h3 import transformer_minimax_h3
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3 import pipeline_minimax_h3, policy
 from ....pipelines.minimax_h3.packing import (
@@ -1776,3 +1777,42 @@ def test_an_adapter_names_the_weights_only_as_its_clips_were_judged(strength, tr
     pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.lora_strength, pipeline.transformer_file, pipeline._lora_digest = strength, transformer_file, "adapter"
     assert pipeline._lowres_weights() == weights
+
+
+@pytest.mark.parametrize("key, worst", [("1", 1e-3), ("0", None)])
+def test_time_embedding_weight_bits(monkeypatch, key, worst):
+    """On CPU, with a matmul that keeps 11 bits of the weight as the chip's does: the split weights give the
+    embedding, whose terms nearly cancel, and the whole ones do not."""
+
+    def matmul(x, w, **_):
+        mantissa, exponent = torch.frexp(w.float())
+        return x @ torch.ldexp(torch.trunc(mantissa * 2**11) / 2**11, exponent)
+
+    class Layer:
+        def __init__(self, w, out, **_):
+            weight = torch.randn(w, out, generator=torch.Generator().manual_seed(w))
+            weight[0] -= weight.sum(0) * 0.998  # ones in: a small rest of large terms
+            self.weight, self.bias = SimpleNamespace(data=weight), SimpleNamespace(data=torch.zeros(1, out))
+            self.compute_config = None
+
+        def __call__(self, x):
+            return matmul(x, self.weight.data)
+
+    fake = SimpleNamespace(
+        float32=torch.float32,
+        bfloat16=torch.bfloat16,
+        typecast=lambda t, d: t.to(d),
+        subtract=torch.sub,
+        add=torch.add,
+        matmul=matmul,
+        silu=torch.ones_like,
+    )
+    monkeypatch.setenv("MINIMAX_H3_EXACT_TIME_EMBED", key)
+    monkeypatch.setattr(transformer_minimax_h3, "Linear", Layer)
+    monkeypatch.setattr(transformer_minimax_h3, "ttnn", fake)
+    embedder = transformer_minimax_h3.MiniMaxH3TimestepEmbedding(
+        in_channels=256, hidden_dim=512, out_dim=64, mesh_device=None
+    )
+    want = embedder.linear_2.weight.data.double().sum(0)
+    off = float((embedder.forward(torch.ones(1, 256)).double() - want).norm() / want.norm())
+    assert off < worst if worst else off > 0.05, off
