@@ -865,8 +865,11 @@ def run(
             defines.append(("PAIRED_EXPERT_UP", "1"))
         if expert_rows != 32:
             defines.append(("EXPERT_ROWS", str(expert_rows)))
-        if os.getenv("CASCADE_ROUTE_FINE", "0") == "1":
-            defines.append(("ROUTE_FINE", "1"))
+        route_precision = int(os.getenv("CASCADE_ROUTE_FINE", "0"))
+        if route_precision not in (0, 1, 2):
+            raise ValueError("Unknown expert weight encoding")
+        if route_precision:
+            defines.append(("ROUTE_FINE", str(route_precision)))
         if expert_relay:
             assert relay_packet == 2 and line_exchange == 8
             defines.append(("EXPERT_RELAY", "1"))

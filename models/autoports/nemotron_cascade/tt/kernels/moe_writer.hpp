@@ -39,6 +39,33 @@ inline uint32_t encode_route_weight(uint32_t q16) {
 #endif
 }
 
+#if ROUTE_FINE == 2
+// The packed middle band stores Q16. Outside it keep Q15, Q14
+// or Q13 precision. All codes are BF16 normals, including unity
+// (0x3f80). Route selection itself uses the original Q24 values.
+inline uint32_t routed_multiplier(uint32_t value, uint32_t sum) {
+    if (!sum) {
+        return 0;
+    }
+    const uint32_t scale = (sum + 512) >> 10;
+    const uint32_t q = scale ? value * 160u / scale : 0;
+    // Recover the exact remainder modulo 2^32. Its magnitude is
+    // bounded by sum + 512*q, with sum <= 6*2^24 and q <= 327519.
+    const int32_t r = static_cast<int32_t>(value * 163840u - q * sum);
+    const int32_t d = static_cast<int32_t>(sum);
+    const uint32_t z = 2 * q + (2 * r - (r < 0 ? d - 1 : 0)) / d;
+    if (z < 32768u) {
+        return 128u + ((z + 2u) >> 2);
+    }
+    if (z < 97280u) {
+        return 16512u + ((z + 1u) >> 1);
+    }
+    if (z < 192512u) {
+        return ((z + 4u) >> 3) - 128u;
+    }
+    return 11904u + ((z + 8u) >> 4);
+}
+#else
 inline uint32_t routed_multiplier(uint32_t value, uint32_t denominator) {
 #ifdef ROUTE_FINE
     // Use the floor of the quotient. The Q15/Q13 encoder performs
@@ -49,6 +76,7 @@ inline uint32_t routed_multiplier(uint32_t value, uint32_t denominator) {
 #endif
     return encode_route_weight(denominator ? (value * 160u + bias) / denominator : 0);
 }
+#endif
 
 #if GATE_PUBLISH & 2
 // The reader needs only the first eight words. Instead of waiting for
@@ -98,7 +126,11 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     for (uint32_t i = 0; i < 6; i++) {
         sum += vals[i];
     }
+#if ROUTE_FINE == 2
+    const uint32_t denominator = sum;
+#else
     uint32_t denominator = (sum + 512) >> 10;
+#endif
     for (uint32_t i = 0; i < 6; i++) {
         routes[i] = ids[i];
 #if GATE_PUBLISH & 2
