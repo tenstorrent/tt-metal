@@ -153,3 +153,5 @@ Written 2026-12-27 10:10Z from the logs of f5d825f7d0f (3 steps of 4 chips per c
    Missing: that run; the host's addresses for the engram rows, which the 16-user program shares. 1.5 h.
 4. **Experts of the step before as guesses.** Of the 16 experts of a layer, 5.8 (own texts, layers 1 to 41), 3.4 (generated, layers 1 to 11) and 2.9 (golden, four layers) were also chosen for the token before. At most about 0.1 ms, so not planned for one user.
 5. **Four steps per launch.** Measured 0.057 ms at every context. Left: up to three steps too many at a stop token, an abort or a waiting prompt, and changes in the backend.
+Changes to point 4 and 5 at 10:59Z, before any comparison has been printed (the first run stopped at the garbage's shape; it had shown that greedy text runs into a loop, 7 different tokens in 256 steps at 4,096): the 256 compared steps go on the text's own next tokens; a second pass of 256 free steps has the sampler at T = 1,
+whose noise goes by the position, and compares all its tokens; the times are of free steps at T = 1, with one greedy variant beside them. The numbers of different tokens are printed.

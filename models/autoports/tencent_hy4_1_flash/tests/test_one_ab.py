@@ -7,31 +7,53 @@
 VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); holdT: late DRAM writes held back T us more; log: with DEC_LOG. E.g. base,base+r48,late,late+hold200,log:
 base+r48 is base again, and if that differs the comparison is wrong. A list with one / in it: in front of it the variants for the bits, behind it those for the times. real: all 1,046,528 tokens of the text are read, the longest context is that and every block is its own.
 131,072 tokens of the 1M text are read by prefill; 1,048,576 repeats their blocks 8 times. The last 256 positions before a context have a block of their own and are all written by the steps: no variant reads
-what another left (part of a group, blocks that stand for several contexts). At every context: from the same three tokens 256 free steps, all tokens and the logits of every launch's last
-step against the first variant's (every bit), and directly behind the last step a snapshot and a prefill of 2,048 tokens, whose next 8 steps are compared too, as are 8 steps on the snapshot. In front of the
-second and later variants L1 is filled with garbage, and only then their image loaded; then 3 rounds of 240 free steps (behind 16) for each variant in turn, with the
+what another left (part of a group, blocks that stand for several contexts). At every context: 256 steps on the text's own tokens (variants with xK: free), every token given out and all
+logits against the first variant's (every bit); then 256 free steps with the sampler at T = 1, all tokens, and directly behind the last step a snapshot and a prefill of 2,048 tokens, whose next 8 steps are compared too, as are 8 steps on the snapshot. In front of the
+second and later variants L1 is filled with garbage, and only then their image loaded; then 3 rounds of 240 free steps (behind 16; T = 1, since greedy text ran into
+loops of a few tokens; greedy as part of a variant: T = 0) for each variant in turn, with the
 chips' clock as the driver reports it. A step's time depends on the position: it goes with the DRAM bank of the token's group, position / 16 % 8. With log: the starts of the 240 steps, and in a run of its own
-the items of 16 steps, one in every 16 positions. OUT: CTX_VARIANT [3] ms; start_CTX [3, 240] ticks; log_CTX [16, 96, 2] as in tests/test_gap.py, idle_CTX [16, 32, 9], chip 0; items [n, 2]."""
+the items of 16 steps, one in every 16 positions. OUT: CTX_VARIANT [3] ms; start_CTX_VARIANT [3, 240] ticks; log_ [16, 96, 2] as in tests/test_gap.py, idle_ [16, 32, 9], chip 0; items [n, 2]."""
 import os
 import sys
 import threading
 import time
 
 import numpy as np
+import torch
 import ttnn
 from models.autoports.tencent_hy4_1_flash.tests.p_fresh import garbage
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
-from models.autoports.tencent_hy4_1_flash.tt.backend_api import PAD_ID
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, Sampling
+from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, SWITCHES
-from models.autoports.tencent_hy4_1_flash.tt.prefill.device import Stage
 
 LONG, P, SLOT, STEPS = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 131072, 2, 256
 
 
 def mhz():
     return [int(open(f"/sys/class/tenstorrent/tenstorrent!{i}/tt_aiclk").read()) for i in range(4)]
+
+
+def fill(m, arena, rng):
+    """garbage into the whole L1 block, other garbage on every chip; -> what was written"""
+    x = garbage(rng, (4 * 110, arena.size // 4))
+    h = ttnn.from_torch(torch.from_numpy(x.view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=arena.l1.memory_config(), mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+    assert tuple(h.shape) == tuple(arena.l1.shape), (tuple(h.shape), tuple(arena.l1.shape))
+    ttnn.copy_host_to_device_tensor(h, arena.l1)
+    return x
+
+
+def shapes():
+    """without weights: the garbage arrives in L1 as written"""
+    with mesh("FABRIC_1D_RING") as m:
+        a = Arena(m, M.PM_TOP + 4 * M.PM_GEN)
+        x = fill(m, a, np.random.default_rng(3)).reshape(4, 110, -1)
+        ttnn.synchronize_device(m)
+        ok = [bool((ttnn.to_torch(t).numpy().astype(np.int64).astype(np.uint32).reshape(110, -1) == x[c]).all()) for c, t in enumerate(ttnn.get_device_tensors(a.l1))]
+        print("RES", "PASS" if all(ok) else "FAIL", "garbage in L1 as written, by chip:", ok, tuple(a.l1.shape), flush=True)
+    sys.exit(not all(ok))
 
 
 def main(out, bits, times, todo, how):
@@ -53,8 +75,8 @@ def main(out, bits, times, todo, how):
         for at in range(0, P, 2048):
             b.prefill(SLOT, ids[at : at + 2050], at, at + 2048, "none", None)
         ttnn.synchronize_device(m)
-        rng, stage = np.random.default_rng(3), Stage(m, b.arena.size, b.arena.l1)
-        run = {}
+        rng = np.random.default_rng(3)
+        run, sampler = {}, {}
         for v in dict.fromkeys(bits + times):
             parts = v.split("+")
             k = int(next((p[1:] for p in parts if p[0] == "x"), 1))
@@ -62,7 +84,8 @@ def main(out, bits, times, todo, how):
             hold = next((p for p in parts if p.startswith("hold")), None)
             d.slots = s, 64 - s
             d.defs = plain + [x for p in parts if p in SWITCHES for x in SWITCHES[p]] + [("DEC_LOG", "1")] * ("log" in parts) + ([("KV_HOLD", str(1350 * int(hold[4:])))] if hold else [])
-            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", f"x{k}", f"r{s}", hold) for p in parts), v
+            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", "greedy", f"x{k}", f"r{s}", hold) for p in parts), v
+            sampler[v] = GREEDY if "greedy" in parts else Sampling(1.0, 1000)
             u.force([PAD_ID] * 3, 300, SLOT)
             d.run(k * n)
             u.feed += k
@@ -81,19 +104,29 @@ def main(out, bits, times, todo, how):
             ttnn.execute_trace(m, t, cq_id=0, blocking=False)
             u.feed += k
 
+        def text(pos):
+            """the ids of pos - 2 .. pos of the text (blocks that stand for several contexts: of the first one)"""
+            return ids[pos % P : pos % P + 3]
+
+        def text_all(ctx):
+            return [text(p)[2] for p in range(ctx - 256, ctx - 256 + STEPS)]
+
         def behind(ctx, table, v):
-            """right behind the last step, which nobody has waited for: a snapshot and a prefill; 8 steps behind the prefill, 8 on the snapshot"""
-            if ctx + 2048 + 8 > 1 << 20:
-                return []
-            res = []
+            """free steps with the sampler at T = 1, whose noise goes by the position, nobody waits for a step; right behind the last one a snapshot and a prefill; 8 steps behind the prefill, 8 on the snapshot"""
             begin(ctx)
+            first = u.feed
             for _ in range(STEPS // run[v][1]):
                 go(v)
+            res = []
+            if ctx + 2048 + 8 > 1 << 20:
+                ttnn.synchronize_device(m)
+                res = [d.read_logits().view(np.uint32).copy()[None]]
+                return [u.token(first + i + 1) for i in range(STEPS)], res
             b.snapshot_save(SLOT, ctx, 0)
-            text = np.r_[ids[2:4], ids[2 : 2 + 2048]]
-            b.prefill(SLOT, text, ctx, ctx + 2048, "none", None)
+            b.prefill(SLOT, ids[:2050], ctx, ctx + 2048, "none", None)
             d.write_table(SLOT + 1, 0, np.r_[table[: ctx // 256], table[ctx // 256 + 8 :]][:4096])
             b.snapshot_load(0, SLOT + 1, ctx)
+            toks = [u.token(first + i + 1) for i in range(STEPS)]
             for slot, pos in ((SLOT, ctx + 2048), (SLOT + 1, ctx)):
                 u.force([21, 22, 23], pos, slot)
                 got = []
@@ -102,12 +135,12 @@ def main(out, bits, times, todo, how):
                     ttnn.synchronize_device(m)
                     got.append(d.read_logits().view(np.uint32).copy())
                 res.append(np.stack(got))
-            return res
+            return toks, res
 
-        def begin(ctx):
+        def begin(ctx, how=Sampling(1.0, 1000)):
             b.snapshot_load(1, SLOT, ctx - 256)  # the windows of the last 1,024 positions as they were before the first variant
             b.arena.now = None  # the image again: every variant starts from the same L1
-            u.force(ids[ctx % P + 100 : ctx % P + 103] if ctx < P else [11, 12, 13], ctx - 256, SLOT)
+            u.force(text(ctx - 256), ctx - 256, SLOT, how)
 
         for ctx in todo:
             table = np.resize(own, 4096)
@@ -121,31 +154,35 @@ def main(out, bits, times, todo, how):
                 if want is not None:
                     ttnn.synchronize_device(m)
                     b.arena.settle()  # the host writes engram rows into L1
-                    stage.fill(garbage(rng, (4, 110, b.arena.size // 4)))
+                    fill(m, b.arena, rng)
                 begin(ctx)
-                first, k, toks, logits = u.feed, run[v][1], [], {}
+                k, toks, logits = run[v][1], [], {}
                 for s in range(0, STEPS, k):
+                    if k == 1 and s:
+                        u.force(text(ctx - 256 + s), ctx - 256 + s, SLOT, Sampling(1.0, 1000))  # the text's own next token
+                    first = u.feed
                     go(v)
                     ttnn.synchronize_device(m)
-                    toks += [u.token(first + s + i + 1) for i in range(k)]
+                    toks += [u.token(first + i + 1) for i in range(k)]
                     logits[s + k] = d.read_logits().view(np.uint32).copy()
                 if g := d.stuck(d.read()):
                     bad += 1
                     print("RES WRONG waits gave up", v, g[:3], flush=True)
-                more = behind(ctx, table, v)
+                free, more = behind(ctx, table, v)
                 if want is None:
-                    want = toks, logits, more
-                    print(f"RES context {ctx}: {len(set(toks))} different tokens in {STEPS} steps", flush=True)
+                    want = toks, logits, more, free
+                    print(f"RES context {ctx}: {len(set(int(t) for t in text_all(ctx)))} different tokens go into the {STEPS} steps on the text, {len(set(toks))} come out; {len(set(free))} different ones in {STEPS} free steps", flush=True)
                     continue
                 same = toks == want[0], sum(bool((x == want[1][s]).all()) for s, x in logits.items())
                 after = [int((x == y).all(1).sum()) for x, y in zip(more, want[2])]
-                ok = same[0] and same[1] == len(logits) and after == [len(x) for x in more]
+                same = *same, sum(a == b for a, b in zip(free, want[3]))
+                ok = same[0] and same[2] == STEPS and same[1] == len(logits) and after == [len(x) for x in more]
                 bad += not ok
-                print(f"RES {'ok   ' if ok else 'WRONG'} context {ctx}, {v}: tokens equal {same[0]}, all 120,832 logits equal in {same[1]} of {len(logits)} steps; behind a prefill and on a snapshot taken right behind them {after} of {[len(x) for x in more]} steps", flush=True)
-            ms, clock, starts = {v: [] for v in times}, {v: [] for v in times}, []
+                print(f"RES {'ok   ' if ok else 'WRONG'} context {ctx}, {v}: tokens equal {same[0]}, all 120,832 logits equal in {same[1]} of {len(logits)} steps on the text; {same[2]} of {STEPS} free tokens equal; behind a prefill and on a snapshot taken right behind them {after} of {[len(x) for x in more]} steps", flush=True)
+            ms, clock, starts = {v: [] for v in times}, {v: [] for v in times}, {}
             for _ in range(3):
                 for v in times:
-                    begin(ctx)
+                    begin(ctx, sampler[v])
                     k = run[v][1]
                     for _ in range(16 // k):
                         go(v)
@@ -162,14 +199,13 @@ def main(out, bits, times, todo, how):
                     if "log" in v.split("+"):
                         r = one()[d.ix[d.r.root]]
                         end = int(r[(M.STATE + 28) // 4]) // n
-                        starts.append(r[[M.HIST // 4 + 1280 + (i & 255) for i in range(end - 240, end)]])
+                        starts.setdefault(v, []).append(r[[M.HIST // 4 + 1280 + (i & 255) for i in range(end - 240, end)]])
             for v in times:
                 x = np.median(ms[v])
                 print(f"RES context {ctx}, {v:14s} {' '.join(f'{x:.3f}' for x in ms[v])} ms per step, {x - np.median(ms[times[0]]):+.3f}; clock of the chips, MHz: {np.mean(clock[v], 0).round().tolist()}", flush=True)
                 res[f"{ctx}_{v}"] = np.array(ms[v])
-            if starts:
-                v = next(v for v in times if "log" in v.split("+"))
-                begin(ctx)
+            for v in starts:
+                begin(ctx, sampler[v])
                 logs, idle, done = [], [], 0
                 for j in range(16):  # the last step at 3 to 6 behind a multiple of 16
                     for _ in range(16 * j + 4 + j % 4 - done):
@@ -180,13 +216,13 @@ def main(out, bits, times, todo, how):
                     r, end = w[d.ix[d.r.root]], int(w[d.ix[d.r.root], (M.STATE + 28) // 4])
                     logs.append(np.stack([r[M.HIST // 4 + 1024 + i % 96 * 2 :][:2] for i in range(end - 96, end)]))
                     idle.append(w[[d.ix[c] for c in d.r.W], M.STAMPS // 4 + 4 :][:, :9])
-                it, start = np.stack(logs), np.stack(starts)
-                res |= {f"log_{ctx}": it, f"start_{ctx}": start, f"idle_{ctx}": np.stack(idle)}
+                it, start = np.stack(logs), np.stack(starts[v])
+                res |= {f"{a}_{ctx}_{v}": x for a, x in (("log", it), ("start", start), ("idle", np.stack(idle)))}
                 a, s = it.astype(np.int64), start.astype(np.int64)
                 each = s[:, 1:] - s[:, :-1] & 0xFFFFFFFF
                 bank = np.arange(16, 255) >> 4 & 7
                 step, items = each.mean(), np.mean(a[:, -1, 1] - a[:, -n - 1, 1] & 0xFFFFFFFF)
-                print(f"RES context {ctx}: a step is {step:.0f} ticks, the items of 16 steps {items:.0f} ({100 * (items / step - 1):+.2f} %); by the host's clock {step / np.median(ms[v]) / 1e3:.1f} MHz; "
+                print(f"RES context {ctx}, {v}: a step is {step:.0f} ticks, the items of 16 steps {items:.0f} ({100 * (items / step - 1):+.2f} %); by the host's clock {step / np.median(ms[v]) / 1e3:.1f} MHz; "
                       f"by the bank of the token's group, us: {[round(each[:, bank == k].mean() / 1350) for k in range(8)]}", flush=True)
             np.savez(out, items=np.array([(int(k), int(l)) for k, l in d.items]), **res)
         for t, _ in run.values():
@@ -197,4 +233,6 @@ def main(out, bits, times, todo, how):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["shapes"]:
+        shapes()
     main(sys.argv[1], *[[v for v in x.split(",") if v] for x in (sys.argv[2].split("/") if "/" in sys.argv[2] else [sys.argv[2]] * 2)], [int(x) for x in (sys.argv[3] if len(sys.argv) > 3 else "4096,32768,131072,1048576").split(",")], sys.argv[4] if len(sys.argv) > 4 else "")
