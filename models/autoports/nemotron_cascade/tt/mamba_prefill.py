@@ -69,6 +69,9 @@ def run(
     paired = int(os.getenv("CASCADE_SCAN_PAIRED_BITS", "0")) if grids else 0
     if fast not in range(8) or (fast & 1 and face_k() != 8) or paired not in range(7):
         raise ValueError("Expected speed mask 0..7 (bit zero requires K8) and paired grid bits in 0..6")
+    state_bits = int(os.getenv("CASCADE_SCAN_STATE_BITS", "0")) if wide else 0
+    if state_bits and (state_bits not in range(3, 7) or not grids & 2 or face_k() != 8):
+        raise ValueError("Temporal K8 state grid needs mask bit 1 and 3..6 fraction bits")
     if grids not in range(8) or (grids and not bits):
         raise ValueError("SSD operand mask accepts 0..7 with nonzero CASCADE_FACE_SPLIT_BITS")
     if wide:
@@ -236,6 +239,7 @@ def run(
                 + ([("SCAN_FACE", str(grids))] if grids else [])
                 + ([("SCAN_FAST", str(fast))] if fast else [])
                 + ([("SCAN_PAIRED_BITS", str(paired))] if paired else [])
+                + ([("SCAN_STATE_BITS", str(state_bits))] if state_bits else [])
                 + ([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])

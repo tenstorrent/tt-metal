@@ -4,6 +4,7 @@
 
 import argparse
 import os
+from itertools import product
 from unittest.mock import patch
 
 import torch
@@ -23,17 +24,19 @@ from .test_wide_prompt import cache_state, compare
 
 
 @torch.inference_mode()
-def probe(mesh, weights, idx, lengths, modes, bits, schedules):
+def probe(mesh, weights, idx, lengths, modes, bits, schedules, states):
     reference = Checkpoint(weights.path)
     layer = reference.block(idx)
     data = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
     w = mamba.pack_in(layer.mixer.state_dict()).float()
     mixed = []
     hook = layer.mixer.out_proj.register_forward_pre_hook(lambda _, x: mixed.append(x[0][0].clone()))
-    for length in lengths:
-        indices = torch.cat([torch.arange(128).roll(13 * i) for i in range(length // 128)])
-        x = data["hidden"][idx][indices]
-        projected = layer.norm(x) @ w
+    for live in lengths:
+        length = next(n for n in (32, 128, 256, 512, 1024) if n >= live)
+        indices = torch.cat([torch.arange(128).roll(13 * i) for i in range((length + 127) // 128)])[:length]
+        pad = data["hidden"][idx][indices]
+        x = pad[:live]
+        projected = layer.norm(pad) @ w
         cache = DynamicCache(config=reference.config)
         mixed.clear()
         target = layer(x[None], past_key_values=cache)[0]
@@ -42,29 +45,44 @@ def probe(mesh, weights, idx, lengths, modes, bits, schedules):
         state = cache.layers[idx].recurrent_states[0]
         labels = torch.zeros((1, 32), dtype=torch.int32)
         labels[0, 4] = 2
+        if live < length:
+            labels[0, 2] = live
+            labels[0, 6] = int(length != 32)
         meta = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         for mode in modes:
             wide = mode >= 0
             with patch.dict(os.environ, CASCADE_SCAN_FACE=str(max(0, mode)), CASCADE_WIDE_MAMBA="all" if wide else ""):
-                print(f"layer={idx} length={length} mode={mode}", flush=True)
+                print(f"layer={idx} length={live} mode={mode}", flush=True)
                 args = load_layer(mesh, weights, idx, "M", 3)
                 assert (args["aux"][2].dtype == ttnn.float32) == wide
                 z = upload(mesh, projected, True, dtype=ttnn.float32 if wide else ttnn.bfloat16)
                 mix = upload(mesh, torch.zeros(4, length, 2048 if wide else 1024), True)
 
-                def scan():
-                    mamba_prefill.run(mesh, z, mix, args["aux"], meta, length)
+                if live < length:
+                    # The same live prefix with unrelated padded rows
+                    # must preserve the full history and state snapshot.
+                    alternate = projected.clone()
+                    alternate[:, live:] = projected.flip(1)[:, live:] * 2
+                    z_alt = upload(mesh, alternate, True, dtype=ttnn.float32 if wide else ttnn.bfloat16)
+
+                def scan(z_input=z):
+                    mamba_prefill.run(mesh, z_input, mix, args["aux"], meta, length)
 
                 def result():
                     values = shards(mix)
                     if wide:
                         values = values[:, :, :1024] + values[:, :, 1024:]
-                    return values.transpose(0, 1).reshape(length, 4096)
+                    return values.transpose(0, 1).reshape(length, 4096)[:live]
 
-                for paired in bits:
+                for paired, state_bits in product(bits, states):
                     for fast in schedules:
-                        with patch.dict(os.environ, CASCADE_SCAN_PAIRED_BITS=str(paired), CASCADE_SCAN_FAST=str(fast)):
-                            print(f"paired={paired} schedule={fast}", flush=True)
+                        with patch.dict(
+                            os.environ,
+                            CASCADE_SCAN_PAIRED_BITS=str(paired),
+                            CASCADE_SCAN_FAST=str(fast),
+                            CASCADE_SCAN_STATE_BITS=str(state_bits),
+                        ):
+                            print(f"paired={paired} schedule={fast} state={state_bits}", flush=True)
                             scan()
                             got = result()
                             compare("scan", got, mixer)
@@ -80,6 +98,12 @@ def probe(mesh, weights, idx, lengths, modes, bits, schedules):
                             benchmark(mesh, scan, "scan", length)
                             assert torch.equal(result(), got)
                             raw = shards(mix), *cache_state(args, 1)
+                            if live < length:
+                                scan(z_alt)
+                                assert torch.equal(result(), got)
+                                for slot in (1, 2):
+                                    for part, ref in zip(cache_state(args, slot), raw[1:], strict=True):
+                                        torch.testing.assert_close(part, ref, atol=0, rtol=0)
                             if fast == 0:
                                 control = tuple(item.clone() for item in raw)
                             else:
@@ -90,13 +114,13 @@ def probe(mesh, weights, idx, lengths, modes, bits, schedules):
 
 
 def exercise(mesh, args):
-    assert all(length in (128, 256, 512, 1024) for length in args.length)
+    assert all(1 <= length <= 128 or length in (256, 512, 1024) for length in args.length)
     pool = CollectivePool(mesh, prompt_pairs=True)
     sampler = Sampler(mesh)
     print("L1", pool.buf.buffer_address(), sampler.recv.buffer_address(), flush=True)
     weights = Weights()
     for idx in args.layer:
-        probe(mesh, weights, idx, args.length, args.mode, args.paired, args.schedule)
+        probe(mesh, weights, idx, args.length, args.mode, args.paired, args.schedule, args.state)
 
 
 if __name__ == "__main__":
@@ -106,6 +130,7 @@ if __name__ == "__main__":
     parser.add_argument("--length", nargs="+", type=int, default=[128, 1024])
     parser.add_argument("--paired", nargs="+", type=int, default=[0])
     parser.add_argument("--schedule", nargs="+", type=int, default=[0])
+    parser.add_argument("--state", nargs="+", type=int, default=[0])
     args = parser.parse_args()
     if args.schedule[0] != 0 or args.schedule.count(0) != 1:
         parser.error("Schedule 0 must be the first and only reference entry")

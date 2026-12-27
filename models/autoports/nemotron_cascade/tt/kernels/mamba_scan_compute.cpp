@@ -8,6 +8,9 @@
 #if SCAN_FAST & 1
 #include "scan_grid.hpp"
 #endif
+#ifdef SCAN_STATE_BITS
+#include "scan_time_grid.hpp"
+#endif
 #ifdef MAMBA_FUSED_POST
 #include "prompt_math.hpp"
 #endif
@@ -87,6 +90,10 @@ inline void scale_decay(uint32_t B, uint32_t total) {
         rsub_unary_tile(2, total, VectorMode::C);
         exp_tile_init<false>();
         exp_tile<false>(2, VectorMode::C);
+#ifdef SCAN_STATE_BITS
+        copy_from(18, 0, 3);
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, mask_carry_decay, (8), 2, VectorMode::C));
+#endif
         copy_from(15, B + base, 0);
         copy_tile(15, B + base + 1, 1);
         sfpu_bcast_col_init();
@@ -277,7 +284,11 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #endif
     cb_wait_front(26, 4);
 #ifdef MAMBA_WIDE
+#ifdef SCAN_STATE_BITS
+    split_operand<false, false, true>(26, 0, 40, 4);
+#else
     split_operand(26, 0, 40, 4);
+#endif
 #endif
 #ifdef WIDE_CARRY
     // Eight FP32 Dst tiles. Keep the same four products and sums,

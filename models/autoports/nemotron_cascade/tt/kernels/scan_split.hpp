@@ -15,8 +15,14 @@
 #define SCAN_PAIRED_BITS FACE_SPLIT_BITS
 #endif
 
-template <bool split_rows, bool paired, int dst>
+template <bool split_rows, bool paired, int dst, bool vertical = false>
 inline void prepare_planes() {
+#ifdef SCAN_STATE_BITS
+    if constexpr (vertical) {
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, carry_column_grid, (SCAN_STATE_BITS), dst, VectorMode::None));
+        return;
+    }
+#endif
 #if SCAN_FACE
     if constexpr (split_rows) {
         constexpr int bits = paired ? SCAN_PAIRED_BITS : FACE_SPLIT_BITS;
@@ -32,7 +38,7 @@ inline void prepare_planes() {
     }
 }
 
-template <bool split_rows = false, bool paired = false>
+template <bool split_rows = false, bool paired = false, bool vertical = false>
 inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n) {
     cb_reserve_back(high, n);
     cb_reserve_back(high + 1, n);
@@ -46,9 +52,9 @@ inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n
         if (batch == 2) {
             copy_tile(src, base + i + 1, 2);
         }
-        prepare_planes<split_rows, paired, 0>();
+        prepare_planes<split_rows, paired, 0, vertical>();
         if (batch == 2) {
-            prepare_planes<split_rows, paired, 2>();
+            prepare_planes<split_rows, paired, 2, vertical>();
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -99,7 +105,15 @@ inline void split_transposed_time() {
     copy_from(45, 0, 1);
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
+#ifdef SCAN_STATE_BITS
+#if SCAN_FAST & 1
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, scan_grid_face, (SCAN_STATE_BITS), 0, VectorMode::RC));
+#else
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, SCAN_STATE_BITS), 0, VectorMode::RC));
+#endif
+#else
     prepare_planes<true, false, 0>();
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(48);
