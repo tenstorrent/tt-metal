@@ -403,7 +403,7 @@ probe has measured both halves and the double chunk in both orders, in turns, si
 the block; layer 2 also at 512; six rounds, every second one in reverse; plain experts.
 - Item 5: the double chunk saves at least 475 us a layer in the new order against both halves in the new order, mean of both layers. Else it is out for this release.
 - Item 8 at 2048: on layer 8, tokens 2048 to 4095, at least 50 us in the mean, and the slowest run with MIX=79 faster than the fastest as served. At 512 only if the rounds agree. At 128 never.
-- Changed against P4's earlier rule, which wanted another layer and another text (layer 5 of "code"): that text has 1,899 tokens and cannot fill a chunk. Layer 8 on the second half of mixed4k is another layer with other
+- Changed against P4's earlier rule, which wanted another layer and another text (layer 5 of "code"): the reason given was that this text has 1,899 tokens and cannot fill a chunk. **That reason was wrong** (P4, 09:40Z): 547f3fd93f5 of 26.12. uses a short text again from its start, and the reference for it is on disk. The run as P4 fixed it before p_fmix_b is therefore still owed and decides: p_fmix2, `test_p_experts many 5 code 2048:96:3:1:1,2048:96:3:1:1:MIX=79 3` at 547f3fd93f5; MIX=79 at least 50 us below in the mean of three, its slowest run faster than the fastest as built. If it misses, item 8 is not merged, whatever layer 8 gave. Layer 8 on the second half of mixed4k is another layer with other
   tokens, but not another text.
 
 **Result, 27.12. 09:22 to 09:24Z (rc 0, 127 s): both items pass.** Six rounds in turns on one opening, slowest chip, mean and standard error of the difference, us a layer:
