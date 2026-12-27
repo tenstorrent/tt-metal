@@ -1,0 +1,52 @@
+# Bucket B1 tails: the exp-core activations for |x| > 8, where several of the derivatives
+# (silu, softplus, log_sigmoid, elu / selu for x < 0) fall far below 1e-6.
+#
+# sigmoid and tanh are left out: torch's float64 backward forms s * (1 - s) and 1 - tanh^2, which
+# cancel to exactly 0 once s or tanh rounds to 1 (|x| past ~37 and ~19), while the kernels keep
+# e^-|x| there, so a tight tail check would fail the kernels for being more accurate. Their tails
+# stay in sfpu_exp_core_bw_dest16_bf16.yaml.
+#
+# sfpu_exp_core_bw_dest16_bf16.yaml covers the same kernels with atol 1e-6, which any result under
+# ~1e-6 passes; here atol sits just above the smallest normal, so the tails are held to rtol (one
+# bf16 ULP) and only a result below the smallest normal passes on atol. Same layout and golden as
+# that file: x in Dest tile 0, grad in tile 1, the result over x; torch autograd in float64.
+
+dest_acc: false
+
+operands:
+  - name: "input_x"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - [-100.0, -8.01]
+        - [8.01, 80.0]
+  - name: "input_grad"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - [-4.0, -1.01]
+        - [-0.99, -0.01]
+        - [0.01, 0.99]
+        - [1.01, 4.0]
+        - -1.0
+        - 1.0
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: Float16_b
+    atol: 1.0e-37  # just above the smallest normal (1.18e-38): only the flush region passes on atol
+    rtol: 0.008
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_x", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 0}}
+      - {type: "Fpu", in0: "input_grad", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 1}}
+      - type: "BinarySfpu"
+        operation: [SfpuEluBw, SfpuSeluBw, SfpuSiluBw, SfpuLogSigmoidBw, SfpuSoftplusBw]
+        approximation_mode: false
+        iterations: 32
+        block_size: [32, 32]
+        indexes: {src0: 0, src1: 1, dest: 0}
+    pack:
+      - {output: "sfpu_out", packer: "Packer", block_size: [32, 32], indexes: {dest: 0, out: 0}}

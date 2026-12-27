@@ -1314,8 +1314,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
         self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
-        # Slots are the manifest's, as GLM-5.3's are glm53.json's: the launcher does not override them.
+        # SC4 takes its slot count directly from the manifest.
         self.assertNotIn("PREFILL_NUM_USERS", runner)
+        manifest = json.loads(Path(runner["PREFILL_MANIFEST"]).read_text())["env"]
+        self.assertEqual(manifest["PREFILL_NUM_USERS"], "36")
         # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
         self.assertEqual(len(producer_mpi), 1)
@@ -1341,7 +1343,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("PCC GATE SKIPPED", result.stdout)
         self.assertNotIn("PCC GATE PASS", result.stdout)
 
-    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_five_slots(self):
+    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_six_slots(self):
         result, records = self.run_harness(
             "glm54",
             config="sc1",
@@ -1360,8 +1362,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # One 8x4 stage over all 106 passes: the runner's default, so no layout, layer count or depth override.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
-        # The manifest's 1M context, at the 5 slots one galaxy holds.
-        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "5"))
+        # SC1 keeps the manifest's 1M context and overrides its slot count.
+        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "6"))
         # As on sc4: one producer user sends the 1M request, perf only, with GLM-5.3's production MTP settings.
         producer = self.one_record(records, "producer")["env"]
         self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
