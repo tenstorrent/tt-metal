@@ -225,3 +225,20 @@ Parts with ring + dsa, ms, mean of 16 steps, one in every 16 positions, chip 0; 
 
 **The choice of groups with the corrected test, 12:46Z (95ad4f692c5, work/logs/1227_123609_spec.log):** all 40 cases pass, today's code and DSA_FAST one behind the other: exact choice from the device's scores, every path taken, and sums, divisors, latents, keys and chosen groups equal in every bit. `o` on the worst head at 1,048,576: 1.1e-2 to 1.7e-2 (limit 3e-2; largest over all lengths 2.9e-2), so its error does not grow with the position. The rows written: 0 values off at every length.
 ring and dsa are on by default from here on (HY41_STEP1= without a name turns them off). The soak of the build is still to come.
+
+### The experts' gap on paper, 32,768 tokens, with ring + dsa
+Measured 74.6 us per item (3.057 ms / 41), floor 44.9 (router and shared expert 13.8, 16 experts 31.1). Times inside the item are medians over the 41 layers from the build before (78ad3dfeef9, whose items were as long to 2 %), since the input was sent:
+
+| | us | what it is |
+|---|---|---|
+| input to ids at the readers | 13.7 | shared expert and scores 6.1, choice of the 16 on the top-k core 5.5, their weights 1.2, two sends 0.9. Router and shared expert were read ahead, so these 13.7 us carry no reading for this layer |
+| ids to the first expert's start | 2.3 to 4.5 | first read, by core |
+| experts | 30.6 at the median core, 34.1 at the last | 31.1 us of bytes: the banks run at their rate |
+| last core behind the median | 3.5 | balance over banks and cores |
+| last expert to the next input | 24.9 | sums to the owners and between the chips, up projection, second exchange, norms and scalars at the root |
+
+**Which of it costs time.** The 24.9 us behind the last byte mostly do not: the readers go on with the next layer's weights, which is why the window items lie 0.46 ms below their floor. What a step loses are the readers' idle times, 1.02 ms of 6.17: experts 0.50, sparse attention 0.34, engram 0.12, window 0.06; with them the bytes as built, 5.12 ms, make up the step to 0.03 ms.
+The experts' 0.50 ms are 12.3 us per item, about the time until the ids are there, when the ring of the other weights is full.
+**What would shorten it.** (a) The choice on four RISCs instead of two (the two data-movement ones today, 256 scores each), and the ids sent ahead of the weights: at most about 2.1 + 1.2 us per item, 0.135 ms per step, if every us counts; I expect 0.07 to 0.11. About 1.5 h, a run of all bits with equal scores forced, and a soak of its own. First a run that sends the ids 2 us later: it shows whether 1 us there is 1 us of the step.
+(b) Five more bursts of ring (above): eight gave 0.16 ms, so about 0.1 at the same slope, 1.5 h, and the 16-user program shares the addresses. (c) Guessed experts: 2.9 to 5.8 of 16 right, and with 56 + 8 their ring has room for one expert.
+No single step here is sure to give 0.1 ms, and none is built today: they are not done.
