@@ -1,4 +1,4 @@
-Status: current: one user's decode times on real pages and prefill of a million tokens on the final build b65827b9127 (soak passed) | started at: 2026-12-27T18:09:12Z | next: round 2 on the server: all gates and evals | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
+Status: current: prefill of a million tokens on the final build b65827b9127, then round 2 on the server: checks, speed, API tests, all evals | started at: 2026-12-27T18:17:35Z | next: what the evals find, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -18,7 +18,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
-| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.78 | bc549f4121c (6.16 ms on real pages; 0.80 and 5.98 ms on the test's pages with 02914c3a3f8, whose soak does not count for now, see Stability) |
+| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.80 | b65827b9127 (5.98 ms on real pages, floor 4.80) |
 | Users at once | 16 | 16 | 9ce1b20a885 |
 | Context per request | 131072 at least, 1048576 where accuracy holds | served at 1,048,576: 1,040,384 tokens read in 272 s, 4 of 4 facts found; accuracy at 131,072 on the edge of the bound, see 4 | 1ad471a7b39 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
@@ -28,17 +28,30 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. All tables are measured on real pages of the pool.
 
-One user, fitted experts, ring 56 + 8 and the faster choice of groups (default since bc549f4121c; run 1227_111516_spec, `tests/test_one_ab.py`, 2026-12-27 12:34Z: 256 sampled free steps at each context, three turns, every
-block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 logits equal the build before in all 256 steps on text and 256 free steps at every context. To be repeated on the final build:
+**One user, real pages, final build b65827b9127** (`tests/test_one_ab.py ... real`, 1227_172339_spec, 2026-12-27 18:09-18:17Z, PASS; free sampled steps, three turns that differ by at most 0.002 ms, every block of the longest context its own; 1M is 1,046,528):
 
-| Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before, same run |
-|---|---|---|---|---|---|
-| 4096 | 6.14 | 4.79 | 0.78 | 163 | 6.24 |
-| 32768 | 6.16 | 4.80 | 0.78 | 162 | 6.33 |
-| 131072 | 6.52 | 4.84 | 0.74 | 153 | 6.75 |
-| 1048576 | 6.95 | 5.18 | 0.75 | 144 | 8.54 |
+| Context | ms per step | Floor, ms | DRAM utilization | tok/s |
+|---|---|---|---|---|
+| 4096 | 5.95 | 4.79 | 0.81 | 168 |
+| 32768 | 5.98 | 4.80 | 0.80 | 167 |
+| 131072 | 6.33 | 4.84 | 0.76 | 158 |
+| 1048576 | 6.77 | 5.18 | 0.77 | 148 |
 
-Earlier tables had 7.81 and 8.34 ms at 1M for the build before: both were on blocks repeated through the page table, which is faster than real pages.
+Part by part, ms measured / floor / gap, from clocks written in the step itself (that build is 0.006 to 0.008 ms slower; the parts' sum and the step by the host's clock agree within 0.1 %):
+
+| Part | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| Experts, 41 layers | 2.99 / 1.84 / 1.15 | 2.98 / 1.84 / 1.14 | 3.01 / 1.84 / 1.17 | 3.00 / 1.84 / 1.16 |
+| Sparse attention, 12 | 0.95 / 0.47 / 0.48 | 0.96 / 0.48 / 0.48 | 1.19 / 0.52 / 0.67 | 1.60 / 0.86 / 0.74 |
+| Window attention, 30 | 1.55 / 2.17 / -0.62 | 1.58 / 2.17 / -0.59 | 1.68 / 2.17 / -0.49 | 1.70 / 2.17 / -0.47 |
+| Engram, 4 | 0.19 / 0.05 / 0.14 | 0.19 / 0.05 / 0.14 | 0.19 / 0.05 / 0.14 | 0.19 / 0.05 / 0.14 |
+| Head and sampler | 0.15 / 0.19 / -0.04 | 0.15 / 0.19 / -0.04 | 0.15 / 0.19 / -0.04 | 0.15 / 0.19 / -0.04 |
+| Dense MLP, 1 | 0.05 / 0.07 / -0.02 | 0.05 / 0.07 / -0.02 | 0.05 / 0.07 / -0.02 | 0.05 / 0.07 / -0.02 |
+| Start, between steps | 0.08 / 0 / 0.08 | 0.08 / 0 / 0.08 | 0.08 / 0 / 0.08 | 0.08 / 0 / 0.08 |
+
+A negative gap is not a wrong floor: these parts' weights are read early, while the experts' ids are still being chosen, so their bytes fall into the part before. The gap has to be read over the whole step: 1.16 / 1.19 / 1.51 / 1.59 ms.
+About 0.32 ms of it are bytes read beyond the floor because of how the weights lie in the banks (floor as built 5.11 / 5.12 / 5.16 / 5.50 ms).
+Way here at 32K: 6.33 ms, then 6.16 with ring 56 + 8 and the faster choice of groups (bc549f4121c), now 5.98 with the window's page read whole; at 1M 8.54, 6.95, 6.77. Every one of these steps left all logits equal bit for bit.
 
 **16 users on 16 different real texts, read by prefill at their true positions, final build b65827b9127** (tests/test_real16.py of 61f94aba6e0, 1227_172337_real16, 2026-12-27 17:24-17:35Z, one run, 256 steps for each figure,
 no wait given up in any round, no late rows from the host). At 128K and 1M the users share the first 126,976 / 1,044,480 tokens; the pool holds 1.5M tokens, so 16 separate texts of 1M do not fit (not required):

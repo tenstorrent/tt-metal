@@ -545,3 +545,17 @@ tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIG
   one-user program (4.0 against 4.6 of 511, layer 41), 50 of 2,048 positions make 76 % of it, all far from fp32 in both programs; it does not come back on own_swe32k (+0.00011 over 17,509). Over the four texts together +0.0002.
 - Sums per head and others in the table above fail at their first limits.
 - Better rounding of the bfp4 experts (same size and speed; KL 0.0169 -> 0.0125 in a test fit): fit for shipping waits for the references' CPUs; it changes accuracy only.
+
+## One user: decode table of bc549f4121c (REPORT.md until 2026-12-27 18:20Z)
+
+One user, fitted experts, ring 56 + 8 and the faster choice of groups (default since bc549f4121c; run 1227_111516_spec, `tests/test_one_ab.py`, 2026-12-27 12:34Z: 256 sampled free steps at each context, three turns, every
+block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 logits equal the build before in all 256 steps on text and 256 free steps at every context. To be repeated on the final build:
+
+| Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before, same run |
+|---|---|---|---|---|---|
+| 4096 | 6.14 | 4.79 | 0.78 | 163 | 6.24 |
+| 32768 | 6.16 | 4.80 | 0.78 | 162 | 6.33 |
+| 131072 | 6.52 | 4.84 | 0.74 | 153 | 6.75 |
+| 1048576 | 6.95 | 5.18 | 0.75 | 144 | 8.54 |
+
+Earlier tables had 7.81 and 8.34 ms at 1M for the build before: both were on blocks repeated through the page table, which is faster than real pages.
