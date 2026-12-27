@@ -399,6 +399,21 @@ with want "none" and runs it with the next one, or alone as soon as a decode ste
   often than today). At the 270 to 366 GB/s our residual reaches that is 86 to 126 us with no overlap, 34 to 51 at best; starts of about six more programs are not in it. **Set before the probe has run: from
   475 us a layer the stage is built; below that it is not built for this release** (below 380 it falls even at best; in between it would rest on an overlap nobody has checked, with 14:00Z as the limit).
 
+**p_fdouble, 27.12. 09:03Z (e8f319deeef, rc 0, 48 s): item 5 passes its limit.** Experts of layer 2 on mixed4k, slowest chip, twice in turns:
+
+| | First half, us | Second half, us | 4096 at once, us | Saved, us |
+|---|---|---|---|---|
+| round 1 | 1865 | 1826 | 3055 | 636 |
+| round 2 | 1842 | 1878 | 3071 | 649 |
+
+- Limit 475, estimate 396 to 516. The halves are slower here than the 1783 us of the chain; against that figure the saving is about 500 us, also above the limit.
+- Why: 942 tasks instead of 637 + 630, weights read at 306 instead of 340 GB/s, 7.9 us a slice and unit as before. Errors: mean 3.5e-3, max 5.2e-3 (4.9e-3 at 2048).
+- One layer and one text. Gain at 32K, by calculation, with 7 pairs, 41 layers and 86 to 126 us of parking: 0.15 to 0.16 s; with the 500 us 0.11 to 0.12 s. Above the 0.10 s asked for.
+- So the stage is built (P4, by 14:00Z), then the chain and the backend (I, by 16:30Z), KL by 18:00Z.
+
+**Item 7, limit of its first job, set before it runs** (P4, pf-in8 b3716b1cc0f, P_IN8=1): bfp8 against bf16 inputs, both as one program, at least 2.5 ms a chunk at 2048 by the medians (39 of each edge; 32 us an edge
+on average); expected 41 us an edge. Below that it is dropped without a KL run. Correct: bit for bit as three programs with bfp8, and no value further from bf16 than 7 bits of rounding.
+
 **Per prompt length, now and expected with A and the edge** (27.12. 07:40Z; expected = now less the two rows above, from the drop rules to the full model; not measured):
 
 | Tokens | Now, s | FPU floor, s | FPU utilization now | Expected, s | Expected utilization |
