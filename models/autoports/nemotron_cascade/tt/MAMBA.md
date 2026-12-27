@@ -2414,3 +2414,96 @@ four layers are below.
 |2|0.00010028|0.00006653|0.00004970|0.00006027|0.00003968|
 |4|0.00003622|0.00001224|0.00001048|0.00001151|0.00000960|
 |32|0.00011461|0.00008089|0.00007995|0.00007108|0.00006964|
+
+#### Six-bit inputs to paired dense projections
+
+I screened input and output projections on layers 0, 2, 4,
+7, 14, 32 and 44. The CPU sweep used every eighth row of the
+128-row teacher and eight 16-column groups spread evenly over
+each projection. It modeled all K8 groups and all four FPU
+phases. The table shows median relative L2 error in parts per
+million. There are no changes to the original CPU reference.
+
+| High weight grid | Activation grid | Up | Down |
+|---|---|---:|---:|
+| Original single BF16 | 3 | 106.9 | 132.9 |
+| Paired BF16, 4 | 5 | 15.6 | 25.0 |
+| Paired BF16, 4 | 6 | 32.7 | 38.5 |
+| Paired BF16, 4 | 6 clipped | 28.7 | 35.8 |
+| Paired BF16, 4 clipped | 5 | 15.3 | 24.7 |
+| Paired BF16, 4 clipped | 6 | 13.6 | 22.3 |
+| Paired BF16, 4 clipped | 6 clipped | 8.4 | 12.7 |
+| Paired BFP8_B, 5 | 5 clipped | 31.4 | 53.4 |
+
+The high product has ten aligned fraction bits. Rounding an
+operand up through the next power of two can raise the shared
+exponent and lose one bit of the other products. Limit the high
+operand integer magnitudes to 31 for weights and 127 for inputs,
+then store each remainder in the low BF16 plane. Only clipping
+both sides realized the full gain. The BFP8_B case quantized
+each weight plane along its physical output dimension in groups
+of 16 and formed the residual from the first quantized plane.
+It reduced storage and roughly doubled the local error.
+
+A second CPU control used all output columns and the first
+32 teacher rows. It applied the signed FPU model to the input
+and output projections and to the intervening gated scan.
+Layer 0 kept the original folded input. The within-block W × X
+multiply used readout mask 0. The regular P5/S5 grids were kept.
+Joint errors fell less than the isolated projection errors.
+
+| Layer | Regular paired, ppm | Both high terms limited, ppm |
+|---:|---:|---:|
+| 0 | 32.17 | 29.38 |
+| 2 | 66.88 | 61.20 |
+| 4 | 9.51 | 9.21 |
+
+At 8e63e0fbf96 `CASCADE_PLANE_CLIP=1` selects four clipped
+weight bits and six clipped input bits only on paired dense
+operations. The same setting applies to the input normalization
+and to the Mamba and attention readouts ahead of an actual
+two-plane post. Packed pages follow the corresponding single
+page's selected weights. T32 and decode use the original dense
+weights. This switch changes no matrix dimensions or traffic.
+I estimated about 1 µs per T128 input or output split, less
+than 0.15 ms overall, and at most 1.5 ms extra at T1024.
+
+All 58 paired matrices reconstructed their original weights
+bit for bit on CPU, 22.63 s excluding imports. Thirteen offline
+kernel compilations succeeded. Implementation estimate 0.12 h,
+actual 0.08 h December 27, 08:04–08:09 UTC. The CPU screen and
+joint model took 45.04 s, 33.01 s and 100.44 s in three runs
+using at most two low-priority threads.
+
+#### Further readout controls
+
+The following two-thread CPU estimates start at readout mask 3
+and six-bit clipped normalized output from the SSD. They keep
+the original projection matrices and compute the post-projection
+in FP32. C × Bᵀ builds the causal matrix and C × Sᵀ contributes
+the incoming state. These two terms use the same split of C.
+The estimated errors below are relative L2 in parts per million.
+
+| Layer | Two planes | Both products with three planes on each side | Extra C plane and six-bit B and S | Extra C and extra carry input plane |
+|---:|---:|---:|---:|---:|
+|0|17.44|16.06|16.55|16.28|
+|2|34.47|29.85|30.86|30.3|
+|4|9.06|8.48|8.59|8.57|
+|7|34.95|28.62|29.96|29.51|
+|14|45.9|29.69|33.08|32.7|
+|32|66.09|40.76|43.64|36.51|
+|44|39.61|28.48|30.21|30.01|
+
+The asymmetric option clips C at four high fraction bits,
+and stores both its residual and the remainder of the rounded
+residual. B and the incoming state S use a six-bit clipped high
+term and a single BF16 low term. In the last column the same
+pattern is applied to (dt X)ᵀ and the decayed B inside the
+state update. This estimates recoverable precision and omits
+alignment losses on products of the second and third terms.
+The fourth column alone preserves the stored state. It needs
+four extra BF16 tiles per worker and eight additional FPU tiles
+on the critical path per block plus four SFPU splits. Estimated
+overhead 7–12% of scan time, 0.2–0.3 ms over 23 layers at T128.
+Controls took 66.22 and 49.53 seconds. Estimated CPU analysis
+0.06 h, actual 0.04 h from 08:09 to 08:11 UTC.
