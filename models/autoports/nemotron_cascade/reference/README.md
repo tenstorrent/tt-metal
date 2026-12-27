@@ -1262,3 +1262,82 @@ also gives little reason to expect a large gain from increasing
 vocabulary weight precision. The paired test took 33.52 s on one
 thread, estimated 0.02 h. Implementation and analysis took 0.02 h
 during delayed device checks on December 27 06:44–06:48 UTC.
+
+#### Inherited Mamba errors at the final positions
+
+The two `state-*.pt` sets come from device runs 8df9c01ca0f
+(03:46:57 UTC) and 5d6dc37f56d (06:30:57 UTC). Both recorded all
+23 histories and states before position 1,032,192. The latter
+run aborted after 32 observed decode rows while constructing a
+collective descriptor. Its boundary snapshots had already been
+written. The isolated calculation needs only these snapshots and
+the original CPU per-layer suffixes. It uses no unfinished logits
+or hidden observations from that job.
+
+Each layer in the table starts with the device convolution history
+and recurrent state, then receives all 16,384 exact FP32 input rows
+from the complete CPU trajectory. The reference for that block's
+output is its saved FP32 suffix. The error thus includes the effect
+of every discrepancy up to the boundary that reached that block's
+stored state. It excludes propagation of fresh upstream errors after
+the boundary. Branch error divides the output difference by the
+reference change across the block. Residual error divides by the
+complete output. Retained heads have more than 35% of their initial
+state remaining after 16,384 steps, based on the summed log decay
+using the exact FP32 inputs.
+
+| Layer | Capture | Retained heads | Maximum retention | First 4096 branch | 16384 branch | Last 385 branch | Last 385 residual |
+|---:|---|---:|---:|---:|---:|---:|---:|
+|0|5d6dc37f56d|2|0.48798|0.0000244|0.0000175|0.0000096|0.0000080|
+|0|8df9c01ca0f|2|0.48798|0.0006293|0.0004674|0.0002809|0.0002322|
+|2|5d6dc37f56d|4|0.78874|0.0000648|0.0000545|0.0000428|0.0000260|
+|2|8df9c01ca0f|4|0.78874|0.0008097|0.0005900|0.0003778|0.0002295|
+|4|5d6dc37f56d|8|0.99998|0.0000528|0.0000368|0.0000275|0.0000216|
+|4|8df9c01ca0f|8|0.99998|0.0007802|0.0007070|0.0006371|0.0004997|
+|44|5d6dc37f56d|23|0.99120|0.0018999|0.0018421|0.0017642|0.0011152|
+|44|8df9c01ca0f|23|0.99120|0.0121733|0.0120121|0.0115672|0.0073121|
+|46|5d6dc37f56d|25|0.99996|0.0045661|0.0042309|0.0040529|0.0011494|
+|46|8df9c01ca0f|25|0.99996|0.0289634|0.0277898|0.0272514|0.0077285|
+|48|5d6dc37f56d|21|0.99768|0.0074909|0.0071342|0.0065744|0.0029002|
+|48|8df9c01ca0f|21|0.99768|0.0460388|0.0437277|0.0398468|0.0175779|
+|50|5d6dc37f56d|12|0.99957|0.0017533|0.0015345|0.0013478|0.0005431|
+|50|8df9c01ca0f|12|0.99957|0.0176760|0.0167140|0.0148763|0.0059944|
+
+The strongest carry effect in the later capture is at layer 48,
+with relative error 0.0029002 on the residual. The largest error
+in the first three Mamba layers is 0.0000260. Layer 4 preserves
+up to 99.998% of a head's initial state across the segment. All
+seven final-window residual errors decreased relative to the older
+capture. Earlier-layer changes affect the incoming state, so the
+difference cannot be assigned to a single kernel.
+
+```sh
+R=models.autoports.nemotron_cascade.reference
+OLD=/tmp/nemotron-cascade-qb2/20261227-034657-8df9c01ca0f
+NEW=/tmp/nemotron-cascade-qb2/20261227-063057-5d6dc37f56d
+EXACT=/tmp/cascade-reference/max-diag/exact
+nice -n 18 python -m "$R.max_inherited" "$W" "$EXACT" "$NEW" "$OLD"
+nice -n 18 python -m "$R.max_inherited" "$W" "$EXACT" "$NEW" --tail "$D/max.pt"
+```
+
+The two-capture isolated run took 281 s, one CPU thread at nice 18,
+2.48 GiB peak RSS. Estimate 4–6 min. The chained tail uses a single
+exact post-42 input followed by layers 43 to 51 in FP32, retaining
+the four recorded Mamba states at the initial boundary. It keeps
+the original score mask and all 385 full-vocabulary rows.
+
+With only the four 5d6dc37f56d histories and states transferred at
+the 16K boundary, the resulting FP32 tail scored 346/351 with
+KL mean 0.00041321 and p95 0.00041387. The final 385 rows'
+relative residual errors at layers 43–51 were 0, 0.001115,
+0.004550, 0.004503, 0.005118, 0.005087, 0.014424, 0.012993
+and 0.018143. The largest changes occurred in the intervening
+expert blocks even with FP32 operations. These conditional errors
+are much smaller than the full replay discrepancy. They cannot be
+subtracted from end-to-end KL because of nonlinear propagation.
+
+The chained test took 251.53 s at nice 18 on one thread, including
+checkpoint loads, with 20.11 GiB peak RSS while using the expert
+matrices. This exceeded the preliminary estimate of 2–3 min.
+Control implementation, analysis and documentation took about
+0.04 h during the device queue on December 27 06:52–07:02 UTC.
