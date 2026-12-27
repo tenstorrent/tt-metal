@@ -19,7 +19,8 @@ autograd::TensorPtr sharded_weight_linear_op(
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
     std::optional<uint32_t> cluster_axis = std::nullopt,
-    int32_t dim = -2);
+    int32_t dim = -2,
+    std::optional<ttnn::DataType> reduce_dtype = std::nullopt);
 
 void ttnn_linear_backward(
     const autograd::TensorPtr& tensor,
@@ -40,6 +41,7 @@ void sharded_weight_linear_backward(
     const autograd::TensorPtr& out,
     std::optional<uint32_t> cluster_axis,
     int32_t dim,
-    uint32_t ring_size);
+    uint32_t ring_size,
+    std::optional<ttnn::DataType> reduce_dtype = std::nullopt);
 
 }  // namespace ttml::ops

@@ -359,6 +359,11 @@ void py_module(nb::module_& m) {
             nb::arg("tensor"),
             nb::arg("cluster_axis") = nb::none(),
             "Raw all_reduce without autograd tracking. Returns a new ttnn::Tensor.");
+        py_distributed.def(
+            "supports_all_gather_matmul",
+            &ttml::ttnn_fixed::distributed::supports_all_gather_matmul,
+            nb::arg("cluster_axis") = nb::none(),
+            "Whether all_gather_matmul can run on cluster_axis (every device on the axis lives on this host).");
 
         py_distributed.def(
             "placements_per_axis",

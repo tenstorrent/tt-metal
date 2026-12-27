@@ -8,6 +8,7 @@
 #include "autograd/graph_utils.hpp"
 #include "core/compute_kernel_config.hpp"
 #include "core/distributed/distributed.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
@@ -157,7 +158,8 @@ void sharded_weight_linear_backward(
     const autograd::TensorPtr& out,
     const std::optional<uint32_t> cluster_axis,
     const int32_t dim,
-    const uint32_t ring_size) {
+    const uint32_t ring_size,
+    const std::optional<ttnn::DataType> reduce_dtype) {
     const auto& tensor_value = tensor->get_value();
     const auto& out_grad = out->get_grad();
     const auto& stripe = weight->get_value();
@@ -175,10 +177,13 @@ void sharded_weight_linear_backward(
         // scatters a product along its rows. Those are dW's output features. For a weight sharded along its input
         // features the op computes dW^T = tensor^T @ out_grad instead, whose rows are the input features, and the
         // stripe it leaves on the device is transposed back.
+        const auto resolved_reduce_dtype = core::distributed::resolve_reduce_dtype(reduce_dtype);
+        const bool fp32_reduce = resolved_reduce_dtype == ttnn::DataType::FLOAT32;
         const uint32_t scattered_features = dim == -2 ? out_features : in_features;
         const uint32_t other_features = dim == -2 ? in_features : out_features;
         ttnn::Tensor weight_grad;
-        if (ttnn_fixed::distributed::supports_matmul_reduce_scatter(scattered_features, other_features, cluster_axis)) {
+        if (!fp32_reduce &&
+            ttnn_fixed::distributed::supports_matmul_reduce_scatter(scattered_features, other_features, cluster_axis)) {
             const bool zero_pad = tensor_value.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0U;
             const auto d_out = zero_pad ? ttnn::fill_implicit_tile_padding(out_grad, 0.0F) : out_grad;
             const auto x_in = zero_pad ? ttnn::fill_implicit_tile_padding(tensor_value, 0.0F) : tensor_value;
@@ -194,10 +199,13 @@ void sharded_weight_linear_backward(
             ttnn::Shape whole_shape(stripe_shape);
             whole_shape[dim] = whole_shape[dim] * ring_size;
             whole_weight_grad = ttnn::reshape(whole_weight_grad, whole_shape);
+            if (fp32_reduce && whole_weight_grad.dtype() != ttnn::DataType::FLOAT32) {
+                whole_weight_grad = ttnn::typecast(whole_weight_grad, ttnn::DataType::FLOAT32);
+            }
             weight_grad = ttnn_fixed::distributed::reduce_scatter(
                 whole_weight_grad, static_cast<int>(stripe_shape.rank()) + dim, cluster_axis);
         }
-        weight_grad = ttnn::multiply(weight_grad, 1.0F / static_cast<float>(ring_size));
+        weight_grad = ttnn::multiply(weight_grad, 1.0F / static_cast<float>(ring_size), weight_grad.dtype());
         core::distributed::label_grad_like_parameter_shards(stripe, weight_grad);
         weight->add_grad(weight_grad);
     }
@@ -212,17 +220,20 @@ autograd::TensorPtr sharded_weight_linear_op(
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
     const std::optional<uint32_t> cluster_axis,
-    const int32_t dim) {
+    const int32_t dim,
+    const std::optional<ttnn::DataType> reduce_dtype) {
+    const auto& weight_value = weight->get_value();
+    core::distributed::check_sharded_on_axis(weight_value, cluster_axis, dim, "sharded_weight_linear_op", "weight");
+
     auto out = autograd::create_tensor();
 
-    auto value =
-        ttnn_fixed::distributed::all_gather_matmul(tensor->get_value(), weight->get_value(), cluster_axis, dim);
+    auto value = ttnn_fixed::distributed::all_gather_matmul(tensor->get_value(), weight_value, cluster_axis, dim);
     if (bias != nullptr) {
         value = ttnn::add(value, bias->get_value());
     }
     out->set_value(value);
 
-    autograd::GradFunction grad = [weight, bias, tensor, out, cluster_axis, dim]() {
+    autograd::GradFunction grad = [weight, bias, tensor, out, cluster_axis, dim, reduce_dtype]() {
         const auto features = dim == -2 ? out->get_grad().logical_shape()[-1] : tensor->get_value().logical_shape()[-1];
         const auto held = weight->get_value().logical_shape()[dim];
         if (held == features) {
@@ -230,7 +241,7 @@ autograd::TensorPtr sharded_weight_linear_op(
             ttnn_linear_backward(tensor, weight, bias, out);
             return;
         }
-        sharded_weight_linear_backward(tensor, weight, bias, out, cluster_axis, dim, features / held);
+        sharded_weight_linear_backward(tensor, weight, bias, out, cluster_axis, dim, features / held, reduce_dtype);
     };
 
     out->set_node(autograd::add_backward_node(std::move(grad), out, weight, tensor, bias));

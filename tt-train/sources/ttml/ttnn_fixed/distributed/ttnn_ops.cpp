@@ -169,6 +169,14 @@ ttnn::Tensor all_gather(const ttnn::Tensor& tensor, const int dim, const std::op
         /* barrier_semaphore */ ccl_resources.get_barrier_semaphore());
 }
 
+bool supports_all_gather_matmul(const std::optional<uint32_t> cluster_axis) {
+    const auto axis = axis_or_the_only_one(cluster_axis);
+    if (!axis.has_value()) {
+        return false;
+    }
+    return is_axis_local(ttml::autograd::ctx().get_device(), axis.value());
+}
+
 ttnn::Tensor all_gather_matmul(
     const ttnn::Tensor& input,
     const ttnn::Tensor& gathered,
@@ -182,6 +190,10 @@ ttnn::Tensor all_gather_matmul(
     if (!axis.has_value()) {
         throw std::logic_error("All gather matmul should not be called for a single device case");
     }
+    TT_FATAL(
+        is_axis_local(*mesh_device, axis.value()),
+        "All gather matmul requires every device on mesh axis {} to live on this host",
+        axis.value());
     const uint32_t ring_size = mesh_device->shape()[axis.value()];
 
     auto [ccl_resources, num_links, topology] = get_fused_matmul_ccl(axis.value());
@@ -243,7 +255,9 @@ ttnn::Tensor all_gather_matmul(
                    /* barrier_semaphore */ ccl_resources.get_barrier_semaphore(),
                    /* force_transpose */ false,
                    /* num_workers_per_link */ std::max<uint32_t>(1U, static_cast<uint32_t>(grid.y) / num_links),
-                   /* num_buffers_per_channel */ 24U,
+                   /* num_buffers_per_channel: Blackhole mux FIFO depth so fabric senders stay fed across K blocks
+                      (taken from models/tt_dit AGMM callers) */
+                   24U,
                    /* chunks */ 1,
                    /* dim */ -1,
                    /* fsdp_cluster_axis */ std::nullopt,

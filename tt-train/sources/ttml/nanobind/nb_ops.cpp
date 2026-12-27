@@ -295,14 +295,17 @@ void py_module(nb::module_& m) {
                const autograd::TensorPtr& weight,
                std::optional<const autograd::TensorPtr> bias,
                std::optional<uint32_t> cluster_axis,
-               int32_t dim) -> autograd::TensorPtr {
-                return ttml::ops::sharded_weight_linear_op(tensor, weight, bias.value_or(nullptr), cluster_axis, dim);
+               int32_t dim,
+               std::optional<ttnn::DataType> reduce_dtype) -> autograd::TensorPtr {
+                return ttml::ops::sharded_weight_linear_op(
+                    tensor, weight, bias.value_or(nullptr), cluster_axis, dim, reduce_dtype);
             },
             nb::arg("tensor"),
             nb::arg("weight"),
             nb::arg("bias") = nb::none(),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("dim") = -2,
+            nb::arg("reduce_dtype") = nb::none(),
             "Linear on a weight that every device holds only its stripe of, along dim -2 (the output features) or "
             "dim -1 (the input features): the stripes are gathered over fabric while the matmul runs. The backward "
             "does the same for the activation's grad and reduce-scatters the weight's grad back to stripes, averaged "

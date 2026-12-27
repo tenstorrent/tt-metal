@@ -181,9 +181,6 @@ class FSDPState:
         # (``fused_linear=True``): their layer gathers them inside its matmul.
         self.fused_linear: List[str] = []
 
-        # Per-forward stack of ``id(parameter)`` sets for fused weights read via ``Parameter.tensor``.
-        self._forward_whole_weights: List[set[int]] = []
-
     # -- managed-param management --------------------------------------------
 
     def add_managed_param(self, parameter: Parameter, shard_dim: int) -> None:
@@ -222,7 +219,7 @@ class FSDPState:
 
     # -- backward hooks (fired via autograd_callback) ------------------------
 
-    def backward_pre(self, whole_weights: frozenset[int] = frozenset()) -> None:
+    def backward_pre(self) -> None:
         """Called right before the module's internal backward closures run.
 
         Two responsibilities:
@@ -246,11 +243,9 @@ class FSDPState:
         if self._in_backward:
             return
         # Fused linear weights stay shards: their backward gathers them inside its matmul and leaves a
-        # shard-shaped grad (``ttml.ops.linear.sharded_weight_linear``). Ones that this forward invocation
-        # read gathered (``whole_weights``) are gathered like the rest. So are all of them when the gradients
-        # are reduced in fp32: the fused reduce-scatter sums in bf16, so backward_post reduces their grads.
-        fp32_reduce = ttml.core.distributed.resolve_reduce_dtype(self.reduce_dtype) == ttnn.DataType.FLOAT32
-        self._gather_all_params(skip_fused=not fp32_reduce, whole_weights=whole_weights)
+        # shard-shaped grad (``ttml.ops.linear.sharded_weight_linear``), including under fp32 reduce_dtype
+        # where only the weight gradient falls back to matmul + fp32 reduce_scatter.
+        self._gather_all_params(skip_fused=True)
         self.sharded_state = _ShardedState.UNSHARDED
         self._in_backward = True
         self._set_aside_accumulated_grads()
@@ -258,16 +253,17 @@ class FSDPState:
     def backward_post(self) -> None:
         """Called after all of the module's internal backward closures have run.
 
-        At this point every managed parameter has its ``.grad`` populated at
-        gathered shape. We restore the sharded m_value and free the gathered
-        weight first, then reduce-scatter each grad into a shard-shaped grad,
-        free the gathered grad, and install the shard (``set_grad``'s shape
-        check then sees the shard-shaped m_value). A sum in fp32 installs an
-        fp32 shard. A shard ``backward_pre`` set aside is installed again and
-        the new one added to it with ``add_grad``, which sums the way every
-        gradient accumulation does (in fp32 when the set-aside shard is fp32
-        or the stored reduce dtype is ``FLOAT32``); a parameter this backward
-        didn't reach just gets it back.
+        At this point every gathered managed parameter has its ``.grad`` populated at
+        gathered shape (fused linear weights ran on their shard and already hold a
+        shard-shaped grad, so they only get partial-axis relabeling here). We restore
+        the sharded m_value and free the gathered weight first, then reduce-scatter
+        each grad into a shard-shaped grad, free the gathered grad, and install the
+        shard (``set_grad``'s shape check then sees the shard-shaped m_value). A sum
+        in fp32 installs an fp32 shard. A shard ``backward_pre`` set aside is installed
+        again and the new one added to it with ``add_grad``, which sums the way every
+        gradient accumulation does (in fp32 when the set-aside shard is fp32 or the
+        stored reduce dtype is ``FLOAT32``); a parameter this backward didn't reach
+        just gets it back.
 
         Without a ``reduce_dtype`` from ``fully_shard``, the sum takes the one
         ``create_optimizer`` stored from the training config, read here as the
@@ -342,19 +338,17 @@ class FSDPState:
 
     # -- low-level helpers ---------------------------------------------------
 
-    def _gather_all_params(self, skip_fused: bool = False, whole_weights: frozenset[int] = frozenset()) -> None:
+    def _gather_all_params(self, skip_fused: bool = False) -> None:
         """All-gather each managed param's value and swap it into the TensorPtr.
 
         Params that already hold their gathered value are left alone, and with
-        ``skip_fused`` so are the fused linear weights unless listed in
-        ``whole_weights`` (weights read through ``Parameter.tensor`` during the
-        corresponding forward invocation).
+        ``skip_fused`` so are the fused linear weights.
 
         Does NOT touch ``m_grad``: grads are set aside in
         ``_set_aside_accumulated_grads`` and reduced in ``backward_post``.
         """
         for parameter, shard_dim in self.managed:
-            if skip_fused and getattr(parameter, "_fsdp_fused_forward", False) and id(parameter) not in whole_weights:
+            if skip_fused and getattr(parameter, "_fsdp_fused_forward", False):
                 continue
             self._gather_param(parameter, shard_dim)
 
@@ -369,20 +363,6 @@ class FSDPState:
         gathered = ttml.core.distributed.all_gather(param_tensor.get_value(), shard_dim, self.axis_index)
         param_tensor.set_value(gathered)
         parameter._fsdp_gathered = True
-
-    def _gather_on_read(self, parameter: Parameter, shard_dim: int) -> None:
-        """Gather a fused linear weight read via ``Parameter.tensor`` and record it for this forward's backward."""
-        if self._forward_whole_weights:
-            self._gather_param(parameter, shard_dim)
-            if ttml.autograd.AutoContext.get_instance().get_gradient_mode() == ttml.autograd.GradMode.ENABLED:
-                self._forward_whole_weights[-1].add(id(parameter))
-            return
-        if getattr(parameter, "_fsdp_gathered", False):
-            return
-        raise RuntimeError(
-            "FSDP: cannot gather a fused linear weight through Parameter.tensor outside its owning "
-            "fully_shard wrapper's forward; call the owning module's forward or unshard() it first."
-        )
 
     def _set_aside_accumulated_grads(self) -> None:
         """Move each managed param's ``m_grad`` left by a prior micro-batch's
@@ -802,24 +782,14 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
         if not wrapped_input:
             raise RuntimeError("No input tensor found to wrap with backward_post callback.")
 
-        whole_weights: set[int] = set()
-        state._forward_whole_weights.append(whole_weights)
-        try:
-            out = original_forward(*new_args, **kwargs)
-        finally:
-            state._forward_whole_weights.pop()
-
-        captured_whole = frozenset(whole_weights)
-
-        def _backward_pre() -> None:
-            state.backward_pre(captured_whole)
+        out = original_forward(*new_args, **kwargs)
 
         # Wrap the output so backward_pre fires BEFORE internal bwd closures.
         if isinstance(out, ttml.autograd.Tensor):
-            out = ttml.autograd.callback(out, _backward_pre)
+            out = ttml.autograd.callback(out, state.backward_pre)
         elif isinstance(out, tuple):
             out = tuple(
-                ttml.autograd.callback(o, _backward_pre) if isinstance(o, ttml.autograd.Tensor) else o for o in out
+                ttml.autograd.callback(o, state.backward_pre) if isinstance(o, ttml.autograd.Tensor) else o for o in out
             )
 
         if not recompute:
@@ -917,7 +887,11 @@ def fully_shard(
     module._fsdp_state = state
 
     mesh_shape = mesh.shape
-    linear_weights = _linear_layer_weights(module) if fused_linear else set()
+    linear_weights = (
+        _linear_layer_weights(module)
+        if fused_linear and ttml.core.distributed.supports_all_gather_matmul(axis_index)
+        else set()
+    )
 
     # Walk Python ``Parameter`` wrappers (one collector for both eager and
     # lazy models — see ``_collect_root_param_wrappers``). For each, decide
@@ -1040,13 +1014,17 @@ def _mark_fsdp_managed(parameter: Parameter, shard_dim: int, axis_index: int) ->
 
 def _linear_layer_weights(module: AbstractModuleBase) -> set:
     """ids of the weight ``Parameter`` of every ``LinearLayer``, ``RowParallelLinear`` and ``ColumnParallelLinear``
-    that ``module`` owns outside nested ``fully_shard``-wrapped submodules."""
+    that ``module`` owns outside nested ``fully_shard``-wrapped submodules and outside modules marked
+    ``_fsdp_direct_weight_reads`` (e.g. SwiGLU MLPs that read ``layer.weight.tensor`` directly)."""
     from ttml.modules.linear import ColumnParallelLinear, LinearLayer, RowParallelLinear
 
+    owned = list(_root_owned_modules(module))
+    direct_reads = [prefix for prefix, mod in owned if getattr(mod, "_fsdp_direct_weight_reads", False)]
     return {
         id(mod.weight)
-        for _, mod in _root_owned_modules(module)
+        for prefix, mod in owned
         if type(mod) in (LinearLayer, RowParallelLinear, ColumnParallelLinear)
+        and not any(d == "" or prefix == d or prefix.startswith(f"{d}.") for d in direct_reads)
     }
 
 
@@ -1069,10 +1047,6 @@ def _mark_fused_linear_weight(
     TP x FSDP, TP holds the input features of a ``RowParallelLinear``, so FSDP shards its output features, and TP
     holds the output features of a ``ColumnParallelLinear``, so FSDP shards its input features. Either way every
     device gathers its TP shard along the FSDP axis.
-
-    Code that reads such a weight through ``Parameter.tensor`` instead of calling the layer (a fused MLP op, for
-    one) still gets the whole weight: the read gathers it, its backward runs on the whole weight too, and the next
-    reshard puts the shard back.
     """
     if len(names) != 1 or not tile_aligned:
         return False
@@ -1080,7 +1054,7 @@ def _mark_fused_linear_weight(
         return False
     parameter._fsdp_fused_forward = True
     parameter._fsdp_fused_dim = shard_dim - len(shape)
-    parameter._pre_tensor_access = lambda p, shard_dim=shard_dim: state._gather_on_read(p, shard_dim)
+    parameter._fsdp_reduce_dtype = state.reduce_dtype
     return True
 
 

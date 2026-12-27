@@ -121,6 +121,48 @@ std::optional<int> shard_dim(const tt::tt_metal::distributed::MeshMapperConfig::
     return shard->dim < 0 ? shard->dim + rank : shard->dim;
 }
 
+void check_sharded_on_axis(
+    const ttnn::Tensor& value,
+    const std::optional<uint32_t> cluster_axis,
+    const int32_t dim,
+    const std::string_view op_name,
+    const std::string_view tensor_name) {
+    const auto placements = placements_per_axis(value);
+    uint32_t axis = 0U;
+    if (cluster_axis.has_value()) {
+        axis = *cluster_axis;
+    } else {
+        const auto& mesh_shape = value.device()->shape();
+        TT_FATAL(
+            mesh_shape.is_line_topology(),
+            "{}: cluster_axis must be specified for non-line mesh {}",
+            op_name,
+            mesh_shape);
+        for (size_t i = 0; i < mesh_shape.dims(); ++i) {
+            if (mesh_shape[i] > 1U) {
+                axis = static_cast<uint32_t>(i);
+            }
+        }
+    }
+    TT_FATAL(
+        axis < placements.size(),
+        "{}: cluster_axis {} is out of range for a {}-axis mesh",
+        op_name,
+        axis,
+        placements.size());
+    const int rank = static_cast<int>(value.logical_shape().rank());
+    const int expected_dim = dim < 0 ? rank + dim : dim;
+    const auto actual_dim = shard_dim(placements[axis], rank);
+    TT_FATAL(
+        actual_dim.has_value() && *actual_dim == expected_dim,
+        "{}: {} must be sharded along dim {} on mesh axis {}, got placement {}",
+        op_name,
+        tensor_name,
+        expected_dim,
+        axis,
+        actual_dim.has_value() ? fmt::format("Shard({})", *actual_dim) : "Replicate");
+}
+
 void set_placements_per_axis(
     ttnn::Tensor& value, const ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>& placements) {
     const auto* device = value.device();

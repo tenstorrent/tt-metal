@@ -87,7 +87,12 @@ def _linear(x, weight: Parameter, bias_t):
     """
     if getattr(weight, "_fsdp_fused_forward", False) and not getattr(weight, "_fsdp_gathered", False):
         return ttml.ops.linear.sharded_weight_linear(
-            x, weight.peek_tensor(), bias_t, weight._fsdp_axis, weight._fsdp_fused_dim
+            x,
+            weight.peek_tensor(),
+            bias_t,
+            weight._fsdp_axis,
+            weight._fsdp_fused_dim,
+            getattr(weight, "_fsdp_reduce_dtype", None),
         )
     return ttml.ops.linear.linear(x, weight.tensor, bias_t)
 

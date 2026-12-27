@@ -13,6 +13,9 @@ ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t
 ttnn::Tensor reduce_scatter(
     const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis = std::nullopt);
 
+// Whether all_gather_matmul can run on cluster_axis: every device on the axis must live on this host.
+bool supports_all_gather_matmul(const std::optional<uint32_t> cluster_axis = std::nullopt);
+
 // input @ gathered^T, or with transpose_b false input @ gathered, where every device holds its stripe of `gathered`
 // along `dim` (-2 or -1) and `input` is whole on every device. For a linear weight [output features, input features]
 // that covers the forward (transpose_b) and the activation's grad in the backward (no transpose_b), whichever of its

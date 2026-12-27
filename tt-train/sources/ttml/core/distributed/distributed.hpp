@@ -5,6 +5,7 @@
 #pragma once
 
 #include <core/ttnn_all_includes.hpp>
+#include <string_view>
 
 #include "serialization/serializable.hpp"
 
@@ -63,6 +64,15 @@ bool spans_several_hosts(
 // The dim of a rank-`rank` tensor that `placement` shards along, a negative dim counted from the end, or nullopt where
 // it replicates.
 std::optional<int> shard_dim(const tt::tt_metal::distributed::MeshMapperConfig::Placement& placement, int rank);
+
+// TT_FATAL unless `value` is sharded along `dim` (negative counted from the end) on `cluster_axis` (or the only
+// non-trivial axis of a line mesh when unset).
+void check_sharded_on_axis(
+    const ttnn::Tensor& value,
+    std::optional<uint32_t> cluster_axis,
+    int32_t dim,
+    std::string_view op_name,
+    std::string_view tensor_name);
 
 // Relabels `value` with `placements`, one per mesh axis. Ops call it when ttnn's default label, which copies each
 // input's shard dim, misdescribes their output.
