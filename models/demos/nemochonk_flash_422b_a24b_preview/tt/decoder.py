@@ -13,15 +13,6 @@ from .stage import FlashStage
 from .weight_cache import claim_routed_cache
 
 
-class FlashEmbedding(TtParallelEmbedding):
-    """Expand the TP-local hidden slice into three independent residual streams."""
-
-    def forward(self, token_ids):
-        x = super().forward(token_ids)
-        x = ttnn.reshape(x, (1, 1, token_ids.shape[-1], self.emb_dim // self.mesh_device.shape[self.tp_axis]))
-        return ttnn.concat([x, x, x], dim=3)
-
-
 class FlashDecoderStage:
     """Hold one set of weights per stage and one set of caches across F1/F4."""
 
@@ -39,7 +30,7 @@ class FlashDecoderStage:
         cache = None if cache_path is None else claim_routed_cache(cache_path, weights.ckpt, mesh.arch())
         self.embedding = None
         if rank == 0:
-            self.embedding = FlashEmbedding(
+            self.embedding = TtParallelEmbedding(
                 mesh,
                 vocab_size=weights.cfg["vocab_size"],
                 emb_dim=weights.H,
@@ -48,6 +39,11 @@ class FlashDecoderStage:
                 tp_axis=1,
             )
         self.layers = self._load_layers(weights, self.stage.layout.layers, cache)
+
+    def embed(self, token_ids):
+        """Keep one plane per stream from the embedding through the Blaze socket."""
+        x = ttnn.unsqueeze_to_4D(self.embedding(token_ids))
+        return ttnn.concat([x, x, x], dim=1)
 
     def _load_layers(self, weights, layer_ids, cache):
         return [
@@ -102,7 +98,7 @@ class FlashDecoderStage:
             moe_kwargs["active_chunks"] = layout.live
             if layout.compact:
                 moe_kwargs["residual_chunks"] = layout.retained
-        streams = self.embedding.forward(inputs) if self.embedding is not None else inputs
+        streams = self.embed(inputs) if self.embedding is not None else inputs
         if layout.compact:
             streams = activation_prefix(streams, 640 * layout.retained)
             chunks = chunks[: layout.retained]

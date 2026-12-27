@@ -22,7 +22,7 @@ def test_wide_mix(mesh_device, device_params):
     gen = torch.Generator().manual_seed(17)
 
     def sample(rows, n):
-        x = torch.randn(1, 1, rows, 1408 * n, generator=gen).bfloat16()
+        x = torch.randn(1, n, rows, 1408, generator=gen).bfloat16()
         return x, ttnn.from_torch(
             x,
             layout=ttnn.TILE_LAYOUT,
@@ -46,9 +46,9 @@ def test_wide_mix(mesh_device, device_params):
             read, write = WideMix(mesh, f), WideMix(mesh, r, w)
             host, h = sample(rows, 3)
             update, u = sample(rows, 1)
-            streams = host.float().chunk(3, dim=-1)
+            streams = host.float().chunk(3, dim=1)
             want_read = sum(a * s for a, s in zip(f, streams)).bfloat16()
-            want_write = torch.cat([a * s + b * update.float() for a, b, s in zip(r, w, streams)], dim=-1).bfloat16()
+            want_write = torch.cat([a * s + b * update.float() for a, b, s in zip(r, w, streams)], dim=1).bfloat16()
             check(read(h), want_read)
             check(write(h, u), want_write)
             if rows == 640:
@@ -91,7 +91,7 @@ def test_wide_norm_staging(mesh_device, device_params, capacity):
     # F4 varies the live height on each chip. F1 also checks a distinct input on each SP row.
     length, dims = (rows, (None, 3)) if limit else (CHUNK, (2, 3))
     inputs = [
-        chunk_to_device(mesh, torch.randn(1, 1, n * length, 3 * 5632, generator=gen).bfloat16(), dims) for n in heights
+        chunk_to_device(mesh, torch.randn(1, 3, n * length, 5632, generator=gen).bfloat16(), dims) for n in heights
     ]
 
     def dram_read(r, x):

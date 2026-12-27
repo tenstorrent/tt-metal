@@ -17,21 +17,6 @@ from .migration import migration_stages, serialize_table
 from .stage import CHUNK
 
 
-def to_planes(x):
-    """The common activation socket carries one plane per residual stream."""
-    n = x.shape[2]
-    if tuple(x.shape) != (1, 1, n, 4224) or x.dtype != ttnn.bfloat16:
-        raise ValueError("Expected a packed Flash residual")
-    return ttnn.concat([ttnn.slice(x, [0, 0, 0, i * 1408], [1, 1, n, (i + 1) * 1408]) for i in range(3)], dim=1)
-
-
-def from_planes(x):
-    n = x.shape[2]
-    if tuple(x.shape) != (1, 3, n, 1408) or x.dtype != ttnn.bfloat16:
-        raise ValueError("Expected three Flash socket planes")
-    return ttnn.concat([ttnn.slice(x, [0, i, 0, 0], [1, i + 1, n, 1408]) for i in range(3)], dim=3)
-
-
 class FlashRuntime(TtPrefillRuntime):
     """Reuse token upload, warm-up inputs, ack records and host sink wiring from Blaze."""
 
@@ -172,7 +157,7 @@ class FlashRuntime(TtPrefillRuntime):
             )
 
         out, updated = self.model.forward(
-            x if self.config.is_first_rank else from_planes(x),
+            x,
             state,
             chunks=chunks,
             prefix_lengths=prefixes,
@@ -181,10 +166,9 @@ class FlashRuntime(TtPrefillRuntime):
             on_write=ack if notify else None,
             after_layer=None if capturing else self._on_layer_hidden,
         )
-        result = None if self.config.is_last_rank else to_planes(out)
         if not capturing:
             state.live_prefixes.update(updated)
-        return result
+        return None if self.config.is_last_rank else out
 
     def prefill_chunk(self, input_tensor, kv_caches, *, slot_id, actual_start, actual_end, **kwargs):
         chunk = PrefillChunk(slot_id, actual_start, actual_end)

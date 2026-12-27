@@ -76,14 +76,16 @@ def generate(prompt, eos, limit, step):
 class LastToken:
     """Project one 32-row tile per SP chip on the last rank and select from the complete vocabulary."""
 
-    def __init__(self, mesh, ref):
-        self.head, self.vocab = full_head(mesh, ref)
+    def __init__(self, mesh, head, vocab):
+        self.head, self.vocab = head, vocab
         self.composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3))
         self.tile = None
 
     def capture(self, layer, streams):
         if layer == FlashConfig.NUM_LAYERS - 1:
-            self.tile = ttnn.slice(streams, [0, 0, self.row, 0], [1, 1, self.row + 32, streams.shape[-1]])
+            self.tile = ttnn.slice(
+                streams, [0, 0, self.row, 0], [1, streams.shape[1], self.row + 32, streams.shape[-1]]
+            )
 
     def predict(self, chip, offset):
         if self.tile is None:
@@ -129,7 +131,7 @@ def run_prompts(runner, runtime, state, rank, chat, prompts, limit):
     mesh = runtime.mesh_device
     readout = None
     if rank == 1:
-        readout = LastToken(mesh, runtime.weights)
+        readout = LastToken(mesh, *full_head(mesh, runtime.weights))
         runtime._on_layer_hidden = readout.capture
     send = chunk_sender(runner, runtime, state, rank)
 

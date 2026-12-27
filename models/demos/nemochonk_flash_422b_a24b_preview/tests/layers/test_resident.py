@@ -15,7 +15,6 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.golden import fingerprint
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay import (
@@ -24,7 +23,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay
     replay_layer,
     run_stage_chunk,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_dsa_workspace, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_dsa_workspace, isolated_layers, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter import FlashAdapter
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
@@ -107,17 +106,9 @@ def test_resident_stage(mesh_device, device_params):
 @pytest.mark.timeout(600)
 def test_mixed_width_warmup(mesh_device, device_params):
     """Warm F1 and all packed prefix shapes with both MoE word slabs resident."""
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import FlashStage
-
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=range(4))
-    layers = []
-    try:
-        stage = FlashStage.build(ref.cfg, 0, forward_chunks=4, users=16)
-        state = StageState.allocate(mesh, stage)
-        layers = [FlashLayer(mesh, ref.cfg, stage, i, ref.w[i]) for i in range(4)]
-        read = live_table(mesh, stage, state, ref.cfg)
+    with isolated_layers(mesh, range(4), width=4, users=16) as (layers, state, cfg):
+        read = live_table(mesh, layers[0].stage, state, cfg)
         for layer in layers:
             replay_layer(mesh, layer, state, read, slot=15)
         moe = layers[-1].feed_forward
@@ -142,8 +133,3 @@ def test_mixed_width_warmup(mesh_device, device_params):
                 first_free = view.total_bytes_free_per_bank
             assert view.total_bytes_free_per_bank == first_free
             assert torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(streams)[0])).all()
-    finally:
-        if layers:
-            layers[-1].attention.release_sparse_mla_overlap_manager()
-        release_blocks(mesh)
-        ref.ckpt.close()

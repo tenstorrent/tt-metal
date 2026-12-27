@@ -18,15 +18,8 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers import resident
 def test_first_chunk_streams_preserve_lane_row_and_column_order(monkeypatch, width, expect_error):
     monkeypatch.setattr(resident, "CHUNK", 8)
     x = torch.arange(width * 8 * 3 * 5632).view(width, 8, 3, 5632)
-    # Concatenate rows in SP order, with all TP shards side by side.
-    by_row = []
-    for r in range(4):
-        by_lane = []
-        for lane in x:
-            prefix = lane[2 * r : 2 * r + 2]
-            by_lane.append(torch.cat([t.reshape(2, -1) for t in prefix.chunk(4, dim=2)], dim=-1))
-        by_row.append(torch.cat(by_lane))
-    packed = torch.cat(by_row)
+    rows = torch.cat([x[:, 2 * r : 2 * r + 2].flatten(0, 1) for r in range(4)])
+    packed = rows.transpose(0, 1).unsqueeze(0)
     for live in (1, 5, 8):
         assert torch.equal(resident.first_chunk_streams(packed, width, live), x[:, :live])
     for w, n in ((2, 8), (width, 0), (width, 9), (5 - width, 5)):
@@ -64,8 +57,8 @@ def test_replay_enters_at_tokens_or_current_seam(tmp_path, rank, monkeypatch):
         assert state is carry and chunks == [chunk] and prefix_lengths == {11: start}
         if rank:
             assert loaded == [((2, 3), "tile")]
-            expected = rows.reshape(2, 3, 4, 1408).transpose(1, 2).reshape(2, -1)
-            assert torch.equal(x[0, 0, :2], expected)
+            expected = rows.reshape(2, 3, 5632).transpose(0, 1)
+            assert torch.equal(x[0, :, :2], expected)
         else:
             assert loaded == [((2, None), "row")]
             assert x.shape == (1, 1, resident.CHUNK)

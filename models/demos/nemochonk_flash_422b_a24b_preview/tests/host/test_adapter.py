@@ -87,7 +87,6 @@ def build(adapter, monkeypatch):
     """Keep Blaze's constructor and stage checks. Stub only the device and layer weights."""
     hf = adapter.load_hf_config()
     monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
-    monkeypatch.setattr(runtime, "to_planes", lambda x: x)
 
     def make(width, *, trace=False):
         params = replace(stage_params(0, width), use_trace=trace)

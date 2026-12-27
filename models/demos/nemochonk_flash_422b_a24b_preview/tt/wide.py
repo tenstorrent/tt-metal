@@ -22,15 +22,15 @@ def tile_work(mesh, n):
     _, cores, first, second, long, short = ttnn.split_work_to_cores(
         mesh.compute_with_storage_grid_size(), n, row_wise=True
     )
-    counts, offsets = {}, {}
-    start = 0
-    for group, count in ((first, long), (second, short)):
-        if count:
-            for core in ttnn.corerange_to_cores(group, None, True):
-                counts[core] = count
-                offsets[core] = start
-                start += count
-    return cores, dict(count=counts, start=offsets)
+    # Consecutive cores start on consecutive tiles so the three planes
+    # do not concentrate simultaneous reads on a single DRAM bank.
+    counts = {
+        c: count
+        for group, count in ((first, long), (second, short))
+        if count
+        for c in ttnn.corerange_to_cores(group, None, True)
+    }
+    return cores, dict(count=counts, start={c: i for i, c in enumerate(counts)})
 
 
 def _program(mesh, tensors, names, width, rows):
@@ -40,7 +40,8 @@ def _program(mesh, tensors, names, width, rows):
     cores, work = tile_work(mesh, n)
     options = E.KernelSpec.CompilerOptions(
         defines={
-            "LOCAL_TILES": str(width // 32),
+            "PLANE_TILES": str(n),
+            "TILE_STRIDE": str(len(work["count"])),
             **({"WRITER": "1"} if write else {}),
             **({"SHORTCUT": "1"} if shortcut else {}),
         }
@@ -127,11 +128,7 @@ class WideMix:
             raise ValueError("The residual writer requires one update")
         rows = h.shape[2]
         width = 1408
-        if (
-            tuple(h.shape) != (1, 1, rows, 3 * width)
-            or rows % 32
-            or (self.write and tuple(u.shape) != (1, 1, rows, width))
-        ):
+        if tuple(h.shape) != (1, 3, rows, width) or rows % 32 or (self.write and tuple(u.shape) != (1, 1, rows, width)):
             raise ValueError("Expected three tile-aligned 1408-wide residual streams")
         tensors = {"streams": h}
         if self.write:
@@ -144,7 +141,7 @@ class WideMix:
 
         def allocate():
             output = ttnn.empty(
-                [1, 1, rows, 3 * width if self.write else width],
+                [1, 3 if self.write else 1, rows, width],
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,

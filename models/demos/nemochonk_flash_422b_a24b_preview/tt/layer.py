@@ -123,7 +123,7 @@ class FlashLayer:
             if device_chunks is not None and len(device_chunks) != len(chunks):
                 raise ValueError("Expected one device record per Flash lane")
             self.stage.for_width(len(chunks)).validate_forward(chunks, prefix_lengths=prefix_lengths)
-        if tuple(streams.shape) != (1, 1, 640 * len(chunks), 4224) or streams.dtype != ttnn.bfloat16:
+        if tuple(streams.shape) != (1, 3, 640 * len(chunks), 1408) or streams.dtype != ttnn.bfloat16:
             raise ValueError("Expected three local 1408-wide BF16 stream slices")
         if self.ffn == "moe":
             # Both reads are of the incoming streams. Finish both norms while

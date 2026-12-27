@@ -15,10 +15,14 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_x_device_params
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import FlashWeights
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tt import decoder
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter import FlashAdapter
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import LAYERS_PER_STAGE, FlashStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.weight_cache import claim_routed_cache
 from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
@@ -26,6 +30,26 @@ from tt_py_test_utils_common.measure.accuracy import assert_accurate
 def routed_cache(mesh, checkpoint):
     folder = FlashAdapter().weight_cache_path(tuple(mesh.shape))
     return None if folder is None else claim_routed_cache(folder, checkpoint, mesh.arch())
+
+
+@contextmanager
+def isolated_layers(mesh, indices, *, width, users):
+    """Exercise only the selected layers, using the same routed tensorbins as the stage."""
+    weights = FlashWeights(os.environ["M5_CHECKPOINT"])
+    layers = []
+    try:
+        stage = FlashStage.build(weights.cfg, indices[0] // LAYERS_PER_STAGE, forward_chunks=width, users=users)
+        state = StageState.allocate(mesh, stage)
+        cache = routed_cache(mesh, weights.ckpt)
+        for i in indices:
+            layers.append(FlashLayer(mesh, weights.cfg, stage, i, weights.layer(i), cache_path=cache))
+        yield layers, state, weights.cfg
+    finally:
+        for layer in layers:
+            if layer.dsa:
+                layer.attention.release_sparse_mla_overlap_manager()
+        release_blocks(mesh)
+        weights.ckpt.close()
 
 
 def stage_mesh(test=None, **overrides):
