@@ -18,14 +18,11 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import check_dispatch_boundaries
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import read, resident_stack
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.pipeline.generate import LastToken
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
     STAGE_LENGTHS,
     boundary_requests,
     input_row,
 )
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.validation_head import ValidationHead
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
@@ -115,17 +112,43 @@ def _check_endpoints(rt):
     out = rt.model.embed(rt.make_forward_input([ids.tolist()], [0]))
     read_logit, gamma, weight = ref.head_weights()
     sample = torch.linspace(0, vocab - 1, 1024).long()
-    head = ValidationHead(mesh, read_logit, gamma, ref.eps, weight[sample])
-    assert head.compute.math_fidelity == ttnn.MathFidelity.HiFi4 and head.compute.fp32_dest_acc_en
-    token = LastToken(mesh, head, len(sample))
-    streams = ttnn.to_torch(out, mesh_composer=token.composer)[0].transpose(0, 1)
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.wide import reader_mix
+    from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
+
+    shape = tuple(mesh.shape)
+    composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=shape, dims=(2, 3))
+    mix = reader_mix(mesh, read_logit)
+    compute = hifi4_fp32_config(mesh)
+    assert compute.math_fidelity == ttnn.MathFidelity.HiFi4 and compute.fp32_dest_acc_en
+    gamma_dev = ttnn.from_torch(
+        gamma.bfloat16().reshape(1, 1, 1, -1),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    projection = ttnn.from_torch(
+        weight[sample].T.contiguous(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=shape, dims=(None, 1)),
+    )
+
+    def logits_for(x):
+        hidden = ttnn.all_gather(mix(x), dim=3, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        norm = ttnn.rms_norm(hidden, weight=gamma_dev, epsilon=ref.eps, compute_kernel_config=compute)
+        scores = ttnn.linear(norm, projection, dtype=ttnn.float32, compute_kernel_config=compute)
+        return ttnn.to_torch(scores, mesh_composer=composer).reshape(-1, len(sample))
+
+    streams = ttnn.to_torch(out, mesh_composer=composer)[0].transpose(0, 1)
     assert torch.equal(streams, rt.weights.embed_weight()[ids].unsqueeze(1).expand(-1, 3, -1))
-    logits = ttnn.to_torch(head(out), mesh_composer=token.composer).reshape(CHUNK, -1)
+    logits = logits_for(out)
     expected = ref.final_norm(streams.reshape(-1, ref.H).float()) @ weight[sample].float().T
     assert logits.dtype == torch.float32 and (logits - expected).norm() / expected.norm() <= 0.02
-    token.row = CHUNK // 4 - 32
-    token.capture(FlashConfig.NUM_LAYERS - 1, out)
-    assert token.predict(3, 31) == logits[-1].argmax().item()
+    end = CHUNK // shape[0]
+    tile = ttnn.slice(out, [0, 0, end - ttnn.TILE_SIZE, 0], [1, out.shape[1], end, out.shape[-1]])
+    last = logits_for(tile)[-1]
+    assert last.isfinite().all() and last.argmax().item() == logits[-1].argmax().item()
 
 
 @flash_stage_mesh(trace_region_size=256 << 20)

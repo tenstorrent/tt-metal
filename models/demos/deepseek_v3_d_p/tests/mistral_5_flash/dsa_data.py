@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 
 import ttnn
@@ -26,10 +26,9 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     REAL_DATA_CASES,
     prefix_chunk_input,
 )
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
-from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows, write_sharded_rows
+from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 # Retokenized GLM 5.3 prompt, including two chunks after the 512k benchmark prefix.
 ROWS = 517120
@@ -295,53 +294,6 @@ def transport_traces(att, run):
                 planner.full_layers_dispatch = initial
                 att.set_trace_controller(None)
         yield traces
-
-
-def capture(runtime, rank, send, source, root):
-    """Run once with the eager F1 launcher. Inputs are in global sequence order for aligned full chunks."""
-    prompt = json.loads((source / "metadata.json").read_text())
-    tokens = prompt["token_ids"][:ROWS]
-    check_tokens(tokens)
-    if rank == 0:
-        (root / "selected").mkdir(parents=True)
-    ttnn.distributed_context_barrier()
-    original = FlashLayer._attention
-    mesh = runtime.mesh_device
-    composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
-
-    def observe(layer, x, state, chunk, *args, **kwargs):
-        if not layer.dsa:
-            return original(layer, x, state, chunk, *args, **kwargs)
-        start = chunk.actual_start
-        assert start % CHUNK == 0 and chunk.actual_end == start + CHUNK
-        folder = input_dir(root, layer.layer)
-        rows = ttnn.to_torch(x, mesh_composer=composer).reshape(CHUNK, FlashConfig.EMB_SIZE)
-        assert rows.dtype == torch.bfloat16 and torch.isfinite(rows).all()
-        write_sharded_rows(folder, folder.name, start, rows)
-        if start not in DEPTHS:
-            return original(layer, x, state, chunk, *args, **kwargs)
-        with selected_rows(layer.attention) as picks:
-            out = original(layer, x, state, chunk, *args, **kwargs)
-        save_file({"ids": global_ids(mesh, picks[0])}, selected_file(root, layer.layer, start))
-        return out
-
-    with patch.object(FlashLayer, "_attention", observe):
-        for i, start in enumerate(range(0, ROWS, CHUNK)):
-            send(i, start, tokens[start : start + CHUNK])
-            ttnn.synchronize_device(mesh)
-            assert all(j == i for j in ttnn.distributed_context_allgather_int(i))
-    ttnn.distributed_context_barrier()
-    if rank == 0:
-        metadata = dict(
-            token_ids=tokens,
-            source=prompt["derived_from"],
-            token_ids_sha256=PROMPT_SHA256,
-            rows=ROWS,
-            block=CHUNK,
-            depths=DEPTHS,
-            model="mistral_5_flash",
-        )
-        (root / "metadata.json").write_text(json.dumps(metadata))
 
 
 class FlashInputs:

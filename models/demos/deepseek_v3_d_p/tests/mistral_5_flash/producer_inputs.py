@@ -51,18 +51,33 @@ def flash_manifest(width):
 
 
 def check_worker_descriptor(width, env):
-    """The direct producer and timing probe must drain the same ring as the dedicated worker."""
-    if path := os.getenv(model_descriptor.PATH_ENV):
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.audit_export import validate_descriptor
+    """Match the dedicated worker before opening its producer and completion ring."""
+    from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
 
-        validate_descriptor(
-            json.loads(Path(path).read_text()),
-            depth=int(env["PREFILL_MAX_SEQ_LEN"]),
-            checkpoint=os.getenv("PREFILL_HF_MODEL") or os.getenv("M5_CHECKPOINT"),
-            width=width,
-            slots=int(env["PREFILL_NUM_USERS"]),
-            service_id=os.environ["PREFILL_H2D_SERVICE_ID"],
-        )
+    if not (path := os.getenv(model_descriptor.PATH_ENV)):
+        return
+    doc = json.loads(Path(path).read_text())
+    service = os.environ["PREFILL_H2D_SERVICE_ID"]
+    model = doc.get("model") if isinstance(doc, dict) else None
+    name = model.get("id") if isinstance(model, dict) else None
+    ckpt = os.getenv("PREFILL_HF_MODEL") or os.getenv("M5_CHECKPOINT")
+    if not isinstance(name, str) or not name.strip() or (ckpt and Path(ckpt).resolve() != Path(name).resolve()):
+        raise ValueError("Flash live worker descriptor mismatch at model.id")
+    expected = {
+        "": dict(schema_version=model_descriptor.SCHEMA_VERSION, role="prefill"),
+        "capacity": dict(max_slots=int(env["PREFILL_NUM_USERS"]), kv_depth=int(env["PREFILL_MAX_SEQ_LEN"])),
+        "kv": dict(num_layers=FlashConfig.NUM_LAYERS, layer_begin=0, layer_end=FlashConfig.NUM_LAYERS, page_tokens=32),
+        "prefill": dict(
+            chunk_size=CHUNK, sp_factor=int(env["PREFILL_SP"]), num_mtp_tokens=0, max_chunks_per_batch=width
+        ),
+        "io": dict(service_id=service, ack_shm_name=scheduler_shm_name(service)),
+    }
+    for section, fields in expected.items():
+        values = doc.get(section) if section else doc
+        for key, expected_value in fields.items():
+            value = values.get(key) if isinstance(values, dict) else None
+            if type(value) is not type(expected_value) or value != expected_value or value == "":
+                raise ValueError(f"Flash live worker descriptor mismatch at {section}.{key}")
 
 
 def configure_producer(monkeypatch):

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check the live Blaze producer, worker and KV Manager handoff to a simulated receiver."""
+"""Check the live producer and optionally drive the worker with an external d-gen client."""
 
 import json
 import os
@@ -79,8 +79,7 @@ def _drive_runtime(python, directory, producer, width, batches, lengths):
         forwards = len(batches)
     try:
         subprocess.run(
-            [python, str(Path(__file__).with_name("dgen_boundary.py")), str(requests), str(result)]
-            + (["--cancel"] if cancel else []),
+            [python, os.environ["M5_DGEN_BOUNDARY"], str(requests), str(result)] + (["--cancel"] if cancel else []),
             env=dict(
                 os.environ,
                 PYTHONPATH=os.pathsep.join(map(str, paths)),
@@ -148,6 +147,8 @@ def test_worker_boundaries(monkeypatch, tmp_path):
         configure_producer,
     )
 
+    if os.getenv("M5_RUNTIME_PYTHON") and not Path(os.getenv("M5_DGEN_BOUNDARY", "")).is_file():
+        pytest.fail("Set M5_DGEN_BOUNDARY to the standalone d-gen client for the native workload")
     width = configure_producer(monkeypatch)
     batches, lengths = _prepare_boundaries(monkeypatch, tmp_path, width)
     if python := os.getenv("M5_RUNTIME_PYTHON"):

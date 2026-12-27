@@ -187,15 +187,9 @@ the padded dot product and unused output channels. Compact scratch saves
 
 ### Preparing a new capture
 
-This optional step runs the full eager two-rank model once. It is separate from the
-block suite. Use a new private output directory and the original 1,044,480-token trace.
-
-```bash
-python -m "$mod.scripts.mistral_5_flash.retokenize_prompt" "$glm_trace" "$glm_tokenizer_json" "$M5_CHECKPOINT" "$work/tokens"
-PREFILL_USE_TRACE=0 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
-    python -m "$mod.tests.mistral_5_flash.pipeline.generate" --capture-dsa "$work/tokens" "$work/capture"
-export M5_DSA_TRACE="$work/capture"
-```
+Use the [archived capture tool](https://github.com/tenstorrent/tt-metal/blob/aa380f63b74/models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/generate.py)
+in its own checkout for a new coding prompt. The block tests consume the saved
+capture in `M5_DSA_TRACE` across all 12 layers. Keep token IDs and activations private.
 
 ## Roofline and capacity
 
