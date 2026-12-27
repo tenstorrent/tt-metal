@@ -324,13 +324,32 @@ Gains from a replay fitted to this job (up to 3 % low on long rows), not measure
 |---|---|---|---|---|---|---|---|
 | 2, hand-over with the exponentials beside the FPU | P5 | 13; after the clocks 6.5 to 9.6 | 20 | 0.21; 0.10 to 0.15 | 21; about 10 to 15 | p_clkheads2: dropped under 2.3 us a block and 60 us of waiting a pass, or under 5 ms a chunk | 2.5 |
 | 4, two passes in one program, only if 2 falls | P5 | 5.7 | to be computed first | 0.09 | 2.9 | bound at least 5 ms | 1.5 |
-| 5, experts once for two halves | P4, chain I | 8 to 11 | 17 to 27 | 0.13 to 0.18 | 4 to 6 | p_fdouble: at least 400 us a layer; and see below | 6.5 |
+| 5, experts once for two halves | P4, chain I | 8 to 11 | 17 to 27 | 0.13 to 0.18 | 4 to 6 | p_fdouble: at least 400 us a layer, 425 for 0.10 s at 32K; and see below | 6.5 |
 | 7, half layers' inputs as bfp8 | P4 | 3.6 | 4.1, to be computed again for the fused edge | 0.06 | 1.8 | bound at least 2.5 ms; paired KL, upper end at most +0.0008 | 1.5 |
 | 8, order of the experts' tasks | P4 | 0 to 5 | 5 | up to 0.08 | up to 2.6 | p_fmix_b; the same KL run as 7 | 0.3 |
 
 **Item 5 gains nothing as served today:** vLLM is started with 2048 tokens a step, and its threshold for longer prompts cannot tell an idle server from a busy one behind the plugin (serve/CONTRACT.md 6), so
 the backend never sees 4096 tokens in one call. Calls of 4096 for all would double the pause of those who decode (0.49 s is near the limit). What would work: the backend holds back a call of 2048
 with want "none" and runs it with the next one, or alone as soon as a decode step, a snapshot or another slot comes. That is a change in tt/backend.py and about an hour more with its tests.
+
+**Item 5, how many calls find a partner** (27.12. 08:15Z, counted from the rules in tt/generator_vllm.py `_prefill_row`, not from a run). A snapshot is taken after the call that passes a multiple of
+16,384 tokens, after the one that ends at the prompt's last block edge, and after the last call. A call followed by a snapshot is never held back, it can only be the second of a pair.
+
+| Prompt from 0, idle server | Calls | In pairs, if the first call waits too | In pairs, if a call waits only while the boards are busy |
+|---|---|---|---|
+| 4,096 | 2 | 100 % | 0 |
+| 4,097 | 3 | 67 % | 67 % |
+| 32,768 | 16 | 100 % | 14 of 16, 88 % |
+| 131,072 | 64 | 100 % | 62 of 64, 97 % |
+| random length up to 131K, start at any block edge | | 82 % (8K to 32K), 94 % (32K to 131K) | not counted |
+| the last 512 requests of round 1, each taken as alone | 770 | 24 % (182 calls) | not counted |
+
+- Above 80 % for both cold prompts, so by this rule the item goes on. In the evals it does little: most turns add less than 4,096 tokens.
+- Holding back only while an earlier call still runs costs no idle time on the boards; that is the form to build. At 32K it leaves 7 pairs instead of 8.
+- Gain at 32K, by calculation: 41 expert layers. At the probe's limit of 400 us a layer a pair saves 16.4 ms, less 2 to 4 ms of parking: 12.4 to 14.4 ms, times 7 = **0.087 to 0.10 s**. That is not enough
+  for the 0.10 s asked for. So the probe has to show more: (0.10 s / 7 + 3 ms) / 41 = **425 us a layer**. Set before the probe has run. P4's estimate is 396 to 516.
+- This counts the experts alone. The fused edge is expected to save 93 us an edge (rule 40), and a pair has four per layer. If the pair cannot use it, the item loses 160 to 370 us a layer and is dropped
+  once the edge ships.
 
 **Per prompt length, now and expected with A and the edge** (27.12. 07:40Z; expected = now less the two rows above, from the drop rules to the full model; not measured):
 
