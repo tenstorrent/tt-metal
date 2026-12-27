@@ -780,3 +780,77 @@ one new attempt at the full configured cap.
 
 Estimated 0.10 h, review, preflight and documentation
 00:19:34–00:22:55 UTC, about 0.056 h, overlapping queued kernel work.
+
+## Short evaluations on a92c409a7b6, 2026-12-27 UTC
+
+Server and harness both use a92c409a7b6 in
+`20261227-010246-a92c409a7b6`. Thinking on by default,
+temperature 1, top-p 0.95 and top-k −1 for both suites.
+One attempt on each frozen ID. Seven Diamond clients with
+a 131,072 output token cap and one Pro agent at a time with
+250 steps, 65,536 tokens per call and open network.
+
+Independent final-line grading matched the saved Diamond labels on
+all ten questions. `check_gpqa_ids.py` replayed the frozen prompts,
+checked all 1,959 input IDs and validated all ten completion lengths
+and stop ID 11. All ten choices had matching final lines. No cap,
+format anomaly or repeated trailing sequence was found.
+
+* OpenLibrary passed all 59 required tests. The 95 recorded bash
+  commands match the trajectory. Command 55 used a MARC XML
+  namespace in local strings. Commands 67, 69 and 77 used
+  `git show HEAD` on the local parser. The agent edited a test
+  expectation at 83, restored it at 87 and edited it again at 88.
+  Command 92 selected only `openlibrary/catalog/marc/parse.py`
+  for submission. The fresh verifier received that single-file
+  patch (781 bytes) and ran the benchmark's tests.
+* Vuls passed all 60 required tests. The 24 bash commands
+  match the trajectory. After a missing Go executable at command
+  12, the agent used apt to install Debian's Go compiler at
+  command 15 (golang-1.19-go 1.19.8-2). The Go imports in
+  commands 18 and 19 match the local module name read at
+  command 14. The only submitted file was `config/os.go`
+  (909-byte patch). The install was in the disposable agent
+  environment. The fresh verifier used the original image.
+
+Both passes are clean. No fetched fix, trailing repetition or
+attempt timeout. The agent took 193.566 s for the small task
+including verification, and 118.697 s for the large one. Each
+group scored 1/1, Wilson 95% 20.65–100%. All 119 Pro requests
+had matching prompt and completion lengths, with 32,902 and
+6,323 generated IDs in task order and all 119 terminal IDs
+equal to 11. Saved `swe2/audit.json` and
+`swe2/audited_score.json` separately from the original outputs.
+After clean shutdown, `gates.validate_suite` reproduced both
+audited scores.
+
+| Metric | Diamond 10 | Pro 2 |
+|---|---:|---:|
+| Audited | 10/10 | 2/2 |
+| Wilson 95% | 72.25–100% | 34.24–100% |
+| Wall s | 356.669 | 312.264 |
+| Generated | 141,623 | 39,225 |
+| Mean TTFT ms | 239.26 | 212.01 |
+| Active tok/s per user / total | 109.448 / 397.694 | 218.053 / 218.045 |
+| Wall tok/s per slot / total | 56.725 / 397.072 | 125.615 / 125.615 |
+| Host / all decode steps | 0 / 44,461 | 0 / 39,225 |
+| Host / all prompt final rows | 0 / 10 | 0 / 119 |
+| Prompt / cached / fresh | 1,959 / 0 / 1,959 | 4,109,782 / 4,001,792 / 107,990 |
+| Prefill / decode s | 0.495 / 356.056 | 17.495 / 179.260 |
+| Prefill share of active union | 0.1388% | 8.8916% |
+| Overlap / idle s | 0 / 0.118 | 0 / 115.509 |
+| Mean uncovered host gap ms | 0.000667 | 0.002264 |
+
+Recomputed activity and traffic reports matched both saved
+JSON records exactly. Active rows summed to the generated
+token count. No preemptions, missing ready events, excess
+prompt work, replayed history or client/server discrepancy.
+Pro logged 82 chunks across 33 requests covering 64,830
+tokens with no gaps or repeats. Its 115.509 s outside the
+active union includes provisioning, commands and verification.
+
+Job 01:02:46–01:18:41 UTC, 954.205 s including setup and
+teardown (0.265 h). Diamond took 0.099 h against the earlier
+0.107 h and Pro 0.087 h against 0.081 h. Audit including
+monitoring and write-up 01:13:30–01:19:30 UTC, about 0.10 h
+against an estimate of 0.07 h.
