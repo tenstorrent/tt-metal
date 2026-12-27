@@ -16,7 +16,7 @@
 // FORMAT-FREE at the op level (src/dst formats are programmed at compute_kernel_hw_startup<SrcOrder::Reverse>),
 // so the cores take only the in0/in1 tile shapes + runtime addresses + per-tile sizes. The LLK maps
 // in0 -> SrcB and in1 -> SrcA.
-inline void llk_unpack_AB_matmul_init_impl(
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -27,7 +27,7 @@ inline void llk_unpack_AB_matmul_init_impl(
         transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
 }
 
-inline void llk_unpack_AB_matmul_impl(
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,
     const std::uint32_t tile_index_a,
@@ -58,7 +58,7 @@ inline void llk_unpack_AB_matmul_impl(
 // Kept for the experimental/2_0 callers; remove when they move to TensorShape.
 // Face grid: 4 faces -> 2x2, 1 -> 1x1, 2 -> 1x2 if partial (16x32, 8x32, ...) else 2x1 (32x16).
 // unpA (SrcA) is in1, unpB (SrcB) is in0.
-inline void llk_unpack_AB_matmul_init_impl(
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -89,7 +89,7 @@ inline void llk_unpack_AB_matmul_init_impl(
 // Kept for the experimental/2_0 callers; remove when they move to TensorShape.
 // The execute reads only total_row_dim() < TILE_R_DIM from each shape, so 16x32 (partial) or 32x32 (not partial)
 // gives back the passed flag exactly. partial_face_a is SrcA (in1), partial_face_b is SrcB (in0).
-inline void llk_unpack_AB_matmul_impl(
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,
     const std::uint32_t tile_index_a,
@@ -142,7 +142,6 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     [[maybe_unused]] const std::uint32_t unpA_face_r_dim = get_operand_face_r_dim(operandA_id);
     [[maybe_unused]] const std::uint32_t unpB_face_r_dim = get_operand_face_r_dim(operandB_id);
 
-    const bool reuse_a = ct_dim >= rt_dim;
     [[maybe_unused]] const bool partial_face_a = get_operand_partial_face(operandA_id);
     [[maybe_unused]] const bool partial_face_b = get_operand_partial_face(operandB_id);
 
@@ -183,7 +182,7 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
 }
 
-inline void llk_unpack_AB_matmul(
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
     const std::uint32_t tile_index_a,
