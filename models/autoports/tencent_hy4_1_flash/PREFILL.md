@@ -405,6 +405,22 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 - Whether the scoring belongs in it is decided by p_fab_a and p_fab_b (scoring alone); with the edge beside it no length is slower.
 - p_fturn (10:28Z, rc 1, 196 s) proves nothing: a fault of the test (a ring page has 10,240 words, not 2,560). Again as p_fturn2, its position layout now checked on the host against decode's ring_pages.
 
+**p_fab_b, 27.12. 10:32 to 10:35Z (rc 0 for its own rounds, 218 s), pooled with p_fab_a: the new scoring misses its limit and is out of wave 1.**
+
+| Tokens | Rounds | Old, ms | Scoring alone saves, ms | % |
+|---|---|---|---|---|
+| 2,048 | 20 + 60 | 253.3 | **-1.69 +- 0.75** (by run -3.25, -1.16) | **-0.67 +- 0.30: over 0.5 % and over two standard errors** |
+| 512 | 20 + 20 | 103.0 | 0.90 +- 0.45 | 0.88 |
+| 30,720+2,048 (new) | 20 | 347.7 | 5.42 +- 2.13 | 1.56; the clocks promise 4.6, so the saving arrives in a full chunk |
+| 3,072+512, rings from a snapshot | 5 | 112.4 | 0.45 +- 0.56 | all logits equal, both builds |
+
+- That both together (p_fab) meet every limit does not change it: the edge's gain covers the scoring's loss there.
+- **How it can come back for wave 2** (coordinator, 10:35Z, before p_fab_same and p_acost are seen; ready by 15:30Z with the repeat, else it stays off and is listed with its gain; it stays on its branch, dsa-s2 and pf-w1e):
+  1. P5 finds from p_acost0, 2 and 32 where a pass with nothing to choose loses time and removes it; then the whole of p_fab_a again, fresh data only, the same limits.
+  2. p_fab_same shows more than two standard errors between two equal builds: then the test is biased and is put right first (half the rounds with the builds' places exchanged, and p_fab_same has to come out even); then the whole of p_fab_a again, fresh data only. A bias found does not make the present numbers pass.
+- **Wave 1 now: bringup and the fused edge, nothing else in tt/ (pf-w1x, 38b9ba10c45).** Its own run p_fab_e, before it: expected 6 ms a 2048 chunk, about 96 ms at 32,768 and 1.6 % at 131,072; required: at least 48 ms at 32,768 beyond two standard errors, no length slower by more than 0.5 %, no turn by more than 1.0 %. The 2 % at 131,072 were set for the scoring and are not asked of the edge. 1,040,384 is p_fab_e1m; p_fab_1m (both together) is withdrawn, it never ran.
+- tests/test_p_ab.py says in its last line that it judged its own rounds only.
+
 **p_dsaends (paths 11, 12, 13), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases (path 11); cause found 10:03Z: the test's rule, not the choice.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. The FAIL stands as the result of that rule.
 
 **p_dsaends2, 27.12. 10:02 to 10:03Z (rc 0, 69 s; tests at 67b99266208): the choice is right.** The same case three times: old kernels (d5da20123ad) with a portion that keeps the bits of all 5,537,536 scores, old as they are, new (30cbba83614) as they are; judged from the bits for every token:
