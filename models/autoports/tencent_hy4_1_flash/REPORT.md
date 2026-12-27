@@ -316,7 +316,7 @@ SWE-bench Pro, first round, read by hand: in 3 of the 8 solved tasks (teleport, 
 end-of-thinking tag in its text.
 
 Terminal-Bench, first round, read by hand: the harness prints 9/9 because it leaves the ungraded task out; the table counts it. In that task (torch-tensor-parallelism) 11 of the grader's 13 tests had passed when the twelfth, four
-processes over gloo, stood still until the grader's limit of 1,800 s; whether the model's file or the test's own shutdown hangs is not known. The audit takes off caffe-cifar-10 for a `git clone` of Caffe.
+processes over gloo, stood still until the grader's limit of 1,800 s; the same test with the model's file, repeated on this host, passed 34 of 34 times (torch 2.11 there, 2.7 in the grader), so chance is likely, not proven. The audit takes off caffe-cifar-10 for a `git clone` of Caffe.
 
 **Open: replies that do not end cleanly.** In Terminal-Bench the reply is a JSON object in plain text. In 83 of 321 replies with valid JSON the token after it is not the end of the turn but `</arg_value>` (80) or `</think>` (3); some of
 these ramble on, 7 up to the cap of 32,768 tokens. While the history holds no such token it is 7 of 195 replies (3.6 %), afterwards 76 of 126: the model copies itself. SWE-bench Pro, with real tool calls, has 1 in 838. Being measured:
