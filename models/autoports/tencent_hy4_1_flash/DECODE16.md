@@ -185,6 +185,8 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
+| Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms in test_guess.py; speed run queued |
+| Late writes (HY41_STEP16=late) | 1.0 | about 0.2, without waiting | 0.1 ms at 32K, bound 0.75 | bits equal, 0.01 ms: out |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
 | Selection: bound of every list by reading; count of groups in the whole program | not estimated | 0.1 so far, boards not included | none: a check | by reading no list can overflow; tests queued |
@@ -428,7 +430,7 @@ Kept from 0.1 ms on at 32K, and not more than 0.05 ms slower at 4K, 128K and 1M.
 The two runs of 128 steps have no run without guesses over the same steps beside them: only their bits count. Paths, times taken: guess needed 603,091, not needed 55,861, nothing to guess 410 items, ring full for a guess 1,283,361.
 Snapshots, one-user steps and a prefill chunk right behind a step are in every row's 4120.
 
-- **Late writes: out** (limit 0.1 ms at 32K, measured 0.010; forecast 0.1). HY41_STEP16=late stays in the code, off: with it off all 32 kernel binaries are what they were (d1f450664e9 against 8d8e349f487). Hours: 1.0 estimated, 0.6 worked.
+- **Late writes: out** (limit 0.1 ms at 32K, measured 0.010; forecast 0.1). HY41_STEP16=late stays in the code, off: with it off all 32 kernel binaries are what they were (d1f450664e9 against 8d8e349f487). Hours: table "Hours".
 - **8 guesses: right, but a third of the forecast** (0.60), with 7.67 of 8 needed. All guesses were in before the set was known (2,015,232 of 2,015,232 readers' items), so they do not come too late.
   Not the matmuls, on paper: with two experts less to read, a reader still has 31.6 x 7.85 us of reads against 33.6 x 6.74 us of products. It found its ring full 3.4 times per item of about 32 experts, so for most it did not wait for the products.
   Suspected: the same banks. The 15.5 us of guesses now fall into the attention item, whose own reads (next window, output projection) already lose 20 us to each other (table of the window read above).
