@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """One user: builds of the decode program against each other in one process: every logit and token, and the time of a step.
 
-  python tests/test_one_ab.py OUT.npz VARIANTS [contexts] [real | probe]     (tools/djob.sh)
+  python tests/test_one_ab.py OUT.npz VARIANTS [contexts] [real | probe | mix]     (tools/djob.sh)
 
 Behind the prefill and behind every variant's compile step, 24 steps on the text by the backend's own step say whether the state is sound: finite logits, different tokens, finite window rows. The first variant's 256 tokens on the
 text and its 256 free ones have to hold at least FEW different ones each, else the run fails and stops there: equal outputs of a broken state prove nothing (1227_134238). probe: ends behind the first variant at every context.
+mix: at the end one step of qx and, without a new image, one of the first variant, in a slot of their own: which waits give up, and what that leaves in the slot (why 1227_134238 was broken).
 
 VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); holdT: late DRAM writes held back T us more; idsT: the ids of the 16 experts sent T us later; log: with DEC_LOG. E.g. base,base+r48,late,late+hold200,log:
 base+r48 is base again, and if that differs the comparison is wrong. A list with one / in it: in front of it the variants for the bits, behind it those for the times. real: all 1,046,528 tokens of the text are read, the longest context is that and every block is its own.
@@ -38,7 +39,7 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, SWITCHES
 EXTRA = dict(engfake=[("ENG_EARLY", "1"), ("ENG_FAKE", "1")], englate=[("ENG_EARLY", "1"), ("ENG_LATE", "1")], qx=[("Q_XCHG", "1")])
 PAGE = 0x29340  # k_a.cpp: KBLK + OFF_M
 LONG, P, SLOT, STEPS = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 131072, 2, 256
-FEW = 20
+FEW, AWAY = 20, SLOT + 2
 
 
 def mhz():
@@ -88,7 +89,7 @@ def main(out, bits, times, todo, how):
         run, sampler = {}, {}
 
         def sound(what):
-            """24 steps at two places: at 32,512 the window holds ring places 257 to 767, at 130,048 places 513 to 1,023; a compile step writes place 300. Own block, the window put back"""
+            """24 steps at two places: at 32,512 the window holds ring places 257 to 767, at 130,048 places 513 to 1,023; a compile step wrote place 300 of this slot in 1227_134238. Own block, the window put back"""
             nonlocal bad
             ttnn.synchronize_device(m)
             b.snapshot_save(SLOT, 0, 2)
@@ -119,7 +120,15 @@ def main(out, bits, times, todo, how):
             ttnn.synchronize_device(m)
 
         sound("behind the prefill")
-        for v in dict.fromkeys(bits + times):
+        def fresh():
+            """the L1 image again before a step of another build: the kernels keep their running counts in L1, and builds may count differently (qx: 4 signals per attention item where the others have 32)"""
+            ttnn.synchronize_device(m)
+            b.arena.settle()
+            b.arena.now = None
+
+        def build(v):
+            """compiled by a step at position 0 of a slot and a block that nothing else reads"""
+            fresh()
             parts = v.split("+")
             k = int(next((p[1:] for p in parts if p[0] == "x"), 1))
             s = int(next((p[1:] for p in parts if p[0] == "r" and p != "ring"), 56 if "ring" in parts else 48))
@@ -129,7 +138,7 @@ def main(out, bits, times, todo, how):
             d.defs = plain + [x for p in parts for x in (SWITCHES | EXTRA).get(p, [])] + [("DEC_LOG", "1")] * ("log" in parts) + ([("KV_HOLD", str(1350 * int(hold[4:])))] if hold else []) + ([("IDS_HOLD", str(1350 * int(slow[3:])))] if slow else [])
             assert STEPS % k == 0 and all(p in SWITCHES | EXTRA or p in ("base", "log", "greedy", f"x{k}", f"r{s}", hold, slow) for p in parts), v
             sampler[v] = GREEDY if "greedy" in parts else Sampling(1.0, 1000)
-            u.force([PAD_ID] * 3, 300, SLOT)
+            u.force([PAD_ID] * 3, 0, AWAY)
             d.run(k * n)
             u.feed += k
             ttnn.synchronize_device(m)
@@ -137,7 +146,16 @@ def main(out, bits, times, todo, how):
             d.run(k * n)
             ttnn.end_trace_capture(m, t, cq_id=0)
             run[v] = t, k
+
+        b.write_pages(AWAY, 0, np.array([P // 256 + 2 + len(todo) + 13]))
+        for v in dict.fromkeys(bits + times):
+            build(v)
+            fresh()
             sound(f"behind the compile step of {v}")
+        if how == "mix":
+            build(bits[0] + "+qx")
+            fresh()
+            sound("behind the compile step of qx")
         d.defs, d.slots = plain, (48, 16)
 
         def one():
@@ -288,6 +306,25 @@ def main(out, bits, times, todo, how):
                 print(f"RES context {ctx}, {v}: a step is {step:.0f} ticks, the items of 16 steps {items:.0f} ({100 * (items / step - 1):+.2f} %); by the host's clock {step / np.median(ms[v]) / 1e3:.1f} MHz; "
                       f"by the bank of the token's group, us: {[round(each[:, bank == k].mean() / 1350) for k in range(8)]}", flush=True)
             np.savez(out, items=np.array([(int(k), int(l)) for k, l in d.items]), **res)
+        if how == "mix":
+            def step0(v):
+                u.force([PAD_ID] * 3, 0, AWAY)
+                t = time.time()
+                go(v)
+                ttnn.synchronize_device(m)
+                return Reader(b).ring(AWAY, 1, 1)[:, 0], d.read_logits(), time.time() - t, d.stuck(d.read())
+
+            fresh()
+            good = step0(bits[0])
+            fresh()
+            first = step0(bits[0] + "+qx")
+            behind_qx = step0(bits[0])
+            fresh()
+            again_ = step0(bits[0])
+            for what, x in (("qx on a new image", first), ("the first variant behind it, same L1", behind_qx), ("the first variant on a new image", again_)):
+                off = [i for i in range(len(x[0])) if not np.array_equal(x[0][i], good[0][i])]
+                print(f"RES mix: {what}: {1000 * x[2]:.0f} ms, {len(x[3])} waits given up, first {x[3][:4]}; window rows that differ from a right step's: {len(off)} of {len(x[0])} layers, finite {bool(np.isfinite(x[0]).all())}; "
+                      f"logits equal {bool((x[1].view(np.uint32) == good[1].view(np.uint32)).all())}, finite {bool(np.isfinite(x[1]).all())}", flush=True)
         for t, _ in run.values():
             ttnn.release_trace(m, t)
         b.close()
