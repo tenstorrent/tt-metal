@@ -1,4 +1,4 @@
-Current item — repair L1 allocation for the instrumented model | 2026-12-27T00:09:34Z | Next — matched profile and read-depth decision | B1 32768 DRAM 67.00%
+Current item — multi-page read depth and preflight checks | 2026-12-27T00:22:18Z | Next — merged default qualification | B1 32768 DRAM 68.78%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 406.55 s | Met in trial, final check pending | c6f141e3fee |
-| DRAM, B1 at 32768 | ≥50% | 67.00% real prefix, 4.6724 ms | Met in trial, final check pending | 24bf08ffbbd |
+| DRAM, B1 at 32768 | ≥50% | 68.78% real prefix, 4.5515 ms | Met in trial, final check pending | eb55bea889d |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 229.64 tokens/s | Met in trial, final check pending | c6f141e3fee |
 | Served first token, same point | ≤56 ms | 43.612 ms | Met in trial, final check pending | c6f141e3fee |
 | GPQA Diamond | ≥159/198 | 152/198, 76.77% | Missed | 65950df9335 |
@@ -1691,3 +1691,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 ### Instrumented memory layout
 
 * 20261227-000359-c6f141e3fee, 180.033 s then reset and delay. During timing warmup in Timeline.with_expert_counts the grouped MoE static CB end at 1187968 overlapped the live allocation at 1187328 by 640 bytes. No valid measured prefix on this trial. The served and adapter programs already passed without the timing CB. CB36 used an entire 2048-byte tile for 32 raw uint32s. The last attention counter is at word 31 and the program copies exactly 128 bytes out of it. Allocate those 128 bytes, freeing 1920 bytes while keeping all counters. No change to uninstrumented launches. Estimate .06 h plus .10 h device through 32768. Compare new physical profile against the same inputs as c6f141e3fee, with a separate commit label.
+
+* 20261227-001804-eb55bea889d clean, 221.045 s. Static CB fix retains all stage clocks including attention and MoE writer statistics. [Physical results and attribution](measurements/eb55bea889d.md). B1 32768 4.5515 ms vs 3.1304 read, 68.777%. Mamba, attention, experts and head measured 1453.28, 715.12, 2129.99 and 211.79 µs with gaps of 554.47, 373.29, 433.09 and 18.92 µs. B16 21.3570 ms at 75.81%, 1224 distinct routed experts summed over all layers. T32768 3.952397 s vs .410865 FPU, 10.40%. At the earlier five 128/128 seeds the mean TTFT floor is 23.20955 ms. Since the profiler changed commit this is separately labeled. The tile sizes match 24bf08ffbbd on all 23 layers of each projection and the loaded head.
+* 5cf2b2527e6 T128 105.015 s. Mean of medians over 27 inputs at 12, 7, 14, 21, 28, 42 tiles 35.7957, 35.8524, 35.9528, 36.6528, 37.2375 and 38.1957 ms. Seven won 14/18 full inputs by .0092 ms on average but lost all nine partials by .1884 ms. No .31 ms opportunity realized. Keep 12 for T128. Full-model outputs exactly equal.
+* ecfb169a396 199.035 s. The single-barrier SSD mode 8 reduced layer 0 from 58.328 to 52.921 µs at 128, 103.295 to 94.400 at 256, 193.391 to 177.478 at 512, and 373.211 to 343.548 at 1024. Expected .682 ms per 1024. Counted inputs and prefix saves exact, default in d0dcd297223.
+* 12aea6fffbf combined full-DST QK/PV and direct stack passed exact controls on all 6 attention layers, 21 B16 packs vs solo, and B2/4/6/8 including sparse rows. Controls before and after the variant at 32768 B1 129.27→124.89→128.87 µs, B16 793.00→739.16→788.51. At 1048576 B1 1359.98→1289.13→1356.64, B16 19568.84→18726.22→19484.90. Expected 6-layer savings .415 and 4.804 ms at maximum. Default in 0bd0b4e4cda.
