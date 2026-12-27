@@ -453,7 +453,17 @@ def test_sampled_request_hook_stop_feeds_the_streamed_token_by_a_forced_step() -
     )
     assert completion.finish_reason == "halt" and 1 <= len(completion.token_ids) < 30
     assert session.committed == PROMPT + completion.token_ids and chain.inputs == session.committed
-    assert session.row_unconsumed and chain.log[-1].startswith("tail:")
+    assert not session.row_unconsumed and chain.log[-1].startswith("tail:")
+
+
+@pytest.mark.parametrize("tokens", (1, 9))
+def test_a_greedy_request_never_starts_from_the_token_a_sampled_one_left(tokens) -> None:
+    fresh = _session()[0].complete(PROMPT, 12, stop_ids=()).token_ids
+    for seed in range(6):
+        session, _ = _session()
+        request = step.Qwen38SamplingRequest(Qwen38SamplingParameters.official_thinking(seed=seed))
+        sampled = session.complete(PROMPT, tokens, stop_ids=(), sampling=request).token_ids
+        assert session.complete(PROMPT, 12, stop_ids=()).token_ids == fresh, (seed, sampled)
 
 
 def test_admission_refuses_what_the_rows_cannot_bound_and_the_one_row_loop_serves_them() -> None:

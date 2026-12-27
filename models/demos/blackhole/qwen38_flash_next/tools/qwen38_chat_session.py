@@ -1887,7 +1887,10 @@ class Qwen38ChatSession:
                             )
                         consume(steps)
             self.last_finish = finish
-            self.row_unconsumed = not chunk_stopped and (hook_stopped or finish in ("length", "disconnected"))
+            # After a sampled request the row holds its draw, not the argmax: the same prompt again must not start from it.
+            self.row_unconsumed = (
+                sampling is None and not chunk_stopped and (hook_stopped or finish in ("length", "disconnected"))
+            )
             position = self.chain.position()
             if position != len(self.committed):
                 raise Qwen38ChatChainError(
