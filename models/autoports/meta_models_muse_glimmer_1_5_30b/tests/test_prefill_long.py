@@ -1,7 +1,7 @@
 """Prefill time of very long prompts, traced, with the clock measured in the same window. Usage:
 full N          a cold prompt of N tokens from start to end, then the estimate from sampled chunks next to it
-sample N        only the estimate: 512-token chunks at 17 starts (KV pool of N tokens), integrated over the starts. Too low for N = 1M
-                (391 s for 513): the bursts end before the power limit has brought the clock down
+sample N        only the estimate: 512-token chunks at 17 starts (KV pool of N tokens), integrated over the starts. On a rested board too
+                low for N = 1M (391 s for 513): the clock is lower once the board has worked for minutes
 suffix N        one chunk of 256 and of 512 tokens behind cached prefixes of 4096 .. N tokens, next to its floor
 stages N [RxNH] 4 layers (0-3) with stage stamps at several starts up to N: where the time goes; 1x1: the 128-token bucket
 gaps N          all layers, 512-token chunks at three starts: cycles of a chunk by its own stamps next to its wall time, traced, back to back

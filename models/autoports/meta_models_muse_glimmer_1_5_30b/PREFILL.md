@@ -34,8 +34,8 @@ tiles = the defaults. FPU floor: attention's matmuls at HiFi3, feed-forward at H
 | 131072 | 22.3-22.4 | 1030-1037 | 8.42 | 38 % | 49 % |
 | 1048576 | 440 (estimate, too low: see below) | 1254 | 193.7 | 44 % | 47 % |
 
-1048576 is integrated from bursts of eight 512-token chunks at 17 starts; the same method gives 22.4 s at 131072. **It does not hold at 1M** (2026-12-27): with today's defaults it gives 391 s at 1233 MHz, the whole prompt from start to end takes 513 s
-at 991 MHz. The bursts last 2 s and end before the firmware has lowered the clock; in the long run all chips are at the power limit there too. Every estimate at 1048576 in this file is of that kind: compare them with each other in cycles, not with a served prompt. In the build served before the ring of 6
+1048576 is integrated from bursts of eight 512-token chunks at 17 starts; the same method gives 22.4 s at 131072. **It does not hold at 1M** (2026-12-27): with today's defaults it gave 391 s at 1233 MHz on a rested board; the whole prompt from start to end takes 513 and 518 s
+at 991 and 986 MHz, and the same bursts right after that give 516 s at 988 MHz. So the method is right and the clock is not: it depends on what the board did in the minutes before. Every estimate at 1048576 in this file is from a rested board: compare them with each other in cycles, not with a served prompt. In the build served before the ring of 6
 blocks, short exp and half sections (79feb21b193): 0.0230 / 0.505 / 4.58 / 24.1-24.3 / 619 s.
 
 Parts, time / own floor, seconds at 1350 MHz: stage stamps of a 4-layer program (3 sliding layers, 1 global), one run, times 13, interpolated over

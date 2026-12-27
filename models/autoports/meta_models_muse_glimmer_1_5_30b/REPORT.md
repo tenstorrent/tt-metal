@@ -1,4 +1,4 @@
-**Status:** current item: GPQA (198) and Omniscience (300) on build b14; every gate is met on it | started: 2026-12-27T07:24Z | next: why a served 1M-token prompt takes 521 s and not 391, the reply that ran into the cap, accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
+**Status:** current item: the DeepSWE reply that ran into the cap (replay on b14) and the 131K sweep with 2 to 7 users | started: 2026-12-27T08:37Z | next: where the energy of a 1M-token prefill goes, accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -129,9 +129,12 @@ GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the s
 | 32768 | 8 | 98.1 | 87.2 | 834 | 23.21 | 42.19 |
 | 32768 | 16 | 56.3 | 49.3 | 910 | 45.15 | 86.42 |
 | 131072 | 1 | 200.8 (4 requests) | not run | 201 | 23.2 | 23.3 |
+| 131072 | 2 | 272.8 (4) | not run | 614 | 35.7 | 48.6 |
+| 131072 | 4 | 172.0 (4) | not run | 692 | 61.5 | 100.0 |
+| 131072 | 7 | 104.8 (7) | not run | 756 | 101.0 | 180.1 |
 | 1047552 | 1 | 275 (1 request) | not run | 275 | 521 | 521 |
 
-131072 tokens with 2 to 7 users: the benchmark stopped itself (the first user's 1000 tokens were over before the second prompt was read); to be repeated with longer replies.
+131072 tokens: 7 users is what 1M tokens of shared KV holds with replies of up to 12,000 tokens. With 4 to 7 requests per point the text decides: single requests ran at 82 to 409 tokens/s, and 2 users came out faster than 1. The first token is the wait for the prompts before it, 23.2 s each at first and 25.7 s on average with 7.
 
 At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users got 64.7 tokens/s each on b10 at 4K (a cycle of 28.0 ms, 1.81
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
@@ -311,11 +314,11 @@ blocks passed on in chains. The table by part below is from before the last two.
 | 4096 | 0.51 | 0.193 | 38 % | not sampled |
 | 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
 | 131072 | 21.5 | 8.42 | 39 % | 52 % |
-| 1048576 | 513 (2026-12-27, b14's device code; 521 through the server) | 193.7 | 38 % | 51 % (991 MHz) |
+| 1048576 | 513 and 518, twice in a row (2026-12-27, b14's device code; 521 through the server) | 193.7 | 38 % | 51 % (991 MHz) |
 
 **The clock:** every chip runs at its power limit (114 to 125 W measured near the start of a prompt, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. A prompt of 1M tokens
-is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an estimate from bursts of 2 s, which ran at 1233 MHz
-before the firmware lowered the clock: wrong by 31 %. Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
+is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an estimate from a run of
+under a minute at 1233 MHz; the same estimate right after the two full runs gives 516 s at 988 MHz. So a board that has worked for minutes is slower than a rested one; why (temperature, most likely) is being measured. Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
 tokens instead of 256 costs more energy (31.9 against 30.4 J per chunk).
 
 The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one run of a 4-layer program times 13 ("-": no matmuls, should be hidden):
@@ -375,6 +378,8 @@ tests/test_served_accuracy.py 0.5 mid: half of each text prefilled, the rest dec
   above the formats alone but of their size. Following fp32 here would take weights finer than bfp8; bf16 would double the bytes each step reads.
 - Position 2544 of chain_agent (KL 3.4): the end-of-turn token of a tool output. What follows it is written by the harness, never sampled, and fp32 has no clear prediction there either (its best token has 11 %).
 
+**Short texts on b14's device code** (tests/test_served_accuracy.py 0.6 short, 2026-12-27; 14 texts, 2790 positions): KL mean 0.00209, p95 0.00392, top-1 99.25 %; reference 0.00258 / 0.00552 / 98.92. One position of agent_jinja has KL 2.0 (1.6 in an earlier run) and makes a third of the mean.
+
 ## Accuracy up to 131K tokens (served path, 5c29791abac)
 tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in chunks of 4096 tokens, then decoded teacher-forced; against fp32.
 
@@ -405,7 +410,7 @@ tests/test_long_accuracy.py long512k/part262k: the text above extended to 262144
 
 Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE reached was 324K.
 
-**Up to 395K** (03143f4a127, long512k/part393k; the six stretches above give the same values to the last digit):
+**Up to 395K** (03143f4a127, long512k/part393k; the six stretches above give the same values to the last digit; b14's device code gives all seven again, 2026-12-27):
 
 | positions | n | KL mean | KL p95 | top-1 % |
 |---|---|---|---|---|
