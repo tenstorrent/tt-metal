@@ -841,7 +841,7 @@ ttnn::Tensor with_whole_padding_tiles(const ttnn::Tensor& tensor, const ttnn::Sh
 DataType pad_dtype(const DataType dtype) {
     switch (dtype) {
         case DataType::BFLOAT4_B: return DataType::BFLOAT8_B;
-        case DataType::UINT8: return DataType::UINT16;
+        case DataType::UINT8:
         case DataType::INT8: return DataType::INT32;
         default: return dtype;
     }
