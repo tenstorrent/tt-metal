@@ -167,12 +167,14 @@ def run(
     specs.update(extra_cbs or {})
     expert_relay = gate_prefetch = 0
     paired_expert = prompt_groups and wide_expert and prompt_expert is not None
+    compact_expert = paired_expert and prompt_expert[0].dtype == ttnn.bfloat8_b
     if paired_expert:
         # Stream both planes in the capacity of the old single-column
         # FIFO. No column retention between waves in this schedule.
         assert len(prompt_expert) == 2 and prompt_tp is not None and ablation is None
         assert expert_burst == 12 and not carry_expert and not grouped_shared
-        assert all(t.dtype == ttnn.bfloat16 and t.shape == aux[0].shape for t in prompt_expert)
+        plane_type = ttnn.bfloat8_b if compact_expert else ttnn.bfloat16
+        assert all(t.dtype == plane_type and t.shape == aux[0].shape for t in prompt_expert)
         share_up = page_pack = reader_gather = early_scatter = 0
         shared_tail &= 2
         dense_tiles = 1 if x.shape[-2] > 128 or independent_rows else 0
@@ -232,7 +234,7 @@ def run(
         specs[15] = (90, ttnn.bfloat16)
     if union_shared:
         assert union_shared in (1, 2, 3) and union_wave == 2 and trim_union and batch in (2, 4, 6, 8, 16)
-        if aux[0].dtype == ttnn.bfloat8_b:
+        if compact_expert or aux[0].dtype == ttnn.bfloat8_b:
             # CB55 holds the up matrix and CB3 is dedicated to the BF16 router.
             # CB51 shares CB15's down format during the final accumulation.
             assert aux[1].dtype == ttnn.bfloat8_b and not prompt_groups
@@ -395,7 +397,7 @@ def run(
             specs[51] = (15, ttnn.bfloat16)
             specs[54] = (15, ttnn.bfloat16)
     if mode == "MOE":
-        if aux[0].dtype == ttnn.bfloat8_b:
+        if compact_expert or aux[0].dtype == ttnn.bfloat8_b:
             # Router weights are BF16. Keep its FIFO separate from the experts.
             specs[55] = (specs[3][0], ttnn.bfloat8_b)
             specs[3] = (24, ttnn.bfloat16)
@@ -907,7 +909,7 @@ def run(
         if union_wave:
             defines.append(("SIX_SLICES", str(union_wave)))
     if mode == "MOE":
-        if aux[0].dtype == ttnn.bfloat8_b:
+        if compact_expert or aux[0].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_UP", "1"))
         if aux[1].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_DOWN", "1"))

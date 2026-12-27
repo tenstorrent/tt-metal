@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from .bfp import quantizer, self_test
 from .gate_alignment import aligned, bf, coarse, load
 
 
@@ -35,7 +36,7 @@ def errors(x, w):
     return values
 
 
-def measure(weights, paths, capture, index):
+def measure(weights, paths, capture, index, pack=None):
     def get(suffix):
         key = f"backbone.layers.{index}." + suffix
         with safe_open(weights / paths[key], framework="pt") as f:
@@ -65,6 +66,18 @@ def measure(weights, paths, capture, index):
     rows, slots = rows[:8], slots[:8]
     x = norm[rows]
     w = get(f"mixer.experts.{expert}.up_proj.weight")[:464]
+    if pack is not None:
+        vals = errors(x, w[::5])
+        upper = coarse(x, 5, 8)
+        lower = bf(x - upper)
+        ref = x @ w[::5].T
+        for k in (4, 5, 6):
+            hi = pack(coarse(w, k, 8).contiguous())
+            lo = pack((w - hi).contiguous())
+            assert torch.equal(bf(w - hi), w - hi)
+            z = sum(aligned(a, b[::5]) for a in (upper, lower) for b in (hi, lo))
+            vals[f"compact{k}"] = round(float((z - ref).norm() / ref.norm()) * 1e6, 3)
+        return dict(layer=index, expert=int(expert), up=vals)
     down = get(f"mixer.experts.{expert}.down_proj.weight")[:, :464]
     activated = (x @ w.T).relu().square() * exact[rows, slots, None].float()
     gate = get("mixer.gate.weight")
@@ -84,12 +97,18 @@ if __name__ == "__main__":
     a.add_argument("weights", type=Path)
     a.add_argument("capture", type=Path)
     a.add_argument("--layers", type=int, nargs="+", default=[1, 3, 6, 22, 38, 47])
+    a.add_argument("--compact", action="store_true")
     args = a.parse_args()
+    pack = quantizer(2) if args.compact else None
+    if pack is not None:
+        self_test(pack)
     torch.set_num_threads(2)
     paths = json.loads((args.weights / "model.safetensors.index.json").read_bytes())["weight_map"]
     start = time.monotonic()
     for index in args.layers:
         print(
-            json.dumps(dict(**measure(args.weights, paths, args.capture, index), elapsed=time.monotonic() - start)),
+            json.dumps(
+                dict(**measure(args.weights, paths, args.capture, index, pack), elapsed=time.monotonic() - start)
+            ),
             flush=True,
         )

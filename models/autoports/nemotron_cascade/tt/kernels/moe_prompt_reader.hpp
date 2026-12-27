@@ -64,19 +64,20 @@ inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t
 #error "Cannot retain a double up column in 84 tiles"
 #endif
 inline void stream_pair(uint32_t first) {
-    static_assert(expert_up == 3 && expert_up_bytes == 2048);
-    const InterleavedAddrGen<true> high = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 2048};
-    const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(22), .page_size = 2048};
+    static_assert(expert_up_bytes == 1088 || expert_up_bytes == 2048);
+    const InterleavedAddrGen<true> high = {
+        .bank_base_address = get_arg_val<uint32_t>(16), .page_size = expert_up_bytes};
+    const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(22), .page_size = expert_up_bytes};
     for (uint32_t start = 0; start < 84; start += 6) {
-        cb_reserve_back(3, 12);
-        const uint32_t dest = get_write_ptr(3);
+        cb_reserve_back(expert_up, 12);
+        const uint32_t dest = get_write_ptr(expert_up);
         for (uint32_t j = 0; j < 6; ++j) {
             const uint32_t page = first + (start + j) * 15;
-            noc_async_read_page(page, high, dest + j * 4096);
-            noc_async_read_page(page, low, dest + j * 4096 + 2048);
+            noc_async_read_page(page, high, dest + 2 * j * expert_up_bytes);
+            noc_async_read_page(page, low, dest + (2 * j + 1) * expert_up_bytes);
         }
         noc_async_read_barrier();
-        cb_push_back(3, 12);
+        cb_push_back(expert_up, 12);
     }
 }
 #endif

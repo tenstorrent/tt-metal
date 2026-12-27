@@ -30,6 +30,8 @@ def check_precision(data):
         paired,
         paired | {"value_planes"},
         paired | {"expert_planes"},
+        paired | {"expert_planes", "expert_plane_tile"},
+        paired | {"value_planes", "expert_planes", "expert_plane_tile"},
         paired | {"value_planes", "expert_planes"},
     ):
         raise ValueError("Incomplete precision descriptor")
@@ -39,6 +41,7 @@ def check_precision(data):
             "expert_planes" not in data
             or (0 < data["expert_planes"] < 1 << MOE and data["expert_planes"].bit_count() <= data["experts"])
         )
+        and data.get("expert_plane_tile", 2048) in (1088, 2048)
         and 0 <= data["attention"] <= 4
         and 0 <= data.get("key_planes", 0) <= ATTN
         and ("value_planes" not in data or 1 <= data["value_planes"] <= data["key_planes"])

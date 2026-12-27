@@ -122,18 +122,20 @@ def cbs():
 
 
 def prompt_weights(mesh, snapshot, index, state):
-    """Two exact checkpoint components, cached as independent TP4 archives."""
+    """Cache each high and residual plane separately, by its physical format."""
     from .projection_planes import expert_pair
     from .weight_cache import expert
 
+    compact = os.getenv("CASCADE_COMPACT_EXPERT", "0") == "1"
+    dtype = ttnn.bfloat8_b if compact else ttnn.bfloat16
     planes = None
 
     def get(i):
         nonlocal planes
         if planes is None:
-            planes = expert_pair(state)
+            planes = expert_pair(state, compact=compact)
         return planes[i]
 
-    hi = expert(mesh, snapshot, index, "up-k8-high", ttnn.bfloat16, lambda: get(0))
-    lo = expert(mesh, snapshot, index, "up-k8-low", ttnn.bfloat16, lambda: get(1))
+    hi = expert(mesh, snapshot, index, "up-k8-high", dtype, lambda: get(0))
+    lo = expert(mesh, snapshot, index, "up-k8-low", dtype, lambda: get(1))
     return hi, lo

@@ -53,7 +53,8 @@ def prompt_bytes(data, storage):
     up = storage["up_tile"]
     mask = storage.get("precision", {}).get("expert_planes", 0) if data["length"] >= 128 else 0
     if mask:
-        up = [(up if isinstance(up, int) else up[i]) * (1 + ((mask >> i) & 1)) for i in range(MOE)]
+        paired = 2 * storage["precision"].get("expert_plane_tile", 2048)
+        up = [paired if mask & (1 << i) else (up if isinstance(up, int) else up[i]) for i in range(MOE)]
         values["shared"] = expert_bytes([2] * MOE, up, storage["down_tile"])
     values["routed"] = expert_bytes(data["experts"], up, storage["down_tile"])
     compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
