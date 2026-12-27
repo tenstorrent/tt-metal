@@ -438,6 +438,19 @@ if __name__ == "__main__":
     parser.add_argument("--relay-sweep", action="store_true")
     parser.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
+    if any(
+        (
+            args.owner_sweep,
+            args.admission_sweep,
+            args.routing_sweep,
+            args.sender_sweep,
+            args.dual_sweep,
+            args.compare_probe,
+            args.compare_stripe,
+            args.compare_workers,
+        )
+    ):
+        os.environ.setdefault("CASCADE_TP_OWNER", "0")
     if args.sender_sweep:
         args.compare_workers = True
         os.environ.setdefault("CASCADE_TP_SENDER_SCHEDULE", "0")

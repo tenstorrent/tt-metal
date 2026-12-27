@@ -2671,3 +2671,109 @@ All eight nonzero block sizes passed the C++ threshold checks
 (7,240,000 randomized updates and 958 missing-source checks)
 and sender mocks (75,264 payloads, 107,520 directed hops).
 Fifteen SFPI compiles included grouped and standalone writers.
+
+### Helper placement and credit waits
+
+* 292d50393cf, 23:46:58–23:47:44 UTC. 0.384 h queue,
+  0.013 h device. 0.094 h active including the pilot,
+  fix and repeat, versus 0.21 h and 0.04 h estimated. Corrected
+  indexing and all exact tests passed. For the direct T1024
+  default layout the sender used 57.74 µs per group averaged
+  over all groups and helper endpoints. Gate waits were 16.79,
+  0.03, 4.88 and 5.72 µs, issue 29.62 µs, flush and release
+  0.72 µs. The invasive per-send timers observed 1.88 and
+  1.87 µs waiting in the two directions but also raised issue
+  to 33.81 µs. The measurements support targeting receive
+  acknowledgements before local credit checks.
+* With all-gather, y4 and y9 direct/M/attention T128 measured
+  69.084/88.231/86.630 µs vs 72.262/91.242/88.438 control,
+  T1024 479.045/514.085/513.750 vs 484.761/516.911/517.486.
+  This projects to 0.153 and 0.219 ms. The T1024 direct
+  controls varied by 6.2 µs themselves. Staggering source
+  ranks cost 0.171 ms in T1024, a coprime packet stride cost
+  0.036 ms and combining both saved 0.021 ms. Keep the original
+  destination order. Compare placement separately on the
+  stronger owner path.
+
+### Combined admission and alternate receivers
+
+* c13d082c840, 23:53:12–23:54:26 UTC. 0.326 h queue,
+  0.021 h device shared by both trials. Including the shared
+  comparison, about 0.084 active h for multiple thresholds
+  and 0.067 active h for alternating receivers (estimated
+  0.15 and 0.17 h). All exact checks passed. With T1024 the
+  two-threshold 8,1,3 control recovered 1.335 ms. Incremental
+  releases in groups of 3/4/6/7/8 packets recovered
+  1.460/1.464/1.443/1.481/1.448 ms. Combining priming with
+  early publication and two thresholds recovered 1.427 ms.
+  Changing the receiver every group recovered 1.322 ms,
+  or 1.428 with six-packet releases. The extra ACK overlap
+  did not improve the whole exchange. Retain these only for
+  comparison with the result-owner schedule.
+
+### Grouped expert transfer results
+
+* 8b5a3e3bc42, 23:55:49–23:57:08 UTC, 0.247 h queue and
+  0.022 h device. 0.065 active h vs 0.14 estimated. The
+  joined projection and expert transfer alternatives passed
+  full and partial checks with all ranks and repeated traces.
+  The helper and sampler bases were unchanged at 1,204,224
+  and 1,187,584. Owner 2 won at every length in every sampled
+  layer. Savings in µs from paired samples. Scale M and GQA
+  by 23 and six, E1 BF16 by 18, E51 compressed by five.
+  The projected savings at T128/1024 were 0.64 and 6.84 ms.
+
+| Length | M | GQA | E1 | E51 | Owner 2 total ms | Owner 1 total ms | Early gather total ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+|128|8.35|8.00|12.49|13.80|0.534|0.341|0.020|
+|256|29.58|29.29|28.55|30.85|1.524|1.183|0.167|
+|512|62.87|62.62|60.70|65.93|3.244|2.399|0.462|
+|1024|129.61|129.88|133.14|141.80|6.866|5.048|1.540|
+
+### Joined result-owner check and default
+
+* 296a33e7a88, Dec 26 23:57:09–Dec 27 00:02:23 UTC.
+  0.226 h queued, 0.087 h on board, about 0.044 h host
+  including the settings check. Estimated 0.18 active h.
+  Allocation tracking allowed the 34 control and candidate
+  traces together in the 256,000,000 B region.
+* All 7,340,032 logits across ordinary lengths
+  65/127/128/161/255/256/289/511/512/641/1023/1024/1152/2048
+  plus three forced steps per prompt exactly matched all-gather.
+  So did all 19,660,800 logits across packed P128 widths
+  2/3/4/6/7/8 and four forced steps per user. Full rank
+  cache checks on seven cases matched 7,840,415,744 bytes.
+  Sampled IDs and prefix restores agreed. Every ordinary
+  shape was faster. Medians over five alternating pairs
+  include device sampling and host overhead within prefill.
+
+| Tokens | Gather ms | Owner 2 ms | Median paired saving ms |
+|---:|---:|---:|---:|
+|128|39.176|38.612|0.619|
+|256|52.181|50.628|1.568|
+|512|73.155|69.935|3.205|
+|1024|116.537|109.864|6.674|
+|2048|235.205|221.922|13.287|
+
+* Use mode 2 by default on supported FP32 worker-pair schedules.
+  Set CASCADE_TP_OWNER=0 to restore all-gather or 1 to wait for
+  all local deposits before sending. BF16 result buffers, fused
+  scanner experiments, other layouts and explicit all-gather
+  probes keep their own schedules. Checked fallback and override
+  selection across 864 host configurations.
+
+### Additional owner permit and placement sweep
+
+* 804af7c03c0, Dec 27 00:02:23–00:03:59 UTC. About 0.266 h
+  queued, 0.027 h device, 0.05 h active host vs 0.15 active h
+  estimated overall. The isolated cases passed exact checks.
+  Predicted incremental gains 0.05–0.12 ms at T128 and 0.44 ms
+  at T1024. Early rows plus three-packet rolling gates
+  were the best variant at both lengths, adding only 0.057
+  and 0.051 ms on top of 0.626 and 6.981 ms. Publishing
+  early without new gates lost 0.010/0.157 ms, grouping
+  four post rows lost 0.050/0.042 ms, and moving the two
+  helpers with early release to y4 and y9 gained 0.022
+  and lost 0.115 ms. The best incremental gains are smaller
+  than the trial-to-trial changes in the owner control. Keep
+  the two release thresholds already validated end to end.

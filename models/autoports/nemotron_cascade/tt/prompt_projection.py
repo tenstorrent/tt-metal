@@ -24,6 +24,18 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
+def _owner_mode(worker_gates, sender_schedule, *, fp_output=True, fused_scan=False):
+    """Keep explicit all-gather probes and unsupported layouts on their own transport."""
+    if (mode := os.getenv("CASCADE_TP_OWNER")) is not None:
+        return int(mode)
+    if not fp_output or fused_scan or not worker_gates or sender_schedule != 2:
+        return 0
+    controls = ("DUAL", "ORDER", "CYCLES", "BALANCE", "LEAD", "CHUNK", "STORE", "ROTATE")
+    if any(int(os.getenv(f"CASCADE_TP_{key}", "0")) for key in controls):
+        return 0
+    return 2
+
+
 def _ring(
     collective,
     kernels,
@@ -93,7 +105,7 @@ def _ring(
                 writer_flags.append(("TP_ALT_GATE", "1"))
                 sender_flags.append(("TP_ALT_GATE", "1"))
     if expert_writers is not None:
-        owner = int(os.getenv("CASCADE_TP_OWNER", "0"))
+        owner = _owner_mode(worker_gates, sender_schedule, fp_output="FP32_OUTPUT" in dict(kernels[1].defines))
         if owner:
             if owner not in (1, 2) or "FP32_OUTPUT" not in dict(kernels[1].defines):
                 raise ValueError("Expert owner reduction requires mode 1 or 2 and FP32 output")
@@ -394,7 +406,7 @@ def _run(
             if granule < 4:
                 flags.append(("POST_GRANULE", str(granule)))
     if post:
-        owner = int(os.getenv("CASCADE_TP_OWNER", "0"))
+        owner = _owner_mode(worker_gates, sender_schedule, fp_output=fp_output, fused_scan=scan is not None)
         if owner:
             if owner not in (1, 2) or not fp_output or scan is not None:
                 raise ValueError("Use TP_OWNER=1 or 2 with standalone FP32 output")
