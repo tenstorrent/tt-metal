@@ -932,6 +932,11 @@ class Qwen4MTPForCausalLM:
                 if grids is None or grids[i] is None or len(pixels[i]) != len(grids[i]):
                     raise Qwen4RequestError(f"one {kind} with its pixels and grid per item")
                 for p, g in zip(pixels[i], grids[i]):
+                    # The runner aligns every field with the request's media features.  A video-only
+                    # feature therefore carries ``pixel_values=[None]`` / ``image_grid_thw=[None]``
+                    # (and an image-only feature has the equivalent video holes); those are not items.
+                    if p is None and g is None:
+                        continue
                     if p is None or g is None:
                         raise Qwen4RequestError(f"one {kind} with its pixels and grid per item")
                     items.append((kind, p, g))

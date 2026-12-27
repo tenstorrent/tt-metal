@@ -306,8 +306,9 @@ def test_a_video_request_is_served_with_its_frames_in_prompt_order():
         p += [900 + f, VS_TOK] + [VPAD] * k + [VE_TOK]
     p += [1 + (i * 11) % 900 for i in range(8)]
     kw = dict(
-        pixel_values=[None],
-        image_grid_thw=[None],
+        # The real runner always emits its base image fields; a video feature has no image payload.
+        pixel_values=[[None]],
+        image_grid_thw=[[None]],
         pixel_values_videos=[[torch.zeros(t * h * w, 1536, dtype=torch.bfloat16)]],
         video_grid_thw=[[torch.tensor([t, h, w])]],
         mm_placeholder_offsets=[[6]],
@@ -320,6 +321,32 @@ def test_a_video_request_is_served_with_its_frames_in_prompt_order():
     assert vp.lanes == [i for i, tok in enumerate(p) if tok == VPAD]
     # one tower call for the video item, its grid is the video grid
     assert len(a.vision.encoded) == 1 and a.vision.encoded[0][1] == [t, h, w]
+
+
+def test_an_image_and_video_request_skips_the_runners_cross_modality_holes():
+    """The runner aligns both modalities' fields with both features; only the real payload pairs are items."""
+    a, model, drv = make(4, Vis())
+    sim = fk.PluginSim(a)
+    image = img_prompt()
+    video = []
+    for f in range(2):
+        video += [900 + f, VS_TOK] + [VPAD] * 4 + [VE_TOK]
+    p = image + video
+    kw = dict(
+        pixel_values=[[torch.zeros(4 * 8, 1536, dtype=torch.bfloat16), None]],
+        image_grid_thw=[[torch.tensor([1, 4, 8]), None]],
+        pixel_values_videos=[[None, torch.zeros(2 * 4 * 4, 1536, dtype=torch.bfloat16)]],
+        video_grid_thw=[[None, torch.tensor([2, 4, 4])]],
+        mm_placeholder_offsets=[[6, len(image)]],
+        mm_placeholder_lengths=[[8, len(video)]],
+        mm_identifiers=[["i0", "v0"]],
+    )
+    r, deltas = prefill_with(sim, p, 10, **kw)
+    assert deltas.tolist() == [-S]
+    assert [g for _, g in a.vision.encoded] == [[1, 4, 8], [2, 4, 4]]
+    ((user, vp),) = drv.vlog
+    assert vp.lanes == [i for i, tok in enumerate(p) if tok in (PAD, VPAD)]
+    assert a.vision.built[0][1] == [(1, 4, 8), (1, 4, 4), (1, 4, 4)]
 
 
 def test_a_bad_image_row_stops_the_whole_batch_before_the_text_row_is_prefilled(expect_error):
