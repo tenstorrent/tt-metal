@@ -186,6 +186,23 @@ class Model:
         self.pages = pages
         ttnn.synchronize_device(self.mesh)
         print(f"Cascade allocated {pages*block} KV tokens on TP4", flush=True)
+        if os.getenv("CASCADE_DRAM_BYTES") == "1":
+            view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+            print(
+                "Cascade DRAM per rank",
+                json.dumps(
+                    {
+                        field: view.num_banks * getattr(view, field + "_per_bank")
+                        for field in (
+                            "total_bytes",
+                            "total_bytes_allocated",
+                            "total_bytes_free",
+                            "largest_contiguous_bytes_free",
+                        )
+                    }
+                ),
+                flush=True,
+            )
 
     def _forward(self, batch, observe=None, head=True):
         x = self.embeddings[0]
