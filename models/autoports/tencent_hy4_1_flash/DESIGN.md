@@ -360,11 +360,13 @@ Loop of the text or broken state: tests/test_loop.py, rule before its run. It re
 
 - A freshly read prompt on the soak's build gives the soak's reply, its first 12 tokens and the 14 different ones. By the soak's seed its first one-user stretch of slot 2 ran straight behind the fresh prompt, so nothing was left over from other stretches.
 - The two builds differ in the order in which prefill adds the experts' sums (chunks of 512 and 2,048). On the soak's build the first choice is a near tie (26089 at 14.43, 2122 at 14.39); with item 8 it is 14.02 against 14.68. 26089 leads straight into a cycle of 14 tokens.
-- fp32 on the reply of the item 8 build, slot 2: KL 0.0070, top-1 98.8 % greedy; 0.0037 and 99.2 % at T = 1. The soak's own reply: see below.
+- fp32 on the reply of the item 8 build, slot 2: KL 0.0070, top-1 98.8 % greedy; 0.0037 and 99.2 % at T = 1. The soak's own reply (14 tokens, on the old order of the sums) was **not** put through fp32: the host could not give the 100 GB asked for that pass (89 when idle), the soak no longer decodes greedily, and the final build's reply is judged. So the rule above was applied to the item 8 reply only.
 - At T = 1 every slot has at least 36 different tokens in both programs on both builds; all logits of the one-user steps are finite.
 
 **The soak's form from f9296ff232a on:** all slots sampled at T = 1 with a seed each, the limit of 20 unchanged. Before the first stretch every slot gives 32 tokens by either program behind freshly read prompts, and every later stretch has to begin with them: until then the soak took its first stretch as the reference and could not see a state that was wrong from the start. On a stand-in backend with such a fault planted the new form fails and the old one passes.
 Greedy decoding is no longer in the soak. It is covered by tests/test_step16.py state (16 users' 4,096 greedy tokens repeated behind other steps, three users against the one-user program, 1227_162224) and on the server by serve/checks/determinism.py (half of its requests), stress.py and repeat_busy.py. None of these runs greedily for 30 minutes.
+
+**The final build's soak in this form: passed** (1227_171537_soak, b65827b9127, arguments 30 5): 75,039 steps of 16 users, 7,237 of one, 772 stretches, 1,639 prompts, 97 long prompts read whole, 0 wrong, 32 fresh references. Different tokens in 256: 10 of the 16 one-user slots were counted (41 to 102), all 16 of the 16-user program (20 to 93; slot 1 has 20, exactly the limit).
 
 ### Not done: 8-bit routed experts in a few layers (on paper, 14:21Z; decided by the coordinator)
 Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
