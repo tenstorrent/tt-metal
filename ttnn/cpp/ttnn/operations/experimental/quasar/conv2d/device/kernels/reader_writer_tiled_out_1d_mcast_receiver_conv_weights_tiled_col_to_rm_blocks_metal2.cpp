@@ -32,6 +32,8 @@ void kernel_main() {
     constexpr uint32_t bias_ntiles = get_arg(args::bias_ntiles);
 
     constexpr uint32_t out_num_blocks_h = get_arg(args::out_num_blocks_h);
+    // The weights ring holds one block (not one per kernel row): receive every block again each round.
+    constexpr bool weights_resend = get_arg(args::weights_resend) == 1;
 
     constexpr bool fuse_bias = get_arg(args::fuse_bias);
 
@@ -203,7 +205,7 @@ void kernel_main() {
 
             // Receive weights
             cb_weight_obj.reserve_back(weight_block_num_tiles);
-            if (bh == 0) {
+            if (bh == 0 || weights_resend) {
                 // Set weights semaphore value to INVALID
                 weights_mcast_receiver_sem.set(INVALID);
 

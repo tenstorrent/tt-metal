@@ -1434,15 +1434,29 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // (both are single-thread steps), and when T chunks would not fit the DFB stride (under 1 MB).
     // Also kept at one thread when the weights or bias ring is too large to share between engines
     // (engines_for_shared_rings).
+    // Weights ring of several blocks (one per kernel row, read once and resident) that is too large to share while
+    // one block is not: the ring becomes one block and the weights writers send every block again each round
+    // (weights_resend). Nothing changes when the resident ring can be shared, or when one engine is all there is.
     const bool act_chunk_entries = height_sharded && !is_conv_1d_depthwise_conv;
     const uint32_t act_chunk_bytes = cb(Conv2dCb::ACT).page_size * act_block_num_tiles;
     uint32_t conv_threads = 1;
+    bool weights_resend = false;
     if (arch_is_quasar && act_chunk_entries && !needs_act_block_zero_out && !config_tensors_in_dram) {
-        conv_threads = ttnn::operations::experimental::quasar::matmul::utilities::engines_for_shared_rings(
-            std::min<uint32_t>(4, num_blocks_act_h_per_core),
-            {cb(Conv2dCb::WEIGHTS).num_pages, has_bias ? cb(Conv2dCb::BIAS).num_pages : 0});
-        while (conv_threads > 1 && static_cast<uint64_t>(act_chunk_bytes) * conv_threads >= (1u << 20)) {
-            --conv_threads;
+        const auto engines_for = [&](uint32_t weights_ring_tiles) {
+            uint32_t engines = ttnn::operations::experimental::quasar::matmul::utilities::engines_for_shared_rings(
+                std::min<uint32_t>(4, num_blocks_act_h_per_core),
+                {weights_ring_tiles, has_bias ? cb(Conv2dCb::BIAS).num_pages : 0});
+            while (engines > 1 && static_cast<uint64_t>(act_chunk_bytes) * engines >= (1u << 20)) {
+                --engines;
+            }
+            return engines;
+        };
+        conv_threads = engines_for(cb(Conv2dCb::WEIGHTS).num_pages);
+        if (conv_threads == 1 && cb(Conv2dCb::WEIGHTS).num_pages > weight_block_num_tiles &&
+            engines_for(weight_block_num_tiles) > 1) {
+            access_cb_info_by_name(cb_info, Conv2dCb::WEIGHTS).num_pages = weight_block_num_tiles;
+            weights_resend = true;
+            conv_threads = engines_for(weight_block_num_tiles);
         }
     }
     const uint32_t weight_rounds = (num_blocks_act_h_per_core + conv_threads - 1) / conv_threads;
@@ -1891,6 +1905,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             ctas.insert({"bias_ntiles", bias_ntiles_per_core});
             // One weights pass per round of conv_threads height blocks (every engine reads the same pass).
             ctas.insert({"out_num_blocks_h", weight_rounds});
+            // The weights ring holds one block: send every block again each round, not only on the first.
+            ctas.insert({"weights_resend", (uint32_t)weights_resend});
             ctas.insert({"fuse_bias", (uint32_t)has_bias});
             ctas.insert({"split_reader_enabled", (uint32_t)enable_split_reader});
             ctas.insert({"activation_reuse_enabled", (uint32_t)(enable_activation_reuse && height_sharded)});

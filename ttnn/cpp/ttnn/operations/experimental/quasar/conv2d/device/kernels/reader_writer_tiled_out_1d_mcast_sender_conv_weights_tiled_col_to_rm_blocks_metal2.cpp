@@ -40,6 +40,8 @@ void kernel_main() {
     constexpr uint32_t bias_ntiles = get_arg(args::bias_ntiles);
 
     constexpr uint32_t out_num_blocks_h = get_arg(args::out_num_blocks_h);
+    // The weights ring holds one block (not one per kernel row): read and send every block again each round.
+    constexpr bool weights_resend = get_arg(args::weights_resend) == 1;
 
     constexpr bool fuse_bias = get_arg(args::fuse_bias);
 
@@ -238,7 +240,7 @@ void kernel_main() {
 
             // Do weights read + mcast
             cb_weight_obj.reserve_back(weight_block_num_tiles);
-            if (bh == 0) {
+            if (bh == 0 || weights_resend) {
                 uint32_t weight_row_start_tile_id = weight_current_block_start_tile_id + weight_h_offset;
 
                 uint32_t weight_write_offset = 0;
