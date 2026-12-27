@@ -330,6 +330,20 @@ To turn guesses on (HY41_GUESS=8, default 0), in this order:
 16 guesses only if 8 keep their forecast: they need rings of 22,32 slots (HY41_SLOTS), which are not the default, and all of 2 to 5 again.
 Not measured at all so far: any step time with guesses. What passed with them: layers 1-3 for 40 steps (1226_081903_step16, bits of copies in other rows included).
 
+**Taken up again for the final build (2026-12-27 09:10Z), off until switched on by the coordinator. Rules, written before any of these runs; they replace the list above:**
+1. The stop of 1226_074220 needs a cause by 11:30Z, else guesses stay off and nothing below is run. That run left no dump, so which core waited for what is not known and cannot be read any more.
+   What is known of it: silence, nothing else. The candidate is the cause of the other stop: the host's row of the lookup tables later than the 222 ms after which waits in tests give up (tables read
+   from the disk). Test: the same commit and arguments with the tables pushed out of the page cache, once with 8 guesses and once with none (work/hang/cold2.sh), each with a dump.
+   **Explained** if both runs either stand with the host's row as the first wait given up on every chip's hub and all other cores' first waits for that step or later, or are alive (pages still being read)
+   after more than 150 s of silence. Anything else, also a stand with another first wait in only one of the two: not explained, dropped.
+   Besides: the guessing code read against every defect found since (tags met by data, values returned by atomics, loopback multicasts, arrival flags, multicasts in no order).
+2. 8 guesses, today's code, fitted experts: 16 different texts at 4K and real routes at 32K: every logit equal to the build without; share of guesses needed; fixed and free step; and four paths, each
+   counted, each forced, each above 0: guess right, guess wrong, ring full, nothing to guess.
+3. 16 guesses only if 8 pass, the same tests. The setting is kept only from **0.3 ms per step at 32K** on (fixed step, corrected to the share needed with 16 different texts), and only if it is not slower than
+   without by more than 0.05 ms at 4K, 128K and 1M.
+4. A soak of 30 minutes with it: 0 wrong, no stop. All through by 17:30Z, otherwise it does not ship.
+Estimate: 2.5 h, half of it waiting for the boards; gain 0.60 ms (8) or 1.0 ms (16) of 21.4 at 32K.
+
 Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
 - 1226_112107_g8: **shown from its dump** (work/hang/g8.1.npz). On all four chips the hub's first wait that gave up is the one for the host's engram
   rows of the 4th step (item 72 since the start): wanted feed 7, had 6, and the step's header says 7. Every other core's first wait is for that item or a
