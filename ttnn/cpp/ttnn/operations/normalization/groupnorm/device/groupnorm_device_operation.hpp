@@ -20,6 +20,10 @@ namespace ttnn::prim {
 struct GroupNormInterleavedPlan {
     bool replay_group_1 = false;
     bool replay_group_2 = false;
+    // num_out_blocks the plan is sized for; empty when no plan applies (sharded or not Welford).
+    std::optional<std::uint32_t> num_out_blocks;
+    // Whether normalize uses the FP32 row_affine DFB (Blackhole); off when the DFBs would not fit in L1 with it.
+    bool row_affine = false;
 };
 
 struct GroupNormDeviceOperation {

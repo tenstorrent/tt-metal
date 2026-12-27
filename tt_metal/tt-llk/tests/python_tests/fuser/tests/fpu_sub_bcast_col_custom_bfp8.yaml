@@ -1,0 +1,18 @@
+# Subtraction with a column-broadcast source B and a Bfp8_b source A spanning two tiles per
+# unpack call: each source A tile starts with its own exponent section, so the unpacker has to
+# start every tile at its own L1 address.
+
+supported_archs: ["wormhole", "blackhole"]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [32, 64], format: Bfp8_b}
+  - {name: b, dims: [32, 64], format: Float16_b}
+  - {name: out, dims: [32, 64], format: Float16_b}
+
+operations:
+  - math:
+      - {type: Fpu, operation: SubBcastColCustom, unpacker: SubBcastColCustomUnpacker, broadcast_type: COL, in0: a, in1: b, block_tiles: [1, 2]}
+    pack:
+      - {output: out, packer: Packer, block_tiles: [1, 2]}

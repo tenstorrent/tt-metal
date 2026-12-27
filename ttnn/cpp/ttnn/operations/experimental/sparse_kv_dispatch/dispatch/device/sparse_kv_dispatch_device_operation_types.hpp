@@ -55,16 +55,6 @@ struct SparseKvDispatchParams {
     // The plan build's generation (replay != 0; not hashed, a common runtime arg): the record holds it and a replay
     // of another generation routes instead (the caller's skip_exchange / replay flags belong to one plan build).
     uint32_t replay_generation = 0;
-    // One program for the mesh (every chip the same cores) instead of a program per chip, each with its own
-    // placement next to its Ethernet cores: one enqueue on a large mesh (less host time a call), slower
-    // ports on chips whose Ethernet cores are elsewhere. Falls back to a program per chip when the chips' cores do not
-    // fit one placement. Hashed.
-    bool single_program = false;
-    // Do nothing for chunks starting before this row (0: always run), read on device from chunk_start_tensor. Hashed.
-    uint32_t active_from = 0;
-    // Land each row at its own cache row of the output (the layout a full-prefix gather writes) instead of its compact
-    // page: readers keep the natural indices, and there is no rank table. Hashed.
-    bool natural_landing = false;
 };
 
 // Reserve space for the largest set of recorder streams the factory can place.
@@ -83,15 +73,14 @@ struct SparseKvDispatchInputs {
     Tensor input_tensor;   // KVPE cache, sharded over rows (dim 2) across the whole mesh
     Tensor output_tensor;  // the compact buffer (sparse_kv_dispatch_create_output_buffer)
     Tensor table;          // this chip's plan table (sparse_kv_plan's first output)
-    // sparse_kv_plan's rank table: a row lands at its owner's run base + its rank within the owner's run (none with
-    // natural_landing)
-    std::optional<Tensor> rank_table;
+    // sparse_kv_plan's rank table: a row lands at its owner's run base + its rank within the owner's run
+    Tensor rank_table;
     Tensor inbox;  // one slot per chip
     std::optional<Tensor> batch_index_tensor;
     // The routing record (replay != 0): a tensor of sparse_kv_dispatch_replay_spec, one per plan build.
     std::optional<Tensor> replay_buffer;
-    // The chunk start row (active_from): a 1-element uint32 DRAM tensor, read on device.
-    std::optional<Tensor> chunk_start_tensor;
+    // Optional suffix of the virtual cache, shared by all slots (batch zero).
+    std::optional<Tensor> workspace;
 };
 
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

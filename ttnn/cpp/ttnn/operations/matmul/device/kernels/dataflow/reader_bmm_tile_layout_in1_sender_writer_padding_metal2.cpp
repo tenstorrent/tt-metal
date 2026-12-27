@@ -17,6 +17,8 @@
 //   IN1_SHARDED               -- in1 arrives in the resident dfb::in1 shard; no tensor binding
 //   IN1_DRAM_WIDTH_SHARDED    -- in1 is read bank-by-bank from DRAM using tensor::in1's base address
 //   IN1_DRAM_HEIGHT_SHARDED   -- ditto, one complete [K, N] matrix per bank
+//   BIAS_READ_BY_PAGE_ID      -- (with IN1_DRAM_WIDTH_SHARDED) the bias is not DRAM-sharded like in1: it is read by
+//                                page id through tensor::bias instead of bank-by-bank
 //   SPARSITY                  -- the sparsity operand (scratch::sparsity + tensor::sparsity) is bound
 //   OUT_SHARDED               -- output stays resident in dfb::out; the writer loop is compiled out
 //
@@ -255,13 +257,11 @@ void kernel_main() {
 #endif                                                                          // IN1_DRAM_HEIGHT_SHARDED
 
     constexpr uint32_t in1_single_tile_size_bytes = get_tile_size(dfb::in1);
-    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
-    // interleaved in1 buffer entries are sized to match (see the program factory). On the plain interleaved
-    // path the NOC reads the unpadded tile of data into each padded slot and tiles are laid out /
-    // multicast at the padded stride. No-op when already aligned. The sharded / DRAM-sharded paths
-    // keep their natural (unpadded) stride.
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to NOC_DRAM_READ_ALIGNMENT_BYTES
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
     constexpr uint32_t in1_aligned_tile_size_bytes =
-        (in1_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+        ((in1_single_tile_size_bytes + NOC_DRAM_READ_ALIGNMENT_BYTES - 1) / NOC_DRAM_READ_ALIGNMENT_BYTES) *
+        NOC_DRAM_READ_ALIGNMENT_BYTES;
 #if !defined(IN1_SHARDED) && !defined(IN1_DRAM_WIDTH_SHARDED) && !defined(IN1_DRAM_HEIGHT_SHARDED) && \
     !defined(ENABLE_GLOBAL_CB)
     constexpr uint32_t in1_block_size_bytes = in1_block_num_tiles * in1_aligned_tile_size_bytes;
@@ -596,11 +596,11 @@ void kernel_main() {
                             dfb_in3.get_write_ptr();        // copy start address of block, to be used for mcasting
                         uint32_t in3_block_size_bytes = 0;  // can be optimized later, pass it to kernel
 
-#ifdef IN1_DRAM_WIDTH_SHARDED
+#if defined(IN1_DRAM_WIDTH_SHARDED) && !defined(BIAS_READ_BY_PAGE_ID)
                         uint32_t l1_write_addr_in3_offset = 0;
                         uint32_t next_bank_id_and_dram_stride_index = 0;
 
-                        // Bias is read by bank, like in1.
+                        // The bias is DRAM-sharded like in1 (the factory checks it): read it by bank, like in1.
                         const BankView bias_dram_bank(s3);
                         for (uint32_t i = 0; i < num_dram_shards_to_read; ++i) {
                             uint32_t bias_shard_bank_id = get_vararg(next_bank_id_and_dram_stride_index + 1);
@@ -644,7 +644,8 @@ void kernel_main() {
                         }
                         noc.async_read_barrier();
 #else
-                        // Copy in1 block into the buffer, as the default kernel
+                        // By page id: in1 is not DRAM width-sharded, or the bias is not sharded like it
+                        // (BIAS_READ_BY_PAGE_ID).
                         uint32_t in3_tensor_tile_id = in3_tensor_current_w_dim_block_tile_id;
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
                             if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
@@ -661,7 +662,7 @@ void kernel_main() {
                         }
                         // Barrier! make sure the reads are done
                         noc.async_read_barrier();
-#endif  // IN1_DRAM_WIDTH_SHARDED
+#endif  // IN1_DRAM_WIDTH_SHARDED && !BIAS_READ_BY_PAGE_ID
 
                         if constexpr (in1_mcast.active) {
                             sender->send(

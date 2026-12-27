@@ -4,10 +4,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <mpi.h>
 #include <optional>
 #include <string_view>
-#include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 namespace tt::tt_metal::distributed::multihost {
 
@@ -39,7 +40,9 @@ private:
 // ---------------------------------------------------------------------
 class MPIRequest : public Request {
 public:
-    explicit MPIRequest(MPI_Request req) : req_(req) {}
+    enum class Kind : std::uint8_t { Send, Recv };
+
+    MPIRequest(MPI_Request req, Kind kind) : req_(req), kind_(kind) {}
 
     Status wait() override;
     std::optional<Status> test() override;
@@ -48,6 +51,7 @@ public:
 
 private:
     mutable MPI_Request req_{};
+    Kind kind_;
     bool done_{};
 };
 

@@ -51,7 +51,9 @@ std::vector<uint32_t> inputs_key(const PlanInputs& in) {
         static_cast<uint32_t>(in.dtypes.weight),
         static_cast<uint32_t>(in.dtypes.wp),
         static_cast<uint32_t>(in.dtypes.affine),
-        static_cast<uint32_t>(in.rope)};
+        static_cast<uint32_t>(in.dtypes.cache),
+        static_cast<uint32_t>(in.rope),
+        static_cast<uint32_t>(in.ssmax)};
 }
 
 QSplit q_split(uint32_t H, bool rope) {
@@ -259,10 +261,20 @@ std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows, uint
     const auto [out_rows, out_depth] = q_out_chunks(Rbp, p.in.rope ? rope_rows : Rbp);
     std::vector<CbSpec> cbs{
         {cb::QR_BLOCK, p.in.dtypes.qr, kDepthQ * Rbp * kb_q, 0},
-        {cb::WQB_BLOCK, p.in.dtypes.weight, kDepthQ * kb_q * p.C, 0},  // wqb_depth() == DEPTH_Q
-        {cb::Q_INTERM, DataType::FLOAT32, Rbp * p.C, 0},               // Q_FP32_ACCUMULATE: fp32 interm
+        {cb::WQB_BLOCK,
+         p.in.ssmax ? DataType::BFLOAT16 : p.in.dtypes.weight,
+         kDepthQ * kb_q * p.C,
+         0},  // wqb_depth() == DEPTH_Q
         {cb::Q_OUT, DataType::BFLOAT8_B, out_depth * out_rows * p.C, 0},
     };
+    // NoPE direct queries go straight from the SSMax multiply to Q_OUT.
+    if (!p.in.ssmax || p.in.rope) {
+        cbs.push_back({cb::Q_INTERM, DataType::FLOAT32, Rbp * p.C, 0});
+    }
+    if (p.in.ssmax) {
+        cbs.push_back({cb::PROJECTED_Q, DataType::BFLOAT16, Rbp * p.C, 0});
+        cbs.push_back({cb::Q_SCALE, DataType::BFLOAT16, Rbp * p.C, 0});
+    }
     if (p.in.rope) {
         push_rope_cbs(
             cbs,
@@ -291,11 +303,15 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         // + beta). K_PARTIAL / W_PARTIAL / RELAY_ACC unpack to DEST (UnpackToDestFp32): configured from one of them,
         // the move would run at bf16 precision.
         {cb::FP32_SRCA_FMT, f32, 1, 0},
-        {cb::K_CACHE, DataType::BFLOAT8_B, Rp * kTileRowTiles, 0},
+        {cb::K_CACHE, p.in.dtypes.cache, Rp * kTileRowTiles, 0},
         {cb::WEIGHTS_OUT, DataType::BFLOAT16, Rp * Hw, 0},
         {cb::META_WRITER, DataType::UINT32, 1, (3 * kMetaStride) + ::indexer_fused::writer_tables_bytes(Rp)},
         {cb::RELAY_ACC, f32, kTileRowTiles, 0},
     };
+    if (p.in.ssmax && !p.in.rope) {
+        cbs.push_back({cb::A_ROT, DataType::BFLOAT16, kRopeTiles, 0});
+        cbs.push_back({cb::K_NORM, DataType::BFLOAT16, kTileRowTiles, 0});
+    }
     if (p.in.rope) {
         // cb_k_norm is pushed once per row block (indexed reads must not wrap)
         cbs.push_back({cb::K_NORM, f32, Rp * kTileRowTiles, 0});

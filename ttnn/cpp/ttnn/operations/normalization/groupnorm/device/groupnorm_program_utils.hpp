@@ -14,6 +14,7 @@
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/specification/kernel_hardware_types.hpp>
 #include "ttnn/tensor/tensor.hpp"  // ttnn::Tensor, tt::tt_metal::DataType
 #include "groupnorm_device_operation_types.hpp"
 
@@ -86,10 +87,27 @@ bool groupnorm_needs_fp32_reconfig(std::initializer_list<tt::DataFormat> reconfi
 // the two-pass GroupNorm path.
 bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32_dest_acc_en, uint32_t tile_width);
 
+// Opt level for the compute kernel of the two interleaved factories. On Quasar that kernel is always
+// groupnorm.cpp (use_welford is rejected there), and at O3 its TRISC0 code overflows the 0x6000-byte region
+// (#70589). O2 fits, and on ttsim it runs within 2% of O3 where O3 fits, while Os is up to 2.1x slower.
+// Other architectures keep O3.
+tt::tt_metal::KernelBuildOptLevel groupnorm_compute_opt_level(tt::ARCH arch);
+
 // Welford row_stats_normalize CB (c_1); the replay-plan footprint must use the same condition.
 inline bool groupnorm_uses_row_stats_cb(
     bool use_welford, bool fp32_sfpu_normalizer, uint32_t channels_per_group, uint32_t tile_width) {
     return use_welford && !fp32_sfpu_normalizer && channels_per_group < tile_width;
+}
+
+// Welford row_affine CB: FP32 per-channel scale and beta tiles that let the row_stats normalize pack each tile
+// once. It needs FP32 DEST and TILE output. A core with one tile column writes its output to one or two DRAM
+// banks, which bounds normalize, so faster compute only makes those writes burstier: keep its separate stages.
+// Blackhole only: the tiles are built with ROW broadcasts into FP32 DEST, which Wormhole does with MOVB2D, and
+// MOVB2D cannot write a 32-bit DEST.
+inline bool groupnorm_uses_row_affine_cb(
+    tt::ARCH arch, bool row_stats_cb, bool untilize_output, bool fp32_dest_acc_en, uint32_t per_core_width_tiles) {
+    return arch == tt::ARCH::BLACKHOLE && row_stats_cb && !untilize_output && fp32_dest_acc_en &&
+           per_core_width_tiles > 1;
 }
 
 // Geometry shared by the interleaved program factories and their replay selector. Keeping these
@@ -130,9 +148,11 @@ struct GroupNormInterleavedGeometry {
     uint32_t last_row_with_extra_batch = 0;
 };
 
+// width is the padded C (tile counts); logical_width is the logical C (group size).
 GroupNormInterleavedGeometry derive_groupnorm_interleaved_geometry(
     uint32_t height,
     uint32_t width,
+    uint32_t logical_width,
     uint32_t num_batches,
     uint32_t num_groups,
     tt::tt_metal::CoreCoord grid,
@@ -156,9 +176,10 @@ struct GroupNormInterleavedCbFootprint {
     std::uint64_t global_stats = 0;
     std::uint64_t normalisation_stats = 0;
     std::uint64_t row_stats = 0;
+    std::uint64_t row_affine = 0;
     constexpr std::uint64_t total_with_input(std::uint64_t input) const {
         return input + output + input_staging + untilize_output + epsilon + gamma + beta + input_mask + repack + x +
-               xmm + xmm3 + partial_stats + global_stats + normalisation_stats + row_stats;
+               xmm + xmm3 + partial_stats + global_stats + normalisation_stats + row_stats + row_affine;
     }
 };
 

@@ -241,9 +241,7 @@ inline void top32_perf_unpack_mock()
     {
         // Stand in only for unpack's half of the unpack-to-Dest protocol. Math still
         // executes the same transpose/copy helpers measured by L1_TO_L1.
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         _llk_unpack_set_srcb_dummy_valid_();
     }
     else
@@ -286,7 +284,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
 
@@ -388,10 +391,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 formats.unpack_B_src,
                                 formats.unpack_A_dst,
                                 formats.unpack_B_dst,
-                                FACE_R_DIM,
-                                FACE_R_DIM,
-                                TILE_NUM_FACES,
-                                TILE_NUM_FACES);
+                                ckernel::DEFAULT_TENSOR_SHAPE,
+                                ckernel::DEFAULT_TENSOR_SHAPE);
                         }
                     }
                 }

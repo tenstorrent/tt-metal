@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared LoudBox ring-of-4 CCL plumbing for the ring-fused indexer_score correctness tests.
+"""Shared CCL plumbing and SP x TP helpers for the ring-fused indexer_score correctness tests.
 
-Not a test module (no `test_` prefix, nothing collected): it holds the fabric/sub-device/semaphore setup and
-the SP-shard / persistent-buffer tensor mappers that `test_ring_indexer_score_dsa.py` reuses, so the ring-4
-recipe lives in exactly one place. The 4-chip variant (`test_ring_indexer_score_dsa_4d.py`) opens its mesh
-directly and keeps its own copy of `_open_ccl` (no (2,4)->(1,4) submesh carve).
+Not a test module (no `test_` prefix, nothing collected): the fabric/sub-device/semaphore setup (ring-of-4
+submesh carve and whole-mesh open), the SP-shard / persistent-buffer tensor mappers, and the SP x TP input,
+invocation, reference and output helpers that `test_ring_indexer_score_dsa.py` and
+`test_ring_indexer_score_dsa_4d.py` share.
 """
 
 import torch
@@ -16,6 +16,8 @@ import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     QB_HISTORY,
     QB_SQ,
+    _global_inputs,
+    indexer_score_dsa_ref,
 )
 
 # Ring of 4: open the FULL system mesh, then carve a 1x4 submesh (SP axis = 1).
@@ -145,3 +147,136 @@ def _persistent_buffer(submesh, fill, dtype=ttnn.bfloat16):
         memory_config=DRAM,
         mesh_mapper=ttnn.ShardTensor2dMesh(submesh, mesh_shape=(1, RING), dims=_BUF_DIMS),
     )
+
+
+def open_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY, trace_region_size=0):
+    """Open `mesh_shape` directly (no submesh carve) with the requested fabric, load a worker sub-device and make
+    2 CCL semaphores (the two ring directions). Returns (mesh, ccl_semaphores, worker_sub_device_id, stall_group)."""
+    ttnn.set_fabric_config(
+        fabric_config,
+        ttnn.FabricReliabilityMode.STRICT_INIT,
+        None,
+        ttnn.FabricTensixConfig.DISABLED,
+        ttnn.FabricUDMMode.DISABLED,
+        ttnn.FabricManagerMode.DEFAULT,
+    )
+    mesh = None
+    try:
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), trace_region_size=trace_region_size)
+        grid = mesh.compute_with_storage_grid_size()
+        ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+        worker_sub_device = ttnn.SubDevice([ccl_crs])
+        worker_sub_device_id = ttnn.SubDeviceId(0)
+        stall_group = [worker_sub_device_id]
+        manager = mesh.create_sub_device_manager([worker_sub_device], 0)
+        mesh.load_sub_device_manager(manager)
+        mesh.set_sub_device_stall_group(stall_group)
+        semaphores = [ttnn.create_global_semaphore(mesh, ccl_crs, 0) for _ in range(2)]
+        return mesh, semaphores, worker_sub_device_id, stall_group
+    except Exception:
+        if mesh is not None:
+            ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+        raise
+
+
+def close_mesh_ccl(mesh):
+    try:
+        try:
+            mesh.reset_sub_device_stall_group()
+            mesh.clear_loaded_sub_device_manager()
+        finally:
+            ttnn.close_mesh_device(mesh)
+    finally:
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+def sptp_inputs(mesh, k_capacity, seed, *, sp, tp, sp_axis, tp_axis, chunk_global, heads=32):
+    """SP x TP query shards (SP-sharded, then split over TP) and a TP-inner reconstructed bfp8 K cache.
+    Returns (q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev)."""
+    chunk_local = chunk_global // sp
+    q_host, k_natural, w_host = _global_inputs(heads, chunk_global, k_capacity, seed=seed)
+    k_reconstructed = _to_tp_inner_reconstructed(k_natural, sp=sp, tp=tp, chunk_local=chunk_local)
+    mesh_shape = [0, 0]
+    mesh_shape[sp_axis] = sp
+    mesh_shape[tp_axis] = tp
+    shard_dims = [None, None]
+    shard_dims[sp_axis] = 2
+    sp_shard = ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh_shape), dims=tuple(shard_dims))
+
+    def put(t, dtype, mapper):
+        return ttnn.from_torch(t, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=dtype, mesh_mapper=mapper)
+
+    k_local = put(k_reconstructed, ttnn.bfloat8_b, sp_shard)
+    k_gathered = put(torch.zeros_like(k_natural), ttnn.bfloat8_b, ttnn.ReplicateTensorToMesh(mesh))
+    q_dev = put(q_host, ttnn.bfloat8_b, sp_shard)
+    w_dev = put(w_host, ttnn.bfloat16, sp_shard)
+    if tp > 1:
+        q_dev = ttnn.mesh_partition(q_dev, dim=2, cluster_axis=tp_axis)
+        w_dev = ttnn.mesh_partition(w_dev, dim=2, cluster_axis=tp_axis)
+    return q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev
+
+
+def sptp_reference(q_host, k_natural, w_host, chunk_start, *, sp, tp, sp_axis, tp_axis):
+    """Per-device reference in row-major mesh order: device (sp_rank, tp_rank) owns query rows
+    sp_rank * chunk_local + tp_rank * Sq_dev onward and scores from chunk_start plus that row base."""
+    chunk_local = q_host.shape[2] // sp
+    q_per_device = chunk_local // tp
+    mesh_shape = [0, 0]
+    mesh_shape[sp_axis] = sp
+    mesh_shape[tp_axis] = tp
+    refs = []
+    for mesh_row in range(mesh_shape[0]):
+        for mesh_col in range(mesh_shape[1]):
+            coord = (mesh_row, mesh_col)
+            q_start = coord[sp_axis] * chunk_local + coord[tp_axis] * q_per_device
+            rows = slice(q_start, q_start + q_per_device)
+            refs.append(
+                indexer_score_dsa_ref(q_host[:, :, rows, :], k_natural, w_host[:, :, rows, :], chunk_start + q_start)
+            )
+    return torch.cat(refs, dim=2)
+
+
+def run_sptp_score(
+    semaphores,
+    subdevice_id,
+    q_dev,
+    k_local,
+    k_gathered,
+    w_dev,
+    *,
+    chunk_start,
+    kv_len,
+    tp_sharded,
+    sp_axis,
+    tp_axis,
+    chunk_local,
+    k_chunk,
+    topology=ttnn.Topology.Linear,
+    num_links=1,
+):
+    """The fused op on an SP x TP mesh: block-cyclic SP K, TP query sub-shard. tp_axis=None runs SP-only (the
+    input and reference helpers still take the integer mesh axis of the size-1 TP extent)."""
+    return ttnn.experimental.ring_indexer_score_dsa(
+        q_dev,
+        k_gathered,
+        w_dev,
+        k_local,
+        semaphores,
+        cluster_axis=sp_axis,
+        topology=topology,
+        num_links=num_links,
+        ag_sub_device_id=subdevice_id,
+        chunk_start_idx=chunk_start,
+        kv_len=kv_len,
+        seq_subshard_axis=tp_axis,
+        block_cyclic_sp_axis=sp_axis,
+        block_cyclic_chunk_local=chunk_local,
+        block_cyclic_cache_tp_sharded=tp_sharded,
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=k_chunk),
+    )
+
+
+def gather_device_outputs(out):
+    """Concatenate the per-device outputs along the query rows, in row-major mesh order."""
+    return torch.cat([ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(out.cpu())], dim=2)

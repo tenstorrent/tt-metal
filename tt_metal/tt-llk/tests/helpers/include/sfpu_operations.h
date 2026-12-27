@@ -35,8 +35,13 @@
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
 #include "llk_sfpu/ckernel_sfpu_celu.h"
 #include "llk_sfpu/ckernel_sfpu_clamp.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/ckernel_sfpu_clamped_silu_glu.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_comp.h"
 #include "llk_sfpu/ckernel_sfpu_copy_dest_values.h"
+#include "llk_sfpu/ckernel_sfpu_cumprod.h"
+#include "llk_sfpu/ckernel_sfpu_cumsum.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
 #include "llk_sfpu/ckernel_sfpu_div_int32.h"
 #include "llk_sfpu/ckernel_sfpu_div_int32_floor.h"
@@ -76,11 +81,15 @@
 #include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/ckernel_sfpu_moe_gate_sqrt_softplus.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_polygamma.h"
 #include "llk_sfpu/ckernel_sfpu_prelu.h"
 #include "llk_sfpu/ckernel_sfpu_quant.h"
+#include "llk_sfpu/ckernel_sfpu_rand.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_quick_gelu.h"
 #endif
@@ -101,6 +110,7 @@
 #include "llk_sfpu/ckernel_sfpu_silu.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_silu_glu.h"
+#include "llk_sfpu/ckernel_sfpu_situ_glu.h"
 #endif
 #include "llk_sfpu/ckernel_sfpu_snake_beta.h"
 #include "llk_sfpu/ckernel_sfpu_softplus.h"
@@ -130,6 +140,108 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+
+// rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
+// RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
+#ifndef RAND_FROM_BITS
+#define RAND_FROM_BITS 0x3F800000u // 1.0f
+#endif
+#ifndef RAND_SCALE_BITS
+#define RAND_SCALE_BITS 0x40000000u // 2.0f
+#endif
+#ifndef RAND_SEED
+#define RAND_SEED 0x12345678u
+#endif
+
+// SFPU_SCAN_CHAIN 1: the tiles of a Dest block form one cumsum / cumprod chain (only block tile 0
+// runs first = true), as ttnn's accumulation kernel passes first = (row == 0) down a column of tiles.
+// SFPU_CUMSUM_COMPENSATED 1: CumsumMode::Compensated (Kahan), which ttnn.cumsum runs for Float32.
+#ifndef SFPU_SCAN_CHAIN
+#define SFPU_SCAN_CHAIN 0
+#endif
+#ifndef SFPU_CUMSUM_COMPENSATED
+#define SFPU_CUMSUM_COMPENSATED 0
+#endif
+
+#ifdef ARCH_BLACKHOLE
+// Fused BF16 backward kernels (<op>_bw_tile). Wormhole has its own copies, which no WH fuser
+// config reaches, so they are left out of the Wormhole build.
+#include "llk_sfpu/ckernel_sfpu_abs_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_acos_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_asin_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_asinh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_atanh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_cosh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_elu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_erf_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_erfinv_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_exp2_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_expm1_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardshrink_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardsigmoid_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardswish_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_hardtanh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_leaky_relu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log10_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log1p_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log2_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_log_sigmoid_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_logit_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_multigammaln_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_reciprocal_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_relu6_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_relu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_rsqrt_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_selu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_sigmoid_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_silu_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_sinh_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_softplus_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_softshrink_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_sqrt_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_square_bw_bf16.h"
+#include "llk_sfpu/ckernel_sfpu_tanh_bw_bf16.h"
+
+// X(BinaryOp enumerator, kernel name): calculate_<name>_bw_bf16.
+#define SFPU_BW_BF16_OPS(X)          \
+    X(ABS_BW, abs)                   \
+    X(ACOS_BW, acos)                 \
+    X(ASIN_BW, asin)                 \
+    X(ASINH_BW, asinh)               \
+    X(ATANH_BW, atanh)               \
+    X(COSH_BW, cosh)                 \
+    X(ELU_BW, elu)                   \
+    X(ERF_BW, erf)                   \
+    X(ERFINV_BW, erfinv)             \
+    X(EXP2_BW, exp2)                 \
+    X(EXPM1_BW, expm1)               \
+    X(HARDSHRINK_BW, hardshrink)     \
+    X(HARDSIGMOID_BW, hardsigmoid)   \
+    X(HARDSWISH_BW, hardswish)       \
+    X(HARDTANH_BW, hardtanh)         \
+    X(LEAKY_RELU_BW, leaky_relu)     \
+    X(LOG_BW, log)                   \
+    X(LOG10_BW, log10)               \
+    X(LOG1P_BW, log1p)               \
+    X(LOG2_BW, log2)                 \
+    X(LOG_SIGMOID_BW, log_sigmoid)   \
+    X(LOGIT_BW, logit)               \
+    X(MULTIGAMMALN_BW, multigammaln) \
+    X(RECIPROCAL_BW, reciprocal)     \
+    X(RELU_BW, relu)                 \
+    X(RELU6_BW, relu6)               \
+    X(RSQRT_BW, rsqrt)               \
+    X(SELU_BW, selu)                 \
+    X(SIGMOID_BW, sigmoid)           \
+    X(SILU_BW, silu)                 \
+    X(SINH_BW, sinh)                 \
+    X(SOFTPLUS_BW, softplus)         \
+    X(SOFTSHRINK_BW, softshrink)     \
+    X(SQRT_BW, sqrt)                 \
+    X(SQUARE_BW, square)             \
+    X(TANH_BW, tanh)
+#endif
 
 // Test-only SFPU loop/adapter wrappers (calculate_sqrt_custom, calculate_expm1_cw,
 // calculate_mask_binary) used by the dispatch below.
@@ -459,6 +571,21 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::cosine)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(cosine_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::cumsum)
+    {
+        // cumsum_tile_init: records the add chain in the replay buffer (Compensated only resets counters).
+        llk_math_eltwise_unary_sfpu_init<OPERATION>(SFPU_CUMSUM_COMPENSATED ? cumsum_compensated_init<APPROX_MODE> : cumsum_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::cumprod)
+    {
+        // cumprod_tile_init: records the multiply chain in the replay buffer.
+        llk_math_eltwise_unary_sfpu_init<OPERATION>(cumprod_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::rand)
+    {
+        // rand_tile_init: seeds the PRNG once, under SfpuType::unused as production does.
+        llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(rand_init<APPROX_MODE>, static_cast<std::uint32_t>(RAND_SEED));
     }
     else if constexpr (OPERATION == SfpuType::tan)
     {
@@ -881,6 +1008,39 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     else if constexpr (OPERATION == SfpuType::cosine)
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cosine, (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::cumsum || OPERATION == SfpuType::cumprod)
+    {
+        // As cumsum_tile / cumprod_tile: one whole-tile column scan (RC_custom); first restarts the
+        // carried column values (and, compensated, the carried compensation).
+        const bool first = !SFPU_SCAN_CHAIN || dst_index == 0;
+        if constexpr (OPERATION == SfpuType::cumprod)
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumprod, (APPROX_MODE), dst_index, VectorMode::RC_custom, first);
+        }
+        else if constexpr (SFPU_CUMSUM_COMPENSATED)
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum_compensated, (APPROX_MODE, is_fp32_dest_acc_en), dst_index, VectorMode::RC_custom, first);
+        }
+        else
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum, (APPROX_MODE), dst_index, VectorMode::RC_custom, first);
+        }
+    }
+    else if constexpr (OPERATION == SfpuType::rand)
+    {
+        // As rand_tile: per face (RC), overwriting Dest with draws from [from, from + scale].
+        static_assert(is_fp32_dest_acc_en, "rand stores fp32 draws and needs a 32-bit Dest, as the rand op configures it");
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            rand,
+            (APPROX_MODE),
+            dst_index,
+            VectorMode::RC,
+            static_cast<std::uint32_t>(RAND_FROM_BITS),
+            static_cast<std::uint32_t>(RAND_SCALE_BITS));
     }
     else if constexpr (OPERATION == SfpuType::tan)
     {
@@ -1728,6 +1888,15 @@ constexpr bool is_quant_byte_binop(const BinaryOp op)
            op == BinaryOp::DEQUANT_INT8;
 }
 
+#ifdef ARCH_BLACKHOLE
+constexpr bool is_bw_bf16_binop(const BinaryOp op)
+{
+#define SFPU_BW_BF16_MATCH(ENUM, NAME) op == BinaryOp::ENUM ||
+    return SFPU_BW_BF16_OPS(SFPU_BW_BF16_MATCH) false;
+#undef SFPU_BW_BF16_MATCH
+}
+#endif
+
 /**
  * Calls only the init portion of a binary SFPU operation.
  * Must be paired with a subsequent call_binary_sfpu_operation() for the calculate step.
@@ -1749,7 +1918,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     static_assert(!(is_quant_byte_binop(BINOP) && SIGN_MAGNITUDE_FORMAT), "The 8-bit quant entry points run with SIGN_MAGNITUDE_FORMAT = false");
     if constexpr (
         BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::RSUB ||
-        BINOP == BinaryOp::XLOGY)
+        BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16)
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init
         // (config reg + counter reset).
@@ -1840,6 +2009,15 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     else if constexpr (BINOP == BinaryOp::GEGLU_TANH)
     {
         SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::geglu_tanh_init);
+    }
+    else if constexpr (is_bw_bf16_binop(BINOP))
+    {
+        // The Compute API's <op>_bw_tile_init.
+        SFPU_UNARY_INIT(unused);
+        if constexpr (BINOP == BinaryOp::ERF_BW)
+        {
+            init_erf_bw_bf16();
+        }
     }
 #endif
     else if constexpr (BINOP == BinaryOp::LCM)
@@ -1969,6 +2147,19 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     else if constexpr (BINOP == BinaryOp::SILU_GLU)
     {
         SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init);
+    }
+    // clamped_silu_glu_tile_init / situ_glu_tile_init / moe_gate_sqrt_softplus_add_bias_tile_init.
+    else if constexpr (BINOP == BinaryOp::CLAMPED_SILU_GLU)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init);
+    }
+    else if constexpr (BINOP == BinaryOp::SITU_GLU)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::situ_glu_init);
+    }
+    else if constexpr (BINOP == BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::moe_gate_sqrt_softplus_init);
     }
 #endif
     else
@@ -2141,7 +2332,9 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
-    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY)
+    else if constexpr (
+        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
+        BINOP == BinaryOp::NEXTAFTER_BF16)
     {
         if constexpr (BINOP == BinaryOp::ADD && MATH_FORMAT == static_cast<std::uint32_t>(DataFormat::Int32))
         {
@@ -2354,6 +2547,23 @@ void call_binary_sfpu_operation(
         SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_gcd, (PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
     }
 #ifdef ARCH_BLACKHOLE
+    else if constexpr (is_bw_bf16_binop(BINOP))
+    {
+        // The Compute API's <op>_bw_tile(idst): one call per tile reads x from tile idst and grad
+        // from the tile after it, and writes grad * f'(x) over x.
+        static_assert(!DST_ACCUM_MODE, "The fused backward kernels evaluate a BF16 Dest");
+        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "bw: x at in0, grad at in0 + 1, result in place");
+#define SFPU_BW_BF16_CALL(ENUM, NAME)                                                                                                     \
+    if constexpr (BINOP == BinaryOp::ENUM)                                                                                                \
+    {                                                                                                                                     \
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_##NAME##_bw_bf16, (32 /*ITERATIONS*/), dst_index_in0, VectorMode::None); \
+    }                                                                                                                                     \
+    else
+        SFPU_BW_BF16_OPS(SFPU_BW_BF16_CALL)
+        {
+        }
+#undef SFPU_BW_BF16_CALL
+    }
     else if constexpr (BINOP == BinaryOp::GEGLU_TANH)
     {
         // geglu_tanh(gate, up) with gate = in0 and up = in1; DST_ACCUM_MODE selects the in-kernel BF16 round.
@@ -2481,6 +2691,48 @@ void call_binary_sfpu_operation(
         // silu_glu(gate, up) with gate = in0 and up = in1; DST_ACCUM_MODE selects the in-kernel BF16 round.
         SFPU_BINARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu_glu, (DST_ACCUM_MODE, PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::CLAMPED_SILU_GLU)
+    {
+        // clamped_silu_glu_tile: gate = in0, up = in1, the DeepSeek-V4 clamp limit.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_clamped_silu_glu,
+            (DST_ACCUM_MODE, PER_FACE_ITERATIONS, sfpu::ClampedSiluGluConfigDsV4),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::SITU_GLU)
+    {
+        // situ_glu_tile: gate = in0, up = in1, the Kimi gate / up betas.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_situ_glu,
+            (DST_ACCUM_MODE, PER_FACE_ITERATIONS, sfpu::SituGluConfigKimi),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+    {
+        // moe_gate_sqrt_softplus_add_bias_tile: x = in0, bias = in1. The kernel ignores
+        // dst_index_out: it writes the score sqrt(softplus(x)) over in0 and the key
+        // score + bias over in1, so both operand tiles are results. The kernel
+        // static_asserts a 32-bit Dest.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_moe_gate_sqrt_softplus_add_bias,
+            (PER_FACE_ITERATIONS, DST_ACCUM_MODE),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
     }
 #endif
     // Integer relational eq/ne: XOR-based exact compare over Int32 dest bits.

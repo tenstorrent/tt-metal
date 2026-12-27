@@ -109,11 +109,17 @@ void kernel_main() {
     constexpr uint32_t slot_packets = get_compile_time_arg_val(7);
     constexpr uint32_t slot_header_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t K_block_tiles = get_compile_time_arg_val(9);
+    constexpr uint32_t batch = get_compile_time_arg_val(10);
+    constexpr bool start_barrier = get_compile_time_arg_val(11) == 1;
     static_assert(chunk_tiles % K_block_tiles == 0, "a K chunk is a whole number of K blocks");
     static_assert(slot_packets >= 2 && slot_packets % 2 == 0, "the slots are split into a filling and a sending half");
     static_assert(slot_packets <= 32, "slots are flagged in 32-bit masks");
     constexpr uint32_t packets_per_batch = slot_packets / 2;    // one half fills while the other half is sent
     constexpr uint32_t outer_tiles = stripe_tiles * ring_size;  // the gathered dimension: N of in1 or M of in0
+    // In the gather buffer a stripe's rows of one batch entry are followed by the other stripes' rows of that entry.
+    constexpr uint32_t entry_stripe_tiles = stripe_tiles / batch;
+    constexpr uint32_t entry_gap_rows = gathered_row<stripe_tiles, batch, ring_size>(entry_stripe_tiles) -
+                                        gathered_row<stripe_tiles, batch, ring_size>(entry_stripe_tiles - 1) - 1;
     constexpr ccl_routing_utils::line_unicast_route_info_t route =
         ccl_routing_utils::get_line_unicast_route_info_from_args<kSendFixedCtArgs>();
     constexpr auto shard_args = TensorAccessorArgs<kSendFixedCtArgs + ccl_routing_utils::num_line_unicast_args>();
@@ -133,6 +139,11 @@ void kernel_main() {
     // The sender at our own core on the next device, which forwards what we send it.
     const uint32_t peer_sender_noc_x = get_arg_val<uint32_t>(argidx++);
     const uint32_t peer_sender_noc_y = get_arg_val<uint32_t>(argidx++);
+    // With start_barrier: its global semaphore, and the sender on the next device that writes into this device's
+    // buffer over this link (the other direction's sender there).
+    const uint32_t barrier_sem_addr = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
+    const uint32_t barrier_peer_noc_x = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
+    const uint32_t barrier_peer_noc_y = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
 
     tt::tt_fabric::RoutingPlaneConnectionManager connection;
     tt::tt_fabric::common::experimental::open_connections(connection, 1, argidx);
@@ -205,6 +216,19 @@ void kernel_main() {
         send_packet(reinterpret_cast<uint32_t>(inc_header), sizeof(PACKET_HEADER_TYPE));
     };
 
+    if constexpr (start_barrier) {
+        // Tell the sender that writes into this device's buffer over this link that the device is in the call,
+        // and wait for the same word from it before writing into its device's buffer.
+        inc_header->command_fields.unicast_seminc.noc_address = safe_get_noc_addr(
+            static_cast<uint8_t>(barrier_peer_noc_x),
+            static_cast<uint8_t>(barrier_peer_noc_y),
+            barrier_sem_addr,
+            edm_to_local_chip_noc);
+        inc_header->command_fields.unicast_seminc.val = 1;
+        send_packet(reinterpret_cast<uint32_t>(inc_header), sizeof(PACKET_HEADER_TYPE));
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 1);
+    }
+
     SendCursor cursor(schedule_arg_idx, K_tiles, chunk_tiles);
     std::array<uint64_t, slot_packets> slot_notify_inc{};
     uint32_t notify_slots = 0;
@@ -217,6 +241,8 @@ void kernel_main() {
     // it.
     uint32_t tiles_left = 0;  // 0: the cursor's unit has not been started
     uint32_t row_left = 0;    // tiles left in the row's K chunk
+    // Rows left in the stripe's part of the batch entry.
+    uint32_t entry_rows_left = 0;
     uint32_t chunk = 0;
     uint32_t page = 0;
     uint32_t source_page = 0;
@@ -233,6 +259,7 @@ void kernel_main() {
                operand_page<outer_first>(0, k_count - 1, K_tiles, tiles);
     };
     const uint32_t page_k_step = k_step(outer_tiles);
+    const uint32_t entry_gap_pages = operand_page<outer_first>(entry_gap_rows, 0, K_tiles, outer_tiles);
 
     // The previous device's sender bumps the high half of our semaphore for a stripe each time a K chunk of the pieces
     // we relay has landed here.
@@ -272,7 +299,11 @@ void kernel_main() {
                 tiles_left = piece.width * chunk;
                 row_left = chunk;
                 page = operand_page<outer_first>(
-                    (seg.stripe * stripe_tiles) + piece.row_offset, cursor.k_start(), K_tiles, outer_tiles);
+                    gathered_row<stripe_tiles, batch, ring_size>((seg.stripe * stripe_tiles) + piece.row_offset),
+                    cursor.k_start(),
+                    K_tiles,
+                    outer_tiles);
+                entry_rows_left = entry_stripe_tiles - (piece.row_offset % entry_stripe_tiles);
                 page_row_step = row_step(outer_tiles, chunk);
                 own_stripe = seg.distance == 0;
                 if (own_stripe) {
@@ -305,6 +336,13 @@ void kernel_main() {
                     row_left = chunk;
                     page += page_row_step;
                     source_page += source_row_step;
+                    if (--entry_rows_left == 0) {  // the next row is in the next batch entry
+                        entry_rows_left = entry_stripe_tiles;
+                        page += entry_gap_pages;
+                        if (!own_stripe) {
+                            source_page += entry_gap_pages;
+                        }
+                    }
                 } else {
                     page += page_k_step;
                     source_page += source_k_step;
@@ -382,6 +420,10 @@ void kernel_main() {
         if (relay_credits[s] > 0) {
             noc_semaphore_inc(get_noc_addr(stripe_sem_addrs[s]), -(relay_credits[s] << kRelayCountShift));
         }
+    }
+    if constexpr (start_barrier) {
+        // Only this call's count: the neighbour may already have sent the next call's.
+        noc_semaphore_inc(get_noc_addr(barrier_sem_addr), -1);
     }
 
     noc_async_write_barrier();

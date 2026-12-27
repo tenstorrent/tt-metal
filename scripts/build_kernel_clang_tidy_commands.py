@@ -41,6 +41,10 @@ SFPI-GCC invocation is translated into an equivalent clang one:
     `int`. sfpi.h static_asserts int32_t == long (see the comment there about
     misconfigured analysis tools), so __INT32_TYPE__ et al are overridden.
 
+The RISC-V target map, ILP32 type overrides, and shared noise suppressions live
+in `tt_metal/jit_build/sfpi_clang_config.json` and are loaded by both this
+script and `scripts/generate_clangd_compile_commands.py`.
+
 No mock/stub SFPI headers are needed: SFPI >= 7.x ships an analysis-tool
 fallback (include/tensix_builtins.h detects a non-SFPI compiler, defines the
 __xtt_vector types and pulls machine-generated __builtin_rvtt_* declarations
@@ -113,42 +117,24 @@ DROP_PREFIX = (
 # Flags that consume the NEXT argv element and are dropped with it.
 DROP_WITH_ARG = {"-MF", "-o"}
 
+# Shared SFPI->Clang translation tables (also read by scripts/generate_clangd_compile_commands.py).
+_SFPI_CLANG_CONFIG_PATH = Path(__file__).resolve().parent.parent / "tt_metal" / "jit_build" / "sfpi_clang_config.json"
+with open(_SFPI_CLANG_CONFIG_PATH, encoding="utf-8") as _cfg_file:
+    _SFPI_CLANG_CONFIG = json.load(_cfg_file)
+
 # -mcpu=<tt cpu> -> (clang --target, -march, -mabi, sfpi libstdc++ multilib dir)
 MCPU_MAP = {
-    "tt-wh": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
-    "tt-wh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
-    "tt-bh": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
-    "tt-bh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
-    "tt-bh-vector": ("riscv32-unknown-elf", "rv32imf_zve32f", "ilp32", "bh-ilp32"),
-    "tt-bh-vector-tensix": ("riscv32-unknown-elf", "rv32imf_zve32f", "ilp32", "bh-ilp32"),
-    # Quasar, untested. Names as emitted by qa_hal.cpp, where DM is rv64.
-    "tt-qsr32": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
-    "tt-qsr32-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
-    "tt-qsr32-vector": ("riscv32-unknown-elf", "rv32imf_zve32f_zvl128b", "ilp32", "qsr32-ilp32"),
-    "tt-qsr32-vector-tensix": ("riscv32-unknown-elf", "rv32imf_zve32f_zvl128b", "ilp32", "qsr32-ilp32"),
-    "tt-qsr64": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
-    "tt-qsr64-rocc": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
+    cpu: (info["target"], info["march"], info["mabi"], info["multilib"])
+    for cpu, info in _SFPI_CLANG_CONFIG["mcpu_map"].items()
 }
 
 # riscv32 GCC/newlib type-model overrides (int32_t is `long` there; sfpi.h
 # static_asserts this -- see the "analysis tools sometimes are misconfigured"
 # comment in sfpi.h).
-INT32_OVERRIDES = [
-    "-U__INT32_TYPE__",
-    "-D__INT32_TYPE__=long int",
-    "-U__UINT32_TYPE__",
-    "-D__UINT32_TYPE__=long unsigned int",
-    "-U__INT_LEAST32_TYPE__",
-    "-D__INT_LEAST32_TYPE__=long int",
-    "-U__UINT_LEAST32_TYPE__",
-    "-D__UINT_LEAST32_TYPE__=long unsigned int",
-]
+INT32_OVERRIDES = list(_SFPI_CLANG_CONFIG["ilp32_type_overrides"])
 
 # Diagnostics that are pure GCC/clang divergence noise for device code.
-NOISE_SUPPRESSIONS = [
-    "-Wno-unknown-attributes",  # rvtt_l1_ptr / rvtt_reg_ptr address-space attrs
-    "-Wno-missing-template-arg-list-after-template-kw",  # error-by-default in clang>=20, GCC accepts
-]
+NOISE_SUPPRESSIONS = list(_SFPI_CLANG_CONFIG["common_noise_suppressions"])
 
 # Matches the per-kernel JIT cache dir layout:
 #   <cache>/<key>/kernels/<kernel_name>/<hash>/<target>/

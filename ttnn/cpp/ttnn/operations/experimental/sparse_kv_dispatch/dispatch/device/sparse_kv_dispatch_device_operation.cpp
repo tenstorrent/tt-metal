@@ -4,6 +4,8 @@
 
 #include "sparse_kv_dispatch_device_operation.hpp"
 
+#include <tt-metalium/workload/mesh_workload.hpp>
+
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
@@ -56,9 +58,7 @@ void validate_specs(const SparseKvDispatchInputs& t) {
     };
     check_dram_interleaved(t.output_tensor, "output");
     check_dram_interleaved(t.table, "table");
-    if (t.rank_table.has_value()) {
-        check_dram_interleaved(*t.rank_table, "rank_table");
-    }
+    check_dram_interleaved(t.rank_table, "rank_table");
     TT_FATAL(
         (t.inbox.memory_config().buffer_type() == BufferType::DRAM ||
          t.inbox.memory_config().buffer_type() == BufferType::L1) &&
@@ -87,27 +87,30 @@ void validate_specs(const SparseKvDispatchInputs& t) {
 
 void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     auto* mesh_device = t.input_tensor.device();
-    for (const Tensor* x : {&t.input_tensor, &t.output_tensor, &t.table, &t.inbox}) {
+    for (const Tensor* x : {&t.input_tensor, &t.output_tensor, &t.table, &t.rank_table, &t.inbox}) {
         TT_FATAL(x->buffer() != nullptr && x->device() == mesh_device, "sparse_kv_dispatch tensors must be on device");
-    }
-    if (t.rank_table.has_value()) {
-        TT_FATAL(
-            t.rank_table->buffer() != nullptr && t.rank_table->device() == mesh_device,
-            "sparse_kv_dispatch tensors must be on device");
-    }
-    if (t.chunk_start_tensor.has_value()) {
-        const auto& start = *t.chunk_start_tensor;
-        TT_FATAL(
-            start.buffer() != nullptr && start.device() == mesh_device && start.dtype() == DataType::UINT32 &&
-                start.logical_volume() == 1 && start.memory_config().buffer_type() == BufferType::DRAM &&
-                start.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
-            "sparse_kv_dispatch chunk_start_tensor must be a 1-element uint32 interleaved DRAM tensor on the input's "
-            "mesh device");
     }
     if (t.replay_buffer.has_value()) {
         TT_FATAL(
             t.replay_buffer->buffer() != nullptr && t.replay_buffer->device() == mesh_device,
             "sparse_kv_dispatch replay_buffer must be allocated on the input's mesh device");
+    }
+    if (t.workspace) {
+        const auto& w = *t.workspace;
+        TT_FATAL(
+            w.buffer() && w.device() == mesh_device &&
+                ttnn::operations::ccl::common::tensor_dim_shard_factor(w, 2) == mesh_device->shape().mesh_size(),
+            "workspace must be row-sharded over the input mesh");
+        for (const auto* x :
+             {&t.input_tensor,
+              &t.output_tensor,
+              &t.table,
+              &t.rank_table,
+              &t.inbox,
+              t.replay_buffer ? &*t.replay_buffer : nullptr,
+              t.batch_index_tensor ? &*t.batch_index_tensor : nullptr}) {
+            TT_FATAL(!x || disjoint(w.buffer(), x->buffer()), "workspace must be disjoint from dispatch buffers");
+        }
     }
     check_semaphores(p, mesh_device);
     if (t.batch_index_tensor.has_value()) {
@@ -135,13 +138,10 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
     TT_FATAL(
         disjoint(t.inbox.buffer(), t.input_tensor.buffer()),
         "sparse_kv_dispatch inbox must not overlap the cache it reads");
-    for (const Tensor* x : {&t.table, &t.inbox}) {
+    for (const Tensor* x : {&t.table, &t.rank_table, &t.inbox}) {
         TT_FATAL(
             disjoint(out, x->buffer()), "sparse_kv_dispatch output must not overlap its table, rank table or inbox");
     }
-    TT_FATAL(
-        !t.rank_table.has_value() || disjoint(out, t.rank_table->buffer()),
-        "sparse_kv_dispatch output must not overlap its table, rank table or inbox");
     TT_FATAL(
         !t.batch_index_tensor.has_value() || disjoint(out, t.batch_index_tensor->buffer()),
         "sparse_kv_dispatch output must not overlap its batch_index_tensor");
@@ -177,25 +177,6 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     TT_FATAL(p.replay <= 2, "sparse_kv_dispatch replay must be 0 (off), 1 (record) or 2 (replay), got {}", p.replay);
     TT_FATAL(p.replay == 0 || t.replay_buffer.has_value(), "sparse_kv_dispatch replay needs replay_buffer");
     TT_FATAL(
-        (p.active_from != 0) == t.chunk_start_tensor.has_value(),
-        "sparse_kv_dispatch takes active_from and chunk_start_tensor together (one gates on the other)");
-    // natural_landing puts owner o's rows at o * (max_rows / chips), where a full-mesh gather of a cache of exactly
-    // max_rows / chips rows a chip puts them (owner order = the gather's rank order with full_mesh_outer_axis =
-    // sp_axis: row-major on 0, column-major on 1).
-    TT_FATAL(
-        !p.natural_landing ||
-            (t.output_tensor.padded_shape()[2] == p.max_rows &&
-             uint64_t{t.input_tensor.padded_shape()[2]} * t.input_tensor.device()->num_devices() == p.max_rows),
-        "sparse_kv_dispatch natural_landing: the output must have max_rows {} rows and the cache max_rows / chips a "
-        "chip (the gathered layout), got {} and {}",
-        p.max_rows,
-        t.output_tensor.padded_shape()[2],
-        t.input_tensor.padded_shape()[2]);
-    TT_FATAL(
-        !p.natural_landing || p.part == 0,
-        "sparse_kv_dispatch natural_landing sends every needed row (part ALL), got part {}",
-        p.part);
-    TT_FATAL(
         p.replay != 2 || p.skip_exchange, "sparse_kv_dispatch replay=2 needs skip_exchange (an earlier call's slices)");
     if (p.replay != 0) {
         const auto& rb = *t.replay_buffer;
@@ -222,10 +203,27 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     // entry fields: hops are 3 bits (an axis of at most 8 chips), generations 4 bits
     TT_FATAL(
         mesh.cols <= 8 && mesh.rows <= 8 && mesh.gmax() <= 15, "sparse_kv_dispatch supports axes of up to 8 chips");
-    TT_FATAL(
-        t.input_tensor.padded_shape()[2] >= p.max_rows / n,
-        "sparse_kv_dispatch input needs at least {} rows per chip and slot",
-        p.max_rows / n);
+    const auto split = t.input_tensor.padded_shape()[2];
+    if (t.workspace) {
+        const auto& w = *t.workspace;
+        const auto& shape = w.logical_shape();
+        TT_FATAL(
+            split > 0 && split % p.stripe_chunk == 0 && split < p.max_rows / n &&
+                t.input_tensor.logical_shape()[2] == split,
+            "workspace split must be a whole slab inside max_rows");
+        TT_FATAL(
+            shape.rank() == 4 && shape[0] == 1 && shape[1] == 1 && shape[2] == p.max_rows / n - split &&
+                shape[3] == t.input_tensor.logical_shape()[3] && w.layout() == Layout::ROW_MAJOR &&
+                w.dtype() == t.input_tensor.dtype() && w.buffer()->buffer_type() == BufferType::DRAM &&
+                w.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size() &&
+                w.buffer()->num_pages() == shape[2],
+            "workspace must hold exactly the virtual suffix in matching DRAM rows");
+    } else {
+        TT_FATAL(
+            split >= p.max_rows / n,
+            "sparse_kv_dispatch input needs at least {} rows per chip and slot",
+            p.max_rows / n);
+    }
 
     const auto& out_shape = t.output_tensor.padded_shape();
     TT_FATAL(
@@ -239,20 +237,15 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
         "sparse_kv_dispatch table and inbox must be {} pages of {} B (sparse_kv_plan's table)",
         n,
         slot);
+    const auto& rank_shape = t.rank_table.padded_shape();
     TT_FATAL(
-        p.natural_landing != t.rank_table.has_value(),
-        "sparse_kv_dispatch takes rank_table exactly when it lands at compact pages (natural_landing off)");
-    if (t.rank_table.has_value()) {
-        const auto& rank_shape = t.rank_table->padded_shape();
-        TT_FATAL(
-            t.rank_table->dtype() == DataType::UINT32 && t.rank_table->layout() == Layout::ROW_MAJOR &&
-                rank_shape.rank() == 4 && rank_shape[0] == 1 && rank_shape[1] == 1 &&
-                rank_shape[2] == 1 + p.max_rows / p.stripe_chunk &&
-                rank_shape[3] == rank_table_page_words(p.stripe_chunk) &&
-                t.rank_table->buffer()->aligned_page_size() == rank_table_page_words(p.stripe_chunk) * 4,
-            "sparse_kv_dispatch rank_table must be sparse_kv_plan's rank table for this cache, got {}",
-            rank_shape);
-    }
+        t.rank_table.dtype() == DataType::UINT32 && t.rank_table.layout() == Layout::ROW_MAJOR &&
+            rank_shape.rank() == 4 && rank_shape[0] == 1 && rank_shape[1] == 1 &&
+            rank_shape[2] == 1 + p.max_rows / p.stripe_chunk &&
+            rank_shape[3] == rank_table_page_words(p.stripe_chunk) &&
+            t.rank_table.buffer()->aligned_page_size() == rank_table_page_words(p.stripe_chunk) * 4,
+        "sparse_kv_dispatch rank_table must be sparse_kv_plan's rank table for this cache, got {}",
+        rank_shape);
     if (t.batch_index_tensor.has_value()) {
         TT_FATAL(
             t.batch_index_tensor->dtype() == DataType::UINT32 && t.batch_index_tensor->logical_volume() == 1,
@@ -279,9 +272,11 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
                                 : std::nullopt;
     // The chips in mesh order (placement and destinations), as fabric nodes: the same on every rank of a mesh shared
     // by several hosts, where device ids are rank-local.
+    auto* mesh_device = t.input_tensor.device();
+    const ttnn::MeshCoordinateRange mesh_range(mesh_device->shape());
     std::vector<uint32_t> fabric_nodes;
-    for (const auto& coord : ttnn::MeshCoordinateRange(t.input_tensor.device()->shape())) {
-        const auto node = t.input_tensor.device()->get_fabric_node_id(coord);
+    for (const auto& coord : mesh_range) {
+        const auto node = mesh_device->get_fabric_node_id(coord);
         fabric_nodes.push_back(*node.mesh_id);
         fabric_nodes.push_back(node.chip_id);
     }
@@ -290,13 +285,15 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.stripe_chunk,
             p.max_rows,
             p.num_links,
-            p.single_program,
+            // Light Metal capture cannot reuse a merged workload from a normal dispatch.
+            tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*mesh_device, mesh_range),
             p.core_grid,
             p.fabric_config,
-            t.input_tensor.device()->shape(),
+            mesh_device->shape(),
             fabric_nodes,
-            sparse_kv_dispatch_l1_budget(t.input_tensor.device()),
+            sparse_kv_dispatch_l1_budget(mesh_device),
             t.input_tensor.tensor_spec(),
+            t.workspace ? std::optional(t.workspace->tensor_spec()) : std::nullopt,
             t.output_tensor.tensor_spec(),
             t.table.tensor_spec(),
             t.inbox.tensor_spec(),
@@ -305,13 +302,9 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.skip_exchange,
             p.sp_axis,
             p.replay,
-            p.active_from,
-            p.natural_landing,
-            t.chunk_start_tensor.has_value(),
             t.replay_buffer.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.replay_buffer->tensor_spec())
                                         : std::nullopt,
-            t.rank_table.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.rank_table->tensor_spec())
-                                     : std::nullopt));
+            t.rank_table.tensor_spec()));
 }
 
 void SparseKvDispatchDeviceOperation::validate_on_program_cache_miss(
@@ -347,7 +340,7 @@ Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
-    const std::optional<Tensor>& rank_table,
+    const Tensor& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,
@@ -367,10 +360,7 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program,
-    const std::optional<Tensor>& chunk_start_tensor,
-    uint32_t active_from,
-    bool natural_landing) {
+    const std::optional<Tensor>& workspace) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
@@ -394,10 +384,7 @@ Tensor sparse_kv_dispatch(
             .skip_exchange = skip_exchange,
             .sp_axis = sp_axis,
             .replay = replay,
-            .replay_generation = replay_generation,
-            .single_program = single_program,
-            .active_from = active_from,
-            .natural_landing = natural_landing},
+            .replay_generation = replay_generation},
         SparseKvDispatchInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,
@@ -406,7 +393,7 @@ Tensor sparse_kv_dispatch(
             .inbox = inbox,
             .batch_index_tensor = batch_index_tensor,
             .replay_buffer = replay_buffer,
-            .chunk_start_tensor = chunk_start_tensor});
+            .workspace = workspace});
 }
 
 }  // namespace ttnn::prim

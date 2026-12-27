@@ -65,8 +65,7 @@ FORCE_INLINE uint32_t padded_metadata_slot(uint32_t address) { return align(addr
 FORCE_INLINE uint32_t padded_prefix_count(uint32_t end, uint32_t base, uint32_t length) {
     return end <= base ? 0 : (end - base < length ? end - base : length);
 }
-// SP row sp_row's real rows of a chunk [start, end) of rows_per_sp_row rows an SP row (moe_padding_config's closed
-// form)
+// SP row sp_row's real rows of a chunk [start, end) of rows_per_sp_row rows an SP row
 FORCE_INLINE uint32_t
 padded_chunk_rows(uint32_t start, uint32_t end, uint32_t sp_row, uint32_t sp_rows, uint32_t rows_per_sp_row) {
     const uint32_t slab_rows = sp_rows * rows_per_sp_row, slab = start / slab_rows;

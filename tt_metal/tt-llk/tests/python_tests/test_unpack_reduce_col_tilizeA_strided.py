@@ -36,8 +36,14 @@ from helpers.utils import passed_test, result_tensor
 # Tight enough that Average and Sum at LoFi instead of HiFi4 fail (the default rtol of
 # 0.05 passes both); HiFi4 passes it on Wormhole.
 SUM_AVG_RTOL = 0.005
+# A Float16_b input is exact in SrcA and the 32-bit Dest result matches the float32 golden
+# bit for bit on Blackhole. A result rounded to bf16 is off by up to 3.9e-3 relative and
+# 0.0625 absolute, so this tolerance (and not the default atol of 0.05) catches a 16-bit Dest.
+BF16_TO_FP32_SUM_AVG_RTOL = 1e-4
+BF16_TO_FP32_SUM_AVG_ATOL = 1e-5
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
 ]
@@ -59,8 +65,9 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS = [
 
 
 def unpack_reduce_col_tilizeA_strided_dest_acc(formats):
-    """Sweep Float32 input only with a 32-bit dest. That is a coverage choice; bf16 runs both modes."""
-    if formats.input_format == DataFormat.Float32:
+    """Sweep Float32 input or output only with a 32-bit dest, a coverage choice (a Float32 output
+    keeps its precision only in a 32-bit dest). bf16 to bf16 runs both modes."""
+    if DataFormat.Float32 in (formats.input_format, formats.output_format):
         return [DestAccumulation.Yes]
     return [DestAccumulation.No, DestAccumulation.Yes]
 
@@ -198,14 +205,25 @@ def test_unpack_reduce_col_tilizeA_strided(
         tile_cnt_A,
         tile_shape=tile_shape,
         input_format=formats.input_format,
+        accumulate_fp32=formats.output_format == DataFormat.Float32,
     )
 
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    custom_atol, custom_rtol = None, None
+    if pool_type != ReducePool.Max:
+        custom_rtol = SUM_AVG_RTOL
+        if (formats.input_format, formats.output_format) == (
+            DataFormat.Float16_b,
+            DataFormat.Float32,
+        ):
+            custom_atol = BF16_TO_FP32_SUM_AVG_ATOL
+            custom_rtol = BF16_TO_FP32_SUM_AVG_RTOL
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
         tile_shape=tile_shape,
-        custom_rtol=SUM_AVG_RTOL if pool_type != ReducePool.Max else None,
+        custom_atol=custom_atol,
+        custom_rtol=custom_rtol,
     ), "Assert against golden failed"
