@@ -153,11 +153,16 @@ gathered before the forward as usual:
 - FSDP sharded it along its output features (dim `rank-2`, what `"auto"`
   picks when that dim is free) or its input features (dim `rank-1`) into
   whole tiles,
-- it is not tied to another parameter.
+- it is not tied to another parameter,
+- every device on the FSDP axis lives on this host,
+- it does not live under a module marked `_fsdp_direct_weight_reads = True`
+  (modules such as `Qwen3MLP`, `DeepSeekMLP`, and `Expert` that read
+  `layer.weight.tensor` directly for SwiGLU instead of calling the layer).
 
 `ttml.fsdp.fused_linear_parameters(model)` lists the weights that take it.
 
-In the forward, the dim FSDP sharded decides which op runs the matmul:
+In the forward (`input @ weight^T`), the dim FSDP sharded decides which op runs
+the matmul:
 
 - output features: `all_gather_minimal_matmul_outer_dim_async`,
 - input features: `ttnn.experimental.all_gather_minimal_matmul_async` with
@@ -171,28 +176,21 @@ free, and every device gathers its own TP shard along the FSDP axis:
 - `ColumnParallelLinear`: TP shards the output features, so FSDP shards the
   input features.
 
-The backward takes the same path. The input gradient is `grad @ weight`, and
-the two ops swap roles for it: a weight sharded along its output features is
-gathered by `ttnn.experimental.all_gather_minimal_matmul_async`
-(`gather_in1=True`), one sharded along its input features by
-`all_gather_minimal_matmul_outer_dim_async` (`transpose_b=False`). The weight
-gradient is reduce-scattered back to shards by the layer's own backward,
-averaged over the FSDP axis as `backward_post` does for every other parameter.
-Where the FSDP axis is a ring, one op computes it and
-reduce-scatters it while its matmul runs
-(`minimal_matmul_row_reduce_scatter_async`): for a weight sharded along its
-input features the op computes the transposed gradient, whose rows are those
-features, and the shard is transposed back.
+In the backward, the input gradient (`grad @ weight`) swaps the two ops:
 
-With an fp32 gradient reduction (`reduce_dtype`) only the forward is fused:
-the fused reduce-scatter sums in bf16, so the backward gathers such a weight
-like any other and `backward_post` reduces its gradient in fp32.
+- output features: `ttnn.experimental.all_gather_minimal_matmul_async` with
+  `gather_in1=True`,
+- input features: `all_gather_minimal_matmul_outer_dim_async` with
+  `transpose_b=False`.
 
-Code that reads such a weight through `Parameter.tensor` instead of calling
-the layer (Qwen3's MLP hands its three weights to one SwiGLU op, for one)
-still gets the whole weight: the read gathers it on the spot, its backward
-gets it gathered again, and the next reshard puts the shard back. Use
-`Parameter.peek_tensor()` to look at the stored shard without gathering.
+The weight gradient (`grad^T @ input`) is computed and reduce-scattered in one
+op (`minimal_matmul_row_reduce_scatter_async`) when the FSDP axis is a 2-device
+axis or single-host ring and the product splits into whole tiles per device
+(for input-feature sharding, the op computes the transposed gradient and the
+local shard is transposed back). Otherwise — on a line of >2 devices, a
+non-tile-aligned product, or with `reduce_dtype=FLOAT32` (the fused op sums in
+bf16) — it falls back to a plain matmul followed by `reduce_scatter`, while the
+forward and input gradient stay fused.
 
 **Cost.** A call needs workspace of the whole weight's size on every device:
 for the gather, or for the running sum of a weight gradient that is
@@ -415,14 +413,18 @@ aside.
 With `runner_type: memory_efficient`, each block's forward runs twice:
 once without gradients, keeping only the block's input, and again inside
 the backward, to rebuild the activations the block's backward needs.
-Both forwards all-gather the block's weights. The block's backward follows
-the second forward at once, so the wrapped forward keeps the weights it
-gathered for it, and `backward_pre` finds them gathered. Each weight is
-all-gathered twice per micro-batch, as without checkpointing, instead of
-three times. The backward would gather the weights anyway, so with one FSDP
-unit per checkpointed block, as `train.py` and the GRPO trainer wrap
-models, this costs no memory. Units nested inside one checkpointed block
-stay gathered together from the recompute until each one's backward.
+Both forwards all-gather the block's weights. Because the block's backward
+follows the recompute immediately, the wrapped forward keeps those weights
+gathered for `backward_pre`, so each weight is all-gathered twice per
+micro-batch instead of three times. The backward would gather the weights
+anyway, so with one FSDP unit per checkpointed block, as `train.py` and the
+GRPO trainer wrap models, this costs no memory. Units nested inside one
+checkpointed block stay gathered together from the recompute until each one's
+backward.
+
+With `fused_linear=True`, fused linear weights stay sharded across the
+recompute and are gathered inside each matmul instead (forward, recompute, and
+input gradient).
 
 The wrapped forward tells the second run by
 `AutoContext.is_backward_in_progress()`, which is true while
