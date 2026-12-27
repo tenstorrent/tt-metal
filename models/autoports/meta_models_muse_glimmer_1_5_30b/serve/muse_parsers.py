@@ -176,7 +176,11 @@ class Reader:
 
     def _close(self):
         if self.lost or self.xml.replace(_CALLS, "").replace(_CALLS_END, "").strip():
-            logger.warning("left out of the reply: a message to %r that is no complete, wanted tool call", self.to)
+            text = self.xml.strip()  # empty: complete calls that nobody asked for
+            logger.warning(
+                "left out of the reply: a message to %r that is no complete, wanted tool call: %d characters, %r ... %r",
+                self.to, len(text), text[:300], text[-300:],
+            )  # fmt: skip
         self.to = None
 
     def _emit(self, text: str):
