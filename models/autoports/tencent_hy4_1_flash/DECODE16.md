@@ -185,7 +185,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
-| Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms in test_guess.py; speed run queued |
+| Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms: dropped, 16 not timed |
 | Late writes (HY41_STEP16=late) | 1.0 | about 0.2, without waiting | 0.1 ms at 32K, bound 0.75 | bits equal, 0.01 ms: out |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
@@ -434,7 +434,9 @@ Snapshots, one-user steps and a prefill chunk right behind a step are in every r
 - **8 guesses: right, but a third of the forecast** (0.60), with 7.67 of 8 needed. All guesses were in before the set was known (2,015,232 of 2,015,232 readers' items), so they do not come too late.
   Not the matmuls, on paper: with two experts less to read, a reader still has 31.6 x 7.85 us of reads against 33.6 x 6.74 us of products. It found its ring full 3.4 times per item of about 32 experts, so for most it did not wait for the products.
   Suspected: the same banks. The 15.5 us of guesses now fall into the attention item, whose own reads (next window, output projection) already lose 20 us to each other (table of the window read above).
-  Not shown yet: no run has item times with guesses. The speed run decides (none, 8, 16, none; fixed step, 32K first; bar 0.3 ms); if this is right, the experts' items get about 14 us shorter and the attention items about 10 us longer.
+  Not shown: no run has item times with guesses. If it is right, the experts' items are about 14 us shorter with them and the attention items about 10 us longer.
+- **Decided 2026-12-27 12:38Z (coordinator): no guesses in the final build.** 0.20 ms at 32K is below the bar of 0.3, and there is no time for the test of 16. They stay in the code, off (HY41_GUESS=0). 16 guesses were never timed in their
+  own rings; expected about 0.2 ms, if they scale like 8 and the rings cost 0.16. The fixed step of the speed run, which rule 3 names, was not measured with guesses either.
 
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
