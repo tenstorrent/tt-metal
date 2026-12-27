@@ -179,6 +179,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* st = d::word(sync, d::STATE);
     n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = 0, n_att = st[16];
     d::mark(sync, 0);
+    d::stamp(40);
     if constexpr (EMBED == 1) {
         embed(rows_addr, scale_addr);
     } else if constexpr (EMBED == 2) {
@@ -187,6 +188,7 @@ void kernel_main() {
     uint32_t half = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {
         d::mark_layer(l);
+        d::stamp(42, l);
         if constexpr (HALVES & 1) {
             exchange(d::ACT_H, d::T_H, d::HC, 11);
             if (const int32_t tap = l ? d::tap_of(l - 1) : -1; TAPS == 2 && tap >= 0) {  // the slice is the residual after layer l - 1
@@ -215,6 +217,7 @@ void kernel_main() {
             send_sums();
             collect(d::ACT_H, d::HC, 2);
             read_w(half++);
+            d::mark(sync, 21);
             recv_inv();
             d::mark(sync, 3);
             if constexpr (HELP) {
@@ -232,6 +235,7 @@ void kernel_main() {
             d::mark(sync, 9);
         }
     }
+    d::stamp(42, LAYERS);
     if constexpr (HEAD) {
         exchange(d::ACT_H, d::T_H, d::HC, 18);
         send_sums();
@@ -252,4 +256,5 @@ void kernel_main() {
     noc_async_full_barrier();
     st[0] = n_act, st[4] = n_inv, st[8] = n_ar, st[16] = n_att;
     d::mark(sync, 10);
+    d::stamp(43);
 }

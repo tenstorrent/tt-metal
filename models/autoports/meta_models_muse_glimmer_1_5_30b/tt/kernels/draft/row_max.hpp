@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// The maximum of every row of a 16 (8) x 32 DEST tile, put into one column of another tile: column 2 K of tile OUT gets the maxima of
+// The maximum of every row of a DEST tile of 32 columns, put into one column of another tile: column 2 K of tile OUT gets the maxima of
 // tile IN. Lanes: ckernel_sfpu_row_sum.h (lane 8 j + k = row j of the band, column 2 k).
 #pragma once
 #include "api/compute/common.h"
@@ -16,7 +16,7 @@ sfpi_inline sfpi::vFloat larger(sfpi::vFloat a, sfpi::vFloat b) {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, std::uint32_t BANDS>
 inline void calculate_row_max(const std::uint32_t k, const std::uint32_t out) {
     for (std::uint32_t b = 0; b < BANDS; ++b) {
-        const std::uint32_t v0 = 2 * b;
+        const std::uint32_t v0 = 2 * b + b / 4 * 8;  // rows 16-31: faces 2 and 3
         sfpi::vFloat v = larger(sfpi::dst_reg[v0], sfpi::dst_reg[v0 + 1]);
         v = larger(v, sfpi::dst_reg[v0 + 8]);
         v = larger(v, sfpi::dst_reg[v0 + 9]);

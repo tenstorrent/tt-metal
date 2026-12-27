@@ -7,10 +7,11 @@ void kernel_main() {
     copy_init(d::F32);
     for (uint32_t s = STAGE_A ? 0 : 1; s < 1 + STAGE_B; ++s) {
         c::take(d::T_EV);
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (uint32_t j = 0; j < 2 * d::PIECES; ++j) {
+            const uint32_t i = j / d::PIECES, p = j % d::PIECES;
             tile_regs_acquire();
             for (uint32_t k = 0; k < 4; ++k) {  // cos A, sin A, cos B, sin B
-                copy_tile(d::F32, d::R_TAB / 2 + 8 * s + 2 * k + i, k);
+                copy_tile(d::F32, d::R_TAB / 2 + 8 * (s * d::PIECES + p) + 2 * k + i, k);
             }
             c::mul(0, 2, 4);
             c::mul(1, 3, 5);
@@ -19,7 +20,7 @@ void kernel_main() {
             c::mul(0, 3, 6);
             c::add(5, 6, 5);
             c::begin_pack();
-            c::put(d::F32, d::R_OUT / 2 + 4 * s + i, 2, 4, 2);
+            c::put(d::F32, d::R_OUT / 2 + d::PIECES * (4 * s + i) + p, 2, 4, 2 * d::PIECES);
             tile_regs_release();
         }
         c::push(d::T_OUT);

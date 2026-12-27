@@ -19,20 +19,20 @@ static int32_t words[8192];
 int main() {
     int bad = 0;
     int32_t* in = words + d::INPUTS / 4;
-    for (uint32_t size = ROWS; size >= ROWS / d::GROUPS; size /= 2) {
+    for (uint32_t size = d::T; size >= d::T / d::GROUPS; size /= 2) {
         for (uint32_t r = 0; r < ROWS; ++r) {
-            in[48 + r] = r / size * size;
-            in[16 + r] = -1;
+            in[3 * d::PLACES + r] = r / size * size;
+            in[d::PLACES + r] = -1;
         }
         d::look();
-        const uint32_t cap = d::crowded ? d::MAXB : 4;
-        uint32_t on[d::NS] = {}, most = 0;  // groups that can have a block on the core
+        const uint32_t cap = d::crowded[0] ? d::MAXB : 4, all = cap * d::PIECES;
+        uint32_t on[d::PIECES][d::NS] = {}, most = 0;  // groups of a piece that can have a block on the core
         for (uint32_t g = 0; g < ROWS; g += size) {
             uint64_t can = 0;
             for (uint32_t from0 : {0u, 100u, 1000u, 2500u, 5000u}) {  // the first position with context (starts)
-                in[64 + g] = from0;
+                in[4 * d::PLACES + g] = from0;
                 for (int32_t a = 1; a < static_cast<int32_t>(d::NS * d::BLOCK * 2 + 2500); ++a) {
-                    in[16 + g] = a;
+                    in[d::PLACES + g] = a;
                     const d::Ctx c = d::context(g);
                     uint32_t found = 0;
                     for (uint32_t i = 0; i < d::NS; ++i) {
@@ -46,27 +46,27 @@ int main() {
                     bad += found != c.n || (c.n && (c.from / d::BLOCK != c.lo || (c.to - 1) / d::BLOCK != c.lo + c.n - 1));
                 }
             }
-            in[16 + g] = -1;
+            in[d::PLACES + g] = -1;
             for (uint32_t i = 0; i < d::NS; ++i) {
-                on[i] += can >> i & 1;
+                on[g / d::T][i] += can >> i & 1;
             }
         }
-        for (uint32_t i = 0; i < d::NS; ++i) {
-            most = on[i] > most ? on[i] : most;
+        for (uint32_t i = 0; i < d::PIECES * d::NS; ++i) {
+            most = on[0][i] > most ? on[0][i] : most;
         }
         bad += most > cap;
-        const uint32_t deep = d::crowded ? d::DEEP : 5;
+        const uint32_t deep = d::TWO || d::crowded[0] ? d::DEEP : 5;
         for (uint32_t l = 0; l < 5; ++l) {  // no two blocks of layers held together share a place
-            for (uint32_t b = 0; b < cap; ++b) {
+            for (uint32_t b = 0; b < all; ++b) {
                 bad += d::slot(l, b) >= d::KV_SLOTS;
                 for (uint32_t k = l + 1; k < 5 && k < l + deep; ++k) {
-                    for (uint32_t e = 0; e < cap; ++e) {
+                    for (uint32_t e = 0; e < all; ++e) {
                         bad += d::slot(l, b) == d::slot(k, e);
                     }
                 }
             }
         }
-        printf("%u rows, groups of %u: at most %u blocks of a layer on a core, room for %u\n", ROWS, size, most, cap);
+        printf("%u rows, groups of %u: at most %u blocks of a layer and piece on a core, room for %u\n", ROWS, size, most, cap);
     }
     printf("%d faults\n", bad);
     return bad != 0;

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Helpers of the drafter's compute kernels: fp32 DEST, full sync, tiles of R <= 16 rows.
+// Helpers of the drafter's compute kernels: fp32 DEST, full sync. Tiles of T rows, in a kernel that defines TALL of R rows (common.hpp).
 #pragma once
 #include <cstdint>
 
@@ -24,7 +24,12 @@
 // Not inlined: the stream cores' kernel must fit in the kernel buffer beside the others (70 KB for five RISCs)
 #define OUTLINE __attribute__((noinline)) static void
 namespace c {
-constexpr VectorMode TOP = VectorMode::R;  // rows 0-15
+#if defined(TALL)
+constexpr uint32_t N = d::R;
+#else
+constexpr uint32_t N = d::T;
+#endif
+constexpr VectorMode TOP = N > 16 ? VectorMode::RC : VectorMode::R;  // all rows: faces 0 and 1 hold 16
 ALWI void push(uint32_t t) { cb_push_back(t, 1); }
 ALWI void take(uint32_t t) {
     cb_wait_front(t, 1);
@@ -65,13 +70,17 @@ OUTLINE sub(uint32_t a, uint32_t b, uint32_t o) {
 // column 0 of DEST t = the sums of its rows
 OUTLINE sum_rows(uint32_t t) {
     sfpu_row_sum_init();
-    if constexpr (d::R > 4) {
+    if constexpr (N > 4) {
         sfpu_row_sum_band_pair<0, 1>(t);
     } else {
         sfpu_row_sum_band<0>(t);
     }
-    if constexpr (d::R > 8) {
+    if constexpr (N > 8) {
         sfpu_row_sum_band_pair<2, 3>(t);
+    }
+    if constexpr (N > 16) {
+        sfpu_row_sum_band_pair<4, 5>(t);
+        sfpu_row_sum_band_pair<6, 7>(t);
     }
 }
 // small products whose operands both need their full mantissa (constants and gains in SrcA, activations in SrcB)
@@ -84,8 +93,8 @@ OUTLINE fine(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst,
     UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, 1, 1)));
     MATH((llk_math_matmul<MathFidelity::HiFi4, MM_THROTTLE>(dst, ct, 1)));
 }
-// DEST 0-3 (R rows x 128 dims) / rms * gains (fp32 tiles gain .., the same in every row), then RoPE with cos, sin at fp32 tiles rope ..
-OUTLINE norm_rope(uint32_t gain, uint32_t rope) {
+// DEST 0-3 (N rows x 128 dims) / rms * gains (fp32 tiles gain .., the same in every row), then RoPE with cos, sin at every step-th fp32 tile from rope on
+OUTLINE norm_rope(uint32_t gain, uint32_t rope, uint32_t step = 1) {
     for (uint32_t i = 0; i < 4; ++i) {
         mul(i, i, i ? 5 : 4);
         if (i) {
@@ -108,8 +117,8 @@ OUTLINE norm_rope(uint32_t gain, uint32_t rope) {
         mul(i, 4, i);
     }
     for (uint32_t i = 0; i < 2; ++i) {  // dims (i, i + 2) rotate together
-        copy_tile(d::F32, rope + i, 4);
-        copy_tile(d::F32, rope + 2 + i, 5);
+        copy_tile(d::F32, rope + step * i, 4);
+        copy_tile(d::F32, rope + step * (2 + i), 5);
         mul(i, 5, 6);
         mul(i + 2, 5, 7);
         mul(i, 4, i);

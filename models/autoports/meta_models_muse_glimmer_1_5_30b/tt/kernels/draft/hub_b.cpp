@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // Fabric hub BRISC: one ethernet link in both directions. For every all-reduce it forwards the partials of its 13 stream
-// cores, one packet each, to the same stream core on the three other chips (`up` chips one way, `dn` the other). Hub 0 then exchanges the
+// cores, one packet each (32 rows: two), to the same stream core on the three other chips (`up` chips one way, `dn` the other). Hub 0 then exchanges the
 // rows' best candidates (one packet) and hands every row's owner the four chips' lists.
 #include <cstdint>
 
@@ -60,7 +60,7 @@ void kernel_main() {
     }
     d::wait_ge(d::F_READY, 3 * launch);
     const uint32_t in = d::addr(d::HUBIN), land = d::addr(d::LAND);
-    constexpr uint32_t BYTES = 8 * d::TB16;
+    constexpr uint32_t BYTES = 8 * d::TB16, FIRST = d::TWO ? BYTES / 2 : 0, LAST = BYTES - FIRST;
     for (uint32_t it = 0; it < d::NAR; ++it) {
         const uint32_t gen = g & 1;
         ++g;
@@ -75,14 +75,21 @@ void kernel_main() {
                 const uint32_t src = in + (gen * NP + p) * BYTES;
                 const uint32_t px = get_arg_val<uint32_t>(xy + 2 * p), py = get_arg_val<uint32_t>(xy + 2 * p + 1);
                 for (auto& q : dirs) {
+                    if constexpr (FIRST > 0) {
+                        auto* h = header(q);
+                        h->to_noc_unicast_write(NocUnicastCommandHeader{safe_get_noc_addr(px, py, dst, 0)}, FIRST);
+                        q.conn.wait_for_empty_write_slot();
+                        q.conn.send_payload_without_header_non_blocking_from_address(src, FIRST);
+                        q.conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(h), sizeof(Hdr));
+                    }
                     auto* h = header(q);
                     h->to_noc_fused_unicast_write_atomic_inc(
                         NocUnicastAtomicIncFusedCommandHeader{
-                            safe_get_noc_addr(px, py, dst, 0),
+                            safe_get_noc_addr(px, py, dst + FIRST, 0),
                             safe_get_noc_addr(px, py, sync + 16 * (d::F_LAND + CHIP), 0), 1, true},
-                        BYTES);
+                        LAST);
                     q.conn.wait_for_empty_write_slot();
-                    q.conn.send_payload_without_header_non_blocking_from_address(src, BYTES);
+                    q.conn.send_payload_without_header_non_blocking_from_address(src + FIRST, LAST);
                     q.conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(h), sizeof(Hdr));
                 }
             }
@@ -111,9 +118,11 @@ void kernel_main() {
             for (uint32_t r = 0; r < ROWS; ++r) {
                 const uint32_t ox = get_arg_val<uint32_t>(owners + 2 * r), oy = get_arg_val<uint32_t>(owners + 2 * r + 1);
                 for (uint32_t c = 0; c < 4; ++c) {
-                    noc_async_write(base + c * LEN + r * d::LIST_B, get_noc_addr(ox, oy, base + d::OWN_LISTS + c * d::LIST_B), d::LIST_B);
+                    noc_async_write(base + c * LEN + r * d::LIST_B, get_noc_addr(ox, oy, base + d::own(r) + d::OWN_LISTS + c * d::LIST_B), d::LIST_B);
                 }
-                d::flag(ox, oy, d::F_LIST, launch);
+                if (d::own_last(r)) {
+                    d::flag(ox, oy, d::F_LIST, launch);
+                }
             }
         }
     }

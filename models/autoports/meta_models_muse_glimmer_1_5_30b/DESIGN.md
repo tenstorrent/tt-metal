@@ -295,7 +295,7 @@ adds about 2.4. Same bits as one-row steps at all positions tried, up to 1M (tes
 
 Off from 16:00Z on 2026-12-26 until the drafter had room for the blocks of 8 long contexts (DRAFT.md, Context K, V; tests/test_draft_groups.py, because texts stay right when only drafts are wrong).
 
-**32 rows: 16 groups of 2 (9 to 16 users), 8 groups of 4 (5 to 8 users). Bound on paper, 2026-12-26.** From the measured timeline of the 16-row program without speculation at 4K (5e8010d65c4: 16.59 ms, a full-attention layer 294.7 us;
+**32 rows: 16 groups of 2 (9 to 16 users), 8 groups of 4 (5 to 8 users). Bound on paper, 2026-12-26.** From the measured timeline of the 16-row program without speculation at 4K (5e8010d65c4: 16.59 ms, a sliding-window layer 294.7 us;
 8 rows 15.44 ms):
 
 | | 16 rows, measured | 32 rows, expected | why |
@@ -326,11 +326,57 @@ at 4K the margin is thin: the plain times are from before the root's change, whi
 Tests: tests/test_verify.py 32 (every row the bits of a one-row step, to 1M), tests/test_draft_groups.py 40 32:16 32:8 (drafts and residuals of a request as alone), tests/test_spec_deep.py (24 cases of 1 to 16 users,
 all texts the plain ones; 1.80 to 1.91 tokens per cycle with 10 and 16 users, 3.13 to 3.48 with 5 and 8). The lanes of 1 to 16 rows give the same logits and texts as before, 16 plain rows in 15.9 ms instead of 16.5 (the root, below).
 
-Against the bound, at 4K: the verify without sampler takes 22.0 ms (21 expected), a full-attention layer 381 us (395 expected); about 2.2 ms are outside the layers (0.6 assumed). What stood in the way: the helpers read their activations at the wrong
+Against the bound, at 4K: the verify without sampler takes 22.0 ms (21 expected), layer 1, a sliding-window one, 381 us (395 expected); about 2.2 ms are left for the longer reads of the 13 full-attention layers, the head (0.7 by DRAM alone) and the step's start and end (0.6 assumed). What stood in the way: the helpers read their activations at the wrong
 place (NaN in every row), and the norms' root polled and cleared 832 words per norm: looking at the last row only saves 1.4 ms with 32 rows and 0.3 with 16. L1: buffers of different phases share space, two users per prep core,
 the taps go to DRAM, the weight ring is 554 KB instead of 755. About 1.5 hours for the build, between the drafter's fixes; no estimate was written down before.
-Left: one drafter launch for 32 rows in place of two (about 2.3 ms; it needs a layout with twice the activations on the stream cores, 1.2 MB as it stands), and the prep cores computing Q, K, V of both users before the gates
-(estimated 0.15 ms).
+
+Second round for the 32-row cycle, from 2026-12-26 19:55Z. Bounds from the timeline of 97430cbba8a (4K, 32 rows: 22.0 ms, a layer 381 us, DRAM idle for 178 us of it); hours of code and host tests, estimated ones were not written down:
+
+| attempt | expected at 4K, ms per cycle | measured | hours |
+|---|---|---|---|
+| 26bd5bde1a6: a collector's data and its counter on one linked path, so no wait for the data to leave before the counter goes | up to 1, less at 16 rows | the three together: 22.05 -> 19.69 ms per step at 32 rows, 16 rows 16.35 -> 16.32 (without sampler) | 0.1 |
+| 65c8ee3627c: pairs of rows (4 in full-attention layers from 64 blocks on) share their KV reads in every layer, blocks end to end over the cores | 0.8 to 1.0 | | 0.15, and 0.2 for its fault (below) |
+| the same commit: the queries of the two users of a prep core in two flights, and Q, K, V of both before the gates | 0.5 | | |
+| c56f955f4ed: one drafter launch of 32 rows in place of two (DRAFT.md) | 1.2 to 1.5 (first bound 2.3, from bfp8 times) | whole cycle, all attempts: 16 x 2 27.60 -> 23.46 ms, 8 x 4 27.65 -> 23.13; about 1.8 to 2.2 of it is this one, by subtraction | 0.3 |
+| outside the layers: 2.35 ms where 0.6 were expected | 1.1 not explained yet | not built: 0.95 ms at 16 and at 32 rows, about 0.7 of it the head's own DRAM time | 0.05 |
+
+Whole cycles as in the table above (tests/test_lanes.py, b54c29d340d):
+
+| ms per cycle, before -> after | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| 32 rows, 16 groups of 2 | 27.9 -> 23.8 | 30.7 -> 27.6 | 43.6 -> 40.2 | 156.8 -> 154.3 |
+| 32 rows, 8 groups of 4 | 27.1 -> 23.3 | 28.4 -> 25.2 | 35.4 -> 32.2 | 97.8 -> 94.5 |
+| 16 rows, 8 groups of 2 | 19.5 -> 19.3 | 21.1 -> 20.8 | 27.5 -> 27.3 | 84.4 -> 84.2 |
+| 16 rows, 1 to 4 groups | 19.2 -> 18.9 | 20.0 -> 19.8 | 23.5 -> 23.3 | 55.0 -> 54.7 |
+| 8 rows | 17.3 -> 17.2 | 17.7 -> 17.3 | 19.6 -> 19.1 | 35.4 -> 34.9 |
+
+The 2.35 ms outside the layers came from taking layer 1's 381 us for all 52. Timeline of 00c3ee43468 at 32 rows: a sliding-window layer 352 us, a full-attention one 377, DRAM idle 107 us per layer (178 before), 0.82 of the floor. 1 / rms
+reaches the strips 17 to 21 us after the sums at the first and third norm (3 at the others), behind the activations' multicasts; the products that need it end later, so nothing waits for it.
+
+The collectors' order, after a review: strip 0 got the last counter of a gather before strip 1's data had left the collector, so a stream could in
+principle have overwritten a slice on its way; only timing prevented it. Now both strips' data leaves first (cast_all, 9ad07ba5d52; the drafter had it
+since c56f955f4ed). Expected up to 0.05 ms per step; measured on plain lanes 15.82 ms at 16 rows (15.85 before), 14.73 at 8 (14.73), same logits.
+0.1 hours.
+
+**K, V of decode and prefill.** tests/test_draft_lane.py found positions (3 of 95 at 9000 tokens, 7 at 8180) where the drafter's context differs by
+more than 50 % between the two, and the model's own K, V as much. No fault: against fp32 (long32k, positions 8100 to 8299 and 30000 to 30199, the
+13 full-attention layers, one token per step against prefill) both are equally far off, at mostly the same positions:
+
+| against fp32 | median K / V | mean | positions with a layer over 0.5 | mean in layer 3 / 27 / 51 |
+|---|---|---|---|---|
+| 8100: decode | 0.017 / 0.020 | 0.056 | 25 of 200 | 0.012 / 0.050 / 0.128 |
+| 8100: prefill | 0.016 / 0.019 | 0.051 | 25 of 200 | 0.011 / 0.038 / 0.123 |
+| 30000: decode | 0.023 / 0.030 | 0.098 | 57 of 200 | 0.014 / 0.063 / 0.246 |
+| 30000: prefill | 0.021 / 0.028 | 0.094 | 55 of 200 | 0.012 / 0.060 / 0.230 |
+
+The error starts at 1 % and grows from about layer 20 on at these positions, the norm of K, V there is ordinary (0.7 to 1.2 of the median), and nothing
+changes at 8192 (15 of 92 positions before, 10 of 108 after, on both paths). Prefill gives the same bits in every chunking tried. Decode is
+the worse one by 5 to 10 % in the mean. The test's bound follows from this: the context may be off by 0.1 + twice the model's own difference. 0.5 hours.
+
+**A fault in the storing of K, V**, found by tests/test_verify.py 32, there since the rows of a unit share their blocks (34d0fe80ae8, 2026-12-26 04:37Z). When a unit crossed a multiple of 64 blocks, the core of the block before it took the page
+of its next entry, 64 blocks further on. Up to 16 rows this needs a full-attention layer and a group that starts in block 64 or later: 16384, 24576, .. tokens. Up to 3 rows were not stored, and the write went where the entry pointed: block 0 if
+empty, but the host's table kept the blocks of a longer request that had had the rows before, so it could be a block of another request. In the lane of 32 rows the entry was not even read at multiples of 131072: a write anywhere, then NaN in
+every row. Fixed in 11b3b1d6cbb (a5e089cf685 on bringup: the store takes its own block's entry) and 629768a6370 (a lane starts with an empty table). The tests had missed it: the right K, V of the run before were still there, and no text ran past 16384.
 
 Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
 rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read

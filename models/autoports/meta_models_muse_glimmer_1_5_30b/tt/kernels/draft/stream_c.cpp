@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // Stream core compute: every product with weights, the convolutions over the rows on the core's own 256 channels, norms, SwiGLU, head.
+#define TALL
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
 #include "api/compute/silu_glu.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
@@ -105,7 +106,7 @@ OUTLINE reduce_chips() {
     tile_regs_release();
     c::fence();
 }
-// read cb one row lower: row r of every face is row r - 1 (row 0: the last one of the face before, for a leader masked by S)
+// read cb one row lower: row r of every face is row r - 1 (its row 0: the last one of the face before; rows 0 and 16 are leaders', masked by S)
 ALWI void shift(uint32_t cb, int32_t by) { UNPACK((get_local_cb_interface(cb).fifo_rd_ptr += cb == d::F32 ? 4 * by : 2 * by)); }
 // Convolution cv of layer l, side 0 (HN -> slice of ACT_H) or 1 (Y -> X += .. -> slice of ACT_H): out[t] = c0[t] h[t] + c1[t] h[t - 1],
 // c_tap = DK[tap] @ E4 + base[tap]
@@ -249,7 +250,7 @@ void context() {
             c::norm_rope(d::KG / 2, d::ROPE / 2);
         }
         c::begin_pack();
-        if constexpr (ROWS == 16) {
+        if constexpr (ROWS >= 16) {
             c::put(d::P8, 0, 4);
         } else {  // as tiles of 16 rows: the packer gives every face 16 exponents, more than a bfp8 tile of 8 rows has room for
             pack_init(d::P8);
@@ -266,7 +267,7 @@ void embed() {
         tile_regs_acquire();
         c::from(d::A16);
         for (uint32_t i = 0; i < 4; ++i) {
-            copy_tile(d::A16, d::G + b + i, i);
+            copy_tile(d::A16, d::EMB + b + i, i);
         }
         c::begin_pack();
         c::put(d::F32, d::X / 2 + b, 4);
@@ -327,7 +328,7 @@ void head() {
                 row_max(i, 4 * b + i, 5 - i);
             }
             c::begin_pack();
-            c::put(d::F32, F / 2 + 8 * k + 4 * b, 4);
+            c::put(d::F32, d::LOGITS / 2 + 8 * k + 4 * b, 4);
             c::put(d::F32, d::MX / 2 + (k & 1), 1, 5);
             tile_regs_release();
             c::fence();

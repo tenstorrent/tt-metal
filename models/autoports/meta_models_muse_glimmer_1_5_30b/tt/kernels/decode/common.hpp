@@ -54,7 +54,7 @@ constexpr uint32_t EACC = 48, R_OUT = 49, T_Q = 51, T_R1 = 52, R1_OUT = 53;
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32; R_OUT and R1_OUT: V sums, exp sums
 constexpr uint32_t R1_S = 50;  // leaders: [NV / 8] tiles of 8 strips of exp sums
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
-constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
+constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]; 32 rows: then [NV][16] of the sliding-window layers
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
 // which of the drafter's inputs the residual after layer l is, -1: none
 // TAPS 2: they go to DRAM instead (stream_n.cpp)
@@ -76,18 +76,17 @@ struct Range {  // KV blocks lo..hi that a token at pos attends to in this layer
     uint32_t lo, hi;
 };
 inline bool is_global(uint32_t layer) { return (layer < 32 ? GLOBAL_LO >> layer : GLOBAL_HI >> (layer - 32)) & 1; }
-inline Range range(uint32_t layer, uint32_t pos) {
-    return {is_global(layer) || pos < WINDOW ? 0 : (pos - WINDOW + 1) / BLOCK, pos / BLOCK};
-}
+inline Range reach(bool global, uint32_t pos) { return {global || pos < WINDOW ? 0 : (pos - WINDOW + 1) / BLOCK, pos / BLOCK}; }
+inline Range range(uint32_t layer, uint32_t pos) { return reach(is_global(layer), pos); }
 // Core P plays logical core (P - 4 u) % 64 for user u, so users at the same position load different cores; blocks and the order
-// of the sums go by the logical core (logical() below).
+// of the sums go by the logical core (logical() below). 32 rows: (P - turn) % 64.
 // logical SDPA core c: its first block of the range and how many it has (every 64th)
 inline uint32_t first_block(Range r, uint32_t c) { return r.lo + ((c - r.lo) & (SDPA - 1)); }
 inline uint32_t n_blocks(Range r, uint32_t c) {
     const uint32_t j = first_block(r, c);
     return j > r.hi ? 0 : (r.hi - j) / SDPA + 1;
 }
-// Every RISC that uses positions or tokens calls this first: they land once per launch (collector_n.cpp).
+// Every RISC that uses positions or tokens calls await_inputs first: they land once per launch (collector_n.cpp).
 #if defined(COMPILE_FOR_BRISC)
 constexpr uint32_t RISC = 0;
 #elif defined(COMPILE_FOR_NCRISC)
@@ -120,19 +119,47 @@ inline bool straddles(Range r, uint32_t u, uint32_t C) {
 // In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads by UNIT (4) rows: they have
 // their first row's core order, a block is read once and each of them attends to it before it goes. (More rows would need more L1
 // for their sums, and the reads already hide behind the compute; with fewer blocks the rows' own orders spread the work better.)
-// Idle rows, at the end of a group, stay alone. The rows u .. unit_end(l, u) - 1 are served together.
+// Idle rows, at the end of a group, stay alone. The rows u .. unit_end(global, u) - 1 are served together.
+// 32 rows: in the other layers too, by 2 rows: that halves the reads, which 32 rows of their own order would wait for. The units' blocks
+// lie end to end over the cores, so that no core has more than its share.
 constexpr uint32_t UNIT = 4;
-inline bool shares(uint32_t l, uint32_t u) { return GROUPS && !idle(u) && is_global(l) && position(leader(u)) / BLOCK >= SDPA; }
-inline uint32_t logical(uint32_t P, uint32_t l, uint32_t u) { return (P - 4 * (shares(l, u) ? u - (u - leader(u)) % UNIT : u)) & (SDPA - 1); }
-inline uint32_t unit_end(uint32_t l, uint32_t u) {
+inline bool deep(bool global, uint32_t u) { return global && position(leader(u)) / BLOCK >= SDPA; }
+inline bool shares(bool global, uint32_t u) { return GROUPS && !idle(u) && (TWO || deep(global, u)); }
+inline uint32_t unit_end(bool global, uint32_t u) {
     uint32_t e = u + 1;
-    if (shares(l, u)) {
-        while (e < NV && leader(e) == leader(u) && (e - leader(u)) % UNIT && !idle(e)) {
+    if (shares(global, u)) {
+        const uint32_t unit = TWO && !deep(global, u) ? 2 : UNIT;
+        while (e < NV && leader(e) == leader(u) && (e - leader(u)) % unit && !idle(e)) {
             ++e;
         }
     }
     return e;
 }
+// the blocks of the rows u .. e - 1 of a unit (the window of the first may begin a block earlier)
+inline Range span(bool global, uint32_t u, uint32_t e) {
+    const Range r = reach(global, position(e - 1));
+    return {TWO ? reach(global, position(u)).lo : r.lo, r.hi};
+}
+inline uint8_t turn[2][NV];  // 32 rows, by kind of layer: the core that is logical core 0 for the row
+inline void place() {  // after await_inputs, before logical
+    for (uint32_t k = 0; TWO && k < 2; ++k) {
+        for (uint32_t u = 0, e, at = 0; u < NV; u = e) {
+            e = unit_end(k, u);
+            const Range r = span(k, u, e);
+            for (uint32_t i = u; i < e; ++i) {
+                turn[k][i] = (at - r.lo) & (SDPA - 1);
+            }
+            at += r.hi - r.lo + 1;
+        }
+    }
+}
+inline uint32_t logical(uint32_t P, bool global, uint32_t u) {
+    return (P - (TWO ? turn[global][u] : 4 * (shares(global, u) ? u - (u - leader(u)) % UNIT : u))) & (SDPA - 1);
+}
+#if defined(PT_W)
+// where in PT the entry of row u's block j is
+inline uint32_t entry(bool global, uint32_t u, uint32_t j) { return !TWO || global ? u * PT_W + j / SDPA : NV * PT_W + 16 * u + j / SDPA % 16; }
+#endif
 inline bool last_of_group(uint32_t u) { return !GROUPS || u + 1 == NV || leader(u + 1) != leader(u) || idle(u + 1); }
 // sync words (16 B each) in a persistent L1 tensor at the same address on every core; all counters only grow
 constexpr uint32_t F_ACT = 0;     // + stream: slices handed to the collector
@@ -194,6 +221,24 @@ FORCE_INLINE void check(uint32_t cb, uint32_t addr) {
 }
 #if defined(MARKL)  // tests: only the marks of layer MARKL, and mark 63 when the next one starts
 static bool marking = false;
+// the step: words 40 its start, 41 the first layer's, 42 the end of the last, 43 the kernel's, 44 time in full-attention layers
+FORCE_INLINE void stamp(uint32_t i, uint32_t l = 0) {
+    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SYNC + MARKS) + MARK0;
+    static uint32_t before;
+    const uint32_t now = static_cast<uint32_t>(get_timestamp());
+    if (i == 40) {
+        m[44] = 0;
+    } else if (i == 42 && l && is_global(l - 1)) {
+        m[44] = m[44] + now - before;
+    }
+    before = now;
+    if (i != 42 || l == LAYERS) {
+        m[i] = now;
+    }
+    if (i == 42 && !l) {
+        m[41] = now;
+    }
+}
 FORCE_INLINE void mark_layer(uint32_t l) {
     marking = l == MARKL;
     if (l == MARKL + 1) {
@@ -201,6 +246,7 @@ FORCE_INLINE void mark_layer(uint32_t l) {
     }
 }
 #else
+FORCE_INLINE void stamp(uint32_t, uint32_t = 0) {}
 FORCE_INLINE void mark_layer(uint32_t) {}
 constexpr bool marking = true;
 #endif

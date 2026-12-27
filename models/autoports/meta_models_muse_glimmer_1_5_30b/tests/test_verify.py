@@ -1,7 +1,7 @@
 """The decode program with groups: rows that are consecutive tokens of one request must give the logits of one-row steps bit for
 bit, and leave the same KV behind. Before every checked launch the same positions are written with wrong tokens (rejected drafts).
-LONG: the same at positions up to 1M, over tables that repeat the text's blocks, with the last blocks of every group its own. There the one-row lane has
-just stored the right K, V of these rows, so it stores wrong ones again before the launch: what a launch fails to store must show.
+LONG: the same at positions up to 1M, over tables that repeat the text's blocks, with the last blocks of every group its own.
+The right K, V of the checked rows are there already, so the one-row lane stores wrong ones first: what a launch fails to store must show.
 A negative number of rows: the group has 16 or 8 rows, the ones behind are idle (fewer drafts).
 Every group of a launch is a request of its own, with its own copy of the text's KV: groups of one launch never share blocks.
 args: [rows of the lane=16 | 32]: with 32 a launch holds two of the cases below."""
@@ -72,6 +72,8 @@ if __name__ == "__main__":
                 r += n
             tok = np.where(pos >= 0, ids[np.maximum(pos, 0)], 0); tables([n for a, n in case])
             bad = np.where(pos >= 0, (tok * 7 + 11) % 200000, 0)
+            for i, (a, n) in enumerate(case):
+                use(i); r = lead.index(sum(m for _, m in case[:i])); [logits(one, [bad[r + j]], [a + j]) for j in range(n)]
             wrong = logits(v, bad, pos, lead); x = logits(v, tok, pos, lead)
             same = [bool(np.array_equal(x[i], ref[p])) for i, p in enumerate(pos) if p >= 0]
             differs = [bool(np.array_equal(wrong[i], ref[p])) for i, p in enumerate(pos) if p >= 0]

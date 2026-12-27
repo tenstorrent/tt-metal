@@ -20,4 +20,4 @@ inline void calculate_apply_mask(const std::uint32_t away) {
 }  // namespace ckernel::sfpu
 #endif
 ALWI void apply_mask_init() { MATH(SFPU_UNARY_INIT(unused)); }
-ALWI void apply_mask(uint32_t t, uint32_t away) { MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_apply_mask, (false, DST_ACCUM_MODE, ROWS / 2), t, VectorMode::R, away))); }
+ALWI void apply_mask(uint32_t t, uint32_t away) { MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_apply_mask, (false, DST_ACCUM_MODE, d::T / 2), t, VectorMode::R, away))); }

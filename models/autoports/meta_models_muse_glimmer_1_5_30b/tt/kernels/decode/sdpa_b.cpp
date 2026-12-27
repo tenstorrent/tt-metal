@@ -8,11 +8,29 @@ void kernel_main() {
     const uint32_t P = get_arg_val<uint32_t>(0), table = get_arg_val<uint32_t>(1), kv = 2;  // then one KV address per layer
     const uint32_t pt = get_write_ptr(d::PT);
     const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), table, PT_PAGE);
-    noc_async_read(t.get_noc_addr(P), pt, PT_PAGE);
+    if constexpr (d::TWO) {  // the host has row u's entries of logical core C in page (C + 4 u) % 64; which core it is depends on the positions
+        d::await_inputs();
+        d::place();
+        for (uint32_t k = 0; k < 2; ++k) {
+            for (uint32_t u = 0, e; u < NV; u = e) {
+                e = d::unit_end(k, u);
+                const d::Range r = d::span(k, u, e);
+                const uint32_t C = d::logical(P, k, u), first = d::first_block(r, C) / d::SDPA, n = d::n_blocks(r, C), from = first / 16 * 16;
+                if (n) {
+                    const uint64_t page = t.get_noc_addr((C + 4 * u) % d::SDPA, 4 * (u * PT_W + from));
+                    noc_async_read(page, pt + 4 * d::entry(k, u, from * d::SDPA), ((first + n - 1) / 16 * 16 + 16 - from) * 4);
+                }
+            }
+        }
+    } else {
+        noc_async_read(t.get_noc_addr(P), pt, PT_PAGE);
+    }
     noc_async_read_barrier();
     cb_reserve_back(d::PT, 1);
     cb_push_back(d::PT, 1);
-    d::await_inputs();
+    if constexpr (!d::TWO) {
+        d::await_inputs();
+    }
     ws::Stream s;
     s.init(d::KRING, KVWIN, P & 3);  // over both NoCs (sdpa_n.cpp only writes on NoC1)
     for (uint32_t b = 0; b < 8; ++b) {
@@ -37,12 +55,13 @@ void kernel_main() {
     }
     for (uint32_t l = 0; l < LAYERS; ++l) {
         d::mark_layer(l);
+        const bool global = d::is_global(l);
         for (uint32_t u = 0, e; u < NV; u = e) {
-            e = d::unit_end(l, u);
-            const d::Range r = d::range(l, d::position(e - 1));
-            const uint32_t C = d::logical(P, l, u);
+            e = d::unit_end(global, u);
+            const d::Range r = d::span(global, u, e);
+            const uint32_t C = d::logical(P, global, u);
             for (uint32_t j = d::first_block(r, C); j <= r.hi; j += d::SDPA) {
-                const uint32_t p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pt)[u * PT_W + j / d::SDPA];
+                const uint32_t p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pt)[d::entry(global, u, j)];
 #if defined(NOKV)  // timing of the compute alone: blocks arrive at once, unread
                 (void)p;
                 while (!s.room(d::KVB / 64)) {

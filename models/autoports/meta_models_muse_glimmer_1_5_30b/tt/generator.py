@@ -203,9 +203,9 @@ class Generator:
     fabric_config = FABRIC
     # speculation: rows of a lane -> request groups it can hold -> ms per cycle with the longest one at a position (tests/test_lanes.py)
     at = lambda *ms: tuple(zip((4096, 32768, 131072, 1044480), ms))  # noqa: E731
-    spec_lanes = {32: {8: at(27.1, 28.4, 35.4, 97.8), 16: at(27.9, 30.7, 43.6, 156.8)},
-                  16: dict.fromkeys((1, 2, 4), at(19.2, 20.0, 23.5, 55.0)) | {8: at(19.5, 21.1, 27.5, 84.4)},
-                  8: dict.fromkeys((1, 2), at(17.3, 17.7, 19.6, 35.4))}  # fmt: skip
+    spec_lanes = {32: {8: at(23.3, 25.2, 32.2, 94.5), 16: at(23.8, 27.6, 40.2, 154.3)},
+                  16: dict.fromkeys((1, 2, 4), at(18.9, 19.7, 23.3, 54.7)) | {8: at(19.3, 20.8, 27.3, 84.2)},
+                  8: dict.fromkeys((1, 2), at(17.2, 17.3, 19.1, 34.9))}  # fmt: skip
     del at
 
     @classmethod
@@ -244,7 +244,7 @@ class Generator:
                 context = draft_weights(mesh, f"{c}/draft_ctx") | {"cache": cache}
                 shared = DR.Shared(mesh)
                 drafter = lambda lane: DR.Drafter(mesh, dw, shared=shared, rows=lane.rows, taps=lane.dec.taps, pos=lane.dec.pos, state=lane.dec.state, table=lane.dec.table,  # noqa: E731
-                                                table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens,
+                                                table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens, sums=lane.dec.sums,
                                                 embed_rows=self.w["embed"][0], head=head,
                                                 dtypes=("bfp8", "bfp4", "bfp4"), fidelity="LoFi")  # fmt: skip
             for r in self.spec_lanes:

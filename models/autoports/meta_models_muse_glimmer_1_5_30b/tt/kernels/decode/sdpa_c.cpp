@@ -71,7 +71,7 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
         for (uint32_t u = u0; u < u1; ++u) {
             const uint32_t pos = d::position(u);
             const d::Range r = d::range(l, pos);
-            const uint32_t all = d::n_blocks(r, C);  // a row before the last may end a block earlier
+            const uint32_t all = d::n_blocks(r, C);  // a unit's last block may be none of the first row's, its first block none of the last row's
             if (all <= done) {
                 continue;
             }
@@ -201,14 +201,16 @@ void help(uint32_t n, uint32_t k0) {
 }  // namespace
 void kernel_main() {
     d::await_inputs();
+    d::place();
     const uint32_t P = get_arg_val<uint32_t>(0), me = P % 8, grp = P / 8;
     const uint32_t helps = HELP ? get_arg_val<uint32_t>(1) : 0, k0 = helps ? get_arg_val<uint32_t>(2) : 0;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        const bool global = d::is_global(l);
         for (uint32_t u = 0, e; u < NV; u = e) {
-            e = d::unit_end(l, u);
-            const uint32_t C = d::logical(P, l, u);
-            const d::Range r = d::range(l, d::position(e - 1));
+            e = d::unit_end(global, u);
+            const uint32_t C = d::logical(P, global, u);
+            const d::Range r = d::span(global, u, e);
             const uint32_t nb = d::n_blocks(r, C);
             if (nb) {
                 take(d::T_Q);

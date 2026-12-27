@@ -16,7 +16,7 @@ if __name__ == "__main__":
         m.allocate_kv_cache_per_layer([((800, 1, BLOCK, 128), torch.bfloat16, i) for i in range(52)])
         for trace in (False, True):
             m.warmup_model_prefill(m.kv, trace); m.warmup_model_decode(m.kv, trace)
-        mine = list(range(600, 600 + CONTEXT // BLOCK)); full = []
+        mine = list(range(600, 800)); full = []
         for i, n in enumerate(case):
             full.append(plain(m, dict(text=ids[977 * i : 977 * i + n] + [0] * (offset + tokens + 40), n=n, seed=50 + i, t=0.0), mine))
         # the reference starts from the same prompt: prefill and decode write K, V that differ in the last bits

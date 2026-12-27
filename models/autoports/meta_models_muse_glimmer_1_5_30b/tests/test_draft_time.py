@@ -12,7 +12,7 @@ GHZ = 1.35
 
 
 def marks(dr, chip=0):
-    w = dr.words()[chip][:, 976:1168].reshape(len(dr.cores), 3, 64); at = lambda c: w[dr.cores.index(c)]
+    w = dr.words()[chip][:, 1184:1376].reshape(len(dr.cores), 3, 64); at = lambda c: w[dr.cores.index(c)]
     st = torch.stack([at(c) for c in dr.st]); t0 = int(st[:, 1, 0].min()); us = lambda x: (((x - t0) & 0xFFFFFFFF).double() / (GHZ * 1000))
     say = lambda name, x: print(f"OUT     {name:<28} first {float(us(x).min()):8.1f}  last {float(us(x).max()):8.1f} us", flush=True)
     B, A, l = "B" in dr.stages, "A" in dr.stages, dr.layers
