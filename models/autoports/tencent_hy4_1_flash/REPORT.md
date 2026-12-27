@@ -201,7 +201,7 @@ A decode step on the device's stored state, against fp32 on the same state (text
 
 This does not contain the error of the stored state itself. That is known only where a full fp32 pass exists: KL 0.0012, 0.0030, 0.0016 behind 16K, 24K, 32K and 0.0049 +-0.0020 behind 130K. Beyond 131K it is not measured.
 
-**Open, 01:18Z: single large misses in text the model only reads.** Every program agrees there with the others and not with fp32. All stored positions with fp32 beside them (own_swe32k, own_131k, a text of 1M; 8K to 1M);
+**Single large misses in text the model only reads** (found 01:18Z, explained 01:58Z below). Every program agrees there with the others and not with fp32. All stored positions with fp32 beside them (own_swe32k, own_131k, a text of 1M; 8K to 1M);
 "sure": fp32 has p above 0.9; "missed": the devices have that token below 0.5.
 
 | | fp32 sure, and the text goes on that way: missed | fp32 sure of another token: missed | KL above 1 |
@@ -222,7 +222,20 @@ source files at 28K and 127K on the devices.
 | 126,976 | 0.79, 0.023 | 81.7 % | 49.0 %, 49.5 % | +0.07 +-0.08 |
 
 The text's own token has p above 0.9 in fp32 and below 0.5 on the devices at 63 positions, the other way round at 62. Names copied from more than 8,192 tokens back are missed no more often (23 of 709 sure ones) than those from
-at most 512 back (30 of 675). So the devices read such text as well as fp32 does, but not like fp32: an error of their size decides between two readings. Whether the number formats alone give this size is being computed.
+at most 512 back (30 of 675). So the devices read such text as well as fp32 does, but not like fp32: an error of their size decides between two readings. 
+
+**Cause: the number formats of the weights.** The device's weight formats alone, everything else in fp32 arithmetic (ref/quant_sim.py variant A, the 8,256 tokens of that source file, 64 positions scored): KL to fp32 mean 0.374
+(one-user program 0.401), and between formats and one-user program 0.068, median 0.0000. At every layer compared both are about equally far from fp32 and in nearly the same direction (cosine 0.94 to 0.99 up to layer 23, 0.86 to
+0.91 after it).
+
+| position | KL fp32 to formats | fp32 to one-user program | formats to one-user program |
+|---|---|---|---|
+| 8,216 | 6.42 | 5.93 | 0.11 |
+| 8,221 | 10.28 | 10.49 | 0.07 |
+| 8,226 | 1.76 | 5.04 | 1.53 |
+
+So 8,216 and 8,221 are missed by the formats alone; at 8,226 they give a part, and the rest is open. One text, one variant: enough to explain these positions, no proof that the programs have no fault elsewhere. What can reduce it is
+a better fit of the 4-bit experts (GPTQ, being computed for the next round) or more bits.
 
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
