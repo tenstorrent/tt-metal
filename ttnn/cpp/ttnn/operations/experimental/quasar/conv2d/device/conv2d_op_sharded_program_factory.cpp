@@ -1600,6 +1600,32 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         });
     }
 
+    // ---- Block-sharded: resident weights ----
+    // The 2D weights writers push one weights block per K chunk of every height block. In a ring of exactly one
+    // height block's K chunks every block lands where it did for the first height block, so the writers read and
+    // multicast the weights for the first height block only (weights_resident), as the height-sharded writers do.
+    // Kept at today's ring, read again every height block, when the larger ring does not fit the free L1.
+    bool weights_resident = false;
+    if (arch_is_quasar && block_sharded && !is_conv_1d_depthwise_conv && num_blocks_act_h_per_core > 1) {
+        auto& weights_dfb = *std::find_if(spec.dataflow_buffers.begin(), spec.dataflow_buffers.end(), [](auto& dfb) {
+            return dfb.unique_id == DFB_WEIGHTS;
+        });
+        const uint32_t resident_tiles = in0_num_blocks_w * weight_block_num_tiles;
+        uint64_t program_l1_bytes = static_cast<uint64_t>(weights_dfb.entry_size) * resident_tiles;
+        for (const auto& dfb : spec.dataflow_buffers) {
+            if (&dfb != &weights_dfb) {
+                program_l1_bytes += static_cast<uint64_t>(dfb.entry_size) * dfb.num_entries;
+            }
+        }
+        for (const auto& scratchpad : spec.scratchpads) {
+            program_l1_bytes += scratchpad.size_per_node;
+        }
+        if (program_l1_bytes <= ttnn::operations::experimental::quasar::matmul::utilities::get_max_l1_space(a)) {
+            weights_dfb.num_entries = resident_tiles;
+            weights_resident = true;
+        }
+    }
+
     const tt::tt_metal::NOC writer_mcast_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
     const tt::tt_metal::NOC reader_noc =
         writer_mcast_noc == tt::tt_metal::NOC::NOC_0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
@@ -1873,6 +1899,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             ctas.insert({"bias_ntiles", bias_ntiles_per_core});
             ctas.insert({"out_num_blocks_h", num_blocks_act_h_per_core});
             ctas.insert({"out_num_blocks_w", num_blocks_weight_w_per_core});
+            // The weights ring holds one height block's K chunks: read them for the first height block only.
+            ctas.insert({"weights_resident", (uint32_t)weights_resident});
             if (is_sender) {
                 ctas.insert({"weight_block_height_num_outer_in", out_conv_c_blocks});
             }
