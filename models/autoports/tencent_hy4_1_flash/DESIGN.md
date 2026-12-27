@@ -157,3 +157,34 @@ Changes to point 4 and 5 at 10:59Z, before any comparison has been printed (the 
 whose noise goes by the position, and compares all its tokens; the times are of free steps at T = 1, with one greedy variant beside them. The numbers of different tokens are printed.
 Limits for keeping, set 11:06Z by the coordinator while the first comparison runs and before I have read any line of it: each change by itself at least 0.05 ms at 32,768 or 0.3 ms at 1,048,576, on sampled steps (T = 1); `late` at least 0.1 ms at 32,768. The older rule stays beside them: no context slower by more than 0.02 ms. For 16 users the same late write gave
 -0.010 ms at 32,768 and +0.017 at 4,096 with equal bits. If `late` misses its limit, the step time by bank has another cause among what goes with the bank (the open group's rows, latents of the token's own group, keys): then the log has to show which core waits longest in the slow stretches against the fast ones.
+
+### Results of the comparison of 11:06Z (c231179fc0e, work/logs/1227_105850_spec.log), and the parts of a step of the build before
+Base against base equal; every variant equal in all bits at four contexts (256 steps on the text, 256 free ones, 8 behind a prefill and 8 on a snapshot; garbage in L1 first), with the late writes held back by 20 and 200 us too. At 1,048,576 the text's blocks repeat. Step in ms on sampled free steps, 3 rounds of 240, the difference to base:
+
+| | 4,096 | 32,768 | 131,072 | 1,048,576 | |
+|---|---|---|---|---|---|
+| base | 6.241 | 6.324 | 6.720 | 8.339 | |
+| ring | -0.097 | -0.152 | -0.157 | -0.158 | kept |
+| dsa | +0.002 | 0.000 | -0.066 | -1.189 | kept; how much of it is due to the repeated blocks' equal scores: the run on real pages |
+| late | +0.006 | +0.009 | +0.006 | +0.003 | out: the write was not what the step waited for |
+| lists | -0.012 | -0.020 | -0.007 | +0.016 | out |
+| late + dsa + ring | -0.096 | -0.157 | -0.224 | -1.349 | |
+
+Parts of the base, ms, mean of 16 steps, one in every 16 positions, chip 0. An item ends when the next layer's input is there; weights are read ahead, so a floor can lie above its item's time.
+
+| Part | 4,096: measured | floor | gap | 32,768: measured | floor | gap | 131,072: measured | floor | gap | 1,048,576: measured | floor | gap |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| window attention, 30 | 1.872 | 2.167 | -0.295 | 1.945 | 2.167 | -0.223 | 2.065 | 2.167 | -0.103 | 2.079 | 2.167 | -0.088 |
+| sparse attention, 12 | 0.926 | 0.473 | 0.453 | 0.941 | 0.484 | 0.457 | 1.235 | 0.521 | 0.714 | 2.842 | 0.865 | 1.977 |
+| experts, 41 | 2.994 | 1.840 | 1.154 | 2.996 | 1.840 | 1.156 | 2.982 | 1.840 | 1.142 | 2.982 | 1.840 | 1.142 |
+| dense, 1 | 0.047 | 0.066 | -0.019 | 0.047 | 0.066 | -0.019 | 0.047 | 0.066 | -0.019 | 0.047 | 0.066 | -0.020 |
+| start with the embedding, 1 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 |
+| engram, 4 | 0.192 | 0.049 | 0.143 | 0.188 | 0.049 | 0.139 | 0.189 | 0.049 | 0.140 | 0.191 | 0.049 | 0.142 |
+| head and sampler, 1 | 0.161 | 0.193 | -0.032 | 0.161 | 0.193 | -0.032 | 0.161 | 0.193 | -0.032 | 0.161 | 0.193 | -0.032 |
+| between steps, 1 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 |
+| sum | 6.274 | 4.788 | 1.486 | 6.358 | 4.799 | 1.559 | 6.759 | 4.836 | 1.923 | 8.383 | 5.180 | 3.203 |
+| the step on the host's clock | 6.251 (+0.36 %) | as built 5.109 |  | 6.336 (+0.35 %) | as built 5.120 |  | 6.729 (+0.44 %) | as built 5.157 |  | 8.350 (+0.39 %) | as built 5.501 |  |
+
+**Why the step goes with the position: the reads of the window's current page.** Not the write and not the bank as such. In the starts of 240 steps (base, 32,768) the time is constant over 16 positions and drops at every position that is a multiple of 32: mean 6.084 ms there, 6.242 at 1 to 16 behind it, 6.439 at 17 to 31. The whole difference is in the window layers' attention. At a multiple of 32 merge_unit in k_a.cpp has nothing to do; at 1 to 16 it reads
+40 small pieces of the current page, at 17 to 31 it reads 80, all from one DRAM bank. Explanation, not yet shown: each of these small reads waits in that bank's queue behind the readers' bursts of 16 KB. In units 8 and 12 (banks 0 and 4) it costs the most, 6.57 to 6.87 ms in unit 12. Bound for the build with ring and dsa: from 6.169 to 5.993 ms at 32,768, 0.18 ms; 0.20 at 4,096, 0.16 at 131,072, 0.17 at 1,048,576.
+**Change `page` (KV_PAGE):** the core of the unit reads the whole current page, 40 KB, together with the older one, and takes the rows from this copy in its own L1. 40 KB of L1 behind the K cores' block, 40 KB more from DRAM per layer. Rules before its run: all bits equal at contexts whose steps cover all 16 units and all 32 rows, positions 0 to 511 without an older page included (256, 768, 33,024, 32,768, 1,048,576); garbage in L1 first; kept from 0.05 ms at 32,768 on, no context slower by more than 0.02 ms.

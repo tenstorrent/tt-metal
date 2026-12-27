@@ -36,6 +36,28 @@ inline void merge_unit(uint32_t p, uint32_t first, uint32_t dst) {
     }
 }
 
+#ifdef KV_PAGE
+constexpr uint32_t OFF_M = OFF_L + UNIT;  // the current page as it lies in DRAM
+static_assert(SPREAD && OFF_M % 64 == 0 && 0x5800 + OFF_M + UNIT <= 0x40000);  // dec.hpp: KBLK, KTOK
+// merge_unit from a copy of the page in L1. Its 40 to 80 small reads from one DRAM bank each waited behind the readers' bursts of weights (up to 0.6 ms in a step)
+inline void merge_local(uint32_t p, uint32_t src, uint32_t dst) {
+    const uint32_t r = p & 31;
+    auto copy = [&](uint32_t o, uint32_t n) { noc_async_read(get_noc_addr(src + o), dst + o, n); };
+    for (uint32_t t = 0; t < NQ * LT; t += LT) {
+        if (r >= 16) {
+            copy(t, 1024);
+        } else {
+            copy(t, r * 32);
+            copy(t + 512, r * 32);
+        }
+        if (r > 16) {
+            copy(t + 1024, (r - 16) * 32);
+            copy(t + 1536, (r - 16) * 32);
+        }
+    }
+}
+#endif
+
 void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0);
     base = get_common_arg_val<uint32_t>(A_BASE);
@@ -68,11 +90,18 @@ void kernel_main() {
             const uint32_t i = (me + k) & 15;
             read_unit(i, p, first, SPREAD ? L : L + i * UNIT);
         }
+#ifdef KV_PAGE
+        if (ip == me && r) noc_async_read(page(pg, 0), base + OFF_M, UNIT);  // together with the older page
+#endif
         noc_async_read_barrier();
         const bool mine = !SPREAD || ip == me;
         const uint32_t lp = SPREAD ? L : L + ip * UNIT;
         if (mine) {
+#ifdef KV_PAGE
+            if (r) merge_local(p, base + OFF_M, lp);
+#else
             merge_unit(p, first, lp);
+#endif
             noc_async_read_barrier();
         }
         if constexpr (SPREAD) {  // latent column block d of my positions to core d
