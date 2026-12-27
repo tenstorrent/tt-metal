@@ -111,7 +111,7 @@ def expert(mesh, snapshot, index, kind, dtype, build):
             if entry.exists():
                 path = _read(entry)
                 host = ttnn.load_tensor(path)
-                dims = (480, 2688) if kind == "down" else (2688, 480)
+                dims = (480, 2688) if kind.startswith("down") else (2688, 480)
                 if host.dtype != dtype or tuple(host.shape)[-2:] != dims:
                     raise OSError("Weight cache tensor type or shape mismatch")
                 return ttnn.to_device(host, mesh)

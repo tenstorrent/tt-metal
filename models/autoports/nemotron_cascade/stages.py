@@ -51,12 +51,17 @@ def prompt_bytes(data, storage):
     # population is the observed union across all rows of this chunk.
     values = decode(1, data["context"], [6] * MOE, **storage)
     up = storage["up_tile"]
+    down = storage["down_tile"]
     mask = storage.get("precision", {}).get("expert_planes", 0) if data["length"] >= 128 else 0
     if mask:
         paired = 2 * storage["precision"].get("expert_plane_tile", 2048)
         up = [paired if mask & (1 << i) else (up if isinstance(up, int) else up[i]) for i in range(MOE)]
-        values["shared"] = expert_bytes([2] * MOE, up, storage["down_tile"])
-    values["routed"] = expert_bytes(data["experts"], up, storage["down_tile"])
+        if mask_down := storage["precision"].get("expert_down_planes", 0):
+            down = [
+                paired if mask_down & (1 << i) else (down if isinstance(down, int) else down[i]) for i in range(MOE)
+            ]
+        values["shared"] = expert_bytes([2] * MOE, up, down)
+    values["routed"] = expert_bytes(data["experts"], up, down)
     compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
     if data["length"] >= 128:
         p = storage.get("precision", {})
@@ -75,7 +80,7 @@ def prompt_bytes(data, storage):
             extra.append(count - used - 2)
         return extra
 
-    packed = compulsory + expert_bytes(excess("up_slices"), up, storage["down_tile"], down_unions=excess("down_slices"))
+    packed = compulsory + expert_bytes(excess("up_slices"), up, down, down_unions=excess("down_slices"))
     return compulsory, packed
 
 

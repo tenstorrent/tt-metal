@@ -128,6 +128,9 @@ def weight_tiles(m):
         sizes = {size(t) for l in experts for t in l.get("prompt_expert", [])}
         assert len(sizes) == 1
         precise["expert_plane_tile"] = sizes.pop()
+        down = sum(1 << j for j, l in enumerate(experts) if len(l.get("prompt_expert", [])) == 4)
+        if down:
+            precise["expert_down_planes"] = down
     if planes := len(attention.split_values()):
         precise["value_planes"] = planes
     if any(precise.values()):

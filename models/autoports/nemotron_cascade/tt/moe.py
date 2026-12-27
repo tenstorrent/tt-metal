@@ -130,12 +130,18 @@ def prompt_weights(mesh, snapshot, index, state):
     dtype = ttnn.bfloat8_b if compact else ttnn.bfloat16
     planes = None
 
-    def get(i):
+    def get(i, down=False):
         nonlocal planes
         if planes is None:
-            planes = expert_pair(state, compact=compact)
+            planes = expert_pair(state, compact=compact, down=down)
         return planes[i]
 
     hi = expert(mesh, snapshot, index, "up-k8-high", dtype, lambda: get(0))
     lo = expert(mesh, snapshot, index, "up-k8-low", dtype, lambda: get(1))
+    if os.getenv("CASCADE_COMPACT_DOWN", "0") == "1":
+        assert compact
+        planes = None
+        dh = expert(mesh, snapshot, index, "down-k8-high", dtype, lambda: get(0, True))
+        dl = expert(mesh, snapshot, index, "down-k8-low", dtype, lambda: get(1, True))
+        return hi, lo, dh, dl
     return hi, lo

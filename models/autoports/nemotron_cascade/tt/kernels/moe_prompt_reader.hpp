@@ -59,6 +59,26 @@ inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t
 }
 #endif
 
+inline void stream_down(uint32_t first) {
+#ifdef PAIRED_EXPERT_DOWN
+    static_assert(expert_down_bytes == 1088);
+    const InterleavedAddrGen<true> high = {
+        .bank_base_address = get_arg_val<uint32_t>(17), .page_size = expert_down_bytes};
+    const InterleavedAddrGen<true> low = {
+        .bank_base_address = get_arg_val<uint32_t>(23), .page_size = expert_down_bytes};
+    cb_reserve_back(15, 30);
+    const uint32_t dest = get_write_ptr(15);
+    for (uint32_t j = 0; j < 15; ++j) {
+        noc_async_read_page(first + j * 84, high, dest + 2 * j * expert_down_bytes);
+        noc_async_read_page(first + j * 84, low, dest + (2 * j + 1) * expert_down_bytes);
+    }
+    noc_async_read_barrier();
+    cb_push_back(15, 30);
+#else
+    fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), first, 15, 84);
+#endif
+}
+
 #ifdef PAIRED_EXPERT_UP
 #if defined(SHARE_UP) || DENSE_TILES & 2 || SHARED_TAIL & 1
 #error "Cannot retain a double up column in 84 tiles"
@@ -190,7 +210,7 @@ inline void prompt_reader(uint32_t core) {
                     continue;
                 }
 #endif
-                fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), (list[i] >> 24) * 1260 + core, 15, 84);
+                stream_down((list[i] >> 24) * 1260 + core);
             }
         }
     }
@@ -237,7 +257,7 @@ inline void prompt_reader(uint32_t core) {
         }
         if (core < 84) {
             for (uint32_t i = skip_down; i < wave[0]; ++i) {
-                fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), wave[2 + i] * 1260 + core, 15, 84);
+                stream_down(wave[2 + i] * 1260 + core);
             }
         }
 #if SHARED_TAIL & 1

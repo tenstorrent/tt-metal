@@ -19,24 +19,31 @@ def planes(weight):
     return pair.reshape(ranks, 2 * k, n)
 
 
-def expert_pair(state, *, compact=False):
+def expert_pair(state, *, compact=False, down=False):
     """Return a pair of K-major expert matrices in TP order, including the shared tail."""
-    result = torch.zeros((2, 4, 130, 2688, 480), dtype=torch.bfloat16)
-    shared = state["shared_experts.up_proj.weight"].chunk(2)
+    kind = "down" if down else "up"
+    dims = (480, 2688) if down else (2688, 480)
+    result = torch.zeros((2, 4, 130, *dims), dtype=torch.bfloat16)
+    shared = state[f"shared_experts.{kind}_proj.weight"].chunk(2, dim=int(down))
     for i in range(130):
-        weight = state[f"experts.{i}.up_proj.weight"] if i < 128 else shared[i - 128]
-        assert weight.dtype == torch.bfloat16 and weight.shape == (1856, 2688)
-        x = weight.float().view(4, 464, 336, 8)
+        weight = state[f"experts.{i}.{kind}_proj.weight"] if i < 128 else shared[i - 128]
+        assert weight.dtype == torch.bfloat16
+        if down:
+            assert weight.shape == (2688, 1856)
+            x = weight.T.float().reshape(4, 464, 2688).transpose(1, 2).reshape(4, 2688, 58, 8)
+        else:
+            assert weight.shape == (1856, 2688)
+            x = weight.float().view(4, 464, 336, 8)
         scale = torch.exp2(torch.frexp(x.abs().amax(-1, keepdim=True))[1].float() - (6 if compact else 5))
         high = (x / scale).round() * scale
         if compact:
             # The exponent shared during BFP8_B conversion runs across
             # N, orthogonal to the K8 grid. Form the residual from the
             # value that will actually unpack on the device.
-            groups = high.view(4, 29, 16, 336, 8)
+            groups = high.reshape(4, x.size(1) // 16, 16, x.size(2), 8)
             quantum = torch.exp2(torch.frexp(groups.abs().amax(2, keepdim=True))[1].float() - 7)
             high = ((groups / quantum).round().clamp(-127, 127) * quantum).view_as(x)
         pair = torch.stack((high, x - high)).bfloat16()
         assert torch.equal(pair.float().sum(0), x)
-        result[:, :, i, :, :464].copy_(pair.flatten(-2).transpose(-1, -2))
+        result[:, :, i, : x.size(2) * 8, : x.size(1)].copy_(pair.flatten(-2).transpose(-1, -2))
     return result.unbind(0)

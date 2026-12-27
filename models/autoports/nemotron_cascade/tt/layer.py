@@ -167,14 +167,18 @@ def run(
     specs.update(extra_cbs or {})
     expert_relay = gate_prefetch = 0
     paired_expert = prompt_groups and wide_expert and prompt_expert is not None
+    paired_down = paired_expert and len(prompt_expert) == 4
     compact_expert = paired_expert and prompt_expert[0].dtype == ttnn.bfloat8_b
     if paired_expert:
         # Stream both planes in the capacity of the old single-column
         # FIFO. No column retention between waves in this schedule.
-        assert len(prompt_expert) == 2 and prompt_tp is not None and ablation is None
+        assert len(prompt_expert) in (2, 4) and prompt_tp is not None and ablation is None
         assert expert_burst == 12 and not carry_expert and not grouped_shared
         plane_type = ttnn.bfloat8_b if compact_expert else ttnn.bfloat16
-        assert all(t.dtype == plane_type and t.shape == aux[0].shape for t in prompt_expert)
+        assert all(t.dtype == plane_type and t.shape == aux[0].shape for t in prompt_expert[:2])
+        if paired_down:
+            assert compact_expert
+            assert all(t.dtype == plane_type and t.shape == aux[1].shape for t in prompt_expert[2:])
         share_up = page_pack = reader_gather = early_scatter = 0
         shared_tail &= 2
         dense_tiles = 1 if x.shape[-2] > 128 or independent_rows else 0
@@ -597,6 +601,10 @@ def run(
             router_alias = 15
         else:
             specs[60] = (84, ttnn.bfloat16)
+    if paired_down:
+        depth = specs[15][0]
+        assert depth % 15 == 0
+        specs[15] = (depth * 2, ttnn.bfloat8_b)
     worker_offsets = {}
     if spill is not None:
         # Worker cores occupy x0..9 only. Decode transmit/receive runs
@@ -723,7 +731,9 @@ def run(
     if prompt_tp is not None:
         args += [0] * (32 - len(args))
         if paired_expert:
-            args[15], args[21] = prompt_expert
+            args[15], args[21] = prompt_expert[:2]
+            if paired_down:
+                args[16], args[22] = prompt_expert[2:]
         if worker_gates:
             # Keep 31/32 for alternate receivers. Worker gates use
             # the same arguments 35–38 as the standalone projection.
@@ -922,7 +932,9 @@ def run(
     if mode == "MOE":
         if compact_expert or aux[0].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_UP", "1"))
-        if aux[1].dtype == ttnn.bfloat8_b:
+        if paired_down:
+            defines.append(("PAIRED_EXPERT_DOWN", "1"))
+        if paired_down or aux[1].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_DOWN", "1"))
     if logit_center:
         if mode != "LM_HEAD" or logit_center not in (20, 24):

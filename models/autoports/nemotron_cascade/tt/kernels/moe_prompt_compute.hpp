@@ -296,7 +296,24 @@ inline void prompt_compute(uint32_t core) {
                 cb_wait_front(5, 90);
                 reconfig_data_format<SrcOrder::Reverse>(5, 15);
                 matmul_init(5, 15);
+#ifdef PAIRED_EXPERT_DOWN
+                for (uint32_t k = 0; k < ktiles; k += 15) {
+                    cb_wait_front(15, 30);
+                    for (uint32_t j = 0; j < 15; ++j) {
+                        const uint32_t a = s * 15 + k + j;
+                        matmul_tiles(5, 15, a, 2 * j, 0);
+                        matmul_tiles(60, 15, a, 2 * j, 0);
+                        matmul_tiles(5, 15, a, 2 * j + 1, 0);
+                        matmul_tiles(60, 15, a, 2 * j + 1, 0);
+                    }
 #ifdef RETAIN_DOWN
+                    if ((retire >> s) & 1)
+#endif
+                    {
+                        cb_pop_front(15, 30);
+                    }
+                }
+#elif defined(RETAIN_DOWN)
                 cb_wait_front(15, 15);
 #ifdef ABLATE_EXPERT
                 if (!(get_arg_val<uint32_t>(19) & 4))
