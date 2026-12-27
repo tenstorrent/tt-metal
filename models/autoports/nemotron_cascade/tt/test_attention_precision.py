@@ -409,6 +409,24 @@ def max_teacher(mesh, pool, weights, args):
             ttnn.synchronize_device(mesh)
             samples.append((time.perf_counter() - begin) * 1000)
         print("L5 SDPA ms", mode, statistics.median(samples), samples, flush=True)
+        if args.probe_pv_overlap:
+            torch.testing.assert_close(download(mixed, m_width), baseline, atol=0, rtol=0)
+            for overlap in ("1", "0"):
+                os.environ["CASCADE_PV_OVERLAP"] = overlap
+                mixed = upload(mesh, torch.full((4, n, m_width), -37.0), True)
+                print("PV pipeline", overlap, flush=True)
+                mix()
+                torch.testing.assert_close(download(mixed, m_width), baseline, atol=0, rtol=0)
+                samples = []
+                for _ in range(5):
+                    ttnn.synchronize_device(mesh)
+                    begin = time.perf_counter()
+                    mix()
+                    ttnn.synchronize_device(mesh)
+                    samples.append((time.perf_counter() - begin) * 1000)
+                torch.testing.assert_close(download(mixed, m_width), baseline, atol=0, rtol=0)
+                print("PV pipeline exact ms", overlap, statistics.median(samples), samples, flush=True)
+            os.environ["CASCADE_PV_OVERLAP"] = "1"
         torch.testing.assert_close(download(mixed, m_width), baseline, atol=0, rtol=0)
         if args.verify_joins:
             # Poison all output tiles before the independently dispatched
@@ -587,7 +605,21 @@ if __name__ == "__main__":
     parser.add_argument("--ragged", action="store_true")
     parser.add_argument("--split-value", action="store_true")
     parser.add_argument("--pv-grids", choices=sorted(attention.PV_GRIDS), nargs="+")
+    parser.add_argument("--probe-pv-overlap", action="store_true")
     args = parser.parse_args()
+    if args.probe_pv_overlap and (
+        not args.teacher
+        or not args.verify_joins
+        or not args.split_value
+        or args.modes != [4]
+        or not args.query_bits
+        or len(args.query_bits) != 1
+        or args.pv_grids
+        or os.getenv("CASCADE_PV_MODE") != "2"
+        or os.getenv("CASCADE_PV_GRID") != "5x0"
+        or os.getenv("CASCADE_PV_OVERLAP", "0") != "0"
+    ):
+        parser.error("Probe paired 5x0 from a single non-overlapped configuration with teacher and join checks")
     if args.pv_grids and (not args.query_bits or not args.split_value or os.getenv("CASCADE_PV_MODE") != "2"):
         parser.error("Probability grids require --query-bits, --split-value and CASCADE_PV_MODE=2")
     if args.split_value and not args.split_key:

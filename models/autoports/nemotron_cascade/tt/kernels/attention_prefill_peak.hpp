@@ -5,6 +5,9 @@
 #include "attention_fixed.hpp"
 
 #include "attention_max.hpp"
+#ifdef GQA_PV_PIPELINE
+#include "attention_pv_pipeline.hpp"
+#endif
 
 namespace cascade_prefill {
 #ifdef GQA_PAIRED_PV
@@ -202,7 +205,9 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
     pack_reconfig_data_format(out);
     uint32_t unchanged = 0;
     for (uint32_t h = 0; h < heads; ++h) {
-#ifdef GQA_PAIRED_PV
+#ifdef GQA_PV_PIPELINE
+        pipelined_output<scores, v>(h, out);
+#elif defined(GQA_PAIRED_PV)
         cascade_query::paired_value(scores, v, h, out);
 #else
         if (!early_pv || h) {

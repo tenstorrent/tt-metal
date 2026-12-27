@@ -53,6 +53,12 @@ def run(
         raise ValueError("Expected CASCADE_UNITY 0, 1 (accelerated) or 2 (control)")
     fixed = os.getenv("CASCADE_FIXED_PEAK", "1") == "1" if not unity else unity == 1
     fixed_peak = fixed and length in (256, 512, 1024)
+    pipeline = int(os.getenv("CASCADE_PV_OVERLAP", "0"))
+    if pipeline not in (0, 1):
+        raise ValueError("CASCADE_PV_OVERLAP expects 0 or 1")
+    pipeline = pipeline and paired_pv and length == 1024
+    if pipeline and (not fixed_peak or os.getenv("CASCADE_PV_GRID") != "5x0"):
+        raise ValueError("Paired PV overlap requires the fixed-peak path and the 5x0 grid")
     long_tails = os.environ.get("CASCADE_LONG_TAILS", "1") == "1" and length in (256, 512, 1024)
     heads = 5 if length == 4096 else 4 if tiles >= 96 or aligned else 2 if tiles >= 48 else 1
     wide = wide and length == 1024
@@ -158,6 +164,7 @@ def run(
                     + ([("SPLIT_KEY", "1")] if split_key else [])
                     + ([("SPLIT_VALUE", "1")] if split_value else [])
                     + (pv_defines() if paired_pv else [])
+                    + ([("GQA_PV_PIPELINE", "1")] if pipeline else [])
                     + ([("GQA_KEY_BITS", str(kbits))] if kbits else [])
                     + ([("GQA_ROUND_QUERY", "1")] if rounded else [])
                     + ([("GQA_V_WRITER", "1")] if split_key and stream else [])

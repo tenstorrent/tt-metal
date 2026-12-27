@@ -118,7 +118,9 @@ void kernel_main() {
         }
     }
     prefill_barrier(core);
+#ifndef GQA_PV_PIPELINE
     cb_push_back(0, 1);
+#endif
 
     // The output projection always reads the full traced capacity.
     // Erase inactive whole tiles while the active queries are computing.
@@ -140,6 +142,11 @@ void kernel_main() {
         }
     }
 
+#ifdef GQA_PV_PIPELINE
+    // The active reader waits on this signal before publishing its
+    // first Q tile. Only now may compute take over all of CB2.
+    cb_push_back(0, 1);
+#endif
     const bool solo = single_page(start, length);
     const uint32_t total = solo ? ((length + 31) / 32) * 8 : count(length);
     const uint32_t groups = solo ? 1 : lanes;
