@@ -28,15 +28,6 @@ import ttnn
 _ACK_TIMING = os.environ.get("PREFILL_ACK_TIMING") == "1"
 
 
-def zero_cache_padding(cache, layer, layers, chunk, sp_axis, tp_axis, *, slot, end, metadata, **options):
-    """Clear to the migration boundary. Traces use the live slot and end from the device."""
-    zero = ttnn.experimental.deepseek_prefill.zero_padded_kv_cache
-    if metadata is not None:
-        zero(cache, metadata[0], metadata[2], layer, layers, chunk, sp_axis, tp_axis=tp_axis, **options)
-    else:
-        zero(cache, slot, layer, layers, end, chunk, sp_axis, tp_axis=tp_axis, **options)
-
-
 def zero_pad_and_ack(
     *,
     kvpe_cache,
@@ -93,19 +84,35 @@ def zero_pad_and_ack(
         _t0 = time.perf_counter() if _ACK_TIMING else 0.0
         assert actual_end is not None or metadata is not None, "actual_end or metadata required for zero_pad"
         assert d2h_service is None or metadata_msg is not None, "metadata_msg required when d2h_service is set"
-        # The dense path owns its padding here. Flash clears its KV and index pages at the writes.
-        if kvpe_cache.storage.layout == ttnn.TILE_LAYOUT:
-            zero_cache_padding(
-                kvpe_cache.storage,
-                cache_layer_idx,
-                layer_num,
-                seq_len_local * sp_factor,
-                sp_axis,
-                tp_axis,
-                slot=cache_user_id,
-                end=actual_end,
-                metadata=metadata,
-            )
+        # zero_padded_kv_cache is a DENSE (TILE) kvpe-cache op. A DSA-sparse model's kvpe cache is
+        # bf16/fp8 ROW_MAJOR (sparse_sdpa reads it natively) and the op asserts TILE, so skip it for
+        # sparse.
+        cache_tensor = kvpe_cache.storage
+        if cache_tensor.layout == ttnn.TILE_LAYOUT:
+            if metadata is not None:
+                # Per-element-tensor (trace-safe) path: slot_idx (metadata[0]) + valid_global=actual_end
+                # (metadata[2]), each its own 1-element uint32 tensor read on-device.
+                ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
+                    cache_tensor,
+                    metadata[0],  # slot_idx tensor
+                    metadata[2],  # valid_global (= actual_end) tensor
+                    cache_layer_idx,
+                    layer_num,
+                    seq_len_local * sp_factor,
+                    sp_axis,
+                    tp_axis=tp_axis,
+                )
+            else:
+                ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
+                    cache_tensor,
+                    cache_user_id,
+                    cache_layer_idx,
+                    layer_num,
+                    actual_end,
+                    seq_len_local * sp_factor,
+                    sp_axis,
+                    tp_axis=tp_axis,
+                )
         _t_zero = time.perf_counter() if _ACK_TIMING else 0.0
         if zero_only:
             return

@@ -6,8 +6,8 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/zero_padded_kv_cache/device/kernels/dataflow/zero_padded_kv_cache_bounds.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/zero_padded_kv_cache/device/kernels/zero_padded_kv_cache_common.hpp"
 
 // Writes this chip's share of the pad window back to the cache: the masked partial tile (from the
@@ -30,8 +30,31 @@ static void run_writer() {
     const uint32_t cache_addr = get_arg_val<uint32_t>(0);
 
     Noc noc;
-    const auto bounds = zero_pad_bounds<HasMeta, cache_args.next_compile_time_args_offset()>(noc, meta_cb);
-    const auto w = zero_pad_compute_chip_work(bounds.slot, bounds.valid_global);
+
+    ZeroPadChipWork w;
+    if constexpr (HasMeta) {
+        // NoC-read slot_idx and valid_global, each element 0 of its own 1-element uint32 tensor:
+        // slot_idx tensor address = common arg 10, valid_global tensor address = common arg 11. One
+        // accessor (kMetaArgsOffset) is reused for both reads (identical layout).
+        constexpr uint32_t kMetaArgsOffset = HasMeta ? cache_args.next_compile_time_args_offset() : 0;
+        constexpr auto meta_args = TensorAccessorArgs<kMetaArgsOffset>();
+        const uint32_t slot_idx_addr = get_common_arg_val<uint32_t>(10);
+        const uint32_t valid_global_addr = get_common_arg_val<uint32_t>(11);
+        CircularBuffer cb_meta(meta_cb);
+        cb_meta.reserve_back(1);
+        const auto s_slot = TensorAccessor(meta_args, slot_idx_addr);
+        noc.async_read(s_slot, cb_meta, 4, {.page_id = 0}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        const uint32_t slot = CoreLocalMem<volatile uint32_t>(cb_meta.get_write_ptr())[0];
+        const auto s_valid = TensorAccessor(meta_args, valid_global_addr);
+        noc.async_read(s_valid, cb_meta, 4, {.page_id = 0}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        const uint32_t valid_global = CoreLocalMem<volatile uint32_t>(cb_meta.get_write_ptr())[0];
+        cb_meta.push_back(1);
+        w = zero_pad_compute_chip_work(slot, valid_global);
+    } else {
+        w = zero_pad_compute_chip_work();
+    }
 
     const auto s = TensorAccessor(cache_args, cache_addr, cache_tile_bytes);
     const uint32_t base_page = w.batch_page_base + w.base_local_tile * w.Wt;

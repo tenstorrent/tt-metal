@@ -17,8 +17,8 @@ and exports on private storage.
   across the stage boundary, together with lane metadata.
 - Require a live owner and a contiguous prefix. Check same-slot packed lanes in
   order. Leave empty lanes inert. Keep the last 1,536 positions, single-token
-  tails and rotated starts in the boundary suite. Verify zero padding and isolation
-  of other slots. Drain completions before reusing a slot or ending a session.
+  tails and rotated starts in the boundary suite. Compare live outputs after slot reuse with a fresh slot
+  and verify isolation of other slots. Drain completions before reusing a slot or ending a session.
   A completion identifies the slot, token range and layers. It has no connection
   generation. After an unclean disconnect with work outstanding, restart the
   worker with a fresh service ID before admitting those ranges again.

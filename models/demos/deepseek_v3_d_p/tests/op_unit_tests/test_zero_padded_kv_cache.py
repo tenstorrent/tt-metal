@@ -18,12 +18,10 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    model_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
     torus_y_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, is_tp_deduped_kv_cache
@@ -511,17 +509,13 @@ def test_zero_padded_kv_cache_tensor_matches_scalar(mesh_device, sp_axis, slot_i
 
 
 @pytest.mark.parametrize(_MESH_ARGNAMES, _MESHES, indirect=_MESH_INDIRECT)
-@pytest.mark.parametrize(
-    "dtype,layout",
-    [(ttnn.bfloat16, ttnn.TILE_LAYOUT), *_FORMATS[1:]],
-    ids=["bf16_tile", *_FORMAT_IDS[1:]],
-)
 @pytest.mark.timeout(0)
-def test_zero_padded_kv_cache_tensor_program_reuse(mesh_device, sp_axis, dtype, layout):
+def test_zero_padded_kv_cache_tensor_program_reuse(mesh_device, sp_axis):
     """Cache-HIT coverage of the tensor path: two successive tensor-overload calls with DIFFERENT
     1-element metadata tensors (distinct DRAM addresses) must reuse ONE cached program, and the second
     call must zero ITS OWN window -- proving override_runtime_arguments patches the metadata tensor
-    addresses (common args 10/11) on the cache hit rather than reusing the first call's tensors."""
+    addresses (common args 10/11) on the cache hit rather than reusing the first call's tensors. (The
+    tensor path is TILE-only, so this uses a TILE cache.)"""
     kvpe = 64
     chunk_size_global = PREFILL_CHUNK_TOKENS
     seq_len_cache = chunk_size_global
@@ -533,8 +527,8 @@ def test_zero_padded_kv_cache_tensor_program_reuse(mesh_device, sp_axis, dtype, 
         seq_len_cache=seq_len_cache,
         chunk_size_global=chunk_size_global,
         sp_axis=sp_axis,
-        dtype=dtype,
-        layout=layout,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
         num_layers=num_layers,
         num_users=num_users,
     )
@@ -614,10 +608,9 @@ def test_zero_padded_kv_cache_tensor_program_reuse(mesh_device, sp_axis, dtype, 
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("dtype,layout", _FORMATS, ids=_FORMAT_IDS)
 @pytest.mark.parametrize("use_tensor_args", [False, True], ids=["scalar", "tensor"])
 @pytest.mark.timeout(0)
-def test_zero_padded_kv_cache_tp_deduped(mesh_device, sp_axis, chunk_size_global, use_tensor_args, dtype, layout):
+def test_zero_padded_kv_cache_tp_deduped(mesh_device, sp_axis, chunk_size_global, use_tensor_args):
     """TP-deduped cache: block-cyclic over sp*tp stripes of 96 rows (8 on the 2x4, 16 on the 4x4), so
     128-aligned windows can cross one."""
     tp_axis = 1 - sp_axis
@@ -631,8 +624,8 @@ def test_zero_padded_kv_cache_tp_deduped(mesh_device, sp_axis, chunk_size_global
         seq_len_cache=seq_len_cache,
         chunk_size_global=chunk_size_global,
         sp_axis=sp_axis,
-        dtype=dtype,
-        layout=layout,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
         num_layers=num_layers,
         num_users=num_users,
         tp_axis=tp_axis,
@@ -689,83 +682,6 @@ def test_zero_padded_kv_cache_tp_deduped(mesh_device, sp_axis, chunk_size_global
     # layer_idx is hashed, slot and valid_global are not.
     num_layers_used = len({layer_idx for _slot, layer_idx in windows})
     assert mesh_device.num_program_cache_entries() == cache_entries_before + num_layers_used
-
-
-def _trace_flash_windows(mesh_device):
-    """Reuse one capture with the slot and end scalars used by the layer acknowledgment."""
-    chunk = 2560
-    caches = [
-        _init_cache_filled_with_ones(
-            mesh_device,
-            head_dim=width,
-            seq_len_cache=2 * chunk,
-            chunk_size_global=chunk,
-            sp_axis=0,
-            tp_axis=1,
-            dtype=dtype,
-            layout=layout,
-            num_layers=2,
-            num_users=2,
-        )
-        for width, dtype, layout in (
-            (128, ttnn.bfloat8_b, ttnn.TILE_LAYOUT),
-            (656, ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT),
-        )
-    ]
-    slot = _make_scalar_tensor(mesh_device, 0)
-    end = _make_scalar_tensor(mesh_device, chunk)
-
-    def clear():
-        for cache in caches:
-            ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
-                cache, slot, end, 1, 2, chunk, 0, pad_align=128, tp_axis=1
-            )
-
-    # Warm-up and capture land on an aligned boundary. The live 128-row
-    # windows cross the 160-row stripe boundary in two different slabs.
-    windows = {(1, 1): (159, 256), (0, 1): (chunk + 159, chunk + 256)}
-    mesh_device.enable_program_cache()
-    with TracedStep(mesh_device, clear) as trace:
-        trace.capture()
-        programs = mesh_device.num_program_cache_entries()
-        for (user, _), (length, _) in windows.items():
-            for value, tensor in ((user, slot), (length, end)):
-                payload = torch.tensor([[[[value]]]], dtype=torch.int32)
-                ttnn.copy_host_to_device_tensor(ttnn.from_torch(payload, dtype=ttnn.uint32), tensor)
-            trace.replay()
-        assert mesh_device.num_program_cache_entries() == programs
-    assert all(is_tp_deduped_kv_cache(cache, tuple(mesh_device.shape)) for cache in caches)
-    return caches, windows
-
-
-@pytest.mark.parametrize(
-    "mesh_device,device_params",
-    [
-        pytest.param(
-            (4, 4),
-            torus_x_device_params(
-                fabric_payload_size=model_fabric_payload("mistral_5_flash"), trace_region_size=4 << 20
-            ),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4",
-        ),
-    ],
-    indirect=True,
-)
-def test_zero_padded_kv_cache_flash_trace(mesh_device):
-    """Check both caches and every neighboring slot, layer and row after replays with new bounds."""
-    caches, windows = _trace_flash_windows(mesh_device)
-    for cache in caches:
-        _assert_cache_windows(
-            cache,
-            mesh_device,
-            chunk_size_global=2560,
-            seq_len_cache=5120,
-            sp_axis=0,
-            num_layers=2,
-            windows=windows,
-            tp_shard_kv=True,
-        )
 
 
 @pytest.mark.parametrize("pad_align", [16, 32])

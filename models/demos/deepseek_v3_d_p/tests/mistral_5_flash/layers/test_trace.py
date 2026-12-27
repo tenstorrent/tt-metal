@@ -165,7 +165,7 @@ def test_trace(mesh_device, device_params, monkeypatch):
     mesh = mesh_device
     events = []
     generator = torch.Generator().manual_seed(37881)
-    with resident_stack(mesh, monkeypatch, users=4) as (rt, state, read_state):
+    with resident_stack(mesh, monkeypatch, users=5) as (rt, state, read_state):
         _check_endpoints(rt)
         vocab_size = rt.weights.cfg["vocab_size"]
         meta = _metadata_msg(mesh, (0, 0, CHUNK))
@@ -173,21 +173,24 @@ def test_trace(mesh_device, device_params, monkeypatch):
         rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: events.append(args)))
         rt.capture_trace(state)
         assert not events
-        for slot, start, length in [
-            (1, 0, CHUNK),
-            (0, 0, CHUNK),
-            (1, CHUNK, CHUNK),
-            (0, CHUNK, 32),
-            (0, CHUNK + 32, CHUNK),
-            (0, 2 * CHUNK + 32, 17),
-            (1, 2 * CHUNK, CHUNK - 1),
-            (0, 0, 1),
-            (0, 0, 159),
-            (0, 0, 128),
-            (0, 0, 193),
-            (0, 0, 1360),
-            (1, 0, CHUNK),
-            (0, 0, CHUNK),
+        for slot, control_slot, start, length in [
+            (1, 3, 0, CHUNK),
+            (0, 2, 0, CHUNK),
+            (1, 3, CHUNK, CHUNK),
+            (0, 2, CHUNK, 32),
+            (0, 2, CHUNK + 32, CHUNK),
+            (0, 2, 2 * CHUNK + 32, 17),
+            (1, 3, 2 * CHUNK, CHUNK - 1),
+            # Recycle a longer history and compare the new prompt plus one decode token with a fresh slot.
+            (0, 4, 0, CHUNK),
+            (0, 4, CHUNK, 1),
+            (0, 2, 0, 1),
+            (0, 2, 0, 159),
+            (0, 2, 0, 128),
+            (0, 2, 0, 193),
+            (0, 2, 0, 1360),
+            (1, 3, 0, CHUNK),
+            (0, 2, 0, CHUNK),
         ]:
             end = start + length
             ids = input_row(torch.randint(2, vocab_size, (length,), generator=generator).tolist())
@@ -198,11 +201,11 @@ def test_trace(mesh_device, device_params, monkeypatch):
             events.clear()
             # Supply the eager worker's socket page so partial MoEs do not
             # allocate a separate persistent metadata table after capture.
-            ttnn.copy(_metadata_msg(mesh, (slot + 2, start, end)), eager_meta)
-            control = _eager_control(rt, state, x(), [PrefillChunk(slot + 2, start, end)], eager_meta)
+            ttnn.copy(_metadata_msg(mesh, (control_slot, start, end)), eager_meta)
+            control = _eager_control(rt, state, x(), [PrefillChunk(control_slot, start, end)], eager_meta)
             expected = read(control)
             del control
-            assert events == [(i, i + 1, slot + 2, start, end) for i in range(4)]
+            assert events == [(i, i + 1, control_slot, start, end) for i in range(4)]
             events.clear()
             ttnn.copy(_metadata_msg(mesh, (slot, start, end)), meta)
             got = rt.prefill_chunk(x(), state, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=meta)
@@ -215,7 +218,7 @@ def test_trace(mesh_device, device_params, monkeypatch):
                 def parts(user):
                     return read_state(layer.layer, user, end)
 
-                torch.testing.assert_close(parts(slot), parts(slot + 2), rtol=0, atol=0)
+                torch.testing.assert_close(parts(slot), parts(control_slot), rtol=0, atol=0)
 
 
 @flash_stage_mesh(trace_region_size=256 << 20)
@@ -263,8 +266,6 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error)
                 assert mesh.num_program_cache_entries() == programs
                 torch.testing.assert_close(read(result), expected, rtol=0, atol=0)
                 for layer in rt.model.layers:
-                    # Include the raw FP8 padding, decoded BFP8_B index
-                    # padding and the final GDP carry and conv taps.
                     a, b = (read_state(layer.layer, slot, end, start=start) for slot in (0, 1))
                     torch.testing.assert_close(a, b, rtol=0, atol=0)
                 del result

@@ -53,6 +53,10 @@ struct ZeroPadChipWork {
     uint32_t batch_page_base;  // page offset of this (slot,layer) batch slot in the cache
 };
 
+// Core derivation, taking the two per-call values (slot_idx, valid_global=v) as parameters. The
+// metadata path reads them on-device from the metadata tensor and calls this; the scalar path reads
+// common args 9/3 via the no-arg overload below. All other inputs (incl valid_global for the window
+// math, via zero_pad_compute_token_range) are structural common args.
 inline ZeroPadChipWork zero_pad_compute_chip_work(uint32_t slot, uint32_t v) {
     const uint32_t layer = get_common_arg_val<uint32_t>(5);
     const uint32_t num_layers = get_common_arg_val<uint32_t>(6);
@@ -73,21 +77,28 @@ inline ZeroPadChipWork zero_pad_compute_chip_work(uint32_t slot, uint32_t v) {
     return w;
 }
 
+// Scalar path (TILE): read the two per-call values from common args (slot_idx = 9, valid_global = 3).
+// The metadata (per-element-tensor) path is TILE-only; ROW_MAJOR uses the scalar signature.
+inline ZeroPadChipWork zero_pad_compute_chip_work() {
+    return zero_pad_compute_chip_work(get_common_arg_val<uint32_t>(9), get_common_arg_val<uint32_t>(3));
+}
+
 // ROW_MAJOR counterpart: one page is one token row, so the exact window [valid_global, pad_end) can
 // be zeroed without reading or masking a boundary tile. Validation keeps the window within one
 // block-cyclic slab; therefore each chip's owned rows form one contiguous local page range even when
-// the global window crosses a chip boundary.
+// the global window crosses a chip boundary. ROW_MAJOR is scalar-only: valid_global is common arg 3.
 struct ZeroPadRowMajorChipWork {
     uint32_t count;
     uint32_t base_local_row;
     uint32_t batch_page_base;
 };
 
-inline ZeroPadRowMajorChipWork zero_pad_compute_row_major_chip_work(uint32_t slot, uint32_t valid_global) {
+inline ZeroPadRowMajorChipWork zero_pad_compute_row_major_chip_work() {
     const uint32_t layer = get_common_arg_val<uint32_t>(5);
     const uint32_t num_layers = get_common_arg_val<uint32_t>(6);
     const uint32_t cache_CH_pages = get_common_arg_val<uint32_t>(8);
+    const uint32_t slot = get_common_arg_val<uint32_t>(9);
 
-    const ZeroPadTokenRange range = zero_pad_compute_token_range(valid_global);
+    const ZeroPadTokenRange range = zero_pad_compute_token_range(get_common_arg_val<uint32_t>(3));
     return {range.count, range.base_local_token, (slot * num_layers + layer) * cache_CH_pages};
 }
