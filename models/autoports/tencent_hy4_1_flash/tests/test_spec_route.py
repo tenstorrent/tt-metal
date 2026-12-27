@@ -9,7 +9,8 @@ same state (where nothing was looked at, ids and scores are zero). In the sparse
 all 512 scores (sigmoid + bias) as the choice saw them. The pass: from the lanes' L1, which keep what their chip's owners sent; the experts' sum lies over the
 users' own copy later in the item. The one-user program: from the topk core. Checked: the 16 experts are the 16 best of these scores; the logits are the same bits with
 the short runs in between as without them; no wait gave up.
-OUT: ids [2, layers, 16, 16], scores [2, layers, 16, 512], logits [2, 64, V], rows (window layers' own rows) [2, layers, 64, 640]; first index: pass, one-user program."""
+Also the input of the experts' items at 8197 (bf16), from a run that ends before them: the scores can be computed again from what the router had.
+OUT: ids [2, layers, 16, 16], inputs [2, layers, 3072], scores [2, layers, 16, 512], logits [2, 64, V], rows (window layers' own rows) [2, layers, 64, 640]; first index: pass, one-user program."""
 import os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
@@ -47,6 +48,7 @@ def main(out, layers):
         dense = {int(x[1]) for x in u.d.items if x[0] == DENSE}
         end = [[1 + max(k for k, x in enumerate(d.items) if x[0] in (MOE, DENSE) and x[1] == l) for l in layers] for d in (v.d, u.d)]
         ID, SC = np.zeros((2, len(layers), NL, 16), np.int64), np.zeros((2, len(layers), NL, 512), np.float32)
+        IN = np.zeros((2, len(layers), 3072), np.float32)  # the experts' items' input at AT, bf16: what the program's router had
 
         def force(who, i):
             t = [int(q) for q in ids[P + i : P + i + 3]]
@@ -94,6 +96,15 @@ def main(out, layers):
                     bad.append(f"{('pass', 'one user')[who]} layer {layers[k]}: {len(got)} groups, {len(set(got))} different ones, least {min(got, default=None)}")
                 GR[who, sparse.index(layers[k]), : min(520, len(got))] = np.sort(got)[:520]
 
+        def inputs(who, k):
+            """after a run that ended before the experts' item of layer layers[k]"""
+            d = (v.d, u.d)[who]
+            x = [ttnn.to_torch(y).numpy().reshape(110, -1).view(np.uint32)[d.ix[d.r.W[0]], (SM.X if who == 0 else M.X) // 4 :].copy().view(np.uint16) for y in ttnn.get_device_tensors(d.l1)]
+            x = np.stack([y[: 96 * 2 * SM.U * 16].reshape(96, 2, SM.U, 16)[:, :, 0].reshape(-1) if who == 0 else y[:3072] for y in x])
+            if (x != x[:1]).any():
+                bad.append(f"{('pass', 'one user')[who]} layer {layers[k]}: another input on another chip")
+            IN[who, k] = (x[0].astype(np.uint32) << 16).view(np.float32)
+
         logits, ring, rows = [], Reader(b), []
         for who in (0, 1):
             b.snapshot_load(1, 3, P)
@@ -109,6 +120,12 @@ def main(out, layers):
                     (v.d, u.d)[who].run(end[who][k])
                     ttnn.synchronize_device(m)
                     look(who, k, i)
+                    if i == AT and layers[k] not in dense:
+                        b.arena.now = None
+                        force(who, i)
+                        (v.d, u.d)[who].run(end[who][k] - 1)
+                        ttnn.synchronize_device(m)
+                        inputs(who, k)
                 if i < NL:
                     b.arena.now = None
                 force(who, i)
@@ -118,7 +135,7 @@ def main(out, layers):
                     print(f"{('pass', 'one user')[who]}: position {P + i}, {time.time() - t0:.0f} s, {len(bad)} faults", flush=True)
             logits.append(np.stack(plain))
             rows.append(ring.ring(3, P + N, N))
-        np.savez(out, ids=ID, scores=SC, logits=np.stack(logits), rows=np.stack(rows), layers=np.array(layers), seen=seen, groups=GR, sparse=np.array(sparse), window=np.array(u.d.swa))
+        np.savez(out, ids=ID, scores=SC, inputs=IN, logits=np.stack(logits), rows=np.stack(rows), layers=np.array(layers), seen=seen, groups=GR, sparse=np.array(sparse), window=np.array(u.d.swa))
         for k, l in enumerate(layers):
             if l in dense:
                 continue
