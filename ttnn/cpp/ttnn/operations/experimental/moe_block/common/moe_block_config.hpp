@@ -108,8 +108,8 @@ struct MoEBlockConfig {
     // reads every expert's weights again, so only where the chunk does not fit in one call (MoEBlock warns). The ops
     // plan for one piece (split_tokens); a call names its piece (split) for a padded chunk's real rows. 0 is 1.
     uint32_t chunk_splits = 0;
-    // Zero lets plan_moe_head choose. Packed forwards can request one legal row block per chunk
-    // to preserve the serial router's reduction order. Does not split dispatch or expert work.
+    // Test only: the MoE head's row blocks (its kernels' loop over the chunk's rows, a block's rows each). 0 (always,
+    // outside tests): the head's planner picks the count (plan_moe_head).
     uint32_t force_head_row_blocks = 0;
     // Padding rows: the ops run the chunk with pad_tokens more tokens, pad_tokens / SP rows appended to each SP row's
     // (a chunk whose rows a mesh row are not a multiple of 32 x TP - the head's rows rule); they are padding tokens of

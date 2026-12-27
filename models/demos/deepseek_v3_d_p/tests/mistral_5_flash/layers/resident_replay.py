@@ -84,7 +84,6 @@ def _check_packed_first_chunk(mesh, model, state, read, record, serial, slot, sc
     lanes = first_chunk_streams(full, 4, CHUNK)
     if serial_routes is not None:
         head = model.feed_forward._block(4 * CHUNK, 4)
-        assert head.row_blocks == len(chunks), (model.layer, head.row_blocks)
         rows = ttnn.get_device_tensors(head.last_head.routing_rows)
         routes = packed_route_rows(torch.stack([ttnn.to_torch(t).reshape(-1, 20) for t in rows]), head.row_blocks)
         ids, weights = serial_routes

@@ -364,8 +364,7 @@ ReduceScatterPlan::ReduceScatterPlan(
     uint32_t packet_tiles,
     bool compact_reduce_scatter_zones_,
     bool defer_relay_finishes_,
-    uint32_t owner_chunk_tiles,
-    bool row_invariant_reduction) :
+    uint32_t owner_chunk_tiles) :
     tp_size(tp_size_),
     engine_columns(engine_columns_),
     engine_rows(engine_rows_),
@@ -431,21 +430,15 @@ ReduceScatterPlan::ReduceScatterPlan(
         pass_major = max_of(piece_columns) > 0;
         num_passes = passes_per_block;
     }
-    // On an even TP ring the two directions accumulate the opposite rank in
-    // different orders. Splitting by rows makes the shared expert depend on
-    // the token's lane in a packed forward. Give every row of a column the
-    // same direction on Flash, including when it scatters the hidden width.
-    if ((scatter == -2 || row_invariant_reduction) && kind == ReduceScatterKind::RingBalanced && engine_columns > 1) {
-        const auto& widths = scatter == -2 ? column_widths : block_column_widths;
-        const uint32_t tiles = scatter == -2 ? hidden_tiles : block_columns;
+    if (scatter == -2 && kind == ReduceScatterKind::RingBalanced && engine_columns > 1) {
         uint32_t best = 0;
         int64_t best_imbalance = -1;
         for (uint32_t i = 0; i + 1 < engine_columns; ++i) {
             int64_t prefix_tiles = 0;
             for (uint32_t column = 0; column <= i; ++column) {
-                prefix_tiles += widths[column];
+                prefix_tiles += column_widths[column];
             }
-            int64_t imbalance = std::abs(2 * prefix_tiles - int64_t(tiles));
+            int64_t imbalance = std::abs(2 * prefix_tiles - int64_t(hidden_tiles));
             if (best_imbalance < 0 || imbalance < best_imbalance) {
                 best_imbalance = imbalance;
                 best = i;
@@ -456,9 +449,7 @@ ReduceScatterPlan::ReduceScatterPlan(
 }
 
 uint32_t ReduceScatterPlan::link(uint32_t core) const {
-    // A width scatter can balance the two reduction halves by column as well.
-    // Only row scatters have a block height that defines a repeating stripe.
-    if (scatter != -2 || !half_split_column) {
+    if (!half_split_column) {
         return core % links;
     }
     // Repeat the stripe when the producer rows and scatter blocks realign. Give the extra
