@@ -57,6 +57,7 @@ CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --se
   --reasoning-parser-plugin "$M/serve/muse_parsers.py" --reasoning-parser muse_served
   --tool-parser-plugin "$M/serve/muse_parsers.py" --tool-call-parser muse_served --enable-auto-tool-choice
   --middleware reply_log.ReplyLog
+  --structured-outputs-config.backend xgrammar
   --additional-config "{\"tt\": {\"sample_on_device_mode\": \"all\", \"trace_mode\": \"all\", \"trace_region_size\": $TRACE_REGION, \"l1_small_size\": $L1_SMALL, \"decode_interleave_prefill_steps\": $PREFILL_STEPS, \"decode_interleave_decode_steps\": $DECODE_STEPS}}"
   "${SPEC[@]}" "$@")
 { echo "# $(date -u +%FT%TZ) mode=$MODE commit=$(cat "$CK/SNAP_COMMIT" 2>/dev/null || git -C "$CK" rev-parse --short HEAD) plugin=$(git -C "$W/vllm-tt-plugin" rev-parse --short HEAD)"
