@@ -1955,3 +1955,200 @@ Window 27 eliminated enough overhead to meet the lower bound of
 the target. Multicasting the large split operands at bit 2 cost
 roughly 50 µs even with all other options enabled. Small dt
 multicasts and assembling rows at their primary owner are preferable.
+
+#### Paired normalization gather
+
+A preceding B16 writer trace charged 767.98 µs to the normalized
+activation and its two transfers, or 33.39 µs per layer. B1 cost
+27.75 µs. Two sequential vertical exchanges used 2 × 84 × 2048 B
+per B16 consumer in the relay phase. Only half of each tile is
+live. A common transfer can omit the unused rows, needs one
+barrier sequence and uses the same 84-tile store. The projected
+saving is 12 µs at B16. At B1, four 32-byte packets from the same
+core can share the packet setup. A 4 µs saving would recover
+0.09 ms over the model.
+
+The new optional gather choices apply to B1 or B16 in wide
+Mamba mode. Mode 1 reads both planes directly from each source.
+Modes 2 and 3 expose complete groups of 12 or 28 normalized
+tiles before the remaining transfers complete. Mode 4 pushes
+both planes out to each of 81 receivers. Modes 5 and 6 use
+a single horizontal or vertical relay at B16. Each hop covers
+both planes, with the 1024-byte active prefix from each tile.
+All paths retire any outstanding writer-side weight reads before
+publishing those operands. The CB60 descriptor in wide Mamba
+now selects the same height as CB2, including its alias of CB21.
+The full-tile reference is compared against half-height mode 7
+before gathering alternatives. Estimated 0.08 h. Actual 0.04 h
+including compilation, 05:46–05:48 UTC.
+
+ce7c05e7c2c ran eight consecutive steps through layer 2 with
+permuted slots, including holes in two B16 metadata rows at
+different steps. Every live output on every rank and the raw
+history and state agreed bit for bit with the full-height
+reference. Timings are medians per layer from two successive
+steps in a trace. B16 uses `CASCADE_WIDE_WINDOW=27`, both widths
+use `CASCADE_WIDE_STATE=3`. Gather −1 uses full-height projections,
+0 is half-height without changing the gather, and 1 to 6 add
+the respective schedule to the half-height path. Device run
+65.01 s.
+
+| Batch | Gather | µs | Gain vs full µs | Gain vs half µs | Estimated gain vs full over 23 layers ms |
+|---:|---:|---:|---:|---:|---:|
+|1|-1|77.721|0.000|0.000|0.0000|
+|1|0|76.326|1.394|0.000|0.0321|
+|1|1|74.676|3.044|1.650|0.0700|
+|1|2|74.572|3.149|1.755|0.0724|
+|1|3|83.171|-5.451|-6.845|-0.1254|
+|1|4|74.960|2.760|1.366|0.0635|
+|16|-1|175.877|0.000|0.000|0.0000|
+|16|0|171.113|4.764|0.000|0.1096|
+|16|1|216.417|-40.539|-45.304|-0.9324|
+|16|2|180.548|-4.671|-9.435|-0.1074|
+|16|3|199.651|-23.774|-28.538|-0.5468|
+|16|4|173.560|2.317|-2.447|0.0533|
+|16|5|175.275|0.602|-4.162|0.0138|
+|16|6|173.712|2.166|-2.599|0.0498|
+
+`CASCADE_WIDE_GATHER_1=2` gave 1.755 µs beyond the half-height
+change. None of the new exchange schedules at B16 improved on
+the half-height control. These are isolated comparisons without
+the embedding, prefix or handoff paths of a full model test.
+
+#### Applying the grid to the state update
+
+The preceding masks grouped dt X along time, but the scaled B
+term used ordinary BF16 plus remainder. Reconstructing the carry
+from accurate projections still left relative error 0.0000503 to
+0.0001206 at T1024. `CASCADE_SCAN_STATE_BITS` applies a shared
+K8 exponent to both operands of the state update. The dt X rows
+use the existing horizontal split after transposition with the
+selected fraction bits. The scaled B tiles need the corresponding
+peak for every successive eight time rows, computed in registers
+with a transpose of the four row groups followed by a vertical
+maximum. This leaves the existing matrix layout unchanged. Each
+padded row has its time increment set to zero. The new experiment
+also zeros that row's B coefficient before measuring the peaks,
+so unrelated padding cannot affect the state through its exponent.
+
+The target is relative error below 0.00002 on the updated state
+when projections are computed exactly. At six fraction bits the
+first rounding loses at most half a step of 1/64 of the largest
+input exponent before storing that loss in the BF16 second term.
+The sweep also covers four and five fraction bits, since increasing
+the first term can expose more HiFi4 alignment error. Four tiles of
+B time grouping add four groups of about 36 transpose and maximum
+instructions each per tile, followed by 32 vector offsets, additions
+and splits. At roughly 500 extra instructions per tile and four
+tiles per block the extra work is about 6 µs at T128 before overlap
+or synchronization. The earlier bound for the trial was 5–15 µs.
+Estimated effort 0.15 h, actual implementation 0.05 h including
+fifteen offline checks, 05:49–05:53 UTC.
+
+1f6b57a43d9, 116.03 s. All 96 combinations used the original CPU
+input projections, four-bit paired operands in the readout and
+mask 7. Both schedules gave identical live readouts, raw histories
+and terminal states. Alternative padding in the 117-of-128 and
+17-of-32 cases also preserved the live rows and both the primary
+and duplicated caches. Times below are for schedule 1. Errors
+are relative L2. The post column recomputes the output projection
+in FP32 from the device readout.
+
+| Rows | Carry bits | State L0 | State L2 | State L32 | Post L0 | Post L2 | Post L32 | Median µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|128|0|0.0000618|0.0001470|0.0000663|0.0000609|0.0001214|0.0001918|109.410|
+|128|4|0.0000121|0.0000378|0.0000454|0.0000598|0.0001192|0.0001609|112.145|
+|128|5|0.0000065|0.0000579|0.0000206|0.0000594|0.0001187|0.0001551|112.376|
+|128|6|0.0001028|0.0002336|0.0000496|0.0000651|0.0001297|0.0001844|112.213|
+|1024|0|0.0000513|0.0001206|0.0000503|0.0000579|0.0001188|0.0001732|702.039|
+|1024|4|0.0000126|0.0000350|0.0000263|0.0000553|0.0001145|0.0001662|731.056|
+|1024|5|0.0000070|0.0000279|0.0000142|0.0000553|0.0001143|0.0001597|731.166|
+|1024|6|0.0000839|0.0002136|0.0000498|0.0000614|0.0001330|0.0001903|731.325|
+|117|0|0.0000581|0.0000920|0.0000661|0.0000607|0.0001211|0.0001942|109.769|
+|117|4|0.0000140|0.0000325|0.0000453|0.0000595|0.0001188|0.0001613|112.418|
+|117|5|0.0000065|0.0000415|0.0000208|0.0000591|0.0001182|0.0001565|112.470|
+|117|6|0.0000746|0.0001614|0.0000517|0.0000646|0.0001296|0.0001856|112.601|
+|17|0|0.0000432|0.0001569|0.0000782|0.0000590|0.0001140|0.0001912|45.728|
+|17|4|0.0000136|0.0000298|0.0000529|0.0000590|0.0001140|0.0001912|45.714|
+|17|5|0.0000136|0.0000266|0.0000186|0.0000590|0.0001140|0.0001912|45.791|
+|17|6|0.0000631|0.0002004|0.0000655|0.0000590|0.0001140|0.0001912|45.881|
+
+Five bits reduced all three T1024 carry errors, without reaching
+the 0.00002 target in layer 2. This adds about 29 µs per layer
+at T1024 and 3 µs at T128. The rank update is computed only for
+the new state after the whole block. Its time grouping cannot
+change a live readout in response to tokens that come after it.
+The triangular within-block readout retains the earlier causal
+operands.
+
+#### Carry rounding and readout controls
+
+The `reference.scan_control` CPU test isolates three sources of
+SSD rounding error. The teacher is unchanged. Each probe starts
+from the corresponding FP32 hidden rows used in `tt.test_scan_face`.
+
+* Blackhole's softplus implementation checks `INP_FLOAT32` when
+  selecting its polynomial even with FP32 destination accumulation.
+  The existing lower-degree polynomial and 32-row grouping together
+  explain up to 0.0000253 branch error in these probes. The extra
+  degree-8 evaluation is at most 32 vectors × about 40 additional
+  issue slots per physical block, under 4 µs at T128 before overlap
+  at 1.35 GHz. `CASCADE_MAMBA_SOFTPLUS=1` selects the FP32 path
+  for both prefill and decode in wide Mamba only.
+* A five-bit fraction grid on each factor can still exceed the
+  ten aligned product bits if a rounded operand reaches the next
+  power of two. `CASCADE_SCAN_CLIP=1` limits the high magnitude
+  to 63/32 times the input group's leading power of two. The
+  second term includes the entire remaining error. Only five-bit
+  grids are affected. On T128 L2, the two BF16 terms alone predict
+  0.0000174 carry error, compared with the device's 0.0000579.
+  Limiting the high term should leave the former unchanged and
+  reduce the latter if exponent growth accounts for this difference.
+  A pair of explicit limits costs ten SFPU instructions per pair
+  of row vectors in the interleaved path. The estimated additional
+  cost over all active grids is 2–5 µs per T128 layer.
+* `CASCADE_SCAN_DT_ROW=1` moves the timestep factor from X rows
+  to columns of the causal matrix W. Both weightings use the same
+  order along the time axis and the same causal mask. A timestep
+  row fits in the first tile of the existing prefix CB alongside
+  its matching column. This adds one broadcast and a split X
+  operand per block, estimated 2 µs per T128 layer. The original
+  compensated dt × X transpose is retained for the state update.
+  The probe checks its byte equality against the baseline.
+  Applying a grid across future time rows of X for readout would
+  violate causality. Moving the factor into W avoids that issue.
+
+Run with the original checkpoint and the saved short teacher.
+
+```sh
+nice -n 18 python -m models.autoports.nemotron_cascade.reference.scan_control "$W" "$D/short.pt"
+```
+
+The table gives isolated CPU errors. The first two columns
+after length change only softplus and the recurrence chunk size.
+The next three are carry errors with independent BF16 storage
+of the two terms but no matrix-unit alignment. The final two
+are post-branch errors due solely to the within-block W times X
+matrix product at T128, including the assumed K8 alignment
+and lower-precision product shifts. Those are estimates, to be
+checked against device measurements.
+
+| Layer | Rows | Softplus branch | Softplus carry | Carry 4 | Carry 5 | Limited 5 | dt on X | dt on W |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|128|0.00000835|0.00000067|0.00001245|0.00000560|0.00000560|0.00003159|0.00002851|
+|0|1024|0.00000893|0.00000071|0.00001345|0.00000700|0.00000700|—|—|
+|2|128|0.00001837|0.00000316|0.00003717|0.00001740|0.00001740|0.00007794|0.00005993|
+|2|1024|0.00001827|0.00000503|0.00003527|0.00002031|0.00002032|—|—|
+|32|128|0.00002532|0.00000994|0.00004122|0.00002236|0.00002236|0.00009810|0.00004879|
+|32|1024|0.00002337|0.00000687|0.00002125|0.00002199|0.00002199|—|—|
+
+CPU exploration on one low-priority thread took 11.86 and 17.81 s
+for softplus and prefix controls, 14.52 and 12.70 s for symmetric
+and asymmetric grids, and 17.85 s for the readout sweep. The
+reproducible combined Python check ran in 29.83 s. Its six readout
+errors matched the exploratory CPU calculation. All elapsed times
+overlap the device queue. Combined implementation and CPU analysis
+at e2e2fc27d4e used 0.08 h, 06:24–06:29 UTC, estimated 0.10 h.
+The readout probe at 4e38efda017 used 0.06 h, 06:30–06:33 UTC,
+estimated 0.06 h. The standalone check and documentation took
+0.04 h, estimated 0.05 h. All 21 offline cross-compilations passed.
