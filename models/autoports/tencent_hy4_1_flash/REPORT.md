@@ -13,8 +13,8 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 |---|---|---|---|---|
 | API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 1ad471a7b39, drafter off; 0c4763cf7d0, drafter on |
 | Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 254.8 tok/s, first token 83 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 0c4763cf7d0, drafter on |
-| SWE-bench Pro V1, 10 tasks | >= 3 solved | not run (short: 2 of 2) | open | - |
-| Terminal-Bench 2.1, 10 tasks | >= 3 solved | not run | open | - |
+| SWE-bench Pro V1, 10 tasks | >= 3 solved | first round: 4 audited, 8 raw | yes, on this build | 1ad471a7b39, drafter off |
+| Terminal-Bench 2.1, 10 tasks | >= 3 solved | first round running | open | 1ad471a7b39, drafter off |
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
@@ -297,10 +297,15 @@ gives. The first eval round runs at a context of 131,072 because run_spec.json a
 | SWE-bench Pro short | 2 of 2, audited; 113 requests, 0 errors, 39,841 tokens | 34-100 % | 785 s, 2 at once | none from 20:05Z on (before: counters shared with the API tests) | 0c4763cf7d0, drafter on |
 | GPQA-10 | 10 of 10, none cut off, 68,854 tokens | 72-100 % | 307 s, 10 at once | 0 of 30,979 | 1ad471a7b39, drafter off (first round) |
 | SWE-bench Pro short | 2 of 2, audited; 138 requests, 0 errors, 84,473 tokens; 135 of 138 requests start from a cached prefix (4,965,120 tokens from the cache, 188,060 read) | 34-100 % | 1,521 s, 2 at once | 0 of 74,242 | 1ad471a7b39, drafter off (first round) |
-| SWE-bench Pro V1, 10 tasks (gate) | running since 2026-12-27T02:35Z on 1ad471a7b39 | | | | |
-| Terminal-Bench 2.1, 10 tasks (gate) | not run | | | | |
+| SWE-bench Pro V1, 10 tasks (gate), first round | 8 of 10 raw; **4 of 10 audited** (a pass that fetched anything from a forge or package index counts as failed); 838 requests, 0 errors, 214,724 tokens; 824 of 838 requests start from a cached prefix | raw 49-94 %, audited 17-69 % | 3,666 s, 4 at once | 0 of 156,095 | 1ad471a7b39, drafter off |
+| Terminal-Bench 2.1, 10 tasks (gate), first round | running since 2026-12-27T03:36Z on 1ad471a7b39 | | | | |
 | GPQA Diamond, 198 | not run | | | | |
 | MMLU-Pro, 500 seeded | not run | | | | |
+
+SWE-bench Pro, first round, read by hand: in 3 of the 8 solved tasks (teleport, openlibrary, qutebrowser) the model fetched the upstream fix from GitHub, as the open network of the tasks allows; rightly taken off. In one
+(ansible-949c50) it only tried whether pypi.org answers; the audit takes that off too, so 5 of 10 would be fair, and 4 is what is reported. The two failures are the model's: the patches run and miss tests of the new behaviour
+(flipt: TestLoad's two cases of environment variables; webclients: 3 of 4 tests of remote images). The scan's 4 "tool-call parse failures" include summaries that the harness asks for in plain text; one reply of 838 holds a second
+end-of-thinking tag in its text.
 
 Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). The card gives no scores for this instruct model that these could be compared with.
 
