@@ -11,7 +11,7 @@ Qualification in progress on 6b99aafd2d2. Results from earlier commits are devel
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 188.805 tokens/s | Met in validation, full sweep pending | 6b99aafd2d2 |
 | Served first token, same point | ≤56 ms | 56.00305 ms | Missed in validation, full sweep pending | 6b99aafd2d2 |
 | GPQA Diamond | ≥159/198 | 161/198, 81.31% | Met | 6b99aafd2d2 |
-| SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
+| SWE-bench Pro V1 | ≥13/30 | 14/30, 46.67% audited | Met | 6b99aafd2d2 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
 Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. At 6b99aafd2d2 the 32768 comparison passed and the minimum surviving user during prompt admission was 10.752 tokens/s. At maximum context, top-1 343/351 (97.72%) and mean KL .007661 meet bounds. Global p95 .0406445 misses the .020 ceiling. The 1,048,576 context remains enabled with this known accuracy defect.
@@ -22,9 +22,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 16:51:55 UTC
+### Accounting through 2026-12-27 20:20:51 UTC
 
-$1,556.9852 API-equivalent · 2,978,444,697 tokens
+$1,564.9941 API-equivalent · 2,992,928,625 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -384,8 +384,10 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | replay the recorded agent trajectory and compare HTTP logits | 8256080 | 8051256 | 0 | 8272 | 8264352 | 5.1900 | 0.1683 |
 | run all 198 Diamond questions | 6253995 | 6015041 | 0 | 4573 | 6258568 | 4.5006 | 1.3719 |
 | run Diamond and diagnose the repeated answer at index 26 | 2750400 | 2703075 | 0 | 3764 | 2754164 | 1.6104 | 1.4253 |
-| run 30 SWE Pro tasks and audit passes | 4335789 | 4310290 | 0 | 7774 | 4343563 | 2.2391 | 0.1312 |
-| Total (elapsed) | 2973561684 | 2950962553 | 0 | 4883013 | 2978444697 | 1556.9852 | 39.2000 |
+| run 30 SWE Pro tasks and audit passes | 15475473 | 15323350 | 0 | 28542 | 15504015 | 8.4880 | 3.3783 |
+| audit Pro and archive earlier replays to preserve FP32 workspace | 1340783 | 1334272 | 0 | 2199 | 1342982 | 0.6738 | 0.1691 |
+| run the ten Terminal-Bench 2.1 tasks | 1975874 | 1961261 | 0 | 4620 | 1980494 | 1.0862 | 0.0658 |
+| Total (elapsed) | 2988018025 | 2965271146 | 0 | 4910600 | 2992928625 | 1564.9941 | 42.6820 |
 
 <!-- cost end -->
 
@@ -787,3 +789,6 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 #### SWE-bench Pro V1 and workspace
 
 * Disk availability fell from 57 to 38 GiB during Pro. Estimate .08 h for lossless compression of the Dec 26 replay tensors. These are this run's previous teacher-forced logits only. Keep every timing record, input plan and log. Require full byte comparison using zstd decompression and cmp before replacing each original. Do not change the current serving or CPU reference measurements.
+* Archive verification .062 h. Eight previous Dec 26 teacher-logits.bf16 replay files now have the .zst suffix and recover verbatim with zstd -d. Verified each byte and saved 9.32 GiB. Free 66 GiB at Pro completion.
+* 6b99aafd2d2 20261227-165131, 12318.45 s (3.422 h) including launch and shutdown. **14/30 met** both raw and after [audit](evals/README.md) a8834f757e6. Wilson 95% 30.23–63.86%, point 46.67% against 59.4% on the card. Small 3/5, medium 10/18, large 1/7. 336/336 required checks confirmed on solves, no fetched fixes. 3085 Bash actions across all tasks. Task 5's reasoning hit the 65,536 cap at turn 28. No periodic suffix, all 240,014 windows of 256 characters distinct, and the next request resumed tool use. The patch missed six required tests. Task 10 hit 250 steps without submission.
+* [Serving and traffic](measurements/6b99aafd2d2-pro.md) over 6 clients. Wall 11932.69 s, 2,338,809 generated tokens, 863.81 ms TTFT, 42.224 tokens/s per active user, 213.848 active total and 196.000 wall total, host sampling 0/529217. Of 255,158,530 prompt tokens, 251,227,136 were prefix hits. Zero excess inputs or preemptions. 60.136% DRAM at mean KV length 93,340 and mean 23.69 distinct experts per layer. The 2,338,782 dispatched active rows include 2,814 beyond the 2,335,968 inter-token intervals. Async tails are included in physical work. Server and client generated counts agree exactly.
