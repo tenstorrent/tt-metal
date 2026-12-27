@@ -1,8 +1,33 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
-Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
-(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). The soak of the merged build 0c4763cf7d0 passed as well. It stays off until the server session with
-the final build has passed.
+**State, 2026-12-27: built, tested and in the backend, but off** (`HY41_SPEC` unset or 0). `HY41_SPEC=3` turns it on for one running user, `HY41_SPEC_USERS=2` for two in turns. One question is open, position 8197, and by a
+rule written down beforehand it keeps the switch off. Its last test is running; what it gives will stand here, at 14:00Z at the latest.
+
+| | Without | With 3 drafts | Where |
+|---|---:|---:|---|
+| 1 user, real text, prompt 128 / 4,096 / 32,768 / 131,072, tokens/s | 155 / 159 / 160 / 160 | 215 / 232 / 218 / 231 | served, 0c4763cf7d0, 0.9, 256 tokens |
+| 1 user, 128 random / 128 out, tokens/s | 157 | 255 | served, 0c4763cf7d0 |
+| 1 user, own_chem from 700 / 2,300, mean of 4 seeds, tokens/s | about 160 | 207 / 206 | no server, 4b63bdd2a92 |
+| 2 users, 4,096, tokens/s each | 87.7 | 110.3 | no server, 45c2d316280 |
+| 3 users and more | the 16-user program | the same: turns would be slower | |
+
+**Shown**
+- The tokens are those of the pass run row by row: 30 streams with 2 to 4 drafts, two users in 16 cases, and soaks. Last ones: 9c9cdc187cb, fitted experts, two users in turns, 30 and 10 minutes, 1,605 prompts, 0 wrong.
+- On text the model wrote the pass is as close to fp32 as the one-user program (9c9cdc187cb, fitted experts). Four own texts, 11,188 positions: KL +0.00002 +-0.00024; of 5,704 tokens fp32 is sure of, neither loses one.
+  own_swe32k, 17,509 positions up to 36,863: KL 0.00646 against 0.00642, top-1 97.63 against 97.66; behind a prefill of 16,384: +0.00026 +-0.00021.
+- API tests 22 of 22 with it on (0c4763cf7d0).
+
+**Not the same as without it:** the pass and the one-user program are two programs with other orders of sums. A greedy reply can part between them where two tokens are nearly even, so drafts on and off do not give the same text.
+
+**Why it is off.** At position 8197 of a source file fp32 is sure of the next token (0.9998). On an older build (6262b04e5a6, plain experts) the one-user program gives it 0.96 and the pass 0.13. It was the most extreme position looked at.
+Random errors of the programs' size do not do that, and exchanging the experts and groups which the two programs chose at 8197 explains 3.5 of the 5.0 in log odds. On the current build the token is not lost (0.81 against 0.93 with the
+plain experts; 0.51 against 0.46 with the fitted ones), but that shows no cause.
+
+**To turn it on, someone has to show**
+1. what makes the difference at 8197: the choices or numbers which, exchanged by hand, move the token by at least 5.0 in log odds, and that no program has a fault there (limits: "What is asked instead", below);
+2. then, with the experts and the build that ship, `tests/spec_sure.py` on read text: the pass must not lose sure tokens significantly more often than the one-user program (exact sign test, p below 0.05 blocks). On the model's own
+   text this is passed;
+3. a soak and a server session of that build with the switch on. For two users the server session has never been run.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
