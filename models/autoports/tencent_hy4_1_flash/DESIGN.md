@@ -248,3 +248,18 @@ Step 2, off by default: every logit equal to today's at four contexts, behind a 
 **Correction of the bound, 12:53Z, before the delay run has started.** 3.3 us was too much. The 16 ids go out in the order of the heap (dec_best.hpp), and this order decides which reader and which core gets an expert and in which order the experts' sums are added in bf16; with equal scores at the limit it also decides which of them are chosen. Equal logits therefore need the same heap,
 so every score that enters it, also one that falls out again, has to be put in in the order of today. Four RISCs with a list each would give another order. What can be taken off with the same order: other RISCs look through the later scores beforehand and hand on, in order, those above a limit that the heap has already passed; that saves the loads, not the insertions. By count of loads (128 of 256 scores, 8 to 10 cycles each)
 about 0.8 us, an estimate, not measured. With the ids sent ahead of the weights (1.2 us measured) the most is 2.0 us per item, 0.082 ms per step if every us counts in full. The rule's bound is taken with 2.0 us, not 3.3: below 0.08 ms it ends there.
+
+**`page`, run 1227_111908 of c7da6642602: passed, on by default from here on** (HY41_STEP1 without a name: none; default dsa,ring,page). Every logit equal at 256, 768, 33,024, 4,096, 32,768, 131,072 and 1,048,576 tokens (256 steps on the text and 256 free ones each; behind a prefill and on a snapshot 8 steps, at 1,048,576 one). The 40 KB stay 0 in every build without `page` and are filled with it.
+On this test's blocks, ms per step (middle of three):
+
+| context | none | dsa + ring | dsa + ring + page | `page` alone |
+|---|---|---|---|---|
+| 256 | 6.306 | 6.175 | 6.103 | -0.072 |
+| 768 | 6.590 | 6.434 | 6.338 | -0.096 |
+| 4,096 | 6.240 | 6.142 | 5.947 | -0.195 |
+| 32,768 | 6.325 | 6.164 | 5.985 | -0.179 |
+| 33,024 | 6.264 | 6.076 | 5.990 | -0.086 |
+| 131,072 | 6.733 | 6.499 | 6.320 | -0.179 |
+| 1,048,576 | 8.445 | 7.015 | 6.837 | -0.178 |
+
+The limits were 0.05 ms at 32,768 and no context slower by more than 0.02. These are not the real pages of the table above; that table is still ring + dsa. The soak of the build is still to come.

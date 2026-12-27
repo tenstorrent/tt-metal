@@ -13,7 +13,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels/")
 GRID = [(x, y) for y in range(10) for x in range(11)]
 SWA, DSA, MOE, DENSE, START, ENG, HEAD = range(7)
-SWITCHES = dict(dsa=[("DSA_FAST", "1")], lists=[("DSA_LISTS", "1")], late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")], ring=[])  # HY41_STEP1=name,name (default dsa,ring; empty: none): changes of the one-user program; the others are off (DESIGN.md, "The gap to the floor, one user")
+SWITCHES = dict(dsa=[("DSA_FAST", "1")], lists=[("DSA_LISTS", "1")], late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")], ring=[])  # HY41_STEP1=name,name (default dsa,ring,page; empty: none): changes of the one-user program; the others are off (DESIGN.md, "The gap to the floor, one user")
 BURST, APRON = 16384, 8192
 
 
@@ -163,7 +163,7 @@ class Decode:
         self.arena = arena
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
-        on = [s for s in os.environ.get("HY41_STEP1", "dsa,ring").split(",") if s]
+        on = [s for s in os.environ.get("HY41_STEP1", "dsa,ring,page").split(",") if s]
         self.defs += [x for s in on for x in SWITCHES[s]]
         if "ring" in on and slots == (48, 16):  # the experts' ring holds one expert, the other weights' ring all the rest
             self.slots = slots = 56, 8
