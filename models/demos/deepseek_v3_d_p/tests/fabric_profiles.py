@@ -16,9 +16,9 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, get_max_payload_size
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
 # Each model opens the fabric at its production packet size; other variants at the arch maximum.
 MODEL_PAYLOAD_CONFIGS = {

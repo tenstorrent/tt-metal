@@ -388,7 +388,7 @@ if os.getenv("M5_CHECKPOINT"):
 def test_moe_block_accuracy(case, mesh_device, device_params, request):
     m = MODELS[case.model]
     if case.weights == "checkpoint":
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import checkpoint_case
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_case
 
         ffn, x, shared, want, check = checkpoint_case(mesh_device, case, request)
         run = _Run(ffn, x, want, m.pcc, pad=case.pad, shared_tt=shared)
@@ -1035,7 +1035,7 @@ def test_head_plan_weight_traffic(case, mesh_device, device_params):
         if flash:
             assert block.resources.config.forward_chunks == block.row_blocks == width
             assert block.splits == plan.layout.row_chunks == plan.parts["engine_weight_reads"] == 1
-            from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import check_flash_plan
+            from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.projection_plans import check_flash_plan
 
             check_flash_plan(plan, ffn._routed_layout(block), width)
         assert block.dtypes.shared_weights == ttnn.bfloat8_b

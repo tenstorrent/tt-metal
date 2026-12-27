@@ -1,0 +1,210 @@
+# Testing Flash blocks
+
+Start with the [repository setup](README.md#local-checks). Use a high-power Blackhole
+Galaxy with the realtime profiler enabled for timing. Run each block on its assigned
+4×4 tray half. Keep other work off the timed stage.
+
+## Local iteration
+
+Run the affected host contract first, then the smallest device test that exercises
+the change. For a DSA edit, start with the rotated chunk case on one stage.
+
+```bash
+python -m pytest "$pkg/tests/mistral_5_flash/host/test_sparse_transition.py" -q
+M5_RANK=0 bash "$launcher" --half top -- \
+    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked \
+    -k "mistral_5_flash and 4x4" -q
+```
+
+Select the affected shared case with the same launcher.
+
+| Check | Test under `models/demos/deepseek_v3_d_p/tests` | Select with `-k` |
+| --- | --- | --- |
+| GDP gated normalization and the KDA relay | `kda/components/test_relay_chunk_scan.py` | `galaxy4x4 and raw_output` |
+| MoE real checkpoint and mask replay | `moe_block/test_moe_block_models.py::test_moe_block_accuracy` | `mistral_5_flash and checkpoint` |
+| Routed weight sources and gather | `moe_block/test_flat_gather.py::test_flat_gather_device` | `mistral_5_flash and 4x4` |
+| Dense FFN rounding and packed prefixes | `pcc/test_ffn.py::test_ffn_packed_prefix_matches_full` | `flash and 4x4` |
+| F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
+| F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
+
+For GDP state changes use `tests/ttnn/integration_tests/kda/test_state_transfer.py` and the shared KDA `test_dynamic_trace.py`. The Flash relay case compares
+the projection and exported state with the serial reference before replaying
+the same inputs on the production L1 placement. For the isolated scan run
+`tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.
+
+For changes to dispatch or trace ownership use `tests/layers/test_trace.py`.
+On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,
+the rotated boundary, short tails and slot recycling. On bottom, `test_packed_trace`
+mixes a new user with three lanes that span the switch.
+Use the same selector for a failed case and reuse its input records. Reserve
+the full [local checks](README.md#local-checks) for qualification.
+
+| Path | Storage and math |
+| --- | --- |
+| Dense FFN | BFP8_B weights and HiFi4 for both projections. Keep the up result and soft cap in FP32, then round the activation to BF16 for the down projection. |
+| DSA | BFP8_B Q/K/V/O weights with HiFi4. Row-major E4M3 main cache with FP32 scales. V and K each have 256 channels. Sparse SDPA returns BF16. Its HiFi2 program [selects LoFi](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp) for the QK and PV matmuls over scaled FP8 with BF16 queries. |
+| [Indexer](indexer.py) | BF16 direct query and projection weights. Cache keys in tiled BFP8_B. The shared [score operation](../../../../../ttnn/cpp/ttnn/operations/experimental/indexer_score/device/indexer_score_device_operation.cpp) uses HiFi2 for these inputs and LoFi when both operands are block float. |
+| GDP | Three updates per token. BFP8_B input and output weights with HiFi2 and HiFi3 respectively. FP32 128×64 carry and three BF16 convolution samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
+| MoE | [BF16 router weights](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/head_weights.cpp) with FP32 bias and logits. The [router matmul](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/compute/shared_expert_compute.cpp) uses HiFi3. Shared BFP8_B experts use HiFi2. Routed W1 and W2 use BFP4_B and LoFi. ReLU squared with soft cap 16 is fused into the up pass. |
+
+## Feed-forward and attention timings
+
+Use a JSON array of at least 2,560 input token IDs in `$token_file`. Reuse matching
+existing records when available. The first two commands prepare reference data offline.
+If a fixture lacks the projected BFP4_B reference, the tests reuse it in the
+checkpoint's TTNN cache after the first evaluation. The key includes the layer,
+input tensors, routing, conversion code and CPU math settings. Device outputs
+and timings are always measured again.
+
+```bash
+export M5_GOLDEN="$work/golden" M5_BLOCK_INPUTS="$work/blocks-in"
+python -m "$mod.reference.mistral_5_flash.golden" "$M5_CHECKPOINT" "$M5_GOLDEN" \
+    --token-file "$token_file" --chunk-size 2560 --layer-records-only
+python -m "$mod.tests.mistral_5_flash.block_inputs" "$M5_CHECKPOINT" "$M5_GOLDEN" "$M5_BLOCK_INPUTS" --routed-bfp4
+M5_RANK=0 bash "$launcher" --half top -- "$pkg/tests/mistral_5_flash/perf/test_blocks.py" \
+    -k "ffn0 or gdp2 or dsa3 or moe5" -s
+M5_RANK=1 bash "$launcher" --half bottom -- "$pkg/tests/mistral_5_flash/perf/test_blocks.py" -k moe41 -s
+```
+
+The shared `moe_block/test_moe_block_models.py::test_moe_block_accuracy` includes a
+`mistral_5_flash` checkpoint case when `M5_CHECKPOINT` is set. Select it with
+`-k "mistral_5_flash and checkpoint"`. The branch checks and handoff replay reuse
+the same layer 5 weights and the first eight rows from `M5_BLOCK_INPUTS`.
+Without them, the fixture uses saved replay inputs or runs the small reference prompt.
+When a saved input lacks the projected BFP4_B result, repeated layer measurements
+can reuse its CPU control under `PREFILL_TTNN_CACHE`. The cache key covers the
+checkpoint, layer, routing, inputs, conversion code and CPU math settings. Device
+measurements always run again.
+
+The [limits](../../tests/mistral_5_flash/perf/block_limits.py) distinguish device time, trace time
+and MoE program time. The F1 MoE ceiling applies to any complete 2,560-token chunk.
+Route imbalance can change how many rows the slowest chip processes. Compare against
+both original and stored weights. The [converter](../moe_block/routed_weights.py) uses only
+checkpoint weights and the standard transposed BFP4_B packing groups of 16 outputs.
+The stored-weight result isolates kernel error. Only the checkpoint result qualifies
+model accuracy. The long-context cases in `test_blocks.py` use synthetic prefixes.
+
+### MoE on both stages
+
+Use the same `PREFILL_TTNN_CACHE` for F1 and F4. Set `M5_BLOCK_INPUTS` and
+`M5_GOLDEN` for the first three chunks. Set `M5_MOE_EXTRA_REPLAYS` to a JSON array
+with one object containing `inputs`, `golden` and `start` (53760) for a second prompt.
+Select one routed layer per half to check only those two layers and their eight
+recorded inputs. Omit `M5_MOE_PAIR` for all 18 layers on each half.
+
+```bash
+M5_MOE_PAIR=5,41 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
+    python -m pytest "$pkg/tests/mistral_5_flash/pipeline/test_moe.py" -s
+```
+
+Use a budget of 10240 to pack the four inputs into one F4 call per layer.
+
+On a cold network filesystem, you can read just the selected layers into the
+OS page cache before opening the Galaxy. This optional step reuses existing
+shards. The loader still checks checkpoint identity and converts missing weights.
+
+```bash
+find "${PREFILL_TTNN_CACHE:?}/mistral_5_flash/4x4_sp0" -type f \
+    \( -path '*/projected-v1/layer_5.local_*.tensorbin' -o -path '*/projected-v1/layer_41.local_*.tensorbin' \) \
+    -print0 | xargs -0 -r -n1 -P4 cat -- >/dev/null
+```
+
+Use the median of 15 synchronized replays for the full call. The shared MoE
+profiler measures five separate device replays after warmup. Each component
+keeps its slowest-chip limit. `moe_span_us` measures from head start to tail
+finish on each chip and takes the maximum per replay. It excludes the input
+gather. Adding component maxima can count the same wait twice.
+
+## Sparse MLA on InfiniteBench code_debug
+
+Use the original GLM 5.3 prompt text and the Flash tokenizer. A prepared capture has
+202 full chunks, BF16 input shards for each of 12 DSA layers and absolute top-k
+IDs at 19 depths. Set `M5_DSA_TRACE` to that private directory. The following
+commands profile saved data and run isolated DSA calls.
+
+```bash
+python -m "$mod.tests.mistral_5_flash.dsa_data" "$M5_DSA_TRACE" > "$work/distribution.jsonl"
+mla=models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_real_data_perf
+bash "$launcher" --half top -- "$mla" -k "flash and L23" -s
+bash "$launcher" --half bottom -- "$mla" -k "flash and L32" -s
+```
+
+Count distinct IDs strictly before each chunk, per destination chip, then rank layers
+by the mean over 16 chips. At 512,000 prior tokens L23 is the upper median (43,564.5)
+and L32 is the maximum (66,068.3). They also occupy these ranks at 256,000. Rebuild
+one prefix per layer in increasing depth order. Before advancing, rewrite the
+measured chunk with the same prefix writers as the other chunks. Check the
+absolute IDs and trace output independently at every depth.
+The two-sided timing gates at 61,440 and 512,000 prior tokens use the minimum of ten
+eager calls (±5%) and one traced replay (±3%). Report 128,000 and 256,000 separately.
+
+The crossover test covers all 12 layers at three adjacent starts. It compares medians
+of 13 alternating pairs after two warmups. For dispatch traffic, add the current
+rows to the historical rows per chip. Each trace must match its own eager call
+because top-k ties may differ between paths. All 12 DSA layers on both stages use
+one cutoff. Below 174,080 prior tokens, run flat top-k alongside the full KV gather.
+From that point use block maxima, two-level top-k and compact KV dispatch. The deepest
+live F4 lane selects the transport for the entire pack. Shorter lanes can still use
+flat top-k. The layer distributions guide benchmarking only.
+
+For the separate transport comparison, pass `"$pkg/tests/mistral_5_flash/perf/test_dsa_crossover.py"`
+with `-k stage0` on top and `-k stage1` on the bottom. Add `and long` to limit
+each filter to long contexts.
+L23 and L32 use captured inputs at 512,000 and the shared synthetic prompt at
+512,000 and 1,044,480 prior tokens. The latter is the last aligned full chunk.
+Only this diagnostic reserves extra rows to force HBAG. Compare dispatch with
+HBAG on the same populated cache. Both versions of Flash already use dispatch
+at these depths, so comparing buffer sizes measures a different effect.
+
+The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
+need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
+count for either width. Each scratch row occupies 576 aligned bytes, or 180 MiB per
+chip for 327,680 rows. This excludes persistent state and indexer scores.
+
+Flash uses [sparse MQA](../../reference/mistral_5_flash/model.py) with independent K and V projections.
+In absorbed MLA a single latent participates in both the dot product and the weighted
+sum. Flash needs distinct fields for these operations. The shared [sparse SDPA](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
+op uses `SCALED_FP8` for both models. For 256-wide Q and V with a 528- or 656-byte
+row, it reads 256 E4M3 values first, then 256 E4M3 keys and four FP32
+scales. The value read starts at zero and the score reads K at byte 256. Both
+transports copy this 528-byte prefix. The persistent cache adds 128 unused RoPE
+bytes for the common 656-byte row and 704-byte D-gen pitch.
+
+The order is a packing choice. For an equivalent check with a padded query,
+pack `[K, V]` with zero RoPE, pad Q to `[Q, 0₂₅₆, 0₆₄]`, keep
+the scale at 1/16 and take output channels 256–511. The direct path skips
+the padded dot product and unused output channels. Compact scratch saves
+40 MiB per chip at 327,680 rows, independent of the order of K and V.
+
+### Preparing a new capture
+
+This optional step runs the full eager two-rank model once. It is separate from the
+block suite. Use a new private output directory and the original 1,044,480-token trace.
+
+```bash
+python -m "$mod.scripts.mistral_5_flash.retokenize_prompt" "$glm_trace" "$glm_tokenizer_json" "$M5_CHECKPOINT" "$work/tokens"
+PREFILL_USE_TRACE=0 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
+    python -m "$mod.tests.mistral_5_flash.pipeline.generate" --capture-dsa "$work/tokens" "$work/capture"
+export M5_DSA_TRACE="$work/capture"
+```
+
+## Roofline and capacity
+
+```bash
+python -m "$mod.scripts.mistral_5_flash.roofline" --mode F1 --context 514560 --unique-rows 39468
+python -m "$mod.scripts.mistral_5_flash.roofline" --mode AABB --context 514560 --unique-rows 39468
+```
+
+Context includes the current chunk. Use total distinct rows per destination, including
+the current chunk, for dispatch traffic. A letter denotes one user, so AAAA, AAAB,
+AABB, AABC and ABCD cover the F4 ownership patterns. The roofline lists the main KV, index KV, FP32 recurrence, BF16 convolution history
+and private F4 scratch separately, in MiB per bank. Each stage owns six DSA and
+20 GDP layers. An even pair of 1M users costs 80.5096 MiB per bank. F4 adds
+39.9902 MiB once, across all users. State size includes bank padding.
+
+Give `--free-mib` the state budget on each stage. For a running worker add its
+allocated state back to the free space after trace capture, then subtract any
+reserve. For example, 32 F1 slots use 1,288.15 MiB per bank. With measured free
+space of 1,534.5 and 1,622.5 MiB, the two budgets before reserve are 2,822.65 and
+2,910.65 MiB. The calculator caps the result at the model limit. Verify allocation,
+last-slot retirement and reuse on both stages before increasing that limit.

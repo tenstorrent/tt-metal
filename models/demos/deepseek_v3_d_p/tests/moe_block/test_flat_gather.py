@@ -146,7 +146,7 @@ if os.getenv("M5_CHECKPOINT"):
 def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch):
     """Gather whole or batched matrices. Retain round one to exercise fresh addresses on program-cache hits."""
     if checkpoint:
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import gather_weights
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import gather_weights
 
         real = gather_weights(mesh, tmp_path, monkeypatch)
         geometry = (*real[0][0].shape, len(real))

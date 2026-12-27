@@ -25,12 +25,12 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe_impl import (
     moe_block_fabric_payload,
     moe_block_split_rows,
     moe_block_words_slab,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -385,7 +385,7 @@ def _flash_shared_input(x):
 
 def _flash_reference(x, sd):
     """Flash FP32 MoE with biased selection, unbiased combine and a separate shared input."""
-    from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import clamped_relu2, rms_norm
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import clamped_relu2, rms_norm
 
     cfg = FlashConfig
     gate, latent = sd["gate_weights"], sd["latent_weights"]

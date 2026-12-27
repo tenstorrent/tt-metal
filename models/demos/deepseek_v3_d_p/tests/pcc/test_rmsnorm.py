@@ -326,8 +326,8 @@ def test_rmsnorm_single_chip(device, isl_per_chip, emb_dim, epsilon):
 def test_flash_wide_norm_staging(mesh_device, device_params, capacity):
     """Compare direct L1 reads and the packed shortcut trace with two independent DRAM reads."""
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.wide import TtWideRead
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.wide import TtWideRead
     from tt_py_test_utils_common.measure.trace import TracedStep
 
     mesh = mesh_device
