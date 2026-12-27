@@ -699,6 +699,14 @@ the block; layer 2 also at 512; six rounds, every second one in reverse; plain e
   - Host checks of the same commit: p_l1 with pairs 0 findings, stack_build 412 variants, no overflow (P4).
   - Expected of p_fpairs, before it runs: 506 us a layer as measured, or 615 with one switch a layer less (P4's sum): over 40 layers 20 to 25 ms a pair, so 0.14 to 0.17 s at 32,768 tokens (7 pairs). Limit: at least 0.10 s.
   - Next, all on pf-pc2 12dfb846614: free DRAM and trace room on the served build (p_room), whole prompts with and without pairs (p_fpairs), repeats behind garbage (p_fpairrep), by 17:00Z; KL by 18:00Z.
+- **p_room, 15:00 to 15:16Z (12dfb846614, rc 0, 975 s): the full served build has room for item 5.** Built as the server does (1.5M-token pool, 6,160 blocks, 16 users, three chunk sizes, fitted experts, drafter off), per chip:
+
+| | Free DRAM, all in one piece per bank | Traces |
+|---|---|---|
+| without pairs, trace region 50 MB (as served) | 1,295.6 MB | 24.4 MB, 49 % of the region |
+| with pairs, trace region 100 MB | 1,191.9 MB | 45.0 MB, 45 %; 90 % of the 50 MB as served |
+
+  Limit: at least 100 MB free. Pairs cost 104 MB a chip, 50 of them the larger region. Not counted: a server with the drafter on.
 - **p_fab_pb, 14:33 to 14:41Z (1e90f30ea0a against item 8's 2432dbd04f1, rc 0, 460 s): the single chunk keeps its bits with item 5's kernels** (tilize's coordinates as arguments, p_x_serve without the dead branch): logits equal at 128, 512, 2,048 and 4,096 tokens. Times: 128 -0.01 +- 0.33 %, 512 **-0.64 +- 0.36 %** (slower; over 0.5 %, but within two standard errors, 20 rounds), 2,048 -0.15 +- 0.51 %, 4,096 +0.25 +- 0.30 %. The test's limit is met; 512 is looked at again in the merged build's times. Item 8's KL run with the new order therefore serves as item 5's run without pairs.
 - Item 2 on top of items 8 and 5 (pf-pc2h d3f20955aad), host only, 14:47Z: p_l1 with the served pair chain 0 findings, stack_build 646 ELFs, no overflow, none under 128 B.
 - **p_fpair2, 14:19 to 14:20Z (1e90f30ea0a, rc 1 after 40 s): item 5's stage is right as far as it ran, then the framework refused a program.** Pairs ab and as in layers 2 and 5: errors of the sums mean 3.3e-3 to 4.0e-3, max 5.5e-3, as in single chunks; all counted paths above 0 (a third request with two in the ring 658 to 834 times); the block that stopped the boards ran behind garbage without a stop (P4 counts two such runs). The experts of a pair 2.73 to 2.84 ms a chip against 1.61 to 1.75 for each half alone, parking not in it. Not reached: outputs against single chunks, the times, the 1,008 chunks.
