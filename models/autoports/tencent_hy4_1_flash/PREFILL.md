@@ -1516,6 +1516,9 @@ How to read it:
   7.5 minutes of boards (3 loading, about 4.5 prefill by the old build's 272 to 283 s). Then `cat work/logs/1227_165824_p_table_try.log LOG_OF_THE_JOB > both.log; python tools/prefill_gap.py both.log` prints both tables with five lengths.
 - All five lengths and both profiles, needed if tt/ has changed: `bash work/table_job.sh p_table_final COMMIT`, about 12.5 minutes; it prints both tables itself.
 
+**Tests.** On bringup since 27.12. evening, as they ran on their branches: test_p_twice.py (p_ftwice, p_ftlay, p_ftwrit), test_p_row.py (p_frow, p_frowm, p_frowt), test_p_end.py's `look` (its judged cases are unchanged),
+test_p_room.py with tools/dram_free.py (free DRAM). Tests that only judge items left out stay with them: test_p_far.py on pf-far, test_p_pair*.py and test_p_hold.py on pf-pc2, the counters of item 2 in test_p_dsa3.py on pf-h8.
+
 ## Built, correct, not in the build
 
 | Item | What it does | Measured against wave 1, time (minus = less) | Why it is out | Open | Hours |

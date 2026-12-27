@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prefill in the last 1,792 tokens of a full context: a chunk of 2048 would pass the end of the tables, so 512 and 128 are taken there.
 
-  python -u tests/test_p_end.py          (tools/djob.sh)
+  python -u tests/test_p_end.py [look]   (tools/djob.sh)     look: only small prefills, and the position that differs most in each
 
 7424 tokens of own_swe32k are read into slot 0. Slot 1's page table repeats their 29 blocks 141 times and ends with 7 blocks of its own, so that the text goes on in
 order from position 1,046,784. (The repeated groups have equal keys, and rotary positions of their first place: what the text says is not judged, only that both ways
@@ -13,10 +13,11 @@ import collections, os, sys, time
 import numpy as np
 
 FULL, BASE, SPAN, LAST = 1 << 20, 7424, 1792, 60
+LOOK = ((0, 100), (0, 64), (0, 128), (256, 100), (512, 100), (0, 356))  # look: the last positions stay the same, the bits before them change
 CASES = ((0, 100), (0, 1300), (0, 1732), (256, 1476))  # forced, then by prefill: a 128; 512s; 512s, a 128 in the last block and decode; a 512 that ends at the end
 
 
-def main():
+def main(look=False):
     import ttnn
     from models.autoports.tencent_hy4_1_flash.ref import metrics
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -65,7 +66,7 @@ def main():
 
         ref, _ = run(0, 0)
         print(f"RES forced to position {FULL - 2}, {time.time() - t0:.0f} s; finite {bool(np.isfinite(ref).all())}", flush=True)
-        for a, n in CASES:
+        for a, n in LOOK if look else CASES:
             (x, ops), (y, _) = run(a, n), run(a, n)
             chunks = [(at, k, next(T for T in b.pre.sizes if k <= T)) for what, _, at, k in ops if what == "chunk"]
             for at, _, T in chunks:
@@ -77,9 +78,16 @@ def main():
             k, top1 = metrics.compare(ref[-len(x) :], x)
             ok = np.isfinite(x).all() and np.array_equal(x, y) and k.mean() <= 0.05
             bad.extend([] if ok else [f"{n} tokens behind {a}"])
+            if look:
+                where, lp = {int(p): i for i, p in enumerate(g.logit_positions())}, lambda v: np.asarray(v, np.float64) - np.logaddexp.reduce(np.asarray(v, np.float64))
+                for i in np.argsort(-k)[:3]:
+                    p = BASE + SPAN - 1 - len(k) + int(i)  # its place in the text
+                    rows = dict(forced=lp(ref[-len(x) :][i]), prefilled=lp(x[i]), **({"fp32 at its first place": lp(g.logits()[where[p]])} if p in where else {}))
+                    tops = {name: [(int(t), round(float(np.exp(v[t])), 3)) for t in np.argsort(-v)[:3]] for name, v in rows.items()}
+                    print(f"RES look {n} tokens behind {a}: position {p} of the text, KL {k[i]:.4f}; next token {ids[p + 3]}; first three: {tops}", flush=True)
             print(f"RES {'ok   ' if ok else 'WRONG'} {n} tokens from {start + a}: chunks (start, tokens, size) {chunks}, {late} by decode; against forced: KL mean {k.mean():.4f}, max {k.max():.4f}, same top token "
                   f"{np.mean(top1):.3f}, n {len(k)}; repeat {'equal' if np.array_equal(x, y) else 'DIFFERENT'} [{time.time() - t0:.0f} s]", flush=True)
-        bad += [f"never taken: {k}" for k, v in seen.items() if not v]
+        bad += [] if look else [f"never taken: {k}" for k, v in seen.items() if not v]
         bad += ["stuck"] if u.d.stuck_report() else []
         b.close()
     print("RES", "FAIL" if bad else "PASS", bad, "counts:", seen, flush=True)
@@ -87,4 +95,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:] == ["look"])
