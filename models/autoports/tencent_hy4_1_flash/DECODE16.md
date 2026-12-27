@@ -529,6 +529,19 @@ Prompts are read by prefill at their true positions; the steps begin at their en
 - The preparation is proven on the host (`dry`): a block for every position and none twice, the prefix the same blocks, every tail its own, no table over 4,096 columns, 16 different texts in front of the steps. The first version had 4,097 columns at 1M and would have broken off there.
 - Time, estimated: 4K and 32K 7 minutes (loading 4, reading 1.5). All four 15 minutes: loading 4, reading 32K 1.4, 128K 0.7, 1M 5.1 (the prefix alone 283 s, REPORT.md), rounds and counting 3.
 
+**Result at 4K and 32K: PASS (1227_162330_real16, b0012edd6df, one run, 291 s of boards; estimated 7 minutes).** Milliseconds per step over 240 steps:
+
+| Context | Greedy | tokens/s, all / per user | Temperature 1 | tokens/s, all / per user | Forced, own text | Experts per layer (min-max) | Floor, ms | DRAM utilization | The table before (synthetic above 4K): fixed step, experts |
+|---|---|---|---|---|---|---|---|---|---|
+| 4096 | 24.12 | 663 / 41.5 | 24.24 | 660 / 41.2 | 24.27 | 174.1 (125-211) | 18.14 | 0.748 | 23.42, 161.7 |
+| 32768 | 23.64 | 677 / 42.3 | 23.78 | 673 / 42.1 | 24.29 | 172.1 (123-205) | 18.15 | 0.747 | 21.48, 134.6 |
+
+- Experts, floor and utilization belong to the forced round: means of 8 of its 256 steps (standard error 1.5 and 1.2 experts), floor from tools/roofline.py, which gives the floors published before to the last digit with their experts.
+- **At 32K the reported 738 tokens/s become 677 (greedy) and 673 (temperature 1), 8 to 9 % less; at 4K 692 become 663, 4 % less.** At 4K the old state was real text too: there the difference is other texts and places in a page, not a wrong state.
+- The step is no slower than known, it reads more: the old fixed steps plus 0.080 ms per further expert give 24.41 and 24.48 ms, measured 24.27 and 24.29. So real text at 32K needs 37 experts per layer more than the loops, and utilization is higher than published (0.71), not lower.
+- Different tokens per user at temperature 1: 30 to 134 at 4K, 44 to 156 at 32K. Greedy: 27 to 134 and 19 to 142; at 32K one user (row 2) has 19, so the round at temperature 1 is the one to quote there.
+- Not known: the spread between runs of this test, and experts of the free rounds (not counted). 128K and 1M wait for the final build's run; until then their published times are of the synthetic state and probably too short by about as much.
+
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
 21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
