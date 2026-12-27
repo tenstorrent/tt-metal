@@ -20,7 +20,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 |---|---|---|---|
 | Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.73 | 1400bec6376 (6.55 ms; faster since, see below) |
 | Users at once | 16 | 16 | 9ce1b20a885 |
-| Context per request | 131072 at least, 1048576 where accuracy holds | a 131,072-token prompt is served; accuracy there: reference running | 9ce1b20a885 |
+| Context per request | 131072 at least, 1048576 where accuracy holds | served at 1,048,576: 1,040,384 tokens read in 272 s, 4 of 4 facts found; accuracy at 131,072 on the edge of the bound, see 4 | 1ad471a7b39 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
 | Mixed load, 16 users decoding while 32768-token prompts arrive | nobody below 5 tok/s | slowest 6.0 tok/s, 0 of 97 windows of 2 s below 5 | 0c4763cf7d0 |
 
@@ -129,6 +129,10 @@ tokens, 2 each: 128 0.082, 512 0.116, 2048 0.272, 4096 0.564, 8192 1.158, 32768 
 | 3 | 4096 | 80.0 | 240.1 | 0.556 / 1.118 / 1.680 | 0.308 |
 | 2 | 32768 | 87.9 | 175.7 | 4.986 / 7.457 / 9.928 | 0.301 |
 | 8 | 131072 | no result: all eight decoded at one time for only 703 tokens, the tool wants more; again with longer replies | | | |
+
+Facts in very long prompts (`serve/checks/needles.py`, same session): four notes of our own invention at 5, 35, 65 and 95 % of the text, and a question for one that is not there. 131,072 tokens: 4 of 4, and "no such note".
+1,040,384 tokens: read in 272 s (01:58:19 to 02:02:51Z), 4 of 4 found, follow-up questions start from the cache in 1.4 s. **The check FAILED on the fifth question at 1,040,384:** no answer within its 3,000 tokens; the model went
+through the files one by one while thinking. It invented nothing. The cap stays as it was set, the failure stands.
 
 ## 4. Accuracy
 
