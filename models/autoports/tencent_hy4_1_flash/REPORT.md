@@ -1,4 +1,4 @@
-Status: current: 30-minute soak of the build that ships, a4b9b169314 (b65827b9127 with a fixed prefix cache, host code only) | started at: 2026-12-27T18:59:00Z | next: round 3 on the server: checks, speed, API tests, all evals | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: round 3 on the server with the build that ships, a4b9b169314 (soak passed): checks, speed, API tests, all evals | started at: 2026-12-27T19:34:41Z | next: what the evals find, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -490,7 +490,10 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 
 ## Stability
 
-**Final build b65827b9127: PASS, 30 minutes** (1227_171537_soak, 2026-12-27 17:35-18:09Z, tests/test_soak.py of f9296ff232a, seed 5, drafter off): 75,039 steps of 16 users, 7,237 of one, 772 stretches, 1,639 prompts, 97 of them whole ones with
+**The build that ships, a4b9b169314: PASS, 30 minutes** (1227_185835_soak, 2026-12-27 19:00-19:34Z, seed 6, same test): 74,357 steps of 16 users, 6,145 of one, 798 stretches, 1,669 prompts, 80 of them whole ones with 1,118 steps between their calls, 0 wrong tokens, longest wait 25 ms;
+at least 35 different tokens in 256 in all 16 slots of the 16-user program and at least 32 in the 7 slots counted for one user. It differs from the next one only in the host's prefix cache, which this test does not use (its own test: section 3).
+
+**b65827b9127, the same kernels and programs: PASS, 30 minutes** (1227_171537_soak, 2026-12-27 17:35-18:09Z, tests/test_soak.py of f9296ff232a, seed 5, drafter off): 75,039 steps of 16 users, 7,237 of one, 772 stretches, 1,639 prompts, 97 of them whole ones with
 1,351 steps between their calls, 0 wrong tokens, longest wait 24 ms, no wait gave up, logits behind the 9 whole prompts looked at finite. New in this form: every slot samples at temperature 1 with its own seed, each slot's first 32 tokens in either program are taken behind freshly read
 prompts and every later stretch has to begin with them, and the references have to hold at least 20 different tokens in 256 (16 users: 20 to 93 in all 16 slots; one user: 41 to 102 in the 10 slots that ran 256 steps in one stretch, the other 6 were compared over shorter ones).
 Why the form changed: a short soak (1227_145733, 3 minutes) failed on that count alone, slot 2 of the one-user program with 14 different tokens under greedy decoding. Same prompt, same build, freshly read: the same 14 (1227_170309), so the text repeats itself; on the final
