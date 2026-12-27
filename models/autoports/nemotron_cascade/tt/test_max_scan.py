@@ -138,33 +138,45 @@ def probe(mesh, pool, weights, args, idx):
                 for zi, (src, _, embedding) in zip(z, inputs, strict=True):
                     prompt_projection.project(mesh, src, settings, zi, **embedding)
                 compare("project", torch.cat([shards(zi) for zi in z], dim=1), projected)
+            control = {}
             for paired, grid in args.profiles:
-                print(f"paired={paired} state={grid}", flush=True)
-                got, out = [], []
-                with patch.dict(os.environ, CASCADE_SCAN_PAIRED_BITS=str(paired), CASCADE_SCAN_STATE_BITS=str(grid)):
-                    for zi, (src, metadata, embedding) in zip(z, inputs, strict=True):
-                        lookup = (embedding["ids"], tables) if folded else None
-                        mamba_prefill.run(mesh, zi, mix, layer["aux"], metadata, BLOCK, folded=lookup)
-                        prompt_projection.post(mesh, src, mix, settings, y, ring, **embedding)
-                        values = shards(mix)
-                        result = values[:, :, :1024] + values[:, :, 1024:]
-                        got.append(result.transpose(0, 1).reshape(BLOCK, 4096))
-                        ys = shards(y)
-                        assert torch.equal(ys, ys[:1].expand_as(ys))
-                        out.append(ys[0].clone())
-                values, result = torch.cat(got), torch.cat(out)
-                actual_history, actual_state = unpack(cache_state(layer, 1))
-                compare("mixed", values, mixed)
-                compare("history", actual_history, history)
-                compare("state", actual_state, state)
-                compare("delta_state", actual_state - unpack(before)[1], state - unpack(before)[1])
-                local = post(values)
-                compare("mixed_with_fp32_post", local, target - x)
-                compare("post_local", result - x, local)
-                compare("branch", result - x, target - x)
-                compare("residual", result, target)
-                for part, ref in zip(cache_state(layer, 2), before, strict=True):
-                    assert torch.equal(part, ref)
+                for bits, mask in args.readouts:
+                    print(f"paired={paired} state={grid} output={bits} readout={mask}", flush=True)
+                    got, out = [], []
+                    with patch.dict(
+                        os.environ,
+                        CASCADE_SCAN_PAIRED_BITS=str(paired),
+                        CASCADE_SCAN_STATE_BITS=str(grid),
+                        CASCADE_SCAN_READOUT=str(mask),
+                        CASCADE_SCAN_OUTPUT_BITS=str(bits),
+                    ):
+                        for zi, (src, metadata, embedding) in zip(z, inputs, strict=True):
+                            lookup = (embedding["ids"], tables) if folded else None
+                            mamba_prefill.run(mesh, zi, mix, layer["aux"], metadata, BLOCK, folded=lookup)
+                            prompt_projection.post(mesh, src, mix, settings, y, ring, **embedding)
+                            values = shards(mix)
+                            result = values[:, :, :1024] + values[:, :, 1024:]
+                            got.append(result.transpose(0, 1).reshape(BLOCK, 4096))
+                            ys = shards(y)
+                            assert torch.equal(ys, ys[:1].expand_as(ys))
+                            out.append(ys[0].clone())
+                    values, result = torch.cat(got), torch.cat(out)
+                    parts = cache_state(layer, 1)
+                    baseline = control.setdefault((paired, grid), parts)
+                    for part, ref in zip(parts, baseline, strict=True):
+                        torch.testing.assert_close(part, ref, atol=0, rtol=0)
+                    actual_history, actual_state = unpack(parts)
+                    compare("mixed", values, mixed)
+                    compare("history", actual_history, history)
+                    compare("state", actual_state, state)
+                    compare("delta_state", actual_state - unpack(before)[1], state - unpack(before)[1])
+                    local = post(values)
+                    compare("mixed_with_fp32_post", local, target - x)
+                    compare("post_local", result - x, local)
+                    compare("branch", result - x, target - x)
+                    compare("residual", result, target)
+                    for part, ref in zip(cache_state(layer, 2), before, strict=True):
+                        assert torch.equal(part, ref)
 
 
 def exercise(mesh, args):
@@ -188,6 +200,13 @@ if __name__ == "__main__":
     parser.add_argument("--planes-control", action="store_true")
     parser.add_argument(
         "--profiles", type=lambda s: tuple(map(int, s.split(","))), nargs="+", default=[(3, 0), (4, 0), (4, 4), (4, 5)]
+    )
+    parser.add_argument(
+        "--readouts",
+        type=lambda s: tuple(map(int, s.split(","))),
+        nargs="+",
+        default=[(int(os.getenv("CASCADE_SCAN_OUTPUT_BITS", "0")), int(os.getenv("CASCADE_SCAN_READOUT", "0")))],
+        help="output bits,readout mask pairs to compare against the same carry",
     )
     args = parser.parse_args()
     torch.set_num_threads(2)

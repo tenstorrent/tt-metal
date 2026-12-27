@@ -84,7 +84,7 @@ def probe(mesh, weights, idx, lengths, modes, bits, schedules, states):
                         ):
                             prior = None
                             if fast == 0 and wide and os.getenv("CASCADE_SCAN_DT_ROW", "0") == "1":
-                                with patch.dict(os.environ, CASCADE_SCAN_DT_ROW="0"):
+                                with patch.dict(os.environ, CASCADE_SCAN_DT_ROW="0", CASCADE_SCAN_READOUT="0"):
                                     scan()
                                 prior = cache_state(args, 1)
                             print(f"paired={paired} schedule={fast} state={state_bits}", flush=True)

@@ -15,6 +15,29 @@
 #include "prompt_math.hpp"
 #endif
 
+#if defined(TRISC_MATH) && (SCAN_READOUT & 1)
+namespace ckernel::sfpu {
+// The causal W row can use the entire group to set its K8 exponent.
+// X cannot use a future row. Use each value's own magnitude, with
+// a minimum exponent of -3 to give small SiLU terms a common grid.
+// The second plane carries the residual, including sub-grid terms.
+template <int bands>
+inline void split_readout_x() {
+#pragma GCC unroll 2
+    for (int i = 0; i < bands; ++i) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        const sfpi::vFloat scale = sfpi::max(sfpi::abs(x), sfpi::vFloat(0.125f));
+        const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), scale), 18);
+        const sfpi::vFloat limit = sfpi::copyexp(sfpi::vFloat(1.96875f), scale);
+        const sfpi::vFloat high = sfpi::min(limit, sfpi::max(-limit, (x + offset) - offset));
+        sfpi::dst_reg[0] = high;
+        sfpi::dst_reg[32] = x - high;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 namespace cascade_ssm {
 #ifdef MAMBA_WIDE
 #include "scan_split.hpp"
@@ -196,7 +219,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #ifdef MAMBA_WIDE
     split_operand<(SCAN_FACE & 4) != 0, true>(prior, 0, 40, 4);
 #ifdef SCAN_DT_ROW
-    split_operand(15, core, 46, 1);
+    split_operand<false, false, false, (SCAN_READOUT & 1) != 0>(15, core, 46, 1);
 #else
     split_operand(22, 0, 46, 1);
 #endif
@@ -209,9 +232,13 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(38, 1);
 #endif
 #ifdef MAMBA_WIDE
-    split_operand<(SCAN_FACE & 1) != 0>(33, 0, 44, 1);
+    split_operand<(SCAN_FACE & 1) != 0, false, false, (SCAN_READOUT & 2) != 0>(33, 0, 44, 1);
     tile_regs_acquire();
     compensated_product(44, 46, 0, 1, false, 0);
+#if SCAN_READOUT & 2
+    matmul_tiles(55, 46, 0, 0, 0);
+    matmul_tiles(55, 47, 0, 0, 0);
+#endif
     compensated_product(42, 40, 0, 4, true, 1);
 #else
     tile_regs_acquire();
@@ -250,6 +277,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     retire_operands(40, 4);
     retire_operands(42, 4);
     retire_operands(44, 1);
+#if SCAN_READOUT & 2
+    cb_pop_front(55, 1);
+#endif
 #else
     cb_pop_front(28, 4);
 #endif

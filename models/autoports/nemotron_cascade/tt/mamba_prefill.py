@@ -74,6 +74,9 @@ def run(
     paired = int(os.getenv("CASCADE_SCAN_PAIRED_BITS", "0")) if grids else 0
     if fast not in range(8) or (fast & 1 and face_k() != 8) or paired not in range(7):
         raise ValueError("Expected speed mask 0..7 (bit zero requires K8) and paired grid bits in 0..6")
+    readout = int(os.getenv("CASCADE_SCAN_READOUT", "0")) if wide else 0
+    if readout and (readout not in (1, 2, 3) or not row_dt or not grids & 1 or face_k() != 8):
+        raise ValueError("Readout needs mask 1..3, causal dt on W and a K8 W grid")
     output_bits = int(os.getenv("CASCADE_SCAN_OUTPUT_BITS", "0")) if wide else 0
     if output_bits and (output_bits not in range(3, 7) or not grids or face_k() != 8):
         raise ValueError("Wide SSD output grid needs a K8 scan and 3..6 fraction bits")
@@ -174,6 +177,8 @@ def run(
             fp[cb] = bf.pop(cb)
         del bf[28]
         bf[27] = 2
+        if readout & 2:
+            bf[55] = 1
         bf.update({i: 4 if i < 44 else 1 for i in range(40, 50)})
     if timing is not None:
         bf[36] = 1
@@ -261,6 +266,7 @@ def run(
                 + ([("SCAN_FAST", str(fast))] if fast else [])
                 + ([("SCAN_PAIRED_BITS", str(paired))] if paired else [])
                 + ([("SCAN_STATE_BITS", str(state_bits))] if state_bits else [])
+                + ([("SCAN_READOUT", str(readout))] if readout else [])
                 + ([("SCAN_OUTPUT_BITS", str(output_bits))] if output_bits else [])
                 + ([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])

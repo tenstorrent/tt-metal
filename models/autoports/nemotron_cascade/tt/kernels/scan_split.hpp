@@ -5,6 +5,9 @@
 // The state, gated readout and exponential factors use the SFPU in FP32.
 // Form compensated operands immediately before each small FPU product.
 // Each high/low pair occupies two adjacent BF16 circular buffers.
+#ifndef SCAN_READOUT
+#define SCAN_READOUT 0
+#endif
 #ifndef SCAN_FAST
 #define SCAN_FAST 0
 #endif
@@ -38,21 +41,37 @@ inline void prepare_planes() {
     }
 }
 
-template <bool split_rows = false, bool paired = false, bool vertical = false>
+template <bool split_rows = false, bool paired = false, bool vertical = false, bool readout = false>
 inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n) {
+    // The readout consists of one W tile and one X tile. Only W uses
+    // three planes. Its third tile rounds the first residual's error.
+    constexpr bool third = readout && split_rows;
+    if constexpr (third) {
+        cb_reserve_back(55, 1);
+    }
     cb_reserve_back(high, n);
     cb_reserve_back(high + 1, n);
     reconfig_data_format_srca(src);
     copy_init(src);
     pack_reconfig_data_format(high);
-    const uint32_t batch = ((SCAN_FAST & 2) && n == 4) ? 2 : 1;
+    const uint32_t batch = ((SCAN_FAST & 2) && n == 4 && !readout) ? 2 : 1;
     for (uint32_t i = 0; i < n; i += batch) {
         tile_regs_acquire();
         copy_tile(src, base + i, 0);
         if (batch == 2) {
             copy_tile(src, base + i + 1, 2);
         }
-        prepare_planes<split_rows, paired, 0, vertical>();
+#if SCAN_READOUT & 1
+        if constexpr (readout && !split_rows) {
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_readout_x, (8), 0, VectorMode::RC));
+        } else
+#endif
+        {
+            prepare_planes<split_rows, paired, 0, vertical>();
+        }
+        if constexpr (third) {
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_mamba_row, (8), 1, VectorMode::RC));
+        }
         if (batch == 2) {
             prepare_planes<split_rows, paired, 2, vertical>();
         }
@@ -63,10 +82,17 @@ inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n
             pack_tile(2, high);
         }
         pack_tile(1, high + 1);
+        if constexpr (third) {
+            pack_tile(2, 55);
+        }
         if (batch == 2) {
             pack_tile(3, high + 1);
         }
         tile_regs_release();
+    }
+    if constexpr (third) {
+        cb_push_back(55, 1);
+        cb_wait_front(55, 1);
     }
     cb_push_back(high, n);
     cb_push_back(high + 1, n);
