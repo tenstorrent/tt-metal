@@ -1,4 +1,4 @@
-Current item — HTTP, concurrency, cache and API tests | 2026-12-27T13:05:15Z | Next — short Diamond and SWE Pro | B1 32768 DRAM 63.02%
+Current item — short Diamond and SWE Pro | 2026-12-27T13:27:55Z | Next — teacher replay, task and API audit | B1 32768 DRAM 63.02%
 
 ## Release gates
 
