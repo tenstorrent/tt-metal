@@ -1,4 +1,4 @@
-Status: current: prefill wave 2 (items 8, 5 and 2) and the degenerate baseline of 1227_134238 | started at: 2026-12-27T14:47:00Z | next: merges by 18:00Z (item 2 by 19:30Z), final build by 20:00Z, soak, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
+Status: current: final build b65827b9127 (prefill wave 1 and item 8, one user ring + dsa + page, fitted experts, drafter off): decode times on real pages, then soak | started at: 2026-12-27T16:57:00Z | next: soak in its final form, prefill table, then round 2 on the server: all gates and evals | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
