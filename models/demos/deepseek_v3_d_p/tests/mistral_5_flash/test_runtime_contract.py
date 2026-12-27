@@ -12,8 +12,8 @@ import pytest
 
 import ttnn
 from models.demos.common.prefill.adapter import get_adapter
-from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
-from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
+from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import stage_params
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import runtime
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
@@ -21,7 +21,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
 
 @pytest.fixture
 def adapter(monkeypatch):
-    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parents[1] / "fixtures"))
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parent / "fixtures"))
     monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS", raising=False)
     return get_adapter("mistral_5_flash")
 
@@ -56,11 +56,7 @@ def test_converted_geometry(adapter, tmp_path, monkeypatch, expect_error, key):
 
 def test_contract(adapter, expect_error):
     hf = adapter.load_hf_config()
-    assert adapter.verify_layer_completions and adapter.tagged_layer_acks
-    assert adapter.pipeline_activation_planes(26) == 3
-    assert adapter.d2d_relay_default
-    assert compute_layer_split(52, 2, adapter.layer_split_boundaries(52)) == [(0, 26), (26, 26)]
-    assert adapter.fabric_payload_size() == 7232 and adapter.l1_small_size == 12288
+    assert adapter.tagged_layer_acks
     for rank in (0, 1):
         adapter.stage_for(hf, replace(stage_params(rank, 1), use_trace=True))
         p = stage_params(rank, 4)
@@ -144,7 +140,7 @@ def test_eager_ack_records(build, width, monkeypatch, expect_error):
     rt = build(width)
     rt._state = state = HybridKvCaches(None, None)
     rt.compiled = True
-    chunks = [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2592), PrefillChunk(2, 0, 7), EMPTY_CHUNK][:width]
+    chunks = (mixed_continuation(2560) + [EMPTY_CHUNK])[:width]
     events = []
 
     def forward(x, state, *, chunks, prefix_lengths, on_write, **kwargs):
@@ -240,46 +236,3 @@ def test_capture_uses_same_lane_for_state_and_completion(build, monkeypatch, wid
             with expect_error(ValueError, "live chunks"):
                 rt._forward_traced_packed(None, active_chunks=bad)
     assert sent == [(service, msg) for msg in records[:live]]
-
-
-def _socket_record(width, **override):
-    record = dict(
-        storage_type=lambda: ttnn.DEVICE_STORAGE_TYPE,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        shape=(1, 1, 1, 3 if width == 1 else 14),
-        memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG,
-    )
-    return SimpleNamespace(**dict(record, **override))
-
-
-@pytest.mark.parametrize(
-    "chunks",
-    [
-        [PrefillChunk(12, 2560, 2561)],
-        [PrefillChunk(15, 1047040, 1048512)],
-        [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2561), EMPTY_CHUNK, EMPTY_CHUNK],
-        [PrefillChunk(0, 0, 31), PrefillChunk(1, 0, 2560), PrefillChunk(2, 0, 33), PrefillChunk(3, 0, 639)],
-        [PrefillChunk(0, 2560 * n, 2560 * (n + 1)) for n in range(4)],
-    ],
-)
-def test_moe_consumes_the_exact_socket_record(chunks, expect_error):
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import moe_forward_kwargs
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
-
-    width = len(chunks)
-    words = [word & 0xFFFFFFFF for word in forward_metadata_words(chunks, width)]
-    assert words == forward_words(chunks, width)
-    record = _socket_record(width)
-    assert len(words) == record.shape[-1]
-    assert moe_forward_kwargs(chunks, record) == dict(forward_chunks=width, forward_metadata=record)
-    assert moe_forward_kwargs(chunks) == dict(forward_chunks=width, chunks=chunks)
-    for incompatible in (
-        _socket_record(width, storage_type=lambda: None),
-        _socket_record(width, shape=(1, 1, 1, 1)),
-        _socket_record(width, dtype=ttnn.bfloat16),
-        _socket_record(width, layout=ttnn.TILE_LAYOUT),
-        _socket_record(width, memory_config=lambda: ttnn.L1_MEMORY_CONFIG),
-    ):
-        with expect_error(ValueError, "MoE metadata"):
-            moe_forward_kwargs(chunks, incompatible)

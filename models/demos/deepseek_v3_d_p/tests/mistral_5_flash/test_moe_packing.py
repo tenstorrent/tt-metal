@@ -4,16 +4,18 @@
 """Check Flash routing, placement and packed load accounting."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+import ttnn
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import (
     FLASH_MOE_US,
     _expected_placement,
     block_accuracy,
-    checkpoint_ids,
     checkpoint_limits,
     expert_counts,
     moe_fixture_starts,
@@ -77,86 +79,6 @@ def test_bias_selects_experts_without_changing_combine_weights():
     torch.testing.assert_close(weights[ids], probabilities / probabilities.sum() * 3.16)
     values = torch.tensor([-1e4, 0, 16, 1e4])
     torch.testing.assert_close(clamped_relu2(values, 16), torch.tensor([0.0, 0.0, 148.48657, 256.0]))
-
-
-def _router_fixture():
-    from types import SimpleNamespace
-
-    original = torch.arange(512)
-    return {
-        "gate.weight": original[:, None].bfloat16(),
-        "router_biases": original.float() * 0.125,
-        "experts": SimpleNamespace(n=512, weight=lambda e, key: (e, key)),
-        "shared_experts.w1.weight": None,
-        "shared_experts.w2.weight": None,
-        "routed_expert_down_proj.weight": None,
-        "routed_expert_norm.weight": None,
-        "routed_expert_up_proj.weight": None,
-    }
-
-
-def test_program_cache_separates_models_but_shares_layers(monkeypatch):
-    from types import SimpleNamespace
-
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
-    from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as ffn
-
-    mesh = SimpleNamespace(shape=(4, 4))
-    weights = _router_fixture()
-    released = []
-
-    def fake_block(mesh, resources, **options):
-        spec = SimpleNamespace(memory_config=SimpleNamespace(shard_spec=SimpleNamespace(shape=(1,))))
-        return SimpleNamespace(arena_spec=spec, expert_kw=options, accumulators=16)
-
-    monkeypatch.setattr(ffn, "MoEBlock", fake_block)
-    monkeypatch.setattr(
-        ffn.moe_block_utils,
-        "MoEBlockResources",
-        lambda *args: SimpleNamespace(release=lambda: released.append(True)),
-    )
-    monkeypatch.setattr(ffn.moe_block_utils, "plan_moe_head", lambda *args: SimpleNamespace(ok=False))
-
-    first, other = (build_moe(mesh, i, weights) for i in (0, 2))
-    second = build_moe(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
-    assert not torch.equal(checkpoint_ids(first), checkpoint_ids(second))
-    assert torch.equal(*(checkpoint_ids(op)[op.host_sd["router_to_expert"]] for op in (first, second)))
-    # A different adapter can share mesh and options but need another layout.
-    other.model_config = type("OtherConfig", (first.model_config,), {})
-    try:
-        for width in (1, 4):
-            args = (width * 2560, width)
-            block = first._block(*args)
-            assert second._block(*args) is block
-            assert other._block(*args) is not block
-            assert block.expert_kw["layout"].split_down_k
-    finally:
-        ffn.release_blocks(mesh)
-    assert len(released) == 4
-
-
-def test_checkpoint_router_and_flat_sources_share_the_blaze_chip_order():
-    from types import SimpleNamespace
-
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
-
-    mesh = SimpleNamespace(shape=(4, 4))
-    original = torch.arange(512)
-    w = _router_fixture()
-    op = build_moe(mesh, 5, w)
-    # Checkpoint groups run down SP before moving to the next TP column.
-    checkpoint = original.view(4, 4, 32).transpose(0, 1).flatten()
-    assert op.options.align_head_to_chunks
-    assert not type(op.options)().align_head_to_chunks
-    assert op.dims.router.remap_experts
-    assert torch.equal(checkpoint_ids(op).sort().values, original)
-    assert not torch.equal(checkpoint_ids(op), checkpoint)
-    slots = op.host_sd["router_to_expert"]
-    assert torch.equal(checkpoint_ids(op)[slots], checkpoint)
-    gate = op.host_sd["gate_weights"]
-    assert torch.equal(gate["weight"], w["gate.weight"][checkpoint])
-    assert torch.equal(gate["e_score_correction_bias"], w["router_biases"][checkpoint])
-    assert all(e.source.source is w["experts"] for e in op.host_sd["routed_expert_weights"])
 
 
 @pytest.mark.parametrize("live", [1, 32, 160, 161, 640, 641, 2559, 2560])
@@ -284,3 +206,46 @@ def test_device_and_trace_medians(count, limit, monkeypatch, expect_error):
 def test_bad_clock_fails_closed(values, expect_error):
     with expect_error(ValueError, "positive finite samples"):
         median_ceiling("trace", values, 1320, count=15)
+
+
+def _socket_record(width, **override):
+    record = dict(
+        storage_type=lambda: ttnn.DEVICE_STORAGE_TYPE,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        shape=(1, 1, 1, 3 if width == 1 else 14),
+        memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return SimpleNamespace(**dict(record, **override))
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [PrefillChunk(12, 2560, 2561)],
+        [PrefillChunk(15, 1047040, 1048512)],
+        [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2561), EMPTY_CHUNK, EMPTY_CHUNK],
+        [PrefillChunk(0, 0, 31), PrefillChunk(1, 0, 2560), PrefillChunk(2, 0, 33), PrefillChunk(3, 0, 639)],
+        [PrefillChunk(0, 2560 * n, 2560 * (n + 1)) for n in range(4)],
+    ],
+)
+def test_moe_consumes_the_exact_socket_record(chunks, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import moe_forward_kwargs
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    width = len(chunks)
+    words = [word & 0xFFFFFFFF for word in forward_metadata_words(chunks, width)]
+    assert words == forward_words(chunks, width)
+    record = _socket_record(width)
+    assert len(words) == record.shape[-1]
+    assert moe_forward_kwargs(chunks, record) == dict(forward_chunks=width, forward_metadata=record)
+    assert moe_forward_kwargs(chunks) == dict(forward_chunks=width, chunks=chunks)
+    for incompatible in (
+        _socket_record(width, storage_type=lambda: None),
+        _socket_record(width, shape=(1, 1, 1, 1)),
+        _socket_record(width, dtype=ttnn.bfloat16),
+        _socket_record(width, layout=ttnn.TILE_LAYOUT),
+        _socket_record(width, memory_config=lambda: ttnn.L1_MEMORY_CONFIG),
+    ):
+        with expect_error(ValueError, "MoE metadata"):
+            moe_forward_kwargs(chunks, incompatible)

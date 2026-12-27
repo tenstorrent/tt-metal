@@ -45,7 +45,7 @@ def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, mon
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
 
 
-def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, indexed, window):
+def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, indexed, window, users=1):
     """Compare the published rows, adapter and migration driver against the model's independent layer schedule."""
     from unittest.mock import patch
 
@@ -65,6 +65,7 @@ def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, in
     assert len(plan) == table.num_configs() == len(expected)
     for cid, (kind, dim, size) in enumerate(expected):
         cfg, entry = table.config(cid), plan[cid]
+        assert cfg.num_slots == users  # Never expose the private packed scratch slot.
         assert cfg.tensor_type == (tensor_type.Kv if dim else tensor_type.Snapshot)
         assert cfg.chunk_size_bytes == size
         assert entry["config_id"] == cid and entry["kind"] == adapter.cache_kind(cid) == kind

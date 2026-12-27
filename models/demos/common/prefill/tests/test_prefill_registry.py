@@ -27,6 +27,32 @@ SUPPORTED = {
 DEMOS = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    "model,first_stage,planes,relay,payload,small_l1,verify",
+    [
+        ("mistral_large_4", 35, 1, False, 6144, 5696, False),
+        ("mistral_5_flash", 26, 3, True, 7232, 12288, True),
+    ],
+)
+def test_two_stage_profile(model, first_stage, planes, relay, payload, small_l1, verify, monkeypatch):
+    """Independent pins for both single-Galaxy Mistral adapters."""
+    from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+
+    manifest = DEMOS / f"deepseek_v3_d_p/tt/runners/manifests/{model}_4x4.json"
+    counts = json.loads(manifest.read_text())["env"]["PREFILL_PP_LAYER_COUNTS"]
+    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", counts)
+    adapter = get_adapter(model)
+    depth = adapter.model_config.NUM_LAYERS
+    assert compute_layer_split(depth, 2, adapter.layer_split_boundaries(depth)) == [
+        (0, first_stage),
+        (first_stage, depth - first_stage),
+    ]
+    assert adapter.pipeline_activation_planes(first_stage) == planes
+    assert adapter.d2d_relay_default is relay
+    assert adapter.verify_layer_completions is verify
+    assert adapter.fabric_payload_size() == payload and adapter.l1_small_size == small_l1
+
+
 def test_serving_inventory(monkeypatch, expect_error):
     monkeypatch.delenv("PREFILL_MODEL", raising=False)
     with expect_error(ValueError, "Set PREFILL_MODEL"):

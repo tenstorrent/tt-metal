@@ -11,10 +11,15 @@ from unittest.mock import patch
 
 import numpy as np
 
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, decode_forward_metadata, pad_chunks
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners import prefill_producer as producer
-from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, fixed_forwards, manifest_producer
+from models.demos.common.prefill.tests.producer_inputs import (
+    STAGE_LENGTHS,
+    checked_payload,
+    fixed_forwards,
+    manifest_producer,
+)
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
@@ -112,14 +117,8 @@ def flash_wire(width, users=FlashConfig.MAX_USERS):
 
 def payload(wire, pushes, tokens, prefixes):
     width, stages = wire
-    rows, mtp, raw = producer._forward_payload(pushes, tokens.__getitem__)
-    assert mtp is None and rows.shape == (4, 1, width * 640)
-    assert rows.nbytes == width * 10240 and len(raw) == (12 if width == 1 else 56)
-    chunks = decode_forward_metadata(np.frombuffer(raw, dtype="<i4").tolist(), width)
+    chunks, rows, raw = checked_payload(pushes, tokens, width)
     assert forward_words(chunks, width) == np.frombuffer(raw, dtype="<u4").tolist()
-    assert sorted((c.slot_id, c.actual_start, c.actual_end) for c in chunks if not c.is_empty) == sorted(
-        (p.slot_id, p.actual_start, p.actual_end) for p in pushes
-    )
     for rank, stage in enumerate(stages):
         prefixes[rank] = stage.validate_forward(chunks, prefix_lengths=prefixes[rank])
     return chunks, rows.reshape(4, width, 640).transpose(1, 0, 2)

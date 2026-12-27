@@ -27,6 +27,7 @@ from models.demos.common.prefill.prefill_chunk import (
 from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.common.prefill.runners.layer_completion_ring_reader import LayerCompletionRingReader
 from models.demos.common.prefill.runners.stage_layout import StageLayout
+from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
 
 C, SP, F = 1024, 8, 4
 
@@ -131,11 +132,17 @@ def test_default_output_hook_keeps_last_kv_layer(model, monkeypatch, expect_erro
         output_check.report_output_finite(1, 51, {}, 0, 0, 0.1)
 
 
-def test_request_loop_returns_each_slots_served_extent(loop):
+@pytest.mark.parametrize(
+    "forwards,expected",
+    [
+        (FORWARDS, {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}),
+        ([mixed_continuation(C)], {1: C + 32, 2: 7}),
+    ],
+)
+def test_request_loop_returns_each_slots_served_extent(loop, forwards, expected):
     # What the last rank's output check reads (tt/runners/output_check.py): every slot a real chunk reached, up to its
     # largest end; empty chunk positions of a packed forward reach none.
-    extents = loop(_PackedRuntime(), FORWARDS, supports_packed_forward=True)
-    assert extents == {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}
+    assert loop(_PackedRuntime(), forwards, supports_packed_forward=True) == expected
 
 
 MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(range(32)))]]
