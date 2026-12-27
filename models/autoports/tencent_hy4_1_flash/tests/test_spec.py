@@ -25,6 +25,7 @@ from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
+from models.autoports.tencent_hy4_1_flash.tests.spec_sure import places, probs
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M, S
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.spec.program import DENSE, DSA, ENG, MOE, SB, SWA, Verify
@@ -366,7 +367,7 @@ def with_one_user(name, pos, x):
     import torch
     from models.autoports.tencent_hy4_1_flash.tests.test_spec_part import Host
 
-    f = WORK / "own" / f"device_{name}.npz"
+    f = places()[0] / f"device_{name}.npz"
     z, host, out = np.load(f), Host(), []
     assert (z["pos"] == pos).all()
     one, best, ids, lse = z["logits"], np.zeros((2, len(pos), 256, 2), np.float32), np.zeros((2, len(pos), 256), np.int32), np.zeros((2, len(pos)))
@@ -379,7 +380,7 @@ def with_one_user(name, pos, x):
             k = np.argpartition(y, -256)[-256:]
             ids[w, i], best[w, i], lse[w, i] = k, np.stack([y[k], o[k]], 1), float(torch.logsumexp(torch.from_numpy(y).double(), 0))
     out = np.array(out, np.float64)
-    np.savez(WORK / "spec" / f"pair_{name}.npz", pair=out, best=best, ids=ids, lse=lse)
+    np.savez(places()[1] / f"pair_{name}.npz", pair=out, best=best, ids=ids, lse=lse)
     return out
 
 
@@ -413,18 +414,18 @@ def own_texts(v):
         x = np.stack([x[int(i)] for i in pos])
         check(f"{name}: logits finite, not all zero", np.isfinite(x).all() and (np.abs(x).max(1) > 0).all())
         kl, top1 = (np.asarray(y) for y in metrics.compare(np.asarray(g.logits()[rows]), x))
-        got[name] = pos, kl, top1
+        got[name] = pos, kl, top1, probs(g.logits()[rows], x)[1]
         pair[name] = with_one_user(name, pos, x)
         for b, y in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192]):
             if y.get("n", 1):
                 print("RES", name, b, y, flush=True)
-        np.savez(WORK / "spec" / "own_pass.npz", **{f"{t}_{w}": y for t, z in got.items() for w, y in zip(("pos", "kl", "top1"), z)})
+        np.savez(places()[1] / "own_pass.npz", **{f"{t}_{w}": y for t, z in got.items() for w, y in zip(("pos", "kl", "top1", "p"), z)})
     a = np.concatenate(list(pair.values()))
     for what, q in (("below 2048", a[:, 0] < 2048), ("from 2048 on", a[:, 0] >= 2048), ("all", a[:, 0] >= 0)):
         k, d, e = a[q, 1], a[q, 2], a[q, 3]
         ci = lambda y: f"{100 * y.mean():.2f} % (+- {196 * np.std([z.mean() for z in np.array_split(y, len(y) // 32)], ddof=1) / np.sqrt(len(y) // 32):.2f})"
         print(f"RES own_*, one-user step || pass, {what}: {q.sum()} positions, KL mean {k.mean():.5f}, median {np.median(k):.5f}, 95% {np.percentile(k, 95):.5f}; top-1 differs {ci(d)}; tokens at 0.9 with the same noise differ {ci(e)}", flush=True)
-    pos, kl, top1 = (np.concatenate(y) for y in zip(*got.values()))
+    pos, kl, top1, _ = (np.concatenate(y) for y in zip(*got.values()))
     check("own_* together: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))
     a, b = top1[pos < 2048].astype(float), top1[pos >= 2048].astype(float)
     d, e = 100 * (b.mean() - a.mean()), 196 * np.sqrt(a.var() / len(a) + b.var() / len(b))

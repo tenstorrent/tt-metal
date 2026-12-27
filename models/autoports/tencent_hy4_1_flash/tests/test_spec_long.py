@@ -6,7 +6,8 @@
 2. the first `edge` tokens (16,384) by prefill in calls of 2048, as the server gives them, in another slot; passes from there on. This is the state that speculation meets in the server
 Scored are the positions whose next token the model wrote. One user: <work>/own/device_<name>.npz (tests/test_model.py: decode from position 0; for both runs).
 Bounds, for each run: KL against fp32 at most 0.020, top-1 at least 95.0, KL at most 0.0005 above the one-user step's at the same positions.
-Per position to <work>/spec/long_<name>_<run>.npz: pos; res [n, 5] = KL fp32 || pass, top-1 agrees, KL fp32 || one user, top-1 agrees, KL one user || pass"""
+Per position to <work>/spec/long_<name>_<run>.npz: pos; res [n, 5] = KL fp32 || pass, top-1 agrees, KL fp32 || one user, top-1 agrees, KL one user || pass; p [n], the pass's
+probability of fp32's first choice. HY41_ONE and HY41_SPEC_OUT: other places for the one-user logits and for these files (tests/spec_sure.py places)"""
 import os, sys, threading, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -15,6 +16,7 @@ import torch
 import ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.on_state import interval
+from models.autoports.tencent_hy4_1_flash.tests.spec_sure import places
 from models.autoports.tencent_hy4_1_flash.tests.test_spec_part import PAD_ID, SNAP
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
@@ -40,7 +42,7 @@ def member(path, name):
 def score(ref, one, x):
     r, o, y = (torch.from_numpy(np.array(a, np.float32)).double().log_softmax(-1) for a in (ref, one, x))
     kl = lambda p, q: float((p.exp() * (p - q)).sum())
-    return kl(r, y), float(r.argmax() == y.argmax()), kl(r, o), float(r.argmax() == o.argmax()), kl(o, y)
+    return kl(r, y), float(r.argmax() == y.argmax()), kl(r, o), float(r.argmax() == o.argmax()), kl(o, y), float(y[r.argmax()].exp())
 
 
 def passes(v, tok, first, n, slot, want, take):
@@ -91,7 +93,7 @@ def report(run, pos, r, bounds=(0.020, 95.0, 0.0005)):
 
 def main(name="own_swe32k", edge=16384):
     torch.set_num_threads(1)
-    g, f = Golden(name), f"{WORK}/own/device_{name}.npz"
+    g, f = Golden(name), str(places()[0] / f"device_{name}.npz")
     ids = [int(t) for t in np.asarray(g.tokens)]
     n, tok, pos, one, ref = len(ids), [PAD_ID, PAD_ID] + ids, np.array(member(f, "pos")), member(f, "logits"), g.logits()
     row = {int(p): i for i, p in enumerate(g.logit_positions())}
@@ -110,7 +112,7 @@ def main(name="own_swe32k", edge=16384):
                 e = min(first, at + 2048)
                 b.prefill(slot, np.asarray(tok[at : e + 2]), at, e, "none", None)
             keep = np.flatnonzero(pos >= first)
-            at, res, room = {int(p): i for i, p in enumerate(pos[keep])}, np.full((len(keep), 5), np.nan), threading.Semaphore(64)
+            at, res, room = {int(p): i for i, p in enumerate(pos[keep])}, np.full((len(keep), 6), np.nan), threading.Semaphore(64)
 
             def work(p, x):
                 try:
@@ -129,7 +131,7 @@ def main(name="own_swe32k", edge=16384):
                 passes(b.verify, tok, first, n, slot, at, take)
                 for j in jobs:
                     j.result()
-            np.savez(f"{WORK}/spec/long_{name}_{run}.npz", pos=pos[keep], res=res)
+            np.savez(places()[1] / f"long_{name}_{run}.npz", pos=pos[keep], res=res[:, :5], p=res[:, 5])
             good.append(report(run, pos[keep], res))
         d = b.verify.d
         print("RES waits that gave up:", d.stuck(d.read())[:4] if b.arena.now == "verify" else "-", flush=True)

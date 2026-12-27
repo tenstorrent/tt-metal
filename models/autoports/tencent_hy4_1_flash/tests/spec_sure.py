@@ -6,7 +6,7 @@
   own:   own_chem, own_quantum, own_phys, own_bio: <work>/spec/own_pass.npz (tests/test_spec.py own) and <work>/own/device_<text>.npz (tests/test_model.py)
   long:  own_swe32k: <work>/spec/long_own_swe32k_{1,2}.npz (tests/test_spec_long.py)
   read:  DIR/<name>_<P>.npz of tests/test_spec_read.py: text that the model did not write
-  HY41_ONE=DIR: the one-user program's logits from there, not from <work>/own (other weights)
+  HY41_ONE=DIR, HY41_SPEC_OUT=DIR: in place of <work>/own (the one-user program's logits) and <work>/spec (the pass's results), for other experts' weights
 
 The rule, fixed on 2026-12-27 before any of these counts was made. It blocks HY41_SPEC=3:
   sure:  fp32 gives its first choice more than 0.9. A program loses the token if it gives it less than 0.5.
@@ -27,6 +27,13 @@ import numpy as np
 import torch
 
 WORK = Path("/home/ttuser/bringup-hy41-opus56/work")
+
+
+def places():
+    """-> where the one-user program's logits are and where the pass's results go; both sides have to come from the same weights"""
+    one, out = os.environ.get("HY41_ONE"), os.environ.get("HY41_SPEC_OUT")
+    assert (one and out) or not os.environ.get("HY41_EXPERTS"), "other experts' weights: HY41_ONE and HY41_SPEC_OUT have to name their results"
+    return Path(one or WORK / "own"), Path(out or WORK / "spec")
 
 
 def member(path, name):
@@ -93,9 +100,9 @@ def main(what):
     torch.set_num_threads(4)
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 
-    home, al, bad = Path(os.environ.get("HY41_ONE", WORK / "own")), [], []
+    (home, out), al, bad = places(), [], []
 
-    def text(name, pos, kl, top1, stored=None):
+    def text(name, pos, kl, top1, stored=None, p=None):
         g, z = Golden(name), np.load(home / f"device_{name}.npz")
         if name == "own_swe32k":  # 8 GB: mapped
             z = {k: member(home / f"device_{name}.npz", k) for k in ("pos", "logits")}
@@ -108,19 +115,19 @@ def main(what):
         if stored is not None:
             print(f"RES {name}: KL of the one-user program here and in the stored result differ by at most {np.abs(r[4] - stored).max():.1e}", flush=True)
         sure, one_lost = r[0] > 0.9, r[1] < 0.5
-        yes, maybe = from_kl(r[0], kl, top1)
+        yes, maybe = from_kl(r[0], kl, top1) if p is None else (p < 0.5, np.zeros(len(p), bool))  # p: kept by later runs
         print(f"RES {name}: {len(pos)} positions; lost by the pass for certain {int((sure & yes).sum())}, possibly {int((sure & maybe).sum())} more; the one-user program sure, fp32 below 0.5: {int(((r[2] > 0.9) & (r[3] < 0.5)).sum())}", flush=True)
         return pos, sure, yes | maybe, one_lost, kl - r[4]
 
     if "own" in what:
-        z = np.load(WORK / "spec" / "own_pass.npz")
+        z = np.load(out / "own_pass.npz")
         for name in ("own_chem", "own_quantum", "own_phys", "own_bio"):
-            al.append(text(name, z[f"{name}_pos"], z[f"{name}_kl"], z[f"{name}_top1"].astype(float)))
+            al.append(text(name, z[f"{name}_pos"], z[f"{name}_kl"], z[f"{name}_top1"].astype(float), p=z[f"{name}_p"] if f"{name}_p" in z.files else None))
             judge(name, *al[-1], judged=False)
     if "long" in what:
         for run in (1, 2):
-            z = np.load(WORK / "spec" / f"long_own_swe32k_{run}.npz")
-            x = text("own_swe32k", z["pos"], z["res"][:, 0], z["res"][:, 1], z["res"][:, 2])
+            z = np.load(out / f"long_own_swe32k_{run}.npz")
+            x = text("own_swe32k", z["pos"], z["res"][:, 0], z["res"][:, 1], z["res"][:, 2], z["p"] if "p" in z.files else None)
             judge(f"own_swe32k run {run}", *x, judged=False)
             if run == 1:
                 al.append(x)
