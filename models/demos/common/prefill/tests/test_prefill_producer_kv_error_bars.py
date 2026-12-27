@@ -215,10 +215,13 @@ def test_bars_met_pass_and_a_layer_without_a_bar_fails(mla_slot):
     assert not ok and verdict["kv_error_bars"]["failures"] == [f"layer 1: no bar in {path}"]
 
 
-def test_a_model_off_the_mla_path_rejects_bars(mla_slot, monkeypatch, expect_error):
+@pytest.mark.parametrize("model", ["llama_3p1_8b", "mistral_5_flash"])
+def test_a_model_off_the_mla_path_rejects_bars(mla_slot, monkeypatch, expect_error, model):
+    from models.demos.common.prefill.adapter import get_adapter
+
     _, bars = mla_slot
-    monkeypatch.setattr(prefill_producer, "ADAPTER", SimpleNamespace(name="llama_3p1_8b"))
-    with expect_error(ValueError, "only on the MLA KVPE cache, not llama_3p1_8b"):
+    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter(model))
+    with expect_error(ValueError, f"only on the MLA KVPE cache, not {model}"):
         prefill_producer._read_slot_kv_and_check_pcc(
             _Table(), {}, 0, ROWS, None, error_bars=KvErrorBars(bars(range(LAYERS)))
         )

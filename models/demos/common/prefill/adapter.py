@@ -198,6 +198,9 @@ class PrefillModelAdapter(ABC):
     logical_context_tokens: int | None = None
     # A recurrent snapshot can only continue at the last committed prefix.
     requires_exact_prefix: bool = False
+    # Optional producer-side reader and per-run validation accumulator for custom KV layouts.
+    read_slot_kv_and_check_pcc = None
+    kv_check_type: type | None = None
     # Send the D2D traffic between galaxies over the direct cables through relay cores, with the inter-mesh
     # fabric traffic on VC0 (fabric intermesh VC disabled). TT_METAL_FABRIC_DISABLE_INTERMESH_VC overrides.
     d2d_relay_default: bool = False

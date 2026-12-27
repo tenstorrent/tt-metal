@@ -951,21 +951,21 @@ def _read_slot_kv_and_check_pcc(
     *,
     rank=0,
 ):
-    """Per-cache minimum PCC of one slot. Score MLA's configured KVPE halves or Flash's built-in state limits
+    """Per-cache minimum PCC of one slot. Score the configured cache fields
     into the rank verdict. A model cannot use another model's error bars."""
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         if golden_cap < real_len and getattr(ADAPTER, "requires_exact_prefix", False):
             raise ValueError("PREFILL_PCC_GOLDEN_LEN cannot rewind a recurrent cache snapshot")
         real_len = min(real_len, golden_cap)
-    if ADAPTER.name == "mistral_5_flash":
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import FlashStateChecks, check_slot
-
-        if error_bars is not None and not isinstance(error_bars, FlashStateChecks):
+    reader = getattr(ADAPTER, "read_slot_kv_and_check_pcc", None)
+    if reader is not None:
+        check_type = getattr(ADAPTER, "kv_check_type", None)
+        if error_bars is not None and (check_type is None or not isinstance(error_bars, check_type)):
             raise ValueError(
                 f"{error_bars.path}: KV error bars are scored only on the MLA KVPE cache, not {ADAPTER.name}"
             )
-        return check_slot(
+        return reader(
             table,
             device_map,
             slot_id,
@@ -1933,10 +1933,9 @@ def _verify_resident_slots(
     # against its own CPU reference. Relaxing the shared threshold instead would weaken the trunk gate.
     mtp_threshold = float(os.environ.get("PREFILL_MTP_PCC", threshold))
     error_bars = KvErrorBars.from_env()
-    if error_bars is None and getattr(ADAPTER, "name", None) == "mistral_5_flash":
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import FlashStateChecks
-
-        error_bars = FlashStateChecks()
+    check_type = getattr(ADAPTER, "kv_check_type", None)
+    if error_bars is None and check_type is not None:
+        error_bars = check_type()
     check_dflash = any(name.startswith("dflash_") for name in _config_names(kv_table))
     if check_dflash and not _dflash_caches_are_local(kv_table, device_map, slot_id=min(stats.resident, default=0)):
         logger.info(

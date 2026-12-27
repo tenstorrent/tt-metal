@@ -162,10 +162,9 @@ def check_slot(table, device_map, slot_id, real_len, trace_dir, *, read_chunks, 
             return read_chunks(table, device_map, cid, layer, slot_id, positions)
 
         actual = decode_layer(i, real_len, geo, read)
-        if checks is not None:
-            fields = {"key", "value", "index_key"} if i in FlashConfig.DSA_LAYERS else {"gdp_state", "conv_state"}
-            if actual.keys() != fields:
-                raise ValueError(f"Unexpected Flash state fields for layer {i}")
+        fields = {"key", "value", "index_key"} if i in FlashConfig.DSA_LAYERS else {"gdp_state", "conv_state"}
+        if actual.keys() != fields:
+            raise ValueError(f"Unexpected Flash state fields for layer {i}")
         with safe_open(str(root / f"{start}-L{i}.safetensors"), framework="pt") as records:
             for key, value in actual.items():
                 expected = records.get_tensor("post." + key).float()

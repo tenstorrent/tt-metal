@@ -14,6 +14,7 @@ from ..reference.config import load_config
 from .kv_layout import CONFIGS, KINDS, KvLayout
 from .model_config import FlashConfig
 from .stage import CHUNK, DEPTH, LAYERS_PER_STAGE, FlashStage
+from .validation import FlashStateChecks, check_slot
 
 
 class FlashAdapter(MLAPrefillAdapter):
@@ -37,6 +38,8 @@ class FlashAdapter(MLAPrefillAdapter):
     d2d_relay_default = True
     logical_context_tokens = DEPTH
     requires_exact_prefix = True
+    kv_check_type = FlashStateChecks
+    read_slot_kv_and_check_pcc = staticmethod(check_slot)
 
     @property
     def hf_model_path(self):
