@@ -16,6 +16,8 @@ cache (cache_path, else adapter.moe_block_routed_cache) by flat_gather.
 Expert order: TtMoe holds checkpoint expert gtab[group, chip, le] in slot le of a chip (ExpertMapping, column-major;
 group / chip the chip's coordinates off / along the SP axis); the block's chip n (block_order_perm) holds expert
 b = n EPC + le there. The experts stay where TtMoe put them and the gate's rows (and bias) are permuted to match.
+An adapter may place a layer's experts on other chips instead (moe_block_expert_chips): the same cache files are read, and
+their shards rearranged on the host.
 
 One MoEBlock (and its MoEBlockResources) per (mesh, chunk) serves every layer, built at the first call (after the
 model's own ops placed their L1); each layer holds its MoEBlockWeights. The block's persistent words live in L1_SMALL;
@@ -31,6 +33,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -165,16 +168,15 @@ def block_order_perm(mesh, epc, sp_axis: int = 0) -> torch.Tensor:
     return torch.tensor(perm, dtype=torch.long)
 
 
-def host_weights(mesh, dims, layer_idx: int, adapter, hf_config=None, sp_axis: int = 0):
-    """The layer's non-routed weights (the model adapter's moe_block_nonrouted_weights) in the block's expert order:
-    dict of float32 torch tensors (router weight / bias, shared gate / up / down, a latent MoE's latent down / up /
-    norm). router_bias: the score correction bias; a model whose router has none leaves it out (or None)."""
-    R, C = tuple(mesh.shape)
-    perm = block_order_perm(mesh, dims.num_experts // (R * C), sp_axis)
+def host_weights(layer_idx: int, adapter, expert_order: torch.Tensor, hf_config=None):
+    """The layer's non-routed weights (the model adapter's moe_block_nonrouted_weights) in the block's expert order
+    (TtMoEBlockFfn.expert_order): dict of float32 torch tensors (router weight / bias, shared gate / up / down, a latent
+    MoE's latent down / up / norm). router_bias: the score correction bias; a model whose router has none leaves it out
+    (or None)."""
     w = adapter.moe_block_nonrouted_weights(layer_idx, hf_config)
     for k in ("router_weight", "router_bias"):
         if w.get(k) is not None:
-            w[k] = w[k][perm].contiguous()
+            w[k] = w[k][expert_order].contiguous()
     return w
 
 
@@ -221,6 +223,43 @@ def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None):
     return srcs
 
 
+def placed_host_tensor(mesh_shape, cache_order, expert_order, load, le: int, sp_axis: int = 0):
+    """Local expert le of every chip under expert_order, as one host tensor made of the cache's shards.
+
+    cache_order: the experts as the cache holds them (block_order_perm). load(le): the shards of the cache's local expert
+    le, in device order. A cache file holds every chip's shard, so a host of a multi-host mesh finds all of them too.
+    """
+    n_chips = mesh_shape[0] * mesh_shape[1]
+    epc = len(cache_order) // n_chips
+    device_order = to_mesh_order(list(range(n_chips)), mesh_shape, sp_axis)  # device position -> the block's chip
+    position = {chip: i for i, chip in enumerate(device_order)}
+    slot = torch.argsort(cache_order)  # expert -> its slot in the cache
+    shards = []
+    for chip in device_order:
+        src_chip, src_le = divmod(int(slot[expert_order[chip * epc + le]]), epc)
+        shards.append(load(src_le)[position[src_chip]])
+    return ttnn.from_host_shards(shards, ttnn.MeshShape(*mesh_shape))
+
+
+def placed_sources(mesh, layer_idx: int, epc: int, cache, experts, expert_order, sp_axis: int = 0):
+    """device_sources for a layer whose experts are placed by expert_order instead of where the cache has them."""
+    cache_order = block_order_perm(mesh, epc, sp_axis)
+    srcs, files = [], {}
+
+    def load(proj, le):
+        if (proj, le) not in files:
+            path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}")
+            assert "BFLOAT4_B" in path.name, f"flat_gather copies bfp4 faces: {path.name}"
+            files[proj, le] = ttnn.get_device_tensors(ttnn.load_tensor(str(path)))  # (mapped: read when copied)
+        return files[proj, le]
+
+    for le in experts:
+        for proj in ("gate", "up", "down"):
+            t = placed_host_tensor(tuple(mesh.shape), cache_order, expert_order, partial(load, proj), le, sp_axis)
+            srcs.append(ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+    return srcs
+
+
 class TtMoEBlockFfn:
     """One MoE layer on the shared MoE block: __call__(ffn_norm's x [1, 1, S/SP, H/TP]) -> [1, 1, S/SP, H/TP]."""
 
@@ -245,6 +284,7 @@ class TtMoEBlockFfn:
         self.adapter = model_adapter(model_cfg)
         self.dims, self.act = moe_block_dims(model_cfg)
         self.words_slab = moe_block_words_slab(model_cfg)
+        self.placed, self.expert_order = self._expert_order()
         # (this layer's weights in the ops' layouts, made at the first call that needs them: each part kept by what its
         # layout depends on - _packing - so a block with another plan gets weights laid out for it)
         self._heads: dict = {}  # head packing key -> MoEHeadWeights
@@ -253,6 +293,21 @@ class TtMoEBlockFfn:
         self._prepared: dict = {}  # (head key, routed key) -> MoEBlockWeights
         self._block_uses: set = set()  # (block key, its token): the cached blocks this layer uses (_BLOCK_USERS)
         self._by_block: dict = {}  # id(block) -> (block, its MoEBlockWeights): a call's lookup, no planning
+
+    def _expert_order(self):
+        """(whether the adapter places this layer's experts, order): order[b] is the checkpoint expert the block holds as
+        expert b = n epc + le, on its chip n."""
+        E, n_chips = self.dims.num_experts, self.mesh.shape[0] * self.mesh.shape[1]
+        if self.host_sd is not None:
+            return False, torch.arange(E)
+        get = getattr(self.adapter, "moe_block_expert_chips", None)
+        chips = get(self.layer_idx, n_chips) if get is not None else None
+        if chips is None:
+            return False, block_order_perm(self.mesh, E // n_chips, self.options.sp_axis)
+        counts = torch.bincount(torch.as_tensor(chips), minlength=n_chips).tolist()
+        if len(chips) != E or counts != [E // n_chips] * n_chips:
+            raise ValueError(f"MoE block layer {self.layer_idx}: {E} experts on {n_chips} chips, placed as {counts}")
+        return True, torch.argsort(torch.as_tensor(chips), stable=True)
 
     def _block(self, chunk, forward_chunks: int = 1):
         validate_moe_block_capacity(forward_chunks)
@@ -399,6 +454,10 @@ class TtMoEBlockFfn:
             srcs = (
                 sources(range(e0, e1))
                 if sources is not None
+                else placed_sources(
+                    self.mesh, self.layer_idx, epc, cache, range(e0, e1), self.expert_order, self.options.sp_axis
+                )
+                if self.placed
                 else device_sources(self.mesh, self.layer_idx, epc, cache, experts=range(e0, e1))
             )
             t2 = time.time()
@@ -511,12 +570,10 @@ class TtMoEBlockFfn:
             pool = ThreadPoolExecutor(max_workers=1)
             fut = pool.submit(
                 host_weights,
-                self.mesh,
-                self.dims,
                 self.layer_idx,
                 self.adapter,
+                self.expert_order,
                 self.hf_config,
-                self.options.sp_axis,
             )
         routed = self._routed_w.get(routed_key)
         if routed is None:

@@ -25,11 +25,20 @@ Select it with ``PREFILL_MODEL=kimi_k3_1``.
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3 import KimiK3Adapter
+
+
+@lru_cache(maxsize=1)
+def _expert_chips() -> dict[int, list[int]]:
+    """Layer -> the chip of each expert, from kimi_k3_1_expert_chips.txt: a layer a line, one hex digit an expert."""
+    lines = Path(__file__).with_name("kimi_k3_1_expert_chips.txt").read_text().splitlines()
+    rows = (line.split() for line in lines if line and not line.startswith("#"))
+    return {int(layer): [int(c, 16) for c in chips] for layer, chips in rows}
 
 
 class KimiK31Adapter(KimiK3Adapter):
@@ -82,6 +91,14 @@ class KimiK31Adapter(KimiK3Adapter):
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0):
         """None: K3.1's callers give its TtMoe cache as cache_path."""
         return None
+
+    def moe_block_expert_chips(self, layer_idx: int, num_chips: int):
+        """With TT_PREFILL_BALANCED_EXPERTS=1, the placement in kimi_k3_1_expert_chips.txt, which spreads the experts
+        that are picked most over the 16 chips of a 4x4 stage (scripts/fit_expert_placement.py). A layer the file does
+        not list, and any other stage size, keeps the cache's placement."""
+        if os.environ.get("TT_PREFILL_BALANCED_EXPERTS", "0") != "1" or num_chips != 16:
+            return None
+        return _expert_chips().get(layer_idx)
 
     dflash_model_default = ""
     # Latent golden [5, 8192, 576] fp32 built from the CI trace's real attn_res taps (vllm-d06690a4-10240tok,

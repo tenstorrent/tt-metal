@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 
+import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
@@ -30,6 +33,13 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import (
 )
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import (
+    MoEBlockFfnOptions,
+    TtMoEBlockFfn,
+    host_weights,
+    placed_host_tensor,
+)
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3 import KimiK3Adapter
 
 K3 = get_adapter("kimi_k3")
@@ -140,3 +150,55 @@ def test_kimi_k3_1_manifest_deploys_k31_as_k3_is_deployed(monkeypatch):
     # The 4x4 slots sit below stage 0's estimated capacity, which stages 4-6 of SC4 do not reach (MANIFEST_4X4_USERS).
     assert int(k31["PREFILL_NUM_USERS"]) == MANIFEST_4X4_USERS < STAGE0_4X4_ESTIMATED_USERS
     assert MANIFEST_4X4_USERS > PP4_USERS
+
+
+def test_balanced_expert_placement_is_opt_in_for_4x4_stages(monkeypatch):
+    monkeypatch.delenv("TT_PREFILL_BALANCED_EXPERTS", raising=False)
+    assert K31.moe_block_expert_chips(1, 16) is None
+    monkeypatch.setenv("TT_PREFILL_BALANCED_EXPERTS", "1")
+    assert K31.moe_block_expert_chips(1, 32) is None
+    assert K31.moe_block_expert_chips(KimiK31Config.NUM_LAYERS - 1, 16) is None  # (KV-only: its MoE never runs)
+    per_chip = KimiK31Config.NUM_ROUTED_EXPERTS // 16
+    for layer in range(1, KimiK31Config.NUM_LAYERS - 1):
+        chips = K31.moe_block_expert_chips(layer, 16)
+        assert [chips.count(c) for c in range(16)] == [per_chip] * 16, f"layer {layer}"
+
+
+@pytest.mark.parametrize("sp_axis", [0, 1])
+def test_moe_layer_takes_the_balanced_placement(monkeypatch, sp_axis):
+    """The layer's order puts each expert on its listed chip, and the router rows and biases follow that order."""
+    monkeypatch.setenv("TT_PREFILL_BALANCED_EXPERTS", "1")
+    mesh = SimpleNamespace(shape=(4, 4))
+    ffn = TtMoEBlockFfn(mesh, KimiK31Config, 1, options=MoEBlockFfnOptions(sp_axis=sp_axis))
+    chips = torch.tensor(K31.moe_block_expert_chips(1, 16))
+    num_experts = KimiK31Config.NUM_ROUTED_EXPERTS
+    assert ffn.placed
+    assert torch.equal(chips[ffn.expert_order], torch.arange(16).repeat_interleave(num_experts // 16))
+
+    ids = torch.arange(num_experts).float()
+    checkpoint = SimpleNamespace(
+        moe_block_nonrouted_weights=lambda layer_idx, hf_config: {"router_weight": ids[:, None], "router_bias": ids}
+    )
+    weights = host_weights(1, checkpoint, ffn.expert_order)
+    assert torch.equal(weights["router_weight"][:, 0].long(), ffn.expert_order)
+    assert torch.equal(weights["router_bias"].long(), ffn.expert_order)
+
+
+@pytest.mark.parametrize("mesh_shape, sp_axis", [((4, 4), 0), ((4, 4), 1), ((4, 2), 0), ((2, 4), 1)])
+def test_placed_host_tensor_puts_each_expert_on_its_chip(mesh_shape, sp_axis):
+    """Every shard is filled with its expert's id: the block's chip n must get expert_order[n * per_chip + le]."""
+    n_chips, per_chip = mesh_shape[0] * mesh_shape[1], 3
+    rng = torch.Generator().manual_seed(0)
+    cache_order, expert_order = (torch.randperm(n_chips * per_chip, generator=rng) for _ in range(2))
+    device_order = to_mesh_order(list(range(n_chips)), mesh_shape, sp_axis)
+
+    def load(le):
+        ids = [int(cache_order[chip * per_chip + le]) for chip in device_order]
+        return [ttnn.from_torch(torch.full((1, 1, 32, 32), i), dtype=ttnn.uint32) for i in ids]
+
+    for le in range(per_chip):
+        placed = ttnn.get_device_tensors(
+            placed_host_tensor(mesh_shape, cache_order, expert_order, load, le, sp_axis=sp_axis)
+        )
+        got = [int(ttnn.to_torch(t).unique()) for t in placed]
+        assert got == [int(expert_order[chip * per_chip + le]) for chip in device_order]
