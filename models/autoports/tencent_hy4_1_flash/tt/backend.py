@@ -133,7 +133,7 @@ class DeviceBackend(Backend):
 
             self.verify = Verify(self.u, bail=self.bail, drafter=True)
             log = lambda feed, anchor, way: self.last_ops.append(("round", feed, "behind anchor", anchor, "with", way, "under way"))
-            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=self.drafts, log=log, users=self.spec_users)
+            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=self.drafts, log=log, users=self.spec_users, before=lambda: [" ".join(map(str, op)) for op in list(self.last_ops)[-6:]])
         sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill

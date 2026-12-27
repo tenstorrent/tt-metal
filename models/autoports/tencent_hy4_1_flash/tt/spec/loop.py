@@ -24,10 +24,37 @@ DRAFTS, NONE, BLOCK, AHEAD = 4, 0x1FFFF, 256, 2
 END = 4096 * BLOCK - 4
 
 
+class Clock:
+    """from one round's line to the next one's as the host sees them, for rounds that were under way already; the longest of them with what they were made of:
+    wait: a thread stood waiting for the line (the round, the engram's rows, or that thread not running); else: nobody did, the caller was busy elsewhere;
+    given: when the round was submitted, before the line of the one before (< 0) or behind it"""
+
+    KEEP, FROM = 5, 0.05  # so many, from so many s on
+
+    def __init__(self, before=lambda: None):
+        self.before, self.last, self.timed, self.took, self.longest, self.waited, self.slow = before, None, 0, 0.0, 0.0, 0.0, []
+
+    def line(self, feed, given, asked, more):
+        """the line of round `feed`, submitted at `given`, has been read by a thread that has stood waiting for it since `asked`; more: another round is under way"""
+        now = time.perf_counter()
+        if self.last is not None:
+            took = now - self.last
+            wait = min(now - asked, took)
+            self.timed, self.took, self.longest, self.waited = self.timed + 1, self.took + took, max(self.longest, took), max(self.waited, wait)
+            if took >= self.FROM:
+                ms = lambda x: round(1e3 * x, 1)
+                self.slow = longest(self.slow + [{"ms": ms(took), "wait": ms(wait), "else": ms(took - wait), "given": ms(given - self.last), "round": feed, "at": time.strftime("%H:%M:%S"), "before": self.before()}])
+        self.last = now if more else None
+
+
+def longest(slow):
+    return sorted(slow, key=lambda x: -x["ms"])[: Clock.KEEP]
+
+
 class Run:
     """from one start() to its stop()"""
 
-    def __init__(self, dev, k, last3, pos, slot, sampling, blocks, log, end=END):
+    def __init__(self, dev, k, last3, pos, slot, sampling, blocks, log, end=END, before=lambda: None):
         self.log = log  # called with (feed, anchor known then, rounds under way before it) for every round
         self.dev, self.k, self.slot, self.lock = dev, k, slot, threading.Lock()
         self.v = self.anchor = pos  # v: the position that the plugin's next step consumes
@@ -36,7 +63,7 @@ class Run:
         self.tok = {pos - 2 + i: int(t) for i, t in enumerate(last3)}  # the last two before the anchor stay: single() needs them
         self.drafted, self.way, self.first = [], [], True  # first: the round behind block() has one row
         self.rounds = self.given = 0  # for the statistics: rounds read, tokens they brought
-        self.last, self.timed, self.took, self.longest = None, 0, 0.0, 0.0  # the line before was here at `last`; rounds timed, their s, the longest
+        self.clock = Clock(before)
         dev.block([int(t) for t in last3], pos, slot, sampling, drafts=k, limit=self.limit)
         self.submit()
 
@@ -84,23 +111,22 @@ class Run:
                     return
                 feed = self.dev.round()
                 self.log(feed, self.anchor, len(self.way))
-                self.way.append(feed)
+                self.way.append((feed, time.perf_counter()))
 
     def read(self, timeout_s):
         """the oldest round's line; the lock is not held while it is waited for. False: not there yet"""
         with self.lock:
             if not self.way:
                 return False
-            feed = self.way[0]
+            feed, given = self.way[0]
+        asked = time.perf_counter()
         t = self.dev.line(feed, timeout_s)
         if t is None:
             return False
-        now = time.perf_counter()
         with self.lock:
-            if not self.way or self.way[0] != feed:
+            if not self.way or self.way[0][0] != feed:
                 return True  # the other thread has taken it
-            if self.last is not None:  # this round was submitted before the line of the one before was read
-                self.timed, self.took, self.longest = self.timed + 1, self.took + now - self.last, max(self.longest, now - self.last)
+            self.clock.line(feed, given, asked, len(self.way) > 1)
             acc, pos = int(t[8]), int(t[9])
             p = self.anchor + acc + 1
             if acc > (0 if self.first else len(self.drafted)) or p & 0xFFFF != pos or (acc and int(t[1]) != self.drafted[acc - 1]):
@@ -111,7 +137,6 @@ class Run:
             self.rounds, self.given = self.rounds + 1, self.given + acc + 1
             self.drafted, self.first = [int(x) for x in t[3 : 3 + self.k] if x != NONE], False
             self.way.pop(0)
-            self.last = now if self.way else None
             self.anchor = p
         return True
 
@@ -119,13 +144,13 @@ class Run:
 class Stream:
     """what a backend calls (tt/backend.py; tests/spec_backend.py for the stand-in)"""
 
-    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None, end=END, users=1):
-        """columns: width of a slot's page table. users: up to so many rows by rounds in turns (turns.py)"""
+    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None, end=END, users=1, before=lambda: None):
+        """columns: width of a slot's page table. users: up to so many rows by rounds in turns (turns.py). before: what ran last, asked for behind a slow round"""
         self.dev, self.k, self.run, self.log, self.end, self.users = dev, drafts, None, log, end, users
         self.reading = set()  # slots whose prompt has been read in part: more of it comes between a few steps, too few for turns to pay
         self.table = np.zeros((slots, columns), np.int32)
         self.stats = dict.fromkeys(("spec_starts", "spec_starts_turns", "spec_starts_kept", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
-        self.longest = 0.0
+        self.before, self.longest, self.waited, self.slow = before, 0.0, 0.0, []
 
     def pages(self, slot, first_col, blocks):
         """write_pages: a round writes ahead of the plugin, so it needs to know where the slot's blocks end. The adapter writes a request's whole
@@ -172,14 +197,14 @@ class Stream:
         self.stop()
         self.stats["spec_starts"] += 1
         self.stats["spec_starts_turns"] += 1
-        self.run = Turns(self.dev, self.k, [([int(t) for t in r.last3[i]], int(r.position[i]), int(r.slot_index[i]), r.sampling[i], self.columns(int(r.slot_index[i]))) for i in range(rows)], self.log, self.end)
+        self.run = Turns(self.dev, self.k, [([int(t) for t in r.last3[i]], int(r.position[i]), int(r.slot_index[i]), r.sampling[i], self.columns(int(r.slot_index[i]))) for i in range(rows)], self.log, self.end, self.before)
         return self.step()
 
     def start(self, last3, pos, slot, sampling=GREEDY):
         """last3[2] is consumed at pos"""
         self.stop()
         self.stats["spec_starts"] += 1
-        self.run = Run(self.dev, self.k, last3, pos, slot, sampling, self.columns(slot), self.log, self.end)
+        self.run = Run(self.dev, self.k, last3, pos, slot, sampling, self.columns(slot), self.log, self.end, self.before)
 
     def step(self):
         """one token more is wanted: -> its ticket"""
@@ -200,7 +225,7 @@ class Stream:
             with r.lock:
                 for k, n in self._read(r).items():
                     self.stats[k] += n
-                self.longest = max(self.longest, r.longest)
+                self.longest, self.waited, self.slow = self._slow(r)
                 self.stats["spec_tokens_dropped"] += sum(max(0, x.anchor - x.v) for x in (r.lanes if isinstance(r, Turns) else [r]))
                 self.stats["spec_rounds_unread"] += len(r.way)
 
@@ -212,18 +237,24 @@ class Stream:
 
     @staticmethod
     def _read(r):
-        return dict(spec_rounds_read=r.rounds, spec_tokens_read=r.given, spec_rounds_timed=r.timed, spec_rounds_s=r.took)
+        return dict(spec_rounds_read=r.rounds, spec_tokens_read=r.given, spec_rounds_timed=r.clock.timed, spec_rounds_s=r.clock.took)
+
+    def _slow(self, r):
+        """the longest round, the longest wait for a line, and Clock's slow rounds, with those of run r"""
+        c = r.clock if r else Clock()
+        return max(self.longest, c.longest), max(self.waited, c.waited), longest(self.slow + c.slow)
 
     def counts(self):
         """acceptance: spec_tokens_read / spec_rounds_read tokens a round. Waste: dropped tokens, and rounds nobody waited for.
-        Times: from one round's line to the next one's as the host sees them, for rounds that were under way already: late reads of the host are in it"""
+        Times: from one round's line to the next one's as the host sees them, for rounds that were under way already: late reads of the host are in it
+        (spec_round_ms_longest; without them: spec_round_ms_waited; spec_slow: what the longest were made of, see Clock)"""
         run = self.run
         now = self._read(run) if run else {}
         out = {k: n + now.get(k, 0) for k, n in self.stats.items()}
-        s = out.pop("spec_rounds_s")
+        s, (longest_, waited, slow) = out.pop("spec_rounds_s"), self._slow(run)
         if self.users == 1:
             del out["spec_starts_turns"], out["spec_starts_kept"]
-        return dict(out, spec_round_ms_mean=round(1e3 * s / max(1, out["spec_rounds_timed"]), 3), spec_round_ms_longest=round(1e3 * max(self.longest, run.longest if run else 0.0), 3))
+        return dict(out, spec_round_ms_mean=round(1e3 * s / max(1, out["spec_rounds_timed"]), 3), spec_round_ms_longest=round(1e3 * longest_, 3), spec_round_ms_waited=round(1e3 * waited, 3), spec_slow=slow)
 
 
 from models.autoports.tencent_hy4_1_flash.tt.spec.turns import Turns  # noqa: E402  (it uses this module's constants)

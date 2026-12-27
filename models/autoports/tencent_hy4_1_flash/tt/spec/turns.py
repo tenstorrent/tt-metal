@@ -31,14 +31,14 @@ class Lane:
 class Turns:
     """from one start of several rows to its stop; row i of the plugin's batch is lane i"""
 
-    def __init__(self, dev, k, rows, log, end=L.END):
+    def __init__(self, dev, k, rows, log, end=L.END, before=lambda: None):
         """rows: [(last3, pos, slot, sampling, blocks)]"""
         assert len({r[2] for r in rows}) == len(rows) > 1
         self.dev, self.k, self.log, self.lock = dev, k, log, threading.Lock()
         self.lanes = [Lane(k, *r, end) for r in rows]
         self.way, self.at = [], None  # way: (feed, lane), oldest first; at: the lane whose header the device holds, None: nobody's
         self.rounds = self.given = 0
-        self.last, self.timed, self.took, self.longest = None, 0, 0.0, 0.0
+        self.clock = L.Clock(before)
         self.submit()
 
     def lane(self, slot):
@@ -102,7 +102,7 @@ class Turns:
                     self.at = x
                 feed = self.dev.round()
                 self.log(feed, (x.slot, x.anchor), len(self.way))
-                self.way.append((feed, x))
+                self.way.append((feed, x, time.perf_counter()))
                 x.way += 1
 
     def limit(self, x, limit):
@@ -118,16 +118,15 @@ class Turns:
         with self.lock:
             if not self.way:
                 return False
-            feed, x = self.way[0]
+            feed, x, given = self.way[0]
+        asked = time.perf_counter()
         t = self.dev.line(feed, timeout_s)
         if t is None:
             return False
-        now = time.perf_counter()
         with self.lock:
             if not self.way or self.way[0][0] != feed:
                 return True  # the other thread has taken it
-            if self.last is not None:
-                self.timed, self.took, self.longest = self.timed + 1, self.took + now - self.last, max(self.longest, now - self.last)
+            self.clock.line(feed, given, asked, len(self.way) > 1)
             acc, pos = int(t[8]), int(t[9])
             p = x.anchor + acc + 1
             if acc > len(x.drafted) or p & 0xFFFF != pos or (acc and int(t[1]) != x.drafted[acc - 1]):
@@ -139,6 +138,5 @@ class Turns:
             x.drafted = [int(v) for v in t[3 : 3 + self.k] if v != L.NONE]
             self.way.pop(0)
             x.way -= 1
-            self.last = now if self.way else None
             x.anchor = p
         return True

@@ -141,6 +141,7 @@ def pair(seed, users, hold=None, met=None, pause=0.004, times=12, shake=0.0):
 
 
 def lines():
+    L.Clock.FROM = 0.0  # every round is written down as a slow one, so that those lines run, too
     met, fail = collections.Counter(), 0
     for seed in range(6):
         for users in (1, 2):
@@ -171,11 +172,11 @@ def lines():
     def hasty(self, timeout_s):
         if not self.way:
             return False
-        feed = self.way[0]
+        feed = self.way[0][0]
         t = self.dev.line(feed, timeout_s)
         if t is None:
             return False
-        if not self.way or self.way[0] != feed:
+        if not self.way or self.way[0][0] != feed:
             return True
         acc, a = int(t[8]), self.anchor
         time.sleep(1e-4)

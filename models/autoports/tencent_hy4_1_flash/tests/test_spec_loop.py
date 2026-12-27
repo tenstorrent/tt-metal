@@ -7,6 +7,7 @@ written, and the raw keys of the sparse layers' groups have four places. Every t
 the moment at which lines are seen, and the ordinary steps in between; and an ordinary step must always find what it needs."""
 import random
 import sys
+import time
 
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
 from models.autoports.tencent_hy4_1_flash.tt.spec import loop as L
@@ -242,7 +243,7 @@ def main(runs):
                     top = s.anchor + (s.k + 1) * len(s.way)
                     if not ((name == "pages" or top < s.limit) and (name == "keys" or top + s.k <= 4 * (s.v // 4) + 15)):
                         return
-                    s.way.append(s.dev.round())
+                    s.way.append((s.dev.round(), 0.0))
 
             s.submit = submit
 
@@ -253,8 +254,25 @@ def main(runs):
     bad += sum(map(bool, b))
     seen["end"] = sum(bool(run(i, full=True, guard=False)[0]) for i in range(60))
     print(f"RES {'ok   ' if seen['end'] else 'WRONG'} without the rule about the table's end: {seen['end']} of 60 runs with mistakes", flush=True)
-    bad += threads(8)
+    bad += threads(8) + clock()
     raise SystemExit(bool(bad or not all(seen.values())))
+
+
+def clock():
+    """what Clock says of a round whose line is waited for, and of one that nobody asked for in time -> mistakes"""
+    c = L.Clock(lambda: "before")
+    for f in range(1, 6):
+        given = time.perf_counter()
+        if f == 4:
+            time.sleep(0.2)
+        asked = time.perf_counter()
+        if f == 2:
+            time.sleep(0.12)
+        c.line(f, given, asked, f < 5)
+    x = [(q["round"], q["wait"] >= 119, q["else"] >= 199, q["before"]) for q in c.slow]
+    good = x == [(4, False, True, "before"), (2, True, False, "before")] and c.timed == 4 and c.longest >= 0.2 and 0.12 <= c.waited < 0.2
+    print(f"RES {'ok   ' if good else 'WRONG'} slow rounds: {c.slow}", flush=True)
+    return not good
 
 
 if __name__ == "__main__":
