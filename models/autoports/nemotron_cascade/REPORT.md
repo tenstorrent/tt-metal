@@ -748,3 +748,8 @@ Use the standard server with no precision overrides. Retain 16 concurrent users,
 | Audit, reports and gate comparison | .60 | Includes parallel CPU verification |
 
 These estimates include reserve for slower trajectories. See [evaluation planning](evals/README.md) for activity estimates from earlier responses, task timeouts and verifier costs.
+
+#### Adapter, layer and cache qualification on 6b99aafd2d2
+
+* Freeze .015 h, using all 65 selected settings with defaults checked against the trial environment. [Detailed quality tables and cache results](measurements/6b99aafd2d2-accuracy.md). 20261227-123625 .1111 h. Short 127/128 KL .0005352/.0027939, agent 476/479 .0046723/.0024787, long 355/358 .0007338/.0001407. Worst agent bucket p95 .0258712. All meet the bounds at those lengths. Two agent replay diagnostics 488/488 .0007793/.0026523 and 485/488 .0000773/.0003984. All 260 comparisons against the layer goldens passed. Decode maximum residual relative L2 .0033201, T1024 .0036855. Active logits exact across solo, padded, full and mixed rows.
+* 20261227-124306 .0572 h. All 14 shared prompt comparisons passed with zero different logits on 10,223,616 values. Includes resumption at 129 after preemption, direct KV restoration, packed pages vs solo, and continuing after an initial chunk before any page was saved.
