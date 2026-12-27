@@ -201,8 +201,10 @@ def run(
                 8: (3 << 3) | 32 | 64 | 256,
                 16: (2 << 3) | 32 | 64 | 128 | 256,
             }.get(batch, 1 << 3)
-            register = int(os.getenv("CASCADE_MAMBA_REGISTER", "0"))
-            owner = int(os.getenv("CASCADE_MAMBA_OWNER", "0"))
+            # B16 workers below the cutoff save state on the writer.
+            # Other state workers use the reader after the down fetch.
+            register = int(os.getenv("CASCADE_MAMBA_REGISTER", "1"))
+            owner = int(os.getenv("CASCADE_MAMBA_OWNER", "40"))
             if register not in (0, 1) or owner not in (0, 16, 24, 32, 40, 48):
                 raise ValueError("Invalid Mamba state schedule")
             if register:

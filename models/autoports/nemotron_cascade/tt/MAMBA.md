@@ -1447,3 +1447,59 @@ For B16 timing, keep reader arrival stamps 26–30. Drop the
 reader-end diagnostic 31 whose flush timing was ambiguous.
 No consumer depends on timer data. The worker array of 32 words
 fits the shared 128-byte timing CB.
+
+#### End-to-end state schedule comparison
+
+1028544ad45 ran for 488.08 s after 0.17 h in the device queue.
+First repeat the window sweep against the exact pre-alias
+captures. Sharing CB10 and CB11 preserved every output, live
+state and history. The B16 baseline took 118.363 µs per
+isolated layer before TP and the 32-worker cutoff took 103.733.
+Then run `tt.test_mamba_joint --batch 1 16 2 4 6 8` on the full
+model with mixed head, tail expert format, FP32 residuals,
+targeted expert gates and the device sampler.
+
+The chosen combination matched all 160,169,984 checked
+logits, 4,992 rank-local sampled IDs and the expert traffic
+counts for all 23 MoE layers at batch widths above one.
+The test compares 13 steps for each context and batch,
+including B16 with 15 active at 4096 and B6 with five.
+With all rows active it runs another 96 consecutive steps
+without a host upload and verifies exact final logits,
+sampled IDs, expert counts and positions. All variants
+passed. Across all non-control schedules the 13-step
+comparisons covered 560,594,944 logits and 17,472 IDs.
+
+The 96-step means in µs show register products for B1–8.
+B16 also rotates state pages and uses 40 writer workers.
+
+| B | Control 4096 | Chosen 4096 | Control 32768 | Chosen 32768 |
+|---:|---:|---:|---:|---:|
+|1|4269.87|4259.63|4597.15|4585.75|
+|2|6058.97|6048.12|6850.53|6837.21|
+|4|8421.10|8412.85|9045.66|9040.01|
+|6|10415.77|10403.62|11237.55|11222.53|
+|8|12521.37|12493.65|12904.03|12875.83|
+|16|18622.21|18178.77|19781.32|19334.55|
+
+| B16 writers | 4096 µs | 32768 µs |
+|---|---:|---:|
+|Original and register products|18581.38|19740.74|
+|16|18558.70|19722.76|
+|24|18340.45|19497.57|
+|32|18232.27|19339.13|
+|40|18178.77|19334.55|
+|48|18221.17|19375.89|
+
+The 40-worker cutoff won on both persistent traces. On
+the shorter 13-step, host-observed test the 32-worker
+cutoff had a 449.58 µs paired median improvement at 32768
+versus 433.67 µs with 40 workers. Choose the persistent
+result for its closer match to the serving schedule.
+
+Defaults are `CASCADE_MAMBA_REGISTER=1` on all decode widths
+and `CASCADE_MAMBA_OWNER=40` at B16. Set both to 0 to restore
+the original schedule. The state window reuses CB10 storage,
+reducing the static footprint by 32 KiB relative to the original
+eight-tile CB11. The reader and writer both retain their views
+of the immutable published state tiles until kernel completion.
