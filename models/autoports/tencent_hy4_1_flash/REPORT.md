@@ -1,4 +1,4 @@
-Status: current: first eval round (session 6, build 1ad471a7b39, drafter off): speed, API tests, then the gated and the report-only evals | started at: 2026-12-27T01:33:00Z | next: checks and soak of 9c9cdc187cb with the drafter; prefill stages; fitted weights | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: first eval round (session 6, build 1ad471a7b39, drafter off): speed, API tests, then the gated evals | started at: 2026-12-27T01:33:00Z | next (about 05:00Z): fitted weights on the devices, checks and soaks of 9c9cdc187cb with the drafter; prefill stages; the report-only evals on the final build | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -255,6 +255,17 @@ a better fit of the 4-bit experts (GPTQ, being computed for the next round) or m
 fp32 continued on the devices' own state behind 8,192 (1227 near_r1, first round's build, 512 forced tokens of the source file): at 8,216 fp32 itself misses there, so the stored rows' errors are enough; at 8,221 it does not, so
 the errors in the new tokens are, as with the formats alone; 8,226 goes either way between two runs of the devices with different prefill. Both have the text's token as first choice at 54.4 %; log p +0.037 +-0.097 (devices - fp32); a
 sure token is lost 5 times by the devices, 4 times by fp32. No sign of a systematic fault.
+
+**Fitted 4-bit experts (`HY41_EXPERTS=gptq2`, GPTQ on 133K to 254K tokens per layer; not on yet), in simulation** (weights in the device's formats, the rest in fp32 arithmetic; tokens the model wrote; +- one standard error):
+
+| Texts | tokens | KL mean, plain rounding -> fitted | Gain | Top-1, % |
+|---|---|---|---|---|
+| own_*, all four | 11,188 | 0.0169 -> 0.0114 | 0.0055 +-0.0006 | 95.63 -> 96.30 |
+| eight held-out replies, chosen by a rule before any KL was seen | 15,474 | 0.0237 -> 0.0173 | 0.0064 +-0.0006 | 94.62 -> 95.55 |
+| reason, code, agentic | 4,389 | 0.0106 -> 0.0083 | 0.0024 +-0.0006 | 97.02 -> 97.22 |
+
+All 15 texts gain. Same format and size, so no cost in speed is expected. One condition its author had set is **missed**: no token with a new large error (KL from below 0.5 to above 1): 4 new, 12 gone; in read text 13 new, 51 gone.
+It is reported as missed; whether the weights ship is decided by the bounds of this section, measured on the devices. No text of any eval was used in the fit.
 
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
