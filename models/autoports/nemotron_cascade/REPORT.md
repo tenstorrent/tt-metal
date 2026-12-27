@@ -10,7 +10,7 @@ Qualification in progress on 6b99aafd2d2. Results from earlier commits are devel
 | DRAM, B1 at 32768 | ≥50% | 69.41% real prefix, 4.5102 ms | Met in trial, full sweep pending | a92c409a7b6 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 188.805 tokens/s | Met in validation, full sweep pending | 6b99aafd2d2 |
 | Served first token, same point | ≤56 ms | 56.00305 ms | Missed in validation, full sweep pending | 6b99aafd2d2 |
-| GPQA Diamond | ≥159/198 | 156/198, 78.79% | Missed | a92c409a7b6 |
+| GPQA Diamond | ≥159/198 | 161/198, 81.31% | Met | 6b99aafd2d2 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
@@ -22,9 +22,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 13:57:49 UTC
+### Accounting through 2026-12-27 16:51:55 UTC
 
-$1,549.2212 API-equivalent · 2,966,450,501 tokens
+$1,556.9852 API-equivalent · 2,978,444,697 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -382,8 +382,10 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | HTTP, concurrency, cache and API tests | 9887343 | 9778256 | 0 | 20624 | 9907967 | 5.6090 | 0.3797 |
 | short Diamond and SWE Pro | 1517669 | 1512045 | 0 | 2609 | 1520278 | 0.7542 | 0.3015 |
 | replay the recorded agent trajectory and compare HTTP logits | 8256080 | 8051256 | 0 | 8272 | 8264352 | 5.1900 | 0.1683 |
-| run all 198 Diamond questions | 1361434 | 1359480 | 0 | 665 | 1362099 | 0.5860 | 0.0267 |
-| Total (elapsed) | 2961582934 | 2939293627 | 0 | 4867567 | 2966450501 | 1549.2212 | 36.2983 |
+| run all 198 Diamond questions | 6253995 | 6015041 | 0 | 4573 | 6258568 | 4.5006 | 1.3719 |
+| run Diamond and diagnose the repeated answer at index 26 | 2750400 | 2703075 | 0 | 3764 | 2754164 | 1.6104 | 1.4253 |
+| run 30 SWE Pro tasks and audit passes | 4335789 | 4310290 | 0 | 7774 | 4343563 | 2.2391 | 0.1312 |
+| Total (elapsed) | 2973561684 | 2950962553 | 0 | 4883013 | 2978444697 | 1556.9852 | 39.2000 |
 
 <!-- cost end -->
 
@@ -779,3 +781,5 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 #### Full Diamond and exact stream investigation
 
 * One of the first 80 completed responses reached 131072 generated tokens on item 26. It contains an exact period-two suffix beginning at generated index 29063. The older a92c409a7b6 stream on this item had a different loop of period 46. Estimate .55 h for FP32 replay of positions 28967–29094 of the new generated IDs and .12 h to run the same sample through the shipping adapter after Diamond finishes. Preserve the raw generation score. The original prompt has 2981 tokens. Hold every generated ID through the window fixed, including the preceding 28967, so sampling luck cannot change either teacher comparison.
+* 6b99aafd2d2 20261227-135605, 10072.17 s (2.798 h) with startup and shutdown. Diamond **161/198 met**, 81.31% (Wilson 95% 75.31–86.13%, card 84.8%). The [independent audit](evals/README.md) in b2f73190734 verified all items and the fixed grading. 35 incorrect choices, one cap and one inline D that failed the output format. [Serving measurements](measurements/6b99aafd2d2-diamond.md) for 7 clients. Wall 9697.75 s, 3,424,529 generated tokens, TTFT 133.73 ms, 51.880 tokens/s per active user, 353.904 active total, 353.126 wall total. Host sampling 0/511025, DRAM 60.368%. No replayed prompt tokens or preemptions. The clients and sampling varied naturally across builds. The increase from 156 to 161 alone does not establish a causal benefit of the new precision.
+* CPU original-weight reference at the observed loop transition 1430.94 s (.3975 h). QB2 6b99aafd2d2 20261227-164357, 453.10 s (.1259 h). The adapter received prompt chunks 1024, 1024 and 933 followed by each generated input. Over absolute positions 31947–32074, all 128 top choices agreed across FP32 and TT. Mean KL .00017468 and p95 .00049910. Every sampled ID in the window is inside both p=.95 sets. Of 96 before the first repeated pair, 40 were top choices on each. Of the next 32, 31 were top choices on each. All 16 of the last observed IDs were top choices, mean probability .95156 in FP32 and .95186 on device. Maximum EOS probabilities over all 128 rows were 1.16e-8 and 1.21e-8 respectively. No precision or EOS fault evident near onset. This is conditional on the actual prefix, and does not establish that independent FP32 samples would repeat or that all subsequent steps agree. Kept the card sampling, the generation cap and the failure.
