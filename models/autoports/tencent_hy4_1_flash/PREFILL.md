@@ -319,6 +319,10 @@ chosen groups at these four places have to be compared with the old form's. Both
 four places without clocks, and two cases that take the path, with counts expected from the geometry of 64 (26,624 tokens before) and 320 (30,720 before, chunk of 128). p_apair and p_dsaties go through the path as well, but
 only runs with clocks count it. The whole prompts are p_fab (tests/test_p_ab.py, 0cb6cec9d16 against bringup's prefill, which is d5da20123ad's).
 
+**p_aplaces, 27.12. 09:19 to 09:22Z (rc 0, 150 s): both open points are settled.** The chosen groups of old and new form have the same checksum in all six cases, at p_aclock's four places also the ones p_aclock had
+(e9419d0f, 779ba251, 704f77ce, 6aca25ac). The path "last portion without a tile of this core's" was taken 64 and 320 times, as calculated before, with the same groups as the old form (2fa42c33, 50337d8f).
+The four FAILs of p_aclock stay as they are: its cases did not take that path.
+
 **p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
 weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
 The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
