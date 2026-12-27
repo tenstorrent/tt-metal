@@ -43,7 +43,7 @@ def bench(mesh, step, repeats):
 
 
 @torch.inference_mode()
-def check(mesh, pool, weights, cpu, folder, index, widths, relays):
+def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights):
     x = torch.load(folder / f"residual-{index-1}.pt", mmap=True, weights_only=True)[-1024:]
     layer = load_layer(mesh, weights, index, "E", 16)
     block = cpu.block(index)
@@ -76,7 +76,11 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays):
         options = [(False, 0), (True, 0)]
         if grouped:
             options.extend((True, k) for k in relays)
-        for precise, relay in options:
+        paths = [(precise, relay, 32) for precise, relay in options]
+        if n <= 16:
+            paths.extend((True, 0, h) for h in heights if h == 16 or n == 1)
+        for precise, relay, height in paths:
+            os.environ["CASCADE_EXPERT_ROWS"] = str(height)
             os.environ["CASCADE_EXPERT_RELAY"] = str(relay)
             layer["wide_expert"] = precise
             layer["up"] = paired if precise else ordinary
@@ -126,6 +130,7 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays):
                         n=n,
                         precise=precise,
                         relay=relay,
+                        height=height,
                         us=us,
                         errors=int((~same).sum()),
                         rel=float(error.norm() / denom.norm()),
@@ -150,6 +155,7 @@ if __name__ == "__main__":
     p.add_argument("--layers", type=int, nargs="+", default=[1, 3, 22])
     p.add_argument("--widths", type=int, nargs="+", default=[1024, 128, 32, 16, 1])
     p.add_argument("--relays", type=int, nargs="+", default=[])
+    p.add_argument("--heights", type=int, choices=[8, 16], nargs="+", default=[])
     args = p.parse_args()
     torch.set_num_threads(3)
     os.environ["CASCADE_EXPERT_PRECISION"] = "bf16"
@@ -166,6 +172,16 @@ if __name__ == "__main__":
         shared = CollectivePool(dev, prompt_pairs=True)
         sampler = Sampler(dev)
         for i in args.layers:
-            check(dev, shared, w, checkpoint, args.folder, i, sorted(set(args.widths), reverse=True), args.relays)
+            check(
+                dev,
+                shared,
+                w,
+                checkpoint,
+                args.folder,
+                i,
+                sorted(set(args.widths), reverse=True),
+                args.relays,
+                args.heights,
+            )
     finally:
         ttnn.close_mesh_device(dev)

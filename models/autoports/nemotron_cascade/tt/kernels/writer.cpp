@@ -20,7 +20,14 @@
 // CB50 and CB6 each start at offset zero for the first activation exchange.
 // All workers observe the producer's payload before any wrap can occur.
 inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
-#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY)
+#if EXPERT_ROWS == 8
+    // B1 faces are read from ordinary 16-row packed pages. The
+    // destination CB descriptor places its second face after eight rows.
+    static_assert(BATCH_SIZE == 1);
+    const auto peer = peer_addr(worker, source);
+    noc_async_read_one_packet(peer, target, 32);
+    noc_async_read_one_packet(peer + 512, target + 256, 32);
+#elif BATCH_SIZE > 16 || defined(PROJECTION_ONLY)
     noc_async_read(peer_addr(worker, source), target, 2048);
 #elif BATCH_SIZE == 16
     noc_async_read(peer_addr(worker, source), target, 1024);

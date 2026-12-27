@@ -571,6 +571,21 @@ def run(
             assert offset >= end and specs[cb][1] == ttnn.bfloat16
             end = offset + specs[cb][0] * 2048
             assert end <= 344064
+    # Decode transfers only live rows. CB pages keep their normal stride,
+    # but the left operand of an expert dot product can have fewer faces.
+    expert_rows = 32
+    if wide_expert and batch <= 16:
+        expert_rows = int(os.getenv("CASCADE_EXPERT_ROWS", "32"))
+        if expert_rows not in (32, 16, 8):
+            raise ValueError("Expert activation height must be 32, 16 or 8")
+        if expert_rows == 8 and batch != 1:
+            expert_rows = 16
+
+    def activation_tile(index):
+        if expert_rows < 32 and index in (2, 5, 57, 60):
+            return ttnn.TileDescriptor(expert_rows, 32, False)
+        return None
+
     cbs = []
     for i, (n, dtype) in specs.items():
         mixed_alias = []
@@ -581,7 +596,7 @@ def run(
                 i, spill.pool.buf, address_offset=worker_offsets[i], total_size=n * 2048, core_ranges=cores
             )
             view.format_descriptors = [
-                ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=2048),
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=2048, tile=activation_tile(i)),
                 *mixed_alias,
             ]
             cbs.append(view)
@@ -594,7 +609,7 @@ def run(
         if i == 36:
             assert timing is not None and (n, dtype) == (1, ttnn.uint32)
             size = 32 * 4
-        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
+        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size, tile=activation_tile(i))
         formats = [fmt, *mixed_alias]
         if i == router_alias:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=60, data_format=ttnn.bfloat16, page_size=2048))
@@ -605,7 +620,9 @@ def run(
         if alias_down and i == 2:
             # The all-producer barrier retires the packed inputs before
             # selected expert activations arrive at the same addresses.
-            formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
+            formats.append(
+                ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size, tile=activation_tile(5))
+            )
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
     sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 or shared_io or gate_publish else 2
     if union_publish:
@@ -693,6 +710,8 @@ def run(
         defines.extend([("GATE_PLANES", "1"), ("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", "8")])
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
+        if expert_rows != 32:
+            defines.append(("EXPERT_ROWS", str(expert_rows)))
         if os.getenv("CASCADE_ROUTE_FINE", "0") == "1":
             defines.append(("ROUTE_FINE", "1"))
         if expert_relay:
