@@ -306,10 +306,12 @@ KL to fp32, weights only (`quant_sim.py --compare A,G`), the model's own tokens,
 | own_*, the four | 11188 | 0.0169 | 0.0114 | 0.0055 +- 0.0006 | 95.63 -> 96.30 |
 | held_*, eight generated replies outside the fit | 15474 | 0.0237 | 0.0173 | 0.0064 +- 0.0006 | 94.62 -> 95.55 |
 | reason, code, agentic (hand-written) | 4389 | 0.0106 | 0.0083 | 0.0024 +- 0.0006 | 97.02 -> 97.22 |
+| own_swe32k, first 24,576 tokens (6,777 of the positions past 16K) | 8466 | 0.0083 | 0.0066 | 0.0017 +- 0.0004 | 97.09 -> 97.45 |
 | soak slots 10, 15, 3 (raw documents, no chat template; not in the gate) | 900 | 0.196 | 0.177 | 0.020 +- 0.033 | 94.0 -> 93.2 |
 
 - held_*: agent, biology, chemistry, code, general (philosophy), language (French), maths, physics; first 2048 tokens each, agent 4096. Picked before any KL was
   seen, by a rule: per kind, of the replies outside the fit, one that ended by itself, the shortest first. All eight gain, 0.0023 (agent) to 0.0118 (biology).
+- own_swe32k by position: the gain is 0.0019 at 2K-8K, 0.0017 at 8K-16K and 0.0017 at 16K-24K; no position is newly above KL 1. Past 24K not simulated.
 - Gate: the own_* mean falls, no own_* text and no hand-written text gets worse: met. No new large error on any token (from below 0.5 to above 1): **missed**. Of the
   model's tokens 4 are new above 1 (largest 1.91) and 11 are gone (12 above 1 before, 6 after); of the prompt and tool tokens of the hand-written texts 13 are new and 51 gone, the largest
   goes from 17.4 to 29.5. Nothing is sampled at those positions; what later tokens read from them is in the KL of the model's tokens.
