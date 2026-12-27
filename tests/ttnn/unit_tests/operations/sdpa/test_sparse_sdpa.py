@@ -99,7 +99,7 @@ def make_scaled_kv_cache(device, batch, T, seed, block_amax=None):
     return tt_packed, reconstructed
 
 
-def split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim=V_DIM, *, separate_kv=False):
+def split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim=V_DIM):
     """True if the program has the split-K merge CBs: more CBs than the whole-token split at S = cores.
     On a cache miss, NO_DISPATCH builds the program without compiling, running, or caching it.
     On a cache hit, it reports the cached program."""
@@ -113,7 +113,7 @@ def split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim=V_DIM, *, sepa
     def num_cbs(q, idx):
         return run_counting_cbs(
             lambda: ttnn.transformer.sparse_sdpa(
-                q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc, separate_kv=separate_kv
+                q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc
             ),
             ttnn.graph.RunMode.NO_DISPATCH,
         )[1]
@@ -199,71 +199,6 @@ def test_sparse_sdpa_scaled_fp8_kv_multi_query_tile(device):
     score = pcc(actual, expected)
     tile_scores = [pcc(actual[:, start : start + 32], expected[:, start : start + 32]) for start in (0, 32)]
     assert score >= 0.999, f"scaled FP8 H=64 sparse SDPA PCC {score:.5f}; head-tile PCCs {tile_scores}"
-
-
-@run_for_blackhole()
-@pytest.mark.parametrize("case", ["flash_rows", "one_query_per_core", "causal_window"])
-def test_sparse_sdpa_scaled_fp8_kv_separate_keys(device, expect_error, case):
-    """Check separate V and K columns with and without the split-K merge."""
-    H, T, TOPK = 32, (2560 if case == "causal_window" else 4096), 2048
-    grid = device.compute_with_storage_grid_size()
-    cores = grid.x * grid.y
-    whole_queries = case == "one_query_per_core"
-    S = cores if whole_queries else 160
-    q, _, indices = make_inputs(H, S, T, TOPK, 256, lambda s: 1 + s * 31, seed=35)
-    if case == "causal_window":
-        positions = torch.arange(S)[:, None] + 2000
-        ids = torch.arange(TOPK)[None, :] + (positions + 1 - TOPK).clamp_min(0)
-        indices = ids.masked_fill(ids > positions, -1)[None, None]
-    packed, logical = make_scaled_kv_cache(device, 1, T, seed=36, block_amax=[8, 2, 1, 4])
-    tt_idx = idx_dev(indices, device)
-    tt_q = bf16_dev(q, device)
-
-    def run(cache):
-        return ttnn.to_torch(
-            ttnn.transformer.sparse_sdpa(
-                tt_q, cache, tt_idx, 256, k_chunk_size=128, kv_format=SCALED_FP8_KV, separate_kv=True
-            )
-        )
-
-    actual = run(packed)
-    assert tuple(actual.shape) == (1, H, S, 256)
-    if cores in (110, 120):
-        assert split_k_ran(device, tt_q, packed, tt_idx, SCALED_FP8_KV, 128, v_dim=256, separate_kv=True) == (
-            not whole_queries
-        )
-    # Both strides share a query shape. A stale program would read the
-    # second row from the wrong address. Check staged and direct reads.
-    for rows in (packed[..., :528], packed):
-        torch.testing.assert_close(run(rows), actual, atol=0, rtol=0)
-        torch.testing.assert_close(run(unstaged_kv(device, rows)), actual, atol=0, rtol=0)
-    padded = torch.nn.functional.pad(q, (256, 64))
-    control = scaled_sdpa(bf16_dev(padded, device), packed, tt_idx, 128, scale=256**-0.5)
-    torch.testing.assert_close(actual, ttnn.to_torch(control)[..., :256], atol=0, rtol=0)
-    if case == "causal_window":
-        # Direct MQA reference independent of the absorbed MLA identity.
-        valid = (torch.arange(T) <= positions) & (torch.arange(T) > positions - TOPK)
-        expected = torch.nn.functional.scaled_dot_product_attention(
-            q.float(), logical[..., 256:512], logical[..., :256], attn_mask=valid
-        )
-    else:
-        expected = golden(padded, logical, indices, 256**-0.5, 256)
-    assert pcc(actual, expected) >= 0.999
-    if case == "flash_rows":
-        sink = bf16_dev(torch.zeros(1, 1, 1, H), device)
-        q_fp8 = to_dev(q.float(), device, ttnn.fp8_e4m3)
-        for query, bias in ((tt_q, sink), (q_fp8, None)):
-            with expect_error(RuntimeError, "Separate K and V require"):
-                ttnn.transformer.sparse_sdpa(
-                    query, packed, tt_idx, 256, kv_format=SCALED_FP8_KV, attention_sink=bias, separate_kv=True
-                )
-        with expect_error(RuntimeError, "kv must be"):
-            run(packed[..., :512])
-        # The same shapes must never implicitly select independent K and V.
-        with expect_error(RuntimeError, "scale/RoPE boundary"):
-            ttnn.transformer.sparse_sdpa(tt_q, packed, tt_idx, 256, kv_format=SCALED_FP8_KV)
-        with expect_error(RuntimeError, "Separate K and V require"):
-            ttnn.transformer.sparse_sdpa(tt_q, packed, tt_idx, 128, kv_format=SCALED_FP8_KV, separate_kv=True)
 
 
 @run_for_blackhole()

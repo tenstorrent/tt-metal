@@ -460,7 +460,7 @@ void bind_sdpa(nb::module_& mod) {
         Args:
             q (ttnn.Tensor):       [1, H, S, K_DIM] bf16 or fp8_e4m3 (H a multiple of 32)
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
-                                   the storage type is selected by `kv_format`.
+                                   interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
                                    Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
                                    with round_scale_to_power_of_two=True, every 128-column block's max abs value at
@@ -471,10 +471,7 @@ void bind_sdpa(nb::module_& mod) {
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
 
         Keyword args:
-            kv_format (SparseKVFormat): storage format of `kv`.
-            separate_kv (bool): With SCALED_FP8, read independent [V | K] vectors followed by the scales.
-                K and V must both have width v_dim. Any trailing BF16 RoPE tiles are ignored.
-                Requires BF16 queries without an attention sink. Defaults to False (one shared latent).
+            kv_format (SparseKVFormat): explicit physical/logical format of `kv`.
             attention_sink (ttnn.Tensor, optional): [1, 1, 1, H] unpadded interleaved ROW_MAJOR BF16
                 tensor in DRAM. One scalar per head, shared across tokens. As in classic SDPA, the sink
                 is multiplied by scale and contributes only to the softmax denominator. DeepSeek-V4
@@ -518,8 +515,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("separate_kv") = false);
+        nb::arg("memory_config") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

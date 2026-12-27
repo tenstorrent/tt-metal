@@ -60,9 +60,6 @@ enum class SparseKVFormat : uint8_t {
 // aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing. Every scale must be a power of two from
 // 2^-23 to 2^7 (per_token_cast_to_fp8 with round_scale_to_power_of_two=True, block max |x| at most 57344). The op
 // does not check this; other scales give incorrect output.
-// Set separate_kv for independent [V | K] vectors of equal width in the scaled FP8 field.
-// The row may end at the scales or include a trailing BF16 RoPE field that is ignored.
-// This mode requires BF16 queries, K_DIM == v_dim and no attention sink.
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -78,7 +75,6 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
-    bool separate_kv = false);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
 }  // namespace ttnn::transformer
