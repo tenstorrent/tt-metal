@@ -475,7 +475,7 @@ Hours: 0.5 estimated for the build and rule 1, 0.5 for the logits test.
   So the 16-user times published at position % 32 = 0 are not too good for users spread. With all 16 at place 24 they are: +0.26 at 32K. The bound in the rules above (loss of spread against place 0) was therefore the wrong one: spread users lose nothing against place 0, page gains there all the same.
 - Items at 32K, place 0 (us x number): experts 337.9 x 41 (1.93 per expert + 78.6), window 131.7 x 30, sparse 220.1 x 12, engram 85.0 x 4, dense 78.3. As in 1227_051432, so the ranking below ("What is left at 32K") stays as it is.
 
-**Rule for the repeat, 2026-12-27 14:45Z, before it runs:** three more loads of each build in turns, plain first, 32K only. The gain is the mean of all plain loads less the mean of all page loads at "spread", the three loads above included. Kept from 0.1 ms on, as before; below it `page` stays off, with no third run.
+**Rule for the repeat, 2026-12-27 14:32Z, before it runs:** three more loads of each build in turns, plain first, 32K only. The gain is the mean of all plain loads less the mean of all page loads at "spread", the three loads above included. Kept from 0.1 ms on, as before; below it `page` stays off, with no third run.
 
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
