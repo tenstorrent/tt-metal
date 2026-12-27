@@ -5,8 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.audit_export import audit_table, exported_nodes
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import build_table, stages, verify_table
+from models.demos.common.prefill.runners.migration import device_map_rank_sidecar_path
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
+    audit_table,
+    build_table,
+    stages,
+    verify_table,
+)
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import STAGE_COUNTS, validate_slab_ranges
 
@@ -21,6 +26,22 @@ def test_table(tmp_path, cfg, monkeypatch):
     assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
     assert [layout.extent(i) for i in range(4)] == [1048576] * 2 + [28160, 28160]
     assert [layout.segments(i) for i in (2, 3)] == [80, 440]
+
+
+def _read_map(path, count):
+    rows = [tuple(map(int, line.split())) for line in Path(path).read_text().splitlines() if line.strip()]
+    devices = {(mesh, chip): uid for mesh, chip, uid in rows}
+    if len(rows) != count or len(devices) != count or len(set(devices.values())) != count:
+        raise ValueError(f"Expected {count} distinct chips in {path}")
+    return devices
+
+
+def exported_nodes(path):
+    # Preserve the row-major order of each rank sidecar. The shared file sorts by fabric ID.
+    ranks = [_read_map(device_map_rank_sidecar_path(str(path), r), 16) for r in range(2)]
+    if ranks[0] | ranks[1] != _read_map(path, 32):
+        raise ValueError("Merged device map differs from the stage maps")
+    return [list(m) for m in ranks]
 
 
 def test_export_sidecars_preserve_stage_order(tmp_path, expect_error):

@@ -62,12 +62,11 @@ for budget in 2560 10240; do
     PREFILL_FORWARD_TOKENS_BUDGET="$budget" bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
         python -m pytest "$pkg/tests/mistral_5_flash/pipeline/test_seam.py" -sxq
 done
-PREFILL_USE_TRACE=0 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
-    python -m "$mod.tests.mistral_5_flash.pipeline.generate" --prompt "What is the capital of France?"
 ```
 
-The F1 prompt check recomputes the prefix and takes the greedy last valid logit each
-step. It exercises the prefill vocabulary head. Verify decoder continuation separately.
+The local trace check compares the embedding, sampled vocabulary logits and last tile.
+The standalone prompt, latency and export tools are archived at
+[aa380f63b74](https://github.com/tenstorrent/tt-metal/tree/aa380f63b74/models/demos/deepseek_v3_d_p/tests/mistral_5_flash).
 For worker state comparisons, set `M5_GOLDEN` to a [recording](../../reference/mistral_5_flash/golden.py)
 with matching checkpoint, token IDs, layer records and exact length.
 
@@ -96,35 +95,29 @@ Start the worker in the first shell. Wait for both ranks to enter the request lo
 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" python -m models.demos.common.prefill.runners.prefill_runner
 ```
 
-Audit the descriptor, table and device map in the second shell. Use a fresh worker
-for each producer run that sends shutdown.
+Use a fresh worker for each producer run that sends shutdown.
 
 ```bash
-python -m "$mod.tests.mistral_5_flash.audit_export" "$M5_CHECKPOINT" "$PREFILL_MODEL_DESCRIPTOR_PATH" \
-    "$PREFILL_MIGRATION_TABLE_PATH" "$PREFILL_MIGRATION_DEVICE_MAP_PATH"
 PREFILL_NUM_USERS=1 PREFILL_PRODUCER_SLOT_TRACES="$M5_GOLDEN" PREFILL_SEND_SHUTDOWN=1 \
 PREFILL_PRODUCER_DRAIN_ACKS=1 PREFILL_PRODUCER_CHECK_PCC=1 PREFILL_PRODUCER_MAX_REQUESTS=1 \
     python -m models.demos.common.prefill.runners.prefill_producer
 ```
 
-Use a replay containing enough real tokens. Run each width once with `--users 1 16 64`
-to measure a single request and a full queue on the same worker. Use `--width 4`
-on F4. The worker warms its traces once. Each queue and length has an untimed
-run, and all layer acknowledgments retire before slots are reused. Report actual
-tokens through the last prefill acknowledgment, including fill and drain. Decode
-and handoff time are separate. The latency command shuts down its worker. For a
-quick check, use `--users 1` and leave out the long queues.
-
-```bash
-python -m "$mod.tests.mistral_5_flash.pipeline.latency" "$work/long" --width 1 --users 1 16 64 --lengths 2560 10240 50000 51200 --runs 3 --layer-times
-```
+For throughput, run the shared performance case. Report real tokens through the
+last prefill acknowledgment, including fill and drain. Record setup separately.
 
 ## Verify the d-gen boundary
 
 Run [the boundary test](../../tests/mistral_5_flash/pipeline/test_handoff.py) against a dedicated
 Flash worker. Set `M5_LIVE_BOUNDARIES=1` to exercise the production Blaze producer.
-Set `M5_RUNTIME_PYTHON` to run the d-gen runtime instead. When the projects use
-separate Metal builds, choose a launcher that loads d-gen's own libraries.
+For the optional d-gen run set `M5_RUNTIME_PYTHON` to the interpreter with d-gen's
+bindings and `M5_DGEN_BOUNDARY` to the standalone client. Extract it without
+changing the checkout.
+
+```bash
+export M5_DGEN_BOUNDARY="$work/dgen_boundary.py"
+git show aa380f63b74:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/dgen_boundary.py > "$M5_DGEN_BOUNDARY"
+```
 
 Use a fresh worker for each workload. Run `M5_RUNTIME_CANCEL=1` to check cancellation
 and slot reuse. Run `M5_RUNTIME_FULL_DEPTH=1` separately to retire all 64 slots at
