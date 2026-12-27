@@ -1,4 +1,4 @@
-Current item — integrated adapter and HTTP qualification | 2026-12-27T00:32:17Z | Next — short evals, replay and maximum context | B1 32768 DRAM 68.78%
+Current item — API and concurrent replay on a92c409a7b6 | 2026-12-27T00:46:39Z | Next — matched profile and short evals | B1 32768 DRAM 68.78%
 
 ## Release gates
 
@@ -8,8 +8,8 @@ Interim results. All release gates remain missed until demonstrated on a single 
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 406.55 s | Met in trial, final check pending | c6f141e3fee |
 | DRAM, B1 at 32768 | ≥50% | 68.78% real prefix, 4.5515 ms | Met in trial, final check pending | eb55bea889d |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 229.64 tokens/s | Met in trial, final check pending | c6f141e3fee |
-| Served first token, same point | ≤56 ms | 43.612 ms | Met in trial, final check pending | c6f141e3fee |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 231.14 tokens/s | Met in trial, full sweep pending | a92c409a7b6 |
+| Served first token, same point | ≤56 ms | 42.482 ms | Met in trial, full sweep pending | a92c409a7b6 |
 | GPQA Diamond | ≥159/198 | 152/198, 76.77% | Missed | 65950df9335 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 00:01:12 UTC
+### Accounting through 2026-12-27 00:46:39 UTC
 
-$1,017.1472 API-equivalent · 1,968,074,620 tokens
+$1,039.0918 API-equivalent · 2,010,876,759 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -271,8 +271,13 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | GPQA-10 and SWE-bench Pro short tasks on c6f141e3fee | 21721007 | 21597847 | 0 | 52726 | 21773733 | 11.7335 | 0.3502 |
 | compare prompt schedules and replay the compressed server over HTTP | 3005709 | 2994617 | 0 | 2887 | 3008596 | 1.4021 | 0.0852 |
 | test next-wave packing in the full 128-token trace | 22613381 | 22511101 | 0 | 39642 | 22653023 | 11.4084 | 0.3521 |
-| select the single-page gather and account for HTTP teacher logits | 14224853 | 14130445 | 0 | 17782 | 14242635 | 7.1187 | 0.1205 |
-| Total (elapsed) | 1964841774 | 1951498349 | 0 | 3232846 | 1968074620 | 1017.1472 | 22.3545 |
+| select the single-page gather and account for HTTP teacher logits | 14224853 | 14130445 | 0 | 17782 | 14242635 | 7.1187 | 0.1206 |
+| matched physical profile and eval traffic floors | 3124703 | 3041166 | 0 | 7970 | 3132673 | 2.2036 | 0.0484 |
+| tune expert weight reads in full prompt traces | 3524107 | 3493387 | 0 | 5679 | 3529786 | 1.8703 | 0.0911 |
+| repair L1 allocation for the instrumented model | 15033025 | 14962130 | 0 | 17008 | 15050033 | 7.2323 | 0.2123 |
+| multi-page read depth and preflight checks | 13587804 | 13473432 | 0 | 18328 | 13606132 | 7.0375 | 0.1665 |
+| integrated adapter and HTTP qualification | 7473811 | 7444436 | 0 | 9704 | 7483515 | 3.6009 | 0.2394 |
+| Total (elapsed) | 2007585224 | 1993912900 | 0 | 3291535 | 2010876759 | 1039.0918 | 23.1122 |
 
 <!-- cost end -->
 
@@ -1704,3 +1709,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 ### Integrated default selection
 
 * Freeze the full-precision source, same five compressed expert layers, same mixed vocabulary head, fixed-peak prefill, full-DST decode, single-barrier SSD, Mamba register and owner choices, rank-owned FP32 prompt reduction and single-page packing. Use no overrides. Against eb55bea889d, expect .035 ms B1 and .75 ms B16 improvement at 32768 from final GQA and Mamba, ~.7 ms T1024 from SSD. Exact comparisons against dc8a1160b03 adapter and c6f141e3fee HTTP IDs. Allow .15 h adapter, .48 h API and server controls, .32 h short evals and .18 h replay. Independent server jobs for long evals in case of simulator failure. The CPU maximum fixture is still running. Reserve .45 h for the near-limit cold and restored comparison. Keep at least 23 h available for full qualification and investigations.
+
+* a92c409a7b6 20261227-003550, 279.053 s. All 508559360 adapter logits equal to dc8a1160b03 including cold and cached cases. Top-1, mean and p95 KL respectively short 124/128 .0074504 .0169680, agent 470/479 .0154208 .0195590, long 354/358 .0024776 .0007621. Full Pro turn 481/488 .0007795 .0038069. Worst agent bucket p95 .0772614. All 104 layer checks passed, largest decode relative residual .0095003, and active rows passed.
+* 20261227-004029 partial, server used the same loaded formats as the adapter and verified launch settings without external model flags. Point 231.139 t/s, 42.482 ms to first token, 36.300 ms in the adapter, step 4.3264 ms of which 2.9346 is the decode read floor. COMPLETE at 66.61% throughput and 66.37% inverse latency. Host 0/635 scored. Sixteen simultaneous originals averaged 59.079 t/s/user, additional 32K prompt 21.019 s to first token including 16.992 s waiting until the first original finished. Staggered 49.869 t/s, 13.729 s including 8.094 s. Minimum surviving client during prompt admission 18.014/16.682 t/s, target 5. Scheduled a matched 32768 physical profile for the same revision and its actual point prompts (.07 h estimate).
+* d0dcd297223 218.04 s. Ten B16 Mamba windows matched state and output with 128-byte clock storage. Before TP 118.803→103.599 µs. A separate SSD release mode 11 sent 8/16 readout tiles early. At T128 52.891→52.655 µs, estimated .005 ms aggregate. T1024 343.683→313.087 µs or .704 ms per 1024 tokens, .57% measured 32768 prompt time assuming full transfer. Exact on T128 and T1024 only. Leave off pending integration.
+* becf7444117. Exponential reconstruction at 21 vs 22 operations, raw boundary results exact on all four chips at 409600 values, 40/40 attention tests exact. Last T1024 mixer control 127.028 and 127.341 ms, early and late 125.489/125.533. Projected ~5 s per 1048576-token prompt, ~1%. Leave off on this build, no gain on decode.

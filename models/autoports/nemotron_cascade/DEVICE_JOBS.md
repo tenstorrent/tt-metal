@@ -1,6 +1,6 @@
 # Device jobs
 
-381 completed wrappers, 53 nonzero exits, 5 reset notices, 21.5379 h inside the job command.
+394 completed wrappers, 55 nonzero exits, 6 reset notices, 22.2308 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -391,4 +391,17 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-235312 | c13d082c840 | tt.test_prompt_links | 0.02056 | 0 | — |
 | 20261226-235426 | 2a689be3480 | tt.test_prompt_projection, tt.test_mamba | 0.02278 | 0 | — |
 | 20261226-235549 | 8b5a3e3bc42 | tt.test_prompt_links | 0.02223 | 0 | — |
-| 20261226-235709 | 296a33e7a88 | tt.test_prompt_owner | — | — | — |
+| 20261226-235709 | 296a33e7a88 | tt.test_prompt_owner | 0.08724 | 0 | — |
+| 20261227-000223 | 804af7c03c0 | tt.test_prompt_links | 0.02667 | 0 | — |
+| 20261227-000359 | c6f141e3fee | tt.context_sweep | 0.05001 | 1 | reset notice |
+| 20261227-000843 | 923f97a2596 | tt.test_attention_scale | 0.00194 | 1 | — |
+| 20261227-000850 | ecfb169a396 | tt.test_prompt_projection, tt.test_mamba_prefill | 0.05529 | 0 | — |
+| 20261227-001209 | 5cf2b2527e6 | tt.test_page_schedules | 0.02917 | 0 | — |
+| 20261227-001354 | 12aea6fffbf | tt.test_attention, tt.test_attention_batch | 0.06918 | 0 | — |
+| 20261227-001804 | eb55bea889d | tt.context_sweep | 0.06140 | 0 | — |
+| 20261227-002145 | 1028544ad45 | tt.test_prompt_projection, tt.test_mamba, tt.test_mamba_joint | 0.13558 | 0 | — |
+| 20261227-002953 | 5cf2b2527e6 | tt.test_page_schedules | 0.02806 | 0 | — |
+| 20261227-003135 | becf7444117 | tt.test_attention_scale | 0.01028 | 0 | — |
+| 20261227-003212 | d0dcd297223 | tt.test_prompt_projection, tt.test_mamba, tt.test_mamba_prefill | 0.06057 | 0 | — |
+| 20261227-003550 | a92c409a7b6 | shell wrapper | 0.07751 | 0 | — |
+| 20261227-004029 | a92c409a7b6 | serving.validate | — | — | — |
