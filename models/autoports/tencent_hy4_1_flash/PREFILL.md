@@ -502,6 +502,18 @@ two runs, not accuracy. The build of the first round keeps the constant 6. The n
 By calculation 12 is enough in all 41 layers (largest sums 6.35 in layer 8, 4.94 in layer 31, limit 16; every bf16 value below 16 lies on the grid), so prefill needs no constant per layer as
 decode's fp32 parts do.
 
+**One program per edge between two half layers: expected, before its first run** (P4, branch pf-fuse 50342527923 = d5da20123ad + the edge + constant 12; 27.12.). From a model on X's profile; the
+boundary's own messages beside the exchange are not in it.
+
+| Tokens | Today, three programs, us | One program, us | Saved an edge, us | 78 edges, ms a chunk |
+|---|---|---|---|---|
+| 2048 | 423 | 330 | 93 | 7.3 |
+| 512 | 146 | 120 | 26 | 2.0 |
+| 128 | 74 | 71 | 3 | 0.2 |
+
+Rule: under 40 us an edge at 2048 it is dropped (with rows leaving in an unrelated order the model gives 37). A size at which it is not faster keeps the three programs. Bits are compared within
+pf-fuse, P_FUSE=0 against 1, because the constant 12 changes last bits against d5da20123ad.
+
 ### The chunk of 128 tokens once more: where the rest of the 66 ms could come from (26.12., on paper)
 
 66.3 ms counted up, 62.4 in the whole model. Floor 35: the DRAM reads 395 of 512 experts a layer, and that is 30.7 of it. No layout changes that. Of the 31 above it:
