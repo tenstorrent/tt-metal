@@ -5,6 +5,7 @@
 import argparse
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -54,7 +55,7 @@ def capture(folder, task, start=None, count=128):
     return ids, prompt, positions
 
 
-def trace(adapter, cache, ids, prompt, positions):
+def trace(adapter, cache, ids, prompt, positions, *, chunk=None):
     # Only the original prompt is a prefill. Replaying every intervening
     # input exercises the same recurrent update count as generation.
     lo, hi = int(positions[0]), int(positions[-1])
@@ -64,16 +65,19 @@ def trace(adapter, cache, ids, prompt, positions):
     table = torch.arange(1, pages + 1, dtype=torch.int32).view(1, -1)
     rows = []
     try:
-        out = adapter.prefill_forward(
-            ids[:, :prompt],
-            [0],
-            [prompt],
-            table,
-            cache,
-            empty_slots=[0],
-            original_prompt_lens=[prompt],
-            prefill_sampling_mask=[True],
-        )
+        stride = chunk if chunk is not None else prompt
+        for start in range(0, prompt, stride):
+            end = min(start + stride, prompt)
+            out = adapter.prefill_forward(
+                ids[:, :end],
+                [start],
+                [end],
+                table,
+                cache,
+                empty_slots=[0],
+                original_prompt_lens=[prompt],
+                prefill_sampling_mask=[end == prompt],
+            )
         if lo == prompt - 1:
             rows.append(out[0, 0].float().clone())
         for i in range(prompt, hi + 1):
@@ -88,7 +92,8 @@ def trace(adapter, cache, ids, prompt, positions):
     return torch.stack(rows)
 
 
-def device(ids, prompt, positions):
+@contextmanager
+def session():
     from transformers import AutoConfig
 
     import ttnn
@@ -110,11 +115,16 @@ def device(ids, prompt, positions):
             pages = model.get_max_tokens_all_users() // 128 + 16
             cache = model.allocate_kv_cache((pages, 1, 128, 128), None, 6)
             model.generator.prepare_traces([1], sample=False)
-            return trace(model, cache, ids, prompt, positions)
+            yield model, cache
         finally:
             model.release_persistent_capture()
     finally:
         ttnn.close_mesh_device(mesh)
+
+
+def device(ids, prompt, positions):
+    with session() as (model, cache):
+        return trace(model, cache, ids, prompt, positions)
 
 
 def main():

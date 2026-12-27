@@ -722,6 +722,69 @@ windows including first ID, final stop and truncated final window,
 plus rejection of a dropped stop against the original count.
 No additional device run was made with the legacy capture.
 
+### Exact GPQA stream cohort for a92c409a7b6
+
+The diagnostic plan was fixed before starting the first CPU reference
+at 03:16:15 UTC on December 27. The grading and sampling protocol is
+unchanged. The comparison controls are drawn from the same evaluation,
+so this small stratified comparison has no interpretation as an
+independent score estimate.
+
+| Case | Task | Original prompt IDs | Generated IDs | First generated index scored (zero-based) |
+|---|---:|---:|---:|---:|
+| Shortest miss |120|90|157|29|
+| Same-domain control |25|150|714|586|
+| Shorter ordinary miss |38|374|3189|3061|
+| Same-domain control |47|246|2933|2805|
+| Longer ordinary miss |162|195|18607|18479|
+| Same-domain control |168|279|18085|17957|
+| Capped repetition |26|2981|131072|34320|
+
+For the two ordinary misses, exclude cases 120 and 26 above, strict
+format miss 173 and script flags 8 and 66. Sort the 37 remaining
+misses by completion count then task number, split into groups of
+18 and 19, and take the minimum SHA-256 of ASCII
+`a92c409a7b6:<decimal task index>` in each group. Pair each
+uncapped miss with the correct same-domain response of closest
+generated length, breaking ties by task number. The six stop cases
+all end in IDs 31106, 1058, one space-prefixed letter and 11.
+The model's tokenizer vocabulary maps A through D with the leading
+space to 1349, 1398, 1359 and 1407. Score 128 rows through the stop.
+For task 26 score 32 before the onset, two complete 46-ID periods
+and four more IDs. Every generated ID from 34398 through 131071
+matches the ID 46 positions earlier. The previous pair differs.
+
+Run from the checkout root with the same snapshot `W` used for the
+full CPU teacher. The CPU loop takes an estimated 35 to 55 minutes
+with six threads at nice 15. The adapter replays the original prompts
+in chunks of up to 1024, followed by 78,126 serial decode inputs,
+estimated 8 to 15 minutes with one shared model load. Each request
+starts cold. The diagnostic checks all original prompt and output IDs
+including the unscored remainder of the loop, and compares runtime
+sources under `tt` to the server's archived copy. The selected run
+uses mixed head precision and tail expert precision. The replay uses
+the single-user logits path. Its fixed prompt chunk schedule and
+teacher-forced tokens exclude sampling, scheduler interleaving and
+batch-dependent behavior from this comparison.
+
+```sh
+G=/tmp/nemotron-cascade-qb2/20261227-012758-a92c409a7b6/gpqa198
+Q=/tmp/cascade-reference/gpqa-a92
+A=models.autoports.nemotron_cascade.reference
+mkdir -p "$Q"
+python -m "$A.gpqa_cohort" "$G" "$Q" --check
+for i in 120 25 38 47 162 168 26; do
+    args=()
+    if [ "$i" = 26 ]; then args=(--start 34320); fi
+    nice -n 15 python -u -m "$A.gpqa_stream" "$G" "$Q/$i.pt" --task "$i" "${args[@]}" \
+        --count 128 --threads 6 --weights "$W"
+done
+python -m "$A.gpqa_cohort" "$G" "$Q"
+python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 2400 --idle 180 -- \
+    python -m "$A.gpqa_cohort" "$G" "$Q" --adapter "$Q/adapter"
+python -m "$A.gpqa_cohort" "$G" "$Q" --compare "$Q/adapter"
+```
+
 ## Maximum-context checkpoint record
 
 The maximum run uses f7c125c738a with `--threads 8` and
@@ -753,11 +816,10 @@ value 111.862 and no nonfinite elements.
 |19|13,762.08|
 |26|12,897.80|
 |33|13,525.31|
+|42|12,403.40|
 
 The original segment took 43,620.65 seconds through layer 19.
-The resumed segment took 31,474.13 seconds through layer 41,
-20.86 cumulative hours at that boundary versus the initial
-25-hour estimate for all 52 layers. The last full attention
-is layer 42. Use the resumed run's final elapsed time plus
-43,620.65 seconds to account for the complete trajectory.
-The final measurements belong in the run report.
+The resumed segment took 46,233.75 seconds for layers 20 through 51
+and output generation. Total elapsed compute time was 89,854.40
+seconds (24.96 hours) against a 25-hour estimate, excluding the
+restart interval.
