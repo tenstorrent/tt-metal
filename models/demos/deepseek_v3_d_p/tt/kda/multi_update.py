@@ -66,24 +66,10 @@ def _channels(x, updates, width):
     return x.unflatten(3, (updates, width)).transpose(2, 3).transpose(0, 1).flatten(2, 4)
 
 
-def _projection_tiles(geo, indices):
-    """Pack only live Q/K/V heads. Missing SP lanes read a zero page after the scalar tiles."""
-    live = indices[:, 0, :] != geo.num_heads
-    if int(live.sum()) != geo.local_heads or not torch.equal(
-        indices != geo.num_heads, live[:, None, :].expand_as(indices)
-    ):
-        raise ValueError("The projected head order must agree across TP columns")
-    updates = geo.updates_per_token
-    valid = torch.cat(
-        [
-            live[:, None, :].expand(-1, steps, -1).flatten().repeat_interleave(width // _TILE)
-            for steps, width in ((1, geo.head_dim), (updates, geo.head_dim), (updates, geo.value_dim))
-        ]
-    )
-    gate_width = live.numel() * geo.value_dim
-    zero_tile = int(valid.sum()) + gate_width // _TILE + 1 + updates
-    tiles = torch.where(valid, valid.cumsum(0) - 1, zero_tile + torch.arange(len(valid)) % (geo.head_dim // _TILE))
-    return valid.repeat_interleave(_TILE), tiles.tolist()
+def _group_heads(t, heads, indices):
+    """Use the same padded SP / TP head order for the projection and convolution."""
+    t = t.reshape(heads, -1, *t.shape[1:])
+    return torch.cat([t, torch.zeros_like(t[:1])])[indices]
 
 
 def multi_update_bounds(mesh, slot, start, end, updates, metadata=None):
@@ -118,21 +104,18 @@ class TtMultiUpdateKDA:
         key, value = geo.head_dim, geo.value_dim
         widths = (key, updates * key, updates * value)
         self.conv_widths = tuple(n * heads for n in widths)
-        self.gate_offset = geo.local_heads * sum(widths)
+        self.gate_offset = sum(self.conv_widths)
         self.gate_width = heads * value
         self.decay_offset = self.gate_offset + self.gate_width
         self.beta_offset = self.decay_offset + _TILE
-        zero_offset = self.beta_offset + updates * _TILE
-        # Balance the live columns and a zero tile group across the tuned three-tile subblocks.
+        width = self.beta_offset + updates * _TILE
+        # Align the padded projection to the KDA matmul subblocks.
         grid = mesh.compute_with_storage_grid_size()
         compute_grid = ttnn.CoreCoord(min(11, grid.x), grid.y)
         multiple = compute_grid.x * 3 * _TILE
-        projected = math.ceil((zero_offset + key) / multiple) * multiple
+        projected = math.ceil(width / multiple) * multiple
         indices = _owner_index(geo)
-        keep, columns = _projection_tiles(geo, indices)
-        self.conv_program = ttnn.QkvCausalConv1dSiluProgramConfig(
-            channel_chunk_size=KDA_CONVOLUTION_PAGE_CHANNELS, input_tile_indices=columns
-        )
+        self.conv_program = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=KDA_CONVOLUTION_PAGE_CHANNELS)
 
         def put(name, x, dim=0, dtype=ttnn.bfloat16, preprocess=None):
             return tp_weight(
@@ -145,8 +128,7 @@ class TtMultiUpdateKDA:
             )
 
         def group(t):
-            t = t.reshape(geo.num_heads, -1, *t.shape[1:])
-            return torch.cat([t, torch.zeros_like(t[:1])])[indices]
+            return _group_heads(t, geo.num_heads, indices)
 
         def per_head(name):
             return group(w["attention." + name])
@@ -170,12 +152,12 @@ class TtMultiUpdateKDA:
             activations = qkv(group(q), per_head("wk.weight"), per_head("wv.weight"))
             gate = _channels(per_head("wo_gate.weight"), 1, value).flatten(1, 2)
             packed = torch.cat(
-                [activations[:, keep], gate, scalars(per_head("w_decay.weight")), scalars(per_head("w_beta.weight"))], 1
+                [activations, gate, scalars(per_head("w_decay.weight")), scalars(per_head("w_beta.weight"))], 1
             )
-            padded = torch.nn.functional.pad(packed, (0, 0, 0, projected - zero_offset))
+            padded = torch.nn.functional.pad(packed, (0, 0, 0, projected - width))
             return padded.reshape(-1, hidden).T.contiguous()
 
-        self.main = put("input", w["attention.wq.weight"], 1, ttnn.bfloat8_b, project)
+        self.main = put("input_padded", w["attention.wq.weight"], 1, ttnn.bfloat8_b, project)
         self.out = put(
             "out",
             w["attention.wo.weight"],
