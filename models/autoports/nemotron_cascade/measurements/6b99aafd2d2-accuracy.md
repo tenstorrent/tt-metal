@@ -72,3 +72,18 @@ Shared prompt (415, 415, 384, 'normal', 'direct KV') diffs by step and user [[0,
 Shared prompt (416, 416, 384, 'normal', 'direct KV') diffs by step and user [[0, 0], [0, 0], [0, 0]] max 0.0
 Shared prompt (641, 641, 640, 'normal', 'direct KV') diffs by step and user [[0, 0], [0, 0], [0, 0]] max 0.0
 ~~~
+
+## Maximum context
+
+The final cold prompt and restored replay in 20261227-124633 used the shipping adapter, 1,024-token chunks, full 1,048,576-position fixture, 384 teacher steps and the frozen 351-position scoring mask. The saved snapshot restored 1,048,064 tokens. Both runs reproduced all 50,462,720 vocabulary entries of the selected trial, 20261227-121349 with the early recurrent and all attention outputs paired. The wrapper returned 1 on the p95 bound.
+
+| Input | Matches | Top-1 | KL mean | KL p95 | Bounds |
+|---|---:|---:|---:|---:|---:|
+| max | 343/351 | 97.721% | 0.0076610 | 0.0406445 | Missed |
+
+| Input | Positions | Scored | Top-1 | KL mean | KL p95 |
+|---|---:|---:|---:|---:|---:|
+| max | 1048191–1048318 | 112 | 99.107% | 0.0093067 | 0.0382206 |
+| max | 1048319–1048446 | 128 | 96.094% | 0.0082163 | 0.0432017 |
+| max | 1048447–1048574 | 110 | 98.182% | 0.0053821 | 0.0339763 |
+| max | 1048575–1048575 | 1 | 100.000% | 0.0029609 | 0.0029609 |
