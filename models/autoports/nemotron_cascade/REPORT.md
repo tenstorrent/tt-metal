@@ -2,19 +2,19 @@ Current item — short Diamond and SWE Pro | 2026-12-27T13:27:55Z | Next — tea
 
 ## Release gates
 
-Interim results. All release gates remain missed until demonstrated on a single candidate using its shipping settings. Trial results are labeled by commit. No release actions taken.
+Qualification in progress on 6b99aafd2d2. Results from earlier commits are development evidence only. No release actions taken.
 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
-| API parameter suite | 22/22 | 22/22, 359.55 s | Met on candidate | a92c409a7b6 |
+| API parameter suite | 22/22 | 22/22, 388.93 s | Met | 6b99aafd2d2 |
 | DRAM, B1 at 32768 | ≥50% | 69.41% real prefix, 4.5102 ms | Met in trial, full sweep pending | a92c409a7b6 |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 231.14 tokens/s | Met in trial, full sweep pending | a92c409a7b6 |
-| Served first token, same point | ≤56 ms | 42.482 ms | Met in trial, full sweep pending | a92c409a7b6 |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 188.805 tokens/s | Met in validation, full sweep pending | 6b99aafd2d2 |
+| Served first token, same point | ≤56 ms | 56.00305 ms | Missed in validation, full sweep pending | 6b99aafd2d2 |
 | GPQA Diamond | ≥159/198 | 156/198, 78.79% | Missed | a92c409a7b6 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
-Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The a92c409a7b6 trial passed accuracy at 32768 and sustained at least 16.68 tokens/s for existing users during overlapping prompt admission. The maximum-context trial missed at 306 of 351 matches. Analysis is below.
+Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. At 6b99aafd2d2 the 32768 comparison passed and the minimum surviving user during prompt admission was 10.752 tokens/s. At maximum context, top-1 343/351 (97.72%) and mean KL .007661 meet bounds. Global p95 .0406445 misses the .020 ceiling. The 1,048,576 context remains enabled with this known accuracy defect.
 
 ### Environment and scope
 
@@ -754,3 +754,10 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 * Freeze .015 h, using all 65 selected settings with defaults checked against the trial environment. [Detailed quality tables and cache results](measurements/6b99aafd2d2-accuracy.md). 20261227-123625 .1111 h. Short 127/128 KL .0005352/.0027939, agent 476/479 .0046723/.0024787, long 355/358 .0007338/.0001407. Worst agent bucket p95 .0258712. All meet the bounds at those lengths. Two agent replay diagnostics 488/488 .0007793/.0026523 and 485/488 .0000773/.0003984. All 260 comparisons against the layer goldens passed. Decode maximum residual relative L2 .0033201, T1024 .0036855. Active logits exact across solo, padded, full and mixed rows.
 * 20261227-124306 .0572 h. All 14 shared prompt comparisons passed with zero different logits on 10,223,616 values. Includes resumption at 129 after preemption, direct KV restoration, packed pages vs solo, and continuing after an initial chunk before any page was saved.
 * 20261227-124633, .3106 h. Maximum-context adapter **missed** with exit 1 on the selected shipping settings. The 1,048,576-position test reached 343/351 or 97.721% top-1 against the 96% minimum, .0076610 mean KL against .016, **.0406445 p95 against .020**, worst bucket p95 .0432017 against .085. 36 scored positions above .020. One 1,048,064-position restored prefix, no cold vs restored differences. Independently compared each to 9ee67950f63 paired early recurrent and attention outputs, all 50,462,720 logits exact on each replay. No evidence of an adapter or restore regression. Retain the full context and report this accuracy defect. Plan up to 21 h parallel CPU continuation from full layer 18, below server priority. Recover the unobserved later attention histories to distinguish later cached errors from accumulated Mamba errors. Estimate 8–12 GiB additional disk.
+
+#### Server validation, 6b99aafd2d2
+
+* 20261227-130516, 1359.36 s (.3776 h) including compilation and independent generator. [All 22 API results, validation counters, HTTP and mixed prompt measurements](measurements/6b99aafd2d2-api.md). 22/22 passed in 388.93 s, no failures to classify. Only the API suite disabled thinking. Host sampling 8890/13422 API steps, 0/635 measured 128/128 steps, 0/2185 mixed, 0/37491 probe. Determinism including staggered requests, solo, cache continuation and fresh requests passed. Independent generator matched all 26,720 served probe token IDs.
+* Point in this validation run, 188.805 tokens/s and 56.0030504 ms first token. COMPLETE by tier, **missed** the explicit first-token limit here. Adapter 47.0365 ms, engine 51.409 ms, client overhead 4.594 ms above engine. Server and CPU teacher overlapped. Keep the prescribed full serving sweep separate as the gate run and record both measurements. Suspend only this run's background FP32 reconstruction during that sweep to avoid sharing host compute. No change to client, prompts or engine settings.
+* Sixteen users while a new 32768-token prompt arrived. At simultaneous vs staggered arrival, pre-existing users averaged 47.467/37.094 tokens/s, 744.280/563.759 total. After the first user finished, 15 still decoding, minimum 11.498/10.752 tokens/s vs 5 requested. Additional prompt first token 27.831/18.920 s including 21.051/10.178 s waiting for a free slot. No preemption.
+* 14f0682a647 CPU full L5–18 continuation completed in 32448.17 s (9.0134 h). L12 alone 13997.35 s with concurrent measurement jobs. Full layer 18 is the input to the rank-local K,V and suffix investigation at f048f8af9f1. Allow 15.4 h CPU plus the hold during the HTTP grid.
