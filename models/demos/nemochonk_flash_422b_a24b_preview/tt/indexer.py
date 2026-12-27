@@ -5,14 +5,12 @@
 
 from types import SimpleNamespace
 
-import torch
-
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 
 from .model_config import FlashConfig
-from .norm import compute_config
+from .projections import compute_config
 from .stage import CHUNK
 
 TWO_LEVEL_FROM = FlashConfig.TWO_LEVEL_FROM
@@ -26,32 +24,19 @@ class FlashIndexer(TtIndexer):
     _sequence_sharded_keys = True
     WEIGHT_DTYPES = {**TtIndexer.WEIGHT_DTYPES, "indexer.wq_b": ttnn.bfloat16, "indexer.wk": ttnn.bfloat16}
 
-    def _chain_stem(self, *args, **kwargs):
-        # The TP gate matmul produces a full tile. Keep the eight logical
-        # columns so ring_indexer_score_dsa scores only the learned heads.
-        q, gates = super()._chain_stem(*args, **kwargs)
-        return q, gates[..., : self.index_args.index_n_heads]
-
     @classmethod
     def from_layer(cls, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
         data = {k.removeprefix("attention."): v for k, v in w.items() if k.startswith("attention.indexer.")}
         data["indexer.k_norm_bias.weight"] = data.pop("indexer.k_norm.bias")
-        host = cls.extract_host_weights(data)
-        host["indexer.weights_proj"] = torch.nn.functional.pad(host["indexer.weights_proj"], (0, 0, 0, 24))
-        config = SimpleNamespace(
-            **{
-                **cfg,
-                "index_fused_query_norm": True,
-                "index_rope_interleave": False,
-                "index_rope_dim": 0,
-                "index_hadamard": False,
-                "index_k_norm_eps": cfg["indexer_norm_eps"],
-                "q_lora_rank": None,
-            }
-        )
+        config = SimpleNamespace(**cfg)
+        config.index_fused_query_norm = True
+        config.index_rope_interleave = config.index_hadamard = False
+        config.index_rope_dim = 0
+        config.index_k_norm_eps = cfg["indexer_norm_eps"]
+        config.q_lora_rank = None
         hi = compute_config(mesh)
         return cls(
-            host,
+            cls.extract_host_weights(data),
             config=config,
             mesh_device=mesh,
             sp_axis=0,
@@ -65,7 +50,7 @@ class FlashIndexer(TtIndexer):
             sp_ccl_topology=ttnn.Topology.Linear,
             tp_ccl_topology=ttnn.Topology.Ring,
             seq_len=seq_len,
-            active_seq_len=2560,
+            active_seq_len=CHUNK,
             slot_num=slots,
             layer_num=layer_num,
             first_layer_idx=first_layer_idx,

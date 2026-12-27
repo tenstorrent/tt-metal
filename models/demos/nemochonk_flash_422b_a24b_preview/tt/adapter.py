@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from models.demos.common.prefill.adapter import PrefillModelAdapter
+import ttnn
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 
 from ..reference.config import load_config
 from .kv_layout import CONFIGS, KINDS, KvLayout
@@ -15,7 +16,9 @@ from .model_config import FlashConfig
 from .stage import CHUNK, DEPTH, LAYERS_PER_STAGE, FlashStage
 
 
-class FlashAdapter(PrefillModelAdapter):
+class FlashAdapter(MLAPrefillAdapter):
+    builds_missing_weight_cache = False
+    env_var = "M5_CHECKPOINT"
     name = "mistral_5_flash"
     model_config = FlashConfig
     hf_model_default = ""
@@ -37,7 +40,7 @@ class FlashAdapter(PrefillModelAdapter):
 
     @property
     def hf_model_path(self):
-        path = super().hf_model_path or os.environ.get("M5_CHECKPOINT")
+        path = super().hf_model_path
         if not path:
             raise ValueError("Set PREFILL_HF_MODEL or M5_CHECKPOINT for Flash")
         return path
@@ -98,7 +101,6 @@ class FlashAdapter(PrefillModelAdapter):
             raise ValueError("The Flash 4x4 stage uses two fabric links")
         if p.mtp_levels or p.mtp_decode_levels or p.dflash_enabled or p.media_max_refs or p.loop_passes:
             raise ValueError("Flash currently supports text prefill only")
-        import ttnn
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
         if (
@@ -128,8 +130,11 @@ class FlashAdapter(PrefillModelAdapter):
             raise ValueError("Expected the last 4x4 Flash stage")
         check_worker_output(rank, kv_caches, mesh_device, slot_extents)
 
-    def build_runtime(self, *, mesh_device, hf_config, params):
+    def _new_runtime(self, *, mesh_device, hf_config, params, runtime_config):
         from .runtime import FlashRuntime
 
         self.stage_for(hf_config, params)
-        return FlashRuntime.create(mesh_device, hf_config, params, self.hf_model_path)
+        if runtime_config.topology != (ttnn.Topology.Linear, ttnn.Topology.Ring):
+            raise ValueError("Flash requires Y line and X ring on the opened mesh")
+        runtime_config.moe_impl = self.moe_impl
+        return FlashRuntime(mesh_device, hf_config, {}, runtime_config)

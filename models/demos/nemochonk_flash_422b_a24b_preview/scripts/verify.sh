@@ -53,19 +53,23 @@ run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_
     "$common/test_prefill_runner_forwards.py::test_default_output_hook_keeps_last_kv_layer" \
     "$donor/test_glm_packed_cache_slots.py::test_packed_cache_slots_match_runtime" \
     "$donor/kimi_k3/test_kda_migration_stages.py::test_adapter_answers_match_the_published_table"
-TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa" python -m pytest \
+TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa test_prepare_chunk_recurrence" python -m pytest \
     "$pkg/tests/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
-    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_vk or scaled_fp8_kv"
+    tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py \
+    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_vk or scaled_fp8_kv or compact_gdp"
 run_half() {
     local half=$1
     export M5_RANK=$2
     run_suite "$half-blocks" \
-        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models blocks test_projection_plans" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models test_ffn test_sparse_mla blocks test_projection_plans" \
         bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         "$donor/kda/components/test_qkv_convolution_exchange.py" \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
         "$donor/kda/components/test_relay_chunk_scan.py" \
         "$donor/moe_block/test_moe_block_models.py::test_head_plan_weight_traffic" \
+        "$donor/moe_block/test_moe_block_models.py::test_moe_block_chunk_switch" \
+        "$donor/pcc/test_ffn.py::test_ffn_packed_prefix_matches_full" \
+        "$donor/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked" \
         "$pkg/tests/blocks"/test_*.py "$pkg/tests/perf/test_projection_plans.py::test_flash_projection_plans" \
         -k "(4x4 and flash) or (galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width))"
 }

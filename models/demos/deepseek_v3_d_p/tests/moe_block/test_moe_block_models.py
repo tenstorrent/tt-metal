@@ -311,9 +311,10 @@ def _setup(
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing)
-
     m = MODELS[case.model]
+    opts = MoEBlockFfnOptions(
+        combine_snap=combine_snap, combine_landing=landing, align_head_to_chunks=case.model == "mistral_5_flash"
+    )
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
     if case.weights == "weka":
@@ -1021,6 +1022,9 @@ def test_head_plan_weight_traffic(case, mesh_device, device_params):
         if flash:
             assert block.resources.config.forward_chunks == block.row_blocks == width
             assert block.splits == plan.layout.row_chunks == plan.parts["engine_weight_reads"] == 1
+            from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import check_flash_plan
+
+            check_flash_plan(plan, ffn._routed_layout(block), width)
         assert block.dtypes.shared_weights == ttnn.bfloat8_b
         assert block.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
         assert block.dtypes.routed_weights == ttnn.bfloat4_b
@@ -1186,7 +1190,12 @@ def test_combine_landing_sweep(model, mesh, mesh_device, device_params):
 
 
 # ------------------------------------------------------------------------------------------------------- chunk switch
-SWITCH_STAGES = {"glm53": ("8x4", "4x4", "xy4"), "kimi_k3": ("8x4", "4x4-y", "4x4"), "kimi_k3_1": ("xy4",)}
+SWITCH_STAGES = {
+    "mistral_5_flash": ("4x4",),
+    "glm53": ("8x4", "4x4", "xy4"),
+    "kimi_k3": ("8x4", "4x4-y", "4x4"),
+    "kimi_k3_1": ("xy4",),
+}
 
 
 @pytest.mark.parametrize(
@@ -1205,7 +1214,9 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     H = m.cfg.EMB_SIZE
     sd = m.state_dict(R * C)
     try:
-        if mesh == "xy4":
+        if model == "mistral_5_flash":
+            a, b = 2560, 10240
+        elif mesh == "xy4":
             # Exercise a single head pack across different row chunk counts.
             a, b = 2560, 5120
         else:
@@ -1225,8 +1236,8 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             a, b = pick
 
         cases = {c: BlockCase(model, mesh, c) for c in (a, b)}
-        if mesh == "xy4":
-            cases[b] = replace(cases[b], chunks=((0, 0, a), (1, a, b)))
+        if mesh == "xy4" or model == "mistral_5_flash":
+            cases[b] = replace(cases[b], chunks=tuple((i, i * a, (i + 1) * a) for i in range(b // a)))
         runs = {c: _setup(case, mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c, case in cases.items()}
         outputs = {}
         for first, other in ((a, b), (b, a)):
@@ -1244,6 +1255,19 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                 short, long = (ffn._weights(ffn._block(c, runs[c].F)).head for c in (a, b))
                 assert short is long, "changing row chunks should reuse the prepared head"
                 del short, long
+            if first == b and runs[b].shared_tt is not None:
+                # F4 reads each shared input independently. F1 updates the address at each K step.
+                # Compare before the tail, using all four distinct lanes on every SP rank.
+                def shared(c):
+                    t = ffn._block(c, runs[c].F).last_head.shared_expert_output
+                    return _to_host(t, mesh_device, c, H).reshape(R, -1, a // R, H)
+
+                packed = shared(b)
+                assert packed.abs().amax() > 0
+                xs, ys = (ttnn.split(t, a // R, dim=2) for t in (runs[b].x_tt, runs[b].shared_tt))
+                for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
+                    ttnn.deallocate(ffn(x, shared_input=y))
+                    assert torch.equal(shared(a)[:, 0], packed[:, i])
             # Release the first adapter's routed experts before packing the next one.
             runs[first].ffn = None
             del ffn

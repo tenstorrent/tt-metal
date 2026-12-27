@@ -18,6 +18,7 @@ from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_powe
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import prefix_steps
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import routed_cache, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import stored_routed
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits import (
@@ -27,7 +28,6 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits impo
     moe_fixture_starts,
     moe_replay_groups,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import prefix_steps
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_block import (
     gdp_state_hash,
     measure_block,

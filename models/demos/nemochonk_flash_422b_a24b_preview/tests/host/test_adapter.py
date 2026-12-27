@@ -195,6 +195,8 @@ def test_completions(adapter, monkeypatch, expect_error, width):
     monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
     rt = adapter.build_runtime(mesh_device=mesh, hf_config=cfg, params=p)
     assert rt.config.topology == (ttnn.Topology.Linear, ttnn.Topology.Ring)
+    assert rt.config.forward_chunks == width and rt.config.moe_impl == "block"
+    assert rt.config.tp_shard_kv and not rt.config.build_missing_cache
     assert rt.config.routed_expert_weights_dtype == ttnn.bfloat4_b
     assert rt.config.routed_expert_activations_dtype == ttnn.bfloat8_b
     assert rt.config.shared_expert_weights_dtype == ttnn.bfloat8_b

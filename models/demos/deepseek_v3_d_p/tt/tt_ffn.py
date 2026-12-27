@@ -18,7 +18,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.config import matmul_grid
-from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_resources
+from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_mux_buffers, tp_gather_resources
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -42,6 +42,9 @@ FUSED_GATE_UP_M_BLOCK = 2
 FUSED_GATE_UP_MAX_N_BLOCK = 24
 FUSED_GATE_UP_MAX_CORES = 110  # full-height columns, leaving one to the fabric workers
 FUSED_GATE_UP_MUX_BUFFERS = 8
+# Flash uses a single up projection followed by a capped square. Its TP shard is 44 K tiles.
+ACTIVATION_RELU2_SOFTCAP = "relu2_softcap"
+
 # GLU activations the gathered gate|up matmul applies itself (fuse_swiglu: silu(gate) * up, or SiTU-GLU with the
 # model's betas), so neither the gate/up pair nor a separate activation op reaches DRAM. Others (the clamped SiLU-GLU)
 # run as a separate op on the matmul's two outputs.
@@ -99,6 +102,8 @@ class TtFfn(TtSharedExpert):
     applies the GLU to tile-pair-interleaved weights, so one activated tensor leaves it.
     """
 
+    ungated_activations = (ACTIVATION_RELU2_SOFTCAP,)
+
     def __init__(
         self,
         mesh_device,
@@ -118,12 +123,29 @@ class TtFfn(TtSharedExpert):
         clamped_silu_glu_limit: Optional[float] = None,
         tp_axis: int = 1,
         fuse_tp_collectives: bool = False,
+        activation_tanh_clamp_scale: Optional[float] = None,
     ):
-        """Initialize TtFfn — same signature as before plus the GLU activation and tp_axis, no sub-device
-        parameters.
+        """Fuse the TP gather and reduction into the up and down matmuls when supported.
 
-        fuse_tp_collectives: take the TP-sharded input and run the TP gather and reduce-scatter inside the gate|up and
-        down matmuls. Where that cannot run, fuses_tp_collectives is False and the caller gathers."""
+        The two-matrix squared ReLU path requires fused TP collectives. Call prepare_fused with the
+        per-chip chunk height to bound its FP32 up projection in L1 across a packed forward.
+        """
+        if activation == ACTIVATION_RELU2_SOFTCAP:
+            cap = activation_tanh_clamp_scale
+            if not cap or cap <= 0:
+                raise ValueError("Squared ReLU requires a positive soft cap")
+            # Preserve the checkpoint's BF16 rounding between the cap and the square.
+            op, unary = ttnn.UnaryOpType, ttnn.UnaryWithParam
+            bf16 = unary(op.TYPECAST, ttnn.float32.value, ttnn.bfloat16.value)
+            self.relu2 = [
+                unary(op.MUL_UNARY_SFPU, 1.0 / cap),
+                unary(op.TANH, 0.0),
+                unary(op.MUL_UNARY_SFPU, cap),
+                bf16,
+                unary(op.RELU),
+                unary(op.SQUARE),
+                bf16,
+            ]
         super().__init__(
             mesh_device=mesh_device,
             emb_dim=emb_dim,
@@ -157,15 +179,21 @@ class TtFfn(TtSharedExpert):
         )
         # The gathered matmul also applies the GLU (one output, hidden_dim / TP wide) where it can.
         self.fuses_glu = self.fuses_tp_collectives and activation in FUSED_GLU_ACTIVATIONS
+        if not self.gated and not self.fuses_tp_collectives:
+            raise ValueError("The two-matrix FFN needs fused TP collectives")
         if self.fuses_tp_collectives:
             local_k_tiles = emb_dim // tp // ttnn.TILE_SIZE
-            self._fused_k_block = next(b for b in FUSED_GATE_UP_K_BLOCKS if local_k_tiles % b == 0)
-            core_n_tiles = -(-2 * hidden_dim // tp // ttnn.TILE_SIZE // fused_grid.x)
+            k_blocks = FUSED_GATE_UP_K_BLOCKS if self.gated else (11, *FUSED_GATE_UP_K_BLOCKS)
+            self._fused_k_block = next(b for b in k_blocks if local_k_tiles % b == 0)
+            width = 2 * hidden_dim if self.gated else hidden_dim
+            core_n_tiles = -(-width // tp // ttnn.TILE_SIZE // fused_grid.x)
             self._fused_n_block = next(
                 b for b in range(min(core_n_tiles, FUSED_GATE_UP_MAX_N_BLOCK), 0, -1) if core_n_tiles % b == 0
             )
             self._fused_subblock_w = next(w for w in (4, 3, 2, 1) if self._fused_n_block % w == 0)
-            if self.fuses_glu:
+            if not self.gated:
+                self.gate_up_proj = self.up_proj
+            elif self.fuses_glu:
                 # The GLU takes a (gate, up) tile pair a core: whole pairs a core (the op pads the output tiles to the
                 # cores), even N blocks and subblocks.
                 core_n_tiles = 2 * -(-hidden_dim // tp // ttnn.TILE_SIZE // fused_grid.x)
@@ -180,15 +208,20 @@ class TtFfn(TtSharedExpert):
             else:
                 # One gate|up weight per chip; the gathered matmul splits its output back into the two (chunks=2).
                 self.gate_up_proj = ttnn.concat([self.gate_proj, self.up_proj], dim=-1)
-            ttnn.deallocate(self.gate_proj)
-            ttnn.deallocate(self.up_proj)
+            if self.gated:
+                ttnn.deallocate(self.gate_proj)
+                ttnn.deallocate(self.up_proj)
             self.gate_proj = self.up_proj = None
             self._fused_topology = ttnn.get_usable_topology(self.down_proj, topology, tp_axis)
-            self._fused_gate_up_compute_config = ttnn.init_device_compute_kernel_config(
-                mesh_device.arch(),
-                math_fidelity=self.compute_kernel_config.math_fidelity,
-                fp32_dest_acc_en=True,
-                packer_l1_acc=True,
+            self._fused_gate_up_compute_config = (
+                self.compute_kernel_config
+                if not self.gated
+                else ttnn.init_device_compute_kernel_config(
+                    mesh_device.arch(),
+                    math_fidelity=self.compute_kernel_config.math_fidelity,
+                    fp32_dest_acc_en=True,
+                    packer_l1_acc=True,
+                )
             )
             self._fused_grid = fused_grid
             self._fused_gate_up_kwargs = {}
@@ -229,8 +262,10 @@ class TtFfn(TtSharedExpert):
                 num_buffers_per_channel=FUSED_GATE_UP_MUX_BUFFERS,
                 force_transpose=False,
                 use_mcast=True,
-                chunks=1 if self.fuses_glu else 2,
+                chunks=2 if self.gated and not self.fuses_glu else 1,
             )
+            if not self.gated:
+                kwargs.update(dtype=ttnn.float32, num_buffers_per_channel=tp_gather_mux_buffers(self.mesh_device))
             if self.fuses_glu:
                 kwargs["fuse_swiglu"] = True
                 if self.activation == ACTIVATION_SITU:
@@ -250,10 +285,14 @@ class TtFfn(TtSharedExpert):
             input_tensor=ttnn.reshape(x, (1, rows, self.emb_dim // tp)),
             weight_tensor=self.gate_up_proj,
             compute_kernel_config=self._fused_gate_up_compute_config,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG if self.gated else ttnn.L1_MEMORY_CONFIG,
             **self._gate_up_kwargs(rows),
         )
-        if self.fuses_glu:
+        if not self.gated:
+            (up,) = outputs
+            activated = ttnn.unary_chain(up, self.relu2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(up)
+        elif self.fuses_glu:
             (activated,) = outputs
         else:
             gate_out, up_out = outputs
@@ -273,6 +312,7 @@ class TtFfn(TtSharedExpert):
             topology=self._fused_topology,
             num_links=min(self.num_links, 2),
             compute_kernel_config=self._fused_down_compute_config,
+            use_column_major_ccl=not self.gated,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(activated)
@@ -292,6 +332,8 @@ class TtFfn(TtSharedExpert):
         hidden_dim: int = HIDDEN_DIM,
         weights_dtype: ttnn.DataType = ttnn.bfloat8_b,
         tp_axis: int = 1,
+        *,
+        gated: bool = True,
     ):
         """Build TTNN cache for dense FFN (delegates to TtSharedExpert)."""
         TtSharedExpert.build_ttnn_cache(
@@ -303,6 +345,7 @@ class TtFfn(TtSharedExpert):
             cache_path=cache_path,
             cache_name_prefix=cache_name_prefix,
             tp_axis=tp_axis,
+            gated=gated,
         )
 
     def _activate(self, gate_out: ttnn.Tensor, up_out: ttnn.Tensor) -> ttnn.Tensor:
@@ -325,6 +368,11 @@ class TtFfn(TtSharedExpert):
         in TtSharedExpert.forward().
         """
         if self.fuses_tp_collectives:
+            # Keep the FP32 up projection in L1 at the prepared chunk height, including packed forwards.
+            rows = self._packed_rows
+            if not self.gated and rows and x.shape[-2] > rows:
+                parts = ttnn.split(x, rows, dim=-2)
+                return ttnn.concat([self._forward_fused(t, packed=False) for t in parts], dim=-2)
             return self._forward_fused(x, packed=packed)
         batch_size = x.shape[0]
         logger.debug(f"Forward pass: input shape={x.shape}, batch_size={batch_size}")

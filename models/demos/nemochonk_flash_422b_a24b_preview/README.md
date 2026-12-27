@@ -22,10 +22,10 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 | Area | Implementation |
 | --- | --- |
 | Checkpoint semantics | [CPU block graph](reference/model.py), [weight loading](reference/weights.py), [recording](reference/golden.py) |
-| Serving | [Adapter](tt/adapter.py), [runtime](tt/runtime.py), [stage](tt/stage.py), [decoder layer](tt/layer.py) |
+| Serving | [Flash adapter](tt/adapter.py) builds the [runtime](tt/runtime.py) via the [shared MLA adapter](../deepseek_v3_d_p/tt/runners/adapters/mla.py). The [decoder layer](tt/layer.py) uses [three-stream residuals](tt/wide.py). |
 | DSA | [Direct attention](tt/dsa_attention.py) uses the [shared indexer](../deepseek_v3_d_p/tt/mla/indexer.py), [sparse KV transport](../deepseek_v3_d_p/tt/mla/sparse_kv_transport.py) and trace manager |
 | GDP | [Flash preparation](tt/gdp_block.py) uses Kimi’s convolution exchange, recurrent scan and relay, with a 128×64 carry and three updates per token |
-| Feed-forward | [Dense FFN](tt/mlp.py), [Flash MoE](tt/moe.py) and the shared [MoE block](../deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
+| Feed-forward | [Shared dense FFN](../deepseek_v3_d_p/tt/tt_ffn.py), [Flash MoE](tt/moe.py) and the shared [MoE block](../deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
 | State | [Storage](tt/kv_cache.py), [geometry](tt/kv_layout.py), [migration](tt/migration.py) and [Blaze handoff](docs/blaze.md) |
 
 ## Local checks

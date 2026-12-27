@@ -9,15 +9,11 @@ from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, pad_chunks
 from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
 from ..reference.weights import FlashWeights
 from .decoder import FlashDecoderStage
 from .migration import migration_stages, serialize_table
-from .model_config import FlashConfig
 from .stage import CHUNK
 
 
@@ -38,38 +34,6 @@ def from_planes(x):
 
 class FlashRuntime(TtPrefillRuntime):
     """Reuse token upload, warm-up inputs, ack records and host sink wiring from Blaze."""
-
-    @classmethod
-    def create(cls, mesh, hf_config, p, path):
-        topology = per_axis_topology(mesh_device=mesh)
-        if topology != (ttnn.Topology.Linear, ttnn.Topology.Ring):
-            raise ValueError("Flash requires Y line and X ring on the opened mesh")
-        cfg = TtPrefillRuntimeConfig(
-            num_layers=p.num_layers,
-            first_layer_idx=p.first_layer_idx,
-            is_first_rank=p.is_first_rank,
-            is_last_rank=p.is_last_rank,
-            kv_only_last_layer=p.kv_only_last_layer,
-            max_seq_len=p.max_seq_len,
-            mesh_shape=p.mesh_shape,
-            sp_axis=p.sp_axis,
-            tp_axis=p.tp_axis,
-            num_links=p.num_links,
-            topology=topology,
-            capacity_factor=p.capacity_factor,
-            gate_fallback_mode=GateComputeMode[p.gate_mode_name],
-            chunk_size=p.chunk_size,
-            num_users=p.num_users,
-            forward_tokens_budget=p.chunk_size * p.forward_chunks,
-            use_trace=p.use_trace,
-            model_cfg=FlashConfig,
-            sparse_kv_cache_format=MlaKvCacheFormat.SCALED_FP8,
-            moe_impl=FlashConfig.MOE_IMPL,
-            tp_shard_kv=True,
-            hf_model_path=path,
-            weight_cache_path=p.weight_cache_path,
-        )
-        return cls(mesh, hf_config, {}, cfg)
 
     @property
     def activation_planes(self):

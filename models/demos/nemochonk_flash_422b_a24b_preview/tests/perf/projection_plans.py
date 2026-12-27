@@ -1,12 +1,41 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inspect the TTNN matmul reduce-scatter plan during a single eager call."""
+"""Check Flash projection schedules against the block cost model."""
 
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 import ttnn
+
+
+def check_flash_plan(plan, layout, width):
+    """Check both packing widths against the same Flash weight and compute model."""
+    from ...scripts.operation_cost import operation_costs
+    from ..moe_reference import check_routed_traffic
+
+    check_routed_traffic(layout)
+    assert (layout["row_tiles_per_sub_block"], layout["down_h_buffers"]) == (4, 4)
+    assert layout["down_k_tiles"] == 28 and layout["down_columns_per_core"] == [8] * 48
+    starts = layout["down_k_first"]
+    assert sorted(zip(starts, layout["down_first_columns"], strict=True)) == [
+        (k, c) for k in range(0, 224, 28) for c in range(0, 48, 8)
+    ]
+    writers = [c for k, c in zip(starts, layout["down_out_first"], strict=True) if k < 112]
+    assert sorted(writers) == list(range(0, 48, 2))
+    if width == 1:
+        engine = plan.layout
+        assert (engine.engine_columns, engine.engine_rows, engine.row_tiles_per_core, engine.k_step_tiles) == (
+            11,
+            10,
+            2,
+            11,
+        )
+        head = next(c for c in operation_costs(1.35) if c["region"] == "head")
+        assert head["input_bytes"] == 640 * (5632 + 1408) * 2
+        for phase, count in head["peak_tile_products"].items():
+            assert count == plan.parts[phase + "_tile_products"]
+        assert head["weight_bytes"] == plan.parts["engine_weight_bytes"] + (5632 // 4) * 512 * 2
 
 
 @contextmanager

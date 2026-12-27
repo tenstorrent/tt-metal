@@ -32,8 +32,8 @@ from ...tt.indexer import SPARSE_DISPATCH_FROM
 from ...tt.kv_cache import AttentionCache
 from ...tt.model_config import FlashConfig
 from ...tt.stage import CHUNK, DEPTH, FlashStage
+from ..dsa_data import FlashInputs, global_ids, prefix_steps, transport_traces
 from ..mesh import stage_mesh
-from .dsa_data import FlashInputs, global_ids, prefix_steps, transport_traces
 from .projection_plans import selected_rows
 
 # Upper median and most distinct historical rows per chip at both 256k and 512k.

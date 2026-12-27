@@ -193,6 +193,17 @@ def tp_gather_matmul_kwargs(mesh_device, rows, width, tuned, grid, topology, axi
     )
 
 
+def tp_gather_projection(hidden_states, weight, compute_config, gather_kwargs):
+    """Gather TP shards during the input matmul. The convolution consumes the resulting BF16 columns in L1."""
+    return ttnn.experimental.all_gather_minimal_matmul_async(
+        input_tensor=hidden_states,
+        weight_tensor=weight,
+        compute_kernel_config=compute_config,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        **gather_kwargs,
+    )[0]
+
+
 @dataclass(frozen=True)
 class KdaState:
     """Caller-owned KDA carries.
@@ -568,13 +579,9 @@ class ttKDA:
         # and output-gate columns, all in place), and its DRAM write would otherwise sit after the last K block,
         # outside the compute.
         if self._fuses_tp_gather(hidden_states):
-            projected = ttnn.experimental.all_gather_minimal_matmul_async(
-                input_tensor=hidden_states,
-                weight_tensor=weights.input_projection,
-                compute_kernel_config=self.input_projection_compute_config,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                **self._tp_gather_kwargs,
-            )[0]
+            projected = tp_gather_projection(
+                hidden_states, weights.input_projection, self.input_projection_compute_config, self._tp_gather_kwargs
+            )
         else:
             projected = ttnn.linear(
                 hidden_states,

@@ -95,7 +95,7 @@ def test_dispatch_rejects_invalid_requests(expect_error):
 
 
 def test_dsa_representatives_require_the_full_stage_pair(expect_error):
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import representatives
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import representatives
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
     # A single hot chip need not make the whole layer the most expensive.
