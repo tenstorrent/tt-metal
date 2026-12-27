@@ -38,6 +38,7 @@ struct IndexerFusedParams {
     uint32_t tp_axis = 1;
     double epsilon = 1e-6;  // packed to fp32 bits for the A compute (compile-time)
     bool rope = false;      // variant rope_hadamard (rope tensors + rotation given)
+    bool ssmax = false;     // multiply preprojected queries by the position-dependent factors
     bool ring = false;      // the open fabric rings the TP axis (planner::discover_tp_fabric)
     uint32_t num_links = 1;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
@@ -73,6 +74,7 @@ struct IndexerFusedInputs {
     const std::optional<Tensor>& sin_matrix;
     const std::optional<Tensor>& trans_matrix;
     const std::optional<Tensor>& rotation;
+    const std::optional<Tensor>& projected_q;
     // Preallocated outputs in return order: q (1, H, S/G, 128) bf8, weights (1, 1, S/G, H) bf16.
     const std::optional<Tensor>& q_output;
     const std::optional<Tensor>& weights_output;

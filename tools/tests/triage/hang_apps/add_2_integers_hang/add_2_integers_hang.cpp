@@ -18,6 +18,7 @@
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
+#include "launch_marker.hpp"
 #include "stop_simulation_on_termination.hpp"
 
 using namespace tt;
@@ -225,6 +226,7 @@ int main() {
     // this throws rather than returning; on the RTL simulator in slow dispatch the wait is unbounded and the process
     // stays blocked here, which is what lets an external debug tool inspect the hung device.
     try {
+        triage_hang_apps::print_launch_marker();
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
     } catch (std::runtime_error& e) {

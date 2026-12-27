@@ -8,13 +8,13 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <utility>
 
-#include "tt-metalium/mesh/legacy/device.hpp"
-#include "tt-metalium/mesh/mesh_device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "mesh_device_impl.hpp"
 #include "mesh_event_impl.hpp"
 #include "mesh_command_queue_base.hpp"
 #include "mesh_workload_impl.hpp"
-#include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/program.hpp>
 #include "dispatch/host_cq.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
@@ -29,8 +29,10 @@
 namespace tt::tt_metal::distributed {
 
 void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload, bool blocking) {
-    // Short-circuit for inactive MeshDevices (no-op)
+    // Short-circuit for inactive MeshDevices: skip compile/load/command generation,
+    // but still forward to the queue so DummyMeshCommandQueue releases held workloads.
     if (mesh_cq.device()->get_device_ids().empty()) {
+        mesh_cq.enqueue_mesh_workload(mesh_workload, blocking);
         return;
     }
 

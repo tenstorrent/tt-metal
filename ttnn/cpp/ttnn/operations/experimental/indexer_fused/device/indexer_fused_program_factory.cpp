@@ -180,7 +180,9 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     Buffer* cos_ta = rope ? cos_buf : gamma.buffer();
     Buffer* sin_ta = rope ? sin_buf : gamma.buffer();
     Buffer* trans_ta = rope ? trans_buf : gamma.buffer();
-    Buffer* rot_ta = rope ? rot_buf : gamma.buffer();
+    Buffer* rot_ta = rot_buf ? rot_buf : gamma.buffer();
+    // The K senders and receivers must agree on the rounds between the first two weight blocks.
+    const uint32_t kw_const_rounds = (rot_buf ? 1u : 0u) + rope_flag;
 
     const CoreRangeSet q_inj_crs = pl::merged(plan.qr_senders);
     const CoreRangeSet kw_inj_crs = pl::merged(plan.kw_senders);
@@ -319,10 +321,14 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
             c[ct::ROPE_ROWS] = plan.q_out_rows;
             c[ct::COL_STRIDE] = plan.col_stride;
             c[ct::ROW_BLOCKS] = row_blocks;
+            c[ct::SSMAX] = attrs.ssmax;
             TensorAccessorArgs(wq_b.mesh_tensor()).append_to(c);
             rd.compile_time_args = std::move(c);
             ArgVec common(ifa::q_reader_common::COUNT, 0u);
             common[ifa::q_reader_common::WQB_ADDR] = wq_b.buffer();
+            if (tensors.projected_q) {
+                common[ifa::q_reader_common::PROJECTED_Q_ADDR] = tensors.projected_q->buffer();
+            }
             rd.emplace_common_runtime_args(as_arg_list(common));
             rd.config = dm_config(DataMovementProcessor::RISCV_1, group.noc);
         }
@@ -381,6 +387,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_ROPE_IN] = ifa::cb::Q_ROPE_IN;
         c[ct::ROPE_ROWS] = rope_rows;
         c[ct::ROW_BLOCKS] = row_blocks;
+        c[ct::SSMAX] = attrs.ssmax;
         q_compute.compile_time_args = std::move(c);
         q_compute.config = ComputeConfigDescriptor{
             .math_fidelity = attrs.math_fidelity,
@@ -405,7 +412,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::WK_TILE_BYTES] = dtype_tile_bytes(wk.dtype());
         c[ct::WP_TILE_BYTES] = dtype_tile_bytes(wp.dtype());
         c[ct::DEPTH_WK] = pl::kDepthA;
-        c[ct::ROPE] = rope_flag;
+        c[ct::CONST_ROUNDS] = kw_const_rounds;
         c[ct::CB_ROT] = ifa::cb::A_ROT;
         c[ct::CB_TRANS] = ifa::cb::A_TRANS;
         c[ct::ROPE_TILE_BYTES] = rope_tile;
@@ -461,6 +468,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_ROT] = ifa::cb::A_ROT;
         c[ct::CB_TRANS] = ifa::cb::A_TRANS;
         c[ct::ROPE_TILE_BYTES] = rope_tile;
+        c[ct::CONST_ROUNDS] = kw_const_rounds;
         c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(hidden.mesh_tensor()).append_to(c);
         TensorAccessorArgs(gamma.mesh_tensor()).append_to(c);
@@ -518,6 +526,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_K_NORM] = ifa::cb::K_NORM;
         c[ct::CB_RELAY_ACC] = ifa::cb::RELAY_ACC;
         c[ct::ROW_BLOCKS] = row_blocks;
+        c[ct::KEY_ROTATION_ONLY] = attrs.ssmax && !rope;
         a_compute.compile_time_args = std::move(c);
         std::vector<uint32_t> common(ifa::a_compute_common::COUNT);
         common[ifa::a_compute_common::P] = t;
@@ -552,7 +561,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::SP] = plan.sp;
         c[ct::S] = plan.in.S;
         c[ct::L] = plan.L;
-        c[ct::CACHE_TILE_BYTES] = bf8_tile;
+        c[ct::CACHE_TILE_BYTES] = dtype_tile_bytes(cache.dtype());
         c[ct::WEIGHTS_TILE_BYTES] = bf16_tile;
         c[ct::POS_PAGE_BYTES] = pos_page;
         c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
@@ -803,7 +812,9 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
                  {cm::TRANS_ADDR, trans}});
         }
         for (uint32_t g = 0; g < n; ++g) {
-            add(ifa::kernel_index::q_reader(g), {{ifa::q_reader_common::WQB_ADDR, wqb}});
+            add(ifa::kernel_index::q_reader(g),
+                {{ifa::q_reader_common::WQB_ADDR, wqb},
+                 {ifa::q_reader_common::PROJECTED_Q_ADDR, opt_addr_of(tensors.projected_q)}});
             add(ifa::kernel_index::q_writer(n, g), {{ifa::q_writer_common::Q_ADDR, q_addr}});
         }
         {

@@ -11,10 +11,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
-
-namespace tt::umd {
-class SysmemBuffer;
-}  // namespace tt::umd
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
 
 namespace tt::tt_metal {
 class CoreRangeSet;

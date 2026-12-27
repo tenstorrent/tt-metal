@@ -5,56 +5,24 @@
 #include <cstdint>
 
 #include "api/compute/eltwise_binary.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t my_chip_id = get_compile_time_arg_val(0);
-constexpr uint32_t ring_size = get_compile_time_arg_val(1);
-constexpr uint32_t tile_granularity = get_compile_time_arg_val(2);
-constexpr uint32_t input_slice_0_cb_id = get_compile_time_arg_val(3);
-constexpr uint32_t input_slice_1_cb_id = get_compile_time_arg_val(4);
-constexpr uint32_t input_slice_2_cb_id = get_compile_time_arg_val(5);
-constexpr uint32_t input_slice_3_cb_id = get_compile_time_arg_val(6);
-constexpr uint32_t input_slice_4_cb_id = get_compile_time_arg_val(7);
-constexpr uint32_t input_slice_5_cb_id = get_compile_time_arg_val(8);
-constexpr uint32_t input_slice_6_cb_id = get_compile_time_arg_val(9);
-constexpr uint32_t input_slice_7_cb_id = get_compile_time_arg_val(10);
-constexpr uint32_t intermediate_slice_0_cb_id = get_compile_time_arg_val(11);
-constexpr uint32_t intermediate_slice_1_cb_id = get_compile_time_arg_val(12);
-constexpr uint32_t intermediate_slice_2_cb_id = get_compile_time_arg_val(13);
-constexpr uint32_t intermediate_slice_3_cb_id = get_compile_time_arg_val(14);
-constexpr uint32_t intermediate_slice_4_cb_id = get_compile_time_arg_val(15);
-constexpr uint32_t intermediate_slice_5_cb_id = get_compile_time_arg_val(16);
-constexpr uint32_t intermediate_slice_6_cb_id = get_compile_time_arg_val(17);
-constexpr uint32_t intermediate_slice_7_cb_id = get_compile_time_arg_val(18);
-constexpr uint32_t compute_cb_id = get_compile_time_arg_val(19);
-
-// NOTE: hardcoded for ring size of 8
-constexpr uint32_t input_slice_cb_ids[8] = {
-    input_slice_0_cb_id,
-    input_slice_1_cb_id,
-    input_slice_2_cb_id,
-    input_slice_3_cb_id,
-    input_slice_4_cb_id,
-    input_slice_5_cb_id,
-    input_slice_6_cb_id,
-    input_slice_7_cb_id};
-
-// NOTE: hardcoded for ring size of 8
-constexpr uint32_t intermediate_slice_cb_ids[8] = {
-    intermediate_slice_0_cb_id,
-    intermediate_slice_1_cb_id,
-    intermediate_slice_2_cb_id,
-    intermediate_slice_3_cb_id,
-    intermediate_slice_4_cb_id,
-    intermediate_slice_5_cb_id,
-    intermediate_slice_6_cb_id,
-    intermediate_slice_7_cb_id};
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
 
 void kernel_main() {
-    uint32_t arg_idx = 0;
-    const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
+    const bool direction = get_arg(args::direction);
+
+    // NOTE: hardcoded for ring size of 8
+    DataflowBufferAnyPattern input_slices[8] = {
+        dfb::in_s0, dfb::in_s1, dfb::in_s2, dfb::in_s3, dfb::in_s4, dfb::in_s5, dfb::in_s6, dfb::in_s7};
+    DataflowBufferAnyPattern intermediate_slices[8] = {
+        dfb::int_s0, dfb::int_s1, dfb::int_s2, dfb::int_s3, dfb::int_s4, dfb::int_s5, dfb::int_s6, dfb::int_s7};
+    DataflowBuffer compute_dfb(dfb::compute);
 
     int slice_idx = direction ? my_chip_id - 1 : my_chip_id + 1;
     for (uint32_t i = 0; i < ring_size; ++i) {
@@ -76,11 +44,11 @@ void kernel_main() {
             actual_slice_idx = slice_idx >= (int)ring_size ? (uint32_t)slice_idx - ring_size : (uint32_t)slice_idx;
         }
 
-        uint32_t input_slice_cb_id = input_slice_cb_ids[actual_slice_idx];
-        uint32_t intermediate_slice_cb_id = intermediate_slice_cb_ids[actual_slice_idx];
-        CircularBuffer cb_input_slice(input_slice_cb_id);
-        CircularBuffer cb_intermediate_slice(intermediate_slice_cb_id);
-        CircularBuffer cb_compute(compute_cb_id);
+        DataflowBufferAnyPattern& input_slice = input_slices[actual_slice_idx];
+        DataflowBufferAnyPattern& intermediate_slice = intermediate_slices[actual_slice_idx];
+        const uint32_t input_slice_cb_id = input_slice.get_id();
+        const uint32_t intermediate_slice_cb_id = intermediate_slice.get_id();
+        constexpr uint32_t compute_cb_id = dfb::compute;
 
         // TODO(#52395): compute_kernel_hw_startup is a call-once API; this mid-kernel re-init (preserving the pre-cleanup full-init behaviour) should become a targeted DST re-arm.
         compute_kernel_hw_startup(input_slice_cb_id, intermediate_slice_cb_id, compute_cb_id);
@@ -89,8 +57,8 @@ void kernel_main() {
         uint32_t tiles_read = start_tiles_read;
         uint32_t tiles_to_read = start_tiles_to_read;
         while (tiles_read < tiles_to_read) {
-            cb_input_slice.wait_front(tile_granularity);
-            cb_intermediate_slice.wait_front(tile_granularity);
+            input_slice.wait_front(tile_granularity);
+            intermediate_slice.wait_front(tile_granularity);
 
             tile_regs_acquire();
             for (uint32_t tile_id = 0; tile_id < tile_granularity; ++tile_id) {
@@ -98,10 +66,10 @@ void kernel_main() {
             }
             tile_regs_commit();
 
-            cb_input_slice.pop_front(tile_granularity);
-            cb_intermediate_slice.pop_front(tile_granularity);
+            input_slice.pop_front(tile_granularity);
+            intermediate_slice.pop_front(tile_granularity);
 
-            cb_compute.reserve_back(tile_granularity);
+            compute_dfb.reserve_back(tile_granularity);
 
             tile_regs_wait();
             for (uint32_t tile_id = 0; tile_id < tile_granularity; ++tile_id) {
@@ -109,7 +77,7 @@ void kernel_main() {
             }
             tile_regs_release();
 
-            cb_compute.push_back(tile_granularity);
+            compute_dfb.push_back(tile_granularity);
             tiles_read += tile_granularity;
         }
 

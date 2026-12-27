@@ -818,14 +818,8 @@ jobs:
             echo "::error::LLK_SLACK_REPORTING_BOT_TOKEN is unset; the gate could not notify Slack."
             exit 0
           fi
-          RESPONSE=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
-            -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
-            -H "Content-type: application/json; charset=utf-8" \
-            --data @slack_payload.json) || true
-          case "$RESPONSE" in
-            *'"ok":true'*) echo "Posted the gate verdict to Slack." ;;
-            *) echo "::error::Slack rejected the gate notification: ${RESPONSE}" ;;
-          esac
+          python3 tt_metal/tt-llk/perf/gate_slack_post.py slack_payload.json ||
+            echo "::error::The gate could not post its Slack notification."
 
   # ===========================================================================
   # Team: ttsim

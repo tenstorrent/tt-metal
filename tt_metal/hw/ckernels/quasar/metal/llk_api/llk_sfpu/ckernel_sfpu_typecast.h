@@ -207,7 +207,7 @@ inline void _calculate_typecast_arith_sfp_rows_() {
                     int_value =
                         sfpi::as<sfpi::vSMag>(sfpi::convert<sfpi::vSMag16>(value, sfpi::RoundMode::NearestEven));
                 }
-                v_endif;
+                v_endif
                 _typecast_store_<DST_FMT, EN_32BIT_DEST>(int_value);
             }
         } else {
@@ -227,7 +227,7 @@ inline void _calculate_typecast_arith_sfp_rows_() {
         sfpi::vInt value = _typecast_load_<sfpi::vInt, SRC_FMT, EN_32BIT_DEST>();
         if constexpr (_typecast_is_unsigned_int_<DST_FMT>() && !_typecast_is_unsigned_int_<SRC_FMT>()) {
             v_if(value < 0) { value = 0; }
-            v_endif;
+            v_endif
         }
         if constexpr (_typecast_is_int8_<DST_FMT>()) {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(_typecast_narrow_to_int8_<DST_FMT>(value));

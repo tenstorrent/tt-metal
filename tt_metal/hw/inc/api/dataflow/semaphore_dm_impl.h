@@ -70,7 +70,7 @@ inline std::uint32_t external_lock_l1_offset(std::uintptr_t l1_offset) {
 inline std::uint32_t cas_ret_slot() {
     std::uint64_t hart;
     asm volatile("csrr %0, mhartid" : "=r"(hart));
-    ASSERT(static_cast<std::uint32_t>(hart) * 4 < MEM_SEM_CAS_RET_SIZE);
+    ASSERT(static_cast<std::uint32_t>(hart) * 4 < MEM_WATCHER_CAS_RET_BASE - MEM_SEM_CAS_RET_BASE);
     return MEM_SEM_CAS_RET_BASE + static_cast<std::uint32_t>(hart) * 4;
 }
 #endif

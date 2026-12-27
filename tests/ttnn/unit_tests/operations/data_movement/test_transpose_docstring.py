@@ -9,7 +9,8 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tt_py_test_utils_common.utility_functions import is_quasar
+from tests.ttnn.utils.docstring_support import (
     UnreadableDocstring,
     check_readable,
     docstring_dtype_layout_params,
@@ -111,10 +112,10 @@ def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape,
     check_readable(pad_value_dtypes)
     memory_config = interleaved_memory_config(buffer_type)
     rank = len(shape)
-    # A swap with the last dim runs a compute kernel that holds BFLOAT16 zeros by value: a BFLOAT16 input leaves out
-    # NaN, as the docstring requires, and -0.0 as well. Values also move into new blocks, so block
+    # On Quasar, a swap with the last dim holds BFLOAT16 values in a format without NaN and -0.0: a BFLOAT16 input
+    # there leaves out NaN, as the docstring requires, and -0.0 as well. Values also move into new blocks, so block
     # floats get values with one exponent.
-    last_dim_bfloat16 = rank - 1 in dims and dtype == ttnn.bfloat16
+    last_dim_bfloat16 = rank - 1 in dims and dtype == ttnn.bfloat16 and is_quasar()
     if rank - 1 in dims and dtype in _BLOCK_FLOATS:
         x = _one_exponent_input(shape)
     else:
@@ -183,8 +184,8 @@ def test_transpose_docstring_sharded_inputs(dtype, layout, memory_layout, sharde
     output_shape = list(shape)
     output_shape[dims[0]], output_shape[dims[1]] = shape[dims[1]], shape[dims[0]]
     core_grid, strategy = _SHARD_GRIDS[memory_layout]
-    # A swap with the last dim holds BFLOAT16 zeros by value and needs input values that are not NaN or -0.0.
-    last_dim_bfloat16 = 3 in dims and dtype == ttnn.bfloat16
+    # On Quasar, a swap with the last dim needs BFLOAT16 input values that are not NaN or -0.0, as the docstring says.
+    last_dim_bfloat16 = 3 in dims and dtype == ttnn.bfloat16 and is_quasar()
     x = full_range_input(shape, dtype, nan=not last_dim_bfloat16, negative_zero=not last_dim_bfloat16)
 
     if sharded == "input":

@@ -15,7 +15,7 @@
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
-#include "tt_metal/api/tt-metalium/vocabulary/hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <algorithm>
 #include <array>
@@ -38,7 +38,7 @@
 #include "llrt/tt_cluster.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include "distributed/mesh_device_impl.hpp"
-#include "tt_metal/api/tt-metalium/execution/slow_dispatch.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>

@@ -30,12 +30,12 @@ inline WorkItemCoords decode_work_item(uint32_t item) {
     return sdpa_items::decode_item(item, q_num_chunks, Sq_chunk_t, q_heads, heads_per_item);
 }
 
-template <uint32_t Ht, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t>
+template <uint32_t Kt, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t>
 inline uint32_t num_kv_steps_of_chunk(uint32_t first_row_tile) {
 #ifdef CAUSAL_MASK
     constexpr bool causal = true;
 #else
     constexpr bool causal = false;
 #endif
-    return sdpa_items::num_kv_steps_of_chunk(causal, Ht, Sq_chunk_t, Sk_chunk_t, first_row_tile);
+    return sdpa_items::num_kv_steps_of_chunk(causal, Kt, Sq_chunk_t, Sk_chunk_t, first_row_tile);
 }

@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
+from typing import Callable
 
 from .model import IP_ORDER
 
@@ -27,6 +32,65 @@ def default_tt_metal_path() -> Path:
 # ─────────────────────────────────────────────────────────────────────────────
 # Subprocesses
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def kill_process_group(proc: subprocess.Popen, grace_s: float) -> None:
+    """SIGTERM the child's process group, then SIGKILL what is left of the group after *grace_s*: the leader may exit
+    on SIGTERM while a descendant ignores it and keeps the device open."""
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    end = time.monotonic() + grace_s
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace_s)
+    while time.monotonic() < end:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:  # the group is gone, or only processes we may not signal are left
+            return
+        time.sleep(0.1)
+    with suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace_s)
+
+
+def run_group(
+    cmd: list[str],
+    env: dict,
+    timeout_s: float,
+    log_path: Path,
+    stop: threading.Event,
+    cwd: Path,
+    grace_s: float,
+    tick: Callable[[], None] = lambda: None,
+) -> tuple[str, subprocess.Popen | None]:
+    """Run one command in its own process group from cwd to its log, calling tick each second: "ok", "fail",
+    "stopped" (its group got SIGTERM, then SIGKILL after grace_s) or "hang" (left running for the caller)."""
+    with open(log_path, "w") as f:
+        try:
+            p = subprocess.Popen(
+                cmd, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, **env}, cwd=str(cwd), start_new_session=True
+            )
+        except OSError as e:  # e.g. the binary is not built
+            f.write(f"{e}\n")
+            return "fail", None
+    deadline = time.monotonic() + timeout_s
+    try:
+        while p.poll() is None:
+            if stop.is_set():
+                kill_process_group(p, grace_s)
+                return "stopped", p
+            if time.monotonic() > deadline:
+                return "hang", p
+            tick()
+            stop.wait(1)
+    except BaseException:  # an interrupt or a failing tick: nothing of the command keeps running
+        kill_process_group(p, grace_s)
+        raise
+    return ("ok" if p.returncode == 0 else "fail"), p
 
 
 def run(cmd: list[str], dry_run: bool = False, **kw) -> subprocess.CompletedProcess:

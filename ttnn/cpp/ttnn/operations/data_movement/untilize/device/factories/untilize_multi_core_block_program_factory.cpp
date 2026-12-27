@@ -29,6 +29,23 @@ using ttnn::operations::data_movement::make_block_plan;
 
 }  // namespace
 
+ttnn::operations::data_movement::BlockL1Fit UntilizeMultiCoreBlockProgramFactory::block_l1_fit(
+    const UntilizeTensorArgs& tensor_args) {
+    const Tensor& a = tensor_args.input;
+    const DataType output_dtype = ttnn::operations::data_movement::untilize_output_dtype(a.dtype());
+    // Same inputs as the make_block_plan call in create_program_artifacts.
+    return ttnn::operations::data_movement::block_l1_fit(
+        BlockDirection::Untilize,
+        BlockCoreOrder::RowMajor,
+        a,
+        a.padded_shape(),
+        tt::tile_size(datatype_to_dataformat_converter(a.dtype())),
+        tt::tile_size(datatype_to_dataformat_converter(output_dtype)),
+        a.tensor_spec().tile().get_height(),
+        a.tensor_spec().tile().get_width(),
+        /*sub_core_grids=*/std::nullopt);
+}
+
 ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreBlockProgramFactory::create_program_artifacts(
     const UntilizeOperationAttributes& operation_attributes,
     const UntilizeTensorArgs& tensor_args,
@@ -264,6 +281,11 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreBlockProgramFactory::c
                                   const BlockBufferSet& set,
                                   uint32_t block_size_col,
                                   uint32_t block_size_row) {
+        // A region can be flagged but hold no cores: a block wider than the tensor leaves no full
+        // column, so the cliff-column region is empty, and so is the full buffer set it would bind.
+        if (cores.empty()) {
+            return;
+        }
         TT_FATAL(
             block_size_row == set.block_tiles,
             "Compute on cores {} expects a block width of {} tiles but its buffers hold {}",

@@ -194,8 +194,8 @@ a tied embedding and LM head.
   at every add: set by `core::apply_precision_config()` or by hand with `set_gradient_reduce_dtype()`, it applies to
   every parameter, including one created or unfrozen later. The stored value alone decides it: a `reduce_dtype`
   passed to `ttml.sync_gradients()`, `synchronize_gradients()` or `ttml.fsdp.fully_shard()` sets the dtype of that sum
-  across devices and nothing else. With `float32` stored, `fully_shard(reduce_dtype=BFLOAT16)` still sums in fp32 from
-  the second micro-batch on; with nothing stored, an explicit `FLOAT32` sums across devices in fp32 while
+  across devices and nothing else. With `float32` stored, `fully_shard(reduce_dtype=BFLOAT16)` still adds the
+  micro-batches' gradient shards in fp32; with nothing stored, an explicit `FLOAT32` sums across devices in fp32 while
   `add_grad()` keeps adding bf16 gradients in bf16. Tensors no module registered, such as activations and the
   memory-efficient runner's `input_detached` (`sources/ttml/models/common/transformer_common.hpp`), keep their
   gradients in the dtype they arrive in, because the backward kernels they feed take bf16. A gradient that is already
@@ -209,9 +209,9 @@ a tied embedding and LM head.
   updates don't change.
   `NoOp`, which updates nothing, only drops them.
 - **FSDP.** `backward_post` keeps the mean shard in fp32 under an fp32 reduce. The next micro-batch's `backward_pre`
-  gathers it back to full size, an fp32 all-gather, twice the bytes of a bf16 one, and the new gradient is added at
-  that size. Adding the new mean into the stored shard instead, as PyTorch's FSDP2 does, would drop that gather; it is
-  left to the FSDP gradient accumulation work in #56901.
+  sets that shard aside, and its `backward_post` adds the new mean shard to it with `add_grad()`, as PyTorch's FSDP2
+  does: the sum over micro-batches runs at the shard's size, and the accumulated gradient is never gathered (see
+  [Gradient accumulation](FSDP.md#gradient-accumulation)).
 - **One rounding before the step.** Fused `AdamW` reads an fp32 gradient as it is, also after `clip_grad_norm()`,
   which scales fp32 gradients in place in fp32. The other consumers that take bf16 gradients install a bf16 copy first
   with `core::cast_fp32_gradients_to_bf16()`, which frees the fp32 gradient: `SGD`, `SGDComposite`, `MorehAdamW`,
@@ -223,7 +223,7 @@ a tied embedding and LM head.
   view, 8 for the moments, 4 for the gradient); with bf16 parameters, 10 instead of 8.
 - **Cost.** Each extra add moves 18 bytes per element in two dispatches, against 6 for a bf16 add, and the second
   micro-batch, whose stored gradient is still bf16, 24 bytes in three: about 30 to 46 ms per micro-batch for every
-  billion gradient elements a chip holds, counted at the gathered size under FSDP. A fused op that adds a bf16 gradient
+  billion gradient elements a chip holds, counted at the shard's size under FSDP. A fused op that adds a bf16 gradient
   into the fp32 one in place would move about 10 bytes in one dispatch (#65669).
 
 Why both operands are cast, with the measurements behind these rules, is in

@@ -43,13 +43,14 @@ import ttnn
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-from dcp_shards import model_shards, shard_arrays
+from dcp_shards import model_shards, optimizer_state, shard_arrays
 from tp_block import TPBlock
 from ttml.common.schedulers import CosineAnnealingScheduler
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.models.llama.transformer import compute_swiglu_intermediate_size
 from ttml.common.utils import set_seed
+from ttml.distributed_checkpointing._ranks import context_rank_and_size
 from ttml.distributed_checkpointing._state_dict import label_of, local_coords
 from ttml.distributed_checkpointing._topology import Label, chunk_boxes, global_shape
 from ttml.distributed_checkpointing._train_state import capture_process_rng, restore_process_rng
@@ -244,13 +245,6 @@ def gather(tensor) -> np.ndarray:
     return np.asarray(Sharding.from_tensor(tensor).gather(tensor)).astype(np.float32)
 
 
-def world_group() -> tuple[int, int]:
-    """``(rank, size)`` of the ranks this process runs with: ``(0, 1)`` outside tt-run."""
-    if ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1:
-        return int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())
-    return 0, 1
-
-
 def agree(ok: bool) -> bool:
     """Whether every rank succeeded so far; an allgather, so a rank that failed never leaves another blocked."""
     if ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1:
@@ -360,7 +354,7 @@ def local_reference(model, params, optimizer, scheduler, loader, config, seed: i
         )
     )
     tag = f"w{rank:03d}"
-    one_process = world_group()[1] == 1
+    one_process = context_rank_and_size()[1] == 1
 
     def dump(kind: str, cname: str, tensor) -> None:
         out[f"label:{kind}:{cname}"] = np.asarray(label_json(tensor))
@@ -374,17 +368,12 @@ def local_reference(model, params, optimizer, scheduler, loader, config, seed: i
     for name, tensor in params.items():
         dump("param", canonical_name(name, config), tensor)
 
-    def walk(node, path):
-        if isinstance(node, ttml.NamedParameters):
-            for name, tensor in node.items():
-                dump("state", "/".join(path) + ":" + canonical_name(name, config), tensor)
-        elif isinstance(node, dict):
-            for key, child in node.items():
-                walk(child, path + (str(key),))
-        else:
-            out["scalar:" + "/".join(path)] = np.asarray(node)
-
-    walk(optimizer.get_state_dict(), ())
+    tensors, scalars = optimizer_state(optimizer)
+    for key, tensor in tensors.items():
+        path, name = key.rsplit(":", 1)
+        dump("state", path + ":" + canonical_name(name, config), tensor)
+    for path, value in scalars.items():
+        out["scalar:" + path] = np.asarray(value)
     # What a resumed run does next: the scheduler's next LRs, the loader's next position and the next draw of each
     # generator (the ttml one as its state text: nothing draws from it on the host). The probes step the scheduler
     # and the loader and draw from the generators, so all three are put back: the dump leaves the run where it found
@@ -724,7 +713,7 @@ def main(argv=None) -> int:
         if opened:
             ttml.close_device_mesh()
         return MESH_OPEN_FAILED
-    rank, size = world_group()
+    rank, size = context_rank_and_size()
 
     def mark(what: str) -> None:
         """Progress markers: when a world is killed for running too long, the last one says which phase hung."""
@@ -837,8 +826,8 @@ def main(argv=None) -> int:
         if result.header.get("step") != args.steps:
             problems.append(f"header step {result.header.get('step')} != {args.steps}")
         expected_restored = ["scheduler", "dataloader"]
-        world_rank = ttnn.distributed_context_world_rank() if size > 1 else 0
-        if str(int(world_rank)) in dcp.read_train_state(args.dir).get("rng", {}).get("ranks", {}):
+        # The generators are stored by position in the saving group, this world's rank here.
+        if str(int(rank)) in dcp.read_train_state(args.dir).get("rng", {}).get("ranks", {}):
             expected_restored += ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init"]
             if "torch" in sys.modules:
                 expected_restored.append("rng.torch")

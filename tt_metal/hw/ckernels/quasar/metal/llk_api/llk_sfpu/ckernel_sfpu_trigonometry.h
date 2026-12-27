@@ -47,9 +47,30 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_endpoint_(sfpi::vFloat x) {
     return e * (0.5f * xy) + xy;
 }
 
-// Both dest modes route through the fp32 bodies, whose endpoint sqrt (_sfpu_sqrt_endpoint_) reads
-// its seed/refinement constants from vConstIntPrgm0 / vConstFloatPrgm1 / vConstFloatPrgm2. The
-// dest-acc template parameter is unused, kept for the signature.
+constexpr float ASIN_ACOS_RECIP_ZERO_GUARD = 0x1p-30f;
+
+// 16-bit Dest endpoint root: hardware sqrt plus one Newton step, y += (x - y*y) / (2y), on the hardware
+// reciprocal. ASIN_ACOS_RECIP_ZERO_GUARD keeps x = 0 at 0 and is below the reciprocal's input precision for
+// x >= 2^-9.
+sfpi_inline sfpi::vFloat _sfpu_sqrt_endpoint_bf16_(sfpi::vFloat x) {
+    sfpi::vFloat y = sfpi::approx_sqrt(x);
+    return (x - y * y) * sfpi::approx_recip(y + y + ASIN_ACOS_RECIP_ZERO_GUARD) + y;
+}
+
+// HW_SQRT selects the 16-bit Dest endpoint root (_sfpu_sqrt_endpoint_bf16_) over the fp32 one (_sfpu_sqrt_endpoint_).
+template <bool HW_SQRT>
+sfpi_inline sfpi::vFloat _sfpu_endpoint_sqrt_(sfpi::vFloat x) {
+    if constexpr (HW_SQRT) {
+        return _sfpu_sqrt_endpoint_bf16_(x);
+    } else {
+        return _sfpu_sqrt_endpoint_(x);
+    }
+}
+
+// Both dest modes route through the fp32 bodies. For a 32-bit Dest their endpoint sqrt
+// (_sfpu_sqrt_endpoint_) reads its seed/refinement constants from vConstIntPrgm0 / vConstFloatPrgm1 /
+// vConstFloatPrgm2; a 16-bit Dest uses _sfpu_sqrt_endpoint_bf16_. The dest-acc template parameter is
+// unused, kept for the signature.
 template <bool is_fp32_dest_acc_en>
 void asin_acos_init() {
     sfpi::vConstIntPrgm0 = 0x5f1110a0;
@@ -117,7 +138,7 @@ sfpi_inline sfpi::vFloat sfpu_tan_fp32(sfpi::vFloat a, sfpi::vInt i, C6 c6, C5 c
         r = s * t + r;
         r = r * t + t;
     }
-    v_endif;
+    v_endif
 
     return r;
 }
@@ -141,7 +162,7 @@ sfpi_inline sfpi::vFloat sfpu_tan_bf16(sfpi::vFloat a, sfpi::vInt i, C2 c2, C1 c
         // Negate to get t = -1/r.
         r = -t * e - t;
     }
-    v_endif;
+    v_endif
 
     return r;
 }
@@ -392,9 +413,9 @@ sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
         // This also avoids the inf * 0 residual produced when approx_recip
         // underflows to zero for very large finite values or infinity.
         v_if(e < 26) { a = _sfpu_reciprocal_gt0_<true>(ax); }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // Minimax approximation of atan(a) on [0, 1].
     {
@@ -419,7 +440,7 @@ sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
 
     // atan(|x|) = pi/2 - atan(1/|x|) for |x| >= 1.
     v_if(e >= 0) { r = pio2 - r; }
-    v_endif;
+    v_endif
 
     r = sfpi::copysgn(r, x);
 
@@ -442,7 +463,7 @@ inline void calculate_atan() {
             // Quasar: sfpi::is_finite spelled out (its nearby() compare leaves the lane mask
             // unchanged on Quasar, as in ckernel_sfpu_isinf_isnan.h).
             v_if(sfpi::exexp(result, sfpi::ExponentMode::Biased) >= 255) { result = sfpi::setsgn(result, 0 /* sgn */); }
-            v_endif;
+            v_endif
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
@@ -451,6 +472,8 @@ inline void calculate_atan() {
     }
 }
 
+// HW_SQRT: take the 16-bit Dest endpoint root, see _sfpu_endpoint_sqrt_.
+template <bool HW_SQRT = false>
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
 
@@ -462,10 +485,10 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::vFloat t = ax - cutoff;
 
     // Reduce the endpoint region using asin(|x|) = pi/2 - 2*asin(sqrt((1 - |x|)/2)).
-    sfpi::vFloat z = _sfpu_sqrt_endpoint_(half_d);
+    sfpi::vFloat z = _sfpu_endpoint_sqrt_<HW_SQRT>(half_d);
 
     v_if(t < 0.0f) { z = ax; }
-    v_endif;
+    v_endif
 
     // Minimax approximation of asin(z) on [0, 0.5625].
     sfpi::vFloat s = z * z;
@@ -485,17 +508,19 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
 
     // Undo the endpoint reduction and restore the input sign.
     v_if(t >= 0.0f) { r = pio2 + neg_two * r; }
-    v_endif;
+    v_endif
 
     r = sfpi::copysgn(r, x);
 
     // Domain error for |x| > 1.
     v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    v_endif
 
     return r;
 }
 
+// HW_SQRT: take the 16-bit Dest endpoint root, see _sfpu_endpoint_sqrt_.
+template <bool HW_SQRT = false>
 sfpi_inline sfpi::vFloat sfpu_acos_fp32(sfpi::vFloat x) {
     sfpi::vFloat r;
     sfpi::vFloat ax = sfpi::abs(x);
@@ -506,10 +531,10 @@ sfpi_inline sfpi::vFloat sfpu_acos_fp32(sfpi::vFloat x) {
 
     // Reduce the endpoint region with sqrt((1 - |x|)/2); the sign mapping below
     // reconstructs acos(x) for both signs of x.
-    sfpi::vFloat z = _sfpu_sqrt_endpoint_(half_d);
+    sfpi::vFloat z = _sfpu_endpoint_sqrt_<HW_SQRT>(half_d);
 
     v_if(t < 0.0f) { z = ax; }
-    v_endif;
+    v_endif
 
     // Minimax approximation of asin(z) on [0, 0.5625].
     sfpi::vFloat s = z * z;
@@ -538,15 +563,15 @@ sfpi_inline sfpi::vFloat sfpu_acos_fp32(sfpi::vFloat x) {
     pio2_bits |= t_bits;
     sfpi::vFloat pio2_pred = sfpi::as<sfpi::vFloat>(pio2_bits);
     v_if(pio2_pred < 0.0f) { r += PI_2; }
-    v_endif;
+    v_endif
 
     // Endpoint reconstruction.
     v_if(t >= 0.0f) { r += r; }
-    v_endif;
+    v_endif
 
     // Domain error for |x| > 1.
     v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    v_endif
 
     return r;
 }
@@ -557,10 +582,9 @@ inline void calculate_asin() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only path
-        // (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode and round once
-        // for a 16-bit Dest.
-        result = sfpu_asin_fp32(in);
+        // One body for both dest modes, in fp32 arithmetic; a 16-bit Dest takes the hardware-sqrt endpoint
+        // (_sfpu_sqrt_endpoint_bf16_) and rounds once to bf16.
+        result = sfpu_asin_fp32<!is_fp32_dest_acc_en /*HW_SQRT*/>(in);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -570,8 +594,8 @@ inline void calculate_asin() {
     }
 }
 
-// asin/acos route through the endpoint sqrt in both dest modes, so the bare inits prime its
-// program registers as well (asin_acos_init ignores its template parameter).
+// The bare inits do not know the dest mode, so they prime the 32-bit Dest endpoint sqrt's program
+// registers as well (asin_acos_init ignores its template parameter).
 inline void asin_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     asin_acos_init<false /* is_fp32_dest_acc_en, unused */>();
@@ -591,10 +615,9 @@ inline void calculate_acos() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only path
-        // (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode and round once
-        // for a 16-bit Dest.
-        result = sfpu_acos_fp32(in);
+        // One body for both dest modes, in fp32 arithmetic; a 16-bit Dest takes the hardware-sqrt endpoint
+        // (_sfpu_sqrt_endpoint_bf16_) and rounds once to bf16.
+        result = sfpu_acos_fp32<!is_fp32_dest_acc_en /*HW_SQRT*/>(in);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -648,7 +671,7 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
         // materialising 2**i directly near overflow boundary.
         y = r * sfpi::as<sfpi::vFloat>(i << 23);
     }
-    v_endif;
+    v_endif
 
     return y;
 }
@@ -665,7 +688,7 @@ inline void calculate_cosh() {
         r *= 0.125f;
         sfpi::vInt q_exp = sfpi::exexp(q);
         v_if(q_exp < 24) { y += r; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
@@ -722,7 +745,7 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x) {
     y = a * std::numeric_limits<float>::infinity();
 
     v_if(i < 130) { y = r * scale + bias; }
-    v_endif;
+    v_endif
 
     return y;
 }
@@ -745,9 +768,9 @@ sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x) {
             // Middle range: sinh(abs(x)) = 0.5t + 0.5t/(t+1), with t = 4q.
             y = y * r + y;
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
     return sfpi::copysgn(y, x);
 }
 
@@ -904,7 +927,7 @@ inline void _calculate_sine_(const int iterations) {
             // odd so flip the sign
             v *= -1;
         }
-        v_endif;
+        v_endif
         sfpi::dst_reg[0] = v;
         sfpi::dst_reg++;
     }
@@ -927,7 +950,7 @@ inline void _calculate_cosine_(const int iterations) {
             // odd so flip the sign
             v *= -1;
         }
-        v_endif;
+        v_endif
         sfpi::dst_reg[0] = v;
         sfpi::dst_reg++;
     }
@@ -964,7 +987,7 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
 
     // sqrt(0) must be exactly 0; the reciprocal seed produces inf*0 = NaN there.
     v_if(x == 0.0f) { a = 0.0f; }
-    v_endif;
+    v_endif
     return a;
 }
 
@@ -1002,7 +1025,7 @@ inline void calculate_acosh() {
         // The large region falls through the predicated block and keeps arg = x-1.
         sfpi::vFloat arg = inp - 1.0f;
         v_if(inp < LOG1P_LARGE) { arg = arg + _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>((inp + 1.0f) * arg); }
-        v_endif;
+        v_endif
 
         // [FIX] Pass arg directly to log1p. The prior code round-tripped through
         // dst_reg[0] (store arg, reload), but on Quasar that mid-kernel Dest
@@ -1011,12 +1034,12 @@ inline void calculate_acosh() {
         sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(arg);
         // Large region carries the extra ln(2) from acosh(x) ~= LN2 + ln(x).
         v_if(inp >= LOG1P_LARGE) { res = res + LN2; }
-        v_endif;
+        v_endif
 
         // Domain fix-ups: x == 1 -> +0, x < 1 -> NaN.
         v_if(inp == 1.0f) { res = 0.0f; }
         v_elseif(inp < 1.0f) { res = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
@@ -1065,7 +1088,7 @@ inline void calculate_asinh() {
             sfpi::vFloat root = _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>(inp * inp + 1.0f);
             arg = a + (inp * inp) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(1.0f + root);
         }
-        v_endif;
+        v_endif
 
         // [FIX] Pass arg directly to log1p (see acosh): the Quasar mid-kernel Dest
         // store->reload returns the stale pre-store value.
@@ -1073,7 +1096,7 @@ inline void calculate_asinh() {
         // Recompute |x| rather than hold it across log1p, which leaves no LReg free.
         a = sfpi::abs(inp);
         v_if(a >= LOG1P_LARGE) { res = res + LN2; }
-        v_endif;
+        v_endif
 
         // Small region (|x| < 0.75): asinh(|x|) = |x| * P(x^2), a degree-6 (in x^2)
         // minimax fit (<=1 ulp on [0, 0.75]). No sqrt/reciprocal/log1p here.
@@ -1088,7 +1111,7 @@ inline void calculate_asinh() {
             p = p * s + 1.000000000e+00f;
             res = a * p;
         }
-        v_endif;
+        v_endif
 
         // res is asinh(|x|) >= 0; restore the original sign.
         res = sfpi::copysgn(res, inp);
@@ -1119,7 +1142,7 @@ inline void calculate_atanh() {
         // Clamp |x| >= 1 lanes to 0 so the interior formula stays finite there;
         // those lanes are overwritten by the boundary fix-up below.
         v_if(a >= 1.0f) { a = 0.0f; }
-        v_endif;
+        v_endif
 
         // Build the log1p argument. The boundary lanes are restored from `inp`
         // afterwards.
@@ -1139,7 +1162,7 @@ inline void calculate_atanh() {
             sfpi::vFloat inf = std::numeric_limits<float>::infinity();
             res = sfpi::copysgn(inf, inp);
         }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);

@@ -356,22 +356,24 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
 
     const bool enable_split_reader =
         is_split_reader_supported(a.memory_config().memory_layout(), is_conv_1d_depthwise_conv, act_block_h_ntiles) &&
-        force_split_reader.value_or(is_split_reader_viable(
-            a.memory_config().memory_layout(),
-            act_block_h_ntiles,
-            input_channels_padded,
-            filter_w,
-            device->arch(),
-            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
-            a.dtype(),
-            parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
-            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
-            dilation_w,
-            per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles,
-            act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output.dtype(),
-            enable_activation_reuse));
+        (force_split_reader.has_value()
+             ? *force_split_reader
+             : is_split_reader_viable(
+                   a.memory_config().memory_layout(),
+                   act_block_h_ntiles,
+                   input_channels_padded,
+                   filter_w,
+                   device->arch(),
+                   tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
+                   a.dtype(),
+                   parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
+                   tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
+                   dilation_w,
+                   per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles,
+                   act_block_w_ntiles,
+                   fp32_dest_acc_en,
+                   output.dtype(),
+                   enable_activation_reuse));
     log_debug(
         tt::LogOp,
         "force_split_reader: {}, enable_split_reader: {}, num_blocks_act_h: {}, "
@@ -1514,22 +1516,24 @@ tt::tt_metal::WorkloadDescriptor Conv2dShardedProgramFactory::create_workload_de
 
     const bool enable_split_reader =
         is_split_reader_supported(a.memory_config().memory_layout(), is_conv_1d_depthwise_conv, act_block_h_ntiles) &&
-        force_split_reader.value_or(is_split_reader_viable(
-            a.memory_config().memory_layout(),
-            act_block_h_ntiles,
-            input_channels_padded,
-            filter_w,
-            a.device()->arch(),
-            tt::tt_metal::experimental::get_device_properties(*a.device()).node_local_mem_alignment(),
-            a.dtype(),
-            parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
-            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
-            dilation_w,
-            parallelization_config.per_core_out_matrix_height_ntile / block_config.act_block_h_ntiles,
-            block_config.act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output_tensor.dtype(),
-            enable_activation_reuse));
+        (force_split_reader.has_value()
+             ? *force_split_reader
+             : is_split_reader_viable(
+                   a.memory_config().memory_layout(),
+                   act_block_h_ntiles,
+                   input_channels_padded,
+                   filter_w,
+                   a.device()->arch(),
+                   tt::tt_metal::experimental::get_device_properties(*a.device()).node_local_mem_alignment(),
+                   a.dtype(),
+                   parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
+                   tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
+                   dilation_w,
+                   parallelization_config.per_core_out_matrix_height_ntile / block_config.act_block_h_ntiles,
+                   block_config.act_block_w_ntiles,
+                   fp32_dest_acc_en,
+                   output_tensor.dtype(),
+                   enable_activation_reuse));
 
     uint32_t act_block_h_nsubblocks_split = block_config.act_block_h_ntiles;
     uint32_t act_block_h_nsubblocks_split_last = 0;

@@ -14,7 +14,9 @@ namespace ttnn::operations::experimental::quasar {
 
 // Quasar (Metal 2.0) softmax. Same contract as ttnn::softmax for the interleaved, non-sharded case over
 // the last or second-to-last dimension: softmax(x) = exp(x - max(x)) / sum(exp(x - max(x))) along `dim`
-// (numeric_stable=False skips the max subtraction).
+// (numeric_stable=False skips the max subtraction). Without a compute_kernel_config the op resolves the config
+// ttnn::softmax resolves for the same input; the output keeps the input's dtype and, without a memory_config,
+// its memory config.
 Tensor softmax(
     const Tensor& input_tensor,
     int dim = -1,
