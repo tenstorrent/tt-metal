@@ -179,12 +179,16 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t behind = ring ? sp_size - 1 : sp_size - 1 - ahead;
     const auto [batch_heads, key_dim] = relay_state_geometry(in);
     const uint32_t kt = key_dim / tt::constants::TILE_HEIGHT;
-    const uint32_t state_tiles = kt * kt;
+    const uint32_t vt = in.initial_state.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t state_tiles = kt * vt;
+    const uint32_t summary_tiles = kt * kt;
     const uint32_t state_tile = tt::constants::TILE_HW * sizeof(float);
     const uint32_t summary_tile = tt::constants::TILE_HW * sizeof(uint16_t);
     const uint32_t heads_per_link = (batch_heads + attrs.num_links - 1) / attrs.num_links;
     const uint32_t num_chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
-    const uint32_t cores_per_head = relay_chunk_scan_cores_per_head(attrs.cores.size(), batch_heads, attrs.num_links);
+    const uint32_t relay_heads = in.landing.memory_config().shard_spec()->shape[0] / (relay_landing_slots * key_dim);
+    const RelayPlacement placement{batch_heads, attrs.num_links, relay_heads};
+    const uint32_t cores_per_head = placement.cores_per_head(attrs.cores.size());
     const uint32_t core_chunks = num_chunks / cores_per_head;
     const uint32_t grid_y = mesh->compute_with_storage_grid_size().y;
     // The correction cores' layout (kernels/correction_core.hpp): head h's are a column from row first_row.
@@ -316,8 +320,7 @@ tt::tt_metal::ProgramDescriptor build_program(
             const uint32_t step = (h / stored_heads + sp_size - sp_rank) % sp_size;
             return step == 0 ? 0u : reaching(step);
         }
-        const uint32_t link_cores =
-            relay_chunk_scan_link_relay_cores(batch_heads, attrs.num_links, h % attrs.num_links);
+        const uint32_t link_cores = placement.link_cores(h % attrs.num_links);
         return alternate ? 1u << (h / attrs.num_links % link_cores % 2)
                          : uint32_t(relay_range != 0) | uint32_t(back_range != 0) << 1;
     };
@@ -329,13 +332,10 @@ tt::tt_metal::ProgramDescriptor build_program(
     const std::vector<CoreCoord> sender_cores(
         attrs.cores.begin() + correction_cores.size(),
         attrs.cores.begin() + correction_cores.size() + 2 * attrs.num_links);
-    // The relay cores run the hop, each for up to relay_chunk_scan_heads_per_relay_core heads of one link.
-    constexpr uint32_t relay_heads = relay_chunk_scan_heads_per_relay_core;
-    const std::vector<CoreCoord> relay_cores(
-        attrs.cores.end() - relay_chunk_scan_relay_cores(batch_heads, attrs.num_links), attrs.cores.end());
+    const std::vector<CoreCoord> relay_cores(attrs.cores.end() - placement.relay_cores(), attrs.cores.end());
     std::vector<std::vector<uint32_t>> relay_core_heads(relay_cores.size());
     for (uint32_t h = 0; h < batch_heads; ++h) {
-        relay_core_heads[relay_chunk_scan_relay_slot(h, batch_heads, attrs.num_links).core].push_back(h);
+        relay_core_heads[placement.slot(h).core].push_back(h);
     }
     // The output gate x @ W: every core of a head forms its chunks' rows of it. The cores at a place of a batch's heads
     // need the same rows of x: each run of them along a row or column reads x and multicasts it along the run, on the
@@ -363,75 +363,116 @@ tt::tt_metal::ProgramDescriptor build_program(
         }
         return cb;
     };
-    const auto output_format = tt::tt_metal::datatype_to_dataformat_converter(attrs.output_dtype);
-    const uint32_t factor_bytes = (streamed ? 1 : core_chunks) * kt * tt::tile_size(output_format);
-    const auto x_format = tt::tt_metal::datatype_to_dataformat_converter(in.gate_input.dtype());
-    const auto w_format = tt::tt_metal::datatype_to_dataformat_converter(in.gate_weight.dtype());
-    const uint32_t gate_k = in.gate_input.padded_shape()[-1] / tt::constants::TILE_WIDTH;
-    const uint32_t gate_bytes = core_chunks * kt * state_tile;
-    // In the workspace, on the correction cores: K blocks of x (after the matmul, each chunk's sigmoid(gate) * weight),
-    // then K blocks of W. x's and W's buffers hold `depth` K tiles in 3 and 4 slots, the largest depth that fits, in
-    // the smallest K blocks whose slots have read transaction ids (gate_matmul_dataflow.hpp): small blocks keep reads
-    // and multicasts close behind the matmul.
-    const auto x_block = [&](uint32_t kb) { return core_chunks * kb * tt::tile_size(x_format); };
-    const auto w_block = [&](uint32_t kb) { return kb * kt * tt::tile_size(w_format); };
-    const auto gate_buffers = [&](uint32_t kb, uint32_t depth) {
-        return std::array{
-            shared_cb(
-                {},
-                {{cb_gin0, x_format, 3 * depth / kb * x_block(kb), x_block(kb)},
-                 {cb_gate_factor, output_format, factor_bytes, factor_bytes}}),
-            shared_cb({}, {{cb_gin1, w_format, 4 * depth / kb * w_block(kb), w_block(kb)}})};
-    };
-    const auto& workspace_shard = in.gate_workspace.memory_config().shard_spec()->shape;
-    const uint32_t workspace_bytes = workspace_shard[0] * workspace_shard[1] * in.gate_workspace.element_size();
-    // The buffers fit the workspace, and each slot of x's and W's (a buffer they share an address with can make more)
-    // reads under its own transaction id, of which there are 15.
-    const auto fits = [&](uint32_t kb, uint32_t depth) {
-        const auto buffers = gate_buffers(kb, depth);
-        return buffers[0].total_size + buffers[1].total_size <= workspace_bytes &&
-               buffers[0].total_size / x_block(kb) <= 15 && buffers[1].total_size / w_block(kb) <= 15;
-    };
-    uint32_t gate_depth = 0;
-    for (const uint32_t depth : {8u, 4u, 2u}) {
-        if (gate_depth == 0 && gate_k % depth == 0 && fits(depth, depth)) {
-            gate_depth = depth;
+    const bool raw = attrs.raw_output_width != 0;
+    const uint32_t output_tiles = raw ? attrs.raw_output_width / tt::constants::TILE_WIDTH : kt;
+    uint32_t gate_k = 0;
+    uint32_t gate_kb = 1;
+    const auto add_gate_buffers = [&](const tt::tt_metal::CoreRangeSet& correction_set) {
+        const auto tile_cb = [&](uint32_t index, uint32_t tiles, tt::tt_metal::DataType dtype) {
+            const auto format = tt::tt_metal::datatype_to_dataformat_converter(dtype);
+            return kda_factory_detail::cb_descriptor(index, tiles, tt::tile_size(format), format, correction_set);
+        };
+        const auto output_format = tt::tt_metal::datatype_to_dataformat_converter(attrs.output_dtype);
+        const uint32_t factor_bytes = (streamed ? 1 : core_chunks) * kt * tt::tile_size(output_format);
+        const auto x_format = tt::tt_metal::datatype_to_dataformat_converter(in.gate_input->dtype());
+        const auto w_format = tt::tt_metal::datatype_to_dataformat_converter(in.gate_weight->dtype());
+        gate_k = in.gate_input->padded_shape()[-1] / tt::constants::TILE_WIDTH;
+        const uint32_t gate_bytes = core_chunks * kt * state_tile;
+        // In the workspace, on the correction cores: K blocks of x (after the matmul, each chunk's sigmoid(gate) *
+        // weight), then K blocks of W. x's and W's buffers hold `depth` K tiles in 3 and 4 slots, the largest depth
+        // that fits, in the smallest K blocks whose slots have read transaction ids (gate_matmul_dataflow.hpp): small
+        // blocks keep reads and multicasts close behind the matmul.
+        const auto x_block = [&](uint32_t kb) { return core_chunks * kb * tt::tile_size(x_format); };
+        const auto w_block = [&](uint32_t kb) { return kb * kt * tt::tile_size(w_format); };
+        const auto gate_buffers = [&](uint32_t kb, uint32_t depth) {
+            return std::array{
+                shared_cb(
+                    {},
+                    {{cb_gin0, x_format, 3 * depth / kb * x_block(kb), x_block(kb)},
+                     {cb_gate_factor, output_format, factor_bytes, factor_bytes}}),
+                shared_cb({}, {{cb_gin1, w_format, 4 * depth / kb * w_block(kb), w_block(kb)}})};
+        };
+        const auto& workspace_shard = in.gate_workspace->memory_config().shard_spec()->shape;
+        const uint32_t workspace_bytes = workspace_shard[0] * workspace_shard[1] * in.gate_workspace->element_size();
+        // The buffers fit the workspace, and each slot of x's and W's (a buffer they share an address with can make
+        // more) reads under its own transaction id, of which there are 15.
+        const auto fits = [&](uint32_t kb, uint32_t depth) {
+            const auto buffers = gate_buffers(kb, depth);
+            return buffers[0].total_size + buffers[1].total_size <= workspace_bytes &&
+                   buffers[0].total_size / x_block(kb) <= 15 && buffers[1].total_size / w_block(kb) <= 15;
+        };
+        uint32_t gate_depth = 0;
+        for (const uint32_t depth : {8u, 4u, 2u}) {
+            if (gate_depth == 0 && gate_k % depth == 0 && fits(depth, depth)) {
+                gate_depth = depth;
+            }
         }
-    }
-    TT_FATAL(
-        gate_depth != 0,
-        "relay_chunk_scan: the output gate's buffers do not fit gate_workspace's {} B per core",
-        workspace_bytes);
-    uint32_t gate_kb = gate_depth;
-    while (gate_kb > 2 && fits(gate_kb / 2, gate_depth)) {
-        gate_kb /= 2;
-    }
-    // x is shared among the cores at a place of a batch's heads.
+        TT_FATAL(
+            gate_depth != 0,
+            "relay_chunk_scan: the output gate's buffers do not fit gate_workspace's {} B per core",
+            workspace_bytes);
+        gate_kb = gate_depth;
+        while (gate_kb > 2 && fits(gate_kb / 2, gate_depth)) {
+            gate_kb /= 2;
+        }
+        auto gate_cbs = gate_buffers(gate_kb, gate_depth);
+        for (auto& cb : gate_cbs) {
+            cb.core_ranges = correction_set;
+            cb.tensor = &in.gate_workspace->mesh_tensor();
+        }
+        gate_cbs[1].address_offset = gate_cbs[0].total_size;
+        desc.cbs.insert(
+            desc.cbs.end(),
+            {
+                // In place, the difference reuses each chunk's FP32 gate rows after compute forms its factors.
+                // With streamed terms it needs a separate row because the difference precedes the factors.
+                streamed ? kda_factory_detail::cb_descriptor(
+                               cb_gate, core_chunks * kt, state_tile, tt::DataFormat::Float32, correction_set)
+                         : shared_cb(
+                               correction_set,
+                               {{cb_gate, tt::DataFormat::Float32, gate_bytes, gate_bytes},
+                                {cb_diff, tt::DataFormat::Float32, core_chunks * kt * state_tile, gate_bytes}}),
+                std::move(gate_cbs[0]),
+                std::move(gate_cbs[1]),
+                kda_factory_detail::cb_descriptor(
+                    cb_progress, 1, 2 * gate_progress_words * sizeof(uint32_t), tt::DataFormat::UInt32, correction_set),
+                // The squares feed only the row means: in the output's precision.
+                tile_cb(cb_square, kt, attrs.output_dtype),
+                kda_factory_detail::cb_descriptor(
+                    cb_scaler, 1, summary_tile, tt::DataFormat::Float16_b, correction_set),
+                kda_factory_detail::cb_descriptor(cb_inv_rms, 1, state_tile, tt::DataFormat::Float32, correction_set),
+                tile_cb(cb_weight, kt, in.norm_weight->dtype()),
+                tile_cb(cb_weight_rows, kt, in.norm_weight->dtype()),
+                // One normalized row, single-buffered: L1 beside the in-place terms has no room for two.
+                tile_cb(cb_norm, kt, attrs.output_dtype),
+            });
+    };
     const uint32_t batches = batch_heads / attrs.num_heads;
     const uint32_t gate_x_groups = batches * cores_per_head;
     std::vector<std::vector<GateSet>> gate_groups;
-    for (uint32_t b = 0; b < batches; ++b) {
-        for (uint32_t place = 0; place < cores_per_head; ++place) {
-            std::vector<CoreCoord> members;
-            for (uint32_t h = b * attrs.num_heads; h < (b + 1) * attrs.num_heads; ++h) {
-                members.push_back(correction_cores[h * cores_per_head + place]);
-            }
-            auto& sets = gate_groups.emplace_back();
-            for (const auto& run : core_runs(members)) {
-                auto& set = sets.emplace_back(GateSet{.leader = run.back()});
-                set.receivers.assign(run.begin(), run.end() - 1);
+    if (!raw) {
+        for (uint32_t b = 0; b < batches; ++b) {
+            for (uint32_t place = 0; place < cores_per_head; ++place) {
+                std::vector<CoreCoord> members;
+                for (uint32_t h = b * attrs.num_heads; h < (b + 1) * attrs.num_heads; ++h) {
+                    members.push_back(correction_cores[h * cores_per_head + place]);
+                }
+                auto& sets = gate_groups.emplace_back();
+                for (const auto& run : core_runs(members)) {
+                    auto& set = sets.emplace_back(GateSet{.leader = run.back()});
+                    set.receivers.assign(run.begin(), run.end() - 1);
+                }
             }
         }
+        for (uint32_t h = 0; h < batch_heads; ++h) {
+            const auto first = correction_cores.begin() + h * cores_per_head;
+            gate_groups.push_back({GateSet{*first, {first + 1, first + cores_per_head}}});
+        }
     }
-    for (uint32_t h = 0; h < batch_heads; ++h) {
-        const auto first = correction_cores.begin() + h * cores_per_head;
-        gate_groups.push_back({GateSet{*first, {first + 1, first + cores_per_head}}});
-    }
-    const auto gate_table = gate_set_table(*mesh, gate_groups);
+    const auto gate_table = raw ? std::vector<uint32_t>{} : gate_set_table(*mesh, gate_groups);
     const uint32_t local_k = in.gate_local ? in.gate_local->padded_shape()[-1] / tt::constants::TILE_WIDTH : 0;
-    const uint32_t gate_columns = in.gate_weight.padded_shape()[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t gate_columns = raw ? 0 : in.gate_weight->padded_shape()[-1] / tt::constants::TILE_WIDTH;
     const uint32_t tp_rank = mesh->shape().dims() == 2 ? coord[1 - axis] : 0;
-    const auto& gate_local = in.gate_local.value_or(in.gate_input);
 
     const auto correction_set = kda_factory_detail::merged_core_set(correction_cores);
     const auto relay_set = kda_factory_detail::merged_core_set(relay_cores);
@@ -443,12 +484,15 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t sender_slots = relay_chunk_scan_sender_slots(kt, mesh->arch());
     const auto device_props = tt::tt_metal::experimental::get_device_properties(*mesh);
     const uint32_t chron_slot_bytes = std::max(device_props.dram_alignment(), device_props.node_local_mem_alignment());
-    // The landing buffer on each relay core, in place: a K x K entry state per head slot, then a final state per slot.
+    // Retain the square landing reservation. Once all entry states have been consumed,
+    // cb_fe reuses the first half for the full K x K transition across a split.
+    // Both state views pack the K x V heads together at the start of their own half.
     const auto landing_cb = [&](uint32_t index, uint32_t first_slot) {
+        const uint32_t tiles = index == cb_fe ? summary_tiles : state_tiles;
         auto cb = kda_factory_detail::cb_descriptor(
-            index, relay_heads * state_tiles, state_tile, tt::DataFormat::Float32, relay_set);
+            index, relay_heads * tiles, state_tile, tt::DataFormat::Float32, relay_set);
         cb.tensor = &in.landing.mesh_tensor();
-        cb.address_offset = first_slot * state_tiles * state_tile;
+        cb.address_offset = first_slot * summary_tiles * state_tile;
         return cb;
     };
     // A chunk row of F(0) then of F(I). In place, the core's whole terms shard: its chunk rows of F(0), then of F(I).
@@ -458,16 +502,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     if (!streamed) {
         terms_cb.tensor = &in.terms.mesh_tensor();
     }
-    const auto tile_cb = [&](uint32_t index, uint32_t tiles, tt::tt_metal::DataType dtype) {
-        const auto format = tt::tt_metal::datatype_to_dataformat_converter(dtype);
-        return kda_factory_detail::cb_descriptor(index, tiles, tt::tile_size(format), format, correction_set);
-    };
-    auto gate_cbs = gate_buffers(gate_kb, gate_depth);
-    for (auto& cb : gate_cbs) {
-        cb.core_ranges = correction_set;
-        cb.tensor = &in.gate_workspace.mesh_tensor();
-    }
-    gate_cbs[1].address_offset = gate_cbs[0].total_size;
+
     const auto control_set = correction_set.merge(relay_set);
     desc.cbs = {
         // First the buffers both roles take at one address: the seeds, which a head's relay core writes into its
@@ -484,37 +519,19 @@ tt::tt_metal::ProgramDescriptor build_program(
         kda_factory_detail::cb_descriptor(
             cb_stage, 1, sender_slots * kt * state_tile, tt::DataFormat::Float32, sender_set),
         std::move(terms_cb),
-        // Every chunk's gate rows, FP32, which the matmul accumulates in place; in place, then the differences, which
-        // compute forms once the gate rows have become factors (streamed, each chunk's difference comes before its
-        // factors, so it has a row of its own).
-        streamed ? kda_factory_detail::cb_descriptor(
-                       cb_gate, core_chunks * kt, state_tile, tt::DataFormat::Float32, correction_set)
-                 : shared_cb(
-                       correction_set,
-                       {{cb_gate, tt::DataFormat::Float32, gate_bytes, gate_bytes},
-                        {cb_diff, tt::DataFormat::Float32, core_chunks * kt * state_tile, gate_bytes}}),
-        std::move(gate_cbs[0]),
-        std::move(gate_cbs[1]),
-        kda_factory_detail::cb_descriptor(
-            cb_progress, 1, 2 * gate_progress_words * sizeof(uint32_t), tt::DataFormat::UInt32, correction_set),
-        // One FP32 chunk row, which compute normalizes itself.
-        kda_factory_detail::cb_descriptor(cb_out, kt, state_tile, tt::DataFormat::Float32, correction_set),
-        // The squares feed only the row means: in the output's precision.
-        tile_cb(cb_square, kt, attrs.output_dtype),
-        kda_factory_detail::cb_descriptor(cb_scaler, 1, summary_tile, tt::DataFormat::Float16_b, correction_set),
-        kda_factory_detail::cb_descriptor(cb_inv_rms, 1, state_tile, tt::DataFormat::Float32, correction_set),
-        tile_cb(cb_weight, kt, in.norm_weight.dtype()),
-        tile_cb(cb_weight_rows, kt, in.norm_weight.dtype()),
-        // One normalized row, single-buffered: L1 beside the in-place terms has no room for two.
-        tile_cb(cb_norm, kt, attrs.output_dtype),
+        // Raw rows pass directly to the writer. Otherwise compute normalizes them before writing.
+        kda_factory_detail::cb_descriptor(cb_out, output_tiles, state_tile, tt::DataFormat::Float32, correction_set),
         // The relay core's heads' [E | B], one head after the other; on the first rank, once the hops are done, the
         // heads' final transitions (FP32): E in the entry states' landing slots, B in cb_b's storage.
         kda_factory_detail::cb_descriptor(
-            cb_e, relay_heads * state_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
+            cb_e, relay_heads * summary_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
         shared_cb(
             relay_set,
-            {{cb_b, tt::DataFormat::Float16_b, relay_heads * state_tiles * summary_tile, state_tiles * summary_tile},
-             {cb_fb, tt::DataFormat::Float32, relay_heads * state_tiles * state_tile, state_tiles * state_tile}}),
+            {{cb_b,
+              tt::DataFormat::Float16_b,
+              relay_heads * summary_tiles * summary_tile,
+              summary_tiles * summary_tile},
+             {cb_fb, tt::DataFormat::Float32, relay_heads * summary_tiles * state_tile, summary_tiles * state_tile}}),
         landing_cb(cb_fe, 0),
         landing_cb(cb_ein, 0),
         landing_cb(cb_ein_exact, 0),
@@ -522,9 +539,15 @@ tt::tt_metal::ProgramDescriptor build_program(
         landing_cb(cb_p, relay_heads),
         landing_cb(cb_p_exact, relay_heads),
     };
-    if (streamed) {
-        desc.cbs.push_back(
-            kda_factory_detail::cb_descriptor(cb_diff, kt, state_tile, tt::DataFormat::Float32, correction_set));
+    if (raw) {
+        desc.cbs.push_back(kda_factory_detail::cb_descriptor(
+            cb_diff, (streamed ? 1 : core_chunks) * kt, state_tile, tt::DataFormat::Float32, correction_set));
+    } else {
+        add_gate_buffers(correction_set);
+        if (streamed) {
+            desc.cbs.push_back(
+                kda_factory_detail::cb_descriptor(cb_diff, kt, state_tile, tt::DataFormat::Float32, correction_set));
+        }
     }
     for (uint32_t slot = 0; slot < relay_heads; ++slot) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
@@ -563,9 +586,9 @@ tt::tt_metal::ProgramDescriptor build_program(
              x_valid_semaphore_id,
              w_valid_semaphore_id,
              gate_progress_words});
-        tt::tt_metal::TensorAccessorArgs(in.gate_input.mesh_tensor()).append_to(ct);
-        tt::tt_metal::TensorAccessorArgs(gate_local.mesh_tensor()).append_to(ct);
-        tt::tt_metal::TensorAccessorArgs(in.gate_weight.mesh_tensor()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(in.gate_input->mesh_tensor()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs((in.gate_local ? *in.gate_local : *in.gate_input).mesh_tensor()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(in.gate_weight->mesh_tensor()).append_to(ct);
     };
     // The chronology every reader derives: actual_start, the slab index and the optional valid end.
     std::vector<uint32_t> slab_ct;
@@ -599,15 +622,27 @@ tt::tt_metal::ProgramDescriptor build_program(
          heads_per_column,
          first_row});
     tt::tt_metal::TensorAccessorArgs(in.terms.mesh_tensor()).append_to(reader_ct);
-    reader_ct.insert(reader_ct.end(), {cb_scaler, cb_gate, cb_weight, attrs.num_heads});
-    tt::tt_metal::TensorAccessorArgs(in.norm_weight.mesh_tensor()).append_to(reader_ct);
-    // The output gate's operands, whose common args follow the norm weight.
-    append_gate_ct(reader_ct, 6);
+    if (!raw) {
+        reader_ct.insert(reader_ct.end(), {cb_scaler, cb_gate, cb_weight, attrs.num_heads});
+        tt::tt_metal::TensorAccessorArgs(in.norm_weight->mesh_tensor()).append_to(reader_ct);
+        // The output gate's operands, whose common args follow the norm weight.
+        append_gate_ct(reader_ct, 6);
+    }
     std::vector<uint32_t> writer_ct = {
-        cb_chron, cb_norm, kt, num_chunks, cores_per_head, heads_per_column, core_chunks, first_row, attrs.num_heads};
+        cb_chron,
+        raw ? cb_out : cb_norm,
+        output_tiles,
+        num_chunks,
+        cores_per_head,
+        heads_per_column,
+        core_chunks,
+        first_row,
+        attrs.num_heads};
     tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct);
     // The output gate's operands, whose common args follow the output.
-    append_gate_ct(writer_ct, 1);
+    if (!raw) {
+        append_gate_ct(writer_ct, 1);
+    }
     std::vector<uint32_t> relay_reader_ct;
     append_chronology_ct(relay_reader_ct);
     relay_reader_ct.insert(
@@ -666,10 +701,12 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (const uint32_t exact : {cb_ein_exact, cb_p_exact, cb_fb}) {
         relay_compute_config.unpack_to_dest_mode[exact] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
-    // The FP32 gate rows, and an FP32 output's g, reach DST exactly.
-    compute_config.unpack_to_dest_mode[cb_gate] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-    if (attrs.output_dtype == tt::tt_metal::DataType::FLOAT32) {
-        compute_config.unpack_to_dest_mode[cb_gate_factor] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    if (!raw) {
+        // The FP32 gate rows, and an FP32 output's g, reach DST exactly.
+        compute_config.unpack_to_dest_mode[cb_gate] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        if (attrs.output_dtype == tt::tt_metal::DataType::FLOAT32) {
+            compute_config.unpack_to_dest_mode[cb_gate_factor] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
     }
     tt::tt_metal::KernelDescriptor compute{
         .kernel_source = std::string(kernel_dir) + "compute/relay_chunk_scan.cpp",
@@ -701,6 +738,11 @@ tt::tt_metal::ProgramDescriptor build_program(
              static_cast<uint32_t>(attrs.gate_math_fidelity)},
         .config = std::move(compute_config),
     };
+    if (raw) {
+        for (auto* kernel : {&reader, &writer, &compute}) {
+            kernel->defines.emplace_back("KDA_RAW_OUTPUT_TILES", std::to_string(output_tiles));
+        }
+    }
     tt::tt_metal::KernelDescriptor relay_reader{
         .kernel_source = std::string(kernel_dir) + "dataflow/reader_relay_core.cpp",
         .core_ranges = relay_set,
@@ -746,9 +788,9 @@ tt::tt_metal::ProgramDescriptor build_program(
     // The entry states' and final states' (and carries') arrivals.
     const auto [arrival_address, final_address] = attrs.semaphore_addresses;
     const auto append_gate_args = [&](tt::tt_metal::KernelDescriptor::RTArgList& args) {
-        args.push_back(in.gate_input.mesh_tensor());
-        args.push_back(gate_local.mesh_tensor());
-        args.push_back(in.gate_weight.mesh_tensor());
+        args.push_back(in.gate_input->mesh_tensor());
+        args.push_back((in.gate_local ? *in.gate_local : *in.gate_input).mesh_tensor());
+        args.push_back(in.gate_weight->mesh_tensor());
         args.push_back(tp_rank);
         args.append(gate_table);
     };
@@ -763,12 +805,16 @@ tt::tt_metal::ProgramDescriptor build_program(
     tt::tt_metal::KernelDescriptor::RTArgList reader_args;
     append_chronology_args(reader_args);
     reader_args.push_back(in.terms.mesh_tensor());
-    reader_args.push_back(in.norm_weight.mesh_tensor());
-    append_gate_args(reader_args);
+    if (!raw) {
+        reader_args.push_back(in.norm_weight->mesh_tensor());
+        append_gate_args(reader_args);
+    }
     reader.emplace_common_runtime_args(reader_args);
     tt::tt_metal::KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(output.mesh_tensor());
-    append_gate_args(writer_args);
+    if (!raw) {
+        append_gate_args(writer_args);
+    }
     writer.emplace_common_runtime_args(writer_args);
     // The relay cores: common, then per core its heads, each head's correction cores and its link's senders.
     tt::tt_metal::KernelDescriptor::RTArgList relay_reader_args;
@@ -809,6 +855,9 @@ tt::tt_metal::ProgramDescriptor build_program(
         std::move(relay_reader),
         std::move(relay_writer),
         std::move(relay_compute)};
+    for (auto& kernel : desc.kernels) {
+        kernel.defines.emplace_back("KDA_STATE_VALUE_TILES", std::to_string(vt));
+    }
     tt::tt_metal::KernelHandle sender_kernel = 3;
 
     desc.kernels[sender_kernel].emplace_common_runtime_args(
@@ -831,7 +880,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (uint32_t link = 0; link < attrs.num_links; ++link) {
         std::vector<uint32_t> heads, notify, head_slots, masks, head_indices;
         for (uint32_t h = link; h < batch_heads; h += attrs.num_links) {
-            const auto [relay_core, slot] = relay_chunk_scan_relay_slot(h, batch_heads, attrs.num_links);
+            const auto [relay_core, slot] = placement.slot(h);
             heads.push_back(xy(mesh->worker_core_from_logical_core(relay_cores[relay_core])));
             notify.push_back(first_notify_semaphore_id + h / attrs.num_links);
             head_slots.push_back(slot);

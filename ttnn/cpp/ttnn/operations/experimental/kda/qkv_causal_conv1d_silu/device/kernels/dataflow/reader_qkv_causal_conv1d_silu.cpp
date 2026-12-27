@@ -29,26 +29,34 @@ static_assert(read_alignment % DRAM_ALIGNMENT == 0 && read_alignment % L1_ALIGNM
 // The face loops below are unrolled by hand: the reader is the bound on wide channel blocks, and without the pragmas
 // the single-block production case (48 channel tiles per block) takes 6% longer.
 
-template <
-    uint32_t block_ct,
-    uint32_t Mt,
-    uint32_t group,
-    uint32_t input_wt,
-    uint32_t input_ct_offset,
-    uint32_t segment_tiles,
-    uint32_t exchange,
-    uint32_t token_paged,
-    uint32_t page_channels,
-    uint32_t sp_size,
-    uint32_t local_rows,
-    uint32_t exchange_core_x,
-    uint32_t exchange_core_y,
-    uint32_t slab,
-    uint32_t slab_index_limit,
-    uint32_t slab_scale,
-    uint32_t slab_offset,
-    uint32_t entry_pages>
-TT_KERNEL void reader(uint32_t wi_start, uint32_t wi_count, uint32_t sp_rank) {
+void kernel_main() {
+    constexpr uint32_t block_ct = get_arg(args::block_ct);
+    constexpr uint32_t Mt = get_arg(args::Mt);
+    constexpr uint32_t group = get_arg(args::group);
+    constexpr uint32_t input_wt = get_arg(args::input_wt);
+    constexpr uint32_t input_ct_offset = get_arg(args::input_ct_offset);
+    constexpr uint32_t segment_tiles = get_arg(args::segment_tiles);
+    constexpr uint32_t exchange = get_arg(args::exchange);
+    constexpr uint32_t token_paged = get_arg(args::token_paged);
+    constexpr uint32_t page_channels = get_arg(args::page_channels);
+    constexpr uint32_t sp_size = get_arg(args::sp_size);
+    constexpr uint32_t local_rows = get_arg(args::local_rows);
+    constexpr uint32_t exchange_core_x = get_arg(args::exchange_core_x);
+    constexpr uint32_t exchange_core_y = get_arg(args::exchange_core_y);
+    constexpr uint32_t slab = get_arg(args::slab);
+    constexpr uint32_t slab_index_limit = get_arg(args::slab_index_limit);
+    constexpr uint32_t slab_scale = get_arg(args::slab_scale);
+    constexpr uint32_t slab_offset = get_arg(args::slab_offset);
+    constexpr uint32_t entry_pages = get_arg(args::entry_pages);
+    const uint32_t wi_start = get_arg(args::wi_start);
+    const uint32_t wi_count = get_arg(args::wi_count);
+    const uint32_t sp_rank = get_arg(args::sp_rank);
+    const auto source_column = [](uint32_t column) {
+        if constexpr (get_arg(args::mapped_input)) {
+            return input_ct_offset + get_arg(args::input_tiles)[column];
+        }
+        return input_ct_offset + column;
+    };
     const auto input = TensorAccessor(tensor::input);
     const auto history = TensorAccessor(tensor::history);
     const auto predecessor = TensorAccessor(tensor::predecessor_carry);
@@ -206,13 +214,13 @@ TT_KERNEL void reader(uint32_t wi_start, uint32_t wi_count, uint32_t sp_rank) {
                     input,
                     scratch,
                     2 * face_bytes,
-                    {.page_id = (mt - 1) * input_wt + input_ct_offset + ct_start + ct, .offset_bytes = 2 * face_bytes},
+                    {.page_id = (mt - 1) * input_wt + source_column(ct_start + ct), .offset_bytes = 2 * face_bytes},
                     {.offset_bytes = offset_of(staging) + ct * 2 * face_bytes});
             }
         }
         // The tile's faces, into strip rows [3, 35).
         for (uint32_t ct = 0; ct < block_ct; ++ct) {
-            const uint32_t page = mt * input_wt + input_ct_offset + ct_start + ct;
+            const uint32_t page = mt * input_wt + source_column(ct_start + ct);
 #pragma GCC unroll 4
             for (uint32_t face = 0; face < 4; ++face) {
                 noc.async_read(

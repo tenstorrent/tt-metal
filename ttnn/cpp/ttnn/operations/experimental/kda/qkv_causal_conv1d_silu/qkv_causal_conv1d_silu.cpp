@@ -35,6 +35,7 @@ prim::QkvCausalConv1dSiluParams make_params(
         .channel_chunk_size = program_config.channel_chunk_size,
         .sequence_parallel_axis = sequence_parallel_axis,
         .input_column_offset = input_column_offset,
+        .input_tile_indices = program_config.input_tile_indices,
         .page_channels = page_channels,
         .segment_length = segment_length,
         .output_mem_config = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG),

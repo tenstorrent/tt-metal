@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "prepare_chunk_recurrence_device_operation.hpp"
+#include "kernels/compact_gdp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,9 +91,6 @@ void PrepareChunkRecurrenceOperation::validate_on_program_cache_miss(
         q_shape[0] == 1 && k_shape[0] == 1 && v_shape[0] == 1 && g_shape[0] == 1,
         "prepare_chunk_recurrence: q, k, v, and g must have leading dimension 1");
     TT_FATAL(
-        k_shape == q_shape && g_shape == q_shape, "prepare_chunk_recurrence: q, k, and g must have matching shapes");
-    TT_FATAL(v_shape[1] == q_shape[1], "prepare_chunk_recurrence: q, k, v, and g must have matching sequence lengths");
-    TT_FATAL(
         q_shape[1] > 0 && q_shape[1] % tt::constants::TILE_HEIGHT == 0,
         "prepare_chunk_recurrence: sequence length must be positive and divisible by 32");
     TT_FATAL(attrs.num_heads > 0, "prepare_chunk_recurrence: num_heads must be positive");
@@ -103,20 +101,47 @@ void PrepareChunkRecurrenceOperation::validate_on_program_cache_miss(
         attrs.key_dim > 0 && attrs.value_dim > 0 && attrs.key_dim % tt::constants::TILE_WIDTH == 0 &&
             attrs.value_dim % tt::constants::TILE_WIDTH == 0,
         "prepare_chunk_recurrence: K and V must be positive and tile aligned");
-    TT_FATAL(
-        q_shape[2] == attrs.num_heads * attrs.key_dim && v_shape[2] == attrs.num_heads * attrs.value_dim &&
-            q_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT,
-        "prepare_chunk_recurrence: flat input shapes must match operation attributes");
+    if (attrs.compact_gdp) {
+        namespace gdp = kda_prep::gdp;
+        constexpr uint32_t key = gdp::key_tiles * tt::constants::TILE_WIDTH;
+        constexpr uint32_t value = gdp::value_tiles * tt::constants::TILE_WIDTH;
+        for (const auto* input : {&in.q, &in.k, &in.v, &in.g, &in.beta}) {
+            TT_FATAL(
+                input->padded_shape() == input->logical_shape() && input->tensor_spec().tile() == tt::tt_metal::Tile(),
+                "prepare_chunk_recurrence: compact GDP inputs must use unpadded 32x32 tiles");
+        }
+        const auto matches = [&](const auto& shape, uint32_t width) {
+            return shape.rank() == 3 && shape[0] == 1 && shape[1] == q_shape[1] && shape[2] == width;
+        };
+        TT_FATAL(
+            attrs.num_heads == gdp::heads && attrs.key_dim == key && attrs.value_dim == key &&
+                attrs.num_chunks * tt::constants::TILE_HEIGHT == q_shape[1] * gdp::updates &&
+                matches(q_shape, gdp::heads * key) && matches(k_shape, gdp::heads * gdp::updates * key) &&
+                matches(v_shape, gdp::heads * gdp::updates * value) && matches(g_shape, tt::constants::TILE_WIDTH) &&
+                matches(beta_shape, gdp::updates * tt::constants::TILE_WIDTH) && attrs.beta_logits_column_offset == 0,
+            "prepare_chunk_recurrence: compact GDP requires 12 heads, widths (1536, 4608, 2304, 32, 96) "
+            "with matching token counts and zero beta offset");
+    } else {
+        TT_FATAL(
+            k_shape == q_shape && (g_shape == q_shape || (g_shape[1] == q_shape[1] && g_shape[2] == attrs.num_heads)),
+            "prepare_chunk_recurrence: q and k must match and g needs one log gate per key channel or head");
+        TT_FATAL(
+            v_shape[1] == q_shape[1], "prepare_chunk_recurrence: q, k, v, and g must have matching sequence lengths");
+        TT_FATAL(
+            q_shape[2] == attrs.num_heads * attrs.key_dim && v_shape[2] == attrs.num_heads * attrs.value_dim &&
+                q_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT,
+            "prepare_chunk_recurrence: flat input shapes must match operation attributes");
 
-    // Beta logits are num_heads columns, from a tile-aligned offset, of a token-major [1, num_chunks * 32, columns]
-    // tensor such as the fused input projection.
-    TT_FATAL(
-        beta_shape.rank() == 3 && beta_shape[0] == 1 &&
-            beta_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT &&
-            beta_shape[2] >= uint64_t{attrs.beta_logits_column_offset} + attrs.num_heads &&
-            attrs.beta_logits_column_offset % tt::constants::TILE_WIDTH == 0,
-        "prepare_chunk_recurrence: beta logits must be token-major [1, num_chunks * 32, columns] with a "
-        "tile-aligned column offset and num_heads columns after it");
+        // Beta logits are num_heads columns, from a tile-aligned offset, of a token-major [1, num_chunks * 32, columns]
+        // tensor such as the fused input projection.
+        TT_FATAL(
+            beta_shape.rank() == 3 && beta_shape[0] == 1 &&
+                beta_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT &&
+                beta_shape[2] >= uint64_t{attrs.beta_logits_column_offset} + attrs.num_heads &&
+                attrs.beta_logits_column_offset % tt::constants::TILE_WIDTH == 0,
+            "prepare_chunk_recurrence: beta logits must be token-major [1, num_chunks * 32, columns] with a "
+            "tile-aligned column offset and num_heads columns after it");
+    }
     constexpr uint32_t allowed_bf16_mask = 0x37;
     TT_FATAL(
         (attrs.output_bf16_mask & ~allowed_bf16_mask) == 0,
@@ -151,7 +176,8 @@ PrepareChunkRecurrenceOperation::spec_return_value_t PrepareChunkRecurrenceOpera
     const operation_attributes_t& attrs, const tensor_args_t&) {
     const auto spec = [&](const Shape& shape, uint32_t index) {
         const auto dtype = (attrs.output_bf16_mask & (1U << index)) ? DataType::BFLOAT16 : DataType::FLOAT32;
-        return TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE), attrs.output_mem_config));
+        const auto& memory = (attrs.output_l1_mask & (1U << index)) ? ttnn::L1_MEMORY_CONFIG : attrs.output_mem_config;
+        return TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory));
     };
     const auto BH = attrs.num_heads;
     const auto NC = attrs.num_chunks;
@@ -211,7 +237,10 @@ std::vector<Tensor> prepare_chunk_recurrence(
     const std::optional<Tensor>& actual_end,
     uint32_t sequence_parallel_axis,
     float gate_scale,
-    uint32_t beta_logits_column_offset) {
+    uint32_t beta_logits_column_offset,
+    uint32_t output_l1_mask,
+    bool compact_gdp) {
+    TT_FATAL(output_l1_mask < (1U << 7), "prepare_chunk_recurrence: L1 mask must name only the seven outputs");
     TT_FATAL(std::isfinite(gate_scale), "prepare_chunk_recurrence: gate_scale must be finite");
     TT_FATAL(!actual_end || actual_start, "prepare_chunk_recurrence: actual_end requires actual_start");
     if (actual_start) {
@@ -232,9 +261,13 @@ std::vector<Tensor> prepare_chunk_recurrence(
     TT_FATAL(
         q_shape[2] % num_heads == 0 && v_shape[2] % num_heads == 0,
         "prepare_chunk_recurrence: flat widths must be divisible by num_heads");
-    const uint32_t num_chunks = q_shape[1] / tt::constants::TILE_HEIGHT;
+    const uint32_t updates = compact_gdp ? kda_prep::gdp::updates : 1;
+    TT_FATAL(
+        q_shape[1] <= std::numeric_limits<uint32_t>::max() / updates,
+        "prepare_chunk_recurrence: expanded length overflows uint32");
+    const uint32_t num_chunks = q_shape[1] * updates / tt::constants::TILE_HEIGHT;
     const uint32_t key_dim = q_shape[2] / num_heads;
-    const uint32_t value_dim = v_shape[2] / num_heads;
+    const uint32_t value_dim = compact_gdp ? key_dim : v_shape[2] / num_heads;
     return ttnn::device_operation::launch<PrepareChunkRecurrenceOperation>(
         PrepareChunkRecurrenceParams{
             .sequence_parallel_axis = sequence_parallel_axis,
@@ -243,6 +276,8 @@ std::vector<Tensor> prepare_chunk_recurrence(
             .key_dim = key_dim,
             .value_dim = value_dim,
             .output_bf16_mask = output_bf16_mask,
+            .output_l1_mask = output_l1_mask,
+            .compact_gdp = compact_gdp,
             .gate_scale = gate_scale,
             .beta_logits_column_offset = beta_logits_column_offset,
             .output_mem_config = output_mem_config,

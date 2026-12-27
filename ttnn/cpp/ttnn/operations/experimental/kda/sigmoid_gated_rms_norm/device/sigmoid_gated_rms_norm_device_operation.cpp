@@ -74,10 +74,14 @@ void SigmoidGatedRmsNormOperation::validate_on_program_cache_miss(
     const auto& weight_shape = in.weight.logical_shape();
     TT_FATAL(input_shape.rank() == 3, "sigmoid_gated_rms_norm: input must be [B*H,T,V]");
     TT_FATAL(gate_shape.rank() == 3, "sigmoid_gated_rms_norm: gate must be rank 3 [B,T,W]");
-    TT_FATAL(weight_shape.rank() == 1, "sigmoid_gated_rms_norm: weight must be [V]");
     TT_FATAL(
-        input_shape[0] == attrs.batch * attrs.num_heads && input_shape[1] == attrs.sequence &&
-            input_shape[2] == attrs.value_dim,
+        (weight_shape.rank() == 1 && weight_shape[0] == attrs.value_dim) ||
+            (weight_shape.rank() == 3 && weight_shape[0] == attrs.num_heads && weight_shape[1] == 1 &&
+             weight_shape[2] == attrs.value_dim),
+        "sigmoid_gated_rms_norm: weight must be [V] or [H, 1, V]");
+    TT_FATAL(
+        input_shape[0] == attrs.batch * attrs.num_heads &&
+            input_shape[1] == uint64_t{attrs.sequence} * attrs.input_row_stride && input_shape[2] == attrs.value_dim,
         "sigmoid_gated_rms_norm: input shape does not match derived attributes");
     TT_FATAL(
         attrs.gate_column_offset % tt::constants::TILE_WIDTH == 0,
@@ -90,7 +94,6 @@ void SigmoidGatedRmsNormOperation::validate_on_program_cache_miss(
         gate_shape,
         gate_width,
         attrs.gate_column_offset);
-    TT_FATAL(in.weight.logical_volume() == attrs.value_dim, "sigmoid_gated_rms_norm: weight volume must equal V");
     TT_FATAL(attrs.batch > 0, "sigmoid_gated_rms_norm: batch must be positive");
     TT_FATAL(
         attrs.sequence > 0 && attrs.sequence % tt::constants::TILE_HEIGHT == 0,
@@ -139,25 +142,34 @@ Tensor sigmoid_gated_rms_norm(
     const DeviceComputeKernelConfig& compute_kernel_config,
     DataType output_dtype,
     uint32_t gate_column_offset,
-    bool silu_gate) {
+    bool silu_gate,
+    bool gate_before_norm,
+    uint32_t input_row_stride,
+    uint32_t input_row_offset) {
     const auto& input_shape = input.logical_shape();
     TT_FATAL(input_shape.rank() == 3, "sigmoid_gated_rms_norm: input must be [B*H,T,V]");
     TT_FATAL(num_heads > 0, "sigmoid_gated_rms_norm: num_heads must be positive");
     TT_FATAL(
         input_shape[0] % num_heads == 0, "sigmoid_gated_rms_norm: leading dimension must be divisible by num_heads");
+    TT_FATAL(
+        input_row_offset < input_row_stride && input_shape[1] % input_row_stride == 0,
+        "sigmoid_gated_rms_norm: stride must divide the input sequence and exceed the selected row offset");
     const uint32_t batch = input_shape[0] / num_heads;
     auto results = ttnn::device_operation::launch<SigmoidGatedRmsNormOperation>(
         SigmoidGatedRmsNormParams{
             .batch = batch,
             .num_heads = num_heads,
-            .sequence = static_cast<uint32_t>(input_shape[1]),
+            .sequence = static_cast<uint32_t>(input_shape[1]) / input_row_stride,
             .value_dim = static_cast<uint32_t>(input_shape[2]),
             .epsilon = epsilon,
             .output_mem_config = output_mem_config,
             .output_dtype = output_dtype,
             .compute_kernel_config = compute_kernel_config,
             .gate_column_offset = gate_column_offset,
-            .silu_gate = silu_gate},
+            .silu_gate = silu_gate,
+            .gate_before_norm = gate_before_norm,
+            .input_row_stride = input_row_stride,
+            .input_row_offset = input_row_offset},
         SigmoidGatedRmsNormInputs{.input = input, .gate = gate, .weight = weight});
     return results[0];
 }

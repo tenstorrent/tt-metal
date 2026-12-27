@@ -15,24 +15,33 @@
 
 using namespace qkv_conv;
 
-template <
-    uint32_t Qt,
-    uint32_t Kt,
-    uint32_t Vt,
-    uint32_t block_ct,
-    uint32_t Mt,
-    uint32_t group,
-    uint32_t exchange,
-    uint32_t input_wt,
-    uint32_t input_ct_offset,
-    uint32_t exchange_core_x,
-    uint32_t exchange_core_y,
-    uint32_t max_staged_ct,
-    uint32_t sp_size,
-    uint32_t local_rows,
-    uint32_t has_actual_end>
-TT_KERNEL void writer(
-    uint32_t wi_start, uint32_t wi_count, uint32_t staged_ct_start, uint32_t staged_ct_count, uint32_t sp_rank) {
+void kernel_main() {
+    constexpr uint32_t Qt = get_arg(args::Qt);
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
+    constexpr uint32_t block_ct = get_arg(args::block_ct);
+    constexpr uint32_t Mt = get_arg(args::Mt);
+    constexpr uint32_t group = get_arg(args::group);
+    constexpr uint32_t exchange = get_arg(args::exchange);
+    constexpr uint32_t input_wt = get_arg(args::input_wt);
+    constexpr uint32_t input_ct_offset = get_arg(args::input_ct_offset);
+    constexpr uint32_t exchange_core_x = get_arg(args::exchange_core_x);
+    constexpr uint32_t exchange_core_y = get_arg(args::exchange_core_y);
+    constexpr uint32_t max_staged_ct = get_arg(args::max_staged_ct);
+    constexpr uint32_t sp_size = get_arg(args::sp_size);
+    constexpr uint32_t local_rows = get_arg(args::local_rows);
+    constexpr uint32_t has_actual_end = get_arg(args::has_actual_end);
+    const uint32_t wi_start = get_arg(args::wi_start);
+    const uint32_t wi_count = get_arg(args::wi_count);
+    const uint32_t staged_ct_start = get_arg(args::staged_ct_start);
+    const uint32_t staged_ct_count = get_arg(args::staged_ct_count);
+    const uint32_t sp_rank = get_arg(args::sp_rank);
+    const auto source_column = [](uint32_t column) {
+        if constexpr (get_arg(args::mapped_input)) {
+            return input_ct_offset + get_arg(args::input_tiles)[column];
+        }
+        return input_ct_offset + column;
+    };
     const auto q = TensorAccessor(tensor::q);
     const auto k = TensorAccessor(tensor::k);
     const auto v = TensorAccessor(tensor::v);
@@ -73,8 +82,7 @@ TT_KERNEL void writer(
                 const uint32_t face_offset = (row_in_tile / face_rows) * 2 * face_bytes +
                                              (row_in_tile % face_rows) / face_rows_per_read * read_alignment;
                 for (uint32_t ct = 0; ct < ct_count; ++ct) {
-                    const uint32_t page =
-                        (row / tt::constants::TILE_HEIGHT) * input_wt + input_ct_offset + ct_start + ct;
+                    const uint32_t page = (row / tt::constants::TILE_HEIGHT) * input_wt + source_column(ct_start + ct);
                     for (uint32_t side = 0; side < 2; ++side) {
                         noc.async_read(
                             input,

@@ -1,16 +1,34 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "qkv_causal_conv1d_silu_nanobind.hpp"
+#include <nanobind/stl/vector.h>
+#include <fmt/ranges.h>
 #include "qkv_causal_conv1d_silu.hpp"
 #include "device/qkv_causal_conv1d_silu_program_factory.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 namespace ttnn::operations::experimental::kda::qkv_causal_conv1d_silu::detail {
 void bind_qkv_causal_conv1d_silu(nb::module_& mod) {
     nb::class_<ttnn::experimental::kda::QkvCausalConv1dSiluProgramConfig>(mod, "QkvCausalConv1dSiluProgramConfig")
-        .def(nb::init<uint32_t>(), nb::kw_only(), nb::arg("channel_chunk_size").noconvert())
+        .def(
+            nb::init<uint32_t, std::vector<uint32_t>>(),
+            nb::kw_only(),
+            nb::arg("channel_chunk_size").noconvert(),
+            nb::arg("input_tile_indices") = std::vector<uint32_t>{})
+        .def_ro(
+            "input_tile_indices",
+            &ttnn::experimental::kda::QkvCausalConv1dSiluProgramConfig::input_tile_indices,
+            "Optional input tile columns in Q/K/V order relative to input_column_offset. Empty selects contiguous "
+            "columns. Both convolution and outgoing history use the same map.")
         .def_ro("channel_chunk_size", &ttnn::experimental::kda::QkvCausalConv1dSiluProgramConfig::channel_chunk_size)
         .def("__repr__", [](const ttnn::experimental::kda::QkvCausalConv1dSiluProgramConfig& config) {
-            return fmt::format("QkvCausalConv1dSiluProgramConfig(channel_chunk_size={})", config.channel_chunk_size);
+            if (config.input_tile_indices.empty()) {
+                return fmt::format(
+                    "QkvCausalConv1dSiluProgramConfig(channel_chunk_size={})", config.channel_chunk_size);
+            }
+            return fmt::format(
+                "QkvCausalConv1dSiluProgramConfig(channel_chunk_size={}, input_tile_indices=[{}])",
+                config.channel_chunk_size,
+                fmt::join(config.input_tile_indices, ", "));
         });
 
     ttnn::bind_function<"qkv_causal_conv1d_silu", "ttnn.experimental.kda.">(
@@ -65,6 +83,9 @@ void bind_qkv_causal_conv1d_silu(nb::module_& mod) {
                 preceding rank, in history's layout and shape. For local execution, alias history.
             program_config (QkvCausalConv1dSiluProgramConfig): Required program tuning;
                 ``channel_chunk_size`` is expressed in logical channels.
+                ``input_tile_indices`` optionally maps each 32-channel Q/K/V
+                tile to a tile column relative to ``input_column_offset``.
+                Repeated columns are allowed. Empty selects a contiguous input.
             memory_config (ttnn.MemoryConfig, optional): Interleaved output memory
                 configuration. Defaults to DRAM.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional):
@@ -122,7 +143,8 @@ void bind_qkv_causal_conv1d_silu(nb::module_& mod) {
         R"doc(
         ``qkv_causal_conv1d_silu`` that also exchanges the sequence-parallel
         histories itself and returns the replacement carry. Every rank must call
-        it.
+        it. If the program config supplies ``input_tile_indices``, the
+        convolution and the replacement carry read the same tile columns.
 
         ``exchange_buffer`` is a persistent ``[1, 15, Q+K+V]`` ROW_MAJOR BFLOAT16
         DRAM tensor and ``exchange_semaphores`` four persistent global semaphores

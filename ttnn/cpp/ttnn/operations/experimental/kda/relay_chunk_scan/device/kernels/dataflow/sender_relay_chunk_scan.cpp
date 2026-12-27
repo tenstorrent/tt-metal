@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -20,7 +22,9 @@ constexpr uint32_t sp_size = get_compile_time_arg_val(2);
 constexpr uint32_t local_rows = get_compile_time_arg_val(3);
 constexpr uint32_t unit_bytes = get_compile_time_arg_val(4);   // one tile column of a head's state
 constexpr uint32_t chunk_bytes = get_compile_time_arg_val(5);  // one fabric packet
-constexpr uint32_t kt = get_compile_time_arg_val(6);           // tile columns per state
+constexpr uint32_t kt = get_compile_time_arg_val(6);           // tile rows per state
+constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+using State = kda_relay::StateLayout<kt, vt>;
 constexpr uint32_t slots = get_compile_time_arg_val(7);        // unit buffers
 // On the relay cores, per head slot: the releases of the head.
 constexpr uint32_t first_ack_semaphore_id = get_compile_time_arg_val(8);
@@ -44,8 +48,7 @@ constexpr uint32_t slab_index_word = get_compile_time_arg_val(slab_ct + 5);
 constexpr auto slab_index_args = TensorAccessorArgs<slab_ct + 6>();
 constexpr auto entry_args = TensorAccessorArgs<slab_index_args.next_compile_time_args_offset()>();
 constexpr uint32_t chunks = (unit_bytes + chunk_bytes - 1) / chunk_bytes;
-constexpr uint32_t state_bytes = kt * unit_bytes;
-constexpr uint32_t stored_heads = entry_tiles / (kt * kt);
+constexpr uint32_t stored_heads = entry_tiles / State::tiles;
 // One packet header per packet of each slot, out of this RISC's share of the pool.
 static_assert(
     slots * chunks <= MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE,
@@ -64,7 +67,7 @@ void kernel_main() {
     // The landing buffer (same on every relay core): a slot per head of the successor's entry states, then of the
     // final states (the first rank's relayed final state, every other rank's carry).
     const uint32_t ein_landing = get_common_arg_val<uint32_t>(1);
-    const uint32_t final_landing = ein_landing + relay_heads * state_bytes;
+    const uint32_t final_landing = ein_landing + State::final_begin(relay_heads) * unit_bytes;
     const uint32_t eout_address = get_write_ptr(cb_eout);
     const uint16_t dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg++));
     const uint16_t dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg++));
@@ -154,10 +157,10 @@ void kernel_main() {
             hdrs[b][c] = PacketHeaderPool::allocate_header();
         }
     }
-    const auto head_xy = [&](uint32_t u) { return get_arg_val<uint32_t>(head_args + u / kt); };
-    const auto head_slot = [&](uint32_t u) { return get_arg_val<uint32_t>(slot_args + u / kt); };
+    const auto head_xy = [&](uint32_t u) { return get_arg_val<uint32_t>(head_args + u / vt); };
+    const auto head_slot = [&](uint32_t u) { return get_arg_val<uint32_t>(slot_args + u / vt); };
     // Unit u's column in its head's slot (of cb_eout, and of a landing buffer's states).
-    const auto column_offset = [&](uint32_t u) { return head_slot(u) * state_bytes + (u % kt) * unit_bytes; };
+    const auto column_offset = [&](uint32_t u) { return State::column_offset(head_slot(u), u % vt) * unit_bytes; };
     const auto release = [&](uint32_t u) {
         const uint32_t xy = head_xy(u);
         noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(first_ack_semaphore_id + head_slot(u))), 1);
@@ -174,14 +177,14 @@ void kernel_main() {
                 picked[picks++] = h;
             }
         }
-        const uint32_t units = picks * kt;
-        // The k-th streamed unit is column k % kt of the picked head k / kt.
-        const auto unit = [&](uint32_t k) { return picked[k / kt] * kt + k % kt; };
+        const uint32_t units = picks * vt;
+        // The k-th streamed unit is column k % vt of the picked head k / vt.
+        const auto unit = [&](uint32_t k) { return picked[k / vt] * vt + k % vt; };
         // Blackhole's data-movement RISCs cache L1: invalidate before each poll, as noc_semaphore_wait_min does.
         const auto ready = [&](uint32_t u) {
             invalidate_l1_cache();
             return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                       get_semaphore(get_arg_val<uint32_t>(notify_args + u / kt)))[0] >= counted + u % kt + 1;
+                       get_semaphore(get_arg_val<uint32_t>(notify_args + u / vt)))[0] >= counted + u % vt + 1;
         };
         uint32_t fetched = 0;
         for (uint32_t k = 0; k < units; ++k) {
@@ -204,7 +207,7 @@ void kernel_main() {
             }
             noc_async_read_barrier_with_trid(1 + k % slots);
             const uint32_t u = unit(k);
-            if (u % kt == kt - 1) {
+            if (u % vt == vt - 1) {
                 release(u);
             }
             send(u, k % slots, stage + (k % slots) * unit_bytes);
@@ -236,7 +239,7 @@ void kernel_main() {
                 }
             }
         };
-    const auto head_index = [&](uint32_t u) { return get_arg_val<uint32_t>(index_args + u / kt); };
+    const auto head_index = [&](uint32_t u) { return get_arg_val<uint32_t>(index_args + u / vt); };
 
     if constexpr (slab) {
         // This rank's heads of the slot's entry state, straight from the slab into their slots of the first rank's
@@ -249,7 +252,7 @@ void kernel_main() {
             const uint32_t entry_base = (index * slab_scale + slab_offset) * entry_tiles;
             constexpr uint32_t tile_bytes = unit_bytes / kt;
             uint32_t sent = 0;
-            for (uint32_t u = 0; u < num_heads * kt; ++u) {
+            for (uint32_t u = 0; u < num_heads * vt; ++u) {
                 const uint32_t head = head_index(u);
                 if (head / stored_heads != sp_rank) {
                     continue;
@@ -262,7 +265,7 @@ void kernel_main() {
                 const uint32_t buffer = stage + slot * unit_bytes;
                 for (uint32_t r = 0; r < kt; ++r) {
                     noc_async_read_page(
-                        entry_base + (head % stored_heads) * kt * kt + r * kt + u % kt, entry, buffer + r * tile_bytes);
+                        entry_base + State::slab_tile(head % stored_heads, r, u % vt), entry, buffer + r * tile_bytes);
                 }
                 noc_async_read_barrier();
                 for (uint32_t c = 0; c < chunks; ++c) {
@@ -324,7 +327,7 @@ void kernel_main() {
         if constexpr (slab) {
             // Each head's carry to the rank holding it only (the heads this sender carries are another rank's, on its
             // routes), one column per unit, along that rank's route.
-            stream(relay ? kt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
+            stream(relay ? vt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
                 const uint32_t route = find_route((head_index(u) / stored_heads + sp_size - sp_rank) % sp_size);
                 ASSERT(route < routes);
                 for (uint32_t c = 0; c < chunks; ++c) {
@@ -342,7 +345,7 @@ void kernel_main() {
         } else if constexpr (unicast_peers) {
             // Unicast: a slot's headers per unit and rank in flight, rerouted to the next rank once flushed.
             uint32_t group = 0;
-            stream(relay ? kt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
+            stream(relay ? vt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
                 for (uint32_t peer = 0; peer < carry_range; ++peer) {
                     if (group != 0 && group % slots == 0) {
                         noc_async_writes_flushed();
@@ -389,7 +392,7 @@ void kernel_main() {
                 }
             }
             auto* sender = &fabric.get(0).sender;
-            stream(relay ? kt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
+            stream(relay ? vt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
                 for (uint32_t c = 0; c < chunks; ++c) {
                     const auto command = destination(u, c);
                     if (c + 1 == chunks) {

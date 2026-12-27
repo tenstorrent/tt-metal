@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/dataflow/packed_summary.hpp"
@@ -12,7 +14,9 @@
 // The chronology (relay_chronology.hpp), from common arg 0.
 using Chronology = kda_relay::Chronology<0, 0>;
 constexpr uint32_t relay_ct = Chronology::next_ct;
-constexpr uint32_t kt = get_compile_time_arg_val(relay_ct);  // key tiles; the state is kt x kt tiles
+constexpr uint32_t kt = get_compile_time_arg_val(relay_ct);  // key tiles
+constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+using State = kda_relay::StateLayout<kt, vt>;
 constexpr uint32_t cb_e = get_compile_time_arg_val(relay_ct + 1);
 constexpr uint32_t cb_b = get_compile_time_arg_val(relay_ct + 2);
 constexpr uint32_t cb_ein = get_compile_time_arg_val(relay_ct + 3);
@@ -40,7 +44,7 @@ constexpr auto packed_args = TensorAccessorArgs<relay_ct + 17>();
 constexpr auto init_args = TensorAccessorArgs<packed_args.next_compile_time_args_offset()>();
 constexpr auto fe_args = TensorAccessorArgs<init_args.next_compile_time_args_offset()>();
 constexpr auto fb_args = TensorAccessorArgs<fe_args.next_compile_time_args_offset()>();
-constexpr uint32_t state_tiles = kt * kt;
+constexpr uint32_t state_tiles = State::tiles;
 // The slab is SP-sharded: this rank's entry holds heads [sp_rank * stored_heads, +stored_heads).
 constexpr uint32_t stored_heads = Chronology::entry_tiles / state_tiles;
 // The common args after the chronology's.
@@ -82,8 +86,8 @@ void kernel_main() {
 
     // [E | B] rows of a head: kt tile rows of 2 kt tiles.
     const auto packed = TensorAccessor(packed_args, get_common_arg_val<uint32_t>(packed_arg));
-    cb_reserve_back(cb_e, heads * state_tiles);
-    cb_reserve_back(cb_b, heads * state_tiles);
+    cb_reserve_back(cb_e, heads * State::summary_tiles);
+    cb_reserve_back(cb_b, heads * State::summary_tiles);
     const uint32_t eb_tile = get_tile_size(cb_e);
     const uint32_t e_base = get_write_ptr(cb_e);
     const uint32_t b_base = get_write_ptr(cb_b);
@@ -91,7 +95,7 @@ void kernel_main() {
         for (uint32_t r = 0; r < kt; ++r) {
             for (uint32_t c = 0; c < kt; ++c) {
                 const uint32_t page = (head_of(s) * kt + r) * 2 * kt + c;
-                const uint32_t offset = (s * state_tiles + r * kt + c) * eb_tile;
+                const uint32_t offset = (s * State::summary_tiles + r * kt + c) * eb_tile;
                 noc_async_read_page(page, packed, e_base + offset);
                 noc_async_read_page(page + kt, packed, b_base + offset);
             }
@@ -106,7 +110,7 @@ void kernel_main() {
 
     const uint32_t state_tile = get_tile_size(cb_ein);
     const uint32_t column_bytes = kt * state_tile;
-    const uint32_t state_bytes = kt * column_bytes;
+    const uint32_t state_bytes = vt * column_bytes;
     // The entry states are stored column-major by tile, so each tile column (all the next state's column needs) can
     // land, be computed and leave on its own.
     cb_reserve_back(cb_ein, heads * state_tiles);
@@ -121,14 +125,14 @@ void kernel_main() {
         const auto remote = [&](uint32_t s) {
             return Chronology::slab && !chronology.zero_entry && owner(s) != chronology.sp_rank;
         };
-        // A relay core's heads lie about H/2 apart (relay_chunk_scan_relay_slot), so no two have one owner: a single
+        // With two slots a relay core's heads lie about H/2 apart (RelayPlacement::slot). A single
         // remote head's columns arrive in order, but two remote heads' columns may interleave in the one counter, so
         // then every remote column is waited for first.
         uint32_t remote_heads = 0;
         for (uint32_t s = 0; s < heads; ++s) {
             remote_heads += remote(s) ? 1 : 0;
         }
-        const uint32_t remote_columns = remote_heads * kt;
+        const uint32_t remote_columns = remote_heads * vt;
         const bool interleaved = remote_heads > 1;
         uint32_t arrived = 0;
         for (uint32_t s = 0; s < heads; ++s) {
@@ -140,20 +144,20 @@ void kernel_main() {
                 }
             } else if (!remote(s)) {
                 const uint32_t stored = Chronology::slab ? head_of(s) % stored_heads : head_of(s);
-                for (uint32_t j = 0; j < kt; ++j) {
+                for (uint32_t j = 0; j < vt; ++j) {
                     for (uint32_t r = 0; r < kt; ++r) {
                         noc_async_read_page(
-                            chronology.entry_base() + stored * state_tiles + r * kt + j,
+                            chronology.entry_base() + State::slab_tile(stored, r, j),
                             init,
                             landing + s * state_bytes + j * column_bytes + r * state_tile);
                     }
                 }
             }
             noc_async_read_barrier();
-            cb_push_back(cb_e, state_tiles);
-            cb_push_back(cb_b, state_tiles);
+            cb_push_back(cb_e, State::summary_tiles);
+            cb_push_back(cb_b, State::summary_tiles);
             if (remote(s)) {
-                for (uint32_t j = 0; j < kt; ++j) {
+                for (uint32_t j = 0; j < vt; ++j) {
                     kda_counter::wait(arrival_semaphore, interleaved ? remote_columns : ++arrived);
                     cb_push_back(cb_ein, kt);
                     cb_push_back(cb_ein_exact, kt);
@@ -171,19 +175,19 @@ void kernel_main() {
             read_summary(s);
         }
         noc_async_read_barrier();
-        cb_push_back(cb_e, heads * state_tiles);
-        cb_push_back(cb_b, heads * state_tiles);
+        cb_push_back(cb_e, heads * State::summary_tiles);
+        cb_push_back(cb_b, heads * State::summary_tiles);
         // The entry states arrive after a share of the lap: the predecessor's sender writes each tile column of each
         // head's entry state into the head's landing slot, in order, then counts it.
-        for (uint32_t u = 0; u < heads * kt; ++u) {
+        for (uint32_t u = 0; u < heads * vt; ++u) {
             kda_counter::wait(arrival_semaphore, u + 1);
             cb_push_back(cb_ein, kt);
             cb_push_back(cb_ein_exact, kt);
         }
-        kda_counter::consume(arrival_semaphore, heads * kt);
+        kda_counter::consume(arrival_semaphore, heads * vt);
     }
 
-    // Each landed tile column of a K x K state (column-major by tile) goes into the seed buffer of a head's correction
+    // Each landed tile column of a K x V state (column-major by tile) goes into the seed buffer of a head's correction
     // cores [d_begin, d_end) (at the same address on each), counted there; compute starts the chunk outputs once the
     // whole seed has landed. A head's correction cores are a column of the grid (correction_core.hpp): one multicast
     // reaches them.
@@ -197,7 +201,7 @@ void kernel_main() {
             return cores == 1 ? get_noc_addr(start & 0xFFFF, start >> 16, local)
                               : get_noc_multicast_addr(start & 0xFFFF, start >> 16, end & 0xFFFF, end >> 16, local);
         };
-        for (uint32_t j = 0; j < kt; ++j) {
+        for (uint32_t j = 0; j < vt; ++j) {
             if (cores == 1) {
                 noc_async_write(source + j * column_bytes, address(seed + j * column_bytes), column_bytes);
             } else {
@@ -236,37 +240,38 @@ void kernel_main() {
             for (uint32_t s = 0; s < heads; ++s) {
                 noc_semaphore_wait_min(released(s), 1);
             }
-            cb_reserve_back(cb_fe, heads * state_tiles);
-            cb_reserve_back(cb_fb, heads * state_tiles);
-            for (uint32_t i = 0; i < heads * state_tiles; ++i) {
-                const uint32_t page = head_of(i / state_tiles) * state_tiles + i % state_tiles;
+            cb_reserve_back(cb_fe, heads * State::summary_tiles);
+            cb_reserve_back(cb_fb, heads * State::summary_tiles);
+            for (uint32_t i = 0; i < heads * State::summary_tiles; ++i) {
+                const uint32_t page =
+                    head_of(i / State::summary_tiles) * State::summary_tiles + i % State::summary_tiles;
                 noc_async_read_page(page, fe, get_write_ptr(cb_fe) + i * state_tile);
                 noc_async_read_page(page, fb, get_write_ptr(cb_fb) + i * state_tile);
             }
             noc_async_read_barrier();
-            cb_push_back(cb_fe, heads * state_tiles);
-            cb_push_back(cb_fb, heads * state_tiles);
+            cb_push_back(cb_fe, heads * State::summary_tiles);
+            cb_push_back(cb_fb, heads * State::summary_tiles);
         }
         // Each head's P also seeds the tail's chunks [reset, valid), on the cores that hold them, as soon as it lands.
         const uint32_t reset = chronology.interval.reset_chunk(0, 1);
         cb_reserve_back(cb_p, heads * state_tiles);
         cb_reserve_back(cb_p_exact, heads * state_tiles);
         for (uint32_t s = 0; s < heads; ++s) {
-            for (uint32_t j = 0; j < kt; ++j) {
-                kda_counter::wait(final_semaphore, s * kt + j + 1);
+            for (uint32_t j = 0; j < vt; ++j) {
+                kda_counter::wait(final_semaphore, State::column_offset(s, j) + 1);
                 cb_push_back(cb_p, kt);
                 cb_push_back(cb_p_exact, kt);
             }
             if (reset != 0) {
                 distribute(
                     s,
-                    landing + (relay_heads + s) * state_bytes,
+                    landing + State::final_begin(relay_heads) * column_bytes + s * state_bytes,
                     get_write_ptr(cb_tail),
                     reset / core_chunks,
                     (valid + core_chunks - 1) / core_chunks);
             }
         }
-        kda_counter::consume(final_semaphore, heads * kt);
+        kda_counter::consume(final_semaphore, heads * vt);
     }
     noc_async_atomic_barrier();
 }

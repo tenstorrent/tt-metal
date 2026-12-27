@@ -4,6 +4,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/chronology.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/prep_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/work_batches.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/read_compact_gdp.hpp"
 
 #include <cstdint>
 
@@ -45,6 +46,7 @@ template <
     uint32_t Ct,
     uint32_t Kt,
     uint32_t Vt,
+    uint32_t gate_width_tiles,
     uint32_t beta_width_tiles,
     uint32_t beta_offset_tiles,
     uint32_t has_actual_start,
@@ -58,12 +60,10 @@ TT_KERNEL void reader(
     static_assert(Ct == 1, "chunk KDA currently requires chunk_size=32");
 
     const auto q_accessor = TensorAccessor(tensor::q);
-    const auto k_accessor = TensorAccessor(tensor::k);
     const auto v_accessor = TensorAccessor(tensor::v);
     const auto g_accessor = TensorAccessor(tensor::g);
     const auto beta_accessor = TensorAccessor(tensor::beta);
     DataflowBuffer q(dfb::q);
-    DataflowBuffer k(dfb::k);
     DataflowBuffer v(dfb::v);
     DataflowBuffer g(dfb::g);
     DataflowBuffer beta(dfb::beta);
@@ -156,31 +156,28 @@ TT_KERNEL void reader(
         buffer.push_back(batches.size * Ct * width_tiles);
     };
 
-    const auto read_inputs = [&]() {
-        read_batch(g_accessor, g, Kt);
-        publish(g, Kt, true);
-
-        // Token-major beta logits: the chunk's tile holds 32 heads' logits as columns.
-        static_assert(Ct == 1, "token-major beta supports one tile row per chunk");
-        beta.reserve_back(batches.size * Ct);
+    // Read the token-major beta or head-wise gate column from a whole tile.
+    const auto read_columns = [&]<bool expand>(const auto& accessor, auto& buffer, uint32_t width, uint32_t offset) {
+        static_assert(Ct == 1, "token-major input supports one tile row per chunk");
+        buffer.reserve_back(batches.size * Ct);
         for (uint32_t item = 0; item < batches.size; ++item) {
             const uint32_t head = batches.items[item] / num_chunks;
             const uint32_t chunk = batches.items[item] % num_chunks;
             noc.async_read(
-                beta_accessor,
-                beta,
-                beta.get_entry_size(),
-                {.page_id = chunk * beta_width_tiles + beta_offset_tiles + head / tt::constants::TILE_WIDTH},
-                {.offset_bytes = item * beta.get_entry_size()});
+                accessor,
+                buffer,
+                buffer.get_entry_size(),
+                {.page_id = chunk * width + offset + head / tt::constants::TILE_WIDTH},
+                {.offset_bytes = item * buffer.get_entry_size()});
         }
         noc.async_read_barrier();
-        zero_padding(beta, 1);
+        zero_padding(buffer, 1);
         // Compute activates row 0 (fewer SFPU iterations than a column) and transposes it to the column 0 the
         // broadcasts read; move this head's BF16 logit column into row 0. Token r's logit lands in row 0, column r.
         // The only source in row 0 is token 0's, read first, so the in-place move is safe.
         for (uint32_t item = 0; item < batches.size; ++item) {
-            auto* tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(beta.get_write_ptr()) +
-                         item * beta.get_entry_size() / sizeof(uint16_t);
+            auto* tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(buffer.get_write_ptr()) +
+                         item * buffer.get_entry_size() / sizeof(uint16_t);
             const uint32_t column = batches.items[item] / num_chunks % tt::constants::TILE_WIDTH;
             const uint32_t column_face = column / tt::constants::FACE_WIDTH;
             const uint32_t column_offset = column % tt::constants::FACE_WIDTH;
@@ -189,20 +186,56 @@ TT_KERNEL void reader(
                 const uint32_t row_base = (row % tt::constants::FACE_HEIGHT) * tt::constants::FACE_WIDTH;
                 const uint32_t source =
                     (face_row * 2 + column_face) * tt::constants::FACE_HW + row_base + column_offset;
-                // Row 0, column `row`: face 0 or 1, first face row.
-                const uint32_t target =
-                    row / tt::constants::FACE_WIDTH * tt::constants::FACE_HW + row % tt::constants::FACE_WIDTH;
-                tile[target] = tile[source];
+                if constexpr (expand) {
+                    // The scalar cumulative sums require one tile with a constant across each row.
+                    const uint32_t s = tile[source];
+                    const uint32_t pair = s | (s << 16);
+                    auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile) +
+                                face_row * tt::constants::FACE_HW + row_base / 2;
+#pragma GCC unroll 8
+                    for (uint32_t j = 0; j < tt::constants::FACE_WIDTH / 2; ++j) {
+                        dst[j] = pair;
+                        dst[j + tt::constants::FACE_HW / 2] = pair;
+                    }
+                } else {
+                    const uint32_t target =
+                        row / tt::constants::FACE_WIDTH * tt::constants::FACE_HW + row % tt::constants::FACE_WIDTH;
+                    tile[target] = tile[source];
+                }
             }
         }
-        beta.push_back(batches.size * Ct);
+        buffer.push_back(batches.size * Ct);
+    };
 
-        read_batch(q_accessor, q, Kt);
-        publish(q, Kt, false);
-        read_batch(v_accessor, v, Vt);
-        publish(v, Vt, true);
-        read_batch(k_accessor, k, Kt);
-        publish(k, Kt, true);
+    using namespace kda_prep::gdp;
+    Input<Field::gate> gates;
+    Input<Field::beta> logits;
+    Input<Field::q> queries;
+    Input<Field::v> values;
+    const auto read_inputs = [&]() {
+        if constexpr (kda_prep::gdp::enabled) {
+            gates.publish(noc, g_accessor, g, batches, partial_chunk, partial_rows);
+            logits.publish(noc, beta_accessor, beta, batches, partial_chunk, partial_rows);
+            queries.publish(noc, q_accessor, q, batches, partial_chunk, partial_rows);
+            values.publish(noc, v_accessor, v, batches, partial_chunk, partial_rows);
+        } else {
+            const auto k_accessor = TensorAccessor(*tensor::get_token_if_present<"k">());
+            DataflowBuffer k(*dfb::get_token_if_present<"k">());
+            if constexpr (gate_width_tiles != 0) {
+                read_columns.template operator()<true>(g_accessor, g, gate_width_tiles, 0);
+            } else {
+                read_batch(g_accessor, g, Kt);
+                publish(g, Kt, true);
+            }
+            read_columns.template operator()<false>(beta_accessor, beta, beta_width_tiles, beta_offset_tiles);
+
+            read_batch(q_accessor, q, Kt);
+            publish(q, Kt, false);
+            read_batch(v_accessor, v, Vt);
+            publish(v, Vt, true);
+            read_batch(k_accessor, k, Kt);
+            publish(k, Kt, true);
+        }
     };
 
     // The output writes are NoC-bound, so this kernel writes the two largest, v_beta and k_dec_t, on its own NoC and
