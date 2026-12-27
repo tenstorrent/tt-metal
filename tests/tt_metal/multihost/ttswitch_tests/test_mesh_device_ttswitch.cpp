@@ -8,8 +8,8 @@
 
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/fabric/fabric_switch_manager.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/fabric_switch_manager.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/metal_context.hpp"
 #include <llrt/tt_cluster.hpp>
 #include "hostdevcommon/common_values.hpp"

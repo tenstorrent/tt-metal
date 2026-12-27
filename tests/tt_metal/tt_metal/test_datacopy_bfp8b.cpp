@@ -124,7 +124,7 @@ TEST_F(UnitMeshFixture, DatacopyBfp8b) {
         /*is_exp_a=*/false,
         100,
         std::chrono::system_clock::now().time_since_epoch().count());
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src_dram_buffer, src_vec, /*blocking=*/true);
 
     ProgramRunArgs params;

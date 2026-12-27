@@ -336,23 +336,18 @@ class HunyuanTtMoEParallel(LightweightModule):
             "tt_edt": TtDispatchModule.shard_expert_dispatch_table(md, edt, self.sp_axis),
             "routing_setup": TtMoERoutingSetup(md, edt, num_links=nl, experts_per_chip=epc),
             "dispatch": TtDispatchModule(
-                md,
                 dgs,
                 epc,
                 self.num_experts,
                 self.moe_topk,
                 metadata_len,
                 max_buf,
-                spc,
-                emb_dim=self.hidden_size,
                 cluster_axis=self.sp_axis,
                 num_links=nl,
                 topology=ttnn.Topology.Linear,
             ),
             "combine": TtCombineModule(
-                md,
                 dgs,
-                ndg,
                 epc,
                 self.moe_topk,
                 spc,
@@ -395,13 +390,13 @@ class HunyuanTtMoEParallel(LightweightModule):
         scores3 = ttnn.reshape(w_rm, (1, spc, self.moe_topk))
         idx2 = ttnn.reshape(idx_rm, (spc, self.moe_topk))
 
-        offsets, counts, region_offsets, _, _ = m["routing_setup"](
+        offsets, counts, region_offsets, _ = m["routing_setup"](
             ttnn_top_k_experts_indices=idx2,
             num_routed_experts=self.num_experts,
             num_experts_per_tok=self.moe_topk,
         )
 
-        buf, meta = m["dispatch"](xs, scores3, idx3, offsets, m["tt_edt"])
+        buf, meta = m["dispatch"](xs, idx3, offsets, m["tt_edt"])
         # Drain fabric dispatch before the fused expert. unified_routed_expert_moe still
         # issues NoC-1 DRAM traffic (UP_SPLIT); overlapping that with in-flight fabric CCL
         # wedges the CQ so the subsequent combine CreateGlobalSemaphore blocks forever in

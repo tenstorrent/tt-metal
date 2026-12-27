@@ -318,7 +318,7 @@ def run_reference(config, weights, x: torch.Tensor, chunk: int):
 # file per key. The key is a SHA-256 over everything the result depends on, so any change misses (and recomputes)
 # instead of reusing a stale result: the tier-1 weights' provenance (generator, seed, gate seeds), the config, the
 # input rows' bytes, the chunk size, the taps, the torch version, the MoE implementation the reference mirrors
-# (moe_block_enabled, which MOE_IMPL can switch), and the source of every module the reference result or the tier-1
+# (moe_block_enabled), and the source of every module the reference result or the tier-1
 # weights depend on (_KEY_SOURCES: the whole reference package, the DeepSeek-V3 reference it imports, the weight
 # generators and the tt modules they read). test_glm54_stack_floor checks that every models/** module this file
 # loads is either keyed or allow-listed as not computing the reference, so a new dependency fails that test rather

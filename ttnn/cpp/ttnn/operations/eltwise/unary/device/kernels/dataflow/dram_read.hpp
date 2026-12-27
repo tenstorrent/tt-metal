@@ -181,7 +181,10 @@ struct QueueReader {
     // This worker's request word without its sequence number. Tensix coordinates are translated, so they are the same
     // on both NoCs.
     uint32_t request_coords = request_word(my_x[noc_index], my_y[noc_index], 0);
-    uint32_t table_slot = DataflowBuffer(dfb::requests).get_write_ptr() + sizeof(uint32_t) * worker_id;
+    decltype(DataflowBuffer(dfb::requests)) requests{dfb::requests};
+    decltype(DataflowBuffer(dfb::chunk_count)) to_compute{dfb::chunk_count};
+    decltype(DataflowBuffer(dfb::chunk_range)) to_writer{dfb::chunk_range};
+    uint32_t table_slot = requests.get_write_ptr() + sizeof(uint32_t) * worker_id;
     Semaphore<> reply{sem::reply};
     uint32_t seq = 0;
 
@@ -231,12 +234,10 @@ struct QueueReader {
     }
 
     // Passes a chunk on: its tile count to compute, its first position and page count to the writer.
-    static void hand_on(uint32_t first, uint32_t count) {
-        DataflowBuffer to_compute(dfb::chunk_count);
+    void hand_on(uint32_t first, uint32_t count) {
         to_compute.reserve_back(1);
         l1_words(to_compute.get_write_ptr())[0] = count;
         to_compute.push_back(1);
-        DataflowBuffer to_writer(dfb::chunk_range);
         to_writer.reserve_back(1);
         auto* chunk = l1_words(to_writer.get_write_ptr());
         chunk[0] = first;
@@ -257,10 +258,11 @@ struct QueueWriter {
     uint32_t next_chunk = num_workers;  // chunks below num_workers are the workers' first chunks
     uint32_t workers_done = 0;
     bool serving = false;  // set once every worker has cleared its word in the table
-    volatile tt_l1_ptr uint32_t* table = l1_words(DataflowBuffer(dfb::requests).get_read_ptr());
+    decltype(DataflowBuffer(dfb::requests)) requests{dfb::requests};
+    decltype(DataflowBuffer(dfb::chunk_range)) from_reader{dfb::chunk_range};
+    volatile tt_l1_ptr uint32_t* table = l1_words(requests.get_read_ptr());
     // After the table; only this core reads and writes it, so it needs no volatile.
-    tt_l1_ptr uint32_t* last_request =
-        reinterpret_cast<tt_l1_ptr uint32_t*>(DataflowBuffer(dfb::requests).get_read_ptr()) + num_workers;
+    tt_l1_ptr uint32_t* last_request = reinterpret_cast<tt_l1_ptr uint32_t*>(requests.get_read_ptr()) + num_workers;
     Semaphore<> reply{sem::reply};
 
     static QueueWriter from_args(const Noc& noc) {
@@ -278,7 +280,6 @@ struct QueueWriter {
         if (is_scheduler) {
             std::fill(last_request, last_request + num_workers, 0);
         }
-        DataflowBuffer from_reader(dfb::chunk_range);
         while (true) {
             serve_until([&] { return from_reader.pages_available_at_front(1); });
             from_reader.wait_front(1);

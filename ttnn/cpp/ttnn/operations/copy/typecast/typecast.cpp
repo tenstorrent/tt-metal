@@ -132,7 +132,10 @@ Tensor typecast_layout_change(
                                  : tt::tt_metal::TensorSpec(
                                        input_tensor.logical_shape(),
                                        tt::tt_metal::TensorLayout(output_dtype, output_layout, output_memory_config));
-    if (ttnn::prim::can_fuse_typecast_layout_change(input_tensor, output_spec)) {
+    // The one-pass program is not checked with MX formats (its device validation rejects them), so an MX cast
+    // always takes the separate steps below: tilize then cast, or cast then untilize.
+    const bool has_mx = is_mx(input_tensor.dtype()) || is_mx(output_dtype);
+    if (!has_mx && ttnn::prim::can_fuse_typecast_layout_change(input_tensor, output_spec)) {
         return typecast_on_device(
             input_tensor, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids, output_layout);
     }
@@ -201,7 +204,7 @@ inline Tensor typecast_impl(
         optional_output_tensor.has_value() ? optional_output_tensor->layout() : output_layout,
         output_layout);
     TT_FATAL(
-        !(output_layout == Layout::ROW_MAJOR && is_block_float(output_dtype)),
+        !(output_layout == Layout::ROW_MAJOR && (is_block_float(output_dtype) || is_mx(output_dtype))),
         "Typecast to {} requires TILE output layout",
         output_dtype);
 

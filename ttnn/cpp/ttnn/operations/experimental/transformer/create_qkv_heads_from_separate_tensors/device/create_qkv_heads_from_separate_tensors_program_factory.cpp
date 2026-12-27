@@ -53,8 +53,11 @@ CreateQKVHeadsSeparateTensorsDeviceOperation::CreateQKVHeadsSeparateTensorsProgr
     auto bbox = all_cores.bounding_box();
     ShardOrientation shard_orientation = shard_spec.orientation;
     bool rm = shard_orientation == ShardOrientation::ROW_MAJOR;
-    uint32_t num_h_cores = rm ? bbox.end_coord.y + 1 : bbox.end_coord.x + 1;
-    uint32_t num_w_cores = rm ? bbox.end_coord.x + 1 : bbox.end_coord.y + 1;
+    // grid_size() is the rectangle's own width and height. end_coord + 1 counts from logical (0, 0)
+    // and overstates a grid whose bounding box does not start there.
+    const auto grid_extent = bbox.grid_size();
+    uint32_t num_h_cores = rm ? grid_extent.y : grid_extent.x;
+    uint32_t num_w_cores = rm ? grid_extent.x : grid_extent.y;
 
     uint32_t q_shard_wt =
         (q_shape[3]) /
@@ -176,17 +179,17 @@ CreateQKVHeadsSeparateTensorsDeviceOperation::CreateQKVHeadsSeparateTensorsProgr
             .endpoint_type = DFBEndpointType::PRODUCER,
         });
 
-        // For FLOAT32 input, enable fp32 dest accumulation so the JIT data-format selection
-        // resolves the unpack-dst buffer to Tf32 (10-bit mantissa) instead of Float16_b (7-bit
-        // mantissa). Mirrors the per-dtype promotion in eltwise unary/binary primitives.
+        // For FLOAT32 input, unpack K straight to a 32-bit Dest (as ttnn.transpose does): through SrcA
+        // the values would lose their low 13 mantissa bits.
         const bool fp32_dest_acc_en = input_tensor_kv.dtype() == tt_metal::DataType::FLOAT32;
         ComputeHardwareConfig compute_hw{
             .enable_32_bit_dest = fp32_dest_acc_en,
         };
         if (fp32_dest_acc_en) {
-            // The intermediate is Float32 whenever 32-bit Dest is on; it unpacks to Src as before.
+            // Float32 DFBs bound to a kernel with 32-bit Dest need an explicit mode, out_k included.
             compute_hw.unpack_modes = {
-                {K_PRE_TRANSPOSE, UnpackMode::UnpackToSrc},
+                {K_PRE_TRANSPOSE, UnpackMode::UnpackToDest},
+                {OUT_K, UnpackMode::UnpackToSrc},
             };
         }
 

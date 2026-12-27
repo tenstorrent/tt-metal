@@ -43,7 +43,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
@@ -71,10 +70,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 formats.unpack_A_src,
                 formats.unpack_B_dst,
                 formats.unpack_A_dst,
-                scaler_shape.face_r_dim,
-                tensor_shape.face_r_dim,
-                scaler_shape.total_num_faces(),
-                tensor_shape.total_num_faces(),
+                scaler_shape,
+                tensor_shape,
                 TILE_SIZE_UNPACK_B,
                 TILE_SIZE_UNPACK_A);
         }
@@ -85,10 +82,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 formats.unpack_B_src,
                 formats.unpack_A_dst,
                 formats.unpack_B_dst,
-                tensor_shape.face_r_dim,
-                scaler_shape.face_r_dim,
-                tensor_shape.total_num_faces(),
-                scaler_shape.total_num_faces(),
+                tensor_shape,
+                scaler_shape,
                 TILE_SIZE_UNPACK_A,
                 TILE_SIZE_UNPACK_B);
         }
@@ -132,7 +127,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const bool IS_REDUCE_TO_ONE            = params.IS_REDUCE_TO_ONE;
@@ -230,7 +224,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const int OUTPUT_TILE_CNT              = params.OUTPUT_TILE_CNT;
     const int in0_face_r_dim               = params.in0_face_r_dim;

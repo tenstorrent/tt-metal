@@ -698,7 +698,9 @@ def test_k3_packed_pad_rows_skip_the_moe(
 
 
 @_common(meshes=MESH_PARAMS + MESH_PARAMS_4X4)
-def test_k3_packed_traced_matches_eager(variant, config_only, mesh_device, device_params, num_links, weight_cache_path):
+def test_k3_packed_traced_matches_eager(
+    variant, config_only, mesh_device, device_params, num_links, weight_cache_path, monkeypatch
+):
     """Traced packed forwards (slots 0..3) must leave the same KDA carries and KV as the eager packed forward of the
     same chunks on the same model (slots 4..7)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
@@ -755,9 +757,23 @@ def test_k3_packed_traced_matches_eager(variant, config_only, mesh_device, devic
             num_slots=num_slots,
         ),
     )
+    # Check only this model's calls. A reused mesh can also hold single-chunk RMSNorm resources.
+    ccl = model.layers[0].attn_norm.tt_ccl
+    get_resources = ccl.get_fused_rmsnorm_resources
+    resources_by_rows = {}
+
+    def track_resources(x, *args, **kwargs):
+        pair = get_resources(x, *args, **kwargs)
+        resources_by_rows.setdefault(x.shape[2], set()).add(id(pair))
+        return pair
+
+    monkeypatch.setattr(ccl, "get_fused_rmsnorm_resources", track_resources)
     try:
         runtime.compile(caches)
         runtime.capture_trace(caches)
+        assert runtime.capture_new_programs == {1: 0, 2: 0}
+        partial = resources_by_rows[CHUNK_TOKENS_PER_CHIP]
+        assert len(partial) == 2 and partial == resources_by_rows[2 * CHUNK_TOKENS_PER_CHIP]
         ids = _token_ids(config, num_users, max(lengths))
 
         def forward_input(chunks, user_of):

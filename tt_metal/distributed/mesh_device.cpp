@@ -18,8 +18,8 @@
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,25 +33,25 @@
 #include "impl/allocator/allocator.hpp"
 #include "pinned_memory_cache.hpp"
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/memory/buffer/buffer.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include "device/device_impl.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include "tt-metalium/workload/legacy/host_api.hpp"
-#include "tt-metalium/observability/profiler/device_profiler.hpp"
-#include "tt-metalium/mesh/mesh_config.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
 #include "mesh_trace.hpp"
 #include <tt-metalium/observability/profiler/profiler_types.hpp>
-#include <experimental/fabric/routing_table_generator.hpp>
-#include "tt-metalium/vocabulary/shape_base.hpp"
+#include "tt_metal/fabric/routing_table_generator.hpp"
+#include <tt-metalium/vocabulary/shape_base.hpp>
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "impl/threading/thread_pool.hpp"
 #include "device/device_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/topology_mapper.hpp>
-#include <experimental/fabric/physical_system_descriptor.hpp>
-#include <experimental/fabric/fabric_types.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
@@ -77,25 +77,17 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include <tt-umd/types/xy_pair.hpp>
 #include "context/metal_context.hpp"
-#include <experimental/context/metal_env.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include <tt-metalium/discovery/metal_env.hpp>
+#include "dispatch/host_cq.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "mesh_device_view_impl.hpp"
 #include "dummy_mesh_command_queue.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#ifdef TT_METAL_USE_EMULE
-#include "emule_mesh_command_queue.hpp"
-#endif
 
-namespace tt::tt_metal {
-class SystemMemoryManager;
-
-namespace program_cache::detail {
+namespace tt::tt_metal::program_cache::detail {
 struct ProgramCache;
-}  // namespace program_cache::detail
-
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::program_cache::detail
 
 namespace tt::tt_metal::distributed {
 namespace {
@@ -1008,10 +1000,7 @@ tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate&
     return view_->get_fabric_node_id(coord);
 }
 
-MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1023,10 +1012,7 @@ MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_i
     return *command_queue;
 }
 
-MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1256,6 +1242,15 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
         }
 
+        {
+            // Not freed here: the queue destructors below first wait for in-flight work, and freeing buffers while the
+            // devices are still initialized hangs on multihost meshes using the hybrid allocator (see the program cache
+            // below).
+            auto lock = lock_api();
+            for (auto& command_queue : mesh_command_queues_) {
+                command_queue->take_held_workloads_nolock(closed_held_workloads_);
+            }
+        }
         mesh_command_queues_.clear();
     }
 
@@ -1421,6 +1416,23 @@ void MeshDeviceImpl::validate_sub_device_manager_tracker() const {
     }
 }
 
+void MeshDeviceImpl::validate_sub_device_manager_switch_nolock(std::string_view action) const {
+    TT_FATAL(!command_list_builder_active_, "Cannot {} while a CommandListBuilder is active", action);
+    validate_sub_device_manager_tracker();
+}
+
+void MeshDeviceImpl::validate_no_work_since_drain_nolock(SubDeviceManagerId outgoing, std::string_view caller) const {
+    TT_FATAL(
+        get_active_sub_device_manager_id() == outgoing &&
+            std::none_of(
+                mesh_command_queues_.begin(),
+                mesh_command_queues_.end(),
+                [](const auto& command_queue) { return command_queue->has_held_workloads_nolock(); }),
+        "MeshDevice {}: work was enqueued or the sub-device manager changed while {} was freeing held workloads",
+        id(),
+        caller);
+}
+
 SubDeviceManagerId MeshDeviceImpl::acquire_command_list_builder() {
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Only one CommandListBuilder may exist for a MeshDevice");
@@ -1465,9 +1477,8 @@ void MeshDeviceImpl::remove_sub_device_manager(SubDeviceManagerId sub_device_man
     this->allocator_impl()->unregister_active_traces(sub_device_manager_id);
 }
 void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) {
-    auto lock = lock_api();
-    TT_FATAL(!command_list_builder_active_, "Cannot load a sub-device manager while a CommandListBuilder is active");
-    validate_sub_device_manager_tracker();
+    std::unique_lock<std::mutex> lock(api_mutex_);
+    validate_sub_device_manager_switch_nolock("load a sub-device manager");
     // Sub-device managers aren't supported with manual Fast Dispatch: the session's L1 preflight can't see
     // buffers under a non-default manager, and loading one inside a session left terminate_fast_dispatch
     // hanging on a Blackhole Galaxy. Loads need the Fast Dispatch flag, which a session sets, so refuse here.
@@ -1475,13 +1486,65 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
         !::tt::tt_metal::experimental::DispatchContext::get().is_fast_dispatch_session_active(),
         "Sub-device managers are not supported with manual Fast Dispatch: a session opened with "
         "DispatchContext::initialize_fast_dispatch is active.");
+    const SubDeviceManagerId outgoing = get_active_sub_device_manager_id();
+    if (sub_device_manager_id != outgoing &&
+        sub_device_manager_tracker_->find_sub_device_manager(sub_device_manager_id) != nullptr) {
+        ReleasedWorkloads released;
+        drain_held_workloads_nolock(released);
+        if (!released.empty()) {
+            // Destroy detached factory owners outside api_mutex_ so factory-owned L1 allocations are freed before
+            // load_sub_device_manager validates has_allocations() without risking mutex re-entry.
+            lock.unlock();
+            released.clear();
+            lock.lock();
+            validate_sub_device_manager_switch_nolock("load a sub-device manager");
+            validate_no_work_since_drain_nolock(outgoing, "load_sub_device_manager");
+        }
+    }
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
-    auto lock = lock_api();
-    TT_FATAL(!command_list_builder_active_, "Cannot clear the sub-device manager while a CommandListBuilder is active");
-    validate_sub_device_manager_tracker();
+    std::unique_lock<std::mutex> lock(api_mutex_);
+    validate_sub_device_manager_switch_nolock("clear the sub-device manager");
+    const SubDeviceManagerId outgoing = get_active_sub_device_manager_id();
+    if (outgoing != get_default_sub_device_manager_id()) {
+        ReleasedWorkloads released;
+        drain_held_workloads_nolock(released);
+        if (!released.empty()) {
+            lock.unlock();
+            released.clear();
+            lock.lock();
+            validate_sub_device_manager_switch_nolock("clear the sub-device manager");
+            validate_no_work_since_drain_nolock(outgoing, "clear_loaded_sub_device_manager");
+        }
+    }
     sub_device_manager_tracker_->clear_loaded_sub_device_manager();
+}
+void MeshDeviceImpl::drain_held_workloads_nolock(ReleasedWorkloads& released) {
+    // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
+    // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
+    // Wait locally only on queues that actually hold workloads so unused queues stay idle (in_use_ stays false).
+    bool any_held = false;
+    for (auto& command_queue : mesh_command_queues_) {
+        if (command_queue->has_held_workloads_nolock()) {
+            command_queue->wait_for_held_workloads_nolock();
+            any_held = true;
+        }
+    }
+    // Skip the cross-host barrier when no workloads are held: active ranks hold and reclaim uncached workloads in
+    // lockstep, so checking `any_held` avoids paying an MPI barrier on every sub-device manager switch on the normal
+    // cached path.
+    if (!any_held) {
+        return;
+    }
+    // On a mesh that spans active hosts, barrier after local waits so every active host frees lockstep allocations
+    // together once all ranks' devices have finished the held workloads.
+    if (!local_devices_.empty() && active_distributed_context_ != nullptr && *active_distributed_context_->size() > 1) {
+        active_distributed_context_->barrier();
+    }
+    for (auto& command_queue : mesh_command_queues_) {
+        command_queue->take_held_workloads_nolock(released);
+    }
 }
 
 CoreCoord MeshDeviceImpl::dram_grid_size() const {
@@ -1751,10 +1814,7 @@ uint32_t MeshDeviceImpl::get_noc_multicast_encoding(uint8_t noc_index, const Cor
 }
 
 // System memory and command queue management
-SystemMemoryManager& MeshDeviceImpl::sysmem_manager() {
-    TT_THROW("sysmem_manager() is not supported on MeshDevice - use individual devices instead");
-    return reference_device()->sysmem_manager();
-}
+SystemMemoryManager& MeshDeviceImpl::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 
 void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
     TracyTTMetalReleaseMeshTrace(*this, this->get_device_ids(), *trace_id);
@@ -1771,7 +1831,7 @@ void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
         tensor_prefetcher_->release_trace(trace_id);
     }
 
-    tt::tt_metal::experimental::inspector::ReleaseTraceDebugEntries(trace_id);
+    Inspector::release_trace(metal_context(), trace_id);
 
     this->unregister_active_trace(trace_id);
 }
@@ -1941,15 +2001,6 @@ bool MeshDeviceImpl::initialize_impl(
     mesh_command_queues_.reserve(this->num_hw_cqs());
     if (metal_env().get_rtoptions().get_fast_dispatch()) {
         for (std::size_t cq_id = 0; cq_id < this->num_hw_cqs(); cq_id++) {
-#ifdef TT_METAL_USE_EMULE
-            // Emulated devices have no dispatch firmware or sysmem command rings; tt-emule's queue gives the
-            // fast-dispatch semantics instead.
-            if (metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
-                mesh_command_queues_.push_back(emule::create_mesh_command_queue(
-                    pimpl_wrapper, cq_id, std::bind(&MeshDeviceImpl::lock_api, this), active_distributed_context_));
-                continue;
-            }
-#endif
             mesh_command_queues_.push_back(std::make_unique<FDMeshCommandQueue>(
                 pimpl_wrapper,
                 cq_id,
@@ -2155,6 +2206,13 @@ void MeshDeviceImpl::quiesce_internal() {
     for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
         mesh_command_queues_[cq_id]->wait_for_completion(/*reset_launch_msg_state=*/cq_id == launch_msg_reset_cq);
     }
+    {
+        // Resetting the queues' events below would invalidate the held workloads' completion events.
+        // Destroy detached owners after releasing api_mutex_.
+        ReleasedWorkloads released;
+        auto lock = lock_api();
+        drain_held_workloads_nolock(released);
+    }
     for (auto& command_queue : mesh_command_queues_) {
         command_queue->finish_and_reset_in_use();
     }
@@ -2165,10 +2223,8 @@ void MeshDeviceImpl::quiesce_devices() {
     for (auto& command_queue : mesh_command_queues_) {
         for (auto& device : get_devices()) {
             TT_ASSERT(
-                device->sysmem_manager().get_last_completed_event(command_queue->id()) == 0,
-                "Last completed event is not 0");
-            TT_ASSERT(
-                device->sysmem_manager().get_last_issued_event(command_queue->id()) == 0, "Last issued event is not 0");
+                host_cq(*device, command_queue->id()).last_completed_event() == 0, "Last completed event is not 0");
+            TT_ASSERT(host_cq(*device, command_queue->id()).last_issued_event() == 0, "Last issued event is not 0");
         }
     }
 }
@@ -2318,7 +2374,7 @@ uint32_t MeshDevice::get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord
 uint32_t MeshDevice::get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const {
     return pimpl_->get_noc_multicast_encoding(noc_index, cores);
 }
-SystemMemoryManager& MeshDevice::sysmem_manager() { return pimpl_->sysmem_manager(); }
+SystemMemoryManager& MeshDevice::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 MeshTraceId MeshDevice::begin_mesh_trace(MeshCommandQueue& cq) {
     TT_FATAL(cq.device() == this, "MeshCommandQueue belongs to a different MeshDevice");
     return pimpl_->begin_mesh_trace(static_cast<uint8_t>(cq.id()));
@@ -2442,8 +2498,9 @@ std::shared_ptr<MeshDevice> MeshDevice::create_submesh(
 std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const MeshShape& submesh_shape) {
     return pimpl_->create_submeshes(shared_from_this(), submesh_shape);
 }
+MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
 MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    return pimpl_->mesh_command_queue(cq_id);
+    return pimpl_->mesh_command_queue(cq_id.value_or(0));
 }
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));

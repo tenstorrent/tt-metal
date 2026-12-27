@@ -20,6 +20,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_add.cpp
     test_scalar_lhs_binary.cpp
     test_add_int.cpp
+    test_mul_int.cpp
     test_bitwise_scalar_overloads.cpp
     test_broadcast_to.cpp
     test_command_list.cpp
@@ -35,6 +36,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_per_device_program_merge.cpp
     test_spec_per_device_run_args.cpp
     test_spec_global_semaphores.cpp
+    test_uncached_workload_lifetime.cpp
     test_graph_add.cpp
     test_graph_basic.cpp
     test_levelized_graph.cpp
@@ -43,6 +45,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_graph_query_op_constraints.cpp
     test_graph_query_op_runtime.cpp
     test_launch_operation.cpp
+    test_group_norm_planner.cpp
     test_layernorm_stats_selector.cpp
     test_moreh_mean_backward.cpp
     test_moreh_sum_backward.cpp
@@ -64,6 +67,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_interleaved_to_sharded_partial_dram_output.cpp
     test_sort_prim_validation.cpp
     test_codegen_gates_unallocated.cpp
+    test_gather_sparse_grad_compat.cpp
     test_sub_int.cpp
     test_gelu_fw_ulp.cpp
     test_tanh_bw_ulp.cpp
@@ -101,8 +105,10 @@ set(UNIT_TESTS_TTNN_CCL_SOURCES
 )
 
 set(UNIT_TESTS_TTNN_CCL_OPS_SOURCES
+    ccl/test_minimal_matmul_strided_reduce_scatter_programs.cpp
     ccl/test_persistent_fabric_ccl_ops.cpp
     ccl/test_send_recv_ops.cpp
+    sdpa/test_ring_joint_sdpa_ccl_row.cpp
     sdpa/test_ring_joint_sdpa_programs.cpp
 )
 

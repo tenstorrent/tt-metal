@@ -92,7 +92,7 @@ inline void _llk_tile_regs_borrow_()
         constexpr auto stall_res = p_stall::STALL_SYNC | (To == DstClient::UNPACK ? p_stall::STALL_UNPACK : p_stall::STALL_SFPU);
         _llk_sync_wait_<stall_res, p_stall::STALL_ON_ZERO>(sem);
         LLK_ASSERT(base == 0 || base == 256 || base == 512, "Invalid borrowed DST section base");
-        trisc::dest_register_offset = base;
+        trisc::dest_register_offset = static_cast<std::uint16_t>(base);
         trisc::_set_dest_section_base_<TRISC_ID>(trisc::_get_dest_buffer_base_());
     }
 }

@@ -11,7 +11,6 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
-#include "ttnn/operations/kernel_helper_functions/local_l1_copy.hpp"
 #include "api/debug/assert.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -45,11 +44,6 @@ void async_read_row_to_tile(
     } else if constexpr (t == 1) {  // ROW MAJOR LAYOUT
         noc.async_read_barrier();
         // L1→L1 copy: move the second half of the row (datums 16..31) into the second face
-#ifdef ARCH_QUASAR
-        // Quasar: a same-core NoC loopback read spins/drops on the emulator; the row above is already
-        // barriered, so relocate the bytes with a scalar copy instead (see local_l1_copy).
-        local_l1_copy(L1_dst_addr + face_bytes, L1_dst_addr + half_row_bytes, row_bytes);
-#else
         const UnicastEndpoint self;
         noc.async_read(
             self,
@@ -57,7 +51,6 @@ void async_read_row_to_tile(
             row_bytes,
             {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = L1_dst_addr + half_row_bytes},
             {});
-#endif
     } else {
         static_assert(t == 0 || t == 1, "Layout must be ROW_MAJOR(t == 1) or TILE_LAYOUT(t == 0)");
     }
@@ -88,6 +81,7 @@ void kernel_main() {
     // Input tiles and the per-device statistics, both consumed by the compute kernel.
     DataflowBuffer dfb_inp_buf(dfb::inp);
     DataflowBuffer dfb_stats_buf(dfb::stats);
+    DataflowBuffer dfb_reduce_buf(dfb::reduce);
 
     // ublocks size defined in tiles
     const uint32_t src0_tile_bytes = dfb_inp_buf.get_tile_size();
@@ -111,7 +105,7 @@ void kernel_main() {
         dfb::reduce,
         ckernel::PoolType::AVG,
         ckernel::ReduceDim::REDUCE_ROW,
-        reduce_factor>();
+        reduce_factor>(dfb_reduce_buf);
     const auto eps = get_arg(args::eps);
     // generate_bcast_col_scalar is a shared kernel-pool helper that still takes a CircularBuffer by
     // value, so the handle is wrapped here at the call site rather than passed as a DataflowBuffer.

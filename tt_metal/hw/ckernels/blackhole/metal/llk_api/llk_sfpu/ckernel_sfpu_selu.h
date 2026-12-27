@@ -22,22 +22,29 @@ inline void selu_init() {
     expm1_cw_init_prgm_consts();
 }
 
+// calculate_selu can cover a whole tile in one call (ITERATIONS = 32), which loads its loop-invariant constants once
+// per tile. The compute API (selu_tile) reads this trait to pick that call over one call per face.
+inline constexpr bool selu_whole_tile = true;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
     const sfpi::vFloat scale_val = Converter::as_float(scale);
     const sfpi::vFloat scale_alpha = Converter::as_float(scale) * Converter::as_float(alpha);
-    // expm1's top Horner coefficient, loaded once and held in an LReg for the whole loop (the three
+    // expm1's two top Horner coefficients, loaded once and held in LRegs for the whole loop (the three
     // Cody-Waite constants come from Prgm0/1/2, see the init above; sfpi (through 7.89.0) never hoists a literal out
-    // of a loop by itself). With scale_val live as well there is no LReg for the second one, so it
-    // stays a per-row literal.
-    sfpi::vFloat h_top1 = CW_EXPM1_H_TOP1;
-    constexpr float h_top0 = CW_EXPM1_H_TOP0;
+    // of a loop by itself). The loop keeps no copy of x across the helper (see below), which leaves the LReg
+    // for the second one.
+    const sfpi::vFloat h_top1 = CW_EXPM1_H_TOP1, h_top0 = CW_EXPM1_H_TOP0;
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
+        // expm1_cw_clamped_prgm clamps its argument in place, so x is read from Dest twice: a copy kept
+        // across the call costs two SFPMOV and an LReg, the second SFPLOAD costs one instruction and sits
+        // behind the helper's last multiply-add, where the multiply by scale_alpha would otherwise wait a cycle.
+        sfpi::vFloat e = expm1_cw_clamped_prgm(sfpi::dst_reg[0], h_top1, h_top0);
         sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat result = scale_alpha * expm1_cw_clamped_prgm(x, h_top1, h_top0);
+        sfpi::vFloat result = scale_alpha * e;
 
         v_if(x >= 0.0f) { result = scale_val * x; }
         v_endif;
@@ -45,8 +52,8 @@ inline void calculate_selu(uint32_t scale, uint32_t alpha) {
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+        // The store steps Dest (ADDR_MOD_6: Dest += 2), there is no dst_reg++.
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
     }
 }
 

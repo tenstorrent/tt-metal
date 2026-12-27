@@ -13,10 +13,13 @@
 #include "ttnn-nanobind/bind_function.hpp"
 
 #include "transpose.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::data_movement::detail {
 
 void bind_transpose(nb::module_& mod) {
+    // The Quasar BFLOAT16 NaN and -0.0 rule in this docstring comes from tenstorrent/tt-metal#67719: #67889 made
+    // Wormhole and Blackhole keep both, but Quasar's LLK has no UInt16 unpack.
     const auto* doc =
         R"doc(
             Returns a tensor with dimensions ``dim1`` and ``dim2`` of the input tensor swapped.
@@ -28,7 +31,7 @@ void bind_transpose(nb::module_& mod) {
 
             Keyword Args:
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`: an interleaved input keeps its memory configuration, and an L1 sharded input gives an L1 output, sharded or interleaved depending on the input's shard spec and on the dimensions swapped. A given ``memory_config`` sets the output's memory configuration.
-                pad_value (float, optional): value that fills the tile padding that the transpose exposes on a ``BFLOAT16``, ``FLOAT32`` or ``UINT32`` TILE output when exactly one of ``dim1`` and ``dim2`` is among the last two dimensions. Must be `0.0` when ``dim1`` and ``dim2`` are both among the last two dimensions or both outside them. For an ``INT32`` TILE output it must be `0.0`. Defaults to `0.0`.
+                pad_value (float, optional): value that fills the tile padding that the transpose exposes on a ``BFLOAT16``, ``FLOAT32``, ``INT32`` or ``UINT32`` TILE output when exactly one of ``dim1`` and ``dim2`` is among the last two dimensions. Integer outputs truncate it toward zero and saturate. Must be `0.0` when ``dim1`` and ``dim2`` are both among the last two dimensions or both outside them. Defaults to `0.0`.
 
             Returns:
                 ttnn.Tensor: the output tensor, with the same dtype and layout as the input.
@@ -50,7 +53,11 @@ void bind_transpose(nb::module_& mod) {
 
                 ``BFLOAT8_B`` and ``BFLOAT4_B`` are supported for interleaved tensors of rank 4 or less.
 
-                ``BFLOAT16`` input values must not be NaN or -0.0 when ``dim1`` or ``dim2`` is the last dimension.
+                TILE tensors must use 32x32 tiles, except in a transpose that keeps the input's memory configuration and
+                whose ``dim1`` and ``dim2`` name the same dimension or two size-1 dimensions before the last two.
+
+                On Quasar, ``BFLOAT16`` input values must not be NaN when ``dim1`` or ``dim2`` is the last dimension, and
+                ``-0.0`` can come out as ``0.0``.
 
                 MX tensors (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``; Quasar only) are TILE layout only. The N<->C swap
                 moves whole tiles and runs natively, as does a transpose that moves no data. Every other transpose requires
@@ -68,8 +75,19 @@ void bind_transpose(nb::module_& mod) {
 
         // Overload 1: with memory_config
         ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, int64_t, int64_t, const std::optional<ttnn::MemoryConfig>&, float>(
-                &ttnn::transpose),
+            +[](const ttnn::Tensor& input_tensor,
+                int64_t dim1,
+                int64_t dim2,
+                const std::optional<ttnn::MemoryConfig>& memory_config,
+                float pad_value) {
+                return ttnn::transpose(
+                    input_tensor,
+                    dim1,
+                    dim2,
+                    memory_config,
+                    ttnn::operations::data_movement::numeric_pad_value_to_op_pad_value(
+                        input_tensor.dtype(), pad_value));
+            },
             nb::arg("input_tensor"),
             nb::arg("dim1"),
             nb::arg("dim2"),
@@ -79,7 +97,14 @@ void bind_transpose(nb::module_& mod) {
 
         // Overload 2: without memory_config
         ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, int64_t, int64_t, float>(&ttnn::transpose),
+            +[](const ttnn::Tensor& input_tensor, int64_t dim1, int64_t dim2, float pad_value) {
+                return ttnn::transpose(
+                    input_tensor,
+                    dim1,
+                    dim2,
+                    ttnn::operations::data_movement::numeric_pad_value_to_op_pad_value(
+                        input_tensor.dtype(), pad_value));
+            },
             nb::arg("input_tensor"),
             nb::arg("dim1"),
             nb::arg("dim2"),

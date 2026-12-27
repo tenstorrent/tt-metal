@@ -115,7 +115,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
     plain_sizes = [PLAIN_CHUNK] * 3
     fused_args = dict(chunks=4, chunk_sizes=plain_sizes + [2 * SWIGLU_OUT], swiglu_last_chunk=True)
     if ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_2D_TORUS_XY:
-        with expect_error(RuntimeError, "the transposed grid is not ported to Fabric2D"):
+        with expect_error(RuntimeError, "1D fabric Ring unicast path only"):
             agmm(tt_w_both, **fused_args)
         return
 

@@ -20,8 +20,10 @@ from .fused_decode.config import fused_decode_supported
 from .fused_decode.inputs import DecodeInputs
 from .fused_decode.terminal import DecodeTerminal, FusedSamplingGenerator
 from .host_readback import DecodeHostReadback, DecodeHostRows
-from .layer import DecoderLayer
+from .layer import DecoderLayer, prefill_residual_bf16
 from .rms_norm import RMSNorm
+from .stream_prefill_linear import StreamPrefillLinear, resplit_vocab
+from .weight_source import dense_rounded_tag
 
 # Sequence-parallel prefill (Model._forward_layers_and_head, DecoderLayer._prefill_forward_sp): on by default
 # where every layer supports it; GPT_OSS_PREFILL_SP=0 keeps the residual stream replicated.
@@ -90,6 +92,57 @@ def create_rope_setup(
     return rope_setup
 
 
+def last_tile_rows(rows, tile_start, cluster_axis=None):
+    """The 32 rows tile_start .. tile_start + 31 (tile_start a multiple of 32) of rows [1, 1, S, H] (replicated) or, with
+    cluster_axis, of the sequence-parallel rows [1, 1, S / N, H] (device d holding rows d * S / N onward) -> [1, 1, 32, H].
+
+    A one-hot selection matmul (exact, as batched_prefill.last_token_rows) whose position is data, not a ttnn.slice whose
+    start is a program attribute: a slice compiles a new program for every prompt-end tile, and a program first built
+    after a trace is captured gets its kernel binaries allocated where that trace's replay can overwrite them (garbage
+    output from the vLLM server; flagged by TT_METAL_TRACE_ALLOC_TRACKING=1)."""
+    mesh_device = rows.device()
+    local = rows.shape[-2]
+    assert tile_start % ttnn.TILE_SIZE == 0 and local % ttnn.TILE_SIZE == 0, f"tile_start {tile_start}, rows {local}"
+    num_dev = 1 if cluster_axis is None else mesh_device.shape[cluster_axis]
+    d, off = divmod(tile_start, local)
+    sel = torch.zeros(num_dev, 1, ttnn.TILE_SIZE, local, dtype=torch.float32)
+    sel[d, 0, torch.arange(ttnn.TILE_SIZE), off + torch.arange(ttnn.TILE_SIZE)] = 1.0
+    sel_tt = ttnn.from_torch(
+        sel,
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0)
+        if num_dev > 1
+        else ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    out = select_tile_rows(rows, sel_tt, cluster_axis if num_dev > 1 else None)
+    sel_tt.deallocate(True)
+    return out
+
+
+def select_tile_rows(rows, sel_tt, cluster_axis=None):
+    """rows [1, 1, S_local, H] -> sel_tt @ rows ([1, 1, 32, H]; sel_tt one-hot [1, 1, 32, S_local]), summed over the
+    sequence-parallel devices with cluster_axis (only the device holding the tile selects non-zero rows). Exact."""
+    picked = ttnn.matmul(
+        sel_tt,
+        rows,
+        dtype=rows.dtype,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        ),
+    )
+    if cluster_axis is None:
+        return picked
+    out = ttnn.all_reduce(
+        picked, topology=ttnn.Topology.Ring, cluster_axis=cluster_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    picked.deallocate(True)
+    return out
+
+
 class Model:
     """
     GPT-OSS TTNN Model Implementation
@@ -139,6 +192,7 @@ class Model:
             mesh_config: Mesh configuration for parallelization
         """
         self.mesh_device = mesh_device
+        self.prefill_residual_bf16 = prefill_residual_bf16()  # layer.py: the embedding and the layers read one value
         # Runtime bounds for the post-prefill tail's slice. Allocated here, before any trace
         # exists: created lazily on first use they would themselves be stranded across replays.
         self._tail_slice_start = ttnn.from_torch(
@@ -151,8 +205,21 @@ class Model:
             device=mesh_device,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
+        # Traced batch-1 prefill: the last token's tile is selected inside the trace (one-hot rows of a persistent
+        # [1, 1, 32, S] selection per trace length, written before each replay; _trace_tile_select) so the final norm
+        # and LM head run on 32 rows instead of all S (the LM head reads the decode stream: 1K, 1024 rows ~9 ms).
+        self._trace_last_token = None  # set by the generator before a traced prefill (set_prefill_trace_last_token)
+        self._trace_tile_sel = {}  # trace length S -> persistent selection tensor
+        self._trace_tile_seq = None  # S of the traced prefill being prepared / replayed, else None
         self.vocab_size = hf_config.vocab_size
         self.hf_config = hf_config
+        # gpt-oss-20b (32 experts) on a Blackhole 1x4 mesh (QuietBox 2) selects a prefill's last-token tile with the
+        # exact one-hot matmul of last_tile_rows, whose position is data; other models and meshes keep ttnn.slice.
+        self.select_last_tile_by_matmul = (
+            hf_config.num_local_experts == 32
+            and tuple(mesh_device.shape) == (1, 4)
+            and ttnn.device.is_blackhole(mesh_device)
+        )
         self.core_grid = ttnn.CoreCoord(8, 8)
         self.head_dim = hf_config.head_dim
         self.max_local_batch_size = max_local_batch_size
@@ -255,7 +322,9 @@ class Model:
             self.decode_terminal = DecodeTerminal(
                 mesh_device,
                 hf_config,
-                substate(state_dict, "lm_head")["weight"] if state_dict else None,
+                (lambda lm: lm.get("weight_decode", lm["weight"]))(substate(state_dict, "lm_head"))
+                if state_dict
+                else None,
                 tensor_cache_path,
             )
         else:
@@ -271,7 +340,19 @@ class Model:
         sampling_splits = mesh_device.shape[1]
         per_device_padded = compute_per_device_vocab(self.vocab_size, sampling_splits)
         padded_vocab_size = per_device_padded * sampling_splits
-        if state_dict:
+        self.prefill_vocab_per_device = per_device_padded  # the prefill logits' width per device
+        # Batch-1 fused model: the decode LM-head stream (fused_decode/terminal.py, vocab split evenly: device d holds
+        # ids [d * vd, (d + 1) * vd)) is the only LM-head weight. Prefill multiplies by it directly into logits
+        # zero-padded to per_device_padded columns and moves them to this split (device d: ids
+        # [d * per_device_padded, ...)) with _stream_lm_head.
+        self._lm_head_op = None
+        if self.decode_terminal is not None:
+            term = self.decode_terminal
+            assert term.tp == sampling_splits and term.vd <= per_device_padded, (term.tp, term.vd, per_device_padded)
+            self._lm_head_op = StreamPrefillLinear(mesh_device, term.hidden, term.vd)
+        if self._lm_head_op is not None:
+            lm_head_weight = None
+        elif state_dict:
             lm_head_weight = substate(state_dict, "lm_head")["weight"].transpose(0, 1)  # [hidden, vocab]
             if lm_head_weight.shape[1] < padded_vocab_size:
                 lm_head_weight = torch.nn.functional.pad(
@@ -279,15 +360,19 @@ class Model:
                 )
         else:
             lm_head_weight = None
-        self.lm_head_weight = ttnn.as_tensor(
-            lm_head_weight,
-            device=mesh_device,
-            layout=ttnn.TILE_LAYOUT,
-            dtype=ttnn.bfloat8_b,
-            cache_file_name=get_cache_file_name(tensor_cache_path, "lm_head_padded_pow2.weight"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=self.mesh_config.column_parallel(mesh_device),
-        )
+        self.lm_head_weight = None
+        if self._lm_head_op is None:
+            self.lm_head_weight = ttnn.as_tensor(
+                lm_head_weight,
+                device=mesh_device,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=ttnn.bfloat8_b,
+                cache_file_name=get_cache_file_name(
+                    tensor_cache_path, f"lm_head_padded_pow2{dense_rounded_tag()}.weight"
+                ),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=self.mesh_config.column_parallel(mesh_device),
+            )
 
         # Initialize on-device sampling (supported when padded per-device vocab fits in 64K)
         self._supports_on_device_sampling = per_device_padded <= 64 * 1024
@@ -458,6 +543,9 @@ class Model:
         # length, so that every user runs the same path as its batch-1 prefill.
         batched_last_tokens = isinstance(get_last_token, (list, tuple))
         user_seq_len = hidden_states.shape[-2] // batch_size
+        trace_sel = None
+        if not is_decode and batch_size == 1 and get_last_token == -1 and self._trace_tile_seq == user_seq_len:
+            trace_sel = self._trace_tile_sel.get(user_seq_len)
         sequence_parallel = (
             not is_decode
             and os.getenv(PREFILL_SP_ENV, "1") == "1"
@@ -505,10 +593,24 @@ class Model:
                 rows = hidden_states
                 hidden_states = gather_users(rows, batch_size, sp_axis)
                 rows.deallocate(True)
+            elif trace_sel is not None:
+                # Traced: the last token's tile by the persistent selection (device d takes its S / N columns of it;
+                # last_tile_rows' sum over the devices, the same exact one-hot matmul as the untraced path)
+                rows = hidden_states
+                hidden_states = select_tile_rows(rows, ttnn.mesh_partition(trace_sel, 3, cluster_axis=sp_axis), sp_axis)
+                rows.deallocate(True)
             else:
-                hidden_states = self._gather_prefill_rows(hidden_states, get_last_token, sp_axis)
+                hidden_states = self._gather_prefill_rows(
+                    hidden_states, get_last_token, sp_axis, self.select_last_tile_by_matmul
+                )
             if get_last_token != -1:
                 get_last_token = -1  # already the [1, 1, 32, H] tile of the last token
+        elif trace_sel is not None:
+            rows = hidden_states
+            if len(rows.shape) == 3:
+                rows = ttnn.unsqueeze(rows, dim=1)
+            hidden_states = select_tile_rows(rows, trace_sel, None)
+            rows.deallocate(True)
         logits = hidden_states
 
         if get_last_token != -1:
@@ -527,9 +629,12 @@ class Model:
                 for t in tiles:
                     t.deallocate(True)
             else:
-                logits_sliced = ttnn.slice(
-                    logits, (0, 0, get_last_token, 0), (1, 1, get_last_token + 32, logits.shape[-1])
-                )
+                if self.select_last_tile_by_matmul:
+                    logits_sliced = last_tile_rows(logits, get_last_token)
+                else:
+                    logits_sliced = ttnn.slice(
+                        logits, (0, 0, get_last_token, 0), (1, 1, get_last_token + 32, logits.shape[-1])
+                    )
                 logits.deallocate(True)
                 logits = logits_sliced
             hidden_states = logits
@@ -588,10 +693,23 @@ class Model:
         """Final norm + vocab-sharded LM head (logits [..., vocab / TP] per device, bf8). x: replicated [..., H].
         Also the generator's batched on-device sampling hook (after extract_last_tokens_batched_prefill)."""
         normed = self.norm(x)
-        logits = ttnn.matmul(normed, self.lm_head_weight, dtype=ttnn.bfloat8_b)
+        if self._lm_head_op is not None:
+            logits = self._stream_lm_head(normed)
+        else:
+            logits = ttnn.matmul(normed, self.lm_head_weight, dtype=ttnn.bfloat8_b)
         normed.deallocate(True)
         self._prefill_sampling_active = False
         return logits
+
+    def _stream_lm_head(self, normed):
+        """Batch-1 fused model: the prefill LM head on the decode LM-head stream itself (StreamPrefillLinear, with the
+        stream's bias tiles: 0 for real vocab ids, -1e30 for ids past the vocab, as decode). Each device's logits come
+        out in the decode vocab split, zero-padded to the prefill width per device (the rows the caller passes: the
+        last tokens' tile, or all rows); stream_prefill_linear.resplit_vocab moves them to the prefill split by
+        tile-aligned copies."""
+        term, width = self.decode_terminal, self.prefill_vocab_per_device
+        logits = self._lm_head_op(normed, term.weights, ttnn.bfloat8_b, out_width=width)
+        return resplit_vocab(logits, term.tp, term.vd, width, self.mesh_config.tp_axis)
 
     def extract_last_tokens_batched_prefill(
         self, hidden_states, last_token_idx_list, padded_batch, prefill_seq_len, target_batch=None
@@ -619,15 +737,20 @@ class Model:
         return picked
 
     @staticmethod
-    def _gather_prefill_rows(rows, get_last_token, cluster_axis):
+    def _gather_prefill_rows(rows, get_last_token, cluster_axis, by_matmul=False):
         """End of a sequence-parallel prefill: rows is this device's [1, 1, S / N, H] share of the final residual
         (device d: rows d * S / N onward). get_last_token == -1: all-gather all S rows. Otherwise return the 32-row tile
-        at get_last_token (tile-aligned): every device slices its local rows at get_last_token % (S / N), an all-gather
-        of those tiles gives [1, 1, 32 N, H], and the tile of device get_last_token // (S / N) is the one."""
+        at get_last_token (tile-aligned), [1, 1, 32, H] on every device: with by_matmul, last_tile_rows; else every
+        device slices its local rows at get_last_token % (S / N), an all-gather of those tiles gives [1, 1, 32 N, H], and
+        the tile of device get_last_token // (S / N) is the one."""
         if get_last_token == -1:
             full = ttnn.all_gather(rows, 2, cluster_axis=cluster_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             rows.deallocate(True)
             return full
+        if by_matmul:
+            out = last_tile_rows(rows, get_last_token, cluster_axis)
+            rows.deallocate(True)
+            return out
         local = rows.shape[-2]
         assert get_last_token % 32 == 0 and local % 32 == 0, f"get_last_token {get_last_token}, rows {local}"
         off = get_last_token % local
@@ -744,7 +867,10 @@ class Model:
             else:
                 tokens_for_embed = tokens
             input_embeds = ttnn.embedding(
-                tokens_for_embed, self.embedding_weight, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b
+                tokens_for_embed,
+                self.embedding_weight,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=ttnn.bfloat8_b,
             )
             input_embeds = ttnn.unsqueeze(input_embeds, 0)
             # Get RoPE embeddings via on-device embedding lookup (matches tt-transformers)
@@ -849,6 +975,8 @@ class Model:
         """
         get_last_token = (last_token_idx // 32) * 32
         seq_len = int(logits.shape[-2])
+        if seq_len == 32 and self.select_last_tile_by_matmul:
+            return logits  # the trace selected the last token's tile (set_prefill_trace_last_token)
         # Pass the offset at runtime rather than as a compile-time attribute. With literal bounds
         # every distinct prompt offset compiles its own slice program, and this runs after the
         # prefill traces are captured, so each one is stranded across trace replays. Warmup cannot
@@ -1313,10 +1441,53 @@ class Model:
 
         return tokens, current_pos_tt, rope_idxs, page_table
 
+    def set_prefill_trace_last_token(self, last_token_idx):
+        """Generator hook, before a traced prefill: the prompt's last token index (relative to the traced chunk), or
+        None (batched / unknown: the trace computes logits of all rows). prepare_prefill_inputs_trace, which the
+        generator calls before the compile pass, the capture and every replay, writes its tile into the selection.
+        gpt-oss-20b on a Blackhole 1x4 mesh only (select_last_tile_by_matmul): other models and meshes ignore it, and
+        their traces compute the logits of all rows as before."""
+        self._trace_last_token = last_token_idx if self.select_last_tile_by_matmul else None
+
+    def _trace_tile_select(self, seq_len, batch_size):
+        """Point the traced forward at the last token's tile (_trace_last_token) of a seq_len prefill: write the
+        one-hot rows into the persistent selection of this length (allocated on first use, in the generator's prepare
+        phase, as its own trace inputs are)."""
+        last = self._trace_last_token
+        self._trace_tile_seq = None
+        if last is None or batch_size != 1 or seq_len % ttnn.TILE_SIZE or not 0 <= last < seq_len:
+            return
+        tile = (last // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        sel = torch.zeros(1, 1, ttnn.TILE_SIZE, seq_len, dtype=torch.float32)
+        sel[0, 0, torch.arange(ttnn.TILE_SIZE), tile + torch.arange(ttnn.TILE_SIZE)] = 1.0
+        host = ttnn.from_torch(
+            sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device)
+        )
+        dev = self._trace_tile_sel.get(seq_len)
+        if dev is None:
+            self._trace_tile_sel[seq_len] = ttnn.to_device(
+                host, self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        else:
+            ttnn.copy_host_to_device_tensor(host, dev)
+        self._trace_tile_seq = seq_len
+
+    def prefill_trace_state(self):
+        """Generator hook, right after prepare_prefill_inputs_trace: the tile selection of the trace just prepared (its
+        length, or None: all rows). The generator keeps it with the prepared trace and hands it back
+        (restore_prefill_trace_state) before a deferred capture, which runs after other buckets were prepared and does
+        not prepare the inputs again, so the capture records the path the compile pass compiled."""
+        return self._trace_tile_seq
+
+    def restore_prefill_trace_state(self, state):
+        """Generator hook, before capturing a prepared trace: see prefill_trace_state."""
+        self._trace_tile_seq = state
+
     def prepare_prefill_inputs_trace(
         self, tokens, start_pos=0, page_table=None, chunk_page_table=None, last_token_idx=None, **kwargs
     ):
         """Prepare inputs on host so we later send them to device"""
+        self._trace_tile_select(int(tokens.shape[-1]), int(kwargs.get("batch_size", 1)))
         host_inputs = self.prepare_inputs_prefill(
             tokens,
             start_pos=start_pos,
@@ -1336,7 +1507,12 @@ class Model:
         tt_chunk_start_idx=None,
     ):
         """Transform and embed tokens on device"""
-        tokens_embd = ttnn.embedding(tokens, self.embedding_weight, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
+        tokens_embd = ttnn.embedding(
+            tokens,
+            self.embedding_weight,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16 if self.prefill_residual_bf16 else ttnn.bfloat8_b,
+        )
         # Keep `tokens` allocated: trace replay updates this same device buffer via copy_host_to_device.
         # Deallocating it here breaks prefill trace replay with "Buffer must be allocated on device".
         if len(tokens_embd.shape) == 3:
@@ -1366,6 +1542,8 @@ class Model:
         """
         # Embed the tokens
         device = None if trace_enabled else self.mesh_device
+        if not trace_enabled:
+            self._trace_tile_seq = None  # an untraced forward computes the rows its caller asks for
 
         if batched_prefill:
             # Row-parallel batched prefill: tokens is [num_rows, seq_len]
@@ -1386,7 +1564,12 @@ class Model:
             tokens = ttnn.from_torch(tokens, device=device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         if not trace_enabled:
-            tokens_embd = ttnn.embedding(tokens, self.embedding_weight, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
+            tokens_embd = ttnn.embedding(
+                tokens,
+                self.embedding_weight,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=ttnn.bfloat16 if self.prefill_residual_bf16 else ttnn.bfloat8_b,
+            )
             tokens.deallocate(True)
 
             # Ensure proper 4D shape

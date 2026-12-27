@@ -6,7 +6,7 @@
 // SiLU is not scale-invariant, so a scalar belonging on the activation's INPUT
 // cannot be applied afterwards; s goes inside, tail outside.
 //
-// Requires the caller's silu_init: this shares calculate_silu's non-approx sigmoid.
+// Requires the caller's silu_init: it runs sfpu_reciprocal_init and _sfpu_sigmoid_ needs its Prgm0 = 2.0f.
 // Not TRISC_PACK-gated — callers invoke it from both MATH and PACK.
 
 #pragma once

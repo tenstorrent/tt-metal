@@ -55,6 +55,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/program.hpp>
@@ -120,10 +121,9 @@ void set_named_compile_time_arg(tt::tt_metal::KernelDescriptor& kernel, const st
 void fill_args_table_named_args(tt::tt_metal::KernelDescriptor& kernel);
 // The kernel's common args sit in its block from word `at` on (moe_block_args::common reads them there).
 void set_args_table_common_in_block(tt::tt_metal::KernelDescriptor& kernel, uint32_t at);
-// A data-movement kernel hands the compute kernel on its core `words` words of its block, from word `at`, as one page
-// of CB `cb` (after its own load()).
-void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t at, uint32_t words);
-// A compute kernel reads its args from the page in CB `cb` (its common args from word `common_at` on).
+// The loader publishes its block after address fixups, then skips the compute argument prefix.
+void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t words);
+// Compute reads the start of that page. Its common args begin at word common_at.
 void set_args_table_compute_reads_page(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t common_at);
 
 // The bytes of a block of `words` args and `fixups` fixups, as runtime_args_to_dram lays it out.
@@ -154,9 +154,9 @@ struct ProgramAddresses {
         uint32_t source = 0;
         uint32_t offset = 0;
     };
-    // a CB on the arena: its index in the descriptor (= in the program's circular_buffers()), its offset there
+    // The handle belongs to this cached program. Only the arena base can change between launches.
     struct ArenaCb {
-        uint32_t index = 0;
+        tt::tt_metal::CBHandle handle = 0;
         uint32_t offset = 0;
     };
     std::shared_ptr<const void> tables;  // the DRAM tables, kept as long as the cached program
@@ -176,7 +176,9 @@ std::vector<ProgramAddresses::TableKernel> table_kernels(
 // Every CB of desc backed by a buffer: TT_FATAL unless that buffer is `arena` (nullptr: no CB may have a buffer), and
 // TT_FATAL if a kernel still has buffer bindings (nothing would rewrite them).
 std::vector<ProgramAddresses::ArenaCb> arena_backed_cbs(
-    const tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::Buffer* arena);
+    const tt::tt_metal::Program& program,
+    const tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::Buffer* arena);
 
 // A cache hit (or the first launch of a program whose descriptor holds offsets): writes this call's source addresses
 // and block addresses into every table kernel's common args, every AddressArg, and re-points every arena CB.

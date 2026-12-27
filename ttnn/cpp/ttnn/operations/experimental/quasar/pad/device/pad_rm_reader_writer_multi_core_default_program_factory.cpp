@@ -36,9 +36,9 @@ uint32_t get_num_stick_per_barrier(uint32_t stick_size_padded_aligned) {
 ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgramFactory::create_program_artifacts(
     const PadParams& operation_attributes, const PadInputs& tensor_args, Tensor& output) {
     // Metal 2.0 named resource handles (locals to avoid unity-build name collisions).
-    const DFBSpecName CB_IN0{"cb_in0"};              // legacy c_0: input stream (reader produces, writer consumes)
-    const DFBSpecName CB_PAD{"cb_pad"};              // legacy c_1: pad-value scratchpad (reader self-loop)
-    const DFBSpecName CB_PAD_ALIGN{"cb_pad_align"};  // legacy c_2: pad-align scratchpad (reader self-loop, optional)
+    const DFBSpecName CB_IN0{"cb_in0"};               // legacy c_0: input stream (reader produces, writer consumes)
+    const ScratchpadSpecName PAD{"pad"};              // legacy c_1: pad-value stick (reader-private)
+    const ScratchpadSpecName PAD_ALIGN{"pad_align"};  // legacy c_2: realignment staging (reader-private, optional)
 
     const TensorParamName INPUT_TENSOR{"input"};
     const TensorParamName OUTPUT_TENSOR{"output"};
@@ -137,10 +137,10 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     const uint32_t buffer_reader_writer_async_factor = 16;
 
     // ------------------------------------------------------------------------
-    // DataflowBufferSpecs (legacy CBs c_0 / c_1 / [c_2]).
-    //   cb_in0:      reader->writer FIFO stream.
-    //   cb_pad:      reader self-loop pad-value scratchpad.
-    //   cb_pad_align: reader self-loop pad-align scratchpad (only when front padding or unaligned).
+    // cb_in0 (legacy c_0): the reader->writer FIFO stream.
+    // pad / pad_align (legacy c_1 / c_2): only the reader touches them, with no FIFO ops, so they are
+    // scratchpads: Gen2 rejects a data-movement kernel that binds a DFB as both producer and consumer.
+    // pad_align exists only when there is front padding or the padded stick is unaligned.
     // ------------------------------------------------------------------------
     DataflowBufferSpec cb_in0_spec{
         .unique_id = CB_IN0,
@@ -148,18 +148,12 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         .num_entries = buffer_reader_writer_async_factor * num_sticks_per_barrier,
         .data_format_metadata = cb_data_format,
     };
-    DataflowBufferSpec cb_pad_spec{
-        .unique_id = CB_PAD,
-        .entry_size = stick_size_padded_DRAM_aligned,
-        .num_entries = 1,
-        .data_format_metadata = cb_data_format,
+    Group<ScratchpadSpec> scratchpads{
+        ScratchpadSpec{.unique_id = PAD, .size_per_node = stick_size_padded_DRAM_aligned},
     };
-    DataflowBufferSpec cb_pad_align_spec{
-        .unique_id = CB_PAD_ALIGN,
-        .entry_size = stick_size_padded_DRAM_aligned,
-        .num_entries = 1,
-        .data_format_metadata = cb_data_format,
-    };
+    if (has_pad_align) {
+        scratchpads.push_back(ScratchpadSpec{.unique_id = PAD_ALIGN, .size_per_node = stick_size_padded_DRAM_aligned});
+    }
 
     // ------------------------------------------------------------------------
     // Tensor parameters (Case-1 page access on both kernels).
@@ -168,7 +162,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     TensorParameter output_param{.unique_id = OUTPUT_TENSOR, .spec = output.tensor_spec()};
 
     // ------------------------------------------------------------------------
-    // Reader KernelSpec: cb_in0 PRODUCER, cb_pad self-loop, [cb_pad_align self-loop].
+    // Reader KernelSpec: cb_in0 PRODUCER, scratchpads pad and [pad_align].
     // The legacy reader's slot-0 buffer-address RTA is dropped (reached via TensorBinding tensor::src);
     // the legacy get_arg_addr(7) start-dim-offset array is read by constant indices, so it becomes
     // three named scalar RTAs.
@@ -195,20 +189,19 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         {"size_of_valid_data_in_last_input_page_in_row", size_of_valid_data_in_last_input_page_in_row},
     };
 
-    Group<DFBBinding> reader_dfb_bindings{
-        ProducerOf(CB_IN0, "cb_in0"),
-        ProducerOf(CB_PAD, "cb_pad"),
-        ConsumerOf(CB_PAD, "cb_pad"),
+    Group<KernelSpec::ScratchpadBinding> reader_scratchpad_bindings{
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = PAD, .accessor_name = "pad"},
     };
     if (has_pad_align) {
-        reader_dfb_bindings.push_back(ProducerOf(CB_PAD_ALIGN, "cb_pad_align"));
-        reader_dfb_bindings.push_back(ConsumerOf(CB_PAD_ALIGN, "cb_pad_align"));
+        reader_scratchpad_bindings.push_back(
+            KernelSpec::ScratchpadBinding{.scratchpad_spec_name = PAD_ALIGN, .accessor_name = "pad_align"});
     }
 
     KernelSpec reader_spec{
         .unique_id = READER_KERNEL,
         .source = std::filesystem::path{READER_PATH},
-        .dfb_bindings = reader_dfb_bindings,
+        .dfb_bindings = {ProducerOf(CB_IN0, "cb_in0")},
+        .scratchpad_bindings = reader_scratchpad_bindings,
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "src"}},
         .compile_time_args = reader_cta,
         .runtime_arg_schema =
@@ -334,15 +327,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         .target_nodes = all_cores,
     };
 
-    Group<DataflowBufferSpec> dfbs{cb_in0_spec, cb_pad_spec};
-    if (has_pad_align) {
-        dfbs.push_back(cb_pad_align_spec);
-    }
-
     ProgramSpec spec{
         .name = "pad_rm_multicore_default",
         .kernels = {reader_spec, writer_spec},
-        .dataflow_buffers = dfbs,
+        .dataflow_buffers = {cb_in0_spec},
+        .scratchpads = scratchpads,
         .tensor_parameters = {input_param, output_param},
         .work_units = {wu},
     };

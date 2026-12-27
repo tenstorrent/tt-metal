@@ -49,10 +49,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            FACE_R_DIM,
-            FACE_R_DIM,
-            4 /* num_faces */,
-            4 /* num_faces */);
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_unpack_bcastA_B_init_();
         PROFILER_SYNC();
     }
@@ -160,7 +158,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
             {
                 LLK_ASSERT((tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "tile exceeds max dest tiles");
-                _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, PERF_ADDRESS(PERF_OUTPUT, tile));
+                _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[tile]));
             }
             // Wormhole: release the dest section as production's tile_regs_release does
             if constexpr (PERF_PACK_SECTION_RELEASE)

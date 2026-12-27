@@ -85,13 +85,6 @@ def _make_optimizer(name: str, params: "ttml.NamedParameters") -> "ttml.optimize
 
     Deliberately excluded:
 
-    * ``RemoteOptimizer`` -- bound to Python (``nb_optimizers.cpp:83``) but
-      its constructor calls
-      ``autograd::ctx().get_distributed_context()->create_sub_context(...)``
-      (see ``remote_optimizer.cpp:27``), which requires a live distributed
-      context. The fix in ``OptimizerBase::set_state_dict``'s wrapper still
-      applies to ``RemoteOptimizer`` via virtual dispatch -- there's just no
-      way to construct one here to verify it.
     * ``SGDComposite``, ``AdamWComposite``, ``MorehAdamW`` -- defined in C++
       under ``tt-train/sources/ttml/optimizers/`` but **not** bound to
       Python. No Python entry point exists, so the variant-routing bug
@@ -197,9 +190,6 @@ def test_set_state_dict_after_steps_inprocess_roundtrip(optimizer_name):
     advance the step counter without running a real forward/backward. See
     the implementations in ``tt-train/sources/ttml/optimizers/`` for the
     exact placement of ``m_steps++`` per optimizer.
-
-    ``RemoteOptimizer`` is intentionally excluded: its ``step()`` performs
-    distributed I/O and can't run in a unit-test process.
     """
     params = _make_simple_params()
     opt = _make_optimizer(optimizer_name, params)

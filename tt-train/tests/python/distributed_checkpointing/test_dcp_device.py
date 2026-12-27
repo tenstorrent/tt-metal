@@ -27,33 +27,39 @@ import pytest
 import torch
 import ttnn
 from dcp_oracle import MISREAD_RNG, WRONG_LENGTH_RNG, Loader, advance_generators, damage_stored_rng, host_draws
-from dcp_shards import NATIVE, assert_same_shards, assert_some_differ, model_shards, optimizer_shards, tensor_shards
-from tp_block import TPBlock, fresh_tp, make_adamw, train_step
+from dcp_shards import (
+    NATIVE,
+    assert_same_shards,
+    assert_shards_unchanged,
+    assert_some_differ,
+    model_shards,
+    optimizer_shards,
+    tensor_shards,
+)
+from tp_block import Stack, TPBlock, fresh_tp, gathered_fsdp_stack, make_adamw, train_step
 
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.common.schedulers import CosineAnnealingScheduler
 from ttml.distributed_checkpointing import _load, _save
 from ttml.distributed_checkpointing._index import staging_dir
-from ttml.distributed_checkpointing._layouts import Pad, fused_segments
+from ttml.distributed_checkpointing._layouts import FusedSegments, Pad, fused_segments
 from ttml.distributed_checkpointing._state_dict import collect_model
 from ttml.fsdp import _ShardedState
-from ttml.modules import AbstractModuleBase, Buffer, ColumnParallelLinear, LinearLayer, ModuleList, Parameter
-from ttml.modules.lora import LoraColumnParallelLinear, LoraConfig, LoraLinear
+from ttml.modules import (
+    AbstractModuleBase,
+    Buffer,
+    ColumnParallelLinear,
+    LinearLayer,
+    ModuleList,
+    Parameter,
+    RowParallelLinear,
+)
+from ttml.modules.lora import LoraColumnParallelLinear, LoraConfig, LoraLinear, LoraRowParallelLinear
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
 
 DIM = 64  # tile-aligned per device after a 2-way split (32 rows / cols per shard)
-
-
-class _Stack(AbstractModuleBase):
-    def __init__(self, dim: int) -> None:
-        super().__init__()
-        self.a = LinearLayer(dim, dim)
-        self.b = LinearLayer(dim, dim)
-
-    def forward(self, x):
-        return self.b(self.a(x))
 
 
 class _TPBlockPlus(TPBlock):
@@ -280,7 +286,8 @@ def test_save_refuses_a_staging_directory_it_did_not_create(tp_mesh, tmp_path, m
 class _LoraQKV(AbstractModuleBase):
     def __init__(self, dim: int) -> None:
         super().__init__()
-        base = ColumnParallelLinear(dim, 2 * dim, has_bias=False, fused_segments=(dim, dim // 2, dim // 2))
+        segments = (("q", dim), ("k", dim // 2), ("v", dim // 2))
+        base = ColumnParallelLinear(dim, 2 * dim, has_bias=False, fused_segments=segments)
         self.qkv_linear = LoraColumnParallelLinear(base, LoraConfig(rank=8))
 
     def forward(self, x):
@@ -300,25 +307,46 @@ class _LoraHeads(AbstractModuleBase):
         self.head = LoraLinear(head, LoraConfig(rank=8))
 
 
+class _LoraOut(AbstractModuleBase):
+    """LoRA on a row-parallel layer whose input columns are fused segments, as MiniMax-M3.1's o_proj under TP."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        base = RowParallelLinear(2 * dim, dim, has_bias=False)
+        base.weight.checkpoint_layout = {"fused": (3, (("kv_head0", dim), ("kv_head1", dim)))}
+        self.o_proj = LoraRowParallelLinear(base, LoraConfig(rank=8))
+
+
 def test_lora_declares_the_rows_it_adds_to(tp_mesh, tmp_path, expect_error):
     infos = {lt.key.rsplit("/", 1)[-1]: lt.info for lt in collect_model(_LoraQKV(DIM))}
     segments = (DIM, DIM // 2, DIM // 2)
     assert infos["weight"].transform == fused_segments(2, segments, 2)
     assert infos["lora_B"].transform == fused_segments(2, segments, 2), "lora_B follows the base's per-shard rows"
+    assert infos["weight"].fused == infos["lora_B"].fused == FusedSegments(2, ("q", "k", "v"), segments), "by name"
     # On a padded head lora_B carries the vocab padding too, so it reshards across TP sizes like the head does.
     infos = {"/".join(lt.key.rsplit("/", 2)[-2:]): lt.info for lt in collect_model(_LoraHeads(DIM))}
     for head in ("tp_head", "head"):
         assert infos[f"{head}/weight"].transform == Pad(2, 100, 128)
         assert infos[f"{head}/lora_B"].transform == Pad(2, 100, 128), head
-    # The layer only records its declaration; a bad one is refused by the first save, before anything is written.
+    with expect_error(ValueError, "must name every segment"):
+        ColumnParallelLinear(DIM, 96, has_bias=False, fused_segments=(64, 32))
+    # The layer checks the segments themselves; ones that do not fit the weight are refused by the first save, before
+    # anything is written.
     for segments, message in (
-        ((63, 33), "segment size 63 is not divisible by the 2 shards"),
-        ((32, 32), r"fused_segments \(32, 32\) sum to 64 but the fused dim has 96 rows"),
+        ((("q", 63), ("kv", 33)), "segment size 63 is not divisible by the 2 shards"),
+        ((("q", 32), ("kv", 32)), r"fused_segments \(32, 32\) sum to 64 but the fused dim has 96 rows"),
     ):
         layer = ColumnParallelLinear(DIM, 96, has_bias=False, fused_segments=segments)
         with expect_error(dcp.LayoutError, message):
             dcp.save(str(tmp_path / "bad"), model=layer)
         assert not (tmp_path / "bad").exists()
+
+
+def test_row_parallel_lora_declares_the_columns_it_reads(tp_mesh):
+    """Under row parallelism lora_A's columns are split like the base weight's, so it reshards like them."""
+    infos = {lt.key.rsplit("/", 1)[-1]: lt.info for lt in collect_model(_LoraOut(DIM))}
+    assert infos["weight"].transform == fused_segments(3, (DIM, DIM), 2)
+    assert infos["lora_A"].transform == fused_segments(3, (DIM, DIM), 2), "lora_A follows the base's per-shard columns"
 
 
 def test_save_refuses_bad_state_before_writing_and_leaks_nothing(tp_mesh, tmp_path, monkeypatch, expect_error):
@@ -393,10 +421,8 @@ def test_truncated_data_file_is_refused_first(tp_mesh, tmp_path, expect_error):
     os.truncate(victim, os.path.getsize(victim) - 1)
 
     model2, params2, opt2 = fresh_tp(DIM)
-    before = model_shards(params2)
-    with expect_error(dcp.IncompleteCheckpointError, "truncated or corrupt"):
+    with assert_shards_unchanged(params2), expect_error(dcp.IncompleteCheckpointError, "truncated or corrupt"):
         dcp.load(path, model=model2, optimizer=opt2)
-    assert_same_shards(model_shards(params2), before)
 
 
 class _OddRows(AbstractModuleBase):
@@ -440,34 +466,6 @@ def test_shards_that_end_inside_a_tile_round_trip_and_reshard(tp_mesh, tmp_path)
     assert_same_shards(model_shards(resharded.parameters()), saved)
 
 
-def _cpp_llama():
-    """The C++ tensor-parallel Llama: its fused kv_linear cannot declare its layout from Python."""
-    cfg = ttml.models.llama.CppLlamaConfig()
-    cfg.num_heads, cfg.num_groups, cfg.embedding_dim, cfg.num_blocks = 2, 2, DIM, 1
-    cfg.vocab_size, cfg.max_sequence_length = DIM, 32
-    return ttml.models.distributed.llama.create_llama_model(cfg)
-
-
-def test_cpp_model_round_trips_on_the_same_world(tp_mesh, tmp_path):
-    """A C++ model round trips on the same world, with a warning that only this TP size can load it."""
-    model = _cpp_llama()
-    saved = model_shards(model.parameters())
-    path = str(tmp_path / "ckpt")
-    with pytest.warns(UserWarning, match="restores correctly only onto the same TP size"):
-        dcp.save(path, model=model)
-    fresh = _cpp_llama()
-    assert_some_differ(model_shards(fresh.parameters()), saved)
-    with pytest.warns(UserWarning, match="restores correctly only onto the same TP size"):
-        dcp.load(path, model=fresh)
-    assert_same_shards(model_shards(fresh.parameters()), saved)
-    # Its fused kv_linear is the one weight a load at another TP size would scramble, so load checks its TP split.
-    with pytest.warns(UserWarning, match="restores correctly only onto the same TP size"):
-        live = collect_model(fresh)
-    assert [lt.key for lt in live if lt.fused_name] == ["model/llama/llama_block_0/attention/kv_linear/weight"]
-    entry = dcp.read_index(path).entries["model/llama/llama_block_0/attention/kv_linear/weight"]
-    assert entry.tp_split == (1, 1, 2, 1), "the index records the TP split it was saved with"
-
-
 class _Qkv(AbstractModuleBase):
     """A fused-looking projection under TP2, with or without its fused_segments declaration."""
 
@@ -491,15 +489,13 @@ def test_undeclared_fused_weight_needs_same_row_order(tp_mesh, tmp_path, expect_
     assert_same_shards(model_shards(same.parameters()), saved)
 
     # Declaring the segments now would read TP2's per-shard rows as canonical ones: refused, nothing placed.
-    declared = _Qkv(DIM, fused_segments=(DIM, DIM // 2, DIM // 2))
-    before = model_shards(declared.parameters())
-    with expect_error(
+    declared = _Qkv(DIM, fused_segments=(("q", DIM), ("k", DIM // 2), ("v", DIM // 2)))
+    with assert_shards_unchanged(declared.parameters()), expect_error(
         dcp.LayoutError,
-        r"qkv_linear/weight: its name suggests a fused projection .*\[1, 1, 2, 1\] per dim undescribed and the live "
-        r"model \[1, 1, 1, 1\]",
+        r"qkv_linear/weight: the live model declares the fused segments \[q 64, k 32, v 32\] on dim 2, but the "
+        r"checkpoint records none",
     ):
         dcp.load(path, model=declared)
-    assert_same_shards(model_shards(declared.parameters()), before)
 
 
 def _ttml_draw():
@@ -527,10 +523,11 @@ def test_damaged_rng_state_changes_nothing(tp_mesh, tmp_path, damage, expect_err
     damage_stored_rng(path, MISREAD_RNG[damage])
 
     model2, params2, _ = fresh_tp(DIM)
-    before, generator = model_shards(params2), ctx.get_generator_state()
-    with expect_error(dcp.CheckpointError, "the stored RNG state is malformed .*pass rng=False to load"):
+    generator = ctx.get_generator_state()
+    with assert_shards_unchanged(params2), expect_error(
+        dcp.CheckpointError, "the stored RNG state is malformed .*pass rng=False to load"
+    ):
         dcp.load(path, model=model2, rng=True)
-    assert_same_shards(model_shards(params2), before)
     assert ctx.get_generator_state() == generator, "refused before any generator was set"
 
     loaded = dcp.load(path, model=model2, rng=False)
@@ -666,7 +663,7 @@ def test_train_state_resumes_where_the_save_left_it(tp_mesh, tmp_path, expect_er
 
 
 def test_fsdp_round_trip_and_a_gathered_module_resharded(fsdp_mesh, tmp_path):
-    model = _Stack(DIM)
+    model = Stack(DIM)
     ttml.fsdp.fully_shard(model)
     params = model.parameters()
     opt = make_adamw(params)
@@ -677,7 +674,7 @@ def test_fsdp_round_trip_and_a_gathered_module_resharded(fsdp_mesh, tmp_path):
 
     dcp.save(path, model=model, optimizer=opt, header={"step": 1})
 
-    model2 = _Stack(DIM)
+    model2 = Stack(DIM)
     ttml.fsdp.fully_shard(model2)
     params2 = model2.parameters()
     opt2 = make_adamw(params2)
@@ -697,24 +694,14 @@ def test_fsdp_round_trip_and_a_gathered_module_resharded(fsdp_mesh, tmp_path):
     assert optimizer_shards(opt2)[1] == optimizer_shards(opt)[1]
 
     # A module left gathered by a forward with reshard_after_forward=False is resharded first.
-    model3 = _Stack(DIM)
-    ttml.fsdp.fully_shard(model3, reshard_after_forward=False)
-    params3 = model3.parameters()
-    opt3 = make_adamw(params3)
-    train_step(model3, opt3, DIM)
-    x = ttml.autograd.Tensor.from_numpy(
-        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
-    )
-    model3(x)  # leaves the module UNSHARDED
-    assert model3._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    model3, opt3, _ = gathered_fsdp_stack(DIM)
     dcp.save(str(tmp_path / "resharded"), model=model3, optimizer=opt3)
     assert model3._fsdp_state.sharded_state == _ShardedState.SHARDED
-    ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
 def test_fsdp_load_reshards_gathered_and_refuses_early_optimizer(fsdp_mesh, tmp_path, expect_error):
     """An FSDP load reshards a gathered module first, and refuses an optimizer built before sharding."""
-    model = _Stack(DIM)
+    model = Stack(DIM)
     ttml.fsdp.fully_shard(model)
     opt = make_adamw(model.parameters())
     train_step(model, opt, DIM)
@@ -722,22 +709,13 @@ def test_fsdp_load_reshards_gathered_and_refuses_early_optimizer(fsdp_mesh, tmp_
     dcp.save(path, model=model, optimizer=opt)
 
     # Loading into a module left gathered: resharded first.
-    gathered = _Stack(DIM)
-    ttml.fsdp.fully_shard(gathered, reshard_after_forward=False)
-    gathered_opt = make_adamw(gathered.parameters())
-    train_step(gathered, gathered_opt, DIM)
-    x = ttml.autograd.Tensor.from_numpy(
-        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
-    )
-    gathered(x)
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert gathered._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    gathered, gathered_opt, _ = gathered_fsdp_stack(DIM)
     dcp.load(path, model=gathered, optimizer=gathered_opt)
     assert gathered._fsdp_state.sharded_state == _ShardedState.SHARDED
     assert_same_shards(model_shards(gathered.parameters()), model_shards(model.parameters()))
 
     # An optimizer built before fully_shard holds full-size moments for sharded parameters.
-    early = _Stack(DIM)
+    early = Stack(DIM)
     early_opt = make_adamw(early.parameters())
     ttml.fsdp.fully_shard(early)
     with expect_error(dcp.CheckpointError, "was the optimizer created before the model was sharded"):

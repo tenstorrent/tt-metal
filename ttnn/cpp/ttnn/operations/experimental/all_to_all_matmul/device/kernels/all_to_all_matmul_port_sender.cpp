@@ -4,13 +4,18 @@
 // all_to_all_matmul port sender (RISCV_0 / NoC 0), one per (direction, link) port core, on its own fabric
 // connection (routing plane = link).
 //
-//   send_readies  header-only atomic incs of a ready counter of every port that writes into this chip (this program
-//                 running means this chip's previous call, including the compute that read its landing slots, is
-//                 done); each target port has one ready counter per destination chip it writes into.
+//   zeroed        before its first ready a port waits until every compute core of this chip that receives anything
+//                 has zeroed its arrival counters (cb_sync), and ports[0] its rope counter (ZEROED_SEM): no arrival may
+//                 land before that.
+//   send_readies  header-only atomic incs of the caller's ready_semaphore on every port that writes into this chip
+//                 (this program running means this chip's previous call, including the compute that read its landing
+//                 slots, is done), in this chip's field (1 << (kReadyFieldBits * my_q)): a target port has one field
+//                 per destination chip it writes into, the destination's ring position.
 //   send groups   the entries are sent in groups of consecutive entries to one destination chip (the host orders
 //                 them nearest destination first). Before a group's first packet the port waits for that
-//                 destination's ready only, so a 1-hop group starts after a 1-hop round trip and the 2-hop ready is
-//                 awaited behind it. Then re-arm (-1).
+//                 destination's ready field only, so a 1-hop group starts after a 1-hop round trip and the 2-hop ready
+//                 is awaited behind it. Then takes it back (-1 in that field): the ready_semaphore is zero again when
+//                 the call ends.
 //   packets       cut like all_to_all_matmul_stream.hpp (the port reader's walk; keep the two in step), over
 //                 sub-entries: an entry, or one tail M-split piece of it (a row range delivered to its own core and
 //                 arrival counter; tiles in word 0's high half). Packing makes the group one tile stream either way.
@@ -24,9 +29,10 @@
 //
 // q-stem mode (RT > 0), after the entries: the rope groups (the reader's rope walk). Every rope packet is a scatter
 // write of its tiles straight into their rope_seq pages on the destination chip (same address on every chip); a
-// group ends with a header-only increment (flush) of the destination's rope arrival counter, which that chip's
-// ports[0] sender awaits (ROPE_WAIT groups) and re-arms before its program ends, so rope_seq is complete when the op
-// is. The destinations' readies were awaited by their entries.
+// group ends with a header-only increment (flush) of the destination's rope arrival counter (a cb_sync slot of its
+// ports[0], zeroed there before that chip's readies went out), which that chip's ports[0] sender awaits (ROPE_WAIT
+// groups) before its program ends, so rope_seq is complete when the op is. The destinations' readies were awaited by
+// their entries.
 
 #include <cstdint>
 
@@ -50,9 +56,9 @@ inline void route_to(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t chip_i
 #error "all_to_all_matmul routes by destination node: a 2D fabric config is required"
 #endif
 }
-constexpr uint32_t READY_WORDS = port_sender_ready::COUNT;  // destination index, target port x, y, ready address
+constexpr uint32_t READY_WORDS = port_sender_ready::COUNT;  // destination index, target port x, y
 constexpr uint32_t ENTRY_WORDS = port_sender_sub::COUNT;    // destination index | tiles, x, y, slot offset, arrival
-constexpr uint32_t DEST_WORDS = port_sender_dest::COUNT;    // chip id, mesh id, ready counter address
+constexpr uint32_t DEST_WORDS = port_sender_dest::COUNT;    // chip id, mesh id, ready field, rope core, via
 }  // namespace
 
 void kernel_main() {
@@ -77,9 +83,15 @@ void kernel_main() {
     constexpr uint32_t row_blocks = get_compile_time_arg_val(port_sender_ct::ROW_BLOCKS);
     constexpr uint32_t MqF_t = get_compile_time_arg_val(port_sender_ct::MQ_T_FULL);
     constexpr auto rope_args = TensorAccessorArgs<port_sender_ct::COUNT>();  // RT = 0: a placeholder, unused
-    // cb_a_landed's base: the first circular buffer, at the same address on every core of every chip
+    // cb_a_landed's base: the first circular buffer, at the same address on every core of every chip; cb_sync follows
+    // it on the same cores (the arrival counters, then the rope counter)
     const uint32_t landing_addr = get_write_ptr(get_compile_time_arg_val(port_sender_ct::CB_A_LANDED));
-    const uint32_t rope_sem_addr = get_common_arg_val<uint32_t>(port_sender_common::ROPE_SEM_ADDR);
+    const uint32_t sync_addr = get_write_ptr(get_compile_time_arg_val(port_sender_ct::CB_SYNC));
+    const uint32_t rope_sem_addr =
+        sync_addr + get_compile_time_arg_val(port_sender_ct::ROPE_SLOT) * all_to_all_matmul::kSyncSlotBytes;
+    // the caller's ready_semaphore (the same address on every port core of every chip) and this chip's field in it
+    const uint32_t ready_addr = get_common_arg_val<uint32_t>(port_sender_common::READY_ADDR);
+    const uint32_t my_ready = 1u << (kReadyFieldBits * get_common_arg_val<uint32_t>(port_sender_common::MY_Q));
     static_assert(max_headers >= 1 && max_headers <= 12, "packet header pool: <= 12 headers per RISC");
     static_assert(!pack || packet_tiles <= slot_tiles, "packing needs packet_tiles <= slot_tiles");
     constexpr uint32_t packet_bytes = packet_tiles * tile_bytes;
@@ -88,7 +100,7 @@ void kernel_main() {
     const uint32_t n_dest = get_arg_val<uint32_t>(port_sender_rt::N_DEST);
     const uint32_t hdrs_per_dest = get_arg_val<uint32_t>(port_sender_rt::HDRS_PER_DEST);
     size_t a = port_sender_rt::DESTS_BASE;
-    const uint32_t dest_idx = a;  // per destination: chip id, mesh id, ready counter address (0: no data to it)
+    const uint32_t dest_idx = a;  // per destination: chip id, mesh id, ready field (0: no data to it), ...
     a += DEST_WORDS * n_dest;
     const uint32_t n_ready_out = get_arg_val<uint32_t>(a++);
     const uint32_t ready_idx = a;
@@ -99,25 +111,42 @@ void kernel_main() {
     const uint32_t n_rope = get_arg_val<uint32_t>(a++);
     const uint32_t rope_idx = a;
     a += n_rope;
+    const uint32_t n_zero_signal = get_arg_val<uint32_t>(a++);
+    const uint32_t zero_signal_idx = a;
+    a += 2 * n_zero_signal;
 
-    // q-stem: this core holds the chip's rope arrival counter; wait for every rope group bound here, then re-arm
+    // q-stem: this core holds the chip's rope arrival counter (this call's cb_sync slot). Zeroed now, before any port
+    // of this chip sends a ready (each waits for this core's ZEROED_SEM bump); the fence waits for every rope group
+    // bound here.
+    if constexpr (Rt > 0) {
+        if (get_arg_val<uint32_t>(port_sender_rt::ROPE_WAIT) != 0) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_sem_addr)[0] = 0;
+            for (uint32_t p = 0; p < n_zero_signal; ++p) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        get_arg_val<uint32_t>(zero_signal_idx + 2 * p),
+                        get_arg_val<uint32_t>(zero_signal_idx + 2 * p + 1),
+                        get_semaphore(sem::ZEROED)),
+                    1);
+            }
+        }
+    }
     auto rope_fence = [&]() {
         if constexpr (Rt > 0) {
             const uint32_t groups = get_arg_val<uint32_t>(port_sender_rt::ROPE_WAIT);
             if (groups != 0) {
-                volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_sem_addr);
-                noc_semaphore_wait_min(ctr, groups * row_blocks);
-                noc_semaphore_inc(get_noc_addr(rope_sem_addr), 0u - (groups * row_blocks));
-                noc_async_atomic_barrier();
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_sem_addr), groups * row_blocks);
             }
         }
+        noc_async_atomic_barrier();  // the ZEROED_SEM bumps
     };
     if (!has_conn) {
         rope_fence();
         return;
     }
-    const uint32_t freed_addr = get_arg_val<uint32_t>(a++);  // 0: one block
-    const uint32_t n_compute = get_arg_val<uint32_t>(a++);
+    const uint32_t zeroed_wait = get_arg_val<uint32_t>(a++);  // ZEROED_SEM bumps before the first ready
+    const uint32_t n_compute = get_arg_val<uint32_t>(a++);    // FREED_SEM bumps per row block
     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);  // appended last
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[max_headers];
     ASSERT(n_dest * hdrs_per_dest <= max_headers);
@@ -187,23 +216,29 @@ void kernel_main() {
     uint32_t pos = 0;
     uint32_t awaited = 0;  // bit d: destination d's ready consumed (this block)
     for (uint32_t rb = 0; rb < row_blocks; ++rb) {
-    if (rb > 0) {
+    if (rb == 0) {
+        // every arrival counter of this chip (and the rope counter) is zeroed: the readies may go out
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem::ZEROED)), zeroed_wait);
+    } else {
         // this chip's landing slots are free again: every compute core has emptied its slots of block rb - 1
-        volatile tt_l1_ptr uint32_t* freed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(freed_addr);
-        noc_semaphore_wait_min(freed, n_compute);
-        noc_semaphore_inc(get_noc_addr(freed_addr), 0u - n_compute);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem::FREED)), n_compute * rb);
         flushed();
         awaited = 0;
     }
     // ---- ready fence: send every ready; the waits are per destination group (below) ----
     auto wait_ready = [&](uint32_t d) {
-        const uint32_t addr = get_arg_val<uint32_t>(dest_idx + DEST_WORDS * d + port_sender_dest::READY_ADDR);
-        if (addr == 0 || (awaited >> d) & 1) {
+        const uint32_t pos1 = get_arg_val<uint32_t>(dest_idx + DEST_WORDS * d + port_sender_dest::READY);
+        if (pos1 == 0 || (awaited >> d) & 1) {
             return;
         }
         awaited |= 1u << d;
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), 1);
-        noc_semaphore_inc(get_noc_addr(addr), 0u - 1u);
+        // the destination's field of the ready_semaphore: at most one ready pending in it, then taken back
+        const uint32_t shift = kReadyFieldBits * (pos1 - 1);
+        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+        do {
+            invalidate_l1_cache();
+        } while (((*ready >> shift) & kReadyFieldMask) == 0);
+        noc_semaphore_inc(get_noc_addr(ready_addr), 0u - (1u << shift));
     };
     for (uint32_t k = 0; k < n_ready_out; ++k) {
         const uint32_t t = ready_idx + k * READY_WORDS;
@@ -211,10 +246,8 @@ void kernel_main() {
             hdrs[get_arg_val<uint32_t>(t + port_sender_ready::DEST_INDEX) * hdrs_per_dest];
         hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
             get_noc_addr(
-                get_arg_val<uint32_t>(t + port_sender_ready::X),
-                get_arg_val<uint32_t>(t + port_sender_ready::Y),
-                get_arg_val<uint32_t>(t + port_sender_ready::ADDR)),
-            1,
+                get_arg_val<uint32_t>(t + port_sender_ready::X), get_arg_val<uint32_t>(t + port_sender_ready::Y), ready_addr),
+            my_ready,
             true});
         conn.wait_for_empty_write_slot();
         conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
@@ -273,7 +306,7 @@ void kernel_main() {
                 left_group -= n;
                 const uint32_t x = get_arg_val<uint32_t>(rec + port_sender_sub::X);
                 const uint32_t y = get_arg_val<uint32_t>(rec + port_sender_sub::Y);
-                const uint32_t arrival_addr = get_arg_val<uint32_t>(rec + port_sender_sub::ARRIVAL_ADDR);
+                const uint32_t arrival_addr = sync_addr + get_arg_val<uint32_t>(rec + port_sender_sub::ARRIVAL_OFFSET);
                 const uint64_t dst = get_noc_addr(
                     x,
                     y,
@@ -403,7 +436,7 @@ void kernel_main() {
     }
     flushed();
     }  // row blocks
-    noc_async_atomic_barrier();  // the ready re-arms
+    noc_async_atomic_barrier();  // the ready takebacks
     noc_async_writes_flushed();
     conn.close();
     rope_fence();

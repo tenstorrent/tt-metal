@@ -11,7 +11,7 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -932,6 +932,23 @@ def test_sharded_concat_rank3_width_multicore(device, layout, num_inputs, shape)
         (64, 32),
         (64, 32 * num_inputs),
         num_cores=4,
+    )
+
+
+def test_sharded_concat_height_unaligned_shard_rows(device):
+    """A height concat of width-sharded RM tensors whose 40-byte shard rows are not 16-byte aligned copies whole rows
+    (their padding included), so it is accepted."""
+    _run_sharded_concat(
+        device,
+        ttnn.ROW_MAJOR_LAYOUT,
+        ttnn.bfloat16,
+        (1, 1, 16, 40),
+        2,
+        -2,
+        ttnn.ShardStrategy.WIDTH,
+        (16, 20),
+        (32, 20),
+        num_cores=2,
     )
 
 

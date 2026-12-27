@@ -143,7 +143,16 @@ class SparseMoEEP(MoE):
         w_gate = [self.w_gate[i].tensor for i in range(self.e_local)]
         w_up = [self.w_up[i].tensor for i in range(self.e_local)]
         w_down = [self.w_down[i].tensor for i in range(self.e_local)]
-        y_grouped = ttml.ops.moe.moe_ffn_swiglu_fw(grouped, group_out.offsets, w_gate, w_up, w_down)
+        y_grouped = ttml.ops.moe.moe_ffn_swiglu_fw(
+            grouped,
+            group_out.offsets,
+            w_gate,
+            w_up,
+            w_down,
+            self.expert_activation,
+            self.swiglu_alpha,
+            self.swiglu_limit,
+        )
         y_grouped = self._memory_snapshot(y_grouped, "AFTER_FFN")
 
         # ── moe_ungroup → per-chip partial dense output ──
