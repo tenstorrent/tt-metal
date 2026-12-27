@@ -170,10 +170,9 @@ def replay_point(m, timeline, path, table):
         logits = m.prefill(ids, 0, 0, table)
         record = timeline.prompt(m, ids, 0, 0, logits)
         compulsory, issued = prompt_bytes(record, storage)
-        # Count all selected embedding rows, in addition to the model weights.
-        embedding = 128 * decode(1, 128, [6] * 23, **storage)["embedding"]
-        weight_ms = (compulsory + embedding) * 1e3 / DRAM
-        packed_ms = (issued + embedding) * 1e3 / DRAM
+        # prompt_bytes charges every selected embedding row.
+        weight_ms = compulsory * 1e3 / DRAM
+        packed_ms = issued * 1e3 / DRAM
         floor = max(base["fpu_ms"], weight_ms) + base["step_floor_ms"]
         results.append(
             dict(
@@ -217,7 +216,6 @@ def suffix_sweep(m, tokens, table, context, restore, timeline):
             torch.testing.assert_close(logits, expected, rtol=0, atol=0)
         record = timeline.prompt(m, ids, context, restore, expected)
         compulsory, issued = prompt_bytes(record, storage)
-        embed = width * decode(1, context, [6] * 23, **storage)["embedding"]
         fpu = sum(prefill(width, context).values()) * 64 / (110 * timeline.mhz * 1e6)
         seconds = statistics.median(samples)
         print(
@@ -228,9 +226,9 @@ def suffix_sweep(m, tokens, table, context, restore, timeline):
                     samples=samples,
                     seconds=seconds,
                     fpu_seconds=fpu,
-                    dram_seconds=(compulsory + embed) / DRAM,
-                    packed_seconds=(issued + embed) / DRAM,
-                    util=max(fpu, (compulsory + embed) / DRAM) / seconds,
+                    dram_seconds=compulsory / DRAM,
+                    packed_seconds=issued / DRAM,
+                    util=max(fpu, compulsory / DRAM) / seconds,
                 )
             ),
             flush=True,

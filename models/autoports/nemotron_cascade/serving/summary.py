@@ -22,8 +22,10 @@ def floors(length, tiles, mhz):
     # the shared weights and one copy of every expert. The estimate is for a
     # cold random prompt with dense coverage of the router's expert table.
     step = decode(1, length, [TOP] * MOE, **tiles)
-    weights = sum(n for name, n in step.items() if name not in ("M state", "KV", "routed", "embedding"))
-    weights += step["routed"] * 128 // TOP + length * step["embedding"]
+    # Use the physical prompt operands, including their extra planes.
+    # Measured T128 unions replace this full-coverage estimate on replay.
+    full = dict(length=length, context=0, experts=[128] * MOE, slices=[130] * MOE)
+    weights, _ = prompt_bytes(full, {"head_tile": 2048, "up_tile": 2048, "down_tile": 2048, **tiles})
     weight_ms = 1000 * weights / DRAM
     fpu_ms = sum(prefill(length).values()) * 64 / (110 * mhz * 1000)
     step_ms = 1000 * sum(step.values()) / DRAM
@@ -99,16 +101,15 @@ def replay_floors(log, cases, point_result, tiles, mhz):
     record, markers, storage = matched
     assert all(c["seed"] == record["seed"] for c in cases)
     assert math.isclose(record["ttft_ms"], point_result["ttft_ms"])
-    embedding = 128 * decode(1, 128, [TOP] * MOE, **storage)["embedding"]
     observations = []
     for idx, (trial, marker) in enumerate(zip(record["trials"], markers, strict=True)):
         assert trial["trial"] == idx and marker["length"] == 128 and marker["context"] == 0
         compulsory, issued = prompt_bytes(marker, storage)
-        weight = (compulsory + embedding) * 1000 / DRAM
+        weight = compulsory * 1000 / DRAM
         values = dict(
             expert_mean=statistics.mean(marker["experts"]),
             weight_ms=weight,
-            packed_ms=(issued + embedding) * 1000 / DRAM,
+            packed_ms=issued * 1000 / DRAM,
             ttft_floor_ms=max(point_result["fpu_ms"], weight) + point_result["step_floor_ms"],
         )
         assert all(math.isclose(v, trial[k]) for k, v in values.items())
