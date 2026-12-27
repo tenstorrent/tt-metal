@@ -333,3 +333,29 @@ def test_multi_update_heads_have_one_owner():
                     owned[segment] = (row, col, shard)
         assert sorted(owned) == list(range(40 * width))
         assert len(set(owned.values())) == len(owned)
+
+
+@pytest.mark.parametrize("heads,sp,tp,key,value,steps", [(40, 4, 4, 128, 64, 3), (18, 2, 2, 64, 64, 2)])
+def test_multi_update_projection_order(heads, sp, tp, key, value, steps, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import _owner_index, _projection_tiles
+
+    geo = KdaContractGeometry(
+        heads, key, 3, sp, tp, 0, value_dim=value, updates_per_token=steps, head_major_history=True
+    )
+    indices = _owner_index(geo)
+    keep, columns = _projection_tiles(geo, indices)
+    # Independently reconstruct the SP owner lanes, scalar tiles and absent heads.
+    padded = sp * geo.stored_heads
+    width = key + steps * (key + value)
+    actual = heads // tp * width
+    assert len(columns) * 32 == padded * width
+    assert keep.sum().item() == actual
+    channels = torch.arange(len(columns) * 32) + 1
+    end = actual + padded * value + (steps + 1) * 32
+    projected = torch.zeros(end + key, dtype=channels.dtype)
+    projected[:actual] = channels[keep]
+    projected[actual:end] = -1
+    assert torch.equal(projected.view(-1, 32)[columns].flatten(), torch.where(keep, channels, 0))
+    indices[0, 1, 0] = heads
+    with expect_error(ValueError, "head order"):
+        _projection_tiles(geo, indices)

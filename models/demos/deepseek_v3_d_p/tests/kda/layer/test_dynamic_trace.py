@@ -228,7 +228,7 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import read as read_shards
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.gdp_block import FlashGDP
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.measure.trace import TracedStep
@@ -240,7 +240,15 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     request.addfinalizer(ref.ckpt.close)
     stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
     state = stage.allocate_caches(mesh)
-    block = FlashGDP(mesh, ref.w[0], stage.layout, eps=ref.eps)
+    block = TtMultiUpdateKDA(
+        mesh,
+        ref.w[0],
+        stage.layout.geo,
+        chunk_size=stage.layout.chunk,
+        max_seq_len=stage.layout.max_seq,
+        eps=ref.eps,
+        decay_lower_bound=ref.cfg["linear_decay_lower_bound"],
+    )
     generator = torch.Generator().manual_seed(438)
     chunks = (
         (0, 0, 1600),
@@ -276,7 +284,7 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
         tokens = ref.component(0, "attn_norm")(ctx, hidden).bfloat16()
         order = rotate_chunk_tokens(list(range(CHUNK)), start, 4)
         x = chunk_to_device(mesh, tokens[order][None, None], (2, 3))
-        value = block.forward_slot(x, state, layer=0, slot=slot, start=start, length=length)
+        value = block.forward_slot(x, state.kda_states, layer=0, slot=slot, start=start, length=length)
         y = live(value, start, length)
         expected = ref.component(0, "attention")(ctx, tokens[:length].float())
         ends[slot] = start + length
@@ -299,7 +307,7 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     staged = ttnn.clone(cases[0][0])
 
     def run():
-        return block.forward_slot(staged, state, layer=0, slot=0, start=0, record=metadata)
+        return block.forward_slot(staged, state.kda_states, layer=0, slot=0, start=0, record=metadata)
 
     ttnn.deallocate(run())
     with TracedStep(mesh, run) as trace:

@@ -36,7 +36,7 @@ def test_isolated_layer(mesh_device, device_params, layer):
 
 def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
     """Same input on disjoint slots. Verify the writes via the producer's view of the migration table."""
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import gdp_block
+    from models.demos.deepseek_v3_d_p.tt.kda import multi_update
 
     ref = FlashWeights(os.environ["M5_CHECKPOINT"])
     try:
@@ -83,8 +83,8 @@ def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
                 acks = []
                 with monkeypatch.context() as patch:
                     if only:
-                        patch.setattr(gdp_block, "gate_and_norm", unexpected)
-                        patch.setattr(gdp_block, "output_projection", unexpected)
+                        patch.setattr(multi_update, "gate_and_norm", unexpected)
+                        patch.setattr(multi_update, "output_projection", unexpected)
                         patch.setattr(last, "after", unexpected)
                         patch.setattr(last, "feed_forward", unexpected)
                     taps = []

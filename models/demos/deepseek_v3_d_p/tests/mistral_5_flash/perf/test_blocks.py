@@ -116,7 +116,7 @@ def _measure_block(mesh, device_params, block, i, request):
         if block == "gdp":
 
             def step(data, start=0, length=CHUNK):
-                return att.forward_slot(data, state, layer=layer.local, slot=1, start=start, length=length)
+                return att.forward_slot(data, state.kda_states, layer=layer.local, slot=1, start=start, length=length)
 
             report(0, lambda: step(x), values["attn_out"], state_hash=lambda: gdp_state_hash(state, layer.local, CHUNK))
             # K3.1's SP4xTP4 case starts 320 rows into an SP shard and carries nonempty history.
