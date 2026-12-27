@@ -64,6 +64,7 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 |---|---|---|---|---|---|---|---|
 | DeepSWE v1.1, 20 tasks | **b14** | **17/20 = 85.0 %** [64.0, 94.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 0.96 h | 337 with 4 agents, tool time included | 0 of 132038 |
 | Terminal-Bench 2.1, 10 tasks | **b14** | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.42 h | 180 with 4 agents, tool time included | 0 of 49977 |
+| GPQA Diamond, all 198 | **b14** | **181/198 = 91.4 %** [86.7, 94.6] | report only | none | 0.53 h | 868 with 16 users | 0 of 77021 |
 | DeepSWE v1.1, 20 tasks | b10 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.02 h | 296 with 4 agents, tool time included | 0 of 135238 |
 | Terminal-Bench 2.1, 10 tasks | b10 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.41 h | 180 with 4 agents, tool time included | 0 of 46160 |
 | AA-Omniscience v1.1, 300 public questions | b10 | **index -6.0** [-13.7, 1.7]; correct 20.0 % [15.9, 24.9], hallucination rate 32.5 % [26.9, 38.7] | report only | -5.9 (full private set, other grader) | 0.39 h, grading included | 775 with 16 users | 0 of 50999 |
@@ -77,6 +78,7 @@ arktype-json-schema-refs-dependencies, testem-per-launcher-reports. Largest cont
 prompt 268,479 tokens) ran to the 65,536-token cap; the client saw about 730 tokens of reasoning and one sentence, the rest was an unfinished `bash` call, which the tool parser leaves out. It came at 632 tokens/s, so it was very predictable, probably a loop.
 Whether it is the model's own is not known yet: the prompt is rebuilt (same SHA-256, same token count) and evals/replay_capped.py continues it once the boards are free. No reply of the b7 and b10 evals looks like this.
 Terminal-Bench 3.3 tokens per cycle and user; failed: raman-fitting, as on b7 and b10; no agent timeout, harness error or preemption. The audit stopped at mteb-retrieve and sam-cell-seg, both read and clean, for the reasons given under b7.
+GPQA: Biology 15/19, Chemistry 84/93, Physics 82/86; 1.85 tokens per cycle and user at up to 16 users; no preemption. gpqa-079 reached the 120,000-token cap without an answer, as on b7. Two "garbled" flags: a DNA sequence and Russian words the model recalls on purpose.
 Tool calls the client never saw, counted with the tokenizer over all 7,600 replies kept: the one above, and three in Terminal-Bench (b7: 2607 and 336 tokens, b10: 538), where the reply ended normally with its sentence before the call. The parser, like vLLM's own, takes
 only calls closed by `</atem:invoke>`; the raw text of these three was not kept, so whether the model left them open is not proven. The agent asked again each time.
 
