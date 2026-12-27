@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "prepare_chunk_recurrence_device_operation.hpp"
-#include "kernels/compact_gdp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -101,26 +100,25 @@ void PrepareChunkRecurrenceOperation::validate_on_program_cache_miss(
         attrs.key_dim > 0 && attrs.value_dim > 0 && attrs.key_dim % tt::constants::TILE_WIDTH == 0 &&
             attrs.value_dim % tt::constants::TILE_WIDTH == 0,
         "prepare_chunk_recurrence: K and V must be positive and tile aligned");
-    if (attrs.compact_gdp) {
-        namespace gdp = kda_prep::gdp;
-        constexpr uint32_t key = gdp::key_tiles * tt::constants::TILE_WIDTH;
-        constexpr uint32_t value = gdp::value_tiles * tt::constants::TILE_WIDTH;
+    if (attrs.updates_per_token > 1) {
+        const uint64_t updates = attrs.updates_per_token;
+        TT_FATAL(
+            attrs.num_heads <= tt::constants::TILE_WIDTH && attrs.input_value_dim > 0 &&
+                attrs.input_value_dim <= attrs.key_dim && attrs.input_value_dim % tt::constants::TILE_WIDTH == 0,
+            "prepare_chunk_recurrence: multi-update requires at most one tile of heads and 0 < V <= K, tile aligned");
         for (const auto* input : {&in.q, &in.k, &in.v, &in.g, &in.beta}) {
             TT_FATAL(
                 input->padded_shape() == input->logical_shape() && input->tensor_spec().tile() == tt::tt_metal::Tile(),
-                "prepare_chunk_recurrence: compact GDP inputs must use unpadded 32x32 tiles");
+                "prepare_chunk_recurrence: multi-update inputs must use unpadded 32x32 tiles");
         }
-        const auto matches = [&](const auto& shape, uint32_t width) {
+        const auto matches = [&](const auto& shape, uint64_t width) {
             return shape.rank() == 3 && shape[0] == 1 && shape[1] == q_shape[1] && shape[2] == width;
         };
         TT_FATAL(
-            attrs.num_heads == gdp::heads && attrs.key_dim == key && attrs.value_dim == key &&
-                attrs.num_chunks * tt::constants::TILE_HEIGHT == q_shape[1] * gdp::updates &&
-                matches(q_shape, gdp::heads * key) && matches(k_shape, gdp::heads * gdp::updates * key) &&
-                matches(v_shape, gdp::heads * gdp::updates * value) && matches(g_shape, tt::constants::TILE_WIDTH) &&
-                matches(beta_shape, gdp::updates * tt::constants::TILE_WIDTH) && attrs.beta_logits_column_offset == 0,
-            "prepare_chunk_recurrence: compact GDP requires 12 heads, widths (1536, 4608, 2304, 32, 96) "
-            "with matching token counts and zero beta offset");
+            matches(k_shape, updates * q_shape[2]) && matches(g_shape, tt::constants::TILE_WIDTH) &&
+                matches(beta_shape, updates * tt::constants::TILE_WIDTH) && attrs.beta_logits_column_offset == 0,
+            "prepare_chunk_recurrence: multi-update K width must be U * Q width, gate and beta need one tile "
+            "per head group of 32 and per update respectively, with matching tokens and zero beta offset");
     } else {
         TT_FATAL(
             k_shape == q_shape && (g_shape == q_shape || (g_shape[1] == q_shape[1] && g_shape[2] == attrs.num_heads)),
@@ -239,7 +237,8 @@ std::vector<Tensor> prepare_chunk_recurrence(
     float gate_scale,
     uint32_t beta_logits_column_offset,
     uint32_t output_l1_mask,
-    bool compact_gdp) {
+    uint32_t updates_per_token,
+    uint32_t heads_per_group) {
     TT_FATAL(output_l1_mask < (1U << 7), "prepare_chunk_recurrence: L1 mask must name only the seven outputs");
     TT_FATAL(std::isfinite(gate_scale), "prepare_chunk_recurrence: gate_scale must be finite");
     TT_FATAL(!actual_end || actual_start, "prepare_chunk_recurrence: actual_end requires actual_start");
@@ -261,13 +260,20 @@ std::vector<Tensor> prepare_chunk_recurrence(
     TT_FATAL(
         q_shape[2] % num_heads == 0 && v_shape[2] % num_heads == 0,
         "prepare_chunk_recurrence: flat widths must be divisible by num_heads");
-    const uint32_t updates = compact_gdp ? kda_prep::gdp::updates : 1;
+    const uint32_t updates = updates_per_token;
+    TT_FATAL(
+        updates > 0 && heads_per_group > 0 && num_heads % heads_per_group == 0 && (updates > 1 || heads_per_group == 1),
+        "prepare_chunk_recurrence: multi-update count must be positive and the head group must divide num_heads");
+    TT_FATAL(
+        updates == 1 || (v_shape[1] == q_shape[1] && (v_shape[2] / num_heads) % updates == 0),
+        "prepare_chunk_recurrence: V requires matching tokens and a whole width per head and update");
     TT_FATAL(
         q_shape[1] <= std::numeric_limits<uint32_t>::max() / updates,
         "prepare_chunk_recurrence: expanded length overflows uint32");
     const uint32_t num_chunks = q_shape[1] * updates / tt::constants::TILE_HEIGHT;
     const uint32_t key_dim = q_shape[2] / num_heads;
-    const uint32_t value_dim = compact_gdp ? key_dim : v_shape[2] / num_heads;
+    const uint32_t input_value_dim = v_shape[2] / num_heads / updates;
+    const uint32_t value_dim = updates > 1 ? key_dim : input_value_dim;
     return ttnn::device_operation::launch<PrepareChunkRecurrenceOperation>(
         PrepareChunkRecurrenceParams{
             .sequence_parallel_axis = sequence_parallel_axis,
@@ -277,7 +283,9 @@ std::vector<Tensor> prepare_chunk_recurrence(
             .value_dim = value_dim,
             .output_bf16_mask = output_bf16_mask,
             .output_l1_mask = output_l1_mask,
-            .compact_gdp = compact_gdp,
+            .updates_per_token = updates,
+            .heads_per_group = heads_per_group,
+            .input_value_dim = input_value_dim,
             .gate_scale = gate_scale,
             .beta_logits_column_offset = beta_logits_column_offset,
             .output_mem_config = output_mem_config,

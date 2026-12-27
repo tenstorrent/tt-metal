@@ -24,7 +24,8 @@ std::vector<ttnn::Tensor> prepare_chunk_recurrence(
     float gate_scale,
     uint32_t beta_logits_column_offset,
     uint32_t output_l1_mask,
-    bool compact_gdp) {
+    uint32_t updates_per_token,
+    uint32_t heads_per_group) {
     using namespace ttnn::experimental::prim::kda_factory_detail;
     constexpr std::string_view operation_name = "prepare_chunk_recurrence";
     check_allocated_device_tensor(q, operation_name, "q");
@@ -63,7 +64,8 @@ std::vector<ttnn::Tensor> prepare_chunk_recurrence(
         gate_scale,
         beta_logits_column_offset,
         output_l1_mask,
-        compact_gdp);
+        updates_per_token,
+        heads_per_group);
 }
 
 }  // namespace ttnn::experimental::kda

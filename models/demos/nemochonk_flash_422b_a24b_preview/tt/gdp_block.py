@@ -203,9 +203,10 @@ class FlashGDP:
             local_rows=STEPS * 640,
             heads=12,
             key_dim=128,
-            value_dim=128,
+            value_dim=64,
             preparation_l1_mask=PREPARATION_L1_MASK if keep_terms else 0,
-            compact_gdp=True,
+            updates_per_token=STEPS,
+            heads_per_group=3,
             heads_per_relay_core=1 if keep_terms else 2,
         )
         self.raw = RawOutput(12, 64, ttnn.L1_MEMORY_CONFIG)

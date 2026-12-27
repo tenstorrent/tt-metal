@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/gdp_rows.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/multi_update_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/work_batches.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -12,17 +12,17 @@
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
 
-namespace kda_prep::gdp {
+namespace kda_prep::multi_update {
 
 template <typename Token>
 constexpr bool has_staging(const Token* token) {
     return token != nullptr;
 }
-constexpr bool enabled = has_staging(scratch::get_token_if_present<"compact_gdp">());
+constexpr bool enabled = has_staging(scratch::get_token_if_present<"multi_update">());
 
-// One source group spans three chunks while compute takes two chunks at a time.
+// A source group spans one chunk per update. Compute can batch chunks across groups.
 // Each field keeps its own last group, including across a batch boundary.
-template <Field field>
+template <Field field, Layout layout>
 struct Input {
     uint32_t cached = UINT32_MAX;
 
@@ -35,18 +35,17 @@ struct Input {
         uint32_t partial_chunk,
         uint32_t partial_rows) {
         constexpr bool scalar = field == Field::gate || field == Field::beta;
-        constexpr uint32_t dst_tiles = scalar ? 1 : key_tiles;
+        constexpr uint32_t dst_tiles = scalar ? 1 : layout.key_tiles;
         constexpr uint32_t src_tiles = field == Field::gate   ? 1
-                                       : field == Field::beta ? updates
-                                       : field == Field::q    ? key_tiles
-                                       : field == Field::v    ? updates * value_tiles
-                                                              : updates * key_tiles;
-        constexpr uint32_t base = field == Field::gate   ? gate_start
-                                  : field == Field::beta ? beta_start
-                                  : field == Field::q    ? q_start
-                                  : field == Field::v    ? v_start
-                                                         : 0;
-        Scratchpad<volatile uint32_t> staging(*scratch::get_token_if_present<"compact_gdp">());
+                                       : field == Field::beta ? layout.updates
+                                       : field == Field::q    ? layout.key_tiles
+                                       : field == Field::v    ? layout.updates * layout.value_tiles
+                                                              : layout.updates * layout.key_tiles;
+        constexpr uint32_t base = field == Field::beta ? 1
+                                  : field == Field::q  ? layout.q_start()
+                                  : field == Field::v  ? layout.v_start()
+                                                       : 0;
+        Scratchpad<volatile uint32_t> staging(*scratch::get_token_if_present<"multi_update">());
         constexpr uint32_t words = tile_bytes / sizeof(uint32_t);
         buffer.reserve_back(work.size * dst_tiles);
         auto* out = reinterpret_cast<volatile uint32_t*>(buffer.get_write_ptr());
@@ -58,14 +57,14 @@ struct Input {
             // Clear before copying, so even NaN padding has no effect on valid states.
             const bool clear = field != Field::gate && (field != Field::k || valid < 32);
             if (clear) {
-                const uint32_t skip = field == Field::v && valid == 32 ? value_tiles : 0;
+                const uint32_t skip = field == Field::v && valid == 32 ? layout.value_tiles : 0;
                 noc.async_write_zeros(
                     buffer, (dst_tiles - skip) * tile_bytes, {.offset_bytes = (i * dst_tiles + skip) * tile_bytes});
             }
-            if (cached != item / updates) {
-                cached = item / updates;
+            if (cached != item / layout.updates) {
+                cached = item / layout.updates;
                 for (uint32_t j = 0; j < src_tiles; ++j) {
-                    const uint32_t page = source_page<field>(chunk / updates, head, j);
+                    const uint32_t page = source_page<field, layout>(chunk / layout.updates, head, j);
                     noc.async_read(
                         accessor, staging, tile_bytes, {.page_id = page}, {.offset_bytes = (base + j) * tile_bytes});
                 }
@@ -74,10 +73,10 @@ struct Input {
             if (clear) {
                 noc.write_zeros_l1_barrier();
             }
-            expand<field>(out + i * dst_tiles * words, &staging[base * words], head, chunk, valid);
+            expand<field, layout>(out + i * dst_tiles * words, &staging[base * words], head, chunk, valid);
         }
         buffer.push_back(work.size * dst_tiles);
     }
 };
 
-}  // namespace kda_prep::gdp
+}  // namespace kda_prep::multi_update

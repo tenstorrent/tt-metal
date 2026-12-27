@@ -4,7 +4,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/chronology.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/prep_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/work_batches.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/read_compact_gdp.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/read_multi_update.hpp"
 
 #include <cstdint>
 
@@ -45,6 +45,10 @@ __attribute__((noinline)) void zero_rows_from(
 template <
     uint32_t Ct,
     uint32_t Kt,
+    uint32_t source_heads,
+    uint32_t heads_per_group,
+    uint32_t updates_per_token,
+    uint32_t input_value_tiles,
     uint32_t Vt,
     uint32_t gate_width_tiles,
     uint32_t beta_width_tiles,
@@ -207,13 +211,14 @@ TT_KERNEL void reader(
         buffer.push_back(batches.size * Ct);
     };
 
-    using namespace kda_prep::gdp;
-    Input<Field::gate> gates;
-    Input<Field::beta> logits;
-    Input<Field::q> queries;
-    Input<Field::v> values;
+    using namespace kda_prep::multi_update;
+    constexpr Layout layout{source_heads, heads_per_group, updates_per_token, Kt, input_value_tiles};
+    Input<Field::gate, layout> gates;
+    Input<Field::beta, layout> logits;
+    Input<Field::q, layout> queries;
+    Input<Field::v, layout> values;
     const auto read_inputs = [&]() {
-        if constexpr (kda_prep::gdp::enabled) {
+        if constexpr (kda_prep::multi_update::enabled) {
             gates.publish(noc, g_accessor, g, batches, partial_chunk, partial_rows);
             logits.publish(noc, beta_accessor, beta, batches, partial_chunk, partial_rows);
             queries.publish(noc, q_accessor, q, batches, partial_chunk, partial_rows);
