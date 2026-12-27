@@ -6,7 +6,7 @@
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/relu.h"
 
-template <uint32_t A, uint32_t B, uint32_t K, uint32_t block>
+template <uint32_t A, uint32_t B, uint32_t K, uint32_t block, bool gate = false>
 inline void product(bool continuing = false, bool routed = false, uint32_t limit = K) {
     tile_regs_acquire();
 #ifdef ROUTE_UNION
@@ -46,21 +46,35 @@ inline void product(bool continuing = false, bool routed = false, uint32_t limit
         cb_wait_front(weight, block);
         for (uint32_t j = 0; j < block; j++) {
             matmul_tiles(A, weight, k + j, j, 0);
+#ifdef ROUTER_LO
+            if constexpr (gate) {
+                matmul_tiles(60, weight, k + j, j, 0);
+            }
+#endif
         }
         cb_pop_front(weight, block);
     }
 }
 
 inline void router_score() {
+#ifdef ROUTER_LO
+    cb_wait_front(60, 84);
+#endif
 #ifdef BATCH_ROUTER
     tile_regs_acquire();
     matmul_init(2, 3);
     cb_wait_front(3, 84);
     for (uint32_t k = 0; k < 84; k++) {
         matmul_tiles(2, 3, k, k, 0);
+#ifdef ROUTER_LO
+        matmul_tiles(60, 3, k, k, 0);
+#endif
     }
 #else
-    product<2, 3, 84, 4>();
+    product<2, 3, 84, 4, true>();
+#endif
+#ifdef ROUTER_LO
+    cb_pop_front(60, 84);
 #endif
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0xbf800000, active_rows);

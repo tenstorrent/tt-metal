@@ -36,6 +36,22 @@ constexpr int active_iterations = 8;
 constexpr auto active_rows = VectorMode::RC;
 #endif
 
+#if defined(ROUTER_LO) && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+template <int bands>
+inline void split_router_input() {
+#pragma GCC unroll 2
+    for (int i = 0; i < bands; ++i) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        const sfpi::vFloat h = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = h;
+        sfpi::dst_reg[32] = x - h;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 inline void row_mul(uint32_t lhs, uint32_t rhs, uint32_t out) {
     mul_binary_tile<true, active_iterations>(lhs, rhs, out, active_rows);
 }
@@ -251,11 +267,19 @@ inline void normalize(uint32_t core) {
             sfpu_mul_bcast_col(1, 0, active_rows);
             mul_binary_tile_init();
             row_mul(1, 2, 0);
+#ifdef ROUTER_LO
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_router_input, (active_iterations), 0, active_rows));
+#endif
             tile_regs_commit();
             tile_regs_wait();
             cb_reserve_back(50, 1);
             pack_reconfig_data_format(50);
             pack_tile(0, 50);
+#ifdef ROUTER_LO
+            cb_reserve_back(61, 1);
+            pack_tile(1, 61);
+            cb_push_back(61, 1);
+#endif
             cb_push_back(50, 1);
             tile_regs_release();
 #ifdef BATCH_ROUTER

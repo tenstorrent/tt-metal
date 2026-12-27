@@ -411,6 +411,25 @@ def run(
         # and computing the new state. Neither buffer wraps in this launch.
         assert specs[10] == specs[11] == (24, ttnn.float32) and mamba_probe & 256
         specs.pop(11)
+    # The router consumes the low BF16 component alongside the main
+    # RMS output. Only the dedicated gate workers need the second copy.
+    # CB60 reuses storage that is first produced after the gate retires.
+    precise_router = mode == "MOE" and fp32_input and os.getenv("CASCADE_ROUTER_LO", "0") == "1"
+    router_alias = None
+    if precise_router:
+        specs[61] = (4 if batch_router else 1, ttnn.bfloat16)
+        if prompt_groups:
+            assert batch_router
+            # The decisions at CB16 live on the first 16 workers. Gate
+            # workers 84..99 have no live decisions or sums yet.
+            specs[16] = (42, ttnn.float32)
+            router_alias = 16
+        elif not alias_down and specs[5][0] >= 84:
+            router_alias = 5
+        elif specs[15] == (90, ttnn.bfloat16):
+            router_alias = 15
+        else:
+            specs[60] = (84, ttnn.bfloat16)
     cbs = []
     for i, (n, dtype) in specs.items():
         if reuse_qkv and i == 4:
@@ -423,6 +442,8 @@ def run(
             size = 32 * 4
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
+        if i == router_alias:
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=60, data_format=ttnn.bfloat16, page_size=2048))
         if alias_state and i == 10:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=11, data_format=dtype, page_size=size))
         if reuse_qkv and i == 2:
@@ -477,6 +498,8 @@ def run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    if precise_router:
+        defines.append(("ROUTER_LO", "1"))
     if mamba_probe:
         assert mode == "MAMBA"
         defines.append(("MAMBA_PROBE", str(mamba_probe)))

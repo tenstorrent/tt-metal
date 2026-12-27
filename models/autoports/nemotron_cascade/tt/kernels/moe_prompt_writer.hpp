@@ -550,15 +550,30 @@ inline void batch_router(uint32_t core) {
             }
 #endif
             cb_wait_front(50, first + 4);
+#ifdef ROUTER_LO
+            cb_wait_front(61, 4);
+#endif
             for (uint32_t i = 0; i < 16; i++) {
                 const uint32_t slot = (core + i) % 16;
                 noc_async_write(
                     get_read_ptr(50) + (first + slot / 4) * 2048,
                     peer_addr(84 + slot, get_write_ptr(2) + 2048 * core),
                     2048);
+#ifdef ROUTER_LO
+                noc_async_write(
+                    get_read_ptr(61) + (slot / 4) * 2048, peer_addr(84 + slot, get_write_ptr(60) + 2048 * core), 2048);
+#endif
             }
         }
         barrier(core);
+#ifdef ROUTER_LO
+        if (core < 84) {
+            cb_pop_front(61, 4);
+        } else {
+            cb_reserve_back(60, 84);
+            cb_push_back(60, 84);
+        }
+#endif
         if (core >= 84) {
 #ifdef OVERLAP_GATE
             // All remote reads completed before the preceding barrier.

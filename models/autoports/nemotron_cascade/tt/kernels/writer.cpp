@@ -223,6 +223,25 @@ void kernel_main() {
     }
 #endif
     collect<50, 84, 2>(core);
+#ifdef ROUTER_LO
+    // CB50 publishes both halves before the collector barrier. The
+    // second source is never reused for another row in decode.
+#ifdef EARLY_SHARED
+    if (core >= 96) {
+#else
+    if (core < 4) {
+#endif
+        cb_reserve_back(60, 84);
+        const uint32_t src = get_read_ptr(61);
+        const uint32_t dst = get_write_ptr(60);
+        for (uint32_t k = 0; k < 84; ++k) {
+            const uint32_t peer = (k + core) % 84;
+            pull(peer, src, dst + peer * 2048);
+        }
+        noc_async_read_barrier();
+        cb_push_back(60, 84);
+    }
+#endif
 #if SHARED_IO >= 3
     // The unconditional NoC read barrier in collect also retires CB54.
     if (core < 84) {
