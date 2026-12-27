@@ -24,7 +24,7 @@ def _header(rows):
 
 
 def dispatch_cost(
-    requests, *, payload_bytes=FlashConfig.FABRIC_PAYLOAD_SIZE, scaled_fp8_vk=False, link_gbs=25, dram_gbs=512
+    requests, *, payload_bytes=FlashConfig.FABRIC_PAYLOAD_SIZE, row_bytes=ROW_BYTES, link_gbs=25, dram_gbs=512
 ):
     """Model the ALL send. Requests are 16-bit destination masks indexed by global row.
 
@@ -36,7 +36,8 @@ def dispatch_cost(
         raise ValueError("Expected nonempty per-row destination masks")
     if not all(math.isfinite(rate) and rate > 0 for rate in (link_gbs, dram_gbs)):
         raise ValueError("Expected positive bandwidths")
-    row_bytes = VK_ROW_BYTES if scaled_fp8_vk else ROW_BYTES
+    if row_bytes not in (VK_ROW_BYTES, ROW_BYTES):
+        raise ValueError("Expected the compact or full scaled FP8 row pitch")
     if type(payload_bytes) is not int or payload_bytes < _header(1) + row_bytes:
         raise ValueError("Expected a fabric payload large enough for one KV row")
     keys = np.flatnonzero(requests)

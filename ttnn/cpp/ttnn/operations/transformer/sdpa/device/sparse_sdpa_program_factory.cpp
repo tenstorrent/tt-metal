@@ -108,7 +108,7 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .S = t.q.logical_shape()[2],
         .topk = t.indices.logical_shape()[3],
         .k_dim = k_dim,
-        .latent_width = attrs.latent_width(),
+        .latent_width = t.has_separate_kv(attrs) ? 2 * attrs.v_dim : attrs.v_dim,
         .k_chunk = attrs.k_chunk_size,
         .DHt = k_dim / TILE_WIDTH,
         .vDHt = attrs.v_dim / TILE_WIDTH,

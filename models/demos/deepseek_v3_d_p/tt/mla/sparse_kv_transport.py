@@ -236,7 +236,8 @@ class SparseKvTransport:
         # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
         # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
         # GLM-5.3. Direct [V | K] uses 128 across the gather and dispatch captures.
-        chunks = (256, 128, 64, 32) if kv_format == ttnn.transformer.SparseKVFormat.SCALED_FP8 else (128, 64, 32)
+        wide_latent = kv_format == ttnn.transformer.SparseKVFormat.SCALED_FP8 and v_dim >= 512
+        chunks = (256, 128, 64, 32) if wide_latent else (128, 64, 32)
         k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
         # A compact buffer is addressed by slot directly, with no block-cyclic remap.
         block_cyclic = (

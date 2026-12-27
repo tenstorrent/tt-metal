@@ -15,7 +15,6 @@ enum class SparseKVFormat : uint8_t {
     BF16,
     FP8_E4M3,
     SCALED_FP8,
-    SCALED_FP8_VK,  // separate value and key fields in the same scaled 512+64 cache row
 };
 
 // Sparse MLA prefill (DeepSeek DSA), Blackhole single-chip.
@@ -61,8 +60,8 @@ enum class SparseKVFormat : uint8_t {
 // aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing. Every scale must be a power of two from
 // 2^-23 to 2^7 (per_token_cast_to_fp8 with round_scale_to_power_of_two=True, block max |x| at most 57344). The op
 // does not check this; other scales give incorrect output.
-// SCALED_FP8_VK reads 256 values, 256 independent keys and four FP32 scales. Accept either
-// the 528-byte prefix or a full 656-byte cache row with the unused BF16 field. Q and V are 256 wide.
+// With K_DIM = v_dim = 256, the 512 FP8 columns hold [V | K] instead of a shared latent.
+// This shape accepts either the 528-byte prefix through the scales or a 656-byte row (RoPE ignored).
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,

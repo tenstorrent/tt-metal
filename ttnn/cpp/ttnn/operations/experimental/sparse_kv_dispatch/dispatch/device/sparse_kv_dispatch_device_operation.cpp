@@ -74,7 +74,7 @@ void validate_specs(const SparseKvDispatchInputs& t) {
     if (t.replay_buffer.has_value()) {
         check_dram_interleaved(*t.replay_buffer, "replay_buffer");
     }
-    // SCALED_FP8_VK needs the two 256-byte vectors and four FP32 scales, without the BF16 RoPE suffix.
+    // The prefix contains two 256-byte vectors and four FP32 scales, without the BF16 RoPE suffix.
     constexpr uint32_t vk_width = 2 * 256 + 4 * sizeof(float);
     const auto src = t.input_tensor.logical_shape()[3];
     const auto dst = t.output_tensor.logical_shape()[3];

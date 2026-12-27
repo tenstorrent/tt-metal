@@ -384,7 +384,7 @@ FORCE_INLINE void gather_scaled_rows(
     uint32_t hi,
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
-    // In SCALED_FP8_VK both V and K live in the FP8 field. Keep the cache, stage and compute
+    // For separate V and K, both live in the FP8 field. Keep the cache, stage and compute
     // strides intact, but stop each NoC read after the final FP32 scale. Ordinary MLA also uses
     // the BF16 RoPE suffix and retains the full page read.
     constexpr bool separate_kv = KeyDim < LatentRowBytes;

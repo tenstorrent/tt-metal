@@ -151,13 +151,14 @@ chip for 327,680 rows. This excludes persistent state and indexer scores.
 Flash uses [sparse MQA](../reference/model.py) with independent K and V projections.
 In absorbed MLA a single latent participates in both the dot product and the weighted
 sum. Flash needs distinct fields for these operations. The shared [sparse SDPA](../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
-format `SCALED_FP8_VK` puts 256 E4M3 values first, then 256 E4M3 keys and four FP32
+op uses `SCALED_FP8` for both models. For 256-wide Q and V with a 528- or 656-byte
+row, it reads 256 E4M3 values first, then 256 E4M3 keys and four FP32
 scales. The value read starts at zero and the score reads K at byte 256. Both
 transports copy this 528-byte prefix. The persistent cache adds 128 unused RoPE
 bytes for the common 656-byte row and 704-byte D-gen pitch.
 
-The order is a packing choice. For an equivalent check with ordinary
-`SCALED_FP8`, pack `[K, V]` with zero RoPE, pad Q to `[Q, 0₂₅₆, 0₆₄]`, keep
+The order is a packing choice. For an equivalent check with a padded query,
+pack `[K, V]` with zero RoPE, pad Q to `[Q, 0₂₅₆, 0₆₄]`, keep
 the scale at 1/16 and take output channels 256–511. The direct path skips
 the padded dot product and unused output channels. Compact scratch saves
 40 MiB per chip at 327,680 rows, independent of the order of K and V.

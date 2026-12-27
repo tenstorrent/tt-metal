@@ -149,7 +149,7 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
     contexts = []
 
     def observe_sdpa(q, kv, ids, **kwargs):
-        assert kwargs["kv_format"] == ttnn.transformer.SparseKVFormat.SCALED_FP8_VK
+        assert kwargs["kv_format"] == ttnn.transformer.SparseKVFormat.SCALED_FP8
         assert kwargs.get("compute_kernel_config") is None
         assert q.dtype == ttnn.bfloat16 and ids.dtype == ttnn.uint32
         assert kwargs["k_chunk_size"] == 128 and kwargs["v_dim"] == 256
