@@ -14,7 +14,7 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
     verify_table,
 )
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import STAGE_COUNTS, validate_slab_ranges
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import stage_counts, validate_slab_ranges
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH
 
@@ -97,7 +97,7 @@ def test_export_rejects_foreign_stage_or_base(expect_error, cfg):
 def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
     lay = KvLayout(cfg, range(52), 1048576, users)
     token_slots = users + (width == 4)
-    sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(STAGE_COUNTS)]
+    sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(stage_counts(lay))]
     # Per bank, six layers each hold 52 groups of five records per slot. The 20 recurrent
     # layers store six FP32 bands and 33 BF16 history pages per chip, with no F4 scratch.
     records = token_slots * 6 * 52 * 5
@@ -132,6 +132,12 @@ def test_export_rejects_per_bank_alias_before_table_build(expect_error, cfg):
 
 
 def test_bad_layout(expect_error, cfg):
+    # The total number of cache rows alone cannot establish the split.
+    uneven = list(cfg["layer_types"])
+    uneven[3], uneven[26] = uneven[26], uneven[3]
+    with expect_error(ValueError, "equal compact slab counts"):
+        build_table(dict(cfg, layer_types=uneven), stages(), users=1, depth=2560)
+
     for key, value in (("count", 7), ("num_banks", 7), ("first_layer", 1), ("base_addr", 0), ("host_tag", 43)):
         metadata = stages()
         metadata[2][1][key] = value

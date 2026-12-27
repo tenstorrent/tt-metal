@@ -32,7 +32,6 @@ class FlashAdapter(MLAPrefillAdapter):
     supports_packed_forward_trace = True
     supports_packed_forward_d2h_acks = True
     verify_layer_completions = True
-    tagged_layer_acks = True
     # Match the common K3.1 / GLM 5.3 relay on the two 4x4 stages.
     d2d_relay_default = True
     logical_context_tokens = DEPTH

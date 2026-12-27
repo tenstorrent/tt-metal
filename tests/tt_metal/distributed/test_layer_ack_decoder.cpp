@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <algorithm>
-
 #include <gtest/gtest.h>
 
 #include <internal/disaggregation/layer_ack_decoder.hpp>
@@ -149,90 +147,27 @@ TEST(LayerAckDecoder, ARecordNamingNeitherAChunkNorAnEmptyPositionIsMalformed) {
     }
 }
 
-TEST(LayerAckDecoder, TaggedRecordCatchesUniformReplayBeforeItCanCountAsTheNextLayer) {
-    const TaggedAckRecord first{{12, 2560, 2561}, 0, 26};
-    for (auto second :
-         {first,
-          TaggedAckRecord{first.identity, 0, 27},
-          TaggedAckRecord{first.identity, 2, 27},
-          TaggedAckRecord{first.identity, 1, 28},
-          TaggedAckRecord{first.identity, 27, 27}}) {
-        LayerAckDecoder decoder({.record_count = 26, .layer_ids = {}});
-        EXPECT_EQ(decoded(decoder.decode_tagged(first, 26)).layer, 0u);
-        const auto result = decoder.decode_tagged(second, 27);
-        ASSERT_TRUE(std::holds_alternative<AckTagMismatch>(result));
-        const auto& bad = std::get<AckTagMismatch>(result);
-        EXPECT_EQ(bad.expected_sequence, 27u);
-        if (second.sequence == 27) {
-            EXPECT_EQ(bad.expected_layer, 1u);
-        }
-    }
-}
-
-TEST(LayerAckDecoder, TaggedSecondRankChecksWarmupOffsetAndDoesNotAcceptAReplayedRange) {
-    const AckIdentity chunk{7, 1047040, 1048512};
-    LayerAckDecoder decoder({.first_record = 26, .record_count = 26, .layer_ids = {}});
-    for (uint32_t layer = 26; layer < 52; ++layer) {
-        EXPECT_EQ(decoded(decoder.decode_tagged({chunk, layer, layer}, layer)).layer, layer);
-    }
-    EXPECT_TRUE(std::holds_alternative<AckTagMismatch>(decoder.decode_tagged({chunk, 26, 26}, 52)));
-    LayerAckDecoder other_rank({.first_record = 26, .record_count = 26, .layer_ids = {}});
-    EXPECT_TRUE(std::holds_alternative<AckTagMismatch>(other_rank.decode_tagged({chunk, 0, 26}, 26)));
-}
-
-TEST(LayerAckDecoder, TaggedDenseRanksAcceptAFullPackThenAShortFinalPackAndSlotReuse) {
+TEST(LayerAckDecoder, DenseRanksAcceptAFullPackThenAShortFinalPackAndSlotReuse) {
     constexpr uint32_t chunk = 2560;
     constexpr uint32_t slot = 15;
     constexpr uint32_t depth = 1u << 20;
     for (const uint32_t first : {0u, 26u}) {
         LayerAckDecoder decoder({.first_record = first, .record_count = 26, .layer_ids = {}, .open_chunks = 4});
-        uint32_t sequence = 104;  // One four-chunk warmup was already drained on this rank.
         auto forward = [&](uint32_t start, uint32_t end) {
             for (uint32_t layer = first; layer < first + 26; ++layer) {
                 for (uint32_t pos = start; pos < end; pos += chunk) {
                     const AckIdentity identity{slot, pos, std::min(pos + chunk, end)};
-                    const auto result = decoder.decode_tagged({identity, layer, sequence}, sequence);
+                    const auto result = decoder.decode(identity);
                     ASSERT_TRUE(std::holds_alternative<DecodedAck>(result));
                     EXPECT_EQ(decoded(result).layer, layer);
                     EXPECT_EQ(decoded(result).identity, identity);
-                    ++sequence;
                 }
             }
         };
         forward(404 * chunk, 408 * chunk);
         forward(408 * chunk, depth);
         forward(0, 1);
-        EXPECT_EQ(sequence, 104u + 26u * (4 + 2 + 1));
-        const auto stale = decoder.decode_tagged({{slot, 0, 1}, first, sequence - 26}, sequence);
-        ASSERT_TRUE(std::holds_alternative<AckTagMismatch>(stale));
-        EXPECT_EQ(std::get<AckTagMismatch>(stale).expected_sequence, sequence);
     }
-}
-
-TEST(LayerAckDecoder, TaggedEmptyLaneStillRequiresTheNextPhysicalSequence) {
-    LayerAckDecoder decoder({.record_count = 26, .layer_ids = {}, .open_chunks = 4});
-    const AckIdentity empty{kInvalidSlot, 0, 0};
-    const auto lost = decoder.decode_tagged({empty, 0, 1}, 0);
-    EXPECT_TRUE(std::holds_alternative<AckTagMismatch>(lost));
-}
-
-TEST(LayerAckDecoder, TaggedPackHandlesSparseLayersEmptyPositionsAndRingCounterWrap) {
-    LayerAckDecoder decoder({.record_count = 2, .layer_ids = {31, 35}, .open_chunks = 4});
-    const AckIdentity packed[] = {{5, 0, 2560}, {kInvalidSlot, 0, 0}, {5, 2560, 5120}, {1, 0, 1}};
-    uint32_t sequence = UINT32_MAX - 2;
-    for (const uint32_t layer : {31u, 35u}) {
-        for (const auto& identity : packed) {
-            const auto result = decoder.decode_tagged({identity, layer, sequence}, sequence);
-            if (identity.slot_id == kInvalidSlot) {
-                EXPECT_TRUE(std::holds_alternative<EmptyChunkAck>(result));
-            } else {
-                EXPECT_EQ(decoded(result).layer, layer);
-                EXPECT_EQ(decoded(result).identity, identity);
-            }
-            ++sequence;
-        }
-    }
-    EXPECT_EQ(sequence, 5u);
 }
 
 }  // namespace tt::tt_metal::internal

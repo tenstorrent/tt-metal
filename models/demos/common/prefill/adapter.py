@@ -192,8 +192,6 @@ class PrefillModelAdapter(ABC):
     passes_indexer_indices: bool = False
     # Require the producer's drain check during verification.
     verify_layer_completions: bool = False
-    # Append the global layer and claim sequence to each 3-word chunk identity in the D2H ring.
-    tagged_layer_acks: bool = False
     # A padded physical allocation can extend beyond the model's usable context.
     logical_context_tokens: int | None = None
     # A recurrent snapshot can only continue at the last committed prefix.

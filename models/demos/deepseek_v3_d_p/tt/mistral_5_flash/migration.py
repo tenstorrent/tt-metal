@@ -11,15 +11,25 @@ from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import (
 )
 
 from .kv_layout import KINDS, KvLayout
-from .stage import CHUNK, DEPTH
+from .stage import CHUNK, DEPTH, LAYERS_PER_STAGE
 
-STAGE_COUNTS = (6, 6, 20, 20)
+
+def stage_counts(layout):
+    """Compact slab rows on a single stage, from a local or combined layout."""
+
+    def counts(layers):
+        return tuple(len(layers.intersection(layout.config_layers(i))) for i in range(len(KINDS)))
+
+    local = counts(set(layout.layers[:LAYERS_PER_STAGE]))
+    if len(layout.layers) > LAYERS_PER_STAGE and counts(set(layout.layers[LAYERS_PER_STAGE:])) != local:
+        raise ValueError("Expected equal compact slab counts on both stages")
+    return local
 
 
 def validate_slab_ranges(layout, bases, *, token_slots=None):
     """All four slabs share each local bank. The high 32 address bits encode the bank ID."""
     intervals = []
-    for cid, (base, count) in enumerate(zip(bases, STAGE_COUNTS, strict=True)):
+    for cid, (base, count) in enumerate(zip(bases, stage_counts(layout), strict=True)):
         end = base + layout.slab_bank_bytes(cid, count, token_slots=token_slots)
         if base <= 0 or base % 64 or end > 1 << 32:
             raise ValueError(f"Invalid DRAM base, alignment or end for {KINDS[cid]}")
@@ -32,7 +42,7 @@ def validate_slab_ranges(layout, bases, *, token_slots=None):
 
 def migration_stages(stage, state):
     """Gather only real state. F4's extra token scratch slot is never exported."""
-    rank = stage.layout.layers[0] // 26
+    rank = stage.layout.layers[0] // LAYERS_PER_STAGE
     tensors = (state.kvpe.storage, state.index, state.kda_states.recurrent, state.kda_states.convolution)
     for cid, t in enumerate(tensors[:2]):
         if _dram_chunk_size_bytes(t) != stage.layout.record_bytes(cid):
@@ -40,19 +50,19 @@ def migration_stages(stage, state):
     state.kda_states.validate_physical_layout()
     bases = [int(t.buffer_address()) for t in tensors]
     validate_slab_ranges(stage.layout, bases, token_slots=stage.token_slots())
-    return [KvCacheStage(base, rank * n, n) for base, n in zip(bases, STAGE_COUNTS, strict=True)]
+    return [KvCacheStage(base, rank * n, n) for base, n in zip(bases, stage_counts(stage.layout), strict=True)]
 
 
 def _validate(layouts, layout):
     if len(layouts) != 4:
         raise ValueError("Expected KVPE, index, recurrent and convolution slabs")
-    for stages, count in zip(layouts, STAGE_COUNTS, strict=True):
+    for stages, count in zip(layouts, stage_counts(layout), strict=True):
         if len(stages) != 2:
             raise ValueError("Both 4x4 stages must participate")
         for rank, stage in enumerate(stages):
             if (stage["rank"], stage["num_banks"], stage["first_layer"], stage["count"]) != (
                 rank,
-                8,
+                layout.banks,
                 rank * count,
                 count,
             ):

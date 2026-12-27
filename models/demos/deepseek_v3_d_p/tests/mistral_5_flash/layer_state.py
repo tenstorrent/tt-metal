@@ -15,9 +15,8 @@ import ttnn
 from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KINDS, KvLayout
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import STAGE_COUNTS
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table as build_cache_table
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import validate_slab_ranges
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import stage_counts, validate_slab_ranges
 
 
 @torch.inference_mode()
@@ -121,7 +120,7 @@ def audit_table(table, lay, nodes, *, forward_chunks=1, bases=None):
     for rank in range(2):
         layers = range(26 * rank, 26 * (rank + 1))
         live = [[i for i in layers if i in lay.config_layers(cid)] for cid in range(4)]
-        if tuple(map(len, live)) != STAGE_COUNTS:
+        if tuple(map(len, live)) != stage_counts(lay):
             raise ValueError("Unexpected model layout")
         origins = [table.lookup(ids[0], 0, 0, cid).noc_addr for cid, ids in enumerate(live)]
         if bases is not None and list(bases[rank]) != origins:
@@ -174,7 +173,7 @@ def verify_table(tmp_path, *, users, depth, width=1):
     # Pack disjoint slabs from their real pitches and account for the F4 scratch slot.
     for rank in range(2):
         base = (64 + rank) << 20
-        for cid, count in enumerate(STAGE_COUNTS):
+        for cid, count in enumerate(stage_counts(lay)):
             metadata[cid][rank]["base_addr"] = base
             base += lay.slab_bank_bytes(cid, count, token_slots=users + (width == 4))
     table = build_table(cfg, metadata, users=users, depth=depth)
@@ -195,6 +194,6 @@ def verify_table(tmp_path, *, users, depth, width=1):
     assert len(report) == 8
     for rank in (0, 1):
         assert [r["entries"] for r in report if r["rank"] == rank] == [
-            users * count * lay.segments(cid) for cid, count in enumerate(STAGE_COUNTS)
+            users * count * lay.segments(cid) for cid, count in enumerate(stage_counts(lay))
         ]
     return table, report

@@ -56,7 +56,7 @@ def test_converted_geometry(adapter, tmp_path, monkeypatch, expect_error, key):
 
 def test_contract(adapter, expect_error):
     hf = adapter.load_hf_config()
-    assert adapter.tagged_layer_acks
+    assert adapter.verify_layer_completions
     for rank in (0, 1):
         adapter.stage_for(hf, replace(stage_params(rank, 1), use_trace=True))
         p = stage_params(rank, 4)
@@ -176,10 +176,10 @@ def test_eager_ack_records(build, width, monkeypatch, expect_error):
     monkeypatch.setattr(
         ttnn.experimental.deepseek_prefill,
         "outbound_socket_service_sync",
-        lambda dst, metadata, ack_layer: events.append((dst, metadata, ack_layer)),
+        lambda dst, metadata: events.append((dst, metadata)),
     )
     rt.prefill_forward(None, state, chunks, d2h_service=service, metadata_msg=chunks[0])
-    assert events == [event for i, c in enumerate(live) for event in (("write", i), (service, c, 3))]
+    assert events == [event for i, c in enumerate(live) for event in (("write", i), (service, c))]
 
 
 @pytest.mark.parametrize("width,live", [(1, 1), (4, 1), (4, 2), (4, 3), (4, 4)])
