@@ -422,6 +422,16 @@ def run(
         specs.pop(4)
         specs[6] = (2, ttnn.bfloat16)
     wide_mamba = mode == "MAMBA" and aux[2].dtype == ttnn.float32
+    wide_projection = mode == "PROJECTION_ONLY" and width == 81 and output.dtype == ttnn.float32
+    wide_post = mode == "POST_ONLY" and up.shape[-1] == 2048
+    if wide_projection:
+        # Retire both normalized planes before publishing an FP32 column.
+        specs.pop(4, None)
+        specs[6] = (1, ttnn.float32)
+        specs[60] = (84, ttnn.bfloat16)
+        specs[61] = (1, ttnn.bfloat16)
+    if wide_post:
+        specs[5] = (64, ttnn.bfloat16)
     alias_down = (prompt_groups and not lookahead) or reuse_up or wide_mamba
     if wide_mamba:
         # A 24-tile stream admits two 12-tile bursts. Once the input
@@ -571,6 +581,10 @@ def run(
         if mode == "MOE" and not (early_shared or route_union or prompt_tp is not None):
             raise ValueError("Unsupported expert schedule for FP32 partials")
         defines.append(("TP_FP32", "1"))
+    if wide_projection:
+        defines.append(("WIDE_PROJECTION", "1"))
+    if wide_post:
+        defines.append(("WIDE_POST", "1"))
     if wide_mamba:
         defines.append(("MAMBA_WIDE", "1"))
     if precise_router:

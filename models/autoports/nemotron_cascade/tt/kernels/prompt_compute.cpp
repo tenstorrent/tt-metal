@@ -3,6 +3,26 @@
 #include "prompt_math.hpp"
 
 #ifndef POST
+#ifdef SPLIT_PROMPT
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template <int bands>
+inline void split_prompt_row() {
+#pragma GCC unroll 2
+    for (int i = 0; i < bands; ++i) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        const sfpi::vFloat h = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = h;
+        sfpi::dst_reg[32] = x - h;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+constexpr uint32_t norm_tiles = 8;
+#else
+constexpr uint32_t norm_tiles = 4;
+#endif
 #if PROMPT_NORM & 4
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -105,7 +125,7 @@ inline void normalize(uint32_t core) {
     cb_wait_front(9, 4);
     cb_wait_front(49, 4);
     cb_wait_front(1, 1);
-    cb_reserve_back(50, 4);
+    cb_reserve_back(50, norm_tiles);
     pack_reconfig_data_format(50);
     for (uint32_t i = 0; i < 4; ++i) {
         tile_regs_acquire();
@@ -124,12 +144,18 @@ inline void normalize(uint32_t core) {
         sfpu_mul_bcast_col(1, 0);
         mul_binary_tile_init();
         mul_binary_tile(1, 2, 0);
+#ifdef SPLIT_PROMPT
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_prompt_row, (8), 0, VectorMode::RC));
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, 50);
+#ifdef SPLIT_PROMPT
+        pack_tile(1, 50);
+#endif
         tile_regs_release();
     }
-    cb_push_back(50, 4);
+    cb_push_back(50, norm_tiles);
     cb_pop_front(9, 4);
     cb_pop_front(49, 4);
 }

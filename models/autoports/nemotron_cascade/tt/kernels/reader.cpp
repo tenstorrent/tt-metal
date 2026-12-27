@@ -273,7 +273,11 @@ void kernel_main() {
 #elif !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
 #ifdef POST_ONLY
     if (core < 84) {
+#ifdef WIDE_POST
+        fetch(5, get_arg_val<uint32_t>(3), 0, 64);
+#else
         fetch(5, get_arg_val<uint32_t>(3), 0, 32);
+#endif
     }
 #else
     mixer(core);

@@ -55,12 +55,26 @@ inline void project_columns(uint32_t core) {
     emit<6, 4>();
     cb_pop_front(2, 4);
 #else
-#if !(PROMPT_PHASE & 4) || defined(UNICAST_INPUT)
+#if !(PROMPT_PHASE & 4) || defined(UNICAST_INPUT) || defined(SPLIT_PROMPT)
     cb_wait_front(3, ktiles);
 #endif
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
     matmul_init(2, 3);
-#ifdef POST_GRANULE
+#ifdef SPLIT_PROMPT
+    constexpr uint32_t depth = ktiles == 84 ? 14 : 16;
+    tile_regs_acquire();
+    for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {
+        cb_wait_front(2, depth * 8);
+        for (uint32_t k = 0; k < depth; ++k) {
+            for (uint32_t row = 0; row < 4; ++row) {
+                matmul_tiles(2, 3, 8 * k + 2 * row, k0 + k, row);
+                matmul_tiles(2, 3, 8 * k + 2 * row + 1, k0 + k, row);
+            }
+        }
+        cb_pop_front(2, depth * 8);
+    }
+    emit<6, 4>();
+#elif defined(POST_GRANULE)
     static_assert(ktiles == 32 && GROUPS == 1);
     // CB2 contains every K slice of all four rows. Keep that window
     // until the last row retires. The TP sender can start on row zero.

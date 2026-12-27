@@ -316,6 +316,11 @@ def _run(
     # The 81-column mixer benefits from a multicast down each column.
     if multicast is None and weight is not None:
         multicast = "relay" if width == 81 else "relay_unicast"
+    wide = (not post and width == 81 and output.dtype == ttnn.float32) or (post and extra.shape[-1] == 2048)
+    if wide:
+        # Gather interleaved high/low feature columns into a bounded
+        # double buffer shared by groups of four token tiles.
+        multicast = False
     if read_noc0 is None:
         read_noc0 = weight is not None
     rows = output.shape[-2]
@@ -352,6 +357,14 @@ def _run(
         if span not in (14, 21, 28):
             raise ValueError("Expected 14, 21 or 28 K columns per relay round")
     cbs = [_cb(2, 128 if post else 8 * span), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
+    if wide:
+        # 14 or 16 columns per gather, eight BF16 tiles per column.
+        cbs = [
+            _cb(2, 256 if post else 224),
+            _cb(3, 32 if post else 84),
+            _cb(6, 8, not post),
+            _cb(49, 8 if post else 4, fp_input and not post),
+        ]
     if post:
         depth = 8 if pipeline else 4
         cbs.extend([_cb(34, depth), _cb(35, depth, fp_input)])
@@ -364,10 +377,12 @@ def _run(
                 _cb(8, 1, True),
                 _cb(9, 4, True),
                 _cb(33, 1, True),
-                _cb(50, 4),
+                _cb(50, 8 if wide else 4),
             ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
+    if wide:
+        flags.append(("SPLIT_PROMPT", "1"))
     if pipeline:
         flags.append(("PIPE_POST", "1"))
     if not post:
@@ -418,7 +433,7 @@ def _run(
         raise ValueError("The packet launch schedule requires worker-pair receivers")
     if sender_schedule >= 2:
         flags.append(("EARLY_ROWS", "1"))
-        if groups == 1 and weight is not None and fp_output and scan is None and multicast != "unicast":
+        if not wide and groups == 1 and weight is not None and fp_output and scan is None and multicast != "unicast":
             granule = int(os.getenv("CASCADE_POST_GRANULE", "1"))
             if granule not in (1, 2, 4):
                 raise ValueError("Unknown T128 post projection granularity")

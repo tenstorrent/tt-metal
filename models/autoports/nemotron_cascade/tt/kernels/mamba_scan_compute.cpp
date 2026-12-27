@@ -10,6 +10,9 @@
 #endif
 
 namespace cascade_ssm {
+#ifdef MAMBA_WIDE
+#include "scan_split.hpp"
+#endif
 __attribute__((noinline, noclone)) void matrix(
     uint32_t a, uint32_t b, uint32_t ai, uint32_t bi, uint32_t n, bool transpose, uint32_t dst) {
     reconfig_data_format<SrcOrder::Reverse>(a, b);
@@ -41,8 +44,15 @@ inline void prefix() {
 
 inline void decay_matrix(uint32_t B, uint32_t C) {
     // W[i,j] = (C[i] @ B[j]^T) * exp(prefix[i] - prefix[j]), j <= i.
+#ifdef MAMBA_WIDE
+    split_operand(15, B, 40, 4);
+    split_operand(15, C, 42, 4);
+    tile_regs_acquire();
+    compensated_product(42, 40, 0, 4, true, 0);
+#else
     tile_regs_acquire();
     matrix(15, 15, C, B, 4, true, 0);
+#endif
     copy_from(19, 0, 1);
     copy_from(18, 1, 2);
     copy_tile(18, 2, 3);
@@ -55,6 +65,10 @@ inline void decay_matrix(uint32_t B, uint32_t C) {
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     output(33);
+#ifdef MAMBA_WIDE
+    // C is used again to read out the prior state.
+    retire_operands(40, 4);
+#endif
 }
 
 inline void scale_decay(uint32_t B, uint32_t total) {
@@ -122,6 +136,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #endif
     const uint32_t B = 32 + (core / 16) * 4, C = B + 8;
     const uint32_t skip = read_tile_value(13, 6, 0) << 16;
+#ifndef MAMBA_WIDE
     // Keep the carried matrix fp32. Only the read-only C @ S^T operand
     // is rounded at the same precision as the rest of the GEMMs.
     tile_regs_acquire();
@@ -130,6 +145,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
         copy_tile(prior, i, i);
     }
     output(28, 4);
+#endif
 #ifdef GATHER_PIPELINE
     cb_wait_front(15, 48);
 #endif
@@ -154,15 +170,27 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #endif
     output(31);  // exp(prefix)
     cb_wait_front(22, 1);
+#ifdef MAMBA_WIDE
+    split_operand(prior, 0, 40, 4);
+    split_operand(22, 0, 46, 1);
+#else
     cb_wait_front(28, 4);
+#endif
     cb_wait_front(31, 1);
     cb_wait_front(33, 1);
 #ifdef EARLY_GATE
     cb_wait_front(38, 1);
 #endif
+#ifdef MAMBA_WIDE
+    split_operand(33, 0, 44, 1);
+    tile_regs_acquire();
+    compensated_product(44, 46, 0, 1, false, 0);
+    compensated_product(42, 40, 0, 4, true, 1);
+#else
     tile_regs_acquire();
     matrix(33, 22, 0, 0, 1, false, 0);
     matrix(15, 28, C, 0, 4, true, 1);
+#endif
     copy_from(31, 0, 2);
     sfpu_bcast_col_init();
     sfpu_mul_bcast_col(1, 2);
@@ -191,7 +219,13 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_pop_front(38, 1);
 #endif
     cb_pop_front(33, 1);
+#ifdef MAMBA_WIDE
+    retire_operands(40, 4);
+    retire_operands(42, 4);
+    retire_operands(44, 1);
+#else
     cb_pop_front(28, 4);
+#endif
 
     // S' = exp(prefix[-1]) S + (dt X)^T @ (exp(prefix[-1]-prefix) B)
     constexpr uint32_t last = 512 + 15 * 16;
@@ -200,19 +234,40 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #endif
     const uint32_t carry = read_tile_value(31, 0, last);
     cb_pop_front(31, 1);
+#ifdef MAMBA_WIDE
+    // Transpose the two components independently. The BF16 transpose
+    // primitive would otherwise discard low bits of this rank update.
+    for (uint32_t i = 0; i < 2; ++i) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(46 + i);
+        transpose_init(46 + i);
+        transpose_tile(46 + i, 0, 0);
+        output(48 + i);
+    }
+    retire_operands(46, 1);
+#else
     tile_regs_acquire();
     reconfig_data_format_srca(22);
     transpose_init(22);
     transpose_tile(22, 0, 0);
     output(23);
+#endif
     cb_pop_front(22, 1);
 #ifndef SHARE_SCAN_DECAY
     scale_decay(B, total);
 #endif
     cb_pop_front(15, 48);
     cb_pop_front(18, 3);
+#ifdef MAMBA_WIDE
+    cb_wait_front(48, 1);
+    cb_wait_front(49, 1);
+#else
     cb_wait_front(23, 1);
+#endif
     cb_wait_front(26, 4);
+#ifdef MAMBA_WIDE
+    split_operand(26, 0, 40, 4);
+#endif
 #ifdef WIDE_CARRY
     // Eight FP32 Dst tiles. Keep the same four products and sums,
     // reconfiguring the two unpackers once per carry matrix.
@@ -266,7 +321,11 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     pack_reconfig_data_format(next);
     for (uint32_t i = 0; i < 4; ++i) {
         tile_regs_acquire();
+#ifdef MAMBA_WIDE
+        compensated_product(48, 40, i, 1, false, 0);
+#else
         matrix(23, 26, 0, i, 1, false, 0);
+#endif
         copy_from(prior, i, 1);
         binop_with_scalar_tile_init();
         mul_unary_tile(1, carry);
@@ -280,7 +339,12 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_push_back(next, 4);
 #endif
     cb_pop_front(prior, 4);
+#ifdef MAMBA_WIDE
+    retire_operands(40, 4);
+    retire_operands(48, 1);
+#else
     cb_pop_front(23, 1);
+#endif
     cb_pop_front(26, 4);
 }
 }  // namespace cascade_ssm

@@ -51,7 +51,7 @@ constexpr int active_iterations = 8;
 constexpr auto active_rows = VectorMode::RC;
 #endif
 
-#ifdef MAMBA_WIDE
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION)
 #define ROUTER_LO 1
 #endif
 #if defined(ROUTER_LO) && defined(TRISC_MATH)
@@ -314,7 +314,7 @@ inline void normalize(uint32_t core) {
 
 template <uint32_t weight_cb = 3>
 inline void project(uint32_t input, uint32_t kt) {
-#ifdef MAMBA_WIDE
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(WIDE_POST)
     const uint32_t low = input == 2 ? 60 : input;
     const uint32_t offset = input == 2 ? 0 : kt;
     if (input == 2) {
@@ -337,7 +337,7 @@ inline void project(uint32_t input, uint32_t kt) {
         cb_wait_front(weights, 4);
         for (uint32_t j = 0; j < 4; j++) {
             matmul_tiles(input, weights, k + j, j, 0);
-#ifdef MAMBA_WIDE
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(WIDE_POST)
             matmul_tiles(low, weights, k + j + offset, j, 0);
 #endif
         }
@@ -357,6 +357,10 @@ inline void project(uint32_t input, uint32_t kt) {
         cb_pop_front(input, kt);
         return;
     }
+    cb_pop_front(input, kt);
+#elif defined(WIDE_PROJECTION)
+    cb_pop_front(60, kt);
+#elif defined(WIDE_POST)
     cb_pop_front(input, kt);
 #endif
 #if defined(TP_FP32) && defined(TP_REDUCE)

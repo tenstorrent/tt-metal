@@ -8,6 +8,11 @@
 #include "mamba_lanes.hpp"
 
 void kernel_main() {
+#ifdef MAMBA_WIDE
+    constexpr uint32_t mixer_bytes = 4096, planes = 2;
+#else
+    constexpr uint32_t mixer_bytes = 2048, planes = 1;
+#endif
     const uint32_t core = get_arg_val<uint32_t>(0);
 #ifdef SHARE_SCAN_DECAY
     const bool helper = decay_worker(core);
@@ -57,7 +62,7 @@ void kernel_main() {
     // at the next first barrier. DEFER_SCAN_WRITE delays CB27 waits and
     // DRAM writes to overlap them with the following scan.
     const auto drain = [&](uint32_t b) {
-        cb_wait_front(27, 1);
+        cb_wait_front(27, planes);
         stamp(6);
 #ifdef MAMBA_FUSED_POST
 #ifndef SPLIT_SCAN_NORM
@@ -74,7 +79,11 @@ void kernel_main() {
 #endif
         };
 #else
-        const auto publish = [&](uint32_t row) { noc_async_write_page(row * 32 + channel, out, get_read_ptr(27)); };
+        const auto publish = [&](uint32_t row) {
+            for (uint32_t plane = 0; plane < planes; ++plane) {
+                noc_async_write_page((row * planes + plane) * 32 + channel, out, get_read_ptr(27) + 2048 * plane);
+            }
+        };
 #endif
         publish(b);
 #ifdef COUNTED_SCAN
@@ -90,7 +99,7 @@ void kernel_main() {
         snapshot(b);
 #endif
         noc_async_write_barrier();
-        cb_pop_front(27, 1);
+        cb_pop_front(27, planes);
     };
 #ifdef PUSH_SCAN_BC
 #ifdef ADVANCE_BC
@@ -296,7 +305,8 @@ void kernel_main() {
 #endif
 #ifndef EARLY_X
             if (!helper) {
-                noc_async_read(peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
+                noc_async_read(
+                    peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * mixer_bytes, mixer_bytes);
             }
 #endif
 #ifndef PUSH_SCAN_BC
@@ -307,7 +317,7 @@ void kernel_main() {
                 const uint32_t i = lane;
 #endif
                 const uint32_t peer = 32 + (i / 4) * 8 + (core / 16) * 4 + i % 4;
-                noc_async_read(peer_addr(peer, get_read_ptr(14)), get_write_ptr(15) + peer * 2048, 2048);
+                noc_async_read(peer_addr(peer, get_read_ptr(14)), get_write_ptr(15) + peer * mixer_bytes, mixer_bytes);
             }
 #endif
 #ifndef GATHER_PIPELINE
@@ -469,7 +479,7 @@ void kernel_main() {
 #ifdef PIPE_SCAN
                 address += (b % 2) * 2048;
 #endif
-                noc_async_read(peer_addr(peer, address), get_write_ptr(21) + peer * 2048, 2048);
+                noc_async_read(peer_addr(peer, address), get_write_ptr(21) + peer * mixer_bytes, mixer_bytes);
             }
             noc_async_read_barrier();
             cb_push_back(21, 32);

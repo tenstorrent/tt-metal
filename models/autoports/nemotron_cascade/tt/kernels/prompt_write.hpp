@@ -168,13 +168,33 @@ inline uint64_t stripe(uint32_t core, uint32_t offset) {
 template <uint32_t cb, uint32_t cols>
 inline void gather(uint32_t core) {
     if (core < cols) {
+#ifdef SPLIT_PROMPT
+        cb_wait_front(cb, 8);
+#else
         cb_wait_front(cb, 4);
+#endif
     }
     barrier(core);
 #ifndef PIPE_POST
     stamp(4);
 #endif
-#ifdef UNICAST_INPUT
+#ifdef SPLIT_PROMPT
+    if (core < WIDTH) {
+        constexpr uint32_t depth = cols == 84 ? 14 : 16;
+        for (uint32_t base = 0; base < cols; base += depth) {
+            cb_reserve_back(2, depth * 8);
+            for (uint32_t i = 0; i < depth; ++i) {
+                const uint32_t lane = (core + i) % depth;
+                const auto src = peer_addr(base + lane, get_read_ptr(cb));
+                const uint32_t dst = get_write_ptr(2) + lane * 16384;
+                noc_async_read(src, dst, 8192);
+                noc_async_read(src + 8192, dst + 8192, 8192);
+            }
+            noc_async_read_barrier();
+            cb_push_back(2, depth * 8);
+        }
+    }
+#elif defined(UNICAST_INPUT)
     // All producers send one 32-token tile per phase. Stagger the
     // starting receiver to avoid sending all 84 tiles to one endpoint.
     const uint32_t buffer = get_write_ptr(2);
@@ -284,7 +304,11 @@ inline void gather(uint32_t core) {
     stamp(5);
 #endif
     if (core < cols) {
+#ifdef SPLIT_PROMPT
+        cb_pop_front(cb, 8);
+#else
         cb_pop_front(cb, 4);
+#endif
     }
 }
 
@@ -344,7 +368,9 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
         return;
     }
 #endif
-#ifdef FP32_OUTPUT
+#if defined(SPLIT_PROMPT) && !defined(POST)
+    constexpr uint32_t dst = 6, bytes = 4096;
+#elif defined(FP32_OUTPUT)
     constexpr uint32_t dst = 52, bytes = 4096;
 #else
     constexpr uint32_t dst = 6, bytes = 2048;

@@ -231,7 +231,7 @@ void kernel_main() {
     }
 #endif
     collect<50, 84, 2>(core);
-#ifdef MAMBA_WIDE
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION)
     collect<61, 84, 60>(core);
 #endif
 #ifdef ROUTER_LO
@@ -301,7 +301,9 @@ void kernel_main() {
     collective_write(core);
     stamp(8);
 #endif
-#ifdef FP32_OUTPUT
+#ifdef WIDE_PROJECTION
+    constexpr uint32_t result = 6, bytes_per_tile = 4096;
+#elif defined(FP32_OUTPUT)
     constexpr uint32_t result = 52, bytes_per_tile = 4096;
 #else
     constexpr uint32_t result = 6, bytes_per_tile = 2048;

@@ -60,6 +60,14 @@ def run(
     """
     import ttnn
 
+    wide = aux[2].dtype == ttnn.float32
+    if wide:
+        if projected.dtype != ttnn.float32 or output.shape[-1] != 2048 or output.dtype != ttnn.bfloat16:
+            raise ValueError("Wide scan requires FP32 projections and two BF16 output planes")
+        compact = True
+        split_norm = lookahead = gather_pipeline = fold_norm = defer_write = False
+        push_bc = share_decay = scan_release = scan_overlap = 0
+        pair_carry = wide_carry = False
     if split_norm is None:
         split_norm = compact and broadcast_prefix and os.getenv("CASCADE_FAST_SCAN", "1") == "1"
     if gather_pipeline is None:
@@ -117,6 +125,14 @@ def run(
     if scan_release >= 4 and scan_overlap:
         raise ValueError("Sending the next B and C requires the first barrier to witness all previous carries")
     fp, bf = scan_buffers(length, compact)
+    if wide:
+        # No rounding of the shared input, X/B/C or recurrent readout.
+        # CB40..49 hold five pairs of BF16 high/low FPU operands.
+        for cb in (4, 12, 14, 15, 20, 21, 22, 26, 33):
+            fp[cb] = bf.pop(cb)
+        del bf[28]
+        bf[27] = 2
+        bf.update({i: 4 if i < 44 else 1 for i in range(40, 50)})
     if scan_release >= 6:
         fp[17] *= 2
     if pipeline:
@@ -156,7 +172,7 @@ def run(
     args = [
         length // 32,
         projected.buffer_address(),
-        output.buffer_address() + first_tile * (32 // 8) * 2048,
+        output.buffer_address() + first_tile * (output.shape[-1] // 256) * 2048,
         first_tile * 81,
         0,
         xy(0, 0),
@@ -199,6 +215,7 @@ def run(
                 defines=[("BATCH_SIZE", "1")]
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
+                + ([("MAMBA_WIDE", "1")] if wide else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])

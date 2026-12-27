@@ -58,8 +58,15 @@ void kernel_main() {
     uint32_t blocks = get_arg_val<uint32_t>(1);
     constexpr uint32_t projected = 2;
 #endif
-    const InterleavedAddrGen<true> in = {.bank_base_address = get_arg_val<uint32_t>(projected), .page_size = 2048};
-    const InterleavedAddrGen<true> hist = {.bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 192};
+#ifdef MAMBA_WIDE
+    constexpr uint32_t bytes = 4;
+#else
+    constexpr uint32_t bytes = 2;
+#endif
+    const InterleavedAddrGen<true> in = {
+        .bank_base_address = get_arg_val<uint32_t>(projected), .page_size = 1024 * bytes};
+    const InterleavedAddrGen<true> hist = {
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 96 * bytes};
     const uint32_t buf = get_write_ptr(24);
     mixer<true>(
         core, worker < 32, need_history);  // Existing decoder state, immutable constants and three history rows.
@@ -175,7 +182,7 @@ void kernel_main() {
 #else
         const uint32_t offset = b * 81;
 #endif
-        const uint32_t src = get_write_ptr(4) + xbc * 2048;
+        const uint32_t src = get_write_ptr(4) + xbc * (1024 * bytes);
         if (need_history || core == 48) {
             noc_async_read_page(offset + page, in, src);
         }
@@ -184,22 +191,29 @@ void kernel_main() {
 #else
         if (worker < 32) {
 #endif
-            noc_async_read_page(offset + core, in, get_write_ptr(4) + gate * 2048);
+            noc_async_read_page(offset + core, in, get_write_ptr(4) + gate * (1024 * bytes));
         }
         noc_async_read_barrier();
         if (need_history) {
             cb_reserve_back(12, 3);
             for (uint32_t lag = 1; lag <= 3; ++lag) {
-                const uint32_t dst = get_write_ptr(12) + (3 - lag) * 2048;
+                const uint32_t dst = get_write_ptr(12) + (3 - lag) * (1024 * bytes);
                 for (uint32_t half = 0; half < 2; ++half) {
-                    const uint32_t top = src + half * 512;
-                    const uint32_t target = dst + half * 512;
+                    const uint32_t top = src + half * (256 * bytes);
+                    const uint32_t target = dst + half * (256 * bytes);
                     for (uint32_t r = 0; r < lag; ++r) {
-                        noc_async_read(get_noc_addr(history + (3 - lag + r) * 64 + half * 32), target + r * 32, 32);
+                        noc_async_read(
+                            get_noc_addr(history + (3 - lag + r) * (32 * bytes) + half * (16 * bytes)),
+                            target + r * (16 * bytes),
+                            (16 * bytes));
                     }
-                    noc_async_read(get_noc_addr(top), target + lag * 32, (16 - lag) * 32);
-                    noc_async_read(get_noc_addr(top + (16 - lag) * 32), target + 1024, lag * 32);
-                    noc_async_read(get_noc_addr(top + 1024), target + 1024 + lag * 32, (16 - lag) * 32);
+                    noc_async_read(get_noc_addr(top), target + lag * (16 * bytes), (16 - lag) * (16 * bytes));
+                    noc_async_read(
+                        get_noc_addr(top + (16 - lag) * (16 * bytes)), target + (512 * bytes), lag * (16 * bytes));
+                    noc_async_read(
+                        get_noc_addr(top + (512 * bytes)),
+                        target + (512 * bytes) + lag * (16 * bytes),
+                        (16 - lag) * (16 * bytes));
                 }
             }
             noc_async_read_barrier();
@@ -207,11 +221,14 @@ void kernel_main() {
             // already carries the final three history values, even for
             // a single new token after a previous prompt.
             const uint32_t last = b + 1 == blocks ? tail - 1 : 31;
-            const uint32_t row = (last / 16) * 1024 + (last % 16) * 32;
+            const uint32_t row = (last / 16) * (512 * bytes) + (last % 16) * (16 * bytes);
             for (uint32_t r = 0; r < 3; ++r) {
-                const uint32_t source = r < 2 ? get_write_ptr(12) + (1 + r) * 2048 : src;
+                const uint32_t source = r < 2 ? get_write_ptr(12) + (1 + r) * (1024 * bytes) : src;
                 for (uint32_t half = 0; half < 2; ++half) {
-                    noc_async_read(get_noc_addr(source + row + half * 512), history + r * 64 + half * 32, 32);
+                    noc_async_read(
+                        get_noc_addr(source + row + half * (256 * bytes)),
+                        history + r * (32 * bytes) + half * (16 * bytes),
+                        (16 * bytes));
                 }
             }
             noc_async_read_barrier();

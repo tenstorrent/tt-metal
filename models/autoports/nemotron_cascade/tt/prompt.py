@@ -33,6 +33,9 @@ class Prompt:
         self.ids = ttnn.to_device(host_tensor(mesh, torch.zeros(length // 32, 32, dtype=torch.int32)), mesh)
         self.projections = {n: upload(mesh, torch.zeros(4, length, n), True) for n in (2592, 1280)}
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
+        if any(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in model.layers):
+            self.precise_projection = upload(mesh, torch.zeros(4, length, 2592), True, dtype=ttnn.float32)
+            self.precise_mixed = upload(mesh, torch.zeros(4, length, 2048), True)
 
         if length >= 128:
             # These choices must be fixed before any model traces are built.
@@ -79,6 +82,11 @@ class Prompt:
         meta[0, 6] = int(partial)
         m._copy(meta, m.meta)
 
+    def _operands(self, layer):
+        if layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32:
+            return self.precise_projection, self.precise_mixed
+        return self.projections[layer["width"] * 32], self.mixed
+
     def wide_forward(self, head, observe, *, packed=None):
         m = self.model
         # A packed trace uses independent metadata and selects row 127 of
@@ -117,15 +125,15 @@ class Prompt:
                 if not self.fused_tp:
                     prompt_projection.post(mesh, x, self.partials, None, y, self.collective)
             else:
-                z = self.projections[layer["width"] * 32]
+                z, mixed = self._operands(layer)
                 prompt_projection.project(mesh, x, layer, z, **embed)
                 if packed is not None:
-                    packed.mix(z, self.mixed, layer)
+                    packed.mix(z, mixed, layer)
                 elif layer["mode"] == "MAMBA":
-                    mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, self.length)
+                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, self.length)
                 else:
-                    attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, self.length)
-                prompt_projection.post(mesh, x, self.mixed, layer, y, self.collective, **embed)
+                    attention_prefill.run(mesh, z, mixed, layer["aux"], m.meta, m.table, self.length)
+                prompt_projection.post(mesh, x, mixed, layer, y, self.collective, **embed)
             x = y
             if observe is not None:
                 observe(i, x)
@@ -161,14 +169,14 @@ class Prompt:
                 )
             else:
                 width = layer["width"]
-                z = self.projections[width * 32]
+                z, mixed = self._operands(layer)
                 embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
                 run(mesh, 32, "PROJECTION_ONLY", width, x, layer["gamma"], layer["up"], None, z, **embed)
                 if mode == "MAMBA":
-                    mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, 32)
+                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, 32)
                 else:
-                    attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, 32)
-                run(mesh, 32, "POST_ONLY", 84, x, None, self.mixed, layer["down"], y, **tp, **embed)
+                    attention_prefill.run(mesh, z, mixed, layer["aux"], m.meta, m.table, 32)
+                run(mesh, 32, "POST_ONLY", 84, x, None, mixed, layer["down"], y, **tp, **embed)
             x = y
             if observe is not None:
                 observe(i, x)

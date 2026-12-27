@@ -21,7 +21,12 @@ void kernel_main() {
         column(2, get_arg_val<uint32_t>(3), core + group * 336, 84);
 #else
         if (core < 32) {
+#ifdef SPLIT_PROMPT
+            // Each 32-token block has 32 high columns, then 32 low.
+            column(49, get_arg_val<uint32_t>(3), core + group * 256, 32, 8);
+#else
             column(49, get_arg_val<uint32_t>(3), core + group * 128, 32);
+#endif
         }
         if (core < 84 && !group) {
             column(3, get_arg_val<uint32_t>(2), core, 84, 32);
