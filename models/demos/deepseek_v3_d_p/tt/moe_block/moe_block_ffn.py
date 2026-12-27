@@ -58,7 +58,9 @@ moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 LINKS = 2
 GATHER_EXPERTS = 4  # (local experts a flat_gather batch)
-_BLOCKS: dict = {}  # (id(mesh), chunk, forward_chunks, options) -> (mesh, MoEBlockResources, MoEBlock, token)
+_BLOCKS: dict = (
+    {}
+)  # (id(mesh), chunk, forward_chunks, options, id(model_config), remap) -> (mesh, resources, block, token)
 # The layers using a cached block: key -> [its token, the live TtMoEBlockFfn using it]. A block lives as long as a
 # layer of a model uses it - the layers of one model (its MTP layer too) share it; when the last is collected (the
 # model deleted), the block's resources (persistent L1_SMALL words, L1 arena, DRAM) are released with it, so a second
@@ -103,6 +105,8 @@ class MoEBlockFfnOptions:
     combine_landing: the combine's landing pool (CombineLanding): "rings" (one ring a source chip, in the accumulators'
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
+    align_head_to_chunks: use one head row block per packed chunk so each token has the same TP owner and
+        router sum order as a one-chunk forward. Dispatch, experts and combine still run once on all rows.
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
         block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
     routed_weights_dtype: the routed experts' weights, bfloat4_b or bfloat8_b: the files written and read, and what the
@@ -112,6 +116,7 @@ class MoEBlockFfnOptions:
     combine_landing: Optional[str] = None
     sp_axis: int = 0
     routed_weights_dtype: Optional[ttnn.DataType] = None
+    align_head_to_chunks: bool = False
 
 
 @dataclass
@@ -345,7 +350,11 @@ class TtMoEBlockFfn:
         # The layer number in the routed-expert file names of cache_path (a folder), when it isn't layer_idx: a model
         # with a folder a layer may name every layer's files layer_0 (MiniMax-M3).
         cache_layer_idx_override: Optional[int] = None,
+        *,
+        host_source_cache: Optional[Path] = None,
     ):
+        if cache_path is not None and host_source_cache is not None:
+            raise ValueError("Choose either cache_path or host_source_cache for routed experts")
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
         self.options = options or MoEBlockFfnOptions()
         self.routed_dtype = self.options.routed_weights_dtype or ttnn.bfloat4_b
@@ -353,7 +362,17 @@ class TtMoEBlockFfn:
         self._file_layer_idx = self.layer_idx if cache_layer_idx_override is None else int(cache_layer_idx_override)
         # (everything model-specific comes from the model's adapter: moe_impl.py)
         self.adapter = model_adapter(model_cfg)
+        self.model_config = model_config_of(model_cfg)
+        # Optional owner-sharded tensorbins for lazily projected host weights. The caller keys
+        # them by conversion and placement, separately from the original checkpoint's cache.
+        self.host_source_cache = host_source_cache
         self.dims, self.act = moe_block_dims(model_cfg)
+        # Only the presence of a placement table changes the shared program. Its contents
+        # are layer weights, so different permutations still share a single block.
+        self._router_to_expert = (state_dict or {}).get("router_to_expert")
+        if self._router_to_expert is not None:
+            self.dims.router.remap_experts = True
+        self.shared_act = getattr(self.model_config, "SHARED_EXPERT_ACTIVATION", self.act)
         self.words_slab = moe_block_words_slab(model_cfg)
         self.expert_cache = self._expert_cache(cache_path) if cache_path is not None else None
         state_dict = state_dict or {}
@@ -395,7 +414,15 @@ class TtMoEBlockFfn:
     def _block(self, chunk, forward_chunks: int = 1):
         validate_moe_block_capacity(forward_chunks)
         opts = self.options
-        key = (id(self.mesh), chunk, int(forward_chunks), opts)
+        split_down_k = getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False)
+        key = (
+            id(self.mesh),
+            chunk,
+            int(forward_chunks),
+            opts,
+            id(self.model_config),
+            self._router_to_expert is not None,
+        )
         hit = _BLOCKS.get(key)
         if hit is not None and hit[0] is not self.mesh:  # (another mesh at this id: its block goes now)
             _BLOCKS.pop(key)[1].release()
@@ -409,6 +436,8 @@ class TtMoEBlockFfn:
             )
             cfg.sp_axis = opts.sp_axis
             cfg.forward_chunks = int(forward_chunks)
+            if opts.align_head_to_chunks and forward_chunks > 1:
+                cfg.force_head_row_blocks = cfg.forward_chunks
             cfg.chunk_aligned = forward_chunks > 1
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
@@ -425,7 +454,10 @@ class TtMoEBlockFfn:
                 max_tokens_per_expert=max(chunk, 256),
                 # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
                 # fitted into the combine's arena)
-                layout=moe_block_utils.FlatLayoutOptions(),
+                layout=moe_block_utils.FlatLayoutOptions(
+                    relu2_softcap=self.act == "relu2_softcap",
+                    split_down_k=split_down_k,
+                ),
                 combine=_combine_config(opts),
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")
@@ -489,14 +521,15 @@ class TtMoEBlockFfn:
         return head, self._routed_key(self._routed_layout(block))
 
     def _routed(self, block, sources=None):
-        """This layer's flat expert tensors (gidx, w_gu, w_d), laid out on the device from TtMoe's bfp4 cache - or from
-        sources(experts): the same plain sources (s = le * 3 + gate / up / down, [1, 1, in, out] bfp4 a chip, DRAM) made
-        some other way (_host_sources)."""
+        """Gather the layer's two or three routed matrices per expert from DRAM into the block's flat layout."""
         fw = flat_weights_module()
         R, C = tuple(self.mesh.shape)
         N, E = R * C, self.dims.num_experts
         epc, Hr, I = E // N, self.dims.routed_width, self.dims.routed_expert_hidden_dim
         lay = self._routed_layout(block)
+        nongated = lay.get("nongated", False)
+        if nongated and sources is None:
+            raise ValueError("Non-gated routed experts require explicit up and down sources")
         key = (Hr, I, epc, self._routed_key(lay))  # (the face map is a function of the plan's packing fields)
         # (the layer's sources go to DRAM GATHER_EXPERTS local experts at a time and are freed after their gather:
         # all 3 epc of them next to the laid-out dest held one layer's routed weights twice - 65 MB a bank on K3, which
@@ -507,7 +540,8 @@ class TtMoEBlockFfn:
         if batches is None:
             maps = flat_face_map(Hr, I, epc, lay)
             NT = (Hr // 32) * (I // 32)
-            batches, shapes = gather_batches(maps, NT, epc, per), fw.flat_weight_shapes(Hr, I, epc, lay)
+            batches = gather_batches(maps, NT, epc, per, nongated=nongated)
+            shapes = fw.flat_weight_shapes(Hr, I, epc, lay)
             _FACE_MAPS[(key, per)] = (batches, shapes)
             del maps
             logger.info(
@@ -537,6 +571,9 @@ class TtMoEBlockFfn:
         for e0, e1, sub in batches:
             t1 = time.time()
             srcs = sources(range(e0, e1))
+            expected = (2 if nongated else 3) * (e1 - e0)
+            if len(srcs) != expected:
+                raise ValueError(f"Flat gather expected {expected} weight sources, got {len(srcs)}")
             t2 = time.time()
             for n, (rows, fm) in sub.items():
                 gather(self.mesh, srcs, fm, dst[n], pages=rows)
@@ -571,26 +608,40 @@ class TtMoEBlockFfn:
         E = self.dims.num_experts
         assert len(rw) == E, f"MoE block: {len(rw)} routed experts in the state dict, the model has {E}"
         same = N > 1 and all(rw[n * epc + i] is rw[i] for n in range(1, N) for i in range(epc))
+        chips = to_mesh_order(list(range(N)), self.mesh.shape, self.options.sp_axis)
+        projections = ("up_proj", "down_proj") if self.act == "relu2_softcap" else ("gate_proj", "up_proj", "down_proj")
         srcs = []
         for le in experts:
-            for proj in ("gate_proj", "up_proj", "down_proj"):
-                if same:
-                    x, mapper = rw[le][proj].T.contiguous().reshape(1, 1, *rw[le][proj].T.shape), None
-                else:
-                    chips = to_mesh_order(list(range(N)), self.mesh.shape, self.options.sp_axis)  # (device order)
-                    x = torch.stack([rw[n * epc + le][proj].T for n in chips]).unsqueeze(1).contiguous()
-                    mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
+            for proj in projections:
+
+                def prepare(_, le=le, proj=proj):
+                    if same:
+                        local = rw[le][proj].T.contiguous()
+                        return local.reshape(1, 1, *local.shape)
+                    return torch.stack([rw[n * epc + le][proj].T for n in chips]).unsqueeze(1).contiguous()
+
+                kwargs = dict(
+                    dtype=self.routed_dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=(
+                        ttnn.ReplicateTensorToMesh(self.mesh) if same else ttnn.ShardTensorToMesh(self.mesh, dim=0)
+                    ),
+                )
+                if self.host_source_cache is None:
+                    srcs.append(ttnn.from_torch(prepare(None), **kwargs))
+                    continue
+                # All forward widths reuse the owner-sharded sources and apply their own gather plan.
                 srcs.append(
-                    ttnn.from_torch(
-                        x,
-                        dtype=self.routed_dtype,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=self.mesh,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        mesh_mapper=mapper if mapper is not None else ttnn.ReplicateTensorToMesh(self.mesh),
+                    ttnn.as_tensor(
+                        None,
+                        preprocess=prepare,
+                        cache_file_name=self.host_source_cache / f"layer_{self.layer_idx}.local_{le}_{proj}",
+                        cache_dump_mode=ttnn.DumpTensorMode.LOCAL,
+                        **kwargs,
                     )
                 )
-                del x
         return srcs
 
     def _nonrouted_weights(self):
@@ -618,7 +669,8 @@ class TtMoEBlockFfn:
             w["router_weight"] = g["weight"].float().contiguous()
             w["router_bias"] = None if bias is None else bias.float().contiguous()
         if s is not None:
-            w.update(gate=s["gate_proj"].float(), up=s["up_proj"].float(), down=s["down_proj"].float())
+            gate = None if self.shared_act == "relu2_softcap" else s["gate_proj"].float()
+            w.update(gate=gate, up=s["up_proj"].float(), down=s["down_proj"].float())
         if latent and lat is not None:
             w.update(
                 latent_down=lat["down_proj"].float(), latent_up=lat["up_proj"].float(), latent_norm=lat["norm"].float()
@@ -680,8 +732,9 @@ class TtMoEBlockFfn:
             w["router_bias"] = self._router_bias(w.get("router_bias"))
             host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
             if head is None:
+                placement = {} if self._router_to_expert is None else {"router_to_expert": self._router_to_expert}
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(
-                    host("gate"),
+                    host("gate") if w["gate"] is not None else None,
                     host("up"),
                     host("down"),
                     host("latent_down") if "latent_down" in w else None,
@@ -690,6 +743,7 @@ class TtMoEBlockFfn:
                     resources=res,
                     dtypes=block.dtypes,
                     accumulators=block.accumulators,
+                    **placement,
                 )
             if w_up is None and "latent_up" in w:
                 w_up = ttnn.experimental.moe_block.prepare_moe_tail_weights(
@@ -720,6 +774,8 @@ class TtMoEBlockFfn:
         forward_chunks: Optional[int] = None,
         active_chunks: Optional[int] = None,
         residual_chunks: Optional[int] = None,
+        *,
+        shared_input=None,
     ):
         """x: ffn_norm's [1, 1, S/SP, H/TP]. The padding as TtMoe takes it (main's one-chunk contract): actual_isl None
         - every row real; else the chunk's real tokens, from actual_start (None: 0) - eager, host-written words - or,
@@ -767,6 +823,7 @@ class TtMoEBlockFfn:
         if active_chunks is not None and F > 1:
             # Even a plan that runs all rows must validate the prefix against host metadata.
             span["live_chunks"] = active_chunks
+        shared_tmp = None
         if retained < F:
             # The kernels have a fixed stride per split. Unaligned plans still need all splits.
             required = capacity_rows
@@ -778,7 +835,15 @@ class TtMoEBlockFfn:
                 if tmp is not None:
                     ttnn.deallocate(tmp)
                 x = tmp = padded
-        y = block(x, weights, **span)
+                if shared_input is not None:
+                    shared_input = shared_tmp = pad_activation(shared_input, required, consume=False)
+        if shared_input is not None:
+            span["shared_input"] = shared_input
+        try:
+            y = block(x, weights, **span)
+        finally:
+            if shared_tmp is not None:
+                ttnn.deallocate(shared_tmp)
         if retained < F and y.shape[2] > rows:
             y = activation_prefix(y, rows, consume=True)
         if not getattr(block, "_logged_l1_small", False):  # (the block's persistent words, all made)

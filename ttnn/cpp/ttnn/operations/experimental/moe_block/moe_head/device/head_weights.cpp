@@ -6,6 +6,8 @@
 // router's weight, bias and expert index tensors.
 #include "head_chip_program.hpp"
 
+#include <algorithm>
+
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
 tt::tt_metal::TensorSpec HeadModel::weight_spec() const {
@@ -33,7 +35,8 @@ HeadDeviceWeights prepare_head_weights(
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b) {
+    const std::vector<float>& router_b,
+    const std::vector<uint32_t>& router_to_expert) {
     using tt::tt_metal::DataType;
     using tt::tt_metal::Layout;
     const auto& sizing = *model.sizing;
@@ -41,7 +44,7 @@ HeadDeviceWeights prepare_head_weights(
     const uint32_t hidden_dim = shape.hidden_dim, intermediate = shape.shared_expert_dim * model.tp_size,
                    intermediate_per_chip = shape.shared_expert_dim, tp_size = model.tp_size;
     TT_FATAL(
-        gate.size() == size_t(intermediate) * hidden_dim && up.size() == gate.size(),
+        up.size() == size_t(intermediate) * hidden_dim && (shape.nongated || up.size() == gate.size()),
         "moe_head: gate / up must be [Is {}, H {}]",
         intermediate,
         hidden_dim);
@@ -50,6 +53,7 @@ HeadDeviceWeights prepare_head_weights(
         "moe_head: down must be [H {}, Is {}]",
         hidden_dim,
         intermediate);
+    const uint32_t projections = shape.nongated ? 1 : 2;
     const uint32_t latent = shape.latent.value_or(0);
     TT_FATAL(
         latent_down.size() == size_t(latent) * hidden_dim,
@@ -57,6 +61,19 @@ HeadDeviceWeights prepare_head_weights(
         latent,
         hidden_dim);
     const uint32_t router_candidates = shape.router_candidates;
+    const uint32_t experts = router_candidates / shape.fold;
+    TT_FATAL(
+        router_to_expert.size() == (shape.remap_experts ? experts : 0),
+        "moe_head: expected {} router_to_expert entries, got {}",
+        shape.remap_experts ? experts : 0,
+        router_to_expert.size());
+    if (shape.remap_experts) {
+        std::vector<bool> seen(experts);
+        for (uint32_t id : router_to_expert) {
+            TT_FATAL(id < experts && !seen[id], "moe_head: router_to_expert is not a permutation, invalid slot {}", id);
+            seen[id] = true;
+        }
+    }
     TT_FATAL(
         router_w.size() == size_t(router_candidates) * hidden_dim && router_b.size() == router_candidates,
         "moe_head: the router must be [E {}, H {}]",
@@ -75,8 +92,9 @@ HeadDeviceWeights prepare_head_weights(
         ttnn::Shape({router_candidates, 32}),
         tt::tt_metal::TensorLayout(
             DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    const uint32_t index_rows = router_candidates + (shape.remap_experts ? 32 : 0);
     const tt::tt_metal::TensorSpec index_spec(
-        ttnn::Shape({router_candidates, 32}),
+        ttnn::Shape({index_rows, 32}),
         tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
@@ -90,11 +108,11 @@ HeadDeviceWeights prepare_head_weights(
             const float* first;
             size_t stride;
         };
-        // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
-        // [H, latent / TP] - its position's rows of the latent down, transposed)
+        // Each intermediate tile contributes either an interleaved gate/up pair or just the up projection.
         auto gate_up_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
-            const size_t row = size_t(mesh_column) * intermediate_per_chip + size_t(w_tile / 2) * 32;
-            return {(w_tile % 2 ? up : gate).data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
+            const size_t row = size_t(mesh_column) * intermediate_per_chip + size_t(w_tile / projections) * 32;
+            const auto& src = shape.nongated || w_tile % 2 ? up : gate;
+            return {src.data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
         };
         auto down_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
             return {
@@ -141,8 +159,8 @@ HeadDeviceWeights prepare_head_weights(
                 }
             };
 
-            const uint32_t first_pair = 2 * sizing.column_first_pair[x];
-            const uint32_t end_pair = first_pair + 2 * sizing.column_pairs[x];
+            const uint32_t first_pair = projections * sizing.column_first_pair[x];
+            const uint32_t end_pair = first_pair + projections * sizing.column_pairs[x];
             uint32_t pair_column = first_pair;
             uint32_t latent_column = sizing.latent_column_first_tile.empty() ? 0 : sizing.latent_column_first_tile[x];
             for (size_t pass = 0; pass < sizing.gate_up_pass_widths[x].size(); ++pass) {
@@ -193,7 +211,9 @@ HeadDeviceWeights prepare_head_weights(
         ttnn::distributed::from_host_shards(to_mesh_order(std::move(router_shards), model.topology()), mesh.shape())
             .to_device(&mesh, ttnn::DRAM_MEMORY_CONFIG);
     std::vector<float> bias(size_t(router_candidates) * 32);
-    std::vector<uint16_t> expert_index(size_t(router_candidates) * 32);
+    // One additional tile per layer holds the permutation. The top-K keys still carry their original ids.
+    std::vector<uint16_t> expert_index(size_t(index_rows) * 32);
+    std::copy(router_to_expert.begin(), router_to_expert.end(), expert_index.begin() + size_t(router_candidates) * 32);
     for (uint32_t expert = 0; expert < router_candidates; ++expert) {
         for (uint32_t lane = 0; lane < 32; ++lane) {
             bias[size_t(expert) * 32 + lane] = router_b[expert];

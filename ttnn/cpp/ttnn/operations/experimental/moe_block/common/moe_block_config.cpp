@@ -17,6 +17,9 @@ constexpr uint32_t TILE = 32;
 }  // namespace config_detail
 
 void ExpertActivation::check() const {
+    if (kind == ExpertActivationKind::Relu2Softcap) {
+        TT_FATAL(limit == 16.0f, "moe_block: softcapped ReLU squared requires limit 16");
+    }
     if (kind == ExpertActivationKind::ClampedSilu || kind == ExpertActivationKind::SwigluOai) {
         TT_FATAL(limit.has_value() && *limit > 0, "moe_block: this expert activation needs a positive limit");
     }
@@ -38,6 +41,10 @@ void RouterSpec::check() const {
 
 void MoEModelDims::check() const {
     const uint32_t E = num_experts, K = top_k;
+    TT_FATAL(
+        !router.remap_experts || E <= config_detail::TILE * config_detail::TILE,
+        "moe_block: {} experts exceed the one-tile router permutation",
+        E);
     TT_FATAL(K > 0 && K <= E, "moe_block: top_k {} must be in (0, {}]", K, E);
     TT_FATAL(
         emb_dim > 0 && emb_dim % config_detail::TILE == 0,
@@ -88,6 +95,7 @@ uint32_t expert_activation_code(ExpertActivationKind kind) {
         case ExpertActivationKind::SwigluOai: return 1;
         case ExpertActivationKind::Situ: return 2;
         case ExpertActivationKind::ClampedSilu: return 3;
+        case ExpertActivationKind::Relu2Softcap: return 4;
     }
     TT_THROW("moe_block: unknown expert activation");
 }
@@ -98,7 +106,12 @@ ExpertActivation default_expert_activation(uint32_t code) {
         case 1: return ExpertActivation{.kind = ExpertActivationKind::SwigluOai, .limit = 7.0f, .alpha = 1.702f};
         case 2: return ExpertActivation{.kind = ExpertActivationKind::Situ, .beta = 4.0f, .linear_beta = 25.0f};
         case 3: return ExpertActivation{.kind = ExpertActivationKind::ClampedSilu, .limit = 10.0f};
-        default: TT_THROW("moe_block: expert activation code {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU", code);
+        case 4: return ExpertActivation{.kind = ExpertActivationKind::Relu2Softcap, .limit = 16.0f};
+        default:
+            TT_THROW(
+                "moe_block: expert activation code {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU "
+                "squared",
+                code);
     }
 }
 
@@ -121,6 +134,7 @@ uint32_t routed_activation_code(const ExpertActivation& act) {
         return v.has_value() && std::fabs(*v - want) <= 1e-6f * want;
     };
     switch (act.kind) {
+        case ExpertActivationKind::Relu2Softcap:
         case ExpertActivationKind::Silu: break;
         case ExpertActivationKind::SwigluOai:
             TT_FATAL(

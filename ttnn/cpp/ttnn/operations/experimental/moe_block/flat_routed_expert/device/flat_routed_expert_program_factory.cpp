@@ -207,7 +207,6 @@ FlatProgramHandles add_flat_routed_expert_program(
         XR * TILE_HEIGHT);
     const uint32_t x_blk = MT * kKBlk, x_ring_bytes = p.x_ring_blocks * x_blk * x_tile;
     const uint32_t x_bytes = XR * kKBlk * x_tile;  // an x block
-    const uint32_t PIN = p.pin;
     TT_FATAL(NR == 2, "flat_routed_expert: two gate/up rectangles");
 
     // ---- per-core pieces ----
@@ -308,13 +307,6 @@ FlatProgramHandles add_flat_routed_expert_program(
     // (the schedule page and one scratch buffer: the plan's sizes, flat_routed_expert_plan.hpp)
     const uint32_t meta_bytes = flat_schedule_page_bytes(E);
     const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E, props.dram_alignment());
-    const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
-    bool dn_reg = PIN != 0;
-    for (uint32_t d = 0; d < ND && dn_reg; ++d) {
-        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(p.down_columns_per_core[d], It);
-        const uint32_t k_blocks = It / kd;  // (kd divides It)
-        dn_reg = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * k_blocks)) == nreg_gu * k_blocks;
-    }
     // gate/up row passes: DST holds fewer row tiles of gate/up tiles than a sub-block has (4 fp32 tiles, half sync)
     // The program's options; a kernel's own (marked) are set per kernel below. Every kernel builds the schedule from
     // the same schedule options, so every core builds the same schedule.
@@ -322,7 +314,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     for (const auto& [name, value] : flat_schedule_options(cfg, p)) {
         options[name] = value;
     }
-    options["down_weights_per_load"] = dn_reg ? 1 : 0;
+    options["down_weights_per_load"] = p.down_weights_per_load() ? 1 : 0;
     const bool fused_bfp4 = cfg.y_l1 && !cfg.weights_bf8;
     // Restrict alternating loads to the 16-chip streaming layout. The schedule checks the
     // actual work per call, since a short replay can share a plan with a full chunk.
@@ -382,13 +374,31 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
     options["gate_up_core_count"] = ngu;
+    options["nongated"] = p.nongated;
     options["gate_up_tile_pairs"] = NP;
     options["h_buffers"] = p.down_h_buffers;
     options["h_gather_sem_0"] = GATH;
     options["h_gather_sem_1"] = GATH1;
     options["h_gather_sem_2"] = GATH2;
+    options["h_gather_sem_3"] = 0;  // (free on the down cores)
     options["go_sem"] = GO;
     options["half_width_gate_up"] = p.half_width_gate_up ? 1 : 0;
+    const uint32_t KS = p.down_ksplit, Ks = p.down_k_tiles;  // (K-split)
+    options["down_ksplit"] = KS;
+    options["down_out_columns"] = 0;
+    options["down_team_columns"] = 0;
+    options["h_gather_slices"] = ngu / KS;
+    // On down cores the X semaphores are available. Count arrivals and
+    // credits separately for each of the two slots of the reduction.
+    options["reduce_arrived_sem"] = XARR;
+    options["reduce_free_sem"] = SFREE;
+    options["reduce_arrived_sem1"] = 13;  // (free on the down cores)
+    options["reduce_relay_sem"] = 3;
+    options["reduce_free_sem1"] = 6;  // (per landing buffer: free on the down cores)
+    options["reduce_depth"] = p.down_rs_depth;
+    options["down_rs_owner"] = 1;  // (K-split: the kernel group's)
+    options["down_rs_owners"] = 1;
+    options["rs_arg_base"] = 0;  // (K-split: the reduce-scatter args, down_weight_reader's)
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
     options["row_tiles_per_pass"] = RP;
@@ -404,6 +414,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["down_columns"] = 0;  // (the down kernels': their column width's)
     options["down_k_block_tiles"] = 0;
     options["down_block_tiles"] = 0;
+    options["down_blocks_per_expert"] = 0;
     options["stream_h_halves"] = 0;
     options["down_weight_ring_blocks"] = 0;
     options["combine_writer_index_arg"] = 0;  // (the y writers', running with the combine)
@@ -503,6 +514,7 @@ FlatProgramHandles add_flat_routed_expert_program(
 
     // row-major y (cfg.y_row_major): the down compute pack-untilizes, the writers send row segments (y_row_major.hpp)
     const bool yrm = cfg.y_row_major;
+    TT_FATAL(KS == 1 || yrm, "flat_routed_expert: split_down_k requires row-major Y");
     // the row-major out CB (bf16 row tiles of PCD pages) takes what the down cores' arena holds after the out region's
     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
     // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
@@ -639,7 +651,14 @@ FlatProgramHandles add_flat_routed_expert_program(
                 const uint32_t cg_ = r * p.column_groups_per_weight_slot + j;  // (the core's column group)
                 Args a;
                 // the grant counter's semaphore id, column group, chain heads, GATH, h_all, head xy
-                a.lit(GRANT).lit(cg_).lit(head_xy.size()).lit(GATH).a(FlatAddr::Arena, p.down_h_offset).cat(dyn);
+                const uint32_t cg_per_slice = p.column_groups / KS, slice = cg_ / cg_per_slice;
+                const uint32_t nh_s = static_cast<uint32_t>(head_xy.size()) / KS;
+                a.lit(GRANT)
+                    .lit(cg_ % cg_per_slice)
+                    .lit(nh_s | ((slice * nh_s) << 16))
+                    .lit(GATH)
+                    .a(FlatAddr::Arena, p.down_h_offset)
+                    .cat(dyn);
                 // the gate/up weight reads (gate_up_weight_read.hpp, on this core's NCRISC): weights, bank, this core's
                 // first block (block j of its slot's region, which is the whole of bank r's), chunk bytes, landing ring
                 // (the arena's start)
@@ -669,14 +688,19 @@ FlatProgramHandles add_flat_routed_expert_program(
     const bool limit_down_reads = !yrm && !p.half_width_gate_up && p.gate_up_reads_in_flight == 1;
     const uint32_t down_reads_per_barrier = limit_down_reads ? 1u : DW_BATCH;
 
-    // down cores, one kernel set per column width
-    std::map<uint32_t, std::vector<uint32_t>> dgroups;
+    // Group down cores by output role and width. Keep the writers in the
+    // same order as flat_y_writers for the combine report.
+    std::map<std::pair<bool, uint32_t>, std::vector<uint32_t>> dgroups;
     for (uint32_t d = 0; d < ND; ++d) {
-        dgroups[p.down_columns_per_core[d]].push_back(d);
+        dgroups[{!p.down_is_owner(d), p.down_columns_per_core[d]}].push_back(d);
     }
-    for (const auto& [pw, ds] : dgroups) {
-        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, It), nblk = It / kd, slot = kd * pw;
-        const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)), out = MT * pw;
+    for (const auto& [gk, ds] : dgroups) {
+        const uint32_t pw = gk.second;
+        const bool owner = !gk.first;  // (K-split: the cores that own columns and write y)
+        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, Ks), nblk = p.down_weight_blocks(pw),
+                       slot = kd * pw;
+        const uint32_t ow = KS > 1 ? p.down_out_columns : pw;  // (the columns this core writes)
+        const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)), out = MT * ow;
         std::vector<CoreCoord> cores;
         for (uint32_t d : ds) {
             cores.push_back(p.down_cores[d]);
@@ -684,12 +708,16 @@ FlatProgramHandles add_flat_routed_expert_program(
         // row-major y written from the NCRISC on its NOC (down_weight_reader.cpp) instead of the BRISC, whose NOC
         // carries the h chain: bfp8 x + bf16 h at M 512 / 2048 / 5120 -9 / -9 / -11%, bfp8 / bfp8 -4 / -1 / -0%; +1%
         // (~0.4 us) at M <= 64. The h chain / y writes (BRISC) on NOC1, the down-weight reads (NCRISC) on NOC0.
-        const bool y_nc = yrm;
+        const bool y_nc = yrm && owner;
         TT_FATAL(
-            !cfg.cmb_rt || y_nc, "flat_routed_expert: a combine overlap writes y from the down NCRISC (row-major)");
+            !cfg.cmb_rt || y_nc || !owner,
+            "flat_routed_expert: a combine overlap writes y from the down NCRISC (row-major)");
         // the y writer's (down_weight_reader) own args: down weights, bank, rotation, the schedule args, y, column 0;
         // then its writer index
         const uint32_t w_widx = 3 + static_cast<uint32_t>(dyn.v.size()) + 2;
+        // (K-split: the reduce-scatter args after everything else the reader takes)
+        const uint32_t rs_base = 3 + static_cast<uint32_t>(dyn.v.size()) + (y_nc ? 2 : 0) +
+                                 (cfg.cmb_rt && y_nc ? 1 + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0) : 0);
         // the column width's: the row-major out CB's row tiles, the down weight ring's blocks, the columns, the K tiles
         // and the tiles of a weight block
         const Options down_options = with(
@@ -699,26 +727,41 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"down_columns", pw},
              {"down_k_block_tiles", kd},
              {"down_block_tiles", slot},
-             {"stream_h_halves", short_h && nblk % 2 == 0}});
+             {"stream_h_halves", short_h && nblk % 2 == 0},
+             {"down_blocks_per_expert", nblk},
+             {"intermediate_tiles", Ks},
+             {"down_out_columns", ow},
+             {"down_team_columns", pw},
+             {"down_rs_owner", owner ? 1u : 0u},
+             {"down_rs_owners", KS > 1 ? p.down_owners : 1u}});
         const auto kr =
             dm("down_core_writer.cpp",
                cores,
                DataMovementProcessor::RISCV_0,
                NOC::NOC_1,
                with_added(
-                   down_options,
+                   with(down_options, {{"down_columns", ow}}),
                    {{"h_all_cb", 2},
                     {"h_all_tiles", p.down_h_buffer_tiles},
                     {"h_pieces", H_PIECES},
                     {"out_cb", 16},
                     {"out_tiles", out}}));
+        auto reader = down_options;
+        if (KS > 1) {
+            reader = with(
+                reader,
+                {{"down_columns", ow},
+                 {"y_row_major_rows", y_nc ? yrm_rows(ow) : 0u},
+                 {"y_row_major", y_nc ? 1u : 0u},
+                 {"rs_arg_base", rs_base}});
+        }
         const auto kw =
             dm("down_weight_reader.cpp",
                cores,
                DataMovementProcessor::RISCV_1,
                NOC::NOC_0,
                with_added(
-                   writer_options(down_options, w_widx),
+                   owner ? writer_options(reader, w_widx) : reader,
                    {{"down_weight_cb", 1},
                     {"weight_tile_bytes", w_tile},
                     {"down_weight_reads_per_barrier", down_reads_per_barrier}}));
@@ -738,7 +781,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .lit(d == 0 ? 1 : 0)
                 .lit(ngu)
                 .a(FlatAddr::Y)
-                .lit(p.down_first_columns[d])
+                .lit(KS > 1 ? p.down_out_first[d] : p.down_first_columns[d])
                 .a(FlatAddr::Done)
                 .lit(d)
                 .cat(dyn);
@@ -749,9 +792,19 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .lit(p.down_weight_region_base[d] * p.down_weight_region_bytes)
                 .cat(dyn);
             if (y_nc) {
-                w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
+                w.a(FlatAddr::Y).lit(KS > 1 ? p.down_out_first[d] : p.down_first_columns[d]);
             }
-            add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
+            Args wr = y_nc ? add_writer_rt(kw, dc, w, w_widx) : w;
+            if (KS > 1) {  // (K-split: the reduce-scatter runs on the NCRISC: member, team xy, landing)
+                TT_FATAL(
+                    wr.v.size() == rs_base, "flat_routed_expert K-split: reader args {} != {}", wr.v.size(), rs_base);
+                wr.lit(p.down_member[d]);
+                for (uint32_t m : p.down_teams[p.down_team[d]]) {
+                    wr.lit(pk(p.down_cores[m]));
+                }
+                wr.a(FlatAddr::Arena, p.down_reduce_offset);
+            }
+            add_rt(kw, dc, wr);
             set_runtime_args(program.kernels[kc], dc, std::vector<uint32_t>{0});
         }
     }
@@ -834,16 +887,25 @@ FlatProgramHandles add_flat_routed_expert_program(
     arena_cb(3, p.h_local_offset, p.down_h_buffers * MT * p.h_tiles_per_core * h_tile, p.gate_up_cores, hf, h_tile);
     arena_cb(16, p.pack_cb_offset, kBf16TileBytes, p.gate_up_cores, tt::DataFormat::Float16_b, kBf16TileBytes);
     arena_cb(2, p.down_h_offset, p.down_h_buffers * p.down_h_buffer_tiles * h_tile, p.down_cores, hf, h_tile);
-    for (const auto& [pw, ds] : dgroups) {
-        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, It);
-        const uint32_t k_blocks = It / kd;  // (kd divides It)
+    for (const auto& [gk, ds] : dgroups) {
+        const uint32_t pw = gk.second;
+        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, Ks);
+        const uint32_t k_blocks = p.down_weight_blocks(pw);
         const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * k_blocks));
         std::vector<CoreCoord> cores;
         for (uint32_t d : ds) {
             cores.push_back(p.down_cores[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        out_cb(cores, pw, 2 * MT * pw * kBfp8TileBytes);
+        const uint32_t ow = KS > 1 ? p.down_out_columns : pw;
+        out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes);
+        if (KS > 1) {  // (K-split: partials of the team's columns, the reduce landing of k slots)
+            constexpr auto bf16 = tt::DataFormat::Float16_b;
+            constexpr uint32_t pt = kBf16TileBytes;
+            const uint32_t rsd = p.down_rs_depth;
+            arena_cb(17, p.down_partial_offset, rsd * MT * pw * pt, cores, bf16, pt);
+            arena_cb(18, p.down_reduce_offset, rsd * KS * MT * ow * pt, cores, bf16, pt);
+        }
     }
     // (meta and the dynamic counts: one offset on every arena core, past every role's own bytes - the plan's sizes)
     TT_FATAL(
@@ -914,7 +976,8 @@ void set_flat_combine_report(
     for (const auto& [k, core] : handles.y_writers) {
         auto& a = args_of(k, core);
         TT_FATAL(
-            a.size() == handles.y_report_arg + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0),
+            a.size() == handles.y_report_arg + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0) +
+                            (cfg.layout.split_down_k ? 10u : 0u),  // K-split member, eight peers and landing address
             "flat_routed_expert: writer core {} has {} args, its report block planned at {}",
             core.str(),
             a.size(),
@@ -935,9 +998,11 @@ void set_flat_combine_report(
 }
 
 std::vector<tt::tt_metal::CoreCoord> flat_y_writers(const FlatRoutedExpertPlan& plan) {
-    std::map<uint32_t, std::vector<uint32_t>> dgroups;
+    std::map<uint32_t, std::vector<uint32_t>> dgroups;  // (as the factory groups them; K-split: owners only)
     for (uint32_t d = 0; d < plan.down_cores.size(); ++d) {
-        dgroups[plan.down_columns_per_core[d]].push_back(d);
+        if (plan.down_is_owner(d)) {
+            dgroups[plan.down_columns_per_core[d]].push_back(d);
+        }
     }
     std::vector<tt::tt_metal::CoreCoord> out;
     for (const auto& [pw, ds] : dgroups) {

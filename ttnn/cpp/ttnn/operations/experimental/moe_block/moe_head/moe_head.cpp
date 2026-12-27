@@ -71,6 +71,9 @@ HeadShape head_shape_of(
     shape.top_k = dims.top_k;
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
+    shape.remap_experts = dims.router.remap_experts;
+    shape.nongated =
+        dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Relu2Softcap;
     shape.gate_up_holds_dest =
         dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Situ;
     shape.links = config.num_links;
@@ -519,7 +522,7 @@ const MoEHeadSetup& setup_moe_head(
 }
 
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
+    const std::optional<Tensor>& gate,
     const Tensor& up,
     const Tensor& down,
     const std::optional<Tensor>& latent_down,
@@ -528,17 +531,22 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free) {
+    std::optional<int64_t> l1_free,
+    const std::vector<uint32_t>& router_to_expert) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
+    TT_FATAL(
+        gate.has_value() != setup.primary.config.shape.nongated,
+        "moe_head: gate weights must be provided exactly for gated shared experts");
     auto device_weights = prepare_head_weights(
         *setup.primary.model,
-        to_floats(gate, "moe_head"),
+        gate ? to_floats(*gate, "moe_head") : std::vector<float>{},
         to_floats(up, "moe_head"),
         to_floats(down, "moe_head"),
         latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
         to_floats(router_weight, "moe_head"),
-        to_floats(router_bias, "moe_head"));
+        to_floats(router_bias, "moe_head"),
+        router_to_expert);
     return MoEHeadWeights{
         .w = device_weights.w,
         .w_router = device_weights.router_w,
@@ -559,7 +567,8 @@ MoEHeadOutputs moe_head(
     uint32_t split,
     const std::optional<Tensor>& metadata,
     uint32_t live_chunks,
-    bool allow_grouping) {
+    bool allow_grouping,
+    const std::optional<Tensor>& shared_input) {
     ZoneScopedN("moe_head: entry");
     using namespace moe_head_entry_detail;
     TT_FATAL(
@@ -590,6 +599,7 @@ MoEHeadOutputs moe_head(
     auto inputs = call_inputs(setup, x, weights);
     inputs.actual_start = actual_start;
     inputs.metadata = metadata;
+    inputs.shared_input = shared_input;
     inputs.actual_end = actual_end;
     MoEHeadOutputs out{
         .shared_expert_output = inputs.y,

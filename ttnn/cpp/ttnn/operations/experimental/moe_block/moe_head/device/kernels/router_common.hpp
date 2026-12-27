@@ -184,8 +184,15 @@ inline void build(
         // (weight = normalized weight x reciprocal_scale / 2^32 x 2^(scale_exponent - 6))
         const uint32_t reciprocal_scale = (uint32_t)(((uint64_t)reciprocal * scale_mantissa) >> 8);
         for (uint32_t pick = 0; pick < top_k; ++pick) {
-            // (candidate -> expert: RouterSpec.fold)
-            row[pick] = static_cast<uint16_t>(expert_ids[pick] / kRouterFold);
+            // Keep the original ids in the fused top-K keys and score lookups. Only the routing
+            // rows, which feed dispatch and combine, refer to the physical weight slots.
+            const uint32_t id = expert_ids[pick] / kRouterFold;
+#ifdef ROUTER_REMAP_OFFSET
+            const auto* remap = reinterpret_cast<const uint16_t*>(best_page_l1 + ROUTER_REMAP_OFFSET);
+            row[pick] = remap[face_offset(id / 32, id % 32)];
+#else
+            row[pick] = static_cast<uint16_t>(id);
+#endif
             const uint32_t normalized_weight =
                 sum_shift >= 0 ? (uint32_t)weights[pick] << sum_shift : (uint32_t)weights[pick] >> -sum_shift;
             row[top_k + pick] = static_cast<uint16_t>(

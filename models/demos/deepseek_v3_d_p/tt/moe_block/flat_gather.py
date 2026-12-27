@@ -7,7 +7,7 @@ pack / requantize (~4 min a Kimi-K3 layer of 896 experts that way).
   flat_face_map(H, I, E, lay)  host, once per layout: for every page (tile) of each laid-out tensor (w_gu, w_d - the
       width-sharded DRAM tensors of flat_routed_expert_weights.bank_sharded, page = row-major tile index t * banks + b)
       and each of its 4 faces (16 x 16), the source face it holds: ((s * NT + tile) * 4 + face), or -1 (padding: zeros).
-      Sources s = e * 3 + m (local expert e; m 0 Wg [H, I], 1 Wu [H, I], 2 Wd [I, H]), tile = the source's row-major
+      Sources per local expert: Wg [H, I], Wu [H, I] and Wd [I, H], omitting Wg for a nongated plan. Tile = row-major
       tile index, NT its tiles. Derived by running the C++ op's own weight prep (flat_routed_expert_weights.
       flat_weight_regions + bank_host_tensor) on index tensors of one value a face (test_flat_routed_expert_host.py
       checks that the prep moves whole faces, in order).
@@ -16,7 +16,7 @@ pack / requantize (~4 min a Kimi-K3 layer of 896 experts that way).
       bytes and its mantissa bytes), the page written. srcs: the NS source tensors in s order, DRAM interleaved, the
       dst's dtype. pages: the dest page of each face_map row (default: row i is page i) - a subset of the pages.
   gather_batches(face_map, NT, E, per)  host: the face map split by local expert, `per` experts a batch: per batch
-      (e0, e1, pages, sub map with sources renumbered from 3 e0) - so a layer's sources go to DRAM a batch at a time
+      (e0, e1, pages, sub map with sources renumbered from expert e0) - so a layer's sources go to DRAM a batch at a time
       (the whole layer's sources next to its laid-out dest needed one layer's routed weights twice in DRAM).
 
 TODO: this becomes part of the C++ flat op's weight prep (a "from bfp DRAM sources" path of the flat expert's weight
@@ -153,25 +153,28 @@ def _pages(regions: list, banks: int) -> torch.Tensor:
 def flat_face_map(H: int, I: int, E: int, lay: dict) -> dict:
     """{"w_gu" / "w_d": int32 [pages, 4]} - each dest page's 4 faces' sources (module docstring)."""
     NT = (H // 32) * (I // 32)
-    assert E * 3 * NT * 4 + 1 < 2**31, "index values past int32"
+    stride = 2 if lay.get("nongated") else 3
+    assert E * stride * NT * 4 + 1 < 2**31, "index values past int32"
     W_l = [
-        (_face_ids(3 * e, NT, H, I), _face_ids(3 * e + 1, NT, H, I), _face_ids(3 * e + 2, NT, I, H)) for e in range(E)
+        tuple(_face_ids(s + i, NT, H, I) for i in range(stride - 1)) + (_face_ids(s + stride - 1, NT, I, H),)
+        for s in range(0, E * stride, stride)
     ]
     regions = flat_weights_module().flat_weight_regions(W_l, lay, tile=2)
     # (a page's 2 x 2 values: its faces 0 .. 3; padding: 0 -> -1)
     return {n: _pages(r, lay["dram_banks"]).reshape(-1, 4) - 1 for n, r in zip(("w_gu", "w_d"), regions)}
 
 
-def gather_batches(face_map: dict, NT: int, E: int, per: int) -> list:
+def gather_batches(face_map: dict, NT: int, E: int, per: int, *, nongated: bool = False) -> list:
     """flat_face_map's {name: [pages, 4]} split into batches of `per` local experts: [(e0, e1, {name: (pages int32 [n],
     sub map int32 [n, 4])})], a page in the batch of the expert its faces come from (a page's faces all come from one
-    expert's gate / up / down; all-padding pages go with the first batch), its sources renumbered s - 3 e0."""
+    expert's matrices; all-padding pages go with the first batch), with sources relative to its first expert."""
+    stride = 2 if nongated else 3
     per = max(1, min(per, E))
     out = [(e0, min(E, e0 + per), {}) for e0 in range(0, E, per)]
     for name, fm in face_map.items():
         fm = fm.to(torch.int64)
         pad = fm < 0
-        expert = torch.where(pad, torch.full_like(fm, -1), (fm >> 2) // NT // 3)  # [pages, 4]
+        expert = torch.where(pad, torch.full_like(fm, -1), (fm >> 2) // NT // stride)  # [pages, 4]
         hi = expert.max(dim=1).values
         lo = torch.where(pad, torch.full_like(fm, E), expert).min(dim=1).values
         mixed = (hi >= 0) & (lo != hi)
@@ -180,7 +183,7 @@ def gather_batches(face_map: dict, NT: int, E: int, per: int) -> list:
         for b, (e0, _, sub) in enumerate(out):
             rows = torch.nonzero(page_batch == b).flatten()
             m = fm[rows]
-            m = torch.where(m < 0, m, m - 3 * e0 * NT * 4)
+            m = torch.where(m < 0, m, m - stride * e0 * NT * 4)
             sub[name] = (rows.to(torch.int32), m.to(torch.int32))
     for name, fm in face_map.items():
         assert sum(int(s[name][0].numel()) for _, _, s in out) == fm.shape[0], f"{name}: batches miss pages"
