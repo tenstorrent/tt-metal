@@ -399,6 +399,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Known limits
 
+- **tests/test_image.py fails on layer 42 (the output layer), found 2026-12-27 01:57Z, in the weights served so far as in the new ones (same bytes).** It allows a mean error of 0.3 steps per tile; one of six sampled streams (the end of the
+  vocabulary) has 190 of 2,880 tiles above, the one it stops at has 0.306. The largest single error in all tiles looked at is 0.5 steps, which is correct rounding. The limit stays, the failure stands; layers 0 to 41 pass.
 - A greedy reply can depend on whether other requests run at the same time: one user and 16 users are two programs with different rounding. The determinism check
   therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal: a request beside 15 others gave the same tokens and probabilities 4 of 4 times in all 14 cases
   (`serve/checks/repeat_busy.py`, 0c4763cf7d0). `pair.py` prints `batch_repeats: false` in 10 of 13 cases and must not be read as that: its second run starts at a cached prefix, in other chunks.
