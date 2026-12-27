@@ -392,6 +392,27 @@ that. Behind the last
 expert it costs the experts' item 8 of the 20 us, so 0.02 ms are left at 32K (0.035 at 4K, none at 128K, 0.10 at 1M, one run each).
 Not the default: it would take the same bank time as the guesses, and they are worth more.
 
+### Late writes (HY41_STEP16=late, off; rules of 2026-12-27 10:08Z, before the first run)
+
+The new token's rows go to L1 and to DRAM; until now one barrier waited for both before the mark that others wait for. With the switch the L1 copies, the barrier and the mark come first, then the DRAM copies.
+
+| Write | Who waits for the barrier behind it | With the switch |
+|---|---|---|
+| window layers: latent and rotary row, ring (u_k_a.cpp), 30 layers | the compute kernel (S_KWIN), so o | behind the mark |
+| sparse layers: the same row, open group in the pool (`own_row`, u_att_dm.hpp), 12 layers | the compute kernel: the user's last batch, so o | behind the mark |
+| sparse layers: the token's key, with a group's 4th token the pooled key (v_kb.hpp) | nobody in the chain: the K core itself, behind the selection, until the next sparse layer | unchanged |
+| head: logits (u_w_io.cpp) | nobody: the best tokens leave before | unchanged |
+
+Why nobody reads a row before it is there. (1) Both rows are read again only by the RISC that wrote them, in the next step: the ring by u_k_a, the open group by the user core's RISC 0.
+(2) A step is a program; its kernels end behind noc_async_full_barrier, and the next step, a prefill, a one-user step or a snapshot is the next program in the same queue, which starts when this one has ended.
+(3) The row's place in L1 is written again for the next attention layer; that layer needs this one's output, and the output's last part leaves only after the writes have left L1 (noc_async_writes_flushed).
+
+Expected: **0.1 ms per step at 32K** (4 us in a sparse layer: the bank's queue is up to 32 groups of 4.6 KB of the 16 users' reads, 2.3 us, and the way there and back; 1.5 us in a window layer). Bound 0.75: 12 x 55 us, the worst
+bank of the one-user step, and 30 x 3. More with guesses, whose reads stand in the same banks. No times by bank of this program exist; the fixed step has all users at the same position, so on one bank.
+Test (tests/test_guess.py `late`): 16 texts, 4K and 32K, every row's logits equal to the build without; right behind a step, without a pause: a snapshot of each row loaded into it again, one-user steps, a prefill chunk; once more with
+every such write held back 0.4 ms (4K): the same bits, and the step slower by that time.
+Kept from 0.1 ms on at 32K, and not more than 0.05 ms slower at 4K, 128K and 1M. Hours: 1.0 estimated.
+
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
 21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
