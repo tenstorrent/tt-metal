@@ -420,6 +420,7 @@ class resnet50Bottleneck:
     ):
         if self.downsample:
             logger.debug(f"Running downsample")
+            quasar_block_sharded = is_quasar() and not (height_sharding and input_height != 28)
             conv_kwargs = {
                 "in_channels": self.ds_conv_input_channels,
                 "out_channels": self.ds_conv_output_channels,
@@ -445,8 +446,14 @@ class resnet50Bottleneck:
                     # downsample config (no double buffering / activation reuse / full
                     # inner dim) and cap the activation block height at one tile so the
                     # CBs fit alongside the pinned residual + the wide projection output.
+                    # Quasar, block-sharded: no cap (0 = one height block per node). Every K chunk of
+                    # a block-sharded conv costs a hand-over between the nodes of the row, and a
+                    # one-tile cap makes one set of chunks per tile row. With one height block the
+                    # weights are double buffered, so the next chunk's weights block is read from DRAM
+                    # while the current chunk is computed.
                     reallocate_halo_output=True,
-                    act_block_h_override=32,
+                    act_block_h_override=(0 if quasar_block_sharded else 32),
+                    enable_weights_double_buffer=quasar_block_sharded,
                     reshard_if_not_optimal=reshard_if_not_optimal,
                 ),
             }
@@ -576,6 +583,7 @@ class resnet50Bottleneck:
 
         logger.debug(f"Running conv2")
 
+        quasar_block_sharded = is_quasar() and not height_sharding
         conv_kwargs_2 = {
             "in_channels": self.conv2_input_channels,
             "out_channels": self.conv2_output_channels,
@@ -593,7 +601,10 @@ class resnet50Bottleneck:
                 activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
                 deallocate_activation=True,
                 reallocate_halo_output=False,
-                act_block_h_override=act_block_h_override,
+                # Quasar, block-sharded: one height block per node and double-buffered weights (see the
+                # downsample config).
+                act_block_h_override=(0 if quasar_block_sharded else act_block_h_override),
+                enable_weights_double_buffer=quasar_block_sharded,
                 shard_layout=(
                     ttnn.TensorMemoryLayout.HEIGHT_SHARDED if height_sharding else ttnn.TensorMemoryLayout.BLOCK_SHARDED
                 ),
