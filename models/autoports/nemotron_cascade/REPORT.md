@@ -1,4 +1,4 @@
-Current item — GPQA Diamond 198 on a92c409a7b6 | 2026-12-27T01:27:57Z | Next — maximum-context adapter and Pro 30 | B1 32768 DRAM 69.41%
+Current item — finish Diamond and check 1048576 against fp32 | 2026-12-27T03:07:59Z | Next — audit Diamond and run Pro 30 | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 00:46:39 UTC
+### Accounting through 2026-12-27 03:07:59 UTC
 
-$1,039.0918 API-equivalent · 2,010,876,759 tokens
+$1,044.7535 API-equivalent · 2,021,881,457 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -276,8 +276,12 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | tune expert weight reads in full prompt traces | 3524107 | 3493387 | 0 | 5679 | 3529786 | 1.8703 | 0.0911 |
 | repair L1 allocation for the instrumented model | 15033025 | 14962130 | 0 | 17008 | 15050033 | 7.2323 | 0.2123 |
 | multi-page read depth and preflight checks | 13587804 | 13473432 | 0 | 18328 | 13606132 | 7.0375 | 0.1665 |
-| integrated adapter and HTTP qualification | 7473811 | 7444436 | 0 | 9704 | 7483515 | 3.6009 | 0.2394 |
-| Total (elapsed) | 2007585224 | 1993912900 | 0 | 3291535 | 2010876759 | 1039.0918 | 23.1122 |
+| integrated adapter and HTTP qualification | 7473811 | 7444436 | 0 | 9704 | 7483515 | 3.6009 | 0.2397 |
+| API and concurrent replay on a92c409a7b6 | 1326271 | 1319753 | 0 | 2546 | 1328817 | 0.6819 | 0.2764 |
+| short Diamond and Pro on a92c409a7b6 | 6406500 | 6354378 | 0 | 10384 | 6416884 | 3.3741 | 0.2830 |
+| HTTP teacher replay on a92c409a7b6 | 789697 | 785618 | 0 | 1373 | 791070 | 0.4018 | 0.1286 |
+| GPQA Diamond 198 on a92c409a7b6 | 2464189 | 2455138 | 0 | 3738 | 2467927 | 1.2040 | 1.6670 |
+| Total (elapsed) | 2018571881 | 2004827787 | 0 | 3309576 | 2021881457 | 1044.7535 | 25.4676 |
 
 <!-- cost end -->
 
@@ -1727,3 +1731,5 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 20261227-011841-a92c409a7b6 clean, job 506.080 s, teacher forcing 230.480 s, 19366/19366 host steps by design. Every one of 2549219328 logits over 19449 fixed IDs and 83 turns was bit-identical to c6f141e3fee. On the 488 CPU-aligned rows all 63963136 logits equal cold and restored adapter output. Top-1 481/488 (98.566%), mean KL .0007795023, p95 .0038068541. This uses an isolated teacher driver. The benchmark server does its normal draws.
 * Use a92c409a7b6 for the long suites, the full served and physical sweeps and the remaining maximum-context test. The short trials passed with the preselected prompts and unchanged scoring. GPQA Diamond uses all 198 items in their original permutation, seven clients with a 131072 output budget, thinking on, temperature 1.0 and top-p .95. No adaptive item selection or score-based early stop. Estimated 2–2.6 h with startup. Investigate failure modes and the difference from the card before deciding whether any implementation change is justified. A speedup cannot be chosen on a score fluctuation.
+
+* CPU maximum fixture completed 03:07:41 UTC Dec 27. Pre-restart logged layer time 43620.65 s and resumed elapsed 46233.75 s, 24.960 h combined excluding lost work between the last original save and the planned restart. The checkpoint preserved through layer 19. Resumed layer 20 and completed through 51, final attention 12403.4 s. Confirmed 1048576 input IDs, finite FP32 scores for all 131072 entries on positions 1048191–1048575, 351/385 rows selected by the fixed mask. Accuracy job queued behind Diamond at 193/198 returned, same adapter and precision as short runs. Estimate .30 h device. The cold path executes all 1048192 prefill tokens and 384 teacher-forced steps. The second request must register a physical prefix hit and reproduce every logit.
