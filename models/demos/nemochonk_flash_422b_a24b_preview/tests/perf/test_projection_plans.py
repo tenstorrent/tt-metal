@@ -67,6 +67,7 @@ def test_flash_gdp_placement_plans(mesh_device, device_params, request, monkeypa
     def observe(*inputs, **kwargs):
         mask = sum((t.memory_config().buffer_type == ttnn.BufferType.L1) << i for i, t in enumerate(inputs[:7]))
         assert mask == 95
+        assert kwargs["parallel_paths"]
         result = summary(*inputs, **kwargs)
         assert result[1].memory_config() == relay.terms_memory_config
         kib = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank // 1024

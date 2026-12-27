@@ -44,20 +44,23 @@ FORCE_INLINE void read_and_publish_value_slice(
 
 // The summary's paired state [B | A + B] starts at [0 | I]: each tile row holds Vt zero-state tiles, then this value
 // block's Vt identity columns. Summaries require K == V, so every global column has its diagonal tile.
-template <uint32_t Kt, uint32_t Vt, typename DFB>
-FORCE_INLINE void seed_summary_pair(DFB& buffer, Noc& noc, uint32_t value_block) {
+template <uint32_t Kt, uint32_t Vt, bool Parallel, typename DFB>
+FORCE_INLINE void seed_summary_pair(DFB& buffer, Noc& noc, uint32_t worker) {
     constexpr uint32_t tile_elements = tt::constants::TILE_HW;
-    constexpr uint32_t tile_count = Kt * 2 * Vt;
+    constexpr uint32_t columns = Parallel ? Vt : 2 * Vt;
+    constexpr uint32_t tile_count = Kt * columns;
+    const uint32_t value_block = Parallel ? worker / 2 : worker;
 
     buffer.reserve_back(tile_count);
     noc.async_write_zeros(buffer, tile_count * buffer.get_entry_size());
     noc.write_zeros_l1_barrier();
-    {
+    if (!Parallel || (worker & 1)) {
         auto lock = buffer.scoped_write_lock(tile_count);
         auto state_ptr = lock.template get_ptr<volatile uint32_t>();
         for (uint32_t local_col = 0; local_col < Vt; ++local_col) {
             const uint32_t global_col = value_block * Vt + local_col;
-            kda::write_identity_diagonal(state_ptr + (global_col * 2 * Vt + Vt + local_col) * tile_elements);
+            kda::write_identity_diagonal(
+                state_ptr + (global_col * columns + (columns - Vt) + local_col) * tile_elements);
         }
     }
     buffer.push_back(tile_count);
@@ -71,6 +74,7 @@ template <
     uint32_t mcast_shared,
     uint32_t summary,
     uint32_t emit_outputs,
+    uint32_t parallel_paths,
     uint32_t groups_per_head,
     uint32_t late_on_writer,
     uint32_t has_actual_end,
@@ -147,7 +151,7 @@ TT_KERNEL void reader(
         // The head summary subtracts it to publish E = A - I.
         DataflowBuffer identity(dfb::identity);
         kda::seed_identity_tile(noc, identity);
-        seed_summary_pair<Kt, Vt>(state, noc, value_block);
+        seed_summary_pair<Kt, Vt, parallel_paths != 0>(state, noc, value_block);
     } else {
         const auto group_entry_states_accessor = TensorAccessor(tensor::group_entry_states);
         read_and_publish_value_slice<Vt, Vt_full>(
@@ -165,7 +169,7 @@ TT_KERNEL void reader(
             // initial seed has always been consumed by now.
             if constexpr (summary) {
                 if (reset_chunk != 0 && chunk == reset_chunk) {
-                    seed_summary_pair<Kt, Vt>(state, noc, value_block);
+                    seed_summary_pair<Kt, Vt, parallel_paths != 0>(state, noc, value_block);
                 }
             } else {
                 if (reset_chunk != 0 && chunk == reset_chunk) {
@@ -180,7 +184,12 @@ TT_KERNEL void reader(
                 }
             }
             read_and_publish_value_slice<Vt, Vt_full>(
-                v_beta_accessor, v_beta, noc, head_chunk * Ct * Vt_full, Ct, value_block);
+                v_beta_accessor,
+                v_beta,
+                noc,
+                head_chunk * Ct * Vt_full,
+                Ct,
+                parallel_paths ? value_block / 2 : value_block);
             // Value-independent inputs, in the order compute consumes them.
             const auto for_each_shared_input = [&](auto&& input) {
                 input(kd_accessor, kd, head_chunk * chunk_key_tiles, chunk_key_tiles);
@@ -209,7 +218,8 @@ TT_KERNEL void reader(
                 // kd and t_inv always; q_decay and intra for the recurrence and the emitting summary; k_dec_t and dl
                 // unless the writer multicasts them.
                 static_assert(
-                    !(summary && late_on_writer), "the summary keeps the state update's inputs on the reader");
+                    !late_on_writer || !summary || emit_outputs,
+                    "the summary writer can multicast inputs only while streaming per-chunk outputs");
                 constexpr uint32_t shared_inputs = 2 + (summary && !emit_outputs ? 0 : 2) + (late_on_writer ? 0 : 2);
                 // Every shared input is a default-pattern DFB, so kd's specialization holds all of them.
                 kda::SharedInput<decltype(kd)> inputs[shared_inputs];

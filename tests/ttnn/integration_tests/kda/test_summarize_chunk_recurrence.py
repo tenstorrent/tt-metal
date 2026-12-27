@@ -755,6 +755,26 @@ def test_summarize_chunk_recurrence_rejects_invalid_inputs(
 
 
 @pytest.mark.parametrize(
+    "channels,emit,crowded,message",
+    [
+        (128, False, False, "requires an emitting summary"),
+        (64, True, False, "128 key and value channels"),
+        (128, True, True, "eight workers in a line per head"),
+    ],
+)
+def test_parallel_summary_rejects_unsupported_shapes(
+    zero_actual_start, device, expect_error, channels, emit, crowded, message
+):
+    grid = device.compute_with_storage_grid_size()
+    heads = grid.x * grid.y // 8 + 1 if crowded else 2
+    inputs = device_protocol(host_protocol(heads, 2, channels, channels), device)
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.kda.summarize_chunk_recurrence(
+            *inputs, actual_start=zero_actual_start, emit_outputs=emit, parallel_paths=True
+        )
+
+
+@pytest.mark.parametrize(
     "removed_keyword",
     [
         "chunk_size",

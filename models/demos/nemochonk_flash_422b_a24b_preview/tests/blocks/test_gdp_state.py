@@ -137,8 +137,10 @@ def test_gdp_relay_trace(mesh_device, device_params, request):
 
     cases = []
     active = set()
-    # Compare mixed placement against all-DRAM preparation with the same state.
+    # Compare the production parallel scan against the serial K3.1 path
+    # with all preparation results in DRAM and the same incoming state.
     chosen = block.scan.preparation_l1_mask
+    block.scan.parallel_summary_paths = False
     block.scan.preparation_l1_mask = 0
     for slot, start, length in chunks:
         x = ttnn.from_torch(
@@ -153,6 +155,7 @@ def test_gdp_relay_trace(mesh_device, device_params, request):
         ttnn.deallocate(value)
 
     block.scan.preparation_l1_mask = chosen
+    block.scan.parallel_summary_paths = True
     assert block.scan._affine_relay.cores_per_head == 6
     metadata = _metadata_msg(mesh, (0, 0, CHUNK))
     staged = ttnn.clone(cases[0][0])

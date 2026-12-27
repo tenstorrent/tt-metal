@@ -170,12 +170,12 @@ FORCE_INLINE void elementwise(DataflowBuffer& a, DataflowBuffer& b, DataflowBuff
     }
 }
 
-// The summary carries the zero-seeded state B and the identity-seeded state A + B side by side: a [Kt, 2 * Vt]
-// state whose first Vt columns hold B. Publish the complement form E = (A + B) - B - I, or copy B, PacketRows tile
+// The first Vt columns hold the zero-seeded state B. The identity-seeded state A + B comes from the next Vt
+// columns or the paired worker. Publish the complement E = (A + B) - B - I, or copy B, PacketRows tile
 // rows per packet, from the FP32 carry (UnpackToDest) with SFPU subtractions, so E is formed in FP32 with no TF32
 // truncation (before its single BF16 rounding, in the packed summary). I is subtracted on the global diagonal tiles,
 // where this value block's column v meets key tile row value_block * Vt + v (summaries require K == V).
-template <bool Difference, uint32_t Kt, uint32_t Vt, uint32_t PacketRows>
+template <bool Difference, uint32_t Kt, uint32_t Vt, uint32_t PacketRows, bool Parallel>
 FORCE_INLINE void extract_paths(
     DataflowBuffer& carry, DataflowBuffer& output, DataflowBuffer& identity, uint32_t value_block) {
     static_assert(Kt % PacketRows == 0);
@@ -186,11 +186,15 @@ FORCE_INLINE void extract_paths(
         output.reserve_back(PacketRows * Vt);
         for (uint32_t row = 0; row < PacketRows; ++row) {
             for (uint32_t value = 0; value < Vt; ++value) {
-                const uint32_t b_tile = (first_row + row) * 2 * Vt + value;
+                const uint32_t b_tile = (first_row + row) * (Parallel ? Vt : 2 * Vt) + value;
                 tile_regs_acquire();
                 copy_init(carry_id);
                 if constexpr (Difference) {
-                    copy_tile(carry_id, b_tile + Vt, 0);
+                    if constexpr (Parallel) {
+                        copy_tile(dfb::output_intermediate, b_tile, 0);
+                    } else {
+                        copy_tile(carry_id, b_tile + Vt, 0);
+                    }
                     copy_tile(carry_id, b_tile, 1);
                     sub_binary_tile_init();
                     sub_binary_tile(0, 1, 0);
@@ -300,13 +304,52 @@ FORCE_INLINE void update_state(
     carry.push_back(key_state_tiles);
 }
 
-// The zero-seeded B and identity-seeded A + B recurrences advance together as one [Kt, 2 * Vt] state, so every
-// operation covers both; each tile's arithmetic is the same as advancing them apart.
+// Publish one segment in the same BF16 complement form as the serial
+// summary. For parallel workers, join only the final FP32 state, after
+// every chunk has independently emitted its own rows. Consume the carry.
+template <uint32_t Kt, uint32_t Vt, uint32_t PacketRows, bool Parallel, bool EmitFinal>
+FORCE_INLINE void publish_segment(
+    DataflowBuffer& carry,
+    DataflowBuffer& identity,
+    DataflowBuffer& packed_e,
+    DataflowBuffer& packed_b,
+    uint32_t worker) {
+    constexpr uint32_t tiles = Kt * Vt;
+    constexpr uint32_t local_tiles = Parallel ? tiles : 2 * tiles;
+    const uint32_t value_block = Parallel ? worker / 2 : worker;
+    DataflowBuffer peer(dfb::output_intermediate);
+    if constexpr (Parallel) {
+        if (worker & 1) {
+            DataflowBuffer outgoing(dfb::final_state);
+            kda::copy_exact<tiles, dfb::state_carry, dfb::final_state>(carry, outgoing);
+            return;
+        }
+        peer.wait_front(tiles);
+    }
+    carry.wait_front(local_tiles);
+    pack_reconfig_data_format(packed_e.get_id());
+    extract_paths<true, Kt, Vt, PacketRows, Parallel>(carry, packed_e, identity, value_block);
+    extract_paths<false, Kt, Vt, PacketRows, Parallel>(carry, packed_b, identity, value_block);
+    if constexpr (EmitFinal) {
+        DataflowBuffer final_e(dfb::final_e);
+        DataflowBuffer final_b(dfb::final_b);
+        pack_reconfig_data_format(final_e.get_id());
+        extract_paths<true, Kt, Vt, Kt, Parallel>(carry, final_e, identity, value_block);
+        extract_paths<false, Kt, Vt, Kt, Parallel>(carry, final_b, identity, value_block);
+    }
+    if constexpr (Parallel) {
+        peer.pop_front(tiles);
+    }
+    carry.pop_front(local_tiles);
+}
+
+// Advance the zero-seeded B and identity-seeded A + B recurrences side by side as one [Kt, 2 * Vt] state
+// or on paired workers. The update order for each tile stays the same.
 // With EmitOutputs each chunk's output is evaluated on both paths too, q_decay S + intra v_new, and published in
 // FP32 as F(0) (base) and F(I) (whose difference with F(0) is the sensitivity to the segment's entry state); the last
 // segment's E and B also leave in FP32.
-template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool EmitOutputs>
-FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uint32_t value_block) {
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool EmitOutputs, bool Parallel>
+FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uint32_t worker) {
     DataflowBuffer state(dfb::state);
     DataflowBuffer t_inv(dfb::t_inv);
     DataflowBuffer v_beta(dfb::v_beta);
@@ -330,7 +373,7 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
     constexpr uint32_t chunk_chunk_tiles = Ct * Ct;
     constexpr uint32_t chunk_key_tiles = Ct * Kt;
     constexpr uint32_t chunk_value_tiles = Ct * Vt;
-    constexpr uint32_t pair_columns = 2 * Vt;
+    constexpr uint32_t pair_columns = Parallel ? Vt : 2 * Vt;
     constexpr uint32_t chunk_pair_tiles = Ct * pair_columns;
     constexpr uint32_t key_pair_tiles = Kt * pair_columns;
     constexpr uint32_t key_chunk_tiles = Kt * Ct;
@@ -368,13 +411,13 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
         }
         scratch.pop_front(Ct * pair_columns);
         if (split_chunk != 0 && chunk + 1 == split_chunk) {
-            state_carry.wait_front(key_pair_tiles);
-            pack_reconfig_data_format(summary_head_output.get_id());
-            extract_paths<true, Kt, Vt, 1>(state_carry, summary_head_output, identity, value_block);
-            extract_paths<false, Kt, Vt, 1>(state_carry, summary_head_state, identity, value_block);
-            // Restart from zero and identity so the tail summary is independent
-            // of the head transition just saved above.
-            reseed_state<key_pair_tiles, dfb::state, dfb::state_ring, dfb::state_carry>(state, state_ring, state_carry);
+            publish_segment<Kt, Vt, 1, Parallel, false>(
+                state_carry, identity, summary_head_output, summary_head_state, worker);
+            // The split's carry has been consumed. Restart both paths from their original seeds.
+            state_ring.wait_front(key_pair_tiles);
+            state_ring.pop_front(key_pair_tiles);
+            kda::copy_exact<key_pair_tiles, dfb::state, dfb::state_ring, dfb::state_carry>(
+                state, state_ring, state_carry);
         }
         kd.pop_front(chunk_key_tiles);
         v_beta.pop_front(chunk_value_tiles);
@@ -383,19 +426,8 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
         final_decay.pop_front(Kt);
     }
     state_ring.wait_front(key_pair_tiles);
-    state_carry.wait_front(key_pair_tiles);
-    pack_reconfig_data_format(output.get_id());
-    extract_paths<true, Kt, Vt, Kt>(state_carry, output, identity, value_block);
-    extract_paths<false, Kt, Vt, Kt>(state_carry, transport_state, identity, value_block);
-    if constexpr (EmitOutputs) {
-        DataflowBuffer final_e(dfb::final_e);
-        DataflowBuffer final_b(dfb::final_b);
-        pack_reconfig_data_format(final_e.get_id());
-        extract_paths<true, Kt, Vt, Kt>(state_carry, final_e, identity, value_block);
-        extract_paths<false, Kt, Vt, Kt>(state_carry, final_b, identity, value_block);
-    }
+    publish_segment<Kt, Vt, Kt, Parallel, EmitOutputs>(state_carry, identity, output, transport_state, worker);
     state_ring.pop_front(key_pair_tiles);
-    state_carry.pop_front(key_pair_tiles);
 }
 
 template <uint32_t Ct, uint32_t Kt, uint32_t Vt>
@@ -485,7 +517,7 @@ FORCE_INLINE void compute_recurrent(uint32_t num_chunks, uint32_t reset_chunk) {
     kda::copy_exact<key_value_tiles, dfb::state_carry, dfb::final_state>(state_carry, final_state);
 }
 
-template <uint32_t Ct, uint32_t Kt, uint32_t Vt, uint32_t summary, uint32_t emit_outputs>
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, uint32_t summary, uint32_t emit_outputs, uint32_t parallel_paths>
 TT_KERNEL void compute(uint32_t num_chunks, uint32_t group, uint32_t value_block) {
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::kd, dfb::v_beta, dfb::output);
 
@@ -501,7 +533,7 @@ TT_KERNEL void compute(uint32_t num_chunks, uint32_t group, uint32_t value_block
         return;
     }
     if constexpr (summary) {
-        compute_summary<Ct, Kt, Vt, emit_outputs != 0>(valid_chunks, reset_chunk, value_block);
+        compute_summary<Ct, Kt, Vt, emit_outputs != 0, parallel_paths != 0>(valid_chunks, reset_chunk, value_block);
     } else {
         compute_recurrent<Ct, Kt, Vt>(valid_chunks, reset_chunk);
     }

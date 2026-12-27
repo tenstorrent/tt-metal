@@ -228,11 +228,15 @@ def test_chronology_summaries_clipped_intervals_single_capture(
     ],
     indirect=True,
 )
-def test_emitted_summary_with_spilled_decay_under_trace(mesh_device: ttnn.MeshDevice, device_params: dict):
-    """Compare mixed placement with DRAM across empty ranks and a restart within the output stream."""
+@pytest.mark.parametrize("parallel_paths", [False, True], ids=["serial", "parallel"])
+def test_emitted_summary_with_spilled_decay_under_trace(
+    mesh_device: ttnn.MeshDevice, device_params: dict, parallel_paths
+):
+    """Compare both multicast schedules across empty ranks and a restart within the output stream."""
     axis = 0 if mesh_device.shape[0] == 4 else 1
     host = host_protocol(2, _CHUNKS_PER_GROUP, 128, 128, bf16_names={"kd", "q_decay", "final_decay"}, seed=207)
     dram = device_protocol(host, mesh_device)
+    # A mixed-placement scan can deliver k_dec_t and final_decay from the writer in parallel with the reader.
     mixed = tuple(
         x if name == "final_decay" else ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
         for name, x in zip(PROTOCOL_NAMES, dram, strict=True)
@@ -240,7 +244,7 @@ def test_emitted_summary_with_spilled_decay_under_trace(mesh_device: ttnn.MeshDe
     actual_start = _scalar(mesh_device, 0)
     actual_end = _scalar(mesh_device, 4 * _CHUNKS_PER_GROUP * CHUNK_SIZE)
 
-    def run(inputs):
+    def run(inputs, *, parallel=False):
         return ttnn.experimental.kda.summarize_chunk_recurrence(
             *inputs,
             actual_start=actual_start,
@@ -249,22 +253,24 @@ def test_emitted_summary_with_spilled_decay_under_trace(mesh_device: ttnn.MeshDe
             tail=True,
             init=True,
             emit_outputs=True,
+            parallel_paths=parallel,
         )
 
     def _shards(outputs):
         for shard in zip(*(ttnn.get_device_tensors(x) for x in outputs), strict=True):
             yield tuple(ttnn.to_torch(tensor) for tensor in shard)
 
-    for inputs in (dram, mixed):
-        for tensor in run(inputs):
+    for inputs, parallel in ((dram, False), (mixed, parallel_paths)):
+        for tensor in run(inputs, parallel=parallel):
             ttnn.deallocate(tensor)
     trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    reference, candidate = run(dram), run(mixed)
+    reference, candidate = run(dram), run(mixed, parallel=parallel_paths)
     ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
     try:
         oracles = {}
         intervals = {
             **_CLIPPED[1],
+            # The writer must drain the split rows immediately after chunk 0, before reserving inputs for chunk 2.
             "reset-after-first": (3, 16, {0: ((0, 1), (1, 4)), 1: _FULL, 2: _FULL, 3: _FULL}),
             "one-chunk": (11, 1, {2: ((0, 1), (0, 0))}),
         }

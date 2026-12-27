@@ -201,6 +201,7 @@ class FlashGDP:
             compact_gdp=True,
             heads_per_relay_core=1 if keep_terms else 2,
         )
+        self.scan.parallel_summary_paths = True
         self.raw = RawOutput(12, 64, ttnn.L1_MEMORY_CONFIG)
 
     def prepare(self, q, k, v, projected):

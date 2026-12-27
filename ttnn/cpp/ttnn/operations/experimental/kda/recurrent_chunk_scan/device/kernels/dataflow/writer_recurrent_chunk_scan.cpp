@@ -80,130 +80,6 @@ FORCE_INLINE void write_identity_slots(
     noc.async_write_barrier();
 }
 
-// The packed summary is [S, BH, K, K+V]: slot 0 holds head transforms and, with Tail, slot 1 holds tail transforms.
-// Each row holds [E | B] (complement form, E = A - I): E at column 0 and B at column Kt of a (Kt + VtFull)-tile row.
-template <
-    uint32_t Ct,
-    uint32_t Kt,
-    uint32_t Vt,
-    uint32_t VtFull,
-    uint32_t BatchHeads,
-    bool Tail,
-    bool Init,
-    bool EmitOutputs,
-    uint32_t EmitBlockChunks>
-FORCE_INLINE void write_summary(
-    uint32_t head,
-    uint32_t value_block,
-    uint32_t group,
-    uint32_t split_group,
-    uint32_t split_in_group,
-    bool local_split,
-    uint32_t num_chunks,
-    uint32_t valid_chunks,
-    uint32_t reset_chunk) {
-    const auto packed = TensorAccessor(tensor::output);
-    DataflowBuffer full_a(dfb::output);
-    DataflowBuffer full_b(dfb::final_state);
-    DataflowBuffer split_head_a(dfb::summary_head_output);
-    DataflowBuffer split_head_b(dfb::summary_head_state);
-    Noc noc;
-
-    constexpr uint32_t row_stride = Kt + VtFull;
-    constexpr uint32_t slot_tiles = BatchHeads * Kt * row_stride;
-    const uint32_t head_row_base = head * Kt * row_stride;
-    const uint32_t tail_row_base = slot_tiles + head_row_base;
-    const uint32_t a_column = value_block * Vt;
-    const uint32_t b_column = Kt + value_block * Vt;
-
-    // Compute publishes nothing for a group without a valid chunk; neither of its slots has a valid segment.
-    const bool has_valid_chunk = valid_chunks != 0;
-    const bool straddles = has_valid_chunk && local_split && split_in_group != 0 && group == split_group;
-    const bool head_active = has_valid_chunk && (!local_split || group < split_group || straddles);
-    const bool tail_active = has_valid_chunk && local_split && group >= split_group;
-
-    if constexpr (EmitOutputs) {
-        // Each chunk's [F(0) | F(I)] row pair as compute publishes it; the split head's rows follow the chunk before
-        // the restart, as compute publishes them there (a straddling group's reset chunk is its split chunk).
-        static_assert(Ct == 1, "one tile row per chunk");
-        // A block's F(0) rows, then its F(I) rows (RecurrentChunkScanParams::emit_outputs).
-        const auto terms = TensorAccessor(tensor::terms);
-        DataflowBuffer chunk_pair(dfb::chunk_base);
-        const uint32_t entry_size = chunk_pair.get_entry_size();
-        for (uint32_t chunk = 0; chunk < valid_chunks; ++chunk) {
-            const uint32_t row = head * num_chunks + chunk;
-            const uint32_t zero_row = row / EmitBlockChunks * 2 * EmitBlockChunks + row % EmitBlockChunks;
-            const uint32_t page = zero_row * VtFull + value_block * Vt;
-            const uint32_t identity_page = page + EmitBlockChunks * VtFull;
-            chunk_pair.wait_front(2 * Vt);
-            for (uint32_t t = 0; t < Vt; ++t) {
-                noc.async_write(chunk_pair, terms, entry_size, {.offset_bytes = t * entry_size}, {.page_id = page + t});
-                noc.async_write(
-                    chunk_pair,
-                    terms,
-                    entry_size,
-                    {.offset_bytes = (Vt + t) * entry_size},
-                    {.page_id = identity_page + t});
-            }
-            // The pair may be reused once its data has left L1; the final A and B writes complete the writes.
-            noc.async_writes_flushed();
-            chunk_pair.pop_front(2 * Vt);
-            if (straddles && chunk + 1 == reset_chunk) {
-                write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_a, noc, head_row_base, a_column);
-                write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_b, noc, head_row_base, b_column);
-            }
-        }
-    }
-
-    // The emitting writer has already drained a straddling group's split head between its chunks.
-    if (head_active && !(EmitOutputs && straddles)) {
-        // Split-head buffers hold one tile-row each. Drain the same packets
-        // compute publishes instead of waiting for a full matrix to fit.
-        if (straddles) {
-            write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_a, noc, head_row_base, a_column);
-            write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_b, noc, head_row_base, b_column);
-        } else {
-            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_a, noc, head_row_base, a_column);
-            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_b, noc, head_row_base, b_column);
-        }
-    }
-    if (tail_active) {
-        if constexpr (Tail) {
-            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_a, noc, tail_row_base, a_column);
-            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_b, noc, tail_row_base, b_column);
-        } else {
-            drain<Kt, Vt>(full_a);
-            drain<Kt, Vt>(full_b);
-        }
-    }
-
-    if constexpr (Init) {
-        uint32_t identity_rows[2];
-        uint32_t identity_slots = 0;
-        if (!head_active) {
-            identity_rows[identity_slots++] = head_row_base;
-        }
-        if (Tail && !tail_active) {
-            identity_rows[identity_slots++] = tail_row_base;
-        }
-        if (identity_slots != 0) {
-            DataflowBuffer zero_tile(dfb::zero_tile);
-            write_identity_slots<Kt, Vt, VtFull>(packed, zero_tile, noc, identity_rows, identity_slots, value_block);
-        }
-    }
-
-    if (EmitOutputs && has_valid_chunk) {
-        // The last segment's transform in FP32, at this value block's columns of [BH, K, V]. Its write barrier also
-        // completes the chunk rows' writes.
-        DataflowBuffer final_e(dfb::final_e);
-        DataflowBuffer final_b(dfb::final_b);
-        const uint32_t state_row = head * Kt * VtFull;
-        write_value_slice<Kt, Vt, VtFull, Kt>(TensorAccessor(tensor::final_e), final_e, noc, state_row, a_column);
-        write_value_slice<Kt, Vt, VtFull, Kt>(
-            TensorAccessor(tensor::final_b), final_b, noc, state_row, value_block * Vt);
-    }
-}
-
 // The peers' segment and receiver count for the writer's multicast of the state update's inputs.
 struct LatePeers {
     uint32_t x0;
@@ -213,25 +89,22 @@ struct LatePeers {
     uint32_t receivers;
 };
 
-template <uint32_t Ct, uint32_t Kt, uint32_t Vt, uint32_t VtFull, uint32_t late_on_writer>
-FORCE_INLINE void write_recurrent(
+// Keep the writer's two state-update inputs one chunk ahead of the result it drains. Both input
+// queues hold two chunks. The callback must also drain any split-head rows produced at the boundary
+// before control returns here and the next chunk can reserve those input slots.
+template <uint32_t Ct, uint32_t Kt, bool LateOnWriter, typename WriteOutput>
+FORCE_INLINE void stream_chunk_outputs(
+    Noc& noc,
     uint32_t head,
     uint32_t value_block,
     uint32_t num_chunks,
     uint32_t valid_chunks,
-    uint32_t final_head,
-    const LatePeers& peers) {
-    const auto output_accessor = TensorAccessor(tensor::output);
-    const auto final_state_accessor = TensorAccessor(tensor::final_state);
-    DataflowBuffer output(dfb::output);
-    DataflowBuffer final_state(dfb::final_state);
-    Noc noc;
-
-    const auto write_output = [&](uint32_t chunk) {
-        const uint32_t row_base = (head * num_chunks + chunk) * Ct * VtFull;
-        write_value_slice<Ct, Vt, VtFull, Ct>(output_accessor, output, noc, row_base, value_block * Vt);
-    };
-    if constexpr (late_on_writer) {
+    const LatePeers& peers,
+    const WriteOutput& write_output) {
+    if (valid_chunks == 0) {
+        return;
+    }
+    if constexpr (LateOnWriter) {
         // Value block 0 multicasts each chunk's k_dec_t and dl on this NoC, one chunk ahead of the output it
         // drains, while the reader multicasts the other inputs on its own.
         constexpr uint32_t key_chunk_tiles = Kt * Ct;
@@ -288,6 +161,203 @@ FORCE_INLINE void write_recurrent(
             write_output(chunk);
         }
     }
+}
+
+// The two workers emit their chunk rows directly. Only the zero-seeded
+// worker publishes transforms, so bring it the identity-seeded carry once
+// per live segment. Both buffers hold exactly one FP32 K-by-V tile column.
+// The receiver reserves that column before signaling, including on a restart.
+template <uint32_t Tiles>
+FORCE_INLINE void join_paths(Noc& noc, bool identity_path, uint32_t x, uint32_t y) {
+    DataflowBuffer outgoing(dfb::unused_state);
+    DataflowBuffer incoming(*dfb::get_token_if_present<"output_intermediate">());
+    Semaphore ready(sem::pair_ready);
+    Semaphore valid(sem::pair_valid);
+    if (identity_path) {
+        outgoing.wait_front(Tiles);
+        ready.wait(1);
+        ready.set(0);
+        noc.async_write(
+            outgoing,
+            UnicastEndpoint{},
+            Tiles * outgoing.get_entry_size(),
+            {},
+            {.noc_x = x, .noc_y = y, .addr = incoming.get_write_ptr()});
+        noc.async_write_barrier();
+        outgoing.pop_front(Tiles);
+        valid.up(noc, x, y, 1);
+    } else {
+        incoming.reserve_back(Tiles);
+        valid.set(0);
+        ready.up(noc, x, y, 1);
+        valid.wait(1);
+        incoming.push_back(Tiles);
+    }
+    noc.async_atomic_barrier();
+}
+
+// The packed summary is [S, BH, K, K+V]: slot 0 holds head transforms and, with Tail, slot 1 holds tail transforms.
+// Each row holds [E | B] (complement form, E = A - I): E at column 0 and B at column Kt of a (Kt + VtFull)-tile row.
+template <
+    uint32_t Ct,
+    uint32_t Kt,
+    uint32_t Vt,
+    uint32_t VtFull,
+    uint32_t BatchHeads,
+    bool Tail,
+    bool Init,
+    bool EmitOutputs,
+    uint32_t EmitBlockChunks,
+    bool LateOnWriter,
+    bool Parallel>
+FORCE_INLINE void write_summary(
+    uint32_t head,
+    uint32_t worker,
+    uint32_t pair_x,
+    uint32_t pair_y,
+    uint32_t group,
+    uint32_t split_group,
+    uint32_t split_in_group,
+    bool local_split,
+    uint32_t num_chunks,
+    uint32_t valid_chunks,
+    uint32_t reset_chunk,
+    const LatePeers& peers) {
+    const uint32_t value_block = Parallel ? worker / 2 : worker;
+    const bool identity_path = Parallel && (worker & 1);
+    const auto packed = TensorAccessor(tensor::output);
+    DataflowBuffer full_a(dfb::output);
+    DataflowBuffer full_b(dfb::final_state);
+    DataflowBuffer split_head_a(dfb::summary_head_output);
+    DataflowBuffer split_head_b(dfb::summary_head_state);
+    Noc noc;
+
+    constexpr uint32_t row_stride = Kt + VtFull;
+    constexpr uint32_t slot_tiles = BatchHeads * Kt * row_stride;
+    const uint32_t head_row_base = head * Kt * row_stride;
+    const uint32_t tail_row_base = slot_tiles + head_row_base;
+    const uint32_t a_column = value_block * Vt;
+    const uint32_t b_column = Kt + value_block * Vt;
+
+    // Compute publishes nothing for a group without a valid chunk; neither of its slots has a valid segment.
+    const bool has_valid_chunk = valid_chunks != 0;
+    const bool straddles = has_valid_chunk && local_split && split_in_group != 0 && group == split_group;
+    const bool head_active = has_valid_chunk && (!local_split || group < split_group || straddles);
+    const bool tail_active = has_valid_chunk && local_split && group >= split_group;
+
+    if constexpr (EmitOutputs) {
+        // Each chunk's [F(0) | F(I)] row pair as compute publishes it; the split head's rows follow the chunk before
+        // the restart, as compute publishes them there (a straddling group's reset chunk is its split chunk).
+        static_assert(Ct == 1, "one tile row per chunk");
+        // A block's F(0) rows, then its F(I) rows (RecurrentChunkScanParams::emit_outputs).
+        const auto terms = TensorAccessor(tensor::terms);
+        DataflowBuffer chunk_pair(dfb::chunk_base);
+        const uint32_t entry_size = chunk_pair.get_entry_size();
+        const auto write_output = [&](uint32_t chunk) {
+            const uint32_t row = head * num_chunks + chunk;
+            const uint32_t zero_row = row / EmitBlockChunks * 2 * EmitBlockChunks + row % EmitBlockChunks;
+            const uint32_t page = zero_row * VtFull + value_block * Vt;
+            const uint32_t identity_page = page + EmitBlockChunks * VtFull;
+            constexpr uint32_t columns = Parallel ? Vt : 2 * Vt;
+            chunk_pair.wait_front(columns);
+            for (uint32_t t = 0; t < columns; ++t) {
+                const uint32_t base = (identity_path || t >= Vt) ? identity_page : page;
+                noc.async_write(
+                    chunk_pair, terms, entry_size, {.offset_bytes = t * entry_size}, {.page_id = base + t % Vt});
+            }
+            noc.async_writes_flushed();
+            chunk_pair.pop_front(columns);
+            if (straddles && chunk + 1 == reset_chunk) {
+                if constexpr (Parallel) {
+                    join_paths<Kt * Vt>(noc, identity_path, pair_x, pair_y);
+                    if (identity_path) {
+                        return;
+                    }
+                }
+                write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_a, noc, head_row_base, a_column);
+                write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_b, noc, head_row_base, b_column);
+            }
+        };
+        stream_chunk_outputs<Ct, Kt, LateOnWriter>(noc, head, worker, num_chunks, valid_chunks, peers, write_output);
+        if constexpr (Parallel) {
+            if (has_valid_chunk) {
+                join_paths<Kt * Vt>(noc, identity_path, pair_x, pair_y);
+            }
+            if (identity_path) {
+                return;
+            }
+        }
+    }
+
+    // The emitting writer has already drained a straddling group's split head between its chunks.
+    if (head_active && !(EmitOutputs && straddles)) {
+        // Split-head buffers hold one tile-row each. Drain the same packets
+        // compute publishes instead of waiting for a full matrix to fit.
+        if (straddles) {
+            write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_a, noc, head_row_base, a_column);
+            write_value_slice<Kt, Vt, row_stride, 1>(packed, split_head_b, noc, head_row_base, b_column);
+        } else {
+            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_a, noc, head_row_base, a_column);
+            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_b, noc, head_row_base, b_column);
+        }
+    }
+    if (tail_active) {
+        if constexpr (Tail) {
+            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_a, noc, tail_row_base, a_column);
+            write_value_slice<Kt, Vt, row_stride, Kt>(packed, full_b, noc, tail_row_base, b_column);
+        } else {
+            drain<Kt, Vt>(full_a);
+            drain<Kt, Vt>(full_b);
+        }
+    }
+
+    if constexpr (Init) {
+        uint32_t identity_rows[2];
+        uint32_t identity_slots = 0;
+        if (!head_active) {
+            identity_rows[identity_slots++] = head_row_base;
+        }
+        if (Tail && !tail_active) {
+            identity_rows[identity_slots++] = tail_row_base;
+        }
+        if (identity_slots != 0) {
+            DataflowBuffer zero_tile(dfb::zero_tile);
+            write_identity_slots<Kt, Vt, VtFull>(packed, zero_tile, noc, identity_rows, identity_slots, value_block);
+        }
+    }
+
+    if (EmitOutputs && has_valid_chunk) {
+        // The last segment's transform in FP32, at this value block's columns of [BH, K, V]. Its write barrier also
+        // completes the chunk rows' writes.
+        DataflowBuffer final_e(dfb::final_e);
+        DataflowBuffer final_b(dfb::final_b);
+        const uint32_t state_row = head * Kt * VtFull;
+        write_value_slice<Kt, Vt, VtFull, Kt>(TensorAccessor(tensor::final_e), final_e, noc, state_row, a_column);
+        write_value_slice<Kt, Vt, VtFull, Kt>(
+            TensorAccessor(tensor::final_b), final_b, noc, state_row, value_block * Vt);
+    }
+}
+
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, uint32_t VtFull, uint32_t late_on_writer>
+FORCE_INLINE void write_recurrent(
+    uint32_t head,
+    uint32_t value_block,
+    uint32_t num_chunks,
+    uint32_t valid_chunks,
+    uint32_t final_head,
+    const LatePeers& peers) {
+    const auto output_accessor = TensorAccessor(tensor::output);
+    const auto final_state_accessor = TensorAccessor(tensor::final_state);
+    DataflowBuffer output(dfb::output);
+    DataflowBuffer final_state(dfb::final_state);
+    Noc noc;
+
+    const auto write_output = [&](uint32_t chunk) {
+        const uint32_t row_base = (head * num_chunks + chunk) * Ct * VtFull;
+        write_value_slice<Ct, Vt, VtFull, Ct>(output_accessor, output, noc, row_base, value_block * Vt);
+    };
+    stream_chunk_outputs<Ct, Kt, late_on_writer != 0>(
+        noc, head, value_block, num_chunks, valid_chunks, peers, write_output);
     // Preserve every valid group's state at its own index. Also publish the last
     // valid state in the final physical slot used by the layer's carry selection.
     if (final_head != head) {
@@ -307,6 +377,7 @@ template <
     uint32_t tail,
     uint32_t init,
     uint32_t emit_outputs,
+    uint32_t parallel_paths,
     uint32_t emit_block_chunks,
     uint32_t late_on_writer,
     uint32_t has_actual_end>
@@ -319,7 +390,9 @@ TT_KERNEL void writer(
     uint32_t peer_y0,
     uint32_t peer_x1,
     uint32_t peer_y1,
-    uint32_t receivers) {
+    uint32_t receivers,
+    uint32_t pair_x,
+    uint32_t pair_y) {
     kda_chronology::Topology topology{};
     uint32_t groups = 0;
     uint32_t valid_chunks = num_chunks;
@@ -332,16 +405,30 @@ TT_KERNEL void writer(
         valid_chunks = topology.valid_chunks(group, groups);
     }
     if constexpr (summary) {
-        write_summary<Ct, Kt, Vt, Vt_full, batch_heads, tail != 0, init != 0, emit_outputs != 0, emit_block_chunks>(
+        write_summary<
+            Ct,
+            Kt,
+            Vt,
+            Vt_full,
+            batch_heads,
+            tail != 0,
+            init != 0,
+            emit_outputs != 0,
+            emit_block_chunks,
+            late_on_writer != 0,
+            parallel_paths != 0>(
             head,
             value_block,
+            pair_x,
+            pair_y,
             group,
             topology.split_group(groups),
             topology.split_in_group(groups),
             topology.has_valid_tail(),
             num_chunks,
             valid_chunks,
-            topology.reset_chunk(group, groups));
+            topology.reset_chunk(group, groups),
+            {peer_x0, peer_y0, peer_x1, peer_y1, receivers});
     } else {
         if (valid_chunks == 0) {
             return;

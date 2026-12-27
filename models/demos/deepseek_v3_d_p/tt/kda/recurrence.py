@@ -337,6 +337,7 @@ def _scan_sp_chunks(
     compute_config: _RecurrenceComputeConfig,
     affine_relay: RelayChunkScan,
     output_norm: OutputNorm | RawOutput,
+    parallel_paths: bool = False,
 ) -> RecurrenceResult:
     """One group per head: the summary writes the packed transform the relay carries (the identity for a rank without a
     head) and each chunk's output terms, from which the relay forms the outputs once it has delivered the rank's entry
@@ -354,6 +355,7 @@ def _scan_sp_chunks(
         compute_kernel_config=compute_config.preparation,
         emit_outputs=True,
         emit_memory_config=affine_relay.terms_memory_config,
+        parallel_paths=parallel_paths,
     )
     # The summary is the chunk terms' last reader: free their L1 before the relay.
     for tensor in grouped.as_kernel_args():
@@ -393,6 +395,7 @@ class KDARecurrence:
             raise ValueError("The preparation L1 mask has seven output bits")
         self.preparation_l1_mask = preparation_l1_mask
         # Opt in only for the 128-channel emitting summary with eight workers per head.
+        self.parallel_summary_paths = False
         # Preparation multiplies the gate by gate_scale before its cumulative sum.
         self._gate_scale = gate_scale
         preparation = ttnn.init_device_compute_kernel_config(
@@ -703,4 +706,5 @@ class KDARecurrence:
             sequence_parallel_axis=self._sequence_parallel_axis,
             affine_relay=self._affine_relay,
             output_norm=output_norm,
+            parallel_paths=self.parallel_summary_paths,
         )
