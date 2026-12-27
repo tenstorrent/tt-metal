@@ -27,12 +27,14 @@ def check_precision(data):
         fields | {"key_planes"},
         fields | {"key_planes", "folded"},
         fields | {"key_planes", "folded", "prompt_m", "prompt_m_up", "prompt_a", "score_cross"},
+        fields | {"key_planes", "folded", "prompt_m", "prompt_m_up", "prompt_a", "score_cross", "value_planes"},
     ):
         raise ValueError("Incomplete precision descriptor")
     if not all(type(n) is int for n in data.values()) or not (
         0 <= data["history"] <= MAMBA
         and 0 <= data["attention"] <= 4
         and 0 <= data.get("key_planes", 0) <= ATTN
+        and ("value_planes" not in data or 1 <= data["value_planes"] <= data["key_planes"])
         and 0 <= data.get("folded", 0) <= min(1, data["history"])
         and 0 <= data.get("prompt_m_up", 0) <= data.get("prompt_m", 0) <= data["history"]
         and data.get("prompt_m", 0) - data.get("prompt_m_up", 0) <= data.get("folded", 0)
@@ -79,12 +81,13 @@ def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
 
 
 def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048, precision=None):
-    history = paired = keys = folded = 0
+    history = paired = keys = values = folded = 0
     if precision is not None:
         check_precision(precision)
         history = precision["history"]
         paired = precision["gate_weights"]
         keys = precision.get("key_planes", 0)
+        values = precision.get("value_planes", 0)
         folded = precision.get("folded", 0)
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
@@ -96,7 +99,7 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2) + history * batch * 1536 * 3 * 2,
         "M out": MAMBA * 1024 * D * 2,
         "QKV": ATTN * 1280 * D * 2,
-        "KV": (2 * ATTN + keys) * batch * context * 128 * 2,
+        "KV": (2 * ATTN + keys + values) * batch * context * 128 * 2,
         "O": ATTN * 1024 * D * 2,
         "router": MOE * (128 * D * 2 + 128 * 4) + paired * 128 * D * 2,
         "shared": expert_bytes([SHARED] * MOE, up_tile, down_tile),
@@ -142,7 +145,12 @@ def split_work(length, precision, start=0):
     # One Qlo @ Khi for split queries, plus Qhi @ Klo at each
     # extended cache. Fully paired scores also issue Qlo @ Klo.
     qk = values["QK+PV"] // (2 * ATTN)
-    values["QK+PV"] += qk * (ATTN * (a >= 3) + precision.get("key_planes", 0) + precision.get("score_cross", 0))
+    values["QK+PV"] += qk * (
+        ATTN * (a >= 3)
+        + precision.get("key_planes", 0)
+        + precision.get("score_cross", 0)
+        + precision.get("value_planes", 0)
+    )
     values["experts"] += precision["experts"] * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
     values["router"] += (precision["gate_input"] + 2 * precision["gate_weights"]) * rows * 84 * 4
     return values

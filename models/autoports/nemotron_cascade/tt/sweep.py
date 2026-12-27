@@ -12,18 +12,20 @@ import torch
 import ttnn
 
 from ..roofline import DRAM, SPEC, decode
-from .attention import split_keys
+from .attention import split_keys, split_values
 from .layer import KERNELS
 from .model import Model, host_tensor, weight_tiles
 
 
 def seed(m):
     keys = split_keys()
+    values = split_values()
+    assert values.issubset(keys)
     layers = [(i, l) for i, l in enumerate(m.layers) if l["mode"] == "ATTENTION"]
     assert len(layers) == 6 and keys.issubset(i for i, _ in layers)
-    assert all(len(l["aux"]) == 2 + (i in keys) for i, l in layers)
+    assert all(len(l["aux"]) == 2 + (i in keys) + (i in values) for i, l in layers)
     cache = [t for _, layer in layers for t in layer["aux"]]
-    assert len(cache) == 12 + len(keys)
+    assert len(cache) == 12 + len(keys) + len(values)
     grid = ttnn.CoreRangeSet(
         [
             ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 8)),
@@ -41,7 +43,7 @@ def seed(m):
         core_ranges=grid,
         runtime_args=rt,
         config=cfg,
-        compile_time_args=[len(cache)],
+        compile_time_args=[len(cache), len(keys), len(values)],
     )
     ttnn.generic_op(cache, ttnn.ProgramDescriptor(cbs=[cb], kernels=[kernel]))
     ttnn.synchronize_device(m.mesh)

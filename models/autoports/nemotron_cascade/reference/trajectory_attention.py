@@ -32,6 +32,9 @@ def run(a, i, idx):
     k, v = [logical(orig[n], table).float() for n in ("k", "v")]
     if "k_low" in orig:
         k += logical(orig["k_low"], table).float()
+    if "v_low" in orig:
+        assert "k_low" in orig
+        v += logical(orig["v_low"], table).float()
     assert k.shape == v.shape == (2, a.length, 128)
     gain, qw, kw, vw, ow = weights(a.weights, i)
 
