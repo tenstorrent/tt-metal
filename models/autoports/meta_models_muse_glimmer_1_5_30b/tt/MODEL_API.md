@@ -36,7 +36,8 @@ class Generator:
 - Compute `tokens[start:end]` at absolute positions and write their KV. `tokens` holds the whole history `[0, end)`;
   `[0, start)` is already in the KV, written by this or by another request. **[checked]**
 - `start` is a multiple of `prefill_align`; `end` is anything. `end - start` is at most `max_num_batched_tokens` +
-  `prefill_align` - 1 from the server, but any length must work. Rows of one call are independent: batch them or loop.
+  `prefill_align` - 1 from the server, but any length must work. Rows come by ascending `start`; one may read
+  blocks that an earlier row of the call writes (tt/packing.py decides which run together).
 - `sample=False`: a chunk that does not finish its prompt. Write the KV, skip the head, return `None`.
 - `sample=True`: `device_sampling` returns the token drawn with `params`, `seed` at index `end`; otherwise the
   last position's final logits `[vocab]` fp32, after the softcap.

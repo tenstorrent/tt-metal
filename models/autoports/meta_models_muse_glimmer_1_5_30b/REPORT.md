@@ -128,6 +128,16 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 | 32768 | 4.45 | 1.69 | 38 % |
 | 131072 | 22.95 | 8.43 | 37 % |
 
+**Short prompts share a prefill chunk (3fb34a3e534, build b13).** A chunk of 512 tokens takes 60 ms and one of 128 takes 24, and the generator ran one prompt per chunk. Now the ends of up to 4 prompts run in one chunk (tt/packing.py) and
+their logits in one head of 4 rows. Expected 59 ms for 4 prompts of 128 tokens; measured from call to first tokens, through the generator:
+
+| prompts of 128 tokens | 1 | 2 | 3 | 4 | 8 | 16 |
+|---|---|---|---|---|---|---|
+| one by one, ms | 25.6 | 50.6 | 76.7 | 105.1 | 201.6 | 407.9 |
+| sharing chunks, ms | 24.5 | 36.0 | 59.3 | 62.6 | 129.1 | 250.9 |
+
+Same bits (tests/test_prefill_pack.py): 12 random calls of 3 to 16 rows, some behind blocks that another row of the same call writes: first tokens, logits, and the K, V of every written position in all layers, the drafter's too. Estimated 1.5 to 2 h, took 0.5 h.
+
 ## Defects found and fixed in the model
 - **Requests that ended the server** (found 2026-12-27 by a second review that drove the whole vLLM server over the stand-in; every one shown there on b11, fixed for b12):
   - a request that comes to the last positions of its context under speculation: a proposal could be left that no cycle had room to check, and an assertion stopped the engine. Such a step now runs plain in the one-row lane (f19de98601f, tests/test_one_token.py);
@@ -323,7 +333,17 @@ tests/test_long_accuracy.py long512k/part262k: the text above extended to 262144
 | 262.9K-263.8K | 937 | 0.00064 | 0.00280 | 99.36 |
 | all | 4271 | 0.00120 | 0.00503 | 99.06 |
 
-Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE reached was 324K. The reference for 395K and 524K is being computed; beyond that no fp32 reference fits the run's hours.
+Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE reached was 324K.
+
+**Up to 395K** (03143f4a127, long512k/part393k; the six stretches above give the same values to the last digit):
+
+| positions | n | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| 394.5K-395.1K, agent text | 615 | 0.00153 | 0.00697 | 98.05 |
+| all seven stretches | 4886 | 0.00125 | 0.00530 | 98.94 |
+
+All stretches together are within the bounds. The new one alone is not, in p95 and top-1; nor is the 32K stretch of the same kind of text (0.00154 / 0.00716 / 98.11), with 360K fewer tokens before it. With 12 and 12 misses in about 620
+tokens each, that points to the text rather than to the depth; one stretch per depth cannot prove it. The reference for 524K is being computed; beyond that no fp32 reference fits the run's hours.
 
 ## Changes outside the model folder
 tt-metal: none by this run. `git diff bringup-base` also shows 43 deleted files of `models/demos/muse_glimmer_30b*`: they come from the setup commit 13cbb50ad31, not from this run.
@@ -345,7 +365,7 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 | setting | value | why |
 |---|---|---|
 | precision | weights and KV bfp8, matmuls HiFi3 in decode and prefill attention, HiFi2 in prefill's feed-forward, sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
-| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 263K so far |
+| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 395K so far |
 | idle connections | stay open for 75 s | vLLM's 5 s lose requests of clients that reuse a connection (Faults found in the setup) |
 | speculation | on: DFlash-2 drafter, for up to 16 users; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
 | sampling | on the device, top_k up to 64 (the card's 1.0 / 0.95 / 64) | no step of the sweep or of the evals was sampled on the host |
