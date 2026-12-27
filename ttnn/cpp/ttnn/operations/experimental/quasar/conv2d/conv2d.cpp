@@ -35,6 +35,7 @@
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/matmul.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_program_config_types.hpp"
+#include "ttnn/operations/experimental/quasar/matmul/device/utilities/matmul_utilities.hpp"
 #include "ttnn/operations/experimental/quasar/halo/halo.hpp"
 #include "ttnn/operations/experimental/quasar/tilize/tilize.hpp"
 #include "ttnn/operations/experimental/quasar/move/move.hpp"
@@ -1176,8 +1177,15 @@ Result conv2d_L1(
             // wide 1x1 weights CB (conv3 256->1024 / 512->2048, downsample) clashes with L1, so spill harder.
             const bool small_bank_mm =
                 device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) < (3ull * 1024 * 1024);
-            const uint32_t kSingleBlockFitTiles = small_bank_mm ? 256u : 512u;
-            const uint32_t kSpillTargetTiles = small_bank_mm ? 64u : 256u;
+            // Quasar: keep the weights ring within what every engine of a node can share with the weights reader
+            // (QUASAR_SHARED_RING_MAX_TILES), whatever the bank size. The ring is one block when K is not split and
+            // two blocks once it is, so a split K block is half of it. That is what lets the matmul run on all
+            // engines of a node, and the finer split measured faster on one engine as well.
+            const uint32_t ring_max_mm =
+                ttnn::operations::experimental::quasar::matmul::utilities::QUASAR_SHARED_RING_MAX_TILES;
+            const bool quasar_mm = device->arch() == tt::ARCH::QUASAR;
+            const uint32_t kSingleBlockFitTiles = quasar_mm ? ring_max_mm : small_bank_mm ? 256u : 512u;
+            const uint32_t kSpillTargetTiles = quasar_mm ? ring_max_mm / 2 : small_bank_mm ? 64u : 256u;
             auto kspill_in0_bw = [&](uint32_t per_core_n) -> uint32_t {
                 if (per_core_n == 0 || per_core_n * full_k_mm <= kSingleBlockFitTiles) {
                     return full_k_mm;

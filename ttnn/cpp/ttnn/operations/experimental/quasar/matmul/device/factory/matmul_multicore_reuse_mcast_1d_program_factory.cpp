@@ -4557,12 +4557,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     uint32_t out_num_blocks_x = in1_num_blocks_x;
     uint32_t out_num_blocks_y = in0_num_blocks_y;
 
+    // The in0 buffer of a sharded in0 exists only when its blocks are copied out of the shard (otherwise compute
+    // reads the shard in place). The sender pushes that copy block by block, like an interleaved in0, so two blocks
+    // are enough; it used to be the whole shard.
     uint32_t in0_block_tiles = in0_block_h * in0_block_w;
     uint32_t in0_CB_tiles = in0_block_tiles;
     if (in0_B == 1 && in1_B > 1) {
         in0_CB_tiles = per_core_M * num_blocks * in0_block_w;
-    } else if (in0_is_sharded) {
-        in0_CB_tiles = num_blocks * per_core_M * in0_block_w * in0_B;
     } else if (in0_B * num_blocks > 1) {
         in0_CB_tiles = in0_CB_tiles * 2;
     }
