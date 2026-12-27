@@ -141,6 +141,37 @@ void kernel_main() {
          work += next_work) {
         const uint32_t i = work / groups;
         const uint32_t lane = work % groups;
+#ifdef GQA_V_WRITER
+        {
+            // With split K the reader streams two 32 KiB operands per
+            // page. Use the other NoC for V. Serial tail cores execute
+            // one writer iteration covering all of their logical lanes.
+            const uint32_t item = work_item(core, i, total);
+            const uint32_t row = solo ? item / 8 * 32 : first_row(item);
+            const uint32_t first = start + row;
+            const uint32_t end = start + minimum(solo ? row + 32 : end_row(item), length);
+            const uint32_t streams = active(first);
+            for (uint32_t l = lane; l < (serial ? streams : lane + 1) && l < streams; ++l) {
+                for (uint32_t page = l; page * 128 < end; page += streams) {
+                    cb_reserve_back(6, 16);
+                    const uint32_t vb = get_write_ptr(6);
+                    const uint32_t base = map[page] * 16;
+                    for (uint32_t j = 0; j < 16; ++j) {
+                        noc_async_read_page(base + j, v, vb + j * 2048);
+                    }
+                    noc_async_read_barrier();
+                    if (page * 128 + 128 > start + length) {
+                        for (uint32_t j = 0; j < 16; ++j) {
+                            const uint32_t off = page * 128 + j / 4 * 32;
+                            zero_after(vb + j * 2048, start + length > off ? start + length - off : 0);
+                        }
+                        noc_async_read_barrier();
+                    }
+                    cb_push_back(6, 16);
+                }
+            }
+        }
+#endif
         if (lanes > 1 && !serial && !solo) {
             const uint32_t row = first_row(work_item(core, i, total));
             const uint32_t n = active(start + row);

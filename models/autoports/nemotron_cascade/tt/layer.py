@@ -677,6 +677,12 @@ def run(
         if mode == "MOE" and not (early_shared or route_union or prompt_tp is not None):
             raise ValueError("Unsupported expert schedule for FP32 partials")
         defines.append(("TP_FP32", "1"))
+    if attention_mode >= 3 and mode == "ATTENTION":
+        gather = int(os.getenv("CASCADE_ATTENTION_GATHER", "0"))
+        if gather not in range(4):
+            raise ValueError("Attention gather flags are 1 for paired RMS and 2 for direct queries")
+        if gather:
+            defines.append(("GQA_GATHER", str(gather)))
     if attention_mode:
         defines.append(("SPLIT_QKV", "1"))
         if attention_mode >= 3:

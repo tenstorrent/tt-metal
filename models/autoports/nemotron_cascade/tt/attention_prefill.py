@@ -20,6 +20,9 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     """
     split_mixed = output.shape[-1] == 2048
     split_key = projected.shape[-1] == 2560
+    stream = int(os.getenv("CASCADE_GQA_V_WRITER", "0"))
+    if stream not in (0, 1):
+        raise ValueError("V stream selection requires 0 or 1")
     if len(aux) != (3 if split_key else 2):
         raise ValueError("Split K and cache buffer count disagree")
     tiles = (length + 31) // 32
@@ -123,6 +126,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     ]
                     + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
                     + ([("SPLIT_KEY", "1")] if split_key else [])
+                    + ([("GQA_V_WRITER", "1")] if split_key and stream else [])
                     + (
                         [("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")]
                         if projected.shape[-1] >= 2304 and projection_mode() == 4

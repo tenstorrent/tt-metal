@@ -45,6 +45,10 @@ inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
 #endif
 }
 
+#ifdef GQA_GATHER
+#include "attention_collect.hpp"
+#endif
+
 template <uint32_t source, uint32_t active, uint32_t target>
 inline void collect(uint32_t core) {
     cb_reserve_back(target, active);
@@ -238,9 +242,13 @@ void kernel_main() {
         }
     }
 #endif
+#if GQA_GATHER & 1
+    cascade_attention::collect_both(core);
+#else
     collect<50, 84, 2>(core);
 #if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV)
     collect<61, 84, 60>(core);
+#endif
 #endif
 #ifdef ROUTER_LO
     // CB50 publishes both halves before the collector barrier. The
@@ -288,7 +296,9 @@ void kernel_main() {
 #ifdef MAMBA
     mamba_collect(core, base);
 #else
-#ifdef SPLIT_QUERY
+#if GQA_GATHER & 2
+    cascade_attention::collect_direct(core);
+#elif defined(SPLIT_QUERY)
     // Split columns publish two components at CB6 slots 0 and 1.
     // Retire normalized CB2 before aliasing it.
     cb_reserve_back(4, cascade_query::stride);

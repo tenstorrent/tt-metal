@@ -105,7 +105,9 @@ inline void mixer(uint32_t core) {
     constexpr uint32_t planes = 1;
 #endif
     cb_reserve_back(5, 32 * planes);
+#if !(GQA_GATHER & 2)
     cb_wait_front(12, 1);
+#endif
     auto* info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(12));
     const uint32_t pos = info[0], last_page = info[1];
     const uint32_t row = adaptive ? info[2] : core / group;
@@ -122,11 +124,12 @@ inline void mixer(uint32_t core) {
         clear_tiles(get_write_ptr(28), 4 * planes);
     }
     if (lane < n) {
+        const auto packed = get_read_ptr(4);
+#if !(GQA_GATHER & 2)
         cb_reserve_back(11, cascade_query::tiles);
         const auto q = get_write_ptr(11);
         clear_tiles(q, cascade_query::tiles);
         noc_async_read_barrier();
-        const auto packed = get_read_ptr(4);
         for (uint32_t h = 0; h < 8; ++h) {
             for (uint32_t t = 0; t < 4; ++t) {
                 for (uint32_t half = 0; half < 2; ++half) {
@@ -143,6 +146,7 @@ inline void mixer(uint32_t core) {
                 }
             }
         }
+#endif
         if (lane == ((pages - 1) % 96) / span(pages, slots)) {
             append(packed + 32 * 2048, get_arg_val<uint32_t>(16), row, pos, last_page);
             append(packed + 36 * 2048, get_arg_val<uint32_t>(17), row, pos, last_page);

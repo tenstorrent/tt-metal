@@ -212,6 +212,79 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
     return result
 
 
+def decode_history(mesh, pool, layer, cache, mapping, args):
+    """Replay identical one-user steps with every requested gather scheme."""
+    original = load(args.teacher / "full4.pt")
+    collective = Collective(mesh, 1, pool)
+    output = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
+    for position in (1048575, 32768, 128, 0):
+        inputs = upload(mesh, original[position : position + 1].expand(32, -1), dtype=ttnn.float32)
+        info = torch.full((1, 32), -1, dtype=torch.int32)
+        info[0, 0], info[0, 1] = 0, position
+        metadata = ttnn.to_device(host_tensor(mesh, info), mesh)
+
+        def pair():
+            for site in (0, 1):
+                run(
+                    mesh,
+                    1,
+                    x=inputs,
+                    output=output,
+                    aux=cache,
+                    metadata=metadata,
+                    pages=mapping,
+                    collective=collective,
+                    site=site,
+                    **layer,
+                )
+
+        expected = None
+        for gather in args.gathers:
+            os.environ["CASCADE_ATTENTION_GATHER"] = str(gather)
+            print("B1 history", position, gather, flush=True)
+            pair()
+            got = download(output, 2688)[:, 0]
+            assert torch.isfinite(got).all() and torch.equal(got, got[:1].expand_as(got))
+            if expected is None:
+                expected = got
+            torch.testing.assert_close(got, expected, atol=0, rtol=0)
+            us = timing(mesh, pair, 1)
+            torch.testing.assert_close(download(output, 2688)[:, 0], expected, atol=0, rtol=0)
+            print("B1 exact us", position, gather, us, flush=True)
+
+
+def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping):
+    """Run both V schedules at the last page and compare all ranks."""
+    for writer in (1, 0, 1):
+        os.environ["CASCADE_GQA_V_WRITER"] = str(writer)
+        for n in (1024, 128):
+            scratch = upload(mesh, torch.zeros_like(baseline), True)
+
+            def call():
+                attention_prefill.run(
+                    mesh,
+                    z,
+                    scratch,
+                    cache,
+                    positions[-1 if n == 128 else 0],
+                    mapping,
+                    n,
+                    packed_start=896 if n == 128 else None,
+                )
+
+            call()
+            ttnn.synchronize_device(mesh)
+            samples = []
+            for _ in range(5):
+                begin = time.perf_counter()
+                call()
+                ttnn.synchronize_device(mesh)
+                samples.append(1000 * (time.perf_counter() - begin))
+            obs = download(scratch, mixed.shape[-1])
+            torch.testing.assert_close(obs[:, -n:], baseline[:, -n:], atol=0, rtol=0)
+            print("V writer exact ms", n, writer, statistics.median(samples), samples, flush=True)
+
+
 def max_teacher(mesh, pool, weights, args):
     """Compare the last 1024 prompt rows to the exact 1M FP32 trajectory."""
     directory = args.teacher
@@ -310,6 +383,10 @@ def max_teacher(mesh, pool, weights, args):
                 attention_prefill.run(mesh, z, scratch, cache, meta, mapping, 128, packed_start=offset * 128)
             torch.testing.assert_close(download(scratch, m_width), baseline, atol=0, rtol=0)
             print("L5 T1024 and eight T128 exact", mode, flush=True)
+        if args.probe_v:
+            prefill_history(mesh, z, mixed, baseline, cache, positions, mapping)
+        if args.gathers:
+            decode_history(mesh, pool, layer, cache, mapping, args)
 
 
 def exercise(mesh, args):
@@ -328,7 +405,17 @@ def exercise(mesh, args):
             seed = None
             decode = None
             for n in sorted(set(args.sizes), reverse=True):
-                result = measure(mesh, pool, layer, x, ref, i, n, mode, seed, i == args.layers[0], args)
+                expected = None
+                for gather in args.gathers if args.gathers and n < 32 else [None]:
+                    if gather is not None:
+                        print("gather", gather, flush=True)
+                        os.environ["CASCADE_ATTENTION_GATHER"] = str(gather)
+                    result = measure(mesh, pool, layer, x, ref, i, n, mode, seed, i == args.layers[0], args)
+                    if expected is None:
+                        expected = result
+                    else:
+                        for key in expected:
+                            torch.testing.assert_close(result[key], expected[key], atol=0, rtol=0)
                 if n >= 32:
                     if seed is None:
                         seed = result
@@ -356,7 +443,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--split-key", action="store_true", help="Exercise a third K residual buffer for all test layers"
     )
+    parser.add_argument("--gathers", type=int, nargs="+", choices=range(4))
+    parser.add_argument("--probe-v", action="store_true")
     args = parser.parse_args()
+    if args.probe_v and (not args.teacher or not args.split_key):
+        parser.error("--probe-v requires --teacher and --split-key")
+    if args.gathers and (args.gathers[0] != 0 or len(args.modes) != 1 or args.modes[0] < 3):
+        parser.error("Gather trials require a leading 0 control and one split-query mode")
     if args.split_key and min(args.modes) < 3:
         parser.error("--split-key requires --modes 3 or 4")
     torch.set_num_threads(2)
