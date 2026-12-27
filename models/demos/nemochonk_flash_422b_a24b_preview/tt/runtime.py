@@ -90,84 +90,74 @@ class FlashRuntime(TtPrefillRuntime):
             acknowledge_corruptible(self._trace_output)
 
     def _forward_traced(self, kv_caches):
-        return self._forward_flash(kv_caches, self.config.forward_chunks)
+        if self.config.forward_chunks > 1:
+            return self._forward_traced_packed(kv_caches)
+        # A short placeholder selects the masked head. The device record supplies
+        # the actual length on replay, for both full chunks and short tails.
+        return self._run(
+            self._trace_input,
+            kv_caches,
+            [PrefillChunk(0, 0, CHUNK - 1)],
+            self._trace_d2h_service,
+            self._trace_metadata_msg,
+            records=[(self._trace_metadata.scalars, self._trace_metadata_msg)],
+        )
 
     def _forward_traced_packed(self, kv_caches, active_chunks=None):
-        # Blaze records additional graphs for the live prefixes that fit.
-        # Every graph shares the full trace's socket buffers and cache owners.
         width = self.config.forward_chunks
         live = width if active_chunks is None else active_chunks
         if width != 4 or not 1 <= live <= width:
             raise ValueError("Expected 1 to 4 live chunks for an F4 trace")
-        return self._forward_flash(kv_caches, live)
-
-    def _forward_flash(self, kv_caches, live):
-        """Use the same per-lane records for recurrent state and ordered layer acknowledgments."""
-        width = self.config.forward_chunks
-        if width == 1:
-            # Choose the masked MoE head. The device record supplies the
-            # real length for both full chunks and short tails.
-            chunks = [PrefillChunk(0, 0, CHUNK - 1)]
-            padding = self._trace_metadata_msg
-            records = [(self._trace_metadata.scalars, padding)]
-        else:
-            chunks = [PrefillChunk(0, i * CHUNK, (i + 1) * CHUNK) for i in range(live)]
-            records = [
-                (meta.scalars, ack) for meta, ack in zip(self._packed_metadata, self._packed_ack_records, strict=True)
-            ]
-            padding = self._packed_padding.forward_metadata
-
-        def ack(layer, lane, chunk):
-            send_layer_ack(
-                mesh_device=self.mesh_device,
-                global_layer_idx=layer,
-                tag_layer=True,
-                d2h_service=self._trace_d2h_service,
-                metadata_msg=records[lane][1],
-                on_layer_complete=None,
-                trace_controller=self._controller,
-            )
-
-        # The startup drain covers only the warm forward at capture.
-        # Suppress acknowledgments during the earlier compile passes.
-        notify = self.compiled and (self._trace_d2h_service is not None or self._controller.has_layer_ack())
-        x = self._trace_input
-        out, _ = self.model.forward(
-            x if self.config.is_first_rank else from_planes(x),
+        chunks = [PrefillChunk(0, i * CHUNK, (i + 1) * CHUNK) for i in range(live)]
+        records = [(m.scalars, ack) for m, ack in zip(self._packed_metadata, self._packed_ack_records, strict=True)]
+        return self._run(
+            self._trace_input,
             kv_caches,
-            chunks=pad_chunks(chunks, width),
-            prefix_lengths={0: 0},
-            device_chunks=records,
-            moe_metadata=padding,
-            on_write=ack if notify else None,
+            pad_chunks(chunks, width),
+            self._trace_d2h_service,
+            self._packed_padding.forward_metadata,
+            records=records,
         )
-        return None if self.config.is_last_rank else to_planes(out)
 
     def _check_state(self, state):
         # Traces capture this allocation and its live prefix lengths together.
         if state is not self._state:
             raise ValueError("Flash was compiled with a different cache")
 
-    def _validated_prefixes(self, chunks):
+    def _prefixes(self, chunks):
+        # A fresh request may replace an older, longer prefix on this slot.
         prefixes = self._state.live_prefixes.copy()
         for c in chunks:
             if not c.is_empty and c.actual_start == 0:
                 prefixes[c.slot_id] = 0
-        return prefixes, self.model.stage.validate_forward(chunks, prefix_lengths=prefixes)
+        return prefixes
 
-    def _run(self, x, state, chunks, d2h_service, metadata_msg):
-        if d2h_service is not None and self._layer_completion_sink is not None:
-            raise ValueError("Choose one layer completion transport")
-        if d2h_service is not None and len(chunks) == 1 and metadata_msg is None:
-            raise ValueError("F1 device acknowledgments require socket metadata")
-        prefixes, _ = self._validated_prefixes(chunks)
-        if d2h_service is not None and len(chunks) > 1:
-            self._ensure_packed_ack_records()
-            self._write_packed_ack_records(chunks)
+    def _run(self, x, state, chunks, d2h_service, metadata_msg, *, records=None):
+        """Eager runs and trace captures share the same layer order and completion path."""
+        capturing = records is not None
+        if capturing:
+            # Warm-up precedes the startup drain. Only capture should emit acknowledgments.
+            notify = self.compiled and (d2h_service is not None or self._controller.has_layer_ack())
+            prefixes = {0: 0}
+        else:
+            prefixes = self._prefixes(chunks)
+            if d2h_service is not None and self._layer_completion_sink is not None:
+                raise ValueError("Choose one layer completion transport")
+            if d2h_service is not None:
+                if len(chunks) > 1:
+                    # Reject a malformed pack before touching the live acknowledgment records.
+                    self.model.stage.validate_forward(chunks, prefix_lengths=prefixes)
+                    self._ensure_packed_ack_records()
+                    self._write_packed_ack_records(chunks)
+                elif metadata_msg is None:
+                    raise ValueError("F1 device acknowledgments require socket metadata")
+            notify = d2h_service is not None or self._layer_completion_sink is not None
 
         def ack(layer, lane, c):
             record = metadata_msg
-            if d2h_service is not None and len(chunks) > 1:
+            if capturing:
+                record = records[lane][1]
+            elif d2h_service is not None and len(chunks) > 1:
                 record = self._packed_ack_records[lane]
             send_layer_ack(
                 mesh_device=self.mesh_device,
@@ -175,48 +165,30 @@ class FlashRuntime(TtPrefillRuntime):
                 tag_layer=True,
                 d2h_service=d2h_service,
                 metadata_msg=record,
-                on_layer_complete=self._layer_complete_cb(c.slot_id, c.actual_start, c.actual_end),
-                trace_controller=None,
+                on_layer_complete=None
+                if capturing
+                else self._layer_complete_cb(c.slot_id, c.actual_start, c.actual_end),
+                trace_controller=self._controller if capturing else None,
             )
 
-        inputs = x if self.config.is_first_rank else from_planes(x)
-        notify = d2h_service is not None or self._layer_completion_sink is not None
-
         out, updated = self.model.forward(
-            inputs,
+            x if self.config.is_first_rank else from_planes(x),
             state,
             chunks=chunks,
             prefix_lengths=prefixes,
+            device_chunks=records,
             moe_metadata=metadata_msg,
             on_write=ack if notify else None,
-            after_layer=self._on_layer_hidden,
+            after_layer=None if capturing else self._on_layer_hidden,
         )
         result = None if self.config.is_last_rank else to_planes(out)
-        # CQ-ordered submissions may follow immediately. Host callbacks synchronize
-        # in send_layer_ack, device records stay ordered behind their writes.
-        state.live_prefixes.update(updated)
+        if not capturing:
+            state.live_prefixes.update(updated)
         return result
 
-    def prefill_chunk(
-        self,
-        input_tensor,
-        kv_caches,
-        *,
-        slot_id,
-        actual_start,
-        actual_end,
-        request_id=None,
-        d2h_service=None,
-        metadata_msg=None,
-    ):
-        return self.prefill_forward(
-            input_tensor,
-            kv_caches,
-            [PrefillChunk(slot_id, actual_start, actual_end)],
-            request_id=request_id,
-            d2h_service=d2h_service,
-            metadata_msg=metadata_msg,
-        )
+    def prefill_chunk(self, input_tensor, kv_caches, *, slot_id, actual_start, actual_end, **kwargs):
+        chunk = PrefillChunk(slot_id, actual_start, actual_end)
+        return self.prefill_forward(input_tensor, kv_caches, [chunk], **kwargs)
 
     def prefill_forward(self, input_tensor, kv_caches, chunks, *, request_id=None, d2h_service=None, metadata_msg=None):
         if not self.compiled:
@@ -231,7 +203,7 @@ class FlashRuntime(TtPrefillRuntime):
             raise RuntimeError("Capture the Flash stage before replay")
         if metadata_msg is None or (d2h_service is not None and d2h_service is not self._trace_d2h_service):
             raise ValueError(f"Traced F{width} requires socket metadata and pre-registered completion transport")
-        _, updated = self._validated_prefixes(chunks)
+        updated = self.model.stage.validate_forward(chunks, prefix_lengths=self._prefixes(chunks))
         aligned = all(c.is_empty or c.actual_start % CHUNK == 0 for c in chunks)
         first = chunks[0]
         if not aligned:

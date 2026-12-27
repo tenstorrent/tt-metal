@@ -47,9 +47,11 @@ class FlashDecoderStage:
                 sp_axis=0,
                 tp_axis=1,
             )
-        self.layers = [
-            FlashLayer(mesh, weights.cfg, self.stage, i, weights.layer(i), cache_path=cache)
-            for i in self.stage.layout.layers
+        self.layers = self._load_layers(weights, self.stage.layout.layers, cache)
+
+    def _load_layers(self, weights, layer_ids, cache):
+        return [
+            FlashLayer(self.mesh, weights.cfg, self.stage, i, weights.layer(i), cache_path=cache) for i in layer_ids
         ]
 
     def warm_eager_transport(self, state):
@@ -107,7 +109,7 @@ class FlashDecoderStage:
         # The serving endpoint consumes only the last GDP state. A reference
         # comparison requesting hidden rows still observes the full final layer.
         state_only = self.kv_only_last_layer and after_layer is None
-        for layer_id, layer in enumerate(self.layers, start=stage.layout.layers[0]):
+        for layer in self.layers:
             streams = layer(
                 streams,
                 state,
@@ -115,10 +117,10 @@ class FlashDecoderStage:
                 on_write=on_write,
                 device_chunks=device_chunks,
                 moe_kwargs=moe_kwargs,
-                state_only=state_only and layer_id == stage.layout.layers[-1],
+                state_only=state_only and layer.layer == stage.layout.layers[-1],
             )
             if after_layer is not None:
-                after_layer(layer_id, streams)
+                after_layer(layer.layer, streams)
         if state_only:
             assert streams is None
             return None, updated

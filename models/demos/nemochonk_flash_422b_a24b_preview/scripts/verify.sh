@@ -62,9 +62,9 @@ run_half() {
     export M5_RANK=$2
     local trace="$pkg/tests/layers/test_trace.py"
     local traces=("$trace::test_trace" "$trace::test_f1_tail_dispatch")
-    if [[ $2 == 1 ]]; then traces=("$trace::test_packed_trace"); fi
+    if [[ $2 == 1 ]]; then traces=("$trace::test_packed_trace" "$pkg/tests/layers/test_layer.py::test_terminal_state_matches_full_layer"); fi
     run_suite "$half-blocks" \
-        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models test_ffn test_sparse_mla blocks test_trace" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models test_ffn test_sparse_mla blocks test_trace test_layer" \
         bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         "$donor/kda/components/test_qkv_convolution_exchange.py" \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
