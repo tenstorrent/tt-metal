@@ -7,7 +7,7 @@ import torch
 
 import ttnn
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import compute_config
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.projections import compute_config
 from tt_py_test_utils_common.measure.trace import TracedStep
 
 

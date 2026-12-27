@@ -13,11 +13,12 @@ from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING, acknowledg
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_host
-from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import _traced_times
+from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import _to_host, _traced_times
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import within_tolerance
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.operation_cost import dsa_row_counts
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import global_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     check_dispatch_traffic,
     check_placement,
@@ -39,11 +40,7 @@ def tensor_digest(t):
 
 
 def _read(mesh, t, width):
-    return (
-        ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
-        .float()
-        .reshape(width * CHUNK, 5632)
-    )
+    return _to_host(t, mesh, width * CHUNK, 5632)
 
 
 def _exact(a, b, *, name):
@@ -97,8 +94,7 @@ def measure_block(
     if block in ("moe", "gdp"):
         result["output_sha256"] = tensor_digest(actual)
     if attention is not None:
-        composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(0, 1))
-        picks = ttnn.to_torch(selected.pop(), mesh_composer=composer).reshape(16, 160, 2048).int()
+        picks = global_ids(mesh, selected.pop())
         compact = attention._full_layer_dispatches(start, None)
         vk_only = attention._sparse_kv_gather_buffer.shape[-1] == 528
         counts = dsa_row_counts(

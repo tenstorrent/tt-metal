@@ -4,14 +4,15 @@
 """One Flash transformer layer in the stage-local three-stream layout."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
 
 from .dsa_attention import FlashDsa
 from .gdp_block import FlashGDP
-from .mlp import TtDenseMlp
+from .model_config import FlashConfig
 from .moe import FlashMoE, moe_forward_kwargs
-from .norm import TtWideRead
-from .residual import TtWideWrite
+from .projections import compute_config
 from .stage import CHUNK
+from .wide import TtWideRead, WideMix
 
 
 class FlashLayer:
@@ -41,7 +42,7 @@ class FlashLayer:
             )
 
         def write(name):
-            return TtWideWrite(
+            return WideMix.writer(
                 mesh,
                 w[name + "_connection.writer.write_logit"],
                 w[name + "_connection.writer.discount.retention_logit"],
@@ -70,9 +71,19 @@ class FlashLayer:
             self.ffn_read = read("ffn")
             self.ffn_write = write("ffn")
         if self.ffn == "dense":
-            self.feed_forward = TtDenseMlp(
-                mesh, w["ffn.ffn.w1.weight"], w["ffn.ffn.w2.weight"], cfg["activation_tanh_clamp_scale"]
+            self.feed_forward = TtFfn(
+                mesh,
+                {"up_proj": w["ffn.ffn.w1.weight"], "down_proj": w["ffn.ffn.w2.weight"]},
+                emb_dim=FlashConfig.EMB_SIZE,
+                hidden_dim=cfg["intermediate_size"],
+                num_links=2,
+                topology=ttnn.Topology.Ring,
+                compute_kernel_config=compute_config(mesh),
+                activation=FlashConfig.FFN_ACTIVATION,
+                activation_tanh_clamp_scale=cfg["activation_tanh_clamp_scale"],
+                fuse_tp_collectives=True,
             )
+            self.feed_forward.prepare_fused(CHUNK // mesh.shape[0])
         elif self.ffn == "moe":
             self.shortcut = TtWideRead(
                 mesh,

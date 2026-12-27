@@ -8,13 +8,12 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tt.kda.config import kimi_k3_program_config, tuned_projection_matmul_configs
-from models.demos.deepseek_v3_d_p.tt.kda.kda import _HistoryExchange
+from models.demos.deepseek_v3_d_p.tt.kda.kda import _HistoryExchange, tp_gather_matmul_kwargs, tp_gather_projection
 from models.demos.deepseek_v3_d_p.tt.kda.recurrence import KDARecurrence
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import RawOutput, SlabEntry
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
 
-from .norm import compute_config
-from .projections import GatheredProjection640, output_projection
+from .projections import compute_config, output_projection
 from .stage import CHUNK, DEPTH
 
 _Q, _K, _V = 1536, 4608, 2304  # 12 padded heads, one Q and three K/V updates.
@@ -113,9 +112,6 @@ class FlashGDP:
         def per_head(key):
             return _group(w["attention." + key], indices)
 
-        def projection(x):
-            return put(x.reshape(-1, 5632).T[None, None], (None, 3), ttnn.bfloat8_b)
-
         def qkv(q, k, v):
             # Slab pages are contiguous per SP owner within Q, K and V independently.
             return torch.cat(
@@ -139,7 +135,8 @@ class FlashGDP:
         project_rows = torch.cat(
             [activations[:, keep], gate, scalars(per_head("w_decay.weight")), scalars(per_head("w_beta.weight"))], 1
         )
-        self.main = projection(torch.nn.functional.pad(project_rows, (0, 0, 0, _PROJECTED_WIDTH - _ZERO_OFFSET)))
+        padded = torch.nn.functional.pad(project_rows, (0, 0, 0, _PROJECTED_WIDTH - _ZERO_OFFSET))
+        self.main = put(padded.reshape(-1, 5632).T, (None, 1), ttnn.bfloat8_b)
         self.out = put(
             _channels(_group(w["attention.wo.weight"].T, indices), 1, 64).reshape(-1, 5632)[None, None],
             (None, 2),
@@ -170,7 +167,7 @@ class FlashGDP:
         self.out_fidelity = cfg.output_projection_math_fidelity
         self.out = ttnn.reshape(self.out, (self.out.shape[2], self.out.shape[3]))
         # The gate and four scalar tiles are part of the same TP gather and matmul.
-        self.main_program, _ = tuned_projection_matmul_configs(
+        program, _ = tuned_projection_matmul_configs(
             ttnn.CoreCoord(11, 10),
             640,
             self.main.shape[-1],
@@ -178,7 +175,17 @@ class FlashGDP:
             self.out.shape[1],
             weight_dtype=self.main.dtype,
         )
-        self.project = GatheredProjection640(mesh, self.main, self.main_program, self.main_cfg, dtype=ttnn.bfloat16)
+        self._tp_gather_kwargs = tp_gather_matmul_kwargs(
+            mesh,
+            layout.blk,
+            self.main.shape[0],
+            program,
+            program.compute_with_storage_grid_size,
+            ttnn.Topology.Ring,
+            1,
+            2,
+            k_block=11,
+        )
         self.conv_cfg = compute_config(mesh)
         self.exchange = _HistoryExchange.shared(mesh, _CONV_WIDTH)
         # On 12x10 Blackhole keep six terms in L1. The FP32 V and K terms take
@@ -223,7 +230,7 @@ class FlashGDP:
         )
         # Reserve before the history exchange barrier. A peer may enter the relay before this rank.
         self.scan.reserve_affine_relay()
-        main = self.project(x)
+        main = tp_gather_projection(ttnn.reshape(x, (1, 640, 1408)), self.main, self.main_cfg, self._tp_gather_kwargs)
         reservation = None
         if self.scan.preparation_l1_mask:
             # Free a contiguous region for preparation. The projection

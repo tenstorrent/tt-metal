@@ -180,7 +180,10 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
     )
     monkeypatch.setattr(ffn.moe_block_utils, "plan_moe_head", lambda *args: SimpleNamespace(ok=False))
 
-    first, second, other = (FlashMoE(mesh, i, weights) for i in range(3))
+    first, other = (FlashMoE(mesh, i, weights) for i in (0, 2))
+    second = FlashMoE(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
+    assert not torch.equal(first.checkpoint_ids, second.checkpoint_ids)
+    assert torch.equal(*(op.checkpoint_ids[op.host_sd["router_to_expert"]] for op in (first, second)))
     # A different adapter can share mesh and options but need another layout.
     other.model_config = type("OtherConfig", (first.model_config,), {})
     try:

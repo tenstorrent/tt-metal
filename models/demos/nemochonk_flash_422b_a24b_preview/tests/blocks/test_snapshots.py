@@ -74,6 +74,7 @@ def test_gdp_export(mesh_device, device_params):
 def test_dsa_export(mesh_device, device_params, request, layer_reference):
     """Load the final DSA layer and check both caches at the same live cut."""
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.dsa_attention import FlashDsa
 
     mesh = mesh_device
@@ -100,13 +101,7 @@ def test_dsa_export(mesh_device, device_params, request, layer_reference):
     for slot, start, length in ((1, 0, 2560), (0, 0, 672), (0, 672, 2560), (1, 2560, 641), (0, 0, 1)):
         x = torch.randn(2560, 5632, generator=generator, dtype=torch.bfloat16)
         order = rotate_chunk_tokens(list(range(2560)), start, 4)
-        device_x = ttnn.from_torch(
-            x[order][None, None],
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
-        )
+        device_x = chunk_to_device(mesh, x[order][None, None], (2, 3))
         end = start + length
         output = att(device_x, state.dsa, slot=slot, start=start, end=end)
         ctx = ref.chunk_context(layer, start, length, refs[slot])

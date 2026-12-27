@@ -882,6 +882,49 @@ def test_prepare_chunk_recurrence_mixed_l1(device: ttnn.Device) -> None:
             torch.testing.assert_close(ttnn.to_torch(actual), ttnn.to_torch(expected), rtol=0, atol=0)
 
 
+def test_prepare_chunk_recurrence_compact_gdp_terms(device: ttnn.Device) -> None:
+    """Three updates per token. Compare every live term with the expanded KDA input, including partial tiles."""
+    rows, heads = 640, 12
+    generator = torch.Generator().manual_seed(2945)
+
+    def rand(*shape):
+        return torch.randn(rows, *shape, generator=generator).bfloat16()
+
+    def owner_order(t):
+        # Four owners, each with three consecutive heads for each update.
+        return t.reshape(rows, 3, 4, 3, -1).transpose(1, 2)
+
+    prepare = ttnn.experimental.kda.prepare_chunk_recurrence
+    for live in (640, 1, 11, 22, 31, 32, 33, 638, 639):
+        q, k, v = rand(heads, 128), rand(3, heads, 128), rand(3, heads, 64)
+        decay, beta = -rand(heads).abs() * 0.125, rand(3, heads)
+        for x in (k, v, decay, beta):
+            x[live:] = torch.nan
+        # The first update applies the decay, and only the third emits a query.
+        queries, gates = torch.zeros_like(k), torch.zeros_like(beta)
+        queries[:, 2], gates[:, 0] = q, decay
+        beta = torch.nn.functional.pad(beta, (0, 20))
+        expanded = (queries, k, torch.nn.functional.pad(v, (0, 64)), gates, beta)
+        compact = (q, owner_order(k), owner_order(v), torch.nn.functional.pad(decay, (0, 20)), beta)
+        inputs = _device_inputs(tuple(x.reshape(1, rows * 3, -1) for x in expanded), device)
+        packed = tuple(
+            _to_device(x.reshape(1, rows, -1), device, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
+            for x in compact
+        )
+        opts = dict(
+            actual_start=make_actual_start(device, 0),
+            actual_end=make_actual_start(device, 3 * live),
+            output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK,
+            compute_kernel_config=_production_compute_config(device),
+        )
+        expected = prepare(*inputs, heads, **opts)
+        actual = prepare(*packed, heads, compact_gdp=True, **opts)
+        chunks = -(-(3 * live) // CHUNK_SIZE)
+        for a, b in zip(actual, expected, strict=True):
+            assert a.dtype == b.dtype and a.shape == b.shape
+            torch.testing.assert_close(ttnn.to_torch(a)[:, :chunks], ttnn.to_torch(b)[:, :chunks], atol=0, rtol=0)
+
+
 def test_prepare_chunk_recurrence_compact_gdp_contract(device: ttnn.Device, expect_error: Callable) -> None:
     """Only the explicit compact layout can reinterpret three updates as one row."""
     prepare = ttnn.experimental.kda.prepare_chunk_recurrence

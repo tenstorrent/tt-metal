@@ -39,6 +39,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn, tile_pair_interleave
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.tt_transformers.tt.ccl import get_num_links
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -392,57 +393,115 @@ def test_ffn_fused_rows_position_invariant(mesh_device, device_params, num_links
             )
 
 
-def _glm_fused_ffn(mesh_device, device_params, rows):
+def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
     tp_axis = 1
-    emb_dim, hidden_dim = GLM53Config.EMB_SIZE, GLM53Config.INTERMEDIATE_SIZE
+    emb_dim, hidden_dim = config.EMB_SIZE, config.INTERMEDIATE_SIZE
     torch.manual_seed(0)
+    weights = {}
+    options = {}
+    if config is FlashConfig:
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.projections import compute_config
+
+        options.update(
+            activation=config.FFN_ACTIVATION,
+            activation_tanh_clamp_scale=config.ACTIVATION_TANH_CLAMP_SCALE,
+            compute_kernel_config=compute_config(mesh_device),
+        )
+    else:
+        weights["gate_proj"] = torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5
+    weights["up_proj"] = torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5
+    weights["down_proj"] = torch.randn(emb_dim, hidden_dim) * hidden_dim**-0.5
     tt_model = TtFfn(
         mesh_device=mesh_device,
-        torch_weights={
-            "gate_proj": torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5,
-            "up_proj": torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5,
-            "down_proj": torch.randn(emb_dim, hidden_dim) * hidden_dim**-0.5,
-        },
+        torch_weights=weights,
         emb_dim=emb_dim,
         hidden_dim=hidden_dim,
         num_links=2,
         topology=per_axis_topology(device_params["fabric_config"])[tp_axis],
         activations_dtype=ttnn.bfloat16,
         weights_dtype=ttnn.bfloat8_b,
-        activation=ACTIVATION_SILU,
+        **options,
         tp_axis=tp_axis,
         fuse_tp_collectives=True,
     )
     assert tt_model.fuses_tp_collectives, "the fused path was not taken on this mesh"
+    x = torch.randn(rows, emb_dim)
     tt_input = ttnn.from_torch(
-        torch.randn(rows, emb_dim),
+        x,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(None, -1)),
         layout=ttnn.TILE_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
-    return tt_model, tt_input
+    expected = None
+    if not tt_model.gated:
+        from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import clamped_relu2
+
+        z = clamped_relu2((x @ weights["up_proj"].T).bfloat16(), config.ACTIVATION_TANH_CLAMP_SCALE)
+        expected = z.float() @ weights["down_proj"].T
+    return tt_model, tt_input, expected
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.parametrize(
-    "mesh_device, device_params",
+    "mesh_device, device_params, config",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            GLM53Config,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
-        )
+        ),
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(
+                fabric_payload_size=FlashConfig.FABRIC_PAYLOAD_SIZE, l1_small_size=FlashConfig.L1_SMALL_SIZE
+            ),
+            FlashConfig,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="flash-torus-x-4x4",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_ffn_packed_prefix_matches_full(mesh_device, device_params):
+def test_ffn_packed_prefix_matches_full(mesh_device, device_params, config):
     """A change of pack height must not perturb the inputs to the next MoE router."""
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP
-    model, x = _glm_fused_ffn(mesh_device, device_params, 4 * chunk)
-    model.prepare_fused(4 * chunk)
+    model, x, expected = _fused_ffn(mesh_device, device_params, 4 * chunk, config)
+    model.prepare_fused(4 * chunk if model.gated else chunk)
     full = model(x, packed=True)
+    if expected is not None:
+        from tt_py_test_utils_common.measure.accuracy import assert_accurate
+
+        assert model.gate_up_proj.dtype == model.down_proj.dtype == ttnn.bfloat8_b
+        assert model.compute_kernel_config.math_fidelity == ttnn.MathFidelity.HiFi4
+        assert model.compute_kernel_config.fp32_dest_acc_en
+        shards = expected.chunk(mesh_device.shape[1], -1)
+        for j, part in enumerate(ttnn.get_device_tensors(full)):
+            assert_accurate(
+                shards[j % len(shards)],
+                ttnn.to_torch(part).float(),
+                name="dense",
+                pcc_threshold=0.99,
+                nrmse_threshold=0.10,
+            )
+
+        # Check rounding at the soft cap separately, before the down projection can hide it.
+        a = ttnn.from_torch(
+            torch.linspace(-40, 40, 4096).reshape(32, 128),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+        )
+        capped = ttnn.typecast(ttnn.unary_chain(a, model.relu2[:3]), ttnn.bfloat16)
+        separate = ttnn.unary_chain(
+            capped, [ttnn.UnaryWithParam(op) for op in (ttnn.UnaryOpType.RELU, ttnn.UnaryOpType.SQUARE)]
+        )
+        fused = ttnn.unary_chain(a, model.relu2)
+        assert torch.equal(
+            ttnn.to_torch(ttnn.get_device_tensors(fused)[0]), ttnn.to_torch(ttnn.get_device_tensors(separate)[0])
+        )
     for count in (1, 2, 3):
         rows = count * chunk
         prefix = ttnn.slice(x, (0, 0), (rows, x.shape[-1]))
@@ -478,7 +537,7 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     require_high_power("[RING, RING] 4x4 dense FFN perf")
     require_realtime_profiler("dense FFN perf")
     rows = PREFILL_CHUNK_TOKENS_PER_CHIP
-    tt_model, tt_input = _glm_fused_ffn(mesh_device, device_params, rows)
+    tt_model, tt_input, _ = _fused_ffn(mesh_device, device_params, rows)
 
     samples = device_samples_us(mesh_device, lambda: tt_model(tt_input))
     median_us = statistics.median(samples)

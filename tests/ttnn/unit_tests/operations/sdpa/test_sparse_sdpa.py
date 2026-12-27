@@ -202,14 +202,19 @@ def test_sparse_sdpa_scaled_fp8_kv_multi_query_tile(device):
 
 
 @run_for_blackhole()
-@pytest.mark.parametrize("whole_queries", [False, True], ids=["flash_rows", "one_query_per_core"])
-def test_sparse_sdpa_scaled_fp8_vk(device, expect_error, whole_queries):
+@pytest.mark.parametrize("case", ["flash_rows", "one_query_per_core", "causal_window"])
+def test_sparse_sdpa_scaled_fp8_vk(device, expect_error, case):
     """Check separate V and K columns with and without the split-K merge."""
-    H, T, TOPK = 32, 4096, 2048
+    H, T, TOPK = 32, (2560 if case == "causal_window" else 4096), 2048
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
+    whole_queries = case == "one_query_per_core"
     S = cores if whole_queries else 160
     q, _, indices = make_inputs(H, S, T, TOPK, 256, lambda s: 1 + s * 31, seed=35)
+    if case == "causal_window":
+        positions = torch.arange(S)[:, None] + 2000
+        ids = torch.arange(TOPK)[None, :] + (positions + 1 - TOPK).clamp_min(0)
+        indices = ids.masked_fill(ids > positions, -1)[None, None]
     packed, logical = make_scaled_kv_cache(device, 1, T, seed=36, block_amax=[8, 2, 1, 4])
     fmt = ttnn.transformer.SparseKVFormat.SCALED_FP8_VK
     tt_idx = idx_dev(indices, device)
@@ -230,7 +235,15 @@ def test_sparse_sdpa_scaled_fp8_vk(device, expect_error, whole_queries):
     padded = torch.nn.functional.pad(q, (256, 64))
     control = scaled_sdpa(bf16_dev(padded, device), packed, tt_idx, 128, scale=256**-0.5)
     torch.testing.assert_close(actual, ttnn.to_torch(control)[..., :256], atol=0, rtol=0)
-    assert pcc(actual, golden(padded, logical, indices, 256**-0.5, 256)) >= 0.999
+    if case == "causal_window":
+        # Direct MQA reference independent of the absorbed MLA identity.
+        valid = (torch.arange(T) <= positions) & (torch.arange(T) > positions - TOPK)
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), logical[..., 256:512], logical[..., :256], attn_mask=valid
+        )
+    else:
+        expected = golden(padded, logical, indices, 256**-0.5, 256)
+    assert pcc(actual, expected) >= 0.999
     with expect_error(RuntimeError, "SCALED_FP8_VK requires"):
         ttnn.transformer.sparse_sdpa(tt_q, packed, tt_idx, 128, kv_format=fmt)
 

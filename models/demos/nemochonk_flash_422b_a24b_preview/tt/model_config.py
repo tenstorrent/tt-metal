@@ -9,6 +9,7 @@ class FlashConfig:
     NUM_ROUTED_EXPERTS = 512
     NUM_EXPERTS_PER_TOKEN = 10
     EMB_SIZE = 5632
+    INTERMEDIATE_SIZE = 22528
     # The combine needs 3,104 bytes and router logits need one 4,096-byte tile.
     # K3.1's 7,232-byte profile gave the shortest 512K DSA trace on both trays.
     FABRIC_PAYLOAD_SIZE = 7232
@@ -25,5 +26,5 @@ class FlashConfig:
     LATENT_MOE_USE_NORM = True
     SCORE_FUNC = "sigmoid_logit_bias"
     ROUTE_SCALE = 3.16
-    ROUTED_EXPERT_ACTIVATION = "relu2_softcap"
+    FFN_ACTIVATION = ROUTED_EXPERT_ACTIVATION = "relu2_softcap"
     ACTIVATION_TANH_CLAMP_SCALE = 16.0

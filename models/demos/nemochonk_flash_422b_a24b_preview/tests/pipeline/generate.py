@@ -196,7 +196,7 @@ def main():
             state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=p)
             runtime.compile(state)
             if args.capture_dsa:
-                from ..perf.dsa_data import capture
+                from ..dsa_data import capture
 
                 capture(runtime, rank, chunk_sender(runner, runtime, state, rank), *args.capture_dsa)
             else:

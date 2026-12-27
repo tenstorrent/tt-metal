@@ -14,8 +14,8 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device, prefix_chunk_input
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, write_chunk_metadata
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import global_ids, transport_traces
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import global_ids, transport_traces
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import selected_rows
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.dsa_attention import FlashDsa
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.indexer import SPARSE_DISPATCH_FROM

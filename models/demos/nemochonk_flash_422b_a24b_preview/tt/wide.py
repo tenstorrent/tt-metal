@@ -6,7 +6,12 @@
 import struct
 from pathlib import Path
 
+import torch
+
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
+
+from .stage import CHUNK
 
 E = ttnn.experimental
 _KERNELS = Path(__file__).with_name("kernels") / "wide"
@@ -109,6 +114,12 @@ class WideMix:
         self.coefficients = {k: struct.unpack("<I", struct.pack("<f", v))[0] for k, v in zip("abcuvw", values)}
         self.programs = {}
 
+    @classmethod
+    def writer(cls, mesh, write_logit, retention_logit, max_forget):
+        write = 2.0 * torch.sigmoid(write_logit.float())
+        retention = 1.0 - max_forget * torch.sigmoid(-retention_logit.float())
+        return cls(mesh, retention.tolist(), write.tolist())
+
     def __call__(self, h, u=None, *, shortcut=None):
         if shortcut is not None and (self.write or shortcut.write or shortcut.mesh is not self.mesh):
             raise ValueError("A shared stream read needs two readers on the same mesh")
@@ -171,3 +182,49 @@ class WideMix:
         )
         E.generic_op(list(tensors.values()), spec, args)
         return out if shortcut is None else (out, tensors["shortcut"])
+
+
+def reader_mix(mesh, read_logit):
+    # Round the factors once before accumulating each mixture in FP32.
+    return WideMix(mesh, torch.sigmoid(read_logit.float()).bfloat16().tolist())
+
+
+class TtWideRead:
+    def __init__(self, mesh, read_logit, norm_w, eps, *, row_capacity=None):
+        self.mix = reader_mix(mesh, read_logit)
+        width = norm_w.numel()
+        self.distributed = TtDistributedRmsNorm(
+            mesh,
+            emb_dim=width,
+            epsilon=eps,
+            torch_weight=norm_w,
+            cluster_axis=1,
+            num_links=2,
+            topology=ttnn.Topology.Ring,
+            use_fused=True,
+            row_capacity=row_capacity,
+        )
+        # As in Kimi / GLM MLA, reserve the persistent semaphore pair
+        # before temporary L1 tensors can fragment space for the GDP relay.
+        norm = self.distributed
+        norm.tt_ccl.preallocate_fused_rmsnorm_resources(
+            [1, 1, row_capacity or CHUNK // mesh.shape[0], width // mesh.shape[1]],
+            ttnn.bfloat16,
+            norm.fused_weight,
+            1,
+            norm.num_links,
+            row_capacity=row_capacity,
+        )
+
+    def _normalize_shard(self, xb):
+        out = self.distributed(xb)
+        ttnn.deallocate(xb)
+        return out
+
+    def read_with_shortcut(self, h: ttnn.Tensor, shortcut):
+        """Read a single TP shard once, then apply each reader's own distributed RMSNorm."""
+        xb, sc = self.mix(h, shortcut=shortcut.mix)
+        return self._normalize_shard(xb), shortcut._normalize_shard(sc)
+
+    def __call__(self, h: ttnn.Tensor) -> ttnn.Tensor:
+        return self._normalize_shard(self.mix(h))

@@ -12,6 +12,7 @@ path separate while reusing the same TT execution helper and the production mesh
 / fabric axes from the dense MLA tests.
 """
 
+import os
 from functools import partial
 
 import pytest
@@ -29,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection, measure_index_keys
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import KVPE_MIN_TOKENS_PER_CHIP, detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import (
     build_weights,
@@ -907,6 +909,25 @@ def run_sparse_mla_kv_only_case(
     ttnn.synchronize_device(mesh_device)
 
 
+def _rotated_chunks(mesh, hidden, lengths, chunk, forward, *, sp_axis=0, pad=0):
+    """Run aligned and rotated chunks through the same SP/TP sharding and undo rotation on live rows."""
+    sp = mesh.shape[sp_axis]
+    dims = (-2, -1) if sp_axis == 0 else (-1, -2)
+    composer = ttnn.ConcatMesh2dToTensor(mesh, dims=dims, mesh_shape=mesh.shape)
+    start = 0
+    for length in lengths:
+        end = start + length
+        assert start % ttnn.TILE_SIZE == 0 and 0 < length <= chunk
+        positions = torch.tensor(rotated_chip_positions(start, sp, chunk // sp)).flatten()
+        x = hidden[positions.clamp_max(len(hidden) - 1)]
+        x[positions >= end] = pad
+        dev = chunk_to_device(mesh, x[None, None], dims)
+        out, expected = forward(dev, x, start, end)
+        rows = ttnn.to_torch(out, mesh_composer=composer)[0, 0]
+        yield start, end, rows[positions.argsort()[:length]], expected
+        start = end
+
+
 def run_sparse_mla_rotated_case(
     variant, config, mesh_device, iters_isl, chunk_size_global, ds_layer, ds_checkpoint, ds_repo, sp_axis=0
 ):
@@ -922,7 +943,6 @@ def run_sparse_mla_rotated_case(
     mesh_shape = list(mesh_device.shape)
     sp = mesh_shape[sp_axis]
     tile = ttnn.TILE_SIZE
-    chunk_local = chunk_size_global // sp
     # GLM-5.3 KV dedup: caches striped over ALL sp*tp chips instead of TP-replicated. The QUERY sharding
     # (and hence the rotation pattern fed to the model below) is unchanged -- only the cache layout and
     # its readback stride change, which is exactly the decoupling this case is meant to stress.
@@ -988,37 +1008,21 @@ def run_sparse_mla_rotated_case(
         num_kvpe_cache_layers=1,
         tp_axis=kv_tp_axis,
     )
-    shard_dims = [None, None]
-    shard_dims[tp_axis], shard_dims[sp_axis] = -1, -2
 
-    out_accum = torch.zeros(total_len, out_dim, dtype=torch.bfloat16)
-    for i, isl in enumerate(iters_isl):
-        kv_actual = sum(iters_isl[:i])
-        valid_end = kv_actual + isl
-        positions = rotated_chip_positions(kv_actual, sp, chunk_local)
-        flat = [positions[c][r] for c in range(sp) for r in range(chunk_local)]
-        gather_idx = torch.tensor([min(gp, total_len - 1) for gp in flat], dtype=torch.long)
-        chunk_in = hidden[gather_idx].clone()
-        chunk_in[torch.tensor([gp >= valid_end for gp in flat])] = 0.0
-        tt_h = ttnn.from_torch(
-            chunk_in.reshape(1, 1, chunk_size_global, config.hidden_size),
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    def forward(x, host, start, end):
+        out = mla_tt.forward(
+            x, rope_tensors, tt_kvpe_cache, actual_start=start, cache_user_id=0, index_kv_cache=tt_index_kv_cache
         )
-        tt_out = mla_tt.forward(
-            tt_h, rope_tensors, tt_kvpe_cache, actual_start=kv_actual, cache_user_id=0, index_kv_cache=tt_index_kv_cache
-        )
-        out_flat = ttnn.to_torch(
-            tt_out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape)
-        ).to(torch.bfloat16)[0, 0]
-        valid_pairs = [(row, gp) for row, gp in enumerate(flat) if gp < valid_end]
-        out_accum[torch.tensor([gp for _, gp in valid_pairs])] = out_flat[torch.tensor([row for row, _ in valid_pairs])]
-        rot = "rotated" if kv_actual % chunk_size_global != 0 else "aligned"
-        _, m = comp_pcc(ref_output[kv_actual:valid_end], out_accum[kv_actual:valid_end], 0)
-        logger.info(f"[{variant.name}] iter {i} (kv_actual={kv_actual} isl={isl} {rot}): valid-region PCC {m}")
+
+        return out, ref_output[start:end]
+
+    out_accum = torch.empty_like(ref_output, dtype=torch.bfloat16)
+    for start, end, actual, expected in _rotated_chunks(
+        mesh_device, hidden, iters_isl, chunk_size_global, forward, sp_axis=sp_axis
+    ):
+        out_accum[start:end] = actual
+        _, msg = comp_pcc(expected, actual, 0)
+        logger.info(f"[{variant.name}] rotated [{start}:{end}]: {msg}")
 
     # ISOLATION: is the block-cyclic WRITE correct under rotation? Un-rotate the final KVPE cache and
     # compare per-iter region + full to the reference. If cache matches but output above diverged, the
@@ -1049,13 +1053,31 @@ def run_sparse_mla_rotated_case(
     ttnn.synchronize_device(mesh_device)
 
 
-# glm_5_3 only: the rotation geometry is model-agnostic.
+def _rotated_cases():
+    for case in _only(SPARSE_ANCHOR_CASES, "glm_5_3"):
+        yield pytest.param(*case.values, [2560, 1600, 5120], marks=case.marks, id=f"maxedge-{case.id}")
+    # Flash uses the local checkpoint, with one 4x4 stage per process.
+    if os.getenv("M5_CHECKPOINT"):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+
+        yield pytest.param(
+            "mistral_5_flash",
+            (4, 4),
+            2560,
+            torus_x_device_params(
+                fabric_payload_size=FlashConfig.FABRIC_PAYLOAD_SIZE, l1_small_size=FlashConfig.L1_SMALL_SIZE
+            ),
+            [672, 2560, 641],
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="mistral_5_flash-4x4",
+        )
+
+
 @pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params",
-    _only(SPARSE_ANCHOR_CASES, "glm_5_3"),
+    "variant, mesh_device, seq_len, device_params, iters_isl",
+    _rotated_cases(),
     indirect=["variant", "mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("iters_isl", [[2560, 1600, 5120]], ids=["maxedge"])
 # KV dedup under ROTATION is the interesting case (test_sparse_mla_cache.py only starts slab-aligned):
 # the writer rotates at sp*tp stripes while indexer_score's causal geometry rotates at sp, and the two
 # only coincide for an aligned start. maxedge gives starts 0 / 2560 / 4160 -- aligned, mid-slab on an SP
@@ -1065,11 +1087,19 @@ def run_sparse_mla_rotated_case(
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_rotated_chunked(
-    mesh_device, seq_len, iters_isl, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo
+    mesh_device, seq_len, iters_isl, device_params, variant, request, ds_layer, ds_checkpoint, ds_repo
 ):
+    if variant.name == "mistral_5_flash":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import flash_chunks
+        from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_block
+
+        for hidden, lengths, forward in flash_chunks(mesh_device, request, iters_isl):
+            for start, end, output, expected in _rotated_chunks(mesh_device, hidden, lengths, seq_len, forward, pad=1):
+                check_block(f"DSA at {start}", output, expected)
+        return
     run_sparse_mla_rotated_case(
         variant,
-        config_only,
+        request.getfixturevalue("config_only"),
         mesh_device,
         iters_isl,
         seq_len,

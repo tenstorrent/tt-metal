@@ -330,6 +330,10 @@ class TtIndexerBase:
             if ssmax and not key_only:
                 query_extra[cls.SSMAX_STEM] = torch.empty(1, 1, 2, index_n_heads * index_head_dim)
 
+        # The TP reduce-scatter needs whole gate tiles. Only learned heads take part in scoring.
+        pad = -index_n_heads % ttnn.TILE_SIZE
+        if wproj is not None and pad:
+            wproj = torch.nn.functional.pad(wproj, (0, 0, 0, pad))
         mem = ttnn.DRAM_MEMORY_CONFIG if device else None
 
         def repl(
@@ -1276,6 +1280,8 @@ class TtIndexerBase:
                 memory_config=wproj_cfg["out_mem_config"] if wproj_cfg is not None else ttnn.DRAM_MEMORY_CONFIG,
                 **({"program_config": wproj_cfg["program_config"]} if wproj_cfg is not None else {}),
             )
+        if weights.shape[-1] != a.index_n_heads:
+            weights = weights[..., : a.index_n_heads]
         return q_dev, weights
 
     def _fused_stem(

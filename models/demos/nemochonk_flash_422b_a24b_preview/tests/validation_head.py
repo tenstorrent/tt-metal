@@ -7,7 +7,8 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import compute_config, reader_mix
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.projections import compute_config
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.wide import reader_mix
 
 
 def validation_params(rank, *, use_trace=False):

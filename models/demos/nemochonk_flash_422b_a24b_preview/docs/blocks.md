@@ -7,12 +7,22 @@ Galaxy with the realtime profiler enabled for timing. Run each block on its assi
 ## Local iteration
 
 Run the affected host contract first, then the smallest device test that exercises
-the change. For a DSA edit, start with two chunks on one stage.
+the change. For a DSA edit, start with the rotated chunk case on one stage.
 
 ```bash
 python -m pytest "$pkg/tests/host/test_sparse_transition.py" -q
-M5_RANK=0 bash "$launcher" --half top -- "$pkg/tests/blocks/test_dsa.py::test_two_chunks" -q
+M5_RANK=0 bash "$launcher" --half top -- \
+    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked \
+    -k "mistral_5_flash and 4x4" -q
 ```
+
+For FFN or MoE edits, select the affected shared case with the same launcher.
+
+| Check | Test under `models/demos/deepseek_v3_d_p/tests` | Select with `-k` |
+| --- | --- | --- |
+| Dense FFN rounding and packed prefixes | `pcc/test_ffn.py::test_ffn_packed_prefix_matches_full` | `flash and 4x4` |
+| F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
+| F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
 For changes to dispatch or trace ownership, run `test_dsa_trace.py` with rank 0 on top
 for F1 and rank 1 on bottom for F4. Each builds a distinct 1M-token history.
@@ -102,7 +112,7 @@ IDs at 19 depths. Set `M5_DSA_TRACE` to that private directory. The following
 commands profile saved data and run isolated DSA calls.
 
 ```bash
-python -m "$mod.tests.perf.dsa_data" "$M5_DSA_TRACE" > "$work/distribution.jsonl"
+python -m "$mod.tests.dsa_data" "$M5_DSA_TRACE" > "$work/distribution.jsonl"
 bash "$launcher" --half top -- "$pkg/tests/perf/test_dsa_real.py" -k "L23 or stage0" -s
 bash "$launcher" --half bottom -- "$pkg/tests/perf/test_dsa_real.py" -k "L32 or stage1" -s
 ```
@@ -135,10 +145,22 @@ at these depths, so comparing buffer sizes measures a different effect.
 
 The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
 need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
-count for either width. The 512 scaled FP8 values and four FP32 scales occupy
-528 bytes. Both transports use a 576-byte aligned page, or 180 MiB per chip.
-Only the persistent D-gen cache keeps the 704-byte pitch including RoPE padding.
-This buffer excludes persistent state and indexer scores.
+count for either width. Each scratch row occupies 576 aligned bytes, or 180 MiB per
+chip for 327,680 rows. This excludes persistent state and indexer scores.
+
+Flash uses [sparse MQA](../reference/model.py) with independent K and V projections.
+In absorbed MLA a single latent participates in both the dot product and the weighted
+sum. Flash needs distinct fields for these operations. The shared [sparse SDPA](../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
+format `SCALED_FP8_VK` puts 256 E4M3 values first, then 256 E4M3 keys and four FP32
+scales. The value read starts at zero and the score reads K at byte 256. Both
+transports copy this 528-byte prefix. The persistent cache adds 128 unused RoPE
+bytes for the common 656-byte row and 704-byte D-gen pitch.
+
+The order is a packing choice. For an equivalent check with ordinary
+`SCALED_FP8`, pack `[K, V]` with zero RoPE, pad Q to `[Q, 0₂₅₆, 0₆₄]`, keep
+the scale at 1/16 and take output channels 256–511. The direct path skips
+the padded dot product and unused output channels. Compact scratch saves
+40 MiB per chip at 327,680 rows, independent of the order of K and V.
 
 ### Preparing a new capture
 
