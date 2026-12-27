@@ -263,6 +263,13 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
     // formats, row byte widths, and unpack modes), scaled FP8 changes row interpretation, and fp32_dest_acc_en
     // changes the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
     // second silently reuses the first's kernel (wrong results).
+    //
+    // kv's shape is hashed ONLY when kv is sharded. For an INTERLEAVED kv the per-page address is
+    // shape-independent (just page_id, page_size, num_banks), so T rides on the accessor's common runtime
+    // args and may change without recompiling. For a SHARDED kv the per-page bank mapping derives from the
+    // tensor shape (the shard-grid strides), which is baked into the accessor at create time and is NOT
+    // re-emitted on a cache-hit fast path — so a sharded kv MUST recompile when its shape changes, else a hit
+    // would reuse stale strides and read the wrong banks. (K_DIM is pinned via q's hashed shape regardless.)
     const auto plan = SparseSDPAProgramFactory::select_plan(attrs, t);
     return tt::tt_metal::operation::hash_operation<SparseSDPAOperation>(
         std::bit_cast<uint32_t>(attrs.scale),
@@ -281,8 +288,10 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // kv.memory_config(): an ND-sharded kv produces different TensorAccessor compile-time args than an
         // interleaved one, so they must be distinct programs.
         t.kv.memory_config(),
-        // Sharding bakes bank strides into the accessor. A block-cyclic remap also
-        // hardcodes T. Plain interleaved KV can vary T without recompiling.
+        // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes its
+        // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
+        // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
+        // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
         (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
         // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
         // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
