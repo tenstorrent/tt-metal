@@ -297,7 +297,7 @@ void kernel_main() {
     collect<61, 84, 60>(core);
 #endif
 #endif
-#ifdef ROUTER_LO
+#if defined(ROUTER_LO) && !defined(GATE_PREFETCH)
     // CB50 publishes both halves before the collector barrier. The
     // second source is never reused for another row in decode.
 #ifdef WIDE_EXPERT
