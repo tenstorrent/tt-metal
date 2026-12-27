@@ -53,6 +53,11 @@ void kernel_main() {
     };
     // MoE items, attention items, boundaries' sums, messages to the owners, inputs, logits; ex: fabric exchanges
     uint32_t &moe = cnt[0], &att = cnt[1], &g = cnt[2], &km = cnt[3], &xg = cnt[4], &heads = cnt[5], &ex = cnt[6];
+#ifdef DEC_LOG  // tests/test_gap.py: when each of the last 96 items had all it waits for (START: began), and its end; in the places of the stamps of RISCs that this core does not have
+#define ITEM_LOG(k) L(B + STAMPS + 256)[it % 96 * 2 + (k)] = get_timestamp_32b()
+#else
+#define ITEM_LOG(k) (void)0
+#endif
     volatile tt_l1_ptr uint32_t *t = L(B + T), *o = L(B + O), *gs = L(B + GS), *fs = L(B + FS);
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
@@ -60,6 +65,7 @@ void kernel_main() {
         if (kind != HEAD) ex += kind == START ? 0 : kind == ENG ? 5 : kind == MOE ? 3 : 1;
         if (kind == START) {  // the token's row of the embedding table, to all owners
             stamp(B, DM0, it, 8);
+            ITEM_LOG(0);
             invalidate_l1_cache();
             volatile tt_l1_ptr uint32_t *h = L(B + HDR), *mb = L(get_common_arg_val<uint32_t>(A_MBOX));
             if (mb[MB_RELOAD] != h[H_RELOAD]) {
@@ -87,6 +93,7 @@ void kernel_main() {
             stamp(B, DM0, it, 9);
         } else if (kind == HEAD) {  // best of the chip, then of the four chips
             wait_for(B + S_BW, WS * ++heads);
+            ITEM_LOG(0);
             invalidate_l1_cache();
             auto better = [](int32_t v, int32_t w) { return (v ^ (int32_t)((uint32_t)(v >> 31) >> 1)) > (w ^ (int32_t)((uint32_t)(w >> 31) >> 1)); };
             auto pick = [&](uint32_t from, uint32_t n, uint32_t step) {
@@ -108,6 +115,7 @@ void kernel_main() {
             const uint32_t plo = get_common_arg_val<uint32_t>(A_PLO), phi = get_common_arg_val<uint32_t>(A_PHI);
             if (plo | phi) engram::publish(B + LINE, L(B + TOK), 1, L(B + HDR)[H_FEED] + 1, plo, phi);
             stamp(B, DM0, it, 0);
+            ITEM_LOG(1);
             ++ex;
             continue;
         }
@@ -142,6 +150,7 @@ void kernel_main() {
         }
         wait_for(B + S_G, g += OWNERS);
         stamp(B, DM0, it, 3);
+        if (kind != START) ITEM_LOG(0);
         give(H_P);
         take(H_STATS);
         stamp(B, DM0, it, 4);
@@ -170,6 +179,7 @@ void kernel_main() {
         wait_for(B + S_XG, xg += OWNERS);
         bcast(X, X, 6144, S_X, it + 2);
         stamp(B, DM0, it, 7);
+        ITEM_LOG(1);
     }
     noc_async_full_barrier();
     cnt.save(items);

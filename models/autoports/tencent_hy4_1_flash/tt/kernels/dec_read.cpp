@@ -46,7 +46,23 @@ void kernel_main() {
     };
     volatile tt_l1_ptr uint32_t* meta = L(B + META);
     uint32_t xbase = 0;
+#ifdef DEC_LOG  // tests/test_gap.py: cycles of this step with no read under way, by the kind of the item the chip is at; behind them the length of the loop
+    volatile tt_l1_ptr uint32_t* log = L(B + STAMPS + 3 * 256);
+    for (uint32_t i = 0; i < 9; ++i) log[i] = 0;
+    const uint32_t begun = get_timestamp_32b();
+    uint32_t last = begun;
+#endif
     while (si < items || xi < items || fly) {
+#ifdef DEC_LOG
+        const uint32_t at = get_timestamp_32b();
+        if (!fly) {
+            invalidate_l1_cache();
+            const uint32_t x = *L(B + S_X);
+            log[x > item0 ? entry(B, x - 1, ntab)[T_KIND] : 7] += at - last;
+        }
+        last = at;
+        log[8] = at - begun;
+#endif
         if (e >= TOPK && xi < items) {  // are the next experts known?
             invalidate_l1_cache();
             if (reached(B + S_ID, round + 1)) {

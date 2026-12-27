@@ -105,6 +105,9 @@ Rules, written down on 2026-12-27 at 09:14Z before the first run (`tests/test_ga
   from 8 copies of 16,384 tokens, to see what ties cost.
 - Measured step: median of 3 times 200 free steps on the host's clock. An item lasts from the last item's output sent by the root to its own output sent; the head ends with the token chosen; "between steps" goes on to the next step's
   start, "start" (embedding) to its first input sent. All on the root's clock of chip 0; items from steps cut behind every layer, between steps from two traces back to back.
+- Correction, 09:35Z, after the first complete run (78ad3dfeef9, 1227_092042_spec): the items from steps cut behind every layer add up to 6.5 % (4,096) and 7.5 % (32,768) less than the measured step, so that table is not used. A cut step
+  has nothing to read ahead at its end, and its last layer runs faster than in a whole step. Besides, START was ended at its input sent, though it goes through the owners like any other item. Now: the root logs the end of every item of
+  whole free steps (DEC_LOG, only in this test), and the item times are the median of three such steps. Cut steps serve only for the stages, and only by their items before the last layer. The limit of 1 % stays.
 - The items and what lies between steps have to add up to the measured step within 1 % at every context; if not, the table is not used and the difference is looked for first.
 - Floor: `tools/roofline.py` at 512 GB/s with 16 experts, item by item (every dense matrix once over the 4 chips).
 - Changes made from it: only with the same bits; behind a switch that is off until all of this has passed: same logits (every bit) over a text, step time at the four contexts, garbage and repeat tests, soak. Kept from 0.05 ms a step on,
