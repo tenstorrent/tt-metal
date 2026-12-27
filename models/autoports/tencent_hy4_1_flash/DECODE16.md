@@ -186,7 +186,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
 | Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms: dropped, 16 not timed |
-| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | about 0.2 so far, without waiting; no boards yet | 0.15 ms at 32K, users spread | built, off; speed run queued, logits test written |
+| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | about 0.4 so far, without waiting; boards 9 min | 0.15 ms at 32K, users spread | 0.148 and 0.076 against two plain loads: a repeat decides; bits equal so far |
 | Late writes (HY41_STEP16=late) | 1.0 | about 0.2, without waiting | 0.1 ms at 32K, bound 0.75 | bits equal, 0.01 ms: out |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
@@ -457,6 +457,25 @@ Expected: 0.15 ms per step at 32K with the users spread over the page. Bound: wh
    a user who joins behind a prefill, and one behind a snapshot; a user who leaves, and another who takes the slot. The K cores count the items with 0, 1-15, 16 and 17-31 rows of the current page. A path with 0 fails. The wrong build has to differ.
 
 Hours: 0.5 estimated for the build and rule 1, 0.5 for the logits test.
+
+**First speed run (eb3f38477b8, log 1227_130223_step16, rc 0, no wait gave up).** Three loads in one process; the same step 96 times, ms. All 36 pairs of checksums equal. "0, 8, 24": all users at this place of a page; "spread": user u at 7u + 3.
+
+| Context | build | 0 | 8 | 24 | spread | free steps, all users at one place, moving on |
+|---|---|---|---|---|---|---|
+| 32K | plain | 21.426 | 21.298 | 21.603 | 20.796 | 21.716 |
+| 32K | page | 21.426 | 21.233 | 21.384 | **20.648** | 21.580 |
+| 32K | plain, loaded again | 21.460 | 21.317 | 21.625 | 20.724 | 21.715 |
+| 4K | plain / page | 23.360 / 23.355 | 22.089 / 21.943 | 20.976 / 20.707 | 20.773 / 20.708 | 23.657 / 22.912 |
+| 128K | plain / page | 22.308 / 22.290 | 21.896 / 21.845 | 22.422 / 22.205 | 21.814 / 21.716 | 22.610 / 22.434 |
+| 1M | plain / page | 32.631 / 32.605 | 31.899 / 31.878 | 32.429 / 32.208 | 31.420 / 31.322 | 32.460 / 32.368 |
+
+- **No context is slower at any place. At 32K, spread, the gain is 0.148 ms against the first plain load and 0.076 against the second, 0.112 against their mean**: the two loads differ by 0.072. The limit is 0.1, so this run does not settle it.
+  The window items, one step each, say 0.075 (127.9 us in both plain loads, 125.4 with page, x 30). With all users at 24 the gain is 0.22 to 0.24, there the items say the same.
+- The columns are not comparable with each other: other tokens, other experts (32K: 134.5, 131.7, 133.4, 127.4 per layer). At equal experts (0.080 ms per expert) users spread are not slower than at place 0, plain build: 4K 23.26 against 23.36, 32K 21.33 against 21.44, 128K 21.98 against 22.31, 1M 31.92 against 32.63.
+  So the 16-user times published at position % 32 = 0 are not too good for users spread. With all 16 at place 24 they are: +0.26 at 32K. The bound in the rules above (loss of spread against place 0) was therefore the wrong one: spread users lose nothing against place 0, page gains there all the same.
+- Items at 32K, place 0 (us x number): experts 337.9 x 41 (1.93 per expert + 78.6), window 131.7 x 30, sparse 220.1 x 12, engram 85.0 x 4, dense 78.3. As in 1227_051432, so the ranking below ("What is left at 32K") stays as it is.
+
+**Rule for the repeat, 2026-12-27 14:45Z, before it runs:** three more loads of each build in turns, plain first, 32K only. The gain is the mean of all plain loads less the mean of all page loads at "spread", the three loads above included. Kept from 0.1 ms on, as before; below it `page` stays off, with no third run.
 
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
