@@ -54,7 +54,7 @@ def check(mesh, weights, source, index):
                 **layer,
             )
         a = read(record)
-        chosen = read(selections)[:, :6].sort(1).values
+        chosen = read(selections)[:, :6].long().sort(1).values
         assert a.isfinite().all() and a.min() >= 0 and a.max() <= 1
         # Reproduce fixed point comparison, choosing lower IDs on ties.
         q = (a * 2**24).long() + (bias * 2**24).long()
