@@ -130,7 +130,7 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
  * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
- * @param src_b_shape: Input 0/SrcB tile shape, the one the init was called with.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32]: the one the init was called with.
  * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
  *       @ref _llk_unpack_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
@@ -145,6 +145,9 @@ inline void _llk_unpack_compressed_custom_mm_(
 {
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
     LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+    // The start tile index below is scaled by the faces of this shape, so a shape the init does not take would start
+    // Input0 at the wrong face.
+    LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
 
     const std::uint32_t* const meta = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     const std::uint32_t num_tiles   = kt_dim * ct_dim;
