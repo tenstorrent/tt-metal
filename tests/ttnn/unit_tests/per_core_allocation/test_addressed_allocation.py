@@ -44,13 +44,13 @@ def test_lockstep_tensor_at_address(device, expect_error):
     address = probe.buffer_address()
     ttnn.deallocate(probe)
 
-    tensor = ttnn.allocate_tensor_on_device(spec, device, address=address)
+    tensor = ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, address)
     assert tensor.buffer_address() == address
     with expect_error(RuntimeError, rf"Held by: buffer \d+ at \[{address:#x}"):
-        ttnn.allocate_tensor_on_device(spec, device, address=address)
+        ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, address)
 
     ttnn.deallocate(tensor)
-    again = ttnn.allocate_tensor_on_device(spec, device, address=address)
+    again = ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, address)
     assert again.buffer_address() == address
     ttnn.deallocate(again)
 
@@ -62,13 +62,13 @@ def test_dram_tensor_at_address(device, sharded, expect_error):
     address = probe.buffer_address()
     ttnn.deallocate(probe)
 
-    tensor = ttnn.allocate_tensor_on_device(spec, device, address=address)
+    tensor = ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, address)
     assert tensor.buffer_address() == address
     with expect_error(RuntimeError, rf"Held by: buffer {tensor.buffer_unique_id()} at \[{address:#x}"):
-        ttnn.allocate_tensor_on_device(spec, device, address=address)
+        ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, address)
 
     ttnn.deallocate(tensor)
-    again = ttnn.allocate_tensor_on_device(spec, device, address=address)
+    again = ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, address)
     assert again.buffer_address() == address
     ttnn.deallocate(again)
 

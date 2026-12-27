@@ -46,6 +46,7 @@
 #include "ttnn/tensor/storage.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_impl.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/py_to_tt_tensor.hpp"
 
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -1855,6 +1856,17 @@ void pytensor_module(nb::module_& mod) {
         "Allocate per-core SRAM on one device without initializing or uploading any bytes. per_core_addresses, a "
         "dict of each core of the shard grid to its address, places each shard there instead of first fit, and "
         "raises, naming what holds the range, when any of it is not free.");
+    mod.def(
+        "experimental_allocate_tensor_on_device_at_address",
+        [](const TensorSpec& spec, distributed::MeshDevice& mesh, DeviceAddr address) {
+            return ttnn::create_device_tensor(spec, &mesh, /*tensor_topology=*/std::nullopt, address);
+        },
+        nb::arg("tensor_spec"),
+        nb::arg("mesh_device"),
+        nb::arg("address"),
+        "Allocate an L1 lockstep or DRAM tensor at one address on every bank of every device of the mesh, instead of "
+        "where first fit puts it, without initializing or uploading any bytes. Raises, naming what holds the range, "
+        "when any of it is not free.");
     mod.def(
         "experimental_to_single_device",
         [](const Tensor& host_tensor,

@@ -431,6 +431,7 @@ NodeLocalSpan = ttnn._ttnn.tensor.NodeLocalSpan
 PerNodeDeviceLocalMemorySpan = ttnn._ttnn.tensor.PerNodeDeviceLocalMemorySpan
 PerNodeMeshDeviceMemorySpan = ttnn._ttnn.tensor.PerNodeMeshDeviceMemorySpan
 experimental_allocate_single_device_tensor = ttnn._ttnn.tensor.experimental_allocate_single_device_tensor
+experimental_allocate_tensor_on_device_at_address = ttnn._ttnn.tensor.experimental_allocate_tensor_on_device_at_address
 element_size = ttnn._ttnn.tensor.element_size
 
 import ttnn.reflection

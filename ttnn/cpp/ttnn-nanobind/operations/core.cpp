@@ -309,20 +309,11 @@ void py_module(nb::module_& mod) {
 
     mod.def(
            "allocate_tensor_on_device",
-           [](const tt::tt_metal::TensorSpec& spec,
-              MeshDevice* device,
-              std::optional<tt::tt_metal::DeviceAddr> address) {
-               return ttnn::create_device_tensor(spec, device, /*tensor_topology=*/std::nullopt, address);
+           [](const tt::tt_metal::TensorSpec& spec, MeshDevice* device) {
+               return ttnn::create_device_tensor(spec, device);
            },
            nb::arg("tensor_spec"),
-           nb::arg("mesh_device"),
-           nb::arg("address") = nb::none(),
-           R"doc(
-               Allocate a tensor of ``tensor_spec`` on ``mesh_device`` without initializing it.
-
-               ``address``: an L1 lockstep or DRAM tensor at that address on every bank of every device, instead of
-               where first fit puts it. Raises, naming what holds the range, when any of it is not free. Experimental.
-           )doc")
+           nb::arg("mesh_device"))
         .def(
             "allocate_tensor_on_host",
             [](const tt::tt_metal::TensorSpec& spec, MeshDevice* device) {
