@@ -123,25 +123,29 @@ def cbs():
 
 def prompt_weights(mesh, snapshot, index, state):
     """Cache each high and residual plane separately, by its physical format."""
-    from .projection_planes import expert_pair
+    from .projection_planes import clipped_experts, expert_pair
     from .weight_cache import expert
 
     compact = os.getenv("CASCADE_COMPACT_EXPERT", "0") == "1"
     dtype = ttnn.bfloat8_b if compact else ttnn.bfloat16
+    clip = clipped_experts()
+    tag = "-clip" if clip else ""
     planes = None
 
     def get(i, down=False):
         nonlocal planes
         if planes is None:
-            planes = expert_pair(state, compact=compact, down=down)
+            planes = expert_pair(state, compact=compact, down=down, clip=clip)
         return planes[i]
 
-    hi = expert(mesh, snapshot, index, "up-k8-high", dtype, lambda: get(0))
-    lo = expert(mesh, snapshot, index, "up-k8-low", dtype, lambda: get(1))
-    if os.getenv("CASCADE_COMPACT_DOWN", "0") == "1":
+    hi = expert(mesh, snapshot, index, f"up{tag}-k8-high", dtype, lambda: get(0))
+    lo = expert(mesh, snapshot, index, f"up{tag}-k8-low", dtype, lambda: get(1))
+    compact_down = os.getenv("CASCADE_COMPACT_DOWN", "0") == "1"
+    if compact_down:
         assert compact
+    if compact_down or (clip and not compact):
         planes = None
-        dh = expert(mesh, snapshot, index, "down-k8-high", dtype, lambda: get(0, True))
-        dl = expert(mesh, snapshot, index, "down-k8-low", dtype, lambda: get(1, True))
+        dh = expert(mesh, snapshot, index, f"down{tag}-k8-high", dtype, lambda: get(0, True))
+        dl = expert(mesh, snapshot, index, f"down{tag}-k8-low", dtype, lambda: get(1, True))
         return hi, lo, dh, dl
     return hi, lo

@@ -171,6 +171,9 @@ def run(
     paired_down = paired_expert and len(prompt_expert) == 4
     compact_expert = paired_expert and prompt_expert[0].dtype == ttnn.bfloat8_b
     if paired_expert:
+        from .projection_planes import clipped_experts
+
+        clip_expert = clipped_experts()
         # Stream both planes in the capacity of the old single-column
         # FIFO. No column retention between waves in this schedule.
         assert len(prompt_expert) in (2, 4) and prompt_tp is not None and ablation is None
@@ -178,7 +181,8 @@ def run(
         plane_type = ttnn.bfloat8_b if compact_expert else ttnn.bfloat16
         assert all(t.dtype == plane_type and t.shape == aux[0].shape for t in prompt_expert[:2])
         if paired_down:
-            assert compact_expert
+            if not compact_expert:
+                assert clip_expert
             assert all(t.dtype == plane_type and t.shape == aux[1].shape for t in prompt_expert[2:])
         share_up = page_pack = reader_gather = early_scatter = 0
         shared_tail &= 2
@@ -628,7 +632,12 @@ def run(
     if paired_down:
         depth = specs[15][0]
         assert depth % 15 == 0
-        specs[15] = (depth * 2, ttnn.bfloat8_b)
+        if compact_expert:
+            specs[15] = (depth * 2, ttnn.bfloat8_b)
+        else:
+            # Stream entire pairs. The original 90 BF16 slots
+            # accommodate three bursts of 15 paired tiles.
+            assert depth % 30 == 0 and specs[15][1] == ttnn.bfloat16
     worker_offsets = {}
     if spill is not None:
         # Worker cores occupy x0..9 only. Decode transmit/receive runs
@@ -861,6 +870,9 @@ def run(
             bits = int(os.getenv("CASCADE_PAIRED_GATE_BITS", "5"))
         if bits not in (3, 4, 5):
             raise ValueError("Paired gate activation precision must be 3, 4 or 5")
+        if paired_expert and clip_expert:
+            bits = 5 if compact_expert else 6
+            defines.append(("SCAN_CLIP" if compact_expert else "CLIP_DENSE", "1"))
         defines.extend([("GATE_PLANES", "1"), ("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", "8")])
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
@@ -984,7 +996,7 @@ def run(
             defines.append(("BFP8_UP", "1"))
         if paired_down:
             defines.append(("PAIRED_EXPERT_DOWN", "1"))
-        if paired_down or aux[1].dtype == ttnn.bfloat8_b:
+        if (paired_down and compact_expert) or aux[1].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_DOWN", "1"))
     if logit_center:
         if mode != "LM_HEAD" or logit_center not in (20, 24):

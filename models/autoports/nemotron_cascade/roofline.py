@@ -26,7 +26,15 @@ def check_precision(data):
             raise ValueError("Invalid page precision profile")
         check_precision(bulk)
         check_precision(page)
-        dynamic = {"prompt_m", "prompt_m_up", "prompt_a", "expert_planes", "expert_down_planes", "expert_plane_tile"}
+        dynamic = {
+            "prompt_m",
+            "prompt_m_up",
+            "prompt_a",
+            "expert_clip",
+            "expert_planes",
+            "expert_down_planes",
+            "expert_plane_tile",
+        }
 
         def fixed(p):
             return {k: v for k, v in p.items() if k not in dynamic}
@@ -36,6 +44,7 @@ def check_precision(data):
             or any(page[k] > bulk.get(k, -1) for k in ("prompt_m", "prompt_m_up", "prompt_a"))
             or any(page.get(k, 0) & ~bulk.get(k, 0) for k in ("expert_planes", "expert_down_planes"))
             or ("expert_planes" in page and page.get("expert_plane_tile", 2048) != bulk.get("expert_plane_tile", 2048))
+            or ("expert_planes" in page and page.get("expert_clip") != bulk.get("expert_clip"))
         ):
             raise ValueError("Inconsistent page precision profile")
         return
@@ -57,6 +66,10 @@ def check_precision(data):
         paired,
         paired | {"value_planes"},
         paired | {"expert_planes"},
+        paired | {"expert_planes", "expert_plane_tile", "expert_clip"},
+        paired | {"expert_planes", "expert_plane_tile", "expert_clip", "value_planes"},
+        paired | {"expert_planes", "expert_plane_tile", "expert_clip", "expert_down_planes"},
+        paired | {"expert_planes", "expert_plane_tile", "expert_clip", "expert_down_planes", "value_planes"},
         paired | {"expert_planes", "expert_plane_tile", "expert_down_planes"},
         paired | {"value_planes", "expert_planes", "expert_plane_tile", "expert_down_planes"},
         paired | {"expert_planes", "expert_plane_tile"},
@@ -72,9 +85,16 @@ def check_precision(data):
         )
         and data.get("expert_plane_tile", 2048) in (1088, 2048)
         and (
+            "expert_clip" not in data
+            or (
+                data["expert_clip"] == 1
+                and (data["expert_plane_tile"] == 1088 or data.get("expert_down_planes") == data["expert_planes"])
+            )
+        )
+        and (
             "expert_down_planes" not in data
             or (
-                data["expert_plane_tile"] == 1088
+                (data["expert_plane_tile"] == 1088 or data.get("expert_clip") == 1)
                 and 0 < data["expert_down_planes"]
                 and not data["expert_down_planes"] & ~data["expert_planes"]
             )

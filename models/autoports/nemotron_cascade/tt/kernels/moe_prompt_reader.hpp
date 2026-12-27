@@ -61,7 +61,11 @@ inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t
 
 inline void stream_down(uint32_t first) {
 #ifdef PAIRED_EXPERT_DOWN
+#ifdef BFP8_DOWN
     static_assert(expert_down_bytes == 1088);
+#else
+    static_assert(expert_down_bytes == 2048);
+#endif
     const InterleavedAddrGen<true> high = {
         .bank_base_address = get_arg_val<uint32_t>(17), .page_size = expert_down_bytes};
     const InterleavedAddrGen<true> low = {

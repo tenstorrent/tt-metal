@@ -50,7 +50,14 @@ def planes(weight):
     return pair.reshape(ranks, 2 * k, n)
 
 
-def expert_pair(state, *, compact=False, down=False):
+def clipped_experts():
+    value = os.getenv("CASCADE_CLIP_EXPERT", "0")
+    if value not in {"0", "1"}:
+        raise ValueError("CASCADE_CLIP_EXPERT must be 0 or 1")
+    return value == "1"
+
+
+def expert_pair(state, *, compact=False, down=False, clip=False):
     """Return a pair of K-major expert matrices in TP order, including the shared tail."""
     kind = "down" if down else "up"
     dims = (480, 2688) if down else (2688, 480)
@@ -66,7 +73,12 @@ def expert_pair(state, *, compact=False, down=False):
             assert weight.shape == (1856, 2688)
             x = weight.float().view(4, 464, 336, 8)
         scale = torch.exp2(torch.frexp(x.abs().amax(-1, keepdim=True))[1].float() - (6 if compact else 5))
-        high = (x / scale).round() * scale
+        coeff = (x / scale).round()
+        if clip:
+            # Keep each high product on the K8 grid shared by the FPU.
+            bound = 63 if compact else 31
+            coeff.clamp_(-bound, bound)
+        high = coeff * scale
         if compact:
             # The exponent shared during BFP8_B conversion runs across
             # N, orthogonal to the K8 grid. Form the residual from the
