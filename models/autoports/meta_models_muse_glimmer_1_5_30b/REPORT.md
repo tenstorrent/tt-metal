@@ -1,4 +1,4 @@
-**Status:** current item: the global attention's products at HiFi2 in prefill (13 % less time per chunk at 1M, 5.6 % at 131K, 1.3 % at 32K): paired accuracy | started: 2026-12-27T09:24Z | next: build b15 if it holds, with all short checks and the gated evals; accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
+**Status:** current item: build b15 (534fa47e450: global and sliding attention's products with K and V at HiFi2 in prefill; 1M prompt 453 and 458 s for 513 and 518): short checks, sweeps, then the gated evals again; the tables below are b14's until they are done | started: 2026-12-27T10:43Z | next: accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
