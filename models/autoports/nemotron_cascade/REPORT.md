@@ -1,4 +1,4 @@
-Current item — issue only active expert faces during decode | 2026-12-27T05:30:34Z | Next — check K8 stage costs and launch 1M trajectory | B1 32768 DRAM 69.41%
+Current item — profile full correction overhead and pilot native expert tiles | 2026-12-27T05:32:24Z | Next — measure corrected K and overlapped scatters | B1 32768 DRAM 57.72%
 
 ## Release gates
 
@@ -1884,3 +1884,6 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 
 * f6275a5155d, 20261227-052441, 189.04 s (.0525 h). Cold=restored for the K8 build with paired gate weights and full width activation correction. Short 125/128 .003625/.016525, agent 475/479 .004302/.008616 with bucket maximum .046066, 32K 355/358 .001966/.000182. All within the unchanged bounds. Check integrated speed and the impact of carrying additional key precision.
 * Expert decode face reduction estimate .15 h and .045 h board. The 336 HiFi4 multiplies for a two-plane weight × input gate cost 15.93 µs at 64 cycles per 32×32 tile at 1350 MHz. B1 waits on this gate to load most of the expert weights. Input height 16 or 8 reduces the corresponding issue floor to 7.96 or 3.98 µs according to the native Blackhole LLK replay loop length. Up/down products add a possible 9.67/14.51 µs reduction before overlap. Expect about 8–12 µs per expert or .18–.28 ms per step. Keep the normal physical spacing of weights and activation pages. Check exactly against the same 32-row products down to B1.
+
+* cddc2024ed9, 20261227-052751, 241.05 s (.067 h). [K8 integrated stage timing](measurements/cddc2024ed9.md). At 4096 and 32768 B1 5.5839 and 5.8050 ms (56.93 and 57.72% of read peak). B16 25.1389 and 27.3856 ms. At B1 32768 the 2.4543 ms gap includes .8012 ms recurrent, .5374 attention, 1.0661 expert and .02 vocabulary. Within expert, .5160 ms selection for .06185 ms of gates. Half-height activation tiles target selection and active-operand math. T128 prefill .056031 s, T4096 .796476, T32768 6.529497. T128 corrected experts 40.17 ms, up 8.55 ms vs predicted 6–11. Useful FPU floor 1.304 ms, 2.625 ms including precision work. Compulsory weight floor 26.616 ms. Most time is spent loading and exchanging expert waves and wide projection input columns, not on useful arithmetic. The extra 2.67 ms of Mamba and attention post time vs a92c409a7b6 is the other target.
+* 80ed7a4eafb variable gate range implementation to commit .042 h. 4000371cfda native tile pilot .035 h through commit. Both use separate controls in the queue.
