@@ -423,13 +423,13 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         ex = part.sum((0, 1))
         grid = big / 1.5 * 2.0**-23
         check("experts' partial sums are multiples of the grid, far below its range", abs(part).max() < big / 12 and (part / grid == np.rint(part / grid)).all(), f"largest {abs(part).max():.3f} of {big / 3:.2f}; mean of sum - reference {(ex - st('moe_sum', t)).mean() / grid:.1f} grid steps, the reference's rms {np.sqrt((ex**2).mean()) / grid:.0f}")
-        rep("moe_sum (bfp4 experts)", ex, st("moe_sum", t), 0.25)
+        rep("moe_sum (bfp4 experts)", ex, st("moe_sum", t), 0.2)
         ms = np.concatenate([r.b16(W[0], M.MS, 384)[c] for c in range(4)], 1)
         rep("moe_sum as used", ms, ex, 5e-3)
         sd = r.parts(W, M.OSD, 768).reshape(4, 8, 4, 16, 768).sum((0, 1)).transpose(1, 0, 2).reshape(16, 3072)
         rep("shared expert", sd, st("shared_out", t), 1e-2)
         up = r.parts(W, M.OPO, 96).sum(0).transpose(1, 0, 2).reshape(16, 3072)
-        rep("moe_up", up, st("moe_up", t), 0.25)
+        rep("moe_up", up, st("moe_up", t), 0.2)
     if kind == D.SWA:
         rows = np.stack([(r.raw(c, M.KTOK, 640, np.uint16).astype(np.uint32) << 16).view(np.float32) for c in d.r.k], 1).astype(np.float64)
         rep("token's latent", rows[..., :512], st("latent", t), 1e-2)
