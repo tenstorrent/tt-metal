@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Speculative decoding on the host when a thread, or the whole process, loses its CPU at the worst place. No boards.
+"""Speculative decoding on the host when a thread loses its CPU at the worst place. No boards.
 
   python tests/test_spec_gap.py
 
@@ -9,20 +9,12 @@ lines  two threads as in the plugin (steps from one, results read by another, tw
        get their pages late and end with the table; every token must be the text's. A line (other than a `raise`) that no run came to is a failure. A planted fault (a round
        read without the lock) must be seen.
 look   Verify.line on the real token loop: a pause of 1.5 s between its look at `served` and the read, though the read has 1.0 s; and 300 feeds in that pause.
-stand  the whole process is stopped for longer than a wait's limit, and the devices go on: this process's parent writes the next line into the pinned page meanwhile.
-settle OneUser.settle with a pause between its look and its clock.
-The last two only print what they show (tt/engram/engram.cpp and tt/backend.py end the wait there, 2026-12-27); `lines` and `look` decide PASS."""
+Longer stands and the limits of the waits: tests/test_stop_gap.py."""
 import ast
 import collections
-import ctypes as C
-import os
 import queue
 import random
-import signal
-import struct
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import types
@@ -31,22 +23,14 @@ from pathlib import Path
 import numpy as np
 
 from models.autoports.tencent_hy4_1_flash.tests import test_spec_turns as TT
+from models.autoports.tencent_hy4_1_flash.tests.test_stop_gap import ROOT, method, opened
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import DecodeStep, Reload, Sampling
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.spec import loop as L
 from models.autoports.tencent_hy4_1_flash.tt.spec import turns as T
 
 FILES = {L.__file__: "loop", T.__file__: "turns"}
-ROOT = Path(L.__file__).parents[1]
 NPUB = 256
-
-
-def method(path, cls, name, **names):
-    """one method's source, without importing its file (that would open the boards)"""
-    f = next(f for c in ast.parse(path.read_text()).body if isinstance(c, ast.ClassDef) and c.name == cls for f in c.body if isinstance(f, ast.FunctionDef) and f.name == name)
-    ns = dict(names)
-    exec(compile(ast.Module([f], []), str(path), "exec"), ns)
-    return ns[name]
 
 
 def pair(seed, users, hold=None, met=None, pause=0.004, times=12, shake=0.0):
@@ -210,23 +194,9 @@ def lines():
     return fail + (not seen)
 
 
-def opened(so=None):
-    if so:
-        first = E.lib()
-        new = C.CDLL(str(so))
-        for k in [k for k in dir(first) if k.startswith("eng_")]:
-            getattr(new, k).restype, getattr(new, k).argtypes = getattr(first, k).restype, getattr(first, k).argtypes
-        E._lib = new
-    tab = E.Tables(ram=False, populate=False, keep_warm=0)
-    lp = E.TokenLoop(tab, [], [(0, 0, 0, 0, 0)] * 4)
-    lp.reload(1, np.full((16, 3), 5, np.int32), [1] * 16)
-    lp.play(1)
-    return tab, lp
-
-
 def look():
     """-> mistakes"""
-    line, fail = method(ROOT / "spec/program.py", "Verify", "line"), 0
+    line, fail = method((ROOT / "spec/program.py").read_text(), "Verify", "line"), 0
     tab, lp = opened()
     ids = lambda f: np.arange(16, dtype=np.int32) + f % 7
     for name, more, want in (("two more rounds", 2, "right"), ("300 more feeds", 300, "KeyError")):
@@ -255,99 +225,9 @@ def look():
     return fail
 
 
-CHILD = """
-import sys, time
-import numpy as np
-from models.autoports.tencent_hy4_1_flash.tests import test_spec_gap as G
-tab, lp = G.opened(sys.argv[1])
-G.E.lib().test_host.restype, G.E.lib().test_host.argtypes = G.C.c_uint64, [G.C.c_void_p]
-print(G.E.lib().test_host(lp.h), flush=True)
-for f in range(2, 2 + int(sys.argv[2])):
-    sys.stdin.readline()
-    print("waiting", flush=True)
-    t0 = time.monotonic()
-    try:
-        r = "right" if (lp.tokens(f, float(sys.argv[3])) == np.arange(16) + f).all() else "wrong"
-    except (KeyError, TimeoutError) as e:
-        r = type(e).__name__
-    t = time.monotonic() - t0
-    end = time.monotonic() + 2
-    while lp.served < f and time.monotonic() < end:
-        time.sleep(1e-3)
-    print(r, round(t, 3), "answered", int(lp.served == f), flush=True)
-"""
-
-HOST = '\nextern "C" uint64_t test_host(void* lp) { return (uint64_t)((Loop*)lp)->host; }\n'
-
-
-def stand(patch=None, n=20, limit_s=0.3, stop_s=0.5, name="as it is", write=True):
-    """-> how the waits ended. patch: [(old, new)] in engram.cpp. write False: the devices never answer, nothing is stopped (the limit must still hold)"""
-    libc = C.CDLL(None, use_errno=True)
-
-    class Vec(C.Structure):
-        _fields_ = [("base", C.c_void_p), ("len", C.c_size_t)]
-
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(E.HERE, "engram.cpp").read_text()
-        for a, b in patch or []:
-            assert src.count(a) == 1, a
-            src = src.replace(a, b)
-        Path(tmp, "e.cpp").write_text(src + HOST)
-        subprocess.check_call([str(Path(E.HERE) / "build.sh"), f"{tmp}/e.so", f"{tmp}/e.cpp"])
-        p = subprocess.Popen([sys.executable, "-c", CHILD, f"{tmp}/e.so", str(n), str(limit_s)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        try:
-            host, ends, took = int(p.stdout.readline()), collections.Counter(), []
-            for f in range(2, 2 + n):
-                p.stdin.write("go\n"), p.stdin.flush()
-                p.stdout.readline()
-                time.sleep(min(limit_s / 5, 2.0))
-                if write:
-                    os.kill(p.pid, signal.SIGSTOP)
-                    os.waitpid(p.pid, os.WUNTRACED)
-                    w = C.create_string_buffer(struct.pack("<16I", *[(f & 0x7FFF) << 17 | (i + f) for i in range(16)]), 64)
-                    a, b = Vec(C.addressof(w), 64), Vec(host, 64)
-                    if libc.process_vm_writev(p.pid, C.byref(a), 1, C.byref(b), 1, 0) != 64:
-                        raise OSError(C.get_errno(), "process_vm_writev")
-                    time.sleep(stop_s)
-                    os.kill(p.pid, signal.SIGCONT)
-                r = p.stdout.readline().split()
-                ends[r[0]] += 1
-                took.append(float(r[1]))
-                answered = r[3] == "1"
-                if not write:
-                    break
-        finally:
-            p.kill(), p.wait()
-    print(f"RES stand, {name}: limit {limit_s} s, " + (f"process stopped for {stop_s} s, the line written meanwhile" if write else "the devices silent") + f": {dict(ends)}, waits of {min(took):.2f} to {max(took):.2f} s; the last feed was {'answered' if answered else 'not answered'}", flush=True)
-    return ends, took
-
-
-def settle():
-    f = method(ROOT / "backend.py", "OneUser", "settle", time=time)
-
-    class Loop:
-        failed, n = False, 0
-
-        @property
-        def served(self):
-            v, self.n = self.n, 7  # answered right behind the look
-            time.sleep(0.3 if not v else 0)
-            return v
-
-    try:
-        f(types.SimpleNamespace(loop=Loop(), feed=7), 0.2)
-        r = "goes on"
-    except RuntimeError as e:
-        r = f"SHOWN, ends the server: {e}"
-    print(f"RES settle, held for 0.3 s (limit 0.2 s) behind a look, the feed answered meanwhile: {r}", flush=True)
-
-
 def main():
     E.lib()
     fail = lines() + look()
-    ends, _ = stand()
-    print(f"RES {'SHOWN' if ends['TimeoutError'] else 'not shown'}: a stand of the process ends the server ({ends['TimeoutError']} of {sum(ends.values())})")
-    settle()
     print(f"RES {'PASS' if not fail else 'FAIL'}")
     sys.exit(bool(fail))
 

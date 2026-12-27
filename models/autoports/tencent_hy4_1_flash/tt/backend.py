@@ -4,6 +4,7 @@ import collections
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -43,9 +44,13 @@ class OneUser:
 
     def settle(self, timeout_s=10.0):
         """with no step under way: until the host has answered the last feed given out, i.e. has written rows into L1 for the last time"""
-        end = time.monotonic() + timeout_s
-        while self.loop.served < self.feed:
-            if self.loop.failed or time.monotonic() > end:
+        left, at = timeout_s, time.monotonic()
+        while True:
+            now = time.monotonic()  # the clock before the look: this thread may lose its CPU in between. A stand of the process counts as 0.1 s at most
+            left, at = left - min(now - at, 0.1), now
+            if self.loop.served >= self.feed:
+                return
+            if self.loop.failed or left < 0:
                 raise RuntimeError(f"engram loop: feed {self.feed} not answered{' (loop failed)' if self.loop.failed else f' in {timeout_s} s'}, the last one was {self.loop.served}")
             time.sleep(2e-5)
 
@@ -106,7 +111,7 @@ class DeviceBackend(Backend):
         self.tables = E.Tables()
         self.counts, self.rows, self.u = {}, None, None
         self.behind = None  # event behind the last prefill call that returned nothing
-        self.last_ops, self.reported = collections.deque(maxlen=48), False  # for the report of a stop
+        self.last_ops, self.reported, self.reporting = collections.deque(maxlen=48), False, threading.Lock()  # for the report of a stop
         self.bail = int(os.environ.get("HY41_BAIL", 0))  # tests: cycles after which a wait inside a decode program gives up and says so
 
     def _count(self, k, n=1):
@@ -196,7 +201,7 @@ class DeviceBackend(Backend):
     def decode(self, step):
         r, one = step.reload, step.bucket == 1
         self._count(f"decode_steps_{step.bucket}_{step.want}")
-        ticket = self.spec.decode(step) if self.spec else None  # None: the ordinary way, and rounds that ran have been stopped
+        ticket = self._wait(lambda: self.spec.decode(step)) if self.spec else None  # None: the ordinary way, and rounds that ran have been stopped
         if ticket:
             self.rows = None  # no ordinary step can go on from here without a reload
             return dict(ticket=ticket, out=np.zeros(step.bucket, np.int32), want=step.want)
@@ -234,23 +239,32 @@ class DeviceBackend(Backend):
         try:
             return tokens()
         except TimeoutError as e:
-            if not self.reported:
-                self.reported = True
-                print(f"STOPPED: {e}\nSTOPPED: arena holds {self.arena.now}; the last operations, oldest first:", file=sys.stderr)
-                for op in list(self.last_ops):
-                    print("STOPPED:  ", *op, file=sys.stderr)
-                sys.stderr.flush()
-                to = os.environ.get("HY41_TRIAGE", "")  # a file: also tools/triage of tt-metal, about a minute
-                if to:
-                    root = os.environ["TT_METAL_HOME"]
-                    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-                    words = [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools/l1dump.py"), str(self.arena.l1.buffer_address())]
-                    with open(to, "w") as f:  # the programs' own words, the callstacks, the words again: does anything still move?
-                        subprocess.run(["timeout", "60", *words, to + ".1.npz"], stdout=f, stderr=subprocess.STDOUT, env=env)
-                        rc = subprocess.run(["timeout", "150", sys.executable, "tools/triage/triage.py"], cwd=root, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
-                        subprocess.run(["timeout", "60", *words, to + ".2.npz"], stdout=f, stderr=subprocess.STDOUT, env=env)
-                    print(f"STOPPED: triage rc {rc} in {to}", file=sys.stderr, flush=True)
+            if self.reporting.acquire(timeout=self.REPORT_S):  # the other thread runs into its limit at about the same time: it must not end the process before the report is written
+                try:
+                    self._report(e)
+                finally:
+                    self.reporting.release()
             raise
+
+    REPORT_S = 300.0  # longer than the parts of _report together: 60 + 150 + 60 s
+
+    def _report(self, e):
+        if not self.reported:
+            self.reported = True
+            print(f"STOPPED: {e}\nSTOPPED: arena holds {self.arena.now}; the last operations, oldest first:", file=sys.stderr)
+            for op in list(self.last_ops):
+                print("STOPPED:  ", *op, file=sys.stderr)
+            sys.stderr.flush()
+            to = os.environ.get("HY41_TRIAGE", "")  # a file: also tools/triage of tt-metal, about a minute
+            if to:
+                root = os.environ["TT_METAL_HOME"]
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                words = [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools/l1dump.py"), str(self.arena.l1.buffer_address())]
+                with open(to, "w") as f:  # the programs' own words, the callstacks, the words again: does anything still move?
+                    subprocess.run(["timeout", "60", *words, to + ".1.npz"], stdout=f, stderr=subprocess.STDOUT, env=env)
+                    rc = subprocess.run(["timeout", "150", sys.executable, "tools/triage/triage.py"], cwd=root, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+                    subprocess.run(["timeout", "60", *words, to + ".2.npz"], stdout=f, stderr=subprocess.STDOUT, env=env)
+                print(f"STOPPED: triage rc {rc} in {to}", file=sys.stderr, flush=True)
 
     def read_end(self, h):
         if h["want"] == "token":

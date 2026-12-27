@@ -662,12 +662,14 @@ int eng_loop_reload(void* lp, uint64_t seq, int bucket, const int32_t* mode, con
 int eng_loop_tokens(void* lp, uint64_t seq, int32_t* out, double timeout_us) {
     auto* p = (Loop*)lp;
     Pub& b = p->pubs[seq % NPUB];
-    const double end = now_us() + timeout_us;
+    double at = now_us(), left = timeout_us;
     // The caller may lose its CPU between any two lines here. So the clock and `served` are read before the feed's place: a feed is put there
     // before it is served, and one that was served and is not there is really gone. Read the other way round, a feed that arrived in
     // between was taken for one gone (soak of 2026-12-27, one in 17,674 feeds), and the server would have ended.
     for (int i = 0;; i++) {
-        const bool late = now_us() > end;
+        const double now = now_us();
+        left -= std::min(now - at, 1e5), at = now;  // a stand of the whole process (nobody could answer meanwhile) counts as 0.1 s at most
+        const bool late = left < 0;
         const uint64_t served = p->served.load(std::memory_order_acquire);
         ENG_BETWEEN;
         const uint64_t s = b.seq.load(std::memory_order_acquire);
