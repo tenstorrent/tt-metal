@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 import ttnn
 
-from .attention import key_bits, projection_mode, query_bits, round_query
+from .attention import key_bits, projection_mode, pv_mode, query_bits, round_query
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -548,6 +548,7 @@ def run(
     attention_mode = projection_mode() if width == 40 and mode in ("ATTENTION", "PROJECTION_ONLY") else 0
     split_mixed = attention_mode >= 2 and mode == "ATTENTION"
     split_value = mode == "ATTENTION" and len(aux) == 4
+    paired_pv = split_value and pv_mode(aux) == 2
     split_key = (mode == "ATTENTION" and len(aux) in (3, 4)) or (
         mode == "PROJECTION_ONLY" and width == 40 and output.shape[-1] == 2560
     )
@@ -569,6 +570,8 @@ def run(
                     specs[13] = (64, ttnn.bfloat16)
                     if split_value:
                         specs[14] = (64, ttnn.bfloat16)
+                        if paired_pv:
+                            specs[59] = (8, ttnn.bfloat16)
                     if attention_mode == 4 and key_bits() and round_query():
                         specs[58] = (4, ttnn.bfloat16)
                     specs[3] = (max(24, specs[3][0] - 36), ttnn.bfloat16)
@@ -1146,6 +1149,9 @@ def run(
     full_gqa = mode == "ATTENTION" and os.getenv("CASCADE_FUSED_GQA", "1") == "1"
     if full_gqa:
         defines.append(("CASCADE_FUSED_GQA", "1"))
+    if paired_pv:
+        assert full_gqa and attention_mode == 4 and specs[59] == (8, ttnn.bfloat16)
+        defines.append(("GQA_PAIRED_PV", "1"))
     if mode == "ATTENTION":
         unity = int(os.getenv("CASCADE_UNITY", "0"))
         if unity not in (0, 1, 2):
@@ -1178,6 +1184,8 @@ def run(
     }
     modes = list(modes) if modes else [ttnn.UnpackToDestMode.Default] * 64
     modes[7] = modes[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if paired_pv:
+        modes[16] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if prompt_groups:
         modes[16] = ttnn.UnpackToDestMode.UnpackToDestFp32
         if batch_router:

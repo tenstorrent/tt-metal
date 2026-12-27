@@ -86,10 +86,14 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
     cb_reserve_back(out, heads * 4);
     pack_reconfig_data_format(out);
     for (uint32_t h = 0; h < heads; ++h) {
+#ifdef GQA_PAIRED_PV
+        cascade_query::paired_value(scores, v, h, out);
+#else
         reconfig_data_format(v, scores);
         matmul_block_init<true>(scores, v, false, 4, 1, 4);
         tile_regs_acquire();
         cascade_query::value_product(scores, v, h * 4, 0);
+#endif
         if (!initial) {
             reconfig_data_format_srca(factor);
             copy_init(factor);

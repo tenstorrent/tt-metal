@@ -59,6 +59,43 @@ def split_values():
     return active
 
 
+def _pv_setting():
+    mode = int(os.getenv("CASCADE_PV_MODE", "0"))
+    if mode not in (0, 2):
+        raise ValueError("CASCADE_PV_MODE expects 0 or 2")
+    return mode
+
+
+def pv_layers():
+    choices = os.getenv("CASCADE_PV_LAYERS")
+    mode = _pv_setting()
+    if not mode:
+        if choices:
+            raise ValueError("CASCADE_PV_LAYERS requires CASCADE_PV_MODE=2")
+        return set()
+    allowed = split_values()
+    selected = {int(i) for i in choices.split(",") if i} if choices else allowed
+    if not selected or not selected.issubset(allowed):
+        raise ValueError("Paired PV requires selected split-value layers")
+    return selected
+
+
+class Cache(list):
+    """Pin the arithmetic to the owning layer for both prompt and decode."""
+
+    def __init__(self, buffers, index):
+        super().__init__(buffers)
+        self.pv = 2 if index in pv_layers() else 0
+
+
+def pv_mode(aux):
+    # Independent single-layer probes pass explicit K/V lists.
+    mode = aux.pv if isinstance(aux, Cache) else _pv_setting()
+    if mode and (projection_mode() != 4 or os.getenv("CASCADE_UNITY", "0") != "0"):
+        raise ValueError("Paired PV requires mode 4 and the baseline correction")
+    return mode
+
+
 def cbs():
     # CB 10..12 carry the position, head-major query, and writer metadata.
     # 13/14 double-buffer one 128x128 K/V per worker. 15 is the tail mask.
@@ -83,14 +120,15 @@ def unpack_modes():
     return modes
 
 
-def prepare(mesh, pages, block, *, split_key=False, split_value=False):
+def prepare(mesh, pages, block, *, split_key=False, split_value=False, index=None):
     if split_value and not split_key:
         raise ValueError("The V residual is only produced with split keys")
     if block != 128 or pages <= 0:
         raise ValueError("Cascade requires a non-empty pool with block_size=128")
-    return [
+    buffers = [
         ttnn.allocate_tensor_on_device(
             ttnn.Shape([pages, block, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
         for _ in range(2 + int(split_key) + int(split_value))
     ]
+    return buffers if index is None else Cache(buffers, index)

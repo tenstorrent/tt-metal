@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "attention_query.hpp"
+#ifdef GQA_PAIRED_PV
+#include "face_split.hpp"
+#endif
 
 namespace cascade_query {
 #ifdef GQA_ROUND_QUERY
@@ -60,16 +63,60 @@ ALWI void value_product(uint32_t p, uint32_t v, uint32_t offset, uint32_t dst) {
 #endif
 }
 
+#ifdef GQA_PAIRED_PV
+// Each head reuses a single eight-tile circular buffer. Hold all
+// unnormalized FP32 probabilities for one head in DEST, keep the
+// three-bit K8 grid in tiles 0..3 and place residuals in 4..7.
+// The denominator has already been accumulated from the original
+// exponentials. Neither operand needs another DRAM transaction.
+ALWI void paired_value(uint32_t p, uint32_t v, uint32_t h, uint32_t out) {
+    constexpr uint32_t parts = 59;
+    cb_reserve_back(parts, 8);
+    reconfig_data_format_srca(p);
+    copy_init(p);
+    pack_reconfig_data_format(parts);
+    tile_regs_acquire();
+    mul_binary_tile_init();
+    for (uint32_t i = 0; i < 4; ++i) {
+        copy_tile(p, h * 4 + i, i);
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, 3, 4), i, VectorMode::RC));
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t i = 0; i < 8; ++i) {
+        pack_tile(i, parts);
+    }
+    tile_regs_release();
+    cb_push_back(parts, 8);
+    cb_wait_front(parts, 8);
+    reconfig_data_format(v, parts);
+    matmul_block_init<true>(parts, v, false, 4, 1, 4);
+    pack_reconfig_data_format(out);
+    tile_regs_acquire();
+    matmul_block_k<true>(parts, v, 0, 0, 0, false, 4, 1, 4, 4, 4);
+    matmul_block_k<true>(parts, v, 4, 0, 0, false, 4, 1, 4, 4, 4);
+    matmul_block_k<true>(parts, v, 0, 16, 0, false, 4, 1, 4, 4, 4);
+    matmul_block_k<true>(parts, v, 4, 16, 0, false, 4, 1, 4, 4, 4);
+    cb_pop_front(parts, 8);
+}
+#endif
+
 template <uint32_t rows>
 ALWI void values(uint32_t p, uint32_t v, uint32_t out) {
 #ifdef SPLIT_VALUE
     cb_wait_front(p, rows * 4);
     cb_wait_front(v, value_tiles);
     cb_reserve_back(out, rows * 4);
+#ifndef GQA_PAIRED_PV
     matmul_block_init<true>(p, v, false, 4, 1, 4);
+#endif
     for (uint32_t h = 0; h < rows; ++h) {
+#ifdef GQA_PAIRED_PV
+        paired_value(p, v, h, out);
+#else
         tile_regs_acquire();
         value_product(p, v, h * 4, 0);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t i = 0; i < 4; ++i) {

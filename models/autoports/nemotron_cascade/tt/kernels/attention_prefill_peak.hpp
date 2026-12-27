@@ -7,7 +7,11 @@
 #include "attention_max.hpp"
 
 namespace cascade_prefill {
+#ifdef GQA_PAIRED_PV
+constexpr bool early_pv = false;
+#else
 constexpr bool early_pv = heads == 4 || heads == 2;
+#endif
 constexpr uint32_t score_batch = (early_pv ? 2 : 4) * heads;
 // A complete page has no future keys. Retain its 32 x 128 QK
 // product in FP32 DEST through the maximum and exponential. Only
@@ -198,12 +202,16 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
     pack_reconfig_data_format(out);
     uint32_t unchanged = 0;
     for (uint32_t h = 0; h < heads; ++h) {
+#ifdef GQA_PAIRED_PV
+        cascade_query::paired_value(scores, v, h, out);
+#else
         if (!early_pv || h) {
             reconfig_data_format(v, scores);
             matmul_block_init<true>(scores, v, false, 4, 1, 4);
             tile_regs_acquire();
             cascade_query::value_product(scores, v, h * 4, 0);
         }
+#endif
         if (!initial) {
 #ifdef CASCADE_UNITY
             if (!h) {

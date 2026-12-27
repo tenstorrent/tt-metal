@@ -136,6 +136,15 @@ def weight_tiles(m, *, page=False):
             precise["expert_down_planes"] = down
     if planes := len(attention.split_values()):
         precise["value_planes"] = planes
+    if paired := attention.pv_layers():
+        actual = {
+            i
+            for i, record_layer in enumerate(layers)
+            if record_layer["mode"] == "ATTENTION" and getattr(record_layer.get("aux"), "pv", None) == 2
+        }
+        if m.pages:
+            assert actual == paired
+        precise["pv_planes"] = len(paired)
     if any(precise.values()):
         if not page and m.page_planes != "all":
             small = weight_tiles(m, page=True)["precision"]
@@ -233,6 +242,7 @@ class Model:
                     block,
                     split_key=index in split_keys,
                     split_value=index in split_values,
+                    index=index,
                 )
         self.pages = pages
         ttnn.synchronize_device(self.mesh)

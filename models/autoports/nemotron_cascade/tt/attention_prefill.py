@@ -7,7 +7,7 @@ from pathlib import Path
 
 import ttnn
 
-from .attention import key_bits, projection_mode, round_query
+from .attention import key_bits, projection_mode, pv_mode, round_query
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -21,6 +21,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     split_mixed = output.shape[-1] == 2048
     split_key = projected.shape[-1] == 2560
     split_value = split_key and len(aux) == 4
+    paired_pv = split_value and pv_mode(aux) == 2
     kbits = key_bits() if split_key and projection_mode() == 4 else 0
     rounded = kbits and round_query()
     stream = int(os.getenv("CASCADE_GQA_V_WRITER", "0"))
@@ -91,6 +92,8 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                 bf[58] = 4 * n
             if n <= 4:
                 bf[5] = 64
+        if paired_pv:
+            bf[59] = 8
         if split_value:
             bf[2] = 16
             # The mask is only needed on the last causal page.
@@ -111,7 +114,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
             for i, count in mapping.items():
                 fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
                 cbs.append(ttnn.CBDescriptor(total_size=count * size, core_ranges=region, format_descriptors=[fmt]))
-                if i in fp and i != 9:
+                if i in fp and (i != 9 or paired_pv):
                     modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         rt = ttnn.RuntimeArgs()
         for i in range(begin, end):
@@ -147,6 +150,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
                     + ([("SPLIT_KEY", "1")] if split_key else [])
                     + ([("SPLIT_VALUE", "1")] if split_value else [])
+                    + ([("GQA_PAIRED_PV", "1")] if paired_pv else [])
                     + ([("GQA_KEY_BITS", str(kbits))] if kbits else [])
                     + ([("GQA_ROUND_QUERY", "1")] if rounded else [])
                     + ([("GQA_V_WRITER", "1")] if split_key and stream else [])

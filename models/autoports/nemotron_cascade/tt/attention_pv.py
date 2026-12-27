@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Estimate TF32 probability rounding and P @ V alignment with fixed incoming activations."""
+
+import argparse
+from pathlib import Path
+
+import torch
+from torch.nn import functional as F
+
+from models.autoports.nemotron_cascade.tt.attention_alignment import grid
+from models.autoports.nemotron_cascade.tt.attention_probabilities import matmul, qk
+from models.autoports.nemotron_cascade.tt.max_attention import load, weights
+
+
+def run(history, weights_dir, index):
+    x = load(history / f"residual-{index-1}.pt")[-1024:].float()
+    assert x.shape == (1024, 2688)
+    pos = torch.tensor([43, 128, 213, 299, 384, 469, 555, 640, 725, 811, 896, 981])
+    g, qw, kw, vw, ow = weights(weights_dir, index)
+    z = F.rms_norm(x, (2688,), g, 1e-5)
+    query = F.linear(z[pos], qw).reshape(len(pos), 2, 16, 128)
+    k, v = [F.linear(z, w).view(1024, 2, 128).transpose(0, 1) for w in (kw, vw)]
+    mask = torch.arange(1024)[None, None, None] > pos[:, None, None, None]
+    score = qk(query, k, False)
+    truth = (score.masked_fill(mask, -torch.inf) * (128**-0.5)).softmax(-1)
+    update = F.linear(torch.einsum("pght,gtd->pghd", truth, v).flatten(1), ow)
+    post = x[pos] + update
+
+    def measure(name, mixed):
+        err = F.linear(mixed.flatten(1), ow) - update
+        print(index, name, *(float(err.norm() / ref.norm()) for ref in (update, post)), flush=True)
+
+    qh, ql = grid(query, 4, 8)
+    kh, kl = grid(k, 5, 8)
+    high = v.bfloat16().float()
+    low = (v - high).bfloat16().float()
+    actual = sum(qk(a, b, True) for a in (qh, ql) for b in (kh, kl))
+    page = actual.masked_fill(mask, -torch.inf).unflatten(-1, (-1, 128))
+    peak = page.amax(-1, keepdim=True).clamp_min(-1e20)
+    p = ((page - peak) * (128**-0.5)).exp()
+    factor = ((peak - peak.amax(-2, keepdim=True)) * (128**-0.5)).exp()
+    exact = (factor * p).sum((-1, -2)).unsqueeze(-1)
+    print(index, "score", float(((actual - score) * truth).abs().sum(-1).mean()), flush=True)
+    for label, a in (
+        ("float", p),
+        ("trunc", (p.view(torch.int32) & -8192).view(torch.float32)),
+        ("nearest", ((p.view(torch.int32) + 4096) & -8192).view(torch.float32)),
+    ):
+        den = (factor * a).sum((-1, -2)).unsqueeze(-1)
+        numerator = torch.einsum("pght,gtd->pghd", (factor * a).flatten(-2), high + low)
+        measure(label + "_exact", numerator / exact)
+        measure(label + "_matched", numerator / den)
+        aligned = numerator.clone()
+        for j in range(2):
+            for block in range(8):
+                matrix = a[:, j, :, block].reshape(-1, 128)
+                part = 0
+                for value in (high, low):
+                    value_part = value[j, block * 128 : (block + 1) * 128].T.contiguous()
+                    part = part + matmul(matrix, value_part)
+                aligned[:, j] += factor[:, j, :, block] * part.view(len(pos), 16, 128)
+        measure(label + "_fpu", aligned / exact)
+        measure(label + "_fpu_matched", aligned / den)
+
+    for bits, grid_by in ((3, "P"), (4, "P"), (3, "V"), (4, "V"), (3, "VK8")):
+        ph, pl = (p, torch.zeros_like(p)) if grid_by != "P" else grid(p, bits, 8)
+        vh, vl = high, low
+        a = ph + pl
+        if grid_by != "P":
+            vh, vl = [
+                b.transpose(-1, -2) for b in grid(v.transpose(-1, -2).contiguous(), bits, 1 if grid_by == "V" else 8)
+            ]
+            a = ((p.view(torch.int32) + 4096) & -8192).view(torch.float32)
+            ph = a
+        den = (factor * a).sum((-1, -2)).unsqueeze(-1)
+        numerator = torch.einsum("pght,gtd->pghd", (factor * a).flatten(-2), vh + vl)
+        aligned = numerator.clone()
+        for j in range(2):
+            for block in range(8):
+                part = 0
+                for prob, value in ((ph, vh), (pl, vh), (a, vl)):
+                    if prob is pl and grid_by != "P":
+                        continue
+                    matrix = prob[:, j, :, block].reshape(-1, 128)
+                    value_part = value[j, block * 128 : (block + 1) * 128].T.contiguous()
+                    part = part + matmul(matrix, value_part)
+                aligned[:, j] += factor[:, j, :, block] * part.view(len(pos), 16, 128)
+        measure(grid_by + str(bits) + "_split", aligned / den)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("history", type=Path)
+    p.add_argument("weights_dir", type=Path)
+    p.add_argument("--layers", type=int, nargs="+", default=[12, 19])
+    args = p.parse_args()
+    torch.set_num_threads(1)
+    with torch.inference_mode():
+        for i in args.layers:
+            run(args.history, args.weights_dir, i)
