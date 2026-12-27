@@ -106,7 +106,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
 
 
 def test_routed_reference_cache(tmp_path, inputs, monkeypatch):
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash import moe_reference
+    from models.demos.deepseek_v3_d_p.tests.moe_block import checkpoint as moe_reference
 
     calls = []
 

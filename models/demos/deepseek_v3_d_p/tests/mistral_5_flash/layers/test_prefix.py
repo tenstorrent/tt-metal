@@ -12,12 +12,15 @@ from safetensors.torch import load_file
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import ORIGINAL_PROFILE, checked_record
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
+    ORIGINAL_PROFILE,
+    check_checkpoint,
+    checked_record,
+)
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.block_inputs import check_checkpoint
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import first_chunk_streams, replay_input
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics, resident_stack, within_tolerance
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_ids, routing_ids
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics, resident_stack
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import checkpoint_ids, routing_ids, within_tolerance
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 
 

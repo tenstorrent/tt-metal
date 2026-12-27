@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 from models.demos.common.prefill.runners import prefill_producer as producer
 
+# One 16-slot wave across tile, owner, chunk and continuation boundaries.
+STAGE_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
+
 
 @contextmanager
 def manifest_producer(manifest, **overrides):

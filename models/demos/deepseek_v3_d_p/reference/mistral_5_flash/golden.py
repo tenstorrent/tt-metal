@@ -30,6 +30,28 @@ def checked_record(root, manifest, key):
     return path
 
 
+def input_metadata(file, layer, start):
+    """Common fixture identity check for preflight and materialization."""
+    meta = file.metadata()
+    if int(meta["layer"]) != layer or int(meta.get("start", "0")) != start:
+        raise ValueError("Block fixture names a different layer or start")
+    return meta["source"], json.loads(meta["checkpoint_inputs"])
+
+
+def check_checkpoint(checkpoint, inputs):
+    for name, want in inputs.items():
+        if fingerprint(checkpoint / name) != want:
+            raise ValueError(f"Checkpoint mismatch for {name}")
+
+
+def load_inputs(path, checkpoint, i, start=0):
+    """Load the exact layer and chunk used by the hardware timing and host storage controls."""
+    with safe_open(str(path / f"{start}-L{i}.safetensors"), framework="pt") as file:
+        source, inputs = input_metadata(file, i, start)
+        check_checkpoint(checkpoint, inputs)
+        return {k: file.get_tensor(k) for k in file.keys()}, source
+
+
 def cpu_math():
     """Record the CPU reduction settings that can change the last bits of reference tensors."""
     return {

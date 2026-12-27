@@ -36,6 +36,9 @@ For dispatch and trace ownership use `$pkg/tests/mistral_5_flash/layers/test_tra
 On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,
 the rotated boundary, short tails and slot recycling. On bottom, `test_packed_trace`
 mixes a new user with three lanes that span the switch.
+For the rank-zero packed tail, point `M5_REAL_REPLAY` at a recording of four or
+more full chunks and select `test_packed_tail`. It compares all 59 output and state
+digests at every live width before timing the prefix.
 Use the same selector for a failed case and reuse its input records. Reserve
 the full [local checks](README.md#local-checks) for qualification.
 
@@ -61,10 +64,18 @@ export M5_GOLDEN="$work/golden" M5_BLOCK_INPUTS="$work/blocks-in"
 python -m "$mod.reference.mistral_5_flash.golden" "$M5_CHECKPOINT" "$M5_GOLDEN" \
     --token-file "$token_file" --chunk-size 2560 --layer-records-only
 python -m "$mod.tests.mistral_5_flash.block_inputs" "$M5_CHECKPOINT" "$M5_GOLDEN" "$M5_BLOCK_INPUTS" --routed-bfp4
-M5_RANK=0 bash "$launcher" --half top -- "$pkg/tests/mistral_5_flash/perf/test_blocks.py" \
-    -k "ffn0 or gdp2 or dsa3 or moe5" -s
-M5_RANK=1 bash "$launcher" --half bottom -- "$pkg/tests/mistral_5_flash/perf/test_blocks.py" -k moe41 -s
+moe="$pkg/tests/moe_block/test_moe_block_models.py"
+M5_RANK=0 bash "$launcher" --half top -- \
+    "$pkg/tests/pcc/test_ffn.py::test_ffn_checkpoint_perf" \
+    "$pkg/tests/kda/perf/test_layer_perf.py::test_checkpoint_layer_perf" \
+    "$pkg/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_checkpoint_perf" \
+    "$moe::test_moe_block_checkpoint_perf" -k "not moe41" -s
+M5_RANK=1 bash "$launcher" --half bottom -- "$moe::test_moe_block_checkpoint_perf" -k moe41 -s
 ```
+
+For the full block sweep, select all four test nodes on each half, set `M5_SWEEP_BLOCKS=1`
+and omit the layer filter. Each rank collects 46 blocks and checks 84 start positions.
+Use `M5_MOE_START` and `M5_MOE_CHUNKS` for consecutive complete MoE inputs.
 
 For a single-chip expert change, test both weight layouts and the isolated activation.
 
@@ -84,13 +95,14 @@ can reuse its CPU control under `PREFILL_TTNN_CACHE`. The cache key covers the
 checkpoint, layer, routing, inputs, conversion code and CPU math settings. Device
 measurements always run again.
 
-The [limits](../../tests/mistral_5_flash/perf/block_limits.py) distinguish device time, trace time
-and MoE program time. The F1 MoE ceiling applies to any complete 2,560-token chunk.
+Use the [FFN](../../tests/pcc/test_ffn.py) seven-sample device median, the 15-replay trace median for
+[KDA](../../tests/kda/perf/test_layer_perf.py) and [DSA](../../tests/sparse_mla/test_sparse_mla_perf.py),
+and both trace and [per-program limits for MoE](../../tests/moe_block/checkpoint.py). The F1 MoE ceiling applies to any complete 2,560-token chunk.
 Route imbalance can change how many rows the slowest chip processes. Compare against
 both original and stored weights. The [converter](../moe_block/routed_weights.py) uses only
 checkpoint weights and the standard transposed BFP4_B packing groups of 16 outputs.
 The stored-weight result isolates kernel error. Only the checkpoint result qualifies
-model accuracy. The long-context cases in `test_blocks.py` use synthetic prefixes.
+model accuracy. The long-context cases in `test_sparse_mla_checkpoint_perf` use synthetic prefixes.
 
 ### MoE on both stages
 
@@ -102,7 +114,7 @@ recorded inputs. Omit `M5_MOE_PAIR` for all 18 layers on each half.
 
 ```bash
 M5_MOE_PAIR=5,41 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
-    python -m pytest "$pkg/tests/mistral_5_flash/pipeline/test_moe.py" -s
+    python -m pytest "$pkg/tests/moe_block/test_moe_block_models.py::test_serving_moe" -s
 ```
 
 Use a budget of 10240 to pack the four inputs into one F4 call per layer.
@@ -155,7 +167,7 @@ From that point use block maxima, two-level top-k and compact KV dispatch. The d
 live F4 lane selects the transport for the entire pack. Shorter lanes can still use
 flat top-k. The layer distributions guide benchmarking only.
 
-For the separate transport comparison, pass `"$pkg/tests/mistral_5_flash/perf/test_dsa_crossover.py"`
+For the separate transport comparison, pass `"$pkg/tests/sparse_mla/test_sparse_mla_perf.py::test_dsa_crossover"`
 with `-k stage0` on top and `-k stage1` on the bottom. Add `and long` to limit
 each filter to long contexts.
 L23 and L32 use captured inputs at 512,000 and the shared synthetic prompt at
@@ -202,3 +214,7 @@ subtract the desired reserve. Use the tighter stage budget. At 64 slots we measu
 2,576.31 MiB per bank in F1 and 2,616.30 MiB in F4 for user state and scratch.
 These figures exclude weights, shared workspaces and traces. Verify allocation,
 last-slot retirement and reuse on both stages before increasing the slot limit.
+
+For a full host address audit run
+`M5_FULL_TABLE=1 python -m pytest "$pkg/tests/mistral_5_flash/host/test_migration.py::test_all_slots"`.
+Both widths use all 64 slots at 1M. The smaller table case runs with the ordinary host tests.

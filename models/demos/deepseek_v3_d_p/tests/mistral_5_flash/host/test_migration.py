@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,8 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
 )
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import STAGE_COUNTS, validate_slab_ranges
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH
 
 
 def test_table(tmp_path, cfg, monkeypatch):
@@ -260,3 +263,13 @@ def test_incomplete_migration_window(expect_error):
             decode_layer(3, length, None, None, start=offset)
     with expect_error(ValueError, "missing or malformed page"):
         decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])
+
+
+@pytest.mark.uncollect_if(pred=lambda **_: os.getenv("M5_FULL_TABLE") != "1")
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("width", [1, 4])
+def test_all_slots(tmp_path, width):
+    # The private F4 scratch is never exported.
+    _, records = verify_table(tmp_path, users=FlashConfig.MAX_USERS, depth=DEPTH, width=width)
+    assert sum(r["entries"] for r in records) == 807_232 * FlashConfig.MAX_USERS
+    assert all(r["owners"] == 16 for r in records)

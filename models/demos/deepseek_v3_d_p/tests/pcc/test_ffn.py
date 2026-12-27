@@ -25,10 +25,11 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
+    flash_checkpoint,
     torus_x_device_params,
     torus_xy_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us
+from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_replays
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
@@ -550,3 +551,23 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     assert_perf_gate(
         median_us <= ceiling_us, f"dense FFN forward median {median_us:.1f} us over its ceiling {ceiling_us} us"
     )
+
+
+# Two HiFi4 matrices on line × ring. Keep the seven-sample device clock used above.
+FLASH_FFN_US = 800
+
+
+@flash_checkpoint("ffn", 0)
+def test_ffn_checkpoint_perf(mesh_device, device_params, layer, flash_layer):
+    from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from tt_py_test_utils_common.measure.accuracy import assert_accurate
+    from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
+
+    block, values = flash_layer
+    x = chunk_to_device(mesh_device, values["ffn_norm"].bfloat16()[None, None], [2, 3])
+    actual, times = measure_replays(mesh_device, lambda: block.feed_forward(x))
+    label = f"Flash F1 L{layer} FFN"
+    assert_accurate(values["mlp_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
+    print(label, times)
+    assert_no_perf_failures([median_ceiling(label + " device", times["device_us"], FLASH_FFN_US, count=7)])

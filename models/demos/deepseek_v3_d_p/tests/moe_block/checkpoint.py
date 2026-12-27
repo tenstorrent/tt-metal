@@ -1,29 +1,44 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the CPU MoE with routed matrices packed as in the Blaze tests."""
+"""Recorded MoE cases for block accuracy, performance and layer replay."""
 
 import hashlib
 import inspect
+import json
+import math
 import os
+from itertools import product
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
+from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.cache import cached_reference
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import moe_layers
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
+    ORIGINAL_PROFILE,
+    check_checkpoint,
+    input_metadata,
+    load_inputs,
+)
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.block_inputs import load_inputs
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe, moe_forward_kwargs
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION, CheckpointExperts
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, nrmse, pcc
 
 
 def check_routed_traffic(layout):
@@ -218,7 +233,9 @@ def _checkpoint_inputs(layer, live):
 
 def checkpoint_case(mesh, case, request):
     """Use one resident layer for reference, routing, lane order and mask transitions."""
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_block, routed_cache
+
+    def check_block(name, actual, expected):
+        assert_accurate(expected.float(), actual.float(), name=name, pcc_threshold=0.99, nrmse_threshold=0.10)
 
     layer, live = case.layer, case.pad[1]
     shortcut, shared = _checkpoint_inputs(layer, live)
@@ -285,7 +302,6 @@ def checkpoint_case(mesh, case, request):
 
 def _check_handoff(mesh, block, hot, read, ids, want):
     """Alternate a full trace and socket masks, including the hot-expert split threshold."""
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import STAGE_LENGTHS
 
     record = block._meta_tensor([0, 0, CHUNK])
 
@@ -323,33 +339,166 @@ def _check_handoff(mesh, block, hot, read, ids, want):
             assert torch.equal(check_placement(captured), ids.expand(CHUNK, -1))
 
 
-def gather_weights(mesh, tmp_path, monkeypatch):
-    """Check cold, warm and uncached owner shards, then return both end experts for the device gather."""
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
+def within_tolerance(pcc, nrmse):
+    return pcc >= 0.99 and nrmse <= 0.10
 
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[5])
-    try:
-        w = ref.w[5]
-        root = claim_routed_cache(tmp_path, ref.ckpt, mesh.arch())
-        op = build_moe(mesh, 5, w, cache_path=root)
 
-        def sources():
-            return [
-                ttnn.to_torch(t).clone()
-                for s in op._host_sources([0], nongated=True)
-                for t in ttnn.get_device_tensors(s)
-            ]
+def routed_cache(mesh, checkpoint):
+    folder = FlashAdapter().weight_cache_path(tuple(mesh.shape))
+    return None if folder is None else claim_routed_cache(folder, checkpoint, mesh.arch())
 
-        cold = sources()
 
-        def reject(*args):
-            raise AssertionError("warm routed cache dequantized a checkpoint matrix")
+def block_accuracy(actual, expected, packed_expected=None):
+    """Score one device result against checkpoint and stored weights outside the timed region."""
+    actual, expected = actual.flatten(), expected.flatten()
+    result = dict(accuracy_precision="fp64", pcc=float(pcc(expected, actual)), nrmse=float(nrmse(expected, actual)))
+    if packed_expected is not None:
+        packed = packed_expected.flatten()
+        # Least-squares error after fitting a single gain and bias to the full output.
+        # This is a diagnostic for this fixed output. It never feeds back into the gate.
+        ref = expected.double()
+        variance, mean = float(ref.var(correction=0)), float(ref.mean())
+        energy = variance + mean * mean
+        residual = variance * max(0.0, 1.0 - result["pcc"] ** 2)
+        result.update(
+            best_affine_nrmse=math.sqrt(residual / energy) if energy else 0.0,
+            packed_pcc=float(pcc(packed, actual)),
+            packed_nrmse=float(nrmse(packed, actual)),
+            conversion_nrmse=float(nrmse(expected, packed)),
+        )
+    return result
 
-        with monkeypatch.context() as patch:
-            patch.setattr(w["experts"], "weight", reject)
-            assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
-        op.host_source_cache = None
-        assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
-        return [tuple(w["experts"].weight(i, k).T.contiguous() for k in ("w1", "w2")) for i in (0, 511)]
-    finally:
-        ref.ckpt.close()
+
+def moe_fixture_starts(start=0, chunks=1):
+    """Each fixture is a separate, complete B1 call at a real prompt offset."""
+    if (
+        type(start) is not int
+        or type(chunks) is not int
+        or chunks < 1
+        or start < 0
+        or start % CHUNK
+        or start + chunks * CHUNK > DEPTH
+    ):
+        raise ValueError("Expected complete aligned MoE chunks within the logical context")
+    return range(start, start + chunks * CHUNK, CHUNK)
+
+
+def moe_replay_groups(inputs, starts, golden, extra):
+    """Reuse a single packed layer for separate prompts, each with its own source records."""
+    if not isinstance(extra, list):
+        raise ValueError("Expected a list of additional MoE replays")
+    groups = []
+    used = set()
+
+    def add(folder, offsets, replay):
+        if used.intersection(offsets):
+            raise ValueError("Duplicate MoE offset in one collection of block results")
+        manifest = json.loads((Path(replay) / "manifest.json").read_text())
+        if manifest["profile"] != ORIGINAL_PROFILE or manifest["chunk_size"] != CHUNK:
+            raise ValueError("Expected an original full-chunk MoE replay")
+        if offsets[-1] + CHUNK > len(manifest["tokens"]):
+            raise ValueError("MoE fixture outside the recorded prompt")
+        groups.append((Path(folder), offsets, manifest))
+        used.update(offsets)
+
+    add(inputs, starts, golden)
+    for row in extra:
+        offsets = moe_fixture_starts(row["start"], row.get("chunks", 1))
+        add(row["inputs"], offsets, row["golden"])
+    return groups
+
+
+def serving_moe_layers(cfg, pair=None):
+    """Keep both ranks in lockstep for the complete sweep or a single selected pair."""
+    top, bottom = (moe_layers(cfg, rank) for rank in (0, 1))
+    if len(top) != 18 or len(bottom) != 18:
+        raise ValueError("Expected 18 MoE layers on each stage")
+    if pair is None:
+        return top, bottom
+    parts = pair.split(",")
+    if len(parts) != 2 or not all(i.isdecimal() for i in parts):
+        raise ValueError("M5_MOE_PAIR requires two layer numbers, e.g. 5,41")
+    first, second = map(int, parts)
+    if first not in top or second not in bottom:
+        raise ValueError("M5_MOE_PAIR requires one top and one bottom MoE layer in that order")
+    return [first], [second]
+
+
+def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts, layers):
+    """Check small headers against the CPU replay before occupying either tray half."""
+    if (
+        manifest["profile"] != ORIGINAL_PROFILE
+        or manifest["chunk_size"] != CHUNK
+        or len(manifest["tokens"]) < starts[-1] + CHUNK
+    ):
+        raise ValueError("Expected complete FP32 reference chunks at the requested offsets")
+    check_checkpoint(checkpoint, manifest["inputs"])
+    for layer, start in product(layers, starts):
+        keys = {"shortcut", "ffn_norm", "router", "shared_out", "routed_out"}
+        key = f"{start}-L{layer}"
+        with safe_open(inputs / f"{key}.safetensors", framework="numpy") as f:
+            source, checkpoint_inputs = input_metadata(f, layer, start)
+            if source != manifest["records"][key] or checkpoint_inputs != manifest["inputs"]:
+                raise ValueError(f"Activation source mismatch for {key}")
+            if "routed_projected_v1" in f.keys():
+                keys.add("routed_projected_v1")
+            for tensor in keys:
+                width = FlashConfig.NUM_ROUTED_EXPERTS if tensor == "router" else cfg["hidden_size"]
+                if (
+                    tensor not in f.keys()
+                    or f.get_slice(tensor).get_shape() != [CHUNK, width]
+                    or f.get_slice(tensor).get_dtype() != "F32"
+                ):
+                    raise ValueError(f"Missing or invalid {tensor} in {key}")
+
+
+def serving_moe_inputs(cfg, checkpoint, env):
+    """Check both ranks' four independent B1 calls before opening the Galaxy."""
+    groups = moe_replay_groups(
+        env["M5_BLOCK_INPUTS"],
+        moe_fixture_starts(chunks=3),
+        env["M5_GOLDEN"],
+        json.loads(env.get("M5_MOE_EXTRA_REPLAYS", "[]")),
+    )
+    if len(groups) != 2 or list(groups[1][1]) != [53760]:
+        raise ValueError("Expected three initial MoE chunks and one independent chunk at 53760")
+    primary, other = (manifest for _, _, manifest in groups)
+    if primary["tokens"][: 3 * CHUNK] == other["tokens"][: 3 * CHUNK]:
+        raise ValueError("The two MoE prompts must be distinct")
+    if not primary["inputs"] or primary["inputs"] != other["inputs"]:
+        raise ValueError("MoE prompts must use the same checkpoint")
+    top, bottom = serving_moe_layers(cfg, env.get("M5_MOE_PAIR"))
+    for folder, starts, manifest in groups:
+        _check_moe_inputs(cfg, checkpoint, folder, manifest, starts, top + bottom)
+    return (top, bottom), groups
+
+
+def moe_inputs(root, layer, groups):
+    for folder, starts, manifest in groups:
+        for start in starts:
+            values, source = load_inputs(folder, root, layer, start)
+            if manifest is not None and manifest["records"][f"{start}-L{layer}"] != source:
+                raise ValueError("MoE fixture does not match the original replay inputs")
+            yield start, values, source
+
+
+# The 32-expert BFP4_B chip reads 396.36 MB. Its 2.05 ms combine budget requires 193 GB/s.
+# No KV-dependent term. Check every full call, including the skewed replay, at any prompt offset.
+FLASH_TRACE_US = 2650
+FLASH_MOE_US = {
+    "moe_head": 350,
+    "sparse_dispatch_2d": 110,
+    "routed_experts_combine": 2050,
+    "moe_tail": 120,
+}
+
+
+def checkpoint_limits(layer, start, replay_ms, op_us):
+    from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
+
+    moe_fixture_starts(start)
+    label = f"Flash F1 L{layer} MoE prior={start}"
+    return [
+        median_ceiling(label + " trace", [t * 1000 for t in replay_ms], FLASH_TRACE_US, count=15),
+        *(median_ceiling(f"{label} {name}", [op_us[name]], limit, count=1) for name, limit in FLASH_MOE_US.items()),
+    ]

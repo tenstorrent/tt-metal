@@ -3,16 +3,26 @@
 
 """Check Flash routing, placement and packed load accounting."""
 
+import json
+
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
+from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import (
+    FLASH_MOE_US,
     _expected_placement,
+    block_accuracy,
     checkpoint_ids,
+    checkpoint_limits,
     expert_counts,
+    moe_fixture_starts,
+    moe_replay_groups,
     owner_loads,
     packed_route_rows,
 )
+from tt_py_test_utils_common.ci_failure import PerfGateFailure
+from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 
 
 @pytest.mark.parametrize("blocks", [1, 2, 4])
@@ -177,3 +187,100 @@ def test_moe_live_table_round_trip(live):
         return values[(values[:, 0] * 512 + values[:, 1]).argsort()]
 
     assert torch.equal(ordered(recovered), ordered(original))
+
+
+def test_block_accuracy_distinguishes_packing_from_device_arithmetic():
+    original = torch.tensor([1.0, -1.0, 4.0, 3.0], dtype=torch.float32)
+    packed = torch.tensor([1.0, -1.0, 3.75, 3.0], dtype=torch.bfloat16)
+    actual = torch.tensor([1.0, -1.0, 3.75, 3.0625], dtype=torch.float32)
+    scores = block_accuracy(actual, original, packed)
+    assert scores["accuracy_precision"] == "fp64"
+    for key, reference in [("", original), ("packed_", packed)]:
+        reference = reference.double()
+        corr = torch.corrcoef(torch.stack((reference, actual.double())))[0, 1]
+        assert scores[key + "pcc"] == pytest.approx(float(corr), abs=1e-12)
+        assert scores[key + "nrmse"] == pytest.approx(float((actual - reference).norm() / reference.norm()), abs=1e-12)
+    assert scores["conversion_nrmse"] == pytest.approx(float(0.25 / original.double().norm()), abs=1e-12)
+    design = torch.stack((actual.double(), torch.ones_like(actual.double())), dim=1)
+    target = original.double()
+    fit = torch.linalg.lstsq(design, target).solution
+    best = (design @ fit - target).norm() / target.norm()
+    assert scores["best_affine_nrmse"] == pytest.approx(float(best), abs=1e-12)
+    assert scores["best_affine_nrmse"] < scores["nrmse"]
+    scaled = block_accuracy(1.25 * original, original)
+    assert scaled["pcc"] == pytest.approx(1.0)
+    assert scaled["nrmse"] == pytest.approx(0.25)
+    assert "packed_nrmse" not in scaled
+
+
+def test_moe_fixture_offsets():
+    assert list(moe_fixture_starts(0, 3)) == [0, 2560, 5120]
+    assert list(moe_fixture_starts(53760)) == [53760]
+    assert list(moe_fixture_starts(1041920, 2)) == [1041920, 1044480]
+
+
+@pytest.mark.parametrize(
+    "start,chunks",
+    [(-2560, 1), (False, 1), (2561, 1), (0, 0), (0, -1), (0, True), (1044480, 2), (1047040, 1)],
+)
+def test_reject_invalid_moe_offsets(start, chunks, expect_error):
+    with expect_error(ValueError, "aligned MoE"):
+        moe_fixture_starts(start, chunks)
+
+
+def test_moe_replay_groups_keep_sources_separate(tmp_path, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import ORIGINAL_PROFILE
+
+    a, b = tmp_path / "one", tmp_path / "two"
+    for i, folder in enumerate((a, b)):
+        folder.mkdir()
+        data = dict(tokens=[i] * (2560 * (i + 1)), chunk_size=2560, profile=ORIGINAL_PROFILE)
+        (folder / "manifest.json").write_text(json.dumps(data))
+
+    def groups(**params):
+        other = dict(inputs=str(b / "blocks"), golden=str(b), **params)
+        return moe_replay_groups(a / "blocks", moe_fixture_starts(), a, [other])
+
+    first, second = groups(start=2560)
+    assert first[0] == a / "blocks" and list(first[1]) == [0] and first[2]["tokens"][0] == 0
+    assert second[0] == b / "blocks" and list(second[1]) == [2560] and second[2]["tokens"][0] == 1
+    with expect_error(ValueError, "Duplicate MoE offset"):
+        groups(start=0, chunks=2)
+    with expect_error(ValueError, "outside the recorded prompt"):
+        groups(start=2560, chunks=2)
+    with expect_error(ValueError, "aligned MoE"):
+        groups(start=2561)
+    (b / "manifest.json").write_text(json.dumps(dict(data, profile="stored")))
+    with expect_error(ValueError, "original full-chunk"):
+        groups(start=2560)
+
+
+@pytest.mark.parametrize("start", [0, 2560, 5120, 53760, 1044480])
+def test_checkpoint_budgets(monkeypatch, start, expect_error):
+    monkeypatch.setattr("tt_py_test_utils_common.moe_block_op_checks.machine", lambda: "host")
+
+    def gate(samples, **overrides):
+        assert_no_perf_failures(checkpoint_limits(29, start, samples, {**FLASH_MOE_US, **overrides}))
+
+    gate([2.65] * 15)
+    with expect_error(PerfGateFailure, "trace"):
+        gate([2.651] * 8 + [1.0] * 7)
+    with expect_error(PerfGateFailure, "(?s)2 perf number.*moe_head.*moe_tail"):
+        gate([1.0] * 15, moe_head=500, moe_tail=400)
+
+
+@pytest.mark.parametrize("count,limit", [(7, 800)] + [(15, x) for x in (1320, 1360, 1300, 1950, 4950, 7200)])
+def test_device_and_trace_medians(count, limit, monkeypatch, expect_error):
+    monkeypatch.setattr("tt_py_test_utils_common.moe_block_op_checks.machine", lambda: "host")
+    label = "device" if count == 7 else "trace"
+    samples = [limit] * (count // 2 + 1) + [limit + 200] * (count // 2)
+    assert_no_perf_failures([median_ceiling(label, samples, limit, count=count)])
+    samples[0] += 1
+    with expect_error(PerfGateFailure, label):
+        assert_no_perf_failures([median_ceiling(label, samples, limit, count=count)])
+
+
+@pytest.mark.parametrize("values", [[1] * 14, [1] * 14 + [float("nan")], [0] * 15])
+def test_bad_clock_fails_closed(values, expect_error):
+    with expect_error(ValueError, "positive finite samples"):
+        median_ceiling("trace", values, 1320, count=15)
