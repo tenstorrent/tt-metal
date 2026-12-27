@@ -120,11 +120,8 @@ std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
     ttnn::Shape target = input.logical_shape();
     target[-1] = padded[-1];
     target[-2] = padded[-2];
-    const auto planes = target == padded
-                            ? input
-                            : dm::with_whole_padding_tiles(
-                                  dm::with_default_tile_padding(input, sub_core_grids), target, sub_core_grids);
-    return ttnn::experimental::view(planes, target, target);
+    // The view comes first, so that removing the outer padding keeps the values of the H and W padding.
+    return dm::with_default_tile_padding(ttnn::experimental::view(input, target, padded), sub_core_grids);
 }
 
 }  // namespace reduction_common

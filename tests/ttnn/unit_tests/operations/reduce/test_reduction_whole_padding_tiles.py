@@ -244,6 +244,51 @@ def test_nc_reduction_with_a_partial_last_tile(device, op, output_width):
     assert_equal(x, ttnn.to_torch(padded))
 
 
+@pytest.mark.parametrize("op", ["fast_reduce_nc", "prod"])
+def test_nc_reduction_with_outer_padding_and_padding_as_output_data(device, op):
+    """The output's data covers the input's padding columns, and the reduced dim is padded too: the columns keep their
+    values, the padded entry of the reduced dim is left out."""
+    torch.manual_seed(0)
+    x = (torch.rand([1, 2, 64, 70]) + 0.5).bfloat16()
+    padded = _padded(device, x, [1, 3, 64, 128])
+    output = _plain(device, torch.zeros([1, 1, 64, 128]), ttnn.bfloat16)
+    expected = _plain(device, torch.zeros([1, 1, 64, 70]), ttnn.bfloat16)
+    if op == "prod":
+        ttnn.prod(padded, output, dims=[1])
+        ttnn.prod(_plain(device, x), expected, dims=[1])
+        padding = PAD_VALUE**2
+    else:
+        ttnn.experimental.fast_reduce_nc(padded, dims=[1], output=output)
+        ttnn.experimental.fast_reduce_nc(_plain(device, x), dims=[1], output=expected)
+        padding = PAD_VALUE * 2
+    result = ttnn.to_torch(output)
+    assert_equal(ttnn.to_torch(expected), result[..., :70])
+    assert (result[..., 70:] == padding).all()
+
+
+@pytest.mark.parametrize("op", ["sort", "topk"])
+def test_rank_one_padded_outputs(device, op):
+    """A rank-1 output padded to one more tile: its padding tile is filled too."""
+    torch.manual_seed(0)
+    x = torch.randperm(64).float().bfloat16()
+    zeros = ttnn.from_torch(torch.zeros(64).bfloat16(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    values = ttnn.tilize_with_val_padding(zeros, ttnn.Shape([32, 96]), PAD_VALUE)
+    zeros = ttnn.from_torch(
+        torch.zeros(64, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    indices = ttnn.tilize_with_val_padding(zeros, ttnn.Shape([32, 96]), 7)
+    assert list(values.shape) == [64] and list(values.padded_shape) == [32, 96]
+    if op == "sort":
+        ttnn.sort(_plain(device, x), dim=-1, descending=True, out=(values, indices))
+    else:
+        ttnn.topk(_plain(device, x), 64, dim=-1, output_tensor=(values, indices))
+    expected = torch.sort(x.float(), descending=True)
+    assert_equal(expected.values.bfloat16(), ttnn.to_torch(values))
+    assert_equal(expected.indices.int(), ttnn.to_torch(indices).int())
+    for output in (values, indices):
+        assert (ttnn.from_device(output).to_torch_with_padded_shape()[..., 64:] == 0).all()
+
+
 @pytest.mark.parametrize("op", ["fast_reduce_nc", "topk"])
 def test_padded_output_rejects_sub_core_grids(device, op, expect_error):
     cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
