@@ -150,14 +150,24 @@ def audit(a, model):
     teacher = load(a.cache / "teacher-12.pt")
     assert teacher["weights"] == str(a.weights.resolve())
     pos = teacher["pos"]
-    x1 = load(a.observed / "residual-11.pt")[-WINDOW:][pos - SPLIT].float()
-    x2 = load(a.observed / "residual-12.pt")[-WINDOW:][pos - SPLIT].float()
-    branch = x2 - x1
     target = teacher["target"]
-    meta = load(a.observed / "attn-12.pt")
-    k = cache_group(meta, "k")
-    v = cache_group(meta, "v")
-    q = attn.q_proj(layer.norm(x1)).view(len(x1), 32, 128)[:, HEADS].flatten(0, 1).double()
+    orig = early(a, 11)
+    got = observed(a, 11)
+    key = attn.k_proj(layer.norm(got)).view(-1, 2, 128)[:, 1]
+    if a.early_only:
+        # No query or unobserved KV term comes from the device here.
+        k = teacher["k"][:, 1].contiguous()
+        v = teacher["v"][:, 1]
+        k[:LENGTH].copy_(key)
+        q = teacher["q"][:, HEADS].flatten(0, 1).double()
+    else:
+        x1 = load(a.observed / "residual-11.pt")[-WINDOW:][pos - SPLIT].float()
+        x2 = load(a.observed / "residual-12.pt")[-WINDOW:][pos - SPLIT].float()
+        branch = x2 - x1
+        meta = load(a.observed / "attn-12.pt")
+        k = cache_group(meta, "k")
+        v = cache_group(meta, "v")
+        q = attn.q_proj(layer.norm(x1)).view(len(x1), 32, 128)[:, HEADS].flatten(0, 1).double()
     q.mul_(attn.scaling)
     # Keep the tail and all its attention probabilities. Only the
     # first 32768 keys will vary among the counterfactuals below.
@@ -182,6 +192,8 @@ def audit(a, model):
     base = readout(measured)
     truth = readout(ideal)
     corrected = truth - base
+    if a.early_only:
+        branch = target.double() - corrected
     corr_energy = corrected.square().sum().clamp_min(1e-24)
     rank = torch.maximum(ideal.softmax(-1), measured.softmax(-1)).amax(0)
     candidates = rank.topk(64).indices.tolist()
@@ -194,7 +206,8 @@ def audit(a, model):
         prior_share=float((measured.logsumexp(-1, keepdim=True) - log_mass).sigmoid().min()),
         subset_share=float(measured.softmax(-1)[:, source].sum(-1).min()),
         ideal_subset_share=float(ideal.softmax(-1)[:, source].sum(-1).min()),
-        device=relative(branch, target),
+        early_only=a.early_only,
+        baseline=relative(branch, target),
         fixed=relative(branch.double() + corrected, target),
     )
 
@@ -213,7 +226,8 @@ def audit(a, model):
             **kw,
         )
 
-    for label, scores in (("device_k", measured), ("teacher_k", ideal)):
+    key_label = "projected_k" if a.early_only else "device_k"
+    for label, scores in ((key_label, measured), ("teacher_k", ideal)):
         emit(
             "scores",
             label=label,
@@ -222,11 +236,9 @@ def audit(a, model):
             winner=scores.argmax(-1).view(-1, len(HEADS)).tolist(),
         )
     report("all", measured - ideal)
-    orig = early(a, 11)
-    got = observed(a, 11)
-    key = attn.k_proj(layer.norm(got)).view(-1, 2, 128)[:, 1]
     projected = q @ key.double().T
-    report("key_projection", measured - projected, rel=relative(k[:LENGTH], key))
+    if not a.early_only:
+        report("key_projection", measured - projected, rel=relative(k[:LENGTH], key))
     report("inherited", projected - ideal, rel=relative(key, teacher["k"][:LENGTH, 1]))
     x, y = orig.double(), got.double()
     w = (q @ attn.k_proj.weight[128:].double()) * layer.norm.weight.double()
@@ -262,6 +274,11 @@ def main():
     p.add_argument("teacher", type=Path)
     p.add_argument("cache", type=Path)
     p.add_argument("--observed", type=Path)
+    p.add_argument(
+        "--early-only",
+        action="store_true",
+        help="Project observed first 32K inputs with FP32 and fix all other quantities at teacher",
+    )
     p.add_argument("--local", nargs="*", type=int, choices=range(12), default=[])
     a = p.parse_args()
     torch.set_num_threads(3)
