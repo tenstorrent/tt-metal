@@ -10,7 +10,8 @@ of an in1 tile has its own MX format and all-zero faces are not stored.
 
 The inputs, the golden, the result check and the test source are those of
 test_compressed_custom_mm_quasar.py, whose runner this test calls. Only the packing of in1 and the
-unpack kernel differ.
+unpack kernel differ. As there, both tests run on a 16-bit and on a 32-bit Dest, and split the K
+tiles over two calls of the op where kt_dim is even.
 """
 
 import pytest
@@ -29,22 +30,20 @@ from helpers.compressed_utils import (
 )
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM
-from helpers.llk_params import DestAccumulation
 from helpers.param_config import parametrize, runtime
 from helpers.test_variant_parameters import COMPRESSED_MM_PER_FACE
 from quasar.test_compressed_custom_mm_quasar import (
     BFP_CODE_TO_MX,
+    CALL_MODES,
     DEEPSEEK_SHAPES,
     DEEPSEEK_STIMULI_SPEC,
+    DEST_ACC_MODES,
     IN0_START_TILE,
+    call_modes,
     run_compressed_custom_mm,
     sweep_shapes,
 )
 from test_matmul_face_compressed import FACE_SWITCH_MULTS
-
-# The face test runs on a 16-bit Dest, with the shapes the tile test has for that width.
-DEST_ACC = DestAccumulation.No
-CT_KT_ROWS = sweep_shapes(DEST_ACC)
 
 # Quasar ttsim models neither the unpacker ARG FIFO nor the vector unit of the RISC-V. A build with the
 # vector extension stops there at its first vector instruction, so the op cannot run on ttsim.
@@ -58,7 +57,6 @@ TTSIM_SKIP_REASON = (
 # the test source call the face version, and the unpack thread pushes its ARG FIFO entries with
 # vector stores.
 FACE_KERNEL = dict(
-    dest_acc=DEST_ACC,
     kernel_templates=[COMPRESSED_MM_PER_FACE()],
     pack_in1=pack_face_compressed_in1,
     requires_vector_ext=True,
@@ -92,7 +90,9 @@ WEIGHT_ASSIGNMENTS = {
 # (ct_dim, kt_dim, M) on top of the shapes of the tile test. The face kernel takes tiles in groups of
 # 8, and the tiles left over at the end go through a path of their own with one branch per count.
 # The shapes of the tile test leave 0, 1 or 7 tiles and the DeepSeek shapes 0 or 4, so these leave
-# 2, 3, 5 and 6: two of them have no full group in front of the tail, two have one.
+# 2, 3, 5 and 6: two of them have no full group in front of the tail, two have one. Split over two
+# calls, the (2, 4, 2) shape of the tile test and the last shape here end every call on a tail, of 4
+# and of 7 tiles.
 TAIL_SHAPES = [
     (2, 1, 1),  #  2 tiles
     (11, 1, 2),  # 8 + 3
@@ -101,12 +101,21 @@ TAIL_SHAPES = [
 ]
 
 
+def face_sweep_shapes(dest_acc):
+    """The shapes of the tile test for one Dest width, and TAIL_SHAPES, which fit either width."""
+    return sweep_shapes(dest_acc) + TAIL_SHAPES
+
+
 @pytest.mark.quasar
 @parametrize(
+    dest_acc=DEST_ACC_MODES,
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
-    ct_kt_rows=runtime(CT_KT_ROWS + TAIL_SHAPES),
+    ct_kt_rows=runtime(face_sweep_shapes),
+    calls=runtime(lambda ct_kt_rows: call_modes(ct_kt_rows[1])),
 )
-def test_face_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
+def test_face_compressed_custom_mm_quasar(
+    dest_acc, weight_assignment, ct_kt_rows, calls
+):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
     run_compressed_custom_mm(
@@ -114,7 +123,9 @@ def test_face_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
         kt_dim,
         in0_rows,
         assignment,
+        dest_acc,
         in0_start_tile=IN0_START_TILE,
+        **CALL_MODES[calls],
         **FACE_KERNEL,
     )
 
@@ -124,10 +135,12 @@ def test_face_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
 # of its tile). Each BFP format is mapped to the MX format of the same width, as in the tile test.
 @pytest.mark.quasar
 @parametrize(
+    dest_acc=DEST_ACC_MODES,
     shape=runtime(DEEPSEEK_SHAPES),
     switch_mult=runtime(FACE_SWITCH_MULTS),
+    calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
 )
-def test_face_compressed_custom_mm_quasar_deepseek(shape, switch_mult):
+def test_face_compressed_custom_mm_quasar_deepseek(dest_acc, shape, switch_mult, calls):
     M, K, N = shape
     codes = generate_refined_face_assignment(
         K, N, DEEPSEEK_T420, switch_mult=switch_mult
@@ -137,6 +150,8 @@ def test_face_compressed_custom_mm_quasar_deepseek(shape, switch_mult):
         K // TILE_DIM,
         M,
         [BFP_CODE_TO_MX[code] for code in codes],
+        dest_acc,
         spec=DEEPSEEK_STIMULI_SPEC,
+        **CALL_MODES[calls],
         **FACE_KERNEL,
     )
