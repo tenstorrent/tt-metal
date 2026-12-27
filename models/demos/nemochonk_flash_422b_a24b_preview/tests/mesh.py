@@ -74,6 +74,17 @@ def stage_params(rank, width):
     )
 
 
+def check_dsa_workspace(model):
+    """All local DSA layers share one planner and one bounded buffer, including packed lanes."""
+    blocks = [layer.attention for layer in model.layers if layer.dsa]
+    planner = blocks[0]._dispatch
+    scratch = blocks[0]._sparse_kv_gather_buffer
+    assert planner is not None and not blocks[0].tt_ccl.mla_sparse_kv_gather_outgrown
+    assert all(b._dispatch is planner and b._sparse_kv_gather_buffer is scratch for b in blocks)
+    assert tuple(scratch.shape) == (1, 1, 160 * 2048, 528)
+    assert scratch.shape[2] * scratch.buffer_aligned_page_size() == 180 << 20
+
+
 def allocation(mesh):
     ttnn.synchronize_device(mesh)
     view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
@@ -124,6 +135,7 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
         state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=p)
         read_state = live_table(mesh, rt.model.stage, state, rt.weights.cfg)
         rt.compile(state)
+        check_dsa_workspace(rt.model)
         assert rt._state is state and not state.live_prefixes
         yield rt, state, read_state
     finally:

@@ -25,7 +25,7 @@ class FlashIndexer(TtIndexer):
     WEIGHT_DTYPES = {**TtIndexer.WEIGHT_DTYPES, "indexer.wq_b": ttnn.bfloat16, "indexer.wk": ttnn.bfloat16}
 
     @classmethod
-    def from_layer(cls, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
+    def from_layer(cls, mesh, cfg, w, layer_idx, stage):
         data = {k.removeprefix("attention."): v for k, v in w.items() if k.startswith("attention.indexer.")}
         data["indexer.k_norm_bias.weight"] = data.pop("indexer.k_norm.bias")
         config = SimpleNamespace(**cfg)
@@ -49,10 +49,10 @@ class FlashIndexer(TtIndexer):
             ccl_num_links=FABRIC_LINKS,
             sp_ccl_topology=ttnn.Topology.Linear,
             tp_ccl_topology=ttnn.Topology.Ring,
-            seq_len=seq_len,
+            seq_len=stage.layout.padded_extent,
             active_seq_len=CHUNK,
-            slot_num=slots,
-            layer_num=layer_num,
-            first_layer_idx=first_layer_idx,
+            slot_num=stage.token_slots(),
+            layer_num=len(stage.layout.layers),
+            first_layer_idx=stage.layout.layers[0],
             output_tp_sequence_sharded=True,
         )

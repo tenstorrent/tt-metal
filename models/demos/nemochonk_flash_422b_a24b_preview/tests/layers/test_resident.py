@@ -24,7 +24,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay
     replay_layer,
     run_stage_chunk,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_dsa_workspace, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter import FlashAdapter
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
@@ -57,6 +57,7 @@ def isolate(mesh, model, state, cfg, *, prepare_packed=True):
             moe._weights(moe._block(4 * CHUNK, 4))
             assert len(moe._routed_w) == 1
         _memory(mesh, f"layer_{layer.layer}")
+    check_dsa_workspace(model)
     return failures
 
 

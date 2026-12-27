@@ -3,6 +3,7 @@
 
 """Verify F1 and F4 traces against eager execution on disjoint user slots."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,7 +14,12 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import check_dispatch_boundaries
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read, resident_stack, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import (
+    check_projections,
+    projection_plans,
+)
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
     STAGE_LENGTHS,
     boundary_requests,
@@ -51,7 +57,11 @@ def _eager_control(rt, state, x, chunks, metadata):
     # A program compiled after capture can allocate persistent buffers in
     # trace scratch. Catch it before the next replay overwrites those buffers.
     programs = rt.mesh_device.num_program_cache_entries()
-    result = rt._run(x, state, chunks, None, metadata)
+    cold = all(c.actual_start == 0 and c.actual_end == CHUNK for c in chunks)
+    with projection_plans() if cold else nullcontext() as plans:
+        result = rt._run(x, state, chunks, None, metadata)
+    if cold:
+        check_projections(plans, rt.model.layers, len(chunks))
     assert rt.mesh_device.num_program_cache_entries() == programs, chunks
     return result
 
@@ -116,7 +126,7 @@ def test_trace(mesh_device, device_params, monkeypatch):
 
 @stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(3600)
-def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch):
+def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error):
     """Compare the short dispatch replay with eager on the same prefix, including a recycled slot."""
     mesh = mesh_device
     generator = torch.Generator().manual_seed(9821)
@@ -134,15 +144,17 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch):
                 return _eager_control(rt, state, x, [PrefillChunk(slot, start, end)], meta)
             return rt.prefill_chunk(x, state, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=meta)
 
-        # First populate both slots through 1M. On reuse, leave stale data
-        # immediately after the first valid token of the first dispatch.
-        for stop in (DEPTH, SPARSE_DISPATCH_FROM + 1):
+        # Leave stale data immediately after a recycled slot's first dispatch,
+        # then populate a complete 1M prefix for the independent cache probes.
+        probes = {0, 20 * CHUNK, 200 * CHUNK, (DEPTH // CHUNK - 1) * CHUNK}
+        probes.update(SPARSE_DISPATCH_FROM + i * CHUNK for i in (-1, 0, 1))
+        for stop in (SPARSE_DISPATCH_FROM + CHUNK, SPARSE_DISPATCH_FROM + 1, DEPTH):
             for start in range(0, stop, CHUNK):
                 end = min(stop, start + CHUNK)
                 ids = input_row(
                     torch.randint(2, rt.weights.cfg["vocab_size"], (end - start,), generator=generator).tolist()
                 )
-                if end < stop:
+                if end < stop and (stop != DEPTH or start not in probes):
                     for slot in (0, 1):
                         submit(slot, start, end, ids)
                     continue
@@ -152,8 +164,8 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch):
                 del control
                 with patch.object(dispatch, "replay", wraps=dispatch.replay) as replay:
                     result = submit(1, start, end, ids)
-                replay.assert_called_once()
-                assert state.live_prefixes == {0: stop, 1: stop}
+                assert replay.call_count == int(start >= SPARSE_DISPATCH_FROM)
+                assert state.live_prefixes == {0: end, 1: end}
                 assert mesh.num_program_cache_entries() == programs
                 torch.testing.assert_close(read(result), expected, rtol=0, atol=0)
                 for layer in rt.model.layers:
@@ -162,7 +174,12 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch):
                     a, b = (read_state(layer.layer, slot, end, start=start) for slot in (0, 1))
                     torch.testing.assert_close(a, b, rtol=0, atol=0)
                 del result
-                print(f"Flash F1 dispatch start={start} stop={stop}", flush=True)
+                print(f"Flash F1 start={start} end={end} dispatch={replay.called}", flush=True)
+        # The forced, fixed-ID transport control can compile a program the
+        # serving path never needs. Finish every replay before calling it.
+        rt.release_captures()
+        att = next(layer.attention for layer in rt.model.layers if layer.dsa)
+        check_dispatch_boundaries(att, state.dsa, expect_error)
 
 
 @stage_mesh(trace_region_size=256 << 20)
@@ -187,6 +204,7 @@ def test_packed_trace(mesh_device, device_params, monkeypatch):
         generator = torch.Generator().manual_seed(37882)
         # The inactive lane must leave the previous fourth user's history intact.
         lengths = {}
+        before = SPARSE_DISPATCH_FROM - CHUNK
         for slots, start, tail in (
             ([0, 1, 2, 3], 0, CHUNK),
             ([0, 0, 1], CHUNK, CHUNK),
@@ -204,11 +222,15 @@ def test_packed_trace(mesh_device, device_params, monkeypatch):
             ([0], 0, 1360),
             ([3, 3, 3, 1], 0, CHUNK),
             ([0, 0, 2, 3], 0, CHUNK),
+            # Fill one slot to the chunk before the cutoff. A cold first lane then
+            # shares a dispatch replay with three lanes spanning the switch.
+            *(([1] * min(4, (before - p) // CHUNK), p, CHUNK) for p in range(0, before, 4 * CHUNK)),
+            ([0, 1, 1, 1], {0: 0, 1: before}, CHUNK),
         ):
             chunks, ids = [], []
             for lane, slot in enumerate(slots):
                 length = tail if lane == len(slots) - 1 else CHUNK
-                offset = start + CHUNK * slots[:lane].count(slot)
+                offset = (start[slot] if isinstance(start, dict) else start) + CHUNK * slots[:lane].count(slot)
                 lengths[slot] = offset + length
                 chunks.append(PrefillChunk(slot, offset, offset + length))
                 tokens = torch.randint(2, rt.weights.cfg["vocab_size"], (length,), generator=generator)
@@ -227,19 +249,25 @@ def test_packed_trace(mesh_device, device_params, monkeypatch):
                 EMPTY_CHUNK if c.is_empty else PrefillChunk(c.slot_id + 4, c.actual_start, c.actual_end) for c in chunks
             ]
             ttnn.copy(message(eager), eager_record)
+            ttnn.copy(message(chunks), record)
+            if isinstance(start, int) and start >= 4 * CHUNK:
+                # Fill both histories by replay. The mixed-depth forward below
+                # is the comparison, so no eager execution or host read here.
+                rt.prefill_forward(tokens_in(), state, eager, metadata_msg=eager_record)
+                rt.prefill_forward(tokens_in(), state, chunks, metadata_msg=record)
+                continue
             control = _eager_control(rt, state, tokens_in(), eager, eager_record)
             expected = read(control)
             del control
-            ttnn.copy(message(chunks), record)
             result = rt.prefill_forward(tokens_in(), state, chunks, metadata_msg=record)
             assert all(state.live_prefixes[s] == end for s, end in lengths.items())
             live = len(slots) * CHUNK // 4
             torch.testing.assert_close(read(result)[..., :live, :], expected[..., :live, :], rtol=0, atol=0)
             for layer in rt.model.layers:
                 for slot, end in lengths.items():
-                    torch.testing.assert_close(
-                        read_state(layer.layer, slot, end), read_state(layer.layer, slot + 4, end), rtol=0, atol=0
-                    )
+                    offset = before if end > before else 0
+                    a, b = (read_state(layer.layer, i, end, start=offset) for i in (slot, slot + 4))
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
             print(f"Flash packed trace slots={slots} start={start} tail={tail}", flush=True)
 
 

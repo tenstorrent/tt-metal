@@ -60,8 +60,11 @@ TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa test_prepare_chunk_re
 run_half() {
     local half=$1
     export M5_RANK=$2
+    local trace="$pkg/tests/layers/test_trace.py"
+    local traces=("$trace::test_trace" "$trace::test_f1_tail_dispatch")
+    if [[ $2 == 1 ]]; then traces=("$trace::test_packed_trace"); fi
     run_suite "$half-blocks" \
-        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models test_ffn test_sparse_mla blocks test_projection_plans" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models test_ffn test_sparse_mla blocks test_trace" \
         bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         "$donor/kda/components/test_qkv_convolution_exchange.py" \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
@@ -70,7 +73,7 @@ run_half() {
         "$donor/moe_block/test_moe_block_models.py::test_moe_block_chunk_switch" \
         "$donor/pcc/test_ffn.py::test_ffn_packed_prefix_matches_full" \
         "$donor/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked" \
-        "$pkg/tests/blocks"/test_*.py "$pkg/tests/perf/test_projection_plans.py::test_flash_projection_plans" \
+        "$pkg/tests/blocks"/test_*.py "${traces[@]}" \
         -k "(4x4 and flash) or (galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width))"
 }
 

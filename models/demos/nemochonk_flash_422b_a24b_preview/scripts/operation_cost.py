@@ -174,7 +174,7 @@ def operation_costs(
     per path, with both paths in parallel. The estimate excludes
     the FP32 join and does not assume that measured scan time halves.
     The collective projection grids match TTNN's F1 planner. Check them
-    against the emitted geometry with tests/perf/test_projection_plans.py.
+    against the emitted geometry in the F1 and F4 eager controls in tests/layers/test_trace.py.
     """
     if not all(math.isfinite(x) and x > 0 for x in (clock_ghz, dram_gbs, link_gbs)):
         raise ValueError("Expected positive finite clock and bandwidth")
@@ -222,6 +222,8 @@ def operation_costs(
             tp_bytes=tp_bytes,
         )
         cases[-1].update(weight_reads=weight_reads, input_bytes=input_bytes, weight_bytes=weight_bytes)
+        if not gather:
+            cases[-1]["reduce_scatter"] = (k, n)
 
     matrix("gdp", "projection", 20, h, 8448, "HiFi2", 110, gather=True)
     add(

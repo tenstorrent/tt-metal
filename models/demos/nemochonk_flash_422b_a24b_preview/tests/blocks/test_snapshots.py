@@ -83,16 +83,7 @@ def test_dsa_export(mesh_device, device_params, request, layer_reference):
     layer = stage.layout.dsa[-1]
     ref = layer_reference(layer)
     state = StageState.allocate(mesh, stage)
-    att = FlashDsa(
-        mesh,
-        cfg,
-        ref.w[layer],
-        layer_idx=layer,
-        first_layer_idx=stage.layout.layers[0],
-        layer_num=len(stage.layout.layers),
-        seq_len=stage.layout.padded_extent,
-        slots=2,
-    )
+    att = FlashDsa(mesh, cfg, ref.w[layer], layer, stage)
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     read = live_table(mesh, stage, state, cfg)
     generator = torch.Generator().manual_seed(45)
