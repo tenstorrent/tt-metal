@@ -24,7 +24,8 @@ sparse KV plan and the next layer's prefix dispatch where the mesh supports the 
 
 test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers and Kimi-K3.1 DSA layers on a captured prompt. Galaxy
 8x4 gates 64K and 512K and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when
-the capture and checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (the
+the capture and checkpoint are available. Flash runs the same four depths on the 4x4 line × ring stage,
+advancing the saved prompt once per layer. All use the same absolute prompt positions and pretrained indexer layers (the
 median and maximum distinct KV rows on Galaxy at long context). A full layer runs the model's path: from its model's
 cutoff, top-k then the dispatch instead of top-k beside the gather, decided on device and checked against the
 host-decided path.
@@ -104,8 +105,12 @@ _TARGETS_MS = {
 MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10} | {
     ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
 }
-# Galaxy 8x4 gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
+# Galaxy gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
 _REAL_TARGETS_MS = {
+    "mistral_5_flash": {
+        "L23-median": (1.77, 1.49, 4.04, 3.73),
+        "L32-max": (1.77, 1.49, 4.41, 4.11),
+    },
     "glm_5_3": {
         "L58-median": (2.03, 1.82, 4.00, 3.69),
         "L42-max": (2.15, 1.91, 5.24, 5.07),
@@ -125,7 +130,7 @@ PERF_TARGETS_MS = {
     for case, row in rows.items()
     for (scenario, mode), ms in zip([(s, m) for s in SCENARIO_CACHE_TOKENS for m in MODES], row)
 } | {
-    (case, "Galaxy", f"real_{layer}_{data}", mode): ms
+    (case, "Galaxy 4x4" if case == "mistral_5_flash" else "Galaxy", f"real_{layer}_{data}", mode): ms
     for case, layers in _REAL_TARGETS_MS.items()
     for layer, row in layers.items()
     for (data, mode), ms in zip([(d, m) for d in REAL_GATED for m in MODES], row)
@@ -208,7 +213,7 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
         sp_axis=case_sp_axis(case_name),
         fill_synthetic_prefix=box == "LoudBox",
     )
-    _measure_and_gate(
+    report = _measure(
         request,
         mesh_device,
         device_params,
@@ -220,13 +225,11 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
         cache=cache,
         weights="synthetic" if variant.name == "mistral_large_4" else "random",
     )
+    gate(**report)
 
 
-def _measure_and_gate(
-    request, mesh_device, device_params, variant, case, *, case_name, label, scenario, cache, weights
-):
-    """Times the chunk after `cache` untraced and traced, reports both, and gates them against PERF_TARGETS_MS (a
-    (case, box, scenario, mode) without a target only reports) and the traced output against the untraced one."""
+def _measure(request, mesh_device, device_params, variant, case, *, case_name, label, scenario, cache, weights):
+    """Record both timing modes and compare replay with eager before applying the gates."""
     box, chunk = BOX.name, BOX.chunk
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
@@ -250,6 +253,9 @@ def _measure_and_gate(
         "kv_cache_format": "scaled_fp8",
         "weights": weights,
     }
+    if getattr(case, "historical_rows", None) is not None:
+        metadata["mean_historical_rows"] = sum(case.historical_rows) / len(case.historical_rows)
+        metadata["dispatch"] = case.mla._dispatch.full_layers_dispatch
     if case.distinct_historical_rows_chip0 is not None:
         metadata["distinct_historical_rows_chip0"] = case.distinct_historical_rows_chip0
     results = report_timings(
@@ -269,7 +275,7 @@ def _measure_and_gate(
             f"traced output differs from untraced: min per-device PCC {trace_pcc:.6f} (eager vs eager "
             f"{min_pcc(eager_repeat[0], eager_out):.6f}, replay vs replay {min_pcc(traced_repeat[0], traced_out):.6f})"
         )
-    gate(label, results, correctness=correctness)
+    return dict(label=label, results=results, correctness=correctness)
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
@@ -280,7 +286,35 @@ def _measure_and_gate(
     real_data_params(),
     indirect=["mesh_device", "device_params", "variant"],
 )
-def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant, case_name, layer, data, config_only):
+def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant, case_name, layer, data):
+    reports = []
+    for depth, case, weights in _real_cases(request, mesh_device, device_params, variant, case_name, layer, data):
+        reports.append(
+            _measure(
+                request,
+                mesh_device,
+                device_params,
+                variant,
+                case,
+                case_name=case_name,
+                label=f"{case_name} sparse MLA {BOX.name} real {layer} {depth}",
+                scenario=f"real_{layer}_{depth}",
+                cache=REAL_DATA_CASES[depth],
+                weights=weights,
+            )
+        )
+    # Keep every depth's report even if an earlier probe missed its target.
+    assert reports
+    for report in reports:
+        gate(**report)
+
+
+def _real_cases(request, mesh_device, device_params, variant, case_name, layer, data):
+    if variant.name == "mistral_5_flash":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import flash_real_cases
+
+        yield from flash_real_cases(mesh_device, request, layer, data)
+        return
     real_data = real_data_for(variant.name, layer)
     if reason := real_data.missing():
         # Galaxy CI gates the real prompt. LoudBox always gates the filled synthetic prefix.
@@ -292,7 +326,7 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
     case = build_sparse_perf_case(
         mesh_device,
         variant,
-        config_only,
+        request.getfixturevalue("config_only"),
         cache=cache,
         chunk=BOX.chunk,
         topology=per_axis_topology(device_params["fabric_config"]),
@@ -313,18 +347,7 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
         pcc = min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(reference_out, _device_tensors(out)))
         ttnn.deallocate(out)
         assert pcc >= TRACE_PCC, f"{label}: on-device path differs from the host-decided one: min PCC {pcc:.6f}"
-    _measure_and_gate(
-        request,
-        mesh_device,
-        device_params,
-        variant,
-        case,
-        case_name=case_name,
-        label=label,
-        scenario=f"real_{layer}_{data}",
-        cache=cache,
-        weights="random, reusing a pretrained full layer's top-k" if shared_layer else "pretrained",
-    )
+    yield data, case, "random, reusing a pretrained full layer's top-k" if shared_layer else "pretrained"
 
 
 # ============================================================================

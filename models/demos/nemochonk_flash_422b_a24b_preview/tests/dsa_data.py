@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,15 +17,21 @@ from safetensors.torch import load_file, save_file
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 
 import ttnn
+from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import prefix_chunk_input
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
+    M5_REAL_DATA_LAYERS,
+    REAL_DATA_CASES,
+    prefix_chunk_input,
+)
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows, write_sharded_rows
 
 from ..reference.golden import token_hash
 from ..scripts.operation_cost import dsa_row_counts
+from ..tt.indexer import SPARSE_DISPATCH_FROM
 from ..tt.layer import FlashLayer
 from ..tt.model_config import FlashConfig
-from ..tt.stage import CHUNK
+from ..tt.stage import CHUNK, DEPTH
 from .perf.projection_plans import selected_rows
 
 # Retokenized GLM 5.3 prompt, including two chunks after the 512k benchmark prefix.
@@ -75,16 +82,17 @@ def flash_chunks(mesh, request, rotated_lengths):
     from ..reference.model import NemoChonkReference
     from ..tt.dsa_attention import FlashDsa
     from ..tt.kv_cache import AttentionCache
+    from ..tt.kv_layout import KvLayout
+    from ..tt.stage import FlashStage
     from .mesh import check_block
 
     layer, extent = FlashConfig.DSA_LAYERS[0], 2 * CHUNK
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
     request.addfinalizer(ref.ckpt.close)
-    block = FlashDsa(
-        mesh, ref.cfg, ref.w[layer], layer_idx=layer, first_layer_idx=layer, layer_num=1, seq_len=extent, slots=2
-    )
+    stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots=2), forward_chunks=1)
+    block = FlashDsa(mesh, ref.cfg, ref.w[layer], layer, stage)
     request.addfinalizer(block.release_sparse_mla_overlap_manager)
-    cache, control = [AttentionCache.allocate(mesh, extent=extent, layers=1, slots=2) for _ in range(2)]
+    cache, control = [AttentionCache.allocate(mesh, stage) for _ in range(2)]
     assert block.indexer._idx_wq_b.dtype == block.indexer._idx_wk.dtype == ttnn.bfloat16
     assert cache.kvpe.storage.dtype == ttnn.fp8_e4m3 and cache.kvpe.storage.layout == ttnn.ROW_MAJOR_LAYOUT
     assert cache.index_key.dtype == ttnn.bfloat8_b and cache.index_key.layout == ttnn.TILE_LAYOUT
@@ -150,6 +158,53 @@ def flash_chunks(mesh, request, rotated_lengths):
         state = ref.new_state(extent)
         untouched = [t.clone() for t in pages(cache, 1 - slot)]
         yield hidden, lengths, run
+
+
+def check_dispatch_boundaries(att, cache, expect_error):
+    """Reuse the trace test's live 1M prefix to probe a rotated gather and the final partial page."""
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+
+    mesh = att.mesh
+    join = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
+    x = torch.randn(1, 1, CHUNK, 5632, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(999))
+    dev = chunk_to_device(mesh, x, (2, 3))
+    # Last rotated gather. Fix the IDs so dispatch cannot break top-k ties differently.
+    start = SPARSE_DISPATCH_FROM - CHUNK_START_ALIGN
+    end = start + CHUNK
+    assert not att._full_layer_dispatches(start, None)
+    with selected_rows(att) as rows:
+        gathered = att(dev, cache, slot=0, start=start, end=end)
+    with patch.object(att.indexer, "finalize_distribution", lambda *_: rows[0]):
+        dispatched = att._forward(dev, cache, 0, start, end, None, compact=True)
+    for a, b in zip(ttnn.get_device_tensors(gathered), ttnn.get_device_tensors(dispatched), strict=True):
+        torch.testing.assert_close(ttnn.to_torch(a), ttnn.to_torch(b), atol=0, rtol=0)
+    ttnn.deallocate(gathered)
+    ttnn.deallocate(dispatched)
+    # Leave slot 1's prefix intact. Serving reserves 64 tokens, a direct request can use the full slot.
+    tail = DEPTH - DEPTH % CHUNK
+    for end in (DEPTH + 1, tail + CHUNK):
+        with expect_error(ValueError, "Invalid DSA prefix"):
+            att(dev, cache, slot=1, start=tail, end=end)
+    ttnn.deallocate(dev)
+    expected = None
+    for end in (DEPTH, DEPTH - 64, DEPTH):
+        count = end - tail
+        padded = x.clone()
+        padded[:, :, count:] = 17 if expected is None else -23
+        dev = chunk_to_device(mesh, padded, (2, 3))
+        with selected_rows(att) as picked:
+            result = att(dev, cache, slot=1, start=tail, end=end)
+        actual = ttnn.to_torch(result, mesh_composer=join).reshape(CHUNK, -1)[:count].clone()
+        ids = global_ids(mesh, picked.pop()).reshape(CHUNK, -1)[:count]
+        ttnn.deallocate(result)
+        ttnn.deallocate(dev)
+        assert (ids >= 0).all() and (ids <= torch.arange(tail, end)[:, None]).all()
+        assert (ids.sort(1).values.diff(dim=1) > 0).all() and ids.min() < tail - CHUNK
+        assert torch.isfinite(actual).all() and actual.abs().max() > 0
+        if expected is None:
+            expected, expected_ids = actual, ids
+        torch.testing.assert_close(ids, expected_ids[:count], atol=0, rtol=0)
+        torch.testing.assert_close(actual, expected[:count], atol=0, rtol=0)
 
 
 def input_dir(root, layer):
@@ -269,6 +324,63 @@ def prefix_steps(att, cache, slot, starts, source=None):
             )
             ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + CHUNK))
         ttnn.deallocate(x)
+
+
+def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False):
+    """Advance one cache per layer and input source. Only prefix writes run between probes."""
+    import pytest
+
+    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
+    from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+
+    from ..reference.model import NemoChonkReference
+    from ..tt.dsa_attention import FlashDsa
+    from ..tt.kv_cache import AttentionCache
+    from ..tt.stage import FlashStage
+
+    if not synthetic and not (root := os.environ.get("M5_DSA_TRACE")):
+        pytest.skip("Set M5_DSA_TRACE to the 517,120-token Flash code_debug capture")
+    require_high_power(f"mistral_5_flash sparse MLA Galaxy 4x4 L{i} starts={starts}")
+    source = None if synthetic else FlashInputs(Path(root), i)
+    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[i])
+    request.addfinalizer(ref.ckpt.close)
+    stage = FlashStage.build(ref.cfg, i // 26, forward_chunks=1, users=FlashConfig.MAX_USERS)
+    layout = stage.layout
+    slot = stage.token_slots() - 1
+    att = FlashDsa(mesh, ref.cfg, ref.w[i], i, stage)
+    request.addfinalizer(att.release_sparse_mla_overlap_manager)
+    assert att._dispatch is not None and att.local == layout.dsa.index(i)
+    cache = AttentionCache.allocate(mesh, stage)
+    if crossover:
+        # Only the forced HBAG control needs the longer buffer. Reserve once before first use.
+        att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + CHUNK)
+    request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
+    for pos, x in prefix_steps(att, cache, slot, starts, source):
+        words = (slot, pos, pos + CHUNK)
+        metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
+        step = partial(att, x, cache, slot=0, start=0, end=CHUNK, device_chunk=metadata)
+        yield att, source, cache, slot, x, step
+
+
+def flash_real_cases(mesh, request, layer, depths):
+    """Build one prefix, then check the saved IDs and host-addressed result before timing each probe."""
+    starts = [REAL_DATA_CASES[d] for d in depths]
+    probes = flash_prefixes(mesh, request, M5_REAL_DATA_LAYERS[layer], starts)
+    for depth, start, (att, source, cache, slot, x, step) in zip(depths, starts, probes, strict=True):
+        with selected_rows(att) as selected:
+            ref = att(x, cache, slot=slot, start=start, end=start + CHUNK)
+        ids = global_ids(mesh, selected.pop())
+        torch.testing.assert_close(ids, source.selection(start), rtol=0, atol=0)
+        counts = dsa_row_counts(ids.numpy(), start)["historical"]
+        att._dispatch.full_layers_dispatch = att._full_layer_dispatches(start, None)
+        actual = step()
+        for a, b in zip(ttnn.get_device_tensors(actual), ttnn.get_device_tensors(ref), strict=True):
+            torch.testing.assert_close(ttnn.to_torch(a), ttnn.to_torch(b), atol=0, rtol=0)
+        ttnn.deallocate(actual)
+        ttnn.deallocate(ref)
+        yield depth, SimpleNamespace(
+            mla=att, forward=lambda _, run=step: run(), historical_rows=counts, distinct_historical_rows_chip0=counts[0]
+        ), "pretrained"
 
 
 def distributions(root):

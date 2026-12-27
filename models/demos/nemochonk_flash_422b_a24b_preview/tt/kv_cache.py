@@ -30,7 +30,8 @@ class AttentionCache:
     index_key: ttnn.Tensor
 
     @classmethod
-    def allocate(cls, mesh, *, extent, layers, slots):
+    def allocate(cls, mesh, stage):
+        extent, layers, slots = stage.layout.padded_extent, len(stage.layout.dsa), stage.token_slots()
         if tuple(mesh.shape) != (4, 4) or extent % CHUNK or min(layers, slots, extent) <= 0:
             raise ValueError("Expected whole 4x4 Flash cache stripes")
         split = dict(
@@ -60,9 +61,7 @@ class StageState(KvCaches):
     @classmethod
     def allocate(cls, mesh, stage: FlashStage):
         layout = stage.layout
-        dsa = AttentionCache.allocate(
-            mesh, extent=layout.padded_extent, layers=len(layout.dsa), slots=stage.token_slots()
-        )
+        dsa = AttentionCache.allocate(mesh, stage)
         kda = KdaStates.allocate(mesh, layout.geo, layer_ids=tuple(layout.gdp), num_slots=layout.slots)
         return cls(dsa, kda)
 

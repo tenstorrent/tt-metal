@@ -3,15 +3,19 @@
 
 """Check Flash projection schedules against the block cost model."""
 
+import math
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
+import pytest
+
 import ttnn
+
+from ...scripts.operation_cost import operation_costs
 
 
 def check_flash_plan(plan, layout, width):
     """Check both packing widths against the same Flash weight and compute model."""
-    from ...scripts.operation_cost import operation_costs
     from ..moe_reference import check_routed_traffic
 
     check_routed_traffic(layout)
@@ -92,3 +96,43 @@ def projection_plans():
         for name in ("matmul_reduce_scatter_prefill", "matmul_reduce_scatter_prefill_split"):
             stack.enter_context(patch.object(ttnn.experimental, name, record(getattr(ttnn.experimental, name))))
         yield plans
+
+
+def check_projections(plans, layers, width):
+    """Match the F1 and packed eager controls to the roofline without a second model or trace."""
+    cases = {c["reduce_scatter"]: c for c in operation_costs(1.35) if "reduce_scatter" in c}
+    counts = {
+        "ffn": sum(layer.ffn == "dense" for layer in layers),
+        "gdp": sum(not layer.dsa for layer in layers),
+        "dsa": sum(layer.dsa for layer in layers),
+    }
+    for shape, case in cases.items():
+        matches = [p for p in plans if (p["k"], p["n"]) == shape]
+        assert len(matches) == width * counts[case["block"]], (case, len(matches))
+        p = matches[0]
+        assert all(plan == p for plan in matches)
+        indexer = case["region"].startswith("index_")
+        assert p["weight"] == str(ttnn.bfloat16 if indexer else ttnn.bfloat8_b)
+        assert p["requested_fidelity"] == (None if indexer else case["fidelity"])
+        tile_bytes = 2048 if indexer else 1088
+        assert p["m"] == 640 and p["cluster_axis"] == 1 and p["num_links"] == 2
+        assert p["schedule"] == "ring_balanced"
+        assert p["source"] == p["weight_source"] == str(ttnn.BufferType.DRAM)
+        assert p["dtype"] == str(ttnn.bfloat16)
+        assert p["outputs"] and set(p["outputs"]) == {str(ttnn.bfloat16)}
+        if case["region"] == "index_key":
+            assert p["scatter_dim"] == -2 and tuple(p["grid"]) == (5, 4)
+        assert case["tp_bytes"] == 3 * p["m"] * p["n"] * 2 // 4
+        assert case["workers"] == math.prod(p["grid"])
+        assert case["fidelity"] == p["fidelity"]
+        assert tuple(p["chunks"]) == (1, 1) and p["waves"] == 1
+        # TTNN chunk_cost_us with a single chunk and TP=4.
+        passes = 4 if p["scatter_dim"] == -2 and p["xblock"] == "stream" else 1
+        assert case["weight_reads"] == passes
+        assert case["weight_bytes"] == passes * (p["k"] // 32) * (p["n"] // 32) * tile_bytes
+        assert case["input_bytes"] == p["m"] * p["k"] * 2
+        assert case["dram_bytes"] == case["input_bytes"] + case["weight_bytes"]
+        # Per-worker critical path, including an uneven last column.
+        tile_products = 4 * p["P"] * (p["k"] // 32)
+        cycles = tile_products * {"HiFi2": 32, "HiFi3": 48, "HiFi4": 64}[p["fidelity"]]
+        assert case["compute_us"] == pytest.approx(cycles / 1350)

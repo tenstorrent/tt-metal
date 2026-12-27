@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
+from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_cache_padding
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart, sparse_kv_dispatch_supported
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_transport import SparseKvTransport
 
@@ -26,19 +27,13 @@ class FlashDsa(SparseKvTransport):
     _early_q_reshard = True
     _direct_kv_write = True
 
-    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
-        self.indexer = FlashIndexer.from_layer(
-            mesh,
-            cfg,
-            w,
-            layer_idx=layer_idx,
-            first_layer_idx=first_layer_idx,
-            layer_num=layer_num,
-            seq_len=seq_len,
-            slots=slots,
-        )
-        self.layer_num = self.indexer._index_cache_layers
-        self.local = self.indexer._index_layer_idx
+    def __init__(self, mesh, cfg, w, layer, stage):
+        self.indexer = FlashIndexer.from_layer(mesh, cfg, w, layer, stage)
+        self.layer_num = self.indexer.index_cache_layers
+        self.local = stage.layout.dsa.index(layer)
+        if self.local != self.indexer._index_layer_idx or self.layer_num != len(stage.layout.dsa):
+            raise ValueError("Indexer cache stride does not match stage ownership")
+        seq_len = stage.layout.padded_extent
         self.mesh = self.mesh_device = mesh
         self.tt_ccl = self.indexer.tt_ccl
         self.sp_axis, self.tp_axis = 0, 1
@@ -59,11 +54,7 @@ class FlashDsa(SparseKvTransport):
         self._full_layers_from = None
         rows = self.indexer_indices_shape()[2]
         if SPARSE_DISPATCH_FROM < seq_len and sparse_kv_dispatch_supported(mesh, rows, seq_len, FABRIC_LINKS):
-            self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(FABRIC_LINKS)
-            self._full_layers_from = SPARSE_DISPATCH_FROM
-            self._dispatch_stripe_chunk = rows
-            self._dispatch_geometry = dict(distinct_rows=rows * self.topk, max_rows=seq_len, stripe_chunk=rows)
-            self._dispatch.dispatch_semaphores(grid_key=(False, rows))
+            self._init_sparse_dispatch(rows, full_layers_from=SPARSE_DISPATCH_FROM, presend=False)
         self.tt_ccl.reserve_mla_sparse_kv_gather_rows(**self._sparse_kv_gather_spec, rows=self._sparse_kv_gather_rows())
 
         def matrix(*names):
@@ -115,23 +106,18 @@ class FlashDsa(SparseKvTransport):
         )
 
     def _clear_tail(self, cache, slot, end, metadata):
-        # Every replay can end on a short lane. The device end makes the
-        # clear a no-op for an aligned full chunk, even on a recycled slot.
-        if metadata is not None:
-            ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
+        if metadata is not None or end % KV_PAD_ALIGNMENT:
+            zero_cache_padding(
                 cache,
-                metadata[0],
-                metadata[2],
                 self.local,
                 self.layer_num,
                 CHUNK,
-                0,
+                self.sp_axis,
+                self.tp_axis,
+                slot=slot,
+                end=end,
+                metadata=metadata,
                 pad_align=KV_PAD_ALIGNMENT,
-                tp_axis=self.tp_axis,
-            )
-        elif end % KV_PAD_ALIGNMENT:
-            ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
-                cache, slot, self.local, self.layer_num, end, CHUNK, 0, pad_align=KV_PAD_ALIGNMENT, tp_axis=self.tp_axis
             )
 
     def write_kv(self, x, cache, slot, start, end, metadata=None):
@@ -164,7 +150,7 @@ class FlashDsa(SparseKvTransport):
         if (
             start < 0
             or start % CHUNK_START_ALIGN
-            or not start < end <= min(start + 2560, DEPTH)
+            or not start < end <= min(start + CHUNK, DEPTH)
             or ((end + CHUNK - 1) // CHUNK) * CHUNK > cache.kvpe.storage.shape[2] * 16
         ):
             raise ValueError("Invalid DSA prefix or cache extent")
@@ -207,8 +193,7 @@ class FlashDsa(SparseKvTransport):
         vk = cache.kvpe.storage
         batch = slot * self.layer_num + self.local
         if compact:
-            local = self.indexer.select_local(scores, sub_core_grids=self._sparse_mla_overlap.topk_core_grid)
-            indices = self.indexer.finalize_distribution(local, scores)
+            indices = self._select_for_dispatch(scores)
             del scores
             # A Flash layer selects its own rows and sends them once. TTNN
             # trace replay rebuilds the plan from the current user metadata.

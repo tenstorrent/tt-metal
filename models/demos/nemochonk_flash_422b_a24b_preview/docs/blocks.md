@@ -24,8 +24,10 @@ For FFN or MoE edits, select the affected shared case with the same launcher.
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
 | F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
-For changes to dispatch or trace ownership, run `test_dsa_trace.py` with rank 0 on top
-for F1 and rank 1 on bottom for F4. Each builds a distinct 1M-token history.
+For changes to dispatch or trace ownership use `tests/layers/test_trace.py`.
+On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,
+the rotated boundary, short tails and slot recycling. On bottom, `test_packed_trace`
+mixes a new user with three lanes that span the switch.
 Use the same selector for a failed case and reuse its input records. Reserve
 the full [local checks](../README.md#local-checks) for qualification.
 
@@ -113,8 +115,9 @@ commands profile saved data and run isolated DSA calls.
 
 ```bash
 python -m "$mod.tests.dsa_data" "$M5_DSA_TRACE" > "$work/distribution.jsonl"
-bash "$launcher" --half top -- "$pkg/tests/perf/test_dsa_real.py" -k "L23 or stage0" -s
-bash "$launcher" --half bottom -- "$pkg/tests/perf/test_dsa_real.py" -k "L32 or stage1" -s
+mla=models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_real_data_perf
+bash "$launcher" --half top -- "$mla" -k "flash and L23" -s
+bash "$launcher" --half bottom -- "$mla" -k "flash and L32" -s
 ```
 
 Count distinct IDs strictly before each chunk, per destination chip, then rank layers
@@ -135,8 +138,9 @@ From that point use block maxima, two-level top-k and compact KV dispatch. The d
 live F4 lane selects the transport for the entire pack. Shorter lanes can still use
 flat top-k. The layer distributions guide benchmarking only.
 
-To run only the long-context comparison, replace the filters in those commands
-with `-k "stage0 and long"` on top and `-k "stage1 and long"` on the bottom.
+For the separate transport comparison, pass `"$pkg/tests/perf/test_dsa_crossover.py"`
+with `-k stage0` on top and `-k stage1` on the bottom. Add `and long` to limit
+each filter to long contexts.
 L23 and L32 use captured inputs at 512,000 and the shared synthetic prompt at
 512,000 and 1,044,480 prior tokens. The latter is the last aligned full chunk.
 Only this diagnostic reserves extra rows to force HBAG. Compare dispatch with

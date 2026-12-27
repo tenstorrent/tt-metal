@@ -52,18 +52,7 @@ class FlashLayer:
         self.before = read("attention")
         self.after = write("attention")
         if self.dsa:
-            self.attention = FlashDsa(
-                mesh,
-                cfg,
-                w,
-                layer_idx=layer,
-                first_layer_idx=layout.layers[0],
-                layer_num=len(layout.layers),
-                seq_len=layout.padded_extent,
-                slots=stage.token_slots(),
-            )
-            if self.attention.local != layout.dsa.index(layer) or self.attention.layer_num != len(layout.dsa):
-                raise ValueError("Indexer cache stride does not match stage ownership")
+            self.attention = FlashDsa(mesh, cfg, w, layer, stage)
         else:
             self.local = layout.gdp.index(layer)
             self.attention = FlashGDP(mesh, w, layout, eps=eps)

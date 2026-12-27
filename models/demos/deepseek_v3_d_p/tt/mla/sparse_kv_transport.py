@@ -43,6 +43,23 @@ class SparseKvTransport:
             return None
         return self.tt_ccl.get_mla_sparse_kv_gather_buffer(**self._sparse_kv_gather_spec)
 
+    def _init_sparse_dispatch(self, stripe_chunk, *, full_layers_from, presend):
+        """Reserve dispatch resources before capture. Only a pre-send needs a REST program."""
+        self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
+        self._full_layers_from = full_layers_from
+        self._dispatch_stripe_chunk = stripe_chunk
+        _, _, rows, topk = self.indexer_indices_shape()
+        self._dispatch_geometry = dict(distinct_rows=rows * topk, max_rows=self.max_seq_len, stripe_chunk=stripe_chunk)
+        self._dispatch.dispatch_semaphores(grid_key=(False, rows))
+        if presend:
+            self._dispatch.dispatch_semaphores(grid_key=(True, rows))
+
+    def _select_for_dispatch(self, selection_state):
+        # Keep the overlap grid. On the whole grid 160 rows split unevenly.
+        ttnn.tracy_message("`TT_SIGNPOST: SPARSE_MLA_LOCAL_TOPK`")
+        local = self._indexer.select_local(selection_state, sub_core_grids=self._sparse_mla_overlap.topk_core_grid)
+        return self._indexer.finalize_distribution(local, selection_state)
+
     def _sparse_kv_gather_rows(self) -> int:
         """The gather buffer rows this layer needs. A layer that gathers whole prefixes needs every cache row. With the
         dispatch, the buffer holds one compact buffer (its distinct rows), and a full layer with the dispatch cutoff

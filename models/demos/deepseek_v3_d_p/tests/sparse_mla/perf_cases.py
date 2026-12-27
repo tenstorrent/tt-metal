@@ -82,7 +82,7 @@ ML4_PERF_LAYER = 16
 
 def case_sp_axis(case_name: str) -> int:
     """The SP axis a gate case runs at on this box."""
-    return ML4_SP_AXIS if GATE_CASES[case_name][0] == "mistral_large_4" else BOX.sp_axis
+    return ML4_SP_AXIS if case_name == "mistral_large_4" else BOX.sp_axis
 
 
 # Real-data cases: GLM-5.3 full layers and Kimi-K3.1 DSA layers on a real prompt (the 1M golden trace's), rows
@@ -105,6 +105,8 @@ REAL_DATA_LAYERS = {"L58-median": 58, "L42-max": 42}
 # distinct rows from 256K on; L31 sits at the middle rank at both 256K and 512K.
 K31_REAL_DATA_TRACE = Path(KimiK31Adapter.prefill_trace_default).parents[1] / "k31-real-prompt-517k"
 K31_REAL_DATA_LAYERS = {"L31-median": 31, "L11-max": 11}
+# Flash uses the same code_debug prompt and ranks layers by distinct historical rows per chip.
+M5_REAL_DATA_LAYERS = {"L23-median": 23, "L32-max": 32}
 
 
 def _glm53_checkpoint() -> Path:
@@ -630,6 +632,20 @@ def gate_params():
 
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
+    if BOX and BOX.name == "Galaxy 4x4" and os.getenv("M5_CHECKPOINT") and os.getenv("M5_DSA_TRACE"):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+
+        name = "mistral_5_flash"
+        params = BOX.device_params(
+            fabric_payload_size=model_fabric_payload(name),
+            l1_small_size=FlashConfig.L1_SMALL_SIZE,
+            trace_region_size=32 << 20,
+        )
+        # One growing prefix per layer keeps all four probes in one checkpoint load.
+        return [
+            pytest.param(BOX.mesh, params, name, name, layer, tuple(REAL_DATA_CASES), id=f"{BOX.id}-{name}-{layer}")
+            for layer in M5_REAL_DATA_LAYERS
+        ]
     if BOX is None or BOX.name not in ("Galaxy", "Galaxy 4x4 subtorus", "LoudBox"):
         return [
             pytest.param(

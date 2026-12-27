@@ -1024,20 +1024,11 @@ class ttMLA(SparseKvTransport):
             and (own_is_shared or next_is_shared or own_is_full)
             and sparse_kv_dispatch_supported(mesh_device, dispatch_stripe_chunk, self.max_seq_len, self.ccl_num_links)
         ):
-            self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
             if own_is_full:
-                # From the cutoff on the layer sends the rows its top-k selected into a compact buffer instead of
-                # gathering the prefix (_full_layer_dispatches), so its gathers stop below the cutoff.
                 assert full_layers_from > 0, "the full-layer dispatch cutoff is a positive cache length"
-                self._full_layers_from = full_layers_from
-            self._dispatch_stripe_chunk = dispatch_stripe_chunk
-            _, _, query_rows, topk = self.indexer_indices_shape()
-            self._dispatch_geometry = dict(
-                distinct_rows=query_rows * topk, max_rows=self.max_seq_len, stripe_chunk=self._dispatch_stripe_chunk
+            self._init_sparse_dispatch(
+                dispatch_stripe_chunk, full_layers_from=full_layers_from if own_is_full else None, presend=True
             )
-            # (its persistent words, made here: never inside a trace capture)
-            for is_rest in (False, True):
-                self._dispatch.dispatch_semaphores(grid_key=(is_rest, query_rows))
             # The dense buffer is idle in shared layers and holds a compact buffer (_sparse_kv_gather_rows), so it
             # serves as one parity. The compact buffer is created on the first dispatch (the warm pass, before any
             # trace capture).
@@ -3315,13 +3306,7 @@ class ttMLA(SparseKvTransport):
         """Full-indexer sparse attention with local top-k || SP KV-prefix gather. kv_prefix is the cache write's
         (cache_batch_idx, populated_global) when the KV stem already wrote it beside the Q stem."""
         if self._full_layer_dispatches(kv_actual_isl, metadata):
-            # Top-k alone, then the dispatch sends only the rows it selected (ALL) instead of the gather. It keeps the
-            # overlap's top-k grid: on the whole grid, 160 rows split worse (2-5% slower on real data).
-            ttnn.tracy_message("`TT_SIGNPOST: SPARSE_MLA_LOCAL_TOPK`")
-            local_indices = self._indexer.select_local(
-                selection_state, sub_core_grids=self._sparse_mla_overlap.topk_core_grid
-            )
-            indices = self._indexer.finalize_distribution(local_indices, selection_state)
+            indices = self._select_for_dispatch(selection_state)
             output = self._sparse_dispatched_attn(
                 next_step=next_step,
                 tt_q=tt_q,
