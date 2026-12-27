@@ -71,6 +71,7 @@ def run(
     trim_union=None,
     union_gate=None,
     union_publish=0,
+    wide_expert=False,
     union_shared=0,
     union_log=None,
     combined_union_log=None,
@@ -158,6 +159,23 @@ def run(
         # page, including the attention reader's counters at words 27–31.
         specs[36] = (1, ttnn.uint32)
     specs.update(extra_cbs or {})
+    if wide_expert:
+        assert mode == "MOE" and x.dtype == ttnn.float32 and not ids
+        assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
+        if route_union and union_shared:
+            # Keep the two shared slices in the fixed ascending tail,
+            # avoiding another full precision window for that projection.
+            union_shared = 0
+            assert combined_union_log is None
+            combined_union_log, union_log = union_log, None
+        if prompt_groups:
+            # Both halves use the same row schedule. The first low-word
+            # exchange needs the second buffer until all up FMAs retire.
+            assert route_pipeline and not any(
+                (sparse_exchange, lookahead, launch_tiles, pipe_gather, carry_expert, grouped_shared)
+            )
+            local_relay = early_scatter = reader_gather = overlap_prefix = shared_tail = page_pack = 0
+            ring_finish = 0
     if union_wave is None:
         union_wave = 2 if route_union else 0
     if trim_union is None:
@@ -416,7 +434,28 @@ def run(
     # CB60 reuses storage that is first produced after the gate retires.
     precise_router = mode == "MOE" and fp32_input and os.getenv("CASCADE_ROUTER_LO", "0") == "1"
     router_alias = None
-    if precise_router:
+    spill = None
+    if wide_expert:
+        precise_router = True
+        assert (
+            early_shared or (route_union and union_wave == 2) or (prompt_groups and batch_router and line_exchange == 8)
+        )
+        assert not early_shared or pair_read in (1, 2)
+        specs[61] = specs[50]
+        specs[56] = (1 if prompt_groups else specs[6][0], ttnn.bfloat16)
+        if prompt_groups:
+            specs[58] = specs[22]
+        if route_union:
+            specs[57] = specs[5]
+            # Both columns stream while the input pair remains live. The
+            # two depths are multiples of each producer and consumer burst.
+            specs[3] = (36, ttnn.bfloat16)
+            specs[15] = (45, ttnn.bfloat16)
+        specs[60] = specs[2]
+        spill = prompt_tp if prompt_tp is not None else collective
+        if spill is not None and not spill.pool.worker_gates:
+            spill = None
+    elif precise_router:
         specs[61] = (4 if batch_router else 1, ttnn.bfloat16)
         if prompt_groups:
             assert batch_router
@@ -432,6 +471,18 @@ def run(
             specs[60] = (84, ttnn.bfloat16)
     cbs = []
     for i, (n, dtype) in specs.items():
+        if i == 60 and spill is not None:
+            # The helper column is outside these workers. B1 phases
+            # reuse the low input for down, then for CB34 after the
+            # worker finishes its local down product and emits it.
+            start = 98304 if early_shared else 131072
+            assert n * 2048 + start <= 344064
+            view = ttnn.cb_descriptor_from_sharded_tensor(
+                60, spill.pool.buf, address_offset=start, total_size=n * 2048, core_ranges=cores
+            )
+            view.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=60, data_format=dtype, page_size=2048)]
+            cbs.append(view)
+            continue
         if reuse_qkv and i == 4:
             continue
         if alias_down and i == 5:
@@ -508,6 +559,10 @@ def run(
         defines.append(("TP_FP32", "1"))
     if precise_router:
         defines.append(("ROUTER_LO", "1"))
+    if wide_expert:
+        defines.append(("WIDE_EXPERT", "1"))
+        if spill is not None:
+            defines.append(("EXPERT_SLAB", "1"))
     if mamba_probe:
         assert mode == "MAMBA"
         defines.append(("MAMBA_PROBE", str(mamba_probe)))
@@ -893,7 +948,7 @@ def run(
             expert_writers=writers or [1] * 100,
         )
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
-    if precise_tp or handoff:
+    if precise_tp or handoff or spill is not None:
         tensors.append(tp.pool.buf)
     if collective is not None:
         desc = collective.program(

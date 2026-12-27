@@ -50,7 +50,10 @@ def load_layer(mesh, weights, index, kind, capacity):
     args = dict(gamma=upload(mesh, gamma.expand(32, -1)), down=None)
     if kind == "E":
         gate, *aux = moe.prepare(mesh, w, snapshot=weights.path, index=index)
+        wide_layers = {int(i) for i in os.getenv("CASCADE_WIDE_EXPERT", "").split(",") if i}
         args.update(mode="MOE", width=4, up=gate, aux=aux, extra_cbs=moe.cbs())
+        if index in wide_layers:
+            args["wide_expert"] = True
         return args
     if kind == "M":
         modes = [ttnn.UnpackToDestMode.Default] * 64

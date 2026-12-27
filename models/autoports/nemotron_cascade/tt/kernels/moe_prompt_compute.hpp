@@ -225,6 +225,9 @@ inline void prompt_compute(uint32_t core) {
                     cb_wait_front(expert_up, 84);
                     for (uint32_t k = 0; k < 84; k++) {
                         matmul_tiles(2, expert_up, k, k, 0);
+#ifdef WIDE_EXPERT
+                        matmul_tiles(60, expert_up, k, k, 0);
+#endif
                     }
                 } else
 #endif
@@ -243,9 +246,15 @@ inline void prompt_compute(uint32_t core) {
 #endif
             copy_init(13);
             copy_tile(13, 0, 1);
+#ifdef WIDE_EXPERT
+            unpack_gate();
+#endif
             sfpu_bcast_col_init();
             sfpu_mul_bcast_col(0, 1);
             cb_pop_front(13, 1);
+#ifdef WIDE_EXPERT
+            emit_pair<21>();
+#else
             tile_regs_commit();
             tile_regs_wait();
             cb_reserve_back(21, 1);
@@ -253,6 +262,7 @@ inline void prompt_compute(uint32_t core) {
             pack_tile(0, 21);
             cb_push_back(21, 1);
             tile_regs_release();
+#endif
             cb_pop_front(2, 90);
         }
         if (core < 84) {
@@ -276,6 +286,9 @@ inline void prompt_compute(uint32_t core) {
 #endif
                     for (uint32_t k = 0; k < 15; ++k) {
                         matmul_tiles(5, 15, s * 15 + k, k, 0);
+#ifdef WIDE_EXPERT
+                        matmul_tiles(60, 15, s * 15 + k, k, 0);
+#endif
                     }
                 if ((retire >> s) & 1) {
                     cb_pop_front(15, 15);
@@ -293,6 +306,9 @@ inline void prompt_compute(uint32_t core) {
 #endif
                         for (uint32_t k = 0; k < 30; ++k) {
                             matmul_tiles(5, 15, k, k, 0);
+#ifdef WIDE_EXPERT
+                            matmul_tiles(60, 15, k, k, 0);
+#endif
                         }
                     if (g + 1 == groups) {
                         cb_pop_front(15, 30);
@@ -304,6 +320,9 @@ inline void prompt_compute(uint32_t core) {
                         cb_wait_front(15, 15);
                         for (uint32_t j = 0; j < 15; j++) {
                             matmul_tiles(5, 15, k + j, j, 0);
+#ifdef WIDE_EXPERT
+                            matmul_tiles(60, 15, k + j, j, 0);
+#endif
                         }
                         if (k + 15 < ktiles || !repeat) {
                             cb_pop_front(15, 15);
@@ -317,6 +336,9 @@ inline void prompt_compute(uint32_t core) {
 #endif
                         for (uint32_t j = 0; j < 5; ++j) {
                             matmul_tiles(5, 15, s * 15 + k + j, j, 0);
+#ifdef WIDE_EXPERT
+                            matmul_tiles(60, 15, s * 15 + k + j, j, 0);
+#endif
                         }
                     cb_pop_front(15, 5);
                 }

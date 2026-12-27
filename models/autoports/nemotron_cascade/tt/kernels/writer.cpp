@@ -122,6 +122,11 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
             uint32_t offset = (group * (peer < 20 ? 2 : 1) + col / 100 + (separate ? group : 0)) % 8;
 #endif
                 pull(peer, base + offset * 2048, get_write_ptr(5) + col * 2048);
+#if defined(WIDE_EXPERT) && defined(EARLY_SHARED)
+                // The up/activation barrier above retires the second
+                // normalized copy before replacing it with gated lows.
+                pull(peer, get_read_ptr(56) + offset * 2048, get_read_ptr(60) + col * 2048);
+#endif
             }
 #endif
         noc_async_read_barrier();
@@ -227,7 +232,9 @@ void kernel_main() {
 #ifdef ROUTER_LO
     // CB50 publishes both halves before the collector barrier. The
     // second source is never reused for another row in decode.
-#ifdef EARLY_SHARED
+#ifdef WIDE_EXPERT
+    {
+#elif defined(EARLY_SHARED)
     if (core >= 96) {
 #else
     if (core < 4) {

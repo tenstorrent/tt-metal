@@ -19,13 +19,24 @@ inline int32_t q24(uint32_t bits) {
 #include "moe_split_gate.hpp"
 #endif
 
+inline uint32_t encode_route_weight(uint32_t q16) {
+#ifdef WIDE_EXPERT
+    // Encode a positive Q13 multiplier in 16 bits. The bias keeps the
+    // whole range [0, 2.5] normal in BF16 storage and maps unity to
+    // 0x3f80 as in the shared slices.
+    return 8064u + ((q16 + 4u) >> 3);
+#else
+    return router_topk::q16_to_bf16(q16);
+#endif
+}
+
 #if GATE_PUBLISH & 2
 // The reader needs only the first eight words. Instead of waiting for
 // the merge worker to do all six divisions, each column scales its
 // gate while the reader is fetching the routed projection.
 inline uint32_t scale_gate(const volatile tt_l1_ptr uint32_t* route, uint32_t e) {
     const auto denominator = route[14];
-    return router_topk::q16_to_bf16(denominator ? (route[8 + e] * 160u + denominator / 2) / denominator : 0);
+    return encode_route_weight(denominator ? (route[8 + e] * 160u + denominator / 2) / denominator : 0);
 }
 #endif
 
@@ -73,7 +84,7 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
 #if GATE_PUBLISH & 2
         routes[8 + i] = vals[i];
 #else
-        routes[8 + i] = router_topk::q16_to_bf16(denominator ? (vals[i] * 160u + denominator / 2) / denominator : 0);
+        routes[8 + i] = encode_route_weight(denominator ? (vals[i] * 160u + denominator / 2) / denominator : 0);
 #endif
     }
 #ifndef ROUTE_UNION

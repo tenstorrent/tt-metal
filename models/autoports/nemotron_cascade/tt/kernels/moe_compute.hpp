@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_format.hpp"
+#ifdef WIDE_EXPERT
+#include "moe_precision.hpp"
+#endif
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/relu.h"
@@ -46,7 +49,14 @@ inline void product(bool continuing = false, bool routed = false, uint32_t limit
         cb_wait_front(weight, block);
         for (uint32_t j = 0; j < block; j++) {
             matmul_tiles(A, weight, k + j, j, 0);
-#ifdef ROUTER_LO
+#ifdef WIDE_EXPERT
+            if constexpr (A == 2) {
+                matmul_tiles(60, weight, k + j, j, 0);
+            } else {
+                static_assert(A == 5);
+                matmul_tiles(expert_low_down, weight, k + j, j, 0);
+            }
+#elif defined(ROUTER_LO)
             if constexpr (gate) {
                 matmul_tiles(60, weight, k + j, j, 0);
             }
@@ -57,7 +67,9 @@ inline void product(bool continuing = false, bool routed = false, uint32_t limit
 }
 
 inline void router_score() {
-#ifdef ROUTER_LO
+#if defined(WIDE_EXPERT) && defined(GROUP_PROMPT)
+    cb_wait_front(60, 90);
+#elif defined(ROUTER_LO) && !defined(WIDE_EXPERT)
     cb_wait_front(60, 84);
 #endif
 #ifdef BATCH_ROUTER
@@ -73,7 +85,9 @@ inline void router_score() {
 #else
     product<2, 3, 84, 4, true>();
 #endif
-#ifdef ROUTER_LO
+#if defined(WIDE_EXPERT) && defined(GROUP_PROMPT)
+    cb_pop_front(60, 90);
+#elif defined(ROUTER_LO) && !defined(WIDE_EXPERT)
     cb_pop_front(60, 84);
 #endif
     binop_with_scalar_tile_init();
@@ -96,6 +110,9 @@ inline void router_score() {
 
 inline void expert_math(uint32_t core) {
     cb_wait_front(2, 84);
+#ifdef WIDE_EXPERT
+    cb_wait_front(60, 84);
+#endif
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
 #ifdef EARLY_SHARED
     constexpr uint32_t up_width = 90;
@@ -108,7 +125,11 @@ inline void expert_math(uint32_t core) {
         relu_tile(0);
         mul_binary_tile_init();
         row_mul(0, 0, 0);
+#ifdef WIDE_EXPERT
+        emit_pair<6>();
+#else
         emit();
+#endif
     }
     if (core >= 96) {
 #else
@@ -123,7 +144,11 @@ inline void expert_math(uint32_t core) {
         relu_tile(0);
         mul_binary_tile_init();
         row_mul(0, 0, 0);
+#ifdef WIDE_EXPERT
+        emit_pair<6>();
+#else
         emit();
+#endif
     }
 #endif
     if (core < 4) {
@@ -161,10 +186,17 @@ inline void expert_math(uint32_t core) {
 #endif
             copy_init(13);
             copy_tile(13, 0, 1);
+#ifdef WIDE_EXPERT
+            unpack_gate();
+#endif
             sfpu_bcast_col_init();
             sfpu_mul_bcast_col(0, 1, active_rows);
             cb_pop_front(13, 1);
+#ifdef WIDE_EXPERT
+            emit_pair<6>();
+#else
             emit();
+#endif
         }
         if (core < 84) {
             cb_wait_front(5, union_width);

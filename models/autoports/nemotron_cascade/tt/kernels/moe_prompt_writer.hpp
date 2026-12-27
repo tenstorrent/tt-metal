@@ -551,7 +551,11 @@ inline void batch_router(uint32_t core) {
 #endif
             cb_wait_front(50, first + 4);
 #ifdef ROUTER_LO
+#ifdef WIDE_EXPERT
+            cb_wait_front(61, first + 4);
+#else
             cb_wait_front(61, 4);
+#endif
 #endif
             for (uint32_t i = 0; i < 16; i++) {
                 const uint32_t slot = (core + i) % 16;
@@ -561,12 +565,25 @@ inline void batch_router(uint32_t core) {
                     2048);
 #ifdef ROUTER_LO
                 noc_async_write(
-                    get_read_ptr(61) + (slot / 4) * 2048, peer_addr(84 + slot, get_write_ptr(60) + 2048 * core), 2048);
+                    get_read_ptr(61)
+#ifdef WIDE_EXPERT
+                        + first * 2048
+#endif
+                        + (slot / 4) * 2048,
+                    peer_addr(84 + slot, get_write_ptr(60) + 2048 * core),
+                    2048);
 #endif
             }
         }
         barrier(core);
-#ifdef ROUTER_LO
+#ifdef WIDE_EXPERT
+        if (core >= 84) {
+            // Every block starts at the same address, also used for
+            // activation exchange after the final selection barrier.
+            cb_reserve_back(60, 90);
+            cb_push_back(60, 90);
+        }
+#elif defined(ROUTER_LO)
         if (core < 84) {
             cb_pop_front(61, 4);
         } else {
@@ -703,6 +720,9 @@ inline void distribute_input(uint32_t core, Words wave, bool prepared = false) {
     if (core < 84) {
         if (!prepared) {
             rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
+#ifdef WIDE_EXPERT
+            rearrange(wave, get_read_ptr(61), get_write_ptr(58), 2, false);
+#endif
         }
 #if SPARSE_EXCHANGE & 1
         send_input(core, wave);
@@ -712,6 +732,9 @@ inline void distribute_input(uint32_t core, Words wave, bool prepared = false) {
     }
 #ifdef LINE_EXCHANGE
     share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2));
+#ifdef WIDE_EXPERT
+    share_tiles(core, 84, get_write_ptr(58), get_write_ptr(60));
+#endif
 #endif
 }
 #ifdef GROUPED_SHARED
@@ -949,6 +972,9 @@ inline void prompt_writer(uint32_t core) {
         }
 #elif defined(LINE_EXCHANGE)
         share_tiles(core, width, get_read_ptr(21), get_write_ptr(5), column);
+#ifdef WIDE_EXPERT
+        share_tiles(core, width, get_read_ptr(56), get_write_ptr(60), column);
+#endif
 #else
         if (column < width) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
@@ -977,6 +1003,10 @@ inline void prompt_writer(uint32_t core) {
         }
         if (column < width) {
             cb_pop_front(21, 1);
+#ifdef WIDE_EXPERT
+            cb_wait_front(56, 1);
+            cb_pop_front(56, 1);
+#endif
         }
 #endif
         if (core < 84) {
@@ -991,6 +1021,10 @@ inline void prompt_writer(uint32_t core) {
         barrier(core);
         if (column < width) {
             cb_pop_front(21, 1);
+#ifdef WIDE_EXPERT
+            cb_wait_front(56, 1);
+            cb_pop_front(56, 1);
+#endif
         }
 #endif
         if (g == 0) {

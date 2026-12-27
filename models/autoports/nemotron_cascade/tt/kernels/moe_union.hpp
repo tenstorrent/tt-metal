@@ -276,11 +276,25 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
                 noc_async_write(src, peer_addr(peer, dst), BATCH_SIZE * 32);
                 noc_async_write(src + 512, peer_addr(peer, dst + 512), BATCH_SIZE * 32);
 #endif
+#ifdef WIDE_EXPERT
+                const auto lo = get_read_ptr(56);
+                const auto dest = get_write_ptr(57) + core * 2048;
+#if BATCH_SIZE >= 16
+                noc_async_write(lo, peer_addr(peer, dest), BATCH_SIZE * 64);
+#else
+                noc_async_write(lo, peer_addr(peer, dest), BATCH_SIZE * 32);
+                noc_async_write(lo + 512, peer_addr(peer, dest + 512), BATCH_SIZE * 32);
+#endif
+#endif
             }
         }
 #endif
         barrier(core);
         if (core < active) {
+#ifdef WIDE_EXPERT
+            cb_wait_front(56, 1);
+            cb_pop_front(56, 1);
+#endif
             cb_pop_front(6, 1);
         }
 #else

@@ -284,6 +284,7 @@ inline void relay_input(uint32_t core, uint32_t begin) {
 }
 #endif
 
+template <uint32_t target = 2>
 inline void assign_tile(uint32_t core, uint32_t index, uint32_t src, uint32_t begin) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 2) {
@@ -309,7 +310,7 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src, uint32_t be
 #endif
     const uint32_t dst = staging_base(begin) + 2048 * ((core - leading) % group_span);
 #else
-    const uint32_t dst = get_write_ptr(2) + 2048 * core;
+    const uint32_t dst = get_write_ptr(target) + 2048 * core;
 #endif
 #ifdef LOCAL_RELAY
     for (uint32_t j = 0; j < 15; j += group_width) {
@@ -538,6 +539,9 @@ inline void long_writer(uint32_t core) {
                 auto entries = plan + (record & 65535);
                 if (contiguous_tile(entries, (record >> 16) & 255)) {
                     assign_tile(core, slice, get_read_ptr(50) + row_bytes<2>(entries[0]), begin);
+#ifdef WIDE_EXPERT
+                    assign_tile<60>(core, slice, get_read_ptr(61) + row_bytes<2>(entries[0]), begin);
+#endif
                     continue;
                 }
 #endif
@@ -545,6 +549,11 @@ inline void long_writer(uint32_t core) {
                 move_rows<2, false>(plan, list[slice], get_read_ptr(50), staging);
 #endif
                 assign_tile(core, slice, staging, begin);
+#ifdef WIDE_EXPERT
+                const auto low = get_write_ptr(58) + (staging - get_write_ptr(22));
+                move_rows<2, false>(plan, list[slice], get_read_ptr(61), low);
+                assign_tile<60>(core, slice, low, begin);
+#endif
             }
         }
     };
@@ -649,6 +658,9 @@ inline void long_writer(uint32_t core) {
         segment(26);
 #ifdef LINE_EXCHANGE
         share_tiles(core, n * 15, get_read_ptr(21), get_write_ptr(5));
+#ifdef WIDE_EXPERT
+        share_tiles(core, n * 15, get_read_ptr(56), get_write_ptr(60));
+#endif
 #else
         if (core < n * 15) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
@@ -665,6 +677,10 @@ inline void long_writer(uint32_t core) {
         segment(27);
         if (core < n * 15) {
             cb_pop_front(21, 1);
+#ifdef WIDE_EXPERT
+            cb_wait_front(56, 1);
+            cb_pop_front(56, 1);
+#endif
         }
         if (core < 84) {
             cb_reserve_back(5, 90);
