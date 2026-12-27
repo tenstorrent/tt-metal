@@ -378,7 +378,10 @@ with want "none" and runs it with the next one, or alone as soon as a decode ste
 - This counts the experts alone. The fused edge is expected to save 93 us an edge (rule 40), and a pair has four per layer. If the pair cannot use it, the item loses 160 to 370 us a layer and is dropped
   once the edge ships.
 - By P4's reading of the L1 plan (08:30Z) a pair can use all four edges, if the half that waits lies in DRAM meanwhile: also its routed inputs, its y and its sums, not only the residual. The 3 ms a pair for
-  parking were my guess and may be too low (rough bound without overlap: 180 us a layer, 7 ms a pair). Rule in full: saving of p_fdouble less the extra parking at least **348 us a layer**. P4 calculates the parking.
+  parking were my guess and may be too low (rough bound without overlap: 180 us a layer, 7 ms a pair). Rule in full: saving of p_fdouble less the extra parking at least **348 us a layer**.
+- Extra parking, by calculation (P4, 08:35Z; not measured): 31.5 to 34.1 MB a chip, layer and pair (routed inputs and ids of the first half, y of both, sums of the second as bf16; the residual moves no more
+  often than today). At the 270 to 366 GB/s our residual reaches that is 86 to 126 us with no overlap, 34 to 51 at best; starts of about six more programs are not in it. **Set before the probe has run: from
+  475 us a layer the stage is built; below that it is not built for this release** (below 380 it falls even at best; in between it would rest on an overlap nobody has checked, with 14:00Z as the limit).
 
 **Per prompt length, now and expected with A and the edge** (27.12. 07:40Z; expected = now less the two rows above, from the drop rules to the full model; not measured):
 
