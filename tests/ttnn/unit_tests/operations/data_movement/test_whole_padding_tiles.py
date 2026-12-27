@@ -40,6 +40,11 @@ def _copy_into(t):
     return output
 
 
+def _plain_like(t):
+    """The same logical values with the default padding."""
+    return ttnn.from_torch(ttnn.to_torch(t), dtype=t.dtype, layout=ttnn.TILE_LAYOUT, device=t.device())
+
+
 _OPS = {
     "to_l1": lambda t: ttnn.to_memory_config(t, ttnn.L1_MEMORY_CONFIG),
     "to_l1_and_back": lambda t: ttnn.to_memory_config(
@@ -49,6 +54,19 @@ _OPS = {
     "reshape_same": lambda t: ttnn.reshape(t, t.shape),
     "reshape_flatten": lambda t: ttnn.reshape(t, [1, 1, -1, list(t.shape)[-1]]),
     "reshape_split_last": lambda t: ttnn.reshape(t, list(t.shape)[:-1] + [2, list(t.shape)[-1] // 2]),
+    "concat_batch": lambda t: ttnn.concat([t, t], dim=0),
+    "concat_height": lambda t: ttnn.concat([t, _plain_like(t)], dim=-2),
+    "concat_width": lambda t: ttnn.concat([_plain_like(t), t], dim=-1),
+    "stack": lambda t: ttnn.stack([t, t], dim=0),
+    "repeat_batch": lambda t: ttnn.repeat(t, [2] + [1] * (len(t.shape) - 1)),
+    "repeat_height": lambda t: ttnn.repeat(t, [2, 1]),
+    "repeat_width": lambda t: ttnn.repeat(t, [1, 2]),
+    "repeat_ones": lambda t: ttnn.repeat(t, [1, 1]),
+    "repeat_new_dim": lambda t: ttnn.repeat(t, [2] + [1] * len(t.shape)),
+    "pad_tiles": lambda t: ttnn.pad(t, [(0, 32), (0, 32)], 1.5),
+    "pad_partial_tile": lambda t: ttnn.pad(t, [(0, 5), (0, 7)], 1.5),
+    "pad_batch": lambda t: ttnn.pad(t, [(0, 1)] + [(0, 0)] * (len(t.shape) - 1), 1.5),
+    "pad_nothing": lambda t: ttnn.pad(t, [(0, 0), (0, 0)], 1.5),
 }
 
 
@@ -469,3 +487,37 @@ def test_reshape_regrouping_leading_dims_to_another_memory(device, input_config,
     result = ttnn.reshape(padded, ttnn.Shape([2, 1, 64, 96]), memory_config=output_config)
     assert result.memory_config().buffer_type == output_config.buffer_type
     assert torch.equal(ttnn.to_torch(result), x.reshape(2, 1, 64, 96))
+
+
+def test_repeat_into_preallocated_output(device, expect_error):
+    """The input may have whole padding tiles, but the output must not: repeat fills it by the default tile grid."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), _PAD_VALUE)
+
+    output = ttnn.from_torch(torch.zeros([2, 1, 64, 96]).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn.repeat(padded, [2, 1, 1, 1], optional_output_tensor=output)
+    assert_equal(torch_input.repeat(2, 1, 1, 1), ttnn.to_torch(output))
+
+    zeros = ttnn.from_torch(torch.zeros([2, 1, 64, 96]).bfloat16(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded_output = ttnn.tilize_with_val_padding(zeros, ttnn.Shape([2, 1, 64, 128]), _PAD_VALUE)
+    with expect_error(RuntimeError, "repeat optional output must not have whole padding tiles"):
+        ttnn.repeat(padded, [2, 1, 1, 1], optional_output_tensor=padded_output)
+
+
+def test_repeat_into_preallocated_output(device, expect_error):
+    """The input may have whole padding tiles, but the output must not: repeat fills it by the default tile grid."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), _PAD_VALUE)
+
+    output = ttnn.from_torch(torch.zeros([2, 1, 64, 96]).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn.repeat(padded, [2, 1, 1, 1], optional_output_tensor=output)
+    assert_equal(torch_input.repeat(2, 1, 1, 1), ttnn.to_torch(output))
+
+    zeros = ttnn.from_torch(torch.zeros([2, 1, 64, 96]).bfloat16(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded_output = ttnn.tilize_with_val_padding(zeros, ttnn.Shape([2, 1, 64, 128]), _PAD_VALUE)
+    with expect_error(RuntimeError, "repeat optional output must not have whole padding tiles"):
+        ttnn.repeat(padded, [2, 1, 1, 1], optional_output_tensor=padded_output)

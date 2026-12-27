@@ -2307,20 +2307,17 @@ def test_pad_codegen_matches_native_bitwise_for_unrepresentable_value(device):
     assert_tensors_equal(native.view(torch.int16), codegen.view(torch.int16))
 
 
-def test_pad_codegen_declines_input_padded_past_tile_grid(device, expect_error):
-    # The codegen kernels index tiles from the logical shape, so an input whose padded shape holds extra
-    # tiles must stay on native. Native is the reference here because the contract is the routing.
+def test_pad_rebuilds_input_padded_past_tile_grid(device, expect_error):
+    # Both routes index tiles by the default tile grid, so an input whose padded shape holds extra tiles is rebuilt
+    # before the route is chosen. A forced codegen call still refuses it.
     x = torch.rand([1, 1, 32, 32], dtype=torch.bfloat16)
     rm = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     xt = ttnn.tilize_with_val_padding(rm, [1, 1, 64, 64], 7.0)
     assert list(xt.padded_shape) == [1, 1, 64, 64], f"padded shape {list(xt.padded_shape)}, expected [1, 1, 64, 64]"
     padding = [[0, 0], [0, 0], [0, 0], [0, 32]]
-    device.clear_program_cache()
-    golden = ttnn.to_torch(_pad_force_native(xt, padding, 0.0))
-    entries_before = device.num_program_cache_entries()
-    output = ttnn.to_torch(ttnn.pad(xt, padding, 0.0))
-    assert_tensors_equal(golden, output)
-    assert device.num_program_cache_entries() == entries_before, "auto routed the over-padded input to codegen"
+    golden = _torch_pad(x, padding, 0.0)
+    assert_tensors_equal(golden, ttnn.to_torch(_pad_force_native(xt, padding, 0.0)))
+    assert_tensors_equal(golden, ttnn.to_torch(ttnn.pad(xt, padding, 0.0)))
     with expect_error(RuntimeError, "does not support"):
         _pad_force_codegen(xt, padding, 0.0)
 

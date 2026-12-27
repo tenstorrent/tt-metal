@@ -683,6 +683,18 @@ ttnn::Tensor pad_with_route(
         return input_tensor;
     }
 
+    // The tile path pads after the input's padded shape, so whole padding tiles would end up inside the result.
+    if (input_tensor.storage_type() == StorageType::DEVICE && has_non_default_tile_padding(input_tensor)) {
+        return pad_with_route(
+            with_default_tile_padding(input_tensor, sub_core_grids),
+            padding,
+            value,
+            use_multicore,
+            memory_config_arg,
+            sub_core_grids,
+            route);
+    }
+
     // An empty input has no pages to read, so the output is all padding. The pad programs read input pages that do
     // not exist in that case. This runs ahead of the per-layout padding and route checks on purpose: those exist for
     // how the programs move input data, and here no program runs.

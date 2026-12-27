@@ -107,8 +107,12 @@ ttnn::Tensor repeat_last_dim_rm(
 
 std::tuple<ttnn::Tensor, ttsl::SmallVector<uint32_t>> match_input_rank(
     const ttnn::Tensor& tensor, const ttsl::SmallVector<uint32_t>& repetition_vector) {
-    auto working_tensor = tensor;
-    const auto& input_shape = working_tensor.logical_shape();
+    // Repeating pages repeats whole padding tiles too, so they have to go first. All ones is only a copy, which
+    // handles them.
+    const bool repeats =
+        std::any_of(repetition_vector.cbegin(), repetition_vector.cend(), [](const uint32_t r) { return r != 1; });
+    auto working_tensor = repeats ? with_default_tile_padding(tensor) : tensor;
+    const auto& input_shape = tensor.logical_shape();
     ttsl::SmallVector<uint32_t> working_repetition_vector;
 
     const auto total_reps =
@@ -442,6 +446,24 @@ void validate_optional_output(
     TT_FATAL(out.dtype() == input_tensor.dtype(), "repeat optional output dtype mismatch");
     TT_FATAL(out.layout() == input_tensor.layout(), "repeat optional output layout mismatch");
     TT_FATAL(out.logical_shape() == expected_logical_shape, "repeat optional output shape mismatch");
+    // The repeat writes the output by the default tile grid. All ones is only a copy, which checks the padded shapes.
+    TT_FATAL(
+        !has_non_default_tile_padding(out) || std::all_of(
+                                                  working_repetition_vector.cbegin(),
+                                                  working_repetition_vector.cend(),
+                                                  [](const uint32_t r) { return r == 1; }),
+        "repeat optional output must not have whole padding tiles: its padded shape is {} for the logical shape {}",
+        out.padded_shape(),
+        out.logical_shape());
+    // The repeat writes the output by the default tile grid. All ones is only a copy, which checks the padded shapes.
+    TT_FATAL(
+        !has_non_default_tile_padding(out) || std::all_of(
+                                                  working_repetition_vector.cbegin(),
+                                                  working_repetition_vector.cend(),
+                                                  [](const uint32_t r) { return r == 1; }),
+        "repeat optional output must not have whole padding tiles: its padded shape is {} for the logical shape {}",
+        out.padded_shape(),
+        out.logical_shape());
     // Direct-write kernels read the input while writing the output, so a shared buffer corrupts both.
     TT_FATAL(out.buffer() != input_tensor.buffer(), "repeat: optional_output_tensor must not alias the input buffer");
 }

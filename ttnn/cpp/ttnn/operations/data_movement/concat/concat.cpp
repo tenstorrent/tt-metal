@@ -426,7 +426,8 @@ PreparedConcat prepare_concat(
     const std::vector<ttnn::Tensor>& input_tensors,
     int dim,
     const std::optional<MemoryConfig>& memory_config,
-    unsigned int groups) {
+    unsigned int groups,
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
     TT_FATAL(!input_tensors.empty(), "ttnn.concat: expected a non-empty list of Tensors!");
     TT_FATAL(groups > 0, "ttnn.concat: groups must be greater than 0");
     const auto mem_config =
@@ -499,6 +500,10 @@ PreparedConcat prepare_concat(
     if (filtered.size() == 1) {
         return {mem_config, dim, /*inputs=*/{}, /*passthrough=*/filtered.front()};
     }
+    // The concat programs lay pages out by the default tile grid, so whole padding tiles have to go first.
+    for (auto& t : filtered) {
+        t = with_default_tile_padding(t, sub_core_grids);
+    }
     return {mem_config, dim, std::move(filtered), /*passthrough=*/std::nullopt};
 }
 
@@ -512,7 +517,7 @@ ttnn::Tensor concat_force_native(
     unsigned int groups,
     const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
     TT_FATAL(!optional_output_tensor.has_value(), "optional output tensor currently unsupported!");
-    auto prepared = prepare_concat(input_tensors, dim, memory_config, groups);
+    auto prepared = prepare_concat(input_tensors, dim, memory_config, groups, sub_core_grids);
     if (prepared.passthrough) {
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
     }
@@ -528,7 +533,7 @@ ttnn::Tensor concat_force_codegen(
     const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
     namespace cc = ttnn::operations::data_movement::concat_codegen;
     TT_FATAL(!optional_output_tensor.has_value(), "optional output tensor currently unsupported!");
-    auto prepared = prepare_concat(input_tensors, dim, memory_config, groups);
+    auto prepared = prepare_concat(input_tensors, dim, memory_config, groups, sub_core_grids);
     TT_FATAL(
         !prepared.passthrough, "ttnn.concat: codegen path does not support a lone or all-empty-along-dim input list");
     const ttnn::prim::ConcatCodegenParams params{
@@ -556,7 +561,7 @@ ttnn::Tensor concat(
     namespace dm = operations::data_movement;
     namespace cc = dm::concat_codegen;
     TT_FATAL(!optional_output_tensor.has_value(), "optional output tensor currently unsupported!");
-    auto prepared = dm::detail::prepare_concat(input_tensors, dim, memory_config, groups);
+    auto prepared = dm::detail::prepare_concat(input_tensors, dim, memory_config, groups, sub_core_grids);
     if (prepared.passthrough) {
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
     }
