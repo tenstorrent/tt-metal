@@ -348,6 +348,11 @@ void kernel_main() {
                         const uint32_t step = src[col + head];
                         const uint32_t sum = src[1024 + col + head];
                         dest[col] = step;
+#ifdef SCAN_DT_ROW
+                        // Mirror dt into row zero of the same tile.
+                        // Row and column zero agree at the origin.
+                        dest[row] = step;
+#endif
                         dest[1024 + col] = sum;
                         dest[2048 + row] = sum;
                     }
@@ -365,6 +370,9 @@ void kernel_main() {
                     } else {
                         dest[col] = 0;
                     }
+#ifdef SCAN_DT_ROW
+                    dest[row] = dest[col];
+#endif
                     dest[1024 + col] = p;
                     dest[2048 + row] = p;
                 }

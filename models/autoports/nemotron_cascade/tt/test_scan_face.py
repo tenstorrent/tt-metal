@@ -82,11 +82,20 @@ def probe(mesh, weights, idx, lengths, modes, bits, schedules, states):
                             CASCADE_SCAN_FAST=str(fast),
                             CASCADE_SCAN_STATE_BITS=str(state_bits),
                         ):
+                            prior = None
+                            if fast == 0 and wide and os.getenv("CASCADE_SCAN_DT_ROW", "0") == "1":
+                                with patch.dict(os.environ, CASCADE_SCAN_DT_ROW="0"):
+                                    scan()
+                                prior = cache_state(args, 1)
                             print(f"paired={paired} schedule={fast} state={state_bits}", flush=True)
                             scan()
                             got = result()
                             compare("scan", got, mixer)
-                            got_history, got_state = unpack(cache_state(args, 1))
+                            actual = cache_state(args, 1)
+                            if prior is not None:
+                                for part, original in zip(actual, prior, strict=True):
+                                    torch.testing.assert_close(part, original, atol=0, rtol=0)
+                            got_history, got_state = unpack(actual)
                             compare("history", got_history, history)
                             compare("carry", got_state, state)
                             post = layer.mixer.out_proj

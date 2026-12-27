@@ -70,6 +70,14 @@ inline void decay_matrix(uint32_t B, uint32_t C) {
     exp_tile<false>(1);
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
+#ifdef SCAN_DT_ROW
+    // Move dt onto columns of the causal readout. Unlike grouping
+    // the X operand across several time rows, this cannot expose a
+    // future value to the rounding of an earlier output.
+    copy_from(18, 0, 1);
+    sfpu_bcast_row_init();
+    sfpu_mul_bcast_row(0, 1);
+#endif
     output(33);
 #ifdef MAMBA_WIDE
     // C is used again to read out the prior state.
@@ -187,7 +195,11 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(22, 1);
 #ifdef MAMBA_WIDE
     split_operand<(SCAN_FACE & 4) != 0, true>(prior, 0, 40, 4);
+#ifdef SCAN_DT_ROW
+    split_operand(15, core, 46, 1);
+#else
     split_operand(22, 0, 46, 1);
+#endif
 #else
     cb_wait_front(28, 4);
 #endif
@@ -250,6 +262,12 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     const uint32_t carry = read_tile_value(31, 0, last);
     cb_pop_front(31, 1);
 #ifdef MAMBA_WIDE
+#ifdef SCAN_DT_ROW
+    // Reuse these CB slots only after W @ X. The carry keeps the
+    // original dt * X product and compensated transpose bit for bit.
+    retire_operands(46, 1);
+    split_operand(22, 0, 46, 1);
+#endif
     // Transpose the two components independently. The BF16 transpose
     // primitive would otherwise discard low bits of this rank update.
     for (uint32_t i = 0; i < 2; ++i) {
