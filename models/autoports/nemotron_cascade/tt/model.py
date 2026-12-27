@@ -90,8 +90,11 @@ def load_layer(mesh, weights, index, kind, capacity):
     return args
 
 
-def weight_tiles(m):
-    pairs = [layer["aux"][:2] for layer in m.layers if layer["mode"] == "MOE"]
+def weight_tiles(m, *, page=False):
+    from .projection_planes import page_layers
+
+    layers = page_layers(m.layers, m.page_planes) if page else m.layers
+    pairs = [layer["aux"][:2] for layer in layers if layer["mode"] == "MOE"]
 
     def size(t):
         if t.dtype not in (ttnn.bfloat8_b, ttnn.bfloat16):
@@ -107,16 +110,16 @@ def weight_tiles(m):
     record = dict(head_tile=head_bytes, up_tile=tile(0), down_tile=tile(1))
     # Record the physical history width and count each pair of gate
     # matrices once. Activation splits change work but not weight bytes.
-    experts = [l for l in m.layers if l["mode"] == "MOE"]
+    experts = [l for l in layers if l["mode"] == "MOE"]
     wide = sum(bool(l.get("wide_expert")) for l in experts)
     precise = dict(
-        history=sum(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in m.layers),
+        history=sum(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in layers),
         attention=attention.projection_mode(),
         key_planes=len(attention.split_keys()),
         folded=int(m.folded is not None),
-        prompt_m=sum("prompt_down" in l and l["mode"] == "MAMBA" for l in m.layers),
-        prompt_m_up=sum("prompt_up" in l and l["mode"] == "MAMBA" for l in m.layers),
-        prompt_a=sum("prompt_down" in l and l["mode"] == "ATTENTION" for l in m.layers),
+        prompt_m=sum("prompt_down" in l and l["mode"] == "MAMBA" for l in layers),
+        prompt_m_up=sum("prompt_up" in l and l["mode"] == "MAMBA" for l in layers),
+        prompt_a=sum("prompt_down" in l and l["mode"] == "ATTENTION" for l in layers),
         score_cross=len(attention.split_keys()) if attention.key_bits() and not attention.round_query() else 0,
         experts=wide,
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
@@ -134,6 +137,10 @@ def weight_tiles(m):
     if planes := len(attention.split_values()):
         precise["value_planes"] = planes
     if any(precise.values()):
+        if not page and m.page_planes != "all":
+            small = weight_tiles(m, page=True)["precision"]
+            if small != precise:
+                precise["page"] = small
         record["precision"] = precise
     return record
 
@@ -192,6 +199,7 @@ class Model:
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
+        self.page_planes = os.getenv("CASCADE_PAGE_PLANES", "all")
         self.folded = None
         if os.getenv("CASCADE_FOLD_INPUT", "0") == "1":
             from .fold import upload_tables

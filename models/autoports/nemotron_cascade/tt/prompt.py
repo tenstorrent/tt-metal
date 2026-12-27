@@ -13,6 +13,7 @@ from .attention import projection_mode, split_keys
 from .collective import Collective
 from .layer import run, upload
 from .model import host_tensor
+from .projection_planes import page_layers
 
 
 class Prompt:
@@ -106,7 +107,10 @@ class Prompt:
         tail_meta = m.meta if packed is None and self.tail_min is not None else None
         mesh = m.mesh
         x = m.embeddings[0]
-        for i, layer in enumerate(m.layers):
+        # Packed pages have no cross-client history. Their arithmetic
+        # must match a single request even when traces have more rows.
+        layers = page_layers(m.layers, m.page_planes) if self.length == 128 or packed is not None else m.layers
+        for i, layer in enumerate(layers):
             y = self.buffers[i % 2]
             embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
             if layer["mode"] == "MOE":

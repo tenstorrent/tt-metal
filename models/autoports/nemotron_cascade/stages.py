@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .roofline import ATTN, DRAM, MAMBA, MOE, D, decode, expert_bytes, prefill
+from .roofline import ATTN, DRAM, MAMBA, MOE, D, decode, expert_bytes, prefill, prompt_precision
 
 
 def decode_parts(data):
@@ -52,11 +52,12 @@ def prompt_bytes(data, storage):
     values = decode(1, data["context"], [6] * MOE, **storage)
     up = storage["up_tile"]
     down = storage["down_tile"]
-    mask = storage.get("precision", {}).get("expert_planes", 0) if data["length"] >= 128 else 0
+    p = prompt_precision(data["length"], storage.get("precision", {}))
+    mask = p.get("expert_planes", 0) if data["length"] >= 128 else 0
     if mask:
-        paired = 2 * storage["precision"].get("expert_plane_tile", 2048)
+        paired = 2 * p.get("expert_plane_tile", 2048)
         up = [paired if mask & (1 << i) else (up if isinstance(up, int) else up[i]) for i in range(MOE)]
-        if mask_down := storage["precision"].get("expert_down_planes", 0):
+        if mask_down := p.get("expert_down_planes", 0):
             down = [
                 paired if mask_down & (1 << i) else (down if isinstance(down, int) else down[i]) for i in range(MOE)
             ]
@@ -64,7 +65,6 @@ def prompt_bytes(data, storage):
     values["routed"] = expert_bytes(data["experts"], up, down)
     compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
     if data["length"] >= 128:
-        p = storage.get("precision", {})
         compulsory += (
             D * 2 * (2592 * p.get("prompt_m_up", 0) + 1024 * p.get("prompt_m", 0) + 2304 * p.get("prompt_a", 0))
         )

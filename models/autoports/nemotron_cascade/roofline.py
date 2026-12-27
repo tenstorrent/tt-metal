@@ -19,6 +19,33 @@ DRAM = 512e9
 
 
 def check_precision(data):
+    if isinstance(data, dict) and "page" in data:
+        bulk = {k: v for k, v in data.items() if k != "page"}
+        page = data["page"]
+        if not isinstance(page, dict) or "page" in page or "prompt_m" not in page:
+            raise ValueError("Invalid page precision profile")
+        check_precision(bulk)
+        check_precision(page)
+        dynamic = {"prompt_m", "prompt_m_up", "prompt_a", "expert_planes", "expert_down_planes", "expert_plane_tile"}
+
+        def fixed(p):
+            return {k: v for k, v in p.items() if k not in dynamic}
+
+        if (
+            fixed(bulk) != fixed(page)
+            or any(page[k] > bulk.get(k, -1) for k in ("prompt_m", "prompt_m_up", "prompt_a"))
+            or any(page.get(k, 0) & ~bulk.get(k, 0) for k in ("expert_planes", "expert_down_planes"))
+            or ("expert_planes" in page and page.get("expert_plane_tile", 2048) != bulk.get("expert_plane_tile", 2048))
+        ):
+            raise ValueError("Inconsistent page precision profile")
+        return
+    if isinstance(data, dict) and "pv_planes" in data:
+        base = {k: v for k, v in data.items() if k != "pv_planes"}
+        check_precision(base)
+        count = data["pv_planes"]
+        if type(count) is not int or not 1 <= count <= base.get("value_planes", 0):
+            raise ValueError("Invalid PV layer count")
+        return
     # Earlier snapshots predate the optional low K planes. Require
     # the complete known schema for each version of the record.
     fields = {"history", "attention", "experts", "gate_input", "gate_weights"}
@@ -144,6 +171,12 @@ def prefill(length, start=0):
     }
 
 
+def prompt_precision(length, precision):
+    if length == 128 and "page" in precision:
+        return precision["page"]
+    return precision
+
+
 def split_work(length, precision, start=0):
     """Tile count with numerical corrections, before packing and scheduling losses.
 
@@ -153,6 +186,7 @@ def split_work(length, precision, start=0):
     """
     values = prefill(length, start)
     check_precision(precision)
+    precision = prompt_precision(length, precision)
     rows = (length + 31) // 32
     m = precision["history"]
     values["M"] += m * rows * 84 * (81 + 32) - 2 * precision.get("folded", 0) * rows * 84 * 81
@@ -170,6 +204,7 @@ def split_work(length, precision, start=0):
         + precision.get("key_planes", 0)
         + precision.get("score_cross", 0)
         + precision.get("value_planes", 0)
+        + 2 * precision.get("pv_planes", 0)
     )
     values["experts"] += precision["experts"] * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
     if length >= 128:

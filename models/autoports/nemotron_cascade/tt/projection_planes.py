@@ -5,6 +5,21 @@
 import torch
 
 
+def page_layers(layers, selection):
+    """Choose the projection terms shared by solo and packed single pages."""
+    if selection == "all":
+        return layers
+    ids = {int(i) for i in selection.split(",") if i}
+    optional = {"prompt_up", "prompt_down", "prompt_expert"}
+    available = {i for i, layer in enumerate(layers) if optional.intersection(layer)}
+    if ids - available:
+        raise ValueError(f"Undeclared packed weights at layers {sorted(ids - available)}")
+    return [
+        layer if i in ids or i not in available else {k: v for k, v in layer.items() if k not in optional}
+        for i, layer in enumerate(layers)
+    ]
+
+
 def planes(weight):
     ranks, k, n = weight.shape
     assert ranks == 4 and k in (1024, 2688) and n % 32 == 0 and weight.dtype == torch.bfloat16
