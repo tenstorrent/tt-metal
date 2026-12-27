@@ -600,7 +600,14 @@ def run(
         if expert_rows == 8 and batch != 1:
             expert_rows = 16
 
+    product_mask = int(os.getenv("CASCADE_HALF_PROJECTION", "0"))
+    if not 0 <= product_mask <= 7:
+        raise ValueError("Invalid decode projection mask")
+    short_product = batch <= 16 and bool(product_mask & {"MAMBA": 1, "ATTENTION": 2, "LM_HEAD": 4}.get(mode, 0))
+
     def activation_tile(index):
+        if short_product and index in (2, 5, 60):
+            return ttnn.TileDescriptor(16, 32, False)
         if expert_rows < 32 and index in (2, 5, 57, 60):
             return ttnn.TileDescriptor(expert_rows, 32, False)
         return None
@@ -609,7 +616,11 @@ def run(
     for i, (n, dtype) in specs.items():
         mixed_alias = []
         if split_mixed and i == 60:
-            mixed_alias = [ttnn.CBFormatDescriptor(buffer_index=5, data_format=ttnn.bfloat16, page_size=2048)]
+            mixed_alias = [
+                ttnn.CBFormatDescriptor(
+                    buffer_index=5, data_format=ttnn.bfloat16, page_size=2048, tile=activation_tile(5)
+                )
+            ]
         if i in worker_offsets:
             view = ttnn.cb_descriptor_from_sharded_tensor(
                 i, spill.pool.buf, address_offset=worker_offsets[i], total_size=n * 2048, core_ranges=cores
@@ -688,6 +699,8 @@ def run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    if short_product:
+        defines.append(("HALF_PROJECTION", "1"))
     tp = prompt_tp if prompt_tp is not None else collective
     precise_tp = tp is not None and tp.pool.fp32_partials
     if precise_tp:
