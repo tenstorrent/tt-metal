@@ -5,14 +5,18 @@
   python tests/test_p_experts.py many 2 mixed4k T:cap:slots:in:out,... [times]   the same for several, on one opening of the boards;
                                                     in, out: blocks of 32 rows that the row-major buffers of a worker hold (1, 1);
                                                     with :arena the circular buffers lie in the block, as in the chain,
-                                                    with :second the tokens are those from 2048 on
+                                                    with :second the tokens are those from 2048 on, with :MIX=79 the task list
+                                                    has large and small tasks in turns (frame.py MIX)
   python tests/test_p_experts.py scaled 8,1 2048 mixed4k [1,2,4] [6] [cap] [slots]   device: the routing weights times each factor, two
                                                     runs of each, for each X_BIG of p_x_add.cpp. The adders are exact, so free of order,
                                                     below 8 (6) and 16 (12): are the bits of both runs the same, and are the values
                                                     right? Layer 8 has the largest contributions, layer 1 the smallest. Fails too if none
                                                     in layer 8 reached 2 (counted by the host's math)
+  python tests/test_p_experts.py double 2,8 mixed4k [6]     device: two chunks of 2048 against one of 4096, buffers in the block, as served
+                                                    and with MIX=79 (p_x_work.cpp), so many rounds in turns; for the first layer also 512
+                                                    tokens in both orders. Differences round by round, mean and standard error
 Errors per token: against that reference (what the kernels add) and against the golden moe_sum (bfp4 included)."""
-import contextlib, os, sys, time
+import contextlib, os, sys, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -25,6 +29,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt/kernels/")
 WORK = "/home/ttuser/bringup-hy41-opus56/work/xref"
 EXPERT, NI, NR, NHOME, SLOTS = 124416, 32, 32, 110, 3
+BITS, TOOK = {}, []  # case -> checksum of its first run; us of every run, the slowest chip
 PLACE = os.environ.get("PLACE", "model")  # NoC the readers forward on: model (tt/prefill/place.py), 0 (all on NoC 0)
 COMPUTE = os.environ.get("COMPUTE", "p_x_c2.cpp")
 IDS, WTS, COORD, C_ONE, XH = 0xC000, 0xE000, 0x7400, 0x60, 0x12000
@@ -123,8 +128,9 @@ def bf16(x):
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def run(layer, T, text, cap, SLOTS, rows_in=1, rows_out=1, m=None, scales=(1,), keep=None, big=None, arena=False):
+def run(layer, T, text, cap, SLOTS, rows_in=1, rows_out=1, m=None, scales=(1,), keep=None, big=None, arena=False, extra=(), wt=None):
     """scales: a run for each, with the routing weights times that; keep: list that gets every run's sums; big: X_BIG of p_x_add.cpp;
+    extra: more defines of the kernels, "MIX=79"; wt: the layer's weights, if they are on the boards already
     arena: the circular buffers lie in the block, where frame.py Mlp has them (4096 tokens fit only so)"""
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
@@ -152,7 +158,8 @@ def run(layer, T, text, cap, SLOTS, rows_in=1, rows_out=1, m=None, scales=(1,), 
         size = -(-max(places[10] + 4 * 2048, rring + 16 * 16384) // 4096) * 4096
     with contextlib.nullcontext(m) if m else mesh() as m:
         TT, xy = torch.from_numpy, {c: noc(m, c) for c in home}
-        wt = ttnn.from_torch(TT(np.array(img).reshape(4, 1, -1, 16384).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+        own = wt is None
+        wt = wt if wt is not None else ttnn.from_torch(TT(np.array(img).reshape(4, 1, -1, 16384).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
         l1 = np.zeros((NHOME, size), np.uint8)
         put = lambda i, at, a: l1[i].__setitem__(slice(at, at + a.nbytes), np.ascontiguousarray(a).reshape(-1).view(np.uint8))
         co = np.array([xy[c][0] | xy[c][1] << 8 for c in home + readers + workers], np.uint32)
@@ -189,6 +196,7 @@ def run(layer, T, text, cap, SLOTS, rows_in=1, rows_out=1, m=None, scales=(1,), 
             return out
 
         defs = [(k, str(v)) for k, v in dict(PT=T, PCAP=cap, PNI=NI, PW=nw, PSLOTS=SLOTS, PXH=XH, PACC=PACC, PINB=PINB, PRING=PRING).items()]
+        defs += [tuple(d.split("=")) for d in extra]
         if big and "PX_BIG" not in open(KD + "p_x_add.cpp").read():
             assert big == 6, "this kernel has one constant, 6"
         elif big:
@@ -237,8 +245,9 @@ def run(layer, T, text, cap, SLOTS, rows_in=1, rows_out=1, m=None, scales=(1,), 
             print(f"RES slots {SLOTS}, L1 block {size // 1024} KB")
             if keep is not None:
                 keep.append(np.stack([out[:, home.index(c), PACC : PACC + (T // NR) * 6144] for c in readers], 1))
-            fails += report(out, want * scale, gold * scale, T, home, readers, workers, PACC, cap, layer, text)
-        ttnn.deallocate(wt)
+            fails += report(out, want * scale, gold * scale, T, home, readers, workers, PACC, cap, layer, text, (T, cap, SLOTS, arena, scale, big, *extra))
+        if own:
+            ttnn.deallocate(wt)
         m.clear_program_cache()  # the next case may differ in buffers only
     return fails
 
@@ -249,12 +258,16 @@ def w_noc():
     return [[n for _, n in bank] for bank in w_cores()]
 
 
-def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
+def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text, case=()):
     fails = []
     got = np.zeros((4, T, 1536), np.float32)
     for k, c in enumerate(readers):
         a = out[:, home.index(c), PACC : PACC + len(range(k, T, NR)) * 6144]
         got[:, k::NR] = np.ascontiguousarray(a).view(np.float32).reshape(4, -1, 1536)
+    key, crc = (layer, text, *case), zlib.crc32(got.tobytes())  # the sums of all chips and tokens: the same bits in every run
+    print(f"RES bits {crc:08x}, {'first run' if key not in BITS else 'as before' if BITS[key] == crc else 'DIFFERENT from the run before'}")
+    if BITS.setdefault(key, crc) != crc:
+        fails.append("other bits than the first run")
     rel = lambda a, r: np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
     if not np.isfinite(got).all():
         fails.append("not finite")
@@ -266,6 +279,18 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
         fails.append("kernel error")
     st = np.ascontiguousarray(out[:, :, 0x100:0x200]).view(np.uint32).reshape(4, NHOME, 64).astype(np.int64)
     sw, sr = st[:, [home.index(c) for c in workers]], st[:, [home.index(c) for c in readers]]
+    # the task list as it lies in L1: the sizes in the order that the kernel promises, on every core
+    li = np.ascontiguousarray(out[:, :, 0x200:0x1E00]).view(np.uint32).reshape(4, NHOME, -1)
+    n = int(li[0, 0, 0])
+    v = li[0, 0, 4 : 4 + n].astype(np.int64)
+    big, mix = np.sort((v >> 18 & 0x1FF) - (v >> 9 & 0x1FF))[::-1], next((int(str(d)[4:]) for d in case if str(d).startswith("MIX=")), 0)
+    k = max(n - (mix - 1), 0) if mix else 0  # so many in turns: largest, smallest, second largest, ..
+    turns = np.empty(n, np.int64)
+    turns[:k:2], turns[1:k:2], turns[k:] = big[: (k + 1) // 2], big[(k + 1) // 2 : k][::-1], big[k:]
+    right = ((v >> 18 & 0x1FF) - (v >> 9 & 0x1FF) == turns).all() and (li[:, :, : 4 + n][:, :, np.r_[0, 4 : 4 + n]] == li[0, 0, np.r_[0, 4 : 4 + n]]).all()
+    print(f"RES task list: {n} tasks, {k} of them in turns, sizes begin {turns[:6].tolist()}, end {turns[-3:].tolist()}: {'right' if right else 'WRONG'} on all cores")
+    if not right or bool(mix) != bool(k) and n >= mix:
+        fails.append("task list")
     us = lambda v: v / 1350
     t0 = sw[:, :, 0].min(1)[:, None]
     f = lambda v: f"{v.mean():.0f}/{v.max():.0f}"
@@ -282,12 +307,53 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
         print(f"RES   readers on NoC {no}, us: " + ", ".join(f"{a} {f(us(q[:, :, i]))}" for a, i in zip(names, (20, 21, 22, 24))) + f"; list to end {f(us(q[:, :, 16] - q[:, :, 23]))}")
     print("RES   sending per reader, us (mean of chips): " + " ".join(f"{c[0]},{c[1]}/n{n1[k]}:{us(sr[:, k, 24]).mean():.0f}" for k, c in enumerate(readers)))
     reads = sw[0, 0, 6] * 8 * EXPERT
+    TOOK.append(float(end.max()))
     print(f"RES SUMMARY layer {layer} {text} T {T} cap {cap}, experts {I.RECIPE or 'plain'}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), {reads / end.max() / 1e3:.0f} GB/s read; error max {e_k.max():.1e}", flush=True)
     return fails
 
 
+def double(layers, text, rounds):
+    """one chunk of 4096 against its halves, both orders of the task list"""
+    import torch, ttnn
+    from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+
+    # MIX - 1 smallest tasks at the end: one for each of the 78 workers, whatever the number of tokens
+    orders, fails, means = {"as served": (), "MIX=79": ("MIX=79",)}, [], {}
+    stat = lambda v: f"{np.mean(v):.0f} +- {np.std(v, ddof=1) / len(v) ** 0.5:.0f} us (rounds {[round(x) for x in v]})"
+    for layer in layers:
+        ref(layer, 4096, text)  # before the boards are opened
+    with mesh() as m:
+        for layer in layers:
+            img, _ = I.load(layer)
+            wt = ttnn.from_torch(torch.from_numpy(np.array(img).reshape(4, 1, -1, 16384).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+            forms = [(T, t, cap, o) for T, t, cap in [(2048, text, 96), (2048, text + "@2048", 96), (4096, text, 96)] + [(512, text, 64)] * (layer == layers[0]) for o in orders]
+            us = {f: [] for f in forms}
+            for i in range(rounds):
+                for f in forms if i % 2 == 0 else forms[::-1]:
+                    T, t, cap, o = f
+                    print(f"RES --- round {i}, {T} tokens of {t}, cap {cap}, {o}", flush=True)
+                    fails += [(layer, i, f, x) for x in run(layer, T, t, cap, SLOTS, m=m, arena=True, extra=orders[o], wt=wt)]
+                    us[f].append(TOOK[-1])
+            ttnn.deallocate(wt)
+            us = {f: np.array(v) for f, v in us.items()}
+            for f, v in us.items():
+                print(f"RES TIME layer {layer}, {f[0]} of {f[1]}, {f[3]}: {stat(v)}")
+            for o in orders:
+                v = us[2048, text, 96, o] + us[2048, text + "@2048", 96, o] - us[4096, text, 96, o]
+                means.setdefault(o, []).append(v.mean())
+                print(f"RES SAVED layer {layer}, by the double chunk, {o}: {stat(v)}")
+            for T, t, cap in [(2048, text, 96), (2048, text + "@2048", 96), (4096, text, 96)] + [(512, text, 64)] * (layer == layers[0]):
+                print(f"RES SAVED layer {layer}, by MIX=79, {T} of {t}: {stat(us[T, t, cap, 'as served'] - us[T, t, cap, 'MIX=79'])}", flush=True)
+    for o, v in means.items():
+        print(f"RES SAVED by the double chunk, {o}, mean of layers {layers}: {np.mean(v):.0f} us")
+    print("RES", "FAIL" if fails else "PASS", fails)
+    sys.exit(bool(fails))
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a[0] == "double":
+        double([int(v) for v in a[1].split(",")], a[2], int(a[3]) if len(a) > 3 else 6)
     if a[0] == "many":
         from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 
@@ -299,7 +365,7 @@ if __name__ == "__main__":
                     (T, cap, slots, r, w), arena = (int(x) for x in v[:5]), "arena" in v[5:]
                     text += "@2048" * ("second" in v[5:])
                     print(f"RES --- {T} tokens, cap {cap}, {slots} slots, blocks in {r}, out {w}{', buffers in the block' * arena}", flush=True)
-                    fails += [(c, i, f) for f in run(int(a[1]), T, text, cap, slots, r, w, m, arena=arena)]
+                    fails += [(c, i, f) for f in run(int(a[1]), T, text, cap, slots, r, w, m, arena=arena, extra=tuple(d for d in v[5:] if "=" in d))]
         print("RES", "FAIL" if fails else "PASS", fails)
         sys.exit(bool(fails))
     layer, T, text = int(a[1].split(",")[0]), int(a[2]), a[3]

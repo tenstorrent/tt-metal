@@ -74,7 +74,15 @@ void kernel_main() {
         parts([&](uint32_t, uint32_t a, uint32_t b) { n[b - a]++; });
         uint32_t s = 0;
         for (uint32_t u = MAXU + 1; u-- > 0;) { const uint32_t c = n[u]; n[u] = s; s += c; }
-        parts([&](uint32_t e, uint32_t a, uint32_t b) { list[4 + n[b - a]++] = e | a << 9 | b << 18; });
+#ifdef MIX
+        // large and small tasks in turns (largest, smallest, second largest, ..), the MIX - 1 smallest at the end: a task's reads are the same
+        // whatever its size, so sorted by size alone the workers would limit the stage first and the DRAM at the end
+        const uint32_t mixed = s > MIX - 1 ? s - (MIX - 1) : 0;
+        auto place = [&](uint32_t p) { return p >= mixed ? p : 2 * p < mixed ? 2 * p : 2 * (mixed - 1 - p) + 1; };
+#else
+        auto place = [](uint32_t p) { return p; };
+#endif
+        parts([&](uint32_t e, uint32_t a, uint32_t b) { list[4 + place(n[b - a]++)] = e | a << 9 | b << 18; });
         list[0] = s;
         (void)list[3 + s];
         const uint32_t x0 = get_common_arg_val<uint32_t>(1), y0 = get_common_arg_val<uint32_t>(2), x1 = get_common_arg_val<uint32_t>(3), y1 = get_common_arg_val<uint32_t>(4);
