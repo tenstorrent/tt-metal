@@ -842,8 +842,9 @@ def test_ternary_accepts_tile_sharded(device):
         assert_equal(ttnn.to_torch(result), torch.where(pred, a, b))
 
 
-def test_ternary_cache_miss_different_output_alignment(device):
-    """Same inputs, preallocated output over-padded vs default, must be two cache entries."""
+def test_ternary_program_cache_different_output_alignment(device):
+    """Same inputs, preallocated output over-padded vs default: neither call may reuse a program built for the other's
+    tile grid. The over-padded output is filled from a temporary with the default padding."""
     device.enable_program_cache()
 
     logical = (1, 1, 32, 32)
@@ -871,9 +872,12 @@ def test_ternary_cache_miss_different_output_alignment(device):
     assert list(out_default.padded_shape) != list(out_over.padded_shape)
 
     device.clear_program_cache()
-    for entries, out in enumerate((out_default, out_over), start=1):
+    assert_equal(ttnn.to_torch(ttnn.where(*inputs, output_tensor=out_default)), expected)
+    assert device.num_program_cache_entries() == 1
+    for out in (out_over, out_default, out_over):
+        ttnn.fill(out, 0.0, output_tensor=out)
         assert_equal(ttnn.to_torch(ttnn.where(*inputs, output_tensor=out)), expected)
-        assert device.num_program_cache_entries() == entries
+    assert list(out_over.padded_shape) == padded
 
     device.disable_and_clear_program_cache()
 
