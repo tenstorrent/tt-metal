@@ -495,6 +495,10 @@ Those comparisons do not yet meet the rule of 2026-12-27 14:50Z (the first build
 The second text at 131,072 (REPORT.md), 3,072 of the model's own tokens behind 127,999, in rows 2 and 11 beside 14 other texts: `LONG16=own_131k_b tests/test_long16.py without`. The bounds are those of the text: KL mean at most 0.020, top-1 at least 95.0 over all 3,072 positions; row 11 bit for bit as row 2.
 One run, whatever it gives. The one-user program missed top-1 on this text by one position and stays failed; it is not run again here.
 
+**Result: PASS, with one position to spare** (9f9d937ed60, fitted experts, log 1227_143339_long16, rc 0, 366 s). Positions 127,999 to 131,070, all 3,072: KL mean 0.01394 +- 0.00180 (at most 0.020), median 0.0032, 95th percentile 0.057, largest 0.77; top-1 95.05 +- 0.95 % (2,920; the bound needs 2,919).
+Row 11, another slot, its own read of the prompt, five steps later: 3,072 of 3,072 rows of logits bit for bit those of row 2. Logits are numbers in 3,077 of 3,077 steps, no wait gave up.
+That it passes where one user fails (2,918, 1227_100104_spec, KL 0.0138) is two positions of 3,072, far inside the interval: the two programs are equally accurate here, and the text's top-1 lies at the bound for both.
+
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
 21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
