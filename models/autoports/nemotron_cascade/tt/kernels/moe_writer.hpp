@@ -120,7 +120,15 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
 #else
     routes[14] = routes[15] = 0x3f80;
 #endif
-#ifdef LOG_ROUTES
+#ifdef LOG_GATE_SCORES
+    const InterleavedAddrGen<true> trace = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 512};
+    const auto to = trace.get_noc_addr(first + row);
+    const auto from = scores + (row % 16) * 64 + (row / 16) * 2048;
+    for (uint32_t i = 0; i < 8; i++) {
+        noc_async_write(from + (i / 2) * 4096 + (i % 2) * 1024, to + i * 64, 64);
+    }
+    noc_async_write_barrier();
+#elif defined(LOG_ROUTES)
     const InterleavedAddrGen<true> trace = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 64};
     noc_async_write_page(first + row, trace, dest);
     noc_async_write_barrier();

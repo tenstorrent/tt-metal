@@ -863,7 +863,12 @@ def run(
         assert mode == "ATTENTION"
         defines.append(("BENCHMARK_FULL_CACHE", "1"))
     if routes is not None:
-        defines.append(("LOG_ROUTES", "1"))
+        if routes.shape[-1] == 128:
+            assert prompt_groups and batch_router and not split_gate
+            assert tuple(routes.shape) == (x.shape[-2], 128) and routes.dtype == ttnn.float32
+            defines.append(("LOG_GATE_SCORES", "1"))
+        else:
+            defines.append(("LOG_ROUTES", "1"))
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0 if read_noc0 else ttnn.NOC.NOC_1

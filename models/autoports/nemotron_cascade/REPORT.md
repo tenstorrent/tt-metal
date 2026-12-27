@@ -1,4 +1,4 @@
-Current item — inject exact first five layers and verify GPQA sampling | 2026-12-27T04:19:58Z | Next — qualify the higher precision programs | B1 32768 DRAM 69.41%
+Current item — check all 128 gate scores against FP32 and verify precision programs | 2026-12-27T04:25:02Z | Next — full trajectory and layer checks | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -1806,3 +1806,8 @@ a6ffecbc913 froze the a92c409a7b6 runtime for this measurement. Job 20261227-040
 Across these 896 positions the builds agree on 884, mean KL .00185166, p95 .00906471 and maximum .06917694. In all six completed responses both models rank the emitted letter first, including the three wrong answers. FP32 probabilities for those six letters are at least .999989. The same holds for every final stop with probability ≥.99975.
 
 In question 26, 29 positions before the exact repetition, the most probable token 94019 has p=.959468 in FP32 versus .943465 on TT. The selected token 114751 has p=.037550 versus .053227. With top-p .95, only TT includes that draw. The logit margin 3.24071 vs 2.875 differs by .36571. The repeated sequence itself has identical top choices on both paths. This evidence favors reducing numerical drift before sampling. It neither justifies changing the nucleus cutoff nor establishes causality for the loop. Keep the original score, seeds and cap.
+
+### Verify intermediate precision on live rows
+
+* Estimate .08 h to capture all uncorrected sigmoid outputs in the selector, before score bias and elimination, .05 h hardware. The 7/4096 remaining differences on the 32768 capture with two BF16 activation components warrant separating the scalar sigmoid and projection arithmetic from the small sixth-to-seventh margins. Replay the fixed-point selection on CPU and check bitwise identical IDs and replica scores. The instrumented descriptor is restricted to prompt diagnostics.
+* 351c4dc022a adds the prompt half of the Mamba trial, including the SSD prefix, post-convolution projection and carry. Compare on 32, 117, 128, 256, 401 and 1024 rows with the full FP32 TP partials. Estimate .12 h board time. See the reference and kernel notes for individual estimates.
