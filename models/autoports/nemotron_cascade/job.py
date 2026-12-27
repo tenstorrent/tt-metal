@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import os
 import signal
+import struct
 import subprocess as sp
 import time
 from pathlib import Path
@@ -47,6 +48,23 @@ def unclean(rc, log):
     return False
 
 
+def progress(log, last_update, submitted):
+    """vLLM may log nothing between the first and last chunks of a long prompt."""
+    last_update = max(last_update, log.stat().st_mtime)
+    try:
+        with log.with_name("prefill_timing.bin").open("rb") as stream:
+            calls, _ = struct.unpack("<QQ", stream.read(17))
+            if calls > submitted:
+                # The serving adapter publishes this count after submission
+                # and draining the previous marker on the two-deep queue.
+                last_update = max(last_update, os.fstat(stream.fileno()).st_mtime)
+                submitted = calls
+    except (FileNotFoundError, struct.error):
+        # Non-serving jobs and the interval before the first full record.
+        pass
+    return last_update, submitted
+
+
 def main():
     os.chdir(ROOT)
     p = argparse.ArgumentParser()
@@ -84,8 +102,10 @@ def main():
         with log.open("w") as f:
             print(rev, cmd, start, file=f, flush=True)
             proc = sp.Popen(cmd, stdout=f, stderr=sp.STDOUT, env=env, start_new_session=True, cwd=folder)
+            last_update, submitted = start, 0
             while proc.poll() is None:
-                if time.time() > min(start + args.timeout, log.stat().st_mtime + args.idle):
+                last_update, submitted = progress(log, last_update, submitted)
+                if time.time() > min(start + args.timeout, last_update + args.idle):
                     # Triage itself can block in the PCI driver behind the
                     # stalled worker. Reap the worker before waiting for triage.
                     dump = sp.Popen(
