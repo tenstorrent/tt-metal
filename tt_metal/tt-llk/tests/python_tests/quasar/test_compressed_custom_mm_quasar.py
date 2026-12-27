@@ -229,7 +229,7 @@ def run_compressed_custom_mm(
         input_A_format=FORMATS.input_format,
         # in1_dequant holds what the MX tiles unpack to.
         input_B_format=FORMATS.input_format,
-        # On a 16-bit Dest the golden rounds the sum to Float16_b after every K tile, as Dest does.
+        # On a 16-bit Dest the golden rounds the sum to Float16_b once per K tile.
         dest_acc=dest_acc,
     ).reshape(in0_rows, ct_dim * TILE_DIM)
 
@@ -294,8 +294,15 @@ def run_compressed_custom_mm(
         res_tensor.numel() == golden_tensor.numel()
     ), "Result tensor and golden tensor are not of the same length"
 
-    # A 16-bit Dest rounds the sum after every K tile. The error of that grows with kt_dim, so the
-    # tolerance there is scaled by it. A 32-bit Dest is held to the tolerance of the output format.
+    # A 16-bit Dest is rounded after every MVMUL, and an output takes two of them per K tile, one for
+    # each K face of the in0 tile. The golden rounds once per K tile, so the two drift apart as kt_dim
+    # grows. Measured on the emulator with MxInt8 weights, zero-mean inputs and 1024 outputs: the
+    # largest |result - golden| is 0.125 at kt_dim 8 and 1.0 at kt_dim 56, for a mean |golden| of 4.4
+    # and 11.2, and 2 and 47 outputs are outside the tolerance of the output format. The K-scaled
+    # atol is 0.18 and 3.13 there. So it stays on a 16-bit Dest: without it the DeepSeek shapes 28x1
+    # and 56x1 fail, with 1 and 4 of their 32 outputs outside. A golden that rounds after every K
+    # face gives the device result of all four DeepSeek shapes bit for bit.
+    # A 32-bit Dest keeps the sum wide and is held to the tolerance of the output format.
     custom_atol = (
         matmul_acc_atol(golden_tensor, kt_dim)
         if dest_acc == DestAccumulation.No
