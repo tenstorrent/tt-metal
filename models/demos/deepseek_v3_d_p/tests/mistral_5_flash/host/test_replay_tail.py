@@ -12,7 +12,7 @@ from safetensors.torch import load_file
 
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash import golden
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.graph import Step
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.compare_replays import margin_hits, metrics, terminal
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
 
 
 @pytest.mark.parametrize("bad", [torch.ones((2, 2)), torch.tensor([1.0, float("nan"), 3.0, 4.0])])
@@ -95,39 +95,6 @@ def test_layer_major_matches_every_retained_chunk_major_record(tmp_path, monkeyp
     for name in manifest["records"]:
         f = name + ".safetensors"
         torch.testing.assert_close(load_file(tail / f), load_file(full / f), atol=0, rtol=0)
-
-
-def test_tail_requires_explicit_coverage_and_hashes(tmp_path, expect_error):
-    path = tmp_path / "manifest.json"
-    records = {f"{s}-{k}" for s in (0, 2) for k in ("embed", "final_norm", "logits")}
-    records.update(f"2-L{i}" for i in range(52))
-    for name in records:
-        (tmp_path / f"{name}.safetensors").write_bytes(b"record")
-    digest = golden.fingerprint(tmp_path / "0-embed.safetensors")
-    data = dict(tokens=[1, 2, 3, 4], chunk_size=2, layer_record_start=2, records=dict.fromkeys(records, digest))
-    path.write_text(json.dumps(data))
-    assert terminal(tmp_path, layer_tail_chunks=1)[0] == data
-    for wrong in (None, 2, 0, 3, True):
-        with expect_error(ValueError, "coverage|Invalid requested"):
-            terminal(tmp_path, layer_tail_chunks=wrong)
-    for bad in (False, 0, 1, 2.0, 4):
-        path.write_text(json.dumps(dict(data, layer_record_start=bad)))
-        with expect_error(ValueError, "coverage"):
-            terminal(tmp_path, layer_tail_chunks=1)
-    for missing in ("0-logits", "0-final_norm", "0-embed", "2-L51"):
-        path.write_text(json.dumps(dict(data, records={k: v for k, v in data["records"].items() if k != missing})))
-        with expect_error(ValueError, "Incomplete"):
-            terminal(tmp_path, layer_tail_chunks=1)
-    path.write_text(json.dumps(data))
-    (tmp_path / "0-logits.safetensors").write_bytes(b"changed")
-    with expect_error(ValueError, "hash mismatch"):
-        terminal(tmp_path, layer_tail_chunks=1)
-
-
-def test_high_margin_uses_reference_gap_with_inclusive_boundary():
-    expected = torch.tensor([[1.0, 0.0], [0.9, 0.0], [1.0, 1.0], [-1.0, 2.0]])
-    actual = torch.tensor([[0.0, 0.1], [0.0, 5.0], [-5.0, 1.0], [1.0, 1.1]])
-    assert margin_hits(actual, expected) == (1, 2)
 
 
 def test_resume_verifies_prefix_then_matches_uninterrupted_replay(tmp_path, monkeypatch, expect_error):

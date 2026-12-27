@@ -14,9 +14,8 @@ import ttnn
 from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.compare_replays import within_tolerance
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.block_inputs import serving_moe_inputs
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_worker_l1, routed_cache
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_worker_l1, routed_cache, within_tolerance
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.block_limits import check_budgets
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.measure_block import (
     measure_moe_case,

@@ -54,15 +54,18 @@ def test_export_rejects_foreign_stage_or_base(expect_error, cfg):
 @pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64])
 @pytest.mark.parametrize("width", [1, 4])
 def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
-    from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.roofline import state_bytes_by_kind
-
     lay = KvLayout(cfg, range(52), 1048576, users)
     token_slots = users + (width == 4)
     sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(STAGE_COUNTS)]
-    costs = state_bytes_by_kind(users=users, forward_chunks=width)
-    assert sizes[2:] == [costs["kda_recurrent"], costs["kda_convolution"]]
-    assert sizes[:2] == [costs[k] // users * token_slots for k in ("kvpe", "index")]
-    assert sum(sizes) == sum(costs.values())
+    # Per bank, six layers each hold 52 groups of five records per slot. The 20 recurrent
+    # layers store six FP32 bands and 33 BF16 history pages per chip, with no F4 scratch.
+    records = token_slots * 6 * 52 * 5
+    assert sizes == [
+        records * 32 * 704,
+        records * 4 * 1088,
+        users * 20 * 6 // 8 * 16384,
+        (users * 20 * 33 + 7) // 8 * 384,
+    ]
     bases = [64 + sum(sizes[:i]) for i in range(4)]
     bounds = validate_slab_ranges(lay, bases, token_slots=token_slots)
     assert [hi - lo for lo, hi in bounds] == sizes

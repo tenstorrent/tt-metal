@@ -12,7 +12,7 @@ from safetensors.torch import load_file
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.compare_replays import metrics
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
     check_placement,
     checkpoint_ids,

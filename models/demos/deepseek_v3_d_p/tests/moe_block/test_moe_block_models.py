@@ -1035,9 +1035,16 @@ def test_head_plan_weight_traffic(case, mesh_device, device_params):
         if flash:
             assert block.resources.config.forward_chunks == block.row_blocks == width
             assert block.splits == plan.layout.row_chunks == plan.parts["engine_weight_reads"] == 1
-            from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.projection_plans import check_flash_plan
+            from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import check_routed_traffic
 
-            check_flash_plan(plan, ffn._routed_layout(block), width)
+            layout = ffn._routed_layout(block)
+            check_routed_traffic(layout)
+            assert layout["down_k_tiles"] == 28 and layout["down_columns_per_core"] == [8] * 48
+            assert sorted(zip(layout["down_k_first"], layout["down_first_columns"], strict=True)) == [
+                (k, c) for k in range(0, 224, 28) for c in range(0, 48, 8)
+            ]
+            writers = [c for k, c in zip(layout["down_k_first"], layout["down_out_first"], strict=True) if k < 112]
+            assert sorted(writers) == list(range(0, 48, 2))
         assert block.dtypes.shared_weights == ttnn.bfloat8_b
         assert block.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
         assert block.dtypes.routed_weights == ttnn.bfloat4_b

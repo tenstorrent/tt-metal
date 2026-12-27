@@ -12,7 +12,6 @@ import torch
 
 import ttnn
 from models.common.utility_functions import skip_with_llk_assert, skip_with_watcher
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.operation_cost import dsa_row_counts
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import M5_REAL_DATA_LAYERS, REAL_DATA_CASES
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import dsa_attention
@@ -22,8 +21,7 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH
 from tt_py_test_utils_common.measure.trace import time_traced
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
-from ..dsa_data import flash_prefixes, global_ids, transport_traces
-from .projection_plans import selected_rows
+from ..dsa_data import dsa_row_counts, flash_prefixes, global_ids, selected_rows, transport_traces
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")

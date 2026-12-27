@@ -3,7 +3,8 @@
 
 """Verify F1 and F4 traces against eager execution on disjoint user slots."""
 
-from contextlib import nullcontext
+from collections import Counter
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,7 +18,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import check_dispatch_boundaries
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import read, resident_stack
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.projection_plans import check_projections, projection_plans
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.pipeline.generate import LastToken
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
     STAGE_LENGTHS,
@@ -55,15 +55,54 @@ def _capture_packed(rt, state, monkeypatch):
     assert all(ids == pair_ids for ids in resources_by_rows.values())
 
 
+@contextmanager
+def _check_projections(layers, width):
+    """Check the actual reduce-scatter programs during an existing cold eager pass."""
+    # Per-head indexer projections use BF16 and HiFi2. The other projections read BFP8_B.
+    expected = Counter()
+    for layer in layers:
+        if layer.dsa:
+            expected.update(
+                [(1408, n, "HiFi2") for n in (128, 1024, 32)] + [(1408, 8704, "HiFi4"), (2048, 5632, "HiFi4")]
+            )
+        else:
+            expected[768, 5632, "HiFi3"] += 1
+        if layer.ffn == "dense":
+            expected[5632, 5632, "HiFi4"] += 1
+
+    actual = Counter()
+
+    def check(fn):
+        def invoke(x, w, *args, **kwargs):
+            y = fn(x, w, *args, **kwargs)
+            plan = ttnn._ttnn.operations.experimental.ccl_experimental._matmul_reduce_scatter_prefill_last_plan()
+            k, n = w.shape[-2], w.shape[-1]
+            if (k, n) in shapes:
+                assert x.shape[-2] == 640 and x.dtype == ttnn.bfloat16
+                assert w.dtype == (ttnn.bfloat16 if n <= 1024 else ttnn.bfloat8_b)
+                assert kwargs["cluster_axis"] == 1 and kwargs["num_links"] == 2
+                assert all(t.dtype == ttnn.bfloat16 for t in (y if isinstance(y, (list, tuple)) else [y]))
+                assert plan["schedule"] == "ring_balanced"
+                actual[k, n, plan["math_fidelity"]] += 1
+            return y
+
+        return invoke
+
+    shapes = {(k, n) for k, n, _ in expected}
+    with ExitStack() as stack:
+        for name in ("matmul_reduce_scatter_prefill", "matmul_reduce_scatter_prefill_split"):
+            stack.enter_context(patch.object(ttnn.experimental, name, check(getattr(ttnn.experimental, name))))
+        yield
+    assert actual == {key: count * width for key, count in expected.items()}
+
+
 def _eager_control(rt, state, x, chunks, metadata):
     # A program compiled after capture can allocate persistent buffers in
     # trace scratch. Catch it before the next replay overwrites those buffers.
     programs = rt.mesh_device.num_program_cache_entries()
     cold = all(c.actual_start == 0 and c.actual_end == CHUNK for c in chunks)
-    with projection_plans() if cold else nullcontext() as plans:
+    with _check_projections(rt.model.layers, len(chunks)) if cold else nullcontext():
         result = rt._run(x, state, chunks, None, metadata)
-    if cold:
-        check_projections(plans, rt.model.layers, len(chunks))
     assert rt.mesh_device.num_program_cache_entries() == programs, chunks
     return result
 

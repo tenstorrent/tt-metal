@@ -14,7 +14,7 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer as decoder
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
@@ -22,7 +22,21 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STA
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
-from tt_py_test_utils_common.measure.accuracy import assert_accurate
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, nrmse, pcc
+
+
+def metrics(actual, expected):
+    """Use the same FP64 reductions as the block gates, including for large packed residuals."""
+    if actual.shape != expected.shape:
+        raise ValueError("Invalid comparison")
+    try:
+        return dict(pcc=float(pcc(expected, actual)), nrmse=float(nrmse(expected, actual, floor=1e-12)))
+    except ValueError as error:
+        raise ValueError("Invalid comparison") from error
+
+
+def within_tolerance(pcc, nrmse):
+    return pcc >= 0.99 and nrmse <= 0.10
 
 
 def routed_cache(mesh, checkpoint):
@@ -108,13 +122,13 @@ def read(t):
 
 def load_only(monkeypatch, ids):
     """Limit checkpoint reads without changing stage numbering or state strides."""
-    load = decoder.FlashDecoderStage._load_layers
+    load = transformer.FlashDecoderStage._load_layers
 
     def subset(model, weights, layers, cache):
         assert set(ids) <= set(layers)
         return load(model, weights, ids, cache)
 
-    monkeypatch.setattr(decoder.FlashDecoderStage, "_load_layers", subset)
+    monkeypatch.setattr(transformer.FlashDecoderStage, "_load_layers", subset)
 
 
 @contextmanager
