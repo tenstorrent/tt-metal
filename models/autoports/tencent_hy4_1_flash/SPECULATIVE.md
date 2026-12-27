@@ -694,6 +694,14 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
   - The share for 8197 alone (its own change between the programs, 4.98) is printed beside it, whatever it is, and at which positions the largest changes are.
   - Between the programs themselves the largest changes at the other 45 sure positions are 0.86 (usual pass and one user), 1.07 (moved, one user) and 1.06 (usual, moved).
   - Apart from this the sign test on read text (`tests/spec_sure.py`, rule 3) has to pass on the boards.
+- **Result: blocked.** 0 % of the 120 pairs at the judged level (2e-3; largest change 4.61), 0 % at 1e-3 and 4e-3 as well. Neighbours in the batch are not the cause: the same bits with 1 row, 4 rows, 2 then 4, and wrong drafts
+  behind the row (1226_233848_spec, 1226_233850_spec). At 8197 the programs part in one jump between the latents of layers 14 and 15 (usual against moved window 6e-3, then 7e-2); the usual pass is the one near the formats' run there.
+- **What counts as the cause found, written down on 2026-12-27 before the first of these results was read; all three:**
+  1. The experts of layer 14 (and 15 if needed) at 8197, read back from the boards in the one-user program, the usual and the moved pass, differ exactly where the latents part, and what differs is an expert at the cut.
+  2. The gap at that cut in the program's own scores is no larger than the measured difference of the scores between the programs in this layer at this position (not the median over the 64). Then either choice is within the
+     arithmetic's error and neither program has a fault there. If the gap is larger, one program's routing has a fault: which one is to be said.
+  3. In the formats' arithmetic, exchanging that one expert by hand moves p("ens") by at least 5.0 in log odds, or from above 0.5 to below, in the same direction.
+  - If all three hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide about HY41_SPEC=3.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
 - An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
 
