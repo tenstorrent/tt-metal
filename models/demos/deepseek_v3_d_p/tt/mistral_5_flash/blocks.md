@@ -204,13 +204,12 @@ count for either width. Each scratch row occupies 704 aligned bytes, or 220 MiB 
 chip for 327,680 rows. This excludes persistent state and indexer scores.
 
 Flash uses [sparse MQA](../../reference/mistral_5_flash/model.py) with independent K and V projections.
-In absorbed MLA a single latent participates in both the dot product and the weighted
-sum. Flash needs distinct fields for these operations. The shared [sparse SDPA](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
-op uses `SCALED_FP8` for both. The [direct-MQA block](../mla/direct_mqa.py) passes
-`separate_kv=True` explicitly. The default keeps absorbed MLA even for equal widths.
-The Flash input contains 256 E4M3 values, 256 E4M3 keys and four FP32
-scales. The remaining 128 RoPE bytes are unused. Gather and dispatch carry the
-same 656-byte row as the cache, with a 704-byte aligned page.
+The [direct-MQA block](../mla/direct_mqa.py) stores the scaled-FP8 latent
+as 256 values followed by 256 keys, four FP32 scales and an unused 128-byte RoPE field.
+The [standard sparse SDPA](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
+accepts a query padded to \`[0, Q, 0]\`, so only the keys contribute to the
+attention scores. Keep the scale at 1/16 and use the first 256 channels of
+the weighted sum for V. Both transports carry the full 656-byte row.
 
 ### Preparing a new capture
 

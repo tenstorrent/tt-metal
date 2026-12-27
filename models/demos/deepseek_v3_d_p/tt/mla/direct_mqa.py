@@ -274,18 +274,20 @@ class TtDirectMQA(SparseKvTransport):
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             query, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
         )
+        # Use the standard MLA latent [V | K]. Only K participates in the dot
+        # product and only V is needed from the weighted sum.
         q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
+        q = ttnn.pad(q, [(0, 0)] * 3 + [(self.head_dim, self.geometry.rope_dim)], 0.0)
         att = self._sparse_attention(
             q,
             prefix,
             indices,
-            v_dim=self.head_dim,
+            v_dim=self.geometry.latent_dim,
             kv_format=cache.kvpe.format.sparse_sdpa_format,
-            separate_kv=True,
             scale=self.head_dim**-0.5,
             block_cyclic_chunk_local=self.local_rows,
             compact=compact,
         )
-        head_sharded = self._restore_head_shards(att, ttnn.DRAM_MEMORY_CONFIG)
+        head_sharded = self._restore_head_shards(att[..., : self.head_dim], ttnn.DRAM_MEMORY_CONFIG)
         rows = ttnn.experimental.nlp_concat_heads(head_sharded)
         return output_projection(rows, self.o, ttnn.MathFidelity.HiFi4, num_links=self.ccl_num_links)

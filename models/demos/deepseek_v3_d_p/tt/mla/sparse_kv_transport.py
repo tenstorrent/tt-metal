@@ -196,13 +196,12 @@ class SparseKvTransport:
         block_cyclic_chunk_local: int,
         cache_batch_idx: Optional[int] = None,
         compact: bool = False,
-        separate_kv: bool = False,
         prefetch=None,
     ) -> ttnn.Tensor:
         """Attend to selected rows with the TP split on sequence.
 
-        MLA uses a shared latent. Direct MQA passes the explicit [V | K]
-        encoding and value width. Both can consume block-cyclic or compact KV.
+        The caller supplies the shared latent and its width. Both block-cyclic
+        and compact KV are supported.
         Early sequence sharding keeps the output row-major for the inverse
         all-to-all. The caller owns the query, cache and original indices.
         """
@@ -253,7 +252,7 @@ class SparseKvTransport:
         )
         # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
         # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
-        # GLM-5.3. Direct [V | K] uses 128 across the gather and dispatch captures.
+        # GLM-5.3.
         wide_latent = kv_format == ttnn.transformer.SparseKVFormat.SCALED_FP8 and v_dim >= 512
         chunks = (256, 128, 64, 32) if wide_latent else (128, 64, 32)
         k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
@@ -280,7 +279,6 @@ class SparseKvTransport:
             idx,
             v_dim=v_dim,
             kv_format=kv_format,
-            separate_kv=separate_kv,
             scale=scale,
             k_chunk_size=k_chunk,
             cache_batch_idx=cache_batch_idx,
