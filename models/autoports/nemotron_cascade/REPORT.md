@@ -1,4 +1,4 @@
-Current item — compare residuals and inject FP32 layer 42 | 2026-12-27T03:37:03Z | Next — test long-state corrections | B1 32768 DRAM 69.41%
+Current item — isolate the first five layers at the full context | 2026-12-27T03:45:20Z | Next — compare GPQA replay and long state errors | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -14,7 +14,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
-Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The a92c409a7b6 trial passed accuracy at 32768 and sustained at least 16.68 tokens/s for existing users during overlapping prompt admission. The maximum-context fp32 run is in progress.
+Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The a92c409a7b6 trial passed accuracy at 32768 and sustained at least 16.68 tokens/s for existing users during overlapping prompt admission. The maximum-context trial missed at 306 of 351 matches. Analysis is below.
 
 ### Environment and scope
 
@@ -1767,3 +1767,4 @@ KV length is weighted by live rows. Expert count averages distinct routed expert
 * 6a485950161. Check that capturing intermediate states preserves logits at the already verified 32768 (.08 h) before the maximum run. The first saved boundary is at 1032192 and the last at 1048576. Include KV from all six attention layers. 6d433e08702 estimate .08 h per variant. Force all 1048576 post-42 FP32 states through layers 43 to 51 on TT with the selected and uncompressed expert matrices. This isolates late production layers independently of error accumulated by the first 43.
 * ca4e0c5056d diagnostic. On 607 independent reference hidden rows the mixed head with BF16 logits gave mean pre-truncation KL .00011304 and T1 p=.95 mean total variation .002902. Full BF16 .00009289/.002738. Subtracting a global 20 before the final pack then restoring it in FP32 projects .00003251/.001246, leaving the top-p input shifted uniformly. The Q40 arithmetic alone accounts for ~.0000053 mean total variation, no observed bias in 8388608 CPU draws. Opt-in probe only. Expected cost 2–15 µs per decode. This cannot explain the larger maximum-context error.
 * 6a485950161, 180.058 s. The instrumentation created eight persistent program buffers after capture, which allocation tracking caught before the first replay. Warm the DRAM-residual observer while slots are invalid before preparing adapter traces. Tracking stays enabled. Retry on both lengths after checking the 32768 logit equality.
+* 6d433e08702, final nine layers only, shipped trial precision. 84.02 s. An FP32 input after layer 42 for every position gave 337/351 (96.01%) and .001742/.005399 KL. This is a diagnostic, with no change to the full model score. Layer 42 or earlier accounts for most of the divergence. Test the same intervention on the first five layers at the original positions with the same 351-token mask, estimated .25 h per full run. Compare to the complete model and the final nine. Only the CPU reference creates the injected residuals. Never use them in service.
