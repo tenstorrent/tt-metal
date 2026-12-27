@@ -150,7 +150,7 @@ def tail(m, x, capture, after):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory", type=Path)
-    p.add_argument("--after", type=int, choices=(0, 1, 2, 3, 4, 42), default=42)
+    p.add_argument("--after", type=int, choices=(0, 1, 2, 3, 4, 5, 11, 12, 18, 42), default=42)
     p.add_argument("--early", type=Path, help="Directory containing full<N>.pt from reference.max_layers")
     p.add_argument("--capture", action="store_true", help="Collect the final 16384 layer outputs and Mamba states")
     p.add_argument("--expert-precision", choices=("tail", "bf16", "up", "down", "both"), default="tail")

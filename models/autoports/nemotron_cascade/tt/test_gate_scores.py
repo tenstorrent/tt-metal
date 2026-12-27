@@ -48,7 +48,7 @@ def check(mesh, weights, source, index):
         assert a.isfinite().all() and a.min() >= 0 and a.max() <= 1
         # Reproduce fixed point comparison, choosing lower IDs on ties.
         q = (a * 2**24).long() + (bias * 2**24).long()
-        result = q.argsort(1, descending=True, stable=True)[:, :6].sort(1).values
+        result = q.argsort(dim=1, descending=True, stable=True)[:, :6].sort(1).values
         torch.testing.assert_close(chosen, result, rtol=0, atol=0)
         norm_hat = hi + (norm - hi).bfloat16().float() if lo else hi
         dot = norm_hat @ w
