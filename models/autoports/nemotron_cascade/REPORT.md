@@ -1,4 +1,4 @@
-Current item — qualify shipping defaults on QB2 | 2026-12-27T12:35:57Z | Next — final merged accuracy, serving tests and evaluations | B1 32768 DRAM 63.02%
+Current item — verify shipping precision through 32768 on adapter and layer tests | 2026-12-27T12:36:24Z | Next — check preemption and prefix isolation | B1 32768 DRAM 63.02%
 
 ## Release gates
 
