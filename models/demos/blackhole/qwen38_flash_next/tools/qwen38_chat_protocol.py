@@ -324,6 +324,24 @@ def thinking_budget(level: str, max_tokens: int, requested: int | None = None) -
     return room if cap is None else min(cap, room)
 
 
+# A control token spelled out in a client's text (``<|im_end|>`` in a source file, say) is text, not a control token: it
+# is cut after its ``<`` with a Unicode noncharacter before the template runs, and the encoder splits there.
+_LITERAL_CONTROL = re.compile(r"<(?=\|[A-Za-z0-9_]+\|>)")
+_LITERAL_CUT = "\ufdd0"
+
+
+def literal_control_text(value: Any) -> Any:
+    """``value`` (a message, its content or tool-call arguments) with every spelled-out control token cut."""
+
+    if isinstance(value, str):
+        return _LITERAL_CONTROL.sub("<" + _LITERAL_CUT, value)
+    if isinstance(value, Mapping):
+        return {key: literal_control_text(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [literal_control_text(item) for item in value]
+    return value
+
+
 def render_chat(
     tokenizer: Any,
     messages: Sequence[Mapping[str, Any]],
@@ -358,8 +376,11 @@ _PIECE_CHARACTERS = 1024
 
 
 def _encoding_pieces(text: str) -> list[str]:
-    """``text`` cut at such boundaries into pieces of about ``_PIECE_CHARACTERS``: their ids concatenate to the text's."""
+    """``text`` cut at such boundaries into pieces of about ``_PIECE_CHARACTERS``: their ids concatenate to the text's.
+    A ``_LITERAL_CUT`` always ends a piece and is dropped."""
 
+    if _LITERAL_CUT in text:
+        return [piece for part in text.split(_LITERAL_CUT) if part for piece in _encoding_pieces(part)]
     cuts = [0]
     while len(text) - cuts[-1] > _PIECE_CHARACTERS:
         end = _PIECE_END.search(text, cuts[-1] + _PIECE_CHARACTERS)
@@ -372,7 +393,8 @@ def _encoding_pieces(text: str) -> list[str]:
 def encode_chat(tokenizer: Any, text: str) -> list[int]:
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
-        ids = [int(value) for value in tokenizer(text, add_special_tokens=False).input_ids]
+        parts = [part for part in text.split(_LITERAL_CUT) if part]
+        ids = [int(value) for part in parts for value in tokenizer(part, add_special_tokens=False).input_ids]
     else:  # the pieces on the tokenizer's threads
         pieces = backend.encode_batch_fast(_encoding_pieces(text), add_special_tokens=False)
         ids = [value for piece in pieces for value in piece.ids]
@@ -398,8 +420,8 @@ def render_prompt(
 
     text = render_chat(
         tokenizer,
-        normalize_messages(messages, images=images),
-        validate_tools(tools),
+        literal_control_text(normalize_messages(messages, images=images)),
+        literal_control_text(validate_tools(tools)),
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
     )
