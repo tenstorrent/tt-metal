@@ -482,7 +482,20 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
   | 126,976 (fourth copy) | 6.86, 12.6 | **11.9, 17.3** | **another**, fresh p 0.77 |
 
   Two chunks of 256 overwrite nothing and move the logits as much, as expected above: the row only gives the small push. But a push of this size must not change the answer. At 127,488 the text goes on in the middle of a word for the fourth time, where the next token should be nearly sure. Either fp32 swings there too, or it is a defect on repeated text (agents read files twice). Not known yet.
-  Under way (coordinator, 11:48Z, before items 8, 2, 5 and the scoring): p_ftwice: the logits of every position from 33,153 to 33,408 read in chunks of 2048, 512, 256 and 128 and all by decode; fp32 for the same positions, with its own swing under noise of our size; the rule for equal scores and how close the cut is (P5); p_flook; then the layer where the ways part.
+- **p_ftwice, 11:54 to 12:03Z (rc 0, 491 s; test on 5347d53c67b, code of the merge): the logits of all 256 positions 33,153 to 33,408 (place 1 to 256 of copy 2), read five ways behind the same 32,768 tokens.** The difference is spread over the whole stretch from its first tokens on, it has no single position where it starts, and no way stands out, decode included:
+
+  | Pair | KL mean | Median | 90 % | First choice the same |
+  |---|---|---|---|---|
+  | 512 and 256 + 256 | 0.81 | 0.14 | 2.2 | 71 % |
+  | 512 and 128 with decode | 0.97 | 0.16 | 2.3 | 73 % |
+  | 256 + 256 and 128 with decode | 0.96 | 0.13 | 2.5 | 71 % |
+  | 512 and all by decode | 1.06 | 0.16 | 3.0 | 65 % |
+  | 256 + 256 and all by decode | 1.04 | 0.17 | 2.2 | 65 % |
+  | 128 with decode and all by decode | 0.89 | 0.15 | 2.6 | 69 % |
+
+  The same position read again the same way gives the same bits. All five ways predict the text's own next token badly here (-log p 9.2 to 9.3 in the mean, entropy of the distribution 1.5): these are the chat header and the tool descriptions, which the model only reads. In the first copy fp32 does the same (first 256 tokens: 4.6 in the mean over 24 positions; the first choice at token 98 is "bash" with p 1.00 where the text has "name").
+  Working hypothesis, not shown: on text the model only reads its distribution is unstable, and rounding of any kind moves it. What decides: fp32 on the same positions under noise of our size (the goldens' agent), p_ftlay (the layer where 512 and 256 + 256 part), and p_ftwrit: the same ways on tokens the model WROTE behind prompts that hold a stretch twice (end026, end030, own_swe32k) and on 128 tokens of our own answer behind long32k twice; bar set before the run: KL mean at most 0.005 between any two ways. Beside it the same ways on read text of the FIRST copy (28,929 to 29,184): if the pairs are as far apart there, repetition is not the reason.
+- The choice of groups on repeated text (P5, on the host and by reading, 12:05Z). In layers 0 and 1 the cut at 511 is no closer than on other text (the formats change 4 to 5 of 511 at 33K, 5 to 7 at 127K; it grows with the length only), and the same group one copy on has another score, 1.4 to 3.9 apart. Equal scores: ours takes the lower group, in prefill and in decode; fp32's torch.topk has no stated rule; such ties are at most 0.02 a token there. The plain code of the final choice, with copies planted at 8 distances and up to 511 and more equal scores: 588 cases, 0 wrong. By the code 512 and 256 + 256 choose the same lists from the same inputs, so the choice can carry a difference on but not start one. Not measured: that last point (p_ftlay's layer 0 shows it) and layers 5 to 37.
 - Are a chunk's first tokens worse? In seven earlier board runs of the stage with a start above 0 (layers 2 and 11): error against the golden, median of tokens 0 to 14 0.0067 to 0.0072, of the others 0.0067 to 0.0071. No.
 - Does the server run a turn from rings that a later token has written into? By the code, no:
   - A slot continues without loading only while its prompt is being read and exactly at the end of its last call (generator_vllm.py:276). Everything else is a new seat, and with a start above 0 it loads the rings (286 to 288). A prompt's last call ends that state (304), so nothing continues after decode; a slot not released is refused (203).
