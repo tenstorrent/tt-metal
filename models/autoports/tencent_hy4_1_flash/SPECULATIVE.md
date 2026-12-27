@@ -664,6 +664,30 @@ rows of that batch, no stop. Now nobody reads before all 24 cores have finished 
 
 It was found by a repeated page table, not by the soak: no test said whether a batch had run in parts. test_spec_far and test_soak now fail if none did.
 
+On real text about 1 batch in 80 runs in parts: 179 of 14,720 (4 rows, the five sparse layers from 25 on, four chips), over eight lengths from 8192 to 1,047,808; most at 65,536, 94 of 1840
+(bf654be3850, 1226_212812).
+
+### Paths that no test had taken before
+Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 rows, changing sizes, and a right row before three wrong drafts.
+
+| Path | Result | Commit, log |
+|---|---|---|
+| Rows on both sides of 2048 in one batch: rows that attend to all groups beside rows that choose. 300 positions from 1792, and 400 tokens by rounds | 0 differ, in five passes over it (one alone, four behind the next line's case in the same process) | bf654be3850, 1226_230300, 1226_231535 |
+| More equal scores at the cut than candidates are kept (128): a page table that repeats 16 blocks, 655,360 and 1,048,064 | 0 of 64 differ, 512 groups in every list | bf654be3850, 1226_231535 |
+| The cut outside the first window of scores: window moved up, and moved down with all batches in parts | choice exact, see below; both give the same bits and lists | 6262b04e5a6, 1226_233850; 02b733dd71b, 1226_232025 |
+| The slot's page table grows block by block under running rounds, 700 tokens | 0 differ | d9dc0f54148, 1226_213338 |
+| To the last position of the page table (1,048,576), with the fix above in | 511 tokens as single rows, no word behind the table changed; without the rule the test sees it | bf654be3850, 1226_212815 |
+
+- **The choice is exact.** In the last sparse layer (41) the host chose the 511 best from the scores that the device had computed, lower group first among equals: 0 of 256 lists of the pass and 0 of 32 of the
+  one-user program are another set (8192 and 32,768, usual and moved window).
+- **The order of the list goes into the bits.** Groups that are certainly chosen are listed before the candidates, so another window means another order and another order of the sums. In the first sparse
+  layer, whose input is the same, usual and moved window list the same groups at all 64 positions of both lengths, in another order at 57 and 43 of them. From the second one on 1 to 3 groups of 512 differ
+  on average, and all 64 logits have other bits. `against` in test_spec_far therefore fails for a run with another window, and is left like that. The one-user program has a third order.
+- On this text no cut lay outside the usual window: 0 of 12,144 (8192 and 32,768; 6262b04e5a6, 1226_233848).
+- **Open: position 8197.** The one-user program gives its first token 0.96, the pass with the moved window 0.99, with the usual window 0.13. Not explained yet; fp32 and the layer where they part are being measured.
+- **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
+- An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
+
 **Limits.** HY41_SPEC takes 0 to 3 and HY41_SPEC_USERS 1 or 2, else the backend refuses to start: with 4 drafts the fifth row starts a second batch, which only `tests/test_dfly.py` has run.
 The tags of the batches, 4 x number + part, pass 2^32 after 63 million rounds, about 230 h of rounds at 13.2 ms without another program in between (loading one starts them again).
 The comparisons are written for the wrap; that was read, not run.
