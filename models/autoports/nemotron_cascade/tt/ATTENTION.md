@@ -2571,3 +2571,52 @@ the queue monitoring above). Product, column and fixed CPU
 estimates used .014, .018 and .016 h within this interval.
 A second CPU run produced the same logged original and product
 numbers exactly in .028 h.
+
+#### Longer fixed-history PV controls
+
+`tt.attention_pv --planes suffix --layers 12 19 5 26 33 42`
+uses the same captured residuals over 16,384 tokens, including
+the last prefill row (15999) and last decode row (16383). Q,K,V
+and O are recomputed in FP32 before testing the K8-aligned
+four-product Q4K5 score approximation and two BF16 V operands.
+The FP32 reference uses the same inputs. Maintain independent
+running maxima for twelve interleaved prefill stripes or
+96 decode stripes before a final merge in FP32. The earlier
+history before the 16,384 rows is excluded. The table gives
+relative L2 of the concatenated post-layer rows, multiplied
+by a million. The unpaired control truncates P to TF32.
+Ideal PV uses FP32 P and unrestricted products after the
+same QK approximation. Small differences in either direction
+can result from cancellation in the complete branch.
+
+| Index | Unpaired | Ideal PV | 3×8 | 4×16 | 5×0 |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 114.54 | 12.30 | 13.22 | 14.40 | 19.64 |
+| 12 | 197.93 | 31.33 | 31.18 | 31.52 | 32.47 |
+| 19 | 136.39 | 43.72 | 44.23 | 43.82 | 44.90 |
+| 26 | 130.03 | 34.08 | 34.99 | 34.66 | 37.24 |
+| 33 | 47.58 | 6.70 | 6.82 | 7.22 | 7.39 |
+| 42 | 242.99 | 22.26 | 22.92 | 25.31 | 31.21 |
+
+Layers 12 and 42 have the largest conditional gains.
+An early-layer perturbation also changes future layers and
+cached activations, which this probe cannot quantify. Check
+all six layers together before removing any. The faster
+constant spacing gives the greatest penalty on 5 and 42
+but is still well below the corresponding unpaired errors.
+Estimated .20 h, CPU execution 08:07:54–08:14:15 (.106 h)
+with one nice-19 thread. Setup and review 08:06:02–08:07:54
+and 08:14:15–08:14:43 UTC (.039 h).
+
+Offline inspection of the SFPI math object for a four-head
+prefill worker gives a second cost estimate. With LTO off for
+disassembly, the first body before the paired replay contains
+roughly 69, 38 and 16 SFPU and pointer-advance instructions
+per pair of vectors on the three paths. At 1.35 GHz their
+nominal issue times are 62, 34 and 14 ms per layer at the final
+T1024. This predicts a larger 4×16 gain than source-level
+operation counting because even short shuffle chains incur
+extra scheduling stalls. The actual device compiler uses LTO.
+These estimates omit overlap, branches and pack/unpack waits.
+Offline inspection 08:10:12–08:11:40 UTC (.024 h versus .04 h
+estimated), in parallel with the fixed-history run.
