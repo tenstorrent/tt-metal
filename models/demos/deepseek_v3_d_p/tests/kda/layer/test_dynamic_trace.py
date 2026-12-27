@@ -223,14 +223,14 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     import os
 
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import read as read_shards
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read as read_shards
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import FlashGDP
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.gdp_block import FlashGDP
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.measure.trace import TracedStep
 

@@ -30,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
 )
 from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -39,7 +40,6 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn, tile_pair_interleave
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.tt_transformers.tt.ccl import get_num_links
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -400,7 +400,7 @@ def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
     weights = {}
     options = {}
     if config is FlashConfig:
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.projections import compute_config
+        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.projections import compute_config
 
         options.update(
             activation=config.FFN_ACTIVATION,
@@ -435,7 +435,7 @@ def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
     )
     expected = None
     if not tt_model.gated:
-        from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import clamped_relu2
+        from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import clamped_relu2
 
         z = clamped_relu2((x @ weights["up_proj"].T).bfloat16(), config.ACTIVATION_TANH_CLAMP_SCALE)
         expected = z.float() @ weights["down_proj"].T

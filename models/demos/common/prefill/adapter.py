@@ -439,7 +439,7 @@ ADAPTER_PATHS = {
     # Kimi-K3.1: K3 + DSA indexer on its 24 MLA layers; selected through K3's stack (adapters/kimi_k3_1.py).
     "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
-    "mistral_5_flash": "models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter:FlashAdapter",
+    "mistral_5_flash": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash:FlashAdapter",
     # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
     "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
 }

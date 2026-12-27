@@ -633,7 +633,7 @@ def gate_params():
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
     if BOX and BOX.name == "Galaxy 4x4" and os.getenv("M5_CHECKPOINT") and os.getenv("M5_DSA_TRACE"):
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
         name = "mistral_5_flash"
         params = BOX.device_params(

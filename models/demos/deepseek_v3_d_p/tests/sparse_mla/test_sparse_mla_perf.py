@@ -311,7 +311,7 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
 
 def _real_cases(request, mesh_device, device_params, variant, case_name, layer, data):
     if variant.name == "mistral_5_flash":
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import flash_real_cases
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import flash_real_cases
 
         yield from flash_real_cases(mesh_device, request, layer, data)
         return

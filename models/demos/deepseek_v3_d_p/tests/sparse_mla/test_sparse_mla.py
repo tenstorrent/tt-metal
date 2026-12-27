@@ -1058,7 +1058,7 @@ def _rotated_cases():
         yield pytest.param(*case.values, [2560, 1600, 5120], marks=case.marks, id=f"maxedge-{case.id}")
     # Flash uses the local checkpoint, with one 4x4 stage per process.
     if os.getenv("M5_CHECKPOINT"):
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
         yield pytest.param(
             "mistral_5_flash",
@@ -1090,8 +1090,8 @@ def test_sparse_mla_rotated_chunked(
     mesh_device, seq_len, iters_isl, device_params, variant, request, ds_layer, ds_checkpoint, ds_repo
 ):
     if variant.name == "mistral_5_flash":
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import flash_chunks
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_block
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import flash_chunks
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_block
 
         for hidden, lengths, forward in flash_chunks(mesh_device, request, iters_isl):
             for start, end, output, expected in _rotated_chunks(mesh_device, hidden, lengths, seq_len, forward, pad=1):

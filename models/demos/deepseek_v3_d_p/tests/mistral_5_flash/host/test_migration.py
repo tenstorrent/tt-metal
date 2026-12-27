@@ -1,0 +1,238 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+from pathlib import Path
+
+import pytest
+
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.audit_export import audit_table, exported_nodes
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import build_table, stages, verify_table
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import STAGE_COUNTS, validate_slab_ranges
+
+
+def test_table(tmp_path, cfg, monkeypatch):
+    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import check_hybrid_table
+
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parents[1] / "fixtures"))
+    table, _ = verify_table(tmp_path, users=2, depth=2560 + 32)
+    layout = KvLayout(cfg, range(52), 1048576, 16)
+    check_hybrid_table(table, "mistral_5_flash", layout.dsa, layout.gdp, kv_bytes=32 * 704, indexed=True, window=28160)
+    assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
+    assert [layout.extent(i) for i in range(4)] == [1048576] * 2 + [28160, 28160]
+    assert [layout.segments(i) for i in (2, 3)] == [80, 440]
+
+
+def test_export_sidecars_preserve_stage_order(tmp_path, expect_error):
+    path = tmp_path / "mesh.json"
+    rows = [f"{rank} {chip} {rank * 16 + chip}\n" for rank in range(2) for chip in range(16)]
+    path.write_text("".join(rows))
+    for rank in (0, 1):
+        Path(f"{path}.r{rank}").write_text("".join(reversed(rows[16 * rank : 16 * (rank + 1)])))
+    assert exported_nodes(path) == [[(r, c) for c in reversed(range(16))] for r in (0, 1)]
+    path.write_text("".join([*rows[:-1], "1 15 33\n"]))
+    with expect_error(ValueError, "Merged device map"):
+        exported_nodes(path)
+    path.write_text("".join([*rows[:-1], "1 15 0\n"]))
+    with expect_error(ValueError, "Expected 32 distinct chips"):
+        exported_nodes(path)
+
+
+def test_export_rejects_foreign_stage_or_base(expect_error, cfg):
+    metadata = stages()
+    lay = KvLayout(cfg, range(52), 2560, 1)
+    table = build_table(cfg, metadata, users=1, depth=2560)
+    nodes = [[(r, c) for c in range(16)] for r in range(2)]
+    with expect_error(ValueError, "Wrong owner or address"):
+        audit_table(table, lay, nodes[::-1])
+    with expect_error(ValueError, "differ from the supplied stage"):
+        audit_table(table, lay, nodes, bases=[[0] * 4] * 2)
+    with expect_error(ValueError, "Expected two disjoint"):
+        audit_table(table, lay, nodes[:1] * 2)
+
+
+@pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64])
+@pytest.mark.parametrize("width", [1, 4])
+def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
+    from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.roofline import state_bytes_by_kind
+
+    lay = KvLayout(cfg, range(52), 1048576, users)
+    token_slots = users + (width == 4)
+    sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(STAGE_COUNTS)]
+    costs = state_bytes_by_kind(users=users, forward_chunks=width)
+    assert sizes[2:] == [costs["kda_recurrent"], costs["kda_convolution"]]
+    assert sizes[:2] == [costs[k] // users * token_slots for k in ("kvpe", "index")]
+    assert sum(sizes) == sum(costs.values())
+    bases = [64 + sum(sizes[:i]) for i in range(4)]
+    bounds = validate_slab_ranges(lay, bases, token_slots=token_slots)
+    assert [hi - lo for lo, hi in bounds] == sizes
+    for i in (1, 2, 3):
+        overlap = bases.copy()
+        overlap[i] -= 64
+        with expect_error(ValueError, "Overlapping"):
+            validate_slab_ranges(lay, overlap, token_slots=token_slots)
+    if width == 1:
+        with expect_error(ValueError, "Overlapping"):
+            validate_slab_ranges(lay, bases, token_slots=users + 1)
+    for bad in [1, (1 << 32) - sizes[3] + 64]:
+        with expect_error(ValueError, "Invalid DRAM"):
+            validate_slab_ranges(lay, [*bases[:3], bad], token_slots=token_slots)
+
+
+def test_export_rejects_per_bank_alias_before_table_build(expect_error, cfg):
+    for rank in (0, 1):
+        metadata = stages()
+        metadata[1][rank]["base_addr"] = metadata[0][rank]["base_addr"] + 0x10000000
+        with expect_error(ValueError, "Overlapping DRAM allocations for kvpe and index"):
+            build_table(cfg, metadata, users=16, depth=1048576)
+
+
+def test_bad_layout(expect_error, cfg):
+    for key, value in (("count", 7), ("num_banks", 7), ("first_layer", 1), ("base_addr", 0), ("host_tag", 43)):
+        metadata = stages()
+        metadata[2][1][key] = value
+        with expect_error(ValueError, "Wrong rank|Invalid DRAM base|Inconsistent stage ownership"):
+            build_table(cfg, metadata, users=1, depth=2560)
+
+
+@pytest.mark.parametrize(
+    "rank,ranks,start,end,target,field",
+    [
+        (0, 1, 0, 52, 0, "gdp_state"),
+        (0, 2, 0, 26, 23, "value"),
+        (1, 2, 26, 52, 27, "value"),
+    ],
+)
+def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, start, end, target, field, cfg):
+    """Check all local fields and catch a scale error even when correlation is perfect."""
+    import json
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.common.prefill.runners import prefill_producer as producer
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import validation
+
+    adapter = get_adapter("mistral_5_flash")
+    monkeypatch.setattr(adapter, "load_hf_config", lambda: SimpleNamespace(**cfg))
+    monkeypatch.setattr(producer, "ADAPTER", adapter)
+    devices = {divmod(i, 16): i for i in range(32) if ranks == 1 or i // 16 == rank}
+    monkeypatch.setattr(producer, "_read_device_map", lambda *args, **kwargs: devices)
+    monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(tmp_path))
+    for name in ("PREFILL_PCC_GOLDEN_LEN", "PREFILL_KV_ERROR_BARS"):
+        monkeypatch.delenv(name, raising=False)
+    table = SimpleNamespace(num_configs=lambda: len(CONFIGS), config_name=CONFIGS.__getitem__)
+    tokens = [5, 3, 7]
+    (tmp_path / "manifest.json").write_text(json.dumps({"tokens": tokens, "chunk_size": 2560}))
+    seen = []
+
+    def decoded(layer, *_):
+        seen.append(layer)
+        return states[layer]
+
+    def check():
+        return producer._read_slot_kv_and_check_pcc(table, devices, 7, 3, tmp_path, rank=rank, num_ranks=ranks)
+
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps({"token_ids": tokens[::-1]}))
+    with expect_error(ValueError, "producer token IDs"):
+        check()
+    metadata.write_text(json.dumps({"token_ids": tokens}))
+    stats = SimpleNamespace(resident={7: SimpleNamespace(real_len=3)})
+    layers = list(range(start, end))
+    reference = torch.arange(3).float()
+    states = {}
+    for i in layers:
+        keys = ("key", "value", "index_key") if i in validation.FlashConfig.DSA_LAYERS else ("gdp_state", "conv_state")
+        states[i] = {key: reference for key in keys}
+        save_file({"post." + key: reference.clone() for key in keys}, tmp_path / f"0-L{i}.safetensors")
+    monkeypatch.setattr(validation, "decode_layer", decoded)
+    for scale in (2, 1):
+        # Scaling changes NRMSE while preserving correlation. The shared PCC minimum alone cannot catch it.
+        states[target][field] = reference * scale
+        seen.clear()
+        if scale == 1:
+            assert check() == dict.fromkeys(("key", "value", "index_key", "gdp_state", "conv_state"), 1.0)
+        else:
+            with expect_error(ValueError, "slot 7 failed 1 state checks"):
+                check()
+        assert seen == layers
+        ok = producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=ranks)
+        verdict = json.loads((tmp_path / f"rank{rank}.json").read_text())
+        assert ok is verdict["ok"] is (scale == 1)
+        assert verdict["min_pcc"] == 1.0 and verdict["slots_checked"] == 1
+        checks = verdict["kv_error_bars"]
+        assert checks["layers"] == layers and checks["lengths"] == {"7": 3}
+        assert len(checks["failures"]) == scale - 1
+        assert sum(len(fields["7"]) for fields in checks["measured"].values()) == 116 // ranks
+        assert checks["measured"][str(target)]["7"][field] == {"pcc": 1.0, "nrmse": scale - 1}
+    del states[target][field]
+    with expect_error(ValueError, "Unexpected Flash state fields"):
+        producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=ranks)
+    devices[rank, 15] = devices[rank, 14]
+    with expect_error(ValueError, "distinct chips"):
+        check()
+    with expect_error(ValueError, "stage-local validators"):
+        validation.validation_layers(devices, 0, 3)
+
+
+@pytest.mark.parametrize("length", [1, 16, 31, 32, 33, 127, 128, 129, 159, 160, 161, 639, 640, 641, 1360, 2559, 2560])
+def test_migration_padding_window(length, expect_error):
+    """Read exactly through the next migration boundary, even across TP and SP stripes."""
+    import struct
+
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import BFP8_TILE_BYTES, KV_PITCH, RECORD
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
+
+    start = 19 * 2560
+    stop = start + ((length + 127) // 128) * 128
+    expected = list(range(start, stop, 32))
+    records = [[bytearray(size) for _ in expected] for size in (RECORD * KV_PITCH, 4 * BFP8_TILE_BYTES)]
+
+    def read(cid, positions):
+        assert list(positions) == expected
+        return [memoryview(page) for page in records[cid]]
+
+    def mark_index(token):
+        page, row = divmod(token, RECORD)
+        face, r = 2 * (row // 16), row % 16
+        buf = records[1][page]
+        buf[face * 16 + r] = 127
+        buf[64 + face * 256 + r * 16] = 64
+
+    # The last real V and index key must survive, even when they share the padded record.
+    page, row = divmod(length - 1, RECORD)
+    records[0][page][row * KV_PITCH] = 0x38
+    struct.pack_into("<f", records[0][page], row * KV_PITCH + 512, 1.0)
+    mark_index(length - 1)
+    result = decode_layer(3, length, None, read, start=start)
+    assert {t.shape[0] for t in result.values()} == {length}
+    assert result["value"][-1, 0] == result["index_key"][-1, 0] == 1
+
+    if length % 128:
+        # The first and last padding rows may belong to different chips.
+        for token in {length, len(expected) * RECORD - 1}:
+            page, row = divmod(token, RECORD)
+            for field in (0, 256, 512, 528, KV_PITCH - 1):
+                offset = row * KV_PITCH + field
+                records[0][page][offset] = 1
+                with expect_error(ValueError, "Nonzero Flash KV padding"):
+                    decode_layer(3, length, None, read, start=start)
+                records[0][page][offset] = 0
+            previous = records[1][page][:]
+            mark_index(token)
+            with expect_error(ValueError, "Nonzero Flash index padding"):
+                decode_layer(3, length, None, read, start=start)
+            records[1][page] = previous
+
+
+def test_incomplete_migration_window(expect_error):
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
+
+    for offset, length in ((0, 0), (-32, 1), (1, 32)):
+        with expect_error(ValueError, "record-aligned"):
+            decode_layer(3, length, None, None, start=offset)
+    with expect_error(ValueError, "missing or malformed page"):
+        decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])
