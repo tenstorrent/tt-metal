@@ -47,6 +47,7 @@ class Slot:
     prefilling: bool = False
     seat: int = 0  # counts seatings; late results of an earlier one are dropped
     seed: int = 0  # used when the request has none
+    prompt_end: bytes = None  # digest at the last whole block of the prompt
 
     def set_ids(self, start, new):
         end = start + len(new)
@@ -183,8 +184,8 @@ class Hy41FlashForCausalLM:
             self.counts["page_writes"] += 1
         st.pages = new
 
-    def _snapshot(self, slot, pos):
-        """Keep the window that ends at `pos`; the ring still holds it if at most a block and two steps are newer."""
+    def _snapshot(self, slot, pos, inner=False):
+        """Keep the window that ends at `pos` (inner: inside a prompt, not at an end); the ring still holds it if at most a block and two steps are newer."""
         st = self.slots[slot]
         if pos <= 0:
             return
@@ -192,9 +193,9 @@ class Hy41FlashForCausalLM:
             raise RuntimeError(f"slot {slot}: window at {pos} already overwritten, {st.written} written")
         st.hashes.extend(st.ids[: st.known])
         digest = st.hashes.at(pos)
-        if self.prefix.known(digest):
+        if self.prefix.known(digest, inner):
             return
-        entry = self.prefix.reserve(digest, pos)
+        entry = self.prefix.reserve(digest, pos, inner)
         if entry is not None:
             self.backend.snapshot_save(slot, pos, entry)
 
@@ -205,6 +206,7 @@ class Hy41FlashForCausalLM:
         st.seated, st.prefilling = True, True
         st.seat += 1
         st.known = st.written = 0
+        st.prompt_end = None
         st.hashes = BlockHashes(self.plan.kv_block)
         st.seed = secrets.randbits(63)
 
@@ -299,10 +301,12 @@ class Hy41FlashForCausalLM:
         self.counts["prefill_chunks"] += 1
         self.counts["prefill_tokens"] += end - start
         if want == "none":
-            if end == (prompt_len - 1) // block * block or end // SNAPSHOT_EVERY > start // SNAPSHOT_EVERY:
-                self._snapshot(slot, end // block * block)
+            last = end == (prompt_len - 1) // block * block
+            if last or end // SNAPSHOT_EVERY > start // SNAPSHOT_EVERY:
+                self._snapshot(slot, end // block * block, inner=not last)
             return None
         self._snapshot(slot, (end - 1) // block * block)
+        st.prompt_end = st.hashes.at((end - 1) // block * block) if end > block else None
         st.prefilling = False
         self.counts[f"prefill_final_{want}"] += 1
         if want == "token":
@@ -444,7 +448,10 @@ class Hy41FlashForCausalLM:
             return
         with self.lock:
             # positions whose tokens are known; a step in flight may have written one or two more
-            self._snapshot(slot, min(st.written, st.known) // self.plan.kv_block * self.plan.kv_block)
+            pos = min(st.written, st.known) // self.plan.kv_block * self.plan.kv_block
+            self._snapshot(slot, pos)
+            if st.prompt_end and pos:
+                self.prefix.pair(st.prompt_end, st.hashes.at(pos))
             st.seated = st.prefilling = False
         self.backend.release(slot)
         self.counts["releases"] += 1
