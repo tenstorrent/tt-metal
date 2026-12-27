@@ -323,6 +323,7 @@ Decode behind fp32's rows: KL 0.0110, 124 misses, less the simulation +0.00004 +
 (it needs the simulation over all 128,000 tokens). The 142 misses of this run (top-1 95.38 %) do not replace the failed 154.
 **Fix considered and not made in this run: 8-bit experts in some layers.** Free DRAM holds 5 layers (453 MB per chip each), worth about 0.0012 KL and 4 to 8 of
 the 154 misses if layers count alike (the text's own standard error is 12), for +0.14 ms per step with one user, +1.2 ms with 16, +1.2 to 1.7 ms per layer and chunk of 2,048; 8 h, 16 h at the 90th percentile, in three programs. The check stays failed.
+The cost has no single place: fitted experts in one group of layers only, first 1,600 of the positions, KL per layer: layers 1-10 0.00018, 11-20 0.00025, 21-31 0.00036, 32-41 0.00039 (all 41 together 0.0090; the groups do not add up, sum 0.0122).
 
 
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
@@ -339,7 +340,9 @@ number: if fp32's own swing under noise no larger than the boards' errors is at 
 - **Result by the rule: the model's own sensitivity** (0.7 to 1.2 against 0.8 to 1.1). fp32 also amplifies layer by layer as the boards do. Median difference
   behind layers 5 / 16 / 20 / 25 / 40: boards 0.006 / 0.013 / 0.034 / 0.076 / 0.083; fp32 with 3e-3 on every layer 0.006 / 0.012 / 0.018-0.025 / 0.062 / 0.068-0.079 (its two seeds: KL 1.07); one kick of 7e-4 stays 4 to 13 times
   smaller up to layer 20 and reaches 0.034 / 0.054-0.059, because the boards round anew in every layer. No layer of the boards jumps; repetition is not needed for it either (read text in the first copy differs as much, 1.1 to 2.0).
-- **Tokens the model wrote** (what is sampled in use): five ways differ by KL 0.0003 (own_swe32k) and 0.0011 (behind a repeated session, 66,344 on): met at 0.005. end026 0.0057 and end030 0.0054: **missed**, limit unchanged; fp32 under noise there is being computed.
+- **Tokens the model wrote** (what is sampled in use): five ways differ by KL 0.0003 (own_swe32k) and 0.0011 (behind a repeated session, 66,344 on): met at 0.005. end026 0.0057 and end030 0.0054: **missed**, limit unchanged. The cause stays open by the rule fixed before (own sensitivity
+  only if fp32's is at least half of ours): fp32 against itself with noise of bf16's size (1.6e-3 per layer) gives 0.0013 to 0.0022, 0.47 and 0.45 of the mean distance between our ways (0.0038 and 0.0040; the largest pair decides the check).
+  The first choice changes at 1 to 5 of 128 positions there, none is above KL 0.1. Larger noise was not tried: its size would have been chosen after this result.
 - **Reservation:** the rule holds on the mean, which large jumps carry (fp32 to boards 1.79, noise 1e-2 1.35 and 1.49: 0.79 of it). The median position of the boards is 0.51 to 0.75 from fp32, of the noise 0.24. The boards round like noise of about 3e-3 per
   layer, not like bf16 (1.6e-3): in layers 5 to 21 their two ways part 2 to 3 times as far as bf16 noise explains. All numbers: work/again/twice_cmp.txt.
 - **Not shown:** why the boards are 1.35 to 1.98 from fp32 itself, when noise of 1e-2 moves fp32 by 1.34 and 1.48; the 4-bit weights are the likely rest, not tested yet. fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
