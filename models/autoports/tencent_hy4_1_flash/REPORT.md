@@ -53,6 +53,9 @@ step 96 times; its experts are counted, and floor and utilization belong to it. 
 Against the settings before (ROT=1, SUM=0; 1226_151540) the fixed step is 0.15 / 0.20 / 0.22 / 0.32 ms faster; two runs with equal bits differ by up to 0.02, four at 4K by up to 0.05. The figures that
 stood here before (21.64 / 22.32 / 33.68 from 32K on) had other blocks in the page table and cannot be compared.
 
+Open (2026-12-27 11:20Z): the fixed step has all users at a position that begins a page of 32 tokens. One user's step is up to 0.36 ms longer further inside a page (small reads
+of the page from one DRAM bank, 30 window layers); the 16-user program has the same loop. If it shows there too, the fixed steps above are too short for a mix of positions; being measured.
+
 Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
 tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).
 
