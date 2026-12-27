@@ -1,4 +1,4 @@
-Status: current: round 2 on the server with the final build b65827b9127: checks, speed, API tests, then all evals | started at: 2026-12-27T18:24:42Z | next: what the evals find, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: 30-minute soak of the build that ships, a4b9b169314 (b65827b9127 with a fixed prefix cache, host code only) | started at: 2026-12-27T18:59:00Z | next: round 3 on the server: checks, speed, API tests, all evals | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -174,6 +174,10 @@ tokens, 2 each: 128 0.082, 512 0.116, 2048 0.272, 4096 0.564, 8192 1.158, 32768 
 Facts in very long prompts (`serve/checks/needles.py`, same session): four notes of our own invention at 5, 35, 65 and 95 % of the text, and a question for one that is not there. 131,072 tokens: 4 of 4, and "no such note".
 1,040,384 tokens: read in 272 s (01:58:19 to 02:02:51Z), 4 of 4 found, follow-up questions start from the cache in 1.4 s. **The check FAILED on the fifth question at 1,040,384:** no answer within its 3,000 tokens; the model went
 through the files one by one while thinking. It invented nothing. The cap stays as it was set, the failure stands.
+
+**Found in round 2 (2026-12-27 18:52Z, b65827b9127) and fixed in a4b9b169314: eight users with 118,784 tokens each read everything again on their next request** (first token after 99 s on average instead of 0.2 s; nothing from the cache). The key-value rows were still there, but a request can only continue where a snapshot
+of the sliding windows exists; there are 48 (39 MB a chip each), and a long prompt left seven inside itself, so eight users drove out each other's ends. Now snapshots inside a prompt, those a request has already continued from and the unused end of a finished turn go first above 12 of them.
+`tests/test_prefix_index.py` (host): 8, 12 and 16 users with 32,768 to 122,880 tokens over four turns, 0 of 29 cases wrong; 18 wrong with the old order. Only host code differs from b65827b9127, so the decode, prefill and accuracy figures measured on that build hold. Round 1's evals lost little by it (24,000 of 36 million cached tokens in SWE-bench Pro, 88,000 of 12 million in Terminal-Bench).
 
 ## 4. Accuracy
 
