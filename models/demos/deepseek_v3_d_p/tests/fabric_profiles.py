@@ -16,6 +16,7 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Confi
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, get_max_payload_size
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
 # Each model opens the fabric at its production packet size; other variants at the arch maximum.
 MODEL_PAYLOAD_CONFIGS = {
@@ -23,6 +24,7 @@ MODEL_PAYLOAD_CONFIGS = {
     "glm_5_3": GLM53Config,
     "glm_5_4": GLM54Config,
     "mistral_large_4": MistralLarge4Config,
+    "mistral_5_flash": FlashConfig,
 }
 
 
@@ -31,7 +33,9 @@ def model_fabric_payload(variant_name):
     moe_impl.moe_block_fabric_payload_size for a model whose MoE is the MoE block - or None (the arch maximum) for a
     variant without one."""
     config = MODEL_PAYLOAD_CONFIGS.get(variant_name)
-    return moe_block_fabric_payload_size(config, config.FABRIC_PAYLOAD_SIZE) if config else None
+    if config is None:
+        return None
+    return moe_block_fabric_payload_size(config, config.FABRIC_PAYLOAD_SIZE, moe_impl=getattr(config, "MOE_IMPL", None))
 
 
 def fabric2d_device_params(*, fabric_payload_size=None, **overrides) -> dict:
