@@ -13,7 +13,7 @@ import subprocess
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TABLES = "/home/ttuser/bringup-hy41-opus56/work/engram"
+TABLES = os.environ.get("HY41_WORK", "/home/ttuser/bringup-hy41-opus56/work") + "/engram"
 RAW, TILE = 0, 1  # rows as [B][16][98] packed bytes, or [B, 1536] normalised bf16 in tiles of height B
 _lib = None
 

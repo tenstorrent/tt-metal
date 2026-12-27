@@ -19,8 +19,9 @@ from .wpack import pack, pack_many
 
 PAGE = 16384
 SNAP = glob.glob("/home/ttuser/bringup-hy41-opus56/hf/hub/models--tencent--Hy4.1-flash/snapshots/*/")[0]
-CACHE = "/home/ttuser/bringup-hy41-opus56/work/weights"
-CODES = "/home/ttuser/bringup-hy41-opus56/work/gptq"
+WORK = os.environ.get("HY41_WORK", "/home/ttuser/bringup-hy41-opus56/work")  # images, fitted experts and engram tables; set it to serve on another host
+CACHE = f"{WORK}/weights"
+CODES = f"{WORK}/gptq"
 ASKED = os.environ.get("HY41_EXPERTS", "")
 RECIPE = {"": "gptq2", "plain": ""}.get(ASKED, ASKED)  # "": plain rounding, here and in every `recipe` below
 THREADS = 6

@@ -1,7 +1,7 @@
 # Hy4.1-flash on a QB2 (four Blackhole chips)
 
 Start and stop the server: `serve/launch_server.sh`, `serve/stop_server.sh` (serve/NOTES.md). Results: REPORT.md. Design: DESIGN.md, DECODE16.md, PREFILL.md, SPECULATIVE.md.
-Below, `<work>` is `/home/ttuser/bringup-hy41-opus56/work` (the paths are constants in the code: `tt/weights/image.py`, `ref/gptq.py`). Commands run in the checkout's `python_env`.
+Below, `<work>` is `/home/ttuser/bringup-hy41-opus56/work` (for the server and the images another folder with `HY41_WORK`; a constant in `ref/gptq.py`). Commands run in the checkout's `python_env`.
 
 ## Weights
 The devices read one image file per layer (`tt/weights/image.py`, layout in `tt/weights/layout.py`), made from the original weights in the Hugging Face cache: bf16 or bfp8, the 512 routed
