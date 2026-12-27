@@ -1721,3 +1721,199 @@ from pathlib import Path
 from models.autoports.nemotron_cascade.gates import validate_suite
 print(validate_suite(Path(sys.argv[1])))' "$g"
 ```
+
+## Shipping τ³ at 6b99aafd2d2, 2026-12-27 UTC
+
+**Report only, incomplete.** The 20 stock trials returned
+11 positive rewards, eight zeros and one infrastructure
+error without a reward on retail/11. There is no complete
+20-task score or pass threshold. Assigning the missing
+binary outcome either value would put this sample at
+55–60%, 12.9–17.9 points below the [card's 72.9%](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md).
+The card falls within both overall Wilson 95% intervals
+below. These are diagnostics. The attempted fraction uses
+all attempts in the denominator, and the conditional
+fraction uses only stock trials returning a reward.
+
+| Scope | Positive / attempted, percent (Wilson 95%) | Positive / graded, percent (Wilson 95%) |
+|:---|---:|---:|
+| All | 11/20, 55.00 (34.21–74.18) | 11/19, 57.89 (36.28–76.86) |
+| Airline | 3/4, 75.00 (30.06–95.44) | 3/4, 75.00 (30.06–95.44) |
+| Retail | 3/8, 37.50 (13.68–69.43) | 3/7, 42.86 (15.82–74.95) |
+| Telecom | 5/8, 62.50 (30.57–86.32) | 5/8, 62.50 (30.57–86.32) |
+
+The frozen base selection and launch settings matched the
+planned task order and shipping server. **NVIDIA Nemotron
+Labs Cascade 3 30B A3B served as both agent and simulated
+user**, and also as the assertion judge when requested.
+There were six workers running tau2-bench v1.0.1 in text
+half-duplex mode, one trial per task, a 200-step limit,
+10-error limit, 7,200 s worker limit and 65,536 tokens per
+response. Both speakers had default thinking on, temperature
+1, top-p .95 and top-k disabled. The judge used temperature
+zero. The client retained each speaker's own reasoning on
+matching histories. These choices, including the judgement
+model, seeds, subset, trial count and QB2 stack, limit the
+comparison. The card does not specify a matching simulated
+user or all of these details.
+
+### Worker exception and exact-ID controls
+
+Zero-based task 6 (retail/11) ended in
+`infrastructure_error`. In `6/tau/results.json` the assistant
+message validation required content or tool calls. At record
+131 of `replies.jsonl`, counting the endpoint probe, the
+agent produced only EOS ID 11. The HTTP completion had
+`finish_reason=stop`, no content, no reasoning and no tool
+calls. The trial had no reward. The worker raised
+`ValueError: Missing reward or unexpected task`. The task ID
+was correct. The evaluator saved the incomplete summary and
+returned failure as designed. The outer job exited 1 and
+the server exited 0.
+
+The first attempt and the three automatic retries retained
+stock seed 526199. All four had 13 calls and 2,796 generated
+IDs each, including 8,388 generated IDs across the retries
+alone. Every corresponding prompt and output ID sequence
+matched exactly. The three additional empty records were
+171, 212 and 247. The eight preceding agent replies in
+each attempt started with the close-thought ID 13 and
+ended at 11. There was no earlier agent reasoning to
+restore. The user retained its own reasoning. I found
+no evidence that a client or parser dropped visible text
+from the empty reply.
+
+The smallest comparison is the failed agent request and
+its immediately preceding nonempty agent turn in the same
+trial. Positions are zero-based. The first predicted ID
+comes from the last prompt position.
+
+| Record | Prompt IDs | Cached | Prediction position | First ID | Output IDs |
+|---:|---:|---:|---:|---:|---:|
+| 131 | 7,409 | 6,912 | 7,408 | 11 | 1 |
+| 115 | 6,960 | 6,528 | 6,959 | 13 | 356 |
+
+The following is the fixture and FP32 probe procedure
+from the checkout root, with private output directory
+`D` and original local checkpoint `W`. This audit verified
+the recorded IDs. It did not run a new model forward pass.
+The fixture script verifies the rendered template against
+the compressed server prompts. The default next-token
+probe evaluates the first distribution for comparison
+with the exact observed stop. The legacy candidate-stop mode expects a
+retokenized suffix that lacks the final ID, so it does
+not apply here.
+
+```bash
+M=models/autoports/nemotron_cascade
+s=/tmp/nemotron-cascade-qb2/20261227-224132-6b99aafd2d2
+nice -n19 python -B "$M/evals/residual_tau.py" "$s" "$D/cases.jsonl" 131 115
+nice -n19 python -B "$M/reference/tau_prefill.py" "$W" "$D/cases.jsonl" \
+    "$D/tau-agent.pt" --side agent --threads 1
+python -B -m models.autoports.nemotron_cascade.reference.tau_compare prepare \
+    "$D/cases.jsonl" "$D" --side agent
+```
+
+The resulting tau-input files carry the final-position
+FP32 logits for the frozen adapter's cold and cached
+`reference.compare` checks. The earlier two-head
+`tau_compare score` command in the reference notes expects
+both head modes. A shipping-only comparison should use
+the shipping mode's own outputs.
+
+### Graded failures and other anomalies
+
+The following are zero-based task numbers. Action checks
+explain the mismatches reported by the stock evaluator.
+The specified reward basis determined the result.
+
+| Tasks | Evidence |
+|:---|:---|
+| 1 | Airline database mismatch. Communication passed. Cancellation and booking did not match expected actions. |
+| 4, 7 | Retail database mismatch. One expected exchange did not match on each task. |
+| 5 | Retail database mismatch, including an unmatched address update. |
+| 11 | Retail database mismatch. Expected exchange and pending order modification did not match. |
+| 12 | Telecom environment assertion for sending MMS failed. Refueling assertion passed. The grant-app-permission action did not match. |
+| 14, 18 | Telecom 200-step limit, zero reward after repeated closing remarks on both sides. |
+
+All retail language assertions passed on the four graded
+misses. Two undeclared simulated-user actions involved a
+transfer sentinel. On task 12, record 521 generated it as
+a function name. On task 16, record 572 generated two tool
+openers, two function openers and two transfer markers with
+no closing tags after thought ID 13. The malformed parsed
+name occurs literally in the decoded server IDs. Both
+simulated users received tool-not-found feedback. They
+then returned the plain marker
+at 523 and 573. Task 16 earned a positive reward. Record
+572 has 9,763 prompt IDs and 120 generated IDs. Generated
+positions 92–119 cover the thought close through EOS.
+Record 551 is a same-user valid tool control with 8,865
+prompt and 99 generated IDs.
+
+The two step-limit conversations contained cross-turn
+loops. Every response in each final run below had identical
+output IDs, a fresh request ID and an increasing prompt
+length. None of those turns contained a tool call. These
+were repeated closing remarks without the simulator stop
+marker. The table uses the raw JSONL record numbers.
+
+| Task | Speaker | First–last record, interleaved | Equal consecutive speaker replies | IDs per reply |
+|---:|:---|---:|---:|---:|
+| 14 | User | 700–976 | 56 | 258 |
+| 14 | Agent | 759–978 | 48 | 175 |
+| 18 | User | 872–1017 | 50 | 184 |
+| 18 | Agent | 899–1018 | 43 | 155 |
+
+All 1,018 requests had distinct HTTP IDs, status 200 and
+exact prompt and completion lengths. The 529 agent calls,
+487 user calls and two judge calls had the intended
+temperatures. Independently rebuilding 23,611 restored
+prior reasoning entries matched all request messages.
+There were 711 stop and 307 tool-call finishes. No output
+cap or suspect-text flag appeared. No within-reply
+periodic suffix was found. The three command flags came
+from APN settings in the telecom simulation.
+
+### Service and reproducibility
+
+| Metric | Shipping τ³ |
+|:---|---:|
+| Suite wall s | 1,368.368 |
+| Generated tokens | 392,636 |
+| Mean TTFT ms | 279.675 |
+| Active tok/s per user / total | 59.411 / 321.846 |
+| Wall tok/s per slot / total | 47.823 / 286.937 |
+| Host / all decode steps | 0 / 87,757 |
+| Host / all prompt final rows | 0 / 1,018 |
+| Prompt / restored / submitted | 15,590,429 / 14,836,736 / 753,693 |
+| Prefill / decode s | 192.443 / 1,212.481 |
+| Prefill share of active union / summed phases | 14.341% / 13.698% |
+| Phase overlap / outside active union s | 63.001 / 26.446 |
+| Mean uncovered host gap ms | .049812 |
+
+The same-task progress heuristic flagged 2,140,928
+potentially missed tokens on 365 transitions. The
+simulation alternates separate prompts for user and
+agent. I reconstructed the full input IDs and compared
+each continuation to the preceding request by the same
+task and speaker, clipping reuse to the exact shared
+prefix, whole pages and the previous and current prompt
+limits. None of those 976 comparisons missed an eligible
+aligned page. Overall reuse was 95.17%. Server and
+client counts matched with no host samples, preemptions,
+excess submitted work, replayed history, timed-out
+workers or missing ready events. The 488 logged chunks
+covered 403,072 tokens for 157 requests exactly once.
+
+Running `python review_tau.py "$s/tau"`, `python score.py "$s/tau"`,
+`python traffic.py "$s/tau"` and `python tail_patterns.py "$s/tau"`
+from this folder checks the stock outcome, rewards,
+seeds, retries, traffic and reply statistics. Recomputed
+score and traffic matched the saved JSON exactly.
+
+The prior timing estimate was .645–.856 h. The suite took
+.380 h, or .480 h including startup and teardown. The
+previous workload projection used 550,514 generated IDs.
+This run generated 392,636. Independent review and notes
+estimate .08 h, actual 23:18:32–23:22:45 UTC (.070 h).
