@@ -4,6 +4,52 @@
 #include "attention_query.hpp"
 
 namespace cascade_query {
+#ifdef GQA_ROUND_QUERY
+#ifndef GQA_KEY_BITS
+#error "The rounded query operand requires both K planes"
+#endif
+constexpr uint32_t combined = 58;
+#endif
+
+template <uint32_t rows>
+ALWI void wait(uint32_t q) {
+    cb_wait_front(q, rows * tiles);
+#ifdef GQA_ROUND_QUERY
+    // Form one third operand in L1 per query, never per page.
+    // It shares the same data format as q, so page matmuls
+    // keep their existing unpack configuration.
+    cb_reserve_back(combined, 4 * rows);
+    pack_reconfig_data_format(combined);
+    reconfig_data_format_srca(q);
+    copy_init(q);
+    for (uint32_t i = 0; i < 4 * rows; i += 2) {
+        tile_regs_acquire();
+        copy_tile(q, i, 0);
+        copy_tile(q, i + 1, 1);
+        copy_tile(q, 4 * rows + i, 2);
+        copy_tile(q, 4 * rows + i + 1, 3);
+        add_binary_tile_init();
+        add_binary_tile(0, 2, 0);
+        add_binary_tile(1, 3, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, combined);
+        pack_tile(1, combined);
+        tile_regs_release();
+    }
+    cb_push_back(combined, 4 * rows);
+    cb_wait_front(combined, 4 * rows);
+#endif
+}
+
+template <uint32_t rows>
+ALWI void pop(uint32_t q) {
+    cb_pop_front(q, rows * tiles);
+#ifdef GQA_ROUND_QUERY
+    cb_pop_front(combined, 4 * rows);
+#endif
+}
+
 // Four Q tiles and the transposed K page contribute one 1x4 score
 // block. Keep the accumulator live for the residual before computing
 // maxima. There is no extra K/V read or materialized partial product.
@@ -13,11 +59,17 @@ ALWI void product(uint32_t q, uint32_t k, uint32_t row, uint32_t dst) {
 #ifdef SPLIT_QUERY
     matmul_block_k<true>(q, k, (rows + row) * 4, 0, dst, true, 4, 1, 4, 4, 4);
 #ifdef SPLIT_KEY
+#ifdef GQA_ROUND_QUERY
+    // The learned Q is rounded to BF16 only where multiplied by
+    // the small K residual. The high K still sees both Q planes.
+    matmul_block_k<true>(combined, k, row * 4, 16, dst, true, 4, 1, 4, 4, 4);
+#else
     // Both first-order corrections enter the same FP32 accumulator.
     matmul_block_k<true>(q, k, row * 4, 16, dst, true, 4, 1, 4, 4, 4);
 #ifdef GQA_KEY_BITS
     // A shared K grid makes both low components large enough to matter.
     matmul_block_k<true>(q, k, (rows + row) * 4, 16, dst, true, 4, 1, 4, 4, 4);
+#endif
 #endif
 #endif
 #endif

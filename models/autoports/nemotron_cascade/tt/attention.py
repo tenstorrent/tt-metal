@@ -37,6 +37,14 @@ def key_bits():
     return bits
 
 
+def round_query():
+    """Approximate the fourth score product with a combined query operand."""
+    enabled = int(os.getenv("CASCADE_ROUND_QUERY", "0"))
+    if enabled not in (0, 1):
+        raise ValueError("CASCADE_ROUND_QUERY should be 0 or 1")
+    return bool(enabled)
+
+
 def split_keys():
     active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "").split(",") if i}
     if not active.issubset((5, 12, 19, 26, 33, 42)) or active and projection_mode() < 3:

@@ -566,9 +566,12 @@ if __name__ == "__main__":
     parser.add_argument("--probe-peers", action="store_true")
     parser.add_argument("--query-bits", nargs="+", type=int, choices=range(7))
     parser.add_argument("--key-bits", nargs="+", type=int, choices=range(7))
+    parser.add_argument("--round-query", nargs="+", type=int, choices=(0, 1))
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ragged", action="store_true")
     args = parser.parse_args()
+    if args.round_query and (not args.key_bits or len(args.key_bits) != len(args.round_query)):
+        parser.error("Pass one rounded query flag per key width")
     if args.key_bits and (not args.split_key or not args.query_bits or len(args.key_bits) != len(args.query_bits)):
         parser.error("Pass a key grid for each query grid, with --split-key")
     if args.split_key and attention.key_bits() and args.modes != [4]:
@@ -598,10 +601,14 @@ if __name__ == "__main__":
             if args.modes != [4]:
                 raise ValueError("Query precision sweep requires --modes 4")
             keys = args.key_bits or [attention.key_bits()] * len(args.query_bits)
-            for bits, kbits in zip(args.query_bits, keys, strict=True):
+            combined = args.round_query or [int(attention.round_query())] * len(keys)
+            for bits, kbits, rounded in zip(args.query_bits, keys, combined, strict=True):
+                if rounded and not kbits:
+                    raise ValueError("The rounded third operand requires a shared K grid")
+                os.environ["CASCADE_ROUND_QUERY"] = str(rounded)
                 os.environ["CASCADE_QUERY_BITS"] = str(bits)
                 os.environ["CASCADE_KEY_BITS"] = str(kbits)
-                print("query bits", bits, "key bits", kbits, flush=True)
+                print("query bits", bits, "key bits", kbits, "rounded", rounded, flush=True)
                 exercise(dev, args)
                 ttnn.synchronize_device(dev)
         else:

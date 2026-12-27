@@ -198,7 +198,7 @@ inline void mixer(uint32_t core) {
     const uint32_t pages = pages_for(pos), n = workers(pages, slots);
     cb_wait_front(4, cascade_query::stride);
     if (lane < n) {
-        cb_wait_front(q, cascade_query::tiles);
+        cascade_query::wait<1>(q);
         matmul_init(q, k);
         uint32_t state = 20;
         const auto width = span(pages, slots);
@@ -234,7 +234,7 @@ inline void mixer(uint32_t core) {
                 }
             }
         }
-        cb_pop_front(q, cascade_query::tiles);
+        cascade_query::pop<1>(q);
         for (uint32_t stride = 1; stride < n; stride *= 2) {
             if (lane & stride) {
                 break;

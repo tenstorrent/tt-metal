@@ -92,9 +92,9 @@ void kernel_main() {
     matmul_init(q, k);
     if (single_page(start, length)) {
         if (core < ((length + 31) / 32) * 8) {
-            cb_wait_front(q, cascade_query::tiles);
+            cascade_query::wait<1>(q);
             masked_page<1, scale>(10, 13, false);
-            cb_pop_front(q, cascade_query::tiles);
+            cascade_query::pop<1>(q);
             online_reduce_sum_fp32(14, 1);
             recip_block_inplace(14, 1);
             attention_output<1>(15, 14, out);
@@ -122,7 +122,7 @@ void kernel_main() {
         const uint32_t full = (first + 1) / 128;
         const uint32_t num = (((full + n - 1 - lane) / n) % 2) ? 15 : 12;
 #endif
-        cb_wait_front(q, heads * cascade_query::tiles);
+        cascade_query::wait<heads>(q);
 
         for (uint32_t page = lane; page * 128 < end; page += n) {
             if (page * 128 + 128 <= first + 1) {
@@ -149,7 +149,7 @@ void kernel_main() {
             state = next;
             next = last;
         }
-        cb_pop_front(q, heads * cascade_query::tiles);
+        cascade_query::pop<heads>(q);
         online_reduce_sum_fp32(state + 1, heads);
         if constexpr (serial) {
             // The saved state at level L represents the completed left

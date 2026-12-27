@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 import ttnn
 
-from .attention import key_bits, projection_mode, query_bits
+from .attention import key_bits, projection_mode, query_bits, round_query
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -527,6 +527,8 @@ def run(
                     # tiles from the column FIFO, which advances by 12
                     # except for the last 8 tiles of the O projection.
                     specs[13] = (64, ttnn.bfloat16)
+                    if attention_mode == 4 and key_bits() and round_query():
+                        specs[58] = (4, ttnn.bfloat16)
                     specs[3] = (max(24, specs[3][0] - 36), ttnn.bfloat16)
             elif output.shape[-1] not in (2304, 2560):
                 raise ValueError("Expected a 2304 or 2560-column projection with split Q")
@@ -739,6 +741,8 @@ def run(
                 defines.append(("GQA_QUERY_BITS", str(qbits)))
             if split_key and (kbits := key_bits()):
                 defines.append(("GQA_KEY_BITS", str(kbits)))
+                if mode == "ATTENTION" and round_query():
+                    defines.append(("GQA_ROUND_QUERY", "1"))
     if split_mixed:
         defines.append(("SPLIT_GQA_POST", "1"))
     if wide_projection:
