@@ -495,6 +495,29 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 
   The same position read again the same way gives the same bits. All five ways predict the text's own next token badly here (-log p 9.2 to 9.3 in the mean, entropy of the distribution 1.5): these are the chat header and the tool descriptions, which the model only reads. In the first copy fp32 does the same (first 256 tokens: 4.6 in the mean over 24 positions; the first choice at token 98 is "bash" with p 1.00 where the text has "name").
   Working hypothesis, not shown: on text the model only reads its distribution is unstable, and rounding of any kind moves it. What decides: fp32 on the same positions under noise of our size (the goldens' agent), p_ftlay (the layer where 512 and 256 + 256 part), and p_ftwrit: the same ways on tokens the model WROTE behind prompts that hold a stretch twice (end026, end030, own_swe32k) and on 128 tokens of our own answer behind long32k twice; bar set before the run: KL mean at most 0.005 between any two ways. Beside it the same ways on read text of the FIRST copy (28,929 to 29,184): if the pairs are as far apart there, repetition is not the reason.
+- **p_ftwrit, 12:23 to 12:30Z (rc 1: the bar is MISSED on two of four texts; 4d8c59d4ad0): the same ways on tokens the model wrote, bar set before the run: KL mean at most 0.005 between any two ways.**
+
+  | Text, positions scored | Repeated before them | Largest KL mean of the ten pairs | Median there | Bar | KL mean from fp32, the five ways |
+  |---|---|---|---|---|---|
+  | end026, 6,930 to 7,057 | 350 tokens | **0.0057** (2048 and 256, 32 positions) | 0.0023 | **missed** | 0.019 to 0.024 |
+  | end030, 11,559 to 11,686 | 296 and 350 tokens | **0.0054** (128 and decode, 128 positions) | 0.0016 | **missed** | 0.017 to 0.024 |
+  | own_swe32k, 35,100 to 35,221 | 268 tokens | 0.0003 | 0.0000 | met | 0.0025 to 0.0055 |
+  | long32k twice, a question, 129 positions of our own answer | 33,152 tokens | 0.0011 | 0.0000 | met | no golden |
+  | long32k, 28,929 to 29,184, read text of the first copy, no bar | nothing | 2.00 | 0.20 | - | no golden rows |
+
+  The last row answers the question about repeats at this length: text the model only reads is as far apart without any repeat (pairs 1.07 to 2.00, first choice the same at 63 to 72 %) as in copy 2 (0.79 to 1.08). On the two misses no pair of ways has a position above 0.1; on both texts every way, decode included, is about four times as far from fp32 as the ways are from each other. The limit stays; both are listed as missed until fp32 under noise has been run on them (the goldens' agent).
+- **Where the first difference comes from (on the host, 12:36Z; work/order/order.py): the order of an expert's eight slices, made larger by the bfp8 output of the half.**
+  1. A worker adds the eight slices of an expert into L1 in bf16 (p_x_c2.cpp, OUT32; frame.py:827). The first slice follows from the task's number in the list (p_x_work.cpp, `tick`), so that repeats give the same bits. The list is sorted by how many tokens of the chunk use each expert, so the number, and with it the order of the sum, depends on what else is in the chunk. Layer 1, 128 tokens of mixed4k, real weights, two random orders: the experts' sum differs by 3.4e-3, the residual behind the layer by 1.2e-4.
+  2. The half's output goes to its owners in bfp8. A small difference moves some values over a rounding edge, and each then moves by a whole step: 1.2e-4 becomes **7.4e-4, 90 % at 9.9e-4**. Measured in p_ftlay: 6.8 to 7.7e-4, 90 % at 9.1e-4 to 1.0e-3. That explains the first difference in size.
+  The other sums are not affected: over the experts they are exact on a grid of 2^-21, the matmuls add in a fixed order.
+  Two changes, on paper, nothing built:
+
+  | Change | What it does | Cost |
+  |---|---|---|
+  | the first slice follows from the expert's number, not the task's | a token's sum no longer depends on the chunk; by the code 512 and 256 + 256 should then be equal in this stage. Error against fp32 the same (3.0e-3) | no L1, one line in the kernel. Banks are asked less evenly; not measured |
+  | the sum of the slices in fp32 instead of bf16 | the experts' sum 1.3e-3 instead of 3.0e-3 from exact; behind bfp8 nothing is left of it (1.71e-3 both). The order would still move single last bits | 192 KB of L1 at 128 and 512 (free: 269, 248), 288 KB at 2048 (**free: 38, does not fit**). Time: without packing at all a unit took 7.80 us instead of 7.83, so bf16 packing is hidden; twice the bytes not measured |
+
+  Neither makes the model less sensitive or brings the answer closer to fp32: the bfp8 output is the larger rounding (1.7e-3 of the residual), and bf16 outputs changed the KL by 0.00006 when they were tried (p_rel_b8_2). The first change would only make cold and cached prompts agree where both are prefill; decode stays different.
 - **p_ftlay, 12:10 to 12:22Z (rc 0; 5347d53c67b, code of the merge): where 512 and 256 + 256 part. In the experts of layer 1, by rounding, and the same in the first copy; there is no layer where they jump apart.** Same 512 tokens behind the same state, the second 256 compared; relative difference of the residual per token, median (90 %):
 
   | Behind | 8,192 (first copy) | 32,768 (128 tokens of the first copy's end, 128 of copy 2) | 126,976 (copy 4) |
