@@ -62,6 +62,7 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 ## Long evals
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
 |---|---|---|---|---|---|---|---|
+| DeepSWE v1.1, 20 tasks | **b14** | **17/20 = 85.0 %** [64.0, 94.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 0.96 h | 337 with 4 agents, tool time included | 0 of 132038 |
 | DeepSWE v1.1, 20 tasks | b10 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.02 h | 296 with 4 agents, tool time included | 0 of 135238 |
 | Terminal-Bench 2.1, 10 tasks | b10 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.41 h | 180 with 4 agents, tool time included | 0 of 46160 |
 | AA-Omniscience v1.1, 300 public questions | b10 | **index -6.0** [-13.7, 1.7]; correct 20.0 % [15.9, 24.9], hallucination rate 32.5 % [26.9, 38.7] | report only | -5.9 (full private set, other grader) | 0.39 h, grading included | 775 with 16 users | 0 of 50999 |
@@ -69,6 +70,11 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 | Terminal-Bench 2.1, 10 tasks | b7 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.49 h (estimated 1.7 h) | 171 with 4 agents, tool time included | 0 of 54494 |
 | GPQA Diamond, all 198 | b7 | **179/198 = 90.4 %** [85.5, 93.8] | report only | none | 0.64 h | 709 with 16 users | 0 of 120555 |
 | AA-Omniscience v1.1, 300 public questions | b7 | **index -3.0** [-10.7, 4.7]; correct 21.7 % [17.4, 26.7], hallucination rate 31.5 % [25.9, 37.7] | report only | -5.9 (full private set, other grader) | 0.41 h, grading included | 707 with 16 users | 0 of 79639 |
+
+b14: DeepSWE 1678 requests; Go 5/6, TypeScript 5/6, Python 6/6, Rust 1/1, JavaScript 0/1; no agent timeout, harness error or preemption; no solve reaches for upstream code. Failed: scc-bounded-memory-spilling,
+arktype-json-schema-refs-dependencies, testem-per-launcher-reports. Largest context 334,015 tokens (median 150,495), 98.9 % of the prompt tokens of the tasks from the prefix cache; 3.2 tokens per cycle and user. **Open:** one reply (wasmi-trap-coredumps, solved,
+prompt 268,479 tokens) ran to the 65,536-token cap; the client saw about 730 tokens of reasoning and one sentence, the rest was an unfinished `bash` call, which the tool parser leaves out. It came at 632 tokens/s, so it was very predictable, probably a loop.
+Whether it is the model's own is not known yet: the prompt is rebuilt (same SHA-256, same token count) and evals/replay_capped.py continues it once the boards are free. No reply of the b7 and b10 evals looks like this.
 
 b10: DeepSWE 1636 requests, none flagged; Go 5/6, TypeScript 4/6, Python 4/6, Rust 1/1, JavaScript 1/1; largest context 325,193 tokens (median 135,784), 98.9 % of 185.9 M prompt tokens from the prefix cache. Terminal-Bench 207 requests; failed:
 raman-fitting, as on b7. No agent timeout, harness error or preemption in any of the three. The audit stopped at three solves, all read and clean: dasel-html-document-format sent one header request to the Go module proxy, a name its container
