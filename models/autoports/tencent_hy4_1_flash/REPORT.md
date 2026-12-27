@@ -177,6 +177,18 @@ All 640 tokens the model wrote in the same text, prompt of 130,431 read by prefi
 Both pass with exactly the 608 that the bound needs, so this is on the edge and no contradiction to the failed check, whose 513 positions are mostly the same ones. The 16-user program is as accurate as the one-user program there.
 Another slot with its own read of the prompt, five steps later: 640 of 640 rows of logits bit for bit equal.
 
+What the misses are, by fp32's margin between its first two tokens (logits): two causes, more close calls in this text and a larger distance of the device than at 32K.
+
+| | own_131k behind 130,304 | own_swe32k behind 16K, 24K, 32K |
+|---|---|---|
+| positions, differing | 513, 26 | 1,465, 23 |
+| margin where they differ: median, largest | 0.16, 0.70 | 0.27, 1.62 |
+| the device takes fp32's second token | 26 of 26 | 22 of 23 |
+| positions with a margin below 0.25; of those differing | 8.0 %; 49 % | 3.7 %; 20 % |
+| differing where the margin is 0.5 or more | 2 of 439 | 7 of 1,379 |
+
+These are two different texts; the same kind of text at 28K and 127K is compared in a run queued behind the first eval round.
+
 A decode step on the device's stored state, against fp32 on the same state (text of 1M tokens, 640 positions each):
 
 | Behind | KL | Top-1 |
