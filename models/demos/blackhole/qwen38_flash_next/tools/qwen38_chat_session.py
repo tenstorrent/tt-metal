@@ -3808,14 +3808,31 @@ class Qwen38TracedChain:
         # An MTP chain pads its last pass only under the MTP cost plan.
         warm_padded = chain_mtp is None or mtp_prefill_plan() == "cost"
 
-        def warm_padded_hand_off(tail_state: Any, real_rows: int, twin: Any = None) -> None:
-            model.write_chunk_pad(tail_state, real_rows)
-            model.finish_prefill(state, chunk_state, real_rows, tail=(tail_state, real_rows))
-            if twin is not None:
-                chain_mtp.chunk_extension.finish_chunk(
-                    model, prefilled=real_rows, tail=(tail_state, real_rows), long=twin
-                )
+        def warm_hand_off(body: Callable[[], None]) -> None:
+            """Compile an eager hand-off in both L1 layouts a request can meet: tilize and matmul choose their program from the
+            L1 that is free at the call, and between two passes of the lanes the transient group is allocated."""
+
+            body()
             synchronize()
+            shared = fused_module.transient_l1.live(mesh)
+            if shared is not None and shared.laid_out and not shared.allocated:
+                shared.allocate()
+                try:
+                    body()
+                    synchronize()
+                finally:
+                    shared.release()
+
+        def warm_padded_hand_off(tail_state: Any, real_rows: int, twin: Any = None) -> None:
+            def hand_off() -> None:
+                model.write_chunk_pad(tail_state, real_rows)
+                model.finish_prefill(state, chunk_state, real_rows, tail=(tail_state, real_rows))
+                if twin is not None:
+                    chain_mtp.chunk_extension.finish_chunk(
+                        model, prefilled=real_rows, tail=(tail_state, real_rows), long=twin
+                    )
+
+            warm_hand_off(hand_off)
 
         first_token = chain_mtp is None and bool(slab_forms)
         lanes_l1 = fused_module.transient_l1.live(
@@ -3898,12 +3915,15 @@ class Qwen38TracedChain:
             actual = state.position.read()
             if actual != CHUNK_ROWS:
                 raise Qwen38ChatChainError(f"warm chunk position counter {actual} vs expected {CHUNK_ROWS}")
-            model.finish_prefill(state, chunk_state, CHUNK_ROWS)
-            model.finish_prefill(state, chunk_state, CHUNK_ROWS - 1)
-            if chunk_extension is not None:
-                chunk_extension.finish_chunk(model, prefilled=CHUNK_ROWS)
-                chunk_extension.finish_chunk(model, prefilled=CHUNK_ROWS - 1)
-            synchronize()
+
+            def chunk_hand_offs() -> None:
+                model.finish_prefill(state, chunk_state, CHUNK_ROWS)
+                model.finish_prefill(state, chunk_state, CHUNK_ROWS - 1)
+                if chunk_extension is not None:
+                    chunk_extension.finish_chunk(model, prefilled=CHUNK_ROWS)
+                    chunk_extension.finish_chunk(model, prefilled=CHUNK_ROWS - 1)
+
+            warm_hand_off(chunk_hand_offs)
             actual = state.position.read()
             if actual != CHUNK_ROWS - 1:
                 raise Qwen38ChatChainError(f"warm hand-off position counter {actual} vs expected {CHUNK_ROWS - 1}")
