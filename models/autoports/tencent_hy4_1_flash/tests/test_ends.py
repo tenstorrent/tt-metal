@@ -3,13 +3,14 @@
 """What the model wants to say at one place of a text, reached as the server reached it: prompt through prefill in calls of 2048, its last token and the
 reply's through decode, forced. Made for replies that go on with a wrong special token behind their JSON (REPORT.md, "Open: replies that do not end cleanly").
 
-  python tests/test_ends.py TEXTS.json OUT.npz [one=SECONDS] [sixteen=SECONDS]      (tools/djob.sh; tables in RAM)
+  python tests/test_ends.py TEXTS.json OUT [one=SECONDS] [sixteen=SECONDS]      (tools/djob.sh; tables in RAM)
 
-TEXTS.json: [{"name", "ids": all tokens up to the place, "prompt": how many of them are the prompt, "group", ...}], most wanted first. one: with the one-user program, a
-conversation's next text from a snapshot at the last multiple of 256 they have in common, as the prefix cache does it. sixteen: 16 texts at a time, the shortest
-first, each prompt read from 0. No new text is begun after SECONDS (default 600 and 200; 0: not at all); what is left out is named.
-OUT.npz, per program P of one, sixteen: P_name, P_logits (ids FIRST.. of the vocabulary: all special tokens), P_all (log of the sum of exp(logits / 0.9) over all tokens),
-P_top (5 ids), P_topv. A check, not a measurement: the first text read once more from 0 at the end must give the same logits bit for bit."""
+TEXTS.json: [{"name", "ids": all tokens up to the place, "prompt": how many of them are the prompt, ...}], taken in the file's order. one: with the one-user program, a text
+that begins like the one before from a snapshot at the last multiple of 256 they have in common, as the prefix cache does it. sixteen: 16 texts at a time, each
+prompt read from 0. No new text is begun after SECONDS (default 600 and 200; 0: not at all); what is left out is named.
+OUT_one.npz, OUT_sixteen.npz: name, p_end, p_arg, p_think, p_other (all other ids from FIRST, the special tokens) at T 0.9 over the whole vocabulary, as ref/end_token.py judge
+reads them; logits (ids FIRST..), all (log of the sum of exp(logits / 0.9) over all tokens), top (5 ids), topv.
+A check, not a measurement: the first text read once more from 0 at the end must give the same logits bit for bit."""
 import json, os, sys, time
 
 import numpy as np
@@ -60,15 +61,17 @@ class Table:
         named = [p[i - FIRST] for i in NAMED]
         print(f"RES {self.what} {name}: " + ", ".join(f"p({i} {s}) {q:.3e}" for (i, s), q in zip(NAMED.items(), named)) + f", other ids from {FIRST} {p.sum() - sum(named):.3e}; first choice {top[0]} {np.exp(x[top[0]] / T - z):.4f}{note}", flush=True)
 
-    def out(self):
-        if not self.rows:
-            return {}
+    def npz(self):
         n, l, z, t, v = zip(*self.rows)
         l, z = np.stack(l), np.array(z)
         p = np.exp(l.astype(np.float64) / T - z[:, None])
-        named = [p[:, i - FIRST].sum() for i in NAMED]
-        print(f"RES {self.what}, sum over {len(n)} texts at T {T}: " + ", ".join(f"p({i} {s}) {q:.4f}" for (i, s), q in zip(NAMED.items(), named)) + f", other ids from {FIRST} {p.sum() - sum(named):.4f}", flush=True)
-        return {f"{self.what}_{k}": w for k, w in (("name", np.array(n)), ("logits", l), ("all", z), ("top", np.stack(t)), ("topv", np.stack(v)))}
+        named = [p[:, i - FIRST] for i in NAMED]
+        return dict(name=np.array(n), **dict(zip(("p_end", "p_arg", "p_think"), named)), p_other=p.sum(1) - sum(named), logits=l, all=z, top=np.stack(t), topv=np.stack(v), first=FIRST, T=T)
+
+    def sums(self):
+        z = self.npz()
+        print(f"RES {self.what}, sum over {len(z['name'])} texts at T {T}: " + ", ".join(f"p({i} {s}) {z[k].sum():.4f}" for (i, s), k in zip(NAMED.items(), ("p_end", "p_arg", "p_think"))) + f", other ids from {FIRST} {z['p_other'].sum():.4f}", flush=True)
+        return self
 
 
 def one_user(b, texts, seconds, slot, save, sync):
@@ -104,20 +107,16 @@ def one_user(b, texts, seconds, slot, save, sync):
             snaps[p] = min(free)
             b.snapshot_save(slot, p, snaps[p])
 
-    groups = {}
-    for t in texts:
-        groups.setdefault(t.get("group", t["name"]), []).append(t)
     left = []
-    for g in groups.values():
-        for t in sorted(g, key=lambda t: len(t["ids"])):
-            if time.time() - t0 > seconds:
-                left.append(t["name"])
-                continue
-            x, at = text(t["ids"], t["prompt"])
-            first = first or (t, x if not at else text(t["ids"], t["prompt"], False)[0])
-            out.add(t["name"], x, f"; {t['prompt']} + {len(t['ids']) - t['prompt']} tokens, from {at}, {time.time() - t0:.0f} s")
-            if len(out.rows) % 10 == 0:
-                save(out, False)
+    for t in texts:
+        if time.time() - t0 > seconds:
+            left.append(t["name"])
+            continue
+        x, at = text(t["ids"], t["prompt"])
+        first = first or (t, x)
+        out.add(t["name"], x, f"; {t['prompt']} + {len(t['ids']) - t['prompt']} tokens, from {at}, {time.time() - t0:.0f} s")
+        if len(out.rows) % 10 == 0:
+            save(out)
     sync()
     print(f"RES one: {len(out.rows)} of {len(texts)} texts in {time.time() - t0:.0f} s, {read_n} tokens read, {forced} steps; left out {left}", flush=True)
     if first:
@@ -129,7 +128,7 @@ def one_user(b, texts, seconds, slot, save, sync):
 def sixteen(b, texts, seconds, slots, save, sync):
     from models.autoports.tencent_hy4_1_flash.tt.backend_api import DecodeStep
 
-    out, t0, order, took = Table("sixteen"), time.time(), sorted(texts, key=lambda t: len(t["ids"])), 0.0
+    out, t0, order, took = Table("sixteen"), time.time(), list(texts), 0.0
     while order and time.time() - t0 + took < seconds:
         now, order, t1 = order[:16], order[16:], time.time()
         h = [np.r_[[120002, 120002], t["ids"]].astype(np.int32) for t in now]
@@ -147,7 +146,7 @@ def sixteen(b, texts, seconds, slots, save, sync):
         sync()
         took = time.time() - t1
         print(f"RES sixteen: {len(out.rows)} texts, {time.time() - t0:.0f} s", flush=True)
-        save(out, False)
+        save(out)
     print(f"RES sixteen: left out {[t['name'] for t in order]}", flush=True)
     return out
 
@@ -174,12 +173,10 @@ def main(path, to, limit):
     k1, k16 = longest // 256 + 2, size16 // 256 + 2
     os.environ["HY41_POOL_TOKENS"] = str(max(1 << 18, 2048 * -(-(1 + max(k1, 16 * k16)) // 8)))
     os.environ["HY41_SIXTEEN"], os.environ["HY41_SPEC"], os.environ["HY41_SNAPSHOTS"] = "1", "0", str(SNAPSHOTS)
-    res = {}
 
-    def save(table, last):
-        n, l, z, t, v = zip(*table.rows)
-        res.update({f"{table.what}_{k}": np.array(w) for k, w in (("name", n), ("logits", l), ("all", z), ("top", t), ("topv", v))})
-        np.savez(to + ".part.npz", first=FIRST, T=T, **res)
+    def save(table):
+        np.savez(f"{to}_{table.what}.npz", **table.npz())
+        return table
 
     print(f"RES {len(texts)} texts, {short[0]} to {longest} tokens, {sum(t['prompt'] for t in texts)} in prompts, {sum(len(t['ids']) - t['prompt'] for t in texts)} in replies", flush=True)
     slots = np.random.default_rng(11).permutation(16).tolist()
@@ -189,16 +186,15 @@ def main(path, to, limit):
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
         print("RES loaded", flush=True)
-        sync, out = lambda: ttnn.synchronize_device(m), {}
+        sync = lambda: ttnn.synchronize_device(m)
         if limit["one"]:
             b.write_pages(slots[0], 0, np.r_[1 + np.arange(k1), 0])
-            out.update(one_user(b, texts, limit["one"], slots[0], save, sync).out())
+            save(one_user(b, texts, limit["one"], slots[0], save, sync).sums())
         if limit["sixteen"]:
             for u, s in enumerate(slots):
                 b.write_pages(s, 0, np.r_[1 + u * k16 + np.arange(k16), 0])
-            out.update(sixteen(b, [t for t in texts if len(t["ids"]) <= size16], limit["sixteen"], slots, save, sync).out())
+            save(sixteen(b, [t for t in texts if len(t["ids"]) <= size16], limit["sixteen"], slots, save, sync).sums())
             check("16 users: no wait gave up", not (stuck(b.sixteen.d, "16 users") if b.arena.now == "sixteen" else False))
-        np.savez(to, first=FIRST, T=T, **out)
         b.close()
     print("RES", "PASS" if ok else "FAIL", flush=True)
     sys.exit(not ok)
