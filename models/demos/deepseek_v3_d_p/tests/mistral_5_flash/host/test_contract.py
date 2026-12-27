@@ -144,12 +144,12 @@ def test_flash_moe_config_and_fabric(cfg, monkeypatch):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_all_block_sweep(cfg, rank):
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.block_limits import TRACE_US, block_cases
+    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_block_cases
 
-    jobs = list(block_cases(cfg, rank))
+    jobs = list(flash_block_cases(cfg, rank))
     assert len(set(jobs)) == len(jobs)
     assert Counter(k for k, _ in jobs) == {"ffn": 2, "moe": 18, "gdp": 20, "dsa": 6}
-    assert sum(len(TRACE_US[k]) if k in {"gdp", "dsa"} else 1 for k, _ in jobs) == 84
+    assert sum({"gdp": 2, "dsa": 4}.get(k, 1) for k, _ in jobs) == 84
     assert [i for k, i in jobs if k in {"gdp", "dsa"}] == list(range(rank * 26, (rank + 1) * 26))
     assert [i for k, i in jobs if k == "ffn"] == ([50, 51] if rank else [0, 1])
     for k, i in jobs:
@@ -162,7 +162,7 @@ def test_all_block_sweep(cfg, rank):
 
 def test_moe_layer_sweep(cfg, expect_error):
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import moe_layers
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.block_inputs import serving_moe_layers
+    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import serving_moe_layers
 
     top, bottom = serving_moe_layers(cfg)
     assert len(top) == len(bottom) == 18

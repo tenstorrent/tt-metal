@@ -13,14 +13,13 @@ import torch
 import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import check_worker_l1
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routed_cache
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 from tt_py_test_utils_common.measure.accuracy import assert_accurate, nrmse, pcc
 
 
@@ -32,15 +31,6 @@ def metrics(actual, expected):
         return dict(pcc=float(pcc(expected, actual)), nrmse=float(nrmse(expected, actual, floor=1e-12)))
     except ValueError as error:
         raise ValueError("Invalid comparison") from error
-
-
-def within_tolerance(pcc, nrmse):
-    return pcc >= 0.99 and nrmse <= 0.10
-
-
-def routed_cache(mesh, checkpoint):
-    folder = FlashAdapter().weight_cache_path(tuple(mesh.shape))
-    return None if folder is None else claim_routed_cache(folder, checkpoint, mesh.arch())
 
 
 @contextmanager
@@ -61,15 +51,6 @@ def isolated_layers(mesh, indices, *, width, users):
                 layer.attention.release_sparse_mla_overlap_manager()
         release_blocks(mesh)
         weights.ckpt.close()
-
-
-def check_worker_l1(mesh):
-    """Verify the effective per-core split once, outside the timed window."""
-    main, small = (
-        ttnn.get_memory_view(mesh, kind).total_bytes_per_bank for kind in (ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL)
-    )
-    print(f"Flash worker L1 main={main} small={small} total={main + small}", flush=True)
-    assert small == FlashConfig.L1_SMALL_SIZE
 
 
 def stage_params(rank, width):

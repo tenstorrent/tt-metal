@@ -15,7 +15,7 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import tp_axis_is_wrapped
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_checkpoint, tp_axis_is_wrapped
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     deallocate_state,
@@ -309,3 +309,58 @@ def test_synthetic_kimi_k3_perf(
             },
         )
     gate(f"kimi_k3 KDA layer {layout}", results, trace_pcc)
+
+
+# Start at zero and resume a nonempty slot 320 rows into the third SP shard.
+FLASH_KDA_US = {0: 1320, 1600: 1360}
+
+
+@flash_checkpoint("gdp", 2)
+def test_checkpoint_layer_perf(mesh_device, device_params, layer, flash_layer):
+    import hashlib
+
+    from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
+    from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from tt_py_test_utils_common.measure.accuracy import assert_accurate
+    from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
+
+    block, values = flash_layer
+    state = block.stage.allocate_caches(mesh_device)
+    chunk = block.stage.layout.chunk
+    x = chunk_to_device(mesh_device, values["attn_norm"].bfloat16()[None, None], [2, 3])
+
+    def step(data, start=0, length=chunk):
+        return block.attention.forward_slot(
+            data, state.kda_states, layer=block.local, slot=1, start=start, length=length
+        )
+
+    def snapshot(end):
+        digest = hashlib.sha256()
+        for tensor in state.kda_states.load(block.local, 1, end, end, chunk_size=chunk)[:2]:
+            for shard in ttnn.get_device_tensors(tensor):
+                host = ttnn.to_torch(shard).contiguous()
+                assert torch.isfinite(host).all()
+                digest.update(host.view(torch.uint8).numpy())
+            ttnn.deallocate(tensor)
+        return digest.hexdigest()
+
+    failures = []
+    for start, limit in FLASH_KDA_US.items():
+        data = x
+        if start:
+            perm = rotate_chunk_tokens(list(range(chunk)), start, mesh_device.shape[0])
+            data = chunk_to_device(mesh_device, values["attn_norm"][perm].bfloat16()[None, None], [2, 3])
+        actual, times = measure_replays(
+            mesh_device,
+            lambda: step(data, start),
+            reset=(lambda: ttnn.deallocate(step(x, length=start))) if start else None,
+            state_digest=lambda: snapshot(start + chunk),
+        )
+        label = f"Flash F1 L{layer} KDA prior={start}"
+        if not start:
+            assert_accurate(values["attn_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
+        print(label, times)
+        failures.append(median_ceiling(label + " trace", [t * 1000 for t in times["replay_ms"]], limit, count=15))
+    assert_no_perf_failures(failures)

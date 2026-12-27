@@ -5,111 +5,16 @@
 
 import argparse
 import json
-from itertools import product
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config, moe_layers
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import fingerprint
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import check_checkpoint, fingerprint
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.graph import run_block
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
-
-
-def input_metadata(file, layer, start):
-    """Common fixture identity check for preflight and materialization."""
-    meta = file.metadata()
-    if int(meta["layer"]) != layer or int(meta.get("start", "0")) != start:
-        raise ValueError("Block fixture names a different layer or start")
-    return meta["source"], json.loads(meta["checkpoint_inputs"])
-
-
-def check_checkpoint(checkpoint, inputs):
-    for name, want in inputs.items():
-        if fingerprint(checkpoint / name) != want:
-            raise ValueError(f"Checkpoint mismatch for {name}")
-
-
-def load_inputs(path, checkpoint, i, start=0):
-    """Load the exact layer and chunk used by the hardware timing and host storage controls."""
-    with safe_open(str(path / f"{start}-L{i}.safetensors"), framework="pt") as file:
-        source, inputs = input_metadata(file, i, start)
-        check_checkpoint(checkpoint, inputs)
-        return {k: file.get_tensor(k) for k in file.keys()}, source
-
-
-def serving_moe_layers(cfg, pair=None):
-    """Keep both ranks in lockstep for the complete sweep or a single selected pair."""
-    top, bottom = (moe_layers(cfg, rank) for rank in (0, 1))
-    if len(top) != 18 or len(bottom) != 18:
-        raise ValueError("Expected 18 MoE layers on each stage")
-    if pair is None:
-        return top, bottom
-    parts = pair.split(",")
-    if len(parts) != 2 or not all(i.isdecimal() for i in parts):
-        raise ValueError("M5_MOE_PAIR requires two layer numbers, e.g. 5,41")
-    first, second = map(int, parts)
-    if first not in top or second not in bottom:
-        raise ValueError("M5_MOE_PAIR requires one top and one bottom MoE layer in that order")
-    return [first], [second]
-
-
-def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts, layers):
-    """Check small headers against the CPU replay before occupying either tray half."""
-    if (
-        manifest["profile"] != "torch-fp32-bf16-weights-no-fp8"
-        or manifest["chunk_size"] != CHUNK
-        or len(manifest["tokens"]) < starts[-1] + CHUNK
-    ):
-        raise ValueError("Expected complete FP32 reference chunks at the requested offsets")
-    check_checkpoint(checkpoint, manifest["inputs"])
-    for layer, start in product(layers, starts):
-        keys = {"shortcut", "ffn_norm", "router", "shared_out", "routed_out"}
-        key = f"{start}-L{layer}"
-        with safe_open(inputs / f"{key}.safetensors", framework="numpy") as f:
-            source, checkpoint_inputs = input_metadata(f, layer, start)
-            if source != manifest["records"][key] or checkpoint_inputs != manifest["inputs"]:
-                raise ValueError(f"Activation source mismatch for {key}")
-            if "routed_projected_v1" in f.keys():
-                keys.add("routed_projected_v1")
-            for tensor in keys:
-                width = FlashConfig.NUM_ROUTED_EXPERTS if tensor == "router" else cfg["hidden_size"]
-                if (
-                    tensor not in f.keys()
-                    or f.get_slice(tensor).get_shape() != [CHUNK, width]
-                    or f.get_slice(tensor).get_dtype() != "F32"
-                ):
-                    raise ValueError(f"Missing or invalid {tensor} in {key}")
-
-
-def serving_moe_inputs(cfg, checkpoint, env):
-    """Check both ranks' four independent B1 calls before opening the Galaxy."""
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.block_limits import (
-        moe_fixture_starts,
-        moe_replay_groups,
-    )
-
-    groups = moe_replay_groups(
-        env["M5_BLOCK_INPUTS"],
-        moe_fixture_starts(chunks=3),
-        env["M5_GOLDEN"],
-        json.loads(env.get("M5_MOE_EXTRA_REPLAYS", "[]")),
-    )
-    if len(groups) != 2 or list(groups[1][1]) != [53760]:
-        raise ValueError("Expected three initial MoE chunks and one independent chunk at 53760")
-    primary, other = (manifest for _, _, manifest in groups)
-    if primary["tokens"][: 3 * CHUNK] == other["tokens"][: 3 * CHUNK]:
-        raise ValueError("The two MoE prompts must be distinct")
-    if not primary["inputs"] or primary["inputs"] != other["inputs"]:
-        raise ValueError("MoE prompts must use the same checkpoint")
-    top, bottom = serving_moe_layers(cfg, env.get("M5_MOE_PAIR"))
-    for folder, starts, manifest in groups:
-        _check_moe_inputs(cfg, checkpoint, folder, manifest, starts, top + bottom)
-    return (top, bottom), groups
 
 
 def conversion_errors(ref, layer, record, values):
@@ -179,7 +84,7 @@ def build(checkpoint, replay, dest, layers, start=0, *, routed_bfp4=False):
             if "router" in values:
                 torch.testing.assert_close(values["router"], record["router"], rtol=0, atol=0)
                 if routed_bfp4:
-                    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import stored_routed
+                    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import stored_routed
 
                     packed = stored_routed(ref, i, values["shortcut"], values["router"])
                     values["routed_projected_v1"] = packed.contiguous()

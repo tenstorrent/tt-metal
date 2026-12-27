@@ -14,7 +14,7 @@ import numpy as np
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, decode_forward_metadata, pad_chunks
 from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners import prefill_producer as producer
-from models.demos.common.prefill.tests.producer_inputs import fixed_forwards, manifest_producer
+from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, fixed_forwards, manifest_producer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
@@ -131,7 +131,6 @@ def slot_tokens(slot, positions):
 
 
 # Each group of 16 covers partials, full chunks and continuations. Slot IDs make the prompts distinct.
-STAGE_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
 BOUNDARY_LENGTHS = STAGE_LENGTHS * (FlashConfig.MAX_USERS // len(STAGE_LENGTHS))
 
 

@@ -35,39 +35,60 @@ GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse
 scaled-FP8 cache / dense ring-MLA baseline. Narrow with -k, e.g. -k "glm_5_3 and cold and kv_scaled_fp8".
 """
 
+import hashlib
+import json
+import os
 import time
+from contextlib import ExitStack, contextmanager
+from statistics import median
+from unittest.mock import patch
 
 import pytest
 import torch
+from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING, acknowledge_corruptible
 
 import ttnn
 from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_checkpoint, flash_stage_mesh, model_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate, median_ceiling
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_replays
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
+    dsa_row_counts,
+    global_ids,
+    selected_rows,
+)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CI_RUN,
     GATE_CASES,
     LONG_CACHE_TOKENS,
+    M5_REAL_DATA_LAYERS,
     REAL_DATA_CASES,
     REAL_GATED,
     SCENARIO_CACHE_TOKENS,
     WARM_CACHE_TOKENS,
     build_sparse_perf_case,
     case_sp_axis,
+    chunk_to_device,
     detect_box,
+    flash_prefixes,
+    flash_real_cases,
     gate_params,
+    prefix_steps,
     real_data_for,
     real_data_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, LAYERS_PER_STAGE, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.accuracy import assert_accurate
 from tt_py_test_utils_common.measure.timing import time_untraced
 from tt_py_test_utils_common.measure.trace import time_traced
+from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 # Host time in ms through device synchronization for one chunk. Each tuple contains
@@ -311,8 +332,6 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
 
 def _real_cases(request, mesh_device, device_params, variant, case_name, layer, data):
     if variant.name == "mistral_5_flash":
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import flash_real_cases
-
         yield from flash_real_cases(mesh_device, request, layer, data)
         return
     real_data = real_data_for(variant.name, layer)
@@ -468,3 +487,146 @@ def test_mla_chunked_perf(
     )
     for start, untraced_ms, traced_ms in rows:
         print(f"  cache depth {start:>7}: untraced {untraced_ms:.3f} ms, traced {traced_ms:.3f} ms")
+
+
+# Full aligned queries. A partial final chunk has a separate trace check.
+FLASH_DSA_US = {0: 1300, WARM_CACHE_TOKENS: 1950, LONG_CACHE_TOKENS: 4950, (DEPTH // CHUNK - 1) * CHUNK: 7200}
+
+
+@flash_checkpoint("dsa", 3)
+def test_sparse_mla_checkpoint_perf(mesh_device, device_params, layer, flash_layer):
+    """Use one populated history for all probes. Keep captured coding data in the real-data cases."""
+    from itertools import chain
+
+    block, values = flash_layer
+    att = block.attention
+    cache = block.stage.allocate_caches(mesh_device)
+    x = chunk_to_device(mesh_device, values["attn_norm"].bfloat16()[None, None], [2, 3])
+    starts = list(FLASH_DSA_US)[1:]
+    failures = []
+    for start, data in chain([(0, x)], prefix_steps(att, cache, 1, starts)):
+        label = f"Flash F1 L{layer} DSA prior={start}"
+        stats = {}
+
+        @contextmanager
+        def observe():
+            with selected_rows(att) as picked:
+                yield
+            ids = global_ids(mesh_device, picked.pop())
+            counts = dsa_row_counts(ids.numpy(), start)
+            if start:
+                assert min(counts["historical"]) > 2 * ids.shape[-1], "Collapsed DSA history"
+            scratch = att._sparse_kv_gather_buffer
+            stats.update(
+                kv_rows=counts,
+                topk_sha256=hashlib.sha256(ids.numpy()).hexdigest(),
+                kv_transfer="dispatch" if att._full_layer_dispatches(start, None) else "overlap",
+                scratch_rows=scratch.shape[2],
+                row_bytes=scratch.buffer_aligned_page_size(),
+            )
+
+        def step():
+            y = att(data, cache, slot=1, start=start, end=start + CHUNK)
+            if TRACE_ALLOC_TRACKING:
+                acknowledge_corruptible(y)
+            return y
+
+        actual, times = measure_replays(mesh_device, step, controller=att.set_trace_controller, observe=observe())
+        if not start:
+            assert_accurate(values["attn_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
+        stats.update(output_sha256=hashlib.sha256(actual.contiguous().numpy()).hexdigest())
+        print(label, json.dumps({**stats, **times}, allow_nan=False))
+        failures.append(
+            median_ceiling(label + " trace", [t * 1000 for t in times["replay_ms"]], FLASH_DSA_US[start], count=15)
+        )
+    assert_no_perf_failures(failures)
+
+
+@contextmanager
+def transport_traces(att, run):
+    """Capture both production paths over the same cache, input and device scalars."""
+    mesh, planner = att.mesh, att._dispatch
+    initial = planner.full_layers_dispatch
+    with ExitStack() as stack:
+        traces = {}
+        for flag in (True, False):
+            planner.full_layers_dispatch = flag
+            try:
+                trace = TracedStep(
+                    mesh, run, attach=att.set_trace_controller, detach=lambda: att.set_trace_controller(None)
+                )
+                traces[flag] = stack.enter_context(trace).capture()
+                # Every replay overwrites its output. Keep both cache buffers tracked.
+                acknowledge_corruptible(trace.output)
+            finally:
+                planner.full_layers_dispatch = initial
+                att.set_trace_controller(None)
+        yield traces
+
+
+@pytest.mark.uncollect_if(
+    pred=lambda synthetic, **_: not os.getenv("M5_CHECKPOINT") or (not synthetic and not os.getenv("M5_DSA_TRACE"))
+)
+@skip_with_llk_assert("LLK assertions perturb kernel timing")
+@skip_with_watcher("Watcher perturbs kernel timing")
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "i,starts,synthetic",
+    [
+        pytest.param(
+            i,
+            [SPARSE_DISPATCH_FROM + j * CHUNK for j in (-1, 0, 1)],
+            False,
+            id=f"stage{i // LAYERS_PER_STAGE}-layer{i}-switch",
+        )
+        for i in FlashConfig.DSA_LAYERS
+    ]
+    + [
+        pytest.param(i, starts, synthetic, id=f"stage{i // LAYERS_PER_STAGE}-layer{i}-long-{kind}")
+        for i in M5_REAL_DATA_LAYERS.values()
+        for starts, synthetic, kind in (
+            ([REAL_DATA_CASES["512k"]], False, "code-debug-512k"),
+            ([REAL_DATA_CASES["512k"], (DEPTH // CHUNK - 1) * CHUNK], True, "synthetic-512k-1m"),
+        )
+    ],
+)
+@flash_stage_mesh(trace_region_size=64 << 20)
+def test_dsa_crossover(mesh_device, device_params, request, i, starts, synthetic):
+    """Compare flat top-k beside HBAG and two-level top-k followed by dispatch. Report only."""
+    clock = hold_full_cpu_clock()
+    request.addfinalizer(clock.restore)
+    inputs = flash_prefixes(mesh_device, request, i, starts, synthetic=synthetic, crossover=True)
+    for start, args in zip(starts, inputs, strict=True):
+        _compare(i, start, *args)
+
+
+def _compare(i, start, att, source, cache, slot, x, step):
+    mesh = att.mesh
+    end = start + CHUNK
+    # Force the two-level search also on the chunk just before the production
+    # switch. The gather branch always uses flat top-k. Ties can select different
+    # keys, so compare each trace with its own host-addressed result.
+    composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
+    expected, result = {}, dict(layer=i, start=start, synthetic=source is None)
+    with patch.object(att, "two_level_from", min(end, FlashConfig.TWO_LEVEL_FROM)):
+        for flag, key in enumerate(("gather", "dispatch")):
+            with selected_rows(att) as picks:
+                out = att._forward(x, cache, slot, start, end, None, compact=bool(flag))
+            ids = global_ids(mesh, picks[0])
+            counts = dsa_row_counts(ids.numpy(), start)
+            result[key] = dict(history=counts["historical"], current=counts["current"], samples=[])
+            expected[flag] = ttnn.to_torch(out, mesh_composer=composer).clone()
+            ttnn.deallocate(out)
+        with transport_traces(att, step) as traces:
+            for flag, trace in traces.items():
+                trace.replay()
+                actual = ttnn.to_torch(trace.output, mesh_composer=composer)
+                torch.testing.assert_close(actual, expected[flag], rtol=0, atol=0)
+            for j in range(15):
+                for flag in (j % 2, 1 - j % 2):
+                    ms = time_traced(traces[flag])[0]
+                    if j >= 2:
+                        result["dispatch" if flag else "gather"]["samples"].append(ms)
+    for name in ("gather", "dispatch"):
+        result[name]["ms"] = median(result[name]["samples"])
+    print("Flash DSA crossover", json.dumps(result), flush=True)
