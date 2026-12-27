@@ -12,13 +12,20 @@ from .attention import key_bits, projection_mode, pv_defines, pv_mode, round_que
 KERNELS = Path(__file__).parent / "kernels"
 
 
-def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None):
+def run(
+    mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None, paired_output=False
+):
     """Use the first position of metadata and row zero of page_table.
 
     Per-rank BF16 tile shapes are [T,1280], [T,2304] or [T,2560], [T,1024] or [T,2048] and two to four
     [pages,128,128] cache buffers, with T = ceil(length/32)*32.
     """
+    from .projection_planes import clipped_planes
+
     split_mixed = output.shape[-1] == 2048
+    dense = paired_output and clipped_planes()
+    if dense and (not split_mixed or projection_mode() != 4):
+        raise ValueError("Clipped GQA projection requires split Q and output using mode 4")
     split_key = projected.shape[-1] == 2560
     split_value = split_key and len(aux) == 4
     paired_pv = split_value and pv_mode(aux) == 2
@@ -161,6 +168,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                         else []
                     )
                     + ([("SPLIT_GQA_POST", "1")] if split_mixed else [])
+                    + ([("CLIP_DENSE", "1")] if dense else [])
                     + ([("CASCADE_LONG_TAILS", "1")] if long_tails else [])
                     + ([("CASCADE_FIXED_PEAK", "1")] if fixed_peak else [])
                     + ([("CASCADE_UNITY", "1")] if unity else []),

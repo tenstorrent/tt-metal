@@ -63,7 +63,7 @@ def cpu(x, w, i):
     return dict(q=q, k=k, v=v, mixed=mixed, y=x + linear(mixed, "o"))
 
 
-def verify_layout(mesh, z, m, mapping, projected, width, n, split_value):
+def verify_layout(mesh, z, m, mapping, projected, width, n, split_value, paired):
     """Replay packed offsets and traced partial lengths against the full launch."""
     assert n in (32, 128, 256, 512, 1024)
     baseline = download(m, width)
@@ -89,6 +89,7 @@ def verify_layout(mesh, z, m, mapping, projected, width, n, split_value):
                 mapping,
                 128 if packed else n,
                 packed_start=start if packed else None,
+                paired_output=paired,
             )
         actual = download(result, width)
         torch.testing.assert_close(actual[:, :count], baseline[:, :count], atol=0, rtol=0)
@@ -145,6 +146,8 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
     metadata = ttnn.to_device(host_tensor(mesh, meta), mesh)
     mapping = ttnn.to_device(host_tensor(mesh, table), mesh)
 
+    paired = n > 32 and "prompt_down" in layer
+
     def pair():
         for site in (0, 1):
             if n < 32:
@@ -165,7 +168,7 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
                 prompt_projection.project(mesh, inputs, layer, z)
             else:
                 run(mesh, 32, "PROJECTION_ONLY", 40, inputs, layer["gamma"], layer["up"], None, z)
-            attention_prefill.run(mesh, z, mixed, cache, metadata, mapping, n)
+            attention_prefill.run(mesh, z, mixed, cache, metadata, mapping, n, paired_output=paired)
             if n > 32:
                 prompt_projection.post(mesh, inputs, mixed, layer, output, ring)
             else:
@@ -192,7 +195,7 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
             m = h + l
         result["mixed"] = m.transpose(0, 1).reshape(n, -1)
         if args.verify_joins:
-            verify_layout(mesh, z, mixed, mapping, qkv, mixed_width, n, args.split_value)
+            verify_layout(mesh, z, mixed, mapping, qkv, mixed_width, n, args.split_value, paired)
     err = {name: compare(val, ref[name][first : first + n])["rel"] for name, val in result.items()}
     for i, name in enumerate(names):
         values = download(cache[i], 128)
@@ -258,7 +261,7 @@ def decode_history(mesh, pool, layer, cache, mapping, args):
             print("B1 exact us", position, gather, us, flush=True)
 
 
-def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, share):
+def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, share, paired):
     """Run both V schedules at the last page and compare all ranks."""
     for writer in (1, 0, 1):
         os.environ["CASCADE_GQA_SHARE" if share else "CASCADE_GQA_V_WRITER"] = str(writer)
@@ -275,6 +278,7 @@ def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, share):
                     mapping,
                     n,
                     packed_start=896 if n == 128 else None,
+                    paired_output=paired,
                 )
 
             call()
@@ -322,6 +326,7 @@ def max_teacher(mesh, pool, weights, args):
     inputs = upload(mesh, x, dtype=ttnn.float32)
     output = upload(mesh, torch.zeros_like(x), dtype=ttnn.float32)
     layer = load_layer(mesh, weights, 5, "*", 16)
+    paired = "prompt_down" in layer
     ring = Collective(mesh, 32, pool)
     gamma, params = weights.layer(5)
     qref = F.linear(F.rms_norm(x, (2688,), gamma.float(), 1e-5), params["q_proj.weight"].float()).view(n, 32, 128)
@@ -360,7 +365,7 @@ def max_teacher(mesh, pool, weights, args):
         mixed = upload(mesh, torch.zeros(4, n, m_width), True)
 
         def mix():
-            attention_prefill.run(mesh, z, mixed, cache, positions[0], mapping, n)
+            attention_prefill.run(mesh, z, mixed, cache, positions[0], mapping, n, paired_output=paired)
 
         def step():
             prompt_projection.project(mesh, inputs, layer, z)
@@ -410,11 +415,13 @@ def max_teacher(mesh, pool, weights, args):
             # sequence of eight 128-row appends.
             scratch = upload(mesh, torch.full((4, n, m_width), -37.0), True)
             for offset, meta in enumerate(positions):
-                attention_prefill.run(mesh, z, scratch, cache, meta, mapping, 128, packed_start=offset * 128)
+                attention_prefill.run(
+                    mesh, z, scratch, cache, meta, mapping, 128, packed_start=offset * 128, paired_output=paired
+                )
             torch.testing.assert_close(download(scratch, m_width), baseline, atol=0, rtol=0)
             print("L5 T1024 and eight T128 exact", mode, flush=True)
         if args.probe_v or args.probe_peers:
-            prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, args.probe_peers)
+            prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, args.probe_peers, paired)
         if args.gathers:
             decode_history(mesh, pool, layer, cache, mapping, args)
 

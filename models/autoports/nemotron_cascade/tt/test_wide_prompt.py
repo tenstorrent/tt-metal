@@ -84,8 +84,10 @@ def probe(mesh, pool, weights, idx, lengths, embeddings, profile):
             else:
                 prompt_projection.project(mesh, x, args, z, **embed)
 
+        paired = length > 32 and "prompt_down" in args
+
         def scan():
-            mamba_prefill.run(mesh, z, mix, args["aux"], meta, length)
+            mamba_prefill.run(mesh, z, mix, args["aux"], meta, length, paired_output=paired)
 
         def last():
             if length == 32:
@@ -119,7 +121,7 @@ def probe(mesh, pool, weights, idx, lengths, embeddings, profile):
             shifted[:, :-128] = shards(z)[:, 128:]
             src = upload(mesh, shifted, True, dtype=dtype)
             result = upload(mesh, torch.zeros_like(shards(mix)), True)
-            mamba_prefill.run(mesh, src, result, args["aux"], restored, length)
+            mamba_prefill.run(mesh, src, result, args["aux"], restored, length, paired_output=paired)
             assert torch.equal(shards(result)[:, : n - 128], shards(mix)[:, 128:n])
             for part, got in zip(captured, cache_state(args, 1), strict=True):
                 assert torch.equal(part, got)

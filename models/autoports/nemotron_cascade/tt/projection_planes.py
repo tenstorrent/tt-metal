@@ -2,7 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Split a dense [rank,K,N] checkpoint matrix into two lossless BF16 planes."""
 
+import os
+
 import torch
+
+
+def clipped_planes():
+    """Clip only BF16 paired prompt layers. Original decode weights stay intact."""
+    value = os.getenv("CASCADE_PLANE_CLIP", "0")
+    if value not in {"0", "1"}:
+        raise ValueError("CASCADE_PLANE_CLIP must be 0 or 1")
+    return value == "1"
 
 
 def page_layers(layers, selection):
@@ -28,7 +38,13 @@ def planes(weight):
     # remainder exactly. Each core loads pairs of consecutive K tiles.
     w = weight.float().reshape(ranks, k // 32, 4, 8, n)
     scale = torch.exp2(torch.frexp(w.abs().amax(dim=3, keepdim=True))[1].float() - 5)
-    upper = (w / scale).round() * scale
+    coeff = (w / scale).round()
+    if clipped_planes():
+        # Four high fraction bits on the weights and six on the input
+        # fill the ten aligned product bits. Rounding up across a
+        # power of two would raise the shared alignment exponent.
+        coeff.clamp_(-31, 31)
+    upper = coeff * scale
     pair = torch.stack((upper, w - upper), dim=2).bfloat16()
     assert torch.equal(pair.float().sum(dim=2), w)
     return pair.reshape(ranks, 2 * k, n)

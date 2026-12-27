@@ -427,12 +427,17 @@ def _run(
     if planes == 2:
         if scan is not None or (not post and int(os.getenv("CASCADE_PROMPT_PHASE", "1")) & 4):
             raise ValueError("Dense planes require the full K column before group zero")
-        bits = int(os.getenv("CASCADE_PLANE_BITS", "5"))
+        from .projection_planes import clipped_planes
+
+        clip = clipped_planes()
+        bits = 6 if clip else int(os.getenv("CASCADE_PLANE_BITS", "5"))
         if bits not in (3, 4, 5, 6):
             raise ValueError("Use three to six input bits with paired projection weights")
         flags.append(("DENSE_PLANES", "2"))
         if not post:
             assert dict(flags)["FACE_SPLIT_K"] == "8"
+            if clip:
+                flags.append(("CLIP_DENSE", "1"))
             flags = [(k, str(bits) if k == "FACE_SPLIT_BITS" else v) for k, v in flags]
     if pipeline:
         flags.append(("PIPE_POST", "1"))

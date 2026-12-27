@@ -152,7 +152,16 @@ def probe(mesh, pool, weights, args, idx):
                     ):
                         for zi, (src, metadata, embedding) in zip(z, inputs, strict=True):
                             lookup = (embedding["ids"], tables) if folded else None
-                            mamba_prefill.run(mesh, zi, mix, layer["aux"], metadata, BLOCK, folded=lookup)
+                            mamba_prefill.run(
+                                mesh,
+                                zi,
+                                mix,
+                                layer["aux"],
+                                metadata,
+                                BLOCK,
+                                folded=lookup,
+                                paired_output="prompt_down" in settings,
+                            )
                             prompt_projection.post(mesh, src, mix, settings, y, ring, **embedding)
                             values = shards(mix)
                             result = values[:, :, :1024] + values[:, :, 1024:]

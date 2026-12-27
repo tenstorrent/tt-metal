@@ -60,10 +60,11 @@ class PackedPrompt:
 
         for i, (meta, table) in enumerate(zip(self.meta, self.tables, strict=True)):
             args = (self.model.mesh, z, mixed, layer["aux"], meta)
+            paired = "prompt_down" in layer
             if layer["mode"] == "MAMBA":
-                mamba_prefill.run(*args, 128, packed_start=i * 128, folded=folded)
+                mamba_prefill.run(*args, 128, packed_start=i * 128, folded=folded, paired_output=paired)
             else:
-                attention_prefill.run(*args, table, 128, packed_start=i * 128)
+                attention_prefill.run(*args, table, 128, packed_start=i * 128, paired_output=paired)
 
     def warmup(self):
         import ttnn

@@ -155,9 +155,20 @@ class Prompt:
                 if packed is not None:
                     packed.mix(z, mixed, layer, folded=folded)
                 elif layer["mode"] == "MAMBA":
-                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, self.length, folded=folded)
+                    mamba_prefill.run(
+                        mesh,
+                        z,
+                        mixed,
+                        layer["aux"],
+                        m.meta,
+                        self.length,
+                        folded=folded,
+                        paired_output="prompt_down" in layer,
+                    )
                 else:
-                    attention_prefill.run(mesh, z, mixed, layer["aux"], m.meta, m.table, self.length)
+                    attention_prefill.run(
+                        mesh, z, mixed, layer["aux"], m.meta, m.table, self.length, paired_output="prompt_down" in layer
+                    )
                 prompt_projection.post(mesh, x, mixed, layer, y, self.collective, **embed)
             x = y
             if observe is not None:

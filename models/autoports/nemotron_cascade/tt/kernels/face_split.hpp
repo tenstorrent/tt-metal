@@ -60,6 +60,13 @@ inline void split_face_row() {
             q = sfpi::min(limit, sfpi::max(-limit, q));
         }
 #endif
+#ifdef CLIP_DENSE
+        if constexpr (fraction == 6) {
+            const sfpi::vFloat limit = sfpi::copyexp(sfpi::vFloat(1.984375f), peak);
+            p = sfpi::min(limit, sfpi::max(-limit, p));
+            q = sfpi::min(limit, sfpi::max(-limit, q));
+        }
+#endif
         sfpi::dst_reg[0] = p;
         sfpi::dst_reg[1] = q;
         sfpi::dst_reg[32 * low_tiles] = a - p;

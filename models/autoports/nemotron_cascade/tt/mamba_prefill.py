@@ -42,6 +42,7 @@ def run(
     scan_overlap=0,
     scan_release=None,
     folded=None,
+    paired_output=False,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -62,6 +63,7 @@ def run(
     import ttnn
 
     from .mamba import face_bits, face_k
+    from .projection_planes import clipped_planes
 
     wide = aux[2].dtype == ttnn.float32
     # FP32 Dst alone does not select the higher degree Blackhole softplus.
@@ -78,6 +80,9 @@ def run(
     if readout and (readout not in (1, 2, 3) or not row_dt or not grids & 1 or face_k() != 8):
         raise ValueError("Readout needs mask 1..3, causal dt on W and a K8 W grid")
     output_bits = int(os.getenv("CASCADE_SCAN_OUTPUT_BITS", "0")) if wide else 0
+    dense = paired_output and clipped_planes()
+    if dense:
+        output_bits = 6
     if output_bits and (output_bits not in range(3, 7) or not grids or face_k() != 8):
         raise ValueError("Wide SSD output grid needs a K8 scan and 3..6 fraction bits")
     state_bits = int(os.getenv("CASCADE_SCAN_STATE_BITS", "0")) if wide else 0
@@ -267,6 +272,7 @@ def run(
                 + ([("SCAN_PAIRED_BITS", str(paired))] if paired else [])
                 + ([("SCAN_STATE_BITS", str(state_bits))] if state_bits else [])
                 + ([("SCAN_READOUT", str(readout))] if readout else [])
+                + ([("CLIP_DENSE", "1")] if dense else [])
                 + ([("SCAN_OUTPUT_BITS", str(output_bits))] if output_bits else [])
                 + ([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
