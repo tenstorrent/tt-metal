@@ -67,7 +67,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         // One unpack MOP run covers the whole block (MOP outer loop = tiles_in_block, L1 tile idx auto-increments).
-        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, tiles_in_block);
+        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en, EltwiseBinaryReuseDestType::NONE, is_fp32_dest_acc_en /*HOLD_UNUSED_SRC*/>(bfd_unpack, tensor_shape_A, tiles_in_block);
         PROFILER_SYNC();
     }
     {
@@ -80,13 +80,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             const std::uint32_t src_handshake_iters = LOOP_FACTOR * TILE_CNT;
-            if constexpr (is_fp32_dest_acc_en)
-            {
-                // 32-bit datacopy uses ELWADD and consumes both the selected
-                // source and the dummy source produced by unpack.
-                _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(src_handshake_iters);
-            }
-            else if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
+            if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
             {
                 _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(src_handshake_iters);
             }
@@ -153,7 +147,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
 
         // block_mop (small tiles or 32-bit B2D): one math MOP run copies the whole block (dest advances contiguously across tiles).
-        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape, block_mop ? tiles_in_block : 1U);
+        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en, is_fp32_dest_acc_en /*HOLD_UNUSED_SRC*/>(tensor_shape, block_mop ? tiles_in_block : 1U);
         PROFILER_SYNC();
     }
     {
@@ -165,11 +159,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             const std::uint32_t src_handshake_iters = LOOP_FACTOR * TILE_CNT;
-            if constexpr (is_fp32_dest_acc_en)
-            {
-                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(src_handshake_iters);
-            }
-            else if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
+            if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
             {
                 _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(src_handshake_iters);
             }
@@ -204,6 +194,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                 }
             }
+        }
+        if constexpr (is_fp32_dest_acc_en)
+        {
+            _llk_math_eltwise_unary_datacopy_release_held_src_<DATA_COPY_TYPE>();
         }
         PROFILER_SYNC();
     }
