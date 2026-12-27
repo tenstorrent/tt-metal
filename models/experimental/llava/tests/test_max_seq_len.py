@@ -74,3 +74,4 @@ def test_generation_that_fits_is_not_cut(monkeypatch):
 def test_prompt_longer_than_max_seq_len_raises_before_loading_the_llm(monkeypatch, expect_error):
     with expect_error(ValueError, "llm_max_seq_len=256"):
         _generate(monkeypatch, MAX_SEQ + 1, max_new_tokens=8)
+    llm_wrapper.create_qwen_moe_llm.assert_not_called()
