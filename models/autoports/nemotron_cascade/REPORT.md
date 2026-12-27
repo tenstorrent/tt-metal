@@ -1,4 +1,4 @@
-Current item — extend paired expert coverage through layer 17 to reduce 1M KL | 2026-12-27T10:15:14Z | Next — time the best fixed-history choices at 128 and 32768 | B1 32768 DRAM 62.67%
+Current item — measure fast paired recurrent choice through vLLM and physical generator | 2026-12-27T10:41:38Z | Next — reduce inherited 1M drift and verify shared page restoration | B1 32768 DRAM 62.67%
 
 ## Release gates
 
@@ -684,3 +684,5 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 | All recurrent and attention | 341 | .0093585 | .049271 | .066753 | 36 |
 
 * fcb24b950d2, 20261227-101540 .0200 h. Clearing the lower accumulator after the upper copies fixed every mismatch. Last T1024 246.417→232.683→246.475 ms, saving 13.76 ms/layer against the estimated 15–22. Project 42.3 s at 1M. Results exact across all tested widths and joins including the last eight pages. Enable in the integrated candidate, T1024 only. See [attention controls](tt/ATTENTION.md).
+* 8ed01796649, 20261227-101652 .4062 h. Eight paired compact expert layers, 809,897,984 bytes contiguous free per rank, initial packing and model load 202.44 s. Original paired prefill plus 384 unpaired decode steps in 971.249 s, restored control matched cold, boundary unchanged on ten replays. 337/351 .0098715/.048554. For the ten decode settings in the preceding table, results in the same order. Matches 337/339/334/334/335/336/335/334/334/336. KL means .009872/.008636/.011629/.010002/.011006/.008996/.011361/.012363/.012274/.011674. Global p95 .048554/.042948/.050862/.044664/.050110/.041113/.047399/.056322/.056580/.052800. Worst bucket over all ten .07750. All missed global p95. The compact correction over four extra layers had small, inconsistent effects. The folded-only decode preserved top-1 and cost less, worth considering alongside the early pairs with the four stronger BF16 layers.
+* 6f093d1eade estimate .10 h served warmup and point, .06 h through 32K teacher, .08 h physical. Use early pairs, four BF16 experts, counted restored suffixes and exact PV overlap. Project 195.8/(1+.088/5.107)=192.5 tokens/s on the HTTP point vs 4f22cdcc908. TTFT expected 49–53 ms from the single page and independent schedule.
