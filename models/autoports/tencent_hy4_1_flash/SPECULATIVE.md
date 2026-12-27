@@ -684,7 +684,16 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
   layer, whose input is the same, usual and moved window list the same groups at all 64 positions of both lengths, in another order at 57 and 43 of them. From the second one on 1 to 3 groups of 512 differ
   on average, and all 64 logits have other bits. `against` in test_spec_far therefore fails for a run with another window, and is left like that. The one-user program has a third order.
 - On this text no cut lay outside the usual window: 0 of 12,144 (8192 and 32,768; 6262b04e5a6, 1226_233848).
-- **Open: position 8197.** The one-user program gives its first token 0.96, the pass with the moved window 0.99, with the usual window 0.13. Not explained yet; fp32 and the layer where they part are being measured.
+- **Open: position 8197, blocks HY41_SPEC=3.** fp32 gives its first token 0.9998, the one-user program 0.96, the pass with the moved window 0.99, with the usual window 0.13. No choice of experts or groups is a near-tie where
+  the runs part. The boards' weight formats alone, on fp32 arithmetic, give 0.48. Errors of 1e-3 a layer in the new tokens on exact fp32 did not tip it in 12 runs (lowest p 0.995), but they were about half the programs' difference.
+- **Rule for 8197, written down on 2026-12-27 before the run it judges had a result** (nobody had seen a number of it; it was still in its trial over 3 layers). The run: errors of 1e-3, 2e-3 and 4e-3 a layer in the new
+  tokens, 16 runs each, on the arithmetic of the boards' weight formats. Judged is the largest level whose latents differ no more than the usual pass's do from the one-user program's (median, window layers 2 to 20).
+  A change is the difference between two runs in the log odds of fp32's first choice. 8197 was not chosen beforehand, it is the most extreme position looked at, so the change to be explained is the largest one:
+  - the largest change over the positions where fp32 is sure (over 0.9: 46 of the 64) reaches 5.0 in at least 5 % of the 120 pairs of runs: chance of this size is enough, 8197 blocks no longer;
+  - below 5 %: it stays blocked, and the cause is looked for in the pass (one row a pass against four, and each row at every place of the batch).
+  - The share for 8197 alone (its own change between the programs, 4.98) is printed beside it, whatever it is, and at which positions the largest changes are.
+  - Between the programs themselves the largest changes at the other 45 sure positions are 0.86 (usual pass and one user), 1.07 (moved, one user) and 1.06 (usual, moved).
+  - Apart from this the sign test on read text (`tests/spec_sure.py`, rule 3) has to pass on the boards.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
 - An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
 
