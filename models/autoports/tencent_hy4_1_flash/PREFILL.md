@@ -342,6 +342,9 @@ is found by both checks in all six cases. All six paths were taken ("ring full" 
 At 2048 three rounds were disturbed (172.8, 28.4 and 192.8 us saved), so the medians count; they agree with p_fedge4. Next: p_ffuse (7f50d406588), six layers in a chain, bit for bit and timed. If the
 chain is not faster at 128, that size keeps the three programs.
 
+p_ffuse (27.12. 09:01Z, rc 1, 133 s) stopped before any comparison: the text "reason" has 2,027 tokens and the case needs 2,048. A fault of the arguments, mine and P4's. Again as p_ffuse2 with mixed4k (4,096
+tokens), same commit. No other queued job of prefill takes a text shorter than its case.
+
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
 limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
 
