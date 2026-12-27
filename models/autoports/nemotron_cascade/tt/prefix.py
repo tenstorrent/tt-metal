@@ -8,6 +8,17 @@ from threading import RLock
 from weakref import WeakKeyDictionary
 
 import numpy as np
+import torch
+
+
+def padded_table(table):
+    """Stage one fresh CPU buffer per upload, including all unused guard columns."""
+    # A parallel torch.zeros wakes the host thread pool between requests.
+    # Clear the same storage on the caller's thread before the active copy.
+    padded = torch.empty(16, 8192, dtype=torch.int32, device="cpu")
+    padded.numpy().fill(0)
+    padded[: table.shape[0], : table.shape[1]] = table
+    return padded
 
 
 class PromptCache:

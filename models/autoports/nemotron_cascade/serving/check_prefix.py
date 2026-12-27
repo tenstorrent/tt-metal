@@ -4,7 +4,54 @@
 
 import torch
 
-from ..tt.prefix import PromptCache
+from ..tt.prefix import PromptCache, padded_table
+
+
+def check_tables():
+    for dtype in (torch.int32, torch.int64):
+        for rows, blocks in ((0, 1), (1, 0), (1, 1), (1, 8192), (7, 411), (16, 3), (16, 8192)):
+            pages = torch.arange(rows * blocks * 2, dtype=dtype).reshape(rows, 2 * blocks)[:, ::2]
+            pages.remainder_(8224)
+            ref = torch.zeros(16, 8192, dtype=torch.int32)
+            ref[:rows, :blocks] = pages
+            first = padded_table(pages)
+            assert (first.dtype, first.device, first.stride()) == (ref.dtype, ref.device, ref.stride())
+            assert first.is_contiguous() and torch.equal(first, ref)
+            pages.zero_()
+            second = padded_table(pages)
+            assert first.data_ptr() != second.data_ptr()
+            assert torch.equal(first, ref) and not second.count_nonzero()
+    print("Padded CPU tables match torch.zeros, including noncontiguous views and independent allocations")
+
+
+def benchmark_tables():
+    from statistics import mean, median
+    from time import perf_counter_ns, sleep
+
+    import numpy as np
+
+    page = torch.arange(8192, dtype=torch.int32).reshape(1, -1)
+
+    def old(table):
+        padded = torch.zeros(16, 8192, dtype=torch.int32)
+        padded[: table.shape[0], : table.shape[1]] = table
+        return padded
+
+    ref = old(page)
+    cases = (old, padded_table)
+    times = [[], []]
+    for repeat in range(26):
+        for i in (repeat % 2, 1 - repeat % 2):
+            sleep(0.05)
+            begin = perf_counter_ns()
+            result = cases[i](page)
+            elapsed = perf_counter_ns() - begin
+            assert np.array_equal(result.numpy(), ref.numpy())
+            if repeat >= 2:
+                times[i].append(elapsed / 1000)
+    print("Host threads", torch.get_num_threads(), "deterministic mode", torch.are_deterministic_algorithms_enabled())
+    for case, values in zip(cases, times, strict=True):
+        print(case.__name__, "us mean/median/max", mean(values), median(values), max(values))
 
 
 class State:
@@ -135,4 +182,14 @@ def main():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--benchmark", action="store_true")
+    args = parser.parse_args()
     main()
+    check_tables()
+    with torch.inference_mode():
+        check_tables()
+        if args.benchmark:
+            benchmark_tables()

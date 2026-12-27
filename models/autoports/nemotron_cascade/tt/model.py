@@ -14,6 +14,7 @@ import ttnn
 from . import attention, mamba, moe
 from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
+from .prefix import padded_table
 
 
 def vocabulary(mesh, weights):
@@ -351,9 +352,7 @@ class Model:
         if self.page_ids is not None and torch.equal(table, self.page_ids):
             return
         self.page_ids = table.clone()
-        padded = torch.zeros(16, 8192, dtype=torch.int32)
-        padded[: table.shape[0], : table.shape[1]] = table
-        self._copy(padded, self.table)
+        self._copy(padded_table(table), self.table)
 
     def _inputs(self, tokens, pos, slots):
         batch = len(slots)

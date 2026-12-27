@@ -3160,3 +3160,116 @@ fences suggest about 20–50 µs per step over 52 layers.
   comparisons on both sites plus the timing sweep, with
   opposite signed inputs immediately before each timed run
   and a second control trace for each width.
+
+### Transport results on Dec 27
+
+* a47b1cb6139 at 05:44:09 UTC, 25.006 s on device, about
+  0.04 h active including the earlier implementation, 0.15 h
+  queued. Run `tt.test_prompt_links --settings prefetch1 prefetch2 prefetch3 --layers 0 5 --lengths 1024 512 256 --reps 11`
+  with TP_FP32=1, WIDE_MAMBA=0, WIDE_ATTENTION=2 and
+  WIDE_RETURN=3 under the CASCADE_ prefix. The paired median
+  savings for prefetch1 on M0/A5 were 10.923/11.889 µs at
+  256 rows, 10.634/13.901 at 512 and 11.835/13.159 at 1024.
+  T1024 raw medians went from 536.673/536.344 µs to
+  525.417/523.864. All ranks agreed. Use bit 1 only.
+  At 1024 that projects to about 0.35 ms per chunk or 11 ms
+  for 32K, assuming all 29 posts are wide. The T128 path
+  does no pipelined reads. Bit 2 saved −2.018 to +0.894 µs.
+* 87488522d3f at 06:01:10 UTC, 47.014 s on device, about
+  0.085 h active and 0.36 h queued. The packet sweep passed
+  exact checks on alternating sites. Mean control timings
+  were 42.301 and 42.283 µs at B1 and 43.157/43.129 at B2.
+  The single receiver averaged 41.830/42.407 µs for B1/B2.
+  Paired savings of 0.461/0.679 µs project to 24/35 µs per
+  step. At B4/6/8/16 the prepared headers with separate sends
+  saved 0.082/−0.031/0.101/−0.137 µs and combined calls
+  0.004/−0.017/0.115/−0.068 µs. Prefer bit 1 only.
+
+### Capacity and interleaving review
+
+Dec 27 05:59–06:04 UTC, about 0.08 h of a 0.10 h estimate.
+On 5d6dc37f56d at 05:35:56 UTC the board reported
+23,481,320,960 B allocated and 10,505,375,744 B contiguous
+free per chip. This includes 8,225 pages plus eight guard
+pages at 589,824 B per page for six split keys. State
+storage for 146 slots takes 1,822,453,760 B including 128
+snapshots. Adding 1,358,954,496 B of FP32 folded embeddings,
+64,000,000 B for a larger trace region and 102,627,328 B for
+extra projection storage would still leave 8,979,793,920 B
+before sampling buffers, tables and further experiments.
+Doubling the KV space by 8,192 pages would leave 4.15 GB.
+
+To bound live demand, charge each completed request its final
+rounded-up token count throughout its HTTP interval including
+probes. d6654d01b53 at 06:07:09 Dec 26 reached 7,066 pages
+on 2,581 Pro requests and 2,861 on 252 Terminal requests with
+six disconnects omitted. Sampled usage reached 85% and 36%.
+The db4ecd5fea7 τ³ rerun reached 828 pages in 1,652 requests.
+a92c409a7b6 used at most 1,077 pages in 11 GPQA-10 requests,
+587 in 120 SWE2 requests and 3,840 in 199 GPQA-198 requests.
+The mixed load also fits, even charging the 17th arrival
+before admission. Four early Pro misses at 111,872, 104,576,
+77,440 and 54,016 tokens followed 182, 179, 158 and 146
+intervening starts with the old 128-entry LRU. Bounding the
+intervening live pages plus uncached work between those calls
+gave 4,934/2,974/4,972/3,112 pages. Retain the pool and prefer
+conversation tips for snapshot retention.
+
+With cddc2024ed9 at 25.14 ms per B16 step and a projected
+6.187 s per 32K prefill with return3, 31 gaps of two, three
+or four steps project to 7.746, 8.525 or 9.304 s after
+admission. Estimated incumbent decode rates are 8.0, 10.9 or
+13.3 tokens/s. Retain 3:1 with adaptive bursts. On GPQA-198
+423,513 of 483,981 steps used seven active users, including
+423,129 steady steps at a mean 13.363 ms and context 21,432.
+These steady steps showed no exposed positive inter-submit
+gaps. The eighth slot does no expert or attention work, and
+both widths take three recurrence rounds per mixer.
+
+### Host contribution to single-user 128/128
+
+Dec 27 06:04–06:13 UTC. Estimate 0.12 h for accounting and
+0.10 h for host table trials and fixes, about 0.15 h combined
+so far. Run `serving.audit` on 20261227-004029-a92c409a7b6.
+Mean warm first token 42.482 ms splits into 4.291 ms before
+the adapter, 36.311 ms inside the recorded interval and 1.880
+ms after. Independent engine counters split this into 2.580 ms
+HTTP/client, 0.035 queue, 2.013 prefill outside the adapter,
+1.554 other engine and 36.300 adapter. Five distinct 128-token
+prompts followed a separate warmup and preceded larger prompts
+and mixed traffic. All were misses. Host time outside this
+adapter was 3.37 ms on 65950df9335 and 10.76 ms on db4ecd5fea7
+under CPU pressure. A local synthetic uvloop HTTP envelope with
+50 ms wait and 16 measured requests took 2.003 ms outside the
+wait with a fresh requests client. The client is unchanged.
+
+The 00:59:02 UTC a92c409a7b6 raw prompt measurement including
+full logits took 42.625 ms with 37.299 ms on the timeline,
+including 31.620 ms of expert work. Measuring the five actual
+point seeds gave 34.971 ms including 29.301 ms on experts.
+The cddc2024ed9 raw time was 56.031 ms with 50.291 ms on the
+timeline and 40.168 ms on experts. Scaling those expert times
+by 29.301/31.620, subtracting the 1.742 ms wide return estimate
+and adding 1.34 ms inside plus 6.17 ms outside the adapter gives
+a rough served prediction of 53.1 ms before further changes.
+An empty marker median of 0.897 µs × 111 programs gives about
+0.10 ms of marker cost. The whole prompt runs as a trace. The
+difference between raw and timeline includes device readback,
+so cannot be assigned to serial host dispatch.
+
+`OMP_NUM_THREADS=4 python -m models.autoports.nemotron_cascade.serving.check_prefix --benchmark`
+compares fresh 16 × 8,192 int32 buffers after 50 ms idle.
+With deterministic mode off, torch.empty allocates the same
+uninitialized CPU storage as the first step of torch.zeros.
+A single-thread NumPy fill on that storage avoids OpenMP
+wakeups. Precommit measurements under CPU load, 24 alternating
+trials per mode, gave mean/median/max 3.073/1.112/8.362 ms
+with torch.zeros and 0.193/0.196/0.386 ms with the new fill.
+This estimates changed-table costs only. On a quiet host
+expect under 0.2 ms gain. Both eager and inference mode tests
+passed for strided int32 and int64 inputs, including empty
+views, B1, B16, maximum width and independent ownership.
+The shape guards, table clone and ttnn upload are unchanged.
+Device hot-path ID, metadata and packed prompt buffers have at
+most 8,192 entries. Larger allocations occur at startup and
+on host-logit fallbacks.
