@@ -473,6 +473,16 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
   Still open: whether changes this small in 30 layers explain 12.6 in a logit. That is p_frowm's question.
 - **p_frowm, 11:23 to 11:25Z (rc 0, 122 s; whole model, own_131k_b, 12 turns of 512 from 127,488 to 130,816): no harm on this text.** Mean KL from fp32: 0.0060 with the row the server has, 0.0044 with the overwritten one (median 0.0015, 0.0012); between the two 0.0008. The first choice changes once, between two tokens near 0.43 each. Largest difference of a logit 0.46 to 1.01, always on a token below 1e-5, eleven of twelve below 1e-7. The row loaded back gives the first logits again, all 12 times.
   It does not explain 5.95 and 12.6: those came from long32k read again from its beginning past token 33,152, which this run does not have. p_frowt (three turns of p_fturn2 themselves) gives KL, first choice and rank there, and for scale the same turn read as two chunks of 256, where nothing is overwritten. Expected, if it is amplified rounding: the two chunks of 256 move the logits by as much.
+- **p_frowt, 11:45 to 11:47Z (rc 0, 136 s): the ring row is closed, a larger question is open: on repeated text the logits depend on the chunk size.** long32k read again and again; fresh = one chunk of 512 behind the start:
+
+  | Start | Fresh against the overwritten row: KL, largest difference | Fresh against two chunks of 256: KL, largest difference | First choice |
+  |---|---|---|---|
+  | 3,072 (first copy) | 0.0077, 0.90 | 0.0063, 1.03 | the same |
+  | 32,768 (second copy begins at 33,152) | 3.50, 5.95 | 1.58, 4.13 | the same, p 0.16 to 0.98 |
+  | 126,976 (fourth copy) | 6.86, 12.6 | **11.9, 17.3** | **another**, fresh p 0.77 |
+
+  Two chunks of 256 overwrite nothing and move the logits as much, as expected above: the row only gives the small push. But a push of this size must not change the answer. At 127,488 the text goes on in the middle of a word for the fourth time, where the next token should be nearly sure. Either fp32 swings there too, or it is a defect on repeated text (agents read files twice). Not known yet.
+  Under way (coordinator, 11:48Z, before items 8, 2, 5 and the scoring): p_ftwice: the logits of every position from 33,153 to 33,408 read in chunks of 2048, 512, 256 and 128 and all by decode; fp32 for the same positions, with its own swing under noise of our size; the rule for equal scores and how close the cut is (P5); p_flook; then the layer where the ways part.
 - Are a chunk's first tokens worse? In seven earlier board runs of the stage with a start above 0 (layers 2 and 11): error against the golden, median of tokens 0 to 14 0.0067 to 0.0072, of the others 0.0067 to 0.0071. No.
 - Does the server run a turn from rings that a later token has written into? By the code, no:
   - A slot continues without loading only while its prompt is being read and exactly at the end of its last call (generator_vllm.py:276). Everything else is a new seat, and with a start above 0 it loads the rings (286 to 288). A prompt's last call ends that state (304), so nothing continues after decode; a slot not released is refused (203).
