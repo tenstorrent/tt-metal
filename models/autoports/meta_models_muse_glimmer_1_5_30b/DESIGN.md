@@ -407,6 +407,28 @@ scores' exp on the pack thread while the FPU works on the next two token tiles (
 | shared by 8, no K, V read at all | 15.70 | 16.22 | 17.79 | 33.56 |
 | the same without exp | 15.69 | 15.98 | 17.07 | 27.48 |
 
+**The other layers too (b179a4a3fc8).** In the sliding-window layers, and in the full-attention ones below 8192 tokens, every row still read its request's blocks for itself. Units of 4 rows there as well, the window's start cut by position. Expected 0.5 ms from 2K on
+(no K, V read at all: 0.7); measured, same conditions:
+
+| 16 rows, ms per step | 2K | 4K | 32K | 131K |
+|---|---|---|---|---|
+| 1 request, before -> after | - | 16.41 -> 15.99 | 16.80 -> 16.63 | 18.64 -> 18.40 |
+| 4 requests | - | 16.28 -> 15.89 | 16.89 -> 16.71 | 19.84 -> 19.57 |
+| 8 rows, 1 request, row by row -> now | 15.27 -> 14.84 | 15.35 -> 14.86 | 15.58 -> 14.99 | 17.05 -> 15.83 |
+
+Whole cycles with drafter and sampler (tests/test_lanes.py, 94f69271dce; before: the table of b54c29d340d above):
+
+| ms per cycle, before -> after | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| 16 rows, 1 request | 18.9 -> 18.4 | 19.8 -> 19.2 | 23.3 -> 21.2 | 54.7 -> 37.7 |
+| 16 rows, 2 requests | 18.9 -> 18.5 | 19.8 -> 19.2 | 23.3 -> 21.1 | 54.7 -> 37.6 |
+| 16 rows, 4 requests | 18.9 -> 18.6 | 19.8 -> 19.6 | 23.3 -> 22.7 | 54.7 -> 51.6 |
+| 16 rows, 8 requests | 19.3 -> 19.0 | 20.8 -> 20.8 | 27.3 -> 27.1 | 84.2 -> 83.2 |
+| 8 rows, 1 request | 17.2 -> 16.8 | 17.3 -> 17.0 | 19.1 -> 18.1 | 34.9 -> 26.4 |
+
+This is how the fault of the window's start came to light (REPORT.md, Defects): the rows' own path did not cut the window at positions 2048 to 2174. Estimated 2 to 3 h for both steps, took 1.3 h, most of it for L1: the drafter's buffers leave no room, and a buffer given two
+descriptors lay at two addresses (now a host test, tests/test_decode_blocks.py).
+
 Expected 0.5 / 2.1 / 17 ms less at 32K / 131K / 1M; the first bound left out that the reads, once per 4 rows, would bind next. L1: with the drafter's buffers the sums (72 KB) have no room of their own; they lie in ACT_H, which the SDPA
 cores do not need from the attention's activations to the feed-forward's.
 Not built: an exp by SFPLOADMACRO as in prefill. The SFPU keeps 4 templates, which gives 18 to 20 issue slots for two vectors instead of 28: at most 0.3 ms at 131K and 2.5 at 1M, with 1 or 2 users only; 1.5 h. The 32-row lane keeps
