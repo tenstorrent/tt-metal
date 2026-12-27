@@ -20,19 +20,19 @@ if __name__ == "__main__":
         for trace in (False, True):
             m.warmup_model_prefill(m.kv, trace); m.warmup_model_decode(m.kv, trace)
 
-        for n, t in ((200, 0.0), (200, 1.0), (2040, 1.0), (CONTEXT - 24, 0.0), (CONTEXT - 24, 1.0)):
+        for n, t in ((200, 0.0), (200, 1.0), (300, 1.0), (1000, 1.0), (2035, 1.0), (2040, 0.0), (2040, 1.0), (2300, 1.0), (CONTEXT - 24, 0.0), (CONTEXT - 24, 1.0)):
             p = Plugin(m, 350); q = p.add(words(n, n), 11, t, limit=24)
             while p.live: p.step()
             want = plain(m, q); same = q["text"] == want
             prefill(m, [want[:n]], [q["blocks"]], sp=None, mask=[False])
             got = []
             blocks = torch.zeros(m.table.shape[1], dtype=torch.int64); blocks[: len(q["blocks"])] = torch.tensor(q["blocks"])
-            for i in range(n, len(want)):
+            for i in range(n + 1, len(want)):  # the plain run took position n - 1 from the prefill, which differs from decode in the last bits
                 got.append(m.gen.one_token(want[i - 1], i - 1, m.placed[blocks.numpy()], (t, 64, 0.95, 11)))
                 if i % 5 == 0:  # another request's prefill and first step
                     o = Plugin(m, 340); o.free = [b for b in o.free if b not in q["blocks"]]; o.add(words(60, i), 3, 1.0, limit=3); o.step()
-            good = same and got == want[n:]; ok &= good
-            print(f"OUT one token at a time from {n}, temperature {t}: {'ok' if good else 'WRONG'}, {len(got)} tokens", flush=True)
+            at = next((j for j, (x, y) in enumerate(zip(got, want[n + 1 :])) if x != y), None); good = same and at is None; ok &= good
+            print(f"OUT one token at a time from {n}, temperature {t}: {'ok' if good else 'WRONG'}, {len(got)} tokens; speculated text equals the plain one: {same}; first difference: {at}", flush=True)
 
         for name, ends in (("the model's", speculator.EOS), ("every token", frozenset(range(202048)))):
             speculator.EOS, bad = ends, 0
