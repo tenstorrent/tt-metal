@@ -22,7 +22,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
+from models.common.utility_functions import is_quasar, is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.999
@@ -57,6 +57,7 @@ def _run_conv(
     input_in_dram,
     slice_config=None,
     act_block_h_override=32,
+    enable_weights_double_buffer=False,
     reshard_if_not_optimal=True,
     tiled_input=False,
     pcc=PCC,
@@ -124,6 +125,7 @@ def _run_conv(
         shard_layout=shard_layout,
         reshard_if_not_optimal=reshard_if_not_optimal,
         act_block_h_override=act_block_h_override,
+        enable_weights_double_buffer=enable_weights_double_buffer,
     )
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
@@ -238,6 +240,8 @@ def test_quasar_conv2d_layer3_hs_tiled_input(mesh_device, cfg):
 def test_quasar_conv2d_layer3_downsample_bs(mesh_device):
     """layer3_module1 downsample (512->1024 s2 @28x28) BLOCK_SHARDED, the model's routing for it: all 1024 output
     channels, PCC against torch."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    model_config = is_quasar() and grid.x * grid.y > 1
     _run_conv(
         mesh_device,
         in_channels=512,
@@ -249,6 +253,12 @@ def test_quasar_conv2d_layer3_downsample_bs(mesh_device):
         padding=0,
         shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         input_in_dram=False,
+        # The model's config: one height block per node and double-buffered weights on Quasar. On a one-node grid,
+        # where the model does not run, that block does not fit beside the L1 tensors, so one tile row stays there.
+        # On larger grids the one-tile-row height block keeps a case in test_conv2d_resnet_layers.py
+        # (1x1_512to1024_s2_28x28_B).
+        act_block_h_override=0 if model_config else 32,
+        enable_weights_double_buffer=model_config,
     )
 
 

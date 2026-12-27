@@ -6,10 +6,13 @@
 Wider per-op conv2d coverage: the layer2 / layer3 / layer4 bottleneck convs that test_conv2d.py omits. These
 mirror what models/.../tt/ttnn_functional_resnet50.py actually issues:
 
-  conv2 = 3x3 (stride 2 on the downsample/module1 block, else 1), act_block_h_override=32  -> TILIZE path
+  conv2 = 3x3 (stride 2 on the downsample/module1 block, else 1)                           -> TILIZE path
   conv1 / conv3 / downsample = 1x1                                                          -> MATMUL path
   sharding: layer1/2 HEIGHT_SHARDED; layer3/4 BLOCK_SHARDED on Quasar (+ reshard_if_not_optimal), like WH.
   spatial: 56 (L1) -> 28 (L2) -> 14 (L3) -> 7 (L4).
+  height block: one tile row (act_block_h_override=32) height-sharded; block-sharded the model's BS_ABH, one
+  height block per node on Quasar, with the model's double-buffered weights for the downsample and conv2 shapes.
+  Two block-sharded cases keep one tile row (ONE_TILE_ROW below).
 
 Inputs are pre-sharded to L1 height-sharded (as the model feeds conv1 the fold output and each block the L1
 residual) so conv2d takes the L1 path — NOT the DRAM path, whose single-slice writeback hits the unported
@@ -39,12 +42,19 @@ import pytest
 import torch
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.97  # bf16 + MathFidelity.LoFi (matches the model's batch-1 LoFi config)
 
 HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
 BS = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+
+# act_block_h_override of the model's block-sharded convs: 0 (one height block per node) on Quasar, else one tile row.
+BS_ABH = 0 if is_quasar() else 32
+# Kept on purpose for two block-sharded cases, one 3x3 and one 1x1 stride 2: several height blocks per node, so the
+# weights stay resident in the node's L1 after the first height block instead of being read again.
+ONE_TILE_ROW = 32
 
 L1_ERROR = "exceeds Tensix unreserved L1 size"
 # Case id -> smallest number of compute nodes whose L1 holds the conv's weights. Below it the host rejects the conv.
@@ -142,6 +152,16 @@ def _run_conv2d_l1(
         shard_layout=shard_layout,
         reshard_if_not_optimal=reshard_if_not_optimal,
         act_block_h_override=act_block_h_override,
+        # As the model: its block-sharded downsample and conv2 configs pair one height block with double-buffered
+        # weights. Not on a one-node grid, where the model does not run and two weights blocks of all of N do not
+        # fit L1.
+        enable_weights_double_buffer=(
+            is_quasar()
+            and shard_layout == BS
+            and act_block_h_override == 0
+            and not (is_1x1 and stride == (1, 1))
+            and max_cores > 1
+        ),
         activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
         output_layout=output_layout,
     )
@@ -186,21 +206,21 @@ def _run_conv2d_l1(
 _LAYER_CONV2_3x3 = [
     (128, 128, 56, 56, (3, 3), 2, 1, HS, True, 32),  # layer2_module1.conv2 (56->28)
     (128, 128, 28, 28, (3, 3), 1, 1, HS, True, 32),  # layer2.conv2
-    (256, 256, 28, 28, (3, 3), 2, 1, BS, True, 32),  # layer3_module1.conv2 (28->14)
-    (256, 256, 14, 14, (3, 3), 1, 1, BS, True, 32),  # layer3.conv2
-    (512, 512, 14, 14, (3, 3), 2, 1, BS, True, 32),  # layer4_module1.conv2 (14->7)
-    (512, 512, 7,  7,  (3, 3), 1, 1, BS, True, 32),  # layer4.conv2
+    (256, 256, 28, 28, (3, 3), 2, 1, BS, True, ONE_TILE_ROW),  # layer3_module1.conv2 (28->14)
+    (256, 256, 14, 14, (3, 3), 1, 1, BS, True, BS_ABH),  # layer3.conv2
+    (512, 512, 14, 14, (3, 3), 2, 1, BS, True, BS_ABH),  # layer4_module1.conv2 (14->7)
+    (512, 512, 7,  7,  (3, 3), 1, 1, BS, True, BS_ABH),  # layer4.conv2
 ]
 _LAYER_CONV_1x1 = [
     (256, 128, 56, 56, (1, 1), 1, 0, HS, True, 32),   # layer2 conv1 (reduce)
     (128, 512, 28, 28, (1, 1), 1, 0, HS, True, 32),   # layer2 conv3 (expand)
     (256, 512, 56, 56, (1, 1), 2, 0, HS, True, 32),   # layer2 downsample (56->28)
-    (512, 256, 28, 28, (1, 1), 1, 0, BS, True, 32),   # layer3 conv1
-    (256, 1024, 14, 14, (1, 1), 1, 0, BS, True, 32),  # layer3 conv3
-    (512, 1024, 28, 28, (1, 1), 2, 0, BS, True, 32),  # layer3 downsample (28->14)
-    (1024, 512, 14, 14, (1, 1), 1, 0, BS, True, 32),  # layer4 conv1
-    (512, 2048, 7,  7,  (1, 1), 1, 0, BS, True, 32),   # layer4 conv3
-    (1024, 2048, 14, 14, (1, 1), 2, 0, BS, True, 32),  # layer4 downsample (14->7)
+    (512, 256, 28, 28, (1, 1), 1, 0, BS, True, BS_ABH),   # layer3 conv1
+    (256, 1024, 14, 14, (1, 1), 1, 0, BS, True, BS_ABH),  # layer3 conv3
+    (512, 1024, 28, 28, (1, 1), 2, 0, BS, True, ONE_TILE_ROW),  # layer3 downsample (28->14)
+    (1024, 512, 14, 14, (1, 1), 1, 0, BS, True, BS_ABH),  # layer4 conv1
+    (512, 2048, 7,  7,  (1, 1), 1, 0, BS, True, BS_ABH),   # layer4 conv3
+    (1024, 2048, 14, 14, (1, 1), 2, 0, BS, True, BS_ABH),  # layer4 downsample (14->7)
 ]
 # fmt: on
 
