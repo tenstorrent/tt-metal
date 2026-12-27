@@ -61,6 +61,15 @@ inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t
 
 inline void prompt_reader(uint32_t core) {
     using namespace prompt_moe;
+#ifdef EXPERT_BURST
+    constexpr uint32_t burst = EXPERT_BURST;
+#else
+    constexpr uint32_t burst = 12;
+#endif
+    // Both the reader and the matmul retire complete 84-tile columns.
+    // The two increments can differ within a column because it fits in
+    // its entirety in the FIFO. A retained column occupies every slot.
+    static_assert(84 % burst == 0);
 #ifdef BATCH_ROUTER
     // All four gate matmuls per row tile have a dedicated worker.
     // Keep gate weights resident until the last group of 128 rows.
@@ -122,8 +131,8 @@ inline void prompt_reader(uint32_t core) {
             } else
 #endif
             {
-                for (uint32_t k = 0; k < 84; k += 12) {
-                    fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+                for (uint32_t k = 0; k < 84; k += burst) {
+                    fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, burst, 15);
                 }
             }
         }
@@ -181,8 +190,8 @@ inline void prompt_reader(uint32_t core) {
 #endif
         if (column < wave[0] * 15 && !skip_up) {
             const uint32_t first = wave[2 + column / 15] * 1260 + column % 15;
-            for (uint32_t k = 0; k < 84; k += 12) {
-                fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+            for (uint32_t k = 0; k < 84; k += burst) {
+                fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, burst, 15);
             }
         }
         if (core < 84) {

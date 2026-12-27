@@ -39,7 +39,7 @@ def inputs(root, seed, length):
         yield f"partial-{n}", tokens[:n]
 
 
-def compare(m, seed, root, length, faces, packing):
+def compare(m, seed, root, length, faces, packing, bursts):
     mesh = m.mesh
     m.allocate_cache(8225, 128)
     page = next(p for p in (m.prompt.wide, *m.prompt.intermediate, m.prompt.bulk) if p.length == length)
@@ -49,6 +49,8 @@ def compare(m, seed, root, length, faces, packing):
     modes = ["control", "packed"] if faces else ["control", "rank", "separate", "staged"]
     if packing:
         modes = ["control", "early", "offset", "both", "packet"]
+    if bursts:
+        modes = [12, 7, 14, 21, 28, 42]
     traces = []
 
     def schedule(mode):
@@ -57,6 +59,9 @@ def compare(m, seed, root, length, faces, packing):
 
         def step(*args, **kwargs):
             if kwargs.get("prompt_groups"):
+                if bursts:
+                    kwargs.update(expert_burst=mode)
+                    return original(*args, **kwargs)
                 if packing:
                     kwargs.update(page_pack=min(3, modes.index(mode)), local_moves=int(mode == "packet"))
                     return original(*args, **kwargs)
@@ -121,6 +126,7 @@ if __name__ == "__main__":
     p.add_argument("--seed", required=True, type=int)
     p.add_argument("--root", type=Path, default=Path("/tmp/cascade-reference"))
     group = p.add_mutually_exclusive_group()
+    group.add_argument("--bursts", type=int, choices=[128, 256, 512, 1024])
     group.add_argument("--packing", action="store_true")
     group.add_argument("--faces", type=int, choices=[128, 256, 512, 1024])
     args = p.parse_args()
@@ -135,7 +141,15 @@ if __name__ == "__main__":
     try:
         model = Model(dev, 16, 1048576, prefix_slots=128)
         try:
-            compare(model, args.seed, args.root, args.faces or 128, bool(args.faces), args.packing)
+            compare(
+                model,
+                args.seed,
+                args.root,
+                args.faces or args.bursts or 128,
+                bool(args.faces),
+                args.packing,
+                bool(args.bursts),
+            )
         finally:
             model.close()
     finally:

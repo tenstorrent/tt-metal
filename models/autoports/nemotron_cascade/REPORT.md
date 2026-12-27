@@ -1,4 +1,4 @@
-Current item — matched physical profile and eval traffic floors | 2026-12-27T00:01:12Z | Next — merged default adapter and serving qualification | B1 32768 DRAM 67.00%
+Current item — tune expert weight reads in full prompt traces | 2026-12-27T00:04:06Z | Next — merged default qualification | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1678,3 +1678,9 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 ### Matched profile and eval traffic
 
 * c6f141e3fee. Estimate .08 h device for a measured-prefix trial through 32768 with the same five input sequences as HTTP. Test how much of 43.612 ms is explained by device prefill, and compare union-dependent B16 demand. Estimate .15 h analysis to sum every device step's compulsory reads using actual occupied slots, histories and distinct experts in each eval. Compare with server decode intervals including exposed host gaps. This is a lower bound on executed traffic. The registered 50% gate continues to use only the requested B1 physical case.
+
+* 10482f91275, .034 h analysis through the first check. The earlier c6f141e3fee short runs used the same loaded expert sizes as 24bf08ffbbd. Over 49544 GPQA steps, 148074 active rows at mean KV 15341.7 and 15.39 distinct routed experts/layer/step, compulsory reads 5.2115 ms vs 7.7353 observed, 67.373%. Pro 26734 solo rows at 25155.2, 3.0847 vs 4.5194, 68.255%. No missing rows. The physical replay will supply an independent check of storage.
+
+### Expert read depth
+
+* Estimate .18 h plus .11 h device. An 84-tile up column is issued as seven batches of 12, each ending with a NoC read barrier. Both precisions already have room for the entire column. Compare 7, 14, 21, 28 and 42 against 12, leaving the paired-column split and compute untouched. T128 over 23 layers has ~700 waves and several ms of exposed expert time above the read floor. Assuming 200 unhidden cycles per barrier and three fewer per wave gives .31 ms. A less bursty 7 may beat larger windows if stragglers dominate, as in the paired reader. Test T1024 as well, where many pairs already split across two readers. Keep only with exact full-model logits, multiple input distributions and an improvement at the served point.
