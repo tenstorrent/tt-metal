@@ -28,22 +28,3 @@ def test_pack_real_layer():
     lens = [L.stream_len("A", s) for s in range(26)]
     kw = ck.layer(l, "self_attn.k_proj").T[:, 128:256] * (1 + ck.layer(l, "input_layernorm"))[:, None]
     assert torch.equal(rd("A", lens, 21, 9 * 3 + 2), kw[9 * 32 : 10 * 32, 32:64])  # column 65 = k tile 1
-
-
-def test_rounded_weights():
-    """error-feedback weights: near the plain ones in every place, and already bfp8, so that packing them changes nothing"""
-    import os, sys
-    import pytest
-    folder = os.environ.get("MUSE_ROUNDED", "")
-    if not folder:
-        pytest.skip("MUSE_ROUNDED is not set")
-    sys.path.insert(0, os.path.join(os.path.dirname(L.__file__), "../reference"))
-    from bfp import bfp
-    ck = L.Checkpoint()
-    pairs = [(f"{l}.{t}", a[t], b[t]) for l in (0, 3, 27, 51) for a, b in [(L.layer_tensors(ck, l), L.layer_tensors(ck, l, folder))] for t in "AM"]
-    for n, a, b in pairs + [("head", L.head_tensor(ck), L.head_tensor(ck, folder))]:
-        a, b = (x.reshape(-1, x.shape[-1]) for x in (a, b))
-        face = (b - a).reshape(-1, 16, a.shape[-1]).pow(2).sum(1).sqrt() / a.reshape(-1, 16, a.shape[-1]).pow(2).sum(1).sqrt().clamp(min=1e-3)
-        print(n, "error of plain bfp8 %.5f, of these %.5f, worst column of a face %.3f; changed by packing: %d" % (
-            (bfp(a, 7) - a).norm() / a.norm(), (b - a).norm() / a.norm(), face.max(), int((bfp(b, 7) != b).sum())))
-        assert torch.equal(bfp(b, 7), b) and (b - a).norm() < 0.02 * a.norm()

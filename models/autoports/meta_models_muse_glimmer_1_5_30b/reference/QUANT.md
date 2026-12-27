@@ -51,7 +51,29 @@ by 1-2% of itself, except k and v of layer 51 (11.7% and 12.2% along outputs, 14
 outlier structure that a cheap rescaling could exploit. Error feedback (GPTQ, `gptq.py`) cuts the *output* error of bfp4
 on held-out text 1.4x (up), 1.9x (q), 2.6x (o); its result is an ordinary bfp4 tensor (same speed).
 
-**Not done: error-feedback bfp8 for the whole model.** On layer 27, held-out text, `gptq.py --bits 7` cuts the output error of bfp8
-2.0x (q), 2.7x (o), 1.7x (gate), 1.5x (up) and 1.3x (down). Whether that halves the KL was never measured: the run over all layers was
-stopped at layer 6 of 52 (coordinator's decision, 2026-12-26, plain bfp8 being well inside the bounds). To finish: about
-1.5 h of 6 cores for the weights, 0.5 h for the KL. Its output is folded weights (norm gains already multiplied in), to be packed as is.
+**Error-feedback bfp8 for the whole model** (`gptq.py --bits 7 --texts calib.json`, 2026-12-27, 1 h 45 min on 8 cores). All eight matrices of every layer
+and the head, rounded in the form the device stores them (norm gains multiplied in); the result is plain bfp8, so size and speed do not change. Calibration: 47,200
+tokens (`calib.json`: replies of the served model to 26 prompts (science, code, law, history, puzzles, six languages), and the beginnings of two agentic runs). They share only the system prompt, the tool
+instructions and the call syntax with the scored texts. KL to fp32 mean / p95 / top-1 %, weights, K and V in bfp8, everything else fp32:
+
+| set | positions | plain rounding | error feedback |
+|---|---|---|---|
+| short | 5477 | 0.00262 / 0.00616 / 98.83 | 0.00210 / 0.00450 / 98.89 |
+| mid (2.6K to 3.6K tokens) | 9035 | 0.0148 / 0.0117 / 98.45 | 0.0087 / 0.0059 / 98.69 |
+| 32K | 2080 | 0.00126 / 0.00526 / 99.13 | 0.00102 / 0.00383 / 99.18 |
+
+Paired, 95 % interval of the change of the mean over blocks of 32 positions: short [-0.0011, +0.0001], mid [-0.0098, -0.0031], 32K [-0.0006, +0.0001]. So the mean is
+certainly lower on the mid set only; p95 is lower by 27, 49 and 27 %. Two single texts got a higher mean, each from one to three positions (`code_cpp`, `agent_requests`).
+
+On the boards (served path, same code, b15 against the same build with these weights; paired 95 % intervals in brackets):
+
+| set | positions | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| short | 2790 | 0.00238 -> 0.00180 [-0.00143, -0.00005] | 0.00399 -> 0.00272 [-0.00178, -0.00072] | 99.10 -> 99.25 [-0.18, +0.43] |
+| mid | 4713 | 0.02279 -> 0.02245 [-0.0079, +0.0065] | 0.0226 -> 0.0175 [-0.0190, +0.0007] | 98.18 -> 97.94 [-0.55, +0.07] |
+| 32K | 2080 | 0.00132 -> 0.00140 [-0.00020, +0.00044] | 0.00549 -> 0.00532 [-0.00139, +0.00077] | 99.28 -> 99.09 [-0.77, +0.34] |
+| up to 525K | 5634 | 0.00120 -> 0.00103 [-0.00031, -0.00004] | 0.00562 -> 0.00498 [-0.00130, -0.00004] | 98.99 -> 99.08 [-0.12, +0.30] |
+
+**Not taken.** The rule set before the board runs was a lower error on every set, and the 32K set is not lower. KL is certainly lower on two sets and nowhere certainly higher, but top-1 does not
+improve, the harder stretches stay outside the bounds (100.9K: 0.00186 / 0.00898 / 99.06; 32.8K: 0.00248 / 0.00907 / 98.52), and the deepest one moves just outside them (524.3K: 0.00157 / 0.00656 / 99.20,
+from 0.00134 / 0.00557 / 99.06, within chance). Every installation would need the rounding first (1 h 45 min, 50 GB). The code that loads such weights and makes them at the first launch is commit 71faefb7dad, taken out in the next one.
