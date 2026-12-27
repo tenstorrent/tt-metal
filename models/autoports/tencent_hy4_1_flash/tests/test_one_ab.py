@@ -4,7 +4,7 @@
 
   python tests/test_one_ab.py OUT.npz VARIANTS [contexts] [real]     (tools/djob.sh)
 
-VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); holdT: late DRAM writes held back T us more; log: with DEC_LOG. E.g. base,base+r48,late,late+hold200,log:
+VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); holdT: late DRAM writes held back T us more; idsT: the ids of the 16 experts sent T us later; log: with DEC_LOG. E.g. base,base+r48,late,late+hold200,log:
 base+r48 is base again, and if that differs the comparison is wrong. A list with one / in it: in front of it the variants for the bits, behind it those for the times. real: all 1,046,528 tokens of the text are read, the longest context is that and every block is its own.
 131,072 tokens of the 1M text are read by prefill; 1,048,576 repeats their blocks 8 times. The last 256 positions before a context have a block of their own and are all written by the steps: no variant reads
 what another left (part of a group, blocks that stand for several contexts). At every context: 256 steps on the text's own tokens (variants with xK: free), every token given out and all
@@ -14,6 +14,7 @@ loops of a few tokens; greedy as part of a variant: T = 0) for each variant in t
 chips' clock as the driver reports it. A step's time depends on the position: it goes with the DRAM bank of the token's group, position / 16 % 8. With log: the starts of the 240 steps, and in a run of its own
 the items of 16 steps, one in every 16 positions. OUT: CTX_VARIANT [3] ms; start_CTX_VARIANT [3, 240] ticks; log_ [16, 96, 2] as in tests/test_gap.py, idle_ [16, 32, 9], chip 0; items [n, 2]."""
 import os
+import re
 import sys
 import threading
 import time
@@ -83,9 +84,10 @@ def main(out, bits, times, todo, how):
             k = int(next((p[1:] for p in parts if p[0] == "x"), 1))
             s = int(next((p[1:] for p in parts if p[0] == "r" and p != "ring"), 56 if "ring" in parts else 48))
             hold = next((p for p in parts if p.startswith("hold")), None)
+            slow = next((p for p in parts if re.fullmatch(r"ids\d+", p)), None)
             d.slots = s, 64 - s
-            d.defs = plain + [x for p in parts if p in SWITCHES for x in SWITCHES[p]] + [("DEC_LOG", "1")] * ("log" in parts) + ([("KV_HOLD", str(1350 * int(hold[4:])))] if hold else [])
-            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", "greedy", f"x{k}", f"r{s}", hold) for p in parts), v
+            d.defs = plain + [x for p in parts if p in SWITCHES for x in SWITCHES[p]] + [("DEC_LOG", "1")] * ("log" in parts) + ([("KV_HOLD", str(1350 * int(hold[4:])))] if hold else []) + ([("IDS_HOLD", str(1350 * int(slow[3:])))] if slow else [])
+            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", "greedy", f"x{k}", f"r{s}", hold, slow) for p in parts), v
             sampler[v] = GREEDY if "greedy" in parts else Sampling(1.0, 1000)
             u.force([PAD_ID] * 3, 300, SLOT)
             d.run(k * n)

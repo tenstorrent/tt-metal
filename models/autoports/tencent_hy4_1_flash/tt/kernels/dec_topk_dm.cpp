@@ -36,6 +36,9 @@ void kernel_main() {
         take(H_STATS);
         invalidate_l1_cache();
         for (uint32_t i = 0; i < TOPK; ++i) w[i] = o[word_of(i)];
+#ifdef IDS_HOLD  // tests: what a microsecond here costs the step
+        for (const uint32_t t0 = get_timestamp_32b(); get_timestamp_32b() - t0 < IDS_HOLD;);
+#endif
         noc_async_write(B + TIDS, at(root, B + IDSRC), 96);
         count_up(at(root, B + S_IDS));
         noc_async_writes_flushed();
