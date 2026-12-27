@@ -1,6 +1,6 @@
 """Prefill: a run of layers with the edges around the experts as one program and as three, on the same inputs, in one process.
 
-  python -m ...tests.test_p_fuse [last] [text] [sizes] [rounds]     (tools/djob.sh)     default 5 reason 2048,128,512 6
+  python -m ...tests.test_p_fuse [last] [text] [sizes] [rounds]     (tools/djob.sh)     default 5 mixed4k 2048,128,512 6
 
 Layers 0 .. last from the token ids. Both chains share weights, attentions and L1; only the edges differ. Fails if
   - the residual, the post weights or what the attentions keep (rings, sparse pool) differ in one bit, first program by program, then as
@@ -30,6 +30,7 @@ KINDS = ("three programs", "one program")
 
 def main(last, text, sizes, rounds):
     g, ck, ls = Golden(text), Checkpoint(), list(range(last + 1))
+    assert len(g.tokens) >= max(sizes), f"{text} has only {len(g.tokens)} tokens"
     bad, chains, want, taken = [], {}, {}, np.zeros(6, np.int64)
     lane = [F.GRID.index(c) for c in S.FREE_LANES]
     others = np.array([i for i in range(110) if i not in lane])
@@ -135,4 +136,4 @@ def main(last, text, sizes, rounds):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main(int(a[0]) if a else 5, a[1] if len(a) > 1 else "reason", [int(x) for x in (a[2] if len(a) > 2 else "2048,128,512").split(",")], int(a[3]) if len(a) > 3 else 6)
+    main(int(a[0]) if a else 5, a[1] if len(a) > 1 else "mixed4k", [int(x) for x in (a[2] if len(a) > 2 else "2048,128,512").split(",")], int(a[3]) if len(a) > 3 else 6)
