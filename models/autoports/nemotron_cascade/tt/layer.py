@@ -166,7 +166,7 @@ def run(
         # page, including the attention reader's counters at words 27–31.
         specs[36] = (1, ttnn.uint32)
     specs.update(extra_cbs or {})
-    expert_relay = gate_prefetch = 0
+    expert_relay = gate_prefetch = union_ring = 0
     paired_expert = prompt_groups and wide_expert and prompt_expert is not None
     paired_down = paired_expert and len(prompt_expert) == 4
     compact_expert = paired_expert and prompt_expert[0].dtype == ttnn.bfloat8_b
@@ -184,10 +184,13 @@ def run(
         shared_tail &= 2
         dense_tiles = 1 if x.shape[-2] > 128 or independent_rows else 0
     if wide_expert and route_union and batch <= 16 and up.shape[-2] == 5376:
-        switch = int(os.getenv("CASCADE_UNION_PIPE", "0"))
-        if switch not in (0, 1, 2, 3):
+        switch = int(os.getenv("CASCADE_UNION_FULL", "0") if batch == 16 else os.getenv("CASCADE_UNION_PIPE", "0"))
+        if switch in (4, 5, 6, 7) and batch == 16:
+            union_ring = (1, 2, 3, 7)[switch - 4]
+        elif switch in (0, 1, 2, 3):
+            gate_prefetch = (0, 84, 12, 6)[switch]
+        else:
             raise ValueError("Unsupported batched gate pipeline setting")
-        gate_prefetch = (0, 84, 12, 6)[switch]
     if wide_expert and batch == 1 and up.shape[-2] == 5376:
         switch = int(os.getenv("CASCADE_GATE_PIPE", "0"))
         if switch not in (0, 1, 2, 3, 4, 5, 6):
@@ -939,6 +942,9 @@ def run(
         defines.append(("UNION_LOG", "1"))
     if union_shared:
         defines.append(("UNION_SHARED", str(union_shared)))
+    if union_ring:
+        assert decode_ring and not union_shared and union_wave == 2 and wide_expert
+        defines.append(("UNION_RING", str(union_ring)))
     if gate_prefetch:
         if route_union:
             assert not union_shared and wide_expert and not pair_read and gate_prefetch in (6, 12, 84)

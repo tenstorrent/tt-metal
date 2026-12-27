@@ -83,7 +83,8 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights, pipe
         if n <= 16:
             programs.extend((True, 0, h, k) for h in (heights or [32]) if n == 1 or h == 16 for k in pipelines)
         for precise, relay, height, pipeline in programs:
-            os.environ["CASCADE_GATE_PIPE" if n == 1 else "CASCADE_UNION_PIPE"] = str(pipeline)
+            pipe = {1: "CASCADE_GATE_PIPE", 16: "CASCADE_UNION_FULL"}.get(n, "CASCADE_UNION_PIPE")
+            os.environ[pipe] = str(pipeline)
             os.environ["CASCADE_EXPERT_ROWS"] = str(height)
             os.environ["CASCADE_EXPERT_RELAY"] = str(relay)
             layer["wide_expert"] = precise

@@ -258,6 +258,9 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             }
             noc_async_read_barrier();
         }
+#elif UNION_RING & 2
+        relay_tiles<false, true, 1024, true>(
+            core, active, get_read_ptr(6), get_write_ptr(5), 100, get_read_ptr(56), false, get_write_ptr(57));
 #elif SIX_SLICES == 3
         relay_tiles<false, true, BATCH_SIZE * 64>(core, active, get_read_ptr(6), get_write_ptr(5));
 #else

@@ -250,7 +250,22 @@ void kernel_main() {
 #elif GQA_GATHER & 1
     cascade_attention::collect_both(core);
 #else
-#ifdef GATE_PREFETCH
+#if UNION_RING & 1
+    cb_reserve_back(2, 84);
+    cb_reserve_back(60, 84);
+    if (core < 84) {
+        cb_wait_front(50, 1);
+    }
+    barrier(core);
+    relay_tiles<false, true, 1024, true>(
+        core, 84, get_read_ptr(50), get_write_ptr(2), 100, get_read_ptr(61), false, get_write_ptr(60));
+    cb_push_back(60, 84);
+    cb_push_back(2, 84);
+    barrier(core);
+    if (core < 84) {
+        cb_pop_front(50, 1);
+    }
+#elif defined(GATE_PREFETCH)
     // Both planes are published by CB50. Read the gate workers'
     // operands in small prefixes while the up workers take a full
     // rotated set. CB50/61 stay live until all readers finish.
@@ -307,7 +322,7 @@ void kernel_main() {
     collect<61, 84, 60>(core);
 #endif
 #endif
-#if defined(ROUTER_LO) && !defined(GATE_PREFETCH)
+#if defined(ROUTER_LO) && !defined(GATE_PREFETCH) && !(UNION_RING & 1)
     // CB50 publishes both halves before the collector barrier. The
     // second source is never reused for another row in decode.
 #ifdef WIDE_EXPERT

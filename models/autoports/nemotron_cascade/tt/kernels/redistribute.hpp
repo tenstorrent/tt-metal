@@ -59,7 +59,7 @@ inline void redistribute(uint32_t core, uint32_t width, uint32_t src, uint32_t d
 // Scatter each column to its row once, then forward contiguous groups
 // to the next worker in the vertical ring. Each hop writes a different
 // K range. Wait for data acknowledgement before notifying the receiver.
-template <bool reverse, bool horizontal = false, uint32_t payload = 2048>
+template <bool reverse, bool horizontal = false, uint32_t payload = 2048, bool paired = false>
 inline void relay_tiles(
     uint32_t core,
     uint32_t width,
@@ -67,7 +67,9 @@ inline void relay_tiles(
     uint32_t dst,
     uint32_t logical = 100,
     uint32_t low_input = 0,
-    bool staged = false) {
+    bool staged = false,
+    uint32_t low_output = 0) {
+    static_assert(!paired || (horizontal && payload == 1024));
 #ifdef EXPERT_RELAY
     static_assert(RELAY_PACKET == 2 && payload == 2048);
     const uint32_t low = get_write_ptr(60);
@@ -169,6 +171,9 @@ inline void relay_tiles(
         for (uint32_t i = 0; i < 10; ++i) {
             const uint32_t target = horizontal ? (row + i) % 10 * 10 + owner % 10 : row * 10 + (col + i) % 10;
             noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
+            if constexpr (paired) {
+                noc_async_write(low_input, peer_addr(target, low_output + 2048 * owner), payload);
+            }
         }
     }
     barrier(core);
@@ -177,11 +182,29 @@ inline void relay_tiles(
     auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     const uint64_t signal = peer_addr(adjacent, get_semaphore(2));
     uint32_t sender = horizontal ? col : row;
+#if UNION_RING & 4
+    if constexpr (paired) {
+        noc_async_write_one_packet_set_state(peer_addr(adjacent, 0), payload);
+    }
+#endif
     for (uint32_t hop = 0; hop < 9; hop++) {
         if constexpr (horizontal) {
             for (uint32_t k = sender; k < width; k += 10) {
                 const uint32_t p = dst + 2048 * k;
-                noc_async_write(p, peer_addr(adjacent, p), payload);
+                if constexpr (paired) {
+                    // The ready notification covers both halves. Both
+                    // destination buffers are at identical offsets on peers.
+                    const uint32_t q = low_output + 2048 * k;
+#if UNION_RING & 4
+                    noc_async_write_one_packet_with_state(p, p);
+                    noc_async_write_one_packet_with_state(q, q);
+#else
+                    noc_async_write(p, peer_addr(adjacent, p), payload);
+                    noc_async_write(q, peer_addr(adjacent, q), payload);
+#endif
+                } else {
+                    noc_async_write(p, peer_addr(adjacent, p), payload);
+                }
             }
         } else if (sender * 10 < width) {
             const uint32_t left = width - sender * 10;
