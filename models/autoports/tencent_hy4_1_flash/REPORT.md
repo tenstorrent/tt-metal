@@ -268,6 +268,11 @@ All 15 texts gain. Same format and size, so no cost in speed is expected. One co
 It is reported as missed; whether the weights ship is decided by the bounds of this section, measured on the devices. No text of any eval was used in the fit. 17 of
 20,992 experts saw fewer than 32 tokens in the fit; their output error falls as much as the others' (0.58 of plain rounding's energy, at most 0.64), because their own few tokens hardly count (ref/README.md).
 
+**Does the drafter's pass lose tokens that the one-user program keeps?** Rule committed before the first count (7bac3675704, tests/spec_sure.py): `HY41_SPEC=3` stays off if, on tokens the model wrote, the pass is further from fp32
+than the one-user program by more than 0.0005 KL in pairs, or loses sure tokens (fp32 above 0.9, program below 0.5) more often (exact one-sided sign test, p below 0.05; also on read text alone). Stored runs of 2026-12-26, plain
+weights: 28,697 positions, 17,828 sure tokens, 1 lost by both, 1 by the pass alone, 0 by the one-user program alone; KL +0.00015 +-0.00015 (own_quantum alone +0.00068). That is no evidence of a difference, and with so few lost
+tokens the test can hardly fail: the pass alone loses at most 2.7e-4 of the sure tokens (95 %). 6,912 positions of read text, where more are lost, are queued.
+
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
