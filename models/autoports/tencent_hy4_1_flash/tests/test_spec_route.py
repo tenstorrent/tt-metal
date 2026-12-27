@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which experts the verify pass and the one-user program choose behind 8192 tokens of the 1M text, and the scores they choose by. For position 8197 (SPECULATIVE.md).
 
-  python tests/test_spec_route.py OUT.npz [layer,layer .. | groups]     (tools/djob.sh, HY41_SPEC=3; HY41_SPEC_YLO=0x43000000: the pass with the moved window)
+  python tests/test_spec_route.py OUT.npz [layer,layer .. | groups | choices]     (tools/djob.sh, HY41_SPEC=3; HY41_SPEC_YLO=0x43000000: the pass with the moved window)
 
 At 8197 a run that ends behind every layer, at the other first 16 positions behind the named ones (14 and 15), then the whole step from the
 same state (where nothing was looked at, ids and scores are zero). In the sparse layers also the 511 groups of 8197, as sets of group numbers. Read back: the 16 experts and their weights, and
@@ -13,6 +13,7 @@ Also the input of the experts' items at 8197 (bf16), from a run that ends before
 groups: only what the choice of groups at 8197 goes by, in the sparse layers up to 13, from a run that ends right behind their attention: index query, head weights, the scores
 of all groups before the own one, the chosen ones, and the pooled keys as the pool holds them. Checked: the 511 are the best of these scores. OUT: q [2, sparse, 16, 128], w [2, sparse, 16],
 scores [2, sparse, G], keys [2, sparse, G, 128], chosen [2, sparse, 512], sparse.
+choices: the experts and groups of all layers at 8192 to 8197, every one of these rows from the run that starts with it, and no inputs. OUT as below, and rowgroups [2, sparse, 16, 520].
 OUT: ids [2, layers, 16, 16], inputs [2, layers, 3072], scores [2, layers, 16, 512], logits [2, 64, V], rows (window layers' own rows) [2, layers, 64, 640]; first index: pass, one-user program."""
 import os, sys, time
 import numpy as np, ttnn
@@ -46,8 +47,8 @@ def main(out, layers, which=None):
         b.write_pages(3, 0, np.r_[table, 100, 101, 0])
         print(f"RES {P} tokens read, {time.time() - t0:.0f} s; HY41_SPEC_YLO {os.environ.get('HY41_SPEC_YLO', 'as served')}", flush=True)
         near, layers = set(layers), sorted({int(x[1]) for x in u.d.items if x[0] in (MOE, DENSE)})
-        seen, sparse = np.array([[i == AT or l in near for i in range(NL)] for l in layers]), [int(x[1]) for x in u.d.items if x[0] == DSA]
-        GR, inv = np.full((2, len(sparse), 520), -1, np.int64), {int(t): k for k, t in enumerate(u.d.table[3, : P // 256 + 1])}
+        seen, sparse = np.array([[i <= AT if which == "choices" else i == AT or l in near for i in range(NL)] for l in layers]), [int(x[1]) for x in u.d.items if x[0] == DSA]
+        GR, inv = np.full((2, len(sparse), NL, 520), -1, np.int64), {int(t): k for k, t in enumerate(u.d.table[3, : P // 256 + 1])}
         dense = {int(x[1]) for x in u.d.items if x[0] == DENSE}
         end = [[1 + max(k for k, x in enumerate(d.items) if x[0] in (MOE, DENSE) and x[1] == l) for l in layers] for d in (v.d, u.d)]
         ID, SC = np.zeros((2, len(layers), NL, 16), np.int64), np.zeros((2, len(layers), NL, 512), np.float32)
@@ -89,7 +90,7 @@ def main(out, layers, which=None):
                 best = np.sort(np.argsort(-SC[who, k, i], kind="stable")[:16])
                 if (best != ID[who, k, i]).any():
                     bad.append(f"{('pass', 'one user')[who]} {P + i} layer {layers[k]}: experts {ID[who, k, i].tolist()} are not the best of the scores {best.tolist()}")
-            if i == AT and layers[k] in sparse:  # the lists of the D cores, as tests/test_spec.py by_layer reads them
+            if (i == AT or which == "choices" and i < AT) and layers[k] in sparse:  # the lists of the D cores, as tests/test_spec.py by_layer reads them
                 got = []
                 for c in range(4):
                     y = mem[c, d.ix[d.r.d[0]]]
@@ -97,7 +98,7 @@ def main(out, layers, which=None):
                     got += [(inv.get(int(q) >> 4, -9999) * 16 + (int(q) & 15)) * 4 + c for q in y[lst // 4 :][: int(y[head // 4])]]
                 if len(got) != 512 or len(set(got)) != 512 or min(got) < 0:
                     bad.append(f"{('pass', 'one user')[who]} layer {layers[k]}: {len(got)} groups, {len(set(got))} different ones, least {min(got, default=None)}")
-                GR[who, sparse.index(layers[k]), : min(520, len(got))] = np.sort(got)[:520]
+                GR[who, sparse.index(layers[k]), i, : min(520, len(got))] = np.sort(got)[:520]
 
         def inputs(who, k):
             """after a run that ended before the experts' item of layer layers[k]"""
@@ -185,7 +186,7 @@ def main(out, layers, which=None):
                     (v.d, u.d)[who].run(end[who][k])
                     ttnn.synchronize_device(m)
                     look(who, k, i)
-                    if i == AT and layers[k] not in dense:
+                    if i == AT and layers[k] not in dense and which != "choices":
                         b.arena.now = None
                         force(who, i)
                         (v.d, u.d)[who].run(end[who][k] - 1)
@@ -200,7 +201,7 @@ def main(out, layers, which=None):
                     print(f"{('pass', 'one user')[who]}: position {P + i}, {time.time() - t0:.0f} s, {len(bad)} faults", flush=True)
             logits.append(np.stack(plain))
             rows.append(ring.ring(3, P + N, N))
-        np.savez(out, ids=ID, scores=SC, inputs=IN, logits=np.stack(logits), rows=np.stack(rows), layers=np.array(layers), seen=seen, groups=GR, sparse=np.array(sparse), window=np.array(u.d.swa))
+        np.savez(out, ids=ID, scores=SC, inputs=IN, logits=np.stack(logits), rows=np.stack(rows), layers=np.array(layers), seen=seen, groups=GR[:, :, AT], rowgroups=GR, sparse=np.array(sparse), window=np.array(u.d.swa))
         for k, l in enumerate(layers):
             if l in dense:
                 continue
@@ -211,7 +212,7 @@ def main(out, layers, which=None):
                 show = lambda x: [(e, round(float(SC[0, k, AT, e]), 5), round(float(SC[1, k, AT, e]), 5)) for e in sorted(x)]
                 print(f"RES layer {l}, {P + AT}: only the pass {show(a - c)}, only one user {show(c - a)} (expert, score in the pass, in the one-user program)", flush=True)
         for k, l in enumerate(sparse):
-            a, c = (set(GR[w, k].tolist()) - {-1} for w in (0, 1))
+            a, c = (set(GR[w, k, AT].tolist()) - {-1} for w in (0, 1))
             print(f"RES layer {l}, {P + AT}: groups only the pass {sorted(a - c)}, only one user {sorted(c - a)}", flush=True)
         for w, who in enumerate(("pass", "one-user program")):
             x = logits[w][AT].astype(np.float64)
@@ -225,6 +226,6 @@ def main(out, layers, which=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[2:] == ["groups"]:
-        main(sys.argv[1], [], "groups")
+    if sys.argv[2:] in (["groups"], ["choices"]):
+        main(sys.argv[1], [], sys.argv[2])
     main(sys.argv[1], [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [14, 15])
