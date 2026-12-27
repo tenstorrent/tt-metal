@@ -20,11 +20,11 @@
 // out is this node's shard of the output tensor (a LocalTensorAccessor): only this kernel writes it and nothing in
 // the program reads it, so it needs no DFB and no sync; block b packs at tile b * OUT_BLK.
 // skip_compute cores tilize and drain their activation only.
-// untilize_out untilizes the final subblocks from Dest straight into out.
+// untilize_out untilizes the final subblocks from Dest straight into out, with the same packer ReLU.
 // SFPU_ACTIVATION_OP: the SFPU thread applies that op (with SFPU_ACTIVATION_INIT_ARGS / SFPU_ACTIVATION_TILE_ARGS,
 // the legacy SFPU_OP_*_ACTIVATION call arguments) to each final subblock in Dest under a MATH loan, before
 // tile_regs_commit, where the legacy kernel ran SFPU_OP_FUNC_ACTIVATION.
-// Not expressible in 2.0 yet (compile error): untilize_out with packer ReLU, partials aliased onto the output.
+// Not expressible in 2.0 yet (compile error): partials aliased onto the output.
 // SPLIT_READER / ACTIVATION_REUSE are forced off on Quasar.
 
 #include <cstdint>
@@ -124,7 +124,6 @@ void kernel_main() {
     constexpr std::uint32_t OUT_W = SW * in1_num_subblocks;
     constexpr std::uint32_t OUT_BLK = in0_num_subblocks * in1_num_subblocks * SUB;
     static_assert(!get_arg(args::partials_cb_uses_output), "2.0 conv: partials aliased onto the output");
-    static_assert(!(UNTILIZE && RELU == ex::Relu::Zero), "2.0 conv: untilize_out with packer ReLU");
     static_assert(in0_subblock_num_tiles == SH * KT && SUB == SW * SH, "2.0 conv: subblock shape");
     static_assert(in0_block_num_tiles == tilize_rows_per_chunk * KT, "2.0 conv: one tilized chunk is one in0 block");
 
@@ -221,7 +220,8 @@ void kernel_main() {
 #endif
                 if (last) {
                     if constexpr (UNTILIZE) {
-                        ex::pack_untilize_dest_init<SW, OUT_W>(out);
+                        // block_ct_dim, full_ct_dim, then the defaults up to the packer ReLU
+                        ex::pack_untilize_dest_init<SW, OUT_W, false, false, TILE_C_DIM, false, true, RELU>(out);
                     } else {
                         ex::pack_init<RELU>(out);  // also clears L1 acc
                     }
@@ -246,11 +246,10 @@ void kernel_main() {
                                 ex::add_tiles_bcast<BroadcastType::ROW>(
                                     part, bf, s * SUB + i, bias_col + in1_off + i % SW, i);
                             }
-                        } else if (last) {  // one chunk: the bias row alone (the op reads src tile 0: window it)
+                        } else if (last) {  // one chunk: the bias row alone
                             ex::unary_bcast_init<BroadcastType::ROW>(bf);
                             for (std::uint32_t i = 0; i < SUB; ++i) {
-                                ex::unary_bcast_tile<BroadcastType::ROW>(
-                                    Bias{bf.l1_address, bf.tile(bias_col + in1_off + i % SW), bf.stride_tiles}, 0, i);
+                                ex::unary_bcast_tile<BroadcastType::ROW>(bf, bias_col + in1_off + i % SW, i);
                             }
                         }
                         constexpr bool SEEDED = true;
@@ -287,9 +286,7 @@ void kernel_main() {
                             ckernel::tile_regs_wait();
                             for (std::uint32_t r = 0; r < SH; ++r) {
                                 ex::pack_untilize_dest_block<SW, OUT_W>(
-                                    Out{out.l1_address, out.tile(out_tile + (sh * SH + r) * OUT_W), out.stride_tiles},
-                                    sw,
-                                    r * SW);
+                                    out, sw, r * SW, out_tile + (sh * SH + r) * OUT_W);
                             }
                             ckernel::tile_regs_release();
                         } else {

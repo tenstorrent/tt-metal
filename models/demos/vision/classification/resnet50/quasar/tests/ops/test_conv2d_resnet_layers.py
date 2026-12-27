@@ -70,6 +70,7 @@ def _run_conv2d_l1(
     act_block_h_override,
     min_nodes=1,
     pcc=PCC,
+    output_layout=ttnn.TILE_LAYOUT,
 ):
     torch.manual_seed(0)
     device = mesh_device
@@ -142,6 +143,7 @@ def _run_conv2d_l1(
         reshard_if_not_optimal=reshard_if_not_optimal,
         act_block_h_override=act_block_h_override,
         activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
+        output_layout=output_layout,
     )
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
@@ -228,6 +230,27 @@ def test_quasar_conv2d_layer_conv2_3x3(mesh_device, cfg):
         reshard_if_not_optimal=reshard,
         act_block_h_override=abh,
         min_nodes=_MIN_NODES.get(_id(cfg), 1),
+    )
+
+
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+def test_quasar_conv2d_untilized_out_relu(mesh_device):
+    """layer2.conv2 with a row-major output: the conv kernel untilizes from Dest with the packer ReLU."""
+    ic, oc, h, w, k, s, p, shard, reshard, abh = _LAYER_CONV2_3x3[1]
+    _run_conv2d_l1(
+        mesh_device,
+        in_channels=ic,
+        out_channels=oc,
+        input_height=h,
+        input_width=w,
+        kernel_size=k,
+        stride=s,
+        padding=p,
+        shard_layout=shard,
+        reshard_if_not_optimal=reshard,
+        act_block_h_override=abh,
+        output_layout=ttnn.ROW_MAJOR_LAYOUT,
     )
 
 
