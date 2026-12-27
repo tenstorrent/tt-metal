@@ -90,6 +90,9 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, num_sel);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, num_sel);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, num_sel);
+#ifdef UNION_SPLIT
+    const uint32_t xmask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr)[31];  // the router's exact mask
+#endif
 #ifdef MOE_WSEM
     // the router releases the union first, the routing weights after (semaphore MOE_WSEM)
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MOE_WSEM)), 1);
@@ -103,18 +106,37 @@ void kernel_main() {
     uint32_t hits = 0;
     {
         uint32_t kept_pred[MOE_PRED];
+#ifdef UNION_SPLIT
+        const uint32_t kept = moe_order::make_order_split<MOE_PRED>(pred, uni, order, kept_pred, xmask);
+#else
         const uint32_t kept = moe_order::make_order<MOE_PRED>(pred, uni, order, kept_pred);
+#endif
         for (uint32_t j = 0; j < kept; ++j) {
             hits |= 1u << kept_pred[j];
         }
     }
-    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, hits);
-    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, hits);
-    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, hits);
 #else
     for (uint32_t e = 0; e < num_sel; ++e) {
         order[e] = e;
     }
+#endif
+#ifdef UNION_SPLIT
+    // the exact-expert mask in processing order (bit i = union slot order[i] is exact), before the hits (compute reads
+    // num_sel, the mask, then the hits)
+    {
+        uint32_t pmask = 0;
+        for (uint32_t i = 0; i < num_sel; ++i) {
+            pmask |= ((xmask >> order[i]) & 1) << i;
+        }
+        ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, pmask);
+        ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, pmask);
+        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, pmask);
+    }
+#endif
+#ifdef MOE_PRED
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, hits);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, hits);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, hits);
 #endif
 
     // fused: cb_in0 is a ring of a few slots (compute pops each slot after use)
@@ -127,7 +149,13 @@ void kernel_main() {
             volatile tt_l1_ptr uint16_t* aug =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot + (seg_tiles - 1) * tiny_bytes);
             for (uint32_t i = 0; i < 32 * rows; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+                // the split / transposed streams' two bias terms at K = 0 and 16 (mxfp4_split.py bias_tiles_t):
+                // column 0 of both faces of every row, as stream_down_writer.cpp
+                aug[i] = i % 16 == 0 ? w[((i / 16) % rows) * 32 + order[e]] : 0;
+#else
                 aug[i] = (i < 16 * rows && i % 16 < nbias) ? w[(i / 16) * 32 + order[e]] : 0;
+#endif
             }
         }
         // Slot e is complete once all gate|up cores counted it; push each slot as it arrives (compute waits per slot).

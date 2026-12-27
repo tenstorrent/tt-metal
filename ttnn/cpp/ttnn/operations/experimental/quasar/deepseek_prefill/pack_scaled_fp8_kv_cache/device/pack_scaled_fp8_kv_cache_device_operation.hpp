@@ -7,6 +7,7 @@
 
 #include "pack_scaled_fp8_kv_cache_device_operation_types.hpp"
 #include "pack_scaled_fp8_kv_cache_program_factory.hpp"
+#include "ttnn/device_operation.hpp"
 
 namespace ttnn::experimental::prim::qsr::pack_scaled_fp8_kv_cache {
 
@@ -17,12 +18,14 @@ struct PackScaledFp8KvCacheDeviceOperation {
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<PackScaledFp8KvCacheProgramFactory>;
 
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+    // No custom compute_program_hash: the default key hashes the whole TensorSpec of every input. That matters
+    // because all three inputs are row-major, and each accessor bakes in an aligned page size that follows the
+    // padded width (untilize's output layout records extra padding as Alignment).
+
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
-    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 
 }  // namespace ttnn::experimental::prim::qsr::pack_scaled_fp8_kv_cache

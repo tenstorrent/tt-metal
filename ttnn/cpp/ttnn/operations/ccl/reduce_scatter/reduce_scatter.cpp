@@ -14,8 +14,8 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_host_types.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/experimental/ccl/composite_common.hpp"
@@ -122,7 +122,8 @@ ttnn::Tensor reduce_scatter(
                     subdevice_id,
                     memory_config,
                     intermediate_memory_config,
-                    optional_output_tensor,
+                    // Only the last pass produces the caller's output; each earlier one allocates its own.
+                    i + 1 == mesh_shape.dims() ? optional_output_tensor : std::nullopt,
                     num_links,
                     topology,
                     chunks_per_sync,

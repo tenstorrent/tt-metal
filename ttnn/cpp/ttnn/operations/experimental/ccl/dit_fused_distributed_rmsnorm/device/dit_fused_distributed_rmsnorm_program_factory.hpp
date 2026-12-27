@@ -8,61 +8,33 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operation.hpp"
 #include "dit_fused_distributed_rmsnorm_device_operation_types.hpp"
 
 namespace ttnn::experimental::prim {
 
-// Kernel indices follow the push order in the per-coordinate descriptor builder (reader, writer, forwarders,
-// compute), which TT_FATALs on a cache miss if a pushed index differs from these; forwarder arg slots follow the
-// forwarder runtime-arg layout. override_runtime_arguments() patches these.
-// The reader and writer common-arg slot order is owned by the factory's slot tables.
-namespace dit_fused_distributed_rmsnorm_dynamic {
-inline constexpr uint32_t kReaderKernelIdx = 0;
-inline constexpr uint32_t kWriterKernelIdx = 1;
-// Forwarder f (all-gather path only) sits at kFirstForwarderKernelIdx + f; the compute kernel follows them.
-inline constexpr uint32_t kFirstForwarderKernelIdx = 2;
-constexpr uint32_t compute_kernel_idx(uint32_t num_forwarders) { return kFirstForwarderKernelIdx + num_forwarders; }
-
-// Forwarder per-core runtime args.
-inline constexpr uint32_t kForwarderStatsAddrArg = 0;
-inline constexpr uint32_t kForwarderOutReadySemArg = 1;
-
-// Common runtime-arg slot of the live tile-row count in each kernel (kernels read the same slots). The reader's
-// word sits before the optional affine-map address so its slot is the same with and without AFFINE_TILE_ROW_MAP.
-inline constexpr uint32_t kReaderRowsSlot = 6;        // after the six buffer addresses
-inline constexpr uint32_t kDrainWriterRowsSlot = 2;   // after output, trans_mat
-inline constexpr uint32_t kWorkerWriterRowsSlot = 3;  // after output, trans_mat, stats scratch
-inline constexpr uint32_t kComputeRowsSlot = 0;
-inline constexpr uint32_t kForwarderRowsSlot = 0;
-}  // namespace dit_fused_distributed_rmsnorm_dynamic
-
+// One program per range on the local path (ring_size == 1 or per_head_norm); one per coordinate on the all-gather
+// path, whose programs differ in the device index, the fabric routes and which fabric sides the chip has.
 struct DitFusedDistributedRmsnormMeshWorkloadFactory {
-    // Local normalization (ring_size == 1 or per_head_norm) shares one ProgramDescriptor per range; the
-    // all-gather path builds one per coordinate (device index and fabric neighbors depend on it).
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const DitFusedDistributedRmsnormParams& operation_attributes,
         const DitFusedDistributedRmsnormInputs& tensor_args,
         std::vector<Tensor>& tensor_return_value,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    // Re-applies the caller-supplied out_ready GlobalSemaphore address and the live tile-row count, which
-    // DitFusedDistributedRmsnormDeviceOperation::compute_program_hash excludes from the key, and every tensor
-    // address by role. Buffer* bindings alone are not enough: when two tensor arguments share a buffer (for
-    // example weight and bias, or rope_cos and rope_sin), binding resolution yields no bindings, and the
-    // workload path has no rebuild fallback.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // Re-applies the live tile-row count, which DitFusedDistributedRmsnormDeviceOperation::compute_program_hash
+    // excludes from the key, and every tensor by name (two tensor arguments may share a buffer, e.g. weight and
+    // bias, or rope_cos and rope_sin). The adapter rebinds the caller's GlobalSemaphore.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const DitFusedDistributedRmsnormParams& operation_attributes,
         const DitFusedDistributedRmsnormInputs& tensor_args,
         std::vector<Tensor>& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim

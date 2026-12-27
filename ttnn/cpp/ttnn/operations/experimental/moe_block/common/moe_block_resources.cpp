@@ -7,13 +7,13 @@
 #include <algorithm>
 #include <atomic>
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -176,6 +176,13 @@ MoEBlockResources::MoEBlockResources(
         config_.pad_tokens = (unit - rows % unit) % unit * plan_.topo.R;
         config_.check();  // (again: the padding changes plan_tokens, which chunk_splits must divide)
     }
+    if (config_.sp_traffic_only) {
+        TT_FATAL(plan_.topo.R > 1, "moe_block: sp_traffic_only needs at least two chips along the SP axis");
+        for (auto& [chip, ports] : plan_.chips) {
+            ports[static_cast<size_t>(Dir::XPlus)].reset();
+            ports[static_cast<size_t>(Dir::XMinus)].reset();
+        }
+    }
     first_hops_ = fabric_first_hops(mesh_device, plan_.topo);
     luts_ = moe_block::port_luts(plan_);
     plan_key_ = make_plan_key();
@@ -222,7 +229,7 @@ const PortCores& MoEBlockResources::ports(const std::optional<std::vector<tt::tt
     }
     auto it = ports_.find(allowed_key);
     if (it == ports_.end()) {
-        it = ports_.emplace(std::move(allowed_key), place_ports(*mesh_device_, plan_, allowed)).first;
+        it = ports_.emplace(std::move(allowed_key), place_ports(*mesh_device_, plan_, allowed, &first_hops_)).first;
     }
     return it->second;
 }

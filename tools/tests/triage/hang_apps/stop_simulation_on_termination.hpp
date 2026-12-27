@@ -125,6 +125,10 @@ inline void run_shutdown_thread() {
 
 extern "C" inline void handle_termination_signal(int signal_number) {
     detail::termination_signal = signal_number;
+    // test_triage.py looks for this message (its SIMULATOR_SIGNAL_TAKEN, and with the prefix its
+    // SIMULATOR_SIGNAL_LINE: change them together). It sends no SIGINT of its own to an app that printed
+    // the line, since after a SIGINT a second one kills the app before teardown ends, and it tells an app
+    // that took a SIGINT here from one that died of it before main() installed this handler.
     detail::trace_with_number("received signal ", signal_number);
     detail::trace("handing over to the shutdown thread so the simulator is released.");
 
@@ -156,18 +160,32 @@ inline bool termination_requested() { return detail::termination_signal != 0; }
     }
 }
 
-// Backstop for a failure that nothing catches: without this, terminate calls abort and teardown dies
-// with it.
+// Backstop for a failure that nothing catches. After a termination signal it parks, so teardown can
+// finish: without this, terminate calls abort and teardown dies with it. Otherwise it aborts, and if
+// an exception is active it first prints its what(), or that the exception is not a std::exception.
 inline void handle_terminate_during_shutdown() {
     if (termination_requested()) {
         park_until_process_exits();
+    }
+    if (std::exception_ptr current = std::current_exception()) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::exception& e) {
+            detail::trace("terminate called after an uncaught exception:");
+            detail::write_to_stderr(e.what());
+            detail::write_to_stderr("\n");
+        } catch (...) {
+            detail::trace("terminate called after an uncaught non-std exception");
+        }
     }
     std::abort();
 }
 
 // Runs last of all the exit handlers, because it is registered before any of tt-metal's: atexit
 // handlers and static destructors share one LIFO queue. Seeing this line means teardown got all the
-// way through; not seeing it means it stopped somewhere in tt-metal or UMD.
+// way through; not seeing it means it stopped somewhere in tt-metal or UMD. test_triage.py looks for
+// the message (its SIMULATOR_TEARDOWN_FINISHED: change the two together), which trace() writes in one
+// write(2), so that output from the simulator, which shares the app's stderr, cannot split it.
 inline void report_teardown_finished() {
     if (detail::termination_signal != 0) {
         detail::trace("teardown finished; the simulator has been released.");

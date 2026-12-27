@@ -8,9 +8,6 @@ Each case targets one regression the merge-gate selection still misses.
 Marks are added only after Sanity history and the promotion checklist.
 """
 
-import os
-import re
-
 import pytest
 
 pytestmark = pytest.mark.use_module_device
@@ -19,21 +16,12 @@ import torch
 import ttnn
 
 from tests.ttnn.nightly.unit_tests.operations.reduction import test_topk_stable_adversarial as _topk_adv
+from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import captured_graph, core_count
 from tests.ttnn.utils_for_testing import assert_equal, assert_numeric_metrics
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _captured_graph(fn):
-    """Graph nodes recorded while running `fn` with no device dispatch."""
-    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
-    try:
-        fn()
-    finally:
-        captured = ttnn.graph.end_graph_capture()
-    return captured
 
 
 def _captured_program_factories(captured):
@@ -48,14 +36,6 @@ def _factory_names_contain(factories, token):
     return any(token in name for name in factories)
 
 
-def _core_count(core_range_set_str):
-    """Worker count encoded in a graph-capture `core_range_set` (`{[x1-y1 - x2-y2]}`)."""
-    total = 0
-    for x1, y1, x2, y2 in re.findall(r"\[(\d+)-(\d+) - (\d+)-(\d+)\]", core_range_set_str):
-        total += (int(x2) - int(x1) + 1) * (int(y2) - int(y1) + 1)
-    return total
-
-
 def _reduce_h_worker_counts(captured):
     """Dataflow-buffer core counts for each ReduceMultiCoreHProgramFactory in `captured`."""
     counts = []
@@ -66,7 +46,7 @@ def _reduce_h_worker_counts(captured):
             in_reduce_h = "ReduceMultiCoreHProgramFactory" in params["program_factory_type"]
             continue
         if in_reduce_h and node.get("node_type") == "dataflow_buffer_allocate":
-            counts.append(_core_count(params["core_range_set"]))
+            counts.append(core_count(params["core_range_set"]))
     return counts
 
 
@@ -208,12 +188,6 @@ def test_integer_reduce_returns_result_or_raises(device, op_name, ttnn_op, torch
     # Positive values so UINT32 and INT32 share the same host tensor.
     host = torch.randint(1, 1000, (1, 1, 32, 32), dtype=torch.int64)
     torch_input = host.to(torch_dtype)
-    # UINT32 sum/max/min pass validation but run the FPU path (bits reinterpreted as
-    # float, not integer-exact). Hardware returns a non-zero result; ttsim kills the
-    # pytest worker on that unpack (xdist: "node down: Not properly terminated").
-    uint32_fpu_reduce = dtype == ttnn.uint32 and op_name in ("sum", "max", "min")
-    if uint32_fpu_reduce and os.environ.get("TT_METAL_SIMULATOR"):
-        pytest.skip("UINT32 sum/max/min take the FPU path; ttsim crashes the worker on that unpack")
 
     tt_input = ttnn.from_torch(host, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     if op_name == "mean":
@@ -231,9 +205,6 @@ def test_integer_reduce_returns_result_or_raises(device, op_name, ttnn_op, torch
     assert not (
         torch.all(got == 0) and not torch.all(expected == 0)
     ), f"{op_name} on {dtype} returned silent zeros; expected {expected.flatten()[:8].tolist()}"
-    # FPU UINT32 is "not silent zeros" only. INT32 sum/max/min must match torch.
-    if uint32_fpu_reduce:
-        return
     assert_equal(expected, got)
 
 
@@ -257,7 +228,7 @@ def test_topk_non_power_of_two_width_uses_multicore_factory(device):
     torch_input = torch.randn(1, 1, 32, width, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     factories = _captured_program_factories(
-        _captured_graph(lambda: ttnn.topk(tt_input, 32, dim=-1, largest=True, sorted=True))
+        captured_graph(lambda: ttnn.topk(tt_input, 32, dim=-1, largest=True, sorted=True))
     )
     assert factories, f"no program factory recorded for topk W={width}"
     assert _factory_names_contain(
@@ -270,7 +241,7 @@ def test_row_major_mean_uses_multicore_factory(device):
     # 3136 rows is the EfficientNetB0 global-pool height; enough H-tiles to split across cores.
     torch_input = torch.rand((1, 1, 3136, 64), dtype=torch.float32)
     tt_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    captured = _captured_graph(lambda: ttnn.mean(tt_input, dim=-2, keepdim=False))
+    captured = captured_graph(lambda: ttnn.mean(tt_input, dim=-2, keepdim=False))
     factories = _captured_program_factories(captured)
     assert factories, "no program factory recorded for ROW_MAJOR mean"
     assert _factory_names_contain(

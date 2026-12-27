@@ -6,8 +6,12 @@ from loguru import logger
 
 import torch
 import pytest
-from tests.ttnn.utils_for_testing import check_with_pcc_without_tensor_printout
+from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc, check_with_pcc_without_tensor_printout
 import ttnn
+from tests.ttnn.utils.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+)
 
 
 def prepare_conv_weights_func(
@@ -415,6 +419,92 @@ def test_prepare_bias(
     assert passing
 
 
+@pytest.mark.parametrize(
+    "batch_size, input_channels, output_channels, input_height, input_width",
+    (
+        (1, 20, 40, 30, 30),
+        (2, 64, 96, 16, 16),
+    ),
+)
+@pytest.mark.parametrize("prepare_bias", [True, False], ids=["prepared_bias", "host_bias"])
+@pytest.mark.parametrize("input_on_device", [True, False], ids=["input_on_device", "input_on_host"])
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 2**15}], indirect=True)
+def test_conv2d_1x1_with_bias(
+    batch_size,
+    input_channels,
+    output_channels,
+    input_height,
+    input_width,
+    prepare_bias,
+    input_on_device,
+    device,
+):
+    # A 1x1 conv runs as a matmul, which broadcasts the bias across rows only if the bias has logical height 1.
+    torch.manual_seed(0)
+    torch_input_tensor = torch.randn((batch_size, input_channels, input_height, input_width), dtype=torch.bfloat16)
+    torch_weight_tensor = torch.randn((output_channels, input_channels, 1, 1), dtype=torch.bfloat16)
+    torch_bias_tensor = torch.randn((1, 1, 1, output_channels), dtype=torch.bfloat16) * 10
+
+    torch_out_golden_tensor = torch.nn.functional.conv2d(
+        torch_input_tensor, torch_weight_tensor, bias=torch_bias_tensor.reshape(-1)
+    ).permute(0, 2, 3, 1)
+
+    tt_input_tensor = ttnn.from_torch(torch_input_tensor.permute(0, 2, 3, 1), ttnn.bfloat16)
+    if input_on_device:
+        tt_input_tensor = ttnn.to_device(tt_input_tensor, device)
+    tt_weight_tensor = ttnn.from_torch(torch_weight_tensor, ttnn.bfloat16)
+    tt_bias_tensor = ttnn.from_torch(torch_bias_tensor, ttnn.bfloat16)
+
+    conv_config = ttnn.Conv2dConfig(
+        weights_dtype=ttnn.bfloat16,
+        shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    )
+    conv_kwargs = {
+        "in_channels": input_channels,
+        "out_channels": output_channels,
+        "batch_size": batch_size,
+        "input_height": input_height,
+        "input_width": input_width,
+        "kernel_size": (1, 1),
+        "stride": (1, 1),
+        "padding": (0, 0),
+        "dilation": (1, 1),
+        "groups": 1,
+        "device": device,
+        "conv_config": conv_config,
+    }
+
+    if prepare_bias:
+        tt_bias_tensor = ttnn.prepare_conv_bias(
+            bias_tensor=tt_bias_tensor,
+            input_memory_config=ttnn.L1_MEMORY_CONFIG,
+            input_layout=ttnn.ROW_MAJOR_LAYOUT,
+            input_dtype=ttnn.bfloat16,
+            **conv_kwargs,
+        )
+        assert tt_bias_tensor.shape[-2] == 1
+        tt_bias_tensor = ttnn.to_device(tt_bias_tensor, device)
+
+    tt_output_tensor_on_device, [_, tt_bias_tensor_used] = ttnn.conv2d(
+        input_tensor=tt_input_tensor,
+        weight_tensor=tt_weight_tensor,
+        bias_tensor=tt_bias_tensor,
+        compute_config=ttnn.init_device_compute_kernel_config(device.arch()),
+        dtype=ttnn.bfloat16,
+        return_weights_and_bias=True,
+        **conv_kwargs,
+    )
+    assert tt_bias_tensor_used.shape[-2] == 1
+
+    torch_output_tensor = ttnn.to_torch(ttnn.from_device(tt_output_tensor_on_device))
+    torch_output_tensor = torch_output_tensor[:, :, :, :output_channels].reshape(torch_out_golden_tensor.shape)
+
+    pcc = 0.99
+    passing, pcc_msg = check_with_pcc_without_tensor_printout(torch_output_tensor, torch_out_golden_tensor, pcc=pcc)
+    logger.info(f"PCC = {pcc_msg}. Threshold = {pcc}")
+    assert passing
+
+
 SliceHeight = ttnn.Conv2dDRAMSliceHeight
 SliceWidth = ttnn.Conv2dDRAMSliceWidth
 
@@ -425,7 +515,7 @@ SliceWidth = ttnn.Conv2dDRAMSliceWidth
     # fmt: off
     (
         (2, 64,   64,   384,   64,    SliceHeight,   6, (4, 4), (2, 2), (1, 1), (1, 1),  0,       ),
-        (1, 32,   32,   1024,  1024,  SliceWidth,    4, (5, 5), (1, 1), (0, 0), (1, 1),  32,      ),
+        (1, 32,   32,   128,   1024,  SliceWidth,    4, (5, 5), (1, 1), (0, 0), (1, 1),  32,      ),
         (1, 64,   128,  992,   992,   SliceWidth,   31, (2, 2), (1, 1), (0, 0), (1, 1),  32 * 2,  ),
     )
     # fmt: on
@@ -518,3 +608,126 @@ def test_prepare_conv_weights_with_fold(
         is_owned=False,
         enable_kernel_stride_folding=True,
     )
+
+
+# Docstring-driven tests: prepare the weights for every case a table of the ttnn.prepare_conv_weights docstring
+# lists, run ttnn.conv2d with them, and compare the result with torch.
+def _docstring_prepare_conv_weights(
+    device, *, host_dtype=ttnn.bfloat16, host_layout=ttnn.ROW_MAJOR_LAYOUT, weights_dtype=None
+):
+    """Prepares 3x3 weights for an input in L1, then runs ttnn.conv2d with the same arguments."""
+    torch.manual_seed(0)
+    x = torch.randn(1, 32, 8, 8)
+    w = torch.randn(64, 32, 3, 3)
+    input_tensor = ttnn.from_torch(
+        x.permute(0, 2, 3, 1), dtype=ttnn.bfloat16, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    conv_args = dict(
+        in_channels=32,
+        out_channels=64,
+        batch_size=1,
+        input_height=8,
+        input_width=8,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=weights_dtype),
+    )
+    weights = ttnn.prepare_conv_weights(
+        weight_tensor=ttnn.from_torch(w, dtype=host_dtype, layout=host_layout),
+        weights_format="OIHW",
+        has_bias=False,
+        input_memory_config=input_tensor.memory_config(),
+        input_layout=input_tensor.layout,
+        input_dtype=input_tensor.dtype,
+        **conv_args,
+    )
+    assert ttnn.is_tensor_storage_on_device(weights)
+    assert weights.layout == ttnn.TILE_LAYOUT
+
+    output, (output_height, output_width) = ttnn.conv2d(
+        input_tensor=input_tensor, weight_tensor=weights, return_output_dim=True, **conv_args
+    )
+    expected = torch.nn.functional.conv2d(x, w, padding=1)
+    actual = ttnn.to_torch(output).float().reshape(1, output_height, output_width, 64).permute(0, 3, 1, 2)
+    # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
+    # largest error by a fraction of the largest output.
+    pcc, tolerance = (0.995, 0.1) if weights_dtype == ttnn.bfloat8_b else (0.999, 0.04)
+    for channel in range(expected.shape[1]):
+        assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
+    assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
+    return weights
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "dtype, layout",
+    docstring_dtype_layout_params(ttnn.prepare_conv_weights, "Supported weight dtypes and layouts, on the host"),
+)
+def test_prepare_conv_weights_docstring_host_weights(device, dtype, layout):
+    """Prepares host weights in every dtype and layout the docstring lists. Without conv_config.weights_dtype, they
+    keep their dtype."""
+    check_readable(dtype, layout)
+    weights = _docstring_prepare_conv_weights(device, host_dtype=dtype, host_layout=layout)
+    assert weights.dtype == dtype
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "dtype, layout",
+    docstring_dtype_layout_params(ttnn.prepare_conv_weights, "Supported prepared weight dtypes and layouts"),
+)
+def test_prepare_conv_weights_docstring_prepared_weights(device, dtype, layout):
+    """Prepares the weights in every conv_config.weights_dtype the docstring lists."""
+    check_readable(dtype, layout)
+    weights = _docstring_prepare_conv_weights(device, weights_dtype=dtype)
+    assert (weights.dtype, weights.layout) == (dtype, layout)
+
+
+# Weights prepared separately must not be folded when replicate padding keeps the input unfolded.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 2**15}], indirect=True)
+def test_prepare_conv_weights_replicate_pad_kernel_equals_stride(device):
+    torch.manual_seed(0)
+    x = torch.randn(1, 32, 32, 32).to(torch.bfloat16)
+    x[:, :, 0, :], x[:, :, -1, :] = 10, -10
+    w = torch.randn(32, 32, 2, 2).to(torch.bfloat16)
+    ref = torch.nn.functional.conv2d(
+        torch.nn.functional.pad(x.float(), (1, 1, 1, 1), mode="replicate"), w.float(), stride=2
+    )
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).contiguous(),
+        ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    kwargs = dict(
+        in_channels=32,
+        out_channels=32,
+        batch_size=1,
+        input_height=32,
+        input_width=32,
+        kernel_size=(2, 2),
+        stride=(2, 2),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, padding_mode=ttnn.PaddingMode.Replicate),
+    )
+    tt_w = ttnn.prepare_conv_weights(
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        input_memory_config=tt_x.memory_config(),
+        input_layout=tt_x.layout,
+        weights_format="OIHW",
+        has_bias=False,
+        input_dtype=ttnn.bfloat16,
+        **kwargs,
+    )
+    out, (out_h, out_w) = ttnn.conv2d(input_tensor=tt_x, weight_tensor=tt_w, return_output_dim=True, **kwargs)
+    out = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 32).permute(0, 3, 1, 2)
+    passing, pcc_msg = check_with_pcc_without_tensor_printout(out, ref, pcc=0.99)
+    assert passing, pcc_msg

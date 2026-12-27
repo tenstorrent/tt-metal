@@ -13,9 +13,7 @@ from tt_py_test_utils_common.utility_functions import skip_for_blackhole, skip_f
 
 
 from conftest import is_6u
-from models.demos.llama3_70b_galaxy.tt.model_config import (
-    PREFETCHER_NOC1_GRID,
-)
+from tests.ttnn.unit_tests.operations.llama_galaxy_fixtures import PREFETCHER_NOC1_GRID
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
 
 from tests.ttnn.unit_tests.operations.ccl.fusion_subtests.rms_test import (

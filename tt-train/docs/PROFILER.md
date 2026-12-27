@@ -4,7 +4,7 @@
 >
 > 1. Build with `build_metal.sh`
 > 2. Run `tt-train/run_profiler.sh` with the appropriate binary
-> 3. Open `tt-train/notebooks/profiler_results.ipynb` notebook and run using the generated `ops_perf_results_<timestamp>.csv`
+> 3. Open `tt-train/tools/profiling/profiling_analysis_single_exp.ipynb` notebook and run using the generated `ops_perf_results_<timestamp>.csv`
 
 ---
 
@@ -88,15 +88,13 @@ TT_METAL_READ_DEBUG_DELAY_CORES=0,0 \
 TT_METAL_WRITE_DEBUG_DELAY_CORES=0,0 \
 TT_METAL_READ_DEBUG_DELAY_RISCVS=BR \
 TT_METAL_WRITE_DEBUG_DELAY_RISCVS=BR \
-python -m tracy -r -v -p ${TT_METAL_HOME}/build/tt-train/sources/examples/nano_gpt/nano_gpt
+python -m tracy -r -v -p ${TT_METAL_HOME}/tt-train/sources/examples/train/train.py
 ```
 
 Alternatively you can use this script, passing your full training command (binary or python script) as the argument:
 
 ```bash
 ./tt-train/run_profiler.sh ./tt-train/sources/examples/train/train.py --config ./tt-train/configs/training_configs/training_shakespeare_nanogpt.yaml
-# or for a compiled binary:
-./tt-train/run_profiler.sh ./build/tt-train/sources/examples/nano_gpt/nano_gpt --config tt-train/configs/training_configs/training_shakespeare_tinyllama.yaml
 ```
 
 ### What do those variables mean?

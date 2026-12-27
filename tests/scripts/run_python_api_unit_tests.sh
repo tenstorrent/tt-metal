@@ -18,4 +18,16 @@ env pytest $TT_METAL_HOME/tests/tt_eager/python_api_testing/sweep_tests/pytests/
 # Execute python model tests here
 ./tests/scripts/run_python_model_tests.sh
 
-env pytest $TT_METAL_HOME/tests/ttnn/unit_tests -xvvv
+env pytest \
+  $TT_METAL_HOME/tests/ttnn/unit_tests \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/bert/test_tracer_bert.py \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_moe \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/kda/test_kda_test_utils.py \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/prefill \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py \
+  $TT_METAL_HOME/tests/ttnn/integration_tests/wan2_2 \
+  -xvvv

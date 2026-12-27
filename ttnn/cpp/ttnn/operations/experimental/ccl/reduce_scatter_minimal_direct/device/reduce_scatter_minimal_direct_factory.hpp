@@ -8,8 +8,9 @@
 
 #include "ttnn/device_operation.hpp"
 
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <utility>
 #include <vector>
@@ -63,29 +64,35 @@ uint32_t reduce_scatter_direct_num_links(const ReduceScatterMinimalDirectParams&
 std::pair<CoreRangeSet, std::vector<CoreCoord>> reduce_scatter_direct_worker_cores(
     const ReduceScatterMinimalDirectParams& args, ttnn::MeshDevice* mesh_device, uint32_t chunks_per_slice);
 
-// Direct (one-shot) reduce-scatter program factory. Declarative workload-scoped form: the framework
-// builds and caches the MeshWorkload from the descriptor we return. Returns two tensors -- [0] output
-// slice, [1] staging for the incoming contributions.
+// Direct (one-shot) reduce-scatter program factory: one ProgramSpec per coordinate. Returns two tensors -- [0]
+// output slice, [1] staging for the incoming contributions.
 //
 struct ReduceScatterMinimalDirectProgramFactory {
     using tensor_return_value_t = std::vector<Tensor>;
 
-    // Layout of WorkloadDescriptor::semaphores. Kept next to the factory so the producer and every
+    // Layout of MeshWorkloadArtifacts::global_semaphores. Kept next to the factory so the producer and every
     // consumer index it the same way.
     struct SemaphoreIndex {
-        static constexpr size_t arrival_base = 0;  // + source device index
-        static size_t reader_gen(uint32_t num_devices) { return num_devices; }
-        static size_t writer_gen(uint32_t num_devices) { return num_devices + 1; }
-        static size_t compute_gen(uint32_t num_devices) { return num_devices + 2; }
-        static size_t init_sync(uint32_t num_devices) { return num_devices + 3; }
-        static size_t count(uint32_t num_devices) { return num_devices + 4; }
+        static constexpr size_t arrival_even = 0;  // arrivals of even invocations
+        static constexpr size_t arrival_odd = 1;   // arrivals of odd invocations
+        static constexpr size_t reader_gen = 2;
+        static constexpr size_t writer_gen = 3;
+        static constexpr size_t init_sync = 4;
+        static constexpr size_t count = 5;
     };
 
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const ReduceScatterMinimalDirectParams& operation_attributes,
         const ReduceScatterMinimalDirectInputs& tensor_args,
         tensor_return_value_t& output_tensors,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
+
+    // Binds the tensors by name: the staging and output may be the caller's persistent tensors.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const ReduceScatterMinimalDirectParams& operation_attributes,
+        const ReduceScatterMinimalDirectInputs& tensor_args,
+        tensor_return_value_t& output_tensors,
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim

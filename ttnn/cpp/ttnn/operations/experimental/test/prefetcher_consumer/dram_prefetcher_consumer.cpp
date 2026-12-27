@@ -4,6 +4,7 @@
 
 #include "dram_prefetcher_consumer.hpp"
 
+#include "ttnn/mesh_device_operation_adapter.hpp"
 #include "ttnn/prefetcher_pipe.hpp"
 #include "ttnn/operations/experimental/tensor_prefetcher/tensor_prefetcher.hpp"
 
@@ -11,15 +12,15 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -179,8 +180,9 @@ void DramPrefetcherConsumerDeviceOperation::ProgramFactory::override_runtime_arg
         run_args.advanced_options.prefetcher_pipe_args.emplace(
             pipe_param_name(i), metal_exp::PrefetcherPipeArgument{*operation_attributes.prefetcher_pipes[i]});
     }
+    const tt::tt_metal::ValidationMode validation = ttnn::device_operation::program_args_validation_mode();
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
-        program.update_program_run_args(run_args);
+        program.update_program_run_args(run_args, validation);
     }
 }
 

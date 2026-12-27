@@ -33,7 +33,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     reallocate/reallocate.hpp
     reduction/generic/generic_reductions.hpp
     to_device/to_device.hpp
-    typecast/typecast.hpp
     padded_slice/padded_slice.hpp
     slice_write/slice_write.hpp
     op_slicing/op_slicing.hpp
@@ -55,16 +54,11 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     deepseek_prefill/attn_res_block_mix/attn_res_block_mix.hpp
     deepseek_prefill/attn_res_block_stats/attn_res_block_stats.hpp
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax.hpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc.hpp
     deepseek_prefill/combine/combine.hpp
-    deepseek_prefill/combine_fabric2d/combine_fabric2d.hpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange.hpp
     deepseek_prefill/csa_compressor/csa_compressor.hpp
     deepseek_prefill/dispatch/dispatch.hpp
-    deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d.hpp
     deepseek_prefill/extract/extract.hpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_routed_expert_ffn_types.hpp
-    deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn.hpp
     deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync.hpp
     deepseek_prefill/insert/insert.hpp
     deepseek_prefill/masked_bincount/masked_bincount.hpp
@@ -72,7 +66,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     deepseek_prefill/moe_fused_swiglu/moe_fused_swiglu.hpp
     deepseek_prefill/moe_grouped_topk/moe_grouped_topk.hpp
     deepseek_prefill/moe_hash_gate/moe_hash_gate.hpp
-    deepseek_prefill/moe_padding_config/moe_padding_config.hpp
     deepseek_prefill/offset_cumsum/offset_cumsum.hpp
     deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync.hpp
     deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache.hpp
@@ -94,13 +87,9 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     indexer_score/indexer_score.hpp
     kda/affine_exclusive_scan/affine_exclusive_scan.hpp
     kda/chain_affine_transforms/chain_affine_transforms.hpp
-    kda/entry_correction/entry_correction.hpp
-    kda/indexed_entry_copy/indexed_entry_copy.hpp
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence.hpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu.hpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.hpp
-    kda/relay_affine_prefix/relay_affine_prefix.hpp
-    kda/select_final_carry/select_final_carry.hpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.hpp
     rotate/rotate.hpp
     topk_large_indices/device/topk_large_indices_device_operation.hpp
@@ -114,7 +103,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     # pad
     pad/pad.cpp
     pad/device/pad_device_operation.cpp
-    pad/device/pad_rm_reader_writer_multi_core_program_factory.cpp
     pad/device/pad_rm_reader_writer_multi_core_default_program_factory.cpp
     pad/device/pad_rm_reader_writer_program_factory.cpp
     pad/device/pad_rm_sharded_height_only_program_factory.cpp
@@ -228,8 +216,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     matmul/device/config/matmul_program_config.cpp
     matmul/device/config/matmul_unified_plan.cpp
     matmul/device/utilities/matmul_utilities.cpp
-    matmul/device/sparse/sparse_matmul_device_operation.cpp
-    matmul/device/sparse/factory/sparse_matmul_multicore_reuse_mcast_1d_optimized.cpp
     matmul/device/factory/matmul_multicore_program_factory.cpp
     matmul/device/factory/matmul_multicore_reuse_optimized_program_factory.cpp
     matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
@@ -242,9 +228,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     reshape_view/reshape_common.cpp
     reshape_view/device/reshape_device_operation.cpp
     reshape_view/device/reshape_rm_program_factory.cpp
-    reshape_view/device/reshape_rm_metal2_program_factory.cpp
     reshape_view/device/reshape_tiled_program_factory.cpp
-    reshape_view/device/reshape_tiled_metal2_program_factory.cpp
     # untilize
     untilize/untilize.cpp
     untilize/device/untilize_device_operation.cpp
@@ -267,25 +251,17 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     to_layout/to_layout_op.cpp
     # reallocate (thin wrapper over quasar move; no device op / kernels)
     reallocate/reallocate.cpp
-    # reduction/generic (internal op; pool_sum used by quasar avg_pool2d — no nanobind)
+    # reduction/generic (pool_sum used by quasar avg_pool2d; std/var bound in std_var_nanobind.cpp)
     reduction/generic/generic_reductions.cpp
     reduction/generic/device/common.cpp
     reduction/generic/device/reduce_op.cpp
     reduction/generic/device/reduce_op_device_operation.cpp
     reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
-    reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp
     reduction/generic/device/reduce_op_single_core_hw_program_factory.cpp
     reduction/generic/device/welford_reduce_device_operation.cpp
     reduction/generic/device/welford_reduce_program_factory.cpp
     # to_device (thin host->device transfer wrapper; no device op / kernels)
     to_device/to_device.cpp
-    # typecast (copy of operations/copy/typecast; device op + 3 CB program factories; no nanobind,
-    # called only internally by quasar pad's BFLOAT8_B path. DFB/metal2 kernel port is a follow-up.)
-    typecast/typecast.cpp
-    typecast/device/typecast_device_op.cpp
-    typecast/device/typecast_program_factory.cpp
-    typecast/device/typecast_rm_chunked_program_factory.cpp
-    typecast/device/typecast_sharded_program_factory.cpp
     # softmax (Quasar-native, last dim, three-pass streamed)
     softmax/softmax.cpp
     softmax/device/softmax_device_operation.cpp
@@ -335,17 +311,9 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax.cpp
     deepseek_prefill/attn_res_gather_softmax/device/attn_res_gather_softmax_device_operation.cpp
     deepseek_prefill/attn_res_gather_softmax/device/attn_res_gather_softmax_program_factory.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/device/attn_res_weighted_reduce_nc_device_operation.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/device/attn_res_weighted_reduce_nc_program_factory.cpp
     deepseek_prefill/combine/combine.cpp
     deepseek_prefill/combine/device/combine_device_operation.cpp
     deepseek_prefill/combine/device/combine_program_factory.cpp
-    deepseek_prefill/combine_fabric2d/combine_fabric2d.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_assignments.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_device_operation.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_placement.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_program_factory.cpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange.cpp
     deepseek_prefill/compressor_state_exchange/device/compressor_state_select.cpp
     deepseek_prefill/compressor_state_exchange/device/compressor_state_select_program_factory.cpp
@@ -355,22 +323,9 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/dispatch/device/dispatch_device_operation.cpp
     deepseek_prefill/dispatch/device/dispatch_program_factory.cpp
     deepseek_prefill/dispatch/dispatch.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_assignments.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_device_operation.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_placement.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_program_factory.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_untilize.cpp
-    deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d.cpp
     deepseek_prefill/extract/device/extract_device_operation.cpp
     deepseek_prefill/extract/device/extract_program_factory.cpp
     deepseek_prefill/extract/extract.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/combine/combine_fabric2d_collector.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/combine/combine_fabric2d_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_half_merge.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_overlap_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_routed_expert_ffn_device_operation.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn.cpp
     deepseek_prefill/inbound_socket_service_sync/device/inbound_socket_service_sync_device_operation.cpp
     deepseek_prefill/inbound_socket_service_sync/device/inbound_socket_service_sync_program_factory.cpp
     deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync.cpp
@@ -393,8 +348,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/moe_hash_gate/device/moe_hash_gate_device_operation.cpp
     deepseek_prefill/moe_hash_gate/device/moe_hash_gate_program_factory.cpp
     deepseek_prefill/moe_hash_gate/moe_hash_gate.cpp
-    deepseek_prefill/moe_padding_config/device/moe_padding_config_device_operation.cpp
-    deepseek_prefill/moe_padding_config/moe_padding_config.cpp
     deepseek_prefill/offset_cumsum/device/offset_cumsum_device_operation.cpp
     deepseek_prefill/offset_cumsum/device/offset_cumsum_program_factory.cpp
     deepseek_prefill/offset_cumsum/offset_cumsum.cpp
@@ -415,9 +368,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/post_combine_reduce/post_combine_reduce.cpp
     deepseek_prefill/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp
     deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_bh.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_common.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_wh.cpp
     deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_device_operation.cpp
     deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_program_factory.cpp
     deepseek_prefill/unified_routed_expert_ffn/unified_routed_expert_ffn.cpp
@@ -443,13 +393,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     kda/chain_affine_transforms/chain_affine_transforms.cpp
     kda/chain_affine_transforms/device/chain_affine_transforms_device_operation.cpp
     kda/chain_affine_transforms/device/chain_affine_transforms_program_factory.cpp
-    kda/entry_correction/device/entry_correction_device_operation.cpp
-    kda/entry_correction/device/entry_correction_program_factory.cpp
-    kda/entry_correction/entry_correction.cpp
     kda/factory/kda_factory_utils.cpp
-    kda/indexed_entry_copy/device/indexed_entry_copy_device_operation.cpp
-    kda/indexed_entry_copy/device/indexed_entry_copy_program_factory.cpp
-    kda/indexed_entry_copy/indexed_entry_copy.cpp
     kda/kda_performance_model.cpp
     kda/prepare_chunk_recurrence/device/prepare_chunk_recurrence_device_operation.cpp
     kda/prepare_chunk_recurrence/device/prepare_chunk_recurrence_program_factory.cpp
@@ -460,12 +404,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     kda/recurrent_chunk_scan/device/recurrent_chunk_scan_device_operation.cpp
     kda/recurrent_chunk_scan/device/recurrent_chunk_scan_program_factory.cpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.cpp
-    kda/relay_affine_prefix/device/relay_affine_prefix_device_operation.cpp
-    kda/relay_affine_prefix/device/relay_affine_prefix_program_factory.cpp
-    kda/relay_affine_prefix/relay_affine_prefix.cpp
-    kda/select_final_carry/device/select_final_carry_device_operation.cpp
-    kda/select_final_carry/device/select_final_carry_program_factory.cpp
-    kda/select_final_carry/select_final_carry.cpp
     kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_device_operation.cpp
     kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_program_factory.cpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.cpp
@@ -522,7 +460,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     to_layout/to_layout_nanobind.cpp
     reallocate/reallocate_nanobind.cpp
     to_device/to_device_nanobind.cpp
-    typecast/typecast_nanobind.cpp
+    reduction/generic/std_var_nanobind.cpp
     sharded_to_interleaved/sharded_to_interleaved_nanobind.cpp
     interleaved_to_sharded/interleaved_to_sharded_nanobind.cpp
     softmax/softmax_nanobind.cpp
@@ -541,15 +479,11 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/attn_res_block_mix/attn_res_block_mix_nanobind.cpp
     deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.cpp
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc_nanobind.cpp
     deepseek_prefill/combine/combine_nanobind.cpp
-    deepseek_prefill/combine_fabric2d/combine_fabric2d_nanobind.cpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange_nanobind.cpp
     deepseek_prefill/csa_compressor/csa_compressor_nanobind.cpp
     deepseek_prefill/dispatch/dispatch_nanobind.cpp
-    deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d_nanobind.cpp
     deepseek_prefill/extract/extract_nanobind.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn_nanobind.cpp
     deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync_nanobind.cpp
     deepseek_prefill/insert/insert_nanobind.cpp
     deepseek_prefill/masked_bincount/masked_bincount_nanobind.cpp
@@ -557,7 +491,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/moe_fused_swiglu/moe_fused_swiglu_nanobind.cpp
     deepseek_prefill/moe_grouped_topk/moe_grouped_topk_nanobind.cpp
     deepseek_prefill/moe_hash_gate/moe_hash_gate_nanobind.cpp
-    deepseek_prefill/moe_padding_config/moe_padding_config_nanobind.cpp
     deepseek_prefill/offset_cumsum/offset_cumsum_nanobind.cpp
     deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync_nanobind.cpp
     deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache_nanobind.cpp
@@ -565,7 +498,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/per_token_cast_to_fp8/per_token_cast_to_fp8_nanobind.cpp
     deepseek_prefill/post_combine_reduce/post_combine_reduce_nanobind.cpp
     deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed_nanobind.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_nanobind.cpp
     deepseek_prefill/unified_routed_expert_ffn/unified_routed_expert_ffn_nanobind.cpp
     deepseek_prefill/update_padded_kv_cache/update_padded_kv_cache_nanobind.cpp
     deepseek_prefill/zero_padded_kv_cache/zero_padded_kv_cache_nanobind.cpp
@@ -574,14 +506,10 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     indexer_score/indexer_score_nanobind.cpp
     kda/affine_exclusive_scan/affine_exclusive_scan_nanobind.cpp
     kda/chain_affine_transforms/chain_affine_transforms_nanobind.cpp
-    kda/entry_correction/entry_correction_nanobind.cpp
-    kda/indexed_entry_copy/indexed_entry_copy_nanobind.cpp
     kda/kda_nanobind.cpp
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence_nanobind.cpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu_nanobind.cpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan_nanobind.cpp
-    kda/relay_affine_prefix/relay_affine_prefix_nanobind.cpp
-    kda/select_final_carry/select_final_carry_nanobind.cpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm_nanobind.cpp
     ring_attention_all_gather_async/ring_attention_all_gather_async_nanobind.cpp
     rotate/rotate_nanobind.cpp

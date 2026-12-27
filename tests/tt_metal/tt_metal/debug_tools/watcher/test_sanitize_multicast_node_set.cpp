@@ -15,15 +15,15 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tensor/host_tensor.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include "debug_tools_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/program/program_impl.hpp"
@@ -68,7 +68,7 @@ void RunMulticastNodeSetTest(
     if (grid.x < 3 || grid.y < 2) {
         GTEST_SKIP() << "Needs a 3x2 worker grid";
     }
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
 
     const TensorSpec source_spec = MakeTileShardedSpec(NodeRangeSet(sender));
     const TensorSpec target_spec = MakeTileShardedSpec(NodeRangeSet(NodeRange({0, 0}, {1, 0})));

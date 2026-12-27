@@ -24,6 +24,9 @@ struct TopkParams {
     bool stable{};
     tt::tt_metal::MemoryConfig output_memory_config;
     tt::tt_metal::CoreRangeSet sub_core_grids;
+    // L1 address of a Tensor prefetcher op signal (GetTensorPrefetcherSignalAddress) that the one core writing
+    // the outputs raises once they have landed. Part of the program hash: the writer takes it as a define.
+    std::optional<uint32_t> prefetcher_signal_addr;
 };
 
 struct TopkInputs {

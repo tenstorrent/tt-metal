@@ -8,9 +8,11 @@
 #include <map>
 #include <optional>
 #include <ostream>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/reflection.hpp>
@@ -75,6 +77,10 @@ uint32_t FabricContext::get_max_2d_action_map_bytes_from_topology(const ControlP
         const auto shape = control_plane.get_physical_mesh_shape(mesh_id, MeshScope::GLOBAL);
         max_bytes = std::max(max_bytes, static_cast<uint32_t>(shape[0]) + static_cast<uint32_t>(shape[1]));
     }
+    if (inter_domain_mesh_) {
+        const auto shape = inter_domain_mesh_->shape();
+        max_bytes = std::max(max_bytes, static_cast<uint32_t>(shape[0]) + static_cast<uint32_t>(shape[1]));
+    }
     return max_bytes;
 }
 
@@ -101,6 +107,10 @@ void FabricContext::compute_packet_specifications(
             Limits::MAX_2D_ACTION_MAP_BYTES);
 
         routing_2d_buffer_size_ = compute_2d_pkt_hdr_route_buffer_size(required_action_map_bytes);
+    } else if (is_all_to_all_routing_enabled_) {
+        // All-to-all: single-hop crossbar, no topology query needed
+        max_1d_hops_ = 1;
+        routing_1d_extension_words_ = compute_1d_pkt_hdr_extension_words(max_1d_hops_);
     } else {
         // 1D mode: query topology and validate against limits
         max_1d_hops_ = get_max_1d_hops_from_topology(control_plane);
@@ -144,6 +154,7 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X:
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y:
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY: return tt::tt_fabric::Topology::Torus;
+        case tt::tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL: return tt::tt_fabric::Topology::AllToAll;
         case tt::tt_fabric::FabricConfig::DISABLED:
         case tt::tt_fabric::FabricConfig::CUSTOM:
         case tt::tt_fabric::FabricConfig::MGD_DEFAULT:
@@ -152,11 +163,16 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
     return tt::tt_fabric::Topology::Linear;
 }
 
-size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
-    const PacketHeaderConfig config{
+PacketHeaderConfig FabricContext::get_packet_header_config() const {
+    return {
         .is_2d = is_2D_routing_enabled_,
+        .is_all_to_all = is_all_to_all_routing_enabled_,
         .extension_words = routing_1d_extension_words_,
         .route_buffer_size = routing_2d_buffer_size_};
+}
+
+size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
+    const PacketHeaderConfig config = get_packet_header_config();
     const size_t header_size =
         visit_packet_header_type(config, []<typename Header>(std::type_identity<Header>) { return sizeof(Header); });
 
@@ -208,10 +224,34 @@ FabricContext::FabricContext(
 
     // Step 3: Compute routing flags (depends on: topology_)
     this->is_2D_routing_enabled_ = is_2D_topology(this->topology_);
+    this->is_all_to_all_routing_enabled_ = (this->topology_ == tt::tt_fabric::Topology::AllToAll);
     this->bubble_flow_control_enabled_ = is_ring_or_torus(this->topology_);
 
     // Step 4: Compute and validate routing mode (depends on: topology_)
     this->compute_routing_mode();
+
+    if (rtoptions_.get_fabric_inter_domain() && this->is_2D_routing_enabled_) {
+        const auto& mesh_graph = control_plane.get_mesh_graph();
+        const auto& psd = control_plane.get_physical_system_descriptor();
+        std::vector<DomainLink> physical;
+        for (MeshId mesh : mesh_graph.get_mesh_ids()) {
+            for (ChipId chip = 0; chip < mesh_graph.get_mesh_shape(mesh).mesh_size(); ++chip) {
+                const FabricNodeId a(mesh, chip);
+                const auto asic = control_plane.get_asic_id_from_fabric_node_id(a);
+                for (const auto& [peer_asic, link] : psd.get_eth_links(asic)) {
+                    const auto id = psd.find_physical_node_id(peer_asic);
+                    const auto b =
+                        id ? control_plane.get_topology_mapper().find_fabric_node_id_from_physical_node_id(*id)
+                           : std::nullopt;
+                    if (b && a < *b) {
+                        physical.push_back(
+                            DomainLink{.a = a, .a_chan = link.src_chan, .b = *b, .b_chan = link.dst_chan});
+                    }
+                }
+            }
+        }
+        this->inter_domain_mesh_ = make_inter_domain_mesh(mesh_graph, physical);
+    }
 
     // Step 5: Compute packet specifications (depends on: routing flags)
     this->compute_packet_specifications(control_plane, hal, cluster.arch());
@@ -236,6 +276,27 @@ bool FabricContext::is_wrap_around_mesh(MeshId mesh_id) const {
     auto it = this->wrap_around_mesh_.find(mesh_id);
     TT_FATAL(it != this->wrap_around_mesh_.end(), "Querying wrap around mesh for an unknown mesh id");
     return it->second;
+}
+
+void FabricContext::keep_vc2_links_on_planes() {
+    if (!this->inter_domain_mesh_) {
+        return;
+    }
+    const auto planes = this->control_plane_.get_domain_routing_plane_count();
+    if (!planes) {
+        return;
+    }
+    auto& vc2_links = this->inter_domain_mesh_->vc2_links;
+    const auto all = vc2_links.size();
+    vc2_links = links_on_planes(vc2_links, *planes);
+    if (vc2_links.size() < all) {
+        log_info(
+            tt::LogFabric,
+            "inter-domain: VC2-only links on {} routing planes, {} of {} left unused",
+            *planes,
+            all - vc2_links.size(),
+            all);
+    }
 }
 
 bool FabricContext::is_switch_mesh(MeshId mesh_id) const {
@@ -263,7 +324,15 @@ const FabricBuilderContext& FabricContext::get_builder_context() const {
     return *builder_context_;
 }
 
-bool FabricContext::need_deadlock_avoidance_support(
+bool FabricContext::router_needs_deadlock_avoidance(
+    const ControlPlane& control_plane,
+    const FabricNodeId& fabric_node_id,
+    eth_chan_directions direction,
+    EdgeCapability capability) const {
+    return link_is_on_ring(capability) && axis_has_protected_ring(control_plane, fabric_node_id, direction);
+}
+
+bool FabricContext::axis_has_protected_ring(
     const ControlPlane& control_plane, const FabricNodeId& fabric_node_id, eth_chan_directions direction) const {
     // The topology token cannot answer this under express routing: express chords can close a protected
     // ring on an axis the descriptor advertises as a line, so Topology::Torus would drop the bubble on a
@@ -278,6 +347,10 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
+        // Express meshes returned above, so Z is no axis here: it closes no ring.
+        if (direction == eth_chan_directions::Z) {
+            return false;
+        }
         const auto fabric_type = get_fabric_type(fabric_config_, is_ubb_galaxy_);
         // if we are not torused along a dimension, we dont need deadlock avoidance for that direction
         const bool is_north_south =
@@ -379,6 +452,8 @@ void FabricContext::compute_routing_mode() {
         mode |= (ROUTING_MODE_2D | ROUTING_MODE_MESH);
     } else if (topology_ == Topology::Torus) {
         mode |= (ROUTING_MODE_2D | ROUTING_MODE_TORUS);
+    } else if (topology_ == Topology::AllToAll) {
+        mode |= (ROUTING_MODE_1D | ROUTING_MODE_ALL_TO_ALL);
     }
 
     mode |= ROUTING_MODE_LOW_LATENCY;
@@ -392,8 +467,8 @@ void FabricContext::compute_routing_mode() {
     TT_FATAL(
         __builtin_popcount(
             mode & (ROUTING_MODE_RING | ROUTING_MODE_LINE | ROUTING_MODE_NEIGHBOR_EXCHANGE | ROUTING_MODE_MESH |
-                    ROUTING_MODE_TORUS)) == 1,
-        "Only one topology mode (RING, LINE, NEIGHBOR_EXCHANGE, MESH, TORUS) can be active at once");
+                    ROUTING_MODE_TORUS | ROUTING_MODE_ALL_TO_ALL)) == 1,
+        "Only one topology mode (RING, LINE, NEIGHBOR_EXCHANGE, MESH, TORUS, ALL_TO_ALL) can be active at once");
 
     // Validate 1D can't be used with MESH or TORUS
     TT_FATAL(

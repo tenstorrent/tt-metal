@@ -556,6 +556,24 @@ one model's measurement is not evidence about LTX, Wan or Ideogram-4, which keep
 the video not at all (40-48 dB PSNR frame-to-frame, identical anchor and CLIP numbers), so this is
 conditioner fidelity rather than output quality.
 
+## Distilled adapters
+
+Each adapter pipeline defaults what its student was distilled at, so a caller passes only the adapter:
+
+| pipeline | adapter | steps (`num_inference_steps=None`) | shifts (video / audio) | attention |
+|---|---|---|---|---|
+| `MiniMaxH3TurboPipeline` | lightx2v Turbo | 5 (4 forwards) | 6 / 3 for t2va and fl2va, 12 / 3 for ref2va | dense |
+| `MiniMaxH3HyperFlowPipeline` | HyperFlow (refuses a file without its header) | the header's grid | 12 / 3, asserted by the header | dense |
+| `MiniMaxH3FastPipeline` | FastH3, t2va only | 5 (the DMD ladder) | 12 / 3 | VSA at 0.9 |
+| `MiniMaxH3PDDPipeline` | FastH3-Omni PDD export, ref2va only | the export's forwards + 1 | the export's | VSA at the export's sparsity |
+
+| env | effect |
+|---|---|
+| `MINIMAX_H3_LORA_PATH` | the adapter `.safetensors` file when `lora_path` is not passed |
+| `MINIMAX_H3_LORA_STRENGTH` | multiplies the file's `alpha / rank` (default 1.0, as trained) |
+| `MINIMAX_H3_VIDEO_SHIFT`, `MINIMAX_H3_AUDIO_SHIFT` | override the default shifts, e.g. video 12 for the 544p FL2VA Turbo file |
+| `MINIMAX_H3_VSA_SPARSITY` | FastH3 and the PDD export: VSA sparsity instead of the trained one when `vsa_config` is not passed; `0` runs dense |
+
 ## adaLN modulation knobs
 
 The adaLN scale/shift reach the fused norms as a dynamic weight and bias. Each block gathers them from its small

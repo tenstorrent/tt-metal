@@ -4,15 +4,16 @@
 
 #include "gtest/gtest.h"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include "allocator/allocator.hpp"
 #include "dispatch/host_device_transfer.hpp"
 
 #include "tt_metal/test_utils/stimulus.hpp"
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 
 namespace distribution_spec_tests {
@@ -290,36 +291,25 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
         }
     }
 
-    // Clear out command queue
+    // Clear out command queue. Drain it first: commands the device has not fetched yet (e.g. from device init) would
+    // be zeroed under it.
+    Finish(mesh_device_->mesh_command_queue(0));
     {
         uint16_t channel =
             tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(local_device->id());
-        ChipId mmio_device_id =
-            tt::tt_metal::MetalContext::instance().get_cluster().get_associated_mmio_device(local_device->id());
-        uint32_t cq_size = local_device->sysmem_manager().get_cq_size();
+        const CqBacking& backing = cq_backing(*local_device);
+        uint32_t cq_size = backing.cq_size();
         uint32_t cq_start = MetalContext::instance().dispatch_mem_map().get_host_command_queue_addr(
             CommandQueueHostAddrType::UNRESERVED);
 
         std::vector<uint32_t> cq_zeros((cq_size - cq_start) / sizeof(uint32_t), 0);
 
-        if (local_device->sysmem_manager().is_dram_backed()) {
-            const uint32_t dram_channel = local_device->allocator_impl()->get_dram_channel_from_bank_id(
-                local_device->sysmem_manager().get_dram_region_bank_id());
-            tt::tt_metal::MetalContext::instance().get_cluster().write_dram_vec(
-                cq_zeros.data(),
-                (cq_size - cq_start),
-                local_device->id(),
-                dram_channel,
-                local_device->sysmem_manager().get_dram_region_base_addr() +
-                    get_absolute_cq_offset(channel, 0, cq_size) + cq_start);
-        } else {
-            tt::tt_metal::MetalContext::instance().get_cluster().write_sysmem(
-                cq_zeros.data(),
-                (cq_size - cq_start),
-                get_absolute_cq_offset(channel, 0, cq_size) + cq_start,
-                mmio_device_id,
-                channel);
-        }
+        backing.write_cq_memory(
+            local_device->id(),
+            channel,
+            cq_zeros.data(),
+            cq_size - cq_start,
+            backing.cq_base_addr(0, channel) + cq_start);
     }
 
     // Create src vector
@@ -328,8 +318,8 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
 
     if (cq_write) {
         log_info(tt::LogTest, "Writing with: FDMeshCommandQueue EnqueueWriteMeshBuffer");
-        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), mesh_buffer, src, /*blocking=*/false);
-        Finish(mesh_device_->mesh_command_queue());
+        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), mesh_buffer, src, /*blocking=*/false);
+        Finish(mesh_device_->mesh_command_queue(0));
     } else {
         log_info(tt::LogTest, "Writing with: WriteToBuffer (equivalent to SDMeshCommandQueue enqueue_write_shards)");
         tt::tt_metal::slow_dispatch::WriteToBuffer(*shard_view, src);
@@ -391,12 +381,12 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
     if (cq_read) {
         log_info(tt::LogTest, "Reading with: FDMeshCommandQueue ReadShard");
         ReadShard(
-            mesh_device_->mesh_command_queue(),
+            mesh_device_->mesh_command_queue(0),
             dst,
             mesh_buffer,
             tt::tt_metal::distributed::MeshCoordinate{0, 0},
             /*blocking=*/false);
-        Finish(mesh_device_->mesh_command_queue());
+        Finish(mesh_device_->mesh_command_queue(0));
     } else {
         log_info(tt::LogTest, "Reading with: ReadFromBuffer (equivalent to SDMeshCommandQueue enqueue_read_shards)");
         tt::tt_metal::slow_dispatch::ReadFromBuffer(*shard_view, dst);
@@ -448,7 +438,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .page_shape = tt::tt_metal::Shape2D{32, 32},
                     .bytes_per_element = 1.0625,  // Headers for block float amortized over elements
                     .grid = CoreRangeSet(ttsl::Span<const CoreRange>(
-                        {CoreRange({4, 6}, {6, 6}), CoreRange({1, 1}, {1, 1}), CoreRange({0, 3}, {3, 3})})),
+                        {CoreRange({4, 0}, {6, 0}), CoreRange({1, 1}, {1, 1}), CoreRange({0, 3}, {3, 3})})),
                     .shard_orientation = ShardOrientation::ROW_MAJOR,
                     .buffer_type = BufferType::L1,
                 },
@@ -489,7 +479,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .physical_shard_shape = tt::tt_metal::Shape{1, 1, 2, 2, 4},
                     .page_shape = tt::tt_metal::Shape2D{1, 4},
                     .bytes_per_element = 1,
-                    .grid = CoreRangeSet(CoreRange({0, 0}, {1, 4})),
+                    .grid = CoreRangeSet(CoreRange({0, 0}, {4, 1})),
                     .shard_orientation = ShardOrientation::COL_MAJOR,
                     .buffer_type = BufferType::L1,
                 },
@@ -574,6 +564,20 @@ TEST(BufferDistributionSpecContiguous, CPU_ShardContiguousRequiresUniformShardsP
     EXPECT_ANY_THROW((void)shard_contiguous.compute_page_mapping());
 }
 
+// The node-list constructor rejects an empty node list only for a tensor with pages.
+TEST(BufferDistributionSpecConstruction, CPU_EmptyNodeListOnlyForEmptyTensor) {
+    EXPECT_NO_THROW(BufferDistributionSpec(Shape{0, 4}, Shape{1, 1}, {}));
+    EXPECT_ANY_THROW(BufferDistributionSpec(Shape{2, 4}, Shape{1, 1}, {}));
+}
+
+// A shard that ends in a partial page still takes that page, as in BufferDistributionSpec.
+TEST(ShardSpecBufferPages, CPU_PartialPageRoundsUp) {
+    const ShardSpecBuffer shard_spec(
+        NodeRangeSet(NodeRange({0, 0}, {0, 0})), {33, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {2, 1});
+    EXPECT_EQ(shard_spec.shape_in_pages(), (std::array<uint32_t, 2>{2, 1}));
+    EXPECT_EQ(shard_spec.num_pages(), 2u);
+}
+
 // Shape-only; the grid is arbitrary.
 TEST(BufferDistributionSpecContiguousPages, CPU_NumContiguousPages) {
     const CoreRangeSet grid(CoreRange({0, 0}, {1, 0}));
@@ -596,4 +600,53 @@ TEST(BufferDistributionSpecContiguousPages, CPU_NumContiguousPages) {
 
     const auto single_page_shard = make_spec({8, 1}, {1, 1});
     EXPECT_EQ(single_page_shard.contiguous_page_stride(), 1u);
+}
+
+// A buffer described only by a distribution spec is ND-sharded, not block-sharded.
+TEST_F(BufferDistributionSpecFixture, DistributionSpecOnlyBufferIsNdSharded) {
+    const BufferDistributionSpec spec(
+        Shape{4, 1}, Shape{1, 1}, NodeRangeSet(NodeRange({0, 0}, {1, 0})), ShardOrientation::ROW_MAJOR);
+    const auto mesh_buffer = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 4 * 64},
+        distributed::DeviceLocalBufferConfig{.page_size = 64, .buffer_type = BufferType::L1, .sharding_args = spec},
+        mesh_device_.get());
+    EXPECT_EQ(mesh_buffer->device_local_config().sharding_args.buffer_layout(), TensorMemoryLayout::ND_SHARDED);
+}
+
+// With both specs, the buffer is sized from the distribution spec, which can place several shards on a node.
+TEST_F(BufferDistributionSpecFixture, NumDevPagesFollowsDistributionSpec) {
+    const NodeRangeSet grid(NodeRange({0, 0}, {1, 0}));  // 2 nodes, 4 single-page shards
+    const BufferDistributionSpec spec(Shape{4, 1}, Shape{1, 1}, grid, ShardOrientation::ROW_MAJOR);
+    const ShardSpecBuffer shard_spec(grid, {1, 16}, ShardOrientation::ROW_MAJOR, {1, 16}, {4, 1});
+    const auto mesh_buffer = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 4 * 64},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = 64,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(spec, shard_spec, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    EXPECT_EQ(mesh_buffer->num_dev_pages(), 4u);
+}
+
+// A buffer with pages must not have a page size of 0.
+TEST_F(BufferDistributionSpecFixture, ZeroPageSizeIsRejected) {
+    EXPECT_ANY_THROW(distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 1024},
+        distributed::DeviceLocalBufferConfig{.page_size = 0, .buffer_type = BufferType::DRAM},
+        mesh_device_.get()));
+}
+
+// CONTIGUOUS_1D needs a whole number of shards per node; creating a buffer with an uneven count must fatal, before
+// kernels or host transfers use it.
+TEST_F(BufferDistributionSpecFixture, ContiguousBufferRequiresUniformShardsPerNode) {
+    const BufferDistributionSpec spec(
+        Shape{7, 1},  // 7 shards over 2 nodes
+        Shape{1, 1},
+        NodeRangeSet(NodeRange({0, 0}, {1, 0})),
+        ShardOrientation::ROW_MAJOR,
+        ShardDistributionStrategy::CONTIGUOUS_1D);
+    EXPECT_ANY_THROW(distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 7 * 64},
+        distributed::DeviceLocalBufferConfig{.page_size = 64, .buffer_type = BufferType::L1, .sharding_args = spec},
+        mesh_device_.get()));
 }

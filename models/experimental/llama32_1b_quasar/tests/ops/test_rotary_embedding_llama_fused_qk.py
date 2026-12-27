@@ -31,6 +31,9 @@ from models.experimental.llama32_1b_quasar.tensor_utils import get_rot_transform
 from models.experimental.llama32_1b_quasar.tests.ops import op_utils as U
 
 
+@U.xfail_on_quasar(
+    "Binds the Q and K buffers on every core and needs more tile counters than a Quasar core has (#69456)"
+)
 @U.with_default_mesh()
 @pytest.mark.parametrize(
     "batch",
@@ -73,5 +76,5 @@ def test_rotary_embedding_llama_fused_qk(ttnn_mesh_device, reset_seeds, batch):
     q_out, k_out = ttnn.experimental.rotary_embedding_llama_fused_qk(q, k, cos, sin, trans_mat)
 
     U.assert_shape_dtype(q_out, shape=(1, batch, U.N_HEADS, hd), dtype=ttnn.bfloat16, mesh_device=mesh)
-    # k_out head axis is tile-padded to 32 (nearest_32(n_kv_heads=8)=32), matching the sharded layout.
-    U.assert_shape_dtype(k_out, shape=(1, batch, U.TILE, hd), dtype=ttnn.bfloat16, mesh_device=mesh)
+    # k_out keeps the logical n_kv_heads (8); only its shard is tile-padded to 32 rows.
+    U.assert_shape_dtype(k_out, shape=(1, batch, U.N_KV_HEADS, hd), dtype=ttnn.bfloat16, mesh_device=mesh)

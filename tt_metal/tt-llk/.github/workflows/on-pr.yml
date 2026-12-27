@@ -65,6 +65,9 @@ jobs:
               - 'tests/sources/quasar/**'
               - 'tests/python_tests/quasar/**'
               - 'tests/python_tests/fuser/**'
+              # The Quasar tests above import this, so a change here has to
+              # compile them even though it sits outside their directories.
+              - 'tests/python_tests/helpers/golden_generator/heavyweight/**'
             tests:
               - 'tests/**'
               - '!tests/hardware_free/**'

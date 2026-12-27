@@ -43,6 +43,7 @@ uint32_t noc_nonposted_atomics_acked[NUM_NOCS] __attribute__((used));
 uint32_t noc_posted_writes_num_issued[NUM_NOCS] __attribute__((used));
 #if defined(NOC_API_V1)
 uint32_t noc_cmd_buf_lock[NOC_NUM_CMD_BUFS] __attribute__((used));
+thread_local uint32_t noc_cmd_buf_trid[NOC_NUM_CMD_BUFS] __attribute__((used));
 #endif
 
 thread_local CBInterface cb_interface[NUM_CIRCULAR_BUFFERS] __attribute__((used));
@@ -144,7 +145,7 @@ extern "C" uint32_t _start1() {
         wait_subordinates();
         mailboxes->go_messages[0].slot[0].signal = RUN_MSG_DONE;
 #if WATCHER_ASSERT_ENABLED
-        // Quasar-only: per-VC initiator throttler desynchronises the router state machine for that VC; stays at reset.
+        // AIHWE-6386: per-VC initiator throttler desynchronises the router state machine for that VC; stays at reset.
         ASSERT(noc_throttler_at_reset());
 #endif
 

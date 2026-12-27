@@ -5,7 +5,7 @@
 // topk_route_finish writer: gather THIS RISC'S SHARE of the per-unit load (unit rows
 // [8, 16); the reader owns rows [0, 8) — see topk_route_finish_gather_common.hpp for the
 // row-disjointness argument and the shared trid double-wave pipeline), then drain the
-// completed staged face-pair halves into the two TILE outputs. Each staged page is
+// completed staged face-pair halves into the two TILE outputs. Each staged entry is
 // byte-for-byte the output tile's face-pair range (see the reader's face-math comment), so
 // a unit is exactly two contiguous page writes:
 //
@@ -17,16 +17,16 @@
 // Both offsets are multiples of 16 B, satisfying the (write-side) DRAM/L1 NoC alignment.
 //
 // Split protocol (why this cannot deadlock or race): per unit u this kernel
-//   1. computes the unit's staging page addresses BEFORE wait_front — get_read_ptr() is
+//   1. computes the unit's staging entry addresses BEFORE wait_front — get_read_ptr() is
 //      plain local pointer state (fifo_rd_ptr), it never blocks, and it already points at
-//      the page unit u will occupy: both kernels walk the same unit order, this kernel is
-//      the CBs' only consumer, and its own pop of unit u-2 is what freed that page (units
-//      0 and 1 use never-touched pages). Writing into it before the reader's push is safe
+//      the entry unit u will occupy: both kernels walk the same unit order, this kernel is
+//      the DFBs' only consumer, and its own pop of unit u-2 is what freed that entry (units
+//      0 and 1 use never-touched entries). Writing into it before the reader's push is safe
 //      because everything this kernel writes (its zero-fill ranges and its gather stores)
 //      lives in rows [8, 16) — 32 B face rows the reader never touches (the reader's
 //      reserve_back only moves credits, it writes no bytes);
 //   2. zeroes its row ranges, reads its own <=8 index-stick segments into private scratch,
-//      and gathers rows [8, 16) into the staging page (per-trid barriers inside
+//      and gathers rows [8, 16) into the staging entry (per-trid barriers inside
 //      gather_unit_rows drain all of its reads before returning);
 //   3. THEN calls wait_front — the reader's push guarantees rows [0, 8) and their zero
 //      fill are complete — and only then issues the output writes, write-barriers, pops.
@@ -42,53 +42,44 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "topk_route_finish_gather_common.hpp"
 
 void kernel_main() {
     using namespace topk_route_finish;
 
-    const uint32_t values_addr = get_arg_val<uint32_t>(0);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(1);
-    const uint32_t start_unit = get_arg_val<uint32_t>(2);
-    const uint32_t num_units = get_arg_val<uint32_t>(3);
-    const uint32_t src_addr = get_arg_val<uint32_t>(4);             // TILE bf16 logits
-    const uint32_t idx_addr = get_arg_val<uint32_t>(5);             // RM u32 index sticks
-    const uint32_t logical_rows = get_arg_val<uint32_t>(6);         // R
-    const uint32_t row_tiles_per_batch = get_arg_val<uint32_t>(7);  // R_p / 32
-    const uint32_t k_rounded = get_arg_val<uint32_t>(8);
+    const uint32_t start_unit = get_arg(args::start_unit);
+    const uint32_t num_units = get_arg(args::num_units);
+    const uint32_t logical_rows = get_arg(args::logical_rows);                // R
+    const uint32_t row_tiles_per_batch = get_arg(args::row_tiles_per_batch);  // R_p / 32
+    const uint32_t k_rounded = get_arg(args::k_rounded);
 
-    constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t width_tiles = get_compile_time_arg_val(1);  // W_p / 32
-    constexpr uint32_t cb_values = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_indices = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_stick = get_compile_time_arg_val(4);          // writer-private scratch
-    constexpr uint32_t cb_bounce = get_compile_time_arg_val(5);         // writer-private scratch
-    constexpr uint32_t value_half_bytes = get_compile_time_arg_val(6);  // 1024
-    constexpr uint32_t index_half_bytes = get_compile_time_arg_val(7);  // 1024 (u16) / 2048 (u32)
-    constexpr bool index_is_u32 = get_compile_time_arg_val(8) == 1;
-    constexpr auto values_args = TensorAccessorArgs<9>();
-    constexpr auto indices_args = TensorAccessorArgs<decltype(values_args)::next_compile_time_args_offset()>();
-    constexpr auto src_args = TensorAccessorArgs<decltype(indices_args)::next_compile_time_args_offset()>();
-    constexpr auto idx_args = TensorAccessorArgs<decltype(src_args)::next_compile_time_args_offset()>();
+    constexpr uint32_t k_tiles = get_arg(args::k_tiles);
+    constexpr uint32_t width_tiles = get_arg(args::width_tiles);            // W_p / 32
+    constexpr uint32_t value_half_bytes = get_arg(args::value_half_bytes);  // 1024
+    constexpr uint32_t index_half_bytes = get_arg(args::index_half_bytes);  // 1024 (u16) / 2048 (u32)
+    constexpr bool index_is_u32 = get_arg(args::index_is_u32) == 1;
 
     // Page sizes (2048 B bf16 / 2048 or 4096 B index tiles, 2048 B source tiles /
-    // k_rounded*4 B sticks) are baked compile-time by the host's TensorAccessorArgs.
-    const auto values_out = TensorAccessor(values_args, values_addr);
-    const auto indices_out = TensorAccessor(indices_args, indices_addr);
-    const auto src = TensorAccessor(src_args, src_addr);
-    const auto idx = TensorAccessor(idx_args, idx_addr);
+    // k_rounded*4 B sticks) are baked compile-time by the host's tensor bindings.
+    const auto values_out = TensorAccessor(tensor::values_out);
+    const auto indices_out = TensorAccessor(tensor::indices_out);
+    const auto src = TensorAccessor(tensor::src);  // TILE bf16 logits
+    const auto idx = TensorAccessor(tensor::idx);  // RM u32 index sticks
 
     Noc noc;
-    DataflowBuffer dfb_values(cb_values);
-    DataflowBuffer dfb_indices(cb_indices);
-    DataflowBuffer dfb_stick(cb_stick);    // writer-private scratch: never pushed
-    DataflowBuffer dfb_bounce(cb_bounce);  // writer-private scratch: never pushed
+    DataflowBuffer dfb_values(dfb::values);
+    DataflowBuffer dfb_indices(dfb::indices);
+    Scratchpad<uint32_t> stick_scratch(scratch::sticks);   // writer-private
+    Scratchpad<uint32_t> bounce_scratch(scratch::bounce);  // writer-private
 
-    // Scratch bases are fixed for the whole kernel (1-page CBs, nothing pushed); CB bases
-    // are 64 B aligned, which the bounce slots and 128 B stick rows rely on.
-    const uint32_t stick_base = dfb_stick.get_write_ptr();
-    const uint32_t bounce_base = dfb_bounce.get_write_ptr();
+    // Scratchpad bases are 64 B aligned, which the bounce slots and 128 B stick rows rely on.
+    const uint32_t stick_base =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(stick_scratch.local_mem()));
+    const uint32_t bounce_base =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(bounce_scratch.local_mem()));
     const CoreLocalMem<uint32_t> stick_dst(stick_base);
     const CoreLocalMem<uint32_t> bounce_dst(bounce_base);
     volatile tt_l1_ptr uint32_t* const stick_l1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stick_base);
@@ -109,7 +100,7 @@ void kernel_main() {
         const uint32_t cols_left = k_rounded - kt * tile_width;
         const uint32_t valid_cols = cols_left < tile_width ? cols_left : tile_width;
 
-        // Unit u's staging page addresses, read BEFORE wait_front (see the split-protocol
+        // Unit u's staging entry addresses, read BEFORE wait_front (see the split-protocol
         // comment at the top for why this is safe).
         const uint32_t val_base = dfb_values.get_read_ptr();
         const uint32_t idx_out_base = dfb_indices.get_read_ptr();
@@ -174,7 +165,7 @@ void kernel_main() {
             {.offset_bytes = 0},
             {.page_id = page, .offset_bytes = half * index_half_bytes});
 
-        // Both staged pages are about to be recycled by the reader; the writes must have
+        // Both staged entries are about to be recycled by the reader; the writes must have
         // fully landed before the credits go back.
         noc.async_write_barrier();
         dfb_values.pop_front(1);

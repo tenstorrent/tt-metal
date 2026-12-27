@@ -4,9 +4,8 @@
 
 """Llama LoRA fine-tuning on Shakespeare using SFTTrainer, with optional DDP and TP.
 
-This is a reimplementation of train_lora_llama.py that delegates the training
-loop to :class:`SFTTrainer`.  DDP is wired via a collate function that shards
-batch tensors across the mesh; the trainer synchronises gradients automatically.
+DDP is wired via a collate function that shards batch tensors across the mesh; the trainer
+synchronises gradients automatically.
 """
 
 import argparse

@@ -6,10 +6,8 @@ from helpers.constraints import (
     get_perf_math_operations,
     get_valid_math_fidelities,
 )
-from helpers.llk_params import (
-    PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
-)
+from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.llk_params import PERF_LOOP_FACTOR_QUASAR, PERF_RUN_TYPES_QUASAR
 from helpers.param_config import (
     generate_perf_input_dimensions,
     parametrize,
@@ -28,11 +26,19 @@ from quasar.test_eltwise_binary_quasar import (
     valid_acc_to_dest,
 )
 
+# WH/BH time these too: the mixed Float16_b/Float32 pairs, which the functional
+# test_eltwise_binary_float32_quasar checks.
+_PERF_MIXED_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+PERF_ELTWISE_FORMATS = ELTWISE_FORMATS + _PERF_MIXED_FORMATS
+
 
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    formats=ELTWISE_FORMATS,
+    formats=PERF_ELTWISE_FORMATS,
     mathop=get_perf_math_operations,
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),

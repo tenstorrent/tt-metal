@@ -113,6 +113,10 @@ tools:
     lockdown: false
     min-integrity: none
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   add-comment:
     hide-older-comments: true
     max: 1
