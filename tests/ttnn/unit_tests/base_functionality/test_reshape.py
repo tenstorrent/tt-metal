@@ -1896,3 +1896,104 @@ def test_reshape_host_tile_sharded_readback_chained(device, op_name):
 
     assert list(output.shape) == [64, 32]
     assert_exact(torch_input[:32].reshape(64, 32), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "input_shape, output_shape",
+    [
+        # These cases are conv2d's flatten of a DRAM-sliced output, with a width
+        # that is not whole tiles.
+        ((1, 2, 40, 32), (1, 1, 80, 32)),
+        ((1, 64, 74, 512), (1, 1, 64 * 74, 512)),
+        ((2, 5, 19, 96), (1, 1, 190, 96)),
+        # These cases cover odd widths, single rows, padded channels and the
+        # reverse direction.
+        ((1, 3, 37, 64), (1, 1, 111, 64)),
+        ((1, 7, 1, 32), (1, 1, 7, 32)),
+        ((1, 2, 17, 20), (1, 1, 34, 20)),
+        ((1, 1, 80, 32), (1, 2, 40, 32)),
+        ((3, 1, 45, 48), (1, 5, 27, 48)),
+        # These cases pass rank-3 shapes to the API.
+        ((4, 33, 48), (2, 66, 48)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.DRAM, ttnn.BufferType.L1])
+def test_reshape_tiled_keeps_last_dim(input_shape, output_shape, dtype, buffer_type, device):
+    """A tiled reshape that keeps the last dim moves whole rows; its kernels
+    compute the rows each output tile takes instead of reading a page map."""
+    torch.manual_seed(0)
+    if dtype == ttnn.uint32:
+        torch_input = torch.randint(0, 2000, input_shape, dtype=torch.int32)
+    elif dtype == ttnn.int32:
+        torch_input = torch.randint(-1000, 1000, input_shape, dtype=torch.int32)
+    else:
+        torch_input = torch.randn(input_shape, dtype=torch.float32 if dtype == ttnn.float32 else torch.bfloat16)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type)
+    x = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    y = ttnn.reshape(x, output_shape)
+    assert tuple(y.shape) == output_shape
+    # uint32 comes back as torch.uint32, which torch does not compare with
+    # int32.
+    assert torch.equal(ttnn.to_torch(y).to(torch_input.dtype), torch_input.reshape(output_shape))
+    # The tile padding is zero, as from_torch pads the input. Rows past the
+    # output's dim -2 hold no stale rows of another output tile.
+    padded = y.cpu().to_torch_with_padded_shape().to(torch_input.dtype)
+    expected = torch.zeros(padded.shape, dtype=torch_input.dtype)
+    expected[..., : output_shape[-2], : output_shape[-1]] = torch_input.reshape(output_shape)
+    assert torch.equal(padded, expected)
+
+
+def test_reshape_tiled_keeps_last_dim_sub_core_grids(device):
+    """The row reshape runs on the given sub-core grid."""
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 3, 37, 64), dtype=torch.bfloat16)
+    x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(3, 1))])
+    y = ttnn.reshape(x, (1, 1, 111, 64), sub_core_grids=grid)
+    assert torch.equal(ttnn.to_torch(y), torch_input.reshape(1, 1, 111, 64))
+
+
+def test_reshape_tiled_keeps_last_dim_uint8(device):
+    """uint8 doesn't take the row reshape by default, so the native path is
+    forced to run it."""
+    torch.manual_seed(0)
+    torch_input = torch.randint(0, 255, (1, 2, 17, 64), dtype=torch.uint8)
+    x = ttnn.from_torch(torch_input, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device)
+    y = ttnn._ttnn.operations.data_movement.reshape_force_native(x, [1, 1, 34, 64])
+    assert torch.equal(ttnn.to_torch(y).to(torch.uint8), torch_input.reshape(1, 1, 34, 64))
+
+
+def test_reshape_tiled_keeps_last_dim_two_shapes_same_channels(device):
+    """Shapes A, B, A with the same last dim and different rows: A and B build
+    a program each, the second A hits A's, and every result is exact."""
+    torch.manual_seed(0)
+    shape_a, shape_b = ((1, 2, 40, 32), (1, 1, 80, 32)), ((1, 3, 19, 32), (1, 1, 57, 32))
+    added = []
+    for input_shape, output_shape in (shape_a, shape_b, shape_a):
+        torch_input = torch.randn(input_shape, dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        entries = device.num_program_cache_entries()
+        y = ttnn.reshape(x, output_shape)
+        added.append(device.num_program_cache_entries() - entries)
+        assert torch.equal(ttnn.to_torch(y), torch_input.reshape(output_shape)), input_shape
+    assert added == [1, 1, 0], added
+
+
+@pytest.mark.parametrize("output_sharded", [True, False], ids=["to_sharded", "to_interleaved"])
+def test_reshape_tiled_keeps_last_dim_height_sharded(output_sharded, device):
+    """The row reshape reads and writes through tensor accessors, so
+    height-sharded L1 tensors take it as well."""
+    torch.manual_seed(0)
+    input_shape, output_shape = (1, 4, 40, 64), (1, 1, 160, 64)
+    torch_input = torch.randn(input_shape, dtype=torch.bfloat16)
+    sharded = ttnn.create_sharded_memory_config(
+        (64, 64),
+        core_grid=ttnn.CoreGrid(y=1, x=4),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded)
+    y = ttnn.reshape(x, output_shape, memory_config=None if output_sharded else ttnn.DRAM_MEMORY_CONFIG)
+    assert y.is_sharded() == output_sharded
+    assert torch.equal(ttnn.to_torch(y), torch_input.reshape(output_shape))
