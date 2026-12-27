@@ -255,17 +255,23 @@ void kernel_main() {
     // fill the clear cb (every reader thread fills and reads back its own lane's copy at its write
     // cursor; no push — compute's census binding never waits)
     if constexpr (is_avg_pool || need_to_initialize_in_cb || force_max_clear) {
-        fill_with_val(clear_value_cb.get_write_ptr(), TILE_HEIGHT * TILE_WIDTH, bf16_init_value);
-        // Clear this thread's in_cb entries (every num_threads-th, from its write pointer) with the pool identity
-        // (-inf for max, 0 for avg — a zero fill is only valid for non-negative inputs) by copying the
-        // clear_value_cb tile over the NoC: DM-core stores to L1 are slow on Quasar. Large avg windows need this
-        // too: with a c-block narrower than its tiles (e.g. 16 channels), each chunk writes only part of its entry.
-        // The fence makes the clear_value_cb stores visible to the NoC, which reads L1 directly on Quasar.
+        // DM-core stores to L1 are slow on Quasar, so only the first row of the clear tile is written with stores;
+        // local NoC copies double it until the tile is full. The fence makes the stores visible to the NoC, which
+        // reads L1 directly on Quasar.
+        fill_with_val(clear_value_cb.get_write_ptr(), TILE_WIDTH, bf16_init_value);
         asm volatile("fence" ::: "memory");
         Noc noc;
         UnicastEndpoint self_ep;
         constexpr uint32_t clear_tile_bytes = TILE_HEIGHT * TILE_WIDTH * 2;
         const auto clear_src = experimental::local_addr(clear_value_cb.get_write_ptr(), noc.get_noc_id());
+        for (uint32_t filled = TILE_WIDTH * 2; filled < clear_tile_bytes; filled *= 2) {
+            noc.async_read(self_ep, clear_value_cb, filled, clear_src, {.offset_bytes = filled});
+            noc.async_read_barrier();  // the next copy reads what this one wrote
+        }
+        // Clear this thread's in_cb entries (every num_threads-th, from its write pointer) with the pool identity
+        // (-inf for max, 0 for avg — a zero fill is only valid for non-negative inputs) by copying the
+        // clear_value_cb tile over the NoC. Large avg windows need this too: with a c-block narrower than its tiles
+        // (e.g. 16 channels), each chunk writes only part of its entry.
         for (uint32_t k = 0; k < multi_buffering_factor; ++k) {
             for (uint32_t b = 0; b < in_cb.get_entry_size(); b += clear_tile_bytes) {
                 noc.async_read(
