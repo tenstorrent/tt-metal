@@ -158,6 +158,9 @@ async def main(a):
 
     async with session() as http:
         for name in a.only:
+            if a.stats:  # written every 10 s, on the next step: without this, `before` can be a file the last server left
+                await asyncio.sleep(11)
+                await complete(http, a.base, prompt(8, rng), 4, **RECIPE)
             before, m0 = stats(), await metrics(http, a.base)
             print(name, flush=True)
             result[name] = await globals()[name](http, a, rng)
