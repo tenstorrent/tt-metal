@@ -253,13 +253,18 @@ void kernel_main() {
 #ifdef GATE_PREFETCH
     // Both planes are published by CB50. Read the gate workers'
     // operands in small prefixes while the up workers take a full
-    // rotated set. None of the source buffers is reused at B1.
+    // rotated set. CB50/61 stay live until all readers finish.
     if (core < 84) {
         cb_wait_front(50, 1);
     }
     barrier(core);
     {
-        const uint32_t chunk = core >= 96 ? GATE_PREFETCH : 84;
+#ifdef ROUTE_UNION
+        const bool router = core < 4;
+#else
+        const bool router = core >= 96;
+#endif
+        const uint32_t chunk = router ? GATE_PREFETCH : 84;
         const auto base = get_read_ptr(50);
         const auto low = get_read_ptr(61);
         for (uint32_t start = 0; start < 84; start += chunk) {
@@ -268,7 +273,11 @@ void kernel_main() {
             const auto first = get_write_ptr(2);
             const auto second = get_write_ptr(60);
             for (uint32_t j = 0; j < chunk; ++j) {
-                const auto offset = core >= 96 ? j : (j + core) % 84;
+                const auto offset = router ? j : (j + core) % 84;
+#ifdef ROUTE_UNION
+                pull(start + offset, base, first + offset * 2048);
+                pull(start + offset, low, second + offset * 2048);
+#else
                 const auto peer = peer_addr(start + offset, base);
                 const auto lpeer = peer_addr(start + offset, low);
                 const auto dest = first + offset * 2048;
@@ -282,6 +291,7 @@ void kernel_main() {
                 noc_async_read_one_packet(peer + 512, dest + face, 32);
                 noc_async_read_one_packet(lpeer, tail, 32);
                 noc_async_read_one_packet(lpeer + 512, tail + face, 32);
+#endif
             }
             noc_async_read_barrier();
             cb_push_back(60, chunk);

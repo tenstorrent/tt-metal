@@ -183,6 +183,11 @@ def run(
         share_up = page_pack = reader_gather = early_scatter = 0
         shared_tail &= 2
         dense_tiles = 1 if x.shape[-2] > 128 or independent_rows else 0
+    if wide_expert and route_union and batch <= 16 and up.shape[-2] == 5376:
+        switch = int(os.getenv("CASCADE_UNION_PIPE", "0"))
+        if switch not in (0, 1, 2, 3):
+            raise ValueError("Unsupported batched gate pipeline setting")
+        gate_prefetch = (0, 84, 12, 6)[switch]
     if wide_expert and batch == 1 and up.shape[-2] == 5376:
         switch = int(os.getenv("CASCADE_GATE_PIPE", "0"))
         if switch not in (0, 1, 2, 3, 4, 5, 6):
@@ -906,7 +911,10 @@ def run(
     if union_shared:
         defines.append(("UNION_SHARED", str(union_shared)))
     if gate_prefetch:
-        assert early_shared and early_collect and pair_read == 1 and not decode_ring
+        if route_union:
+            assert not union_shared and wide_expert and not pair_read and gate_prefetch in (6, 12, 84)
+        else:
+            assert early_shared and early_collect and pair_read == 1 and not decode_ring
         defines.append(("GATE_PREFETCH", str(gate_prefetch)))
     if gate_publish:
         assert early_shared and split_gate and not shared_io and not decode_ring

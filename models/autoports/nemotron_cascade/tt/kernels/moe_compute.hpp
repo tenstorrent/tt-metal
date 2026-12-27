@@ -129,7 +129,11 @@ inline void router_score() {
 
 inline void expert_math(uint32_t core) {
 #ifdef GATE_PREFETCH
+#ifdef ROUTE_UNION
+    if (core >= 4)
+#else
     if (core < 96)
+#endif
 #endif
     {
         cb_wait_front(2, 84);
