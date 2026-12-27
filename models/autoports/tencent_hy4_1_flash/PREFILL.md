@@ -291,6 +291,10 @@ the low end is the drop rule of the item or half of the model, the high end the 
 
 - Order: P5's two clock jobs and P4's edge first (about 20 minutes, they decide what is dropped), then A through its tests, then the edge in the six-layer chain, then both merged. Item 2 only
   if its clocks are good and it has passed its own tests by 11:00Z.
+- If only one can be finished by 16:00Z: A. At 32K the two are worth about the same, at 1M A is worth about ten times as much; and A touches one stage of 11 layers, the edge every half layer at
+  every chunk size.
+- In the queue since 02:42Z, behind the soaks: p_clkscore2, p_clkheads2 (3dc0e18571e), p_fedge3, p_fbig1 (92171c1dd79), p_aclock, p_apair, p_afresh, p_aedge, p_auneven, p_dsaties, p_dsaends
+  (30cbba83614), p_ffuse (92171c1dd79). A's seven are withdrawn if p_clkscore2 fails its rule; then equal scores and long lists run on d5da20123ad.
 - **A and the edge change no bit, and only such items go in.** So the merged build is checked against today's logits, checksum by checksum, over all 16 path cases, and needs no new KL.
   For that the constant 12 in the adder, the experts' double chunk and their task order (all change last bits) stay out of this build. With the constant 6 a text whose sums pass 8 in layer 8
   can still give other last bits in a second run; none is known.
