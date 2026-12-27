@@ -66,7 +66,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
         }
 
-        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, 1 /*num_tiles*/);
+        // One unpack MOP run covers the whole block (MOP outer loop = tiles_in_block, L1 tile idx auto-increments).
+        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, tiles_in_block);
         PROFILER_SYNC();
     }
     {
@@ -100,11 +101,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    // copy_block unpacks one tile per call.
-                    for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
-                    {
-                        _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_in_block + tile /*l1_tile_idx*/, tensor_shape_A);
-                    }
+                    _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_in_block /*l1_tile_idx*/, tensor_shape_A);
                 }
             }
         }
@@ -152,7 +149,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         DataFormat src_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
 
-        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
+        // COPY_BLOCK: one math MOP run copies the whole block (dest advances contiguously across tiles).
+        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape, COPY_BLOCK ? tiles_in_block : 1U);
         PROFILER_SYNC();
     }
     {
@@ -299,10 +297,7 @@ __attribute__((always_inline)) inline void datacopy_tiles(
     if constexpr (COPY_BLOCK)
     {
         LLK_ASSERT((dst_index + ntiles <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()), "datacopy block: dst range exceeds dest capacity");
-        for (std::uint32_t tile = dst_index; tile < dst_index + ntiles; tile++)
-        {
-            _llk_math_eltwise_unary_datacopy_(tile);
-        }
+        _llk_math_eltwise_unary_datacopy_(dst_index);
     }
     else
     {
