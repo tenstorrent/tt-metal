@@ -1,7 +1,7 @@
 """Do the experts' sums of the 16-user program depend on who sits beside a user? A layer with large experts' outputs, its tokens with the largest ones,
 each in many sets of 16, so that its experts fall to other readers every time (u.hpp, OEX).
 
-  python tests/test_dec16_grid.py 8 6 48      layer; a constant that is expected to fail; the one that must hold (T_BIG = 1.5 x 2^m)
+  python tests/test_dec16_grid.py 8 6 96      layer; a constant that is expected to fail; the one that must hold (T_BIG = 1.5 x 2^m)
 
 Inputs: work/grid/item_<layer>.npz (work/grid/prep.py: fp32 reference on four texts). Compared for a token between sets: (1) the exact sum (fp64, on the
 host) over what the 32 matmul cores of a chip hold: a rounding inside a core shows there; (2) the same sum in fp32, on the host, from those very values: what

@@ -15,6 +15,7 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.program import APRON, BURST,
 from models.autoports.tencent_hy4_1_flash.tt.spec import dfly_weights as DW
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
+from models.autoports.tencent_hy4_1_flash.tt.weights import sums
 
 U = 8
 
@@ -106,7 +107,7 @@ class Program:
         items = list(items) + (DRAFTER if drafter else [])
         m, ck, weights, self.arena = share.m, share.w.ck, share.w, share.arena
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
-        self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
+        self.big = lambda l: big or sums.big(l)  # 1.5 x 2^m, see OEX in s.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
         self.defs += [("SV_NU", os.environ["HY41_SPEC_UNITS"])] if "HY41_SPEC_UNITS" in os.environ else []  # tests of a batch in parts
         self.defs += [("SV_YLO", os.environ["HY41_SPEC_YLO"])] if "HY41_SPEC_YLO" in os.environ else []  # tests of scores outside the first histogram

@@ -55,9 +55,21 @@ sets of neighbours, 58.7M values of a chip's sum compared; largest part 6.16, a 
 | 96 (+-32) | 0 | 0 | 2.5e-5 |
 
 So with 6.0 the sums do depend on the neighbours, but no value that a user gets did. That it never happens is not shown: a sum may lie next to a rounding edge of bf16, about one of those 824 differences in 65,000 would.
-Next build: a constant per layer (one word per item in the table, no kernel changes), its range at least 2.5 times the largest part found, never below 6.0, from work/grid/parts.jsonl (9,656 tokens of four
-texts; layer 8: parts to 6.25, so 48; the other layers are still being counted). One large constant for all would cost layer 1, whose sums have an rms of 0.002, 0.6 %.
-Test: tests/test_dec16_grid.py, layer 8 on the boards with 6.0 and the new constant, not run yet.
+**Build after round 1** (not in d5da20123ad): a constant per layer, tt/weights/sums.py, used by tt/decode16 and tt/spec; one word per item in the table, no kernel changes, no bytes from DRAM. Its range
+is at least 4 times the largest value that any partial sum of a chip can take in that layer, never below 6.0; 4 is the margin the item checks already ask for. Count over all layers (work/grid/parts.txt, fp32
+reference with packed weights, 9,656 tokens of four texts; largest partial sum of a chip in any order):
+
+| Constant (range) | layers | largest |
+|---|---|---|
+| 6 (+-2) | 1-4, 11, 14, 15 | 0.37 |
+| 12 (+-4) | 5, 6, 10, 13, 17, 20, 22, 23, 25, 27 | 0.96 |
+| 24 (+-8) | 12, 18, 19, 21, 24, 26, 28, 33, 37, 38 | 1.99 |
+| 48 (+-16) | 7, 9, 16, 29, 30, 32, 34, 35, 36, 39, 40, 41 | 3.64 |
+| 96 (+-32) | 8, 31 | 6.35 |
+
+Layers 30, 31, 32 and 35 pass 2 as well; the first count (768 tokens a text) had not seen them. The largest value comes from a tail, so more tokens can bring a larger one; 4 times is the room for it, and beyond the range nothing
+worse happens than today's last bit. One large constant for all would cost layer 1, whose sums have an rms of 0.002, 0.6 %.
+Test: tests/test_dec16_grid.py 8 6 96, layer 8 on the boards with 6.0 and the new constant. Queued, no result yet. Then the item checks of both programs, and the four texts with the paired KL.
 
 The rounding runs on the pack thread's SFPU beside the
 matmuls and costs no time. Starting the accumulation from c instead, without rounding each term, is not enough: the packer rounds
@@ -164,7 +176,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
 | Selection: bound of every list by reading; count of groups in the whole program | not estimated | 0.1 so far, boards not included | none: a check | by reading no list can overflow; tests queued |
 | Accuracy at 131,072 with 16 users and one (tests/test_long16.py) | 0.3 | 0.4, one attempt lost to a header missing in the snapshot | none: a check | passes, top-1 with no token to spare (section at the end) |
-| Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.4 so far, boards not included | none: equal bits beside other users | by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
+| Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.6 so far, boards not included | none: equal bits beside other users | by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)

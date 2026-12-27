@@ -10,6 +10,7 @@ import ttnn
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import APRON, BURST, DENSE, DSA, ENG, GRID, HEAD, KD, MOE, START, SWA, Hc, S, bf16, crs, half_layers, rope_table  # noqa: F401
 from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
+from models.autoports.tencent_hy4_1_flash.tt.weights import sums
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 U = 16
@@ -92,7 +93,7 @@ class Decode16:
         if "HY41_SLOTS" in os.environ:  # the readers' ring of a core, e.g. 30,24: 16 KB bursts for resident weights, for experts (8 an expert)
             slots = tuple(int(v) for v in os.environ["HY41_SLOTS"].split(","))
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
-        self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in u.hpp
+        self.big = lambda l: big or sums.big(l)  # 1.5 x 2^m, see OEX in u.hpp
         self.defs = defines(items, bail)
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
