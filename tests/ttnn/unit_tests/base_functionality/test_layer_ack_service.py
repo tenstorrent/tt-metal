@@ -37,13 +37,13 @@ def _unlink(shm_name: str) -> None:
         pass
 
 
-def _d2h_service(mesh_device):
+def _d2h_service(mesh_device, record_bytes=RECORD_BYTES):
     return ttnn.D2HStreamService(
         mesh_device,
         global_spec=None,
         fifo_size_bytes=4 * 64,
         worker_cores=ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0)),
-        metadata_size_bytes=RECORD_BYTES,
+        metadata_size_bytes=record_bytes,
         metadata_ring=True,
     )
 
@@ -103,6 +103,58 @@ def test_messages_carry_the_record_identity_and_the_mapped_layer(mesh_device):
                 assert host_timestamp_ns > 0
         service.check()
     finally:
+        service.stop()
+        ring.shutdown()
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 8 << 20}], indirect=True)
+@pytest.mark.parametrize("width", [1, 4])
+def test_tagged_acks_check_layer_after_warmup_and_cache_reuse(mesh_device, device_params, width):
+    """Each warm-up and trace consumes a sequence number even for an empty packed lane."""
+    layers = range(26, 52)
+    chunks = [(12, 2560, 2561)] if width == 1 else [(12, 0, 2560), (12, 2560, 2561), (9, 0, 227)]
+    ring_name = f"/tt_lcq_tagged_{os.getpid()}"
+    _unlink(ring_name)
+    ring = LayerCompletionQueue.create(ring_name, len(layers))
+    d2h = _d2h_service(mesh_device, record_bytes=20)
+    service = ttnn.LayerAckService(
+        d2h, ring_name, first_record=layers.start, record_count=len(layers), open_chunks=width
+    )
+    records = [_record(mesh_device, *c) for c in chunks + [(INVALID_SLOT, 0, 0)] * (width - len(chunks))]
+    send = ttnn.experimental.deepseek_prefill.outbound_socket_service_sync
+
+    def forward():
+        for layer in layers:
+            for record in records:
+                send(d2h, metadata=record, ack_layer=layer)
+
+    trace = None
+    try:
+        forward()
+        for _ in range(width * len(layers)):
+            d2h.read_metadata()
+        service.start(first_sequence=width * len(layers))
+        trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        forward()
+        ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
+        expected = [(*c, layer, layer + 1) for layer in layers for c in chunks]
+        for _ in range(2):
+            ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)
+            assert [m[:5] for m in _pop(ring, len(expected))] == expected
+        # Reusing a writer with a fresh claim cannot retire the following layer.
+        for layer in (26, 26, 27, 28):
+            send(d2h, metadata=records[0], ack_layer=layer)
+        assert _pop(ring, 1)[0][3:5] == (26, 27)
+        ttnn.synchronize_device(mesh_device)
+        with pytest.raises(RuntimeError, match="invalid D2H layer"):  # allow-pytest.raises: host-side error
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                service.check()
+                time.sleep(0.005)
+        assert ring.try_pop() is None
+    finally:
+        if trace is not None:
+            ttnn.release_trace(mesh_device, trace)
         service.stop()
         ring.shutdown()
 

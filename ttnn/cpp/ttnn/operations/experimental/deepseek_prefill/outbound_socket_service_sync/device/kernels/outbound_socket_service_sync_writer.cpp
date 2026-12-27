@@ -48,10 +48,11 @@ constexpr uint32_t metadata_only = get_compile_time_arg_val(3);        // 1 no t
 constexpr uint32_t metadata_ring_slots = get_compile_time_arg_val(4);
 constexpr uint32_t metadata_slot_stride = get_compile_time_arg_val(5);
 constexpr uint32_t metadata_data_offset = get_compile_time_arg_val(6);
+constexpr bool tag_ack = get_compile_time_arg_val(7) != 0;
 // Shared input/backing TensorAccessorArgs (same per-shard spec). Then the extra-segment
 // count and, when there are extra segments, one accessor block shared by all of their
 // inputs and backings. The metadata accessor, when enabled, is packed last.
-constexpr auto tensor_accessor_args = TensorAccessorArgs<7>();
+constexpr auto tensor_accessor_args = TensorAccessorArgs<8>();
 constexpr uint32_t num_extra_segments_ct_offset = tensor_accessor_args.next_compile_time_args_offset();
 constexpr uint32_t num_extra_segments = get_compile_time_arg_val(num_extra_segments_ct_offset);
 // RT args of extra segment s start at kExtraSegmentsRtBase + kExtraSegmentRtArgs * s:
@@ -156,11 +157,20 @@ inline void forward_metadata(
             // service core's L1 record slot (a raw unicast L1 dest, not a tensor).
             noc.async_read(metadata_in, scratch_cb, MetadataSize, {.page_id = 0}, {.offset_bytes = 0});
             noc.async_read_barrier();
+            // A trace can replay this writer many times. Read the current claim on device each time.
+            if constexpr (tag_ack) {
+                static_assert(
+                    !tag_ack || (metadata_only && metadata_ring_slots > 1 && num_extra_segments == 0 &&
+                                 MetadataSize == 3 * sizeof(uint32_t) && metadata_slot_stride >= 5 * sizeof(uint32_t)));
+                auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_cb.get_write_ptr());
+                words[3] = get_arg_val<uint32_t>(10);
+                words[4] = record_idx;
+            }
             CoreLocalMem<uint32_t> md_src(scratch_cb.get_write_ptr());
             noc.async_write(
                 md_src,
                 service,
-                MetadataSize,
+                MetadataSize + (tag_ack ? 2 * sizeof(uint32_t) : 0),
                 {},
                 {.noc_x = service_noc_x, .noc_y = service_noc_y, .addr = record_addr});
             noc.async_write_barrier();

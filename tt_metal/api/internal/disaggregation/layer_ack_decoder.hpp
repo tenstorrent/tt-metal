@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Decodes which global layer a D2H ack record is for. Records carry only the chunk identity, so the layer is the
+// Decodes which global layer a D2H ack record is for. Legacy records carry only the chunk identity. The layer is the
 // record's position in that chunk's record sequence on the rank (a hybrid stack acks only on KV-writing layers).
 // Up to open_chunks chunks interleave: a packed forward acks each of its chunks on a layer, in pack order, before the
 // next layer. A lost record would mislabel every later one, so the order is checked:
@@ -14,6 +14,8 @@
 // one). Not caught: losing the only record of a chunk, or a chunk identity restarting while its earlier run is short.
 // A record (kInvalidSlot, 0, 0) marks an empty position (a traced packed forward still runs and acks it) and is
 // skipped; any other record must name a real slot and a non-empty range.
+// Tagged D2H records also carry the actual layer and the service ring's monotonically increasing claim index.
+// Check both before publishing to the unchanged completion queue. The sequence is local to one D2H service.
 
 #pragma once
 
@@ -44,6 +46,13 @@ struct AckIdentity {
 };
 static_assert(sizeof(AckIdentity) == 3 * sizeof(uint32_t));
 
+struct TaggedAckRecord {
+    AckIdentity identity{};
+    uint32_t layer = 0;
+    uint32_t sequence = 0;
+};
+static_assert(sizeof(TaggedAckRecord) == 5 * sizeof(uint32_t));
+
 struct DecodedAck {
     uint32_t layer = 0;  // global layer
     AckIdentity identity{};
@@ -64,11 +73,29 @@ struct MalformedAckRecord {
     AckIdentity identity{};
 };
 
-using DecodeResult = std::variant<DecodedAck, LostAckRecord, EmptyChunkAck, MalformedAckRecord>;
+struct AckTagMismatch {
+    TaggedAckRecord record{};
+    uint32_t expected_sequence;
+    uint32_t expected_layer;  // meaningful only if the sequence matched
+};
+
+using DecodeResult = std::variant<DecodedAck, LostAckRecord, EmptyChunkAck, MalformedAckRecord, AckTagMismatch>;
 
 class LayerAckDecoder {
 public:
     explicit LayerAckDecoder(LayerAckLayout layout) : layout_(std::move(layout)) {}
+
+    // A mismatch is terminal. Even an empty lane occupies a physical slot in the D2H ring.
+    DecodeResult decode_tagged(const TaggedAckRecord& record, uint32_t expected_sequence) {
+        if (record.sequence != expected_sequence) {
+            return AckTagMismatch{record, expected_sequence, 0};
+        }
+        auto result = decode(record.identity);
+        if (const auto* ack = std::get_if<DecodedAck>(&result); ack && ack->layer != record.layer) {
+            return AckTagMismatch{record, expected_sequence, ack->layer};
+        }
+        return result;
+    }
 
     DecodeResult decode(const AckIdentity& identity) {
         if (identity == AckIdentity{kInvalidSlot, 0, 0}) {
