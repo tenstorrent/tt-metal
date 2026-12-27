@@ -117,11 +117,4 @@ std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
     const ttnn::Tensor* output,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
-// For a preallocated `output` with whole padding tiles past its logical shape, which a device op that writes its pages
-// in the order of the default tile grid cannot fill: a tensor of the same shape, dtype, layout and memory config with
-// the default padding for the op to write, and the copy of that result into `output`, which keeps every value's bits.
-// The copy uses the whole device grid, so a caller given sub_core_grids has to reject such an output.
-ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output);
-void copy_into_padded_output(const ttnn::Tensor& result, const ttnn::Tensor& output);
-
 }  // namespace reduction_common

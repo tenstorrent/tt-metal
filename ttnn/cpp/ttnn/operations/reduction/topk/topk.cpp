@@ -483,10 +483,10 @@ std::vector<Tensor> topk(
         if (copy_values || copy_indices) {
             auto& [values, indices] = *preallocated_output_tensors;
             if (copy_values) {
-                new_values = reduction_common::allocate_with_default_padding(values);
+                new_values = dm::allocate_with_default_padding(values);
             }
             if (copy_indices) {
-                new_indices = reduction_common::allocate_with_default_padding(indices);
+                new_indices = dm::allocate_with_default_padding(indices);
             }
             outputs.emplace(copy_values ? new_values : values, copy_indices ? new_indices : indices);
         }
@@ -506,12 +506,12 @@ std::vector<Tensor> topk(
             prefetcher_signal_id);
         if (copy_values) {
             auto& values = std::get<0>(*preallocated_output_tensors);
-            reduction_common::copy_into_padded_output(results[0], values);
+            dm::copy_into_padded_output(results[0], values);
             results[0] = values;
         }
         if (copy_indices) {
             auto& indices = std::get<1>(*preallocated_output_tensors);
-            reduction_common::copy_into_padded_output(results[1], indices);
+            dm::copy_into_padded_output(results[1], indices);
             results[1] = indices;
         }
         return results;

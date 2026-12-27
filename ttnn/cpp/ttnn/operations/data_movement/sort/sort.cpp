@@ -331,8 +331,10 @@ std::vector<Tensor> sort(
         const bool copy_values = needs_copy(values);
         const bool copy_indices = needs_copy(indices);
         if (copy_values || copy_indices) {
-            Tensor new_values = copy_values ? reduction_common::allocate_with_default_padding(values) : Tensor();
-            Tensor new_indices = copy_indices ? reduction_common::allocate_with_default_padding(indices) : Tensor();
+            Tensor new_values =
+                copy_values ? operations::data_movement::allocate_with_default_padding(values) : Tensor();
+            Tensor new_indices =
+                copy_indices ? operations::data_movement::allocate_with_default_padding(indices) : Tensor();
             const auto results = sort(
                 operations::data_movement::with_default_tile_padding(input_tensor),
                 dim,
@@ -341,10 +343,10 @@ std::vector<Tensor> sort(
                 memory_config,
                 std::tuple<Tensor&, Tensor&>(copy_values ? new_values : values, copy_indices ? new_indices : indices));
             if (copy_values) {
-                reduction_common::copy_into_padded_output(results[0], values);
+                operations::data_movement::copy_into_padded_output(results[0], values);
             }
             if (copy_indices) {
-                reduction_common::copy_into_padded_output(results[1], indices);
+                operations::data_movement::copy_into_padded_output(results[1], indices);
             }
             return {values, indices};
         }

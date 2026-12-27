@@ -60,7 +60,7 @@ ttnn::Tensor fast_reduce_nc(
         const auto result = fast_reduce_nc(
             input,
             dims,
-            reduction_common::allocate_with_default_padding(*output),
+            dm::allocate_with_default_padding(*output),
             memory_config,
             compute_kernel_config,
             sub_core_grids,
@@ -68,7 +68,7 @@ ttnn::Tensor fast_reduce_nc(
             fp32_intermediate_stages,
             fast_and_approximate_mode,
             post_mul_scaler);
-        reduction_common::copy_into_padded_output(result, *output);
+        dm::copy_into_padded_output(result, *output);
         return *output;
     }
 

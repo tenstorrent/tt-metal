@@ -231,8 +231,8 @@ Tensor prod_nc_impl(
     // The device op writes its pages in the order of the input's tile grid.
     if (!dims.empty() && data_movement::has_non_default_tile_padding(output)) {
         const Tensor result =
-            prod_nc_impl(input, reduction_common::allocate_with_default_padding(output), dims, memory_config);
-        reduction_common::copy_into_padded_output(result, output);
+            prod_nc_impl(input, data_movement::allocate_with_default_padding(output), dims, memory_config);
+        data_movement::copy_into_padded_output(result, output);
         return output;
     }
     auto mem_cfg = memory_config.value_or(input.memory_config());
