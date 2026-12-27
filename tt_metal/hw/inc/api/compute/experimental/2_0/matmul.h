@@ -114,6 +114,8 @@ ALWI void matmul_block(
     LLK_ASSERT(
         (ct_dim == 1 && rt_dim == 1) || (detail::contiguous(in0) && detail::contiguous(in1)),
         "matmul_block: a block step needs contiguous operand tiles");
+    LLK_CHECK_INIT_BASE(UNPACK, UNP1, in0);
+    LLK_CHECK_INIT_BASE(UNPACK, UNP0, in1);
     // The tile index is folded into the per-tile "where" (Blackhole: base + index * stride, the same address).
     UNPACK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         detail::tile_address(in0, in0_tile_index),
