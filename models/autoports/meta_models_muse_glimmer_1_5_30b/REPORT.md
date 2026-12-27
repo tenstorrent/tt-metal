@@ -1,4 +1,4 @@
-**Status:** current item: GPQA (198) and Omniscience (300) on build b14; every gate is met on it | started: 2026-12-27T07:24Z | next: why a served 1M-token prompt takes 521 s and not 391, the reply that ran into the cap, accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
+**Status:** current item: the DeepSWE reply that ran into the cap (replay on b14) and the 131K sweep with 2 to 7 users | started: 2026-12-27T08:37Z | next: where the energy of a 1M-token prefill goes, accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -375,6 +375,8 @@ tests/test_served_accuracy.py 0.5 mid: half of each text prefilled, the rest dec
   above the formats alone but of their size. Following fp32 here would take weights finer than bfp8; bf16 would double the bytes each step reads.
 - Position 2544 of chain_agent (KL 3.4): the end-of-turn token of a tool output. What follows it is written by the harness, never sampled, and fp32 has no clear prediction there either (its best token has 11 %).
 
+**Short texts on b14's device code** (tests/test_served_accuracy.py 0.6 short, 2026-12-27; 14 texts, 2790 positions): KL mean 0.00209, p95 0.00392, top-1 99.25 %; reference 0.00258 / 0.00552 / 98.92. One position of agent_jinja has KL 2.0 (1.6 in an earlier run) and makes a third of the mean.
+
 ## Accuracy up to 131K tokens (served path, 5c29791abac)
 tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in chunks of 4096 tokens, then decoded teacher-forced; against fp32.
 
@@ -405,7 +407,7 @@ tests/test_long_accuracy.py long512k/part262k: the text above extended to 262144
 
 Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE reached was 324K.
 
-**Up to 395K** (03143f4a127, long512k/part393k; the six stretches above give the same values to the last digit):
+**Up to 395K** (03143f4a127, long512k/part393k; the six stretches above give the same values to the last digit; b14's device code gives all seven again, 2026-12-27):
 
 | positions | n | KL mean | KL p95 | top-1 % |
 |---|---|---|---|---|
