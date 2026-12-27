@@ -1,21 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Replay independent per-layer reference inputs through the full 4x4 layer."""
+"""Isolated layers, rotated packed forwards against F1 and terminal state-only execution."""
 
 import os
+from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import load_file
 
 import ttnn
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input, replay_layer
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import isolated_layers, load_only
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
+from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, LAYERS_PER_STAGE
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 
@@ -26,12 +29,15 @@ FAMILIES = ((0, 2, 3, 4), (50, 26, 27, 28))[RANK]
 @flash_stage_mesh
 @pytest.mark.parametrize(
     "layer",
-    [pytest.param(i, id=f"{'family' if i in FAMILIES else 'layer'}{i:02d}") for i in range(26 * RANK, 26 * (RANK + 1))],
+    [
+        pytest.param(i, id=f"{'family' if i in FAMILIES else 'layer'}{i:02d}")
+        for i in range(LAYERS_PER_STAGE * RANK, LAYERS_PER_STAGE * (RANK + 1))
+    ],
 )
 def test_isolated_layer(mesh_device, device_params, layer):
     mesh = mesh_device
     with isolated_layers(mesh, [layer], width=1, users=1) as ((model,), state, cfg):
-        replay_layer(mesh, model, state, live_table(mesh, model.stage, state, cfg))
+        replay_layer(mesh, model, state, flash_stage_reader(mesh, model.stage, state, cfg))
 
 
 def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
@@ -44,7 +50,7 @@ def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
         decoder = FlashDecoderStage(mesh, ref, 1, users=8, forward_chunks=4, kv_only_last_layer=True)
         stage, (last,) = decoder.stage, decoder.layers
         state = stage.allocate_caches(mesh)
-        read = live_table(mesh, stage, state, ref.cfg) if compare_state else None
+        read = flash_stage_reader(mesh, stage, state, ref.cfg) if compare_state else None
         rng = torch.Generator().manual_seed(516)
         parts = [replay_input(mesh, torch.randn((3 * 97, 5632), generator=rng)) for _ in range(4)]
         packed = ttnn.concat(parts, dim=2)
@@ -123,3 +129,39 @@ def test_terminal_state_matches_full_layer(mesh_device, device_params, monkeypat
 @pytest.mark.skipif(not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"), reason="Compile-only mock mesh regression")
 def test_mock_terminal_state_commands(mesh_device, device_params, monkeypatch):
     _terminal_state_paths(mesh_device, monkeypatch, compare_state=False)
+
+
+@flash_stage_mesh
+@pytest.mark.parametrize("layer", FAMILIES)
+def test_packed_layer(mesh_device, device_params, layer):
+    mesh = mesh_device
+    golden = load_file(Path(os.environ["M5_GOLDEN"]) / f"0-L{layer}.safetensors")
+    x = golden["in"].reshape(-1, 3, golden["in"].shape[-1])
+    with isolated_layers(mesh, [layer], width=4, users=2) as ((model,), state, _):
+
+        def forward(chunks, prefix, offset):
+            starts = [c.actual_start for c in chunks]
+            order = torch.tensor(
+                pack_forward_tokens([list(range(i * CHUNK, (i + 1) * CHUNK)) for i in range(len(chunks))], starts, 4)
+            )
+            # Vary the repeated reference rows independently on each lane.
+            source = (order + order // CHUNK + offset * (CHUNK + 1)) % len(x)
+            dev = replay_input(mesh, x[source])
+            out = model(dev, state, chunks=chunks, prefix_lengths=prefix)
+            values = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
+            live = torch.cat([torch.arange(c.actual_end - c.actual_start) + i * CHUNK for i, c in enumerate(chunks)])
+            return values[0].transpose(0, 1)[order.argsort()[live]].float()
+
+        initial = [PrefillChunk(0, 0, 672)]
+        chunks = [PrefillChunk(0, 672, 3232), PrefillChunk(0, 3232, 3297), PrefillChunk(1, 0, 123), EMPTY_CHUNK]
+        forward(initial, {0: 0}, 3)
+        actual = forward(chunks, {0: 672, 1: 0}, 0)
+        # Reuse dirty slots to exercise the zero-start path in both cache types.
+        forward(initial, {0: 0}, 3)
+        expected = torch.cat(
+            [forward([c], {c.slot_id: c.actual_start}, i) for i, c in enumerate(chunks) if not c.is_empty]
+        )
+        for i, (a, b) in enumerate(zip(actual.split([2560, 65, 123]), expected.split([2560, 65, 123]), strict=True)):
+            error = ((a - b).norm() / b.norm()).item()
+            print(f"Flash packed layer={layer} lane={i} error={error:.6f}")
+            assert error <= 0.01

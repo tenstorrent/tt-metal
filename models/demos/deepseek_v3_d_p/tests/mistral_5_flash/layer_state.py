@@ -12,18 +12,12 @@ from unittest.mock import patch
 import torch
 
 import ttnn
-from models.demos.common.prefill.runners.migration import (
-    _build_device_map,
-    allgather_kv_stage_layouts,
-    serialize_prebuilt_kv_chunk_table,
-)
-from models.demos.common.prefill.runners.prefill_producer import _read_chunks
+from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KINDS, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import STAGE_COUNTS
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table as build_cache_table
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import migration_stages, validate_slab_ranges
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import validate_slab_ranges
 
 
 @torch.inference_mode()
@@ -204,38 +198,3 @@ def verify_table(tmp_path, *, users, depth, width=1):
             users * count * lay.segments(cid) for cid, count in enumerate(STAGE_COUNTS)
         ]
     return table, report
-
-
-def live_table(mesh, stage, state, cfg):
-    """Read only this stage's live pages using the Blaze producer and its physical mapping."""
-    rank = stage.layout.layers[0] // 26
-    live = allgather_kv_stage_layouts(mesh, migration_stages(stage, state), tuple(mesh.shape))
-    if len(live[0]) == 1:
-        # Standalone tests only supply metadata for their local stage. No remote pages may be read.
-        lookup = stages()
-        for cid, (meta,) in enumerate(live):
-            lookup[cid][rank] = dict(meta, rank=rank)
-            # A stand-alone 4x4 test always has local mesh id zero.
-            lookup[cid][1 - rank]["fnids"] = [
-                [ttnn.FabricNodeId(ttnn.MeshId(1 + int(meta["fnids"][0][0].mesh_id)), 4 * r + c) for c in range(4)]
-                for r in range(4)
-            ]
-    else:
-        lookup = live
-    if len(live[0]) == 1 and rank == 1:
-        # The standalone tail has physical rank zero and describes a synthetic first stage.
-        table = build_table(cfg, lookup, users=stage.layout.slots)
-    else:
-        table = build_cache_table(cfg, lookup, state=state, users=stage.layout.slots)
-    ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
-
-    def read(layer, slot, length, *, start=0):
-        assert layer in stage.layout.layers
-        ttnn.synchronize_device(mesh)
-
-        def pages(cid, positions):
-            return _read_chunks(table, ids, cid, layer, slot, positions)
-
-        return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
-
-    return read
