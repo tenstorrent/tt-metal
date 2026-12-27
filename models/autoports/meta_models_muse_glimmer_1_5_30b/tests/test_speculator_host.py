@@ -8,7 +8,7 @@ import hostonly  # noqa: F401
 import numpy as np
 import pytest
 import torch
-from plugin_sim import BLOCK, CONTEXT, K, Plugin, plain, schedule, table, words
+from plugin_sim import BLOCK, CONTEXT, K, Plugin, deny_room, plain, schedule, table, words
 from test_adapter_host import model  # noqa: F401
 
 
@@ -236,6 +236,20 @@ def test_no_room_for_a_cycle(spec, model, monkeypatch, ends):
         assert len(q["text"]) == CONTEXT and q["text"] == plain(model, q)
     if ends == "always":
         assert model.stats.c["spec_single_tokens"], "no trial came to the case"
+
+
+@pytest.mark.parametrize("trial", range(6))
+def test_room_denied_at_random(spec, model, trial):
+    """one-row steps at any moment of a schedule, not only at the end of the context"""
+    undo = deny_room(trial)
+    try:
+        done = schedule(Plugin(model, 350), 400, trial)
+    finally:
+        undo()
+    print("single tokens", model.stats.c["spec_single_tokens"])
+    assert done and model.stats.c["spec_single_tokens"] > 5
+    for q in done:
+        assert q["text"] == plain(model, q)
 
 
 def test_ids_of_a_greedy_step_the_host_samples(spec, model):

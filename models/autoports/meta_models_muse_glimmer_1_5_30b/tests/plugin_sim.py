@@ -19,6 +19,31 @@ def params(n, seeds=None, t=1.0):
     return SimpleNamespace(temperature=[t] * n, top_k=[64] * n, top_p=[0.95] * n, seed=seeds or [None] * n)
 
 
+def deny_room(seed, share=0.3):
+    """Now and then an answer finds no cycle running and no room for one: the running cycle's record is thrown away (its rows are written
+    again later), so the speculator must take one-row steps. -> undo"""
+    from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.speculator import Speculator as S
+
+    room, answer, dice, denied = S._room, S.answer, random.Random(seed), []
+
+    def answers(self, a):
+        if dice.random() >= share:
+            return answer(self, a)
+        with self.lock:
+            if self.flight is not None:
+                self.gen.read_finish(self.flight[0])
+                self.flight, self.resident = None, False
+        denied.append(1)
+        try:
+            return answer(self, a)
+        finally:
+            denied.pop()
+
+    S._room = lambda self, rows=None: not denied and room(self, rows)
+    S.answer = answers
+    return lambda: (setattr(S, "_room", room), setattr(S, "answer", answer))
+
+
 def table(*rows, batch=None):
     out = torch.zeros(batch or len(rows), CONTEXT // BLOCK, dtype=torch.int32)
     for i, r in enumerate(rows):
