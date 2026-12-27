@@ -99,6 +99,7 @@ constexpr uint32_t KUNIT = 40960, KSLOT = 1040, KNQ = 20, KTOKEN = 1280;
 constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + T32;
 // The window: units 0-11 at KL, 12-15 at KL2. Between them the sparse layers' block (u_dsa.hpp VBK)
 constexpr uint32_t KL = 0x42400, KL2 = 0x10A800, KO = KL2 + 4 * KUNIT, KEND = KO + 16 * 1024;
+constexpr uint32_t KPAGE = 0xE7C00;  // KV_PAGE: the window's current page as it lies in DRAM, KUNIT bytes
 constexpr uint32_t kl(uint32_t i) { return i < 12 ? KL + i * KUNIT : KL2 + (i - 12) * KUNIT; }
 // hub
 constexpr uint32_t RHI = PRIV, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,

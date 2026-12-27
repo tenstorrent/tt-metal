@@ -89,6 +89,9 @@ int main() {
         } else {
             for (Part q : std::vector<Part>{{"KTOK", KTOK, KQ}, {"KQ", KQ, KP}, {"KP..KT", KP, KT + T32}, {"KO", KO, KEND}}) p.push_back(q);
             for (uint32_t i = 0; i < 16; ++i) p.push_back({"window", kl(i), kl(i) + KUNIT});
+#ifdef PAGE  // the builds before it have no such place
+            p.push_back({"KPAGE", KPAGE, KPAGE + KUNIT});
+#endif
             for (uint32_t t = 0; t < KNQ; ++t) f.push_back({"KQ", "KQ", KQ + t * KSLOT + 1024, KQ + t * KSLOT, KQ + t * KSLOT + 1024});
         }
         for (Part q : std::vector<Part>{{"CUT", vs::CUT, vs::CUT + U * 32}, {"SEGH", vs::SEGH, vs::SEGH + 16}, {"SEG", vs::SEG, vs::SEG + U * 32}, {"BUSY", vs::BUSY, vs::BUSY + 16}, {"STAMPS", vs::STAMPS, vs::STAMPS + 1024}, {"PT", vs::PT, vs::HS},
@@ -340,7 +343,7 @@ def run(k):
     waited = re.search(r"wait_eq\(\(uint32_t\)\(s \+ 3\), (.*)\);", u).group(1)
     ns = lambda e: re.sub(r"\b(LISTED|tag)\b", r"vs::\1", e)
     open(f"{k}/t.cpp", "w").write(MAIN.replace("@SENT@", f"({ns(sent)})").replace("@WAITED@", f"({re.sub(r', r[)]', ', m.rel)', ns(waited))})"))
-    subprocess.check_call(["g++", "-std=c++20", "-O2", "-w", f"-I{k}", f"-I{k[: -len(KERNELS) - 1]}", f"{k}/t.cpp", "-o", f"{k}/t"])
+    subprocess.check_call(["g++", "-std=c++20", "-O2", "-w", *(["-DPAGE"] if "KPAGE =" in open(f"{k}/u.hpp").read() else []), f"-I{k}", f"-I{k[: -len(KERNELS) - 1]}", f"{k}/t.cpp", "-o", f"{k}/t"])
     p = subprocess.run([f"{k}/t"], text=True, capture_output=True, timeout=120)
     assert 0 <= p.returncode < 4, p
     out = [x for x in p.stdout.split("\n") if x]
@@ -360,6 +363,7 @@ def main(commit=None):
     cases = (("these files" if not commit else commit, set(), commit, None),
              (f"{BEFORE}, before the fix", {"lists", "waits"}, BEFORE, None),  # waits: the table names the list's tag as it is now
              ("the selection's block moved into the window", {"places"}, commit, ("u_dsa.hpp", "VBK = 0xBC000", "VBK = 0xB0000")),
+             ("the current page's place moved into the selection's block", {"places"}, commit, ("u.hpp", "KPAGE = 0xE7C00", "KPAGE = 0xE7000")),
              ("the index query's counter at the address of the hub's S_ID", {"places"}, commit, ("u_dsa.hpp", "S_UIQ = 160", "S_UIQ = 96")),
              ("a wait nobody has entered", {"waits"}, commit, ("u_own_dm.cpp", "give(H_P);  // the constants", "wait_for(B + PO, it); give(H_P);")))  # fmt: skip
     with tempfile.TemporaryDirectory() as d:

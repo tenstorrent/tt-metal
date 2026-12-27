@@ -12,6 +12,20 @@ using namespace d16;
 static uint32_t ring;
 inline uint64_t page(uint32_t p, uint32_t off) { return get_noc_addr_from_bank_id<true>(p & 7, ring + (p >> 3) * KUNIT + off); }
 inline uint32_t face_row(uint32_t t, uint32_t f, uint32_t r) { return t * K_LT + (r >> 4) * 1024 + f * 512 + (r & 15) * 32; }
+#ifdef KV_PAGE
+// the first r rows of a unit, from a copy of the page in L1
+inline void copy_rows(uint32_t src, uint32_t dst, uint32_t r) {
+    auto copy = [&](uint32_t o, uint32_t n) { noc_async_read(get_noc_addr(src + o), dst + o, n); };
+    for (uint32_t t = 0; t < KNQ * K_LT; t += K_LT) {
+        if (r >= 16) {
+            copy(t, 1024);
+        } else {
+            copy(t, r * 32), copy(t + 512, r * 32);
+        }
+        if (r > 16) copy(t + 1024, (r - 16) * 32), copy(t + 1536, (r - 16) * 32);
+    }
+}
+#endif
 inline void zero_unit(uint32_t dst) {
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
     for (uint32_t o = 0; o < 4096; o += MEM_ZEROS_SIZE) noc_async_read(z, dst + o, MEM_ZEROS_SIZE);
@@ -56,6 +70,19 @@ void kernel_main() {
             const int32_t a = (int32_t)(p >> 5) - (int32_t)(back ? back : 16);
             if (a >= 0) noc_async_read(page(y.first + (a & 31), 0), B + kl(i), KUNIT); else zero_unit(B + kl(i));
         }
+#ifdef KV_PAGE
+        if (r) noc_async_read(page(pg, 0), B + KPAGE, KUNIT);  // together with the older pages
+        noc_async_read_barrier();
+        *L(B + STATE + 32 * DM1 + 8 + 4 * (r == 0 ? 0 : r < 16 ? 1 : r == 16 ? 2 : 3)) += 1;  // for the tests
+        if (r) {
+#ifdef KV_STALE  // tests: the wrong build, takes the rows that are not of the current page too
+            copy_rows(B + KPAGE, lp, 32);
+#else
+            copy_rows(B + KPAGE, lp, r);
+#endif
+            noc_async_read_barrier();
+        }
+#else
         noc_async_read_barrier();
         if (r) {  // its rows that are already of the current page
             for (uint32_t t = 0; t < KNQ; ++t) {
@@ -66,6 +93,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
         }
+#endif
         stamp(B, DM1, y.item, 0);
         wait_for(B + S_KTOK, y.seq);  // the new token: 40 pieces of 16 values, into the window and into the ring
         stamp(B, DM1, y.item, 1);

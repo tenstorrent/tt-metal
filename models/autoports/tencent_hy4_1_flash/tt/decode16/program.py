@@ -73,7 +73,7 @@ class Roles:
         self.own = free[:32]
 
 
-SWITCHES = dict(late=[("KV_LATE", "1")])  # HY41_STEP16=late: the new token's rows go to DRAM behind the marks others wait for; off until it has passed (DECODE16.md, "Late writes")
+SWITCHES = dict(late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")])  # HY41_STEP16=page: the window's current page is read whole (DECODE16.md, "Page"); off until it has passed. HY41_STEP16=late: the new token's rows go to DRAM behind the marks others wait for; off until it has passed (DECODE16.md, "Late writes")
 
 
 def defines(items, bail=0):
@@ -85,6 +85,7 @@ def defines(items, bail=0):
     d = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
     d += [x for s in os.environ.get("HY41_STEP16", "").split(",") if s for x in SWITCHES[s]]
     d += [("KV_HOLD", os.environ["HY41_KV_HOLD"])] if "HY41_KV_HOLD" in os.environ else []  # tests: cycles that these writes are held back
+    d += [("KV_STALE", "1")] if os.environ.get("HY41_KV_STALE") == "1" else []  # tests: with page, the wrong build
     d += [("HAS_DSA", str(2 * int(any(k == DSA for k, _ in items))))]  # 2: all users at once (1 was the deleted first version)
     return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), *([("U_GWRONG", "1")] if os.environ.get("HY41_GUESS_WRONG") == "1" else []), ("U_SUM", os.environ.get("HY41_SUM", "1")), ("U_ROT", os.environ.get("HY41_ROT", "4"))] + [("V_COUNT", "1")] * (os.environ.get("HY41_COUNT") == "1")
 
@@ -126,7 +127,7 @@ class Decode16:
             self._pool(pool_blocks, kw)
         self.ring = ring if ring is not None else ttnn.empty((1, 1, max(len(self.swa), 1) * rings * 32, M.KUNIT // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         assert M.W_END <= M.END and M.KEND <= M.EVB and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
-        assert M.VBK >= M.KL + 12 * M.KUNIT and M.VBK + V.VB_SIZE <= M.KL2 and M.VKK + V.VK_SIZE <= M.EVR and M.VUK_BYTES >= V.VU_SIZE and M.LVK + V.VL_SIZE <= M.LIQ and M.LDSA_END <= M.EVR
+        assert M.VBK >= M.KL + 12 * M.KUNIT and M.VBK + V.VB_SIZE <= M.KPAGE and M.KPAGE % 64 == 0 and M.KPAGE + M.KUNIT <= M.KL2 and M.VKK + V.VK_SIZE <= M.EVR and M.VUK_BYTES >= V.VU_SIZE and M.LVK + V.VL_SIZE <= M.LIQ and M.LDSA_END <= M.EVR
         assert M.UW + 256 <= M.UIQ and M.UUN_END <= M.END and M.LDSA >= M.LCNT + 1024
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)

@@ -186,6 +186,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
 | Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms: dropped, 16 not timed |
+| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | - | 0.15 ms at 32K, users spread | rules written, not run |
 | Late writes (HY41_STEP16=late) | 1.0 | about 0.2, without waiting | 0.1 ms at 32K, bound 0.75 | bits equal, 0.01 ms: out |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
@@ -437,6 +438,25 @@ Snapshots, one-user steps and a prefill chunk right behind a step are in every r
   Not shown: no run has item times with guesses. If it is right, the experts' items are about 14 us shorter with them and the attention items about 10 us longer.
 - **Decided 2026-12-27 12:38Z (coordinator): no guesses in the final build.** 0.20 ms at 32K is below the bar of 0.3, and there is no time for the test of 16. They stay in the code, off (HY41_GUESS=0). 16 guesses were never timed in their
   own rings; expected about 0.2 ms, if they scale like 8 and the rings cost 0.16. The fixed step of the speed run, which rule 3 names, was not measured with guesses either.
+
+### Page: the window's current page read whole (HY41_STEP16=page, off; rules of 2026-12-27 13:05Z, before the first run)
+
+A window is 16 units of 32 positions. The unit of position p comes from two pages of the user's ring: rows from p % 32 on out of the page of 512 positions ago, the rows before them out of the current page.
+Until now the K core reads the older page whole, waits, then reads the current page's rows over it: 40 small reads at p % 32 from 1 to 16, 80 from 17 on, none at 0, all from one bank and behind the readers' 16 KB bursts of weights.
+With the switch it reads the current page whole (40 KB, one read from that bank) together with the 16 older ones, and copies the rows inside its L1. For one user this gave 0.07 to 0.20 ms per step, 0.18 at 32K, bits equal (DESIGN.md).
+
+- **Place**: KPAGE = 0xE7C00 on the 16 window K cores, 40,960 B between the selection's block and KL2; a constant of u.hpp, a part in tests/test_flags16.py, an assertion in tt/decode16/program.py.
+- **Which rows**: only those before p % 32. The rest of the current page is 1,024 positions old, or from the user who had the slot before; it comes into L1, but is never copied. The wrong build (HY41_KV_STALE=1, tests only) copies all 32 rows: the logits test must report it.
+- **Off**: the 32 kernel binaries are what they are without the change.
+
+Expected: 0.15 ms per step at 32K with the users spread over the page. Bound: what the plain build loses there against p % 32 = 0; the speed run measures it in the same job. All speed figures so far are at p % 32 = 0, so they do not show this loss, and page gains nothing there.
+
+1. Speed: `test_step16.py speed` with T16_TURNS, plain and page in turns, both at 0, 8, 24 and spread (user u at 7u + 3 further), four contexts; the plain build loaded once more at the end for 32K, for the spread between loads. Every checksum equal between the builds.
+2. Kept if it gains 0.1 ms or more at 32K, spread, and no context is slower. Slower means by more than the two plain loads differ at 32K. Otherwise it stays off.
+3. Logits (tests/test_page16.py), only if 2 holds: every row's logits equal to the plain build's, bit for bit. Covered, and counted: each of the 32 places in a page, the first and the last too, and the step from one page to the next; users at different places in one step;
+   a user who joins behind a prefill, and one behind a snapshot; a user who leaves, and another who takes the slot. The K cores count the items with 0, 1-15, 16 and 17-31 rows of the current page. A path with 0 fails. The wrong build has to differ.
+
+Hours: 0.5 estimated for the build and rule 1, 0.5 for the logits test.
 
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
