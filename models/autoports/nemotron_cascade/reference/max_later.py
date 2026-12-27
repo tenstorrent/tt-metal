@@ -7,6 +7,7 @@ import json
 import resource
 import shutil
 import time
+import traceback
 from pathlib import Path
 
 import torch
@@ -135,6 +136,24 @@ def run(a):
     x = original.clone()
     del original
     assert torch.equal(x[-16384:], load(middle / "18.pt"))
+    failures = []
+
+    def probe(layers):
+        if a.captures is None:
+            return
+        # Keep optional controls off the critical path for recovering
+        # each teacher row. Report and fail any unsuccessful control
+        # after preserving the full set of KV files.
+        from .max_context import Inputs
+
+        try:
+            assert a.boundaries is not None
+            Inputs(argparse.Namespace(**vars(a), later=a.output)).local(layers)
+        except Exception:
+            failures.append(layers)
+            emit("control-failed", layers=layers, cause=traceback.format_exc())
+
+    probe([18, 5, 12])
     for i in range(19, 43):
         kind = model.config.layers_block_type[i]
         layer = model.block(i)
@@ -152,6 +171,10 @@ def run(a):
             assert valid(x)
             save(a.output, f"residual-{i}", x[-2048:].clone())
         emit("end", layer=i, kind=kind)
+        if kind != "moe":
+            probe([i])
+    if failures:
+        raise RuntimeError(f"Control failures, see log for details {failures}")
 
 
 if __name__ == "__main__":
@@ -160,4 +183,6 @@ if __name__ == "__main__":
     p.add_argument("directory", type=Path, help="Original maximum-length reference directory")
     p.add_argument("output", type=Path)
     p.add_argument("--threads", type=int, choices=range(1, 9), default=8)
+    p.add_argument("--captures", type=Path, help="Interleave optional per-layer inherited-state controls")
+    p.add_argument("--boundaries", type=Path, help="Captured starting states for local controls")
     run(p.parse_args())
