@@ -356,7 +356,9 @@ Every other core that gave up waits for something of the 4th step. The row came 
 A wait that gives up lets the step go on with what is there; after that the step never ends, and the host waits for its token without a word: that is the silence.
 It is also the picture of 1226_112107_g8. Not proven: that the page cache was cold at 07:42 on that day; the disk's record of that hour (430,000 more pages read than usual) says so.
 Consequences: only tests can stop like this, as served builds wait without a limit; tests of whole layers read the tables from RAM (`ram`), and test_guess.py does too.
-The code of the guesses, read against the defects found since: no value returned by an atomic is used, no new arrival flag, no loopback multicast that changes a word its own core writes. The tag of the lists that old
+The code of the guesses, read against the defects found since: no value returned by an atomic is used, no new arrival flag, one loopback multicast onto words that the hub also writes: the
+guesses go out with the present set, in two places of which each is written every second MoE layer. Landing a whole layer late it would bring back older guesses, before they are sent: other guesses, the same on all cores,
+so time and no bits. (The set itself goes the same way in every build.) The tag of the lists that old
 data could equal (fixed in ae79d5b618d) was in that build, with and without guesses.
 
 Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
