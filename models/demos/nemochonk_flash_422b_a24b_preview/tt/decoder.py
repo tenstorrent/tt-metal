@@ -61,7 +61,6 @@ class FlashDecoderStage:
                 layer.attention.warm_eager_transport(state.dsa)
 
     def set_trace_controller(self, controller):
-        self.trace_controller = controller
         for layer in self.layers:
             if layer.dsa:
                 layer.attention.set_trace_controller(controller)

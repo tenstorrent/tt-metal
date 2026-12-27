@@ -25,7 +25,7 @@ DENSE_DEVICE_US = 800
 # For sparse attention require populated history using the donor input generator.
 # At 512k the ring uses BFP8_B index keys and dispatches selected scaled FP8 KV.
 # The last full aligned chunk ends at 1,047,040. The last 1,536 tokens
-# take a separate eager path. Keep the clocks for these two cases separate.
+# use the same masked F1 trace. Report a partial chunk separately from a full one.
 LAST_FULL_START = (DEPTH // CHUNK - 1) * CHUNK
 # Round up the worst assigned-stage trace with roughly 10% margin. Allow
 # another 2.25 ms to stream the extra index rows from 512k to the last chunk.

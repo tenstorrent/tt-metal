@@ -11,6 +11,7 @@ from .kv_layout import CHUNK, KvLayout
 from .model_config import FlashConfig
 
 DEPTH = 1048576
+LAYERS_PER_STAGE = FlashConfig.NUM_LAYERS // 2
 
 
 @dataclass(frozen=True)
@@ -24,12 +25,12 @@ class FlashStage:
             raise ValueError("Expected rank 0 or 1 and F1/F4")
         if not 1 <= users <= FlashConfig.MAX_USERS:
             raise ValueError(f"Flash supports 1 to {FlashConfig.MAX_USERS} user slots")
-        if config["num_hidden_layers"] != 52 or config["max_position_embeddings"] != DEPTH:
+        if config["num_hidden_layers"] != FlashConfig.NUM_LAYERS or config["max_position_embeddings"] != DEPTH:
             raise ValueError("Unsupported Flash model")
-        start = rank * 26
-        layout = KvLayout(config, range(start, start + 26), DEPTH, users)
-
-        if tuple(layout.dsa) != FlashConfig.DSA_LAYERS[rank * 6 : (rank + 1) * 6]:
+        start = rank * LAYERS_PER_STAGE
+        layers = range(start, start + LAYERS_PER_STAGE)
+        layout = KvLayout(config, layers, DEPTH, users)
+        if layout.dsa != [i for i in FlashConfig.DSA_LAYERS if i in layers]:
             raise ValueError("Unexpected hybrid layer allocation")
         return cls(layout, forward_chunks)
 

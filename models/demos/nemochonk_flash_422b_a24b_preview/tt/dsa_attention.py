@@ -26,7 +26,7 @@ class FlashDsa(SparseKvTransport):
     _early_q_reshard = True
     _direct_kv_write = True
 
-    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1, packed=False):
+    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
         self.indexer = FlashIndexer.from_layer(
             mesh,
             cfg,
@@ -37,7 +37,6 @@ class FlashDsa(SparseKvTransport):
             seq_len=seq_len,
             slots=slots,
         )
-        self.packed = packed
         self.layer_num = self.indexer._index_cache_layers
         self.local = self.indexer._index_layer_idx
         self.mesh = self.mesh_device = mesh
@@ -115,12 +114,10 @@ class FlashDsa(SparseKvTransport):
             split_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _clear_tail(self, cache, slot, start, end, metadata):
-        # A recycled slot can hold stale data through the migration boundary,
-        # including records owned by the next chip.
-        if metadata is not None and (self.packed or end - start < CHUNK):
-            # A packed replay can have a short lane in any position. The
-            # device end makes the clear a no-op for a full aligned lane.
+    def _clear_tail(self, cache, slot, end, metadata):
+        # Every replay can end on a short lane. The device end makes the
+        # clear a no-op for an aligned full chunk, even on a recycled slot.
+        if metadata is not None:
             ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
                 cache,
                 metadata[0],
@@ -160,7 +157,7 @@ class FlashDsa(SparseKvTransport):
             tp_axis=None if direct else self.tp_axis,
             full_mesh=direct,
         )
-        self._clear_tail(cache.kvpe.storage, slot, start, end, metadata)
+        self._clear_tail(cache.kvpe.storage, slot, end, metadata)
         return query
 
     def __call__(self, x, cache: AttentionCache, *, slot, start, end, device_chunk=None):
@@ -181,10 +178,9 @@ class FlashDsa(SparseKvTransport):
     def warm_eager_transport(self, cache):
         """Warm rotated writes and the scalar K/V plan on the already populated first stripe."""
         x = ttnn.zeros((1, 1, 640, 1408), device=self.mesh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-        # Traces compile the device-scalar variants. An eager tail after the
-        # crossover also needs the host-scalar plan and dispatch. Send rows
-        # from the real warm-up prefix without borrowing a long user slot.
-        out = self._forward(x, cache, 0, CHUNK_START_ALIGN, CHUNK, None, compact=self._dispatch is not None)
+        # An unaligned end also warms both host-scalar cache clears. Use
+        # the existing first stripe for dispatch without borrowing a long slot.
+        out = self._forward(x, cache, 0, CHUNK_START_ALIGN, CHUNK - 1, None, compact=self._dispatch is not None)
         ttnn.deallocate(out)
         ttnn.deallocate(x)
 
@@ -206,7 +202,7 @@ class FlashDsa(SparseKvTransport):
             actual_end=end,
             metadata=metadata,
         )
-        self._clear_tail(cache.index_key, slot, start, end, metadata)
+        self._clear_tail(cache.index_key, slot, end, metadata)
         query = self.write_kv(x, cache, slot, start, end, metadata)
         vk = cache.kvpe.storage
         batch = slot * self.layer_num + self.local

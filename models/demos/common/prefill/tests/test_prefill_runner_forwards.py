@@ -547,8 +547,7 @@ def test_layer_ack_record_size(monkeypatch, forward_chunks, first, size):
     assert runner._layer_ack_record_bytes(first) == size
 
 
-@pytest.mark.parametrize("width", [1, 4])
-@pytest.mark.parametrize("drained", [0, 26])
+@pytest.mark.parametrize("width, drained", [(1, 0), (1, 26), (4, 0), (4, 104)])
 def test_tagged_layer_ack_record_size_and_start(monkeypatch, width, drained):
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", width)
     starts = []

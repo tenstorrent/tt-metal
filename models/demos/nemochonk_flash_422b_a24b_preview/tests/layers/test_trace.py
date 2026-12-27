@@ -4,6 +4,7 @@
 """Verify F1 and F4 traces against eager execution on disjoint user slots."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -20,16 +21,6 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.indexer import SPARSE_DISPATCH_FROM
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
-
-
-def _record_replays(controller, key, replays, monkeypatch):
-    replay = controller.replay
-
-    def record_replay(**kwargs):
-        replays.append(key)
-        return replay(**kwargs)
-
-    monkeypatch.setattr(controller, "replay", record_replay)
 
 
 def _capture_packed(rt, state, monkeypatch):
@@ -77,7 +68,6 @@ def test_trace(mesh_device, device_params, monkeypatch):
         eager_meta = _metadata_msg(mesh, (2, 0, CHUNK))
         rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: events.append(args)))
         rt.capture_trace(state)
-        assert bool(rt._tail_traces) == rt._use_tail_trace
         assert not events
         for slot, start, length in [
             (1, 0, CHUNK),
@@ -133,9 +123,8 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch):
     with resident_stack(mesh, monkeypatch, users=2) as (rt, state, read_state):
         meta = _metadata_msg(mesh, (0, 0, CHUNK))
         rt.capture_trace(state)
-        assert rt._full_layers_from == SPARSE_DISPATCH_FROM and set(rt._tail_traces) == {False, True}
-        replays = []
-        _record_replays(rt._tail_traces[True], "dispatch", replays, monkeypatch)
+        assert rt._full_layers_from == SPARSE_DISPATCH_FROM
+        dispatch = rt._dispatch_captures[0]
         programs = mesh.num_program_cache_entries()
 
         def submit(slot, start, end, ids, *, eager=False):
@@ -161,9 +150,10 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch):
                 control = submit(0, start, end, ids, eager=True)
                 expected = read(control)
                 del control
-                result = submit(1, start, end, ids)
-                assert replays == ["dispatch"] and state.live_prefixes == {0: stop, 1: stop}
-                replays.clear()
+                with patch.object(dispatch, "replay", wraps=dispatch.replay) as replay:
+                    result = submit(1, start, end, ids)
+                replay.assert_called_once()
+                assert state.live_prefixes == {0: stop, 1: stop}
                 assert mesh.num_program_cache_entries() == programs
                 torch.testing.assert_close(read(result), expected, rtol=0, atol=0)
                 for layer in rt.model.layers:
