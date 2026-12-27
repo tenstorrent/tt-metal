@@ -215,9 +215,9 @@ def run_compressed_custom_mm(
     The first four keyword-only arguments are the perf controls a perf test of the op passes. The
     test source implements the L1_TO_L1 run type only, see there.
 
-    The other keyword arguments select the kernel. Their defaults are the tile version of this
-    module; test_face_compressed_custom_mm_quasar.py passes the template parameter, the in1 packing, the
-    build option and the ttsim skip reason of the face version.
+    The other keyword-only arguments select the kernel. Their defaults are the tile version of this
+    module; test_face_compressed_custom_mm_quasar.py passes the template parameter, the in1
+    packing, the build option and the ttsim skip reason of the face version.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -274,8 +274,8 @@ def run_compressed_custom_mm(
             LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(FIDELITY),
             DEST_SYNC(dest_sync),
-            *kernel_templates,
-        ],
+        ]
+        + list(kernel_templates),
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
             # The weight tiles, one multiply-accumulate each: a perf run divides the cycles of its
