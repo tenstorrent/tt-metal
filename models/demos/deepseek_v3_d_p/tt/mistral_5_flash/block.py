@@ -53,7 +53,6 @@ class FlashLayer:
         if self.dsa:
             self.attention = stage.direct_mqa(mesh, cfg, w, layer, cache_path=cache_path)
         else:
-            self.local = layout.gdp.index(layer)
             self.attention = TtMultiUpdateKDA(
                 mesh,
                 w,
@@ -106,11 +105,11 @@ class FlashLayer:
         return self.attention.forward_slot(
             x,
             state.kda_states,
-            layer=self.local,
+            layer=self.layer,
             slot=slot,
             start=start,
             length=end - start,
-            record=None if device_chunk is None else device_chunk[1],
+            bounds=device_chunk,
             state_only=state_only,
         )
 

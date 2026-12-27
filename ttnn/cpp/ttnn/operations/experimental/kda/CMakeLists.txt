@@ -6,7 +6,8 @@ add_library(TTNN::Ops::Experimental::KDA::Common ALIAS ttnn_op_experimental_kda_
 tt_reuse_precompile_headers(ttnn_op_experimental_kda_common TT::CommonPCH)
 TT_ENABLE_UNITY_BUILD(ttnn_op_experimental_kda_common)
 
-# Device headers are installed for JIT compilation.
+# The only public header set contains device kernels installed for JIT compilation,
+# not standalone host API headers. Host sources remain covered by clang-tidy.
 set_target_properties(
     ttnn_op_experimental_kda_common
     PROPERTIES
@@ -23,16 +24,11 @@ file(
 target_sources(
     ttnn_op_experimental_kda_common
     PUBLIC
-        FILE_SET api
-        TYPE HEADERS
-        BASE_DIRS ${FixmeOpAPIDir}
-        FILES state_transfer.hpp
         FILE_SET kernels
         TYPE HEADERS
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES ${kernels}
     PRIVATE
-        device/state_transfer.cpp
         factory/kda_factory_utils.cpp
         kda_performance_model.cpp
 )
@@ -47,7 +43,7 @@ install(
         COMPONENT ttnn-runtime
 )
 
-install(TARGETS ttnn_op_experimental_kda_common FILE_SET api COMPONENT ttnn-dev LIBRARY COMPONENT tar)
+install(TARGETS ttnn_op_experimental_kda_common LIBRARY COMPONENT tar)
 
 add_subdirectory(sigmoid_gated_rms_norm)
 add_subdirectory(qkv_causal_conv1d_silu)

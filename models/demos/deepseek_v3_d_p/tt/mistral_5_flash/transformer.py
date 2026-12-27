@@ -5,6 +5,7 @@
 
 import ttnn
 from models.demos.common.prefill.packed_activations import PackedLayout, activation_prefix, pad_activation
+from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 
@@ -103,6 +104,20 @@ class FlashDecoderStage:
         if layout.compact:
             streams = activation_prefix(streams, stage.layout.blk * layout.retained)
             chunks = chunks[: layout.retained]
+        # Share the convolution and scan bounds across the rank, as K3 does.
+        bounds = [
+            None
+            if c.is_empty
+            else multi_update_bounds(
+                self.mesh,
+                c.slot_id,
+                c.actual_start,
+                c.actual_end,
+                stage.layout.geo.updates_per_token,
+                None if device_chunks is None else device_chunks[i][0],
+            )
+            for i, c in enumerate(chunks)
+        ]
         # The serving endpoint consumes only the last GDP state. A reference
         # comparison requesting hidden rows still observes the full final layer.
         state_only = self.kv_only_last_layer and after_layer is None
@@ -112,7 +127,7 @@ class FlashDecoderStage:
                 state,
                 chunks=chunks,
                 on_write=on_write,
-                device_chunks=device_chunks,
+                device_chunks=device_chunks if layer.dsa else bounds,
                 moe_kwargs=moe_kwargs,
                 state_only=state_only and layer.layer == stage.layout.layers[-1],
             )

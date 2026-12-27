@@ -323,6 +323,7 @@ def test_checkpoint_layer_perf(mesh_device, device_params, layer, flash_layer):
     from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
     from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 
@@ -331,19 +332,15 @@ def test_checkpoint_layer_perf(mesh_device, device_params, layer, flash_layer):
     chunk = block.stage.layout.chunk
     x = chunk_to_device(mesh_device, values["attn_norm"].bfloat16()[None, None], [2, 3])
 
-    def step(data, start=0, length=chunk):
-        return block.attention.forward_slot(
-            data, state.kda_states, layer=block.local, slot=1, start=start, length=length
-        )
-
-    def snapshot(end):
+    def snapshot():
         digest = hashlib.sha256()
-        for tensor in state.kda_states.load(block.local, 1, end, end, chunk_size=chunk)[:2]:
+        slabs = state.kda_states
+        index = slabs.batch_index(1, layer)
+        for tensor in (slabs.convolution, slabs.recurrent):
             for shard in ttnn.get_device_tensors(tensor):
-                host = ttnn.to_torch(shard).contiguous()
+                host = ttnn.to_torch(shard)[index].contiguous()
                 assert torch.isfinite(host).all()
                 digest.update(host.view(torch.uint8).numpy())
-            ttnn.deallocate(tensor)
         return digest.hexdigest()
 
     failures = []
@@ -352,11 +349,15 @@ def test_checkpoint_layer_perf(mesh_device, device_params, layer, flash_layer):
         if start:
             perm = rotate_chunk_tokens(list(range(chunk)), start, mesh_device.shape[0])
             data = chunk_to_device(mesh_device, values["attn_norm"][perm].bfloat16()[None, None], [2, 3])
+        op, slabs = block.attention, state.kda_states
+        bounds = multi_update_bounds(mesh_device, 1, start, start + chunk, op.updates)
         actual, times = measure_replays(
             mesh_device,
-            lambda: step(data, start),
-            reset=(lambda: ttnn.deallocate(step(x, length=start))) if start else None,
-            state_digest=lambda: snapshot(start + chunk),
+            lambda: op.forward_slot(data, slabs, layer=layer, slot=1, start=start, bounds=bounds),
+            reset=(lambda: ttnn.deallocate(op.forward_slot(x, slabs, layer=layer, slot=1, start=0, length=start)))
+            if start
+            else None,
+            state_digest=snapshot,
         )
         label = f"Flash F1 L{layer} KDA prior={start}"
         if not start:

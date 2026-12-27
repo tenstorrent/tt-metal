@@ -189,19 +189,6 @@ class KdaContractGeometry:
             self.updates_per_token * (self.value_dim // KDA_CONVOLUTION_PAGE_CHANNELS),
         )
 
-    @cached_property
-    def history_page_order(self) -> tuple[int, ...]:
-        """Map convolution rows in branch/update/head order to their stored pages."""
-        if not self.head_major_history and self.updates_per_token == 1:
-            return ()
-        result = []
-        for branch, width in enumerate(self.branch_pages):
-            per_update = width if branch == 0 else width // self.updates_per_token
-            for start in range(0, width, per_update):
-                for j in range(self.stored_heads):
-                    result.extend(self.convolution_stored_page(branch, j, start + p) for p in range(per_update))
-        return tuple(result)
-
     @property
     def recurrent_segment_bytes(self) -> int:
         return self.head_dim * KDA_RECURRENT_BAND_WIDTH * _RECURRENT_ELEMENT_BYTES
@@ -317,7 +304,14 @@ class KdaContractGeometry:
     def convolution_stored_page(self, branch: int, j: int, half: int) -> int:
         """The row of one stored convolution layer holding (branch, stored head ``j``, half)."""
         self._check(j, self.stored_heads, "j")
-        return self._history_page(branch, j, half, self.stored_heads)
+        self._check(branch, 3, "branch")
+        self._check(half, self.branch_pages[branch], "half")
+        # The convolution writes [branch, update, stored head, page]. The
+        # wire segment can still be head-major, independent of slab order.
+        width = self.halves if branch != 2 else self.value_dim // KDA_CONVOLUTION_PAGE_CHANNELS
+        update, page = divmod(half, width)
+        base = sum(self.branch_pages[:branch]) + update * width
+        return base * self.stored_heads + j * width + page
 
     def convolution_local_shard(self, batch: int, branch: int, j: int, half: int) -> int:
         return batch * self.convolution_shards_per_layer + self.convolution_stored_page(branch, j, half)
@@ -469,36 +463,6 @@ class KdaStates:
                 f"convolution slab page {convolution_page} != segment {self.geometry.convolution_segment_bytes} bytes; "
                 "the interleaved row form only matches the contract when one row is one aligned page"
             )
-
-    def load(self, layer_position, slot, start, end, record=None, *, chunk_size):
-        """Gather a transient local entry and both pairs of bounds for a multi-update scan."""
-        return ttnn.experimental.kda.load_state(
-            self.recurrent,
-            self.convolution,
-            layer=layer_position,
-            num_layers=self.num_layers,
-            chunk_size=chunk_size,
-            slot=slot,
-            start=start,
-            end=end,
-            metadata=record,
-            updates_per_token=self.geometry.updates_per_token,
-            history_page_order=self.geometry.history_page_order,
-        )
-
-    def store(self, layer_position, slot, carry, taps, record=None):
-        """Write only this chip's carry and convolution history. Inactive records are ignored."""
-        ttnn.experimental.kda.store_state(
-            self.recurrent,
-            self.convolution,
-            carry,
-            taps,
-            layer=layer_position,
-            num_layers=self.num_layers,
-            slot=slot,
-            metadata=record,
-            history_page_order=self.geometry.history_page_order,
-        )
 
     def entry(self, slot: ttnn.Tensor, layer_idx: int) -> KdaState:
         """Layer ``layer_idx``'s carry at the device ``slot`` scalar, as ``ttKDA.forward`` state (SP > 1 only): this

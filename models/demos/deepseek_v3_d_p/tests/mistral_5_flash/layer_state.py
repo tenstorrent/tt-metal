@@ -95,7 +95,14 @@ def _pattern(lay, cid):
             head, part = divmod(i, width)
             col, local = divmod(head, 10)
             row = 0 if local < 3 else 1 if local < 6 else 2 if local < 8 else 3
-            yield row * 4 + col, (local - (0, 3, 6, 8)[row]) * width + part
+            lane = local - (0, 3, 6, 8)[row]
+            if cid == 2:
+                page = lane * width + part
+            elif part < 8:  # Q and the three K updates, two pages per head
+                page = 6 * (part // 2) + 2 * lane + part % 2
+            else:  # three V updates, one page per head
+                page = 24 + 3 * (part - 8) + lane
+            yield row * 4 + col, page
 
 
 def audit_table(table, lay, nodes, *, forward_chunks=1, bases=None):
