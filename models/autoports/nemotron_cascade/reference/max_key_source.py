@@ -51,7 +51,7 @@ def paired(x, w, clip):
     return y
 
 
-def screen(a, model, i):
+def screen(a, model, i, *, fraction=1.0, plans=None):
     """Screen all near ties at a fixed tolerance in the observed hidden inputs."""
     prefix = f"backbone.layers.{i}."
     gain = model.weight(prefix + "norm.weight")
@@ -61,7 +61,10 @@ def screen(a, model, i):
     def norm(z):
         return z * torch.rsqrt(z.square().mean(-1, keepdim=True) + 1.0e-5) * gain
 
-    x = norm(observed(a, i - 1))
+    hidden = observed(a, i - 1)
+    if fraction != 1.0:
+        hidden = torch.lerp(early(a, i - 1), hidden, fraction)
+    x = norm(hidden)
     ref = norm(early(a, i - 1))
     exact = ((ref @ w.T).sigmoid() + bias).topk(6).indices.sort(1).values
     logits = x @ w.T
@@ -94,10 +97,24 @@ def screen(a, model, i):
             ("Q24_nearest", (s.double() * 2**24).round() + b),
             ("Q24_then_FP32", truncated.float()),
             ("FP32", s + bias),
+            ("torch_topk", s + bias),
         ):
             # The packed rank key resolves ties toward lower expert IDs.
             ids = u.argsort(dim=1, descending=True, stable=True)[:, :6].sort(1).values
+            if label == "torch_topk":
+                ids = u.topk(6).indices.sort(1).values
             mismatch = (ids != expected).any(-1)
+            if (
+                plans is not None
+                and tag in ("fp32", "b6_clip1", "extra_residual", "grid3")
+                and label in ("Q24", "FP32", "torch_topk")
+            ):
+                plans.append(
+                    (
+                        dict(fraction=fraction, variant=tag, order=label),
+                        [(r, tuple(p)) for r, p in zip(rows[mismatch].tolist(), ids[mismatch].tolist(), strict=True)],
+                    )
+                )
             local = (ids != inherited).any(-1)
             emit(
                 "screen",
@@ -110,9 +127,17 @@ def screen(a, model, i):
             )
 
     evaluate("fp32", logits[rows])
-    for bits, clip in ((6, False), (6, True), (5, True)):
+    settings = [(6, False, ""), (6, True, ""), (5, True, "")]
+    if plans is not None:
+        settings.extend([(6, True, "extra_residual"), (6, True, "grid3")])
+    for bits, clip, extra in settings:
         parts = split(z, bits, True)
         weights = split(w, 4, clip)
+        if extra == "extra_residual":
+            parts = (*parts, (z - sum(parts)).bfloat16().float())
+        elif extra == "grid3":
+            parts = (parts[0], *split(z - parts[0], 6, True))
+            weights = (weights[0], *split(w - weights[0], 4, True))
         y = sum(parts) @ sum(weights).T
         for r, col in zip(qi.split(128), wi.split(128), strict=True):
             for v in weights:
@@ -132,7 +157,38 @@ def screen(a, model, i):
             clip=clip,
             score_change=float((out.sigmoid() - logits[rows].sigmoid()).abs().max()),
         )
-        evaluate(f"b{bits}_clip{int(clip)}", out)
+        evaluate(extra or f"b{bits}_clip{int(clip)}", out)
+
+
+def sensitivity(a, model):
+    """Estimate route-only error under hypothetical layer-0 residual corrections."""
+    plans = []
+    for fraction in (1.0, 0.5, 0.25, 0.0):
+        screen(a, model, 1, fraction=fraction, plans=plans)
+    # Force each distinct changed expert set on the original inputs.
+    # Keep activations, sigmoid, weights and the shared FFN at FP32.
+    sets = list(dict.fromkeys(item for _, items in plans for item in items))
+    layer = model.block(1)
+    x = early(a, 0)
+    ref = early(a, 1)
+    rows = torch.tensor([r for r, _ in sets], dtype=torch.long)
+    picks = torch.tensor([p for _, p in sets], dtype=torch.long)
+    errors = {}
+    if len(sets):
+
+        def hook(module, args, result):
+            logits, _, _ = result
+            values = logits.sigmoid().gather(1, picks)
+            weights = values / values.sum(1, keepdim=True) * module.routed_scaling_factor
+            return logits, weights, picks
+
+        with layer.mixer.gate.register_forward_hook(hook):
+            pred = layer(x[rows][None])[0]
+        energy = (pred - ref[rows]).square().sum(-1) / ref.square().sum()
+        errors = dict(zip(sets, energy.tolist(), strict=True))
+    for config, items in plans:
+        loss = sum(errors[s] for s in items) ** 0.5
+        emit("route_energy", **config, swaps=len(items), rel=loss, affected=[s[0] for s in items])
 
 
 def swaps(a, model, rows):
@@ -327,12 +383,15 @@ def main():
     p.add_argument("cache", type=Path)
     p.add_argument("observed", type=Path)
     p.add_argument("--resume", nargs="*", type=int, choices=range(5, 11))
+    p.add_argument("--sensitivity", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(3)
     torch.set_num_interop_threads(1)
     model = Checkpoint(a.weights)
     assert model.config.n_group == 1 and model.config.num_experts_per_tok == 6
-    if a.resume:
+    if a.sensitivity:
+        sensitivity(a, model)
+    elif a.resume:
         continue_from(a, model)
     else:
         g1 = gate(a, model, 1)
