@@ -311,10 +311,11 @@ blocks passed on in chains. The table by part below is from before the last two.
 | 4096 | 0.51 | 0.193 | 38 % | not sampled |
 | 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
 | 131072 | 21.5 | 8.42 | 39 % | 52 % |
-| 1048576 | 391, an estimate from bursts of eight 512-token chunks at 17 starts; the server took 521 on b14 (2026-12-27), 23 to 30 % more per chunk from 524K on, cause not found yet; a full run alone on the boards is to follow | 193.7 | 49.5 % | 54 % (1233 MHz) |
+| 1048576 | 513 (2026-12-27, b14's device code; 521 through the server) | 193.7 | 38 % | 51 % (991 MHz) |
 
-**The clock:** near the start of a prompt every chip runs at its power limit (114 to 125 W measured, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. There
-only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
+**The clock:** every chip runs at its power limit (114 to 125 W measured near the start of a prompt, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. A prompt of 1M tokens
+is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an estimate from bursts of 2 s, which ran at 1233 MHz
+before the firmware lowered the clock: wrong by 31 %. Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
 tokens instead of 256 costs more energy (31.9 against 30.4 J per chunk).
 
 The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one run of a 4-layer program times 13 ("-": no matmuls, should be hidden):
