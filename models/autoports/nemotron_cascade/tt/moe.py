@@ -42,8 +42,20 @@ def bias_rows(bias):
     return rows
 
 
-def prepare(mesh, state, *, snapshot=None, index=None):
-    gate = upload(mesh, state["gate.weight"].T)
+def gate_planes(weights):
+    """Store successive K tiles as (upper, remainder) with exact BF16 reconstruction."""
+    assert weights.shape == (128, 2688)
+    x = weights.float().reshape(128, -1, 8)
+    scale = torch.exp2(torch.frexp(x.abs().amax(-1, keepdim=True))[1].float() - 5)
+    upper = (x / scale).round() * scale
+    planes = torch.stack((upper, x - upper)).bfloat16()
+    assert torch.equal(planes.float().sum(0), x)
+    return planes.reshape(2, 128, 84, 32).permute(2, 0, 3, 1).reshape(5376, 128)
+
+
+def prepare(mesh, state, *, snapshot=None, index=None, paired_gate=False):
+    w = state["gate.weight"]
+    gate = upload(mesh, gate_planes(w) if paired_gate else w.T)
     bias = bias_rows(state["gate.e_score_correction_bias"])
     bias = ttnn.from_torch(
         bias.contiguous(),

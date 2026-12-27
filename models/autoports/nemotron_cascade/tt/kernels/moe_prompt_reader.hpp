@@ -74,7 +74,17 @@ inline void prompt_reader(uint32_t core) {
     // All four gate matmuls per row tile have a dedicated worker.
     // Keep gate weights resident until the last group of 128 rows.
     if (core >= 84) {
+#ifdef GATE_PLANES
+        // The two planes no longer fit in CB3 at once. Stream 6 pairs
+        // per reader burst and repeat only for a new group of rows.
+        for (uint32_t first = 0; first < blocks; first += 4) {
+            for (uint32_t k = 0; k < 168; k += 12) {
+                fetch(3, get_arg_val<uint32_t>(3), k * 4 + (core - 84) % 4, 12, 4);
+            }
+        }
+#else
         fetch(3, get_arg_val<uint32_t>(3), (core - 84) % 4, 84, 4);
+#endif
     } else {
         fetch(1, get_arg_val<uint32_t>(2), core, 1);
         for (uint32_t first = 0; first < blocks; first += 4) {

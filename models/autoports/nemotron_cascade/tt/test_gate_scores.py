@@ -13,6 +13,7 @@ import ttnn
 
 from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
+from .moe import gate_planes
 
 
 def check(mesh, weights, source, index):
@@ -39,8 +40,13 @@ def check(mesh, weights, source, index):
             torch.testing.assert_close(values[0], other, rtol=0, atol=0)
         return values[0]
 
-    for lo in range(2):
-        os.environ["CASCADE_ROUTER_LO"] = str(lo)
+    for lo in range(3 if os.getenv("CASCADE_GATE_SPLIT", "0") == "1" else 2):
+        os.environ["CASCADE_ROUTER_LO"] = str(int(lo > 0))
+        if lo == 2:
+            layer["up"] = upload(mesh, gate_planes(w.T))
+            faces = norm.unflatten(-1, (-1, 8))
+            step = torch.exp2(torch.frexp(faces.abs().amax(-1, keepdim=True))[1].float() - 6)
+            hi = ((faces / step).round() * step).flatten(-2)
         for trace in (record, selections):
             run(
                 mesh,

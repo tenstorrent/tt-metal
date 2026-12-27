@@ -135,7 +135,9 @@ inline void prompt_compute(uint32_t core) {
     }
 #ifdef BATCH_ROUTER
     if (core >= 84) {
+#ifndef GATE_PLANES
         cb_pop_front(3, 84);
+#endif
     } else {
         cb_pop_front(1, 1);
     }

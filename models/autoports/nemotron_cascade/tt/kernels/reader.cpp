@@ -210,7 +210,12 @@ void kernel_main() {
             fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), tile + 15 * k, 12, 15);
         }
     } else if (core >= 96) {
-        for (uint32_t k = 0; k < 84; k += 12) {
+#ifdef GATE_PLANES
+        constexpr uint32_t gate_k = 168;
+#else
+        constexpr uint32_t gate_k = 84;
+#endif
+        for (uint32_t k = 0; k < gate_k; k += 12) {
             fetch(3, get_arg_val<uint32_t>(3), k * 4 + core - 96, 12, 4);
         }
     }
@@ -242,7 +247,9 @@ void kernel_main() {
 #else
     constexpr uint32_t workers = 100;
 #endif
-#ifdef DUAL_INPUT_K
+#ifdef GATE_PLANES
+    constexpr uint32_t input_k = 168;
+#elif defined(DUAL_INPUT_K)
     constexpr uint32_t input_k = 84 - DUAL_INPUT_K;
 #else
     constexpr uint32_t input_k = 84;

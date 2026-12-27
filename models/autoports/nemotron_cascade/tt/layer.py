@@ -653,6 +653,11 @@ def run(
         defines.append(("MAMBA_WIDE", "1"))
     if precise_router:
         defines.append(("ROUTER_LO", "1"))
+    if mode == "MOE" and up.shape[-2] == 5376:
+        assert precise_router and (wide_expert or routes is not None)
+        assert not prompt_groups or batch_router
+        assert up.shape[-1] == 128 and specs[3][0] % 12 == 0
+        defines.extend([("GATE_PLANES", "1"), ("FACE_SPLIT_BITS", "5"), ("FACE_SPLIT_K", "8")])
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
         if expert_relay:

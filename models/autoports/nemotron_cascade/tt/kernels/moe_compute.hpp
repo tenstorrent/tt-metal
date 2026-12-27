@@ -72,7 +72,20 @@ inline void router_score() {
 #elif defined(ROUTER_LO) && !defined(WIDE_EXPERT)
     cb_wait_front(60, 84);
 #endif
-#ifdef BATCH_ROUTER
+#ifdef GATE_PLANES
+    tile_regs_acquire();
+    matmul_init(2, 3);
+    for (uint32_t k = 0; k < 84; k += 6) {
+        cb_wait_front(3, 12);
+        for (uint32_t j = 0; j < 6; j++) {
+            matmul_tiles(2, 3, k + j, 2 * j, 0);
+            matmul_tiles(2, 3, k + j, 2 * j + 1, 0);
+            matmul_tiles(60, 3, k + j, 2 * j, 0);
+            matmul_tiles(60, 3, k + j, 2 * j + 1, 0);
+        }
+        cb_pop_front(3, 12);
+    }
+#elif defined(BATCH_ROUTER)
     tile_regs_acquire();
     matmul_init(2, 3);
     cb_wait_front(3, 84);

@@ -17,6 +17,7 @@ from ..reference.goldens import Checkpoint
 from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
+from .moe import gate_planes
 from .sampler import Sampler
 
 
@@ -46,6 +47,11 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays):
     x = torch.load(folder / f"residual-{index-1}.pt", mmap=True, weights_only=True)[-1024:]
     layer = load_layer(mesh, weights, index, "E", 16)
     block = cpu.block(index)
+    ordinary = layer["up"]
+    assert ordinary.shape[-2] == 2688
+    paired = (
+        upload(mesh, gate_planes(block.mixer.gate.weight)) if os.getenv("CASCADE_GATE_SPLIT", "0") == "1" else ordinary
+    )
     gold = block(x[None])[0]
     gate = block.mixer.gate(block.norm(x))[2].reshape(-1, 6).sort(1).values
     del block
@@ -73,6 +79,7 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays):
         for precise, relay in options:
             os.environ["CASCADE_EXPERT_RELAY"] = str(relay)
             layer["wide_expert"] = precise
+            layer["up"] = paired if precise else ordinary
 
             def step(log=False):
                 run(

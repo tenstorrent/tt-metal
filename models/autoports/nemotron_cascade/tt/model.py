@@ -49,8 +49,9 @@ def load_layer(mesh, weights, index, kind, capacity):
     gamma, w = weights.layer(index)
     args = dict(gamma=upload(mesh, gamma.expand(32, -1)), down=None)
     if kind == "E":
-        gate, *aux = moe.prepare(mesh, w, snapshot=weights.path, index=index)
         wide_layers = {int(i) for i in os.getenv("CASCADE_WIDE_EXPERT", "").split(",") if i}
+        paired_gate = index in wide_layers and os.getenv("CASCADE_GATE_SPLIT", "0") == "1"
+        gate, *aux = moe.prepare(mesh, w, snapshot=weights.path, index=index, paired_gate=paired_gate)
         args.update(mode="MOE", width=4, up=gate, aux=aux, extra_cbs=moe.cbs())
         if index in wide_layers:
             args["wide_expert"] = True
