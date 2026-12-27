@@ -5,7 +5,7 @@ Migrate a device operation from the old `CachedProgram` / `ProgramFactoryConcept
 ## Usage
 
 When you need to migrate a device operation to the descriptor pattern, use this command and provide:
-- The operation name you're migrating (e.g., 'FullLike', 'Bernoulli')
+- The operation name you're migrating (e.g., 'Bernoulli')
 - The location of the old device operation code
 
 ## Overview
@@ -18,7 +18,7 @@ The migration has three phases:
 3. **Replace** the old operation's ProgramFactory with the new descriptor-based one,
    delete the `_new` directory, and clean up CMake/test references.
 
-This recipe was validated on the Bernoulli, Matmul, Conv2d, and FullLike operations.
+This recipe was validated on the Bernoulli, Matmul, and Conv2d operations.
 
 > **Background reading:** "Descriptors and Specs: how a TTNN op describes its program" is the
 > full "what good looks like and why" document (cache mechanics, keying, refresh, bad
@@ -649,11 +649,7 @@ Both must succeed with zero errors.
 
 ## Example Reference
 
-See the FullLike operation for the simplest complete example:
-- Descriptor-based: `ttnn/cpp/ttnn/operations/full_like/device/full_like_factory.cpp`
-- Header: `ttnn/cpp/ttnn/operations/full_like/device/full_like_device_operation.hpp`
-
-See the Bernoulli operation for another complete example:
+See the Bernoulli operation for the simplest complete example:
 - Factory: `ttnn/cpp/ttnn/operations/bernoulli/device/bernoulli_program_factory.cpp`
 - Header: `ttnn/cpp/ttnn/operations/bernoulli/device/bernoulli_device_operation.hpp`
 

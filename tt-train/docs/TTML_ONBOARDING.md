@@ -75,7 +75,13 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 
 * `AdamW` \- AdamW with weight decay
 * `MorehAdamW` \- Moreh-optimized AdamW
+* `AdamWComposite` \- AdamW built from individual TTNN ops
 * `SGD` \- Stochastic Gradient Descent
+* `SGDComposite` \- SGD built from individual TTNN ops
+* `MuonComposite` \- Muon built from individual TTNN ops
+* `NoOp` \- No parameter updates
+
+See [Available Optimizer Types](../configs/README.md#available-optimizer-types) for details.
 
 ### Schedulers
 
@@ -1058,10 +1064,10 @@ tt-train/
 │   │   │   ├── losses.cpp       # MSE, CE, NLL
 │   │   │   └── distributed/     # all_reduce, all_gather, etc.
 │   │   ├── modules/             # Composable layers
-│   │   │   └── linear_layer.hpp
+│   │   │   └── linear_module.hpp
 │   │   ├── models/              # Full model implementations
 │   │   │   └── mlp.hpp
-│   │   ├── optimizers/          # AdamW, SGD
+│   │   ├── optimizers/          # AdamW, SGD, MuonComposite, ...
 │   │   ├── schedulers/          # LR schedulers
 │   │   ├── metal/               # Custom TT kernels
 │   │   └── nanobind/            # Python bindings

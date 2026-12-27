@@ -151,23 +151,26 @@ def test_packed_real_row_mask_rotated_partial_ahead_of_full():
             assert packed_routed_pad_rows(chunks, SP, S) == C - n
 
 
-def test_packed_padding_masks_a_partial_chunk_ahead_of_a_full_one(monkeypatch):
-    """Every chip's last row real (a partial chunk ahead of a full one) still yields the row mask: the eager forward
-    must mask those pad rows as the traced one does. Every row real yields no padding at all."""
-    from models.demos.deepseek_v3_d_p.tt.moe import tt_moe_gate_prefill
+@pytest.mark.parametrize("first,second", [(896, C), (C, C), (C, 896)])
+@pytest.mark.parametrize("empty_tail", [0, 2])
+def test_packed_padding_preserves_each_live_chunk(first, second, empty_tail):
+    """Eager MoE and traced forwards carry the individual ranges in metadata. The residual must
+    retain both slots even when a full chunk follows a ragged one on the same SP shard."""
+    from models.demos.common.prefill.packed_activations import live_chunks
+    from models.demos.common.prefill.prefill_chunk import decode_forward_metadata, forward_metadata_words
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
 
-    monkeypatch.setattr(tt_moe_gate_prefill, "padding_config_tensor", lambda _, config, sp_axis: config)
-    chunks = [PrefillChunk(0, 0, 896), PrefillChunk(1, 0, C)]
-    padding = tt_moe_gate_prefill.packed_padding(None, chunks, SP, S, sp_axis=0)
-    assert padding is not None and padding.row_mask == packed_real_row_mask(chunks, SP, S)
-    assert padding.config == [[r, 0] for r in packed_real_rows(chunks, SP, S)] == [[2 * S, 0]] * SP
-    assert tt_moe_gate_prefill.packed_padding(None, [PrefillChunk(0, 0, C)] * 2, SP, S, sp_axis=0) is None
-    trailing = tt_moe_gate_prefill.packed_padding(
-        None, [PrefillChunk(0, 0, C), PrefillChunk(1, 0, 896)], SP, S, sp_axis=0
-    )
-    assert trailing.row_mask is None and trailing.config == [
-        [r, 0] for r in packed_real_rows([PrefillChunk(0, 0, C), PrefillChunk(1, 0, 896)], SP, S)
-    ]
+    chunks = [PrefillChunk(0, 0, first), PrefillChunk(1, 0, second)] + [EMPTY] * empty_tail
+    capacity = len(chunks)
+    eager = forward_words(chunks, capacity)
+    traced = forward_metadata_words(chunks, capacity)
+    assert eager == [word & 0xFFFFFFFF for word in traced]
+    assert live_chunks(chunks) == eager[0] == 2
+    decoded = decode_forward_metadata(traced, capacity)
+    mask = packed_real_row_mask(decoded, SP, S)
+    assert [list(map(bool, chip)) for chip in mask] == brute_flags(chunks, SP, S)
+    if second == C:
+        assert list(packed_real_rows(decoded, SP, S)) == [2 * S] * SP
 
 
 def test_packed_real_row_mask_random():
