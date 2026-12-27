@@ -289,6 +289,20 @@ the low end is the drop rule of the item or half of the model, the high end the 
 | P4, one program per edge | built, host checks pass (pf-fuse) | 0.05 to 0.12 | 1.6 to 3.7 | p_fedge3: at least 40 us an edge at 2048 |
 | P5 item 2, hand-over with the exponentials beside the FPU | b compiles, a not begun | 0 to 0.21 | 0 to 21 | p_clkheads; P5 itself says not to count on it |
 
+**Second wave** (main, 07:40Z: merged and checked by 18:00Z, final build 20:00Z; the first wave by 12:00Z and by itself). Hours are estimates, the actual ones follow.
+
+| Item | Who | Expected, ms a 2048 chunk at 32K | Bound | 32K, s | 1M, s | Rule | Hours |
+|---|---|---|---|---|---|---|---|
+| 2, hand-over with the exponentials beside the FPU | P5 | 13 | 20 | 0.21 | 21 | p_clkheads2: dropped under 2.3 us a block and 60 us of waiting a pass, or under 5 ms a chunk | 2.5 |
+| 4, two passes in one program, only if 2 falls | P5 | 5.7 | to be computed first | 0.09 | 2.9 | bound at least 5 ms | 1.5 |
+| 5, experts once for two halves | P4, chain I | 8 to 11 | 17 to 27 | 0.13 to 0.18 | 4 to 6 | p_fdouble: at least 400 us a layer; and see below | 6.5 |
+| 7, half layers' inputs as bfp8 | P4 | 3.6 | 4.1, to be computed again for the fused edge | 0.06 | 1.8 | bound at least 2.5 ms; paired KL, upper end at most +0.0008 | 1.5 |
+| 8, order of the experts' tasks | P4 | 0 to 5 | 5 | up to 0.08 | up to 2.6 | p_fmix_b; the same KL run as 7 | 0.3 |
+
+**Item 5 gains nothing as served today:** vLLM is started with 2048 tokens a step, and its threshold for longer prompts cannot tell an idle server from a busy one behind the plugin (serve/CONTRACT.md 6), so
+the backend never sees 4096 tokens in one call. Calls of 4096 for all would double the pause of those who decode (0.49 s is near the limit). What would work: the backend holds back a call of 2048
+with want "none" and runs it with the next one, or alone as soon as a decode step, a snapshot or another slot comes. That is a change in tt/backend.py and about an hour more with its tests.
+
 **Per prompt length, now and expected with A and the edge** (27.12. 07:40Z; expected = now less the two rows above, from the drop rules to the full model; not measured):
 
 | Tokens | Now, s | FPU floor, s | FPU utilization now | Expected, s | Expected utilization |
