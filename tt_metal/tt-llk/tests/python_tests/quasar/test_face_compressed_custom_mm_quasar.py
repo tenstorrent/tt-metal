@@ -11,7 +11,8 @@ of an in1 tile has its own MX format and all-zero faces are not stored.
 The inputs, the golden, the result check and the test source are those of
 test_compressed_custom_mm_quasar.py, whose runner this test calls. Only the packing of in1 and the
 unpack kernel differ. As there, both tests run on a 16-bit and on a 32-bit Dest, and split the K
-tiles over two calls of the op where kt_dim is even.
+tiles over two calls of the op where kt_dim is even. The widest shape of the sweep is the one of the
+tile test whose output takes three Dest sections, run as one block of calls per section.
 """
 
 import pytest
