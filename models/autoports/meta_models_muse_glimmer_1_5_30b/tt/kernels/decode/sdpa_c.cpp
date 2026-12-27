@@ -181,7 +181,7 @@ void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, 
         cb_reserve_back(d::EU, 4 * MAXB);
         reconfig_full_operand<SrcOrder::Reverse>(d::QU, d::KV);
         pack_to(d::EU);
-        unit::mm_init(d::QU, d::KV, true, 2, half);
+        unit::mm_init<true>(d::QU, d::KV, 2, half);
         unit::exp_init();
         uint32_t bank = 0;
         for (uint32_t b = 0; b < m; ++b) {
@@ -237,7 +237,7 @@ void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, 
             cb_pop_front(d::EACCU, 8);
         }
         reconfig_full_operand<SrcOrder::Reverse>(d::EU, d::KV);
-        unit::mm_init(d::EU, d::KV, false, 4, half);
+        unit::mm_init<false>(d::EU, d::KV, 4, half);
         if (!(ABL & 4)) {
             for (uint32_t b = 0; b < m; ++b) {
                 point(b);

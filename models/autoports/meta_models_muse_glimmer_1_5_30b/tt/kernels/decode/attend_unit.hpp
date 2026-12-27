@@ -15,9 +15,10 @@ constexpr uint8_t BANK1 = ckernel::semaphore::FPU_SFPU;
 #ifdef TRISC_MATH
 // one in1 tile, all fidelity phases. SrcB: in0's rows in groups of 8, faces 0, 2 (dims 0-15), then 1, 3. DEST: every product adds to other rows
 // than the one before. half: rows 0-15 only
-inline void mm_math_init(const bool transpose, const bool half) {
+template <bool transpose, bool half>
+inline void mm_math_init() {
     static_assert(MATH_FIDELITY != ckernel::MathFidelity::LoFi);
-    const uint8_t side = transpose ? 32 : 16, dims = transpose ? 16 : 32;  // SrcA: from the left columns to the right ones, from dims 0-15 to 16-31
+    constexpr uint8_t side = transpose ? 32 : 16, dims = transpose ? 16 : 32;  // SrcA: from the left columns to the right ones, from dims 0-15 to 16-31
     addr_mod_t{.srca = {.incr = side}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_0);
     addr_mod_t{.srca = {.incr = 0, .clr = 0, .cr = 1}, .srcb = {.incr = 8}, .dest = {.incr = 8, .clr = 0, .cr = 1}}.set(ADDR_MOD_1);
     addr_mod_t{.srca = {.incr = 0, .clr = 0, .cr = 1}, .srcb = {.incr = 24}, .dest = {.incr = 24, .clr = 0, .cr = 1}}.set(ADDR_MOD_2);
@@ -25,7 +26,7 @@ inline void mm_math_init(const bool transpose, const bool half) {
                .dest = {.incr = static_cast<int16_t>(half ? 56 : 24), .clr = 0, .cr = 1}}.set(ADDR_MOD_3);
     addr_mod_t{.srca = {.incr = 0, .clr = 1, .cr = 1}, .srcb = {.incr = 0, .clr = 1, .cr = 1}, .dest = {.incr = 0, .clr = 1, .cr = 1},
                .fidelity = {.incr = 1, .clr = 0}}.set(ADDR_MOD_5);
-    if (half) {
+    if constexpr (half) {
         load_replay_buf(0, 8, [] {
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
@@ -183,9 +184,16 @@ ALWI void release(uint32_t bank) {
     }));
 }
 // in0: tiles of a unit's rows, 1 x ct output tiles, 4 K tiles; the source formats are set
-ALWI void mm_init(uint32_t in0, uint32_t in1, bool transpose, uint32_t ct, bool half) {
+template <bool transpose>
+ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t ct, bool half) {
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, 1, 4)));
-    MATH((mm_math_init(transpose, half)));
+    MATH(({
+        if (half) {
+            mm_math_init<transpose, true>();
+        } else {
+            mm_math_init<transpose, false>();
+        }
+    }));
 }
 ALWI void mm_unpack(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t ct) { UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, 1, 4))); }
 ALWI void mm_math(uint32_t dst, uint32_t ct, uint32_t steps) { MATH((mm_math_run(dst, ct, steps))); }
