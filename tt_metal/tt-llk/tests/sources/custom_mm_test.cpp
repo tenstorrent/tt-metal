@@ -102,7 +102,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const std::uint32_t num_faces_A        = params.num_faces_A;
@@ -125,10 +124,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_src,
             formats.unpack_B_dst,
             formats.unpack_A_dst,
-            in1_face_r_dim,
-            in0_face_r_dim,
-            num_faces_B,
-            num_faces_A,
+            ckernel::make_tensor_shape_from_legacy(in1_face_r_dim, num_faces_B),
+            ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces_A),
             in1_tile_size,
             TILE_SIZE_UNPACK_A);
 
@@ -193,7 +190,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t in0_face_r_dim = params.in0_face_r_dim;
     const std::uint32_t num_faces_B    = params.num_faces_B;
 #endif
@@ -282,7 +278,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
     const std::uint32_t in0_face_r_dim = params.in0_face_r_dim;
     const std::uint32_t num_faces      = params.num_faces;

@@ -17,7 +17,7 @@ from tt_py_test_utils_common.utility_functions import (
     tt2torch_tensor,
 )
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     UnreadableDocstring,
     check_readable,
     docstring_dtype_layout_params,

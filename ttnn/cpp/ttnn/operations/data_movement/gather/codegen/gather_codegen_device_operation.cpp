@@ -162,7 +162,6 @@ void GatherCodegenDeviceOperation::validate_on_program_cache_miss(
             tensor_args.output_tensor.value().is_allocated(),
             "gather_codegen: preallocated output tensor has no device buffer allocated.");
     }
-    TT_FATAL(attributes.sparse_grad == false, "gather_codegen: sparse gradient is not supported.");
 
     // Second belt-and-suspenders gate, this one over the output placement the free function checks
     // with supported_execution_controls(). Unlike most ported ops the codegen prim DOES carry the
@@ -237,7 +236,6 @@ Tensor gather_codegen(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -245,7 +243,6 @@ Tensor gather_codegen(
     return ttnn::device_operation::launch<GatherCodegenDeviceOperation>(
         GatherCodegenParams{
             dim,
-            sparse_grad,
             output_memory_config,
             sub_core_grids,
             geometry.Ht,

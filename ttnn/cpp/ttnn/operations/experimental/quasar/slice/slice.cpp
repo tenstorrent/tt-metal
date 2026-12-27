@@ -128,9 +128,7 @@ inline bool has_subaligned_shard_row(
     if (!is_nd_sharded(mc)) {
         return false;
     }
-    const auto props = tt::tt_metal::experimental::get_device_properties(device);
-    const uint32_t alignment =
-        mc.buffer_type() == tt::tt_metal::BufferType::DRAM ? props.dram_alignment() : props.node_local_mem_alignment();
+    const uint32_t alignment = tt::tt_metal::experimental::get_device_properties(device).alignment(mc.buffer_type());
     return (mc.nd_shard_spec()->shard_shape[-1] * element_size) % alignment != 0;
 }
 

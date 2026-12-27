@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
+from conftest import blackhole_only, skip_for_coverage
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
 )
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     DataCopyGolden,
@@ -16,25 +18,32 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
+    DestAccumulation,
     DestSync,
     PerfRunType,
     Tilize,
 )
 from helpers.param_config import (
     DATACOPY_SHARED_INPUT_DIMENSIONS,
+    generate_perf_input_dimensions,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
 )
-from helpers.perf.core import create_test_or_perf_config
+from helpers.perf.blaze import compile_only
+from helpers.perf.core import CODE_SHIFTS, PerfConfig, create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import BuildMode, StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_INDEX,
+    DEST_SYNC,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PRESERVE_ZERO_FLAG_FIRST,
+    REINIT_PER_TILE,
     TILE_COUNT,
     TILIZE,
     generate_input_dim,
@@ -111,13 +120,58 @@ SUB_BYTE_DATACOPY_FORMATS = [
     or fmt.output_format in SUB_BYTE_BFP_FORMATS
 ]
 
+
+def get_datacopy_input_dimensions(dest_acc, dest_sync, tile_dimensions):
+    """The sizes shared with Quasar, plus the dest-full blocks for 32x32 tiles.
+
+    The dest-full blocks follow ``dest_sync``: a Full-sync block fills the whole
+    dest, twice the tiles of a Half-sync bank.
+
+    16x16 and 16x32 tiles skip them: the block count is in 32x32 tile slots and
+    the non-tilize kernel reads only the block counts, so their dest-full blocks
+    repeat the [32, 256] and [64, 64] blocks.
+    """
+    if list(tile_dimensions) != [32, 32]:
+        return DATACOPY_SHARED_INPUT_DIMENSIONS
+    return DATACOPY_SHARED_INPUT_DIMENSIONS + [
+        dims
+        for dims in generate_perf_input_dimensions(dest_acc, dest_sync)
+        if dims not in DATACOPY_SHARED_INPUT_DIMENSIONS
+    ]
+
+
+# Production reissues copy_tile_init before every tile when one loop alternates
+# copies with other ops (layernorm welford's per-tile copy_init). Same-format
+# Float16_b and Float32 copies over a multi-block input carry the per-tile
+# reissue at both dest_acc modes: Float16_b (separate datacopy paths) and Float32
+# (SrcA with a 16-bit Dest, unpack-to-dest with a 32-bit Dest). Everything else inits once.
+REINIT_PER_TILE_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
+
+
+def get_valid_reinit_per_tile_datacopy(
+    formats, dest_sync, tile_dimensions, tilize, input_dimensions
+):
+    if (
+        formats.input_format == formats.output_format
+        and formats.input_format in REINIT_PER_TILE_FORMATS
+        and dest_sync == DestSync.Half
+        and list(tile_dimensions) == [32, 32]
+        and tilize == Tilize.No
+        and list(input_dimensions) == [128, 256]
+    ):
+        return [False, True]
+    return [False]
+
+
 # Shared with perf_eltwise_unary_datacopy.py so the two sweeps stay aligned.
 DATACOPY_SWEEP = dict(
     formats=DATACOPY_FORMATS,
     dest_acc=get_valid_dest_accumulation_modes,
+    dest_sync=[DestSync.Half, DestSync.Full],
     tile_dimensions=get_valid_tile_dimensions_datacopy,
     tilize=get_valid_tilize_datacopy,
-    input_dimensions=DATACOPY_SHARED_INPUT_DIMENSIONS,
+    input_dimensions=get_datacopy_input_dimensions,
+    reinit_per_tile=get_valid_reinit_per_tile_datacopy,
 )
 DATACOPY_SUB_BYTE_SWEEP = dict(
     formats=SUB_BYTE_DATACOPY_FORMATS,
@@ -128,20 +182,61 @@ DATACOPY_SUB_BYTE_SWEEP = dict(
 )
 
 
-def _run_unary_datacopy_test(
+# These copies start with the Src zero flag at preserve (PRESERVE_ZERO_FLAG_FIRST),
+# so only the copy init's flush turns an fp8 zero into +0.0 rather than 2^-15 in
+# fp32 Dest. Their stimuli carry exact +-0.0, and every golden zero must read back
+# as +0.0 bit-exactly; 2^-15 would pass the tolerance check. Other copies leave
+# the flag where hw_configure puts it, so their ELFs are unchanged.
+FP8_ZERO_FLUSH_SOURCES = (DataFormat.Fp8_e4m3,)
+FP8_ZERO_STRIDE = 37  # prime, so the zeros land in every face and column
+
+
+def _checks_fp8_zero_flush(formats, dest_acc, tilize) -> bool:
+    return (
+        formats.input_format in FP8_ZERO_FLUSH_SOURCES
+        and formats.output_format == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+        and tilize == Tilize.No
+    )
+
+
+def _with_signed_zeros(src: torch.Tensor) -> torch.Tensor:
+    """Every FP8_ZERO_STRIDE-th element of *src*, alternating +0.0 and -0.0."""
+    src = src.clone()
+    flat = src.view(-1)
+    idx = torch.arange(0, flat.numel(), FP8_ZERO_STRIDE)
+    flat[idx] = torch.tensor([0.0, -0.0], dtype=flat.dtype)[
+        torch.arange(idx.numel()) % 2
+    ]
+    return src
+
+
+def _assert_zeros_flushed(golden_tensor, res_tensor):
+    zeros = golden_tensor.flatten() == 0
+    assert zeros.any(), "no zero reached the golden; the flush check is vacuous"
+    bits = res_tensor.flatten()[zeros].to(torch.float32).contiguous().view(torch.int32)
+    bad = torch.nonzero(bits != 0).flatten()
+    assert bad.numel() == 0, (
+        f"{bad.numel()} of {bits.numel()} zeros did not read back as +0.0, "
+        f"first bits {[hex(b & 0xFFFFFFFF) for b in bits[bad[:4]].tolist()]}"
+    )
+
+
+def _unary_datacopy_config(
     formats,
     dest_acc,
+    dest_sync,
     tile_dimensions,
     tilize,
     input_dimensions,
     *,
+    reinit_per_tile: bool = False,
     quantize_golden_input: bool = False,
     is_perf: bool = False,
-    perf_report=None,
     run_types=None,
     loop_factor: int = 1,
 ):
-    """Shared body for the unary datacopy tests.
+    """The unary datacopy configuration, its golden, and whether it checks the fp8 zero flush.
 
     When ``quantize_golden_input`` is True, the input is passed to
     :class:`DataCopyGolden` so it can apply the format-specific round-trip
@@ -165,6 +260,9 @@ def _run_unary_datacopy_test(
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
     )
+    check_zero_flush = _checks_fp8_zero_flush(formats, dest_acc, tilize)
+    if check_zero_flush:
+        src_A = _with_signed_zeros(src_A)
 
     if tilize == Tilize.No:
         generate_golden = get_golden_generator(DataCopyGolden)
@@ -190,16 +288,13 @@ def _run_unary_datacopy_test(
         else BlocksCalculationAlgorithm.Tilize
     )
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
+        dest_sync,
         dest_acc,
         formats,
         input_dimensions,
         TILE_DIMENSIONS,
         blocks_calculation_algorithm,
     )
-
-    if is_perf and perf_report is None:
-        raise ValueError("perf_report must be provided when is_perf=True")
 
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
@@ -208,8 +303,13 @@ def _run_unary_datacopy_test(
         "test_name": "sources/eltwise_unary_datacopy_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             TILIZE(tilize),
+            DEST_SYNC(dest_sync),
+            REINIT_PER_TILE(reinit_per_tile),
+            # Follows formats and dest_acc, so it needs no perf column of its own.
+            compile_only(PRESERVE_ZERO_FLAG_FIRST(check_zero_flush)),
         ],
         "runtimes": [
             DEST_INDEX(0),
@@ -217,7 +317,6 @@ def _run_unary_datacopy_test(
             NUM_FACES(num_faces),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -239,27 +338,70 @@ def _run_unary_datacopy_test(
         run_types=run_types,
         test_config_kwargs=test_config_kwargs,
     )
-    if is_perf:
-        configuration.run(perf_report)
-        return
+    return configuration, golden_tensor, check_zero_flush
 
+
+def _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, formats):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    if check_zero_flush:
+        _assert_zeros_flushed(golden_tensor, res_tensor)
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
+
+
+def _run_unary_datacopy_test(
+    formats,
+    dest_acc,
+    dest_sync,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    *,
+    is_perf: bool = False,
+    perf_report=None,
+    **kwargs,
+):
+    """Shared body for the unary datacopy tests."""
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+
+    configuration, golden_tensor, check_zero_flush = _unary_datacopy_config(
+        formats,
+        dest_acc,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        is_perf=is_perf,
+        **kwargs,
+    )
+    if is_perf:
+        configuration.run(perf_report)
+        return
+
+    _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, formats)
 
 
 @parametrize(**DATACOPY_SWEEP)
 def test_eltwise_unary_datacopy(
     formats,
     dest_acc,
+    dest_sync,
     tile_dimensions,
     tilize,
     input_dimensions,
+    reinit_per_tile,
 ):
     _run_unary_datacopy_test(
-        formats, dest_acc, tile_dimensions, tilize, input_dimensions
+        formats,
+        dest_acc,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        reinit_per_tile=reinit_per_tile,
     )
 
 
@@ -274,8 +416,73 @@ def test_eltwise_unary_datacopy_sub_byte_bfp(
     _run_unary_datacopy_test(
         formats,
         dest_acc,
+        DestSync.Half,
         tile_dimensions,
         tilize,
         input_dimensions,
         quantize_golden_input=True,
     )
+
+
+@blackhole_only
+@skip_for_coverage
+def test_eltwise_unary_datacopy_after_math_isolate_mock(perf_report):
+    """A math-isolate mock right after a 32-bit unpack to Dest leaves unpack and math on the same SrcA bank.
+
+    The bank state carries over from one kernel to the next on the core, so the three runs share one test.
+    """
+    if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
+        # The stimuli cache keys on the pytest node id, one slot per test
+        pytest.skip("this test cannot use the stimuli cache")
+    if TestConfig.ENABLE_PERF_COUNTERS or len(CODE_SHIFTS) > 1:
+        # Each extra launch of the mock flips SrcA again, and an even count hides the bug
+        pytest.skip("the mock must launch once")
+    fp32 = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    bf16 = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    dest_sync = DestSync.Half
+    tilize = Tilize.No
+    tile_dimensions = [32, 32]
+    input_dimensions = [32, 32]
+    # Ends with an unpack to Dest
+    to_dest = _unary_datacopy_config(
+        fp32,
+        DestAccumulation.Yes,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+    )
+    # One tile of one face: the unpack mock gives SrcA and SrcB to math once
+    mock, _, _ = _unary_datacopy_config(
+        bf16,
+        DestAccumulation.Yes,
+        dest_sync,
+        [16, 16],
+        tilize,
+        input_dimensions,
+        is_perf=True,
+        run_types=[PerfRunType.MATH_ISOLATE],
+    )
+    # Math must read the bank this copy unpacks
+    copy = _unary_datacopy_config(
+        bf16,
+        DestAccumulation.No,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+    )
+    # Build every ELF first: under --compile-producer each run skips once it has built its own
+    to_dest[0].prepare()
+    copy[0].prepare()
+    if TestConfig.BUILD_MODE == BuildMode.PRODUCE:
+        mock.run(perf_report)
+
+    _check_unary_datacopy(*to_dest, fp32)
+    # run() bumps TEST_COUNTER, which makes perf_report write perf CSVs; this functional test must not
+    counter = PerfConfig.TEST_COUNTER
+    try:
+        mock.run(perf_report)
+    finally:
+        PerfConfig.TEST_COUNTER = counter
+    _check_unary_datacopy(*copy, bf16)

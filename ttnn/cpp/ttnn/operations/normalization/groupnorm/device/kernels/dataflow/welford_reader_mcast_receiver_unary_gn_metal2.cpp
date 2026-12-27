@@ -13,6 +13,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "two_pass_read_stats.h"
 
@@ -150,7 +151,13 @@ void kernel_main() {
 
 #if !defined(READER_REPACK) or !defined(TILIZE_IN)
 #if (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)) && !defined(TILIZE_IN) && !defined(GN_DISTRIBUTED_AG)
-                if constexpr (!sfpu_two_pass_l1_replay) {
+#if defined(ARCH_BLACKHOLE)
+                constexpr bool batched_read = true;
+#else
+                // Batching the L1-replay read is slower on Wormhole.
+                constexpr bool batched_read = !sfpu_two_pass_l1_replay;
+#endif
+                if constexpr (batched_read) {
                     read_two_pass_stats_block<per_core_N, src0_tile_bytes, welford_fp32_alias>(
                         noc,
                         src_a,
@@ -219,6 +226,11 @@ void kernel_main() {
             p_global_means[0] = local_result.mean;
             p_global_vars[0] = local_result.variance;
 
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the sender NoC-reads these addresses.
+            (void)ckernel::load_blocking(p_global_means);
+            (void)ckernel::load_blocking(p_global_vars);
+
 #ifndef GN_DISTRIBUTED_AG
             // Signal to sender that our partial data is ready
             reduce_receiver_sem.up(noc, mcast_sender_noc_x, mcast_sender_noc_y, 1);
@@ -257,6 +269,19 @@ void kernel_main() {
                     out_block_h_actual = out_block_h_normal;
                 }
 #if !defined(READER_REPACK) or !defined(TILIZE_IN)
+                // Batching the normalize read is slower on Wormhole.
+#if defined(ARCH_BLACKHOLE) && !defined(TILIZE_IN) && !defined(GN_DISTRIBUTED_AG)
+                read_two_pass_stats_block<per_core_N, src0_tile_bytes, welford_fp32_alias>(
+                    noc,
+                    src_a,
+                    dfb_in0,
+                    dfb_in0_welford,
+                    input_ring_end,
+                    start_id + index_b_offset + mt_offset,
+                    num_channels_tiles,
+                    out_block_h_actual);
+                mt_offset += out_block_h_actual * num_channels_tiles;
+#else
                 for (std::uint32_t mt = 0; mt < out_block_h_actual; ++mt) {
                     for (std::uint32_t nt = 0; nt < per_core_N; ++nt) {
                         dfb_in0.reserve_back(1);
@@ -280,6 +305,7 @@ void kernel_main() {
                     }
                     mt_offset += num_channels_tiles;
                 }
+#endif
 #endif
             }
         }

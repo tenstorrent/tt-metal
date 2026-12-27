@@ -13,6 +13,7 @@ set(TTNN_OP_NORMALIZATION_SRCS
     groupnorm/device/groupnorm_sharded_program_factory.cpp
     groupnorm/device/groupnorm_no_mcast_program_factory.cpp
     groupnorm/device/groupnorm_mcast_program_factory.cpp
+    groupnorm/device/groupnorm_planner.cpp
     groupnorm/groupnorm.cpp
     groupnorm/groupnorm_input_mask.cpp
     groupnorm/groupnorm_grid_utils.cpp
@@ -41,6 +42,7 @@ set(TTNN_OP_NORMALIZATION_SRCS
     softmax/device/softmax_program_factory_general_c_large.cpp
     softmax/device/softmax_program_factory_attention_optimized.cpp
     softmax/device/softmax_program_factory_attention_optimized_sharded.cpp
+    whole_padding_tiles.cpp
 )
 
 set(TTNN_OP_NORMALIZATION_API_HEADERS

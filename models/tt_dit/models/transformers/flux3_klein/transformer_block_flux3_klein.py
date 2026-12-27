@@ -13,7 +13,7 @@ from ....layers.linear import ColParallelLinear, RowParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
 HIDDEN = 3072
@@ -130,6 +130,6 @@ class Flux3KleinTransformerBlock(Module):
             use_heuristic_mmcfg=True,
             core_grid=Attention.get_core_grid(x_norm.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
         )
-        if self._ccl_manager.topology == ttnn.Topology.Ring:
+        if self._ccl_manager.get_topology(self.proj_out.mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
             return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)

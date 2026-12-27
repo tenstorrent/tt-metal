@@ -196,8 +196,7 @@ ProgramAddresses program_addresses(
     const ChipBuild& build,
     size_t chip,
     const RoutedExpertsCombineParams& p,
-    const tt::tt_metal::ProgramDescriptor& desc,
-    const tt::tt_metal::Buffer* arena) {
+    std::vector<ProgramAddresses::ArenaCb> arena_cbs) {
     ProgramAddresses out{
         .tables = converted.table.tables,
         .table_kernels = table_kernels(
@@ -207,7 +206,7 @@ ProgramAddresses program_addresses(
             kFlatSources + static_cast<uint32_t>(CombineBuf::Arena),
             args_offset(p.plan->arena_bytes)),
         .args = {},
-        .arena_cbs = arena_backed_cbs(desc, arena)};
+        .arena_cbs = std::move(arena_cbs)};
     for (const auto& pa : build.flat.patches) {
         out.args.push_back(ProgramAddresses::AddressArg{
             .kernel = pa.kernel,
@@ -417,9 +416,11 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
     for (size_t i = 0; i < one.workload.programs.size(); ++i) {
         const auto& [r, desc] = one.workload.programs[i];
         // (the descriptor holds every address whole: the flat expert's were added before the args moved)
+        tt::tt_metal::Program program(mesh_device, desc);
         shared_variables_t sv{
-            .addresses = program_addresses(converted, builds[i], i, p, desc, bufs[CombineBuf::Arena])};
-        add_chip_program(workload, one, i, tt::tt_metal::Program(mesh_device, desc));
+            .addresses = program_addresses(
+                converted, builds[i], i, p, arena_backed_cbs(program, desc, bufs[CombineBuf::Arena]))};
+        add_chip_program(workload, one, i, std::move(program));
         shared.emplace(r, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};

@@ -34,6 +34,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     TILE_COUNT,
     TOPK_XL,
+    TOPK_XL_COPY,
 )
 from helpers.utils import passed_test
 
@@ -232,6 +233,8 @@ def _variant_kwargs(
     lsb_row_major=False,
     reinit_after_copy=False,
     blaze_compat=False,
+    copy_only=False,
+    dest_acc=DestAccumulation.Yes,
     dest_sync=DestSync.Full,
     formats=FORMATS,
     extra_templates=(),
@@ -242,16 +245,25 @@ def _variant_kwargs(
     `tail_elements` defaults to K, i.e. full chunks with no -inf padding.
     RemoveMsb packs one region in place, every other index op packs two.
     The fused path splits indices at the end, so it packs two regions as well.
+    `copy_only` packs every copied chunk, one region per chunk.
     """
     tail_elements = K if tail_elements is None else tail_elements
     tiles_per_seq = _tiles_per_sequence(K)
     fused_region_only = (
         index_op == TopKXLIndexOp.RemoveMsb or sort_mode == TopKXLSortMode.Columns
     )
-    result_tiles = (1 if fused_region_only else 2) * tiles_per_seq
+    if copy_only:
+        result_tiles = num_chunks * tiles_per_seq
+    else:
+        result_tiles = (1 if fused_region_only else 2) * tiles_per_seq
     # 32-bit input does unpack_to_dest (is_32bit_input), while bf16 goes
     # through SrcA then the MATH A2D datacopy.
     is_32bit = formats.input_format.is_32_bit()
+    # Sort, merge and index work on 32-bit fused words, and a 32-bit input unpacks
+    # straight to Dest, so only the bf16 copy-only mode fits a 16-bit Dest.
+    assert dest_acc == DestAccumulation.Yes or (
+        copy_only and not is_32bit
+    ), "only the bf16 copy-only mode runs on a 16-bit Dest"
     # Unused dummy tile, but it is declared with the input format, so its dtype has
     # to follow it or the stimuli packer is handed a mislabeled tensor.
     src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=format_dict[formats.input_format])
@@ -262,6 +274,7 @@ def _variant_kwargs(
         test_name="sources/topk_xl_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(1),
             DEST_SYNC(dest_sync),  # K=2048 uses Dest tiles 0-7 (fp32 with SyncFull).
             TOPK_XL(
                 k=K,
@@ -283,10 +296,10 @@ def _variant_kwargs(
                 reinit_after_copy=reinit_after_copy,
                 blaze_compat=blaze_compat,
             ),
+            TOPK_XL_COPY(copy_only=copy_only),
             *extra_templates,
         ],
         runtimes=[
-            LOOP_FACTOR(1),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(
@@ -299,7 +312,8 @@ def _variant_kwargs(
             tile_count_B=1,
             tile_count_res=num_rows * result_tiles,
         ),
-        dest_acc=DestAccumulation.Yes,  # 32-bit fused value|index words in Dest.
+        # 32-bit fused value|index words in Dest; only the copy-only mode runs a 16-bit Dest.
+        dest_acc=dest_acc,
         unpack_to_dest=is_32bit,
     )
     return config_kwargs, rows
@@ -1134,3 +1148,85 @@ def test_topk_xl_pack_state_repeats():
         num_rows=1,
         loop_factor=2,
     )
+
+
+# Copy-only: the topk_xl copy pair (unpack + math datacopy) alone, packed back per
+# chunk, so the copy that feeds every sort above has its own perf number. Two chunks
+# put a full chunk next to the tail. K // 2 + 7 takes the partial-tile path of the
+# tail's first tile (K = 512, 1024) or of its second (K = 2048); K // 4 + 7 leaves
+# K = 2048's second tile empty, the zero-element path. dest_acc No is the 16-bit Dest
+# copy; it packs Float16_b, since a 16-bit Dest holds no 32-bit word to pack as UInt32.
+TOPK_XL_COPY_SWEEP = dict(
+    K=[512, 1024, 2048],
+    tail_elements=lambda K: [K, K // 2 + 7] + ([K // 4 + 7] if K == 2048 else []),
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
+TOPK_XL_COPY_NUM_CHUNKS = 2
+
+
+def _copy_formats(dest_acc):
+    if dest_acc == DestAccumulation.Yes:
+        return FORMATS
+    return InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+
+
+def _copy_golden(rows, K, num_chunks, tail_elements, output_format):
+    """
+    The copy result in packed order: each chunk's region holds its active elements,
+    and every lane past them is -inf, which the copy writes instead of reading L1.
+    A UInt32 pack reads the 32-bit Dest word, i.e. the bf16 bits in the high half.
+    """
+    region = _tiles_per_sequence(K) * ELEMENTS_PER_TILE
+    golden = torch.full((rows.shape[0], num_chunks, region), float("-inf"))
+    for c in range(num_chunks):
+        active = K if c < num_chunks - 1 else tail_elements
+        golden[:, c, :active] = rows[:, c * K : c * K + active]
+    golden = golden.flatten().to(torch.bfloat16)
+    if output_format == DataFormat.UInt32:
+        return (golden.view(torch.int16).to(torch.int64) & 0xFFFF) << 16
+    return golden
+
+
+def _run_test_topk_copy(
+    K,
+    tail_elements,
+    dest_acc,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    formats = _copy_formats(dest_acc)
+    result, rows = _run(
+        K,
+        num_chunks=TOPK_XL_COPY_NUM_CHUNKS,
+        tail_elements=tail_elements,
+        mode="signed",
+        copy_only=True,
+        dest_acc=dest_acc,
+        formats=formats,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+    )
+    if is_perf:
+        return
+    golden = _copy_golden(
+        rows, K, TOPK_XL_COPY_NUM_CHUNKS, tail_elements, formats.output_format
+    )
+    res = torch.tensor(result, dtype=format_dict[formats.output_format])
+    assert (
+        res.numel() == golden.numel()
+    ), f"result size {res.numel()} != expected {golden.numel()}"
+    mismatch = (res != golden).nonzero().flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} copied lanes differ, first at {mismatch[:8].tolist()}: "
+        f"got {res[mismatch[:8]].tolist()}, want {golden[mismatch[:8]].tolist()}"
+    )
+
+
+@parametrize(**TOPK_XL_COPY_SWEEP)
+def test_topk_xl_copy(K, tail_elements, dest_acc):
+    _run_test_topk_copy(K, tail_elements, dest_acc)
