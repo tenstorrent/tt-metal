@@ -98,3 +98,14 @@ L1 needs stated, inputs announced by a semaphore count, buffers reused by stage 
 | K (SWA attention) | per head: qv [b, 512] = q_plain . K^T and roped q_rot [b, 64], from the head's two W cores; the user's latent ring in DRAM | o [b, 512] per head = softmax(S / 16 with sink) . latents, on the head's two W cores |
 | Experts (on W cores) | latent x [b, 1536] on every W core; per user 16 expert ids and weights | partial sums [b, 1536] fp32 per W core; the sum over cores and chips is moe_sum |
 | Boundary (owners, root) | partial sums of o_proj or of the MoE outputs from the W cores | updated streams on the owners; next layer input x on every W core |
+
+## The gap to the floor, one user: where a step's time goes
+Rules, written down on 2026-12-27 at 09:20Z before the first run (`tests/test_gap.py`):
+- Build: the commit in the log, fitted experts (the default). Text: 131,072 tokens of the 1M text read by prefill; 1,048,576 repeats these blocks 8 times. Then the cut among the groups is always a tie, so 131,072 is run a second time
+  from 8 copies of 16,384 tokens, to see what ties cost.
+- Measured step: median of 3 times 200 free steps on the host's clock. An item lasts from the last item's output sent by the root to its own output sent; the head ends with the token chosen; "between steps" goes on to the next step's
+  start, "start" (embedding) to its first input sent. All on the root's clock of chip 0; items from steps cut behind every layer, between steps from two traces back to back.
+- The items and what lies between steps have to add up to the measured step within 1 % at every context; if not, the table is not used and the difference is looked for first.
+- Floor: `tools/roofline.py` at 512 GB/s with 16 experts, item by item (every dense matrix once over the 4 chips).
+- Changes made from it: only with the same bits; behind a switch that is off until all of this has passed: same logits (every bit) over a text, step time at the four contexts, garbage and repeat tests, soak. Kept from 0.05 ms a step on,
+  measured at 32,768 as the median of 3 runs against 3 runs of the build before in the same job; not kept if any context gets slower by more than 0.02 ms. What has not passed by 17:30Z does not ship.
