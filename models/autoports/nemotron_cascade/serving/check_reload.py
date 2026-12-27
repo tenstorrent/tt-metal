@@ -62,6 +62,35 @@ def check_warmup():
         assert calls[3:] == [(n, head) for n in expected for head in (False, True)]
 
 
+def check_runtime_threads():
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(4)
+        rng = torch.get_rng_state()
+        for enabled in (False, True):
+            observed = []
+            model = MockModel()
+            adapter = PromptCascadeForCausalLM(Generator(model, 2, 1048576))
+            cache = adapter.allocate_kv_cache((8208, 1, 128, 128), None, 6)
+            adapter.generator.warmup_decode = lambda batches: observed.append(torch.get_num_threads())
+            model._trace = lambda *a, **kw: observed.append(torch.get_num_threads())
+            with patch.dict(os.environ, CASCADE_WORKER_THREADS=str(int(enabled))):
+                adapter.warmup_model_decode(cache, True, False)
+                assert torch.get_num_threads() == 4
+                adapter.warmup_model_decode(cache, False, True)
+                assert torch.get_num_threads() == 4
+                adapter.warmup_model_decode(cache, True, True)
+                assert observed == [4] * (1 + len(adapter.tt_supported_decode_batch_sizes) * 2)
+                assert torch.get_num_threads() == (1 if enabled else 4)
+                adapter.warmup_model_decode(cache, True, True)
+                adapter.release_persistent_capture()
+                assert torch.get_num_threads() == 4
+                assert torch.equal(rng, torch.get_rng_state())
+        print("Serving thread switch follows capture, preserves RNG and restores the previous setting")
+    finally:
+        torch.set_num_threads(previous)
+
+
 def check_prompt_draw():
     model = MockModel()
     samples, heads = [], []
@@ -273,6 +302,7 @@ def check_buckets():
 
 
 def main():
+    check_runtime_threads()
     with patch.dict(os.environ, CASCADE_DIAG_B16="0"):
         os.environ.pop("CASCADE_DECODE_BUCKETS", None)
         check_buckets()

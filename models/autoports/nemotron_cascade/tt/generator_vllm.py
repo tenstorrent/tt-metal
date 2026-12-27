@@ -483,6 +483,33 @@ class PromptCascadeForCausalLM(CachedCascadeForCausalLM):
             model = self.generator.model
             model.traces[("prompt_sampler",)] = model.sampler.capture_prompt(model.logits, model.ids, model.meta)
 
+    _load_threads = None
+
+    def warmup_model_decode(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):
+        super().warmup_model_decode(kv_cache, can_sample_on_device, enable_trace, **kwargs)
+        # The plugin gathers rows of the 8192-column block table every step.
+        # Keep weight preparation and trace capture at their launch settings.
+        if enable_trace and can_sample_on_device and os.getenv("CASCADE_WORKER_THREADS", "0") == "1":
+            import torch
+
+            if self._load_threads is None:
+                self._load_threads = torch.get_num_threads()
+                torch.set_num_threads(1)
+                print(
+                    f"Cascade worker torch threads after capture {self._load_threads} -> {torch.get_num_threads()}",
+                    flush=True,
+                )
+
+    def release_persistent_capture(self):
+        try:
+            super().release_persistent_capture()
+        finally:
+            if self._load_threads is not None:
+                import torch
+
+                torch.set_num_threads(self._load_threads)
+                self._load_threads = None
+
     def _prompt_readout(self, i, slot, end, final, sampling_params):
         import torch
 

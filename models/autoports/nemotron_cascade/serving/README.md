@@ -3273,3 +3273,46 @@ The shape guards, table clone and ttnn upload are unchanged.
 Device hot-path ID, metadata and packed prompt buffers have at
 most 8,192 entries. Larger allocations occur at startup and
 on host-logit fallbacks.
+
+### Serving worker thread probe
+
+Dec 27 06:13–06:16 UTC. Estimated 0.08 h for a worker-local
+trial, 0.05 h through host tests. With OMP_NUM_THREADS=4
+explicitly set at launch, the pinned plugin leaves the worker
+thread count unchanged after warmup. Even B1 uses advanced
+indexing across 8,192 columns on every step. Initial CPU-only
+table gathers gave B1 means of 0.96–5.56 ms with four threads
+and 0.20–0.23 ms with one under load. Expect to hide most
+of that in normal async decode. A newly admitted request can
+expose the full cost. A quiet host may see no gain.
+
+`CASCADE_WORKER_THREADS=1` on the prefix-enabled serving
+adapter sets one intra-op thread after the final sampled
+decode capture and restores the prior count on release.
+It leaves the clients, API process, weight builds and all
+warmups at their launch settings. No tensor, transfer, device
+RNG, sampler or block indexing changes. No persistent buffers
+are added. With 16 CPUs visible, the pinned seeded CPU sampler
+still has at most four simultaneous groups. At lower CPU
+affinity it may have more simultaneous groups than the four
+thread control. Every row uses an independent generator.
+
+`serving.check_threads` checks CPU plugin results on identical
+synthetic BF16 vocabulary shards (B1, B8), concatenation,
+FP32 offset, logprobs, greedy, seeded and unseeded p=.95
+sampling and final generator states. All were bit exact.
+`serving.check_reload` verified the thread count through both
+warmup phases, a repeated last phase, teardown and CPU RNG
+state. The live block gather also matched every expected
+entry and zeroed suffix. Eight samples per pass, alternating
+four/one/one/four threads after two warmups per pass with
+5 ms idle at B1 and 15 ms at B8/B16, on a busy CPU host.
+
+| Active rows | 4 threads, first and last mean ms | 1 thread, middle means ms |
+|---:|---:|---:|
+| 1 | 2.614, 1.599 | 0.269, 0.273 |
+| 8 | 0.783, 6.661 | 0.631, 0.463 |
+| 16 | 2.565, 18.146 | 0.520, 0.638 |
+
+These are CPU fixture timings. The served comparison is still
+required before selecting a default.
