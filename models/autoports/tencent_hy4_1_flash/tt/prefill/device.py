@@ -131,7 +131,7 @@ def edge_program(st, R, defs, ctl, scratch, table, pages, where, images, side, m
     lanes, (g, n), xy = list(S.FREE_LANES), S.groups(R), {c: noc(st.m, c) for c in GRID}
     sdefs, args, words = side
     common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages, len(images)] + [v for t, k, o in images for v in (t.buffer_address(), k, o)]
-    pkt, d = [("S_PACKET", most)], [("FUSED", 1), *defs.items(), ("B_CTL", ctl), *sdefs, ("SIDE_ARGS", len(common))]
+    pkt, d = [("S_PACKET", most), *[("S_RING", S.RING)] * bool(S.RING)], [("FUSED", 1), *defs.items(), ("B_CTL", ctl), *sdefs, ("SIDE_ARGS", len(common))]
     common += args
     pkt += [("S_TWO", 1), ("LANES_AT", len(common))]
     common += [xy[c][0] | xy[c][1] << 8 for c in lanes]

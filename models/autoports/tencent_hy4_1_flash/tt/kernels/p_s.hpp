@@ -13,7 +13,12 @@ enum : uint32_t { S_ARR2 = 0x160, S_EXP2 = 0x170, S_SEQ = 0x180, S_CNT = 0x190, 
 #ifndef S_PACKET
 #define S_PACKET 4096  // tt/prefill/shuffle.py PKT
 #endif
-constexpr uint32_t S_MORE = 1 << 25, S_PKT = S_PACKET, S_SLOTS = 65536 / S_PKT;
+constexpr uint32_t S_MORE = 1 << 25, S_PKT = S_PACKET;
+#ifdef S_RING
+constexpr uint32_t S_SLOTS = S_RING;  // tests: a ring that is full after so many packets
+#else
+constexpr uint32_t S_SLOTS = 65536 / S_PKT;
+#endif
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 inline void wait_ge(uint32_t a, uint32_t v) {
     while ((int32_t)(*W32(a) - v) < 0) invalidate_l1_cache();

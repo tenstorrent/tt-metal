@@ -11,6 +11,7 @@ PKT = int(os.environ.get("P_PKT", 4096))  # the fabric's largest payload has to 
 LANES = ((5, 0), (6, 0), (4, 0), (7, 0))  # link 0 and 1 to the right, link 0 and 1 to the left
 FREE_LANES = ((10, 8), (10, 7), (10, 9), (10, 6))  # the same where a boundary runs beside the exchanges: none of groups()'s cores at any size
 PAGE = 16384
+RING = 0  # tests: packets in a fused edge's ring, so that it is full; 0: as many as have room
 T8, T16 = 1088, 2048  # bytes of a bfp8 and a bf16 tile
 
 
