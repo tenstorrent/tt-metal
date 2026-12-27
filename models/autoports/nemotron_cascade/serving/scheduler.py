@@ -6,6 +6,8 @@ import os
 
 from vllm_tt_plugin.scheduler import TTScheduler
 
+from ..tt.prefix import isolated_page
+
 
 class CascadeScheduler(TTScheduler):
     """Restrict published KV hashes to full blocks of the original prompt."""
@@ -24,8 +26,14 @@ class CascadeScheduler(TTScheduler):
         # attends its full page table, including all of its generated tokens.
         coordinator = self.kv_cache_manager.coordinator
         publish = coordinator.cache_blocks
+        isolated = isolated_page()
 
         def publish_prompt(request, num_computed_tokens):
+            # An isolated one-page request has no reusable Mamba boundary.
+            # Its attention page could otherwise win an oldest-hash lookup
+            # for a later long request's snapshot of those same tokens.
+            if isolated and request.num_prompt_tokens <= 128:
+                return
             return publish(request, min(num_computed_tokens, request.num_prompt_tokens))
 
         coordinator.cache_blocks = publish_prompt

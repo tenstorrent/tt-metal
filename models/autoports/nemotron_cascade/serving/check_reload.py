@@ -38,22 +38,25 @@ class MockModel:
 
 
 def check_warmup():
-    for use_bulk, intermediate, relay, minimum in (
-        (False, (), 0, 33),
-        (True, (), 0, 33),
-        (True, (512, 256), 0, 33),
-        (True, (512, 256), 23, 33),
-        (True, (512, 256), 31, 33),
-        (True, (512, 256), 31, None),
+    for use_bulk, intermediate, relay, minimum, isolated in (
+        (False, (), 0, 33, False),
+        (True, (), 0, 33, False),
+        (True, (512, 256), 0, 33, False),
+        (True, (512, 256), 23, 33, False),
+        (True, (512, 256), 31, 33, False),
+        (True, (512, 256), 31, None, False),
+        (True, (512, 256), 0, 33, True),
+        (True, (512, 256), 23, 33, True),
     ):
         calls = []
 
         def prompt(length):
-            def trace(head, *, partial=False):
-                calls.append((length, head, partial))
+            def trace(head, *, partial=False, continuation=False):
+                calls.append((length, head, partial, continuation))
 
             return SimpleNamespace(
                 length=length,
+                isolated=isolated,
                 full_relay=relay if length == 128 else 0,
                 tail_min=minimum if length == 128 else None,
                 trace=trace,
@@ -77,9 +80,11 @@ def check_warmup():
         planned = []
         for n in expected:
             for head in (False, True):
-                planned.append((n, head, False))
+                planned.append((n, head, False, False))
                 if n == 128 and relay and minimum:
-                    planned.append((n, head, True))
+                    planned.append((n, head, True, False))
+                if n == 128 and isolated:
+                    planned.append((n, head, False, True))
         assert calls[3:] == planned
 
 
@@ -185,8 +190,9 @@ def check_recorder():
     # does not belong to the inter-decode gap. Two host samples expose
     # a 3 ms idle interval between ready and the next submit.
     stamps = [0, 40, 50, 1000, 1040, 1050, 6000, 11000, 12000, 15000, 17000, 20000, 22000]
-    with TemporaryDirectory() as directory, patch.object(
-        step_timing, "perf_counter_ns", side_effect=[x * 1000 for x in stamps]
+    with (
+        TemporaryDirectory() as directory,
+        patch.object(step_timing, "perf_counter_ns", side_effect=[x * 1000 for x in stamps]),
     ):
         path = Path(directory) / "step_timing.bin"
         r = step_timing.Recorder(path)

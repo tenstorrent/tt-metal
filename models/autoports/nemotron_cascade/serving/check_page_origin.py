@@ -97,3 +97,84 @@ def audit(scheduler, folder):
         assert sampled == len(case["reply"])
     assert hits and hits * 128 == cache.tokens
     print("KV page origins", turns, "turns", hits, "pages all prefill", cache.stats())
+
+
+def audit_isolated(scheduler, request):
+    """Prove which duplicate survives in the pinned allocator, including two shared users."""
+    import os
+    from unittest.mock import patch
+
+    import vllm_tt_plugin
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm_tt_plugin.platform import _install_prefix_hit_clip
+
+    _install_prefix_hit_clip()
+    for mode in ("0", "1"):
+        with patch.dict(os.environ, CASCADE_ISOLATED_PAGE=mode):
+            s = scheduler(3)
+        init_none_hash(sha256)
+        cache = PromptCache(16, 128)
+        pool = s.kv_cache_manager.block_pool
+        model = Recurrence()
+
+        def wave(keys, n, hit):
+            pending = {str(i): request(i, n, 1, shared=True) for i in keys}
+            for req in pending.values():
+                s.add_request(req)
+            out = s.schedule()
+            rows = list(out.num_scheduled_tokens)
+            assert set(rows) == set(pending) and not out.preempted_req_ids
+            pages = []
+            for slot, key in enumerate(rows):
+                req = pending[key]
+                assert req.num_computed_tokens == n
+                assert n - out.num_scheduled_tokens[key] == hit
+                table = s.kv_cache_manager.get_blocks(key).get_block_ids()[0]
+                pages.append(table)
+                cache.prefill(model, req.prompt_token_ids, n, hit, n, 0, slot, table)
+            s.update_from_output(
+                out,
+                ModelRunnerOutput(
+                    req_ids=rows,
+                    req_id_to_index={key: i for i, key in enumerate(rows)},
+                    sampled_token_ids=[[1234] for _ in rows],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                    pooler_output=[],
+                ),
+            )
+            assert not s.running and not s.waiting
+            return pages, next(iter(pending.values())).block_hashes
+
+        with patch.object(vllm_tt_plugin, "prefix_hit_clip", cache.claim, create=True):
+            # Neither a new nor a repeated one-token request can restore
+            # anything, even when a longer prompt shares its first token.
+            wave([8], 1, 0)
+            assert not cache.saved and not len(pool.cached_block_hash_to_block)
+            short, hashes = wave([0], 128, 0)
+            assert not cache.saved
+            oldest = pool.get_cached_block(hashes[0], [0])
+            if mode == "0":
+                assert oldest and oldest[0].block_id == short[0][0]
+            else:
+                assert oldest is None and not len(pool.cached_block_hash_to_block)
+            # A longer exact-page prompt saves one recurrent page. Its second
+            # attention page is also published. A later turn recomputes that
+            # second page, then saves a longer recurrent snapshot.
+            full, _ = wave([1], 256, 0)
+            middle, _ = wave([2], 417, 128)
+            pair, _ = wave([3, 4], 417, 384)
+            if mode == "0":
+                assert full[0][0] != short[0][0]
+            # A private, unpublished physical page can be recycled at
+            # once. The allocator lookup above proves no hash survives.
+            assert full[0][1] != middle[0][1]
+            first = short[0][0] if mode == "0" else full[0][0]
+            assert middle[0][0] == first
+            assert pair[0][:3] == pair[1][:3] == [first, full[0][1], middle[0][2]]
+            assert pair[0][3] != pair[1][3] and cache.hits == 3
+            wave([9], 1, 0)
+            assert cache.hits == 3
+            print("Isolated page policy", mode, "short/full/middle/shared KV", short, full, middle, pair)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Match attention cache hits to exact, aligned Mamba snapshots."""
 
+import os
 from collections import OrderedDict
 from itertools import pairwise
 from threading import RLock
@@ -9,6 +10,14 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 import torch
+
+
+def isolated_page():
+    """Keep independent page arithmetic out of all shareable prefixes."""
+    mode = os.getenv("CASCADE_ISOLATED_PAGE", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("Expected CASCADE_ISOLATED_PAGE=0 or 1")
+    return mode == "1"
 
 
 def padded_table(table):
@@ -124,6 +133,10 @@ class PromptCache:
                         save_at = boundary
 
         kwargs = {} if readout is None else {"project": readout[0], "readout": readout[1]}
+        if getattr(prompt, "isolated", False):
+            # A first chunk of exactly 128 tokens can still be part of
+            # a longer prompt, even without an immediate snapshot save.
+            kwargs["original_length"] = original
         logits = prompt.prefill(
             history[pos:end], pos, slot, table, restore=restore, save=save, save_at=save_at, **kwargs
         )

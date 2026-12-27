@@ -13,6 +13,7 @@ from .attention import projection_mode, split_keys
 from .collective import Collective
 from .layer import run, upload
 from .model import host_tensor
+from .prefix import isolated_page
 from .projection_planes import page_layers
 from .token_ids import validate_ids
 
@@ -20,6 +21,7 @@ from .token_ids import validate_ids
 class Prompt:
     def __init__(self, model, length=32):
         self.length = length
+        self.isolated = isolated_page()
         self.tail_min = None
         self.full_relay = 0
         if length == 128:
@@ -30,6 +32,8 @@ class Prompt:
             if not 33 <= minimum <= 128:
                 raise ValueError("Expected CASCADE_TAIL_MIN from 33 to 128")
             self.tail_min = minimum if minimum < 128 else None
+            if self.isolated and self.tail_min is None:
+                raise ValueError("Isolated pages require the counted T128 kernel")
         elif length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "1") == "1":
             # At these crossovers the shorter traces would revisit most
             # expert weights at least once. Compare with test_long_tails.
@@ -69,11 +73,16 @@ class Prompt:
                 raise ValueError("Unknown CASCADE_INTERMEDIATE setting")
             self.intermediate = tuple(Prompt(model, n) for n in (512, 256) if policy in ("both", str(n)))
 
-    def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0):
+    def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0, continuation=False):
         m = self.model
         valid = tokens.numel()
         validate_ids(tokens)
-        partial = self.tail_min is not None and self.tail_min <= valid < self.length
+        if continuation:
+            if self.length != 128 or not self.isolated or self.tail_min is None:
+                raise ValueError("A continuation requires isolated counted pages")
+            partial = 1 <= valid < self.length
+        else:
+            partial = self.tail_min is not None and self.tail_min <= valid < self.length
         if partial:
             if pos % 128:
                 raise ValueError("A partial trace requires an aligned start")
@@ -102,7 +111,7 @@ class Prompt:
             return z, self.precise_mixed
         return self.projections[layer["width"] * 32], self.mixed
 
-    def wide_forward(self, head, observe, *, packed=None, partial=False):
+    def wide_forward(self, head, observe, *, packed=None, partial=False, continuation=False):
         m = self.model
         # A packed trace uses independent metadata and selects row 127 of
         # every client. Its shared projections always cover the full width.
@@ -111,7 +120,10 @@ class Prompt:
         x = m.embeddings[0]
         # Packed pages have no cross-client history. Their arithmetic
         # must match a single request even when traces have more rows.
-        layers = page_layers(m.layers, m.page_planes) if self.length == 128 or packed is not None else m.layers
+        if continuation and (self.length != 128 or not self.isolated or packed is not None or not partial):
+            raise ValueError("Only the counted 128-row trace can serve isolated continuations")
+        page_math = (self.length == 128 and not continuation) or packed is not None
+        layers = page_layers(m.layers, m.page_planes) if page_math else m.layers
         for i, layer in enumerate(layers):
             y = self.buffers[i % 2]
             embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
@@ -191,9 +203,9 @@ class Prompt:
                 packed_head_clients=0 if packed is None else packed.clients,
             )
 
-    def forward(self, head, observe=None, *, partial=False):
+    def forward(self, head, observe=None, *, partial=False, continuation=False):
         if self.length >= 128:
-            return self.wide_forward(head, observe, partial=partial)
+            return self.wide_forward(head, observe, partial=partial, continuation=continuation)
         m = self.model
         mesh = m.mesh
         x = m.embeddings[0]
@@ -237,32 +249,56 @@ class Prompt:
             if self.wide.full_relay and self.wide.tail_min:
                 self.wide.forward(True, partial=True)
                 ttnn.synchronize_device(self.model.mesh)
+            if self.isolated:
+                self.wide.forward(True, partial=True, continuation=True)
+                ttnn.synchronize_device(self.model.mesh)
         m = self.model
         m._table(self.guard_table())
         self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
         self.forward(True)
         ttnn.synchronize_device(m.mesh)
 
-    def trace(self, head, *, partial=False):
+    def trace(self, head, *, partial=False, continuation=False):
         m = self.model
-        partial = bool(partial and self.full_relay)
-        key = (self.length, head, "partial") if partial else (self.length, head)
+        if continuation:
+            if self.length != 128 or not self.isolated:
+                raise ValueError("Unexpected isolated continuation trace")
+            # Always use the counted schedule for continuations. This
+            # covers every suffix from 1 through 128 with the same weights.
+            partial = True
+            key = (128, head, "continuation")
+        else:
+            partial = bool(partial and self.full_relay)
+            key = (self.length, head, "partial") if partial else (self.length, head)
         if key not in m.traces:
             # Warmup can occur between chunks of a live request. Use the
             # reserved KV pages and Mamba slot beyond the admitted pool.
             m._table(self.guard_table())
             self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
-            self.forward(head, partial=partial)
+            self.forward(head, partial=partial, continuation=continuation)
             ttnn.synchronize_device(m.mesh)
             trace = ttnn.begin_trace_capture(m.mesh, cq_id=0)
             try:
-                self.forward(head, partial=partial)
+                self.forward(head, partial=partial, continuation=continuation)
             finally:
                 ttnn.end_trace_capture(m.mesh, trace, cq_id=0)
             m.traces[key] = trace
         return m.traces[key]
 
-    def prefill(self, tokens, pos, slot, table, *, restore=0, save=0, save_at=0, readout=None, project=True):
+    def prefill(
+        self,
+        tokens,
+        pos,
+        slot,
+        table,
+        *,
+        restore=0,
+        save=0,
+        save_at=0,
+        readout=None,
+        project=True,
+        original_length=None,
+    ):
         m = self.model
         if not project and readout is None:
             raise ValueError("An unprojected chunk has no logits to read")
@@ -274,22 +310,32 @@ class Prompt:
             raise ValueError("Can only restore a positive multiple of 128 tokens")
         if save and (save_at % 128 or not pos < save_at <= pos + n or (save_at - pos) % 32):
             raise ValueError("Snapshot requires a completed, aligned prompt page")
+        standalone = pos == 0 and n <= 128 and not save and project and original_length in (None, n)
         for group in (self.bulk, *self.intermediate, self.wide):
             if group is None or pos % 128:
                 continue
+            continuation = self.isolated and not standalone and group.length == 128
             if n < group.length:
-                if group.tail_min is None or n < group.tail_min:
+                if not continuation and (group.tail_min is None or n < group.tail_min):
                     continue
-                trace = group.trace(project, partial=True)
+                trace = group.trace(project, partial=True, continuation=continuation)
                 m._table(table.reshape(1, -1))
-                group.inputs(tokens, pos, slot, restore=restore, save=save, through=save_at - pos if save else 0)
+                group.inputs(
+                    tokens,
+                    pos,
+                    slot,
+                    restore=restore,
+                    save=save,
+                    through=save_at - pos if save else 0,
+                    continuation=continuation,
+                )
                 ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
                 index = (n - 1) % 32
                 return m.read(1, first=index)[0] if readout is None else readout(index)
             size = group.length
             stop = n - n % size
-            middle = group.trace(False) if n > size else None
-            last = group.trace(project) if stop == n else None
+            middle = group.trace(False, continuation=continuation) if n > size else None
+            last = group.trace(project, continuation=continuation) if stop == n else None
             m._table(table.reshape(1, -1))
             for start in range(0, stop, size):
                 through = save_at - pos - start

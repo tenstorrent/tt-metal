@@ -23,7 +23,7 @@ class Owner:
         return self.tokens[key]
 
 
-def compare(adapter, data, *, page_tails=False, explore=False):
+def compare(adapter, data, *, page_tails=False, explore=False, isolated=False):
     g = adapter.generator
     prompt = g.model.prompt
     assert prompt.wide and prompt.wide.tail_min is not None
@@ -101,6 +101,50 @@ def compare(adapter, data, *, page_tails=False, explore=False):
         print("Two shared users, restored/cold ms", round(ms, 2), round(cold_ms, 2), flush=True)
         check(label, restored, cold)
 
+    def isolated_duplicate():
+        # The pinned scheduler's audit_isolated shows these exact origins.
+        # First, no 128-token request can publish KV or recurrent state.
+        cache = g.prefix = PromptCache(g.batch_size, g.model.prefix_slots)
+        ids = torch.stack((data[:419], data[2048:2467]))
+        ids[1, :384] = ids[0, :384]
+        ids[1, 384] = (ids[0, 384] - 999) % 30000 + 1000
+        prefill(ids[:1, :128], 0, [3], pages[5:6])
+        adapter.release_request(3)
+        assert not cache.saved
+        # A 256-token request overwrites that first page. Its second KV
+        # page is reusable but only the first recurrent page can be saved.
+        prefill(ids[:1, :256], 0, [3], pages[5:6])
+        adapter.release_request(3)
+        owner = Owner(ids[0, :417])
+        assert cache.claim(owner, 128) == 128
+        middle = pages[:1].clone()
+        middle[0, 0] = pages[5, 0]
+        prefill(ids[:1, :417], 128, [3], middle)
+        adapter.release_request(3)
+        # First two KV pages from the 256-token prompt, third KV page
+        # and 384-token recurrence from the 417-token prompt.
+        owners = [Owner(row[:417]) for row in ids]
+        assert [cache.claim(o, 384) for o in owners] == [384, 384]
+        warm = pages[1:3].clone()
+        warm[:, :2] = pages[5, :2]
+        warm[:, 2] = middle[0, 2]
+        restored, _ = chain(ids, 417, 384, warm)
+        assert cache.hits == 3 and cache.tokens == 896
+        cold, _ = chain(ids, 417, 0, pages[3:5])
+        assert not torch.equal(cold[1, 0], cold[1, 1])
+        check("older second KV page", restored, cold)
+        # Split right after the first page, before a snapshot exists.
+        # The adapter must use the full paired operands for this page
+        # even when logit readout is requested.
+        cache = g.prefix = PromptCache(g.batch_size, g.model.prefix_slots)
+        adapter.prefill_forward(
+            ids[:1, :128], [0], [128], pages[:1], g.cache, empty_slots=[0], original_prompt_lens=[417]
+        )
+        assert not cache.saved
+        split, _ = chain(ids[:1], 417, 128, pages[:1], slots=(0,))
+        assert cache.saves == 1 and cache.hits == 0
+        check("initial chunk before any snapshot", split, cold[:, :1])
+
     # Packed eligibility is independent of the restored path above.
     if g.packed:
         pair = torch.stack((data[:130], data[2048:2178]))
@@ -116,7 +160,11 @@ def compare(adapter, data, *, page_tails=False, explore=False):
     try:
         for source, end in ((129, 161), (129, 256), (129, 1024), (417, 417), (1024, 1024)):
             trial(source, end)
-        trial(417, 417, duplicate=True)
+        if isolated:
+            assert prompt.isolated and prompt.wide.isolated and not page_tails and not explore
+            isolated_duplicate()
+        else:
+            trial(417, 417, duplicate=True)
         for n in (385, 386, 415, 416, 641):
             trial(n, n, tiny=page_tails)
             if explore:
@@ -143,7 +191,7 @@ def run(mesh, options):
         m._trace(1, True)
         m._trace(2, True)
         print("Shared test page planes", m.page_planes, "relay", m.prompt.wide.full_relay, flush=True)
-        compare(adapter, data, page_tails=options.page_tails, explore=options.explore)
+        compare(adapter, data, page_tails=options.page_tails, explore=options.explore, isolated=options.isolated)
     finally:
         adapter.release_persistent_capture()
 
@@ -154,6 +202,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--page-tails", action="store_true", help="Probe counted T128 even for 1..32 valid rows")
     parser.add_argument("--explore", action="store_true", help="Require exact logits on both small-tail paths")
+    parser.add_argument("--isolated", action="store_true", help="Test the duplicate legal with CASCADE_ISOLATED_PAGE=1")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

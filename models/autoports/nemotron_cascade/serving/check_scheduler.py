@@ -229,9 +229,10 @@ if __name__ == "__main__":
 
         check_capacity(scheduler, request, physical_pages)
 
-    from .check_page_origin import audit
+    from .check_page_origin import audit, audit_isolated
 
     audit(scheduler(3), None)
+    audit_isolated(scheduler, request)
     if "--teacher" in sys.argv:
         audit(scheduler(3), Path(sys.argv[sys.argv.index("--teacher") + 1]))
 
