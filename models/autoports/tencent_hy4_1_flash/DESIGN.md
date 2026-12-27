@@ -311,6 +311,7 @@ at least 0.05 ms at 32,768; no context slower by more than 0.02 ms; the 16-user 
 **q_a split over the chips.** Every bit has to stay, so a chip can make whole output tiles only: 8 of q_a's 32, of 96 input tiles each. That saves 3/4 of its bytes, 4.90 us per layer, 0.206 ms per step at most. kv_a is made of 32 partial sums over the input, added up on one core; with the same bits a chip would send 8 of these, 18 KB per chip, so its 0.116 ms are not counted.
 Measured is the exchange itself inside the real step (`qx`): every chip still makes all of q_a, but the root takes three quarters of it from the other chips, 1 KB per chip over lane 0; all bits must be equal. Bound = 0.206 ms minus what the step grows by. Built only from 0.1 ms on and if it can be tested by 17:30Z; it also needs another packing of the weights of 42 layers.
 Expected from old stamps: an exchange of 1 KB per chip takes about 3.3 us (the hub's histograms, 78ad3dfeef9), 0.14 ms per step if all of it counts; then the bound would be 0.07 ms.
+**First run (1227_134238, 14:41Z) does not count.** All four builds, the first variant included, gave one token 256 times, so its "all logits equal" compared a broken state with itself; tokens and logits were not printed. It also ended on a slip in the test before any time was printed. The rule from now on: fewer than 20 different tokens in 256 steps of the first variant, or logits that are not finite, fail the run (test_one_ab, test_soak).
 
 ### Not done: 8-bit routed experts in a few layers (on paper, 14:21Z; decided by the coordinator)
 Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
@@ -333,3 +334,15 @@ Checks first: the loaded state is read back and has to be fp32's rows in bf16 / 
 - "arithmetic of decode": KL behind fp32's rows is above 0.0124 and its difference to the simulation is above zero by its interval. Then stage by stage against the simulation.
 - anything else: not decided by this text, and said so. The misses are given beside it but do not decide: one run's misses move by about as many as are asked about.
 The run from 128,000 by prefill is new too (before: 127,744 by prefill, then decode), so its difference to 1227_100104 shows how much such a change alone moves the numbers. Both states are kept: the simulation can go on behind the boards' rows on the host.
+
+**Result (1227_142349, 57f8f17e203; both states checked in all 42 layers): older rows.** Mean over the 3,071 positions, +- as ref/on_state.py gives it over blocks of 64:
+
+| fp32 against | KL | misses |
+|---|---|---|
+| the boards' decode behind fp32's rows | 0.01102 +- 0.00207 | 124 |
+| the boards' decode behind their own prefill of 128,000 | 0.01420 +- 0.00202 | 142 |
+| the same, earlier run (prefill to 127,744) | 0.01381 +- 0.00197 | 154 |
+| simulation, all formats | 0.01098 +- 0.00202 | 124 |
+
+Own rows less fp32's rows: +0.00318 +- 0.00101. Decode behind fp32's rows less the simulation: +0.00004 +- 0.00044, so decode's arithmetic adds nothing that this text shows, and nothing is to be fixed there. The misses move by 12 between two runs that differ only in where the prefill ends (KL +0.00039 +- 0.00038). The text's verdict stays as it is: failed.
+The boards' own rows are off from fp32's by 0.2 to 0.8 % in layer 0 and by up to 14 % (latents, layer 33) further up. This run does not say which part of the prefill's error (its formats, its arithmetic) makes them.
