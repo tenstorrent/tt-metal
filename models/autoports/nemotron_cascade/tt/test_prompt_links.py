@@ -75,6 +75,11 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     valid(length)
     trials = []
     for label in settings:
+        if label.startswith("return"):
+            if expert or not wide_input:
+                raise ValueError("Wide returns require a wide mixer or attention post")
+            trials.append(dict(CASCADE_WIDE_RETURN=label.removeprefix("return"), CASCADE_TP_OWNER="2"))
+            continue
         if ring.pool.fp32_partials:
             if label not in ("owner2", "prime"):
                 raise ValueError("FP32 partials use owner2 or prime")
@@ -190,7 +195,7 @@ if __name__ == "__main__":
         "--settings",
         nargs="+",
         required=True,
-        help="Use prime for FP32 partials, otherwise owner1, owner2 or lead,balance,store[,chunk[,rotate[,y0,y1]]]",
+        help="Use returnN for wide posts, prime for FP32 partials or owner1, owner2, lead,balance,store[,chunk[,rotate[,y0,y1]]]",
     )
     parser.add_argument("--reps", type=int, default=9)
     options = parser.parse_args()

@@ -3049,3 +3049,36 @@ Control 05:03:00 UTC, 27.01 s on device, priming comparison
 05:10:04 UTC, 47.01 s on device. From 04:47 to 05:11 elapsed
 0.40 h, about 0.12 h active including device trials versus
 0.22 h estimated. Device jobs scheduled by the run lead.
+
+
+### Split-operand post projection gather
+
+Dec 27 05:13–05:15 UTC, estimated 0.12 h with validation,
+0.04 h through host tests. High and low activation planes cost
+32 × 16 KiB per post worker and group. One NoC needs at least
+12.14 µs at 43.2 GB/s per worker. The 256 HiFi4 matmuls need
+another 12.14 µs at 1350 MHz and can overlap between halves.
+FP32 TP plus projection already took about 500 µs with ordinary
+inputs at T1024. The prior wide M2 post at 86d2dd075e7 took
+892.715 µs with the full-grid broadcast and 998.925 µs with
+striped multicast. Expect to recover 100–190 µs per T1024
+and 10 µs per T128 with a local relay or earlier availability.
+
+* CASCADE_WIDE_RETURN=3 uses nine directed rings of ten
+  workers per row. Each source first delivers two 8 KiB
+  packets to every active row of its column. A worker waits
+  for the upstream neighbor to retire its writes before
+  forwarding the next column. The final row includes six
+  extra forwarding workers. Source and destination memory
+  and the K and high/low order stay unchanged.
+* Mode 4 uses two K16 rounds, each covered by a CB2
+  reservation on all 84 receivers before the first remote
+  write. This allows reception of the next half during
+  projection of the previous half. Mode 5 applies that split
+  to the mode 1 full-grid multicast for comparison.
+* No extra CB, static memory or semaphore. Mode 0–2
+  schedules and defaults stay unchanged. Twelve offline
+  SFPI builds passed across T128 and T1024. A host harness
+  running the new C++ gather for both NoCs checked 35,840
+  distinct 8 KiB deliveries, each relay dependency and
+  32,256 live destination blocks before publication.

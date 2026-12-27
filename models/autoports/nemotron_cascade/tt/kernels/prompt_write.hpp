@@ -165,8 +165,78 @@ inline uint64_t stripe(uint32_t core, uint32_t offset) {
 #include "prompt_dual.hpp"
 #endif
 
+#if WIDE_RETURN >= 3
+template <uint32_t cb>
+inline void wide_return(uint32_t core) {
+    // Every group starts at the same allocation base, including
+    // forwarding cores 84..89 that never advance their CB pointers.
+    const uint32_t buffer = get_write_ptr(2);
+    constexpr uint32_t depth = WIDE_RETURN == 3 ? 32 : 16;
+    constexpr uint32_t slice = 16384;
+    if (core < 32) {
+        cb_wait_front(cb, 8);
+    }
+#ifndef PIPE_POST
+    stamp(4);
+#endif
+    for (uint32_t k = 0; k < 32; k += depth) {
+        if (core < 84) {
+            // Unpack retires each 16-column half independently. Wait
+            // for every receiver to release this half before reuse.
+            cb_reserve_back(2, 8 * depth);
+        }
+        barrier(core);
+        if (core >= k && core < k + depth) {
+            const uint32_t src = get_read_ptr(cb);
+            const uint32_t dest = buffer + core * slice;
+#if WIDE_RETURN == 5
+            for (uint32_t part = 0; part < slice; part += 8192) {
+                exchange(core, src + part, dest + part, 8192);
+            }
+#else
+            for (uint32_t i = 0; i < 9; ++i) {
+                const uint32_t target = ((core / 10 + i) % 9) * 10 + core % 10;
+                noc_async_write(src, peer_addr(target, dest), slice);
+            }
+#endif
+        }
+#if WIDE_RETURN != 5
+        // The nine active rows form independent, directed rings.
+        // Every hop publishes the K columns received the hop before.
+        barrier(core);
+        if (core < 90) {
+            const uint32_t col = core % 10;
+            const uint32_t peer = core - col + (col + (noc_index == 1 ? 9 : 1)) % 10;
+            auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
+            const uint64_t signal = peer_addr(peer, get_semaphore(4));
+            uint32_t first = (col + 100 - k) % 10;
+            for (uint32_t hop = 0; hop < 9; ++hop) {
+                for (uint32_t i = first; i < depth; i += 10) {
+                    const uint32_t addr = buffer + (k + i) * slice;
+                    noc_async_write(addr, peer_addr(peer, addr), slice);
+                }
+                noc_async_write_barrier();
+                noc_semaphore_inc(signal, 1);
+                noc_semaphore_wait_min(ready, hop + 1);
+                first = (first + (noc_index == 1 ? 1 : 9)) % 10;
+            }
+            noc_semaphore_set(ready, 0);
+        }
+#endif
+        barrier(core);
+        if (core < 84) {
+            cb_push_back(2, 8 * depth);
+        }
+    }
+}
+#endif
+
 template <uint32_t cb, uint32_t cols>
 inline void gather(uint32_t core) {
+#if WIDE_RETURN >= 3
+    static_assert(cols == 32 && WIDTH == 84 && WIDE_RETURN <= 5);
+    wide_return<cb>(core);
+#else
 #ifdef WIDE_RETURN
     static_assert(cols == 32 && WIDTH == 84);
     if (core < WIDTH) {
@@ -328,6 +398,7 @@ inline void gather(uint32_t core) {
             cb_push_back(2, depth * 4);
         }
     }
+#endif
 #endif
 #if GROUPS > 1 && !defined(MULTICAST_INPUT) && !defined(WIDE_RETURN)
     // Prevent a fast producer from reusing its payload while other

@@ -332,8 +332,8 @@ def _run(
         # double buffer shared by groups of four token tiles.
         relay = int(os.getenv("CASCADE_WIDE_RELAY", "0"))
         exchange = int(os.getenv("CASCADE_WIDE_RETURN", "0"))
-        if relay not in (0, 3, 11) or exchange not in (0, 1, 2):
-            raise ValueError("Wide input relay supports 0,3,11 and post exchange supports 0,1,2")
+        if relay not in (0, 3, 11) or exchange not in (0, 1, 2, 3, 4, 5):
+            raise ValueError("Wide input relay supports 0,3,11 and post exchange supports 0..5")
         multicast = ("striped" if exchange == 2 else False) if post else ("relay" if relay else False)
     if read_noc0 is None:
         read_noc0 = weight is not None
