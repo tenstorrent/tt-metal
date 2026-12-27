@@ -198,6 +198,15 @@ def run(
                 8: (3 << 3) | 32 | 64 | 256,
                 16: (2 << 3) | 32 | 64 | 128 | 256,
             }.get(batch, 1 << 3)
+            register = int(os.getenv("CASCADE_MAMBA_REGISTER", "0"))
+            owner = int(os.getenv("CASCADE_MAMBA_OWNER", "0"))
+            if register not in (0, 1) or owner not in (0, 16, 24, 32, 40, 48):
+                raise ValueError("Invalid Mamba state schedule")
+            if register:
+                mamba_probe |= 1 << 23
+            if owner and batch == 16:
+                mamba_probe |= (3 << 16) | (6 << 24) | ((owner // 8) << 27)
+                specs[11] = (24, ttnn.float32)
         if batch == 1 and os.getenv("CASCADE_MAMBA_PACKET", "1") == "1":
             # B1 pulls two 32-byte faces from each mixer peer.
             mamba_probe |= 1024
@@ -389,6 +398,13 @@ def run(
         specs.pop(4)
         specs[6] = (2, ttnn.bfloat16)
     alias_down = (prompt_groups and not lookahead) or reuse_up
+    alias_state = mode == "MAMBA" and batch == 16 and bool(mamba_probe and mamba_probe & (7 << 24))
+    if alias_state:
+        # Each CB10 tile is loaded once. Packing CB11 writes the same
+        # four pages after unpacking the corresponding four CB10 pages
+        # and computing the new state. Neither buffer wraps in this launch.
+        assert specs[10] == specs[11] == (24, ttnn.float32) and mamba_probe & 256
+        specs.pop(11)
     cbs = []
     for i, (n, dtype) in specs.items():
         if reuse_qkv and i == 4:
@@ -398,6 +414,8 @@ def run(
         size = 1088 if dtype == ttnn.bfloat8_b else (2048 if dtype == ttnn.bfloat16 else 4096)
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
+        if alias_state and i == 10:
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=11, data_format=dtype, page_size=size))
         if reuse_qkv and i == 2:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=4, data_format=dtype, page_size=size))
         if alias_down and i == 2:

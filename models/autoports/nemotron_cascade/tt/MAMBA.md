@@ -1358,3 +1358,46 @@ the prior X, B and C in CB15. Cases 12 and 13 delay or overlap
 dt vector preparation relative to completing the prior carry.
 Target 1–3k cycles of the remaining 5k per block or 17–52 ms
 at 32,768. Estimate 0.17 h, active 0.05 h.
+
+#### B16 state write ownership
+
+2a689be3480 ran for 82.01 s after 0.29 h queued. All 392
+staggered active rows matched SOLO on every rank. All variants
+also matched the full MULTI outputs and both caches exactly
+and passed the FP32 checks. Recreate SOLO and MULTI as above,
+then `tt.test_mamba --batch 16 --steps 32 --stagger --solo SOLO
+--against MULTI --benchmark --window-sweep`. Trace medians
+before TP reduction in µs, with live nonzero input states.
+
+| Output depth | Write assignment | B16 |
+|---|---|---:|
+|8|Control|118.559|
+|8|Register products|116.491|
+|8|Register products and both rotations|115.348|
+|24|All writer|115.426|
+|24|All reader|126.660|
+|24|First two writer|109.749|
+|24|First four writer|111.062|
+|24|First 64 workers on writer|108.100|
+|24|First 32 workers on writer|103.825|
+|24|Even workers on writer|126.085|
+
+The 24-tile variants all use register products and both bank
+rotations. With 32 workers on writer, the down weights arrived
+in median cycles +6,476, −8,019 and −26,612 relative to the
+convolution barrier in worker groups 0–31, 32–63 and 64–95.
+Thus the last two groups already had the reader available for
+writes in time for their first readout. Median readout-barrier
+wait on the primary group fell to 2,502 cycles. The end-of-reader
+stamp can race the diagnostic flush in this probe. Discard it.
+The gain predicts 0.339 ms per B16 step over all 23 layers.
+
+At 900 KiB of static CBs with FP32 input and TP, the larger
+queue approaches the observed 1,203,968-byte resident pool
+before allowing sampler space. Test sharing CB10 and CB11.
+Both have 24 FP32 tiles. Each worker unpacks four tiles before
+packing the corresponding output and never reuses a page.
+Test nearby ownership boundaries 16, 24, 40 and 48 against
+32. The 2,502-cycle primary wait bounds the additional gain
+from relieving that wait at 0.043 ms. Estimate 0.20 h, active
+0.07 h plus device time.

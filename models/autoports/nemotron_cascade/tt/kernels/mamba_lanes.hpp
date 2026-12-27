@@ -104,8 +104,10 @@ template <bool reader>
 inline void mamba_drain_item(uint32_t core, uint32_t j) {
     constexpr uint32_t mode = (MAMBA_PROBE >> 24) & 7;
     const uint32_t index = j / ssm_slices;
+    constexpr uint32_t boundary = (MAMBA_PROBE >> 27) & 7;
+    constexpr uint32_t cutoff = boundary == 0 ? 32 : boundary * 8;
     const bool on_reader = mode == 2 || (mode == 3 && index >= 2) || (mode == 4 && index >= 4) ||
-                           (mode == 5 && core >= 64) || (mode == 6 && core >= 32) || (mode == 7 && (core & 1));
+                           (mode == 5 && core >= 64) || (mode == 6 && core >= cutoff) || (mode == 7 && (core & 1));
     if (on_reader != reader) {
         return;
     }

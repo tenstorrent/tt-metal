@@ -69,7 +69,9 @@ def prepare(m, widths, handoff, rms, publish):
             m.traces[("test", width, name)] = m.traces.pop((width, True, True))
 
 
-def compare(m, tokens, context, widths, handoff, rms, publish):
+def compare(m, tokens, context, widths, handoff, rms, publish, *, custom=None):
+    if custom is not None:
+        assert len(custom) > 1 and custom[0] == "control"
     # Shared read-only pages, private last page and private decode block.
     start = context - 128
     pages = context // 128
@@ -91,7 +93,7 @@ def compare(m, tokens, context, widths, handoff, rms, publish):
         for live in [b, b - 1] if b in (6, 16) and context == 4096 else [b]:
             control = {}
             counts = {}
-            for name in variants(b, handoff, rms, publish):
+            for name in custom or variants(b, handoff, rms, publish):
                 for i in range(live):
                     m.prompt.prefill(tokens[ends[i] - 128 : ends[i]], start, slots[i], table[i], restore=18)
                 m._table(table[:b])
@@ -143,7 +145,7 @@ def compare(m, tokens, context, widths, handoff, rms, publish):
                     flush=True,
                 )
 
-                if live == b and (((handoff or rms) and b in (1, 6, 16)) or (publish and b > 1)):
+                if live == b and (custom is not None or ((handoff or rms) and b in (1, 6, 16)) or (publish and b > 1)):
                     # Continue the identical thirteen-step trajectory with
                     # no uploads, completions or synchronization in the loop.
                     begin = time.perf_counter()
