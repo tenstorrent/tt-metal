@@ -486,6 +486,64 @@ def test_relay_chunk_scan_output_norm(mesh_device, case):
     transforms.assert_matches_reference(output, carry, actual_start, start, end)
 
 
+@pytest.mark.parametrize(
+    "mesh_device,device_params", [kda_mesh_param((4, 4), "mesh-4x4", "galaxy4x4-SP4xTP4")], indirect=True
+)
+def test_relay_raw_output_norm(mesh_device, device_params, expect_error):
+    """The standalone epilogue selects one update per token and applies the gate on either side of RMSNorm."""
+    gen = torch.Generator().manual_seed(137)
+    heads, rows, width, offset = 3, 2560, 64, 2112
+    config = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    for stride, silu in ((1, False), (1, True), (3, True), (4, True)):
+        pick = 0 if stride == 1 else 2
+        projected = torch.randn(1, rows, offset + heads * width, generator=gen).bfloat16()
+        weight = torch.randn((heads, 1, width) if pick else (width,), generator=gen).bfloat16()
+        gate = projected[0, :, offset:].reshape(rows, heads, width).transpose(0, 1).float()
+        gate = torch.nn.functional.silu(gate) if silu else gate.sigmoid()
+        args = [_replicated(mesh_device, t, dtype=ttnn.bfloat16) for t in (projected, weight)]
+        for dtype in (ttnn.bfloat16, ttnn.float32) if pick else (ttnn.float32,):
+            x = torch.randn(heads, stride * rows, width, generator=gen)
+            if dtype == ttnn.bfloat16:
+                x = x.bfloat16().float()
+            inp = _replicated(mesh_device, x, dtype=dtype)
+
+            def run(step=stride, index=pick):
+                return ttnn.experimental.kda.sigmoid_gated_rms_norm(
+                    inp,
+                    *args,
+                    num_heads=heads,
+                    gate_column_offset=offset,
+                    silu_gate=silu,
+                    output_dtype=ttnn.bfloat16,
+                    compute_kernel_config=config,
+                    input_row_stride=step,
+                    input_row_offset=index,
+                    gate_before_norm=bool(pick),
+                )
+
+            selected = x[:, pick::stride]
+            expected = torch.nn.functional.rms_norm(selected * gate if pick else selected, (width,), eps=1e-5) * weight
+            expected = (expected if pick else expected * gate).transpose(0, 1).reshape(1, rows, -1)
+            eager = ttnn.to_torch(ttnn.get_device_tensors(run())[0]).float()
+            assert (eager - expected).norm() < 0.01 * expected.norm()
+            with TracedStep(mesh_device, run, compile_runs=0) as trace:
+                trace.capture()
+                trace.replay()
+                assert all(
+                    torch.equal(ttnn.to_torch(chip).float(), eager) for chip in ttnn.get_device_tensors(trace.output)
+                )
+            if pick and dtype == ttnn.float32:
+                for step, index in ((0, 0), (stride, stride), (7, 0)):
+                    with expect_error(RuntimeError, "stride must divide"):
+                        run(step, index)
+
+
 @_MESH
 def test_relay_chunk_scan_applies_the_complement_form(mesh_device):
     """Hand-checkable relay of the complement form: rank r carries A = I / 2 (E = -I / 2) and B = (r + 1) I, except

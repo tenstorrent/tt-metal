@@ -13,11 +13,15 @@ from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read as read_shards
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS, FlashGDP
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
+from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
 
 @stage_mesh(trace_region_size=16 << 20)
@@ -120,6 +124,10 @@ def test_gdp_relay_trace(mesh_device, device_params, layer_reference):
         (1, 0, CHUNK),
         (0, 0, CHUNK),
         (1, CHUNK, CHUNK),
+        (1, 2 * CHUNK, 672),
+        (1, 5792, CHUNK),
+        (1, 8352, 1),
+        (1, 0, 2),
     )
 
     def live(y, start, length):
@@ -127,27 +135,35 @@ def test_gdp_relay_trace(mesh_device, device_params, layer_reference):
         out = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
         return out.reshape(CHUNK, -1)[torch.tensor(order).argsort()[:length]].clone()
 
-    def snapshot(slot):
-        return tuple(
-            torch.stack([ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(x)])
-            for x in state.gdp.read(0, slot, CHUNK, CHUNK)[:2]
-        )
-
-    cases = []
-    active = set()
+    read = live_table(mesh, stage, state, ref.cfg)
+    cases, users, ends = [], {}, {}
     # Compare mixed placement against all-DRAM preparation with the same state.
     chosen = block.scan.preparation_l1_mask
     block.scan.preparation_l1_mask = 0
     for slot, start, length in chunks:
-        x = ttnn.from_torch(
-            torch.randn(1, 1, CHUNK, 5632, dtype=torch.bfloat16, generator=generator),
-            device=mesh,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
-        )
+        if start == 0:
+            users[slot] = ref.new_state(9000)
+        ctx = ref.chunk_context(0, start, length, users[slot])
+        ids = torch.randint(0, ref.cfg["vocab_size"], (CHUNK,), generator=generator)
+        hidden = ref.embed_weight()[ids].float().repeat_interleave(3, dim=0)
+        tokens = ref.component(0, "attn_norm")(ctx, hidden).bfloat16()
+        order = rotate_chunk_tokens(list(range(CHUNK)), start, 4)
+        x = chunk_to_device(mesh, tokens[order][None, None], (2, 3))
         value = block.forward_slot(x, state, layer=0, slot=slot, start=start, length=length)
-        active.add(slot)
-        cases.append((x, live(value, start, length), {s: snapshot(s) for s in active}))
+        y = live(value, start, length)
+        expected = ref.component(0, "attention")(ctx, tokens[:length].float())
+        ends[slot] = start + length
+        snapshots = {s: (end, read(0, s, end)) for s, end in ends.items()}
+        snapshot = snapshots[slot][1]
+        for name, got, want in (
+            ("projection", y.float(), expected),
+            ("carry", snapshot["gdp_state"], ctx.state.rec),
+            ("history", snapshot["conv_state"], ctx.state.conv),
+        ):
+            assert_accurate(
+                want.float(), got.float(), name=f"GDP {name} at {start}", pcc_threshold=0.995, nrmse_threshold=0.02
+            )
+        cases.append((x, y, snapshots))
         ttnn.deallocate(value)
 
     block.scan.preparation_l1_mask = chosen
@@ -166,6 +182,9 @@ def test_gdp_relay_trace(mesh_device, device_params, layer_reference):
             ttnn.copy(x, staged)
             trace.replay()
             torch.testing.assert_close(live(trace.output, start, length), want, atol=0, rtol=0)
-            for s, prior in slots.items():
-                torch.testing.assert_close(snapshot(s), prior, atol=0, rtol=0)
-            print("Flash GDP relay replay", slot, start, length, flush=True)
+            for s, (end, prior) in slots.items():
+                torch.testing.assert_close(read(0, s, end), prior, atol=0, rtol=0)
+    # The last two SP owners in each column each have one unused lane.
+    for slot, end in ends.items():
+        carry = state.gdp.read(0, slot, end, end)[1]
+        assert not read_shards(carry).reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()

@@ -16,13 +16,21 @@ M5_RANK=0 bash "$launcher" --half top -- \
     -k "mistral_5_flash and 4x4" -q
 ```
 
-For FFN or MoE edits, select the affected shared case with the same launcher.
+Select the affected shared case with the same launcher.
 
 | Check | Test under `models/demos/deepseek_v3_d_p/tests` | Select with `-k` |
 | --- | --- | --- |
+| GDP gated normalization and the KDA relay | `kda/components/test_relay_chunk_scan.py` | `galaxy4x4 and raw_output` |
+| MoE real checkpoint and mask replay | `moe_block/test_moe_block_models.py::test_moe_block_accuracy` | `mistral_5_flash and checkpoint` |
+| Routed weight sources and gather | `moe_block/test_flat_gather.py::test_flat_gather_device` | `mistral_5_flash and 4x4` |
 | Dense FFN rounding and packed prefixes | `pcc/test_ffn.py::test_ffn_packed_prefix_matches_full` | `flash and 4x4` |
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
 | F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
+
+For GDP state changes use `tests/blocks/test_gdp_state.py`. Its relay test compares
+the projection and exported state with the serial reference before replaying
+the same inputs on the production L1 placement. For the isolated scan run
+`tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k compact_gdp`.
 
 For changes to dispatch or trace ownership use `tests/layers/test_trace.py`.
 On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,
