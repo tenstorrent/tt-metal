@@ -5,31 +5,61 @@
 // The state, gated readout and exponential factors use the SFPU in FP32.
 // Form compensated operands immediately before each small FPU product.
 // Each high/low pair occupies two adjacent BF16 circular buffers.
+#ifndef SCAN_FAST
+#define SCAN_FAST 0
+#endif
 #ifndef SCAN_FACE
 #define SCAN_FACE 0
 #endif
-template <bool split_rows = false>
+#ifndef SCAN_PAIRED_BITS
+#define SCAN_PAIRED_BITS FACE_SPLIT_BITS
+#endif
+
+template <bool split_rows, bool paired, int dst>
+inline void prepare_planes() {
+#if SCAN_FACE
+    if constexpr (split_rows) {
+        constexpr int bits = paired ? SCAN_PAIRED_BITS : FACE_SPLIT_BITS;
+#if SCAN_FAST & 1
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, scan_grid_face, (bits), dst, VectorMode::RC));
+#else
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, bits), dst, VectorMode::RC));
+#endif
+    } else
+#endif
+    {
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_mamba_row, (8), dst, VectorMode::RC));
+    }
+}
+
+template <bool split_rows = false, bool paired = false>
 inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n) {
     cb_reserve_back(high, n);
     cb_reserve_back(high + 1, n);
     reconfig_data_format_srca(src);
     copy_init(src);
     pack_reconfig_data_format(high);
-    for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t batch = ((SCAN_FAST & 2) && n == 4) ? 2 : 1;
+    for (uint32_t i = 0; i < n; i += batch) {
         tile_regs_acquire();
         copy_tile(src, base + i, 0);
-#if SCAN_FACE
-        if constexpr (split_rows) {
-            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8), 0, VectorMode::RC));
-        } else
-#endif
-        {
-            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_mamba_row, (8), 0, VectorMode::RC));
+        if (batch == 2) {
+            copy_tile(src, base + i + 1, 2);
+        }
+        prepare_planes<split_rows, paired, 0>();
+        if (batch == 2) {
+            prepare_planes<split_rows, paired, 2>();
         }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, high);
+        if (batch == 2) {
+            pack_tile(2, high);
+        }
         pack_tile(1, high + 1);
+        if (batch == 2) {
+            pack_tile(3, high + 1);
+        }
         tile_regs_release();
     }
     cb_push_back(high, n);
@@ -69,7 +99,7 @@ inline void split_transposed_time() {
     copy_from(45, 0, 1);
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8), 0, VectorMode::RC));
+    prepare_planes<true, false, 0>();
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(48);

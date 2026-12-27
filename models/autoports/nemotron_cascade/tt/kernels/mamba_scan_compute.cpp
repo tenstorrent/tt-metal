@@ -5,6 +5,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/transpose.h"
 #include "mamba_compute.hpp"
+#if SCAN_FAST & 1
+#include "scan_grid.hpp"
+#endif
 #ifdef MAMBA_FUSED_POST
 #include "prompt_math.hpp"
 #endif
@@ -45,8 +48,8 @@ inline void prefix() {
 inline void decay_matrix(uint32_t B, uint32_t C) {
     // W[i,j] = (C[i] @ B[j]^T) * exp(prefix[i] - prefix[j]), j <= i.
 #ifdef MAMBA_WIDE
-    split_operand<(SCAN_FACE & 4) != 0>(15, B, 40, 4);
-    split_operand<(SCAN_FACE & 1) != 0>(15, C, 42, 4);
+    split_operand<(SCAN_FACE & 4) != 0, true>(15, B, 40, 4);
+    split_operand<(SCAN_FACE & 1) != 0, true>(15, C, 42, 4);
     tile_regs_acquire();
     compensated_product(42, 40, 0, 4, true, 0);
 #else
@@ -156,7 +159,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #if SHARE_SCAN_DECAY != 2
     decay_matrix(B, C);
 #elif defined(MAMBA_WIDE)
-    split_operand<(SCAN_FACE & 1) != 0>(15, C, 42, 4);
+    split_operand<(SCAN_FACE & 1) != 0, true>(15, C, 42, 4);
 #endif
 
     tile_regs_acquire();
@@ -176,7 +179,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     output(31);  // exp(prefix)
     cb_wait_front(22, 1);
 #ifdef MAMBA_WIDE
-    split_operand<(SCAN_FACE & 4) != 0>(prior, 0, 40, 4);
+    split_operand<(SCAN_FACE & 4) != 0, true>(prior, 0, 40, 4);
     split_operand(22, 0, 46, 1);
 #else
     cb_wait_front(28, 4);
@@ -306,8 +309,19 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     for (uint32_t i = 0; i < 4; i += 2) {
         tile_regs_acquire();
 #ifdef MAMBA_WIDE
+#if SCAN_FAST & 4
+        reconfig_data_format<SrcOrder::Reverse>(48, 40);
+        matmul_init(48, 40);
+        for (uint32_t j = 0; j < 2; ++j) {
+            matmul_tiles(48, 40, 0, i + j, j);
+            matmul_tiles(49, 40, 0, i + j, j);
+            matmul_tiles(48, 41, 0, i + j, j);
+            matmul_tiles(49, 41, 0, i + j, j);
+        }
+#else
         compensated_product(48, 40, i, 1, false, 0);
         compensated_product(48, 40, i + 1, 1, false, 1);
+#endif
 #else
         reconfig_data_format<SrcOrder::Reverse>(23, 26);
         matmul_init(23, 26);

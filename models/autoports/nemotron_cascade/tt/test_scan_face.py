@@ -23,7 +23,7 @@ from .test_wide_prompt import cache_state, compare
 
 
 @torch.inference_mode()
-def probe(mesh, weights, idx, lengths, modes):
+def probe(mesh, weights, idx, lengths, modes, bits, schedules):
     reference = Checkpoint(weights.path)
     layer = reference.block(idx)
     data = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
@@ -61,18 +61,30 @@ def probe(mesh, weights, idx, lengths, modes):
                         values = values[:, :, :1024] + values[:, :, 1024:]
                     return values.transpose(0, 1).reshape(length, 4096)
 
-                scan()
-                got = result()
-                compare("scan", got, mixer)
-                got_history, got_state = unpack(cache_state(args, 1))
-                compare("history", got_history, history)
-                compare("carry", got_state, state)
-                post = layer.mixer.out_proj
-                compare("with_fp32_post", torch.nn.functional.linear(got, post.weight, post.bias), target - x)
-                for part, saved in zip(cache_state(args, 1), cache_state(args, 2), strict=True):
-                    assert torch.equal(part, saved)
-                benchmark(mesh, scan, "scan", length)
-                assert torch.equal(result(), got)
+                for paired in bits:
+                    for fast in schedules:
+                        with patch.dict(os.environ, CASCADE_SCAN_PAIRED_BITS=str(paired), CASCADE_SCAN_FAST=str(fast)):
+                            print(f"paired={paired} schedule={fast}", flush=True)
+                            scan()
+                            got = result()
+                            compare("scan", got, mixer)
+                            got_history, got_state = unpack(cache_state(args, 1))
+                            compare("history", got_history, history)
+                            compare("carry", got_state, state)
+                            post = layer.mixer.out_proj
+                            compare(
+                                "with_fp32_post", torch.nn.functional.linear(got, post.weight, post.bias), target - x
+                            )
+                            for part, saved in zip(cache_state(args, 1), cache_state(args, 2), strict=True):
+                                assert torch.equal(part, saved)
+                            benchmark(mesh, scan, "scan", length)
+                            assert torch.equal(result(), got)
+                            raw = shards(mix), *cache_state(args, 1)
+                            if fast == 0:
+                                control = tuple(item.clone() for item in raw)
+                            else:
+                                for part, expected in zip(raw, control, strict=True):
+                                    torch.testing.assert_close(part, expected, atol=0, rtol=0)
 
     hook.remove()
 
@@ -84,7 +96,7 @@ def exercise(mesh, args):
     print("L1", pool.buf.buffer_address(), sampler.recv.buffer_address(), flush=True)
     weights = Weights()
     for idx in args.layer:
-        probe(mesh, weights, idx, args.length, args.mode)
+        probe(mesh, weights, idx, args.length, args.mode, args.paired, args.schedule)
 
 
 if __name__ == "__main__":
@@ -92,7 +104,11 @@ if __name__ == "__main__":
     parser.add_argument("--layer", nargs="+", type=int, default=[0, 2, 32])
     parser.add_argument("--mode", nargs="+", type=int, default=[0, 1, 3, 7, -1])
     parser.add_argument("--length", nargs="+", type=int, default=[128, 1024])
+    parser.add_argument("--paired", nargs="+", type=int, default=[0])
+    parser.add_argument("--schedule", nargs="+", type=int, default=[0])
     args = parser.parse_args()
+    if args.schedule[0] != 0 or args.schedule.count(0) != 1:
+        parser.error("Schedule 0 must be the first and only reference entry")
     torch.set_num_threads(2)
     torch.manual_seed(1243)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

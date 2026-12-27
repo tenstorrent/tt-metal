@@ -65,6 +65,10 @@ def run(
     wide = aux[2].dtype == ttnn.float32
     bits = face_bits() if wide else 0
     grids = int(os.getenv("CASCADE_SCAN_FACE", "0")) if wide else 0
+    fast = int(os.getenv("CASCADE_SCAN_FAST", "0")) if grids else 0
+    paired = int(os.getenv("CASCADE_SCAN_PAIRED_BITS", "0")) if grids else 0
+    if fast not in range(8) or (fast & 1 and face_k() != 8) or paired not in range(7):
+        raise ValueError("Expected speed mask 0..7 (bit zero requires K8) and paired grid bits in 0..6")
     if grids not in range(8) or (grids and not bits):
         raise ValueError("SSD operand mask accepts 0..7 with nonzero CASCADE_FACE_SPLIT_BITS")
     if wide:
@@ -230,6 +234,8 @@ def run(
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("MAMBA_WIDE", "1")] if wide else [])
                 + ([("SCAN_FACE", str(grids))] if grids else [])
+                + ([("SCAN_FAST", str(fast))] if fast else [])
+                + ([("SCAN_PAIRED_BITS", str(paired))] if paired else [])
                 + ([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])

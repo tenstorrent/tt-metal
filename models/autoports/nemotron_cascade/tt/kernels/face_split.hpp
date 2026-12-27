@@ -17,10 +17,10 @@ inline sfpi::vFloat split_maximum(sfpi::vFloat peak) {
 // HiFi4 aligns product significands in a group of K lanes. Preserve
 // large inputs on a grid shared by the group and keep the residual in
 // a second BF16 tile. The residual has a smaller alignment exponent.
-template <int bands>
+template <int bands, int fraction = FACE_SPLIT_BITS>
 inline void split_face_row() {
     static_assert(bands % 2 == 0);
-    static_assert(FACE_SPLIT_BITS >= 1 && FACE_SPLIT_BITS <= 6);
+    static_assert(fraction >= 1 && fraction <= 6);
 #pragma GCC unroll 2
     for (int i = 0; i < bands; i += 2) {
         const sfpi::vFloat a = sfpi::dst_reg[0];
@@ -46,7 +46,7 @@ inline void split_face_row() {
 #endif
         // A binary32 add with this offset rounds to the nearest
         // 2^(peak_exponent - FACE_SPLIT_BITS) on both sides of zero.
-        const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - FACE_SPLIT_BITS);
+        const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - fraction);
         const sfpi::vFloat p = (a + offset) - offset;
         const sfpi::vFloat q = (b + offset) - offset;
         sfpi::dst_reg[0] = p;
