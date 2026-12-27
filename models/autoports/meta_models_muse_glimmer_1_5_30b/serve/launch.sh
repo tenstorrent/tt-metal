@@ -65,6 +65,7 @@ CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --se
 { echo "# $(date -u +%FT%TZ) mode=$MODE commit=$(cat "$CK/SNAP_COMMIT" 2>/dev/null || git -C "$CK" rev-parse --short HEAD) plugin=$(git -C "$W/vllm-tt-plugin" rev-parse --short HEAD)"
   env | grep -E '^(MUSE_|TT_|MESH_DEVICE|VLLM_|HF_HOME|PYTHONPATH)' | sort; printf '%q ' "${CMD[@]}"; echo; } > "$RUN/command.txt"
 cd "$RUN"
+[ ! -s "$RUN/server.log" ] || mv "$RUN/server.log" "$RUN/server.log.1" # the last server's, for what is noticed only later
 setsid "${JOB[@]}" "${CMD[@]}" > "$RUN/server.log" 2>&1 < /dev/null &
 P=$!; echo $P > "$RUN/pid"
 t0=$(date +%s)
