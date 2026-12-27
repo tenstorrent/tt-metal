@@ -54,9 +54,15 @@ def case_inputs(model, chunk, seed=1):
     H, E, NG = md["H"], pc["epc"], md["E"]
     gids = [(NG // E) * e + 1 for e in range(E)]
     counts = uniform_counts(NG, md["K"], E, chunk, seed)
-    offs = [sum(-(-c // 32) * 32 for c in counts[:e]) for e in range(E)]
-    rows = offs[-1] + -(-counts[-1] // 32) * 32 + 64
-    g = torch.Generator().manual_seed(1000 + seed)
+    return dispatch_input(H, NG, gids, counts, torch.Generator().manual_seed(1000 + seed))
+
+
+def dispatch_input(H, NG, gids, counts, g, rows=None):
+    """Fill the dispatched rows and describe their tile-aligned regions in global expert order."""
+    offs = [sum(-(-c // 32) * 32 for c in counts[:e]) for e in range(len(gids))]
+    used = offs[-1] + -(-counts[-1] // 32) * 32
+    rows = used + 64 if rows is None else rows
+    assert used <= rows
     x = torch.zeros(rows, H)
     c_ = torch.zeros(1, NG, dtype=torch.int32)
     r_ = torch.zeros(1, NG, dtype=torch.int32)

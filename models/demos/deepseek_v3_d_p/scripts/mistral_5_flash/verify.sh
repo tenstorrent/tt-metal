@@ -54,11 +54,13 @@ run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_
     "$common/test_prefill_runner_forwards.py::test_default_output_hook_keeps_last_kv_layer" \
     "$donor/test_glm_packed_cache_slots.py::test_packed_cache_slots_match_runtime" \
     "$donor/kimi_k3/test_kda_migration_stages.py::test_adapter_answers_match_the_published_table"
-TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa test_prepare_chunk_recurrence test_residual_mix test_state_transfer" python -m pytest \
-    "$pkg/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
+TT_VISIBLE_DEVICES=0 run_suite local "test_flat_routed_expert_weights test_flat_routed_expert test_sparse_sdpa test_prepare_chunk_recurrence test_residual_mix test_state_transfer" python -m pytest \
+    tests/ttnn/integration_tests/deepseek_moe/test_flat_routed_expert_weights.py \
+    tests/ttnn/unit_tests/operations/experimental/moe_block/flat_routed_expert/test_flat_routed_expert.py \
+    tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
     tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py \
     tests/ttnn/unit_tests/operations/experimental/transformer/test_residual_mix.py tests/ttnn/integration_tests/kda/test_state_transfer.py \
-    -k "mistral_5_flash or scaled_fp8_kv or multi_update or residual_mix or state_transfer"
+    -k "mistral_5_flash or relu2_softcap_activation or scaled_fp8_kv or multi_update or residual_mix or state_transfer"
 run_half() {
     local half=$1
     export M5_RANK=$2
