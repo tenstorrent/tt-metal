@@ -143,8 +143,10 @@ def expert_counts(ids):
     return torch.bincount(ids.flatten(), minlength=512).reshape(16, 32)
 
 
-def packed_route_rows(rows, row_blocks):
-    """Return [lane, token, word] for four complete chunks on the SP4 x TP4 head."""
+def packed_route_rows(head):
+    """Read [lane, token, word] using the executed head, which can group the planned row blocks."""
+    row_blocks = head.row_blocks
+    rows = torch.stack([ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(head.routing_rows)])
     if rows.shape != (16, 640, 20) or row_blocks <= 0 or 640 % row_blocks:
         raise ValueError("Expected 16 owner tables with complete F4 row blocks")
     # Same order as the donor's padding test. The head visits row blocks
@@ -182,11 +184,10 @@ def check_placement(head, *, live=2560, return_weights=False):
 
 def routing_ids(layer, width=1):
     """Read each owner once per forward and recover the logical lane and token order."""
-    block = layer.feed_forward._block(CHUNK * width, width)
-    shards = [ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(block.last_head.routing_rows)]
+    head = layer.feed_forward._block(CHUNK * width, width).last_head
     if width == 4:
-        return packed_route_rows(torch.stack(shards), block.row_blocks)[:, :, :10]
-    rows = torch.cat(shards)
+        return packed_route_rows(head)[:, :, :10]
+    rows = torch.cat([ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(head.routing_rows)])
     assert width == 1 and tuple(rows.shape) == (CHUNK, 20), rows.shape
     return (rows[:, :10].long() & 65535).unsqueeze(0)
 
@@ -531,8 +532,7 @@ def _checkpoint_forward(mesh, moe, layer, inputs, *, measure, serving):
         picks, weights = check_placement(block.last_head, return_weights=True)
         routes = torch.cat([picks, weights], dim=-1).unsqueeze(0)
     else:
-        raw = [ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(block.last_head.routing_rows)]
-        routes = packed_route_rows(torch.stack(raw), block.row_blocks)
+        routes = packed_route_rows(block.last_head)
         actual = actual[order.argsort()]
     ids = routes[..., :10]
     counts = expert_counts(ids[0] if width == 1 else ids)

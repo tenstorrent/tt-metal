@@ -83,18 +83,12 @@ def _check_packed_first_chunk(mesh, model, state, read, record, serial, slot, sc
     full = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
     lanes = first_chunk_streams(full, 4, CHUNK)
     if serial_routes is not None:
-        head = model.feed_forward._block(4 * CHUNK, 4)
-        rows = ttnn.get_device_tensors(head.last_head.routing_rows)
-        routes = packed_route_rows(torch.stack([ttnn.to_torch(t).reshape(-1, 20) for t in rows]), head.row_blocks)
+        head = model.feed_forward._block(4 * CHUNK, 4).last_head
         ids, weights = serial_routes
-        for lane, route in enumerate(routes):
-            changed_ids = int((route[:, :10] != ids).sum())
-            changed_weights = int((route[:, 10:] != weights).sum())
-            print(
-                f"Flash routing layer={model.layer} lane={lane} blocks={head.row_blocks} "
-                f"changed_ids={changed_ids} changed_weights={changed_weights}"
-            )
-            assert not (changed_ids or changed_weights), (model.layer, lane, changed_ids, changed_weights)
+        for lane, route in enumerate(packed_route_rows(head)):
+            assert torch.equal(route[:, :10], ids), (model.layer, lane)
+            # Positive BF16 scores are stored as unsigned words. Grouping can change the last bit.
+            assert (route[:, 10:] - weights).abs().max() <= 1, (model.layer, lane)
     torch.testing.assert_close(read(model.layer, slot, CHUNK), previous, atol=0, rtol=0)
     expected = record["out"].reshape(CHUNK, 3, 5632)
     for i, (user, lane) in enumerate(zip(slots, lanes, strict=True)):
