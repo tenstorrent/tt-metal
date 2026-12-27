@@ -270,6 +270,9 @@ class SlackDirectory:
             slack_token=os.environ.get("SLACK_BOT_TOKEN", ""),
         )
 
+    def seed_full_name(self, login: str, name: str) -> None:
+        self._full_names.setdefault(login, name)
+
     # -- GitHub full name (the workflow's first matching key) ------------------
     def full_name(self, login: str) -> str:
         if login in self._full_names:
@@ -331,6 +334,12 @@ class SlackDirectory:
     def tier(self, login: str, now_utc: int) -> int:
         return availability_tier(self.user(login), now_utc)
 
+    def known_tier(self, login: str, now_utc: int) -> int:
+        """tier() without a GitHub lookup: a login whose name is not known yet counts as reachable."""
+        if login in self._user_cache or login in self._full_names or login in SLACK_ID_OVERRIDES:
+            return self.tier(login, now_utc)
+        return TIER_REACHABLE
+
     def active(self, login: str) -> bool:
         """Slack presence, used only to order people within a tier.
 
@@ -386,6 +395,20 @@ class Selector:
             team, _, members = entry.partition(":")
             if team and team not in self._team_to_members:
                 self._team_to_members[team] = members
+        self.seed_full_names()
+
+    def seed_full_names(self) -> None:
+        """Take the owners' GitHub names from INDIVIDUALS, which has them as login|name, to save the lookups.
+
+        find-teams falls back to the login when it has no name; those are still looked up.
+        """
+        for pattern_group in split_nonempty(self.individuals, "§"):
+            head = pattern_group.rpartition(":")[0]
+            for pair in head.partition(":")[2].split(","):
+                login, _, name = pair.partition("|")
+                name = name.strip()
+                if login and name and name != login:
+                    self.directory.seed_full_name(login, name)
 
     # -- exclusion predicates (identical semantics to the bash helpers) --------
     def is_moreh_member(self, username: str) -> bool:
@@ -511,7 +534,9 @@ class Selector:
         return chosen, chosen + self.by_tier([c for c in candidates if c not in chosen])
 
     def by_tier(self, logins) -> list[str]:
-        return sorted(logins, key=lambda c: (self.directory.tier(c, self.now_utc), c))
+        """Order owners for the record. Only people already looked up for a ping are ranked by their day: a big
+        co-owning team would otherwise cost one GitHub request per member before the ping goes out."""
+        return sorted(logins, key=lambda c: (self.directory.known_tier(c, self.now_utc), c))
 
     def co_owners(self, files_csv: str, files_to_members: dict[str, str], exclude: list[str]) -> list[str]:
         """Other owners whose approval also covers this rule's files.
@@ -525,7 +550,7 @@ class Selector:
         for key, members in files_to_members.items():
             if files & set(key.split(",")):
                 extra.extend(m for m in members.split(",") if m)
-        return self.by_tier(set(self.unapproved_filtered(extra)) - set(exclude))
+        return self.by_tier(set(self.unapproved_filtered(extra, approved_exact)) - set(exclude))
 
     def team_co_owners(self, team_files_csv: str, files_to_members: dict[str, str], exclude: list[str]) -> list[str]:
         """Owners whose approval alone clears a team rule.
@@ -546,13 +571,17 @@ class Selector:
             if any(approved_exact(m, self.approved_reviewers) for m in owners_of_file):
                 continue
             coverers = owners_of_file if coverers is None else coverers & owners_of_file
-        return self.by_tier(set(self.unapproved_filtered(sorted(coverers or ()))) - set(exclude))
+        return self.by_tier(set(self.unapproved_filtered(sorted(coverers or ()), approved_exact)) - set(exclude))
 
-    def unapproved_filtered(self, candidates: list[str]) -> list[str]:
-        """Drop approved reviewers, moreh members, and the PR author."""
+    def unapproved_filtered(self, candidates: list[str], has_approved=approved) -> list[str]:
+        """Drop approved reviewers, moreh members, and the PR author.
+
+        The record passes approved_exact, so that bobby's approval does not drop bob from it; who gets pinged keeps
+        the original substring match.
+        """
         out: list[str] = []
         for username in candidates:
-            if username == "" or approved(username, self.approved_reviewers):
+            if username == "" or has_approved(username, self.approved_reviewers):
                 continue
             if self.is_moreh_member(username):
                 log(f"Excluding {username} (thirdparty-moreh team member)")
@@ -601,7 +630,7 @@ class Selector:
                 log(f"Added pending Slack group: {team} -> {gid}")
                 # The whole group is mentioned, so there is no per-person order;
                 # members are listed as the team API returned them.
-                members = self.unapproved_filtered(self.team_owners(team))
+                members = self.unapproved_filtered(self.team_owners(team), approved_exact)
                 record.append(
                     {
                         "rule": team,
