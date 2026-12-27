@@ -322,6 +322,8 @@ number: if fp32's own swing under noise no larger than the boards' errors is at 
   behind layers 5 / 16 / 20 / 25 / 40: boards 0.006 / 0.013 / 0.034 / 0.076 / 0.083; fp32 with 3e-3 on every layer 0.006 / 0.012 / 0.018-0.025 / 0.062 / 0.068-0.079 (its two seeds: KL 1.07); one kick of 7e-4 stays 4 to 13 times
   smaller up to layer 20 and reaches 0.034 / 0.054-0.059, because the boards round anew in every layer. No layer of the boards jumps; repetition is not needed for it either (read text in the first copy differs as much, 1.1 to 2.0).
 - **Tokens the model wrote** (what is sampled in use): five ways differ by KL 0.0003 (own_swe32k) and 0.0011 (behind a repeated session, 66,344 on): met at 0.005. end026 0.0057 and end030 0.0054: **missed**, limit unchanged; fp32 under noise there is being computed.
+- **Reservation:** the rule holds on the mean, which large jumps carry (fp32 to boards 1.79, noise 1e-2 1.35 and 1.49: 0.79 of it). The median position of the boards is 0.51 to 0.75 from fp32, of the noise 0.24. The boards round like noise of about 3e-3 per
+  layer, not like bf16 (1.6e-3): in layers 5 to 21 their two ways part 2 to 3 times as far as bf16 noise explains. All numbers: work/again/twice_cmp.txt.
 - **Not shown:** why the boards are 1.35 to 1.98 from fp32 itself, when noise of 1e-2 moves fp32 by 1.34 and 1.48; the 4-bit weights are the likely rest, not tested yet. fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
