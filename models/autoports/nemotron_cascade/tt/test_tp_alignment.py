@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Check FP32 TP transport including the measured Blackhole matmul alignment.
+
+test_tp_partials independently checks the same inputs against exact-real
+projection arithmetic. This diagnostic preserves both results.
+"""
+
+import torch
+
+import ttnn
+
+from .collective import Collective, CollectivePool
+from .layer import run, upload
+from .prompt_projection import post
+from .sampler import Sampler
+from .test_prompt_projection import benchmark, shards
+from .tp_alignment import eight_tap_partials
+
+
+def probe(mesh, pool, width, taps, coefficients, down):
+    rows = max(width, 32)
+    ring = Collective(mesh, min(width, 32), pool)
+    values = torch.randint(-127, 128, (4, rows, 1024)).float()
+    ideal, projected = eight_tap_partials(values[:, :, taps], coefficients)
+    assert (projected != projected.bfloat16().float()).float().mean() > 0.85
+    residual = torch.randint(-(2**18), 2**18, (rows, 2688)).float() / 1024
+    skips = [residual, residual.bfloat16().float()]
+    inputs = [upload(mesh, residual, dtype=dtype) for dtype in (ttnn.float32, ttnn.bfloat16)]
+    signs = (1, -1)
+    mixed = [upload(mesh, sign * values / 32, True) for sign in signs]
+    outputs = [upload(mesh, torch.zeros_like(residual), dtype=ttnn.float32) for _ in signs]
+
+    def step():
+        for site in (0, 1):
+            destination = outputs[site]
+            if width >= 128:
+                post(mesh, inputs[site], mixed[site], {"down": down}, destination, ring)
+            else:
+                run(
+                    mesh,
+                    width,
+                    "POST_ONLY",
+                    84,
+                    inputs[site],
+                    None,
+                    mixed[site],
+                    down,
+                    destination,
+                    collective=ring,
+                    site=site,
+                )
+
+    def check():
+        for sign, skip, output in zip(signs, skips, outputs, strict=True):
+            got = shards(output)[:, :width]
+            exact = (sign * ideal.sum(0) + skip)[:width]
+            expected = (sign * projected.sum(0) + skip)[:width].expand(4, -1, -1)
+            print(
+                "width",
+                width,
+                "sign",
+                sign,
+                "all-real mismatches",
+                int((got != exact).sum()),
+                "max",
+                float((got - exact).abs().max()),
+                "vs aligned products",
+                int((got != expected).sum()),
+                "of",
+                got.numel(),
+                flush=True,
+            )
+            torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+    step()
+    check()
+    benchmark(mesh, step, "two alternating FP32 projections", width)
+    check()
+
+
+def exercise(mesh):
+    pool = CollectivePool(mesh, prompt_pairs=True, fp32_partials=True)
+    sampler = Sampler(mesh)
+    print("L1", pool.buf.buffer_address(), sampler.recv.buffer_address(), flush=True)
+    taps = [0, 1, 31, 125, 297, 553, 733, 1023]
+    coefficients = torch.randint(-127, 128, (4, len(taps), 2688)).float()
+    weights = torch.zeros(4, 1024, 2688)
+    weights[:, taps, :] = coefficients / 32
+    down = upload(mesh, weights, True)
+    for width in (1, 16, 32, 128, 1024, 2, 4, 6, 8, 256, 512):
+        probe(mesh, pool, width, taps, coefficients, down)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    torch.manual_seed(1243)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+        l1_small_size=24576,
+        trace_region_size=16000000,
+    )
+    try:
+        exercise(mesh)
+    finally:
+        ttnn.close_mesh_device(mesh)
