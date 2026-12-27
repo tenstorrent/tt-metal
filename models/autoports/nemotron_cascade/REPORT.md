@@ -1,4 +1,4 @@
-Current item — combined K8 split and paired gates with measured DRAM margin | 2026-12-27T05:14:23Z | Next — close expert branch error and time the integrated decode | B1 32768 DRAM 69.41%
+Current item — profile the full K8 schedule against decode and prefill floors | 2026-12-27T05:15:46Z | Next — compare route precision and optimize prompt expert staging | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -1868,3 +1868,5 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * 7faa5f8f6d3, .024 h. K8 on layers 0/2/32 improved T128 projection error .0000772/.0001066/.0001244→.0000703/.0000965/.0001084 and branch .0001721/.0003959/.0007493. B1=B16 branch errors .0000920/.0001546/.0002307. L2 T128 elapsed 361.78 µs vs 360.29 before grid alignment.
 * 64f0b24aa2f, 30.01 s. 4096 router decisions at 38/47/1/22, 40 top-six differences with BF16 input, 7 with a low activation, zero with two weight planes as well. Last two alternatives RMS sigmoid errors 73.88→1.67, 79.36→2.02, 19.47→.73, 46.97→1.29 parts per million respectively. 898e64a031f, .013 h, all ranks and partial checks passed. Starting TP transfers earlier gave T1024 +11.77/−.03/−11.73/+1.44 µs savings on 0/5/1/22 and inconsistent smaller batches. Leave disabled.
 * Trial31b estimate .09 h. Apply K8 across the recurrent projections, mode 4 including Q and paired gate planes to the preceding full compensation probe. Measure allocated DRAM after KV creation to budget additional precision. Two BF16 key planes across two layers add about .54 GB per chip, or .033 ms B1 peak read time at 32K. Keep all token slots.
+* 844b32ebbd6, .044 h. All checked attention widths T1024 through B1 at layers 19 and 33 were exact across widths and all three precision modes independently. Final T1024 mode 4 vs mode 2 at layer 19, Q relative .001664→.0000706, post .010531→.009907. Layer 33 .001708→.0001135 and .001744→.001701. At layer 5 with exact 1M input, suffix post .0007993→.0002840 and measured SDPA 129.2→137.3 ms.
+* Estimate .10 h board for 32768 real prefix sweep with stage marks. Before timing, use a92c409a7b6 prompt expert measured 31.62 ms and paired relay T128 probes 1.65–1.86 ms ×23. Predict 6–11 ms additional in this part, plus the heavier gating. Previous served first-token margin 13.52 ms. Decode allowance 1.42 ms total additional.
