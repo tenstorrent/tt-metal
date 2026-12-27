@@ -156,7 +156,7 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
     try:
         for layer in rt.model.layers:
             if not layer.dsa:
-                assert layer.attention.scan.compact_gdp
+                assert layer.attention.scan.updates_per_token == 3
                 grid = mesh.compute_with_storage_grid_size()
                 single = (grid.x, grid.y) == (12, 10)
                 assert layer.attention.scan._affine_relay.heads_per_relay_core == (1 if single else 2)

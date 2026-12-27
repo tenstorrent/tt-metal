@@ -43,6 +43,7 @@ std::vector<Tensor> prepare_chunk_recurrence(
     float gate_scale,
     uint32_t beta_logits_column_offset,
     uint32_t output_l1_mask,
-    bool compact_gdp);
+    uint32_t updates_per_token,
+    uint32_t heads_per_group);
 
 }  // namespace ttnn::experimental::prim

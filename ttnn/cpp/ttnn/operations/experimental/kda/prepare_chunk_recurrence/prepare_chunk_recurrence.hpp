@@ -28,6 +28,7 @@ std::vector<ttnn::Tensor> prepare_chunk_recurrence(
     float gate_scale = 1.0F,
     uint32_t beta_logits_column_offset = 0,
     uint32_t output_l1_mask = 0,
-    bool compact_gdp = false);
+    uint32_t updates_per_token = 1,
+    uint32_t heads_per_group = 1);
 
 }  // namespace ttnn::experimental::kda

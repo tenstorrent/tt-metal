@@ -50,13 +50,16 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional):
                 Compute-kernel configuration. Defaults to HiFi4 with approximate
                 math and FP32 destination accumulation.
-            compact_gdp (bool): Read 12-head GDP convolution outputs before expansion.
-                For S tokens (a multiple of 32), q, k, v, g and beta have shape
-                [1, S, width] with widths 1536, 4608, 2304, 32 and 96. K and V group
-                three updates within each group of three heads. Each beta update uses
-                a 32-column block, starting at offset zero. Apply decay on update one
-                and query on update three. Bounds and outputs use T = 3*S updates,
-                K = V = 128, with the upper 64 V channels zero. Defaults to False.
+            updates_per_token (int): Defaults to 1. For U > 1 the inputs are token-major,
+                with S source tokens (a multiple of 32) and T = U * S updates. Q has H * K
+                channels and K/V have H * U * K and H * U * V channels. The input head
+                dimensions K and V are inferred from these widths. V must be tile-aligned
+                and at most K, and is padded to K for the recurrence. A scalar gate per
+                head applies on the first update and Q on the last. Gates occupy one tile
+                column and beta has U tile columns, starting at offset zero. H must be at
+                most 32. Bounds and output rows count updates.
+            heads_per_group (int): With multiple updates, K and V columns are ordered
+                [head group, update, head within group, channel]. Must divide H. Defaults to 1.
             output_l1_mask (int): Seven bits in return order. Set bits place those tensors in
                 interleaved L1. Unset bits retain memory_config. Defaults to 0.
             output_bf16_mask (int): Bit mask selecting BFLOAT16 storage for outputs.
@@ -102,7 +105,8 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
         nb::arg("gate_scale") = 1.0F,
         nb::arg("beta_logits_column_offset") = 0,
         nb::arg("output_l1_mask") = 0,
-        nb::arg("compact_gdp") = false);
+        nb::arg("updates_per_token") = 1,
+        nb::arg("heads_per_group") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::kda::prepare_chunk_recurrence::detail

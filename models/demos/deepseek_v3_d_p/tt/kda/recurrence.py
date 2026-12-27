@@ -114,7 +114,8 @@ def _prepare_chunk_terms(
     beta_logits_column_offset: int,
     memory_config: ttnn.MemoryConfig,
     output_l1_mask: int = 0,
-    compact_gdp: bool = False,
+    updates_per_token: int = 1,
+    heads_per_group: int = 1,
 ) -> _PreparedChunks:
     # Chunk preparation reads each head's logit column in place from the token-major projection and activates it.
     outputs = ttnn.experimental.kda.prepare_chunk_recurrence(
@@ -128,7 +129,8 @@ def _prepare_chunk_terms(
         compute_kernel_config=compute_config.preparation,
         output_bf16_mask=KDA_PREP_OUTPUT_BF16_MASK,
         output_l1_mask=output_l1_mask,
-        compact_gdp=compact_gdp,
+        updates_per_token=updates_per_token,
+        heads_per_group=heads_per_group,
         actual_start=actual_start,
         actual_end=actual_end,
         sequence_parallel_axis=sequence_parallel_axis,
@@ -386,7 +388,8 @@ class KDARecurrence:
         sequence_sharded: bool = True,
         preparation_l1_mask: int = 0,
         heads_per_relay_core: int = 2,
-        compact_gdp: bool = False,
+        updates_per_token: int = 1,
+        heads_per_group: int = 1,
     ) -> None:
         # Keep selected outputs in interleaved L1 when all seven cannot fit together.
         if not 0 <= preparation_l1_mask < 1 << 7:
@@ -423,27 +426,37 @@ class KDARecurrence:
             raise ValueError("recurrence local_rows must be positive and divisible by the chunk size")
         if min(batch, heads, key_dim, value_dim) <= 0:
             raise ValueError("recurrence dimensions must be positive")
+        if updates_per_token < 1 or heads_per_group < 1 or heads % heads_per_group:
+            raise ValueError("The update count must be positive and the group size must divide the number of heads")
+        self.updates_per_token = updates_per_token
+        self.heads_per_group = heads_per_group
+        # Bounds and state count updates. The multi-update reader consumes token rows
+        # and pads V to key_dim when forming the square transitions.
+        if updates_per_token > 1:
+            if (
+                batch != 1
+                or heads > ttnn.TILE_SIZE
+                or value_dim > key_dim
+                or local_rows % (updates_per_token * KDA_CHUNK_SIZE)
+            ):
+                raise ValueError(
+                    "Multi-update preparation requires one batch, one tile of heads, V <= K and whole token tiles"
+                )
+        elif heads_per_group != 1:
+            raise ValueError("Head groups require multiple updates per token")
+        tokens = local_rows // updates_per_token
+        key_width = heads * key_dim
+        self._input_shapes = {
+            "q": ttnn.Shape([batch, tokens, key_width]),
+            "k": ttnn.Shape([batch, tokens, key_width * updates_per_token]),
+            "v": ttnn.Shape([batch, tokens, heads * value_dim * updates_per_token]),
+            "gate": ttnn.Shape([batch, tokens, ttnn.TILE_SIZE if updates_per_token > 1 else key_width]),
+        }
+        if updates_per_token > 1:
+            value_dim = key_dim
         self._geometry = _RecurrenceGeometry(
             batch, local_rows, heads, key_dim, value_dim, KDA_CHUNK_SIZE, local_rows // KDA_CHUNK_SIZE
         )
-        # Shapes are compared whole: iterating a ttnn.Shape ends in a C++ exception inside nanobind.
-        key_shape = ttnn.Shape([batch, local_rows, heads * key_dim])
-        self._input_shapes = {
-            "q": key_shape,
-            "k": key_shape,
-            "v": ttnn.Shape([batch, local_rows, heads * value_dim]),
-            "gate": key_shape,
-        }
-        # GDP has three chronological updates per source token. Only the
-        # input layout changes. Bounds, prepared terms and state count updates.
-        self.compact_gdp = compact_gdp
-        if compact_gdp:
-            if (batch, heads, key_dim, value_dim) != (1, 12, 128, 128) or local_rows % (3 * KDA_CHUNK_SIZE):
-                raise ValueError("Compact GDP requires 12 heads, 128 square state and whole 32-token groups")
-            self._input_shapes = {
-                name: ttnn.Shape([1, local_rows // 3, width])
-                for name, width in (("q", 1536), ("k", 4608), ("v", 2304), ("gate", 32))
-            }
         self._sequence_parallel_axis = sequence_parallel_axis
         # Head-sharded callers can hold complete, chronologically ordered sequences on each chip.
         self._sequence_parallel = sequence_sharded and (
@@ -531,13 +544,16 @@ class KDARecurrence:
             beta_shape[0] != geometry.batch
             or beta_shape[1] != self._input_shapes["q"][1]
             or beta_shape[-1] < beta_logits_column_offset + geometry.heads
-            or (self.compact_gdp and (beta_shape[-1] != 96 or beta_logits_column_offset != 0))
+            or (
+                self.updates_per_token > 1
+                and (beta_shape[-1] != self.updates_per_token * ttnn.TILE_SIZE or beta_logits_column_offset != 0)
+            )
         ):
             raise ValueError("recurrence beta shape does not match constructed geometry")
         for name, tensor in (("q", q), ("k", k), ("v", v), ("gate", gate)):
             # Head-wise gates share a single log decay across all key channels.
             if (
-                not self.compact_gdp
+                self.updates_per_token == 1
                 and name == "gate"
                 and tensor.shape == ttnn.Shape([1, geometry.local_rows, geometry.heads])
             ):
@@ -567,7 +583,8 @@ class KDARecurrence:
             beta_logits_column_offset=beta_logits_column_offset,
             memory_config=self._preparation_memory,
             output_l1_mask=self.preparation_l1_mask,
-            compact_gdp=self.compact_gdp,
+            updates_per_token=self.updates_per_token,
+            heads_per_group=self.heads_per_group,
         )
         # Only chunk preparation reads them; freeing them here lowers L1 use during the scans.
         for tensor in ((q, k, v, gate) if release_inputs else ()) + ((beta,) if release_beta else ()):

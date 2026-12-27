@@ -4,7 +4,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/chronology.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/prep_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/work_batches.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/read_compact_gdp.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/read_multi_update.hpp"
 
 #include <cstdint>
 
@@ -147,6 +147,10 @@ inline void fill_inverse_constants(DFB0& eye, DFB1& block_masks) {
 template <
     uint32_t Ct,
     uint32_t Kt,
+    uint32_t source_heads,
+    uint32_t heads_per_group,
+    uint32_t updates_per_token,
+    uint32_t input_value_tiles,
     uint32_t max_items,
     uint32_t batch_items,
     uint32_t scalar_gate,
@@ -202,12 +206,14 @@ TT_KERNEL void writer(uint32_t work_item_start, uint32_t work_item_count, uint32
     DataflowBuffer t_inv(dfb::t_inv);
     Noc noc;
 
-    // Compact GDP uses this core to expand K while the other expands Q, V, decay and beta.
-    kda_prep::gdp::Input<kda_prep::gdp::Field::k> keys;
+    // Multi-update preparation uses this core to expand K while the other expands Q, V, decay and beta.
+    using namespace kda_prep::multi_update;
+    constexpr Layout layout{source_heads, heads_per_group, updates_per_token, Kt, input_value_tiles};
+    Input<Field::k, layout> keys;
     // Compute publishes each output for a whole stage batch, in this order.
     for (kda_prep::Batches<batch_items> batches(work_item_start, work_item_count, num_chunks, valid_chunks);
          batches.next();) {
-        if constexpr (kda_prep::gdp::enabled) {
+        if constexpr (kda_prep::multi_update::enabled) {
             const auto k_accessor = TensorAccessor(*tensor::get_token_if_present<"k">());
             DataflowBuffer k(*dfb::get_token_if_present<"k">());
             keys.publish(noc, k_accessor, k, batches, topology.partial_chunk(), topology.partial_rows());
