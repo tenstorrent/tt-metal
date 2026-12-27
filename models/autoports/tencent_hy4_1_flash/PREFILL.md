@@ -383,6 +383,28 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 - 2,048, decided by the coordinator before more data: 60 more rounds, and 20 more at 512, A alone, pooled with these, nothing left out, the same limit (job p_fab_b, 88797ebc63b, tests/p_turns.py pool). Beside it P5's clocks of the stage at start 0. Misses the pooled result, A goes out, unless the cost in passes with nothing to choose is removed and p_fab_a repeated as a whole.
 - Logits: first reading: the test runs a turn again from the same start without restoring the rings; the decode step behind a turn of 512 stands at start + 512, where start - 512 was. That position is masked, but its page is read as a whole tile row, and K is packed in bfp8 with 16 tokens on one exponent. To be proved by p_fturn (0f0a3ea9d21): only that position put back, the rings from a snapshot, the start read anew. In the server every start other than 0 loads the rings from a snapshot (generator_vllm._prefill_row).
 
+**p_fab, 27.12. 10:20 to 10:29Z (rc 1, 523 s; 769214eb2dc): the merged build of wave 1 (scoring and fused edge) against today's, in turns. Every limit on time is met;** rc 1 comes only from the logits of the three turns of 512 run again, on both builds as in p_fab_a, and with the same first checksums as there.
+
+| Tokens | Old, ms | Wave 1 saves, ms | % | Rounds |
+|---|---|---|---|---|
+| 128 | 61.9 | 0.44 +- 0.26 | 0.71 | 30 |
+| 512 | 102.4 | 2.15 +- 0.52 | 2.10 | 20 |
+| 2,048 | 253.9 | 6.97 +- 1.64 | 2.75 | 20 |
+| 4,096 | 527.4 | 9.94 +- 1.63 | 1.88 | 12 |
+| 32,768 | 4,979 | 102 +- 9 | 2.05 | 5 |
+| 131,072 | 24,149 | 660 +- 194 | 2.73 | 3 |
+| 3,072+128 | 69.1 | -0.08 +- 0.12 | -0.12 | 40 |
+| 3,072+512 | 111.4 | 1.62 +- 0.47 | 1.46 | 30 |
+| 32,768+128 | 72.7 | 0.51 +- 0.10 | 0.70 | 40 |
+| 32,768+512 | 124.9 | 1.55 +- 0.37 | 1.24 | 30 |
+| 126,976+128 | 84.2 | 0.30 +- 0.24 | 0.36 | 40 |
+| 126,976+512 | 152.5 | 3.90 +- 0.66 | 2.56 | 30 |
+| 2,048+2,048 | 284.9 | 5.73 +- 1.26 | 2.01 | 20 |
+
+- Prefill time of round 1's requests: 399.1 to 390.9 s, **2.05 +- 0.26 % less**.
+- Whether the scoring belongs in it is decided by p_fab_a and p_fab_b (scoring alone); with the edge beside it no length is slower.
+- p_fturn (10:28Z, rc 1, 196 s) proves nothing: a fault of the test (a ring page has 10,240 words, not 2,560). Again as p_fturn2, its position layout now checked on the host against decode's ring_pages.
+
 **p_dsaends (paths 11, 12, 13), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases (path 11); cause found 10:03Z: the test's rule, not the choice.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. The FAIL stands as the result of that rule.
 
 **p_dsaends2, 27.12. 10:02 to 10:03Z (rc 0, 69 s; tests at 67b99266208): the choice is right.** The same case three times: old kernels (d5da20123ad) with a portion that keeps the bits of all 5,537,536 scores, old as they are, new (30cbba83614) as they are; judged from the bits for every token:
