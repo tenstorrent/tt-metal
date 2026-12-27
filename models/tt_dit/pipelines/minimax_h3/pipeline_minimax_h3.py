@@ -220,6 +220,7 @@ from .references import (
     split_condition_blocks,
 )
 from .scheduler import MiniMaxH3Scheduler, refine_sigmas, shift_sigmas
+from .sound_column import SoundColumnGeometry
 from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
 
@@ -1217,7 +1218,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if task not in ("t2va", "ref2va"):
             raise ValueError(f"task must be 't2va' (also serves fl2va) or 'ref2va', got {task!r}")
         self.task = task
-        self.transformer_subfolder = "transformer_ref" if task == "ref2va" else "transformer"
+        self.transformer_subfolder = self._task_subfolder(task)
         # A ComfyUI-layout transformer file (Comfy-Org builds, fine-tunes such as 10Eros-Max) in place
         # of the partition's weights; the partition's config.json still describes the architecture.
         self.transformer_file, self.transformer_layout = _transformer_file_from_env()
@@ -1572,6 +1573,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             with safe_open(str(shard), framework="pt", device="cpu") as handle:
                 tensors[key] = handle.get_tensor(key)
         return tensors
+
+    def _task_subfolder(self, task: str) -> str:
+        """The partition whose transformer serves `task`."""
+        return "transformer_ref" if task == "ref2va" else "transformer"
 
     def _transformer_cache_name(self) -> str:
         if self.transformer_file is None:
@@ -2572,6 +2577,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         geometry = build_vsa_geometry(segments, grid, sp_factor=self.sp_factor, padded_len=rung)
         self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
         return geometry
+
+    def _sound_column_geometry(self, layout: MiniMaxH3PackedSequence) -> SoundColumnGeometry | None:
+        """The row order of a pipeline whose sound rows run through weights of their own; None: the packed order."""
+        return None
 
     # ------------------------------------------------------------------ decode
 
@@ -5430,7 +5439,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if over:
             raise ValueError(f"request exceeds the arena caps: {', '.join(over)} (see MiniMaxH3ArenaCaps)")
 
-        vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors, canvas) if vsa_grid is not None else None
+        if vsa_grid is not None:
+            vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors, canvas)
+        else:
+            vsa_geometry = self._sound_column_geometry(layout)
         if vsa_geometry is not None:
             rung = vsa_geometry.padded_len
         elif self.bucket_denoise:
@@ -5528,6 +5540,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             a_target,
             max_mixed_tiles,
             vsa_grid,
+            vsa_geometry is not None and vsa_geometry.logical_n,
         )
         # A repeat of the shape this rung last served finds its RoPE tables and indices already on the devices;
         # where a trace replay may have overwritten them it uploads their host tensors again and builds nothing.

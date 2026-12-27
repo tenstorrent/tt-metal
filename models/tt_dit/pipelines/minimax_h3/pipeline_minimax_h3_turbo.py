@@ -25,6 +25,7 @@ in float32, so they are fused in float32 and never rounded to bfloat16.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -38,11 +39,14 @@ import ttnn
 
 from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_dense_edits, iter_h3_host_deltas
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
+from ...utils import cache
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
-from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
+from .packing import MiniMaxH3PackedSequence
+from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline, _step_cache_threshold
 from .policy import SOL_PRESET_TASK
 from .scheduler import MiniMaxH3Scheduler, shift_sigmas
-from .weights_minimax_h3 import LORA_PATH_ENV, resolve_adapter_settings
+from .sound_column import SoundColumnGeometry, build_sound_column_geometry, load_sound_column, sound_column_length
+from .weights_minimax_h3 import LORA_PATH_ENV, SOUND_LORA_PATH_ENV, resolve_adapter_settings
 
 #: Forward counts the published adapters were distilled for; `num_inference_steps` is one more.
 TURBO_NUM_FORWARDS = (4, 8)
@@ -97,14 +101,18 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
 
     `lora_strength` multiplies the adapter's own `alpha / rank`, which the loader reads from the file;
     1.0 runs the adapter as trained. A FastVideo FastH3 bundle adapter takes its step grid from the bundle's
-    `adapter_manifest.json`.
+    `adapter_manifest.json`. `sound_lora_path` gives the sound rows a model of their own (`SOUND_LORA_PATH_ENV`).
     """
+
+    sound_lora_path: Path | None = None
+    _sound_lora_digest: str | None = None
 
     def __init__(
         self,
         *,
         lora_path: str | os.PathLike,
         lora_strength: float = 1.0,
+        sound_lora_path: str | os.PathLike | None = None,
         **kwargs,
     ) -> None:
         settings = resolve_adapter_settings(
@@ -118,6 +126,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         self.lora_path: Path = settings.lora_path
         self.lora_strength = float(lora_strength)
         self._lora_digest = _file_digest(self.lora_path)
+        if sound_lora_path:
+            self.sound_lora_path = Path(sound_lora_path)
+            self._sound_lora_digest = _file_digest(self.sound_lora_path)
         # Stay None when the transformer loads from the weight cache, which skips `_read_transformer_state`.
         self.merged_targets: int | None = None
         self.merged_dense: int | None = None
@@ -141,10 +152,12 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         lora_strength: float | None = None,
         video_shift: float | None = None,
         audio_shift: float | None = None,
+        sound_lora_path: str | os.PathLike | None = None,
         **kwargs,
     ) -> MiniMaxH3TurboPipeline:
-        """`lora_path`, `lora_strength`, `video_shift` and `audio_shift` fall back to `MINIMAX_H3_LORA_PATH`,
-        `MINIMAX_H3_LORA_STRENGTH`, `MINIMAX_H3_VIDEO_SHIFT` and `MINIMAX_H3_AUDIO_SHIFT`.
+        """`lora_path`, `lora_strength`, `video_shift`, `audio_shift` and `sound_lora_path` fall back to
+        `MINIMAX_H3_LORA_PATH`, `MINIMAX_H3_LORA_STRENGTH`, `MINIMAX_H3_VIDEO_SHIFT`, `MINIMAX_H3_AUDIO_SHIFT` and
+        `MINIMAX_H3_SOUND_LORA_PATH`.
 
         Everything else is `MiniMaxH3Pipeline.create_pipeline`'s.
         """
@@ -165,6 +178,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             audio_shift=settings.audio_shift,
             lora_path=settings.lora_path,
             lora_strength=settings.lora_strength,
+            sound_lora_path=sound_lora_path or os.environ.get(SOUND_LORA_PATH_ENV),
             **kwargs,
         )
 
@@ -190,8 +204,10 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return mode if self.transformer_file is None else f"{mode}_merged"
 
     def _lowres_weights(self) -> str | None:
-        # The adapter as its clips were judged: at its own strength, over the plain weights.
-        return self._lora_digest if self.lora_strength == 1.0 and self.transformer_file is None else None
+        # The adapter as its clips were judged: at its own strength, over the plain weights. A job with a voice goes by
+        # the sound's adapter, the reference model's.
+        judged = self.lora_strength == 1.0 and self.transformer_file is None
+        return (self._sound_lora_digest or self._lora_digest) if judged else None
 
     def _read_transformer_state(self) -> dict[str, torch.Tensor]:
         state = super()._read_transformer_state()
@@ -250,7 +266,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
                 f"hyperflow adapter {self.lora_path.name} cannot run on the single transformer file "
                 f"{self.transformer_file}: it needs a checkpoint folder with a time embedder"
             )
+        self._check_sound_column()
         transformer = super()._prepare_transformer()
+        self._prepare_sound_column(transformer)
         if contract is None:
             return transformer
         if self._time_embedder_states is None:
@@ -273,6 +291,72 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         elif not self.coresident:
             transformer.time_embedder.load_torch_state_dict(self._time_embedder_states["time_embedder"])
         return transformer
+
+    def _task_subfolder(self, task: str) -> str:
+        return super()._task_subfolder("t2va" if self.sound_lora_path is not None else task)
+
+    def _check_sound_column(self) -> None:
+        """Raises, before the weights load, where the sound rows cannot have a column of their own."""
+        if self.sound_lora_path is None:
+            return
+        refused = {
+            f"task {self.task}, not ref2va": self.task != "ref2va",
+            f"the {self.transformer_subfolder} partition for the picture": self.transformer_subfolder != "transformer",
+            "a traced denoise": self.trace_denoise,
+            "weights split over the sequence axis (dit_fsdp)": self.dit_fsdp,
+            f"{self.sp_factor} sequence column": self.sp_factor < 2,
+            "a single transformer file": self.transformer_file is not None,
+            "a HyperFlow adapter": self.hyperflow is not None,
+            "VSA": self.vsa_config is not None,
+            "Sol-Attn (H3_SOL_ATTN)": self._requested_sol_schedule() is not None,
+            "a step cache (MINIMAX_H3_STEP_CACHE)": _step_cache_threshold() != 0,
+        }
+        if why := [reason for reason, holds in refused.items() if holds]:
+            raise ValueError(f"{SOUND_LORA_PATH_ENV} does not run with {', '.join(why)}")
+
+    def _prepare_sound_column(self, transformer) -> None:
+        """Put the sound model's weights on the last column of a transformer that has just loaded the picture model's,
+        here or in the server. The weights' next eviction drops them."""
+        held, asked = getattr(transformer, "sound_column", None), self._sound_lora_digest
+        if held == asked:
+            return
+        if held is not None:
+            raise RuntimeError(f"the transformer's last column holds the sound weights of {held[:12]}: load it again")
+        sound = copy.copy(self)
+        sound.sound_lora_path = sound._sound_lora_digest = None
+        sound.lora_path, sound._lora_digest, sound.lora_strength = self.sound_lora_path, asked, 1.0
+        sound.transformer_subfolder = sound._task_subfolder(self.task)
+        spec = sound._transformer_spec()
+        keys = ("model_name", "subfolder", "parallel_config", "mesh_shape", "mesh_device")
+        leaf = cache.model_cache_dir(**{key: spec[key] for key in keys}, required=False)
+        if leaf is None:
+            raise ValueError(f"{SOUND_LORA_PATH_ENV} reads its weights from the weight cache: set TT_DIT_CACHE_DIR")
+        if not cache._cache_is_complete(leaf, transformer, None):
+            # Written once, through the transformer itself.
+            transformer.deallocate_weights()
+            try:
+                cache.load_model(transformer, **spec)
+            finally:
+                transformer.deallocate_weights()
+            super()._prepare_transformer()
+        try:
+            load_sound_column(transformer, leaf, sp_axis=self.sp_axis, ccl_manager=self.ccl_manager)
+        except BaseException:
+            transformer.deallocate_weights()  # half of each model: never served
+            raise
+        if not hasattr(transformer, "sound_column"):
+            transformer.register_eviction_hook(lambda: setattr(transformer, "sound_column", None))
+        transformer.sound_column = asked
+        self._host_log(f"sound rows: {self.sound_lora_path.name} on the last of {self.sp_factor} columns")
+
+    def _sound_column_geometry(self, layout: MiniMaxH3PackedSequence) -> SoundColumnGeometry | None:
+        # Warmup forces a length to compile its programs, which are the packed order's; its clip is thrown away.
+        if self.sound_lora_path is None or self._force_bucket is not None or self._force_pad_to is not None:
+            return None
+        padded_len = sound_column_length(layout.token_tags, self.sp_factor)
+        if self.max_sequence_length is not None and padded_len > self.max_sequence_length:
+            raise ValueError(f"{padded_len} rows with the sound's own column are over {self.max_sequence_length}")
+        return build_sound_column_geometry(layout, sp_factor=self.sp_factor, padded_len=padded_len)
 
     def _fused_time_embedder_states(self) -> dict[str, dict[str, torch.Tensor]]:
         """Base `time_embedder` weights plus each embedder's own float32 delta, as two state dicts."""
