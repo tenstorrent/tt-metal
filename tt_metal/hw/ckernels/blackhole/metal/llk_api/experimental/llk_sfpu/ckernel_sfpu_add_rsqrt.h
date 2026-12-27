@@ -24,14 +24,23 @@ template <
     bool typed_bf16_store = false,
     uint32_t INPUT_SCALE = 0x3f800000u>
 inline void calculate_add_rsqrt(uint32_t param0) {
+    // The loop is fully unrolled, so anything left inside it is re-materialized once per row. The
+    // addend is the costliest: it is a run-time argument, so it takes a half-word pair rather than
+    // the single SFPLOADI a literal does.
+    const sfpi::vFloat addend = Converter::as_float(param0);
+    // Unassigned, and unread, at the default scale, where there is no multiply.
+    sfpi::vFloat input_scale;
+    if constexpr (INPUT_SCALE != 0x3f800000u) {
+        input_scale = Converter::as_float(INPUT_SCALE);
+    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat x_plus_addend;
         if constexpr (INPUT_SCALE == 0x3f800000u) {
-            x_plus_addend = x + Converter::as_float(param0);
+            x_plus_addend = x + addend;
         } else {
-            x_plus_addend = x * Converter::as_float(INPUT_SCALE) + Converter::as_float(param0);
+            x_plus_addend = x * input_scale + addend;
         }
 
         // Use the rsqrt body function (RECIPROCAL=true for rsqrt)

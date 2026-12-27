@@ -83,11 +83,13 @@ class EltwiseFpu(Fpu):
         if compute_unit.broadcast_type != BroadcastType.None_:
             return f"_llk_math_eltwise_binary_broadcast_({block.tile_id_dest});\n"
 
+        math_fidelity = compute_unit.math_fidelity.cpp_enum_value
         tensor_shape = operation.tile_shape.cpp_value
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
 
+        # The HiFi schedule is the one init chose, which execute reads from the state init stored.
         return (
-            f"_llk_math_eltwise_binary_<ckernel::EltwiseBinaryType::{op}, {reuse_dest}>"
+            f"_llk_math_eltwise_binary_<ckernel::EltwiseBinaryType::{op}, {math_fidelity}, {reuse_dest}>"
             f"({block.tile_id_dest}, {tensor_shape});\n"
         )
 

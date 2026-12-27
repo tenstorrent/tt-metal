@@ -7,6 +7,7 @@
 // chips a port tells "started".
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
@@ -25,10 +26,12 @@ constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(x_gather_names:
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(x_gather_names::kRowTilesPerCore);
 // the K steps of one chip's x shard
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(x_gather_names::kKStepsPerShard);
-// a shard's x segments (HeadModel::x_segments_per_shard): the walk sends a shard segment by segment, the sender counts
-// each on the watcher
+// The destination tables use engine segments. The fabric can deliver a
+// segment in smaller groups so the first X pair need not wait for the last.
+constexpr uint32_t x_gather_steps = get_named_compile_time_arg_val(x_gather_names::kXGatherSteps);
 constexpr uint32_t x_segments_per_shard = get_named_compile_time_arg_val(x_gather_names::kXSegmentsPerShard);
 constexpr uint32_t x_segment_steps = k_steps_per_shard / x_segments_per_shard;
+static_assert(x_segment_steps % x_gather_steps == 0);
 static_assert(x_segments_per_shard * x_segment_steps == k_steps_per_shard, "a shard's segments: whole K steps");
 // a fabric packet's bf16 tiles
 constexpr uint32_t tiles_per_packet = get_named_compile_time_arg_val(x_gather_names::kTilesPerPacket);
@@ -38,11 +41,100 @@ constexpr uint32_t chunk_row_tiles = get_named_compile_time_arg_val(x_gather_nam
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(x_gather_names::kRowChunks);
 // the fabric links a direction gathers on
 constexpr uint32_t gather_links = get_named_compile_time_arg_val(x_gather_names::kGatherLinks);
-// CB 0's batch: the stager pushes and the sender pops whole groups of this many packets (the sender's data headers)
+// The gather, latent and reduce-scatter transfers share a staging buffer.
+constexpr uint32_t staging_cb = get_named_compile_time_arg_val(x_gather_names::kXGatherCb);
 constexpr uint32_t packets_per_group = get_named_compile_time_arg_val(x_gather_names::kPacketsPerGroup);
-// one arrival increment on the downstream port every this many packets of an entry (and on its last)
-constexpr uint32_t packets_per_arrival_increment =
-    get_named_compile_time_arg_val(x_gather_names::kPacketsPerArrivalIncrement);
+
+// Latent exchange and reduce-scatter share the port's staging ring. Publish
+// half a group at a time so the sender can start while we read the rest.
+// Keep the sender's group boundary even after a partial flush or a unit change.
+struct PacketStager {
+    uint32_t& pushed;
+    uint32_t pending = 0;
+    uint32_t capacity = 0;
+    uint32_t address = 0;
+
+    FORCE_INLINE void flush() {
+        if (pending) {
+            noc_async_read_barrier();
+            cb_push_back(staging_cb, pending * tiles_per_packet);
+            pushed += pending;
+            pending = 0;
+        }
+    }
+
+    FORCE_INLINE void wait_for_handoff(volatile tt_l1_ptr uint32_t* mailbox, uint32_t target) {
+        invalidate_l1_cache();
+        if (*mailbox < target) {
+            flush();
+        }
+        noc_semaphore_wait_min(mailbox, target);
+    }
+
+    // Read contiguous tiles from one producer. A short final packet still
+    // occupies a full slot. Padded rows consume slots without a NoC read.
+    FORCE_INLINE void stage(uint64_t source, uint32_t tiles, bool live = true) {
+        constexpr uint32_t batch = (packets_per_group + 1) / 2;
+        constexpr uint32_t bytes = moe_block_tiles::kBf16TileBytes;
+        while (tiles) {
+            if (!pending) {
+                capacity = std::min(batch, packets_per_group - pushed % packets_per_group);
+                cb_reserve_back(staging_cb, capacity * tiles_per_packet);
+                address = get_write_ptr(staging_cb);
+            }
+            const uint32_t count = std::min(tiles, (capacity - pending) * tiles_per_packet);
+            if (live) {
+                noc_async_read(source, address + pending * tiles_per_packet * bytes, count * bytes);
+            }
+            source += count * bytes;
+            tiles -= count;
+            pending += (count + tiles_per_packet - 1) / tiles_per_packet;
+            if (pending == capacity) {
+                flush();
+            }
+        }
+    }
+};
+
+// The sender drains the same staging ring for latent and reduce-scatter packets.
+// A partial batch ends at a unit boundary or at the next packet group boundary.
+struct StagedPackets {
+    uint32_t& popped;
+    uint32_t pending = 0;
+    uint32_t capacity = packets_per_group - popped % packets_per_group;
+
+    // Service logits, routing and credits at the start of each batch and while
+    // waiting for a packet. The producer may be waiting on a handoff.
+    template <typename Poll>
+    FORCE_INLINE uint32_t wait(Poll& poll) const {
+        if (!pending) {
+            poll();
+        }
+        const uint32_t pages = tiles_per_packet * (pending + 1);
+        while (!cb_pages_available_at_front(staging_cb, pages)) {
+            poll();
+        }
+        cb_wait_front(staging_cb, pages);
+        return get_read_ptr(staging_cb) + pending * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
+    }
+
+    FORCE_INLINE void flush() {
+        if (pending) {
+            noc_async_writes_flushed();
+            cb_pop_front(staging_cb, pending * tiles_per_packet);
+            popped += pending;
+            pending = 0;
+            capacity = packets_per_group - popped % packets_per_group;
+        }
+    }
+
+    FORCE_INLINE void sent() {
+        if (++pending == capacity) {
+            flush();
+        }
+    }
+};
+
 // the matmul cores' columns / rows
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(x_gather_names::kEngineColumns);
 constexpr uint32_t engine_rows = get_named_compile_time_arg_val(x_gather_names::kEngineRows);
@@ -59,9 +151,6 @@ constexpr uint32_t latent_chunk_bytes = get_named_compile_time_arg_val(x_gather_
 constexpr uint32_t reduce_scatter_passes = get_named_compile_time_arg_val(x_gather_names::kReduceScatterPasses);
 // a padded forward (padded_rows.hpp): the row chunks up to the last with a real row only
 constexpr bool skip_padding_chunks = get_named_compile_time_arg_val(x_gather_names::kSkipPaddingChunks) != 0;
-
-constexpr uint32_t packets_per_k_step = (k_step_tiles + tiles_per_packet - 1) / tiles_per_packet;
-constexpr uint32_t packets_per_row_tile = k_steps_per_shard * packets_per_k_step;
 
 // a core's tiles of block `block` from its counts word: a byte a block, or past TP 4 two (block, count) pairs
 // (ReduceScatterPlan::counts_word)
@@ -83,7 +172,7 @@ inline uint32_t x_gather_num_live_chunks = row_chunks;
 // The port's order of the x gather and the reduce-scatter (with the latent all-to-all) over the chunks: chunk m's
 // reduce-scatter goes out after chunk m + 1's gather, so the links carry the next chunk's x while the engine still
 // computes chunk m (all of them gathers first: GLM-5.3 10k on the 4x4 carve +40 us). The reduce-scatter chunks sent
-// once chunk `chunk`'s gather is out (the stager and the sender share it: CB 0's order).
+// once chunk `chunk`'s gather is out (the stager and the sender share it: the staging buffer's order).
 FORCE_INLINE uint32_t reduce_scatter_chunks_after_gather(uint32_t chunk) {
     return chunk + 1 >= x_gather_num_live_chunks ? x_gather_num_live_chunks : chunk;
 }
@@ -178,61 +267,48 @@ FORCE_INLINE bool x_gather_block_real(uint32_t chunk, uint32_t core, uint32_t bl
     }
 }
 
-// ---- the walk ----
-// a chunk's row tiles on link `link` (its chunk-local row's pair: (row / 2) % gather_links - the host counts packets
-// so)
-constexpr uint32_t x_gather_link_rows(uint32_t link) {
-    uint32_t rows = 0;
-    for (uint32_t chunk_row_tile = 0; chunk_row_tile < chunk_row_tiles; ++chunk_row_tile) {
-        rows += (chunk_row_tile / 2) % gather_links == link ? 1 : 0;
-    }
-    return rows;
-}
-// The packets of chunk `chunk`'s shard `shard` on link `link`, in the order both kernels walk them: segment-major - per
-// segment of the shard (x_segment_steps K steps), per row tile of the chunk on the link (part 0: every such row, 1 / 2:
-// its even / odd chunk-local rows), per K step of the segment, per packet of tiles_per_packet tiles - so a segment is
-// complete on the wire before the next one starts, while a row tile's steps still spread over their owner cores (a
-// K-step-major walk sends a run of packets into one owner: K3 8x4 gate / up +24 us). One segment a shard: row-major,
-// per K step. visit(row_tile, k_step, shard_tile, step_tile, num_tiles, packet_index): the row tile of the call, the K
-// step (the shard's steps after the earlier shards'), the packet's first tile within the shard's K and within the step,
-// its tiles, and its index in the link's full (part 0) walk of the chunk's shard (increasing along any part's walk: a
-// relay waits on the upstream's arrivals by it); segment_done(segment) after each segment.
-template <typename Visit, typename SegmentDone>
+// Both port processors walk the same entries. Entry zero is local.
+constexpr uint32_t groups_per_shard = k_steps_per_shard / x_gather_steps;
+struct XGatherEntries {
+    volatile tt_l1_ptr uint32_t* words;
+    uint32_t shard(uint32_t entry) const { return words[3 * entry]; }
+    uint32_t part(uint32_t entry) const { return words[3 * entry + 1]; }  // 0: whole; 1 / 2: a ring half
+    uint32_t packets_per_chunk(uint32_t entry) const { return words[3 * entry + 2]; }
+};
+
+// Both port kernels walk one group of K steps at a time. Within a group,
+// keep row-major order to spread consecutive packets across the owner cores.
+// Part 0 covers every row on this link. Parts 1 and 2 relay even and odd rows
+// respectively.
+template <typename Visit, typename BeforeGroup>
 FORCE_INLINE void x_gather_walk(
-    uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, SegmentDone&& segment_done) {
-    constexpr uint32_t packets_per_segment_row = x_segment_steps * packets_per_k_step;
-    const uint32_t link_rows_total = x_gather_link_rows(link);
-    for (uint32_t segment = 0; segment < x_segments_per_shard; ++segment) {
-        uint32_t link_rows = 0;
-        for (uint32_t row_tile = chunk * chunk_row_tiles; row_tile < (chunk + 1) * chunk_row_tiles; ++row_tile) {
-            const uint32_t chunk_row_tile = row_tile - chunk * chunk_row_tiles;
+    uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, BeforeGroup&& before_group) {
+    for (uint32_t group = 0; group < groups_per_shard; ++group) {
+        before_group();
+        for (uint32_t chunk_row_tile = 0; chunk_row_tile < chunk_row_tiles; ++chunk_row_tile) {
+            const uint32_t row_tile = chunk * chunk_row_tiles + chunk_row_tile;
             if ((chunk_row_tile / 2) % gather_links != link) {
                 continue;
             }
             if (part == 0 || (chunk_row_tile & 1) == part - 1) {
-                for (uint32_t segment_step = 0; segment_step < x_segment_steps; ++segment_step) {
-                    const uint32_t step = segment * x_segment_steps + segment_step;
-                    for (uint32_t step_tile = 0, packet = 0; step_tile < k_step_tiles;
-                         step_tile += tiles_per_packet, ++packet) {
+                for (uint32_t group_step = 0; group_step < x_gather_steps; ++group_step) {
+                    const uint32_t step = group * x_gather_steps + group_step;
+                    for (uint32_t step_tile = 0; step_tile < k_step_tiles; step_tile += tiles_per_packet) {
                         visit(
                             row_tile,
                             shard * k_steps_per_shard + step,
                             step * k_step_tiles + step_tile,
                             step_tile,
-                            k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile : tiles_per_packet,
-                            (segment * link_rows_total + link_rows) * packets_per_segment_row +
-                                segment_step * packets_per_k_step + packet);
+                            k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile : tiles_per_packet);
                     }
                 }
             }
-            ++link_rows;
         }
-        segment_done(segment);
     }
 }
 template <typename Visit>
 FORCE_INLINE void x_gather_walk(uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit) {
-    x_gather_walk(chunk, shard, part, link, visit, [](uint32_t) {});
+    x_gather_walk(chunk, shard, part, link, visit, [] {});
 }
 
 // ---- where a packet lands ----
@@ -250,6 +326,11 @@ struct XGatherDestinationTables {
         num_ranks + num_family_0_columns + num_family_1_columns + 3 * engine_columns + engine_rows;
     static constexpr uint32_t columns_at = num_ranks + num_family_0_columns + num_family_1_columns;
     volatile tt_l1_ptr uint32_t* words;
+
+    // The local shard occupies the first x_segments_per_shard ranks.
+    bool first_remote_shard(uint32_t shard) const {
+        return words[shard * x_segments_per_shard] == x_segments_per_shard;
+    }
 
     // x K step `k_step` of chunk `chunk`, row tile `row_tile` on the chip: its processing position there (the chip's
     // rank of the step's shard, then the step within the shard), the position's owner core (NoC) and its x-own address

@@ -432,13 +432,6 @@ MoeFusedSwiGluDeviceOperation::tensor_return_value_t MoeFusedSwiGluDeviceOperati
         compute_output_specs(operation_arguments, tensor_arguments), tensor_arguments.activations.device());
 }
 
-tt::tt_metal::ProgramDescriptor MoeFusedSwiGluDeviceOperation::create_descriptor(
-    const operation_attributes_t& operation_arguments,
-    const tensor_args_t& tensor_arguments,
-    tensor_return_value_t& output) {
-    return create_moe_fused_swiglu_program_descriptor(operation_arguments, tensor_arguments, output);
-}
-
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu
 
 namespace ttnn::prim::qsr {

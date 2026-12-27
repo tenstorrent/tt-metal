@@ -21,9 +21,9 @@ from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.llk_params import TopKXLSortMode
 from helpers.param_config import parametrize
 from test_topk_xl import _check, _variant
-from test_topk_xl_unfused_macro import TOPK_XL_MACRO_KNOBS
+from test_topk_xl_unfused_macro import TOPK_XL_MACRO_KNOBS, skip_without_sfploadmacro
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_wormhole, skip_for_quasar, skip_without_sfploadmacro]
 
 
 def _e2e(K, blaze_compat=False, **knobs):

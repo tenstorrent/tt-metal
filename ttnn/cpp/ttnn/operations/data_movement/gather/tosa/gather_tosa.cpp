@@ -38,7 +38,6 @@ Tensor gather(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
     // TOSA Gather constraints
     constexpr int8_t dim = 1;
-    constexpr bool sparse_grad = false;
     constexpr size_t input_tensor_rank_constraint = 3;
     constexpr size_t input_index_tensor_rank_constraint = 2;
     const std::optional<Tensor> optional_output_tensor_value = std::nullopt;
@@ -70,8 +69,7 @@ Tensor gather(
     Tensor expanded_index_tensor =
         CMAKE_UNIQUE_NAMESPACE::pre_tosa_gather_transform_input_index_tensor(input_index_tensor, C);
 
-    return ttnn::gather(
-        input_tensor, dim, expanded_index_tensor, sparse_grad, memory_config_value, optional_output_tensor_value);
+    return ttnn::gather(input_tensor, dim, expanded_index_tensor, memory_config_value, optional_output_tensor_value);
 }
 
 }  // namespace ttnn::tosa

@@ -336,7 +336,7 @@ std::optional<manifest::RingBuffer> describe_ring_buffer(
         return std::nullopt;
     }
     // The header type is the run's, known only at run time, so the model holds it as a RingBuffer.
-    return visit_packet_header_type(
+    return visit_packet_header_type<tt_fabric::detail::ROUTER_RING_BUFFER_PACKET_HEADER_TYPES>(
         packet_header_config, [&]<typename Header>(std::type_identity<Header>) -> manifest::RingBuffer {
             return manifest::register_ring_buffer<Header>(
                 static_cast<uint32_t>(address), static_cast<uint32_t>(num_slots), static_cast<uint32_t>(slot_size));

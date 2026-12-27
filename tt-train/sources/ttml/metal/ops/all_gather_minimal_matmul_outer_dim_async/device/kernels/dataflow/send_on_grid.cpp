@@ -110,6 +110,7 @@ void kernel_main() {
     constexpr uint32_t slot_header_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t K_block_tiles = get_compile_time_arg_val(9);
     constexpr uint32_t batch = get_compile_time_arg_val(10);
+    constexpr bool start_barrier = get_compile_time_arg_val(11) == 1;
     static_assert(chunk_tiles % K_block_tiles == 0, "a K chunk is a whole number of K blocks");
     static_assert(slot_packets >= 2 && slot_packets % 2 == 0, "the slots are split into a filling and a sending half");
     static_assert(slot_packets <= 32, "slots are flagged in 32-bit masks");
@@ -138,6 +139,11 @@ void kernel_main() {
     // The sender at our own core on the next device, which forwards what we send it.
     const uint32_t peer_sender_noc_x = get_arg_val<uint32_t>(argidx++);
     const uint32_t peer_sender_noc_y = get_arg_val<uint32_t>(argidx++);
+    // With start_barrier: its global semaphore, and the sender on the next device that writes into this device's
+    // buffer over this link (the other direction's sender there).
+    const uint32_t barrier_sem_addr = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
+    const uint32_t barrier_peer_noc_x = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
+    const uint32_t barrier_peer_noc_y = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
 
     tt::tt_fabric::RoutingPlaneConnectionManager connection;
     tt::tt_fabric::common::experimental::open_connections(connection, 1, argidx);
@@ -209,6 +215,19 @@ void kernel_main() {
         inc_header->command_fields.unicast_seminc.val = kNotifyValue;
         send_packet(reinterpret_cast<uint32_t>(inc_header), sizeof(PACKET_HEADER_TYPE));
     };
+
+    if constexpr (start_barrier) {
+        // Tell the sender that writes into this device's buffer over this link that the device is in the call,
+        // and wait for the same word from it before writing into its device's buffer.
+        inc_header->command_fields.unicast_seminc.noc_address = safe_get_noc_addr(
+            static_cast<uint8_t>(barrier_peer_noc_x),
+            static_cast<uint8_t>(barrier_peer_noc_y),
+            barrier_sem_addr,
+            edm_to_local_chip_noc);
+        inc_header->command_fields.unicast_seminc.val = 1;
+        send_packet(reinterpret_cast<uint32_t>(inc_header), sizeof(PACKET_HEADER_TYPE));
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 1);
+    }
 
     SendCursor cursor(schedule_arg_idx, K_tiles, chunk_tiles);
     std::array<uint64_t, slot_packets> slot_notify_inc{};
@@ -401,6 +420,10 @@ void kernel_main() {
         if (relay_credits[s] > 0) {
             noc_semaphore_inc(get_noc_addr(stripe_sem_addrs[s]), -(relay_credits[s] << kRelayCountShift));
         }
+    }
+    if constexpr (start_barrier) {
+        // Only this call's count: the neighbour may already have sent the next call's.
+        noc_semaphore_inc(get_noc_addr(barrier_sem_addr), -1);
     }
 
     noc_async_write_barrier();
