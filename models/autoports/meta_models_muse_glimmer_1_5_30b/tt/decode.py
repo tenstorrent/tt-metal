@@ -208,11 +208,10 @@ class Decode:
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
         def sdpa(cores=sd):
-            if self.joint:  # E and EU in one place, then QU and EACCU (common.hpp)
-                prep_at = {i: off[i] for i in (35, 39, 40)}
+            if self.joint:  # E and EU in one place (common.hpp)
+                prep_at = off[40]
                 cb(4 * maxb * 2048, cores, fd(47, ttnn.bfloat16, 512, te), fd(40, ttnn.bfloat16, 2048))
-                cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9 * self.joint // 4, cores)
-                off.update(prep_at)  # the kernels' addresses of these numbers are the prep cores'
+                off[40] = prep_at  # the kernels' addresses of these numbers are the prep cores'
             else:
                 e16(47, 4 * maxb, cores)
             v32(49, 2, cores), v32(53, 2, cores)
@@ -227,9 +226,13 @@ class Decode:
 
         def sums():  # groups: partial sums of a unit's rows (common.hpp, UNIT) between the chunks of shared blocks
             if self.groups:
+                keep = dict(off)
                 for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
                     if cores:
                         q32(48, 5 * (1 if self.joint else 4), cores)  # joint: single rows only
+                        if self.joint:  # QU and EACCU
+                            cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9 * self.joint // 4, cores)
+                off.update(keep)
 
         if self.rows <= 16:
             act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
