@@ -550,6 +550,7 @@ if __name__ == "__main__":
     parser.add_argument("--gathers", type=int, nargs="+", choices=range(4))
     parser.add_argument("--probe-v", action="store_true")
     parser.add_argument("--probe-peers", action="store_true")
+    parser.add_argument("--query-bits", nargs="+", type=int, choices=range(7))
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ragged", action="store_true")
     args = parser.parse_args()
@@ -574,6 +575,15 @@ if __name__ == "__main__":
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        exercise(dev, args)
+        if args.query_bits:
+            if args.modes != [4]:
+                raise ValueError("Query precision sweep requires --modes 4")
+            for bits in args.query_bits:
+                os.environ["CASCADE_QUERY_BITS"] = str(bits)
+                print("query bits", bits, flush=True)
+                exercise(dev, args)
+                ttnn.synchronize_device(dev)
+        else:
+            exercise(dev, args)
     finally:
         ttnn.close_mesh_device(dev)

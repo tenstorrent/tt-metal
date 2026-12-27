@@ -21,6 +21,14 @@ def projection_mode():
     return mode
 
 
+def query_bits():
+    """Fractional bits retained in the per-eight-channel query grid in mode 4."""
+    bits = int(os.getenv("CASCADE_QUERY_BITS", "0"))
+    if bits not in range(7):
+        raise ValueError("Use 0 for BF16 components or a Q grid with 1..6 fractional bits")
+    return bits
+
+
 def split_keys():
     active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "").split(",") if i}
     if not active.issubset((5, 12, 19, 26, 33, 42)) or active and projection_mode() < 3:

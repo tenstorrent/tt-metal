@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "attention_query.hpp"
+#include "face_split.hpp"
 
 #ifdef SPLIT_QUERY
 #ifdef TRISC_MATH
@@ -26,7 +27,16 @@ template <int rows>
 inline void emit_query() {
     mul_binary_tile_init();
     for (uint32_t i = 0; i < rows; ++i) {
-        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_query_projection, (rows), i, VectorMode::RC));
+#ifdef GQA_QUERY_BITS
+        // Each projection worker owns one 32-channel tile. Adjust the
+        // 32 Q tiles while leaving both K and V rounding unchanged.
+        if (get_arg_val<uint32_t>(0) < 32) {
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, GQA_QUERY_BITS, rows), i, VectorMode::RC));
+        } else
+#endif
+        {
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_query_projection, (rows), i, VectorMode::RC));
+        }
     }
     tile_regs_commit();
     tile_regs_wait();

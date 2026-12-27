@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 import ttnn
 
-from .attention import projection_mode
+from .attention import projection_mode, query_bits
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -731,6 +731,8 @@ def run(
                 defines.append(("SPLIT_KEY", "1"))
         if attention_mode == 4:
             defines.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
+            if qbits := query_bits():
+                defines.append(("GQA_QUERY_BITS", str(qbits)))
     if split_mixed:
         defines.append(("SPLIT_GQA_POST", "1"))
     if wide_projection:
