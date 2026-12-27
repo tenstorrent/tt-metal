@@ -71,10 +71,14 @@ class Sampler:
         histogram="fused",
         parallel_rows=True,
         row_lut=None,
+        logit_center=0,
     ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
         self.mesh = mesh
+        if logit_center not in (0, 20, 24):
+            raise ValueError("Invalid logit center for sampling")
+        self.logit_center = logit_center
         self.workers = _grid(0, 0, 7, 7)
         self.helpers = [ttnn.CoreCoord(10, i) for i in range(2)]
         self.all_cores = self.workers.merge(_grid(10, 0, 10, 1))
@@ -202,6 +206,8 @@ class Sampler:
             defines.append(("FAST_PEAK", "1"))
             if batch in self.singleton_bound:
                 defines.append(("BOUND_SUM", "1"))
+                if self.logit_center:
+                    defines.append(("LOGIT_CENTER", str(self.logit_center)))
         if not sharded and self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         program.kernels = [
@@ -260,6 +266,8 @@ class Sampler:
             defines.append(("FAST_PEAK", "1"))
             if batch in self.singleton_bound:
                 defines.append(("BOUND_SUM", "1"))
+                if self.logit_center:
+                    defines.append(("LOGIT_CENTER", str(self.logit_center)))
         if not sharded and self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         if self.bank_lut:

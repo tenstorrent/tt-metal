@@ -105,6 +105,11 @@ class Model:
         print("Cascade residual", self.residual_dtype, "grouped", grouped, flush=True)
         self.capacity = batch_size
         self.context = context
+        self.logit_center = int(os.getenv("CASCADE_LOGIT_CENTER", "0"))
+        if self.logit_center not in (0, 20, 24):
+            raise ValueError("CASCADE_LOGIT_CENTER must be 0, 20 or 24")
+        if self.logit_center:
+            print("Cascade pre-pack logit subtraction", self.logit_center, flush=True)
         self.traces = {}
         self.rings = {}
         self.handoff = int(os.getenv("CASCADE_L1_HANDOFF", "1"))
@@ -200,7 +205,18 @@ class Model:
             if observe is not None:
                 observe(i, x)
         if head:
-            run(self.mesh, batch, "LM_HEAD", 1024, x, self.norm, self.head, None, self.logits)
+            run(
+                self.mesh,
+                batch,
+                "LM_HEAD",
+                1024,
+                x,
+                self.norm,
+                self.head,
+                None,
+                self.logits,
+                logit_center=self.logit_center,
+            )
 
     def _copy(self, x, dst):
         ttnn.copy_host_to_device_tensor(host_tensor(self.mesh, x), dst)
@@ -209,7 +225,7 @@ class Model:
     def sampler(self):
         from .sampler import Sampler
 
-        return Sampler(self.mesh)
+        return Sampler(self.mesh, logit_center=self.logit_center)
 
     def warmup(self, batch, sample=False):
         """Compile every program for this bucket before the first capture."""
@@ -283,9 +299,12 @@ class Model:
         # and converting. Full-tile consumers can still request 32 rows.
         if first < 0 or batch < 1 or first + batch > 32:
             raise ValueError("Logit window outside the final tile")
-        return torch.cat(
+        host = torch.cat(
             [ttnn.to_torch(t).view(32, -1)[first : first + batch] for t in ttnn.get_device_tensors(self.logits)], dim=1
         ).float()
+        # Return absolute FP32 scores for host penalties, logprobs and replay.
+        # On-device softmax and argmax only need score differences.
+        return host.add_(self.logit_center) if self.logit_center else host
 
     def decode_device(self, tokens, start_pos, slots, page_table, *, reload_inputs, reload_page_table):
         batch = len(slots)

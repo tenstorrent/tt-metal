@@ -15,10 +15,20 @@ inline uint32_t tail_key(int32_t max_q) {
 // in full. The resulting upper bound can only certify a singleton
 // when the exact radix evaluation would have selected one as well.
 inline bool certify_peak(uint32_t core, volatile Scratch* s, uint32_t best, int32_t max_q, uint32_t scale, uint32_t p) {
-    if (max_q < (24 << 16) || max_q >= (128 << 16) || scale < 94548 || p > (1 << 24) * 63 / 64) {
+#ifdef LOGIT_CENTER
+    static_assert(LOGIT_CENTER == 20 || LOGIT_CENTER == 24);
+    constexpr int32_t minimum_peak = (24 - LOGIT_CENTER) << 16;
+#else
+    constexpr int32_t minimum_peak = 24 << 16;
+#endif
+    if (max_q < minimum_peak || max_q >= (128 << 16) || scale < 94548 || p > (1 << 24) * 63 / 64) {
         return false;
     }
+#ifdef LOGIT_CENTER
+    const uint32_t cut = max_q < (24 << 16) ? centered_tail_key(max_q) : tail_key(max_q);
+#else
     const uint32_t cut = tail_key(max_q);
+#endif
     uint64_t mass = uint64_t(N) << 17;
     if (best > cut) {
         for (uint32_t block = 0; block < N; block += span) {

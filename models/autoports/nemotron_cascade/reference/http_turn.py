@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from ..serving.replay import validate
+from ..serving.replay import capture_logits, validate
 from .compare import compare
 
 
@@ -16,9 +16,7 @@ def score(folder, golden, adapter=None):
     cases = [json.loads(line) for line in (folder / "teacher-plan.jsonl").read_text().splitlines()]
     total = validate(cases)
     width = golden["logits"].shape[1]
-    path = folder / "teacher-logits.bf16"
-    assert path.stat().st_size == total * width * 2
-    scores = torch.from_file(str(path), size=total * width, dtype=torch.bfloat16).view(total, width)
+    scores = capture_logits(folder, total, width)
     tokens = golden["tokens"].flatten().tolist()
     offset = 0
     matches = []

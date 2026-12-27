@@ -126,6 +126,24 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def capture_path(folder, count, width=VOCAB):
+    paths = [folder / name for name in ("teacher-logits.bf16", "teacher-logits.fp32")]
+    files = [path for path in paths if path.exists()]
+    if len(files) != 1:
+        raise ValueError("Expected exactly one teacher logit capture")
+    path = files[0]
+    assert path.stat().st_size == count * width * (4 if path.suffix == ".fp32" else 2)
+    return path
+
+
+def capture_logits(folder, count, width=VOCAB):
+    import torch
+
+    path = capture_path(folder, count, width)
+    dtype = torch.float32 if path.suffix == ".fp32" else torch.bfloat16
+    return torch.from_file(str(path), size=count * width, dtype=dtype).view(count, width)
+
+
 def replay():
     path = Path("teacher-plan.jsonl")
     print("Replaying plan SHA256", digest(path), flush=True)
@@ -158,7 +176,7 @@ def replay():
             usage = data["usage"]
             assert usage["prompt_tokens"] == len(case["prompt"]) and usage["completion_tokens"] == len(expected)
             count += len(actual)
-            assert Path("teacher-logits.bf16").stat().st_size == count * VOCAB * 2
+            capture_path(Path.cwd(), count)
             record = dict(
                 task=case["task"], turn=case["turn"], id=data["id"], usage=usage, elapsed=time.perf_counter() - start
             )
@@ -175,19 +193,19 @@ def compare(control, trial, out, *, equal_columns=0):
     assert digest(left) == digest(right)
     cases = list(records(left))
     total = validate(cases)
-    arrays = []
-    for folder in (control, trial):
-        path = folder / "teacher-logits.bf16"
-        assert path.stat().st_size == total * VOCAB * 2
-        arrays.append(torch.from_file(str(path), size=total * VOCAB, dtype=torch.bfloat16).view(total, VOCAB))
+    arrays = [capture_logits(folder, total) for folder in (control, trial)]
     if equal_columns:
         if not 1 <= equal_columns <= VOCAB // 4:
             raise ValueError("Invalid count of retained BF16 columns")
         # Interpret raw bits so a sign change on a zero is also detected.
-        left, right = [a.view(torch.int16).view(total, 4, -1)[:, :, :equal_columns] for a in arrays]
-        if not torch.equal(left, right):
-            raise ValueError(f"Retained BF16 logits differ within the first {equal_columns} columns per rank")
-        print(json.dumps(dict(equal_columns_per_rank=equal_columns, exact_logits=left.numel())))
+        for start in range(0, total, 128):
+            left, right = [
+                a[start : start + 128].view(-1, 4, VOCAB // 4)[:, :, :equal_columns].float().view(torch.int32)
+                for a in arrays
+            ]
+            if not torch.equal(left, right):
+                raise ValueError(f"Retained BF16 logits differ within the first {equal_columns} columns per rank")
+        print(json.dumps(dict(equal_columns_per_rank=equal_columns, exact_logits=total * 4 * equal_columns)))
     index = 0
     summaries = {}
     with out.open("x") as f:

@@ -11,7 +11,8 @@ from ..tt.generator_vllm import PromptCascadeForCausalLM
 class Trajectory:
     """Record the real next-token distribution before imposing the teacher token."""
 
-    def __init__(self, plan, output):
+    def __init__(self, plan, output, *, center=0):
+        self.center = center
         self.plan = iter(plan)
         self.output = output
         self.case = None
@@ -48,10 +49,18 @@ class Trajectory:
         if logits.shape != (1, 1, 131072) or self.case is None:
             raise ValueError("Teacher requires one full-vocabulary logit vector")
         raw = logits.detach().cpu()
-        encoded = raw.bfloat16()
-        if not torch.isfinite(raw).all() or not torch.equal(encoded.float(), raw):
+        # Model.read has already restored the scalar in FP32. Require the
+        # packed BF16 representation to round-trip and store the restored
+        # values without rounding them a second time.
+        if self.center:
+            encoded = raw.float()
+            restored = (encoded - self.center).bfloat16().float() + self.center
+        else:
+            encoded = raw.bfloat16()
+            restored = encoded.float()
+        if not torch.isfinite(raw).all() or not torch.equal(restored, raw):
             raise ValueError("Refusing to truncate or record non-finite logits")
-        self.output.write(encoded.view(torch.uint16).numpy().tobytes())
+        self.output.write(encoded.view(torch.uint8).numpy().tobytes())
         reply = self.case["reply"]
         forced = logits.new_full(logits.shape, -float("inf"))
         forced[0, 0, reply[self.index]] = 0
@@ -68,8 +77,9 @@ class TeacherCascadeForCausalLM(PromptCascadeForCausalLM):
     def __init__(self, generator):
         super().__init__(generator)
         self.plan = Path("teacher-plan.jsonl").open()
-        self.output = Path("teacher-logits.bf16").open("xb")
-        self.teacher = Trajectory(map(json.loads, self.plan), self.output)
+        center = generator.model.logit_center
+        self.output = Path("teacher-logits.fp32" if center else "teacher-logits.bf16").open("xb")
+        self.teacher = Trajectory(map(json.loads, self.plan), self.output, center=center)
 
     def prefill_forward(self, tokens, start_pos, prompt_lens, page_table, kv_cache, **kwargs):
         if kwargs.get("sampling_params") is not None:

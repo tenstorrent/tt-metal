@@ -4,6 +4,12 @@
 // Host exercise of the exact sampler arithmetic, without opening a device.
 #include "../tt/kernels/sample_math.hpp"
 
+extern "C" void tail_keys(uint32_t* out, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        out[i] = cascade_sample::centered_tail_key(i);
+    }
+}
+
 extern "C" void draws(uint32_t* out, const uint64_t* seeds, uint32_t streams, uint32_t length) {
     for (uint32_t i = 0; i < streams; ++i) {
         for (uint32_t position = 0; position < length; ++position) {

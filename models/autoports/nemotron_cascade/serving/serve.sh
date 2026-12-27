@@ -31,7 +31,7 @@ elif [[ ${1:-} == --device-sampling || ${1:-} == --prefix ]]; then
 elif [[ $1 == --teacher-replay ]]; then
     # The diagnostic has a fixed, local request sequence and must never
     # process ordinary traffic. An HTTP request cannot enable this mode.
-    [[ -s teacher-plan.jsonl && ! -e teacher-logits.bf16 ]]
+    [[ -s teacher-plan.jsonl && ! -e teacher-logits.bf16 && ! -e teacher-logits.fp32 ]]
     class=serving.teacher:TeacherCascadeForCausalLM
     prefix=--enable-prefix-caching
     scheduling=--async-scheduling

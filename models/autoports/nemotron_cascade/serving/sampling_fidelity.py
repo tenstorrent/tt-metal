@@ -138,6 +138,18 @@ def check_kernel(table):
         kernels = ctypes.CDLL(str(lib))
     ptr = ctypes.c_void_p
     u32 = ctypes.c_uint32
+    kernels.tail_keys.argtypes = [ptr, u32]
+    kernels.tail_keys.restype = None
+    cuts = np.empty(24 << 16, dtype=np.uint32)
+    kernels.tail_keys(cuts.ctypes.data, cuts.size)
+    # Exhaust every Q16 maximum in [0,24). Check both that each
+    # threshold has an exact BF16 representation and that the tail
+    # bound never drops any key nearer than 16 from the maximum.
+    bits = np.where(cuts >= 32768, cuts ^ 32768, cuts ^ 65535)
+    thresholds = (bits << 16).view(np.float32)
+    np.testing.assert_array_equal(thresholds, (np.arange(cuts.size) >> 13) / 8 - 16)
+    assert np.all(thresholds * 65536 <= np.arange(cuts.size) - (16 << 16))
+    assert table[16 << 16] <= (1 << 17)
     kernels.rates.argtypes = [ptr, ptr, u32, ctypes.c_int32, u32, ptr]
     kernels.rates.restype = None
     lut = LUT.astype(np.uint32)

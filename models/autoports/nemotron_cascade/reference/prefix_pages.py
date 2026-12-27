@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from ..serving.replay import validate
+from ..serving.replay import capture_logits, validate
 from ..tt.prefix import PromptCache
 
 
@@ -55,10 +55,11 @@ def request(adapter, cache, case, start, table):
             prefill_sampling_mask=[stop == end],
         )
         start = stop
-    parts = [logits[0, 0].bfloat16().clone()]
+    dtype = torch.float32 if adapter.generator.model.logit_center else torch.bfloat16
+    parts = [logits[0, 0].to(dtype).clone()]
     for i in range(end, tokens.shape[1]):
         item = adapter.decode_forward(tokens[:, i : i + 1], torch.tensor([i], dtype=torch.int32), table, cache)
-        parts.append(item[0, 0].bfloat16().clone())
+        parts.append(item[0, 0].to(dtype).clone())
     adapter.release_request(0)
     return torch.stack(parts)
 
@@ -117,9 +118,7 @@ def main():
     n = validate(cases)
     turns = cases[:9]
     assert len(turns[-1]["prompt"]) == 12693 and len(turns[-1]["reply"]) == 488
-    path = options.http / "teacher-logits.bf16"
-    assert path.stat().st_size == n * 131072 * 2
-    http = torch.from_file(str(path), size=n * 131072, dtype=torch.bfloat16).view(n, -1)
+    http = capture_logits(options.http, n)
     cfg = AutoConfig.from_pretrained(Weights().path, local_files_only=True)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(

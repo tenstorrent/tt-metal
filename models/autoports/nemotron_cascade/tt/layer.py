@@ -139,6 +139,7 @@ def run(
     packed_head_clients=0,
     handoff=0,
     handoff_last=False,
+    logit_center=0,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -564,6 +565,10 @@ def run(
             defines.append(("BFP8_UP", "1"))
         if aux[1].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_DOWN", "1"))
+    if logit_center:
+        if mode != "LM_HEAD" or logit_center not in (20, 24):
+            raise ValueError("Only the LM head supports 20 or 24 logit centering")
+        defines.append(("LOGIT_CENTER", str(logit_center)))
     if mode == "LM_HEAD" and up.dtype == ttnn.bfloat8_b:
         defines.append(("BFP8_HEAD", "1"))
         if down is not None:

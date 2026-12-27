@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from .replay import VOCAB, compare, prepare_recorded, records
+from .replay import VOCAB, capture_logits, compare, prepare_recorded, records
 from .teacher import Trajectory
 
 
@@ -77,6 +77,33 @@ def check(root):
             assert row["control_margin"] == 2
         else:
             assert row["trial"] == 3 and row["kl"] == 0
+    for center in (20, 24):
+        folder = root / str(center)
+        folder.mkdir()
+        (folder / "teacher-plan.jsonl").write_bytes(plan.read_bytes())
+        path = folder / "teacher-logits.fp32"
+        # This residual can represent a score difference far smaller than
+        # a single BF16 ULP around 20 or 24. Include every finite BF16 key.
+        residual = torch.arange(1 << 16, dtype=torch.int32).short().view(torch.bfloat16).float()
+        residual = residual[residual.isfinite()]
+        raw = torch.zeros(1, 1, VOCAB)
+        raw[0, 0, : len(residual)] = residual + center
+        assert not torch.equal(raw, raw.bfloat16().float())
+        with path.open("xb") as f:
+            teacher = Trajectory(cases, f, center=center)
+            for case in cases:
+                tokens = torch.tensor([case["prompt"]])
+                teacher.prompt(tokens, 0, tokens.numel(), True)
+                reject(lambda: teacher.force(torch.full_like(raw, float("nan"))))
+                reject(lambda: teacher.force(torch.full_like(raw, 1.12513)))
+                teacher.force(raw)
+                teacher.check_input(torch.tensor([[4]]), torch.tensor([tokens.numel()]))
+                teacher.force(raw)
+        loaded = capture_logits(folder, 8)
+        assert loaded.dtype == torch.float32 and torch.equal(loaded, raw.view(1, -1).expand(8, -1))
+        reject(lambda: compare(control, folder, folder / "bad.jsonl", equal_columns=2048))
+        (folder / "teacher-logits.bf16").touch()
+        reject(lambda: capture_logits(folder, 8))
     print("Teacher forcing, corruption checks, exact logits, top-1 and KL passed")
 
 

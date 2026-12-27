@@ -289,6 +289,13 @@ inline void project(uint32_t input, uint32_t kt) {
         }
         cb_pop_front(weights, 4);
     }
+#ifdef LOGIT_CENTER
+    // The packed BF16 ULP is coarse near the usual peak. Move the
+    // interesting scores toward zero while they are still in FP32.
+    static_assert(LOGIT_CENTER == 20 || LOGIT_CENTER == 24);
+    binop_with_scalar_tile_init();
+    sub_unary_tile<true, active_iterations>(0, LOGIT_CENTER == 20 ? 0x41a00000u : 0x41c00000u, active_rows);
+#endif
     emit();
 #ifndef LM_HEAD
     cb_pop_front(input, kt);

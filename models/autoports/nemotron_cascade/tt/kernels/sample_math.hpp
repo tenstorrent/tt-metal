@@ -20,6 +20,22 @@ inline int32_t q16(uint32_t key) {
                                       : mantissa >> (-shift);
     return v & 32768 ? -mag : mag;
 }
+// For centered outputs with maximum in [0,24), choose the
+// greatest multiple of 1/8 at or below maximum-16. It lies in
+// [-16,8), exactly representable in BF16. Encode directly to
+// avoid floating-point instructions on the data movement RISC.
+inline uint32_t centered_tail_key(int32_t max_q) {
+    const int32_t eighths = (max_q >> 13) - 128;
+    if (eighths == 0) {
+        return ordered(0);
+    }
+    const uint32_t mag = eighths < 0 ? -eighths : eighths;
+    uint32_t e = mag >= 16 ? 4 : 0;
+    e += (mag >> e) >= 4 ? 2 : 0;
+    e += (mag >> e) >= 2;
+    const uint32_t bits = ((123 + e) << 7) + (mag << (7 - e));
+    return ordered(bits | (eighths < 0 ? 32768 : 0));
+}
 // exp((x-max)/T), fixed point with 40 fractional bits. The table stores
 // 2**(-i/4096) in Q31; a power-of-two shift accounts for whole exponents.
 inline uint64_t weight(uint32_t key, int32_t peak, uint32_t scale, const volatile uint32_t* lut) {

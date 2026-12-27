@@ -141,6 +141,7 @@ class Prompt:
                 None,
                 m.logits,
                 metadata=tail_meta,
+                logit_center=m.logit_center,
                 packed_head_clients=0 if packed is None else packed.clients,
             )
 
@@ -172,7 +173,7 @@ class Prompt:
             if observe is not None:
                 observe(i, x)
         if head:
-            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
+            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits, logit_center=m.logit_center)
 
     def guard_table(self):
         first = self.model.pages
