@@ -553,14 +553,6 @@ std::pair<double, Parts> head_cost(
         {"se", round_us(shared_expert_us)},
         {"chain", round_us(router_stage_us)},
         {"wring", int64_t(sizing.w_ring_slots)},
-        {"engine_weight_bytes", sizing.w_packed_tiles * sizing.w_tile_bytes},
-        {"engine_weight_reads", sizing.w_ring_slots ? row_chunks : 1},
-        {"shared_input_step_bytes", sizing.shared_input_step_bytes(shape.row_blocks)},
-        // Critical-path tile products before the cost model adds rounds,
-        // transport and other overhead. Count the widest column in each phase.
-        {"up_tile_products", row_chunks * row_tiles_per_core * hidden_tiles * gate_up_width},
-        {"down_tile_products", row_chunks * row_tiles_per_core * shared_expert_tiles * down_width},
-        {"router_tile_products", row_chunks * row_tiles_per_core * expert_tiles_per_column * hidden_tiles_per_chip},
     };
     return {total_us, parts};
 }
