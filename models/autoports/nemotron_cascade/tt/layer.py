@@ -193,7 +193,7 @@ def run(
                 raise ValueError("Unsupported paired expert relay schedule")
             if expert_relay < 15:
                 early_scatter = reader_gather = 0
-            elif x.shape[-2] > 128:
+            elif x.shape[-2] > 128 or independent_rows:
                 assert early_scatter == 1 and reader_gather == 3 and ring_finish == 3
                 if expert_relay == 31:
                     # Consume the staged pair everywhere before overwriting it.

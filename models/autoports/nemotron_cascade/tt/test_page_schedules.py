@@ -39,7 +39,7 @@ def inputs(root, seed, length):
         yield f"partial-{n}", tokens[:n]
 
 
-def compare(m, seed, root, length, faces, packing, bursts):
+def compare(m, seed, root, length, faces, packing, bursts, paired=False):
     mesh = m.mesh
     m.allocate_cache(8225, 128)
     page = next(p for p in (m.prompt.wide, *m.prompt.intermediate, m.prompt.bulk) if p.length == length)
@@ -51,6 +51,9 @@ def compare(m, seed, root, length, faces, packing, bursts):
         modes = ["control", "early", "offset", "both", "packet"]
     if bursts:
         modes = [12, 7, 14, 21, 28, 42]
+    if paired:
+        assert length == 128
+        modes = ["page-7", "page-15", "independent-7", "independent-23", "independent-31"]
     traces = []
 
     def schedule(mode):
@@ -59,6 +62,24 @@ def compare(m, seed, root, length, faces, packing, bursts):
 
         def step(*args, **kwargs):
             if kwargs.get("prompt_groups"):
+                if paired:
+                    assert kwargs["wide_expert"] and kwargs["packed_rank"]
+                    buckets, relay = mode.split("-")
+                    if buckets == "independent":
+                        kwargs.update(
+                            shared_tail=0,
+                            local_relay=2,
+                            share_up=3,
+                            reader_gather=3,
+                            early_scatter=1,
+                            page_pack=0,
+                            overlap_prefix=1,
+                            local_moves=3,
+                            row_offsets=3,
+                            independent_rows=True,
+                        )
+                    with patch.dict(os.environ, CASCADE_EXPERT_RELAY=relay):
+                        return original(*args, **kwargs)
                 if bursts:
                     kwargs.update(expert_burst=mode)
                     return original(*args, **kwargs)
@@ -128,6 +149,7 @@ if __name__ == "__main__":
     group = p.add_mutually_exclusive_group()
     group.add_argument("--bursts", type=int, choices=[128, 256, 512, 1024])
     group.add_argument("--packing", action="store_true")
+    group.add_argument("--paired", action="store_true")
     group.add_argument("--faces", type=int, choices=[128, 256, 512, 1024])
     args = p.parse_args()
     torch.set_num_threads(4)
@@ -149,6 +171,7 @@ if __name__ == "__main__":
                 bool(args.faces),
                 args.packing,
                 bool(args.bursts),
+                args.paired,
             )
         finally:
             model.close()
