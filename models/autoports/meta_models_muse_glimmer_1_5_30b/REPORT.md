@@ -264,6 +264,15 @@ The rows share KV blocks where the pool is smaller than rows x context; the byte
 | step | 14.32 / 14.12 | 19.68 / 18.19 |
 | time the weight streams stand still, without the time the KV reads need | 0.04 | 1.2 |
 
+The same at 131072:
+
+| ms per step: time / floor | 1 row | 16 rows |
+|---|---|---|
+| 39 sliding-window layers | 10.04 / 9.91 (258 us each / 254) | 11.48 / 10.57 (294 / 271) |
+| 13 full-attention layers | 4.19 / 4.19 (322 / 322) | 18.38 / 17.77 (1414 / 1367) |
+| head and the start of a step | 0.77 / 0.70 | 0.99 / 0.71 |
+| step | 15.00 / 14.80 | 30.85 / 29.05 |
+
 At 1 row the weight streams never wait: what is left is DRAM at 510 instead of 512 GB/s and 5 us at the start. At 16 rows they wait 23 us per layer for ring space, because the stages of a layer that need no weights are longer than what the ring (755 KB per core) has read ahead.
 
 The stages of one sliding-window layer (layer 24), us. They run one after another; the weights of a stage are read ahead into the ring, so a stage can take less than its DRAM time. "Matmul": its tile products at the measured rate of the kernel (34 and 36 cycles per tile of 8 and 16 rows, HiFi3).
