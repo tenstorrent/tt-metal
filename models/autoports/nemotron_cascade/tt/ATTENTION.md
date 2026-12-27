@@ -2234,3 +2234,340 @@ earlier reader-only regime still covers contexts 0 through
 the exact selector and verified all contexts 0 through 1048576
 with each of the eight possible thresholds. Staging, hook and
 host check 07:07:53–07:09:31 (.027 h versus .04 h estimated).
+
+### Sharing paired requests on four-plane caches
+
+The 110-worker prefill at T1024 with two K and two V planes
+issues 37 full streams when adjacent query groups share pages,
+compared with 65 if each group independently sources its
+data. At 1M this is approximately 39.73 GB and 69.79 GB.
+Their DRAM floors are 77.6 and 136.3 ms. Additional costs are
+a 64 KiB peer read and two rendezvous operations per shared
+page. With duplicate loads removed, a speedup of 8–30 ms
+over the two-NoC version seemed practical. Executing four
+QK plus two PV products sets a nominal HiFi4 floor of 86.73 ms,
+or 72.28 ms for three QK products and two PV products.
+
+At aa6c74bae36, `tt.test_attention_precision` with
+`--layers 12 --sizes 1024 128 --modes 4 --split-key
+--split-value --verify-joins --query-bits 4 --key-bits 5
+--probe-peers` used the same L5 teacher and L12 snapshot as
+before. The three-product test used `--round-query 1` and
+the four-product test `--round-query 0`. Each compared
+a paired pass, an independent-reader pass and a repeated
+paired pass, with `CASCADE_GQA_V_WRITER=0`. All active
+outputs matched exactly on every rank at T1024 and T128.
+The cold L12 tests also matched across sizes.
+
+| QK products | Last chunk | Paired, ms | Independent, ms | Paired repeat, ms |
+|---|---:|---:|---:|---:|
+| three | 1024 | 167.420 | 275.194 | 167.673 |
+| three | 128 | 26.290 | 36.466 | 26.545 |
+| four | 1024 | 178.080 | 283.669 | 178.913 |
+| four | 128 | 27.556 | 28.581 | 27.481 |
+
+Four products with paired readers save 7.43 ms at the final
+T1024 versus V on the writer. The extrapolated cold 1M saving
+is 22.8 s. Three products save a further 11 ms at final T1024
+but require a numerical change. Retain full arithmetic as the
+preferred high-accuracy configuration. For this cache layout,
+paired reading applies only to aligned prefill. The decode
+V streaming policy is independent.
+
+Estimate .025 h per paired test. Wait and notes covering
+07:09:31–07:11:47 took .038 h. The three-product (07:11:47)
+and four-product (07:12:36) tests took 49.01 s and 40.01 s
+(.014 and .011 h).
+
+### Choosing the single-user decode threshold
+
+The first test at ab8a0157dc3 used `--schedules writer
+--test-batch --modes 45v`. Both B1 and B16 used the early
+split. The second at 3ecd51c4c74 used the integrated B1
+control with `--schedules b1 --modes 45v`. At every width
+the full Q4K5 projection and both planes of K and V were
+present. Each paired test repeats the original eight-page
+threshold after the one-page measurement. All estimates
+in the table are traced per-layer µs. A dash denotes an
+untested context.
+
+| Prefix | Both-width test B1, old / early / old | Both-width test B16, old / early / old | B1-only test, old / early / old |
+|---|---|---|---|
+| 512 | 98.614 / 99.017 / 98.859 | 143.795 / 143.422 / 143.408 | 98.910 / 99.111 / 98.843 |
+| 4096 | 113.592 / 113.519 / 113.436 | 313.636 / 294.285 / 313.955 | 113.345 / 113.721 / 113.385 |
+| 8192 | 125.830 / 125.760 / 126.227 | 452.805 / 453.132 / 452.811 | — |
+| 12288 | — | — | 154.521 / 143.256 / 155.071 |
+| 16384 | 160.476 / 158.099 / 160.165 | 826.119 / 825.846 / 826.550 | 160.185 / 156.945 / 160.399 |
+| 24576 | 195.682 / 176.920 / 195.730 | 1062.249 / 1061.905 / 1062.684 | — |
+| 32768 | 212.330 / 194.924 / 212.009 | 1412.240 / 1411.067 / 1412.221 | 209.668 / 194.371 / 209.685 |
+| 49152 | 253.239 / 229.030 / 253.327 | 1984.099 / 1989.717 / 1982.078 | — |
+| 65536 | 285.290 / 268.778 / 283.843 | 2642.771 / 2645.725 / 2642.894 | 286.240 / 272.231 / 285.566 |
+
+Both jobs exited cleanly with exact all-rank, cross-schedule
+and B1-versus-B16 checks. At B1 and 32768 the integrated
+threshold saved 15.31 µs/layer, or 91.8 µs across six layers
+against 96 µs projected. At B16 the writer already runs above
+6143 tokens under the original threshold. The 4096 result
+suggests testing earlier streaming on the other batch sizes
+too. The two tests ran 07:27:56–07:28:57 UTC and 07:28:57–
+07:29:38 UTC (.017 h and .011 h versus .015 h projected each).
+Review and waiting after the paired test accounted for .244 h.
+
+3d13e5aaa13 adds `CASCADE_GQA_MULTI_STREAM` for split-value
+paths with B > 1. The default threshold is still eight pages
+per worker. At threshold one a six-user or seven-user request
+in a twelve-worker group activates the writer above 1535
+tokens instead of 12287. The per-group condition uses the actual
+allocated slots, so two different sequences can independently
+select the writer. The pre-implementation estimate from B16
+4096 was 90–110 µs across six layers at intermediate lengths.
+Even if present for all 483,974 measured Diamond steps this
+amounts to at most 53 s. The branch affects far fewer steps.
+The offline SFPI toolchain compiled reader and writer across
+all six widths. The opt-in test repeats the full-cache layout
+with both balanced rows and mixed lengths, keeping row zero
+fixed against the B1 controls. Implementation and validation
+07:30:15–07:32:17 UTC (.034 h versus .06 h estimated),
+overlapping timing projections in the eval notes.
+
+### Single-user short contexts
+
+At B1 the two stream thresholds are inert at length 128.
+The measured layer at prefix 512 takes about 99 µs, or
+594 µs summed over six layers. At 128 the input projection
+weight floor is 80.64 µs and the output projection floor is
+64.51 µs across six layers. KV contributes another 1.54 µs.
+The difference includes normalization, control, online
+reduction and TP. Estimate 3–7 µs of possible savings per
+layer from short transfers, or about 0.5–1.3 tokens/s/user
+at 174 tokens/s.
+
+53c5624d17f adds `CASCADE_GQA_B1_MOVE`, initially zero on
+every layer. Only split-V B1 with gather 3 can use these modes.
+
+* Bit 1 uses the 40 QKV producers for up to eight pages. Each
+  sends both halves of its two planes directly to local Q
+  or packed KV destinations. One barrier retires the entire
+  exchange. All 100 workers, including the four outside the
+  96-worker tree, read the same position for this branch.
+* Bit 2 uses the common wide projection's twelve-tile normalized
+  transfers so input math can start before all 84 operands arrive.
+  Bit 16 instead sends to the forty projection workers from the
+  84 normalized producers. The two settings are exclusive.
+  The original `gather_normalized` function moved unchanged from
+  the Mamba writer to `wide_gather.hpp`.
+* Bit 4 uses the barrier after output clearing to retire the
+  current KV append when the local tail already has that row.
+  A dual-NoC read still retains its preceding append fence.
+* Bit 8 initializes the local read-packet state once per output
+  worker before the transpose of all eight head rows.
+
+Offline SFPI passed NCRISC, BRISC and all three TRISCs for
+settings 0, 15 and 29. The B1 and B16 Mamba writers compiled
+with the shared helper. A C++ test extracted the actual
+`send_columns` function, substituted packet observers and
+checked every source and destination against the prior pull
+layout for page counts 0 through 8. It checked that no packet
+was duplicated or omitted and all 100 cores reached the barrier.
+Estimate .11 h, actual 07:33:40–07:38:23 UTC (.079 h),
+including coordination on the shared files.
+
+### Multi-user threshold results
+
+At 3d13e5aaa13, `--schedules multi --all-buckets --test-batch
+--mixed --modes 45v` passed equality against both the existing
+code and B1 at all eight contexts on all four devices. Other
+than row zero, mixed contexts repeat fractions 1/2, 1/4, 1/8
+and 1 of the specified prefix. Timing below is the midpoint
+of the original controls minus the one-page threshold in
+µs for one layer. Positive values indicate a saving.
+
+| Load | Batch | 1024 | 2048 | 4096 | 8192 | 12288 | 16384 | 24576 | 32768 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| balanced | 2 | -0.32 | -1.25 | 0.41 | -15.90 | -10.85 | -13.10 | -4.26 | 11.69 |
+| balanced | 4 | 0.29 | 0.11 | -12.51 | 0.27 | 1.33 | -1.75 | 0.11 | 0.75 |
+| balanced | 6 | 0.30 | -14.36 | -6.66 | 9.26 | 1.24 | 1.57 | -0.28 | 1.77 |
+| balanced | 8 | -0.32 | -16.10 | -4.77 | 13.88 | -0.34 | 0.24 | -0.74 | 0.76 |
+| balanced | 16 | -14.92 | -0.78 | 19.58 | 0.47 | 0.13 | -0.41 | 1.08 | -1.09 |
+| mixed | 2 | 0.10 | -0.18 | -0.14 | -12.36 | -3.12 | -23.41 | -11.24 | 0.03 |
+| mixed | 4 | 0.28 | -0.37 | 0.25 | -11.54 | -14.98 | -7.48 | -15.23 | -3.20 |
+| mixed | 6 | 0.10 | -0.32 | -10.52 | -3.59 | -3.83 | 6.34 | -19.98 | -16.60 |
+| mixed | 8 | -0.14 | -0.81 | -11.79 | -1.64 | -5.56 | 8.15 | -10.55 | -15.06 |
+| mixed | 16 | -8.57 | -8.11 | -1.88 | -4.38 | 0.07 | -15.34 | -64.92 | -100.00 |
+
+The writer threshold of eight remains preferable for B2 and up.
+At equal B8/8192 the control, one-page and repeat times were
+295.220, 281.066, 294.673 µs. Across six layers this saves 83.3
+µs, just below the 90–110 µs estimate. At mixed B16/32768 the
+same comparison gave 779.864, 881.237 and 782.615 µs. Sending
+V on the writer too soon introduces waits for the initial
+projection. The change also competes with requests already
+using both networks. Very uneven batch lengths are common
+when an evaluation client starts a new problem. Keep the
+extra setting available for diagnostics only. Estimated .025 h,
+actual 07:56:34–07:57:59 UTC (.024 h), plus .004 h for
+inspection. The run overlapped the probability study.
+
+### Short decode transfer results
+
+At 53c5624d17f these were the µs saved per layer against
+the midpoint of the original controls. The standalone trial
+ran the Q4K5 compensated path with two value planes and
+the one-page single-user threshold. For positions 0–1023
+the current row is included in the direct-gather limit of
+eight pages. The timings at 1023 and 1024 straddle this change.
+
+| Move mask | 128 | 192 | 255 | 256 | 512 | 1023 | 1024 | 4096 | 32768 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3.73 | 3.22 | 3.35 | 2.13 | 1.79 | 2.09 | -0.61 | 0.04 | 0.09 |
+| 2 | 7.19 | 7.46 | 7.26 | 7.90 | 7.42 | 8.33 | 7.96 | 9.85 | 3.24 |
+| 4 | -0.40 | 0.14 | -0.24 | 0.16 | 0.20 | 0.18 | 0.12 | 0.11 | -1.19 |
+| 8 | 0.15 | 0.10 | -0.36 | -0.24 | -0.02 | 0.43 | 0.15 | 0.25 | 0.18 |
+| 16 | 4.26 | 4.05 | 3.93 | 4.51 | 4.05 | 4.32 | 4.37 | 8.19 | 4.42 |
+| 7 | 11.82 | 11.50 | 11.62 | 11.67 | 7.97 | 11.13 | 8.21 | 10.17 | 4.72 |
+| 15 | 11.70 | 11.58 | 11.71 | 11.87 | 8.37 | 11.51 | 8.35 | 8.95 | 4.65 |
+| 21 | 6.44 | 7.91 | 8.41 | 6.07 | 4.73 | 8.09 | 4.92 | 8.22 | 4.39 |
+| 29 | 6.76 | 8.37 | 8.66 | 5.73 | 4.67 | 8.12 | 5.21 | 7.85 | 4.18 |
+
+All B1 variants matched on all four devices. The solo result
+also matched B16, including the 1023/1024 boundary. At 128
+the two controls were 99.211 and 98.288 µs. Mask 7 achieved
+86.927 µs, or 11.82 µs/layer against the 3–7 µs estimate.
+Across six layers this would save 70.9 µs, roughly 2.17
+tokens/s/user at 174 tokens/s. At 32768 the same setting
+measured 189.503 µs against 194.282 and 194.170 µs. Recommend
+7 for single-user decode. Mask 15 was marginally better on
+some short points but 1.22 µs slower at 4096. The non-mover
+settings used by other batches are unchanged. Estimated
+.03 h, actual 08:00:52–08:01:54 UTC (.017 h). Review, waiting
+and concurrent eval timing work 07:38:23–07:48:43 UTC (.172 h
+including .077 h also covered in eval notes).
+
+### Accuracy of the probability and value product
+
+The first four-plane cache results left L12 with a post-layer
+relative norm error of 0.0006469 and L19 with 0.0005288 under
+a fixed input. The next candidates were the exponent-to-FPU
+conversion, alignment of P and V within a group of eight
+positions, and the interaction between numerator and denominator.
+The goal was to improve the update while keeping the K and V
+storage, page contents and query/key grids unchanged. Changing
+the temporal V grid would require rewriting past V as new tokens
+in the same eight-row group arrive.
+
+`tt.attention_pv` at a23d6fa9cbd projects incoming TT residuals
+from the final 1024 rows of snapshot 20261227-034657-8df9c01ca0f
+with FP32 checkpoint weights. For twelve fixed causal positions
+it compares the update and residual to FP32 SDPA. Each case uses
+the same four Q4K5 products with the K8 alignment estimate, page
+maximum, denominator and inter-page rescaling as explicit in
+the script. The CPU model omits SFPU and TP error, assumes ideal
+QKV and O projections, and uses explicit FP32 exp. Within this
+model the probability-split forecast combines P before the
+V-low product and recomputes the denominator after the grid
+conversion. This forecasts sensitivity and is separate from
+the device check.
+
+| CPU estimate | L12 post | L19 post |
+|---|---:|---:|
+| FP32 P, unrestricted PV | .00017940 | .00007425 |
+| FP32 P, estimated PV alignment | .00037647 | .00025684 |
+| Truncated TF32 P, estimated PV alignment | .00037960 | .00027057 |
+| Nearest TF32 P and matched denominator | .00037582 | .00025509 |
+| Three-bit P grid and aligned residual product | .00017978 | .00007700 |
+| Four-bit P grid and aligned residual product | .00017994 | .00008027 |
+| Three-bit V grid per scalar | .00033874 | .00026039 |
+| Three-bit V grid per eight positions | .00034114 | .00026195 |
+
+The matched denominator improvement alone is small. Keep the
+original FP32 exponentials for the denominator. Add a three-bit
+grid to the operands sent to the FPU. One SFPU pass forms high
+and low BF16 tiles in groups of eight positions, followed by
+the four products of both probability and both value planes,
+all accumulated in one FP32 destination. A single extra CB of
+16 KiB per core holds eight transient BF16 tiles. The fixed-peak
+path waits for the last probability tile before starting PV.
+The existing `CASCADE_UNITY` experiment cannot be combined with
+this path. The paired selector is off by default. Use
+`CASCADE_PV_MODE=2` with mode 4 and split K/V layers, optionally
+limiting the work with `CASCADE_PV_LAYERS=12,19`. The selection
+is pinned at cache allocation. Both decode and prefill use the
+same per-layer flag and build key.
+
+Each selected layer adds two QK-equivalent matmuls with no
+additional DRAM transfers. At the last T1024 this adds a 28.9 ms
+HiFi4 floor on top of 86.7 ms for four QK and two PV products.
+The expected cost including the SFPU and extra L1 round trip
+is 55–80 ms there, or 28–41 s across the full 1M prefill for
+one affected layer. This estimate motivated per-layer selection.
+Forecast L12 and L19 post errors are around .0003 and .00025
+respectively once upstream projection error is included.
+
+Offline SFPI passed both decode extremes and all three prompt
+head counts. A CPU-only extraction of `weight_tiles`,
+`page_layers` and `Cache` confirmed that `roofline.check_precision`
+accepts matching bulk/page PV counts 1, 2 and 6. It rejected
+deliberately inconsistent counts. Cache selection rejected
+non-attention layer IDs. Estimated .20 h investigation and .25 h
+implementation. The first estimate and controls used 07:48:43–
+07:51:35 UTC (.048 h). Implementation, SFPI validation and
+metadata controls used 07:51:35–07:56:44 UTC (.086 h).
+The two CPU studies took .008 h and .012 h within the first
+interval. Estimated board time .04 h.
+
+#### Cheaper probability grids
+
+A second CPU pass compares all four aligned products with the
+original denominator in `tt.attention_pv --planes products`.
+Each entry is the relative post-layer norm on the same twelve
+rows. Omitting the smallest product here means dropping
+P-low times V-low.
+
+| Bits | Group | Products | L12 | L19 |
+|---:|---:|---:|---:|---:|
+| 3 | 8 | 4 | .00018093 | .00008709 |
+| 3 | 16 | 4 | .00018289 | .00009402 |
+| 3 | 32 | 4 | .00018379 | .00009931 |
+| 3 | 128 | 4 | .00019072 | .00010835 |
+| 4 | 16 | 4 | .00018122 | .00008468 |
+| 3 | 8 | 3 | .00018335 | .00009824 |
+| 3 | 16 | 3 | .00019066 | .00010767 |
+
+Retain all four products. A common four-bit grid over a
+sixteen-position face needs one local row maximum instead of
+two masked half-row maxima. It removes about 15–20 SFPU
+instructions per pair of vectors. At 8.59 billion scores
+for the final T1024, 110 workers, 32 lanes, two vectors per
+pair, this suggests a 13–18 ms saving before issue stalls or
+overlap. No extra workspace is needed. Further removing all
+the shuffles with a per-position grid fails the CPU test.
+`--planes columns` estimates best post errors .00034576 and
+.00022297 with two fractional bits. Adjacent pairs with
+three fractional bits give .00033197 and .00021154.
+
+The additional `--planes fixed` study holds the coarse spacing
+constant and models one stripe of eight consecutive pages.
+The comparison uses the actual running maximum through each
+page. A 1/32 grid yields .00018304 and .00009054, close to
+the four-bit face grid (.00018115 and .00008465). It avoids a
+peak estimate and uses one shared immediate. A CPU float
+control swept all 16,777,217 multiples of 2⁻²⁴ from zero through
+one. Adding 393216 then subtracting 393216 always rounded to
+the same 1/32 multiple as multiplying by 32, rounding to
+nearest even and dividing by 32. Smaller probabilities may
+still be represented only in the low plane, so check both the
+short and long device outputs.
+
+7dc4aa8c940 implements `CASCADE_PV_GRID=4x16` for the face-wide
+grid and `5x0` for fixed spacing. The default `3x8` retains the
+original SFPU split on paired layers. Independent prefill tests
+use `--pv-grids 4x16 5x0` on the same mesh. The compiled flags
+are shared between prompt and decode. Both alternatives passed
+offline SFPI for B1, B16 and three prefill head counts, including
+all three TRISCs at each width. Neither changes layer selection,
+CB usage or FPU work. Estimate .15 h. Investigation and
+implementation used 07:56:44–08:05:46 UTC (.151 h including
+the queue monitoring above). Product, column and fixed CPU
+estimates used .014, .018 and .016 h within this interval.
+A second CPU run produced the same logged original and product
+numbers exactly in .028 h.
