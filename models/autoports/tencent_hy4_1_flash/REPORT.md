@@ -1,4 +1,4 @@
-Status: current: soak of the first eval round's build with the fixed token reader (1ad471a7b39, drafter off) | started at: 2026-12-27T00:37:00Z | next: session 6 with the gated evals; drafter: soak with crossings of 2,048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: first eval round (session 6, build 1ad471a7b39, drafter off): speed, API tests, then the gated and the report-only evals | started at: 2026-12-27T01:33:00Z | next: checks and soak of 9c9cdc187cb with the drafter; prefill stages; fitted weights | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -11,7 +11,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 | Gate | Needed | Measured so far | Met | Commit |
 |---|---|---|---|---|
-| API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 0c4763cf7d0, drafter on |
+| API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 1ad471a7b39, drafter off; 0c4763cf7d0, drafter on |
 | Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 254.8 tok/s, first token 83 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 0c4763cf7d0, drafter on |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | not run (short: 2 of 2) | open | - |
 | Terminal-Bench 2.1, 10 tasks | >= 3 solved | not run | open | - |
@@ -118,6 +118,17 @@ The same build without the drafter, 21:06-21:10Z, same host load (first token co
 | 1 | 131072 | 159.9 | 230.9 | 23.55 / 0.322 | 23.89 / 0.433 |
 | 2 | 4096 | 87.3 | 110.3 in turns (without the server; `HY41_SPEC_USERS=2`, not served yet) | 0.86 / 0.220 | - |
 | 3 / 4 / 6 | 4096 | 79.9 / 73.6 / 59.2 | not used | 1.17 / 1.45 / 2.47 | - |
+
+**First eval round's build, 1ad471a7b39, drafter off** (session 6, 2026-12-27 01:37-02:05Z, host load 15 to 21): 128/128 with 1 user, 100 requests: **160.8 tok/s, first token 83.9 ms: COMPLETE**. First token by prompt length, random
+tokens, 2 each: 128 0.082, 512 0.116, 2048 0.272, 4096 0.564, 8192 1.158, 32768 5.158 s. The same request four times beside other users: 0 of 14 cases differ. Sweep on real text, 2,048 tokens each:
+
+| Users | Prompt | Tokens/s per user | Total | First token cold, s: first / mean / last user | First token, prompt cached, s |
+|---|---|---|---|---|---|
+| 1 | 4096 | 159.4 | 159.4 | 0.586 / 0.586 / 0.586 | 0.139 |
+| 2 | 4096 | 87.6 | 175.2 | 0.576 / 0.854 / 1.131 | 0.238 |
+| 3 | 4096 | 80.0 | 240.1 | 0.556 / 1.118 / 1.680 | 0.308 |
+| 2 | 32768 | 87.9 | 175.7 | 4.986 / 7.457 / 9.928 | 0.301 |
+| 8 | 131072 | no result: all eight decoded at one time for only 703 tokens, the tool wants more; again with longer replies | | | |
 
 ## 4. Accuracy
 
