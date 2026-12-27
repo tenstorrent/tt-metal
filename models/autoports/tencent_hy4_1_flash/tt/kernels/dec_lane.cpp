@@ -106,6 +106,22 @@ void kernel_main() {
             stamp(B, DM1, it, 1);
 #endif
         }
+#ifdef Q_XCHG  // tests: see dec_w_io.cpp. On lane 0
+        if (kind == SWA || kind == DSA) {
+            if (me != 0) {
+                ++ex;
+            } else {
+#if SEND
+                exchange(8, 128);
+#else
+                exchange(8, [&](uint32_t c, uint32_t src) {
+                    for (uint32_t i = 0; i < 8; ++i) noc_async_write(src + 128 * i, at(root, B + QIN + 128 * (4 * i + c)), 128);
+                    count_up(at(root, B + S_QIN));
+                });
+#endif
+            }
+        }
+#endif
         if (kind == DSA) {
 #if SEND
             sparse.item(r, l);

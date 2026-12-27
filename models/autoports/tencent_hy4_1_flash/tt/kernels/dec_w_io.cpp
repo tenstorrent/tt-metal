@@ -31,6 +31,15 @@ void kernel_main() {
     };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
+#ifdef ENG_EARLY  // the next item's results come before its input and go to a buffer of their own (EI)
+        const bool eng_next = it + 1 < item0 + items && entry(B, it + 1, ntab)[T_KIND] == ENG;
+#else
+        constexpr bool eng_next = false;
+#endif
+#ifdef Q_XCHG
+        const uint32_t ex = cnt[0];  // number of the item's first exchange, as the lanes count
+        cnt[0] += kind == START ? 0 : kind == ENG ? 5 : kind == MOE ? 3 : kind == SWA || kind == DSA ? 2 : 1;
+#endif
         if (kind == START) continue;
         if (kind == ENG) {
             take(H);
@@ -81,8 +90,16 @@ void kernel_main() {
             stream_owners(it);
         } else {
             take(H);
+#ifdef Q_XCHG  // tests: what an exchange of the query between the chips costs. Chip c gives the 32 values of cores 4 i + c
+            if (r == chip) {
+                const uint32_t lane = dsa::arg(dsa::A_LXY);
+                noc_async_write(B + OQA, at(lane, B + LS + (ex % GENS * 4 + chip) * PKT + bank * 128), 128);
+                count_up(at(lane, B + S_O));
+            }
+#else
             noc_async_write(B + OQA, at(root, B + QIN + 128 * w), 128);
             count_up(at(root, B + S_QIN));
+#endif
             if (kind == DSA) {  // the K cores of d_map.h: sums on cores 0-19, latent queries by way of the lanes
                 const uint32_t K0 = dsa::arg(dsa::A_B), LB = dsa::arg(dsa::A_L);
                 take(H);  // kv_a, 12 pieces: latent 8, krot, token key 2, head weights
@@ -148,7 +165,7 @@ void kernel_main() {
             stream_owners(it);
         }
         noc_async_writes_flushed();
-        wait_for(B + S_X, it + 2);
+        if (!eng_next) wait_for(B + S_X, it + 2);
         stamp(B, DM1, it, 4);
     }
     noc_async_full_barrier();

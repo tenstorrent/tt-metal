@@ -375,6 +375,9 @@ void kernel_main() {
         volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
         const uint32_t kind = t[T_KIND];
         if (kind == START) continue;
+#ifdef ENG_EARLY  // the engram projections need the token's rows, not the input: they are made while the item before is summed up
+        if (kind != ENG)
+#endif
         wait_sem(S_X, item + 1);
         STAMP_U(0);
         if (kind == MOE) {
@@ -550,7 +553,12 @@ void kernel_main() {
             ++att;
 #endif
         } else if (kind == ENG) {
+#ifdef ENG_EARLY
+            invalidate_l1_cache();  // no wait in front that would have done it
+#endif
+#ifndef ENG_FAKE  // tests, times only: rows of any step
             wait_feed(evw_at(t[T_SUB]), L(B + HDR)[H_FEED]);
+#endif
             mm<12, 15, 4>(evw_at(t[T_SUB]) + 64 + 768 * chip, OEG);
             ready();
         } else if (kind == DENSE) {

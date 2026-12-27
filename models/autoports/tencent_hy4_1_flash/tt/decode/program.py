@@ -13,7 +13,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels/")
 GRID = [(x, y) for y in range(10) for x in range(11)]
 SWA, DSA, MOE, DENSE, START, ENG, HEAD = range(7)
-SWITCHES = dict(dsa=[("DSA_FAST", "1")], lists=[("DSA_LISTS", "1")], late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")], ring=[])  # HY41_STEP1=name,name (default dsa,ring,page; empty: none): changes of the one-user program; the others are off (DESIGN.md, "The gap to the floor, one user")
+SWITCHES = dict(dsa=[("DSA_FAST", "1")], lists=[("DSA_LISTS", "1")], late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")], eng=[("ENG_EARLY", "1")], ring=[])  # HY41_STEP1=name,name (default dsa,ring,page; empty: none): changes of the one-user program; the others are off (DESIGN.md, "The gap to the floor, one user")
 BURST, APRON = 16384, 8192
 
 

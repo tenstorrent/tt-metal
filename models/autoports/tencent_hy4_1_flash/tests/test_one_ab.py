@@ -30,6 +30,8 @@ from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, 
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, SWITCHES
 
+# only here. engfake: the engram projections early and with rows of any step, for times only; englate: every other step's rows by the late way; qx: the query's parts exchanged between the chips
+EXTRA = dict(engfake=[("ENG_EARLY", "1"), ("ENG_FAKE", "1")], englate=[("ENG_EARLY", "1"), ("ENG_LATE", "1")], qx=[("Q_XCHG", "1")])
 PAGE = 0x29340  # k_a.cpp: KBLK + OFF_M
 LONG, P, SLOT, STEPS = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 131072, 2, 256
 
@@ -86,8 +88,8 @@ def main(out, bits, times, todo, how):
             hold = next((p for p in parts if p.startswith("hold")), None)
             slow = next((p for p in parts if re.fullmatch(r"ids\d+", p)), None)
             d.slots = s, 64 - s
-            d.defs = plain + [x for p in parts if p in SWITCHES for x in SWITCHES[p]] + [("DEC_LOG", "1")] * ("log" in parts) + ([("KV_HOLD", str(1350 * int(hold[4:])))] if hold else []) + ([("IDS_HOLD", str(1350 * int(slow[3:])))] if slow else [])
-            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", "greedy", f"x{k}", f"r{s}", hold, slow) for p in parts), v
+            d.defs = plain + [x for p in parts for x in (SWITCHES | EXTRA).get(p, [])] + [("DEC_LOG", "1")] * ("log" in parts) + ([("KV_HOLD", str(1350 * int(hold[4:])))] if hold else []) + ([("IDS_HOLD", str(1350 * int(slow[3:])))] if slow else [])
+            assert STEPS % k == 0 and all(p in SWITCHES | EXTRA or p in ("base", "log", "greedy", f"x{k}", f"r{s}", hold, slow) for p in parts), v
             sampler[v] = GREEDY if "greedy" in parts else Sampling(1.0, 1000)
             u.force([PAD_ID] * 3, 300, SLOT)
             d.run(k * n)
@@ -176,6 +178,10 @@ def main(out, bits, times, todo, how):
                 bad += ("page" in v.split("+")) != all(used) or ("page" not in v.split("+")) != (not any(used))
                 print(f"RES context {ctx}, {v}: words that are not 0 in the 16 K cores' 40 KB for `page`, by chip: {used}", flush=True)
                 free, more = behind(ctx, table, v)
+                if any(p.startswith("eng") for p in v.split("+")):  # both ways have to be taken in englate, the early one in eng
+                    n = ttnn.synchronize_device(m) or [ttnn.to_torch(t).numpy().reshape(110, -1).view(np.uint32)[d.ix[d.r.root], (M.HIST + 8192) // 4 :][:2].tolist() for t in ttnn.get_device_tensors(d.l1)]
+                    bad += any(b == 0 or ("englate" in v and a == 0) for a, b in n)
+                    print(f"RES context {ctx}, {v}: engram rows sent [in their item, in the item before] by chip: {n}", flush=True)
                 if want is None:
                     want = toks, logits, more, free
                     print(f"RES context {ctx}: {len(set(int(t) for t in text_all(ctx)))} different tokens go into the {STEPS} steps on the text, {len(set(toks))} come out; {len(set(free))} different ones in {STEPS} free steps", flush=True)

@@ -111,6 +111,9 @@ void kernel_main() {
                 out_v(j);
             }
         } else {
+#ifdef Q_XCHG
+            if (kind == dec::SWA || kind == dec::DSA) ++ex;
+#endif
             if (kind == dec::MOE) {
                 if (me < 8) {  // latent in (6 owners), routing scores (2)
                     sum_in();

@@ -58,11 +58,36 @@ void kernel_main() {
 #else
 #define ITEM_LOG(k) (void)0
 #endif
+#ifdef ENG_EARLY
+    // The rows of an engram layer go to the W cores in the item before, as soon as the host's flag shows them: the projections are then made
+    // while that item is summed up. If they are late, they go in the layer's own item. True: item it + 1 still waits for its rows
+    uint32_t rows_of = item0;  // the engram item whose rows are out (an item before the next one: none)
+    auto early = [&](uint32_t it) {
+        if (rows_of == it + 1 || it + 1 >= item0 + items) return false;
+        volatile tt_l1_ptr uint32_t* e = entry(B, it + 1, ntab);
+        if (e[T_KIND] != ENG) return false;
+        const uint32_t reg = EVR + EVS * e[T_SUB], feed = L(B + HDR)[H_FEED];
+#ifdef ENG_LATE  // tests: every other step the late way
+        if (feed & 1) return false;
+#endif
+        invalidate_l1_cache();
+        if (!reached(B + reg, feed)) return true;
+        bcast(reg + 64, evw_at(e[T_SUB]) + 64, 3072, evw_at(e[T_SUB]), *L(B + reg));
+        rows_of = it + 1;
+        return false;
+    };
+#endif
     volatile tt_l1_ptr uint32_t *t = L(B + T), *o = L(B + O), *gs = L(B + GS), *fs = L(B + FS);
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
         if (kind != HEAD) ex += kind == START ? 0 : kind == ENG ? 5 : kind == MOE ? 3 : 1;
+#ifdef Q_XCHG
+        if (kind == SWA || kind == DSA) ++ex;
+#endif
+#ifdef ENG_EARLY
+        early(it);
+#endif
         if (kind == START) {  // the token's row of the embedding table, to all owners
             stamp(B, DM0, it, 8);
             ITEM_LOG(0);
@@ -125,8 +150,14 @@ void kernel_main() {
         for (uint32_t i = 0; i < 10; ++i) t[word_of((i < 8 ? PL_BASE : PL_SCALE - 8) + i)] = L(B + HCB + e[T_CONST] * 64)[i];
         if (kind == ENG) {
             const uint32_t reg = EVR + EVS * e[T_SUB], feed = L(B + HDR)[H_FEED];
+#ifdef ENG_EARLY
+            ++L(B + HIST + 8192)[rows_of == it];  // tests/test_one_ab.py: sent here, sent early
+            if (rows_of != it)
+#endif
+            {
             wait_for<true>(B + reg, feed);
             bcast(reg + 64, evw_at(e[T_SUB]) + 64, 3072, evw_at(e[T_SUB]), *L(B + reg));
+            }
             wait_for(B + S_G, g += OWNERS);
             give(H_P);
             take(H_STATS);
@@ -139,18 +170,28 @@ void kernel_main() {
             stamp(B, DM0, it, 0);
             wait_for(B + S_IDS, moe);
             bcast(IDSRC, ID, 96, S_ID, moe);
+#ifdef ENG_EARLY
+            early(it);
+#endif
             stamp(B, DM0, it, 1);
             wait_for(B + S_MSG, 6 * moe);
             bcast(MSG, MS, 768, S_MS, moe);
             stamp(B, DM0, it, 2);
         } else if (kind == SWA || kind == DSA) {
             ++att;
+#ifdef Q_XCHG
+            wait_for(B + S_QIN, 4 * att);
+#else
             wait_for(B + S_QIN, WS * att);
+#endif
             give(H_P);
             take(H_STATS);
             bcast(Q, Q, 2048, S_Q, att);
             stamp(B, DM0, it, 0);
         }
+#ifdef ENG_EARLY  // not longer than 100 us in this loop: the wait behind it has the test's limit
+        for (const uint32_t t0 = get_timestamp_32b(); early(it) && !reached(B + S_G, g + OWNERS) && get_timestamp_32b() - t0 < 135000;);
+#endif
         wait_for(B + S_G, g += OWNERS);
         stamp(B, DM0, it, 3);
         if (kind != START) ITEM_LOG(0);

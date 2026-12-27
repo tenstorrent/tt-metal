@@ -79,6 +79,9 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 wait_for(B + S_IN2, in2 += 10);
             } else {
+#ifdef Q_XCHG
+                if (kind != DENSE) ++ex;
+#endif
                 wait_for(B + S_IN, in += WS);
             }
             stamp(B, DM0, it, 3);
