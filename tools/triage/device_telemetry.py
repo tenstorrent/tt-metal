@@ -12,6 +12,12 @@ Description:
     and estimated ARC uptime from the heartbeat counter.
     Requires ARC firmware >= 18.4.
 
+    Also the electrical state at the time triage ran: core voltage, current and power, the voltage
+    range the firmware accepts, the clock its throttlers allow now with the throttler that set it,
+    and how often the chip tripped its thermal limit. The telemetry does not say whether the clock or
+    the voltage is forced: a forced clock shows as AI Clk above AI Clk Limit only when a throttler
+    asks for less.
+
 Owner:
     macimovic
 """
@@ -21,7 +27,7 @@ from dataclasses import dataclass
 from triage import ScriptConfig, triage_field, run_script
 from ttexalens.context import Context
 from ttexalens.device import Device
-from triage_hw_utils import read_tag, device_has_firmware
+from triage_hw_utils import read_aiclk_limit, read_tag, read_therm_trips, device_has_firmware
 
 from run_checks import run as get_run_checks
 
@@ -31,6 +37,12 @@ script_config = ScriptConfig(depends=["run_checks"])
 @dataclass
 class DeviceTelemetryRow:
     aiclk: str = triage_field("AI Clk")
+    aiclk_limit: str = triage_field("AI Clk Limit")
+    vcore: str = triage_field("Vcore")
+    vdd_limits: str = triage_field("VDD Limits")
+    tdc: str = triage_field("TDC")
+    vcore_power: str = triage_field("Vcore Power")
+    therm_trips: str = triage_field("Therm Trips")
     arcclk: str = triage_field("ARC Clk")
     asic_temp: str = triage_field("ASIC Temp")
     board_temp: str = triage_field("Board Temp")
@@ -46,6 +58,12 @@ def get_device_telemetry(device: Device) -> DeviceTelemetryRow | None:
     device_id = device.id
     return DeviceTelemetryRow(
         aiclk=read_tag(device_id, "AICLK"),
+        aiclk_limit=read_aiclk_limit(device),
+        vcore=read_tag(device_id, "VCORE"),
+        vdd_limits=read_tag(device_id, "VDD_LIMITS"),
+        tdc=read_tag(device_id, "TDC"),
+        vcore_power=read_tag(device_id, "TDP"),
+        therm_trips=read_therm_trips(device),
         arcclk=read_tag(device_id, "ARCCLK"),
         asic_temp=read_tag(device_id, "ASIC_TEMPERATURE"),
         board_temp=read_tag(device_id, "BOARD_TEMPERATURE"),

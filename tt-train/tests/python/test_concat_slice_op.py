@@ -2,9 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""ttml.ops.reshape.concat and ttml.ops.reshape.slice against numpy, forward and backward.
+"""Binding checks for ttml.ops.reshape.concat and ttml.ops.reshape.slice: one call each, forward and backward.
 
-Both ops only move data, so with bfloat16-representable inputs the results must match numpy exactly.
+Both ops only move data, so with bfloat16-representable inputs the results must match numpy exactly. The case matrix
+(dims, ranks, unaligned offsets, both layouts) is tested in tests/ops/concat_slice_op_test.cpp, which runs in the
+merge gate.
 """
 
 import ml_dtypes
@@ -45,13 +47,8 @@ def _reset_graph():
 @pytest.mark.parametrize(
     "dim, base, sizes, no_grad_idx",
     [
-        (1, (2, 1, 32, 64), (1, 3), 1),
-        (2, (1, 2, 1, 64), (32, 64), 1),
-        (-1, (2, 1, 32, 1), (64, 32), 1),
         # Input 0 frozen so backward slices at unaligned width offset 16.
         (3, (2, 1, 32, 1), (16, 48), 0),
-        # Rank 3.
-        (2, (2, 32, 1), (16, 48), 0),
     ],
 )
 def test_concat_forward_backward(dim, base, sizes, no_grad_idx):
@@ -82,19 +79,10 @@ def test_concat_forward_backward(dim, base, sizes, no_grad_idx):
 @pytest.mark.parametrize(
     "dim, shape, start, end",
     [
-        (0, (4, 2, 32, 64), 1, 3),
-        (1, (2, 4, 32, 64), 1, 3),
-        (2, (1, 1, 128, 32), 32, 96),
-        (-1, (1, 1, 32, 96), 32, 96),
         (2, (1, 2, 64, 64), 5, 37),  # not tile-aligned
-        (3, (1, 1, 32, 64), 0, 17),  # start == 0, crosses tile boundary
-        (3, (1, 1, 32, 64), 0, 48),  # start == 0, stays within last tile
-        (3, (1, 1, 32, 64), 0, 64),  # whole-dim pass-through
-        (2, (2, 32, 64), 5, 37),  # rank 3
     ],
 )
-@pytest.mark.parametrize("layout", [ttnn.Layout.TILE, ttnn.Layout.ROW_MAJOR], ids=["tile", "row_major"])
-def test_slice_forward_backward(dim, shape, start, end, layout):
+def test_slice_forward_backward(dim, shape, start, end, layout=ttnn.Layout.TILE):
     rank = len(shape)
     d = dim % rank
     data = _bf16(shape, seed=7)

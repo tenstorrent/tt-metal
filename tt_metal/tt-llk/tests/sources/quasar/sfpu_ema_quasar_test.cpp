@@ -142,7 +142,7 @@ static_assert(EMA_OUT_TILE_OFFSET == sfpu::EMA_OUTPUT_TILE_DELTA, "the test's ou
 
 // One pass of the chain; MATH_ISOLATE runs it without the Dest handoffs to SFPU and pack.
 template <bool set_dvalid>
-inline void run_ema_chain(const DataFormat src_format, const std::uint32_t num_rows, const std::uint32_t tile_cnt)
+inline void run_ema_chain(const DataFormat src_format, const ckernel::TensorShape& tensor_shape, const std::uint32_t tile_cnt)
 {
     constexpr bool interleave_fpu = MATH_TRANSPOSE_FACES;
     if constexpr (EMA_TILE_PER_SECTION)
@@ -154,7 +154,7 @@ inline void run_ema_chain(const DataFormat src_format, const std::uint32_t num_r
                 // Datacopy and transpose_dest share bank 0's MOP, so each re-inits before running.
                 // EMA's bank-1 body, weights and carry survive both: no EMA re-init.
                 _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_format, src_format);
-                _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_rows, 1 /*num_matrices*/);
+                _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
             }
             _llk_math_eltwise_unary_datacopy_(EMA_SECTION_IN_TILE);
             if constexpr (interleave_fpu)
@@ -207,15 +207,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
 #endif
-    const DataFormat src_format  = static_cast<DataFormat>(formats.math);
-    const std::uint32_t num_rows = num_faces * TEST_FACE_R_DIM;
+    const DataFormat src_format             = static_cast<DataFormat>(formats.math);
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
 
         _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
-        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_rows, 1 /*num_matrices*/);
+        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
 
         llk_math_ema_sfpu_init();
         llk_math_ema_sfpu_load_alpha_beta(EMA_ALPHA_BITS, EMA_BETA_BITS);
@@ -255,7 +255,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                run_ema_chain<PERF_RUN_TYPE == PerfRunType::L1_TO_L1 /*set_dvalid*/>(src_format, num_rows, TILE_CNT);
+                run_ema_chain<PERF_RUN_TYPE == PerfRunType::L1_TO_L1 /*set_dvalid*/>(src_format, tensor_shape, TILE_CNT);
             }
             wait_sfpu_idle();
             wait_fpu_idle();

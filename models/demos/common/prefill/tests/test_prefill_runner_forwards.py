@@ -361,6 +361,17 @@ def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatc
     assert synced == recorded and len(recorded) == 6
 
 
+@pytest.mark.parametrize(
+    "capacity,chunk,sp,expected", [(1, 2560, 4, 1), (3, 2560, 4, 3), (8, 1024, 8, 8), (4, 320, 4, 1)]
+)
+def test_d2d_live_prefix_follows_local_tile_layout(monkeypatch, capacity, chunk, sp, expected):
+    monkeypatch.setattr(runner, "ADAPTER", None)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", capacity)
+    monkeypatch.setattr(runner, "CHUNK_SIZE", chunk)
+    monkeypatch.setattr(runner, "_sp", sp)
+    assert runner._d2d_packed_chunks() == expected
+
+
 def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkeypatch):
     made = []
 
@@ -550,7 +561,9 @@ class _EchoRuntime(_PackedRuntime):
         return inp
 
 
-def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata(monkeypatch):
+@pytest.mark.parametrize("packed_chunks", [1, F])
+def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata(monkeypatch, packed_chunks):
+    monkeypatch.setattr(runner, "_d2d_packed_chunks", lambda: packed_chunks)
     _configure(monkeypatch, supports_packed_forward=False)
     monkeypatch.setattr(runner, "_sp", SP)
     rows, hidden = C // SP, 64
@@ -612,10 +625,12 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
     assert runtime.records == [[c.slot_id, c.actual_start, c.actual_end] for c in chunks]
     assert len(sockets.per_chunk.records) == F and len(fills) == 4
     out = sockets.per_chunk.out
-    assert zeros == [[1, 1, rows, hidden], [1, 1, F * rows, hidden]]
-    # Chunk k lands at rows k * rows; the 1-chunk forward re-zeroes the two rows forward 0 left behind.
+    # Only full transfers need to clear the two stale slots on the 3 -> 1 transition.
+    clear = packed_chunks == 1
+    assert zeros == ([[1, 1, rows, hidden]] if clear else []) + [[1, 1, F * rows, hidden]]
     own = [(out, k * rows, k * rows) for k in range(F)]
-    assert writes == own[:3] + own[:1] + [(out, "zero", rows), (out, "zero", 2 * rows)] + own
+    stale = [(out, "zero", rows), (out, "zero", 2 * rows)] if clear else []
+    assert writes == own[:3] + own[:1] + stale + own
     assert all(a is out for a, _ in sent[:-1])
     assert [w for _, w in sent] == words
 

@@ -78,15 +78,13 @@ if latest is not None:
   a checkpoint's metadata from any machine, and refuse a header or index that `save` would not write: another format, a
   newer version, a missing field.
 - **Only some ranks.** When the MPI world also holds ranks that do not train, such as the rollout rank of an
-  asynchronous GRPO run, pass `ranks=` to `save` and `load`: the ranks that save or load, as ranks of the current
-  context, in a sorted list without repeats (GRPO's trainer, rank 0, passes `ranks=[0]`). A group of some but not all
-  of them makes its communicator through the launcher, so it needs a job launched by mpirun, prterun or tt-run and an
-  MPI with `MPI_Comm_create_from_group`; elsewhere `ranks=` takes a single rank or every rank. Only the listed ranks
-  call them, each with the same list, which holds the calling rank; the other ranks are left alone. A listed rank must
-  not share its mesh with an unlisted one. The ranks that load need not be the ones that saved, nor as many
-  ([section 5](#rank-numbers)). `assign_canonical` takes no `ranks=` yet: it runs over every rank of the current
-  context, so in a world with ranks that do not train, the trainers cannot call it alone. Tracked in
-  [#70078](https://github.com/tenstorrent/tt-metal/issues/70078).
+  asynchronous GRPO run, pass `ranks=` to `save`, `load`, `assign_canonical`, or `assign_canonical_stream`: the ranks
+  that take part, as ranks of the current context, in a sorted list without repeats (GRPO's trainer, rank 0, passes
+  `ranks=[0]`). A group of some but not all of them makes its communicator through the launcher, so it needs a job
+  launched by mpirun, prterun or tt-run and an MPI with `MPI_Comm_create_from_group`; elsewhere `ranks=` takes a single
+  rank or every rank. Only the listed ranks call them, each with the same list, which holds the calling rank; the other
+  ranks are left alone. A listed rank must not share its mesh with an unlisted one. The ranks that load need not be the
+  ones that saved, nor as many ([section 5](#rank-numbers)).
 - **Errors.** Every failure of `save` and `load`, on one process as on many, is a `CheckpointError` or one of its
   subclasses. An error from outside the package (an `OSError` for a full disk, a `TypeError` for a bad argument) is
   raised as a `CheckpointError` that names the step that failed, with the original error as its cause. A
@@ -101,7 +99,10 @@ if latest is not None:
 | `inspect_model(model, *, roles=("param",))` | `{fqn: TensorInfo}` for every tensor of a live model matching `roles` (`"param"` and/or `"buffer"`), without reading tensor bytes. Keys omit the `"model/"` prefix that `read_index().entries` keeps (each value's `TensorInfo.key` retains it). Pure read; refuses still-gathered FSDP modules (`CheckpointError`). |
 | `canonical_parameters(model, names=None, *, roles=("param",), preserve_order=False)` | `(name, array)` for each tensor of a live model matching `roles` (`"param"` and/or `"buffer"`), in canonical layout (the arrays a single-device TP 1 model holds), one parameter on the host at a time. Reads only this process's devices (one device per replica group, as `save` does), so it works on a single rank and under `tt-run` whenever each rank holds every parameter whole (one mesh per rank, or a multi-rank mesh with TP and FSDP inside each rank); for TP or FSDP across ranks, use `save` and then `iter_canonical`. Refuses still-gathered FSDP modules (`CheckpointError`; call `module.reshard()` on every rank first). `names` keeps only those parameters (tied aliases recorded in `live_keys` are accepted, read once, and yielded as independent copies when multiple aliases are requested); yields in `model.parameters()` order by default, or in `names` order when `preserve_order=True`. For exporters (HF, PEFT). |
 | `iter_canonical(ckpt_dir, prefix="model/", role=..., names=None, *, preserve_order=False, index=None)` | The same arrays read from a checkpoint, without a device, in sorted key order (or `names` order when `preserve_order=True`), one at a time. Pass an already-loaded `index` from `read_index(ckpt_dir)` to avoid re-reading `index.json`. When `role` is omitted, it defaults to `"param"` for `model/` prefixes (skipping buffers and optimizer state) and `None` for other prefixes (such as `"optimizer/"`), except when `names` is given, in which case named keys are looked up across every role (an explicit `role` still filters). `names` keeps only those keys (without the prefix; tied aliases recorded in `live_keys` are accepted, read once, and yielded as independent copies when multiple aliases are requested). Entries left out are never read. |
-| `assign_canonical(model, arrays)` | The inverse of `canonical_parameters`: writes `{name: canonical array}` into a live model of any parallelism, each array laid out for its parameter (a fused weight interleaved per TP shard, a padded vocab with zero padding rows) and distributed as the parameter is. Lower-rank arrays with omitted leading size-1 dimensions (e.g. `(out, in)` for `[1, 1, out, in]`) are accepted. Supports every checkpointable parameter dtype (`BF16`, `F32`, `U32`, `I32`, `U16`, `U8`, `I8`): floating parameters accept `bfloat16`, `float16` and `float32` arrays (refusing `float64` downcasts, non-float arrays, non-finite inputs, and conversions that overflow to non-finite values); integer parameters accept integer arrays whose values fit in the target range. Tied aliases recorded in `live_keys` are accepted. Every array is checked before any parameter is written, so each rank holds every array, whole, in host memory until the call returns (batch calls to bound memory for a full model); a failure after updating a parameter reports that the model is partly updated. For importers (PEFT). Collective under `tt-run` (every rank must pass the same `(name, shape, dtype)` arrays with equal values in the same order — checked via a CRC32 hash when more than one rank runs; unknown names are judged over the union of ranks, so multi-mesh and pipeline worlds work). |
+| `assign_canonical(model, arrays, *, ranks=None)` | The inverse of `canonical_parameters`: writes `{name: canonical array}` into a live model of any parallelism, each array laid out for its parameter (a fused weight interleaved per TP shard, a padded vocab with zero padding rows) and distributed as the parameter is. Lower-rank arrays with omitted leading size-1 dimensions (e.g. `(out, in)` for `[1, 1, out, in]`) and 3-D stacked `(D, rows, cols)` arrays for `(D, 1, ..., rows, cols)` parameters are accepted. Supports every checkpointable parameter dtype (`BF16`, `F32`, `U32`, `I32`, `U16`, `U8`, `I8`): floating parameters accept `bfloat16`, `float16` and `float32` arrays (refusing `float64` downcasts, non-float arrays, non-finite inputs, and conversions that overflow to non-finite values); integer parameters accept integer arrays whose values fit in the target range. Tied aliases recorded in `live_keys` are accepted. Every array is checked before any parameter is written, so each rank holds every array, whole, in host memory until the call returns (batch calls to bound memory for a full model); a failure after updating a parameter reports that the model is partly updated. For importers (PEFT). Collective under `tt-run`, over every rank of the current context or the ranks listed in `ranks` (e.g. `ranks=[0]` when rank 0 owns the whole mesh; every participating rank must pass the same `(name, shape, dtype)` arrays with equal values in the same order — checked via a CRC32 hash when more than one rank runs; unknown names are judged over the union of ranks, so multi-mesh and pipeline worlds work). |
+| `assign_canonical_stream(model, prepare, *, roles=("param",), wording=None, ranks=None)` | Streaming counterpart of `assign_canonical` for format readers (such as `ttml.formats.hf.load`): runs `prepare(exit_stack) -> CanonicalAssignPlan` before FSDP resharding, coordinates multi-rank agreement and validation, reshards FSDP modules once, streams canonical arrays one parameter at a time into `model`, and verifies a post-placement stream CRC32 across participating ranks. On one rank, errors raised before any parameter is placed propagate directly while mid-placement failures wrap into `CheckpointError`; on more than one rank, every failure wraps into `CheckpointError` on all participating ranks. Collective under `tt-run`, over every rank of the current context or the ranks listed in `ranks`. |
+| `CanonicalAssignPlan` / `AssignWording` / `RankAgreement` | Public dataclasses describing a streaming assign plan (`target_names`, `stream`, optional `validate_model`, `allow_row_padding`, `agreement`), phase/error wording, and pre-reshard multi-rank agreement payload for `assign_canonical_stream`. |
+| `model_parameter_aliases(model, *, include_buffers=False)` | Return `(param_names, name_to_primary)` for a live model before FSDP resharding, without touching device buffers (fails fast on lazy parameters): `param_names` lists primary `role == "param"` FQNs, and `name_to_primary` maps primary parameter names and tied aliases (plus buffers when `include_buffers=True`) to their primary FQN. |
 | `SaveResult` | `path`, `bytes_written`, `files`, `keys` (tensors saved), `stats` (timings in seconds, `total_s` among them). |
 | `LoadResult` | `path`, `header` (the `header=` dict passed to `save`), `scalars` (optimizer steps, learning rates, ...), `missing` and `unexpected` (with `strict=False`), `fast_path_keys` (keys loaded with the same layout they were saved with), `train_state`, `restored` (the names restored: `scheduler`, `dataloader`, `rng.*`), `stats`. |
 | `step_dir_name(step, prefix="")` | The directory name for a step: `step_0001000`, or `<prefix>_step_0001000`. |
@@ -173,7 +174,8 @@ that no loading rank needs half of (one split over three or more ranks) is read 
 readers, which rank 0 elects; and a chunk that is its one destination shard, as in a same-world load, is read straight
 into that shard's host array. Otherwise each overlap is read as contiguous runs of a sub-box. The live model and
 optimizer are untouched until every check that needs no device has passed: keys, shapes, dtypes, layouts, optimizer
-param groups, the TP split of fused-looking weights, data file sizes, and the train state.
+param groups, the TP split of fused-looking weights, the declared segments of fused weights, data file sizes, and the
+train state.
 
 ---
 
@@ -202,7 +204,8 @@ that reads it never need to match.
    no saved source loads as zeros) or `segments` (device start, canonical start, length). Each transform maps a box to a
    few boxes, so none ever needs a whole tensor. Each entry also records the tensor's TP split, how many shards the mesh
    axes other than its FSDP axis cut each dim into, so a load can tell when a fused weight saved without a declaration
-   would come back scrambled.
+   would come back scrambled, and a fused weight's declared segments by name, so a load can tell when the model now
+   fuses other segments or orders them differently.
 5. **Load intersects.** Each destination shard's box goes to canonical coordinates through the destination's transform,
    then into the saved device layout through the inverse of the saved transform, and is intersected with the saved
    chunks. Each overlap is one read of a sub-box. The reads, plus any padding fills, must tile the destination shard
@@ -226,25 +229,31 @@ columns  0..1023 1024..2047 2048..3071 3072..4095
 
 **Why a canonical layout is needed.** Llama's attention fuses Q, K and V into one column-parallel weight and builds it
 per TP shard, so its global rows run `[Q0; K0; V0; Q1; K1; V1; ...]` and the order changes with the TP size. The layer
-declares its segment sizes, `fused_segments=(4096, 1024, 1024)` for an 8B model; from that and the label, save records
-a `segments` map to the canonical `[Q; K; V]` order, and a load onto another TP size maps canonical rows back to its own
-interleave. The MLP's fused `[gate; up]` weight works the same way. A padded vocab weight declares its logical row count
-instead and gets a `pad` transform.
+declares its segments by name and size, `fused_segments=(("q", 4096), ("k", 1024), ("v", 1024))` for an 8B model; from
+that and the label, save records a `segments` map to the canonical `[Q; K; V]` order, and a load onto another TP size
+maps canonical rows back to its own interleave. The MLP's fused `[gate; up]` weight works the same way. A padded vocab
+weight declares its logical row count instead and gets a `pad` transform.
 
 ### Declaring layouts in a model
 
 Topology labels describe how a tensor is split, which is all a checkpoint needs for most weights. The two facts a label
 cannot carry are declared where the layer is built:
 
-- **A fused projection** declares its segment sizes along the fused dim. `ttml.modules.ColumnParallelLinear` takes
-  them as `fused_segments=(...)` and records them on its weight (and bias). Another layer can set the attribute
-  itself: `weight.checkpoint_layout = {"fused": (dim, (size_0, size_1, ...))}`.
+- **A fused projection** declares its segments along the fused dim, each by name and size, in row order.
+  `ttml.modules.ColumnParallelLinear` and `ttml.modules.LinearLayer` take them as
+  `fused_segments=(("q", 4096), ("k", 1024), ("v", 1024))` and record them on the weight (and bias). Another layer can
+  set the attribute itself: `weight.checkpoint_layout = {"fused": (dim, ((name_0, size_0), (name_1, size_1), ...))}`.
+  Name each segment for the projection it holds, in the order the op that consumes the weight reads them; Llama takes
+  that order from one constant per layer (`QKV_SEGMENTS`, `GATE_UP_SEGMENTS`), which its HF loader also follows and a
+  test checks against the op. The index records the names with the sizes at every TP size, and `load` refuses
+  (`LayoutError`) a live weight that declares other segments, the same ones in another order, or none, rather than
+  load each segment's rows under another's name.
 - **A padded vocab weight** declares its logical row count: `weight.checkpoint_layout = {"logical_extent": (dim, rows)}`.
 
 `save` checks every declaration against the tensor's label and refuses one that does not fit. A weight whose name
 suggests a fused projection but that declares nothing is saved with a warning, since its checkpoint reshards correctly
-only between equal TP sizes; `load` refuses it (`LayoutError`) when its TP split differs between the checkpoint and the
-live model, rather than load its rows scrambled.
+only between equal TP sizes; when the live model declares nothing either, `load` refuses it (`LayoutError`) if its TP
+split differs between the checkpoint and the live model, rather than load its rows scrambled.
 
 ### The checks cost nothing
 
@@ -254,11 +263,12 @@ Every check is on metadata, so none of them reads a tensor twice.
   per-device shape; a fused declaration agrees with the label. A fused dim split by two mesh axes, or a weight both
   fused and padded, is refused because no transform describes it.
 - **Load:** every shape and box in the index is checked as it is decoded; the saved chunks tile their global shape;
-  reads and fills tile every destination shard; every chunk read whole matches its recorded CRC32; a weight whose name
-  suggests a fused projection is refused when the TP split it leaves undescribed differs between the checkpoint and the
-  live model; each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology label
-  is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels, would
-  turn into wrong boxes.
+  reads and fills tile every destination shard; every chunk read whole matches its recorded CRC32; a fused weight is
+  refused unless the live model declares the segments the checkpoint records (names, sizes and order), and, when
+  neither declares any, a weight whose name suggests a fused projection is refused if its TP split differs between the
+  checkpoint and the live model; each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology
+  label is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels,
+  would turn into wrong boxes.
 
 ---
 
@@ -438,7 +448,8 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
         "nbytes": [12582912],
         "crc32": ["281ccafc", "4aa7d189", ...]
       },
-      "tp_split": [1, 1, 4, 1]
+      "tp_split": [1, 1, 4, 1],
+      "fused": {"dim": 2, "names": ["q", "k", "v"], "sizes": [4096, 1024, 1024]}
     },
     ...
   },
@@ -457,7 +468,7 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 | `world` | The saving group: its size and, per rank in group order, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. Load reads the group size, to warn when the loading group's differs ([rank numbers](#rank-numbers)), and never requires the loading group to match the record. |
 | `files` | Every data file with its byte size and writer (world rank, mesh id, coordinate). Load checks each file's size before placing anything. |
 | `labels` | Every distinct topology label the writer trusted, once each: a model's keys share a handful, and each lists every device's mesh coordinate. |
-| `state.<key>` | One entry per canonical key: role, dtype, layout, global and canonical shape, the transform, its label's position in `labels`, every live name the tensor had on any rank (more than one for tied weights), the chunk table, and `tp_split`: per dim, how many shards the mesh axes other than the FSDP axis cut it into. |
+| `state.<key>` | One entry per canonical key: role, dtype, layout, global and canonical shape, the transform, its label's position in `labels`, every live name the tensor had on any rank (more than one for tied weights), the chunk table, `tp_split`: per dim, how many shards the mesh axes other than the FSDP axis cut it into, and, for a fused weight and its optimizer moments, `fused`: the declared segments' dim, names and sizes in row order. An entry without `fused` records no segments: a live weight that declares segments refuses it. |
 | `chunks` | Columnar, one row per unique box: offsets, sizes, file, data offset, byte count, CRC32. A whole-chunk read checks the checksum. `sizes` and `nbytes` are stored once when every row has the same value. |
 | `scalars` | Typed optimizer scalars: steps, learning rates, betas, and each param group's members. |
 

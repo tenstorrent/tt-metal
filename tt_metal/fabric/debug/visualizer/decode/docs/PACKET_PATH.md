@@ -65,6 +65,6 @@ For every ring buffer with a full capture read, `analyze_header_slots` traces ev
 
 ## Extending This Layer
 
-- **New parameterized 1D or 2D header type:** Register it in `manifest::PacketHeaderTypes` ([`manifest/docs/MODEL.md`](../../manifest/docs/MODEL.md)); the templated `Interpreter` and `trace_header_path` overloads handle any `LowLatencyPacketHeaderT<N>` or `HybridMeshPacketHeaderT<N>` automatically.
+- **New parameterized 1D or 2D header type:** Add its configuration in `packet_header_types.hpp` ([`manifest/docs/MODEL.md`](../../manifest/docs/MODEL.md)). The templated `Interpreter` and `trace_header_path` overloads handle any `LowLatencyPacketHeaderT<N>` or `HybridMeshPacketHeaderT<N>` automatically.
 - **New `NocSendType`:** Add a command struct to `NocCommand` (`fabric_decode_packet_header.hpp`) and handle it in `decode_noc_command`.
 - **New `Routing2DCodec::ActionBit`:** Caught at compile time by `trace_2d_path`'s `static_assert`; update 2D hop expansion accordingly.

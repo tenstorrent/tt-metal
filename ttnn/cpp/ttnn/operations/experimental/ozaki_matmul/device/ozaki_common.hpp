@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
@@ -30,6 +31,8 @@ constexpr uint32_t kMaxSlicesA = 6;
 constexpr uint32_t kMaxSlicesB = 6;
 constexpr uint32_t kMaxPairs = 32;
 constexpr uint32_t kMaxBatchDims = 4;
+
+inline constexpr std::string_view kKernelDir = "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/";
 
 // =============================================================================
 // Types

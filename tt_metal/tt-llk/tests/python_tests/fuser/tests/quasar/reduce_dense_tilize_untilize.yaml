@@ -1,0 +1,33 @@
+# Column reduce with dense_tiles enabled, between tilize unpack and pack untilize, for every tile shape.
+
+operands:
+  - name: "input_A"
+    tile_dims: all
+    dims: [256, 256]
+    format: "Float16_b"
+  - name: "input_B"
+    tile_dims: all
+    dims: [256, 256]
+    format: "Float16_b"
+    stimuli: 1.0
+  - name: "reduce_out"
+    tile_dims: all
+    dims: [256, 256]
+    format: "Float16_b"
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_tiles: [2, 4]
+        in0: "input_A"
+        in1: "input_B"
+        operation: "Reduce"
+        reduce_dim: "REDUCE_COL"
+        reduce_pool: ["SUM", "MAX"]
+        dense_tiles: true
+        unpacker: "UnpackReduceTilize"
+        math_fidelity: "LoFi"
+    pack:
+      - output: "reduce_out"
+        block_tiles: [2, 4]
+        packer: "PackUntilize"

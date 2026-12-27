@@ -6,16 +6,18 @@
 groups, the fused-name lint and the module walk; and what a rank other than 0 checks before it joins rank 0's staging
 directory. Device-free."""
 
+import dataclasses
 import os
 import warnings
 
 import numpy as np
+from dcp_oracle import info
 
 import ttml.distributed_checkpointing as dcp
 
 from ttml.distributed_checkpointing._errors import CheckpointError, LayoutError, LazyParameterError, MissingKeyError
 from ttml.distributed_checkpointing._index import Entry
-from ttml.distributed_checkpointing._layouts import Identity, fused_segments
+from ttml.distributed_checkpointing._layouts import FusedSegments, Identity
 from ttml.distributed_checkpointing._planner import TensorInfo
 from ttml.distributed_checkpointing import _save
 from ttml.distributed_checkpointing._save import require_shared_staging
@@ -24,9 +26,9 @@ from ttml.distributed_checkpointing._state_dict import (
     _cpp_bound_params,
     _lint_fusion,
     _python_parameters,
+    check_fused_segments_match,
     check_member_union,
     check_param_groups,
-    check_undeclared_fusion,
     logical_bytes,
     reshard_fsdp_modules,
 )
@@ -116,25 +118,21 @@ def test_param_groups_whose_members_cannot_be_compared_warn():
     assert "group 0: the checkpoint records no member list" in messages[1]
 
 
-class _Tensor:
-    def __init__(self, fsdp_axis=None):
-        if fsdp_axis is not None:
-            self._fsdp_managed = True
-            self._fsdp_axis = fsdp_axis
-
-
 def test_fused_name_lint_ignores_fsdp_rows_and_warns_for_tp_rows():
     key = "model/Llama/blocks/0/attention/qkv_linear/weight"
     fsdp_rows = _label([Placement.shard(2), Placement.replicate()], (4, 1))  # FSDP axis 0 on dim 2, tp 1
     tp_rows = _label([Placement.replicate(), Placement.shard(2)], (1, 4))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        _lint_fusion(key, fsdp_rows, {}, _Tensor(fsdp_axis=0))
+        _lint_fusion(key, tp_split(fsdp_rows, 0, 4), {})
         assert not caught, "FSDP splits rows that are already canonical"
-        _lint_fusion(key, tp_rows, {}, _Tensor())
+        _lint_fusion(key, tp_split(tp_rows, None, 4), {})
         assert len(caught) == 1 and "declares no fused_segments" in str(caught[0].message)
-        _lint_fusion(key, tp_rows, {"fused": (2, (64, 32, 32))}, _Tensor())
+        _lint_fusion(key, tp_split(tp_rows, None, 4), {"fused": (2, (("q", 64), ("k", 32), ("v", 32)))})
         assert len(caught) == 1, "a declared fused weight is fine"
+        _lint_fusion(key, (4,), {})
+        _lint_fusion(key, (1, 4), {})
+        assert len(caught) == 1, "a tensor of rank below 3 has no dim 2 to lint"
 
 
 def test_fused_name_lint_matches_whole_name_parts():
@@ -144,7 +142,7 @@ def test_fused_name_lint_matches_whole_name_parts():
     for name in fused + head_major:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            _lint_fusion(f"model/Root/blocks/0/attention/{name}/weight", tp_rows, {}, _Tensor())
+            _lint_fusion(f"model/Root/blocks/0/attention/{name}/weight", tp_split(tp_rows, None, 4), {})
         assert len(caught) == (name in fused), name
 
 
@@ -188,54 +186,84 @@ def _entry(key, label, transform, split):
     )
 
 
-def test_fused_looking_weight_needs_same_undescribed_split(expect_error):
-    """Segments scramble when the per-shard row order one side leaves undeclared differs from the other's: compared
-    through the TP split each side leaves undescribed, FSDP's split left out."""
+def test_an_undeclared_fused_looking_weight_needs_the_same_tp_split(expect_error):
+    """When neither side declares segments, a fused-looking weight's rows are in the per-shard order of the TP split
+    it was saved at, which nothing describes: it loads only where the live model has the same TP split, FSDP's split
+    left out."""
     key = "model/Root/blocks/0/attention/qkv_linear/weight"
     single = _label([Placement.replicate(), Placement.replicate()], (1, 1))
     tp2 = _label([Placement.replicate(), Placement.shard(2)], (1, 2))
     tp4 = _label([Placement.replicate(), Placement.shard(2)], (1, 4))
     fsdp2 = _label([Placement.shard(2), Placement.replicate()], (2, 1))
-    declared = {2: fused_segments(2, (64, 32, 32), 2), 4: fused_segments(2, (64, 32, 32), 4)}
 
-    def live(label, transform=Identity(), fsdp_axis=None, fused_name=True):
-        info = TensorInfo(
+    def live(label, fsdp_axis=None, fused_name=True):
+        tensor_info = TensorInfo(
             key,
             "param",
             "BF16",
             "TILE",
             label,
             (1, 1, 128 // label.shard_count(2), 64),
-            transform,
+            Identity(),
             (key,),
             tp_split=tp_split(label, fsdp_axis, 4),
         )
-        return LiveTensor(key, None, info, fused_name=fused_name)
+        return LiveTensor(key, None, tensor_info, fused_name=fused_name)
 
-    saved_tp2 = _entry(key, tp2, Identity(), (1, 1, 2, 1))  # undeclared under TP2: its rows are in TP2's order
-    check_undeclared_fusion(live(tp2), saved_tp2)  # the same TP size, undeclared on both sides: copied as it is
-    with expect_error(
-        LayoutError, r"leaves a TP split of \[1, 1, 2, 1\] per dim undescribed and the live model \[1, 1, 4, 1\]"
-    ):
-        check_undeclared_fusion(live(tp4), saved_tp2)
-    with expect_error(LayoutError, r"undescribed and the live model \[1, 1, 1, 1\]"):
-        check_undeclared_fusion(live(tp2, declared[2]), saved_tp2)  # declaring it now would reorder TP2's rows
-    check_undeclared_fusion(live(tp4, fused_name=False), saved_tp2)  # not a fused-looking name: not checked
-
-    saved_declared = _entry(key, tp2, declared[2], (1, 1, 2, 1))
-    check_undeclared_fusion(live(single), saved_declared)  # one device: canonical rows, nothing undescribed
-    check_undeclared_fusion(live(tp4, declared[4]), saved_declared)
-    with expect_error(
-        LayoutError, r"leaves a TP split of \[1, 1, 1, 1\] per dim undescribed and the live model \[1, 1, 4, 1\]"
-    ):
-        check_undeclared_fusion(live(tp4), saved_declared)
+    saved_tp2 = _entry(key, tp2, Identity(), (1, 1, 2, 1))  # its rows are in TP2's per-shard order
+    check_fused_segments_match(live(tp2), saved_tp2)  # the same TP size: the rows copy as they are
+    for label, split in ((tp4, r"\[1, 1, 4, 1\]"), (single, r"\[1, 1, 1, 1\]")):
+        with expect_error(
+            LayoutError,
+            r"qkv_linear/weight: its name suggests a fused projection, but neither the checkpoint nor the live model "
+            rf"declares its segments: the checkpoint leaves a TP split of \[1, 1, 2, 1\] per dim undescribed and the "
+            rf"live model {split}",
+        ):
+            check_fused_segments_match(live(label), saved_tp2)
+    check_fused_segments_match(live(tp4, fused_name=False), saved_tp2)  # not a fused-looking name: not checked
 
     # FSDP splits rows already in canonical order: an undeclared weight saved under FSDP loads anywhere TP leaves it
     # whole, where comparing the plain splits would have refused it.
     saved_fsdp = _entry(key, fsdp2, Identity(), tp_split(fsdp2, 0, 4))
     assert saved_fsdp.tp_split == (1, 1, 1, 1)
-    check_undeclared_fusion(live(single), saved_fsdp)
-    check_undeclared_fusion(live(tp2, declared[2]), saved_fsdp)
+    check_fused_segments_match(live(single), saved_fsdp)
+    check_fused_segments_match(live(fsdp2, fsdp_axis=0), saved_fsdp)
+
+
+def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(expect_error):
+    """The planner maps rows through each side's own transform, so a live weight declaring the segments in another
+    order, with the same total, would take every segment's rows under another's name: the declared segments must
+    match by name, size and order, and a side that declares none cannot be matched with one that does."""
+    key = "model/Root/blocks/0/attention/qkv_linear/weight"
+    tp2 = _label([Placement.replicate(), Placement.shard(2)], (1, 2))
+    qkv = FusedSegments(2, ("q", "k", "v"), (64, 32, 32))
+
+    def live(fused):
+        return LiveTensor(key, None, info(key, tp2, (1, 1, 128, 64), Identity(), "BF16", fused=fused), fused_name=True)
+
+    undeclared = _entry(key, tp2, Identity(), (1, 1, 2, 1))
+    saved = dataclasses.replace(undeclared, fused=qkv)
+    check_fused_segments_match(live(qkv), saved)
+    check_fused_segments_match(live(None), undeclared)  # neither declares, at the same TP split
+    for other in (
+        FusedSegments(2, ("q", "v", "k"), (64, 32, 32)),  # K and V swapped: the same sizes
+        FusedSegments(2, ("k", "q", "v"), (32, 64, 32)),  # Q and K swapped: only the total is the same
+        FusedSegments(2, ("q", "key", "v"), (64, 32, 32)),  # a segment renamed
+        FusedSegments(2, ("q", "k", "v"), (32, 64, 32)),  # the same names, other sizes
+        FusedSegments(3, ("q", "k", "v"), (64, 32, 32)),  # another dim
+    ):
+        with expect_error(
+            LayoutError,
+            r"qkv_linear/weight: the checkpoint holds the fused segments \[q 64, k 32, v 32\] on dim 2, but the live "
+            r"model declares \[.*; the fused layout changed since the save",
+        ):
+            check_fused_segments_match(live(other), saved)
+    with expect_error(LayoutError, r"\[q 64, k 32, v 32\] on dim 2, but the live model declares none"):
+        check_fused_segments_match(live(None), saved)
+    with expect_error(
+        LayoutError, r"the live model declares the fused segments \[q 64, k 32, v 32\] on dim 2, but the checkpoint "
+    ):
+        check_fused_segments_match(live(qkv), undeclared)
 
 
 class _Declaring:
@@ -250,12 +278,13 @@ class _Declaring:
 
 
 def test_an_unknown_layout_declaration_is_refused(expect_error):
-    _, declarations = _python_parameters(_Declaring({"fused": (2, (64, 32, 32))}), {"Root/w": 0})
-    assert list(declarations.values()) == [{"fused": (2, (64, 32, 32))}]
+    qkv = (2, (("q", 64), ("k", 32), ("v", 32)))
+    _, declarations = _python_parameters(_Declaring({"fused": qkv}), {"Root/w": 0})
+    assert list(declarations.values()) == [{"fused": qkv}]
     # A misspelt key is refused: ignored, it would leave the weight with an identity layout that scrambles a cross-TP
     # load.
     with expect_error(LayoutError, r"Root/w: checkpoint_layout declares \['fused_segments'\]"):
-        _python_parameters(_Declaring({"fused_segments": (2, (64, 32, 32))}), {"Root/w": 0})
+        _python_parameters(_Declaring({"fused_segments": qkv}), {"Root/w": 0})
 
 
 class _Lazy:

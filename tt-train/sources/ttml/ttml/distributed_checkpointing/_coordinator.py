@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Multi-rank coordination for save and load.
+"""Multi-rank coordination for collective checkpoint and canonical-assign operations.
 
-The ranks of a save or load form a group: by default every rank of the current context (the MPI world ``tt-run``
+The ranks of an operation form a group: by default every rank of the current context (the MPI world ``tt-run``
 launches, or this process's sub-context when tt-run splits the job), or the ranks the caller lists in ``ranks=``. A
 group of several ranks talks over an MPI communicator of its own, made from the current context on the group's first
-save or load and kept for the life of the process: a duplicate of the context's for every rank of it, or a sub-context
+call and kept for the life of the process: a duplicate of the context's for every rank of it, or a sub-context
 of the listed ranks made with ``create_sub_context`` under DCP's tag, in which only they take part. No message of the
 coordinator can then be matched with any other traffic. A rank's position in its group is its ``rank`` here. The
 rules callers follow are in the package docstring.
@@ -66,7 +66,7 @@ import ttml
 from . import _errors
 from ._errors import CheckpointError, CheckpointFatalError
 from ._index import FORMAT, VERSION, Entry, FileRecord, Index, _entry_from_json, _entry_to_json, _gc_paused
-from ._layouts import transform_from_json
+from ._layouts import fused_from_json, transform_from_json
 from ._planner import TensorInfo, _checked_groups
 from ._ranks import this_group, this_world_rank
 from ._state_dict import is_structural_scalar
@@ -401,9 +401,10 @@ def partial_meshes(holdings) -> dict[int, tuple[int, int]]:
 
 
 def current_group(ranks: Sequence[int] | None = None) -> Group:
-    """This process's group for a save or load: the listed ``ranks`` of the current context, or every rank of it. Not a
-    getter: a group of several ranks makes its communicator on the process's first call for it (``_transport``), a
-    collective of its members, so only the group's ranks call this, all at the same point, as save and load do. A
+    """This process's group for a collective DCP call: the listed ``ranks`` of the current context, or every rank of
+    it. Not a getter: a group of several ranks makes its communicator on the process's first call for it
+    (``_transport``), a collective of its members, so only the group's ranks call this, all at the same point, as
+    ``save``, ``load`` and ``assign_canonical*`` do. A
     group of one runs on a ``LoopbackTransport`` under the process's MPI world rank as ``this_world_rank`` reports it
     (nonzero in a one-rank sub context of a split launch, or with ``ranks=[r]``), which names its data files. A
     ``ranks`` that is not a valid list is refused before any message is sent, as a ``CheckpointError`` naming the
@@ -454,6 +455,7 @@ def info_to_json(info: TensorInfo, label_id: int) -> dict:
         "param_ref": info.param_ref,
         "state_path": list(info.state_path),
         "tp_split": list(info.tp_split),
+        "fused": info.fused.to_json() if info.fused is not None else None,
     }
 
 
@@ -470,6 +472,7 @@ def info_from_json(value: dict, labels: list[Label]) -> TensorInfo:
         param_ref=value["param_ref"],
         state_path=tuple(value["state_path"]),
         tp_split=tuple(int(n) for n in value["tp_split"]),
+        fused=fused_from_json(value["fused"]) if value["fused"] is not None else None,
     )
 
 
@@ -609,6 +612,7 @@ def _same_description(a: TensorInfo, b: TensorInfo) -> bool:
         and a.param_ref == b.param_ref
         and tuple(a.state_path) == tuple(b.state_path)
         and a.tp_split == b.tp_split
+        and a.fused == b.fused
     )
 
 
@@ -670,8 +674,8 @@ def merge_plan_parts(parts: list[PlanPart]) -> Election:
                 if not _same_description(infos[info.key], info):
                     raise CheckpointError(
                         f"{info.key}: rank {part.record.rank} describes it differently from rank "
-                        f"{first_rank[info.key]} (role, dtype, label, per-device shape, transform, TP split, or an "
-                        f"optimizer state's parameter or state path)"
+                        f"{first_rank[info.key]} (role, dtype, label, per-device shape, transform, TP split, fused "
+                        f"segments, or an optimizer state's parameter or state path)"
                     )
             else:
                 infos[info.key] = info
@@ -797,6 +801,7 @@ def merge_results(
                     or have.transform != entry.transform
                     or have.label != entry.label
                     or have.tp_split != entry.tp_split
+                    or have.fused != entry.fused
                 ):
                     raise CheckpointError(
                         f"{key}: rank {part.record.rank} reports a different entry than earlier ranks"
