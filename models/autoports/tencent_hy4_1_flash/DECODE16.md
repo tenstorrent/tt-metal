@@ -163,6 +163,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
 | Selection: bound of every list by reading; count of groups in the whole program | not estimated | 0.1 so far, boards not included | none: a check | by reading no list can overflow; tests queued |
+| Accuracy at 131,072 with 16 users and one (tests/test_long16.py) | 0.3 | 0.4, one attempt lost to a header missing in the snapshot | none: a check | passes, top-1 with no token to spare (section at the end) |
 | Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.4 so far, boards not included | none: equal bits beside other users | by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
@@ -658,3 +659,21 @@ the histogram at 4K 43.1 / 44.6.
 
 New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
 list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.
+
+## Accuracy at 131,072 with 16 users (2026-12-27)
+`tests/test_long16.py` on the first eval round's build (d5da20123ad, log 1227_000603_long16, rc 0, 355 s). own_131k: prompt of 130,431 tokens read by prefill in calls
+of 2048 as served, then the 640 tokens the model wrote, forced. 16 users: this text in rows 2 and 11 (slots 13 and 3, a prompt read each, row 11 five steps later) beside
+14 other texts at 0 to 36,000 tokens. Limits set before the run: KL mean 0.020, top-1 95.0. The +- are 95 % over blocks of 64 positions.
+
+| | KL mean | median | p95 | largest | top-1 |
+|---|---|---|---|---|---|
+| 16 users, row 2 | 0.01335 +-0.00224 | 0.00217 | 0.05618 | 0.3205 | 95.00 +-1.50 (608 of 640) |
+| one user | 0.01354 +-0.00220 | 0.00267 | 0.05705 | 0.3788 | 95.00 +-1.00 (608 of 640) |
+| 16 users - one user, in pairs | -0.00019 +-0.00034 | | | | 0.00 +-0.79 (5 against 5 tokens) |
+
+- Row 11 has row 2's logits bit for bit in 640 of 640 rows; no wait gave up; logits are finite in all 645 steps.
+- KL holds with room. Top-1 passes exactly at its limit: one token fewer would have failed, and the interval reaches to 93.5. On 513 positions of the same text the
+  one-user test failed by one token (REPORT.md). So "top-1 is at least 95 at 131,072" is not shown beyond this text; that 16 users are not measurably worse than one is.
+- The 32 misses: in 28 the device takes the reference's second choice; the reference's gap between its first two is 0.18 nats in the median and above 0.5 in 4. KL per
+  128 positions 0.0125, 0.0115, 0.0181, 0.0134, 0.0113: no growth along the 640. 5 % of the positions carry 38 % of the sum.
+- The reference's control runs cover its first 2,048 positions; the 640 scored here have no second fp32 run.
