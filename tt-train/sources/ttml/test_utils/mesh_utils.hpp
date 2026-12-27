@@ -7,10 +7,13 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-umd-workload/cluster.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "ttnn_fixed/distributed/tt_metal.hpp"
@@ -182,6 +185,40 @@ protected:
         }
         ttml::autograd::ctx().get_device().clear_program_cache();
     }
+};
+
+// 4x1 Blackhole ring fixture shared by the distributed matmul tests.
+class Mesh4x1RingFixture : public MeshFixture {
+protected:
+    static constexpr uint32_t kRingSize = 4;
+
+    Mesh4x1RingFixture() : MeshFixture(tt::tt_metal::distributed::MeshShape(kRingSize, 1)) {
+    }
+
+    void SetUp() override {
+        const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
+        const auto cluster = tt::umd::Cluster::create_cluster_descriptor();
+        // Metal reads the descriptor once per process: on a box too small for the ring it would break later tests.
+        if (std::getenv(kMgdEnv) == nullptr && root != nullptr && cluster->get_arch() == tt::ARCH::BLACKHOLE &&
+            cluster->get_number_of_chips() >= kRingSize) {
+            const auto mgd = std::filesystem::path(root) / "tt-train/configs/mgd/bh_4_1_ring_ring.textproto";
+            if (std::filesystem::exists(mgd)) {
+                setenv(kMgdEnv, mgd.c_str(), 1);
+                m_set_mgd = true;
+            }
+        }
+        MeshFixture::SetUp();
+    }
+
+    void TearDown() override {
+        MeshFixture::TearDown();
+        if (m_set_mgd) {
+            unsetenv(kMgdEnv);
+        }
+    }
+
+    static constexpr const char* kMgdEnv = "TT_MESH_GRAPH_DESC_PATH";
+    bool m_set_mgd = false;
 };
 
 }  // namespace ttml::test_utils

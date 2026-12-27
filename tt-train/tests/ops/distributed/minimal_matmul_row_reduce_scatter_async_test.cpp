@@ -48,7 +48,6 @@ using ::testing::ThrowsMessage;
 using ttnn::experimental::prim::MinimalMatmulConfig;
 namespace op = ttml::metal::ops::minimal_matmul_row_reduce_scatter_async;
 
-constexpr uint32_t kRingSize = 4;
 constexpr uint32_t kCalls = 4;
 constexpr uint32_t kTile = tt::constants::TILE_HEIGHT;
 
@@ -57,36 +56,7 @@ uint32_t cluster_axis() {
     return ttml::autograd::ctx().get_device().shape()[0] > 1 ? 0 : 1;
 }
 
-class Mesh4x1MinimalMatmulRowReduceScatterAsyncTest : public ttml::test_utils::MeshFixture {
-protected:
-    Mesh4x1MinimalMatmulRowReduceScatterAsyncTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(kRingSize, 1)) {
-    }
-
-    void SetUp() override {
-        const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
-        const auto cluster = tt::umd::Cluster::create_cluster_descriptor();
-        // Metal reads the descriptor once per process: on a box too small for the ring it would break later tests.
-        if (std::getenv(kMgdEnv) == nullptr && root != nullptr && cluster->get_arch() == tt::ARCH::BLACKHOLE &&
-            cluster->get_number_of_chips() >= kRingSize) {
-            const auto mgd = std::filesystem::path(root) / "tt-train/configs/mgd/bh_4_1_ring_ring.textproto";
-            if (std::filesystem::exists(mgd)) {
-                setenv(kMgdEnv, mgd.c_str(), 1);
-                m_set_mgd = true;
-            }
-        }
-        MeshFixture::SetUp();
-    }
-
-    void TearDown() override {
-        MeshFixture::TearDown();
-        if (m_set_mgd) {
-            unsetenv(kMgdEnv);
-        }
-    }
-
-    static constexpr const char* kMgdEnv = "TT_MESH_GRAPH_DESC_PATH";
-    bool m_set_mgd = false;
-};
+class Mesh4x1MinimalMatmulRowReduceScatterAsyncTest : public ttml::test_utils::Mesh4x1RingFixture {};
 
 class Mesh1x2MinimalMatmulRowReduceScatterAsyncTwoDevicesTest : public ttml::test_utils::Mesh1x2Fixture {};
 

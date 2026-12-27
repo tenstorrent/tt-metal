@@ -4,11 +4,8 @@
 
 #include <gtest/gtest.h>
 
-#include <cstdlib>
-#include <filesystem>
 #include <optional>
 #include <stdexcept>
-#include <tt-umd-workload/cluster.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -30,35 +27,7 @@ constexpr int kWeightRank = 4;
 constexpr int kWeightRowsDim = 2;
 constexpr int kWeightColumnsDim = 3;
 
-class Mesh4x1ShardedWeightLinearTest : public ttml::test_utils::MeshFixture {
-protected:
-    Mesh4x1ShardedWeightLinearTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(kRingSize, 1)) {
-    }
-
-    void SetUp() override {
-        const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
-        const auto cluster = tt::umd::Cluster::create_cluster_descriptor();
-        if (std::getenv(kMgdEnv) == nullptr && root != nullptr && cluster->get_arch() == tt::ARCH::BLACKHOLE &&
-            cluster->get_number_of_chips() >= kRingSize) {
-            const auto mgd = std::filesystem::path(root) / "tt-train/configs/mgd/bh_4_1_ring_ring.textproto";
-            if (std::filesystem::exists(mgd)) {
-                setenv(kMgdEnv, mgd.c_str(), 1);
-                m_set_mgd = true;
-            }
-        }
-        MeshFixture::SetUp();
-    }
-
-    void TearDown() override {
-        MeshFixture::TearDown();
-        if (m_set_mgd) {
-            unsetenv(kMgdEnv);
-        }
-    }
-
-    static constexpr const char* kMgdEnv = "TT_MESH_GRAPH_DESC_PATH";
-    bool m_set_mgd = false;
-};
+class Mesh4x1ShardedWeightLinearTest : public ttml::test_utils::Mesh4x1RingFixture {};
 
 struct Layer {
     uint32_t rows;
@@ -143,23 +112,27 @@ void expect_mean_of_the_devices_on_every_device(const ttnn::Tensor& out, const t
     }
 }
 
-void run_layer(const Layer& layer, int shard_dim = kWeightRowsDim) {
+void run_layer(const Layer& layer, int shard_dim = kWeightRowsDim, uint32_t seed = 42) {
     SCOPED_TRACE(
         testing::Message() << "rows=" << layer.rows << " in=" << layer.in_features << " out=" << layer.out_features
-                           << " bias=" << layer.has_bias << " shard_dim=" << shard_dim);
-    const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt);
+                           << " bias=" << layer.has_bias << " shard_dim=" << shard_dim << " seed=" << seed);
+    const uint32_t scattered = shard_dim == kWeightRowsDim ? layer.out_features : layer.in_features;
+    const uint32_t other = shard_dim == kWeightRowsDim ? layer.in_features : layer.out_features;
+    ASSERT_TRUE(ttml::ttnn_fixed::distributed::supports_matmul_reduce_scatter(scattered, other, kClusterAxis));
+
+    const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt, seed);
     const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
-    y_ref->set_grad(per_device_tensor(layer.rows, layer.out_features, 45));
+    y_ref->set_grad(per_device_tensor(layer.rows, layer.out_features, seed + 3U));
     y_ref->backward();
 
-    const Tensors t = make_tensors(layer, shard_dim);
+    const Tensors t = make_tensors(layer, shard_dim, seed);
     const auto y = ttml::ops::sharded_weight_linear_op(t.x, t.weight, t.bias, kClusterAxis, shard_dim - kWeightRank);
     ASSERT_EQ(y->get_value().logical_shape(), y_ref->get_value().logical_shape());
     expect_close_on_every_device(y->get_value(), y_ref->get_value());
 
     // The backward runs on the stripes too. Every device has another activation and output grad, so the stripes of
     // the weight grad have to be those of the mean of the devices' whole weight grads.
-    y->set_grad(per_device_tensor(layer.rows, layer.out_features, 45));
+    y->set_grad(per_device_tensor(layer.rows, layer.out_features, seed + 3U));
     y->backward();
 
     expect_close_on_every_device(t.x->get_grad(), ref.x->get_grad());
@@ -174,13 +147,21 @@ void run_layer(const Layer& layer, int shard_dim = kWeightRowsDim) {
 }
 
 TEST_F(Mesh4x1ShardedWeightLinearTest, MatchesLinearOnTheWholeWeight) {
-    for (const Layer& layer : {Layer{64, 128, 256, true}, Layer{256, 512, 1024, false}, Layer{128, 1024, 256, true}}) {
+    for (const Layer& layer :
+         {Layer{64, 128, 256, true},
+          Layer{256, 512, 1024, false},
+          Layer{128, 1024, 256, true},
+          Layer{48, 1280, 1280, true}}) {
         run_layer(layer);
     }
 }
 
 TEST_F(Mesh4x1ShardedWeightLinearTest, MatchesLinearOnTheWholeWeightShardedAlongItsInputFeatures) {
-    for (const Layer& layer : {Layer{64, 128, 256, true}, Layer{256, 512, 1024, false}, Layer{128, 1024, 256, true}}) {
+    for (const Layer& layer :
+         {Layer{64, 128, 256, true},
+          Layer{256, 512, 1024, false},
+          Layer{128, 1024, 256, true},
+          Layer{48, 1280, 1280, true}}) {
         run_layer(layer, kWeightColumnsDim);
     }
 }
@@ -188,9 +169,30 @@ TEST_F(Mesh4x1ShardedWeightLinearTest, MatchesLinearOnTheWholeWeightShardedAlong
 TEST_F(Mesh4x1ShardedWeightLinearTest, BackToBackCallsOfOneShape) {
     const Layer layer{128, 256, 512, false};
     for (const int shard_dim : {kWeightRowsDim, kWeightColumnsDim}) {
+        std::vector<Tensors> kept_refs;
+        std::vector<Tensors> kept_shards;
         for (uint32_t call = 0; call < 4; ++call) {
-            SCOPED_TRACE(testing::Message() << "call " << call);
-            run_layer(layer, shard_dim);
+            const uint32_t seed = 200U + 10U * call;
+            SCOPED_TRACE(testing::Message() << "shard_dim=" << shard_dim << " call=" << call);
+            kept_refs.push_back(make_tensors(layer, /* shard_dim */ std::nullopt, seed));
+            const Tensors& ref = kept_refs.back();
+            const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
+            y_ref->set_grad(per_device_tensor(layer.rows, layer.out_features, seed + 3U));
+            y_ref->backward();
+
+            kept_shards.push_back(make_tensors(layer, shard_dim, seed));
+            const Tensors& t = kept_shards.back();
+            const auto y =
+                ttml::ops::sharded_weight_linear_op(t.x, t.weight, t.bias, kClusterAxis, shard_dim - kWeightRank);
+            expect_close_on_every_device(y->get_value(), y_ref->get_value());
+            y->set_grad(per_device_tensor(layer.rows, layer.out_features, seed + 3U));
+            y->backward();
+
+            expect_close_on_every_device(t.x->get_grad(), ref.x->get_grad());
+            expect_mean_of_the_devices_on_every_device(
+                ttml::ttnn_fixed::distributed::all_gather(t.weight->get_grad(), shard_dim, kClusterAxis),
+                ref.weight->get_grad());
+            ttml::autograd::ctx().reset_graph();
         }
     }
 }
