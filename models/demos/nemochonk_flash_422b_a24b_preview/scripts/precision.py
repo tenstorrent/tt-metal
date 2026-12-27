@@ -32,7 +32,8 @@ FIDELITY = {0: "LoFi", 2: "HiFi2", 3: "HiFi3", 4: "HiFi4"}
 # Check the CBs with model data. Descriptors also list scratch and semaphore pages.
 KERNELS = {
     "router_compute": (3, {2: FP32, 3: FP32, 5: FP32, 6: FP32, 9: FP32}, {11: U16}),
-    "shared_expert_compute": (2, {0: BF16, 1: BFP8, 3: BF16}, {2: BF16, 5: FP32}),
+    # The shared engine also computes router logits from BF16 activations and weights in CB17 and CB18.
+    "shared_expert_compute": (2, {0: BF16, 1: BFP8, 3: BF16, 17: BF16, 18: BF16}, {2: BF16, 5: FP32, 19: FP32}),
     "sparse_dispatch_2d_codec": (4, {7: BFP8, 8: BF16}, {16: BFP8}),
     "x_injector_tilize_compute": (0, {0: BFP8}, {1: BFP8}),
     "gate_up_compute": (0, {0: BFP8, 1: BFP4}, {3: BFP8}),
