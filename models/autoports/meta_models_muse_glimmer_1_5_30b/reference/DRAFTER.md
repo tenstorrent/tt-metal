@@ -82,6 +82,20 @@ top-1 is the sampled token at 84-92% of the model-written positions.
 
 Without the selector (each position's argmax), steps, after 300: K = 3 2.76, 7 3.35, 15 3.85.
 
+**Drafts drawn with the target's own random number: no gain** (`draft_coupled.py`, 2026-12-27; same prompts and starts, steps, after 300). The device draws token t by its number u(seed, t), known before the target runs: the first of the sorted
+candidates whose cumulated weight exceeds u. The walk can use the same number on the drafter's scores, so where u is large it drafts the second candidate, not the first, which must fail there. Exact for the same reason as now; about 0.02 ms per cycle.
+Hoped for: up to the 6 to 10 % of the sampled column. Tokens per cycle against the greedy walk [95 % over the ten prompts]:
+
+| drafter temperature | K 15 | K 7 | K 3 | K 1 |
+|---|---|---|---|---|
+| greedy | 4.07 | 3.53 | 2.78 | 1.77 |
+| 0.4 | x 0.975 [0.92, 1.02] | x 1.006 [0.98, 1.04] | x 0.989 [0.97, 1.01] | x 1.001 [1.00, 1.01] |
+| 0.6 | x 0.957 [0.90, 1.01] | x 1.008 [0.98, 1.03] | x 0.998 [0.98, 1.02] | x 1.005 [1.00, 1.02] |
+| 0.8 | x 0.945 [0.88, 1.00] | x 1.002 [0.98, 1.03] | x 1.000 [0.98, 1.02] | x 1.009 [0.99, 1.03] |
+| 1.0 | x 0.938 [0.87, 1.00] | x 0.986 [0.95, 1.01] | x 0.985 [0.96, 1.01] | x 1.007 [0.99, 1.03] |
+
+Where the target leaves its first token, the drafter's order of the others does not tell which one it takes. Estimated 1 h, took 0.7 h (study and device code; the code never ran and is not kept).
+
 SWE-bench Pro, the first 12500 tokens of the two b2 runs (788 positions), greedy, steps: K = 3 3.01, 7 4.24, 15 5.68; tool calls alone
 7 6.38, 15 10.28. Without the selector 2.97, 4.30, 5.77. Two tasks: no useful interval. Used are the turns whose prompt has the
 server's token count within 8 tokens.
