@@ -494,7 +494,9 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 | prefix cache | on | 98.9 % of DeepSWE's prompt tokens came from it |
 
 ## Known limits
-- 8 to 16 users at the full context at once do not fit: the KV pool holds 1048576 tokens in all.
+- The KV pool holds 1048576 tokens in all: one request at the full context, or 7 at 131072 tokens with long replies; 16 users share it at up to 65536 tokens each. Further requests wait.
+- The model itself sometimes repeats a list without end, up to the caller's `max_tokens` (one DeepSWE reply on b14; one or two question replies in most evals), or ends a reply inside a sentence. fp32 does the same on the replies compared (Long evals). Clients should set `max_tokens`.
+- Accuracy against fp32 is measured to 525K tokens; beyond that only recall was checked, to 1033K.
 - With 9 to 16 users each gets one draft per cycle, so speculation gains less than with fewer users, and least at short contexts.
 - Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (about 50 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
   keep their seeds, but a draw made on the host may pick another token than the device's draw would. The same holds beside requests with `logprobs`, `top_k` outside 1 to 64, `min_tokens`, `bad_words`, `allowed_token_ids` or structured output.
