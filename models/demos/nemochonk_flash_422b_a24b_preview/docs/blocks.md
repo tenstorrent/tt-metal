@@ -30,7 +30,7 @@ Select the affected shared case with the same launcher.
 For GDP state changes use `tests/ttnn/integration_tests/kda/test_state_transfer.py` and the shared KDA `test_dynamic_trace.py`. The Flash relay case compares
 the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run
-`tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k compact_gdp`.
+`tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.
 
 For changes to dispatch or trace ownership use `tests/layers/test_trace.py`.
 On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,

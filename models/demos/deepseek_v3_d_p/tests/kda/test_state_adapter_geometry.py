@@ -297,3 +297,39 @@ def test_sharded_store_indices_are_range_checked(expect_error) -> None:
         geometry.recurrent_local_shard(0, 3, 0)
     with expect_error(ValueError, "sp_row=8 out of range"):
         geometry.local_head(8, 0)
+
+
+def test_multi_update_heads_have_one_owner():
+    from collections import Counter
+
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import _kda_local_segments
+
+    geometry = KdaContractGeometry(
+        num_heads=40,
+        head_dim=128,
+        value_dim=64,
+        updates_per_token=3,
+        head_major_history=True,
+        conv_history=3,
+        sequence_parallel_size=4,
+        tensor_parallel_size=4,
+        sequence_parallel_axis=0,
+    )
+    assert geometry.stored_recurrent_shape == (1, 3, 128, 64)
+    assert geometry.stored_convolution_shape == (1, 33, 192)
+    assert sorted(geometry.history_page_order) == list(range(33))
+    for i in range(geometry.convolution_segments_per_layer):
+        assert geometry.convolution_segment(*geometry.decompose_convolution(i)) == i
+    assert Counter(geometry.head_owner(h)[0] for h in range(40)) == {0: 12, 1: 12, 2: 8, 3: 8}
+    for kind, width in [("kda_recurrent", 2), ("kda_convolution", 11)]:
+        owned = {}
+        for row in range(4):
+            for col in range(4):
+                for segment, shard in _kda_local_segments(geometry, kind, row, col):
+                    assert segment not in owned
+                    lane, part = divmod(shard, width)
+                    assert geometry.head_owner(segment // width) == (row, col, lane)
+                    assert segment % width == part
+                    owned[segment] = (row, col, shard)
+        assert sorted(owned) == list(range(40 * width))
+        assert len(set(owned.values())) == len(owned)

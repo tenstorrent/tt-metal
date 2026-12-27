@@ -5,71 +5,17 @@
 
 from __future__ import annotations
 
-import torch
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
 
 CHUNK = 2560
 RECORD = 32
 KV_PAD_ALIGNMENT = 128  # The migration window spans up to four KV records.
 CONV_HISTORY = 3
-CONV_PAGE = 64
-TILE = 32
 BFP8_TILE_BYTES = 1088
 KV_PITCH = 704  # 656 physical bytes rounded to the Blackhole DRAM page, checked at allocation.
 KINDS = ("kvpe", "index", "kda_recurrent", "kda_convolution")
 SNAPSHOT = KINDS[2:]
 CONFIGS = ("00", "01", "02", "03")
-
-
-class GdpGeometry:
-    """Head and channel bookkeeping of one TP column (checkpoint indices of what the chip holds, in chip order)."""
-
-    nh_all, nh = 40, 10  # total and per TP column
-    dk, dv = 128, 64
-    updates_per_token = 3
-    records_per_head = 11  # Q, three K and three V vectors in 64-channel pages
-
-    @property
-    def history_page_order(self):
-        # Convolution groups by projection. The stored history groups by head.
-        widths = [self.dk // CONV_PAGE] * (1 + self.updates_per_token) + [self.dv // CONV_PAGE] * self.updates_per_token
-        return [
-            head * self.records_per_head + sum(widths[:branch]) + page
-            for branch, width in enumerate(widths)
-            for head in range(self.stored_recurrent_shape[1])
-            for page in range(width)
-        ]
-
-    # K3.1 KdaStates and the common KDA table writer depend on this geometry.
-    # A rectangular carry has two V bands per head. The uneven SP split leaves
-    # one inactive lane on each of the last two rows.
-    head_dim = 128
-    sequence_parallel_size = 4
-    sequence_parallel_axis = 0
-    tensor_parallel_size = 4
-    conv_history = CONV_HISTORY
-    stored_recurrent_shape = (1, 3, 128, 64)
-    stored_convolution_shape = (1, 33, 192)
-    recurrent_shards_per_layer = 6
-    convolution_shards_per_layer = 33
-    recurrent_segments_per_layer = 80
-    convolution_segments_per_layer = 440
-    recurrent_segment_bytes = 128 * 32 * 4
-    convolution_segment_bytes = CONV_HISTORY * CONV_PAGE * 2
-    _starts = (0, 3, 6, 8, 10)
-
-    def head_owner(self, head):
-        if not 0 <= head < self.nh_all:
-            raise ValueError("Invalid GDP head")
-        col, local = divmod(head, self.nh)
-        row = next(i for i, end in enumerate(self._starts[1:]) if local < end)
-        return row, col, local - self._starts[row]
-
-    def local_segments(self, kind, sp_row, tp_col):
-        """Map only live head lanes to their global band or history IDs."""
-        width = {"kda_recurrent": self.dv // TILE, "kda_convolution": self.records_per_head}[kind]
-        first, last = self._starts[sp_row : sp_row + 2]
-        start = (tp_col * self.nh + first) * width
-        return [(start + i, i) for i in range((last - first) * width)]
 
 
 def is_dsa(cfg: dict, layer: int) -> bool:
@@ -84,7 +30,17 @@ class KvLayout:
     chunk = CHUNK
     blk = chunk // sp
     per_chip = blk // tp
-    geo = GdpGeometry()
+    geo = KdaContractGeometry(
+        num_heads=40,
+        head_dim=128,
+        value_dim=64,
+        updates_per_token=3,
+        head_major_history=True,
+        conv_history=CONV_HISTORY,
+        sequence_parallel_size=sp,
+        tensor_parallel_size=tp,
+        sequence_parallel_axis=0,
+    )
 
     def __init__(self, cfg: dict, layers, max_seq: int, slots: int):
         if slots <= 0 or not 0 < max_seq <= 1048576 or max_seq % RECORD:
@@ -150,29 +106,3 @@ class KvLayout:
 
     def head_owner(self, head):
         return self.geo.head_owner(head)
-
-
-def conv_from_records(recs: torch.Tensor) -> torch.Tensor:
-    """Unpack head-major pages in Q/K/V order into the checkpoint's [channels, history] layout."""
-    parts = recs.reshape(40, 11, CONV_HISTORY, CONV_PAGE).split((2, 6, 3), dim=1)
-    return torch.cat([part.transpose(2, 3).reshape(-1, CONV_HISTORY) for part in parts])
-
-
-def decode_gdp_state(geo: GdpGeometry, read) -> torch.Tensor:
-    """Decode KDA V bands back into the CPU reference's [head,V,K] orientation."""
-    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import recurrent_segment_to_torch
-
-    bands = [recurrent_segment_to_torch(read(i), geo) for i in range(geo.recurrent_segments_per_layer)]
-    return (
-        torch.stack(bands)
-        .reshape(geo.nh_all, geo.dv // TILE, geo.dk, TILE)
-        .transpose(2, 3)
-        .reshape(geo.nh_all, geo.dv, geo.dk)
-    )
-
-
-def decode_conv_state(geo: GdpGeometry, read) -> torch.Tensor:
-    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import convolution_segment_to_torch
-
-    pages = [convolution_segment_to_torch(read(i), geo) for i in range(geo.convolution_segments_per_layer)]
-    return conv_from_records(torch.stack(pages))

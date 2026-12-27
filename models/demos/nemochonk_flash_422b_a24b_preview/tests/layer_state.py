@@ -5,6 +5,8 @@
 
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -18,7 +20,9 @@ from models.demos.common.prefill.runners.prefill_producer import _read_chunks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import audit_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import KvLayout
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS, build_table, migration_stages
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import build_table as build_cache_table
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import migration_stages
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import decode_layer
 
 
@@ -58,6 +62,33 @@ def stages():
     return [[stage(i, r, n) for r in range(2)] for i, n in enumerate((6, 6, 20, 20))]
 
 
+def build_table(cfg, layouts, *, users, depth=1048576):
+    """Supply the same tensor metadata to the production builder without allocating a Galaxy."""
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import KV_PITCH
+
+    def cache(i, width, dtype):
+        return SimpleNamespace(
+            shape=(1, 1, 32, width),
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT if not i else ttnn.TILE_LAYOUT,
+            device=lambda: None,
+            buffer_aligned_page_size=lambda: KV_PITCH,
+            buffer_address=lambda: layouts[i][0]["base_addr"],
+            tensor_topology=lambda: SimpleNamespace(
+                distribution_shape=lambda: (4, 4), placements=lambda: [ttnn.PlacementShard(2)] * 2
+            ),
+        )
+
+    state = SimpleNamespace(
+        dsa=SimpleNamespace(
+            kvpe=SimpleNamespace(storage=cache(0, 656, ttnn.fp8_e4m3)), index_key=cache(1, 128, ttnn.bfloat8_b)
+        ),
+        kda=SimpleNamespace(recurrent=None, convolution=None),
+    )
+    with patch.object(ttnn, "distributed_context_get_rank", return_value=0):
+        return build_cache_table(cfg, layouts, state=state, users=users, depth=depth)
+
+
 def verify_table(tmp_path, *, users, depth, width=1):
     start = perf_counter()
     cfg = load_config(Path(__file__).resolve().parent / "fixtures")
@@ -80,6 +111,7 @@ def verify_table(tmp_path, *, users, depth, width=1):
         f"Flash table entries={entries} bytes={Path(path).stat().st_size} build={built-start:.3f} encode={encoded-built:.3f} decode={perf_counter()-encoded:.3f}"
     )
     assert table.total_entries() == entries
+    assert [table.config(i).num_layers for i in range(4)] == [len(cfg["layer_types"])] * 4
     nodes = [[(int(fid.mesh_id), int(fid.chip_id)) for row in stage["fnids"] for fid in row] for stage in metadata[0]]
     bases = [[slabs[rank]["base_addr"] for slabs in metadata] for rank in (0, 1)]
     report = audit_table(table, lay, nodes, bases=bases, forward_chunks=width)
@@ -107,7 +139,11 @@ def live_table(mesh, stage, state, cfg):
             ]
     else:
         lookup = live
-    table = build_table(cfg, lookup, users=stage.layout.slots)
+    if len(live[0]) == 1 and rank == 1:
+        # The standalone tail has physical rank zero and describes a synthetic first stage.
+        table = build_table(cfg, lookup, users=stage.layout.slots)
+    else:
+        table = build_cache_table(cfg, lookup, state=state, users=stage.layout.slots)
     ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
 
     def read(layer, slot, length, *, start=0):

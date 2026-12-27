@@ -75,19 +75,6 @@ def test_stage(cfg, rank, expect_error):
         assert index * 8 + bank == (count - 1) * (layout.rows // 32) + 5 * (p // 2560) + (p % 160) // 32
     with expect_error(ValueError, "Invalid KV record"):
         layout.kv_record(0, DEPTH)
-    assert Counter(layout.head_owner(h)[0] for h in range(40)) == {0: 12, 1: 12, 2: 8, 3: 8}
-    for kind, width in [("kda_recurrent", 2), ("kda_convolution", 11)]:
-        owned = {}
-        for row in range(4):
-            for col in range(4):
-                for segment, shard in layout.geo.local_segments(kind, row, col):
-                    assert segment not in owned
-                    lane, part = divmod(shard, width)
-                    assert layout.head_owner(segment // width) == (row, col, lane)
-                    assert segment % width == part
-                    owned[segment] = (row, col, shard)
-        assert sorted(owned) == list(range(40 * width))
-        assert len(set(owned.values())) == len(owned)
 
 
 def test_forward_guards(cfg, expect_error):

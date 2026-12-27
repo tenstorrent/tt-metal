@@ -12,17 +12,7 @@ from safetensors import safe_open
 
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_chunk_n_tokens
 
-from .kv_layout import (
-    BFP8_TILE_BYTES,
-    CONFIGS,
-    KINDS,
-    KV_PAD_ALIGNMENT,
-    KV_PITCH,
-    RECORD,
-    GdpGeometry,
-    decode_conv_state,
-    decode_gdp_state,
-)
+from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_PAD_ALIGNMENT, KV_PITCH, RECORD, KvLayout
 from .model_config import FlashConfig
 
 
@@ -71,14 +61,25 @@ def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
             raise ValueError(f"Unexpected rotary data in Flash layer {layer}")
         return {"value": packed[:, :256], "key": packed[:, 256:512], "index_key": decode(1, 128, 4 * BFP8_TILE_BYTES)}
 
-    def snapshot(cid, count, size, decode):
-        stride = kda_chunk_n_tokens(geo, KINDS[cid])
-        records = pages(cid, range(0, count * stride, stride), size)
-        return decode(geo, records.__getitem__)
+    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
+        assemble_convolution,
+        assemble_recurrent,
+        convolution_segment_to_torch,
+        recurrent_segment_to_torch,
+    )
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_segment_bytes, kda_segments_per_layer
+
+    def snapshot(cid, decode, assemble):
+        kind = KINDS[cid]
+        stride = kda_chunk_n_tokens(geo, kind)
+        positions = range(0, kda_segments_per_layer(geo, kind) * stride, stride)
+        records = pages(cid, positions, kda_segment_bytes(geo, kind))
+        segments = {i: decode(raw, geo) for i, raw in enumerate(records)}
+        return assemble(segments, geo).transpose(-1, -2).contiguous()
 
     return {
-        "gdp_state": snapshot(2, geo.recurrent_segments_per_layer, geo.recurrent_segment_bytes, decode_gdp_state),
-        "conv_state": snapshot(3, geo.convolution_segments_per_layer, geo.convolution_segment_bytes, decode_conv_state),
+        "gdp_state": snapshot(2, recurrent_segment_to_torch, assemble_recurrent),
+        "conv_state": snapshot(3, convolution_segment_to_torch, assemble_convolution),
     }
 
 
@@ -153,7 +154,7 @@ def check_slot(table, device_map, slot_id, real_len, trace_dir, *, read_chunks, 
     if [table.config_name(i) for i in range(table.num_configs())] != expected_names:
         raise ValueError("Unexpected Flash migration table")
     start = (real_len - 1) // manifest["chunk_size"] * manifest["chunk_size"]
-    geo = GdpGeometry()
+    geo = KvLayout.geo
     mins = {}
     report = checks if checks is not None else FlashStateChecks()
     for i in validation_layers(device_map, rank, num_ranks):
