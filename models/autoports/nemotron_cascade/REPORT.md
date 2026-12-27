@@ -1,4 +1,4 @@
-Current item — API and concurrent replay on a92c409a7b6 | 2026-12-27T00:46:39Z | Next — matched profile and short evals | B1 32768 DRAM 68.78%
+Current item — short Diamond and Pro on a92c409a7b6 | 2026-12-27T01:03:15Z | Next — full HTTP teacher replay then GPQA Diamond | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -6,15 +6,15 @@ Interim results. All release gates remain missed until demonstrated on a single 
 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
-| API parameter suite | 22/22 | 22/22, 406.55 s | Met in trial, final check pending | c6f141e3fee |
-| DRAM, B1 at 32768 | ≥50% | 68.78% real prefix, 4.5515 ms | Met in trial, final check pending | eb55bea889d |
+| API parameter suite | 22/22 | 22/22, 359.55 s | Met on candidate | a92c409a7b6 |
+| DRAM, B1 at 32768 | ≥50% | 69.41% real prefix, 4.5102 ms | Met in trial, full sweep pending | a92c409a7b6 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 231.14 tokens/s | Met in trial, full sweep pending | a92c409a7b6 |
 | Served first token, same point | ≤56 ms | 42.482 ms | Met in trial, full sweep pending | a92c409a7b6 |
 | GPQA Diamond | ≥159/198 | 152/198, 76.77% | Missed | 65950df9335 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
-Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The d6654d01b53 trial passed accuracy at 32768 and sustained at least 10.70 tokens/s for existing users during overlapping prompt admission. The maximum-context fp32 run is in progress.
+Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The a92c409a7b6 trial passed accuracy at 32768 and sustained at least 16.68 tokens/s for existing users during overlapping prompt admission. The maximum-context fp32 run is in progress.
 
 ### Environment and scope
 
@@ -1714,3 +1714,7 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * 20261227-004029 partial, server used the same loaded formats as the adapter and verified launch settings without external model flags. Point 231.139 t/s, 42.482 ms to first token, 36.300 ms in the adapter, step 4.3264 ms of which 2.9346 is the decode read floor. COMPLETE at 66.61% throughput and 66.37% inverse latency. Host 0/635 scored. Sixteen simultaneous originals averaged 59.079 t/s/user, additional 32K prompt 21.019 s to first token including 16.992 s waiting until the first original finished. Staggered 49.869 t/s, 13.729 s including 8.094 s. Minimum surviving client during prompt admission 18.014/16.682 t/s, target 5. Scheduled a matched 32768 physical profile for the same revision and its actual point prompts (.07 h estimate).
 * d0dcd297223 218.04 s. Ten B16 Mamba windows matched state and output with 128-byte clock storage. Before TP 118.803→103.599 µs. A separate SSD release mode 11 sent 8/16 readout tiles early. At T128 52.891→52.655 µs, estimated .005 ms aggregate. T1024 343.683→313.087 µs or .704 ms per 1024 tokens, .57% measured 32768 prompt time assuming full transfer. Exact on T128 and T1024 only. Leave off pending integration.
 * becf7444117. Exponential reconstruction at 21 vs 22 operations, raw boundary results exact on all four chips at 409600 values, 40/40 attention tests exact. Last T1024 mixer control 127.028 and 127.341 ms, early and late 125.489/125.533. Projected ~5 s per 1048576-token prompt, ~1%. Leave off on this build, no gain on decode.
+
+* 20261227-004029-a92c409a7b6 validation finished after 1112.159 s. All 22 tests passed in 359.55 s with thinking disabled on the test requests alone. [Each case and sampling counters](measurements/a92c409a7b6-api.md). No failures to classify. Probe 198.332 s. 26720 IDs matched c6f141e3fee, solo, staggered and independent generator. Reused continuation equaled full prefill. API 9665/13947 host-sampled steps, all other phases 0/41635.
+* 20261227-005902-a92c409a7b6 224.038 s. B1 C32768 4.5102 ms, 69.407%, B16 20.5642 ms, 78.73%. Against the preceding build .0413 and .7928 ms faster vs .035 and .75 expected. T32768 3.924763 s vs 3.952397, .027634 s saved vs .022 s projected. Five actual 128-token prompts averaged 90.4174 distinct experts per layer. Read floor 20.275 ms vs 1.304 FPU, plus 2.935 ms decode floor, 23.210 ms or 54.63% of measured TTFT. Decode step 67.83% of the measured-format ceiling.
+* 20261227-010246-a92c409a7b6. Short runs use the committed 131072-token budget for Diamond and the original two Pro tasks. No change to seeds, task lists, scoring or launch settings. Estimate .32 h including server warmup. Queue the full Diamond run after teacher replay if the same-precision served checks hold. Earlier demand 2994400 generated IDs, at 385–500 t/s and 10% extra generation this takes 1.83–2.38 h plus startup. Running this while the CPU reference finishes leaves room for investigation and the other long tests.
