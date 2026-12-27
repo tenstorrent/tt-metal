@@ -338,7 +338,7 @@ with want "none" and runs it with the next one, or alone as soon as a decode ste
 | Prompt from 0, idle server | Calls | In pairs, if the first call waits too | In pairs, if a call waits only while the boards are busy |
 |---|---|---|---|
 | 4,096 | 2 | 100 % | 0 |
-| 4,097 | 3 | 67 % | 67 % |
+| 4,097 | 3 | 67 % | 0 |
 | 32,768 | 16 | 100 % | 14 of 16, 88 % |
 | 131,072 | 64 | 100 % | 62 of 64, 97 % |
 | random length up to 131K, start at any block edge | | 82 % (8K to 32K), 94 % (32K to 131K) | not counted |
