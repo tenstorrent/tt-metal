@@ -289,8 +289,21 @@ the low end is the drop rule of the item or half of the model, the high end the 
 | P4, one program per edge | built, host checks pass (pf-fuse) | 0.05 to 0.12 | 1.6 to 3.7 | p_fedge3: at least 40 us an edge at 2048 |
 | P5 item 2, hand-over with the exponentials beside the FPU | b compiles, a not begun | 0 to 0.21 | 0 to 21 | p_clkheads; P5 itself says not to count on it |
 
+**Per prompt length, now and expected with A and the edge** (27.12. 07:40Z; expected = now less the two rows above, from the drop rules to the full model; not measured):
+
+| Tokens | Now, s | FPU floor, s | FPU utilization now | Expected, s | Expected utilization |
+|---|---|---|---|---|---|
+| 128 | 0.063 | 0.003 (reading the experts: 0.035) | 0.05 (0.55 of the DRAM floor) | 0.063 | 0.05 |
+| 4,096 | 0.535 | 0.099 | 0.19 | 0.52 to 0.53 | 0.19 |
+| 32,768 | 4.90 | 0.84 | 0.17 | 4.69 to 4.80 | 0.17 to 0.18 |
+| 131,072 | 23.96 | 3.42 | 0.14 | 22.2 to 23.1 | 0.15 |
+| 1,040,384 | 272 (through the server) | 31.7 | 0.12 | 222 to 247 | 0.13 to 0.14 |
+
+Now: prefill of d5da20123ad (p_rel_b8_2; 131,072 is a repeated text), without the server but for the last row. The first token comes 10 to 20 ms later.
+
 - Order: P5's two clock jobs and P4's edge first (about 20 minutes, they decide what is dropped), then A through its tests, then the edge in the six-layer chain, then both merged. Item 2 only
   if its clocks are good and it has passed its own tests by 11:00Z.
+- Main, 07:38Z: merge what has passed as soon as it is decided, path cases on the merged build through by 12:00Z (not 15:00Z).
 - If only one can be finished by 16:00Z: A. At 32K the two are worth about the same, at 1M A is worth about ten times as much; and A touches one stage of 11 layers, the edge every half layer at
   every chunk size.
 - In the queue since 02:42Z, behind the soaks: p_clkscore2, p_clkheads2 (3dc0e18571e), p_fedge3, p_fbig1 (92171c1dd79), p_aclock, p_apair, p_afresh, p_aedge, p_auneven, p_dsaties, p_dsaends
