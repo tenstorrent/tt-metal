@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Identity for TTNN's optional cache of owner-sharded Flash expert sources."""
+"""Checkpoint identity for TTNN tensorbins, including the owner-sharded expert sources."""
 
 import hashlib
 import json

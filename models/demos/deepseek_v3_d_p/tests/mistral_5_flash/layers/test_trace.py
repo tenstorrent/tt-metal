@@ -25,9 +25,8 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
     input_row,
 )
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.validation_head import ValidationHead
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.indexer import SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
 

@@ -20,24 +20,28 @@ from .stage import CHUNK
 class FlashRuntime(TtPrefillRuntime):
     """Reuse token upload, warm-up inputs, ack records and host sink wiring from Blaze."""
 
+    MODEL_CLS = FlashDecoderStage
+
     @property
     def activation_planes(self):
         return 3
 
-    def _build_model(self, state_dict):
-        cfg = self.config
-        first = cfg.first_layer_idx
-        self.weights = FlashWeights(cfg.hf_model_path)
-        self.model = FlashDecoderStage(
-            self.mesh_device,
-            self.weights,
-            first // cfg.num_layers,
-            users=cfg.num_users,
-            forward_chunks=cfg.forward_chunks,
-            kv_only_last_layer=cfg.kv_only_last_layer,
-            cache_path=cfg.weight_cache_path,
+    def _resolve_trunk_weights(self, state_dict):
+        # The native checkpoint exposes weights one layer at a time. Every cache miss
+        # has real source data, including routed experts loaded by the shared block.
+        self.weights = FlashWeights(self.config.hf_model_path)
+        return self.weights, False
+
+    def _new_model(self, **kwargs):
+        return self.MODEL_CLS(
+            kwargs["mesh_device"],
+            kwargs["state_dict"],
+            kwargs["first_layer_idx"] // kwargs["num_layers"],
+            users=self.config.num_users,
+            forward_chunks=kwargs["forward_chunks"],
+            kv_only_last_layer=kwargs["kv_only_last_layer"],
+            cache_path=kwargs["weight_cache_path"],
         )
-        self.model_built = True
 
     def compile(self, kv_caches):
         if self.compiled:

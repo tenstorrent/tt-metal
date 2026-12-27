@@ -7,8 +7,8 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.projections import compute_config
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.wide import reader_mix
+from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
 
 
 def validation_params(rank, *, use_trace=False):
@@ -58,7 +58,7 @@ class ValidationHead:
             device=mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
-        self.compute = compute_config(mesh)
+        self.compute = hifi4_fp32_config(mesh)
         self.weight = ttnn.from_torch(
             weight.T.contiguous(),
             layout=ttnn.TILE_LAYOUT,

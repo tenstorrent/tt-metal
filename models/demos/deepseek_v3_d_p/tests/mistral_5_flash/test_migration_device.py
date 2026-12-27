@@ -76,7 +76,6 @@ def test_dsa_export(mesh_device, device_params, request):
     """Load the final DSA layer and check both caches at the same live cut."""
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.dsa_attention import FlashDsa
 
     mesh = mesh_device
     cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
@@ -87,7 +86,7 @@ def test_dsa_export(mesh_device, device_params, request):
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(layer,))
     request.addfinalizer(ref.ckpt.close)
     state = stage.allocate_caches(mesh)
-    att = FlashDsa(mesh, cfg, ref.w[layer], layer, stage)
+    att = stage.direct_mqa(mesh, cfg, ref.w[layer], layer)
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     read = live_table(mesh, stage, state, cfg)
     generator = torch.Generator().manual_seed(45)

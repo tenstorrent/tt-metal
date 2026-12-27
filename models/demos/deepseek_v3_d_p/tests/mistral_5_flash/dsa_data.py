@@ -27,9 +27,8 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     prefix_chunk_input,
 )
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.indexer import SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows, write_sharded_rows
 
 # Retokenized GLM 5.3 prompt, including two chunks after the 512k benchmark prefix.
@@ -76,7 +75,6 @@ def flash_chunks(mesh, request, rotated_lengths):
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.dsa_attention import FlashDsa
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
@@ -87,7 +85,7 @@ def flash_chunks(mesh, request, rotated_lengths):
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
     request.addfinalizer(ref.ckpt.close)
     stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots=2), forward_chunks=1)
-    block = FlashDsa(mesh, ref.cfg, ref.w[layer], layer, stage)
+    block = stage.direct_mqa(mesh, ref.cfg, ref.w[layer], layer)
     request.addfinalizer(block.release_sparse_mla_overlap_manager)
     cache, control = [stage.allocate_caches(mesh, attention_only=True) for _ in range(2)]
     assert block.indexer._idx_wq_b.dtype == block.indexer._idx_wk.dtype == ttnn.bfloat16
@@ -387,7 +385,6 @@ def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False
 
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.dsa_attention import FlashDsa
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
@@ -400,7 +397,7 @@ def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False
     stage = FlashStage.build(ref.cfg, i // 26, forward_chunks=1, users=FlashConfig.MAX_USERS)
     layout = stage.layout
     slot = stage.token_slots() - 1
-    att = FlashDsa(mesh, ref.cfg, ref.w[i], i, stage)
+    att = stage.direct_mqa(mesh, ref.cfg, ref.w[i], i)
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     assert att._dispatch is not None and att.local == layout.dsa.index(i)
     cache = stage.allocate_caches(mesh, attention_only=True)

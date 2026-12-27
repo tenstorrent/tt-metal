@@ -91,7 +91,15 @@ def build(adapter, monkeypatch):
     def make(width, *, trace=False):
         params = replace(stage_params(0, width), use_trace=trace)
         model = SimpleNamespace(stage=adapter.stage_for(hf, params))
-        monkeypatch.setattr(runtime.FlashRuntime, "_build_model", lambda rt, _: setattr(rt, "model", model))
+        from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
+
+        def make_stage(mesh, weights, rank, *, users, forward_chunks, kv_only_last_layer, cache_path):
+            assert weight_cache_dump_mode() == ttnn.DumpTensorMode.LOCAL
+            assert weights is hf and rank == 0 and users == params.num_users and forward_chunks == width
+            return model
+
+        monkeypatch.setattr(runtime, "FlashWeights", lambda path: hf)
+        monkeypatch.setattr(runtime.FlashRuntime, "MODEL_CLS", staticmethod(make_stage))
         return adapter.build_runtime(mesh_device=object(), hf_config=hf, params=params)
 
     return make

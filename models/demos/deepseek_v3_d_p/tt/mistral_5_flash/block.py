@@ -4,13 +4,12 @@
 """One Flash transformer layer in the stage-local three-stream layout."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
 
-from .dsa_attention import FlashDsa
 from .gdp_block import FlashGDP
 from .model_config import FlashConfig
 from .moe import build_moe, moe_forward_kwargs
-from .projections import compute_config
 from .stage import CHUNK
 from .wide import TtWideRead, WideMix
 
@@ -52,7 +51,7 @@ class FlashLayer:
         self.before = read("attention")
         self.after = write("attention")
         if self.dsa:
-            self.attention = FlashDsa(mesh, cfg, w, layer, stage)
+            self.attention = stage.direct_mqa(mesh, cfg, w, layer, cache_path=cache_path)
         else:
             self.local = layout.gdp.index(layer)
             self.attention = FlashGDP(mesh, w, layout, eps=eps)
@@ -64,10 +63,12 @@ class FlashLayer:
                 mesh,
                 {"up_proj": w["ffn.ffn.w1.weight"], "down_proj": w["ffn.ffn.w2.weight"]},
                 emb_dim=FlashConfig.EMB_SIZE,
+                weight_cache_path=cache_path,
+                cache_name_prefix=f"layer_{layer}.ffn",
                 hidden_dim=cfg["intermediate_size"],
                 num_links=2,
                 topology=ttnn.Topology.Ring,
-                compute_kernel_config=compute_config(mesh),
+                compute_kernel_config=hifi4_fp32_config(mesh),
                 activation=FlashConfig.FFN_ACTIVATION,
                 activation_tanh_clamp_scale=cfg["activation_tanh_clamp_scale"],
                 fuse_tp_collectives=True,
