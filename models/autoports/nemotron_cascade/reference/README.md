@@ -1341,3 +1341,12 @@ checkpoint loads, with 20.11 GiB peak RSS while using the expert
 matrices. This exceeded the preliminary estimate of 2–3 min.
 Control implementation, analysis and documentation took about
 0.04 h during the device queue on December 27 06:52–07:02 UTC.
+
+### Million-token early key diagnosis
+
+[The early key and routing analysis](MAX_KEY_DRIFT.md) follows
+the 12 largest KL rows from the 8e6d1a0e208 sample through
+the complete 269cf256a5a cache and the first 32,768 hidden
+rows. It includes conditional effects of earlier K and V,
+the layer 1 near-tie screen, clipping bounds, commands and
+timings. The selected rows are diagnostic only.
