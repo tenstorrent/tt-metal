@@ -210,7 +210,7 @@ def test_routed_layout_change(ops):
     assert w3 is w1
     assert w4.gate_up is not w1.gate_up and w4.head is w1.head, "a new down bank layout reused the old routed weights"
     assert len(ops.routed) == 3 and len(ops.heads) == 1 and ops.tails == 1
-    for change in ({"down_k_first": [1] * 10}, {"down_k_tiles": 2}):
+    for change in ({"nongated": True}, {"down_k_first": [1] * 10}, {"down_k_tiles": 2}):
         assert ffn._routed_key(FLAT) != ffn._routed_key({**FLAT, **change})
 
 

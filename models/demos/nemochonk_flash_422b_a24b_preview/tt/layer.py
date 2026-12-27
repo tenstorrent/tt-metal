@@ -150,7 +150,7 @@ class FlashLayer:
             # The shortcut is the layer input, before the attention writer.
             if moe_kwargs is None:
                 moe_kwargs = moe_forward_kwargs(chunks)
-            update = self.feed_forward(shortcut, shared, **moe_kwargs)
+            update = self.feed_forward(shortcut, shared_input=shared, **moe_kwargs)
         else:
             update = self.feed_forward(shared)
         return self.ffn_write(mid, update)

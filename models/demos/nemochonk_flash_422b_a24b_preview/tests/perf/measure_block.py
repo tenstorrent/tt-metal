@@ -199,7 +199,7 @@ def measure_moe_case(mesh, feed_forward, layer, start, source, payload, values, 
     try:
         r, _ = measure_block(
             mesh,
-            lambda: feed_forward(a, b),
+            lambda: feed_forward(a, shared_input=b),
             "moe",
             values["shared_out"] + values["routed_out"],
             start=start,

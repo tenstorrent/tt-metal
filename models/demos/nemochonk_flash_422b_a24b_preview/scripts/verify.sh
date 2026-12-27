@@ -47,8 +47,9 @@ print(f"Verified {len(cases)} cases in {sys.argv[1]}")
 PY
 }
 # Keep one pytest process per device configuration. Check each constituent suite in the XML.
-run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_flat_gather test_kv_chunk_table test_prefill_chunk test_prefill_producer_forwards test_prefill_runner_forwards test_glm_packed_cache_slots test_kda_migration_stages" python -m pytest \
-    "$pkg/tests/host" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py" \
+run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_flat_routed_expert_host test_flat_gather test_kv_chunk_table test_prefill_chunk test_prefill_producer_forwards test_prefill_runner_forwards test_glm_packed_cache_slots test_kda_migration_stages" python -m pytest \
+    "$pkg/tests/host" tests/ttnn/unit_tests/operations/experimental/moe_block/flat_routed_expert/test_flat_routed_expert_host.py \
+    "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py" \
     "$common/test_prefill_chunk.py::test_packed_pipeline" "$common/test_prefill_producer_forwards.py::test_4x4_producer" \
     "$common/test_prefill_runner_forwards.py::test_default_output_hook_keeps_last_kv_layer" \
     "$donor/test_glm_packed_cache_slots.py::test_packed_cache_slots_match_runtime" \
@@ -64,17 +65,19 @@ run_half() {
     local traces=("$trace::test_trace" "$trace::test_f1_tail_dispatch")
     if [[ $2 == 1 ]]; then traces=("$trace::test_packed_trace" "$pkg/tests/layers/test_layer.py::test_terminal_state_matches_full_layer"); fi
     run_suite "$half-blocks" \
-        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models test_ffn test_sparse_mla blocks test_trace test_layer" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_flat_gather test_moe_block_models test_ffn test_sparse_mla blocks test_trace test_layer" \
         bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         "$donor/kda/components/test_qkv_convolution_exchange.py" \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
         "$donor/kda/components/test_relay_chunk_scan.py" \
+        "$donor/moe_block/test_flat_gather.py::test_flat_gather_device" \
+        "$donor/moe_block/test_moe_block_models.py::test_moe_block_accuracy" \
         "$donor/moe_block/test_moe_block_models.py::test_head_plan_weight_traffic" \
         "$donor/moe_block/test_moe_block_models.py::test_moe_block_chunk_switch" \
         "$donor/pcc/test_ffn.py::test_ffn_packed_prefix_matches_full" \
         "$donor/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked" \
         "$pkg/tests/blocks"/test_*.py "${traces[@]}" \
-        -k "(4x4 and flash) or (galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width))"
+        -k "(4x4 and flash and (not test_moe_block_accuracy or checkpoint)) or (galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width))"
 }
 
 # Only overlap the two disjoint meshes. On a fresh Galaxy let the first launcher

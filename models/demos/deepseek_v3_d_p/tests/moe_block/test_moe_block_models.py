@@ -67,8 +67,8 @@ class BlockCase:
     model: str
     mesh: str = "8x4"
     chunk: int = 5120
-    weights: str = "random"  # "random" | "weka" (Kimi-K3: the layer's real weights, the golden trace's activations)
-    layer: int = 1  # (weka: the model layer)
+    weights: str = "random"  # random | weka (Kimi-K3) | checkpoint (Flash)
+    layer: int = 1  # model layer for real weights
     pcc: Optional[float] = None  # (None: the model's floor; weka: K3_GOLDEN_PCC)
     perf_margin: float = 0.05  # (over the baselines in BLOCK_US)
     calls: int = 10
@@ -82,7 +82,7 @@ class BlockCase:
 
     @property
     def id(self) -> str:
-        w = "" if self.weights == "random" else f"-weka-L{self.layer}"
+        w = "" if self.weights == "random" else f"-{self.weights}-L{self.layer}"
         p = f"-{self.packing}" if self.packing else ""
         pad = f"-real{self.pad[1] - self.pad[0]}@{self.pad[0]}" if self.pad else ""
         if self.chunks:
@@ -377,12 +377,23 @@ def _to_host(y_tt, mesh_device, chunk, H, case: Optional[BlockCase] = None):
 
 
 # ---------------------------------------------------------------------------------------------------------- the tests
-@PARAMS
+ACCURACY_CASES = CASES.copy()
+if os.getenv("M5_CHECKPOINT"):
+    ACCURACY_CASES.append(BlockCase("mistral_5_flash", "4x4", 2560, weights="checkpoint", layer=5, pad=(0, 8)))
+
+
+@_parametrize(ACCURACY_CASES)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
-def test_moe_block_accuracy(case, mesh_device, device_params):
+def test_moe_block_accuracy(case, mesh_device, device_params, request):
     m = MODELS[case.model]
-    run = _setup(case, mesh_device)
+    if case.weights == "checkpoint":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import checkpoint_case
+
+        ffn, x, shared, want, check = checkpoint_case(mesh_device, case, request)
+        run = _Run(ffn, x, want, m.pcc, pad=case.pad, shared_tt=shared)
+    else:
+        run = _setup(case, mesh_device)
     H = m.cfg.EMB_SIZE
     y = _to_host(run(eager=True), mesh_device, case.chunk, H, case)
     # (a padded chunk: its real rows against the reference; the padding rows carry the shared expert's output only and
@@ -403,6 +414,8 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
         f"{int(real.sum())} real rows (PCC floor {run.pcc}, NRMSE bar {m.nrmse})"
     )
     assert result.ok, "\n".join(result.failures)
+    if case.weights == "checkpoint":
+        check(y[real], lambda out: _to_host(out, mesh_device, -1, H, case))
 
 
 # ------------------------------------------------------------------------------------------------------ skewed routing

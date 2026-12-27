@@ -46,18 +46,19 @@ def emulate_gather(srcs: list, face_map: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.fixture(scope="module")
-def mesh():
-    if not MOCK and ttnn.get_num_devices() < R * C:
-        pytest.skip(f"needs a {R}x{C} Galaxy or the mock Galaxy")
-    m = ttnn.open_mesh_device(ttnn.MeshShape(R, C))
+def mesh(request):
+    rows, cols = getattr(request, "param", (R, C))
+    if not MOCK and ttnn.get_num_devices() < rows * cols:
+        pytest.skip(f"needs a {rows}x{cols} Galaxy or the mock Galaxy")
+    m = ttnn.open_mesh_device(ttnn.MeshShape(rows, cols))
     yield m
     ttnn.close_mesh_device(m)
 
 
-def _lay(mesh):
-    layout = moe_block_utils.FlatLayoutOptions()
+def _lay(mesh, h=H, i=I, experts=E, total=NG, chunk=CHUNK, **options):
+    layout = moe_block_utils.FlatLayoutOptions(**options)
     return moe_block_utils.flat_routed_expert_plan(
-        mesh, H, I, E, NG, CHUNK, weights_bf8=False, pin=1, layout=layout
+        mesh, h, i, experts, total, chunk, weights_bf8=False, pin=1, layout=layout
     ).as_dict()
 
 
@@ -128,17 +129,37 @@ def test_batch_sources(nongated, units):
         assert set((faces["w_d"][faces["w_d"] >= 0] // 64).tolist()) == {1, 3, 5, 7}
 
 
-@pytest.mark.parametrize("per", [None, 3], ids=["whole", "batches-of-3"])
-@pytest.mark.parametrize("rounds", [2])
-def test_flat_gather_device(mesh, rounds, per):
-    """Two rounds on fresh tensors (a model gathers every layer: the second hits the program cache); per: gather in
-    batches of that many experts (gather_batches, the sources of a batch only), else all at once."""
-    lay = _lay(mesh)
-    fm = flat_face_map(H, I, E, lay)
-    kept = []  # (the rounds' sources stay allocated: each round's at other addresses)
-    for seed in range(1, rounds + 1):
-        weights = [tuple(m.to(torch.bfloat16) for m in w) for w in _weights(seed)]
-        kept += check_device_gather(mesh, lay, fm, weights, per)
+DEVICE_CASES = [pytest.param((R, C), None, False, id="whole"), pytest.param((R, C), 3, False, id="batches-of-3")]
+if os.getenv("M5_CHECKPOINT"):
+    DEVICE_CASES.append(
+        pytest.param(
+            (4, 4),
+            1,
+            True,
+            id="mistral_5_flash-4x4",
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        )
+    )
+
+
+@pytest.mark.parametrize("mesh,per,checkpoint", DEVICE_CASES, indirect=["mesh"])
+def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch):
+    """Gather whole or batched matrices. Retain round one to exercise fresh addresses on program-cache hits."""
+    if checkpoint:
+        from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import gather_weights
+
+        real = gather_weights(mesh, tmp_path, monkeypatch)
+        geometry = (*real[0][0].shape, len(real))
+        lay = _lay(mesh, *geometry, 512, 2560, relu2_softcap=True, split_down_k=True)
+        rounds = [real]
+    else:
+        geometry = H, I, E
+        lay = _lay(mesh)
+        rounds = ([tuple(m.bfloat16() for m in w) for w in _weights(seed)] for seed in (1, 2))
+    fm = flat_face_map(*geometry, lay)
+    kept = []
+    for weights in rounds:
+        kept += check_device_gather(mesh, lay, fm, weights, per, all_chips=checkpoint)
     for t in kept:
         ttnn.deallocate(t)
 

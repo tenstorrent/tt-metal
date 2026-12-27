@@ -61,7 +61,13 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
         ttnn.synchronize_device(mesh)
         ttnn.distributed_context_barrier()
         row, actual = measure_block(
-            mesh, lambda: moe(a, b, **kwargs), "moe", None, start=0, payload_bytes=runner._FABRIC_PAYLOAD_SIZE, width=4
+            mesh,
+            lambda: moe(a, shared_input=b, **kwargs),
+            "moe",
+            None,
+            start=0,
+            payload_bytes=runner._FABRIC_PAYLOAD_SIZE,
+            width=4,
         )
     finally:
         for tensor in (a, b, metadata):

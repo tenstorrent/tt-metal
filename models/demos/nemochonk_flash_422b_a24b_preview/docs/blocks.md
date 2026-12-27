@@ -58,10 +58,11 @@ M5_RANK=0 bash "$launcher" --half top -- "$pkg/tests/perf/test_blocks.py" \
 M5_RANK=1 bash "$launcher" --half bottom -- "$pkg/tests/perf/test_blocks.py" -k moe41 -s
 ```
 
-Keep `M5_BLOCK_INPUTS` set for `tests/blocks/test_moe.py`. The forward and handoff
-tests reuse the first eight rows from the checked layer 5 and 3 inputs. Without
-those files, they use a full saved replay when available or share the intermediate
-activations of the small reference prompt within that pytest process.
+The shared `moe_block/test_moe_block_models.py::test_moe_block_accuracy` includes a
+`mistral_5_flash` checkpoint case when `M5_CHECKPOINT` is set. Select it with
+`-k "mistral_5_flash and checkpoint"`. The branch checks and handoff replay reuse
+the same layer 5 weights and the first eight rows from `M5_BLOCK_INPUTS`.
+Without them, the fixture uses saved replay inputs or runs the small reference prompt.
 When a saved input lacks the projected BFP4_B result, repeated layer measurements
 can reuse its CPU control under `PREFILL_TTNN_CACHE`. The cache key covers the
 checkpoint, layer, routing, inputs, conversion code and CPU math settings. Device
