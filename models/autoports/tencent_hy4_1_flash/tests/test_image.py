@@ -1,6 +1,9 @@
 """Reads the image back as a reader core would (bank, offset) and decodes it with a decoder written apart from the packer.
-Checks that each tile holds the weights the layout names, within the block-float error. Host only."""
-import sys
+Checks that each tile holds the weights the layout names, within the block-float error; tiles of fitted experts (the default, see tt/weights/image.py) hold exactly the
+recipe's values. Also that HY41_EXPERTS chooses the images it says and that missing fitted values stop the start. Host only.
+
+  python tests/test_image.py 0 1 20 41        HY41_EXPERTS=plain: the images of plain rounding"""
+import os, subprocess, sys
 import numpy as np
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I, layout as L
 
@@ -42,7 +45,19 @@ def check(seg, raw, w, exact=False):
     return k
 
 
+def choice():
+    """the variable -> the directory; and nothing plain in place of fitted values that are not there"""
+    ask = "import sys; sys.path[:0] = {!r}; from models.autoports.tencent_hy4_1_flash.tt.weights import image as I; print(repr(I.RECIPE), I.path(1)); I.ready(range(43)); print('ready')"
+    for v, want, there in ((None, "gptq2", True), ("", "gptq2", True), ("plain", "", True), ("gptq2", "gptq2", True), ("nobody", "nobody", False)):
+        env = {k: x for k, x in os.environ.items() if k != "HY41_EXPERTS"} | ({} if v is None else {"HY41_EXPERTS": v})
+        p = subprocess.run([sys.executable, "-c", ask.format([x for x in sys.path if x])], env=env, capture_output=True, text=True)
+        assert p.stdout.startswith(repr(want) + " ") and p.stdout.split()[1].split("/")[-2].endswith("_bfp4" + (want and "_" + want)), (v, p.stdout, p.stderr[-400:])
+        assert (p.stdout.split()[-1] == "ready") == there and ("gptq.py run" in p.stderr) == (not there), (v, p.stdout, p.stderr[-400:])
+    print("PASS choice: not set, empty and gptq2 -> gptq2; plain -> plain; an unknown recipe stops with the commands")
+
+
 if __name__ == "__main__":
+    choice()
     rng, src = np.random.default_rng(0), I.Source()
     for layer in map(int, sys.argv[1:]):
         img, off = I.load(layer)
@@ -59,4 +74,4 @@ if __name__ == "__main__":
                 for s, w in zip(L.expert(layer, c, b), ex):
                     n += check(s, bank[at : at + s.bytes], w[e], exact=bool(I.RECIPE))
                     at += s.bytes
-        print(f"PASS layer {layer}: {n} tiles decoded and compared")
+        print(f"PASS layer {layer}: {n} tiles decoded and compared, experts {I.RECIPE or 'plain'}, {img.filename}")

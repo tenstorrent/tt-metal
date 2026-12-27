@@ -28,10 +28,13 @@ class Weights:
 
     def layers(self, ls, readers=3):
         """loads what is not there yet; files are read ahead by a few threads"""
-        ls, t0, wait = [l for l in ls if l not in self.buf], time.time(), 0.0
+        ls, t0, wait, opened = [l for l in ls if l not in self.buf], time.time(), 0.0, {}
+        if todo := I.ready(ls):
+            print(f"weights: the images of layers {todo} are not there and are built first ({I.RECIPE or 'plain'} experts)", flush=True)
 
         def read(l):
             img, off = I.load(l)
+            opened[l] = os.path.dirname(img.filename)
             a = np.fromfile(img.filename, np.int32).reshape(4, 1, -1, I.PAGE // 4)
             return self._host(a, True), a.shape, off  # the host tensor takes 1.9 s per layer on one thread, the transfer 0.1 s
 
@@ -51,6 +54,8 @@ class Weights:
                 del h
                 if i % 6 == 5 or i + 1 == len(ls):
                     print(f"weights: {i + 1} of {len(ls)} layers on the devices after {time.time() - t0:.0f} s, {wait:.0f} s of them waiting for the files", flush=True)
+        for d in sorted(set(opened.values())):
+            print(f"weights: experts {I.RECIPE or 'plain'} (HY41_EXPERTS={I.ASKED or 'not set'}), {sum(v == d for v in opened.values())} images opened in {d}", flush=True)
         return self
 
     def embedding(self):

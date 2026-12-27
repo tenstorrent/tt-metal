@@ -5,8 +5,9 @@ bank b in order. Per bank: the static streams of readers 0-3, then (page aligned
 
   python -m models.autoports.tencent_hy4_1_flash.tt.weights.image 2 5 0     build these layers (host only)
 
-HY41_EXPERTS=<recipe> takes the experts' stored values from <work>/gptq/<recipe> (ref/gptq.py: same format and size, better
-rounding) instead of rounding the checkpoint; such images have a directory of their own. Unset: plain rounding.
+The experts' stored values come from <work>/gptq/<recipe> (ref/gptq.py: same format and size, better rounding). HY41_EXPERTS=<recipe>; unset: gptq2, the
+default since 2026-12-27 (REPORT.md section 4); HY41_EXPERTS=plain: the checkpoint rounded. Each has an image directory of its own; missing images are built,
+missing fitted values are an error that names the commands (README.md), never replaced by plain ones.
 """
 import glob, hashlib, json, os, struct, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,8 @@ PAGE = 16384
 SNAP = glob.glob("/home/ttuser/bringup-hy41-opus56/hf/hub/models--tencent--Hy4.1-flash/snapshots/*/")[0]
 CACHE = "/home/ttuser/bringup-hy41-opus56/work/weights"
 CODES = "/home/ttuser/bringup-hy41-opus56/work/gptq"
-RECIPE = os.environ.get("HY41_EXPERTS", "")
+ASKED = os.environ.get("HY41_EXPERTS", "")
+RECIPE = {"": "gptq2", "plain": ""}.get(ASKED, ASKED)  # "": plain rounding, here and in every `recipe` below
 THREADS = 6
 
 
@@ -72,11 +74,26 @@ def offsets(layer, dense="bfp8", experts="bfp4"):
     return dict(streams=streams, expert_base=base, expert_bytes=size, pages=-(-(base + (L.NE * size if size else 0)) // PAGE))
 
 
+def codes(layer, recipe):
+    return f"{CODES}/{recipe}/layer_{layer:02d}.codes"
+
+
+def ready(layers, recipe=None):
+    """before anything is loaded: -> the layers whose image has to be built first; an error if their fitted values are not there"""
+    recipe = RECIPE if recipe is None else recipe
+    todo = [l for l in layers if not os.path.exists(path(l, recipe=recipe))]
+    lost = [l for l in todo if recipe and 0 < l < L.HEAD and not os.path.exists(codes(l, recipe))]
+    if lost:
+        raise FileNotFoundError(f"the fitted experts '{recipe}' of layers {lost} are neither in {os.path.dirname(path(0, recipe=recipe))} nor in {CODES}/{recipe}. Copy them there, or fit them "
+                                f"(HY_RECIPE={recipe} python ref/gptq.py run {' '.join(map(str, lost))}, after the calibration; README.md, \"Weights\"), or run with HY41_EXPERTS=plain")
+    return todo
+
+
 def rounded(layer, recipe):
     """The routed experts of a recipe, [gate_up, down], each uint16 (bf16 bits) [512, out, in]: bfp4 packs them without any error.
     File: [512, in, out / 16, 9] for gate_up, then for down; 9 bytes = the block's exponent, then 16 nibbles (sign, magnitude)."""
     shapes = [(L.NE, L.INT, 2 * L.INT // 16, 9), (L.NE, L.INT, L.INT // 16, 9)]
-    m, n = np.memmap(f"{CODES}/{recipe}/layer_{layer:02d}.codes", np.uint8, "r"), int(np.prod(shapes[0]))
+    m, n = np.memmap(codes(layer, recipe), np.uint8, "r"), int(np.prod(shapes[0]))
     assert len(m) == n + int(np.prod(shapes[1])), (layer, recipe, len(m))
     table = code_table()
     out = [np.empty((s[0], 16 * s[2], s[1]), np.uint16) for s in shapes]

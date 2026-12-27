@@ -32,7 +32,8 @@ WORK = Path("/home/ttuser/bringup-hy41-opus56/work")
 def places():
     """-> where the one-user program's logits are and where the pass's results go; both sides have to come from the same weights"""
     one, out = os.environ.get("HY41_ONE"), os.environ.get("HY41_SPEC_OUT")
-    assert (one and out) or not os.environ.get("HY41_EXPERTS"), "other experts' weights: HY41_ONE and HY41_SPEC_OUT have to name their results"
+    # the results in the two standard folders are of the plain weights, which have to be asked for by name since the fitted ones are the default (tt/weights/image.py)
+    assert (one and out) or os.environ.get("HY41_EXPERTS") == "plain", "HY41_EXPERTS=plain, or HY41_ONE and HY41_SPEC_OUT name the results of the other experts' weights"
     return Path(one or WORK / "own"), Path(out or WORK / "spec")
 
 

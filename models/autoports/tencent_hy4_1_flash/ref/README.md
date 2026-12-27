@@ -319,9 +319,11 @@ KL to fp32, weights only (`quant_sim.py --compare A,G`), the model's own tokens,
   model's tokens 4 are new above 1 (largest 1.91) and 11 are gone (12 above 1 before, 6 after); of the prompt and tool tokens of the hand-written texts 13 are new and 51 gone, the largest
   goes from 17.4 to 29.5. Nothing is sampled at those positions; what later tokens read from them is in the KL of the model's tokens.
 - In prompts and tool output of a chat this model's predictions mean little even in fp32: nll 6-12 per token there, 0.3-0.9 on its own tokens.
-- Images: `HY41_EXPERTS=gptq2`, directory `<work>/weights/8fff61eb29_bfp8_bfp4_gptq2`. Everything but the experts is byte-equal to the present images (layers 0-42).
+- Images: the default of `tt/weights/image.py` (`HY41_EXPERTS` not set or `gptq2`; `plain` for plain rounding), directory `<work>/weights/8fff61eb29_bfp8_bfp4_gptq2`. How to build them and
+  to fit again: README.md of the model folder, "Weights". Everything but the experts is byte-equal to the plain images (layers 0-42).
   `tests/test_image.py`: layers 0-41 pass, sampled expert tiles equal the codes. Layer 42 fails the test's mean bound (0.306 steps, limit 0.3) in both directories
-  alike, the two files being equal; largest error there 0.5 steps. Off by default until measured on the boards.
+  alike, the two files being equal; largest error there 0.5 steps. The default since 2026-12-27: on the boards KL fell from 0.0169 to
+  0.0114 on own_* and from 0.0134 to 0.0084 at 131,072 (REPORT.md section 4).
 
 ### Controls of a long reference
 `own_131k` (131,072 tokens): the first 2,304 tokens computed alone agree on all 2,048 positions compared, KL at most 2.7e-8. The first 2,048 alone do not at 59
