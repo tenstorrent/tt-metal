@@ -76,6 +76,10 @@ def scan_reply(row: dict) -> list[tuple[str, str]]:
     body = message.get("content") or ""
     if choice["finish_reason"] == "length":
         found.append(("capped", f"{row['response']['usage']['completion_tokens']} tokens"))
+    used = row["response"]["usage"]["completion_tokens"]
+    shown = len(thought) + len(body) + sum(len(c["function"]["arguments"]) for c in message.get("tool_calls") or [])
+    if used > 200 and shown < used:  # the tool parser leaves out a call that is not complete; text has 3 to 4 characters per token
+        found.append(("text left out", f"{used} tokens, {shown} characters shown"))
     if not body.strip() and not message.get("tool_calls"):
         found.append(("empty", f"no answer and no tool call, finish {choice['finish_reason']}"))
     for part, text in (("reasoning", thought), ("answer", body), ("tool call", "" if text_only(message) else commands(message))):
