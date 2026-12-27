@@ -278,7 +278,9 @@ def test_matmul_custom_compressed_wide(M, K, N, dest_layout, dest_sync):
 # than one tile-row, each row a pass over the whole weight stream into its own output tiles. M is the row count of
 # one in0 tile, so in0 is [rt_dim * M, K].
 
-IN0_BLOCK_FORMATS = ("bfp4", "bfp2", "bfp0")
+# All four weight formats, so that the unpack sequence of each of them and the changes between them run with the
+# SrcB transfer of a [32, 32] in0 tile.
+IN0_BLOCK_FORMATS = ("bfp8", "bfp4", "bfp2", "bfp0")
 IN0_BLOCK_CASES = [
     # (id, M, rt_dim, K, N, layout, dest sync)
     ("full-2x1", 32, 1, 64, 32, CustomMmDestLayout.Default, DestSync.Half),
