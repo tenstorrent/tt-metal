@@ -470,3 +470,28 @@ Of the KL of 0.0169 the bfp4 experts cause nearly all: on own_phys + own_bio 0.0
 everything in bfp8. Calibrated rounding (same format and size, no cost in speed) leaves 0.37 to 0.49 of the experts' output error on layers 2, 5
 and 11, 0.71 in the worst case (own_bio, layer 5), so an expected KL of about 0.008. Estimate calibrated on GPQA-10 replies; weights that ship are
 calibrated only on text we generate ourselves from prompts of no benchmark, since GPQA Diamond, SWE-bench Pro and Terminal-Bench are reported.
+
+## 16 users: the decode table on a synthetic state (REPORT.md until 2026-12-27 17:40Z)
+
+**The older table below is too good above 4K: its state is synthetic (found 2026-12-27 16:22Z).** That test repeats each user's 3,840 tokens through the page table and sets the position forward, so the window rows stand at wrong distances, greedy text loops
+(at 32K 11 of 16 users have fewer than 20 different tokens in 256) and fewer experts are read: 135 per layer at 32K instead of 172, 738 tok/s instead of 677 (greedy). The state itself is handled correctly (1227_162224_step16: the one-user program
+gives the same 256 greedy tokens for the three users that loop most, and at temperature 1 all 16 have 39 to 127 different ones), so comparisons of builds in it stand.
+
+16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
+step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
+
+| Context | Fixed step, ms | Free run, ms | tok/s, all | per user | Experts read per layer | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|---|---|
+| 4096 | 23.42 | 23.12 | 692 | 43.3 | 161.7 | 17.15 | 0.73 |
+| 32768 | 21.48 | 21.69 | 738 | 46.1 | 134.6 | 15.16 | 0.71 |
+| 131072 | 22.30 | 22.62 | 707 | 44.2 | 133.1 | 15.63 | 0.70 |
+| 1048576 | 32.74 | 32.56 | 491 | 30.7 | 132.3 | 21.07 | 0.64 |
+
+Against the settings before (ROT=1, SUM=0; 1226_151540) the fixed step is 0.15 / 0.20 / 0.22 / 0.32 ms faster; two runs with equal bits differ by up to 0.02, four at 4K by up to 0.05. The figures that
+stood here before (21.64 / 22.32 / 33.68 from 32K on) had other blocks in the page table and cannot be compared.
+
+Place inside a page of 32 tokens, measured 2026-12-27 (same synthetic state, 1227_130223 and 1227_143248): with users spread over places and pages the fixed step at 4K / 32K / 128K / 1M is 20.8 / 20.7 / 21.8 / 31.4 ms, with all at the first place 23.4 / 21.4 / 22.3 / 32.6;
+the worst place at 32K (all at 24) costs 0.2 ms more than the first. The first place, used in the table, is therefore not a favourable one. Other tokens are read at other places, so part of the difference is experts, not small reads.
+
+Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
+tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).

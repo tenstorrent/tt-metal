@@ -26,8 +26,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 ## 1. Decode
 
-DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. In the 16-user table contexts from 32K on repeat a user's real blocks
-through the page table: all keys are read and scored, but at 1M real pages can be slower (one user: 8.54 instead of 7.81 ms on the build before).
+DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. All tables are measured on real pages of the pool.
 
 One user, fitted experts, ring 56 + 8 and the faster choice of groups (default since bc549f4121c; run 1227_111516_spec, `tests/test_one_ab.py`, 2026-12-27 12:34Z: 256 sampled free steps at each context, three turns, every
 block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 logits equal the build before in all 256 steps on text and 256 free steps at every context. To be repeated on the final build:
@@ -41,37 +40,29 @@ block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 l
 
 Earlier tables had 7.81 and 8.34 ms at 1M for the build before: both were on blocks repeated through the page table, which is faster than real pages.
 
-**16 users on 16 different real texts, read by prefill at their true positions** (tests/test_real16.py, b0012edd6df, 1227_162330_real16, one run, 256 steps each; 4K and 32K; all four contexts follow on the final build):
+**16 users on 16 different real texts, read by prefill at their true positions, final build b65827b9127** (tests/test_real16.py of 61f94aba6e0, 1227_172337_real16, 2026-12-27 17:24-17:35Z, one run, 256 steps for each figure,
+no wait given up in any round, no late rows from the host). At 128K and 1M the users share the first 126,976 / 1,044,480 tokens; the pool holds 1.5M tokens, so 16 separate texts of 1M do not fit (not required):
 
-| Context | Temperature 1, ms | tok/s, all / per user | Greedy, ms | The texts' own tokens forced, ms | Experts read per layer | Floor, ms | DRAM utilization |
-|---|---|---|---|---|---|---|---|
-| 4096 | 24.24 | 660 / 41.2 | 24.12 | 24.27 | 174.1 | 18.14 | 0.75 |
-| 32768 | 23.78 | 673 / 42.1 | 23.64 | 24.29 | 172.1 | 18.15 | 0.75 |
+| Context | Temperature 1, ms | tok/s, all / per user | Greedy, ms | The texts' own tokens forced, ms | Counted steps, ms | Experts read per layer | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|---|---|---|
+| 4096 | 24.08 | 665 / 41.5 | 24.02 | 24.17 | 24.38 | 174.1 | 18.14 | 0.74 |
+| 32768 | 23.84 | 671 / 41.9 | 23.74 | 24.22 | 24.28 | 172.1 | 18.15 | 0.75 |
+| 131072 | 23.66 | 676 / 42.3 | 23.52 | 24.44 | 24.35 | 163.1 | 18.02 | 0.74 |
+| 1048576 | 30.95 | 517 / 32.3 | 30.86 | 31.87 | 31.84 | 166.2 | 23.78 | 0.75 |
 
-Experts, floor and utilization are of the forced steps (8 of the 256 counted). Every user has at least 30 different tokens in 256 steps at temperature 1.
+Experts, floor and utilization belong to the counted steps (8 of the forced 256, each run several times). Part by part, ms measured / floor / gap; the items' sum and the step by the host's clock differ by 0.48 to 0.58 ms, which are the last two rows:
 
-**The older table below is too good above 4K: its state is synthetic (found 2026-12-27 16:22Z).** That test repeats each user's 3,840 tokens through the page table and sets the position forward, so the window rows stand at wrong distances, greedy text loops
-(at 32K 11 of 16 users have fewer than 20 different tokens in 256) and fewer experts are read: 135 per layer at 32K instead of 172, 738 tok/s instead of 677 (greedy). The state itself is handled correctly (1227_162224_step16: the one-user program
-gives the same 256 greedy tokens for the three users that loop most, and at temperature 1 all 16 have 39 to 127 different ones), so comparisons of builds in it stand.
+| Part | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| Experts, 41 layers | 17.01 / 14.44 / 2.57 | 16.83 / 14.29 / 2.55 | 16.11 / 13.57 / 2.54 | 16.35 / 13.81 / 2.54 |
+| Sparse attention, 12 | 2.17 / 0.70 / 1.47 | 2.49 / 0.88 / 1.62 | 3.28 / 1.47 / 1.82 | 10.48 / 6.97 / 3.51 |
+| Window attention, 30 | 4.29 / 2.69 / 1.60 | 4.02 / 2.69 / 1.33 | 4.01 / 2.69 / 1.32 | 4.01 / 2.69 / 1.32 |
+| Engram, 4 | 0.34 / 0.05 / 0.29 | 0.34 / 0.05 / 0.29 | 0.34 / 0.05 / 0.29 | 0.34 / 0.05 / 0.29 |
+| Dense MLP, 1 | 0.08 / 0.07 / 0.01 | 0.08 / 0.07 / 0.01 | 0.08 / 0.07 / 0.01 | 0.08 / 0.07 / 0.01 |
+| Head | 0.19 / 0.19 / 0.00 | 0.19 / 0.19 / 0.00 | 0.19 / 0.19 / 0.00 | 0.19 / 0.19 / 0.00 |
+| Start and between steps | 0.29 / 0 / 0.29 | 0.32 / 0 / 0.32 | 0.34 / 0 / 0.34 | 0.39 / 0 / 0.39 |
 
-16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
-step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
-
-| Context | Fixed step, ms | Free run, ms | tok/s, all | per user | Experts read per layer | Floor, ms | DRAM utilization |
-|---|---|---|---|---|---|---|---|
-| 4096 | 23.42 | 23.12 | 692 | 43.3 | 161.7 | 17.15 | 0.73 |
-| 32768 | 21.48 | 21.69 | 738 | 46.1 | 134.6 | 15.16 | 0.71 |
-| 131072 | 22.30 | 22.62 | 707 | 44.2 | 133.1 | 15.63 | 0.70 |
-| 1048576 | 32.74 | 32.56 | 491 | 30.7 | 132.3 | 21.07 | 0.64 |
-
-Against the settings before (ROT=1, SUM=0; 1226_151540) the fixed step is 0.15 / 0.20 / 0.22 / 0.32 ms faster; two runs with equal bits differ by up to 0.02, four at 4K by up to 0.05. The figures that
-stood here before (21.64 / 22.32 / 33.68 from 32K on) had other blocks in the page table and cannot be compared.
-
-Place inside a page of 32 tokens, measured 2026-12-27 (same synthetic state, 1227_130223 and 1227_143248): with users spread over places and pages the fixed step at 4K / 32K / 128K / 1M is 20.8 / 20.7 / 21.8 / 31.4 ms, with all at the first place 23.4 / 21.4 / 22.3 / 32.6;
-the worst place at 32K (all at 24) costs 0.2 ms more than the first. The first place, used in the table, is therefore not a favourable one. Other tokens are read at other places, so part of the difference is experts, not small reads.
-
-Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
-tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).
+The experts' gap is fixed cost: an experts' item takes 1.95 us per different expert and 75 us beside it. Tables before this one (738 tok/s at 32K) came from a synthetic state and were too good above 4K; they are in HISTORY.md.
 
 Speculative decoding with the checkpoint's own drafter (`HY41_SPEC=3`, off in this run, see section 4): 207 tok/s at 700 tokens and 206 at 2,300
 for one user at temperature 0.9, against about 160 without (measured on the boards, one text, 4 seeds; not yet through the server).
