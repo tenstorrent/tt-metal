@@ -312,7 +312,7 @@ at least 0.05 ms at 32,768; no context slower by more than 0.02 ms; the 16-user 
 Measured is the exchange itself inside the real step (`qx`): every chip still makes all of q_a, but the root takes three quarters of it from the other chips, 1 KB per chip over lane 0; all bits must be equal. Bound = 0.206 ms minus what the step grows by. Built only from 0.1 ms on and if it can be tested by 17:30Z; it also needs another packing of the weights of 42 layers.
 Expected from old stamps: an exchange of 1 KB per chip takes about 3.3 us (the hub's histograms, 78ad3dfeef9), 0.14 ms per step if all of it counts; then the bound would be 0.07 ms.
 
-### Not done: 8-bit routed experts in a few layers (on paper, 14:50Z; decided by the coordinator)
+### Not done: 8-bit routed experts in a few layers (on paper, 14:21Z; decided by the coordinator)
 Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
 
 | per layer | down projection only in bfp8 | all in bfp8 |
