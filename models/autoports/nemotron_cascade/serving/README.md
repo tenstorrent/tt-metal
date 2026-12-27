@@ -2777,3 +2777,73 @@ Fifteen SFPI compiles included grouped and standalone writers.
   and lost 0.115 ms. The best incremental gains are smaller
   than the trial-to-trial changes in the owner control. Keep
   the two release thresholds already validated end to end.
+
+### Isolating the LM head from the sampler
+
+* 09a20a5d9bd, Dec 27 03:15:36–03:20:19 UTC. Estimated
+  0.32 h, actual 0.079 h, CPU only. Use
+  `python -m models.autoports.nemotron_cascade.serving.sampling_fidelity "$WEIGHTS" /tmp/cascade-reference --suites short agent long max --agent-hidden /tmp/cascade-reference/hiddenA.pt`.
+  The 128 short rows and 479 scored agent rows use the original
+  full-precision final hidden states. For agent these are from
+  the stock Hugging Face residuals. Each projection uses identical
+  hidden inputs, FP32 accumulation and the exact BFP8_B weight
+  proxy. Device-specific matmul and RMS rounding is outside this
+  CPU estimate. The full-precision reference projection matches
+  all stored top choices before perturbation.
+* KL below measures full distributions before truncation, in nats.
+  TV is mean total variation of the T1 p=.95 nucleus against
+  full precision, including stable token ID ties at the boundary.
+  Redraw is the probability of a different ID with a shared uniform
+  variate and an ID-ordered cumulative distribution. Changes to the
+  cumulative intervals can exceed the probability mass displaced.
+
+| Weights and logit storage | KL | TV | Redraw | Top errors | Top ties |
+|---|---:|---:|---:|---:|---:|
+| Original, FP32 logits and BF16 normalized inputs | .00000186 | .000308 | .00836 | 0 | 0 |
+| Mixed, FP32 logits | .00002640 | .000992 | .01150 | 1 | 0 |
+| Original, BF16 logits | .00009289 | .002738 | .01724 | 4 | 5 |
+| Mixed, BF16 logits | .00011304 | .002902 | .01813 | 4 | 5 |
+| Mixed, BF16 after subtracting 20 | .00003251 | .001246 | .01207 | 3 | 2 |
+| Mixed, BF16 after subtracting 24 | .00003572 | .001210 | .01242 | 1 | 0 |
+
+* The Q40 sampler versus exact softmax on the same uncentered
+  mixed BF16 logits contributes .0000053 TV. Mean change in
+  probability mass for the first 2048 IDs was −0.0000007,
+  and EOS change below 0.0000001 in magnitude (signed
+  mean). No singleton flips. Full integer weights matched the
+  actual sampling header at eight peaks for all BF16 inputs
+  between −128 and the peak. Across 128 streams of 65536 draws,
+  mean .500035, fraction below .95 .949961, chi-square 249.02
+  on 255 degrees of freedom and lag-one correlation −.000376.
+  No evidence here of systematic RNG bias or a predicted change
+  to any evaluation score.
+* On the 32768 and 1048576 fixtures only the FP32 logits
+  were needed to isolate packing. With no center, TV .00091
+  and .00744. Subtracting 20 gave .00023 and .00129, with
+  greedy errors falling from 4 and 8 to 2 and 0.
+  A center of 24 gave .00013 and .00225, errors 1 and 0.
+  Prefer 20 for the first isolated test. The full BF16 weight
+  alternative adds 77,414,400 B per chip or 151.2 µs at peak
+  without removing the dominant packing error.
+* Dec 27 03:24–03:27 UTC, 0.05 h, host-only maximum-length
+  replay audit. At a92c409a7b6, the frozen adapter with
+  intercepted transfers and traces matched every token ID,
+  metadata row, position, table and logit index, with
+  1023 × T1024 + T512 + T128 plus 384 teacher decodes.
+  A second pass restored 1048064 then ran T128 and all
+  decodes. Both device captures matched exactly. The centered
+  logit cosine of the scored rows vs FP32 was .9895 at offset
+  0 and below .689 at offsets ±1, ±32, ±128. Sampling did
+  not run. BF16 packing alone accounted for .000246 mean KL
+  on the gold logits, far below .04410 measured.
+* ca4e0c5056d adds opt-in `CASCADE_LOGIT_CENTER=20` or `24`.
+  Default 0 keeps the original pack. The SFPU subtracts before
+  packing, and host consumers restore the offset in FP32.
+  For the shifted selector, every possible Q16 threshold in
+  [0,24) passed the singleton bound check. With centering,
+  teacher captures store de-centered FP32 at 512 KiB per row.
+  The reader checks exactly one of the legacy BF16 or FP32
+  files and the exact byte count. Both formats and every finite
+  BF16 key passed host round-trip checks. Isolated trials
+  estimated 0.45 h, joined verification 0.12 h. Expect 2–15 µs
+  additional time per step, with no larger device payload.
