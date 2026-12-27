@@ -471,9 +471,9 @@ def _completion_layer_bound(chunk_layers: int) -> int:
     return base + extras
 
 
-def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
+def _decode_bfp8_chunk(raw: bytes, head_dim: int, *, pages: int = 1) -> torch.Tensor:
     TILE = 32
-    n_tiles = head_dim // TILE
+    n_tiles = pages * (head_dim // TILE)
     raw_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_tiles, 1088)
 
     exponents = raw_u8[:, :64].astype(np.int32).reshape(n_tiles, 4, 16)
@@ -483,8 +483,9 @@ def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     scale = np.exp2((exponents - 133).astype(np.float32))[..., None]
     values = np.where(signs > 0, -(magnitude * scale), magnitude * scale)
 
-    by_face = values.reshape(n_tiles, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(n_tiles, TILE, TILE)
-    decoded = by_face.transpose(1, 0, 2).reshape(TILE, n_tiles * TILE)
+    # Each page holds one 32-row band, with tiles ordered across the head dimension.
+    by_face = values.reshape(pages, -1, 2, 2, 16, 16)
+    decoded = by_face.transpose(0, 2, 4, 1, 3, 5).reshape(pages * TILE, head_dim)
     return torch.from_numpy(np.ascontiguousarray(decoded))
 
 
@@ -544,13 +545,13 @@ def _decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tenso
         rows[:, _SCALED_FP8_SCALE_OFFSET:_SCALED_FP8_ROPE_OFFSET]
         .contiguous()
         .view(torch.float32)
-        .reshape(_KV_CHUNK_TOKENS, _SCALED_FP8_NUM_SCALES)
+        .reshape(-1, _SCALED_FP8_NUM_SCALES)
     )
     rope = (
         rows[:, _SCALED_FP8_ROPE_OFFSET:_SCALED_FP8_ROW_BYTES]
         .contiguous()
         .view(torch.bfloat16)
-        .reshape(_KV_CHUNK_TOKENS, _SCALED_FP8_ROPE_DIM)
+        .reshape(-1, _SCALED_FP8_ROPE_DIM)
         .float()
     )
     latent = latent * scales.repeat_interleave(_SCALED_FP8_SCALE_BLOCK, dim=-1)
@@ -608,6 +609,18 @@ class ProducerConfig:
     slot_lengths: dict = None
     multi_turn_prob: float = 0.0
     forward_chunks: int = 1
+    logical_context_tokens: int | None = None
+    requires_exact_prefix: bool = False
+
+    def check_slot_length(self, n: int) -> None:
+        if self.logical_context_tokens is not None and n > self.logical_context_tokens:
+            raise ValueError(f"Prompt of {n} tokens exceeds the logical context of {self.logical_context_tokens}")
+        if self.requires_exact_prefix and self.multi_turn_prob > 0 and n % _KV_CHUNK_TOKENS:
+            raise ValueError(f"Recurrent multi-turn prompts must end on a {_KV_CHUNK_TOKENS}-token boundary")
+
+    def whole_chunks_left(self, prefix: int) -> int:
+        limit = min(MAX_SEQ_LEN, self.logical_context_tokens or MAX_SEQ_LEN)
+        return (limit - prefix) // CHUNK_SIZE
 
 
 def _config_from_env() -> ProducerConfig:
@@ -628,7 +641,7 @@ def _config_from_env() -> ProducerConfig:
         )
 
     num_users = int(os.environ.get("PREFILL_NUM_USERS", "1"))
-    return ProducerConfig(
+    cfg = ProducerConfig(
         num_users=num_users,
         chunks_min=chunks_min,
         chunks_max=chunks_max,
@@ -646,7 +659,16 @@ def _config_from_env() -> ProducerConfig:
         multi_turn_prob=float(os.environ.get("PREFILL_PRODUCER_MULTI_TURN_PROB", "0.0")),
         slot_lengths=_slot_lengths_from_env(num_users, max_chunks),
         forward_chunks=FORWARD_CHUNKS,
+        logical_context_tokens=getattr(ADAPTER, "logical_context_tokens", None),
+        requires_exact_prefix=getattr(ADAPTER, "requires_exact_prefix", False),
     )
+    for length in (cfg.slot_lengths or {}).values():
+        cfg.check_slot_length(length)
+    if cfg.logical_context_tokens and int(
+        os.environ.get("PREFILL_PRODUCER_WARMUP_CHUNKS", "0")
+    ) > cfg.whole_chunks_left(0):
+        raise ValueError("Warmup exceeds the logical context")
+    return cfg
 
 
 def _slot_lengths_from_env(num_users: int, max_chunks: int):
@@ -699,20 +721,26 @@ def _new_request(
     slot.turn_idx = turn_idx
     if cfg.slot_lengths is not None and slot.slot_id in cfg.slot_lengths:
         real_len = cfg.slot_lengths[slot.slot_id]
+        cfg.check_slot_length(real_len)
         slot.target_chunks = (real_len + CHUNK_SIZE - 1) // CHUNK_SIZE
         # The last chunk is padded, so the turn needs whole chunks of room past its prefix.
-        if prefix_len + slot.target_chunks * CHUNK_SIZE > MAX_SEQ_LEN:
+        if prefix_len + slot.target_chunks * CHUNK_SIZE > MAX_SEQ_LEN or (
+            cfg.logical_context_tokens is not None and prefix_len + real_len > cfg.logical_context_tokens
+        ):
             prefix_len = slot.prefix_len = 0
             slot.turn_idx = 0
         slot.actual_isl = prefix_len + real_len
         return
-    remaining_chunks = (MAX_SEQ_LEN - prefix_len) // CHUNK_SIZE
+    remaining_chunks = cfg.whole_chunks_left(prefix_len)
     chunks_max = min(cfg.chunks_max, remaining_chunks)
     chunks_min = min(cfg.chunks_min, chunks_max)
     slot.target_chunks = rng.randint(chunks_min, chunks_max)
     full_tokens = prefix_len + slot.target_chunks * CHUNK_SIZE
     if cfg.mid_chunk_end_prob > 0 and rng.random() < cfg.mid_chunk_end_prob and slot.target_chunks >= 1:
         slot.actual_isl = full_tokens - rng.randint(1, CHUNK_SIZE - 1)
+        if cfg.requires_exact_prefix and cfg.multi_turn_prob > 0:
+            # Choose a legal synthetic turn end before routing any of its tokens.
+            slot.actual_isl = (slot.actual_isl + _KV_CHUNK_TOKENS - 1) // _KV_CHUNK_TOKENS * _KV_CHUNK_TOKENS
     else:
         slot.actual_isl = full_tokens
 
@@ -812,11 +840,7 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
             completed += 1
             if next_req_id < cfg.max_requests:
                 prefix = (slot.actual_isl // _KV_CHUNK_TOKENS) * _KV_CHUNK_TOKENS
-                if (
-                    cfg.multi_turn_prob > 0
-                    and prefix + CHUNK_SIZE <= MAX_SEQ_LEN
-                    and rng.random() < cfg.multi_turn_prob
-                ):
+                if cfg.multi_turn_prob > 0 and cfg.whole_chunks_left(prefix) > 0 and rng.random() < cfg.multi_turn_prob:
                     _new_request(slot, next_req_id, cfg, rng, prefix_len=prefix, turn_idx=slot.turn_idx + 1)
                     # A partial final KV stripe is replayed on the next turn. The GLM-5.4
                     # history only retains the last W rows, of which the next query needs W-1.
@@ -909,14 +933,42 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
 
 
 def _read_slot_kv_and_check_pcc(
-    table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None, error_bars=None
+    table,
+    device_map: dict,
+    slot_id: int,
+    real_len: int,
+    trace_dir,
+    num_ranks: int | None = None,
+    error_bars=None,
+    *,
+    rank=0,
 ):
-    """Per-cache minimum PCC of one slot. ``error_bars`` (a ``KvErrorBars``) also scores each KVPE layer's halves (PCC
-    and NRMSE gated) into it; only the MLA path has those bars, so any other model rejects them."""
+    """Per-cache minimum PCC of one slot. Score MLA's configured KVPE halves or Flash's built-in state limits
+    into the rank verdict. A model cannot use another model's error bars."""
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
+        if golden_cap < real_len and getattr(ADAPTER, "requires_exact_prefix", False):
+            raise ValueError("PREFILL_PCC_GOLDEN_LEN cannot rewind a recurrent cache snapshot")
         real_len = min(real_len, golden_cap)
-    if ADAPTER.name == "minimax_m3":
+    if ADAPTER.name == "mistral_5_flash":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import FlashStateChecks, check_slot
+
+        if error_bars is not None and not isinstance(error_bars, FlashStateChecks):
+            raise ValueError(
+                f"{error_bars.path}: KV error bars are scored only on the MLA KVPE cache, not {ADAPTER.name}"
+            )
+        return check_slot(
+            table,
+            device_map,
+            slot_id,
+            real_len,
+            trace_dir,
+            checks=error_bars,
+            read_chunks=_read_chunks,
+            rank=rank,
+            num_ranks=1 if num_ranks is None else num_ranks,
+        )
+    elif ADAPTER.name == "minimax_m3":
         check = _read_slot_kv_and_check_pcc_m3
     elif ADAPTER.name == "llama_3p1_8b":
         check = _read_slot_kv_and_check_pcc_llama
@@ -1873,6 +1925,10 @@ def _verify_resident_slots(
     # against its own CPU reference. Relaxing the shared threshold instead would weaken the trunk gate.
     mtp_threshold = float(os.environ.get("PREFILL_MTP_PCC", threshold))
     error_bars = KvErrorBars.from_env()
+    if error_bars is None and getattr(ADAPTER, "name", None) == "mistral_5_flash":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import FlashStateChecks
+
+        error_bars = FlashStateChecks()
     check_dflash = any(name.startswith("dflash_") for name in _config_names(kv_table))
     if check_dflash and not _dflash_caches_are_local(kv_table, device_map, slot_id=min(stats.resident, default=0)):
         logger.info(
@@ -1906,7 +1962,14 @@ def _verify_resident_slots(
         if real_len <= 0:
             continue
         slot_mins = _read_slot_kv_and_check_pcc(
-            kv_table, device_map, slot_id, real_len, slot_traces[slot_id], num_ranks=num_ranks, error_bars=error_bars
+            kv_table,
+            device_map,
+            slot_id,
+            real_len,
+            slot_traces[slot_id],
+            num_ranks=num_ranks,
+            error_bars=error_bars,
+            rank=rank,
         )
         for cache, value in slot_mins.items():
             per_cache[cache] = value if cache not in per_cache else min(per_cache[cache], value)
@@ -2048,6 +2111,7 @@ def _resolve_slot_prompts(cfg: ProducerConfig):
     pools_by_trace = {}
     for trace in set(slot_traces.values()):
         real_len = len(load_trace_token_ids(trace))
+        cfg.check_slot_length(real_len)
         chunks = (real_len + CHUNK_SIZE - 1) // CHUNK_SIZE
         if chunks > max_chunks:
             logger.warning(
