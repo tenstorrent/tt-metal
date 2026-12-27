@@ -34,7 +34,7 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
     // Base case when input is 0. ln(0) = -inf
     if constexpr (HANDLE_ZERO) {
         v_if(base == 0.0f) { log_result = -std::numeric_limits<float>::infinity(); }
-        v_endif;
+        v_endif
     }
 
     return log_result;
@@ -123,7 +123,7 @@ sfpi_inline sfpi::vFloat calculate_log_body(
             }
         }
     }
-    v_endif;
+    v_endif
 
     return result;
 }

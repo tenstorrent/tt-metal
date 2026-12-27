@@ -6,7 +6,7 @@
 
 #include <vector>
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 #include "attn_res_block_mix_device_operation_types.hpp"
 
@@ -15,7 +15,7 @@ namespace ttnn::experimental::prim::qsr {
 struct AttnResBlockMixProgramFactory {
     using tensor_return_value_t = std::vector<Tensor>;
 
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const AttnResBlockMixParams& operation_attributes,
         const AttnResBlockMixInputs& tensor_args,
         tensor_return_value_t& tensor_return_value);

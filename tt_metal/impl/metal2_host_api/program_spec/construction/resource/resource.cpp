@@ -4,6 +4,7 @@
 
 #include "impl/metal2_host_api/program_spec/construction/resource/resource.hpp"
 
+#include <iterator>
 #include <optional>
 
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
@@ -100,7 +101,13 @@ ProgramResources RegisterResources(
 
     WireDFBAliases(spec, resources.dfbs.id, program_impl);
     resources.semaphores = RegisterSemaphores(spec, collected, metal_env, program_impl);
-    resources.fabric_connections = RegisterFabricConnections(mesh_device, devices, spec, program_impl);
+    FabricLinkUsage fabric_link_usage(
+        static_cast<size_t>(std::distance(devices.begin(), devices.end())),
+        !spec.advanced_options.fabric_connection_options.disable_exclusive_fabric_link_check);
+    resources.fabric_connections =
+        RegisterFabricConnections(mesh_device, devices, spec, fabric_link_usage, program_impl);
+    resources.fabric_muxes =
+        RegisterFabricMuxes(mesh_device, devices, spec, collected, fabric_link_usage, program_impl);
     resources.watcher_node_ranges = MakeWatcherNodeRanges(mesh_device, spec, collected, metal_env);
     return resources;
 }
@@ -115,7 +122,8 @@ KernelResourceBindings ResolveKernelResourceBindings(
             resources.dfbs.relay_pipe_id,
             collected.dfb_by_name,
             resources.dfbs.id,
-            resources.dfbs.patterns),
+            resources.dfbs.patterns,
+            resources.dfbs.trisc_roles),
         .semaphores = MakeSemaphoreBindingHandles(
             kernel_spec, collected.semaphore_binders, resources.semaphores.id, resources.semaphores.scope),
         .prefetcher_pipes = {}};

@@ -119,9 +119,8 @@ inline void _llk_stall_cfg_on_()
  *
  * The math thread's bank flip: after it has finished with one bank and handed
  * off via a semaphore, it must (1) flip its local dest-register offset to the
- * other bank, (2) wait for any in-flight instructions that still address the
- * old base to drain, and (3) reprogram its per-TRISC dest section base before
- * the next op issues. This helper performs those three steps in order.
+ * other bank and (2) reprogram its per-TRISC dest section base before the next
+ * op issues.
  *
  * Only math-issued instructions consult the per-TRISC section base registers
  * (DEST_TARGET_REG_CFG_MATH_SEC0..3), while other threads carry their bank
@@ -132,25 +131,15 @@ inline void _llk_stall_cfg_on_()
  *                        0=unpack, 1=math, 2=pack, 3=isolate-SFPU).
  * @tparam EN_32BIT_DEST  True if the math destination register is in
  *                        Float32/Int32 (32-bit) mode, false for 16-bit.
- * @tparam DrainRes0      Primary stall resource to drain before reprogramming
- *                        CFG (e.g. p_stall::PACK0, p_stall::UNPACK0, p_stall::MATH).
- * @tparam DrainRes1      Optional second drain resource.
- * @tparam DrainRes2      Optional third drain resource.
  *
  * @note The caller must gate this on DST_SYNC_MODE == DstSync::SyncHalf
  *       the bank-toggle is a no-op in SyncFull mode.
  */
-template <
-    std::uint8_t TRISC_ID,
-    bool EN_32BIT_DEST,
-    std::uint32_t DrainRes0,
-    std::uint32_t DrainRes1 = p_stall::NOTHING,
-    std::uint32_t DrainRes2 = p_stall::NOTHING>
+template <std::uint8_t TRISC_ID, bool EN_32BIT_DEST>
 inline void _llk_sync_advance_dest_section_()
 {
     _update_dest_register_offset_<EN_32BIT_DEST>();
     const std::uint32_t base_addr = _get_dest_buffer_base_();
-    _llk_stall_cfg_on_<DrainRes0, DrainRes1, DrainRes2>();
     _set_dest_section_base_<TRISC_ID>(base_addr);
 }
 

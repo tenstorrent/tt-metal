@@ -17,7 +17,7 @@ namespace ckernel::sfpu
 enum class SfpuImpl : std::uint8_t
 {
     Sfpi,      // SFPI-compiled loads, ops and stores
-    LoadMacro, // SFPLOADMACRO sequences replayed from the replay buffer
+    LoadMacro, // SFPLOADMACRO sequences, replayed from the replay buffer or issued inline
     Tti,       // hand-written TTI_* instructions, no SFPI compile and no SFPLOADMACRO
 };
 

@@ -14,6 +14,7 @@ void ValidateResourceBindings(const KernelSpec& kernel, const ValidationContext&
     ValidateGlobalSemaphoreBindings(kernel);
     ValidateFabricConnectionBindings(kernel);
     ValidateMeshSocketBindings(kernel);
+    ValidateFabricMuxBindings(kernel, arch);
     ValidatePrefetcherPipeBindings(kernel);
 }
 
@@ -42,6 +43,9 @@ void ValidateResourceSpecs(
     for (const auto& connection : spec.advanced_options.fabric_connections) {
         ValidateFabricConnectionsSpec(connection, arch, ctx.uses_flat_addressing);
     }
+    for (const auto& mux : spec.advanced_options.fabric_muxes) {
+        ValidateFabricMuxSpec(mux);
+    }
 }
 
 void ValidateResourceUsage(const ValidationContext& ctx, tt::ARCH arch) {
@@ -58,6 +62,8 @@ void ValidateResourceUsage(const ValidationContext& ctx, tt::ARCH arch) {
     ValidateGlobalSemaphoreParametersUsed(ctx);
     ValidateFabricConnectionsUsed(ctx);
     ValidateMeshSocketParametersUsed(ctx);
+    ValidateFabricMuxesUsed(ctx);
+    ValidateFabricMuxNodes(ctx);
     ValidatePrefetcherPipesUsed(ctx);
     experimental::ValidateSRAMArenaParametersUsed(ctx);
 }

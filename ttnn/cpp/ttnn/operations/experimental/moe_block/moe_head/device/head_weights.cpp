@@ -8,6 +8,24 @@
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
+tt::tt_metal::TensorSpec HeadModel::weight_spec() const {
+    using tt::tt_metal::BufferType;
+    using tt::tt_metal::Layout;
+    using tt::tt_metal::TensorMemoryLayout;
+    const uint32_t banks = weight_banks, host_columns = banks * 32;
+    const uint32_t host_rows = weight_bank_pages * 32;
+    const tt::tt_metal::MemoryConfig memory_config{
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::DRAM,
+        tt::tt_metal::ShardSpec(
+            CoreRangeSet(CoreRange({0, 0}, {banks - 1, 0})),
+            {host_rows, 32},
+            tt::tt_metal::ShardOrientation::ROW_MAJOR)};
+    return tt::tt_metal::TensorSpec(
+        ttnn::Shape({1, host_rows, host_columns}),
+        tt::tt_metal::TensorLayout(config.w_dtype, tt::tt_metal::PageConfig(Layout::TILE), memory_config));
+}
+
 HeadDeviceWeights prepare_head_weights(
     const HeadModel& model,
     const std::vector<float>& gate,
@@ -16,10 +34,8 @@ HeadDeviceWeights prepare_head_weights(
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
     const std::vector<float>& router_b) {
-    using tt::tt_metal::BufferType;
     using tt::tt_metal::DataType;
     using tt::tt_metal::Layout;
-    using tt::tt_metal::TensorMemoryLayout;
     const auto& sizing = *model.sizing;
     const auto& shape = model.config.shape;
     const uint32_t hidden_dim = shape.hidden_dim, intermediate = shape.shared_expert_dim * model.tp_size,
@@ -47,24 +63,24 @@ HeadDeviceWeights prepare_head_weights(
         router_candidates,
         hidden_dim);
     auto& mesh = *model.mesh;
-    const uint32_t banks = u32(mesh.dram_grid_size().x);
-    const uint32_t num_regions = sizing.engine_columns * sizing.engine_rows,
-                   regions_per_bank = (num_regions + banks - 1) / banks;
-    const uint32_t host_rows = regions_per_bank * u32(sizing.w_own_tiles) * 32, host_columns = banks * 32;
-    const tt::tt_metal::MemoryConfig memory_config{
-        TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
-        tt::tt_metal::ShardSpec(
-            CoreRangeSet(CoreRange({0, 0}, {banks - 1, 0})),
-            {host_rows, 32},
-            tt::tt_metal::ShardOrientation::ROW_MAJOR)};
-    const tt::tt_metal::TensorSpec spec(
-        ttnn::Shape({1, host_rows, host_columns}),
-        tt::tt_metal::TensorLayout(model.config.w_dtype, tt::tt_metal::PageConfig(Layout::TILE), memory_config));
+    const uint32_t banks = model.weight_banks, bank_pages = model.weight_bank_pages;
+    const uint32_t host_columns = banks * 32;
+    const auto spec = model.weight_spec();
+    const uint32_t hidden_per_chip = hidden_dim / tp_size;
+    const tt::tt_metal::TensorSpec router_w_spec(
+        ttnn::Shape({router_candidates, hidden_per_chip}),
+        tt::tt_metal::TensorLayout(
+            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    const tt::tt_metal::TensorSpec bias_spec(
+        ttnn::Shape({router_candidates, 32}),
+        tt::tt_metal::TensorLayout(
+            DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    const tt::tt_metal::TensorSpec index_spec(
+        ttnn::Shape({router_candidates, 32}),
+        tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
-        const uint32_t mesh_row = chip_index / model.mesh_columns, mesh_column = chip_index % model.mesh_columns;
-        const uint32_t ring_position = model.chips.at({mesh_row, mesh_column}).gather_ring.position;
+        const uint32_t mesh_column = chip_index % model.mesh_columns;
         // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
         // [H, latent / TP] - its position's rows of the latent down, transposed)
         auto gate_up_value = [&](uint32_t k_row, uint32_t w_column) {
@@ -76,96 +92,73 @@ HeadDeviceWeights prepare_head_weights(
             return down[size_t(w_column) * intermediate + mesh_column * intermediate_per_chip + k_row];
         };
         auto latent_value = [&](uint32_t k_row, uint32_t w_column) {
-            return latent_down[size_t(ring_position * latent / tp_size + w_column) * hidden_dim + k_row];
+            return latent_down[size_t(mesh_column * latent / tp_size + w_column) * hidden_dim + k_row];
         };
-        std::vector<float> host(size_t(host_rows) * host_columns, 0.0f);
-        for (uint32_t core_x = 0; core_x < sizing.engine_columns; ++core_x) {
-            // the column's blocks in stream order: a block = [K tiles][width tiles] of 32 x 32
-            std::vector<std::function<float(uint32_t, uint32_t)>> sources;
-            std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>>
-                blocks;  // (source, first K row tile, K tiles, first column) + width
-            std::vector<uint32_t> widths;
-            // (a block's last latent tiles: the latent's columns from the given one; the rest from the source)
-            std::vector<std::pair<uint32_t, uint32_t>> block_latent;  // (latent tiles, first latent column)
-            const uint32_t gate_up_first_column = 2 * sizing.column_first_pair[core_x];
-            uint32_t pair_column = gate_up_first_column, latent_column = sizing.latent_column_first_tile.empty()
-                                                                             ? 0
-                                                                             : sizing.latent_column_first_tile[core_x];
-            for (uint32_t gate_up_pass = 0; gate_up_pass < sizing.gate_up_pass_widths[core_x].size(); ++gate_up_pass) {
-                const uint32_t pass_width = sizing.gate_up_pass_widths[core_x][gate_up_pass];
-                const uint32_t latent_width = sizing.gate_up_pass_latent[core_x][gate_up_pass];
-                const uint32_t pair_width = pass_width - latent_width;
-                uint32_t first_column = pair_column;
-                if (pair_width && first_column + pair_width >
-                                      2 * (sizing.column_first_pair[core_x] +
-                                           sizing.column_pairs[core_x])) {  // (a dummy pass: the first pair again)
-                    first_column = gate_up_first_column;
-                } else {
-                    pair_column += pair_width;
-                }
-                for (uint32_t j = 0; j < sizing.num_k_steps; ++j) {
-                    // (a latent-only pass: this column's slice of the chip's latent columns)
-                    blocks.emplace_back(
-                        pair_width ? 0 : 2,
-                        j * sizing.k_step_tiles,
-                        sizing.k_step_tiles,
-                        pair_width ? first_column : latent_column);
-                    widths.push_back(pass_width);
-                    block_latent.emplace_back(pair_width ? latent_width : 0, latent_column);
-                }
-                latent_column += latent_width;
-            }
-            for (uint32_t down_pass = 0; down_pass < sizing.down_pass_widths[core_x].size(); ++down_pass) {
-                const uint32_t pass_width = sizing.down_pass_widths[core_x][down_pass];
-                const uint32_t first_column =
-                    model.reduce_scatter->column_passes(ring_position, core_x)[down_pass].first_column;
-                for (uint32_t i = 0; i < sizing.down_k_steps; ++i) {
-                    blocks.emplace_back(1, i * sizing.down_k_step_tiles, sizing.down_k_step_tiles, first_column);
-                    widths.push_back(pass_width);
-                    block_latent.emplace_back(0, 0);
-                }
-            }
-            for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
-                const uint32_t region = core_x * sizing.engine_rows + core_y, bank = region % banks,
-                               slot = region / banks;
-                uint32_t tile = 0;  // tile in the region
-                for (size_t block_index = core_y; block_index < blocks.size(); block_index += sizing.engine_rows) {
-                    const auto [block_source, first_k_tile, k_tiles, block_first_column] = blocks[block_index];
-                    for (uint32_t k_tile = 0; k_tile < k_tiles; ++k_tile) {
-                        const auto [latent_width, latent_first_column] = block_latent[block_index];
-                        const uint32_t source_width = widths[block_index] - latent_width;
-                        for (uint32_t w_tile = 0; w_tile < widths[block_index]; ++w_tile, ++tile) {
-                            const bool latent_tile = w_tile >= source_width;
-                            const uint32_t source = latent_tile ? 2 : block_source;
-                            const uint32_t column_tile =
-                                latent_tile ? latent_first_column + w_tile - source_width : block_first_column + w_tile;
-                            for (uint32_t tile_row = 0; tile_row < 32; ++tile_row) {
-                                const size_t row = size_t(slot * sizing.w_own_tiles + tile) * 32 + tile_row;
-                                for (uint32_t tile_column = 0; tile_column < 32; ++tile_column) {
-                                    const uint32_t k_row = (first_k_tile + k_tile) * 32 + tile_row,
-                                                   w_column = column_tile * 32 + tile_column;
-                                    host[row * host_columns + bank * 32 + tile_column] =
-                                        source == 0 ? gate_up_value(k_row, w_column)
-                                                    : (source == 1 ? down_value(k_row, w_column)
-                                                                   : latent_value(k_row, w_column));
+        std::vector<float> host(size_t(bank_pages) * 32 * host_columns);
+        // Blocks in each column are dealt round-robin to the rows. Write each block directly
+        // to its region, continuing the same row and page sequence across all three projections.
+        auto pages = model.weight_region_offsets;
+        for (uint32_t x = 0; x < sizing.engine_columns; ++x) {
+            uint32_t block = 0;
+            auto pack_pass = [&](const auto& value,
+                                 uint32_t steps,
+                                 uint32_t k_tiles,
+                                 uint32_t first,
+                                 uint32_t width,
+                                 uint32_t latent_first = 0,
+                                 uint32_t latent_width = 0) {
+                for (uint32_t step = 0; step < steps; ++step, ++block) {
+                    const uint32_t region = x * sizing.engine_rows + block % sizing.engine_rows;
+                    const uint32_t bank = region % banks;
+                    auto& page = pages[region];
+                    for (uint32_t k = 0; k < k_tiles; ++k) {
+                        for (uint32_t w = 0; w < width + latent_width; ++w, ++page) {
+                            const bool is_latent = w >= width;
+                            const uint32_t column = (is_latent ? latent_first + (w - width) : first + w) * 32;
+                            for (uint32_t r = 0; r < 32; ++r) {
+                                const uint32_t row = (step * k_tiles + k) * 32 + r;
+                                auto* dst = host.data() + (size_t(page) * 32 + r) * host_columns + bank * 32;
+                                for (uint32_t c = 0; c < 32; ++c) {
+                                    dst[c] = is_latent ? latent_value(row, column + c) : value(row, column + c);
                                 }
                             }
                         }
                     }
                 }
+            };
+
+            const uint32_t first_pair = 2 * sizing.column_first_pair[x];
+            const uint32_t end_pair = first_pair + 2 * sizing.column_pairs[x];
+            uint32_t pair_column = first_pair;
+            uint32_t latent_column = sizing.latent_column_first_tile.empty() ? 0 : sizing.latent_column_first_tile[x];
+            for (size_t pass = 0; pass < sizing.gate_up_pass_widths[x].size(); ++pass) {
+                const uint32_t latent_width = sizing.gate_up_pass_latent[x][pass];
+                const uint32_t pair_width = sizing.gate_up_pass_widths[x][pass] - latent_width;
+                // A padding pass repeats the first pair. Latent tiles always follow the live pairs.
+                const bool padding = pair_column + pair_width > end_pair;
+                pack_pass(
+                    gate_up_value,
+                    sizing.num_k_steps,
+                    sizing.k_step_tiles,
+                    padding ? first_pair : pair_column,
+                    pair_width,
+                    latent_column,
+                    latent_width);
+                if (!padding) {
+                    pair_column += pair_width;
+                }
+                latent_column += latent_width;
+            }
+            for (const auto& pass : model.reduce_scatter->column_passes(mesh_column, x)) {
+                pack_pass(down_value, sizing.down_k_steps, sizing.down_k_step_tiles, pass.first_column, pass.width);
             }
         }
         shards.push_back(Tensor::from_vector(std::move(host), spec));
     }
     HeadDeviceWeights out;
     out.w = ttnn::distributed::from_host_shards(to_mesh_order(std::move(shards), model.topology()), mesh.shape())
-                .to_device(&mesh, memory_config);
+                .to_device(&mesh, spec.memory_config());
     // the router: W_r [E, H / TP] (the chip's H slice) bf16, the bias and the expert index as [E, 32] tiles
-    const uint32_t hidden_per_chip = hidden_dim / tp_size;
-    const tt::tt_metal::TensorSpec router_w_spec(
-        ttnn::Shape({router_candidates, hidden_per_chip}),
-        tt::tt_metal::TensorLayout(
-            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> router_shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
         const uint32_t mesh_column = chip_index % model.mesh_columns;
@@ -189,13 +182,6 @@ HeadDeviceWeights prepare_head_weights(
             expert_index[size_t(expert) * 32 + lane] = static_cast<uint16_t>(expert);
         }
     }
-    const tt::tt_metal::TensorSpec bias_spec(
-        ttnn::Shape({router_candidates, 32}),
-        tt::tt_metal::TensorLayout(
-            DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
-    const tt::tt_metal::TensorSpec index_spec(
-        ttnn::Shape({router_candidates, 32}),
-        tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> bias_shards(model.num_chips, Tensor::from_vector(bias, bias_spec)),
         index_shards(model.num_chips, Tensor::from_vector(expert_index, index_spec));
     out.router_bias =

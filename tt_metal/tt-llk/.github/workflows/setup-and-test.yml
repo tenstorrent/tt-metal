@@ -174,13 +174,18 @@ jobs:
                    pytest-report-${CHIP_ARCH}-${{ matrix.test_group }}.xml
 
           if [[ "${{ inputs.coverage }}" == "true" ]]; then
-            if [ ! -f "/tmp/tt-llk-build/merged_coverage.info" ]; then
-              echo "Error: Coverage file /tmp/tt-llk-build/merged_coverage.info not found." >&2
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              COVERAGE_INFO="$RUNNER_TEMP/tt-llk-build/merged_coverage.info"
+            else
+              COVERAGE_INFO="$(python3 -c 'import os, tempfile; print(os.path.join(tempfile.gettempdir(), f"tt-llk-build-{os.getuid()}"))')/merged_coverage.info"
+            fi
+            if [ ! -f "$COVERAGE_INFO" ]; then
+              echo "Error: Coverage file $COVERAGE_INFO not found." >&2
               echo "Ensure coverage artefcats was generated!" >&2
               exit 1
             fi
             cd ../../
-            cp /tmp/tt-llk-build/merged_coverage.info code-coverage-${CHIP_ARCH}-${{ matrix.test_group }}.info
+            cp "$COVERAGE_INFO" code-coverage-${CHIP_ARCH}-${{ matrix.test_group }}.info
           fi
 
       # Step 4: Zip performance data if perf tests were run

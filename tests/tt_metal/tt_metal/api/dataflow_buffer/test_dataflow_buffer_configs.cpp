@@ -540,6 +540,52 @@ TEST_F(UnitMeshFixture, DfbSerializeTxnCentricImplicitSync1Sx1S) {
     }
 }
 
+// NOC API v1 cannot complete a DM side's implicit-sync transactions, so compiling such a program must fail instead of
+// hanging on the device. Explicit sync still works under v1.
+TEST_F(UnitMeshFixture, DfbImplicitSyncRejectedOnNocApiV1) {
+    if (this->device().arch() != ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar-only NOC API version";
+    }
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (rtoptions.get_quasar_noc_api_version() != 1 || rtoptions.get_noc_att_map().has_value()) {
+        GTEST_SKIP() << "Needs TT_METAL_QUASAR_NOC_API_VERSION=1 with no ATT map";
+    }
+    struct Case {
+        const char* name;
+        bool producer_implicit;
+        bool consumer_implicit;
+    };
+    for (const Case& c :
+         {Case{"both sides", true, true},
+          Case{"producer only", true, false},
+          Case{"consumer only", false, true},
+          Case{"explicit", false, false}}) {
+        SCOPED_TRACE(c.name);
+        experimental::dfb::DataflowBufferConfig config{
+            .entry_size = 1024,
+            .num_entries = 8,
+            .producer_risc_mask = 0x1,
+            .num_producers = 1,
+            .pap = dfb::AccessPattern::STRIDED,
+            .consumer_risc_mask = 0x10,
+            .num_consumers = 1,
+            .cap = dfb::AccessPattern::STRIDED,
+            .enable_producer_implicit_sync = c.producer_implicit,
+            .enable_consumer_implicit_sync = c.consumer_implicit};
+
+        Program program = CreateProgram(this->device());
+        experimental::dfb::CreateDataflowBuffer(program, CoreCoord(0, 0), config);
+        IDevice* device = this->device().impl().get_devices()[0];
+        if (c.producer_implicit || c.consumer_implicit) {
+            EXPECT_THAT(
+                [&] { program.impl().compile(device); },
+                ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("use NOC API v2")));
+        } else {
+            EXPECT_NO_THROW(program.impl().compile(device));
+        }
+    }
+}
+
 // Implicit-sync counts are 16 bits, so a ring can hold more than 255 entries. 593 is prime, so its ring gets one txn id
 // of 593 entries; 600 splits into two of 300. Checks the host writes the counts whole to the DM0 threshold pool, the DM0
 // txn descriptor image and the DM hart's txn-id scalars.

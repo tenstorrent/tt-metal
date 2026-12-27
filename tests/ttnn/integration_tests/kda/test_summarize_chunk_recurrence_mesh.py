@@ -17,7 +17,7 @@ from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
     pack_summary,
     summary_oracle,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = run_for_blackhole()
 

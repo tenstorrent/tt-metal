@@ -14,19 +14,8 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
-    create_fabric_router_config,
-    get_max_payload_size,
-    moe_fabric_payload_size,
-)
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, get_max_payload_size
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
-
-
-def moe_fabric_payload(model_config):
-    """The payload for a mesh running TtMoe: room for the routed expert / combine overlap on Blackhole, the
-    model's own FABRIC_PAYLOAD_SIZE everywhere else. See init_helpers.moe_fabric_payload_size."""
-    return moe_fabric_payload_size(model_config)
-
 
 # Each model opens the fabric at its production packet size; other variants at the arch maximum.
 MODEL_PAYLOAD_CONFIGS = {
@@ -42,7 +31,7 @@ def model_fabric_payload(variant_name):
     moe_impl.moe_block_fabric_payload_size for a model whose MoE is the MoE block - or None (the arch maximum) for a
     variant without one."""
     config = MODEL_PAYLOAD_CONFIGS.get(variant_name)
-    return moe_block_fabric_payload_size(config, moe_fabric_payload(config)) if config else None
+    return moe_block_fabric_payload_size(config, config.FABRIC_PAYLOAD_SIZE) if config else None
 
 
 def fabric2d_device_params(*, fabric_payload_size=None, **overrides) -> dict:

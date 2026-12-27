@@ -48,6 +48,7 @@ class FpuNode:
         math_fidelity: MathFidelity = MathFidelity.LoFi,
         acc_to_dest: AccToDest = AccToDest.No,
         unpack_to_dest: UnpackToDest = UnpackToDest.No,
+        dense_tiles: bool = False,
         index_spec=None,
     ):
         self.fpu = fpu
@@ -65,6 +66,7 @@ class FpuNode:
         self.math_fidelity = math_fidelity
         self.acc_to_dest = acc_to_dest
         self.unpack_to_dest = unpack_to_dest
+        self.dense_tiles = dense_tiles
 
     @property
     def src_format(self):

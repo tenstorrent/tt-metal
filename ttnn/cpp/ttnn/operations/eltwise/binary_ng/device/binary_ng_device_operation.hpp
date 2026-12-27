@@ -77,6 +77,10 @@ struct BinaryNgDeviceOperation {
         std::optional<binary::BinaryOpParams> op_params;
         // L1 bytes that hold the broadcast page of a row-major row broadcast; 0 for every other op.
         uint32_t rm_row_bcast_cache_size = 0;
+        // An ldexp scalar exponent that bfloat16 cannot hold (252.5), or a non-finite one, is passed as a FLOAT32 tile,
+        // which turns on fp32 DST and the kernel's float32 body. Others take the input's format, so a bfloat16 or
+        // block-float input keeps the bfloat16 body.
+        bool ldexp_fp32_exponent = false;
 
         DataType get_dtype() const;
         bool uses_row_major_path(bool has_tensor_b, bool has_sharding) const;
@@ -109,7 +113,8 @@ struct BinaryNgDeviceOperation {
             "c_shard_volume",
             "c_tensor_shape_in_pages",
             "op_params",
-            "rm_row_bcast_cache_size");
+            "rm_row_bcast_cache_size",
+            "ldexp_fp32_exponent");
 
         auto attribute_values() const {
             return std::make_tuple(
@@ -137,7 +142,8 @@ struct BinaryNgDeviceOperation {
                 c_shard_volume,
                 c_tensor_shape_in_pages,
                 binary_op_type == BinaryOpType::BIAS_GELU ? op_params : std::optional<binary::BinaryOpParams>{},
-                rm_row_bcast_cache_size);
+                rm_row_bcast_cache_size,
+                ldexp_fp32_exponent);
         }
     };
 

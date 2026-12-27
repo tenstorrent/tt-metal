@@ -7,7 +7,7 @@ import os
 import pytest
 import torch
 from helpers.constraints import (
-    get_valid_dest_accumulation_modes,
+    get_valid_dest_accumulation_modes_unpack_to_dest,
     get_valid_math_fidelities,
 )
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -18,6 +18,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BroadcastType,
+    DestAccumulation,
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
@@ -56,7 +57,11 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 from quasar.test_eltwise_binary_quasar import (
@@ -98,6 +103,12 @@ BROADCAST_TYPES = [
     BroadcastType.Row,
     BroadcastType.Scalar,
 ]
+
+
+def binary_broadcast_dest_acc_modes(formats):
+    # TODO(#70312): drop this override once get_num_blocks_and_num_tiles_in_block stops
+    # sizing Float32 + dest_acc=No as a 32-bit Dest.
+    return get_valid_dest_accumulation_modes_unpack_to_dest(formats)
 
 
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
@@ -142,7 +153,7 @@ def binary_broadcast_math_fidelities(format, mathop):
 @pytest.mark.quasar
 @parametrize(
     formats=BINARY_BROADCAST_FORMATS,
-    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    dest_acc=binary_broadcast_dest_acc_modes,
     mathop=[
         MathOperation.Elwadd,
         MathOperation.Elwsub,
@@ -345,3 +356,36 @@ def test_eltwise_binary_broadcast_quasar(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.Elwadd, MathOperation.Elwsub, MathOperation.Elwmul],
+    broadcast_type=BROADCAST_TYPES,
+    dest_sync=lambda: quasar_dest_sync_modes(),
+    tile_dimensions=[list(tile_dims) for tile_dims in TINY_NX16_TILE_SIZES],
+    input_dimensions=runtime(
+        lambda dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
+            DestAccumulation.No, dest_sync, tile_dimensions
+        )
+    ),
+)
+def test_eltwise_binary_broadcast_nx16_quasar(
+    formats, mathop, broadcast_type, dest_sync, tile_dimensions, input_dimensions
+):
+    """Functional-only regression for the Nx16 Dest tile stride."""
+    test_eltwise_binary_broadcast_quasar(
+        formats,
+        DestAccumulation.No,
+        mathop,
+        broadcast_type,
+        MathFidelity.LoFi,
+        dest_sync,
+        False,  # unpack_to_dest
+        tile_dimensions,
+        input_dimensions,
+        False,  # acc_to_dest
+        [PerfRunType.L1_TO_L1],
+        1,
+    )
