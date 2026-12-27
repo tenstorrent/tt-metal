@@ -53,6 +53,10 @@ constexpr uint32_t E = 47;               // exp(scores), bf16
 constexpr uint32_t EACC = 48, R_OUT = 49, T_Q = 51, T_R1 = 52, R1_OUT = 53;
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32; R_OUT and R1_OUT: V sums, exp sums
 constexpr uint32_t R1_S = 50;  // leaders: [NV / 8] tiles of 8 strips of exp sums
+// a unit's rows as one tile (joint()), in buffers of the prep cores' numbers
+constexpr uint32_t QU = 35;     // 4 x bf16 of 32 rows: q; row v of the unit: rows 8 v .. 8 v + 7
+constexpr uint32_t EU = 40;     // exp(scores), bf16, where E is
+constexpr uint32_t EACCU = 39;  // [9] fp32: V sums x 4, dims 0-15 and dims 16-31 apart, and exp sums
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]; 32 rows: then [NV][16] of the sliding-window layers
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
@@ -135,6 +139,11 @@ inline uint32_t unit_end(bool global, uint32_t u) {
     }
     return e;
 }
+// The rows of such a unit are multiplied as one tile (attend_unit.hpp). JOINT 0: one after another, the same bits.
+#ifndef JOINT
+#define JOINT 0
+#endif
+inline bool joint(bool global, uint32_t u, uint32_t e) { return JOINT && e - u > 1 && deep(global, u); }
 // the blocks of the rows u .. e - 1 of a unit (the window of the first may begin a block earlier)
 inline Range span(bool global, uint32_t u, uint32_t e) {
     const Range r = reach(global, position(e - 1));

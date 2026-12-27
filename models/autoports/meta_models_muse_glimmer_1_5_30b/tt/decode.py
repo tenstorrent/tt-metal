@@ -95,6 +95,8 @@ class Decode:
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
         self.kv_ring = kv_ring or (int(os.environ.get("MUSE_KVRING", 5)) if self.help else 10)  # 5 and not 6: room for the drafter's buffers
         self.maxb = int(os.environ.get("MUSE_MAXB", (self.kv_ring + 1) // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
+        # groups of rows that share their KV blocks are multiplied as one tile (attend_unit.hpp); 0: row by row, the same bits
+        self.joint = bool(self.groups and rows <= 16 and self.halves & 1 and int(os.environ.get("MUSE_JOINT", 1)))
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
@@ -206,7 +208,12 @@ class Decode:
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
         def sdpa(cores=sd):
-            e16(47, 4 * maxb, cores), v32(49, 2, cores), v32(53, 2, cores)
+            if self.joint:  # E and EU in one place, then QU and EACCU (common.hpp)
+                cb(4 * maxb * 2048, cores, fd(47, ttnn.bfloat16, 512, te), fd(40, ttnn.bfloat16, 2048))
+                cb(4 * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9, cores)
+            else:
+                e16(47, 4 * maxb, cores)
+            v32(49, 2, cores), v32(53, 2, cores)
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores)
             if self.rows <= 16:
                 f32(59, 12, cores)
@@ -329,7 +336,7 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("TAPS", str(0 if self.taps is None else 2 if self.rows > 16 else 1)), ("MAXB", str(self.maxb)), ("KVWIN", os.environ.get("MUSE_KVWIN", "8")),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("JOINT", str(int(self.joint))), ("TAPS", str(0 if self.taps is None else 2 if self.rows > 16 else 1)), ("MAXB", str(self.maxb)), ("KVWIN", os.environ.get("MUSE_KVWIN", "8")),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, P_S2=44, R1=54, R1_S=50, GH=60).items()]  # fmt: skip

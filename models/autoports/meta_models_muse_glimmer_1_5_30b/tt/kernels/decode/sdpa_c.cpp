@@ -14,6 +14,7 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #include "attend.hpp"
+#include "attend_unit.hpp"
 #include "common.hpp"
 #include "reduce.hpp"
 #include "ring.hpp"
@@ -169,6 +170,142 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
         cb_pop_front(d::KRING, m * UNITS);
     }
 }
+// The same for the rows u0 .. u1 - 1 of a unit at once, r of them (attend_unit.hpp). Every row runs over all blocks: beyond its own tokens e is 0.
+void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint32_t hi) {
+    const uint32_t r = u1 - u0;
+    const bool half = r <= 2;
+    bool tail = hi % d::SDPA == C || d::straddles(d::range(l, d::position(u1 - 1)), u0, C);
+    cb_wait_front(d::QU, 4);
+    for (uint32_t done = 0, m; done < nb; done += m) {
+        m = nb - done < MAXB ? nb - done : MAXB;
+        cb_reserve_back(d::EU, 4 * MAXB);
+        reconfig_full_operand<SrcOrder::Reverse>(d::QU, d::KV);
+        pack_to(d::EU);
+        unit::mm_init(d::QU, d::KV, true, 2, half);
+        unit::exp_init();
+        uint32_t bank = 0;
+        for (uint32_t b = 0; b < m; ++b) {
+            cb_wait_front(d::KRING, (b + 1) * UNITS);
+            if (tail && done + b + 1 == nb) {
+                take(d::T_TAIL);
+                tail = false;
+            }
+            point(b);
+            const int first = static_cast<int>(d::BLOCK * (C + d::SDPA * (done + b)));  // the block's first token; row v attends to tokens up to its position
+            const bool all = static_cast<int>(d::position(u0)) - first >= static_cast<int>(d::BLOCK) - 1;
+            for (uint32_t s = 0; s < 4; s += 2, bank ^= 1) {
+                unit::acquire(bank);
+                if (!(ABL & 2)) {
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        unit::mm_unpack(d::QU, d::KV, i, 4 * i + s, 2);
+                    }
+                    unit::mm_math(4 * bank, 2, 4);
+                }
+                unit::commit(bank);
+                unit::wait(bank);
+                for (uint32_t c = 0; c < 2 && !(ABL & 1); ++c) {
+                    unit::exp(4 * bank + 2 * c, half);
+                }
+                if (!all) {
+                    for (uint32_t c = 0; c < 2; ++c) {
+                        for (uint32_t v = 0; v < r; ++v) {
+                            const int to = static_cast<int>(d::position(u0 + v)) + 1 - first - static_cast<int>(32 * (s + c));
+                            if (to < 32) {
+                                unit::drop(4 * bank + 2 * c, v, to);
+                            }
+                        }
+                    }
+                    unit::exp_init();
+                }
+                unit::exp_done();
+                for (uint32_t c = 0; c < 2; ++c) {
+                    pack_tile<true>(4 * bank + 2 * c, d::EU, 4 * b + s + c);
+                }
+                unit::release(bank);
+            }
+        }
+        cb_push_back(d::EU, 4 * MAXB);
+        cb_wait_front(d::EU, 4 * MAXB);  // the banks are clear, too
+        const bool end = done + m == nb;
+        tile_regs_acquire();
+        if (done) {
+            cb_wait_front(d::EACCU, 9);
+            copy_from(d::EACCU);
+            for (uint32_t i = 0; i < 8; ++i) {
+                copy_tile(d::EACCU, i, i);
+            }
+            cb_pop_front(d::EACCU, 8);
+        }
+        reconfig_full_operand<SrcOrder::Reverse>(d::EU, d::KV);
+        unit::mm_init(d::EU, d::KV, false, 4, half);
+        if (!(ABL & 4)) {
+            for (uint32_t b = 0; b < m; ++b) {
+                point(b);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    unit::mm_unpack(d::EU, d::KV, 4 * b + i, 16 + 4 * i, 4);
+                }
+            }
+            unit::mm_math(0, 4, 4 * m);
+        }
+        if (end) {
+            strips::init();
+            unit::fold(r);  // the rows' V sums: tiles 1, 3, 5, 7
+        } else {
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(d::EACCU);
+            cb_reserve_back(d::EACCU, 8);
+            for (uint32_t i = 0; i < 8; ++i) {
+                pack_tile(i, d::EACCU);
+            }
+            cb_push_back(d::EACCU, 8);
+            tile_regs_release();
+            tile_regs_acquire();
+        }
+        if (done) {
+            copy_from(d::EACCU);
+            copy_tile(d::EACCU, 0, 0);
+            cb_pop_front(d::EACCU, 1);
+        } else if (end) {
+            unit::zero();
+        }
+        reconfig_full_operand(d::EU, d::EU);
+        add_init(d::EU, d::EU, true);
+        for (uint32_t i = 0; i < 2 * m && !(ABL & 8); ++i) {
+            add_tiles(d::EU, d::EU, 2 * i, 2 * i + 1, 0);
+        }
+        if (end) {
+            sfpu_row_sum_init();
+            sfpu_row_sum_band_pair<0, 1>(0);
+            sfpu_row_sum_band_pair<2, 3>(0);
+            if (!half) {
+                sfpu_row_sum_band_pair<4, 5>(0);
+                sfpu_row_sum_band_pair<6, 7>(0);
+            }
+            unit::sum_strips(r);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        if (end) {
+            pack_to(d::R_OUT);
+            for (uint32_t v = 0; v < r; ++v) {
+                cb_reserve_back(d::R_OUT, 2);
+                pack_tile(2 * v + 1, d::R_OUT);
+                pack_tile(2 * v, d::R_OUT);
+                cb_push_back(d::R_OUT, 2);
+            }
+        } else {
+            cb_reserve_back(d::EACCU, 1);
+            pack_tile(0, d::EACCU);
+            cb_push_back(d::EACCU, 1);
+        }
+        tile_regs_release();
+        cb_pop_front(d::EU, 4 * MAXB);
+        cb_pop_front(d::KRING, m * UNITS);
+    }
+    cb_pop_front(d::QU, 4);
+    pack_to(d::E);
+}
 // a helper's part of the FFN: 6 gate, then 6 up columns over n groups of K, activations from tile k0 of ACT_H on
 void help(uint32_t n, uint32_t k0) {
     take(d::T_AH);
@@ -205,6 +342,9 @@ void kernel_main() {
     const uint32_t P = get_arg_val<uint32_t>(0), me = P % 8, grp = P / 8;
     const uint32_t helps = HELP ? get_arg_val<uint32_t>(1) : 0, k0 = helps ? get_arg_val<uint32_t>(2) : 0;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
+#if JOINT
+    unit::start();
+#endif
     for (uint32_t l = 0; l < LAYERS; ++l) {
         const bool global = d::is_global(l);
         for (uint32_t u = 0, e; u < NV; u = e) {
@@ -214,6 +354,12 @@ void kernel_main() {
             const uint32_t nb = d::n_blocks(r, C);
             if (nb) {
                 take(d::T_Q);
+#if JOINT
+                if (d::joint(global, u, e)) {
+                    attend_unit(l, u, e, C, nb, r.hi);
+                    continue;
+                }
+#endif
                 attend(l, u, e, C, nb, r.hi);
             }
         }

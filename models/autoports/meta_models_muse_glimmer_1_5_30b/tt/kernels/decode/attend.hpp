@@ -9,6 +9,48 @@
 #pragma once
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
+#if defined(TRISC_MATH) || defined(TRISC_PACK)
+namespace attn {
+// 2^f = 1 + C1 f + C2 f^2 + C3 f^3 on [-1/2, 1/2], relative error 1.0e-4
+constexpr uint32_t EXP_C1 = 0x3f317afe, EXP_C2 = 0x3e780629, EXP_C3 = 0x3d615102;
+// exp(a + b), |a + b| < 87, rounded to bf16, b H rows behind a (H 8 here: a in rows 0-7, b in rows 8-15); the result replaces a. As exact as the exact exp rounded
+// to bf16 but for 1 % of the values (the prefill's cubic exp, tt/kernels/prefill/compute.cpp). t = (a + b) / ln2 + 127 = i + f; the
+// integer i shifted into the exponent is 2^(i - 127). Two vectors interleaved, 14 instructions each and no stalls.
+template <uint32_t H>
+inline void exp_two() {
+    constexpr uint32_t A = p_sfpu::LREG0, AI = p_sfpu::LREG1, AY = p_sfpu::LREG2;
+    constexpr uint32_t B = p_sfpu::LREG3, BI = p_sfpu::LREG4, BY = p_sfpu::LREG5;
+    TTI_SFPLOAD(A, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(B, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
+    TTI_SFPLOAD(AI, InstrModLoadStore::DEFAULT, ADDR_MOD_7, H);
+    TTI_SFPLOAD(BI, InstrModLoadStore::DEFAULT, ADDR_MOD_7, H + 2);
+    TTI_SFPMAD(A, p_sfpu::LREG12, p_sfpu::LREG13, A, 0);
+    TTI_SFPMAD(B, p_sfpu::LREG12, p_sfpu::LREG13, B, 0);
+    TTI_SFPMAD(AI, p_sfpu::LREG12, A, A, 0);  // t
+    TTI_SFPMAD(BI, p_sfpu::LREG12, B, B, 0);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, A, AI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);  // i
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, B, BI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
+    TTI_SFPCAST(AI, AY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    TTI_SFPCAST(BI, BY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    TTI_SFPMAD(AY, p_sfpu::LCONST_neg1, A, A, 0);  // f
+    TTI_SFPMAD(BY, p_sfpu::LCONST_neg1, B, B, 0);
+    TTI_SFPSHFT(23, 0, AI, 1);  // 2^(i - 127)
+    TTI_SFPSHFT(23, 0, BI, 1);
+    TTI_SFPMAD(A, p_sfpu::LREG14, p_sfpu::LREG6, AY, 0);
+    TTI_SFPMAD(B, p_sfpu::LREG14, p_sfpu::LREG6, BY, 0);
+    TTI_SFPMAD(AY, A, p_sfpu::LREG7, AY, 0);
+    TTI_SFPMAD(BY, B, p_sfpu::LREG7, BY, 0);
+    TTI_SFPMAD(AY, A, p_sfpu::LCONST_1, AY, 0);
+    TTI_SFPMAD(BY, B, p_sfpu::LCONST_1, BY, 0);
+    TTI_SFPMAD(AY, AI, p_sfpu::LCONST_0, AY, 0);
+    TTI_SFPMAD(BY, BI, p_sfpu::LCONST_0, BY, 0);
+    TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, AY, AY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+    TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, BY, BY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+    TTI_SFPSTORE(AY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+    TTI_SFPSTORE(BY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+}
+}  // namespace attn
+#endif
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 namespace attn {
@@ -35,11 +77,6 @@ inline void mm_math_init(const bool transpose) {
     math::reset_counters(p_setrwc::SET_ABD_F);
     math::_configure_default_zero_flag_state_();
 }
-// 2^f = 1 + C1 f + C2 f^2 + C3 f^3 on [-1/2, 1/2], relative error 1.0e-4
-constexpr uint32_t EXP_C1 = 0x3f317afe, EXP_C2 = 0x3e780629, EXP_C3 = 0x3d615102;
-// exp(a + b), |a + b| < 87, rounded to bf16, a in rows 0-7 and b in rows 8-15; the result replaces a. As exact as the exact exp rounded
-// to bf16 but for 1 % of the values (the prefill's cubic exp, tt/kernels/prefill/compute.cpp). t = (a + b) / ln2 + 127 = i + f; the
-// integer i shifted into the exponent is 2^(i - 127). Two vectors interleaved, 14 instructions each and no stalls.
 inline void exp_math_init() {
     sfpu::_init_sfpu_config_reg();
     sfpu::_sfpu_load_config32_(p_sfpu::LREG12, 0x3fb8, 0xaa3b);  // 1 / ln2
@@ -49,38 +86,7 @@ inline void exp_math_init() {
     TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, EXP_C2 & 0xFFFF);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, EXP_C1 >> 16);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, EXP_C1 & 0xFFFF);
-    load_replay_buf<NoExec>(0, 28, [] {
-        constexpr uint32_t A = p_sfpu::LREG0, AI = p_sfpu::LREG1, AY = p_sfpu::LREG2;
-        constexpr uint32_t B = p_sfpu::LREG3, BI = p_sfpu::LREG4, BY = p_sfpu::LREG5;
-        TTI_SFPLOAD(A, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
-        TTI_SFPLOAD(B, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
-        TTI_SFPLOAD(AI, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 8);
-        TTI_SFPLOAD(BI, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 10);
-        TTI_SFPMAD(A, p_sfpu::LREG12, p_sfpu::LREG13, A, 0);
-        TTI_SFPMAD(B, p_sfpu::LREG12, p_sfpu::LREG13, B, 0);
-        TTI_SFPMAD(AI, p_sfpu::LREG12, A, A, 0);  // t
-        TTI_SFPMAD(BI, p_sfpu::LREG12, B, B, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, A, AI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);  // i
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, B, BI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
-        TTI_SFPCAST(AI, AY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPCAST(BI, BY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPMAD(AY, p_sfpu::LCONST_neg1, A, A, 0);  // f
-        TTI_SFPMAD(BY, p_sfpu::LCONST_neg1, B, B, 0);
-        TTI_SFPSHFT(23, 0, AI, 1);  // 2^(i - 127)
-        TTI_SFPSHFT(23, 0, BI, 1);
-        TTI_SFPMAD(A, p_sfpu::LREG14, p_sfpu::LREG6, AY, 0);
-        TTI_SFPMAD(B, p_sfpu::LREG14, p_sfpu::LREG6, BY, 0);
-        TTI_SFPMAD(AY, A, p_sfpu::LREG7, AY, 0);
-        TTI_SFPMAD(BY, B, p_sfpu::LREG7, BY, 0);
-        TTI_SFPMAD(AY, A, p_sfpu::LCONST_1, AY, 0);
-        TTI_SFPMAD(BY, B, p_sfpu::LCONST_1, BY, 0);
-        TTI_SFPMAD(AY, AI, p_sfpu::LCONST_0, AY, 0);
-        TTI_SFPMAD(BY, BI, p_sfpu::LCONST_0, BY, 0);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, AY, AY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, BY, BY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFPSTORE(AY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-        TTI_SFPSTORE(BY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-    });
+    load_replay_buf<NoExec>(0, 28, [] { exp_two<8>(); });
 }
 inline void exp_halves_face() {
     TTI_REPLAY(0, 28, 0, 0);
