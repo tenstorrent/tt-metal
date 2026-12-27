@@ -1,4 +1,4 @@
-Current item — recover the missing fp32 middle boundaries | 2026-12-27T04:17:17Z | Next — separate historical effects with post-4 injection | B1 32768 DRAM 69.41%
+Current item — inject exact first five layers and verify GPQA sampling | 2026-12-27T04:19:58Z | Next — qualify the higher precision programs | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -1788,3 +1788,21 @@ KV length is weighted by live rows. Expert count averages distinct routed expert
 * Opt-in CASCADE_WIDE_EXPERT. Budget .65 h development and .16 h hardware, first try the early layers. Stay in the same layer program. Supply a second BF16 component of normalization and of the routed activation to the up/down matmuls. Add both products in Dst before continuing to the next K tile. For the 16-bit stored gate replace BF16 by a biased fixed-point encoding with quantum 1/8192. The same code 0x3f80 still means unity for shared experts. For additional precision test a36e63d7167 TP partials separately with daed7b7dc59, estimate .12 h. B1 extra math critical path 84 up + 120 down HiFi4 tiles × 64 cycles / 1.35 GHz = 9.67 µs per layer without overlap, plus routing. At T128 about 30 waves each adding 84 + 90 tiles, .247 ms per layer. Extra multicast payload of 30 × (84+90) × 2048 bytes per worker per page gives a further .247 ms at 32 bytes/cycle if serialized. The cost may preclude full-model use. Start with layers where a small upstream change affects the largest number of subsequent routing decisions.
 * 32bfdacf6c2 conditional FP32 replay at maximum context, 463.71 s, plus 360.32 s for the independent local branch estimates. 310/351 mean/p95 KL .039256/.178768 vs 306 and .044098/.201523 on the device. The recurrent boundary was propagated from the device state 16384 positions before the end using independent device inputs through position 1047551. Use the stored TT KV pages before the last 1024, then recompute all 52 blocks entirely in FP32. Relative to the exact saved post-42 residual, the reconstructed suffix has .090606 relative error vs .097570 on the adapter. Error in the history dominates. Start recovering layers 5–18 beyond the independent full post-4 states, estimated 8.1 h CPU, .08 h active. Full SDPA itself took ~3.5 h per attention layer in the first run. Preserve both the separate right-aligned L5 check and the original FP32 teacher. TT experiments remain independent.
 * e53017fe8e9 and 9457b61ed9c, approximately .13 h to first paired test including 25 offline SFPI objects, hardware timing and accuracy pending. Precision probes use the original BF16 expert matrices. Also queued cbbb7171941 to inspect the FP32 Mamba decode path against the isolated goldens.
+
+### Exact GPQA replay and maximum-context intervention
+
+a6ffecbc913 froze the a92c409a7b6 runtime for this measurement. Job 20261227-040320 ran 952.22 s (.2645 h), using original stream token IDs including reasoning. Replay each prompt in 1024-token chunks and teacher-force all generated inputs to the requested window, 128 rows apiece. Each row uses the same history for the device and CPU. This conditional comparison checks likelihoods along a trajectory. It cannot predict whether a new sampled trajectory would solve the problem.
+
+| Task | Window | TT vs FP32 top 1 /128 | Mean KL | p95 KL | FP32 top 1 vs selected /128 | Device top 1 vs selected /128 |
+|---|---|---:|---:|---:|---:|---:|
+| 120 | final | 127 | .002853 | .009766 | 99 | 99 |
+| 25 | final | 127 | .001658 | .007258 | 117 | 116 |
+| 38 | final | 125 | .002105 | .009549 | 97 | 96 |
+| 47 | final | 127 | .002792 | .012222 | 112 | 113 |
+| 162 | final | 124 | .001553 | .006389 | 121 | 121 |
+| 168 | final | 126 | .001147 | .006907 | 125 | 125 |
+| 26 | loop onset | 128 | .000853 | .002699 | 125 | 125 |
+
+Across these 896 positions the builds agree on 884, mean KL .00185166, p95 .00906471 and maximum .06917694. In all six completed responses both models rank the emitted letter first, including the three wrong answers. FP32 probabilities for those six letters are at least .999989. The same holds for every final stop with probability ≥.99975.
+
+In question 26, 29 positions before the exact repetition, the most probable token 94019 has p=.959468 in FP32 versus .943465 on TT. The selected token 114751 has p=.037550 versus .053227. With top-p .95, only TT includes that draw. The logit margin 3.24071 vs 2.875 differs by .36571. The repeated sequence itself has identical top choices on both paths. This evidence favors reducing numerical drift before sampling. It neither justifies changing the nucleus cutoff nor establishes causality for the loop. Keep the original score, seeds and cap.
