@@ -4,7 +4,7 @@
 
   python tests/test_one_ab.py OUT.npz VARIANTS [contexts]     (tools/djob.sh)
 
-VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; log: with DEC_LOG. E.g. base,dsa,x2,dsa+x4,log
+VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); log: with DEC_LOG. E.g. base,dsa,x2,dsa+x4,log
 131,072 tokens of the 1M text are read by prefill; 1,048,576 repeats their blocks 8 times. At every context: from the same three tokens 48 free steps, all tokens and the logits of every launch's last
 step against the first variant's (every bit); then 3 rounds of 200 free steps for each variant in turn, with the
 chips' clock as the driver reports it. With log: the clock from the root's own times of the 200 steps' starts against the host's, and the last step's items. OUT: CTX_VARIANT [3] ms; log_CTX [3, 4 chips, 96, 2]
@@ -33,7 +33,7 @@ def main(out, variants, todo):
     os.environ.setdefault("HY41_SIXTEEN", "0")
     os.environ.setdefault("HY41_PREFILL", "2048")
     os.environ["HY41_POOL_TOKENS"], os.environ["HY41_SPEC"] = str(P + 2048), "0"
-    assert not os.environ.get("HY41_ONE")
+    assert not os.environ.get("HY41_STEP1")
     ids, bad, res = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][: P + 8]].astype(np.int32), 0, {}
     with mesh("FABRIC_1D_RING", trace=600_000_000) as m:
         plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
@@ -50,8 +50,10 @@ def main(out, variants, todo):
         for v in variants:
             parts = v.split("+")
             k = int(next((p[1:] for p in parts if p[0] == "x"), 1))
+            s = int(next((p[1:] for p in parts if p[0] == "r"), 48))
+            d.slots = s, 64 - s
             d.defs = plain + [x for p in parts if p in SWITCHES for x in SWITCHES[p]] + [("DEC_LOG", "1")] * ("log" in parts)
-            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", f"x{k}") for p in parts), v
+            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", f"x{k}", f"r{s}") for p in parts), v
             u.force([PAD_ID] * 3, 300, SLOT)
             d.run(k * n)
             u.feed += k
@@ -60,7 +62,7 @@ def main(out, variants, todo):
             d.run(k * n)
             ttnn.end_trace_capture(m, t, cq_id=0)
             run[v] = t, k
-        d.defs = plain
+        d.defs, d.slots = plain, (48, 16)
 
         def go(v):
             t, k = run[v]
