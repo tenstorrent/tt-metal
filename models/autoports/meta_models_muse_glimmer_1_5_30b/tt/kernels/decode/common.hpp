@@ -123,7 +123,8 @@ inline bool straddles(Range r, uint32_t u, uint32_t C) {
 // In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads by SHARE rows: they have
 // their first row's core order, a block is read once and each of them attends to it before it goes. (With fewer blocks the rows' own
 // orders spread the work better.) JOINT (attend_unit.hpp): UNIT (4) of them are multiplied as one tile, the same bits; the compute is then
-// faster than the reads of every 4 rows, so 8 share them. Row by row they share by UNIT rows: the reads hide behind the compute.
+// faster than the reads of every 4 rows, so 8 share them, and in the other layers 4. Row by row they share by UNIT rows: the reads hide
+// behind the compute.
 // Idle rows, at the end of a group, stay alone. The rows u .. unit_end(global, u) - 1 are served together.
 // 32 rows: in the other layers too, by 2 rows: that halves the reads, which 32 rows of their own order would wait for. The units' blocks
 // lie end to end over the cores, so that no core has more than its share.
@@ -137,22 +138,24 @@ constexpr uint32_t SHARE = JOINT;
 constexpr uint32_t SHARE = UNIT;
 #endif
 inline bool deep(bool global, uint32_t u) { return global && position(leader(u)) / BLOCK >= SDPA; }
-inline bool shares(bool global, uint32_t u) { return GROUPS && !idle(u) && (TWO || deep(global, u)); }
+inline bool shares(bool global, uint32_t u) { return GROUPS && !idle(u) && (TWO || JOINT || deep(global, u)); }
+// so many rows, counted from the group's first one
+inline uint32_t unit_of(bool global, uint32_t u) { return deep(global, u) ? SHARE : TWO ? 2 : UNIT; }
 inline uint32_t unit_end(bool global, uint32_t u) {
     uint32_t e = u + 1;
     if (shares(global, u)) {
-        const uint32_t unit = TWO && !deep(global, u) ? 2 : SHARE;
+        const uint32_t unit = unit_of(global, u);
         while (e < NV && leader(e) == leader(u) && (e - leader(u)) % unit && !idle(e)) {
             ++e;
         }
     }
     return e;
 }
-inline bool joint(bool global, uint32_t u, uint32_t e) { return JOINT && e - u > 1 && deep(global, u); }
+inline bool joint(bool global, uint32_t u, uint32_t e) { return JOINT && e - u > 1; }
 // the blocks of the rows u .. e - 1 of a unit (the window of the first may begin a block earlier)
 inline Range span(bool global, uint32_t u, uint32_t e) {
     const Range r = reach(global, position(e - 1));
-    return {TWO ? reach(global, position(u)).lo : r.lo, r.hi};
+    return {TWO || JOINT ? reach(global, position(u)).lo : r.lo, r.hi};
 }
 inline uint8_t turn[2][NV];  // 32 rows, by kind of layer: the core that is logical core 0 for the row
 inline void place() {  // after await_inputs, before logical
@@ -168,7 +171,7 @@ inline void place() {  // after await_inputs, before logical
     }
 }
 inline uint32_t logical(uint32_t P, bool global, uint32_t u) {
-    return (P - (TWO ? turn[global][u] : 4 * (shares(global, u) ? u - (u - leader(u)) % SHARE : u))) & (SDPA - 1);
+    return (P - (TWO ? turn[global][u] : 4 * (shares(global, u) ? u - (u - leader(u)) % unit_of(global, u) : u))) & (SDPA - 1);
 }
 #if defined(PT_W)
 // where in PT the entry of row u's block j is

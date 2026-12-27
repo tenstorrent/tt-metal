@@ -181,10 +181,12 @@ FORCE_INLINE void sums_at(uint32_t s) {
         c.fifo_wr_ptr = c.fifo_limit - c.fifo_size + 9 * s * c.fifo_page_size;
     }));
 }
-// The same for the rows u0 .. u1 - 1 of a group, 4 at once (attend_unit.hpp), all of them on each chunk. Every row runs over all blocks: beyond
-// its own tokens e is 0.
-void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint32_t hi) {
-    bool tail = hi % d::SDPA == C || d::straddles(d::range(l, d::position(u1 - 1)), u0, C);
+// The same for the rows u0 .. u1 - 1 of a group, 4 at once (attend_unit.hpp), all of them on each chunk. Every row runs over all blocks of
+// the span: outside its own tokens e is 0.
+void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, d::Range span) {
+    const uint32_t j0 = d::first_block(span, C);
+    const int window = d::is_global(l) ? 1 << 30 : static_cast<int>(d::WINDOW);
+    bool tail = span.hi % d::SDPA == C || d::straddles(d::range(l, d::position(u1 - 1)), u0, C);
     cb_wait_front(d::QU, d::SHARE);
     for (uint32_t done = 0, m; done < nb; done += m) {
         m = nb - done < MAXB ? nb - done : MAXB;
@@ -205,8 +207,8 @@ void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, 
                     tail = false;
                 }
                 point(b);
-                const int first = static_cast<int>(d::BLOCK * (C + d::SDPA * (done + b)));  // the block's first token; row v attends to tokens up to its position
-                const bool all = static_cast<int>(d::position(u)) - first >= static_cast<int>(d::BLOCK) - 1;
+                const int first = static_cast<int>(d::BLOCK * (j0 + d::SDPA * (done + b)));  // the block's first token; a row attends to the window up to its position
+                const bool all = static_cast<int>(d::position(u)) - first >= static_cast<int>(d::BLOCK) - 1 && static_cast<int>(d::position(u + r - 1)) - first < window;
                 for (uint32_t s = 0; s < 4; s += 2, bank ^= 1) {
                     unit::acquire(bank);
                     if (!(ABL & 2)) {
@@ -223,9 +225,9 @@ void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, 
                     if (!all) {
                         for (uint32_t c = 0; c < 2; ++c) {
                             for (uint32_t v = 0; v < r; ++v) {
-                                const int to = static_cast<int>(d::position(u + v)) + 1 - first - static_cast<int>(32 * (s + c));
-                                if (to < 32) {
-                                    unit::drop(4 * bank + 2 * c, v, to);
+                                const int to = static_cast<int>(d::position(u + v)) + 1 - first - static_cast<int>(32 * (s + c)), from = to - window;
+                                if (to < 32 || from > 0) {
+                                    unit::drop(4 * bank + 2 * c, v, from, to);
                                 }
                             }
                         }
@@ -303,6 +305,9 @@ void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, 
             if (end) {
                 pack_to(d::R_OUT);
                 for (uint32_t v = 0; v < r; ++v) {
+                    if (!d::n_blocks(d::range(l, d::position(u + v)), C)) {
+                        continue;  // nobody waits for it
+                    }
                     cb_reserve_back(d::R_OUT, 2);
                     pack_tile(2 * v + 1, d::R_OUT);
                     pack_tile(2 * v, d::R_OUT);
@@ -371,7 +376,7 @@ void kernel_main() {
                 take(d::T_Q);
 #if JOINT
                 if (d::joint(global, u, e)) {
-                    attend_unit(l, u, e, C, nb, r.hi);
+                    attend_unit(l, u, e, C, nb, r);
                     continue;
                 }
 #endif

@@ -126,13 +126,13 @@ inline void exp_pack_rows(const uint32_t n) {  // 4 rows each
         TTI_REPLAY(0, 28, 0, 0);
     }
 }
-// zeroes columns `to` .. 31 of row v
-inline void calculate_drop(const int v, const int to) {
+// zeroes the columns before `from` and from `to` on, of row v
+inline void calculate_drop(const int v, const int from, const int to) {
     const int at = v / 2 * 16 + v % 2 * 4;
     for (int f = 0; f < 2; ++f) {
         for (int odd = 0; odd < 2; ++odd) {
             sfpi::vInt c = sfpi::vConstTileId & 15;
-            v_if(c >= to - 16 * f - odd) {
+            v_if(c >= to - 16 * f - odd || c < from - 16 * f - odd) {
                 sfpi::dst_reg[at + 8 * f + odd] = 0.0f;
                 sfpi::dst_reg[at + 8 * f + odd + 2] = 0.0f;
             }
@@ -199,7 +199,7 @@ ALWI void mm_unpack(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32
 ALWI void mm_math(uint32_t dst, uint32_t ct, uint32_t steps) { MATH((mm_math_run(dst, ct, steps))); }
 ALWI void exp_init() { PACK((exp_pack_init())); }
 ALWI void exp(uint32_t t, bool half) { PACK((_llk_math_eltwise_unary_sfpu_params_(exp_pack_rows, t, VectorMode::None, half ? 8u : 16u))); }
-ALWI void drop(uint32_t t, int v, int to) { PACK((_llk_math_eltwise_unary_sfpu_params_(calculate_drop, t, VectorMode::None, v, to))); }
+ALWI void drop(uint32_t t, int v, int from, int to) { PACK((_llk_math_eltwise_unary_sfpu_params_(calculate_drop, t, VectorMode::None, v, from, to))); }
 ALWI void exp_done() { PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)); }
 ALWI void fold(int rows) {
     MATH(({
