@@ -563,6 +563,18 @@ besides them 116 whole prompts in calls of 2048 with steps of 16 users between t
 and 645 rounds unread at the ends of stretches. Partings from the one-user program again in 15 of 16 slots. The seed sets where a prompt's last chunk starts: in the four slots where that place is the same in both soaks
 (2, 10, 11, 15) the partings are the same to the token (none in 2), in 10 of the other 12 they are elsewhere. That fits the next section: the difference goes with the state.
 
+**Soaks of 9c9cdc187cb, fitted experts, HY41_SPEC=3, two users in turns** (2026-12-27): PASS, 0 wrong. 30 minutes: 1,283 prompts, 2.81 tokens a round, 13.29 ms mean, 20.5 ms the longest. 10 minutes with 40 units, so that batches go
+in parts: 322 prompts, 77,318 further parts, 2.83 tokens a round, 13.45 ms mean, **1,268 ms the longest**.
+
+**That round of 1.27 s: very likely the test itself.** The time from one line to the next holds everything the caller does in between, and the soak reads the devices' whole memory now and then with a line still to be fetched. Since
+dd11913cc82 the loop keeps the five longest rounds with their parts: `wait` (a thread stood waiting for the line) and `else` (nobody asked for it), when, and what ran before. Prediction before the run: the slow rounds are nearly
+all `else`, right behind a look at the memory. 6 minutes of dd11913cc82 with a look after every stretch (PASS, 0 wrong, 95 prompts, 3,909 rounds):
+- the two longest, 2,468 and 1,674 ms, had 0.1 and 0.0 ms of waiting and stood right behind looks of 2,441 and 1,645 ms;
+- the next three, 121 to 148 ms, all in one second, also without waiting and without a look before them: the host's process did something else, what is not known;
+- the longest wait for a line was 19.5 ms. For users this one counts: `spec_round_ms_waited` in the statistics.
+
+The old round itself had no such record, so for it this is inferred: 10 minutes, the same test, a look of about the same length.
+
 ### Large single-step differences behind the soak's prompts
 Texts: the soak's 16 prompts (130 to 38,076 tokens of documentation cut at arbitrary places, no chat template) and the 300 tokens that the one-user program wrote behind each. The other programs get the same tokens.
 The outputs drift into repetition, and KLs are about ten times those of the own texts; none of this is an acceptance figure.
