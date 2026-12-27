@@ -1200,3 +1200,161 @@ Diamond took .126 h and Pro .074 h. The previous short run
 on a92c409a7b6 took .099 and .087 h respectively. Independent
 audit and write-up estimate .06 h, actual 13:49:06–13:51:55
 UTC December 27 (.047 h).
+
+## Shipping GPQA Diamond at 6b99aafd2d2, 2026-12-27 UTC
+
+**161/198, 81.31%, Wilson 95% 75.31–86.13%. Met the
+159-answer gate by two.** The [Cascade 3 card's 84.8%](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md)
+is 3.49 percentage points higher and within this interval.
+The card does not supply an uncertainty interval. All 198
+first attempts count. There were 35 wrong choices in the
+required format, one formatting miss and one output cap.
+
+| Group | Correct | Wilson 95% |
+|:---|---:|---:|
+| Physics | 78/86 | 82.70–95.21% |
+| Chemistry | 70/93 | 65.62–82.92% |
+| Biology | 13/19 | 46.01–84.64% |
+| Easy undergraduate | 42/52 | 68.10–89.20% |
+| Hard undergraduate | 51/62 | 70.96–89.79% |
+| Hard graduate | 66/82 | 70.63–87.62% |
+| Post-graduate | 1/1 | 20.65–100% |
+| Unrated | 1/1 | 20.65–100% |
+
+### Prompt and scoring audit
+
+Snapshot `20261227-135605-6b99aafd2d2/gpqa198` used
+server and harness 6b99aafd2d2. Saved server settings matched
+the short run, including default thinking, reasoning history
+retention, 16-user limit, 1,048,576 context and device sampling.
+There were no model overrides. Seven concurrent clients made
+one streaming request per question with temperature 1, top-p
+.95, top-k −1, no tools or request seed, and a maximum 131,072
+generated IDs. The response limit follows the [Cascade 2
+protocol](#new-fixed-diamond-protocol-from-14794e973b1).
+The Cascade 3 card leaves the GPQA prompt wording, permutation,
+extraction, stop budget, precision, sampling seeds, repetitions,
+aggregation and server concurrency unspecified or unmatched.
+Here the prompt is a single zero-shot user message, with the
+same options in the same order as prior measured builds.
+The question and option shuffles use the frozen seed 20261226.
+
+The request count, IDs and SHA-256 hashes covered every
+row of the frozen `gpqa_diamond/train` revision
+`83022cefff930aea54f654c0b282e74b9eeda5c6` exactly once.
+All 792 options were nonempty. Identical distractors remained
+at task 6 (C and D, chose B against A) and 104 (A and C,
+correct D). The case-insensitive match of B and C at 119 also
+remained unchanged. The model chose the keyed B. No alternate
+labels were introduced. The ten shared short-run requests
+matched every request field and prompt ID. They scored 9/10
+in each run, with different misses. Short task 4 became a miss
+at long index 31. Short task 8 became a pass at long index 139.
+These were independent draws. Versus the previous full
+128K attempt at a92c409a7b6, 19 misses became passes while
+14 passes became misses. The difference does not isolate a
+kernel or precision effect.
+
+All 198 responses returned HTTP 200. The checkpoint template
+reproduced all 48,163 input IDs. Each prompt's control IDs
+were 10, 11, 10, 11, 10, 12. The 197 normal completions
+had exactly one closing thought ID 13 followed by one terminal
+ID 11. Only the length stop omitted both. Generated IDs decoded
+to the recorded message text and all 3,424,529 IDs matched
+usage counts. An independent grader reconstructed the correct
+position from each seeded option shuffle and split the last
+visible line at its first colon, checking the label and
+letter separately. All 198 verdicts and the recomputed Wilson
+interval agreed with the saved results. No response-parser,
+transport or prompt discrepancy surfaced.
+
+### Exceptions and reply lengths
+
+Task indices and generated offsets are zero-based.
+
+* Task 26 (dataset row 127) exhausted all 131,072 IDs during
+  reasoning and produced no visible answer. A two-ID period
+  runs from offset 29,063 through the final 102,009 IDs. The
+  text suffix has period four over 204,019 characters.
+  The full 2,981-token prompt was processed in three chunks
+  without truncation. The previous 128K trial also looped on
+  this question, with a different onset and period. The raw
+  stream establishes repetition. It cannot establish why the
+  loop started. The independent model comparison is separate
+  from grading. No other reply matched the suffix detector.
+* Task 54 (row 39) ended naturally after 7,111 IDs. The
+  final 145-character line contained the correct label
+  `Answer: D` following 136 characters of prose. The
+  prompt requires an answer at the end. The fixed grader
+  additionally requires the label at the start of a line.
+  This is a formatting miss under the original rule.
+* The three script flags were Cyrillic sequences in reasoning
+  only. Task 8 (106,429 tokens, A against D) had one span
+  beginning at ID offset 101,018. Task 87 (13,134 tokens,
+  correct B) had six from offset 2,810. Task 120 (29,490
+  tokens, D against B) had two from 15,281. No replacement
+  characters, leaked template markers or visible answer
+  corruption were detected. The raw token check excludes
+  a relay decoding discrepancy on these spans.
+
+| Generated IDs per reply | Correct | Generated IDs |
+|---|---:|---:|
+| 1–1,024 | 22/25 | 15,076 |
+| 1,025–8,192 | 62/74 | 285,772 |
+| 8,193–32,768 | 59/68 | 1,103,224 |
+| 32,769–65,536 | 12/17 | 760,061 |
+| 65,537–131,072 | 6/14 | 1,260,396 |
+
+The 31 responses longer than 32,768 IDs used 59.00% of all
+generated tokens and account for 13 of the 37 misses. Length
+also varies with question difficulty.
+
+### Full-run traffic and reproducibility
+
+| Measurement | Diamond 198 |
+|:---|---:|
+| Wall s | 9,697.755 |
+| Mean TTFT ms | 133.730 |
+| Active tok/s per user / total | 51.880 / 353.904 |
+| Wall tok/s per slot / total | 50.447 / 353.126 |
+| Host / all decode steps | 0 / 511,025 |
+| Host / all prompt final rows | 0 / 198 |
+| Prompt / cached / submitted | 48,163 / 0 / 48,163 |
+| Prefill / decode s | 17.363 / 9,675.120 |
+| Prefill share of active union | .1791% |
+| Phase overlap / outside union s | .360 / 5.632 |
+| Mean uncovered host gap ms | .001502 |
+
+All 511,025 steps had ready events. Seven users were active for
+469,697 steps. The 3,424,528 active decode rows are one fewer
+than the generation count, consistent with a single capped
+request. Client and server generation and prompt counts agree.
+No host sampling, preemption, prompt recomputation, replayed
+generated history, aborts or timeouts. Grading, progress,
+accounting and traffic recomputations matched their saved
+JSON exactly. The job exited 0.
+
+Run the following read-only checks from this directory with
+`w` set to the same local checkpoint as the short audit.
+
+```bash
+s=/tmp/nemotron-cascade-qb2/20261227-135605-6b99aafd2d2
+g="$s/gpqa198"
+short=/tmp/nemotron-cascade-qb2/20261227-132756-6b99aafd2d2
+python ../serving/settings.py compare "$s" "$short"
+HF_HUB_OFFLINE=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1 python check_gpqa_ids.py "$g" "$w"
+for tool in review_gpqa score progress accounting traffic tail_patterns
+do
+    python "$tool.py" "$g"
+done
+PYTHONPATH=../../../.. python -c 'import sys
+from pathlib import Path
+from models.autoports.nemotron_cascade.gates import validate_suite
+print(validate_suite(Path(sys.argv[1])))' "$g"
+```
+
+The job took 10,072.167 s (2.798 h including startup and
+shutdown, 13:56:05–16:43:57 UTC). The answer wall time of
+2.694 h fell between the earlier 2.480 and 2.820 h projections.
+The CPU audit used one low-priority thread. Audit and write-up
+estimated .08 h, actual 16:45:20–16:47:55 UTC (.043 h).
