@@ -16,6 +16,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
+#include "api/compute/transpose_dest.h"
 #include "api/dataflow/circular_buffer.h"
 #include "attend.h"
 #if defined(ATTEND_STAGE)
@@ -121,12 +122,15 @@ void part(uint32_t chunks) {
     reconfig_data_format(CB_KVT, CB_P);
     matmul_init(CB_P, CB_KVT, 0);
     for (uint32_t t = 0; t < O_TILES; ++t) {
+        if (t == V_TILES) {
+            matmul_init(CB_ONES, CB_P, 1);  // the row sums as a row
+        }
         tile_regs_acquire();
         for (uint32_t c = 0; c < chunks; ++c) {
             if (t < V_TILES) {
                 matmul_tiles(CB_P, CB_KVT, c, c * ROW_TILES + t, 0);
             } else {
-                matmul_tiles(CB_P, CB_ONES, c, 0, 0);
+                matmul_tiles(CB_ONES, CB_P, 0, c, 0);
             }
         }
         tile_regs_commit();
@@ -137,27 +141,34 @@ void part(uint32_t chunks) {
     cb_push_back(CB_O, O_TILES);
 }
 
-// DST[dst] = sum of the landed tiles `first`, first + 2, .. of the live parts
-ALWI void sum_landed(uint32_t first, uint32_t live, uint32_t dst) {
+// DST[dst] = sum of the landed tiles of the live parts
+ALWI void sum_landed(uint32_t live, uint32_t dst) {
     uint32_t p = 0;
     if (live & 1) {
         copy_init(CB_LAND);
-        copy_tile(CB_LAND, first, dst);
+        copy_tile(CB_LAND, 0, dst);
         p = 1;
     }
     add_init(CB_LAND, CB_LAND, true);
     for (; p < live; p += 2) {
-        add_tiles(CB_LAND, CB_LAND, 2 * p + first, 2 * p + 2 + first, dst);
+        add_tiles(CB_LAND, CB_LAND, p, p + 1, dst);
     }
 }
 
-void merge(uint32_t live) {
+void merge(uint32_t live, uint32_t parts) {
     cb_wait_front(CB_LAND, 1);
+    cb_wait_front(CB_ONES, 1);
     cb_wait_front(CB_GATE, 1);
     reconfig_data_format(CB_LAND, CB_LAND);
     tile_regs_acquire();
-    sum_landed(0, live, 0);
-    sum_landed(1, live, 1);
+    sum_landed(live, 0);
+    reconfig_data_format(CB_LAND, CB_ONES);
+    matmul_init(CB_ONES, CB_LAND);
+    for (uint32_t t = 0; t < (live + 31) / 32; ++t) {  // a part's row sums are a row
+        matmul_tiles(CB_ONES, CB_LAND, 0, parts + t, 1);
+    }
+    transpose_dest_init<true>();
+    transpose_dest<true>(1);
     div_binary_tile_init();
     div_binary_tile(0, 1, 0);
     copy_init(CB_GATE);
@@ -184,7 +195,7 @@ void kernel_main() {
         part(chunks);
     }
     if (p < MERGES) {
-        merge(live);
+        merge(live, read_tile_value(CB_FLAGC, 0, 3));
     }
 #if defined(ATTEND_STAGE)
     if (get_arg_val<uint32_t>(1) != 0) {

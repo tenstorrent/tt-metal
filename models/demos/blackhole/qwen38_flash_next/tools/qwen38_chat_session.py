@@ -2377,7 +2377,8 @@ class Qwen38ChainMTP:
     # Early rows read (needs the second command queue): the fused and device-decided pass loops read the verify lanes
     # on queue 1 and look up the next pass's PLE rows under the draft.
     ple_early: bool = False
-    # The split form's head row and pass row pushed through D2H sockets (QWEN38_MTP_ROW_PUSH; None: queue reads).
+    # The split form's head row, and its and the fused form's pass row, pushed through D2H sockets (QWEN38_MTP_ROW_PUSH;
+    # None: queue reads).
     head_push: mtp_v2.Qwen38TTNNRowPush | None = None
     row_push: mtp_v2.Qwen38TTNNRowPush | None = None
     # Greedy split passes whose host decision was checked against the device lanes (0 on the served path).
@@ -3126,7 +3127,10 @@ class Qwen38TracedChain:
         else:
             traces, verify_output = mtp.split_traces, mtp.split_verify_output
             head_output, decision = mtp.head_output, decide
-        pushes = (mtp.head_push, mtp.row_push) if decide is not None and before_verify_sampled is None else (None, None)
+        # the device-decided form's draft pushes nothing; the split form pushes its head's row too
+        pushes = (mtp.head_push if decide is not None else None, mtp.row_push)
+        if before_verify_sampled is not None:
+            pushes = (None, None)
         for push in pushes:
             if push is not None:
                 push.drain()
@@ -3696,6 +3700,14 @@ class Qwen38TracedChain:
             synchronize()
             marker("after-chat-warm-hook")
 
+        def transient_l1(action: str) -> None:
+            """``allocate`` / ``release`` the buffers whose L1 the passes share with the prefill (``fused/transient_l1.py``);
+            without the lane programs in this chain's pass the group, if any, is another session's."""
+
+            shared = fused_module.transient_l1.live(mesh)
+            if shared is not None and chain_mtp.verify.solve is not None:
+                getattr(shared, action)()
+
         if chain_mtp is not None:
             # The pass loop's programs and both mode switches at every position residue: the seed's ring slot slices
             # are position-dependent and the server switches at any P. The split head / tail rounds run every op of
@@ -3711,11 +3723,15 @@ class Qwen38TracedChain:
                 if target.sampled:
                     warm_forms += ("split", "sampled") if target.device_accept else ("split",)
                 rounds = [(residue, warm_form) for residue in range(RESIDUE_CLASSES) for warm_form in warm_forms]
-                if target.sampled and mtp_v2.ROW_PUSH:
-                    target.head_push = mtp_v2.Qwen38TTNNRowPush.open(
-                        mesh, MTP_HEAD_PUSH_CORE, mtp_v2.head_readback_width(target.verify.rows)
-                    )
+                if mtp_v2.ROW_PUSH:
+                    if target.sampled:
+                        target.head_push = mtp_v2.Qwen38TTNNRowPush.open(
+                            mesh, MTP_HEAD_PUSH_CORE, mtp_v2.head_readback_width(target.verify.rows)
+                        )
                     target.row_push = mtp_v2.Qwen38TTNNRowPush.open(mesh, MTP_ROW_PUSH_CORE, mtp_v2.PASS_ROW_WIDTH)
+                    if target.verify.solve is not None:  # one user's lane programs: the pass the host would hold up
+                        rows = target.verify.ple_rows.embedding_rows
+                        target.verify.ple_rows.host_rows = fused_module.host_rows.HostRows.open(rows)
                 for index, (residue, warm_form) in enumerate(rounds):
                     # 1-row steps to this round's residue class (the seed's programs at every P mod 4)
                     while warm_fed % RESIDUE_CLASSES != residue:
@@ -3728,7 +3744,9 @@ class Qwen38TracedChain:
                         )
                     mtp_v2.enter_verify_mode(model, state, target.verify, position=position, ple_context=ple_context)
                     warm_tokens_pass = [resolved] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * target.drafts
-                    mtp_v2.write_verify_inputs(model, target.verify, warm_tokens_pass)
+                    mtp_v2.write_verify_inputs(
+                        model, target.verify, warm_tokens_pass, pulled=warm_form == "fused"
+                    )
                     head = None
                     if warm_form == "fused":
                         output = mtp_v2.forward_verify(model, target.verify, state, catch_up=False)
@@ -3801,8 +3819,10 @@ class Qwen38TracedChain:
                     warm_fed += committed_rows
                     resolved = readback.argmaxes[readback.accepted]
 
+            transient_l1("allocate")
             warm_mtp_chain(chain_mtp)
             synchronize()
+            transient_l1("release")
             marker("after-chat-mtp-warm-pass")
 
         # An MTP chain pads its last pass only under the MTP cost plan.
@@ -4205,7 +4225,16 @@ class Qwen38TracedChain:
             commit = mtp_v2.capture_commit(model, target.verify, state, guard=guard, cq_id=0)
             target.capture_ms["commit"] = (clock_ns() - capture_started_ns) / 1e6
             capture_started_ns = clock_ns()
-            draft = mtp_v2.capture_draft(model, target.verify, target.draft, state, verify_output, guard=guard, cq_id=0)
+            draft = mtp_v2.capture_draft(
+                model,
+                target.verify,
+                target.draft,
+                state,
+                verify_output,
+                guard=guard,
+                cq_id=0,
+                push=target.row_push,
+            )
             target.capture_ms["draft"] = (clock_ns() - capture_started_ns) / 1e6
             target.traces = mtp_v2.Qwen38TTNNMTPTraces(
                 verify_first=verify_first, draft=draft, commit=commit, verify_opening=verify_opening
@@ -4310,7 +4339,9 @@ class Qwen38TracedChain:
 
         if chain_mtp is not None:
             marker("before-chat-mtp-captures")
+            transient_l1("allocate")  # the passes' traces hold its addresses; the prefill's run in the same L1
             capture_mtp_chain(chain_mtp, dram_after_prefill_captures)
+            transient_l1("release")
             marker("after-chat-mtp-captures")
             if mtp_v2.SEED_TRACE:
                 dram_before_seed = dram_allocated_per_bank()
@@ -4389,6 +4420,7 @@ class Qwen38TracedChain:
                 if push is not None:
                     push.close()
             self.mtp.head_push = self.mtp.row_push = None
+            self.mtp.verify.ple_rows.host_rows = None
         if self.misses_forbidden:
             mesh.set_program_cache_misses_allowed(True)
             self.misses_forbidden = False

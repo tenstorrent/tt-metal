@@ -3,7 +3,8 @@
 
 """The router tail's scalar top-k (``router_tail/kernels/router_select.h``) built with the host compiler, against a
 stable descending sort (equal values by ascending expert, -0.0 equal to +0.0, NaN of either sign first): one scan over
-all experts, and the kernel's group form (per-slot lists merged in slot order)."""
+all experts, and the kernel's group form (per-slot lists merged in slot order). And ``split_routed``'s screened scan,
+which takes no NaN with the sign set."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import numpy as np
 import pytest
 
 HEADER = Path(__file__).resolve().parents[1] / "ttnn/fused/router_tail/kernels/router_select.h"
+SCREENED = Path(__file__).resolve().parents[1] / "ttnn/fused/split_routed/kernels/router_select.h"
 EXPERTS = 512
 TOP_K = 10
 
@@ -48,13 +50,43 @@ int main() {
 """
 
 
+# the same two lines a row: the scan over all experts and over the first 510 of them
+SCREENED_DRIVER = r"""
+#include <cstdio>
+#include "router_select.h"
+int main() {
+    unsigned row[512];
+    while (true) {
+        for (int e = 0; e < 512; ++e) {
+            if (std::scanf("%x", &row[e]) != 1) return 0;
+        }
+        for (uint32_t n = 512; n >= 510; n -= 2) {
+            uint32_t bits[10];
+            uint16_t index[10];
+            router_select::top_k_screened<10>([&](uint32_t e) { return row[e]; }, [](uint32_t e) { return e; }, n, bits, index);
+            for (int i = 0; i < 10; ++i) std::printf("%x %u ", bits[i], index[i]);
+            std::printf("\n");
+        }
+    }
+}
+"""
+
+
 @pytest.fixture(scope="module")
 def driver(tmp_path_factory):
+    return _build(tmp_path_factory.mktemp("router_select"), DRIVER, HEADER)
+
+
+@pytest.fixture(scope="module")
+def screened(tmp_path_factory):
+    return _build(tmp_path_factory.mktemp("screened"), SCREENED_DRIVER, SCREENED)
+
+
+def _build(work: Path, source: str, header: Path) -> Path:
     compiler = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("no host C++ compiler")
-    work = tmp_path_factory.mktemp("router_select")
-    (work / "driver.cpp").write_text(DRIVER)
+    (work / "driver.cpp").write_text(source)
     subprocess.run(
         [
             compiler,
@@ -62,7 +94,7 @@ def driver(tmp_path_factory):
             "-O2",
             "-Wall",
             "-Werror",
-            f"-I{HEADER.parent}",
+            f"-I{header.parent}",
             str(work / "driver.cpp"),
             "-o",
             str(work / "driver"),
@@ -127,3 +159,17 @@ def test_signed_and_non_finite(driver, special):
     row[[3, 300]] = _bits([special])[0]
     row[400] = _bits([-0.0 if special == 0.0 else 0.0])[0]
     _check(driver, row[None])
+
+
+def test_screened_scan(screened):
+    """Most rows positive at the k-th place (where one compare screens), some with fewer than k positive values."""
+
+    rng = np.random.default_rng(11)
+    rows = [rng.standard_normal(EXPERTS) - shift for shift in (0.0, 1.0, 2.0, 2.5, 3.0, 9.0) for _ in range(32)]
+    rows = _bits(rows) & 0xFFFF0000  # bf16, so that values tie
+    rows[:, 510:] = _bits([-100.0])[0]  # what the shorter scan does not see
+    ties = np.full(EXPERTS, _bits([1.0])[0], dtype=np.uint32)
+    zeros = np.where(np.arange(EXPERTS) % 3 == 0, _bits([-0.0])[0], 0).astype(np.uint32)
+    special = _bits(rng.standard_normal(EXPERTS)).copy()
+    special[[5, 77]], special[400] = _bits([float("inf")])[0], _bits([float("nan")])[0]
+    _check(screened, [*rows, ties, zeros, special])

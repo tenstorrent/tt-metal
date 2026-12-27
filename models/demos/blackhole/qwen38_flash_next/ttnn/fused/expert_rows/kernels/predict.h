@@ -23,7 +23,7 @@ FORCE_INLINE void router_column(uint32_t column, uint32_t router, uint32_t plan,
     constexpr uint32_t run_bytes = RUN_TILES * tile_bytes;
     for (uint32_t q = 0; q < K_QUARTERS; ++q) {
         const uint32_t piece = get_common_arg_val<uint32_t>(plan + column + COLUMNS * q);
-        noc_async_read(
+        bulk_read(
             get_noc_addr_from_bank_id<true>(piece & 0xFF, router + (piece >> 8) * run_bytes),
             to + q * run_bytes,
             run_bytes);

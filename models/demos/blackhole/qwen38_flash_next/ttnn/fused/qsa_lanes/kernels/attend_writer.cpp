@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// qsa_lanes attention, writer (BRISC): the second half of the core's KV chunks, the part's maxima and
+// qsa_lanes attention, writer (BRISC): half of the core's KV blocks, the part's maxima and
 // partial tiles to the lane's lead and merges, the lead's
 // start barrier and maxima, the merges' output rows.
 // Compile-time args: 0 rows, 1 N, 2 KV rows per lane, then TensorAccessorArgs output, kv; named started_count /
@@ -22,27 +22,34 @@ FORCE_INLINE uint64_t at_core(uint32_t core, uint32_t addr) {
 }
 
 void kernel_main() {
-    constexpr uint32_t rows = get_compile_time_arg_val(0), parts = get_compile_time_arg_val(1);
+    constexpr uint32_t rows = get_compile_time_arg_val(0), cores = get_compile_time_arg_val(1), parts = cores - PART_FIRST;
     constexpr uint32_t tile_rows = HEADS * rows;
     constexpr uint32_t lane_rows = get_compile_time_arg_val(2);
     constexpr auto out_args = TensorAccessorArgs<3>();
     constexpr auto kv_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(0));
-    const uint32_t lane = get_arg_val<uint32_t>(1), p = get_arg_val<uint32_t>(2);
+    const uint32_t lane = get_arg_val<uint32_t>(1), p = get_arg_val<uint32_t>(2), part = p - PART_FIRST;
     const fused_started::Started started{
         get_named_compile_time_arg_val("started_count"), get_named_compile_time_arg_val("started_calls")};
-    const uint32_t go = get_semaphore(SEM_GO), max_sem = get_semaphore(SEM_MAX), mstar_sem = get_semaphore(SEM_MSTAR);
+    const uint32_t go = get_semaphore(SEM_GO), max_sem = get_semaphore(SEM_MAX);
     // maxima slots: a merge core's for the parts p, p + MERGES, .., then the lead's for the merge cores
-    constexpr uint32_t group = (parts + MERGES - 1) / MERGES;
     const uint32_t scratch = get_write_ptr(CB_SCRATCH), slots = get_write_ptr(CB_MLAND);
-    const uint32_t lead_slots = slots + group * MAX_SLOT_BYTES;
+    const uint32_t lead_slots = slots + LEAD_SLOTS<parts> * MAX_SLOT_BYTES;
+    const uint32_t mstar = slots + MSTAR_SLOT<parts> * MAX_SLOT_BYTES;
 
-    if (p <= LEAD) {
-        for (uint32_t i = 0; i < group + MERGES; ++i) {
-            words_at(slots + i * MAX_SLOT_BYTES)[MAX_SLOT_BYTES / 4 - 1] = 0;
+    if (p < MERGES) {  // the row sums of the parts without a block
+        for (uint32_t t = 0; t < sums_tiles(parts); ++t) {
+            for (uint32_t done = 0; done < TILE_BF16; done += MEM_ZEROS_SIZE) {
+                noc_async_read(
+                    get_noc_addr(MEM_ZEROS_BASE), get_write_ptr(CB_LAND) + (parts + t) * TILE_BF16 + done, MEM_ZEROS_SIZE);
+            }
         }
-        settle(slots + (group + MERGES) * MAX_SLOT_BYTES - 4);
     }
+    for (uint32_t i = p <= LEAD ? 0 : MSTAR_SLOT<parts>; i <= MSTAR_SLOT<parts>; ++i) {
+        words_at(slots + i * MAX_SLOT_BYTES)[MAX_SLOT_BYTES / 4 - 1] = 0;
+    }
+    settle(mstar + MAX_SLOT_BYTES - 4);
+    noc_async_read_barrier();
     started.raise(get_arg_val<uint32_t>(3 + 2 * LEAD), get_arg_val<uint32_t>(4 + 2 * LEAD));
     // the ones tile (the row sums as a matmul)
     cb_reserve_back(CB_ONES, 1);
@@ -53,8 +60,8 @@ void kernel_main() {
     invalidate_l1_cache();
     cb_push_back(CB_ONES, 1);
     if (p == LEAD) {
-        started.begin_and_wait(parts);
-        for (uint32_t i = 0; i < parts; ++i) {
+        started.begin_and_wait(cores);
+        for (uint32_t i = 0; i < cores; ++i) {
             noc_semaphore_inc(at_core(i, go), 1);
         }
     }
@@ -63,22 +70,27 @@ void kernel_main() {
     cb_wait_front(CB_FLAGW, 1);
     invalidate_l1_cache();
     const uint32_t chunks = words_at(get_read_ptr(CB_FLAGW))[0], live = words_at(get_read_ptr(CB_FLAGW))[1];
+    const uint32_t which = words_at(get_read_ptr(CB_FLAGW))[2];
     if (chunks != 0) {
-        const auto kv = TensorAccessor(kv_args, get_arg_val<uint32_t>(3 + 2 * parts));
+        const auto kv = TensorAccessor(kv_args, get_arg_val<uint32_t>(3 + 2 * cores));
         const uint32_t kv_l1 = get_write_ptr(CB_KVROWS);  // this RISC never moves the buffer: its base
-        for (uint32_t c = 0; c < chunks; ++c) {  // the second half of every chunk, in the slot the reader took for it
-            noc_semaphore_wait_min(words_at(get_semaphore(SEM_SLOT)), c + 1);
-            invalidate_l1_cache();
-            read_blocks(
-                kv,
-                lane * lane_rows,
-                chunk_entries(get_write_ptr(CB_LISTS), c),
-                CHUNK_BLOCKS / 2,
-                CHUNK_BLOCKS,
-                kv_l1 + (c % KV_SLOTS) * ROW_TILES * TILE_BF16);
-            noc_async_read_barrier();
+        volatile tt_l1_ptr uint32_t* slots_free = words_at(get_semaphore(SEM_SLOT));
+        for (uint32_t c = 0, asked = 0; c < chunks; ++c) {  // half of every chunk's blocks, in the slot the reader took
+            noc_semaphore_wait_min(slots_free, c + 1);
+            for (; asked < chunks && asked < *slots_free; ++asked) {
+                invalidate_l1_cache();
+                noc_async_read_set_trid(1 + asked % KV_SLOTS);
+                read_blocks(
+                    kv,
+                    lane * lane_rows,
+                    chunk_entries(get_write_ptr(CB_LISTS), asked),
+                    which,
+                    kv_l1 + (asked % KV_SLOTS) * ROW_TILES * TILE_BF16);
+            }
+            noc_async_read_barrier_with_trid(1 + c % KV_SLOTS);
             *words_at(get_semaphore(SEM_HALF)) = c + 1;
         }
+        noc_async_read_set_trid(0);
         cb_wait_front(CB_MAX, 1);
         invalidate_l1_cache();
         const uint32_t maxima = get_read_ptr(CB_MAX);
@@ -89,7 +101,7 @@ void kernel_main() {
         reinterpret_cast<uint32_t*>(scratch)[MAX_SLOT_BYTES / 4 - 1] = MARK;
         asm volatile("" ::: "memory");
         settle(scratch + MAX_SLOT_BYTES - 4);
-        noc_async_write(scratch, at_core(p % MERGES, slots + p / MERGES * MAX_SLOT_BYTES), MAX_SLOT_BYTES);
+        noc_async_write(scratch, at_core(part % MERGES, slots + part / MERGES * MAX_SLOT_BYTES), MAX_SLOT_BYTES);
         noc_async_write_barrier();
     }
     uint32_t best[tile_rows];
@@ -114,49 +126,48 @@ void kernel_main() {
             }
         }
     };
+    const uint32_t folded = scratch + MAX_SLOT_BYTES;
+    const auto put_folded = [&] {
+        for (uint32_t r = 0; r < tile_rows; r += 2) {
+            words_at(folded)[r / 2] = (best[r + 1] << 16) | best[r];
+        }
+        words_at(folded)[MAX_SLOT_BYTES / 4 - 1] = MARK;
+        settle(folded + MAX_SLOT_BYTES - 4);
+    };
     if (p < MERGES && p < live) {
         fold(slots, (live - p + MERGES - 1) / MERGES);
-        volatile tt_l1_ptr uint32_t* folded = words_at(scratch + MAX_SLOT_BYTES);
-        for (uint32_t r = 0; r < tile_rows; r += 2) {
-            folded[r / 2] = (best[r + 1] << 16) | best[r];
-        }
-        folded[MAX_SLOT_BYTES / 4 - 1] = MARK;
-        settle(scratch + 2 * MAX_SLOT_BYTES - 4);
-        noc_async_write(scratch + MAX_SLOT_BYTES, at_core(LEAD, lead_slots + p * MAX_SLOT_BYTES), MAX_SLOT_BYTES);
-        noc_async_write_barrier();
+        put_folded();
+        noc_async_write(folded, at_core(LEAD, lead_slots + p * MAX_SLOT_BYTES), MAX_SLOT_BYTES);
     }
     if (p == LEAD) {
         fold(lead_slots, live < MERGES ? live : MERGES);
-        const uint32_t tile = scratch + 2 * MAX_SLOT_BYTES;
-        for (uint32_t r = 0; r < tile_rows; ++r) {
-            const uint32_t bits = key_bits(best[r]), pair = (bits << 16) | bits;
-            for (uint32_t half = 0; half < 2; ++half) {
-                volatile tt_l1_ptr uint32_t* row = words_at(tile + half_row(r, half));
-                for (uint32_t w = 0; w < 8; ++w) {
-                    row[w] = pair;
-                }
-            }
-        }
-        settle(tile + half_row(tile_rows - 1, 1) + 7 * 4);
-        for (uint32_t i = 0; i < live; ++i) {
-            noc_async_write(tile, at_core(i, get_write_ptr(CB_MSTAR)), TILE_BF16);
+        put_folded();
+        for (uint32_t i = 0; i < live && i < MERGES; ++i) {
+            noc_async_write(folded, at_core(i, mstar), MAX_SLOT_BYTES);
         }
         noc_async_write_barrier();
-        for (uint32_t i = 0; i < live; ++i) {
-            noc_semaphore_inc(at_core(i, mstar_sem), 1);
+    }
+    if (p < MERGES && p < live) {  // m* on to the parts whose maxima it took
+        do {
+            invalidate_l1_cache();
+        } while (words_at(mstar)[MAX_SLOT_BYTES / 4 - 1] != MARK);
+        for (uint32_t i = p; i < live; i += MERGES) {
+            if (PART_FIRST + i != p) {
+                noc_async_write(mstar, at_core(PART_FIRST + i, mstar), MAX_SLOT_BYTES);
+            }
         }
+        noc_async_write_barrier();
     }
     if (chunks != 0) {
         cb_wait_front(CB_O, O_TILES);
         *words_at(get_semaphore(SEM_O)) = 1;  // the reader sends the last half
-        send_partials<tile_rows>(
-            get_read_ptr(CB_O), get_write_ptr(CB_LAND) + 2 * p * TILE_BF16, 0, MERGES / 2, at_core);
+        send_partials<tile_rows, parts>(get_read_ptr(CB_O), get_write_ptr(CB_LAND), part, 0, at_core);
     }
     if (p < MERGES) {
         cb_wait_front(CB_OUT, 1);
         const uint32_t tile = get_read_ptr(CB_OUT);
 #if defined(ATTEND_STAGE)
-        constexpr uint32_t behind = 4 + 2 * parts, face = ATTEND_STAGE * 32;
+        constexpr uint32_t behind = 4 + 2 * cores, face = ATTEND_STAGE * 32;
         const uint32_t hub_x = get_arg_val<uint32_t>(behind), hub_y = get_arg_val<uint32_t>(behind + 1);
         const uint32_t stage = get_arg_val<uint32_t>(behind + 2), landed = get_arg_val<uint32_t>(behind + 3);
         for (uint32_t h = 0; h < HEADS; ++h) {
@@ -184,7 +195,7 @@ void kernel_main() {
 #endif
     }
 #if defined(ATTEND_STAGE)
-    const auto last = [](uint32_t i) { return get_arg_val<uint32_t>(8 + 2 * parts + i); };
+    const auto last = [](uint32_t i) { return get_arg_val<uint32_t>(8 + 2 * cores + i); };
     out_column::write(out, last(1), last(2), last(3));
 #endif
     noc_async_atomic_barrier();

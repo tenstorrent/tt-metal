@@ -6,7 +6,7 @@
 // item's constants; last this pass's FIR window for the next one. Compile-time args: accessors (accepted, base, kcols,
 // record, window, consts, projected). Runtime args: 0-6 their addresses, 7 item, 8 head, 9 block, 10 own q / k tile
 // (NO_QK: none).
-//   With SOLVE_LANES > 1 also 11 the user; with SOLVE_OUT then out_column.h's; with SOLVE_HELD then the NoC (x, y) and
+//   With SOLVE_LANES > 1 also 11 the user and with SOLVE_OUT out_column.h's; with SOLVE_HELD then the NoC (x, y) and
 //   the L1 address of the item's inputs but for `accepted` and `projected` (solve.h HELD_*).
 // Define SOLVE_FOLD: only the record's inputs (the state after the accepted rows, no new rows).
 // Define SOLVE_LANES > 1: `accepted` is the uint32 row of the users' committed rows, 0 .. ROWS (0: the user's state and
@@ -28,7 +28,7 @@ constexpr auto window_args = TensorAccessorArgs<record_args.next_compile_time_ar
 constexpr auto const_args = TensorAccessorArgs<window_args.next_compile_time_args_offset()>();
 constexpr auto projected_args = TensorAccessorArgs<const_args.next_compile_time_args_offset()>();
 static_assert(T16 % MEM_ZEROS_SIZE == 0);
-constexpr uint32_t HELD_ARG = 18;
+constexpr uint32_t HELD_ARG = LANES == 1 ? 11 : 18;
 constexpr uint32_t RECORD_TRID = 1, ROWS_TRID = 2, ZERO_TRID = 3, KROW_TRID = 4;
 
 FORCE_INLINE volatile tt_l1_ptr uint32_t* words(uint32_t addr) {

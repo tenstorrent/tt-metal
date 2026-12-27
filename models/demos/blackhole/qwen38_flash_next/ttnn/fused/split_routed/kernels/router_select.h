@@ -98,6 +98,63 @@ inline void top_k_unrolled(Load load, Expert expert, uint32_t n, uint32_t* bits,
     }
 }
 
+// top_k_unrolled's result (no NaN with the sign set among the candidates) with most candidates past the first 2 k
+// rejected by one compare of the raw bits: signed integers order positive floats, and put every negative one below them
+template <uint32_t k, typename Load, typename Expert>
+inline void top_k_screened(Load load, Expert expert, uint32_t n, uint32_t* bits, uint16_t* index) {
+    uint32_t keys[k], at[k];
+#pragma GCC unroll 16
+    for (uint32_t j = 0; j < k; ++j) {
+        keys[j] = 0;
+        at[j] = 0;
+    }
+    int32_t least = INT32_MIN;  // of a candidate's raw bits, more once the k-th best is positive (-0.0 has INT32_MIN's)
+    const auto offer = [&](uint32_t e, uint32_t value) {
+        const uint32_t key = order_key(value);
+        if (key <= keys[k - 1]) {
+            return;  // an equal key keeps the lower expert ahead
+        }
+#pragma GCC unroll 16
+        for (int32_t j = k - 1; j >= 0; --j) {
+            if (j > 0 && keys[j - 1] < key) {
+                keys[j] = keys[j - 1];
+                at[j] = at[j - 1];
+            } else {
+                keys[j] = key;
+                at[j] = e;
+                break;
+            }
+        }
+        if (keys[k - 1] > 0x80000000u) {
+            least = static_cast<int32_t>(keys[k - 1] & 0x7FFFFFFFu);
+        }
+    };
+    uint32_t e = 0;
+    for (; e + 4 <= n; e += 4) {
+        const uint32_t a = load(e), b = load(e + 1), c = load(e + 2), d = load(e + 3);
+        if (static_cast<int32_t>(a) >= least) {
+            offer(e, a);
+        }
+        if (static_cast<int32_t>(b) >= least) {
+            offer(e + 1, b);
+        }
+        if (static_cast<int32_t>(c) >= least) {
+            offer(e + 2, c);
+        }
+        if (static_cast<int32_t>(d) >= least) {
+            offer(e + 3, d);
+        }
+    }
+    for (; e < n; ++e) {
+        offer(e, load(e));
+    }
+#pragma GCC unroll 16
+    for (uint32_t j = 0; j < k; ++j) {
+        bits[j] = load(at[j]);
+        index[j] = static_cast<uint16_t>(expert(at[j]));
+    }
+}
+
 // The top k of `lists` rank-ordered lists of k entries with disjoint experts, in rank order (value, then the lower
 // expert): a merge of the list heads. bits_of(s, j) / expert_of(s, j): entry j of list s. The same result as adding
 // every entry to Running<k>.

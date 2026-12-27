@@ -1274,7 +1274,7 @@ def ple_rows_fused(module, residual_rows, prepared, rows_state):
     if not isinstance(prepared, pm.Qwen38TTNNPLERowsPreparedInput) or not prepared.active:
         raise TypeError("PLE rows input must be a live Qwen38TTNNPLERowsPreparedInput")
     module._validate_prepared_rows(prepared.embedding_rows, rows, label="prepared PLE rows")
-    gated = _gated_rows(module, residual_rows, prepared, rows, rows_state.normalized)
+    gated = _gated_rows(module, residual_rows, prepared, rows, rows_state.normalized, device_dots=True)
     output = conv_window(rows_state.history, rows_state.normalized, module.weights.conv_taps, gated)
     ttnn.deallocate(gated)
     output.update_tensor_topology(residual_rows.tensor_topology())

@@ -20,7 +20,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_span, lanes_h
 
 pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
 
-TP, ROWS, B, H = 4, 8, 4, 2560
+TP, B, H = 4, 4, 2560
 
 
 def traced_us(mesh, call, calls=20):
@@ -39,14 +39,16 @@ def traced_us(mesh, call, calls=20):
 
 
 @pytest.mark.timeout(900)
+@pytest.mark.parametrize("rows_of_tile", [4, 8])  # one user's program and two users'
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
     [{**DEVICE_PARAMS, "trace_region_size": 32 << 20, "worker_l1_size": 1_460_288 - 48 * 1024}],
     indirect=True,
 )
-def test_lanes_head(mesh_device):
-    mesh, upload, span_test.ROWS = mesh_device, span_test._upload, ROWS
+def test_lanes_head(mesh_device, rows_of_tile):
+    mesh, upload, ROWS = mesh_device, span_test._upload, rows_of_tile
+    span_test.ROWS = ROWS
     res = gr_span.resources(mesh, ROWS)
     transient_l1.group(mesh).allocate()
     rng = torch.Generator().manual_seed(7)

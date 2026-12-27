@@ -3570,11 +3570,20 @@ class Qwen38TTNNGDN:
         return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
 
     def forward_rows_partial(
-        self, state: Qwen38TTNNGDNState, rows_state: Qwen38TTNNGDNRowsState, *, hidden_rows=None, projected=None
+        self,
+        state: Qwen38TTNNGDNState,
+        rows_state: Qwen38TTNNGDNRowsState,
+        *,
+        hidden_rows=None,
+        projected=None,
+        prediction=None,
+        held=None,
+        packed=None,
     ):
         """:meth:`forward_rows` up to the out-projection's local partial, whose valid rows are left in
         ``row_ccl.packed_partial`` for the caller's next program. Takes ``projected``, the landed projection of the input
-        rows (consumed; ``ttnn/fused/gr_span`` with ``gdn_in.rows_consumer``), or ``hidden_rows``."""
+        rows (consumed; ``ttnn/fused/gr_span`` with ``gdn_in.rows_consumer``), or ``hidden_rows``. ``prediction``,
+        ``held``: ``fused.gdn_rows_solve.run``'s; ``packed``: where the rows go instead."""
 
         self._validate_state(state)
         state.use_tile_order()
@@ -3584,7 +3593,17 @@ class Qwen38TTNNGDN:
                 raise RuntimeError("the GDN rows partial needs the fused rows input (gdn_in_rows)")
             projected, _, _ = fused.gdn_in.gdn_in_rows(self, hidden_rows, rows_state)
         fused.gdn_rows_scan.scan_and_project(
-            self, projected, None, rows_state, state, full_tile=True, release_reference=False, defer=True
+            self,
+            projected,
+            None,
+            rows_state,
+            state,
+            full_tile=True,
+            release_reference=False,
+            defer=True,
+            prediction=prediction,
+            held=held,
+            packed=packed,
         )
 
     def _rows_in_admits(self, hidden_rows, rows_state: Qwen38TTNNGDNRowsState, state: Qwen38TTNNGDNState) -> bool:

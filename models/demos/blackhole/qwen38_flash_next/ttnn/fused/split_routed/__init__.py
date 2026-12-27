@@ -358,13 +358,10 @@ def split_routed_program(
         hidden = out = packed
     cbs = [
         hidden_cb,
-        fp.cb_descriptor(CB_W, bf4, 576, 160, cores),
         fp.cb_descriptor(CB_GU, bf16, t16, 2, cores, **short),
         fp.cb_descriptor(CB_SC, bf16, t16, 1, cores, **short),
         fp.cb_descriptor(CB_H, bf16, t16, ROUNDS_MAX, cores, **short),  # one h page per union round
         fp.cb_descriptor(CB_HALL, bf16, t16, (GU_CORES + 5) * (1 if staged is None else 2), cores, **short),
-        fp.cb_descriptor(CB_WD, bf4, 576, 2 * GU_CORES, cores),  # two union rounds
-        fp.cb_descriptor(CB_WS, bf8, 1088, 160, cores),
         fp.cb_descriptor(CB_WDS, bf8, 1088, 5, cores),
         fp.cb_descriptor(CB_SCRATCH, u32, 64, 1, cores),
         fp.cb_descriptor(CB_REC, u32, 1024, 1, cores),
@@ -381,6 +378,11 @@ def split_routed_program(
     ] + [fp.cb_descriptor(i, f32, 4096, 1, cores) for i in (CB_TOP, CB_SHIFT, CB_EXPS, CB_RECIP, CB_WTS, CB_SCALER)]
     cbs.append(fp.cb_descriptor(CB_STAMP, u32, 64, 1, cores))
     cbs.append(fp.cb_descriptor(CB_SCAN, u32, ROWS_MAX * 20 * 4 + 64, 1, cores))
+    # last, what only the shared cores or only the others hold
+    routed = routed_ranges().merge(scan_ranges())
+    for own, runs, down in ((routed, 160, 2 * GU_CORES), (shared_ranges(), 1, 1)):  # CB_WD: two union rounds
+        cbs += [fp.cb_descriptor(CB_W, bf4, 576, runs, own), fp.cb_descriptor(CB_WD, bf4, 576, down, own)]
+    cbs.append(fp.cb_descriptor(CB_WS, bf8, 1088, 160, shared_ranges()))
     sems = [
         fp.semaphore_descriptor(i, cores)
         for i in (SEM_READY, SEM_GO, SEM_SIG, SEM_SHARED_GO, SEM_PARTIALS, SEM_LISTS, SEM_ROUTE, SEM_READY_SHARED)

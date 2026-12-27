@@ -881,7 +881,7 @@ class Qwen38TTNNMoE:
 
         self._owns_local_combine_output = False
         self.split_banks = int(self.mesh_device.dram_grid_size().x)
-        if self._expert_rows():
+        if self._expert_rows() or self.stages_experts:
             self.expert_guess = fused.expert_rows.first_guess(self.mesh_device)
         if not fused.split_routed.fits(self.mesh_device):
             grid = self.mesh_device.compute_with_storage_grid_size()
@@ -1362,6 +1362,22 @@ class Qwen38TTNNMoE:
             and os.environ.get("QWEN38_EXPERT_ROWS", "1") != "0"
         )
 
+    @property
+    def stages_experts(self) -> bool:
+        """Whether :meth:`forward_lanes_staged` serves this instance's rows: two users' (the lanes pass) or one user's
+        four (``QWEN38_ROWS_EXPERTS=0``: ``split_routed``), behind ``gr_span``."""
+
+        rows, expert_rows = self.rows, fused.expert_rows
+        if not self.split or self.slab or rows > expert_rows.SHORT_ROWS:
+            return False
+        return self._expert_rows() or (
+            rows == fused.gr_span.ROWS
+            and fused.gr_span.serves(self.mesh_device, rows)
+            and self.split_banks == expert_rows.BANKS
+            and expert_rows.fits(self.mesh_device)
+            and os.environ.get("QWEN38_ROWS_EXPERTS", "1") != "0"
+        )
+
     def forward_rows_partial(self, full_hidden, packed_w0_w1, packed_w2):
         """The verify rows' MoE half from the gathered ``[1, 1, rows, 2560]`` L1 interleaved hidden rows (consumed) up
         to its local partial, whose rows are left in ``row_ccl.packed_partial`` for the caller's next program."""
@@ -1407,14 +1423,10 @@ class Qwen38TTNNMoE:
         this layer's last passes make likely; None where that does not serve."""
 
         split_routed, weights = fused.split_routed, self.weights
-        if (
-            not self.lanes_partial
-            or self.rows > fused.expert_rows.SHORT_ROWS
-            or weights.split_router.dtype != ttnn.bfloat8_b
-        ):
+        if not self.stages_experts or weights.split_router.dtype != ttnn.bfloat8_b:
             return None
         run = lambda core: split_routed.router_run(core, weights.split_router_plan)
-        loading = fused.expert_rows.preload(packed_w0_w1, packed_w2, self.expert_guess, span.beside)
+        loading = fused.expert_rows.preload(packed_w0_w1, packed_w2, self.expert_guess, span.beside, self.rows)
         return fused.gr_span.Preload(weights.split_router, split_routed.ROUTER_RUN_BYTES, run, loading)
 
     def lanes_prediction(self, span):
@@ -1422,11 +1434,7 @@ class Qwen38TTNNMoE:
         its hidden rows in the stage: this layer's guess of experts from them; None where that does not serve."""
 
         weights = self.weights
-        if (
-            not self.lanes_partial
-            or self.rows > fused.expert_rows.SHORT_ROWS
-            or weights.split_router.dtype != ttnn.bfloat8_b
-        ):
+        if not self.stages_experts or weights.split_router.dtype != ttnn.bfloat8_b:
             return None
         return fused.expert_rows.Prediction(
             weights.split_router, weights.split_router_plan, self.expert_guess, span.beside, self.rows
@@ -1476,7 +1484,7 @@ class Qwen38TTNNMoE:
 
     def forward_rows_staged(self, resources, packed_w0_w1, packed_w2):
         """:meth:`forward_rows_partial` right after a gr_span call that left the hidden rows in ``resources``' stage and
-        :meth:`staged_preload` beside it; returns ``row_ccl.packed_partial`` (not the caller's to release)."""
+        :meth:`staged_preload` beside it; returns ``resources.packed`` (not the caller's to release)."""
 
         self._require_owned_buffers()
         split_routed, weights = fused.split_routed, self.weights
@@ -1490,7 +1498,7 @@ class Qwen38TTNNMoE:
             weights.split_shared_down,
             banks=self.split_banks,
             router_plan=weights.split_router_plan,
-            packed=self._split_packed_partial(),
+            packed=resources.packed,
             staged=split_routed.Staged(resources.stage.tensor, region),
             rows=self.rows,
         )

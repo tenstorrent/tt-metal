@@ -170,7 +170,7 @@ class Buffers:
     """The per-layer tensors, allocated with the rows state (``gdn_rows_scan.attach``) and freed with it. ``cand`` (the FIR
     window) marks the commit-free life cycle; ``accepted`` is the verify's device scalar, bound by ``seed``."""
 
-    solve = True
+    solve, lanes = True, 1
 
     def __init__(self, gdn, rows_state, constants) -> None:
         mesh = gdn.mesh_device
@@ -219,6 +219,8 @@ class Resources:
         self.hub = min(
             (c for c in self.grid if c not in taken), key=lambda c: abs(c[0] - center[0]) + abs(c[1] - center[1])
         )
+        busy = taken | {self.hub}  # ``idle``: cores for ``expert_rows.Prediction``, idle in the boundary program too
+        self.lanes, self.idle = 1, [c for c in _idle_before(mesh, ROWS) if c not in busy][-USER_IDLE:]
         self.peers = started.started_globals(mesh, (NAME, "peers"), halfprog.core_set(self.cores))
         self.landed = started.started_globals(mesh, (NAME, "landed"), halfprog.core_set(self.grid))
 
@@ -235,8 +237,9 @@ def resources(mesh) -> Resources:
     return _RESOURCES[id(mesh)]
 
 
-def _solve_kernels(res: Resources, buffers: Buffers, target, projected=None):
-    """The items' three kernels; without ``projected`` the fold only, its state written to ``target``."""
+def _solve_kernels(res: Resources, buffers: Buffers, target, projected=None, held=None):
+    """The items' three kernels; without ``projected`` the fold only, its state written to ``target``. ``held``: the items'
+    :class:`HeldItems`."""
 
     fold = projected is None
     cores = halfprog.core_set(res.cores)
@@ -256,7 +259,7 @@ def _solve_kernels(res: Resources, buffers: Buffers, target, projected=None):
         same_head = [head * HEAD_TILES + b for b in range(HEAD_TILES) if b != block]
         others = [i for i in range(first, first + HEADS_PER_KEY * HEAD_TILES) if i // HEAD_TILES != head]
         peers = [v for i in same_head + others for v in res.noc(res.cores[i])]
-        reader_rt.append((core, [*addresses, item, head, block, own]))
+        reader_rt.append((core, [*addresses, item, head, block, own, *([] if held is None else held.args(res, item))]))
         writer_rt.append(
             (
                 core,
@@ -266,7 +269,11 @@ def _solve_kernels(res: Resources, buffers: Buffers, target, projected=None):
         compute_rt.append((core, [head, len(own_pages(head, block))]))
     return [
         fp.reader_kernel(
-            KERNELS["reader"], cores, [a for t in sources for a in fp.accessor_args(t)], reader_rt, defines=defines
+            KERNELS["reader"],
+            cores,
+            [a for t in sources for a in fp.accessor_args(t)],
+            reader_rt,
+            defines=defines + [("SOLVE_HELD", "1")] * (held is not None),
         ),
         fp.writer_kernel(
             KERNELS["writer"], cores, [a for t in sinks for a in fp.accessor_args(t)], writer_rt, defines=defines
@@ -334,14 +341,19 @@ def out_stage(workers, stage, items: int, landed, out_weight, packed, delay_us: 
     return kernels, cbs
 
 
-def _out_kernels(res: Resources, out_weight, packed):
-    """The hub and the out-projection workers, with their CBs."""
+def _out_kernels(res: Resources, out_weight, packed, prediction=None):
+    """The hub and the out-projection workers, with their CBs, and ``prediction``'s on ``res.idle``."""
 
     hub = halfprog.core_set([res.hub])
     corners = res.noc(res.grid[0]), res.noc(res.grid[-1])
     hub_rt = [res.stage.address(), *res.landed, *corners[0], *corners[1], len(res.grid) - 1]
+    hub_rt.append(len(res.idle) if prediction is None else 0)
+    readers = [("SOLVE_READERS", str(len(res.idle)))]
     kernels, cbs = out_stage(res.out_workers, res.stage, ITEMS, res.landed, out_weight, packed, OUT_DELAY_US)
-    hub_kernel = fp.writer_kernel(KERNELS["hub"], hub, [], [(ttnn.CoreCoord(*res.hub), hub_rt)])
+    if prediction is not None:
+        more = prediction.build(res.mesh, res.idle, res.stage, (*res.noc(res.hub), res.landed[0]))
+        kernels, cbs = kernels + more[0], cbs + more[1]
+    hub_kernel = fp.writer_kernel(KERNELS["hub"], hub, [], [(ttnn.CoreCoord(*res.hub), hub_rt)], defines=readers)
     return [hub_kernel, *kernels], cbs + [fp.cb_descriptor(CB_SCRATCH, BF16, 64, 1, hub)]
 
 
@@ -351,9 +363,10 @@ def _cbs(cores, indices=None):
     ]
 
 
-def run(projected, buffers: Buffers, out_weight, packed) -> None:
+def run(projected, buffers: Buffers, out_weight, packed, prediction=None, held=None) -> None:
     """The four rows of ``projected`` ([1, 1, 32, 4160] bf16 tiles in L1) through the recurrence and the out-projection
-    (``out_weight``: the 2-reader DRAM-sharded [1536, 2560] BF8) into row_ccl's ``packed`` partial."""
+    (``out_weight``: the 2-reader DRAM-sharded [1536, 2560] BF8) into row_ccl's ``packed`` partial. ``prediction``: an
+    ``expert_rows.Prediction`` from the stage's rows of before; ``held``: this layer's :class:`HeldItems`."""
 
     if buffers.accepted is None:
         raise RuntimeError(f"{NAME} starts from the previous pass's accept count: seed the rows state first")
@@ -361,8 +374,8 @@ def run(projected, buffers: Buffers, out_weight, packed) -> None:
         raise ValueError(f"{NAME} reads single rows of the projection: it must be in L1")
     res = resources(projected.device())
     cores = halfprog.core_set(res.cores)
-    kernels = _solve_kernels(res, buffers, buffers.base, projected)
-    out_kernels, out_cbs = _out_kernels(res, out_weight, packed)
+    kernels = _solve_kernels(res, buffers, buffers.base, projected, held)
+    out_kernels, out_cbs = _out_kernels(res, out_weight, packed, prediction)
     descriptor = fp.program_descriptor(
         kernels + out_kernels,
         _cbs(cores) + out_cbs,
@@ -377,6 +390,7 @@ def run(projected, buffers: Buffers, out_weight, packed) -> None:
         buffers.cand,
         buffers.item_constants,
     ]
+    io += ([] if held is None else [held.region]) + ([] if prediction is None else prediction.io)
     fp.run_program(io + [out_weight, packed], descriptor)
 
 
@@ -510,16 +524,18 @@ class LaneResources:
         self.mesh, self.lanes = mesh, lanes
         self.grid = [(x, y) for y in range(height) for x in range(width)]
         self.stage = gdn_in.rows_resources(mesh, lanes * ROWS).stage
-        if width >= group:
+        if width >= group and lanes > 1:
             self.items = [(x, y) for y in range(used) for x in range(group)]
             free = [c for c in self.grid if c not in set(self.items)]
             self.hub = min((c for c in free if c[1] == used), key=lambda c: abs(c[0] - width / 2))
             self.idle = [c for c in free if c != self.hub][:LANE_IDLE]
         else:
-            self.idle = _idle_before(mesh, lanes * ROWS)[-LANE_IDLE:]
+            # one user's items leave cores over: as many as the out-projection has columns, for ``qsa_lanes.attend``
+            count = max(lanes * ITEMS, OUT_COLUMNS)
+            self.idle = resources(mesh).idle if lanes == 1 else _idle_before(mesh, lanes * ROWS)[-LANE_IDLE:]
             left = [c for c in self.grid if c not in set(self.idle)]
-            self.hub = min(left[lanes * ITEMS :], key=lambda c: abs(c[0] - width / 2))
-            self.items = [c for c in left if c != self.hub][: lanes * ITEMS]
+            self.hub = min(left[count:], key=lambda c: abs(c[0] - width / 2))
+            self.items = [c for c in left if c != self.hub][:count]
         # neighbours read from different banks
         self.columns = {c: i % 8 * OUT_BANK_TILES + i // 8 for i, c in enumerate(self.items[:OUT_COLUMNS])}
         self.peers = started.started_globals(mesh, (NAME, lanes, "peers"), halfprog.core_set(self.items))
@@ -531,6 +547,7 @@ class LaneResources:
 
 
 OUT_COLUMNS, LANE_IDLE = QKV_WIDTH // TILE, 8
+USER_IDLE = 16  # one user's: a column of the router each, so that what they hold is small
 CB_COLUMN_IN, CB_COLUMN_W, CB_COLUMN_OUT, NO_COLUMN = 40, 41, 42, 0xFFFF  # kernels/out_column.h
 _LANE_RESOURCES: dict[tuple[int, int], LaneResources] = {}
 
@@ -556,7 +573,7 @@ def serves_lanes(mesh, lanes: int, rows: int) -> bool:
 
 @dataclass(frozen=True)
 class HeldItems:
-    """The inputs of a layer's :func:`run_lanes` that lie in DRAM, brought to L1 by :meth:`kernels` in the program before it:
+    """The inputs of a layer's :func:`run_lanes` (or :func:`run`: ``buffers`` of one user) that lie in DRAM, brought to L1 by :meth:`kernels` in the program before it:
     ``region`` holds, from its first byte on, HELD_BYTES for each item of a grid column on that column's one of ``cores``: the
     items' reads then share no NoC link with another column's."""
 

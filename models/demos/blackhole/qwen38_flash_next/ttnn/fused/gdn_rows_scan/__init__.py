@@ -926,17 +926,21 @@ def scan_and_project(
     full_tile: bool = False,
     release_reference: bool = True,
     defer: bool = False,
+    prediction=None,
+    held=None,
+    packed=None,
 ):
     """The scan program on the landed projection (released here), then the out-projection; ``full_hidden`` is the
     collectives' replicated reference, released when ``release_reference``. ``defer``: the output is None, the local
-    partial's valid rows are left in ``row_ccl.packed_partial`` for the next program's reduce-scatter."""
+    partial's valid rows are left in ``row_ccl.packed_partial`` for the next program's reduce-scatter. ``prediction``,
+    ``held``: ``gdn_rows_solve.run``'s, with another ``packed`` than row_ccl's."""
 
     buffers = buffers_of(rows_state)
     if solves(buffers):
         from .. import gdn_rows_solve, row_ccl
 
-        packed = row_ccl.packed_partial(gdn.mesh_device)
-        gdn_rows_solve.run(projected, buffers, gdn.weights.out, packed)
+        packed = row_ccl.packed_partial(gdn.mesh_device) if packed is None else packed
+        gdn_rows_solve.run(projected, buffers, gdn.weights.out, packed, prediction, held)
         _release(projected)
         if defer:
             return None, None

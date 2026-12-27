@@ -46,6 +46,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "greedy_tail",
         "moe_post",
         "ple",
+        "ple_rows",
         "position_derive",
         "qsa_index_tail",
         "qsa_main_tail",

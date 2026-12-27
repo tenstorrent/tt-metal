@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Two users' QSA rows on four dies (``fused/qsa_lanes``) against torch, on synthetic inputs: the block selection
+"""One and two users' QSA rows on four dies (``fused/qsa_lanes``) against torch, on synthetic inputs: the block selection
 (``select_blocks``: every row's blocks are its best TOPK, its open block has the right tokens) and the attention with the
 out-projection beside it (``attend``)."""
 
@@ -23,9 +23,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
 
 pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
 
-TP, LANES, ROWS, TOPK = 4, 2, 4, 512
+TP, ROWS, TOPK = 4, 4, 512
 DIM, HEADS, CACHE, QG_WIDTH, QG_FIRST, SHARES = 256, 6, 65536, 3840, 8, 4
 ON_MESH = [
+    pytest.mark.parametrize("lanes", [1, 2]),
     pytest.mark.timeout(500),
     pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True),
     pytest.mark.parametrize(
@@ -45,15 +46,15 @@ def read(tensor):
 
 
 @on_mesh
-def test_select_blocks(mesh_device):
+def test_select_blocks(mesh_device, lanes):
     mesh, blocks = mesh_device, 16384
     lane_blocks = blocks + 32
     assert lane_ccl.prepare(mesh)
     rng = torch.Generator().manual_seed(5)
-    keys = torch.randn(1, 1, LANES * lane_blocks, 128, generator=rng).to(torch.bfloat16)
+    keys = torch.randn(1, 1, lanes * lane_blocks, 128, generator=rng).to(torch.bfloat16)
     queries = torch.zeros(TP, 1, 32, 128)
-    queries[:, :, : LANES * ROWS] = torch.randn(TP, 1, 1, 128, generator=rng)
-    queries[:, :, : LANES * ROWS] += 0.6 * torch.randn(TP, 1, LANES * ROWS, 128, generator=rng)
+    queries[:, :, : lanes * ROWS] = torch.randn(TP, 1, 1, 128, generator=rng)
+    queries[:, :, : lanes * ROWS] += 0.6 * torch.randn(TP, 1, lanes * ROWS, 128, generator=rng)
     queries = queries.to(torch.bfloat16)
     keys_tt = upload(mesh, keys, ttnn.bfloat16)
     queries_tt = ttnn.from_torch(
@@ -65,8 +66,9 @@ def test_select_blocks(mesh_device):
         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
     )
     for positions in ((32100, 32301), (300, 402), (2046, 0), (2043, 65500), (1, 2047)):
+        positions = positions[:lanes]
         page = torch.zeros(1, 1, 1, 32, dtype=torch.int64)
-        page[..., :LANES] = torch.tensor(positions)
+        page[..., :lanes] = torch.tensor(positions)
         positions_tt = upload(mesh, page, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         for device in range(TP):
             union = qsa_lanes.select_blocks(
@@ -74,18 +76,18 @@ def test_select_blocks(mesh_device):
                 keys_tt,
                 positions_tt,
                 cluster_axis=1,
-                lanes=LANES,
+                lanes=lanes,
                 rows=ROWS,
                 blocks=blocks,
                 lane_blocks=lane_blocks,
             )
             got = read(union)[device].reshape(-1, union.shape[-1]).long() & 0xFFFFFFFF
             ttnn.deallocate(union)
-            lists = (got.shape[0] - LANES) // LANES
+            lists = (got.shape[0] - lanes) // lanes
             for user, position in enumerate(positions):
                 masks = {}
                 for i in range(lists):
-                    count = int(got[LANES * lists + user, i])
+                    count = int(got[lanes * lists + user, i])
                     for entry in got[user * lists + i, 16 : 16 + count].tolist():
                         block, tokens = entry >> 16, entry & 0xFFFF
                         assert not masks.get(block, 0) & tokens, "a row has a block twice"
@@ -106,28 +108,28 @@ def test_select_blocks(mesh_device):
 def lists_of(masks_by_user):
     """The union lists ``attend`` reads, from {block: rows' token masks} of every user."""
 
-    words = 16 + -(-(ROWS * TOPK + 2) // 16) * 16
-    lists = torch.zeros(1, 1, LANES * TP * SHARES + LANES, words, dtype=torch.int64)
+    words, lanes = 16 + -(-(ROWS * TOPK + 2) // 16) * 16, len(masks_by_user)
+    lists = torch.zeros(1, 1, lanes * TP * SHARES + lanes, words, dtype=torch.int64)
     for user, masks in enumerate(masks_by_user):
         parts = [[] for _ in range(TP * SHARES)]
         for block, mask in masks.items():
             parts[block % len(parts)].append(block << 16 | mask)
         for i, part in enumerate(parts):
-            lists[0, 0, LANES * len(parts) + user, i] = len(part)
+            lists[0, 0, lanes * len(parts) + user, i] = len(part)
             lists[0, 0, user * len(parts) + i, 16 : 16 + len(part)] = torch.tensor(part, dtype=torch.int64)
     return lists
 
 
 @on_mesh
-def test_attend_with_out_projection(tp_harness):
+def test_attend_with_out_projection(tp_harness, lanes):
     mesh = tp_harness.mesh_device
     attention = tp_harness.build_builder().build_backbone_layer(3).attention
     out = [w[0, 0, : HEADS * DIM, :2560].double() for w in read(attention.weights.out)]
-    packed = gr_span.resources(mesh, LANES * ROWS).packed
-    solve = gdn_rows_solve.lane_resources(mesh, LANES)
+    packed = gr_span.resources(mesh, lanes * ROWS).packed
+    solve = gdn_rows_solve.lane_resources(mesh, lanes)
     transient_l1.group(mesh).allocate()
     rng = torch.Generator().manual_seed(5)
-    cache = torch.randn(1, 1, LANES * CACHE, 2 * DIM, generator=rng)
+    cache = torch.randn(1, 1, lanes * CACHE, 2 * DIM, generator=rng)
     cache[..., DIM:] += 2.0
     cache = cache.to(torch.bfloat16)
     cache_tt = upload(mesh, cache, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -139,13 +141,15 @@ def test_attend_with_out_projection(tp_harness):
         use_height_and_width_as_shard_shape=True,
     )
     # (positions, the part of a row's blocks that all rows share)
+    total = lanes * ROWS
     for positions, common in (((32100, 32301), 0.7), ((32100, 20001), 0.0), ((300, 402), 1.0), ((0, 2046), 0.5)):
+        positions = positions[:lanes]
         qk = torch.zeros(1, 32, 32, 2 * DIM)
-        qk[0, :HEADS, : LANES * ROWS, DIM:] = torch.randn(HEADS, LANES * ROWS, DIM, generator=rng) + 1.0
+        qk[0, :HEADS, : lanes * ROWS, DIM:] = torch.randn(HEADS, lanes * ROWS, DIM, generator=rng) + 1.0
         qk = qk.to(torch.bfloat16)
         qg = torch.randn(1, 1, 32, QG_WIDTH, generator=rng).to(torch.bfloat16)
         unions = []
-        want = torch.zeros(LANES * ROWS, HEADS * DIM, dtype=torch.float64)
+        want = torch.zeros(lanes * ROWS, HEADS * DIM, dtype=torch.float64)
         for user, position in enumerate(positions):
             shared, masks = torch.randperm((position + 1) // 4, generator=rng)[: int(common * TOPK)], {}
             for row in range(ROWS):
@@ -176,7 +180,7 @@ def test_attend_with_out_projection(tp_harness):
                 qg_tt,
                 union,
                 cache_tt,
-                lanes=LANES,
+                lanes=lanes,
                 rows=ROWS,
                 lane_rows=CACHE,
                 qg_first=QG_FIRST,
@@ -185,7 +189,7 @@ def test_attend_with_out_projection(tp_harness):
             errors = []
             for device, got in enumerate(read(packed)):
                 got = (
-                    got.reshape(TP, -1)[:, : 8 * 640].reshape(TP, 20, 2, 8, 16).permute(3, 0, 1, 2, 4).reshape(8, 2560)
+                    got.reshape(TP, -1)[:, : total * 640].reshape(TP, 20, 2, total, 16).permute(3, 0, 1, 2, 4).reshape(total, 2560)
                 )
                 expected = want @ out[device]
                 errors += ((got.double() - expected).norm(dim=1) / expected.norm(dim=1)).tolist()

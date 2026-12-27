@@ -2,9 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // expert_rows scan core, compute (HiFi4, fp32 dest): the column's four K quarters summed in K order; on the leader the
-// softmax over every row's ten logits.  Runtime args: 0 scan core index.
-#include "../../split_routed/kernels/router_compute.h"
+// softmax over every row's ten logits.  Compile-time args: 0 rows.  Runtime args: 0 scan core index.
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/pack.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/cb_api.h"
 #include "expert_rows.h"
+#include "softmax_rows.h"
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_KSUM, CB_KSUM, CB_LOG);
@@ -25,6 +33,19 @@ void kernel_main() {
     tile_regs_release();
     cb_push_back(CB_LOG, 1);
     if (get_arg_val<uint32_t>(0) == 0) {
-        router_compute::softmax<CB_TOP, CB_SHIFT, CB_EXPS, CB_SCALER, CB_RECIP, CB_WTS>();
+        constexpr uint32_t rows = get_compile_time_arg_val(0);
+        softmax_rows_init();
+        cb_wait_front(CB_TOP, 1);
+        cb_wait_front(CB_SHIFT, 1);
+        tile_regs_acquire();
+        copy_tile(CB_TOP, 0, 0);
+        copy_tile(CB_SHIFT, 0, 1);
+        softmax_rows<rows>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(CB_WTS, 1);
+        pack_tile(0, CB_WTS);
+        tile_regs_release();
+        cb_push_back(CB_WTS, 1);
     }
 }

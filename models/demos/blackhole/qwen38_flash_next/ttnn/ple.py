@@ -679,6 +679,9 @@ class Qwen38TTNNPLERowsPreparedInput:
     # True on an MTP lane width view: ``embedding_rows`` is a lane-prefix alias of the parent's persistent rows, which
     # only the parent releases (a deallocate of the alias frees the parent's buffer).
     lane_alias: bool = False
+    # ``fused.host_rows.HostRows`` of ``embedding_rows`` when the verify body (``mtp_v2``'s fused form) pulls the rows from
+    # the host itself: every run of it takes what one ``write_verify_ple_rows(pulled=True)`` sent
+    host_rows: Any = None
 
     def release(self) -> None:
         if self.lane_alias:
@@ -1360,9 +1363,18 @@ class Qwen38ResidentPLELookup:
         return payload, contexts
 
     def _lookup_few(self, tokens: Sequence[int], context: tuple[int, int] | None):
-        """:meth:`lookup_tokens` for the few rows of a verify pass, which the device waits for: hashed in Python integers
-        and gathered at once (a third of the array form's time at this size)."""
+        """:meth:`lookup_tokens` by :meth:`gather_few`."""
 
+        rows, contexts = self.gather_few(tokens, context)
+        return bytearray(rows.tobytes()), contexts
+
+    def gather_few(self, tokens: Sequence[int], context: tuple[int, int] | None):
+        """The few rows of a verify pass, which the device waits for, as int64 words ``[tokens * heads, row words]``: hashed in
+        Python integers and gathered at once (a third of the array form's time at this size). The caller checked the
+        tokens, and runs :meth:`prove_touched` at its request boundaries (``defer_proofs``). Also the contexts."""
+
+        if not self.defer_proofs:
+            raise RuntimeError("PLE rows without their proofs need a caller that defers them (defer_proofs)")
         self._require_proofs_run()
         table, _ = self._flat_rows()
         first, shards = self._part_places
@@ -1386,10 +1398,10 @@ class Qwen38ResidentPLELookup:
         for shard, reader in proving.items():
             if shard not in self._proven:
                 reader.prove_identity("before")
-        payload = bytearray(table[places].tobytes())
+        rows = table[places]
         self._proven.update(proving)
         self._outstanding.update(proving)  # the proofs after the reads: run by prove_touched
-        return payload, tuple(contexts)
+        return rows, tuple(contexts)
 
     def _require_tokens(self, tokens: Sequence[int], context: tuple[int, int] | None) -> None:
         values = [*tokens, *(() if context is None else context)]
@@ -2004,6 +2016,18 @@ class Qwen38TTNNPLE:
         host = torch.frombuffer(payload, dtype=torch.bfloat16).reshape(1, 1, len(tokens), EMBEDDING_WIDTH)
         return host, contexts
 
+    def host_words(self, tokens: Sequence[int], context: tuple[int, int] | None):
+        """:meth:`host_rows` as the bf16 rows' int64 words, a numpy array ``[rows, 640]``, for a verify pass's few rows."""
+
+        lookup = self.resident_lookup
+        lookup._require_tokens(tokens, context)
+        if lookup.defer_proofs and 0 < len(tokens) <= FEW_TOKENS:
+            words, contexts = lookup.gather_few(tokens, context)
+        else:
+            payload, contexts = lookup.lookup_tokens(tokens, context)
+            words = np.frombuffer(payload, dtype=np.int64)
+        return words.reshape(len(tokens), EMBEDDING_WIDTH // 4), contexts
+
     def host_row_shards(
         self, tokens: Sequence[int], context: tuple[int, int] | None
     ) -> tuple[Any, tuple[tuple[int, int] | None, ...]]:
@@ -2331,6 +2355,14 @@ class Qwen38TTNNPLE:
         _deallocate(gated, convolution)
         self._validate_rows_residual(output, rows, label="PLE rows residual delta")
         return Qwen38TTNNPLERowsResult(output, rows_state)
+
+    rows_program: Any = None  # ``fused.ple_rows.Program``: the verify's injection, made by the owner of its state
+
+    def prepare_rows_program(self) -> None:
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple_rows
+
+        if self.rows_program is None:
+            self.rows_program = ple_rows.Program(self)
 
     def inject_rows(self, residual_rows, prepared: Qwen38TTNNPLERowsPreparedInput, rows_state: Qwen38TTNNPLERowsState):
         """PLE injection for ``rows`` branch-major residual rows ``[1,4,rows,640]``; the input is consumed.
@@ -2700,16 +2732,22 @@ class Qwen38TTNNPLE:
 
     @staticmethod
     def commit_rows_host(
-        rows_state: Qwen38TTNNPLERowsState, prepared: Qwen38TTNNPLERowsPreparedInput, accepted: int
+        rows_state: Qwen38TTNNPLERowsState,
+        prepared: Qwen38TTNNPLERowsPreparedInput,
+        accepted: int,
+        *,
+        validate: bool = True,
     ) -> None:
-        """Host bookkeeping after the readback: the committed stream's n-gram context is ``contexts[accepted + 1]``."""
+        """Host bookkeeping after the readback: the committed stream's n-gram context is ``contexts[accepted + 1]``.
+        ``validate=False``: a pass loop's form, which the device waits for (the buffers are the captured traces')."""
 
         if isinstance(accepted, bool) or type(accepted) is not int or not 0 <= accepted < rows_state.rows:
             raise ValueError(f"accepted must be an int in [0,{rows_state.rows}), got {accepted!r}")
         if len(prepared.contexts) != rows_state.rows + 1 or prepared.contexts[0] != rows_state.token_context:
             raise RuntimeError("prepared PLE rows were not looked up from this state's host context")
         rows_state.token_context = prepared.contexts[accepted + 1]
-        rows_state.validate()
+        if validate:
+            rows_state.validate()
 
     # ------------------------------------------------------------------ lanes path (batched decode)
     # ``forward_prepared_lanes`` is the 1-row body on token-major ``[1,lanes,4,640]`` with the nine per-lane slots;

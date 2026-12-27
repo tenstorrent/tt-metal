@@ -22,7 +22,7 @@ void kernel_main() {
         while (get_timestamp_32b() - start < EXPERT_ROUTER_AFTER) {
         }
         const uint64_t run = get_noc_addr_from_bank_id<true>(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5));
-        noc_async_read(run, get_arg_val<uint32_t>(6), bytes);
+        bulk_read(run, get_arg_val<uint32_t>(6), bytes);
     }
 #else
     const uint32_t to = get_common_arg_val<uint32_t>(4);

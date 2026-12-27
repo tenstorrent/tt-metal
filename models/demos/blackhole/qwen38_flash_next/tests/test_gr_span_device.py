@@ -7,6 +7,7 @@ torch, repeated calls (the residual moves in place, both landing parities), then
 import os
 import statistics
 import time
+from pathlib import Path
 
 import pytest
 import torch
@@ -15,12 +16,14 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dram_sharded_weight_memory_config
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_in, gr_span, row_ccl, transient_l1
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_in, gr_span, halfprog, row_ccl, split_routed, transient_l1
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
 
 TP, ROWS, B, H, L = 4, 4, 4, 2560, 640  # ROWS: set by the test
 EPS = 1e-6
+AHEAD_KERNEL = str(Path(__file__).parent / "kernels" / "weights_ahead.cpp")
 
 
 def _upload(mesh, host, dtype, dim=None, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -76,7 +79,7 @@ def _error(got, want):
     indirect=True,
 )
 @pytest.mark.parametrize("rows", gr_span.SPAN_ROWS)
-def test_gr_span(mesh_device, rows):
+def test_gr_span(mesh_device, rows, monkeypatch):
     global ROWS
     ROWS = rows
     mesh = mesh_device
@@ -181,6 +184,36 @@ def test_gr_span(mesh_device, rows):
         off = [i for i, held in enumerate(stage) if _error(held, want) > 0.02]
         logger.info(f"RESULT stage device {d}: {len(stage)} cores, without the rows: {off}")
         assert not off
+
+    # what the program before read of the weights: all, some or no blocks; one with less room than its
+    # weights streams through the region
+    res.reserve_preload(split_routed.ROUTER_RUN_BYTES)
+    for width, room, cases in ((4160, 240, (0, 6, 10)), (3840, 240, (0, 6, 10)), (3840, 168, (0, 3, 7))):
+        monkeypatch.setattr(gdn_in, "HELD_TILES_MAX", room)
+        host = torch.randn(1, 1, H, TP * width, generator=rng) * 0.02
+        memory = dram_sharded_weight_memory_config(mesh, H, width, num_workers_per_dram_bank=2)
+        weight = _upload(mesh, host, ttnn.bfloat8_b, dim=3, memory_config=memory)
+        for blocks in cases:
+            held = gdn_in.WeightAhead.allocate(weight, res, weights)
+            assert held.whole == (room == 240)
+            cores = halfprog.core_set(list(held.runs))
+            runtime = [(ttnn.CoreCoord(*c), [*held.args(c), blocks]) for c in held.runs]
+            kernel = fp.reader_kernel(AHEAD_KERNEL, cores, [], runtime, defines=held.defines)
+            fp.run_program([weight, held.region], fp.program_descriptor([kernel]))
+            taker, projected = gdn_in.lanes_consumer(weight, ROWS, held)
+            _, after = gr_span.gr_span(
+                res, packed, residual, new_injection, weights, gamma, epsilon=EPS, consumer=taker, held=held
+            )
+            x, want, inj = ref.span(x, partials, inj)
+            ttnn.deallocate(new_injection)
+            ttnn.deallocate(held.region)
+            new_injection = after
+            for d, got in enumerate(_shards(projected)):
+                error = _error(got[0, 0, :ROWS], want @ host[0, 0, :, d * width : (d + 1) * width])
+                logger.info(f"RESULT width {width}, {blocks} blocks held, device {d}: relative error {error}")
+                assert error < 0.03
+            ttnn.deallocate(projected)
+        ttnn.deallocate(weight)
 
     def timed(label, op, reps=40):
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)

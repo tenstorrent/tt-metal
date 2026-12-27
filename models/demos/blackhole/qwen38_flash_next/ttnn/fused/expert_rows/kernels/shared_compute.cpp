@@ -14,10 +14,11 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_WS, CB_GU);
     matmul_block_init(CB_X, CB_WS, 0, 1, 1, 1);
     cb_wait_front(CB_X, K_TILES);
-    cb_wait_front(CB_WS, 3 * K_TILES);
     tile_regs_acquire();
     for (uint32_t d = 0; d < 3; ++d) {
-        matmul_block_k(CB_X, CB_WS, 0, d * K_TILES, d, 0, 1, 1, 1, K_TILES, 1, 1);
+        cb_wait_front(CB_WS, K_TILES);
+        matmul_block_k(CB_X, CB_WS, 0, 0, d, 0, 1, 1, 1, K_TILES, 1, 1);
+        cb_pop_front(CB_WS, K_TILES);
     }
     sigmoid_tile_init();
     sigmoid_tile(2);
@@ -35,14 +36,15 @@ void kernel_main() {
     expert_ops::intermediate<rows, 1>(CB_GU, 1, CB_SCORE, CB_H);
 
     cb_wait_front(CB_H, 1);
-    cb_wait_front(CB_WDS, OUT_TILES);
+    cb_wait_front(CB_WDS, 4);
     expert_ops::operands(CB_WDS, CB_H);
     matmul_block_init(CB_H, CB_WDS, 0, 1, 1, 1);
     pack_reconfig_data_format(CB_PART);
     for (uint32_t t = 0; t < OUT_TILES; t += 4) {
+        cb_wait_front(CB_WDS, 4);
         tile_regs_acquire();
         for (uint32_t d = 0; d < 4; ++d) {
-            matmul_block(CB_H, CB_WDS, 0, t + d, d, 0, 1, 1, 1);
+            matmul_block(CB_H, CB_WDS, 0, d, d, 0, 1, 1, 1);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -51,6 +53,7 @@ void kernel_main() {
             pack_tile(d, CB_PART);
         }
         tile_regs_release();
+        cb_pop_front(CB_WDS, 4);
         cb_push_back(CB_PART, 4);
     }
     cb_reserve_back(CB_DONE, 1);

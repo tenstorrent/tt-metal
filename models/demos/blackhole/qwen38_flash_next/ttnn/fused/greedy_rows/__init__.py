@@ -91,15 +91,20 @@ def _bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
-def greedy_rows(res: Resources, logits, *, rows: int, drafts=None, pick=None, table=None, embedding=None) -> Result:
-    """``logits``: this device's bf16 tile row ``[1, 1, rows, 62080]``. ``drafts`` (fp32 lanes ``[d_1 .. d_k,
+def greedy_rows(
+    res: Resources, logits, *, rows: int, drafts=None, pick=None, table=None, embedding=None, maxima=None
+) -> Result:
+    """``logits``: this device's bf16 tile row ``[1, 1, rows, 62080]``, or None with ``maxima``, every row's largest logit on
+    this device as ``lanes_head.consumer`` leaves it (uint32 pages ``[1, 1, rows, 16]``; then no core scans). ``drafts`` (fp32 lanes ``[d_1 .. d_k,
     sentinel ..]``): also the :class:`Accept` of rows 0 .. k. ``pick`` (a uint32 lane): only the id of that row.
     ``table`` (this device's 640 columns of the embedding, ROW_MAJOR): also the ids' embedding, ``[1, 1, 32, 640]`` with
     ``rows`` valid rows, or ``[1, 1, 1, 640]`` for one id (``embedding``: the tensor that takes it). ``lanes`` is ``[1, 1, 1, 32]``, for one id ``[1, 1, 1, 1]``.
     """
 
     mesh = res.mesh
-    if tuple(int(v) for v in logits.shape) != (1, 1, rows, LOCAL_VOCAB) or logits.dtype != BF16:
+    if maxima is not None and (tuple(int(v) for v in maxima.shape)[:3] != (1, 1, rows) or maxima.dtype != U32):
+        raise ValueError(f"{NAME} takes uint32 maxima of {rows} rows, got {maxima.dtype} {maxima.shape}")
+    if maxima is None and (tuple(int(v) for v in logits.shape) != (1, 1, rows, LOCAL_VOCAB) or logits.dtype != BF16):
         raise ValueError(f"{NAME} takes bf16 logits [1, 1, {rows}, {LOCAL_VOCAB}], got {logits.dtype} {logits.shape}")
     if not 1 <= rows <= ROWS_MAX:
         raise ValueError(f"{NAME} takes 1..{ROWS_MAX} rows, got {rows}")
@@ -119,34 +124,38 @@ def greedy_rows(res: Resources, logits, *, rows: int, drafts=None, pick=None, ta
     stride = row_ccl.slot_stride(state.rows_max)
     hub_noc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*res.hub))
     hub_core, hub = ttnn.CoreCoord(*res.hub), halfprog.core_set([res.hub])
-    everyone = ttnn.CoreRangeSet(list(res.ranges.ranges()) + list(hub.ranges()))
+    everyone = hub if logits is None else ttnn.CoreRangeSet(list(res.ranges.ranges()) + list(hub.ranges()))
     run_bytes = (512 + rows * 32 + 63) // 64 * 64
-    scan_bytes = PACKED_BYTES + res.most * run_bytes
     # one circular buffer on every core, so at one address: the posts land in the hub's, behind its staging
-    cb_bytes = max(scan_bytes, HUB_BYTES + len(res.runs) * PACKED_BYTES)
+    cb_bytes = HUB_BYTES + max(len(res.runs), rows) * PACKED_BYTES
+    if logits is not None:
+        cb_bytes = max(cb_bytes, PACKED_BYTES + res.most * run_bytes)
     cbs = [fp.cb_descriptor(CB, BF16, cb_bytes, 1, everyone)]
     semaphores = [fp.semaphore_descriptor(i, everyone) for i in range(3)]
-    scan = fp.reader_kernel(KERNELS["scan"], res.ranges, [CB, rows] + fp.accessor_args(logits), res.runs)
-    scan.common_runtime_args = [logits.buffer_address(), HUB_BYTES, hub_noc.x, hub_noc.y]
+    scans = []
+    if logits is not None:
+        scans = [fp.reader_kernel(KERNELS["scan"], res.ranges, [CB, rows] + fp.accessor_args(logits), res.runs)]
+        scans[0].common_runtime_args = [logits.buffer_address(), HUB_BYTES, hub_noc.x, hub_noc.y]
 
-    tensors = [lanes, drafts, *(accept or (None,) * 4), pick, table, embedding]
+    tensors = [lanes, drafts, *(accept or (None,) * 4), pick, table, embedding, maxima]
     bound = [lanes if t is None else t for t in tensors]
     hub_ct = [rows, int(one), int(drafts is not None), int(pick is not None), int(table is not None)]
     hub_ct += [CB, LOCAL_VOCAB, _bits(TIE_BREAK), _bits(SENTINEL)] + [a for t in bound for a in fp.accessor_args(t)]
+    defines = [] if maxima is None else [("GREEDY_MAXIMA", "1")]
 
     def kernels(rank, backward, forward):
         args = [rank, state.slots_addr, stride, *state.data_addr, state.seq_addr, HUB_BYTES, len(res.runs)]
         args += [t.buffer_address() for t in bound]
         return [
-            scan,
-            fp.reader_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, args + backward)]),
-            fp.writer_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, args + forward)]),
+            *scans,
+            fp.reader_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, args + backward)], defines=defines),
+            fp.writer_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, args + forward)], defines=defines),
         ]
 
     written = [t for t in (lanes, *(accept or ()), embedding) if t is not None]
-    read = [t for t in (logits, drafts, pick, table) if t is not None]
+    read = [t for t in (logits, maxima, drafts, pick, table) if t is not None]
     fp.run_program(read + written, row_ccl.line_program(mesh, res.line, kernels, cbs, semaphores, hub_core))
-    reference = logits  # its topology is the model's (1, 4) mesh
+    reference = table if logits is None else logits  # its topology is the model's (1, 4) mesh
     for t in written:
         fp.stamp_topology(t, reference, 3 if t is embedding else None)
     return Result(lanes, accept, embedding)

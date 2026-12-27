@@ -55,6 +55,18 @@ def _want(x):
     return owner * V + index.gather(1, owner[:, None])[:, 0]
 
 
+def _maxima(mesh, x):
+    """Every device's pages ``[1, 1, rows, 16]`` as ``lanes_head`` writes them: the largest logit's bits, its lowest id."""
+
+    values = x.reshape(-1, TP, V)
+    pages = torch.zeros(TP, 1, x.shape[0], 16, dtype=torch.int32)
+    for r, row in enumerate(values):
+        for d, v in enumerate(row):
+            pages[d, 0, r, 0] = v.max().view(torch.int32)
+            pages[d, 0, r, 1] = (v == v.max()).nonzero()[0, 0]
+    return _up(mesh, pages, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dim=0)
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 32 << 20}], indirect=True)
 def test_greedy_rows(mesh_device):
@@ -73,6 +85,9 @@ def test_greedy_rows(mesh_device):
             x = _logits(case, rows, rng)
             want = _want(x)
             logits = _up(mesh, x[None, None], ttnn.bfloat16, tile, dim=3)
+            out = gr.greedy_rows(res, None, rows=rows, table=columns, maxima=_maxima(mesh, x))
+            for lanes in _down(out.lanes):
+                assert torch.equal(lanes.reshape(-1)[:rows].long(), want), (case, "maxima")
             for accepted in range(rows):
                 drafts = torch.full((32,), -1.0)
                 drafts[: rows - 1] = want[: rows - 1].float()

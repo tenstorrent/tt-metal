@@ -714,6 +714,18 @@ class Qwen38TTNNMTPInput:
             return self.weights.fused(input_embedding, hidden_residual)
         return self.composed(input_embedding, hidden_residual)
 
+    def serves_row(self) -> bool:
+        """Whether :meth:`row` runs here."""
+
+        return mtp_mix.admits(self.weights.fused, 1, 1)
+
+    def row(self, input_embedding, hidden_residual, beside=()):
+        """The one-row mixer on the first row of ``hidden_residual`` ``[1,4,1..32,640]``, with ``beside``
+        (``fused.program.Part``s) in its program: ``[1,4,32,640]``, whose other rows count for nothing."""
+
+        self._validate_input(input_embedding, label="embedding", shape=EMBEDDING_LOCAL_SHAPE)
+        return self.weights.fused(input_embedding, hidden_residual, single=True, beside=beside)
+
     def composed(self, input_embedding, hidden_residual):
         """The one-row mixer as its chain of programs."""
 

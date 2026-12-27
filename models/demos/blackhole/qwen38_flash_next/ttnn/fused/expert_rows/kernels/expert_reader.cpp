@@ -35,10 +35,13 @@ void kernel_main() {
         const uint32_t src = get_read_ptr(CB_RP), dst = get_write_ptr(CB_KSUM) + quarter * TILE_FP32;
         noc_async_write(src, core_addr(scan_first, column, dst), rows * ROW_FP32);
         noc_async_write(src + TILE_ROWS * ROW_FP32, core_addr(scan_first, column, dst + FACE_FP32), rows * ROW_FP32);
-        noc_async_write_barrier();
         noc_semaphore_inc(core_addr(scan_first, column, get_semaphore(SEM_PARTIALS)), 1);
+        noc_async_writes_flushed();
         cb_pop_front(CB_RP, 1);
     }
+#if defined(EXPERT_AHEAD)
+    start_ahead(ARG_AHEAD);
+#endif
     const uint32_t base = get_write_ptr(CB_W), guess_units = get_arg_val<uint32_t>(ARG_UNITS);
     uint32_t place = 0;  // the units before, those of the guess included: the buffer goes round every GU_DEPTH
     // `count` units, unit(u, to) starts the reads of the u-th, as many in flight as the buffer holds; landed(n): n of
@@ -80,10 +83,9 @@ void kernel_main() {
             [&](uint32_t u, uint32_t to) { read_gate_up<gu_rows>(weights, guess, j0 + u, to, core); },
             [](uint32_t) {});
     }
-    noc_semaphore_wait_min(flag(SEM_ROUTE), 1);
-    invalidate_l1_cache();
+    noc_semaphore_wait_min(flag(SEM_ROUTE), 1);  // the writer has cleared the record's marks
     volatile tt_l1_ptr uint32_t* rec = words(get_write_ptr(CB_REC));
-    const uint32_t units = rec[0] * INTER_TILES, first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
+    const uint32_t units = (marked(rec + REC_COUNT) - 1) * INTER_TILES, first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
     stream(
         unit_at(get_arg_val<uint32_t>(ARG_SHARE + 1), units) - first,
         [&](uint32_t u, uint32_t to) {
@@ -97,5 +99,6 @@ void kernel_main() {
     read_ahead(ARG_AHEAD);
     noc_semaphore_wait_min(flag(SEM_AHEAD), 1);  // the leader writes it on every core of the rectangle
 #endif
+    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

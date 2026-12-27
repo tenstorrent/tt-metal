@@ -38,12 +38,11 @@ ALWI void router_partial(uint32_t quarter) {
     cb_pop_front(CB_RW, RUN_TILES);
 }
 
-// 8 x 32 partial tiles are summed by the packer, 16 x 32 ones in dest.
-constexpr bool accumulate = TILE_ROWS == 8;
+// Partial tiles of up to 8 rows are summed by the packer, 16 x 32 ones in dest.
+constexpr bool accumulate = TILE_ROWS <= 8;
 
-// `width` intermediate columns of one expert into the running partial tiles (CB_PART goes round once per expert, or
-// with `accumulate` is reserved whole until the last expert).
-ALWI void expert(uint32_t width, bool first) {
+// `width` gate and up columns of one expert into CB_GU.
+ALWI void gate_up(uint32_t width) {
     expert_ops::operands(CB_W, CB_X);
     pack_reconfig_data_format(CB_GU);
     matmul_block_init(CB_X, CB_W, 0, 1, 1, 1);
@@ -62,9 +61,18 @@ ALWI void expert(uint32_t width, bool first) {
         tile_regs_release();
         cb_push_back(CB_GU, 2);
     }
-    expert_ops::intermediate<rows, INTER_TILES>(CB_GU, width, CB_SCORE, CB_H);
+}
 
-    cb_wait_front(CB_H, INTER_TILES);
+ALWI void chunk_done() {
+    cb_reserve_back(CB_DONE, 1);
+    cb_push_back(CB_DONE, 1);
+}
+
+// The `width` weighted intermediate columns of CB_H times their down tiles into the running partial tiles (CB_PART goes
+// round once per expert, or with `accumulate` is reserved whole until the last expert, whose chunks are the writer's as
+// they come: CB_DONE).
+ALWI void down(uint32_t width, bool first, bool last) {
+    cb_wait_front(CB_H, PIECE);
     if constexpr (accumulate) {
         // the packer adds to the partials in L1: the unpackers keep one configuration over all the columns
         if (first) {
@@ -79,7 +87,7 @@ ALWI void expert(uint32_t width, bool first) {
             for (uint32_t t = 0; t < DOWN_COLUMNS; t += 4) {
                 tile_regs_acquire();
                 for (uint32_t d = 0; d < 4; ++d) {
-                    matmul_block_k(CB_H, CB_WD, 0, (t + d) * INTER_TILES, d, 0, 1, 1, 1, width, 1, 1);
+                    matmul_block_k(CB_H, CB_WD, 0, (t + d) * PIECE, d, 0, 1, 1, 1, width, 1, 1);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -89,9 +97,12 @@ ALWI void expert(uint32_t width, bool first) {
                 tile_regs_release();
             }
             cb_pop_front(CB_WD, DOWN_CHUNK);
+            if (last) {
+                chunk_done();
+            }
         }
         pack_reconfig_l1_acc(0);
-        cb_pop_front(CB_H, INTER_TILES);
+        cb_pop_front(CB_H, PIECE);
         return;
     }
     if (!first) {
@@ -114,7 +125,7 @@ ALWI void expert(uint32_t width, bool first) {
                 matmul_block_init(CB_H, CB_WD, 0, 1, 1, 1);
             }
             for (uint32_t d = 0; d < 4; ++d) {
-                matmul_block_k(CB_H, CB_WD, 0, (t + d) * INTER_TILES, d, 0, 1, 1, 1, width, 1, 1);
+                matmul_block_k(CB_H, CB_WD, 0, (t + d) * PIECE, d, 0, 1, 1, 1, width, 1, 1);
             }
             tile_regs_commit();
             if (!first) {
@@ -130,7 +141,7 @@ ALWI void expert(uint32_t width, bool first) {
         }
         cb_pop_front(CB_WD, DOWN_CHUNK);
     }
-    cb_pop_front(CB_H, INTER_TILES);
+    cb_pop_front(CB_H, PIECE);
 }
 
 void kernel_main() {
@@ -142,24 +153,30 @@ void kernel_main() {
     const uint32_t guess = get_arg_val<uint32_t>(ARG_UNITS);
     if (guess != 0) {  // its intermediate waits for the rows' weights
         cb_wait_front(CB_X, K_TILES);
-        expert(guess, true);
+        gate_up(guess);
+        expert_ops::intermediate<rows, PIECE>(CB_GU, guess, CB_SCORE, CB_H);
     }
     cb_wait_front(CB_CTL, 1);
     const uint32_t first = read_tile_value(CB_CTL, 0, 0), last = read_tile_value(CB_CTL, 0, 1);
     cb_pop_front(CB_CTL, 1);
+    if (guess != 0) {
+        down(guess, true, last == first);
+    }
     cb_wait_front(CB_X, K_TILES);
     for (uint32_t u = first; u < last;) {
-        const uint32_t room = INTER_TILES - u % INTER_TILES, width = last - u < room ? last - u : room;
-        expert(width, u == first && guess == 0);
+        const uint32_t width = piece_at(u, last);
+        gate_up(width);
+        expert_ops::intermediate<rows, PIECE>(CB_GU, width, CB_SCORE, CB_H);
+        down(width, u == first && guess == 0, u + width == last);
         u += width;
     }
-    if (last != first || guess != 0) {
-        if constexpr (accumulate) {
-            cb_push_back(CB_PART, OUT_TILES);
+    if constexpr (!accumulate) {
+        if (last != first || guess != 0) {
+            cb_wait_front(CB_PART, OUT_TILES);  // every tile is packed
+            for (uint32_t c = 0; c < DOWN_CHUNKS; ++c) {
+                chunk_done();
+            }
         }
-        cb_wait_front(CB_PART, OUT_TILES);  // every tile is packed
-        cb_reserve_back(CB_DONE, 1);
-        cb_push_back(CB_DONE, 1);
     }
 
     cb_wait_front(CB_CTL, 1);

@@ -22,11 +22,20 @@
 // streams them, and clears the tag either way. GDN_W_TAG_TRUST (measurement only) skips the check.
 // GDN_W_PREFETCH_BLOCKS: the prefetch covers the first that many blocks; the consumer streams the rest.
 // GDN_W_PREFETCH_DELAY (cycles): the prefetch starts that long after the kernel. GDN_W_HELD: the program before read
-// the first blocks into this CB; their number is at the address in runtime arg 5 (weight_ahead.h).  The rest streams as
-// above, after the start semaphore. GDN_W_START_DELAY (cycles): the stream starts that long after the kernel (its
-// weight phase is off the critical path and would queue ahead of the critical reads of the same program).
+// the first blocks into this CB of GDN_W_HELD blocks, which starts at runtime arg 6; their number is at runtime arg 5
+// (weight_ahead.h).  The rest streams through it as above, after the start semaphore. GDN_W_STREAM: all blocks stream
+// through a CB of that many. GDN_W_START_DELAY (cycles): the
+// stream starts that long after the kernel (its weight phase is off the critical path and would queue ahead of the
+// critical reads of the same program).
 
 #include "../../halfprog/kernels/halfprog.h"
+#include "../../kernels/bulk_read.h"
+
+#if defined(GDN_W_HELD)
+#define GDN_W_RING GDN_W_HELD
+#elif defined(GDN_W_STREAM)
+#define GDN_W_RING GDN_W_STREAM
+#endif
 
 constexpr uint32_t cb_w = get_compile_time_arg_val(0);
 constexpr uint32_t k_tiles = get_compile_time_arg_val(1);
@@ -71,11 +80,11 @@ void kernel_main() {
             if constexpr (blocked) {
                 const uint32_t reader = col0 / per;
                 const uint32_t offset = (((reader * chunks + c) * k_tiles + k) * nc) * tile_bytes;
-                noc_async_read(get_noc_addr_from_bank_id<true>(bank, w_addr + offset), l1, block_tiles * tile_bytes);
+                bulk_read(get_noc_addr_from_bank_id<true>(bank, w_addr + offset), l1, block_tiles * tile_bytes);
             } else {
                 for (uint32_t kk = 0; kk < kb; ++kk) {
                     const uint32_t offset = ((k + kk) * bank_tiles + col0 + c * nc) * tile_bytes;
-                    noc_async_read(
+                    bulk_read(
                         get_noc_addr_from_bank_id<true>(bank, w_addr + offset),
                         l1 + kk * nc * tile_bytes,
                         nc * tile_bytes);
@@ -107,7 +116,9 @@ void kernel_main() {
 #endif
 #if defined(GDN_W_HELD)
             // the write pointer is back at the start when all blocks were held
-            const uint32_t base = get_arg_val<uint32_t>(5) - blocks * block_tiles * tile_bytes;
+            const uint32_t base = get_arg_val<uint32_t>(6);
+#elif defined(GDN_W_STREAM)
+            const uint32_t base = get_write_ptr(cb_w);
 #else
             cb_reserve_back(cb_w, blocks * block_tiles);
             const uint32_t base = get_write_ptr(cb_w);
@@ -121,8 +132,14 @@ void kernel_main() {
                         noc_async_read_barrier_with_trid(trid);
                         push_block();
                     }
+#if defined(GDN_W_RING)
+                    const uint32_t slot = j % GDN_W_RING, flying = j - j0 < depth ? j - j0 : depth - 1;
+                    cb_reserve_back(cb_w, (flying + 1) * block_tiles);
+#else
+                    const uint32_t slot = j;
+#endif
                     noc_async_read_set_trid(trid);
-                    read_block(j / k_blocks, (j % k_blocks) * kb, base + j * block_tiles * tile_bytes);
+                    read_block(j / k_blocks, (j % k_blocks) * kb, base + slot * block_tiles * tile_bytes);
                 }
                 noc_async_read_set_trid(0);
                 for (uint32_t i = j1 > j0 + depth ? j1 - depth : j0; i < j1; ++i) {
@@ -133,6 +150,8 @@ void kernel_main() {
             };
 #if defined(GDN_W_HELD)
             stream(held, blocks);
+#elif defined(GDN_W_STREAM)
+            stream(0, blocks);
 #elif defined(GDN_W_TAG_PRODUCE)
 #if defined(GDN_W_PREFETCH_DELAY)
             while (get_timestamp_32b() - t_start < GDN_W_PREFETCH_DELAY) {

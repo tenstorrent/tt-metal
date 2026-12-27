@@ -13,6 +13,7 @@ rewrites before any sparse row or indexer mask can expose them.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import os
@@ -96,6 +97,14 @@ SUPPORTED_DRAFTS = (3, 4, 5)
 DRAFT_FORMS = ("rows", "decode", "private")
 DRAFT_FORM = os.environ.get("QWEN38_MTP_DRAFT_FORM", "rows" if TP_SIZE == 4 else "private")
 DEFAULT_DRAFTS = 4
+# blocks of the LM head (35 KB) that every head core keeps in L1 from the alignment's head to the last draft's
+DRAFT_HELD_BLOCKS = int(os.environ.get("QWEN38_DRAFT_HELD_BLOCKS", "21"))
+# and of those, from the verify's head on: the alignment layer needs more L1 than a draft
+ALIGNMENT_HELD_BLOCKS = int(os.environ.get("QWEN38_ALIGNMENT_HELD_BLOCKS", "10"))
+# tiles of a draft's attention projection that a core has room for, which makes room for the blocks above
+DRAFT_WEIGHT_TILES = int(os.environ.get("QWEN38_DRAFT_WEIGHT_TILES", "224"))
+HELD_HEAD_DEPTH = 3  # blocks of the stream buffer beside them
+ROWS_LANES_ENV = "QWEN38_ROWS_LANES"  # 0: one user's QSA layers keep their own row programs
 RESIDUAL_ROWS_SHAPE = (1, RESIDUAL_BRANCHES, CHUNK_ROWS, LOCAL_HIDDEN_SIZE)
 BLOCK_ROWS_SHAPE = (1, 1, CHUNK_ROWS, LOCAL_HIDDEN_SIZE)
 MTP_RESIDUAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
@@ -505,6 +514,8 @@ class Qwen38TTNNVerifyState:
     gdn_step_anchor_layers: frozenset[int]
     split: Qwen38TTNNVerifySplit | None
     _owner: object = field(repr=False, compare=False)
+    # ``fused.gdn_rows_solve.LaneResources`` of one user when the QSA layers run the lane programs (:class:`_LaneRows`)
+    solve: Any = None
 
 
 @dataclass
@@ -513,10 +524,17 @@ class Qwen38TTNNVerifyOutput:
 
     readback: Any
     active: bool = True
+    held: Any = None  # ``fused.lanes_head.Held``: filled by the alignment's head, the draft body's to release
+
+    def release_held(self) -> None:
+        if self.held is not None:
+            self.held.release()
+            self.held = None
 
     def release_tensors(self) -> None:
         if not self.active:
             raise RuntimeError("verify output tensors were already released")
+        self.release_held()
         _deallocate(self.readback)
         self.active = False
 
@@ -791,6 +809,34 @@ def _allocate_alignment_generic_state(
     return mtp_layer.allocate_generic_state(state.paging, mtp_pools, state.page_table)
 
 
+def _one_user_solve(model, state, layers, alignment, rows: int) -> Any:
+    """``fused.gdn_rows_solve.LaneResources`` of one user when the pass's QSA layers run the lane programs (``fused.qsa_lanes``):
+    every boundary is a ``fused.gr_span`` program and the caches are the flat ones. Their landing buffers are the
+    transient L1 group's: the owner of the chain allocates it around the passes (``fused.transient_l1``)."""
+
+    mesh = model.mesh_device
+    if alignment is None or not fused_kernels.gr_span.serves(mesh, rows) or getattr(model, "_position_derive", None) is None:
+        return None
+    if not all(moe.tile_io for moe in (layers[0].moe, alignment.verify_state.moe)) or alignment.final_mixer.span_read is None:
+        return None
+    qsa = [(layer.attention, own.attention) for layer, own in zip(model.layers, state.layers)]
+    qsa.append((alignment.layer.attention, alignment.generic_state.attention))
+    qsa = [pair for pair in qsa if isinstance(pair[0], qsa_module.Qwen38TTNNQSA)]
+    solves = [
+        fused_kernels.gdn_rows_scan.solves(fused_kernels.gdn_rows_scan.buffers_of(own.attention))
+        for layer, own in zip(model.layers, layers)
+        if isinstance(layer.attention, Qwen38TTNNGDN)
+    ]
+    if os.environ.get(ROWS_LANES_ENV, "1") == "0" or not all(solves) or not all(a.rows_lanes_serve(own, rows) for a, own in qsa):
+        return None
+    if not fused_kernels.lane_ccl.prepare(mesh, fused_kernels.transient_l1.group(mesh)):
+        return None
+    solve = fused_kernels.gdn_rows_solve.lane_resources(mesh, 1)
+    fused_kernels.expert_rows.Prediction.prepare(mesh, solve.idle)
+    fused_kernels.gr_span.resources(mesh).pack_in_l1()
+    return solve
+
+
 def allocate_verify_state(
     model: Qwen38TTNNTextModel,
     state: Qwen38TTNNTextModelGenericState,
@@ -929,9 +975,14 @@ def allocate_verify_state(
                 residual,
                 first_embedding,
             )
+        solve = _one_user_solve(model, state, tuple(layers), alignment, rows)
+        if solve is not None and fused_kernels.ple_rows.serves(mesh_device, rows):
+            ple_layer.ple.prepare_rows_program()
         if fused_kernels.gr_span.serves(mesh_device, rows):
             # constants and counters precede any capture
-            fused_kernels.gr_span.resources(mesh_device).reserve_preload(fused_kernels.split_routed.ROUTER_RUN_BYTES)
+            fused_kernels.gr_span.resources(mesh_device).reserve_preload(
+                fused_kernels.split_routed.ROUTER_RUN_BYTES, transient=solve is not None
+            )
             if fused_kernels.qsa_rows_attend.serves(mesh_device, rows):
                 fused_kernels.qsa_rows_attend.resources(mesh_device)
         split = None
@@ -955,6 +1006,7 @@ def allocate_verify_state(
             gdn_step_anchor_layers=anchor_layers,
             split=split,
             _owner=model._state_owner,
+            solve=solve,
         )
         _validate_verify_state(model, verify)
         return verify
@@ -1027,8 +1079,18 @@ def seed_verify_state_inplace(
     for layer, layer_state, layer_verify in zip(model.layers, state.layers, verify.layers):
         if isinstance(layer.attention, Qwen38TTNNGDN):
             layer.attention.seed_rows_commit_free(layer_state.attention, layer_verify.attention, verify.accepted)
+    _forget_guesses(verify)
     if clock:
         MEAS_SUBSEGMENTS.update(kinds, seed_alignment=accepted_ns - started, seed_commit_free=clock() - accepted_ns)
+
+
+def _forget_guesses(verify) -> None:
+    """The layers' guesses of experts as before any request (``fused.expert_rows.forget``)."""
+
+    states = [*verify.layers, *([] if verify.alignment is None else [verify.alignment.verify_state])]
+    guesses = [state.moe.expert_guess for state in states if getattr(state.moe, "expert_guess", None) is not None]
+    if guesses:
+        fused_kernels.expert_rows.forget(guesses)
 
 
 def _seed_layer(layer, generic_state, layer_verify: Qwen38TTNNVerifyLayerState, *, position: int) -> None:
@@ -1104,6 +1166,7 @@ def _seed_programs(model, state, verify, *, residue: int) -> None:
     for layer, layer_state, layer_verify in zip(model.layers, state.layers, verify.layers):
         if isinstance(layer.attention, Qwen38TTNNGDN):
             layer.attention.seed_rows_commit_free(layer_state.attention, layer_verify.attention, verify.accepted)
+    _forget_guesses(verify)
 
 
 def _seed_host_bookkeeping(model, state, verify) -> None:
@@ -1208,11 +1271,12 @@ def write_verify_accepted(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySt
 
 
 def write_verify_inputs(
-    model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, tokens: Sequence[int]
+    model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, tokens: Sequence[int], *, pulled: bool = False
 ) -> tuple[tuple[int, int] | None, ...]:
     """Host writes of one pass's inputs (outside any trace): the R tokens ``[t_P, d_1 .. d_k]`` into the token row,
     the k drafts into the draft lanes, and their n-gram rows (looked up from the PLE rows state's committed
-    context) into the persistent PLE rows.  Returns the R + 1 contexts (``contexts[c]`` after committing c rows)."""
+    context) into the persistent PLE rows.  Returns the R + 1 contexts (``contexts[c]`` after committing c rows).
+    ``pulled``: as :func:`write_verify_ple_rows`'s."""
 
     _validate_verify_state(model, verify)
     tokens = [int(token) for token in tokens]
@@ -1238,20 +1302,18 @@ def write_verify_inputs(
         ttnn.from_torch(drafts, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate),
         verify.draft_lanes,
     )
-    return write_verify_ple_rows(model, verify, tokens)
+    return write_verify_ple_rows(model, verify, tokens, pulled=pulled)
 
 
 @dataclass(frozen=True)
 class Qwen38TTNNPLEEarlyRows:
     """The NEXT pass's first two PLE rows, looked up under the draft: ``tokens`` = ``(t', d_1)`` from the verify
-    readback row's fixed lanes (:class:`Qwen38TTNNEarlyRowsReader`), ``rows`` BF16 ``[1,1,2,2560]``, ``contexts`` the
+    readback row's fixed lanes (:class:`Qwen38TTNNEarlyRowsReader`), whose rows are in the upload's host tensor, ``contexts`` the
     three n-gram contexts (``contexts[0]`` = the context the pass commits to, ``contexts[2]`` = the one rows 2..k
     continue from).  :func:`write_verify_ple_rows` takes them beside the pass's tokens."""
 
     tokens: tuple[int, int]
-    rows: torch.Tensor
     contexts: tuple[tuple[int, int] | None, ...]
-    staged: bool = False  # the rows are in the upload's host tensor already
 
 
 def lookup_verify_ple_rows_early(
@@ -1272,9 +1334,9 @@ def lookup_verify_ple_rows_early(
     if ple is None:
         raise RuntimeError("checkpoint layer 1 PLE owner is unavailable")
     tokens = (int(next_token), int(first_draft))
-    rows, early_contexts = ple.host_rows(list(tokens), contexts[accepted + 1])
-    _ple_stage(model, verify).write(0, rows)  # the previous upload left it when it was enqueued
-    return Qwen38TTNNPLEEarlyRows(tokens, rows, early_contexts, staged=True)
+    words, early_contexts = ple.host_words(tokens, contexts[accepted + 1])
+    _ple_stage(model, verify).write(0, words)  # the previous upload left it when it was enqueued
+    return Qwen38TTNNPLEEarlyRows(tokens, early_contexts)
 
 
 class _PLEHostStage:
@@ -1297,6 +1359,7 @@ class _PLEHostStage:
         buffer = self.host.host_buffer()
         self._shards = []  # keep the HostBuffer objects alive beside the views
         self.views: list[np.ndarray] = []
+        self.shards: list[torch.Tensor] = []  # the same memory
         columns = MESH_SHAPE[1]
         self.per_device = width // columns
         for coord_row in range(MESH_SHAPE[0]):
@@ -1312,9 +1375,10 @@ class _PLEHostStage:
                         f"PLE host stage: shard holds {view.size} bytes, expected {rows * self.per_device * 2}"
                     )
                 self._shards.append(shard)
-                self.views.append(view.reshape(rows, self.per_device * 2))
+                self.views.append(view.view(np.int64).reshape(rows, self.per_device // 4))
+                self.shards.append(torch.from_numpy(self.views[-1]))
         probe = torch.randn(1, 1, rows, width).to(torch.bfloat16)
-        self.write(0, probe)
+        self.write(0, probe.view(torch.int16).numpy().view(np.int64).reshape(rows, width // 4))
         reference = ttnn.get_device_tensors(build(probe))
         staged = ttnn.get_device_tensors(self.host)
         if len(staged) != len(reference) or not all(
@@ -1322,13 +1386,12 @@ class _PLEHostStage:
         ):
             raise RuntimeError("PLE host stage: in-place shard bytes differ from ShardTensor2dMesh")
 
-    def write(self, first_row: int, rows: torch.Tensor) -> None:
-        """Rewrite stage rows ``first_row ..`` from a BF16 ``[1,1,n,2560]`` tensor."""
+    def write(self, first_row: int, words: np.ndarray) -> None:
+        """Rewrite stage rows ``first_row ..`` from the bf16 rows' int64 words ``[n, 640]``."""
 
-        count = rows.shape[2]
-        raw = rows.contiguous().view(torch.int16).numpy().view(np.uint8).reshape(count, len(self.views), -1)
+        end, width = first_row + len(words), self.per_device // 4
         for index, view in enumerate(self.views):
-            view[first_row : first_row + count] = raw[:, index, :]
+            view[first_row:end] = words[:, index * width : (index + 1) * width]
 
 
 _PLE_STAGES: dict[int, tuple[Any, _PLEHostStage]] = {}
@@ -1376,13 +1439,15 @@ def write_verify_ple_rows(
     early: Qwen38TTNNPLEEarlyRows | None = None,
     validate: bool = True,
     upload: Callable[[Any, Any], Any] | None = None,
+    pulled: bool = False,
 ) -> tuple[tuple[int, int] | None, ...]:
     """The per-pass host segment of a traced chain: only the PLE n-gram rows of the R tokens (the token row and
     the draft lanes were assembled on device by the draft body).  Looked up sequentially from the PLE rows state's
     committed context; returns the R + 1 contexts.  With ``early`` (rows 0-1 looked up under the previous draft,
     :func:`lookup_verify_ple_rows_early`) only rows 2..k are looked up, from ``early.contexts[2]``: the same rows,
     the same contexts, row for row, as the whole lookup. ``validate=False`` is the pass loop's form: the chain's
-    traces were captured on the validated state."""
+    traces were captured on the validated state. ``pulled``: for a run of the fused body, which takes the rows itself
+    where the state has ``host_rows``."""
 
     if validate and _VALIDATED_VERIFY.get(id(verify)) is not verify:
         _validate_verify_state(model, verify)
@@ -1395,40 +1460,39 @@ def write_verify_ple_rows(
     if ple is None or ple_state is None:
         raise RuntimeError("checkpoint layer 1 PLE owner/rows state is unavailable")
     started = time.perf_counter_ns() if MEAS_SUBSEGMENTS_ON else 0
-    two_blocks = False
+    first = 0  # of the rows looked up here: the early ones are in the stage
     if early is None:
-        rows, contexts = ple.host_rows(tokens, ple_state.token_context)
+        words, contexts = ple.host_words(tokens, ple_state.token_context)
     else:
         if early.tokens != tuple(tokens[:2]) or early.contexts[0] != ple_state.token_context:
             raise RuntimeError(
                 f"early PLE rows were looked up for {early.tokens} from {early.contexts[0]}, the pass takes "
                 f"{tuple(tokens[:2])} from {ple_state.token_context}"
             )
-        tail_rows, tail_contexts = ple.host_rows(tokens[2:], early.contexts[2])
-        two_blocks = True  # the two row blocks go straight into the host shards, no concatenated tensor
-        contexts = early.contexts + tail_contexts[1:]
+        first = len(early.tokens)
+        words, contexts = ple.host_words(tokens[first:], early.contexts[first])
+        contexts = early.contexts + contexts[1:]
     if MEAS_SUBSEGMENTS_ON:
         MEAS_SUBSEGMENTS["ple_rows_lookup"] = time.perf_counter_ns() - started
     stage = _ple_stage(model, verify)
-    if two_blocks:
-        if not early.staged:
-            stage.write(0, early.rows)
-        stage.write(early.rows.shape[2], tail_rows)
+    stage.write(first, words)
+    if pulled and verify.ple_rows.host_rows is not None:
+        verify.ple_rows.host_rows.send(stage.shards)
     else:
-        stage.write(0, rows)
-    (upload or ttnn.copy_host_to_device_tensor)(stage.host, verify.ple_rows.embedding_rows)
+        (upload or ttnn.copy_host_to_device_tensor)(stage.host, verify.ple_rows.embedding_rows)
     verify.ple_rows.tokens = tuple(tokens)
     verify.ple_rows.contexts = contexts
     return contexts
 
 
-def commit_verify_host(verify: Qwen38TTNNVerifyState, accepted: int) -> None:
-    """Host bookkeeping after the readback: the PLE rows state's n-gram context moves to ``contexts[a + 1]``."""
+def commit_verify_host(verify: Qwen38TTNNVerifyState, accepted: int, *, validate: bool = True) -> None:
+    """Host bookkeeping after the readback: the PLE rows state's n-gram context moves to ``contexts[a + 1]``.
+    ``validate=False`` is the pass loop's form, as :func:`write_verify_ple_rows`'s."""
 
     ple_state = verify.layers[PLE_CHECKPOINT_LAYER].ple
     if ple_state is None:
         raise RuntimeError("checkpoint layer 1 PLE rows state is unavailable")
-    Qwen38TTNNPLE.commit_rows_host(ple_state, verify.ple_rows, accepted)
+    Qwen38TTNNPLE.commit_rows_host(ple_state, verify.ple_rows, accepted, validate=validate)
 
 
 def _verify_readback(values, *, rows: int) -> Qwen38TTNNVerifyReadback:
@@ -1462,8 +1526,31 @@ class _VerifySpanCarry:
     residual: Any  # the residual rows, updated in place from here on
     residual_owner: Any  # the tensor that owns their buffer
     injection: Any  # that attention half's coefficient rows
-    full_hidden: Any = None  # a QSA layer: its gathered input rows
-    projected: Any = None  # a GDN layer: its landed input projection
+    full_hidden: Any = None  # a QSA layer of the generic form: its gathered input rows
+    projected: Any = None  # a GDN layer, or a QSA layer on the lane programs: its landed input projection
+    ahead: Any = None  # ``fused.lanes_ahead.Ahead``: more of its inputs (:func:`_rows_span_into`)
+
+
+@dataclass(frozen=True)
+class _LaneRows:
+    """The QSA inputs of a pass whose QSA layers run ``fused.qsa_lanes`` as one user: a uint32 row whose first lane is the
+    pass's position and the row of ones that marks the user active (borrowed); the programs derive the rest."""
+
+    solve: Any  # ``fused.gdn_rows_solve.LaneResources`` of one user
+    position_row: Any
+    active_row: Any
+
+    @staticmethod
+    def derive(model, solve, position, state_position, *, rows: int, step: int = 0) -> tuple[Any, "_LaneRows"]:
+        """``(RoPE inputs, rows)`` at the device scalar ``position`` + ``step``: the rotary rows of ``rows`` tokens and of their pooled
+        blocks, looked up by one program."""
+
+        tables = model.rope_table.cos_table, model.rope_table.sin_table
+        moved, *looked_up = fused_kernels.lane_ids.rope(position, state_position.shift, *tables, lanes=1, rows=rows, step=step)
+        return Qwen38TTNNRoPEInputs(None, *looked_up), _LaneRows(solve, moved, state_position.ones_row)
+
+    def deallocate(self) -> None:
+        _deallocate(self.position_row)
 
 
 @dataclass
@@ -1472,19 +1559,23 @@ class _VerifySpanEnd:
 
     residual: Any  # the residual rows
     residual_owner: Any  # the tensor that owns their buffer
-    hidden_rows: Any  # the final mixer's output [1, 1, rows, 640]
+    hidden_rows: Any  # the final mixer's output [1, 1, rows, 640], or None with
+    maxima: Any = None  # every row's largest logit on each device (``fused.lanes_head``)
 
 
 def _verify_span(layer: Qwen38TTNNDecoderLayer, partial, gr_state, gr, **output) -> tuple[Any, Any]:
     """The boundary program (ttnn/fused/gr_span) from a finished half's local partial to the next read ``gr``; the
-    residual of ``gr_state`` is updated in place, its injection consumed. Returns ``(hidden, injection)``."""
+    residual of ``gr_state`` is updated in place, its injection consumed. ``partial`` None: the residual rows are whole.
+    Returns ``(hidden, injection)``."""
 
     gr_span = fused_kernels.gr_span
+    resources = gr_span.resources(layer.attention_gr.mesh_device)
+    partial, injection = resources.nothing if partial is None else (partial, gr_state.injection)
     result = gr_span.gr_span(
-        gr_span.resources(layer.attention_gr.mesh_device),
+        resources,
         partial,
         gr_state.residual,
-        gr_state.injection,
+        injection,
         gr.weights.span,
         gr.weights.norm_scale_rows,
         epsilon=gr.weights.epsilon,
@@ -1494,20 +1585,59 @@ def _verify_span(layer: Qwen38TTNNDecoderLayer, partial, gr_state, gr, **output)
     return result
 
 
+def _commit_before_span(layer, layer_verify, generic_state, selectors) -> None:
+    """A GDN layer's commit of the last pass's rows: the projection of the boundary into it replaces the rows it reads."""
+
+    if selectors is not None and isinstance(layer.attention, Qwen38TTNNGDN):
+        layer.attention.commit_rows(
+            generic_state.attention,
+            layer_verify.attention,
+            selectors,
+            step_committed_rows=layer_verify.gdn_step_anchor,
+        )
+
+
+def _attention_projection(layer):
+    """The weight of ``layer``'s attention input projection."""
+
+    weights = layer.attention.weights
+    return weights.qkvzab if isinstance(layer.attention, Qwen38TTNNGDN) else weights.projections
+
+
+def _rows_span_into(solve, layer, layer_verify, partial, gr_state, residual_owner, held=None) -> _VerifySpanCarry:
+    """The boundary program into ``layer``'s attention half with its input projection and reads ahead (one user's
+    ``mtp_lanes._lane_span_into``). ``partial`` None: the residual rows are whole. ``solve``: :class:`_LaneRows`'.
+    ``held``: the boundary's ``fused.gdn_in.WeightAhead`` (consumed)."""
+
+    span = fused_kernels.gr_span.resources(layer.mlp.mesh_device)
+    carry = _VerifySpanCarry(gr_state.residual, residual_owner, None)
+    with contextlib.nullcontext() if held is None else held.above():
+        most = DRAFT_WEIGHT_TILES if layer_verify.rows == 1 else None  # beside the LM head's blocks
+        weight = _attention_projection(layer)
+        consumer, carry.projected = fused_kernels.gdn_in.lanes_consumer(weight, span.rows, held, most)
+        items = None
+        if isinstance(layer.attention, Qwen38TTNNGDN):
+            buffers = fused_kernels.gdn_rows_scan.buffers_of(layer_verify.attention)
+            items = buffers, buffers.base, buffers.cand
+        prediction = layer_verify.moe.lanes_prediction(span)
+        if prediction is not None or items is not None:
+            busy = set(consumer.cores)
+            free = [core for core in span.beside if core not in busy]
+            carry.ahead = fused_kernels.lanes_ahead.Ahead(free, solve, prediction, items)
+            consumer = carry.ahead.extend(consumer)
+    _, carry.injection = _verify_span(layer, partial, gr_state, layer.attention_gr, consumer=consumer, held=held)
+    if held is not None:
+        ttnn.deallocate(held.region)
+    return carry
+
+
 def _span_to_attention(layer, partial, gr_state, residual_owner, next_layer, next_verify, *, next_generic, selectors):
     """The boundary into ``next_layer``'s attention half."""
 
     gr = next_layer.attention_gr
     carry = _VerifySpanCarry(gr_state.residual, residual_owner, None)
     if isinstance(next_layer.attention, Qwen38TTNNGDN):
-        if selectors is not None:
-            # the projection replaces the rows the commit reads
-            next_layer.attention.commit_rows(
-                next_generic.attention,
-                next_verify.attention,
-                selectors,
-                step_committed_rows=next_verify.gdn_step_anchor,
-            )
+        _commit_before_span(next_layer, next_verify, next_generic, selectors)
         consumer, carry.projected = fused_kernels.gdn_in.verify_consumer(next_layer.attention, next_verify.attention)
         _, carry.injection = _verify_span(layer, partial, gr_state, gr, consumer=consumer)
     else:
@@ -1522,8 +1652,14 @@ def _span_to_attention(layer, partial, gr_state, residual_owner, next_layer, nex
     return carry
 
 
-def _span_to_end(layer, partial, gr_state, residual_owner, final_mixer, rows: int) -> _VerifySpanEnd:
-    """The boundary into the final mixer: its read of the residual rows."""
+def _span_to_end(layer, partial, gr_state, residual_owner, final_mixer, rows: int, head=None) -> _VerifySpanEnd:
+    """The boundary into the final mixer: its read of the residual rows, with ``head`` (:func:`_span_head`) beside it."""
+
+    if head is not None:
+        consumer, maxima = head(fused_kernels.gr_span.resources(layer.mlp.mesh_device))
+        _, injection = _verify_span(layer, partial, gr_state, final_mixer.span_read, consumer=consumer)
+        _deallocate(injection)
+        return _VerifySpanEnd(gr_state.residual, residual_owner, None, maxima)
 
     hidden_rows, injection = _verify_span(
         layer,
@@ -1551,49 +1687,68 @@ def _forward_layer_verify_spanned(
     selectors,
     following=None,
     final_mixer=None,
+    head=None,
 ):
     """:func:`_forward_layer_verify` with each half's reduce-scatter, GR write, next GR read and gather as one program.
 
     ``residual``: the residual rows (consumed) or the previous layer's :class:`_VerifySpanCarry`. ``following``: the next
     layer, its verify and its generic state, when this layer's MoE half ends in the boundary into that layer's
     attention half (then a carry is returned). ``final_mixer``: the MoE half ends in that mixer's read (then a
-    :class:`_VerifySpanEnd` is returned). Neither: the residual rows are returned. The draft's one row runs as the first
-    of four (the programs' rows); the others hold no valid values."""
+    :class:`_VerifySpanEnd` is returned), with ``head`` that head beside it. Neither: the residual rows are returned. The draft's one row runs as the first
+    of four (the programs' rows); the others hold no valid values. With :class:`_LaneRows` as ``qsa_verify`` every
+    boundary into an attention half is :func:`_rows_span_into`."""
 
     rows = layer_verify.rows
     carry = residual if isinstance(residual, _VerifySpanCarry) else None
-    attention = layer.attention
-    gdn = isinstance(attention, Qwen38TTNNGDN)
+    attention, mesh = layer.attention, layer.mlp.mesh_device
+    gdn, lanes = isinstance(attention, Qwen38TTNNGDN), isinstance(qsa_verify, _LaneRows)
+    span = fused_kernels.gr_span.resources(mesh)
+    packed = span.packed if lanes else fused_kernels.row_ccl.packed_partial(mesh)
     if carry is None:
         residual, residual_owner = _verify_ple(
             layer, residual, generic_state, layer_verify, prepared_ple_rows, selectors
         )
+        if gdn or lanes:
+            _commit_before_span(layer, layer_verify, generic_state, selectors)
+        if lanes:
+            whole = Qwen38TTNNGatedResidualState(residual=residual, injection=None)
+            carry = _rows_span_into(qsa_verify.solve, layer, layer_verify, None, whole, residual_owner)
+    elif layer.ple is not None or prepared_ple_rows is not None:
+        raise RuntimeError("the PLE injection reads the residual rows in front of the attention half")
+    if carry is None:
+        carry = _VerifySpanCarry(residual, residual_owner, None)
         attention_input, gr_state = layer.attention_gr.read_rows(residual, flat_views=True, valid_rows=rows)
     else:
-        if layer.ple is not None or prepared_ple_rows is not None:
-            raise RuntimeError("the PLE injection reads the residual rows in front of the attention half")
         residual_owner = carry.residual_owner
         attention_input = None
         gr_state = Qwen38TTNNGatedResidualState(residual=carry.residual, injection=carry.injection)
+    prediction = None if carry.ahead is None else carry.ahead.prediction
+    partial, partial_owner = packed, None
+    if not gdn and selectors is not None:
+        attention.commit_verify(layer_verify.attention, selectors)
     if gdn:
-        if selectors is not None and carry is None:
-            attention.commit_rows(
-                generic_state.attention,
-                layer_verify.attention,
-                selectors,
-                step_committed_rows=layer_verify.gdn_step_anchor,
-            )
         attention.forward_rows_partial(
             generic_state.attention,
             layer_verify.attention,
             hidden_rows=attention_input,
-            projected=None if carry is None else carry.projected,
+            projected=carry.projected,
+            prediction=prediction,
+            held=None if carry.ahead is None else carry.ahead.items,
+            packed=packed,
         )
-        partial, partial_owner = fused_kernels.row_ccl.packed_partial(attention.mesh_device), None
+    elif lanes:
+        attention.forward_rows_partial(
+            carry.projected,
+            generic_state.attention,
+            layer_verify.attention,
+            rope_rows,
+            qsa_verify.position_row,
+            qsa_verify.active_row,
+            rows=rows,
+            project=(qsa_verify.solve, packed, prediction),
+        )
     else:
-        if selectors is not None:
-            attention.commit_verify(layer_verify.attention, selectors)
-        partial = partial_owner = attention.forward_verify_generic(
+        partial = attention.forward_verify_generic(
             attention_input,
             generic_state.attention,
             layer_verify.attention,
@@ -1604,36 +1759,50 @@ def _forward_layer_verify_spanned(
             verify=qsa_verify,
             constants=qsa_chunk_constants,
             live_rows=rows,
-            full_hidden=None if carry is None else carry.full_hidden,
+            full_hidden=carry.full_hidden,
             partial_only=True,
         )
-        if partial is fused_kernels.row_ccl.packed_partial(attention.mesh_device):
-            partial_owner = None  # persistent
+        partial_owner = None if partial is packed else partial  # the packed pages are persistent
     _deallocate(attention_input)
+    if carry.ahead is not None:
+        carry.ahead.deallocate()
 
     # the MoE half that ends in a boundary program leaves packed rows only: it can take its input from L1 as well
-    moe = layer_verify.moe
-    preload = moe.staged_preload() if following is not None or final_mixer is not None else None
-    if preload is None:
-        output = dict(out_memory_config=ttnn.L1_MEMORY_CONFIG, out_rows=rows)
-    else:
-        output = dict(preload=preload)
-    full_hidden, injection = _verify_span(layer, partial, gr_state, layer.mlp_gr, **output)
-    _deallocate(partial_owner)
-    gr_state = Qwen38TTNNGatedResidualState(residual=gr_state.residual, injection=injection)
+    moe, ends = layer_verify.moe, following is not None or final_mixer is not None
+    held = None
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
+        preload = moe.lanes_preload(span, *packed_experts) if ends and lanes else None
+        staged = preload is not None
+        if ends and not staged:
+            preload = moe.staged_preload()
+        if preload is None:
+            output = dict(out_memory_config=ttnn.L1_MEMORY_CONFIG, out_rows=rows)
+        else:
+            output = dict(preload=preload)
+        full_hidden, injection = _verify_span(layer, partial, gr_state, layer.mlp_gr, **output)
+        _deallocate(partial_owner)
+        gr_state = Qwen38TTNNGatedResidualState(residual=gr_state.residual, injection=injection)
+        moe_partial, moe_owner = packed, None
         if preload is None:
             moe_partial = moe_owner = moe.forward_rows_partial(full_hidden, *packed_experts)
+        elif staged:
+            if following is not None:
+                held = fused_kernels.gdn_in.WeightAhead.allocate(
+                    _attention_projection(following[0]), span, following[0].attention_gr.weights.span
+                )
+            moe.forward_lanes_staged(span, *packed_experts, preload.loading, held)
         else:
-            resources = fused_kernels.gr_span.resources(layer.mlp.mesh_device)
-            moe_partial, moe_owner = moe.forward_rows_staged(resources, *packed_experts), None
+            moe.forward_rows_staged(span, *packed_experts)
 
     if following is not None:
         next_layer, next_verify, next_generic = following
         _deallocate(moe_owner)  # its rows are in the packed pages
+        if lanes:
+            _commit_before_span(next_layer, next_verify, next_generic, selectors)
+            return _rows_span_into(qsa_verify.solve, next_layer, next_verify, packed, gr_state, residual_owner, held)
         return _span_to_attention(
             layer,
-            fused_kernels.row_ccl.packed_partial(layer.mlp.mesh_device),
+            packed,
             gr_state,
             residual_owner,
             next_layer,
@@ -1642,7 +1811,7 @@ def _forward_layer_verify_spanned(
             selectors=selectors,
         )
     if final_mixer is not None:
-        end = _span_to_end(layer, moe_partial, gr_state, residual_owner, final_mixer, rows)
+        end = _span_to_end(layer, moe_partial, gr_state, residual_owner, final_mixer, rows, head)
         _deallocate(moe_owner)
         return end
     moe_hidden = moe.reduce_rows_partial(moe_partial)
@@ -1678,10 +1847,22 @@ def _draft_spans(model: Qwen38TTNNTextModel, alignment, draft) -> bool:
 
 
 def _forward_backbone_verify(
-    model, residual, state, verify, *, rope_rows, qsa_verify, selectors, layer_done, final_mixer=None, layers=None
+    model,
+    residual,
+    state,
+    verify,
+    *,
+    rope_rows,
+    qsa_verify,
+    selectors,
+    layer_done,
+    final_mixer=None,
+    head=None,
+    layers=None,
 ):
     """The backbone layers of a verify pass; ``layer_done(index)`` after each layer's ops. ``final_mixer``: returns
     ``(residual rows, their owner, that mixer's output rows)``, read in the last layer's program where the boundaries run as programs.
+    ``head``: the head to run beside that read (:func:`_span_head`); the rows are then a :class:`_VerifySpanEnd`.
     ``layers``: a part of the layers that ends or starts at the PLE layer (its rows are read in front of it)."""
 
     spanned = _verify_spans(model, model.layers[0], verify)
@@ -1702,7 +1883,10 @@ def _forward_backbone_verify(
                 inputs["following"] = (model.layers[following], verify.layers[following], state.layers[following])
             elif following == BACKBONE_LAYERS and final_mixer is not None:
                 inputs["final_mixer"] = final_mixer if final_mixer.span_read is not None else None
-            residual = _forward_layer_verify_spanned(layer, residual, state.layers[index], layer_verify, **inputs)
+                inputs["head"] = head
+            residual = _forward_layer_verify_spanned(
+                layer, residual, state.layers[index], layer_verify, **inputs
+            )
         layer_done(index)
     return residual if final_mixer is None else _final_rows(residual, final_mixer)
 
@@ -1711,11 +1895,44 @@ def _final_rows(output, final_mixer) -> tuple[Any, Any, Any]:
     """``(residual rows, the tensor that owns their buffer, final mixer output rows)`` of a last layer's output."""
 
     if isinstance(output, _VerifySpanEnd):
-        return output.residual, output.residual_owner, output.hidden_rows
+        return output.residual, output.residual_owner, output if output.maxima is not None else output.hidden_rows
     return output, output, final_mixer.rows(output, flat_views=True)
 
 
-def _verify_ple(layer, residual, generic_state, layer_verify, prepared_ple_rows, selectors) -> tuple[Any, Any]:
+def _release_rows(hidden) -> None:
+    """The final mixer's rows of :func:`_final_rows`, once their head has run (its maxima are released there)."""
+
+    if not isinstance(hidden, _VerifySpanEnd):
+        _deallocate(hidden)
+
+
+def _span_head(model, verify: Qwen38TTNNVerifyState, final_mixer, rows: int, held=None, holding=None, blocks: int = 0) -> Any:
+    """The LM head on ``rows`` rows beside ``final_mixer``'s read (``fused.lanes_head``), whose maxima ``greedy_rows`` takes:
+    ``span -> (consumer, maxima)``, or None where it runs by itself. ``held``: the ``lanes_head.Held`` it finds in L1;
+    ``holding``: the list that takes the one it leaves there, ``blocks`` in all, allocated when the program is built; what
+    is in the list it finds and extends."""
+
+    if verify.solve is None or verify.alignment.first_embedding is None or final_mixer.span_read is None:
+        return None
+    lanes_head = fused_kernels.lanes_head
+    weight = getattr(model.model_io.lm_head.weights, "lm_head_blocked", None)
+    if not lanes_head.serves(fused_kernels.gr_span.resources(model.mesh_device), weight, rows):
+        return None
+
+    def head(span):
+        fill = holding is not None and blocks > 0
+        if fill:
+            holding[:] = [lanes_head.Held.allocate(span, blocks, *holding)]
+        found = holding[-1] if fill else held
+        depth = lanes_head.DEPTH if found is None else HELD_HEAD_DEPTH
+        return lanes_head.consumer(span, weight, rows, found, fill=fill, depth=depth)
+
+    return head
+
+
+def _verify_ple(
+    layer, residual, generic_state, layer_verify, prepared_ple_rows, selectors
+) -> tuple[Any, Any]:
     """The PLE layer's injection into the residual rows (any other layer: the rows as they are); returns the rows and
     the tensor that owns their buffer."""
 
@@ -1729,6 +1946,10 @@ def _verify_ple(layer, residual, generic_state, layer_verify, prepared_ple_rows,
         layer.ple.commit_rows(layer_verify.ple, selectors)
     generic_state.ple.token_context = None
     rows = layer_verify.rows
+    if layer.ple.rows_program is not None and rows == fused_kernels.ple_rows.ROWS:  # in place
+        state = layer_verify.ple
+        layer.ple.rows_program(residual, prepared_ple_rows.embedding_rows, state.history, state.normalized)
+        return residual, residual
     head = ttnn.slice(
         residual,
         (0, 0, 0, 0),
@@ -1850,7 +2071,10 @@ def _forward_layer_verify(
     return residual
 
 
-def _embed_rows(model: Qwen38TTNNTextModel, token_row):
+def _embed_rows(model: Qwen38TTNNTextModel, token_row, verify=None):
+    table = _decode_table(model)
+    if getattr(verify, "solve", None) is not None and table is not None:
+        return fused_kernels.lane_ids.embed(token_row, table, rows=verify.rows, copies=RESIDUAL_BRANCHES)
     hidden = model.model_io.embedding.embed_device_token_rows(token_row)
     if _shape(hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify embedding rows have shape {_shape(hidden)}, expected {BLOCK_ROWS_SHAPE}")
@@ -1997,10 +2221,17 @@ def _greedy_head(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, hidd
     """The LM head on the real rows and ``fused/greedy_rows`` on its logits (``wanted``: its requests, with the ids'
     embedding rows), or None where the op chain serves."""
 
+    program = fused_kernels.greedy_rows
+    if isinstance(hidden_rows, _VerifySpanEnd):  # the head ran beside the mixer (:func:`_span_head`)
+        maxima = hidden_rows.maxima
+        result = program.greedy_rows(
+            program.resources(model.mesh_device), None, rows=rows, table=_decode_table(model), maxima=maxima, **wanted
+        )
+        _deallocate(maxima)
+        return result
     if verify.alignment is None or verify.alignment.first_embedding is None or _shape(hidden_rows)[2] != rows:
         return None
     logits = model.model_io.lm_head(hidden_rows)
-    program = fused_kernels.greedy_rows
     result = program.greedy_rows(
         program.resources(model.mesh_device), logits.tensor, rows=rows, table=_decode_table(model), **wanted
     )
@@ -2019,6 +2250,7 @@ def _forward_alignment(
     qsa_verify,
     selectors,
     embedding_rows=None,
+    holding: list | None = None,
 ):
     """The R alignment rows at P .. P + k: row j takes the target root at P + j and the target's prediction there,
     ``argmax_j``; returns ``d_1'`` (lane ``a`` of its argmaxes) and lands row ``a`` of its residuals in
@@ -2026,7 +2258,8 @@ def _forward_alignment(
 
     The tokens must be the argmaxes, not the shifted verify tokens ``[d_1 .. d_k, t']``: that form gives row a the
     rejected draft ``d_{a+1}`` whenever a < k. Rows past a are speculative and rewritten by the next pass.
-    ``embedding_rows``: the argmaxes' embedding rows, when the head already read them.
+    ``embedding_rows``: the argmaxes' embedding rows, when the head already read them. ``holding`` takes the head groups
+    that this pass's draft heads find in L1 (:class:`Qwen38TTNNVerifyOutput`'s ``held``).
     """
 
     alignment = verify.alignment
@@ -2049,6 +2282,7 @@ def _forward_alignment(
         forward_layer = _forward_layer_verify_spanned
         if alignment.final_mixer.span_read is not None:
             last = {"final_mixer": alignment.final_mixer}
+            last["head"] = _span_head(model, verify, alignment.final_mixer, verify.rows, holding=holding, blocks=DRAFT_HELD_BLOCKS)
     residual = forward_layer(
         alignment.layer,
         mixed,
@@ -2066,7 +2300,7 @@ def _forward_alignment(
         model, verify, hidden, rows=verify.rows, pick=accept.accepted_index, embedding=alignment.first_embedding
     )
     if head is not None:
-        _deallocate(hidden)
+        _release_rows(hidden)
         fused_kernels.greedy_rows.pick_row(residual, accept.accepted_index, alignment.residual)
         _deallocate(residual_owner)
         return head.lanes
@@ -2119,7 +2353,7 @@ def forward_verify_opening(
     try:
         selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants) if catch_up else None
         rope, qsa_verify = _verify_position_inputs(model, verify, state)
-        residual = _embed_rows(model, verify.token_row)
+        residual = _embed_rows(model, verify.token_row, verify)
         stage("prologue")
         residual = _forward_backbone_verify(
             model,
@@ -2177,6 +2411,13 @@ def forward_verify(
     if opening is None:
         opening = forward_verify_opening(model, verify, state, catch_up=catch_up, stage=stage, layer_done=layer_done)
     try:
+        if verify.ple_rows.host_rows is not None:
+            verify.ple_rows.host_rows.pull()
+        holding: list[Any] = []  # the LM head's blocks in L1, from this body's first head to the draft's last
+        head = None
+        if hidden_observer is None:
+            again = dict(holding=holding, blocks=ALIGNMENT_HELD_BLOCKS) if verify.alignment is not None else {}
+            head = _span_head(model, verify, model.final_mixer, verify.rows, **again)
         selectors, rope, qsa_verify = opening.selectors, opening.rope, opening.qsa_verify
         residual, residual_owner, hidden = _forward_backbone_verify(
             model,
@@ -2188,6 +2429,7 @@ def forward_verify(
             selectors=selectors,
             layer_done=layer_done,
             final_mixer=model.final_mixer,
+            head=head,
             layers=range(PLE_CHECKPOINT_LAYER, BACKBONE_LAYERS),
         )
         if hidden_observer is not None:
@@ -2205,7 +2447,7 @@ def forward_verify(
                 sentinel_tail=verify.accept_constants.sentinel_tail,
                 sentinel_row=_lane_sentinel_row(verify.accept_constants, verify.rows),
             )
-        _deallocate(hidden)
+        _release_rows(hidden)
         stage("head")
         if head is None:
             accept = accept_rows(argmax_lanes, verify.draft_lanes, verify.accept_constants)
@@ -2223,9 +2465,19 @@ def forward_verify(
                 qsa_verify=qsa_verify,
                 selectors=selectors,
                 embedding_rows=predicted_rows,
+                holding=holding,
             )
         stage("alignment")
         _deallocate(residual_owner)
+        if verify.solve is not None and fused_kernels.draft_glue.serves():
+            readback = fused_kernels.draft_glue.finish(
+                accept.accepted_lane, accept.next_token, first_draft, argmax_lanes, verify.accepted, state.position.scalar
+            )
+            _deallocate(first_draft, argmax_lanes)
+            accept.deallocate()
+            _release_pass_inputs(qsa_verify, rope, selectors)
+            stage("epilogue")
+            return Qwen38TTNNVerifyOutput(readback, held=holding[0] if holding else None)
         readback = ttnn.concat(
             [accept.accepted_lane, accept.next_token, first_draft, argmax_lanes], dim=3, memory_config=dram
         )
@@ -2248,14 +2500,17 @@ def forward_verify(
             raise RuntimeError("verify position advance did not write the resident scalar in place")
         _deallocate(advanced, advanced_next)
         accept.deallocate()
-        qsa_verify.deallocate()
-        rope.deallocate()
-        if selectors is not None:
-            selectors.deallocate()
+        _release_pass_inputs(qsa_verify, rope, selectors)
         stage("epilogue")
-        return Qwen38TTNNVerifyOutput(readback)
+        return Qwen38TTNNVerifyOutput(readback, held=holding[0] if holding else None)
     except BaseException as error:
         model._mark_poisoned("forward_verify", processed_layers, error)
+
+
+def _release_pass_inputs(*inputs) -> None:
+    for value in inputs:
+        if value is not None:
+            value.deallocate()
 
 
 def _capture_trace(mesh_device, cq_id: int, body: Callable[[], Any]) -> tuple[int, Any]:
@@ -2405,6 +2660,8 @@ def _verify_position_inputs(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerify
     """The verify rows' RoPE rows and QSA inputs at the device position P: everything from the fused lane derive, or the
     RoPE rows from the table lookups of the chunk form."""
 
+    if verify.solve is not None:
+        return _LaneRows.derive(model, verify.solve, state.position.scalar, state.position, rows=verify.rows)
     dram = ttnn.DRAM_MEMORY_CONFIG
     chunk_constants = verify.qsa_chunk_constants
     tables = _lane_derive_tables(model)
@@ -2476,7 +2733,7 @@ def forward_verify_head(
 
     try:
         selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
-        residual = _embed_rows(model, verify.token_row)
+        residual = _embed_rows(model, verify.token_row, verify)
         stage("prologue")
 
         def layer_done(layer_index: int) -> None:
@@ -2589,6 +2846,7 @@ def forward_verify_tail(
         else:
             accept = Qwen38TTNNAcceptResult(split.accept_tile, accepted_lane, split.accept_index, split.next_token)
         stage("prologue")
+        holding: list[Any] = []
         if verify.alignment is None:
             first_draft = verify.accept_constants.sentinel_lane
         else:
@@ -2601,6 +2859,7 @@ def forward_verify_tail(
                 rope_rows=rope,
                 qsa_verify=qsa_verify,
                 selectors=selectors,
+                holding=holding,
             )
         stage("alignment")
         readback = ttnn.concat(
@@ -2629,7 +2888,7 @@ def forward_verify_tail(
             if selectors is not None:
                 selectors.deallocate()
         stage("epilogue")
-        return Qwen38TTNNVerifyOutput(readback)
+        return Qwen38TTNNVerifyOutput(readback, held=holding[0] if holding else None)
     except BaseException as error:
         model._mark_poisoned("forward_verify_tail", 0, error)
 
@@ -2732,8 +2991,8 @@ def _read_coordinate0(tensor) -> torch.Tensor:
     return values
 
 
-# The split form's head row and pass row reach the host through D2H sockets on device (0, 0): the trace's last
-# program pushes the row into a pinned FIFO the host polls, in place of a command-queue read after the trace.
+# The split form's head row, and its and the fused form's pass row, reach the host through D2H sockets on device (0, 0):
+# the trace's last program pushes the row into a pinned FIFO the host polls, in place of a command-queue read after the trace.
 ROW_PUSH = os.environ.get("QWEN38_MTP_ROW_PUSH", "1") != "0"
 ROW_PUSH_PAGES = 2
 ROW_PUSH_PAGE_ALIGNMENT = 64
@@ -3027,6 +3286,37 @@ def capture_verify_sampled(
 # --------------------------------------------------------------------------- the commit body (split form)
 
 
+def _commit_histories(model, verify: Qwen38TTNNVerifyState, state: Qwen38TTNNTextModelGenericState) -> bool:
+    """:func:`forward_commit` as one program, where every GDN layer's next pass reads slot ``accepted`` itself: what is left
+    are the raw key histories of the QSA layers and the PLE history. False: not this pass's form, nothing done."""
+
+    glue = fused_kernels.draft_glue
+    layers = list(zip(model.layers, state.layers, verify.layers))
+    gdn = [entry for entry in layers if isinstance(entry[0].attention, Qwen38TTNNGDN)]
+    free = _commit_free_pairs(model, state, verify)
+    if not glue.serves() or verify.rows > glue.ROWS_MAX or len(free) != len(gdn):
+        return False
+    if any(scan.accepted is not None and scan.accepted is not verify.accepted for _, scan in free):
+        return False
+    qsa = [layer_verify.attention for layer, _, layer_verify in layers if not isinstance(layer.attention, Qwen38TTNNGDN)]
+    if verify.alignment is not None:
+        qsa.append(verify.alignment.verify_state.attention)
+    ple = [(generic_state, layer_verify.ple) for layer, generic_state, layer_verify in layers if layer.ple is not None]
+    glue.commit(
+        verify.accepted,
+        [(own.raw_history, own.raw_rows) for own in qsa],
+        [(own.history, own.normalized) for _, own in ple],
+        rows=verify.rows,
+    )
+    for generic_state, _ in ple:
+        generic_state.ple.token_context = None
+    for gdn_state, scan in free:
+        scan.accepted = verify.accepted
+        gdn_state.use_slice_order()
+        gdn_state.validate()
+    return True
+
+
 def forward_commit(
     model: Qwen38TTNNTextModel,
     verify: Qwen38TTNNVerifyState,
@@ -3051,6 +3341,9 @@ def forward_commit(
             observer(f"commit:{name}")
 
     try:
+        if _commit_histories(model, verify, state):
+            stage("histories")
+            return
         selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants)
         stage("selectors")
         for layer, generic_state, layer_verify in zip(model.layers, state.layers, verify.layers):
@@ -3393,8 +3686,14 @@ def forward_draft(
     dram = ttnn.DRAM_MEMORY_CONFIG
     processed_rows = 0
     try:
+        spanned = draft.generic_state is None and draft.ring_select_table is None and _draft_spans(model, alignment, draft)
+        # a row's history, rotary rows and input mixer do not need each other: one program
+        joined = spanned and verify.solve is not None and fused_kernels.draft_glue.serves()
+        joined = joined and alignment.input_mixer.serves_row()
+        beside: list[Any] = []
         if derive_history:
-            forward_draft_history(model, verify, draft)
+            with fused_kernels.program.collect() if joined else contextlib.nullcontext(beside) as beside:
+                forward_draft_history(model, verify, draft)
         glued = fused_kernels.draft_glue.serves() and alignment.first_embedding is not None and verify.drafts > 1
         if glued:
             next_token, drafts = None, []  # the assembly reads both off the readback row
@@ -3421,10 +3720,11 @@ def forward_draft(
                 ring_select_table=draft.ring_select_table,
             )
             stage("handoff")
-        spanned = generic_state is None and _draft_spans(model, alignment, draft)
         embedding = alignment.first_embedding  # of the first draft (None: from its id)
         for row in range(verify.drafts - 1):
-            position = state.position.scalar if row == 0 else ttnn.add(state.position.scalar, row, memory_config=dram)
+            position = state.position.scalar
+            if row and not joined:
+                position = ttnn.add(position, row, memory_config=dram)
             if generic_state is not None:
                 rope, qsa_inputs = _row_position_inputs(model, state, position)
                 if row == 0 and draft.ring_select_stack is not None:
@@ -3436,9 +3736,28 @@ def forward_draft(
                         draft.qsa_constants,
                         draft.ring_select_stack,
                     )
+            elif joined:
+                with fused_kernels.program.collect() as parts:
+                    if row:  # the previous draft row joins the history
+                        own = draft.qsa_state
+                        fused_kernels.draft_glue.history(
+                            draft.zero_accept, own.raw_history, own.raw_rows, own.raw_history, rows=1
+                        )
+                    rope, qsa_inputs = _LaneRows.derive(model, verify.solve, position, state.position, rows=1, step=row)
+                beside = [*beside, *parts]
             else:
-                if row:  # the previous draft row joins the history
+                if row and fused_kernels.draft_glue.serves():  # the previous draft row joins the history
+                    own = draft.qsa_state
+                    fused_kernels.draft_glue.history(
+                        draft.zero_accept, own.raw_history, own.raw_rows, own.raw_history, rows=1
+                    )
+                elif row:
                     qsa.commit_verify(draft.qsa_state, draft.advance_selectors)
+            if joined:
+                pass
+            elif generic_state is None and spanned and verify.solve is not None:
+                rope, qsa_inputs = _LaneRows.derive(model, verify.solve, position, state.position, rows=1)
+            elif generic_state is None:
                 shift_row = None
                 if DRAFT_LANE_ROPE and _lane_derive_tables(model) is not None:
                     shift_row = ttnn.multiply(state.position.ones_row, state.position.shift, memory_config=dram)
@@ -3468,7 +3787,11 @@ def forward_draft(
                 token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
                 embedding = model.model_io.embedding.embed_device_token(token_row)
                 _deallocate(token_row)
-            mixed_row = alignment.input_mixer(embedding, residual_row)
+            if joined:
+                mixed_row = alignment.input_mixer.row(embedding, residual_row, beside)
+                beside = []
+            else:
+                mixed_row = alignment.input_mixer(embedding, residual_row)
             if embedding is not alignment.first_embedding:
                 _deallocate(embedding)
             embedding = None
@@ -3483,7 +3806,7 @@ def forward_draft(
             else:
                 # The layer consumes its input tile: the pad is a view of mixed_row, so the layer's release of the view
                 # is the one release of that buffer (mixed_row itself is never deallocated).
-                mixed = _pad_rows(mixed_row, 1, label="MTP draft mixed row")
+                mixed = mixed_row if joined else _pad_rows(mixed_row, 1, label="MTP draft mixed row")
                 layer_inputs = dict(
                     prepared_ple_rows=None,
                     rope_rows=rope,
@@ -3499,9 +3822,11 @@ def forward_draft(
                         alignment.generic_state,
                         draft.layer_state,
                         final_mixer=alignment.final_mixer,
+                        head=_span_head(model, verify, alignment.final_mixer, 1, verify_output.held),
                         **layer_inputs,
                     )
-                    residual_row, hidden = mixed_row, end.hidden_rows
+                    residual_row = mixed_row
+                    hidden = end.hidden_rows if end.maxima is None else end
                 else:
                     residual = _forward_layer_verify(
                         alignment.layer, mixed, alignment.generic_state, draft.layer_state, **layer_inputs
@@ -3512,7 +3837,7 @@ def forward_draft(
                     residual_row.update_tensor_topology(residual.tensor_topology())
                     _deallocate(residual)
             stage(f"row-{row}:layer")
-            if _shape(residual_row) != MTP_RESIDUAL_SHAPE:
+            if _shape(residual_row) != (RESIDUAL_ROWS_SHAPE if joined else MTP_RESIDUAL_SHAPE):
                 raise RuntimeError(
                     f"draft residual row has shape {_shape(residual_row)}, expected {MTP_RESIDUAL_SHAPE}"
                 )
@@ -3520,7 +3845,7 @@ def forward_draft(
                 hidden = alignment.final_mixer(residual_row)
             head = _greedy_head(model, verify, hidden, rows=1)
             if head is not None:
-                _deallocate(hidden)
+                _release_rows(hidden)
                 drafts.append(head.lanes)
                 embedding = head.embedding
             else:
@@ -3533,11 +3858,12 @@ def forward_draft(
                 _deallocate(resolved)
                 drafts.append(_lane(resolved_lanes, 0))
                 _deallocate(resolved_lanes)
-            _deallocate(position if row else None)
+            _deallocate(position if row and not joined else None)
             qsa_inputs.deallocate()
             rope.deallocate()
             processed_rows += 1
             stage(f"row-{row}:head")
+        verify_output.release_held()
         if embedding is not alignment.first_embedding:
             _deallocate(embedding)  # of the last draft, which the next pass embeds with its token row
         if residual_row is not alignment.residual:
@@ -3626,12 +3952,14 @@ def read_pass_row(
     """Host readback (outside any trace, after a verify and the draft that followed it) of the pass row from
     coordinate 0: the verify's ``[a, t', d_1', argmaxes]`` and the assembled next verify tokens ``[t', d_1 .. d_k]``
     (whose first two lanes must be the verify's ``t'`` and ``d_1'``: the device token chain starts there).
-    ``reader``: read on its queue."""
+    ``push``: the draft pushed it; ``reader``: read on its queue."""
 
-    if reader is not None:
+    if push is not None:
+        values = push.read()
+    elif reader is not None:
         values = reader.read_pass_row(draft.pass_row)
     else:
-        values = push.read() if push is not None else _read_coordinate0(draft.pass_row).reshape(-1)
+        values = _read_coordinate0(draft.pass_row).reshape(-1)
     if values.numel() != PASS_ROW_WIDTH:
         raise RuntimeError(f"pass row readback has {values.numel()} lanes, expected {PASS_ROW_WIDTH}")
     readback = _verify_readback(values[:READBACK_WIDTH], rows=verify.rows)
@@ -3917,9 +4245,10 @@ class Qwen38TTNNMTPChain:
             raise TypeError("decide must be a callable")
         if early_reader is not None and not isinstance(early_reader, Qwen38TTNNEarlyRowsReader):
             raise TypeError("early_reader must be a Qwen38TTNNEarlyRowsReader")
-        if (head_push is not None or row_push is not None) and not traces.split:
-            raise ValueError("the pushed head and pass rows belong to the split form's traces")
+        if (head_push is not None and not traces.split) or (row_push is not None and traces.device_sampled):
+            raise ValueError("the pushed head row belongs to the split form's traces, the pass row not to the sampled one's")
         self.head_push, self.row_push = head_push, row_push
+        self._pulled = traces.form == "fused"  # the body that takes its n-gram rows itself (``verify.ple_rows.host_rows``)
         self.early_reader = early_reader
         ahead = early_reader is not None and enqueue is not None and commit_queue is None
         self.goes_on = goes_on if ahead and traces.verify_opening is not None else None
@@ -3965,7 +4294,7 @@ class Qwen38TTNNMTPChain:
         self._timed(segments, f"draft_{form}", lambda: launch(self.traces.draft))
         if self.row_push is not None:
             self.row_push.launched()
-        if self.goes_on is not None:
+        elif self.goes_on is not None:
             self.early_reader.draft_launched()
 
     def _open_ahead(self, accepted: int, segments: dict[str, int]) -> bool:
@@ -3988,7 +4317,9 @@ class Qwen38TTNNMTPChain:
         """The rest of the opened pass and its draft, on the tokens the draft assembled."""
 
         tokens, early_rows, self._early_rows = self.next_tokens, self._early_rows, None
-        write = functools.partial(write_verify_ple_rows, upload=self.early_reader.write_ple_rows, validate=False)
+        write = functools.partial(
+            write_verify_ple_rows, upload=self.early_reader.write_ple_rows, validate=False, pulled=self._pulled
+        )
         self._timed(segments, "ple_rows_late", lambda: write(self.model, self.verify, tokens, early=early_rows))
         self._timed(segments, "verify_enqueue", lambda: self.enqueue(self.traces.verify_first))
         self.early_reader.verify_launched()
@@ -4092,7 +4423,7 @@ class Qwen38TTNNMTPChain:
                 )
             if self.record_candidate_rows:
                 candidate_rows = self._timed(segments, "candidate_rows", lambda: read_candidate_rows(self.verify))
-        commit_verify_host(self.verify, readback.accepted)
+        commit_verify_host(self.verify, readback.accepted, validate=False)
         committed = list(readback.argmaxes[: readback.accepted + 1])
         first_eos = next((i for i, token in enumerate(committed) if token in self.eos_token_ids), None)
         if first_eos is not None:
@@ -4134,7 +4465,9 @@ class Qwen38TTNNMTPChain:
         ple_request_proof(self.model, "at the request start", defer_after=True)
         self._require_room()
         segments: dict[str, int] = {}
-        self._timed(segments, "host_inputs", lambda: write_verify_inputs(self.model, self.verify, tokens))
+        self._timed(
+            segments, "host_inputs", lambda: write_verify_inputs(self.model, self.verify, tokens, pulled=self._pulled)
+        )
         return self._finish_pass(tokens, segments)
 
     def step_forced(self, tokens: Sequence[int]) -> Qwen38TTNNMTPPassRecord:
@@ -4170,16 +4503,24 @@ class Qwen38TTNNMTPChain:
         elif self.traces.commit is not None:
             self._timed(segments, "commit_replay", lambda: self.replay(self.traces.commit))
         if forced_tokens is not None:  # writes every row itself; the early rows belong to the tokens it replaces
-            self._timed(segments, "host_inputs", lambda: write_verify_inputs(self.model, self.verify, tokens))
+            self._timed(
+                segments,
+                "host_inputs",
+                lambda: write_verify_inputs(self.model, self.verify, tokens, pulled=self._pulled),
+            )
         elif early_rows is not None:
             self._timed(
                 segments,
                 "ple_rows_late",
-                lambda: write_verify_ple_rows(self.model, self.verify, tokens, early=early_rows, validate=False),
+                lambda: write_verify_ple_rows(
+                    self.model, self.verify, tokens, early=early_rows, validate=False, pulled=self._pulled
+                ),
             )
         else:
             self._timed(
-                segments, "ple_rows", lambda: write_verify_ple_rows(self.model, self.verify, tokens, validate=False)
+                segments,
+                "ple_rows",
+                lambda: write_verify_ple_rows(self.model, self.verify, tokens, validate=False, pulled=self._pulled),
             )
         if self.commit_queue is not None:
             self._timed(segments, "commit_wait", self.commit_queue.wait_committed)  # the verify's fence

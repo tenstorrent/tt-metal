@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // qsa_lanes attention, reader (NCRISC): the union's chunks of this core as KV rows and masks, the query rows, then the
-// lane's maxima tile; on a merge core the gate rows and the landed partial tiles.
+// tile of the lane's maxima; on a merge core the gate rows and the landed partial tiles.
 // Compile-time args: 0 rows, 1 N, 2 tile rows of the query tensor, 3 KV rows per lane, 4 lists per lane, 5 first gate
 // tile,
 //   6 lanes, then TensorAccessorArgs query, kv, lists, qg.
-// Runtime args: 0 query, 1 kv, 2 lists, 3 qg addresses, 4 lane, 5 p, 6.. the last MERGES / 2 merges' NoC (x, y).
+// Runtime args: 0 query, 1 kv, 2 lists, 3 qg addresses, 4 lane, 5 p, 6-7 the shares of the
+// union (of ATTEND_SHARES) before this part's and its own, 8 the blocks of a chunk it reads (bits), 9.. the last MERGES / 2 merges' NoC (x, y).
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "attend.h"
@@ -15,7 +16,7 @@
 #endif
 
 void kernel_main() {
-    constexpr uint32_t rows = get_compile_time_arg_val(0), parts = get_compile_time_arg_val(1);
+    constexpr uint32_t rows = get_compile_time_arg_val(0), parts = get_compile_time_arg_val(1) - PART_FIRST;
     constexpr uint32_t query_rows = get_compile_time_arg_val(2), lane_rows = get_compile_time_arg_val(3);
     constexpr uint32_t lists = get_compile_time_arg_val(4), gate_first = get_compile_time_arg_val(5);
     constexpr uint32_t lanes = get_compile_time_arg_val(6);
@@ -39,20 +40,32 @@ void kernel_main() {
     for (uint32_t q = 0; q < lists; ++q) {
         total += counts[q];
     }
-    const uint32_t chunks = (total + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS;
-    const uint32_t live = chunks < parts ? chunks : parts;
-    const uint32_t mine = chunks > p ? (chunks - p + parts - 1) / parts : 0;
+    const uint32_t live = total < parts ? total : parts, part = p - PART_FIRST;
+    uint32_t first = 0, blocks = 0;  // of the union
+    if (p >= PART_FIRST && total >= SHARED_FROM * parts) {
+        const uint32_t before = get_arg_val<uint32_t>(6);
+        first = total * before / ATTEND_SHARES;
+        blocks = total * (before + get_arg_val<uint32_t>(7)) / ATTEND_SHARES - first;
+    } else if (p >= PART_FIRST) {  // so few that a share could be empty: the first parts take one more
+        const uint32_t each = total / parts, more = total % parts;
+        first = part * each + (part < more ? part : more);
+        blocks = each + (part < more ? 1 : 0);
+    }
+    const uint32_t mine = (blocks + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS;  // chunks
+    const uint32_t which = get_arg_val<uint32_t>(8);  // of a chunk's blocks this RISC reads, the writer the others
     for (uint32_t cb : {CB_FLAGC, CB_FLAGW}) {
         cb_reserve_back(cb, 1);
         words_at(get_write_ptr(cb))[0] = mine;
         words_at(get_write_ptr(cb))[1] = live;
+        words_at(get_write_ptr(cb))[2] = ~which;
+        words_at(get_write_ptr(cb))[3] = parts;
         cb_push_back(cb, 1);
     }
 
     if (mine != 0) {
         const uint32_t pieces = lists_l1 + COUNTS_BYTES + mine * CHUNK_BYTES;
         uint32_t piece = 0;
-        each_piece<lists>(counts, p, parts, mine, [&](uint32_t, uint32_t, uint32_t q, uint32_t index, uint32_t n) {
+        each_piece(counts, first, blocks, [&](uint32_t, uint32_t, uint32_t q, uint32_t index, uint32_t n) {
             const uint32_t at = (LIST_HEADER + index) * 4, from = at & ~15u, bytes = (at + n * 4 - from + 15) & ~15u;
             noc_async_read(list_pages.get_noc_addr(lane * lists + q, from), pieces + piece++ * PIECE_BYTES, bytes);
         });
@@ -80,7 +93,7 @@ void kernel_main() {
             own[e] = NONE;
         }
         piece = 0;
-        each_piece<lists>(counts, p, parts, mine, [&](uint32_t c, uint32_t e, uint32_t, uint32_t index, uint32_t n) {
+        each_piece(counts, first, blocks, [&](uint32_t c, uint32_t e, uint32_t, uint32_t index, uint32_t n) {
             const uint32_t* from = reinterpret_cast<const uint32_t*>(pieces + piece++ * PIECE_BYTES) + (index & 3);
             for (uint32_t i = 0; i < n; ++i) {
                 own[c * CHUNK_BLOCKS + e + i] = from[i];
@@ -94,13 +107,24 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* slots_free = words_at(get_semaphore(SEM_SLOT));
         volatile tt_l1_ptr uint32_t* halves = words_at(get_semaphore(SEM_HALF));
         const uint32_t kv_l1 = get_write_ptr(CB_KVROWS);
+        uint32_t asked = 0;
+        const auto ask = [&](uint32_t landed) {  // for every chunk that has a slot once the first `landed` are consumed
+            for (; asked < mine && asked < landed + KV_SLOTS; ++asked) {
+                cb_reserve_back(CB_KVROWS, (asked - landed + 1) * ROW_TILES);
+                *slots_free = asked + 1;  // the writer reads the chunk's other blocks
+                noc_async_read_set_trid(1 + asked % KV_SLOTS);
+                read_blocks(
+                    kv,
+                    lane * lane_rows,
+                    chunk_entries(lists_l1, asked),
+                    which,
+                    kv_l1 + (asked % KV_SLOTS) * ROW_TILES * TILE_BF16);
+            }
+        };
+        ask(0);
+        // while they are on their way, the masks: -inf at the row's columns 4 e .. 4 e + 3 it does not see, for every head
         for (uint32_t c = 0; c < mine; ++c) {
-            cb_reserve_back(CB_KVROWS, ROW_TILES);
-            *slots_free = c + 1;  // the writer reads the chunk's second half
             const uint32_t* entries = chunk_entries(lists_l1, c);
-            read_blocks(
-                kv, lane * lane_rows, entries, 0, CHUNK_BLOCKS / 2, kv_l1 + (c % KV_SLOTS) * ROW_TILES * TILE_BF16);
-            // -inf at the row's columns 4 e .. 4 e + 3 it does not see, for every head
             volatile tt_l1_ptr uint32_t* mask = words_at(masks + c * TILE_BF16);
             for (uint32_t e = 0; e < CHUNK_BLOCKS; ++e) {
                 for (uint32_t j = 0; j < rows; ++j) {
@@ -118,15 +142,19 @@ void kernel_main() {
                     }
                 }
             }
-            noc_async_read_barrier();
+        }
+        invalidate_l1_cache();  // a fence: the masks' stores are in L1 before the compute may read them
+        cb_push_back(CB_MASK, mine);
+        for (uint32_t c = 0; c < mine; ++c) {
+            ask(c);
+            noc_async_read_barrier_with_trid(1 + c % KV_SLOTS);
             noc_semaphore_wait_min(halves, c + 1);
             cb_push_back(CB_KVROWS, ROW_TILES);
-            invalidate_l1_cache();  // a fence: the mask's stores are in L1 before the compute may read it
-            cb_push_back(CB_MASK, 1);
         }
+        noc_async_read_set_trid(0);
     }
 #if defined(ATTEND_STAGE)
-    const auto last = [](uint32_t i) { return get_arg_val<uint32_t>(6 + MERGES + i); };
+    const auto last = [](uint32_t i) { return get_arg_val<uint32_t>(9 + MERGES + i); };
     out_column::own_reads_done(last);
 #endif
     if (p < MERGES) {
@@ -151,26 +179,38 @@ void kernel_main() {
 #endif
     if (mine != 0) {
         cb_reserve_back(CB_MSTAR, 1);
-        noc_semaphore_wait_min(words_at(get_semaphore(SEM_MSTAR)), 1);
+        // the maxima, a 16-bit key a row, to a tile with each on its whole row
+        volatile tt_l1_ptr uint32_t* keys = words_at(get_write_ptr(CB_MLAND) + MSTAR_SLOT<parts> * MAX_SLOT_BYTES);
+        do {
+            invalidate_l1_cache();
+        } while (keys[MAX_SLOT_BYTES / 4 - 1] != MARK);
+        const uint32_t tile = get_write_ptr(CB_MSTAR);
+        for (uint32_t r = 0; r < HEADS * rows; ++r) {
+            const uint32_t bits = key_bits(r & 1 ? keys[r / 2] >> 16 : keys[r / 2] & 0xFFFF), pair = bits << 16 | bits;
+            for (uint32_t half = 0; half < 2; ++half) {
+                volatile tt_l1_ptr uint32_t* row = words_at(tile + half_row(r, half));
+#pragma GCC unroll 8
+                for (uint32_t w = 0; w < 8; ++w) {
+                    row[w] = pair;
+                }
+            }
+        }
+        invalidate_l1_cache();  // a fence: the stores are in L1 before the compute may read them
         cb_push_back(CB_MSTAR, 1);
     }
 
     if (mine != 0) {  // half of the partial tiles; the writer sends the others on the other NoC
         noc_semaphore_wait_min(words_at(get_semaphore(SEM_O)), 1);
-        send_partials<HEADS * rows>(
-            get_read_ptr(CB_O),
-            get_write_ptr(CB_LAND) + 2 * p * TILE_BF16,
-            MERGES / 2,
-            MERGES,
-            [](uint32_t t, uint32_t to) {
-                const uint32_t merge = 6 + 2 * (t - MERGES / 2);
+        send_partials<HEADS * rows, parts>(
+            get_read_ptr(CB_O), get_write_ptr(CB_LAND), part, MERGES / 2, [](uint32_t t, uint32_t to) {
+                const uint32_t merge = 9 + 2 * (t - MERGES / 2);
                 return get_noc_addr(get_arg_val<uint32_t>(merge), get_arg_val<uint32_t>(merge + 1), to);
             });
     }
     if (p < MERGES) {
-        cb_reserve_back(CB_LAND, 2 * parts);
+        cb_reserve_back(CB_LAND, parts + sums_tiles(parts));
         noc_semaphore_wait_min(words_at(get_semaphore(SEM_LAND)), live);
-        cb_push_back(CB_LAND, 2 * parts);
+        cb_push_back(CB_LAND, parts + sums_tiles(parts));
     }
 #if defined(ATTEND_STAGE)
     out_column::arrive(last(1));

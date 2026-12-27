@@ -19,11 +19,11 @@
 
 constexpr uint32_t CB_LAND = 0, CB_KSUM = 1, CB_ROW = 2, CB_TOP = 3, CB_SHIFT = 4, CB_REC = 5;
 constexpr uint32_t CB_X = 6, CB_W = 7, CB_WD = 8, CB_GU = 9, CB_SCORE = 10, CB_H = 11, CB_PART = 12, CB_DONE = 13;
-constexpr uint32_t CB_RW = 14, CB_RP = 15, CB_OUT = 16, CB_CTL = 17, CB_LOG = 18, CB_EXPS = 19, CB_SCALER = 20;
-constexpr uint32_t CB_RECIP = 21, CB_WTS = 22, CB_SCRATCH = 23, CB_WS = 24, CB_WDS = 25, CB_SIG = 26;
+constexpr uint32_t CB_RW = 14, CB_RP = 15, CB_OUT = 16, CB_CTL = 17, CB_LOG = 18;
+constexpr uint32_t CB_WTS = 22, CB_SCRATCH = 23, CB_WS = 24, CB_WDS = 25, CB_SIG = 26;
 constexpr uint32_t CB_GUESS = 27;
 constexpr uint32_t SEM_PARTIALS = 0, SEM_OPEN = 1, SEM_GO = 2, SEM_LOGITS = 3, SEM_ROWS = 4, SEM_ROUTE = 5;
-constexpr uint32_t SEM_WEIGHTS = 6, SEM_SHARED = 7, SEM_HALF = 8, SEM_REST = 9;
+constexpr uint32_t SEM_SHARED = 7, SEM_HALF = 8, SEM_REST = 9;
 constexpr uint32_t SEM_GUESS = 10;                 // local: the guess core's expert + 1
 constexpr uint32_t SEM_LANDED = 11;                // local: the gate/up chunks in L1
 constexpr uint32_t SEM_AHEAD = 12, SEM_STOP = 13;  // a core that reads ahead may start / must not go on (EXPERT_AHEAD)
@@ -31,13 +31,17 @@ constexpr uint32_t SEM_READ = 14;                  // the leader: rectangle core
 
 constexpr uint32_t RECT_X = 10, RECT_CORES = 80, SCAN_CORES = 16, SHARED_CORES = 5, TOP_K = 10, K_QUARTERS = 4;
 constexpr uint32_t OUT_TILES = 80, K_TILES = 80, RUN_TILES = 20, GU_ROWS = 5, INTER_TILES = 5, BANKS = 8;
+constexpr uint32_t DOWN_STREAM = EXPERT_DOWN_STREAM;  // tiles of a shared core's down buffer
+constexpr uint32_t SHARED_COLUMNS = EXPERT_SHARED_COLUMNS;  // of its gate, up and scalar columns, the ones in L1
 // a unit's gate/up chunk: the four K quarters of its gate column, then of its up column
-constexpr uint32_t GU_CHUNK = 2 * K_TILES, GU_DEPTH = 3;
-// a down chunk: 16 output columns, tile (b, s) = column 8 (2 c + s) + b, five pages each, the first `width` of them the
+constexpr uint32_t GU_CHUNK = 2 * K_TILES, GU_DEPTH = EXPERT_DEPTH;
+// the columns of one expert that a core multiplies at once
+constexpr uint32_t PIECE = EXPERT_PIECE;
+// a down chunk: 16 output columns, tile (b, s) = column 8 (2 c + s) + b, PIECE pages each, the first `width` of them the
 // K tiles of the columns the core has of the expert; a core's part of one expert fills the buffer once
 constexpr uint32_t DOWN_CHUNKS = 5, DOWN_PAIR = 2, DOWN_COLUMNS = BANKS * DOWN_PAIR;
-constexpr uint32_t DOWN_CHUNK = DOWN_COLUMNS * INTER_TILES;
-// The rows' tiles are EXPERT_TILE_ROWS x 32 (16, or 8 for up to 8 rows: the rows of face 0, then of face 1): less to
+constexpr uint32_t DOWN_CHUNK = DOWN_COLUMNS * PIECE;
+// The rows' tiles are EXPERT_TILE_ROWS x 32 (16, 8 for up to 8 rows, or 4 for up to 4 staged ones: the rows of face 0, then of face 1): less to
 // unpack, less L1 and less to land than 32-row tiles.
 #ifndef EXPERT_TILE_ROWS
 #define EXPERT_TILE_ROWS 16
@@ -58,11 +62,17 @@ constexpr uint32_t MARK = 0x5E47A11Du;     // the word after a landed tile, writ
 constexpr uint32_t SLOT = TILE_BF16 + 16;  // CB_PART and CB_LAND pages: a tile and its mark
 constexpr uint32_t PADDING = 0xF149F2CAu;  // -1e30f: exp 0 in the softmax
 
-// the record: the experts to stream, their number first, then per row its experts and their softmax weights, then the
-// cores' landing slots (with the weights)
-constexpr uint32_t REC_UNION = 1, REC_IDS = 164, REC_STRIDE = 12;
-constexpr uint32_t REC_WEIGHTS = REC_IDS + 16 * REC_STRIDE, REC_SLOT = REC_WEIGHTS + 16 * REC_STRIDE;
-constexpr uint32_t REC_BYTES = (REC_SLOT + RECT_CORES + 1) * 4;
+// The record, in three multicasts, each ending in its mark (a packet lands in order; a rectangle core clears the marks
+// before the leader learns that it runs):
+// - every row's experts, the experts to stream and, as the mark, their number + 1;
+// - the rows' softmax weights (a row of the leader's CB_WTS tile each);
+// - the cores' landing slots: word REC_SLOT + i the active cores before core i, entry RECT_CORES all of them.  The units
+//   are 5 u + j over the record's union.
+constexpr uint32_t REC_IDS = 0, REC_STRIDE = 12, REC_UNION = REC_IDS + 16 * REC_STRIDE, REC_COUNT = REC_UNION + 160;
+constexpr uint32_t REC_WEIGHTS = 368, REC_WEIGHT_STRIDE = 16, REC_SLOT = REC_WEIGHTS + 17 * REC_WEIGHT_STRIDE;
+constexpr uint32_t REC_SLOTTED = REC_SLOT + RECT_CORES + 1, REC_BYTES = 4096;
+constexpr uint32_t rec_weighed(uint32_t rows) { return REC_WEIGHTS + rows * REC_WEIGHT_STRIDE; }
+static_assert(REC_WEIGHTS % 16 == 0 && REC_COUNT < REC_WEIGHTS && (REC_SLOTTED + 1) * 4 <= REC_BYTES);
 
 // The guess: the experts the last passes of this layer selected most often, a page the leader rewrites every pass:
 // GUESSES ids, then a byte of votes per expert (and predict.h's scale).  Cores read and multiply units of them before
@@ -74,8 +84,8 @@ constexpr uint32_t REC_BYTES = (REC_SLOT + RECT_CORES + 1) * 4;
 constexpr uint32_t GUESSES = EXPERT_GUESSES, GUESS_BYTES = (GUESSES * 4 + 63) / 64 * 64, EXPERTS = 512;
 constexpr uint32_t PAGE_BYTES = GUESS_BYTES + EXPERTS;
 constexpr uint32_t ARG_ENTRY = 0, ARG_FIRST = 1, ARG_UNITS = 2, ARG_LOADED = 3, ARG_SHARE = 4;
-// EXPERT_AHEAD: cores of this program, and idle ones, read the next program's weight (gdn_in/kernels/weight_ahead.h)
-// from when AHEAD_AFTER cores of the rectangle have read their units (the leader says so; earlier it would hold up the
+// EXPERT_AHEAD: cores of this program, and idle ones, read the next program's weight (gdn_in/kernels/weight_ahead.h):
+// AHEAD_BLOCKS blocks while the router runs, the others from when AHEAD_AFTER cores of the rectangle have read their units (the leader says so; earlier it would hold up the
 // other cores' reads) until the output columns are complete: a rectangle core's own, or for any other core that of the
 // rectangle core which names it (ARG_PARTNER: present or not, NoC x, y).
 constexpr uint32_t ARG_AHEAD = 6, ARG_PARTNER = ARG_AHEAD + 3;
@@ -87,10 +97,13 @@ constexpr uint32_t SHARES = EXPERT_SHARES, SHARE_BITS = 24, SHARE_PRE = 10, SHAR
 constexpr uint32_t unit_at(uint32_t share, uint32_t units) {
     return (share * SHARE_ONE >> SHARE_PRE) * units >> (SHARE_BITS - SHARE_PRE);
 }
+// The next piece of units [u, last): columns of one expert, at most PIECE.
+constexpr uint32_t piece_at(uint32_t u, uint32_t last) {
+    const uint32_t room = INTER_TILES - u % INTER_TILES, left = last - u < room ? last - u : room;
+    return left < PIECE ? left : PIECE;
+}
 static_assert(unit_at(SHARES, 5 * 160) == 5 * 160 && unit_at(SHARES, 5) == 5, "every unit has a core");
 constexpr uint32_t HOLDS_GUESS = 0x8000;  // in the leader's table of shares: the core has units of a guess
-// Word REC_SLOT + i of the record: the active cores before core i, its landing slot; entry RECT_CORES: all of them. The
-// units are 5 u + j over the record's union.
 
 constexpr uint32_t down_column(uint32_t tile) {
     const uint32_t chunk = tile / DOWN_COLUMNS, at = tile % DOWN_COLUMNS;
@@ -99,6 +112,7 @@ constexpr uint32_t down_column(uint32_t tile) {
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 #include "api/dataflow/dataflow_api.h"
+#include "../../kernels/bulk_read.h"
 #include "../../kernels/settle.h"
 #include "../../kernels/started.h"
 
@@ -179,30 +193,69 @@ FORCE_INLINE void stop_ahead() {
             1);
     }
 }
-// The core's reading, its region (0: none), bank and address at args `first`.  It ends after both flags: they are
-// written into this program's semaphores.
+// The core's reading, its region (0: none), bank and address at args `first`: what comes beside the router,
+// and the rest.  That ends after both flags: they are written into this program's semaphores.
+FORCE_INLINE void start_ahead(uint32_t first) {
+    if (const uint32_t to = get_arg_val<uint32_t>(first); to != 0) {
+        weight_ahead::start(get_arg_val<uint32_t>(first + 1), get_arg_val<uint32_t>(first + 2), to, AHEAD_BLOCKS);
+    }
+}
 FORCE_INLINE void read_ahead(uint32_t first) {
     if (const uint32_t to = get_arg_val<uint32_t>(first); to != 0) {
         noc_semaphore_wait_min(flag(SEM_AHEAD), 1);
-        weight_ahead::load(get_arg_val<uint32_t>(first + 1), get_arg_val<uint32_t>(first + 2), to, ahead_stopped);
+        weight_ahead::load(
+            get_arg_val<uint32_t>(first + 1), get_arg_val<uint32_t>(first + 2), to, AHEAD_BLOCKS, ahead_stopped);
         noc_semaphore_wait_min(flag(SEM_STOP), 1);
     }
 }
 #endif
-// `bytes` at `addr` to the same address of every core of `rects` rectangles, five common args each from `first`: the
+// The mark at `at` once the multicast that ends in it has landed.
+FORCE_INLINE uint32_t marked(volatile tt_l1_ptr uint32_t* at) {
+    uint32_t mark;
+    do {
+        invalidate_l1_cache();
+        mark = *at;
+    } while (mark == 0);
+    return mark;
+}
+// `bytes` at `from` to `addr` on every core of `rects` rectangles, five common args each from `first`: the
 // NoC corners and the core count.  Each rectangle is a run of Tensix columns: a multicast must not cross another
 // column.
-FORCE_INLINE void cast_to(uint32_t first, uint32_t rects, uint32_t addr, uint32_t bytes) {
+FORCE_INLINE void cast_to(uint32_t first, uint32_t rects, uint32_t from, uint32_t addr, uint32_t bytes) {
     for (uint32_t r = 0; r < rects; ++r, first += 5) {
         const uint32_t x0 = get_common_arg_val<uint32_t>(first), y0 = get_common_arg_val<uint32_t>(first + 1);
         const uint32_t x1 = get_common_arg_val<uint32_t>(first + 2), y1 = get_common_arg_val<uint32_t>(first + 3);
         const uint64_t to = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr)
                                            : get_noc_multicast_addr(x1, y1, x0, y0, addr);
         noc_async_write_barrier();
-        noc_async_write_multicast(addr, to, bytes, get_common_arg_val<uint32_t>(first + 4));
+        noc_async_write_multicast(from, to, bytes, get_common_arg_val<uint32_t>(first + 4));
     }
     noc_async_write_barrier();
 }
+// The sender of a core's partial tiles, 80 pages of CB_PART in compute's down order: the marks, which compute's packer
+// leaves alone, and the reducers' NoC coordinates are ready before the tiles are.
+struct Partials {
+    uint32_t reducer[OUT_TILES];
+
+    FORCE_INLINE void prepare(uint32_t rect_first) {
+        const uint32_t part = get_write_ptr(CB_PART);
+        for (uint32_t t = 0; t < OUT_TILES; ++t) {
+            words(part + t * SLOT + TILE_BF16)[0] = MARK;
+            reducer[t] = core_addr(rect_first, down_column(t), 0) >> NOC_ADDR_COORD_SHIFT;
+        }
+        settle(part + (OUT_TILES - 1) * SLOT + TILE_BF16);
+    }
+    // Tiles [t, t + count) to the reducers' landing slot at `to`, starting `rotate` in.
+    FORCE_INLINE void send(uint32_t part, uint32_t t, uint32_t count, uint32_t rotate, uint32_t to) const {
+        noc_async_write_one_packet_set_state(static_cast<uint64_t>(reducer[t]) << NOC_ADDR_COORD_SHIFT | to, SLOT);
+        for (uint32_t k = 0, at = t + rotate; k < count; ++k, at = at + 1 == t + count ? t : at + 1) {
+            while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+            }
+            NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, reducer[at]);
+            noc_async_write_one_packet_with_state(part + at * SLOT, to);
+        }
+    }
+};
 // The 80 partial tiles at `part` (compute's down order), each with its mark, to the reducers' landing slot `slot`.
 FORCE_INLINE void send_partials(uint32_t part, uint32_t land, uint32_t slot, uint32_t rect_first, uint32_t start) {
     for (uint32_t t = 0; t < OUT_TILES; ++t) {
@@ -225,7 +278,7 @@ FORCE_INLINE void read_gate_up(uint32_t weights, uint32_t expert, uint32_t j, ui
         // piece q = 4 column + quarter sits in bank q % 8, bank row q / 8
         const uint32_t run = (i + core) % (2 * K_QUARTERS), column = run / K_QUARTERS * INTER_TILES + j;
         const uint32_t q = K_QUARTERS * column + run % K_QUARTERS;
-        noc_async_read(
+        bulk_read(
             get_noc_addr_from_bank_id<true>(q % BANKS, weights + (expert * bank_rows + q / BANKS) * run_bytes),
             to + run * run_bytes,
             run_bytes);
@@ -241,10 +294,10 @@ FORCE_INLINE void read_down(uint32_t weights, uint32_t expert, uint32_t j0, uint
     constexpr uint32_t bank_rows = DOWN_CHUNKS * DOWN_PAIR;  // the split weight layout of eight banks
     for (uint32_t at = 0; at < DOWN_COLUMNS; ++at) {
         const uint32_t m = down_column(c * DOWN_COLUMNS + at);
-        noc_async_read(
+        bulk_read(
             get_noc_addr_from_bank_id<true>(
                 m % BANKS, weights + ((expert * bank_rows + m / BANKS) * INTER_TILES + j0) * TILE_BF4),
-            base + (c * DOWN_CHUNK + at * INTER_TILES) * TILE_BF4,
+            base + (c * DOWN_CHUNK + at * PIECE) * TILE_BF4,
             width * TILE_BF4);
     }
 }

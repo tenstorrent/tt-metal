@@ -191,16 +191,35 @@ class Resources:
         cores = [(x, y) for y in range(int(grid.y)) for x in range(int(grid.x))]
         return [c for c in cores if c not in {*self.workers, self.hub}]
 
-    def reserve_preload(self, bytes_per_core: int):
-        """The persistent L1 region (one address on every core) that :class:`Preload` fills, allocated before any trace."""
+    def reserve_preload(self, bytes_per_core: int, *, transient: bool = False):
+        """The persistent L1 region (one address on every core) that :class:`Preload` fills, allocated before any trace.
+        ``transient`` (always so for two users): it exists while the mesh's ``transient_l1`` group is allocated."""
 
         if self._preload is None:
-            shared = None if self._slots is None else transient_l1.group(self.mesh)
+            shared = transient_l1.group(self.mesh) if transient or self._slots is not None else None
             self._preload = halfprog.CastBuffer(self._placement, bytes_per_core, shared)
             self._preload_bytes = bytes_per_core
         if bytes_per_core != self._preload_bytes:
             raise ValueError(f"{NAME}'s preload region holds {self._preload_bytes} B a core, not {bytes_per_core}")
         return self._preload.tensor
+
+    def router_region(self):
+        """:meth:`reserve_preload`'s region, reserved before."""
+
+        return self._preload.tensor
+
+    def pack_in_l1(self) -> None:
+        """One user's partials between a half and its boundary program lie in the hub's own L1 while the mesh's
+        ``transient_l1`` group is allocated (else ``packed`` is ``row_ccl``'s, in DRAM)."""
+
+        kept, bytes_ = self.packed, row_ccl.slot_bytes(self.rows)
+        if self._slots is not None or int(kept.memory_config().buffer_type == ttnn.BufferType.L1):
+            raise RuntimeError(f"{NAME}: only one user's partials move to L1, once")
+        shard = ttnn.ShardSpec(halfprog.core_set([self.hub]), [TP_SIZE, bytes_ // 2], ttnn.ShardOrientation.ROW_MAJOR)
+        config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        shape = (1, 1, TP_SIZE, bytes_ // 2)
+        make = lambda: fp.allocate(shape, BF16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, config)  # noqa: E731
+        transient_l1.group(self.mesh).add(make, lambda t: setattr(self, "packed", kept if t is None else t))
 
     def started(self, raisers: int) -> tuple[int, int]:
         """The hub's (started, calls) pair for programs with ``raisers`` raising cores."""
@@ -317,7 +336,7 @@ def program(
     if region_w is not None:
         i = next(i for i, cb in enumerate(cbs) if cb.format_descriptors[0].buffer_index == CB_W)
         cbs[i] = fp.cb_on_tensor(CB_W, region_w, BF8, T8, WEIGHT_TILES, workers)
-    held_define = [] if held is None else [("GR_SPAN_HELD", str(held.count_address(WEIGHT_TILES)))]
+    held_define = [] if held is None else [("GR_SPAN_HELD", str(held.count))]
     semaphores = [fp.semaphore_descriptor(i, everyone) for i in range(SEMAPHORES)]
 
     first, last = noc(res.workers[0]), noc(res.workers[-1])

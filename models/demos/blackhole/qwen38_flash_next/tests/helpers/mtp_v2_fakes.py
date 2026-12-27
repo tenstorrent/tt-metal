@@ -584,13 +584,14 @@ def install_source_chunk_fake(monkeypatch, chunk):
 
 class FakePLEStage:
     """Stands in for ``mtp_v2._PLEHostStage``: the fake tensors have no ``host_buffer`` (which the persistent host stage
-    addresses shard by shard), so this keeps the written row blocks and builds the host tensor with the fake
+    addresses shard by shard), so this keeps the written row blocks (int64 words of bf16 rows) and builds the host tensor with the fake
     ``from_torch``."""
 
     def __init__(self, fake_ttnn, mesh_shape, model) -> None:
         self.fake_ttnn, self.mesh_shape, self.model, self.blocks = fake_ttnn, mesh_shape, model, {}
 
-    def write(self, offset, rows) -> None:
+    def write(self, offset, words) -> None:
+        rows = torch.from_numpy(words.copy()).view(torch.bfloat16).reshape(1, 1, len(words), -1)
         self.blocks = {start: block for start, block in self.blocks.items() if start < offset} | {offset: rows}
 
     @property

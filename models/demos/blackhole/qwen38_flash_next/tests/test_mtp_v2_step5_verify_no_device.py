@@ -538,8 +538,12 @@ def test_every_layer_commits_the_previous_pass_before_its_new_rows() -> None:
     assert ple_calls.index("layer.ple.commit_rows") < ple_calls.index("layer.ple.inject_rows")
     assert order["_verify_ple"] < order["layer.attention_gr.read_rows"]
     spanned = ordered_calls(functions["_forward_layer_verify_spanned"])
-    assert spanned.index("_verify_ple") < spanned.index("attention.commit_rows")
-    assert spanned.index("attention.commit_rows") < spanned.index("attention.forward_rows_partial")
+    # a GDN layer commits in front of the boundary into it, whose projection replaces the rows the commit reads
+    assert ordered_calls(functions["_commit_before_span"]) and "commit_rows" in str(
+        ordered_calls(functions["_commit_before_span"])
+    )
+    assert spanned.index("_verify_ple") < spanned.index("_commit_before_span") < spanned.index("_rows_span_into")
+    assert spanned.index("_commit_before_span") < spanned.index("attention.forward_rows_partial")
     assert spanned.index("attention.commit_verify") < spanned.index("attention.forward_verify_generic")
     assert order["layer.attention.commit_rows"] < order["layer.attention.forward_rows"]
     assert order["layer.attention.commit_verify"] < order["layer.attention.forward_verify_generic"]

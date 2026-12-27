@@ -18,10 +18,11 @@ FORCE_INLINE void push_scores(volatile tt_l1_ptr uint32_t* rec, uint32_t expert)
     cb_reserve_back(CB_SCORE, 1);
     for (uint32_t r = 0; r < rows; ++r) {
         const uint32_t* ids = const_cast<const uint32_t*>(rec + REC_IDS + r * REC_STRIDE);
+        const uint32_t* weights = const_cast<const uint32_t*>(rec + REC_WEIGHTS + r * REC_WEIGHT_STRIDE);
         uint32_t weight = 0;
         for (uint32_t k = 0; k < TOP_K; ++k) {
             if (ids[k] == expert) {
-                weight = ids[REC_WEIGHTS - REC_IDS + k];
+                weight = weights[k];
                 break;
             }
         }
@@ -85,8 +86,14 @@ void kernel_main() {
     for (uint32_t s = 0; s < SHARED_CORES + RECT_CORES; ++s) {
         words(land + s * SLOT + TILE_BF16)[0] = 0;
     }
+    volatile tt_l1_ptr uint32_t* rec = words(get_write_ptr(CB_REC));
+    rec[REC_COUNT] = rec[rec_weighed(rows)] = rec[REC_SLOTTED] = 0;
     settle(land + (SHARED_CORES + RECT_CORES - 1) * SLOT + TILE_BF16);
+    settle(get_write_ptr(CB_REC) + REC_SLOTTED * 4);
+    *flag(SEM_ROUTE) = 1;  // the reader may look at them
     noc_semaphore_inc(core_addr(scan_first, 0, get_common_arg_val<uint32_t>(3)), 1);
+    Partials partials;
+    partials.prepare(rect_first);
     noc_async_read_barrier();
     if constexpr (staged) {
     } else if (x < 8) {
@@ -108,32 +115,22 @@ void kernel_main() {
         stream_down(get_common_arg_val<uint32_t>(4), guess, get_arg_val<uint32_t>(ARG_FIRST), guess_units);
     }
 
-    noc_semaphore_wait_min(flag(SEM_ROUTE), 1);
-    invalidate_l1_cache();
-    volatile tt_l1_ptr uint32_t* rec = words(get_write_ptr(CB_REC));
-    const uint32_t units = rec[0] * INTER_TILES, first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
+    const uint32_t units = (marked(rec + REC_COUNT) - 1) * INTER_TILES, first = unit_at(get_arg_val<uint32_t>(ARG_SHARE), units);
     const uint32_t last = unit_at(get_arg_val<uint32_t>(ARG_SHARE + 1), units);
     cb_reserve_back(CB_CTL, 1);
     words(get_write_ptr(CB_CTL))[0] = first;
     words(get_write_ptr(CB_CTL))[1] = last;
     fence();
     cb_push_back(CB_CTL, 1);
-    noc_semaphore_wait_min(flag(SEM_WEIGHTS), 1);
-    invalidate_l1_cache();
-    const uint32_t senders = SHARED_CORES + rec[REC_SLOT + RECT_CORES];
-    cb_reserve_back(CB_CTL, 1);
-    words(get_write_ptr(CB_CTL))[0] = senders;
-    fence();
-    cb_push_back(CB_CTL, 1);
     if (last != first || guess_units != 0) {
         const auto each_expert = [&](auto&& f) {
             for (uint32_t u = first; u < last;) {
-                const uint32_t j0 = u % INTER_TILES, left = last - u, room = INTER_TILES - j0;
-                const uint32_t width = left < room ? left : room;
+                const uint32_t j0 = u % INTER_TILES, width = piece_at(u, last);
                 f(rec[REC_UNION + u / INTER_TILES], j0, width);
                 u += width;
             }
         };
+        marked(rec + rec_weighed(rows));
         if (guess_units != 0) {
             push_scores(rec, guess);
         }
@@ -149,7 +146,12 @@ void kernel_main() {
         noc_semaphore_inc(core_addr(scan_first, 0, get_semaphore(SEM_READ)), 1);
 #endif
         cb_wait_front(CB_DONE, 1);  // the partial tiles are back at the buffer's base
-        send_partials(get_read_ptr(CB_PART), land, SHARED_CORES + rec[REC_SLOT + core], rect_first, core);
+        marked(rec + REC_SLOTTED);
+        const uint32_t part = get_read_ptr(CB_PART), to = land + (SHARED_CORES + rec[REC_SLOT + core]) * SLOT;
+        for (uint32_t c = 0; c < DOWN_CHUNKS; ++c) {  // compute announces each chunk that has every expert's part
+            cb_wait_front(CB_DONE, c + 1);
+            partials.send(part, c * DOWN_COLUMNS, DOWN_COLUMNS, core % DOWN_COLUMNS, to);
+        }
     }
 #if defined(EXPERT_AHEAD)
     else {
@@ -158,6 +160,12 @@ void kernel_main() {
 #endif
 
     // reducer: the senders' tiles in slot order
+    marked(rec + REC_SLOTTED);
+    const uint32_t senders = SHARED_CORES + rec[REC_SLOT + RECT_CORES];
+    cb_reserve_back(CB_CTL, 1);
+    words(get_write_ptr(CB_CTL))[0] = senders;
+    fence();
+    cb_push_back(CB_CTL, 1);
     for (uint32_t s = 0; s < senders; ++s) {
         volatile tt_l1_ptr uint32_t* mark = words(land + s * SLOT + TILE_BF16);
         do {

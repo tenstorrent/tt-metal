@@ -36,18 +36,27 @@ BANKS = 8
 EXPERTS = 512
 INTER_TILES = 5  # a chip's intermediate tile columns of an expert: its work units
 GUESS_COLUMN = 8  # the rectangle's columns from here on have no part in the router
-PAIR = ((0, 3), (3, 2))  # an expert on two cores: (first unit, units)
-UP_UNITS, UP_BYTES = 3, 160 * 576  # CB_W: units in flight, a unit's gate/up tiles
-DOWN_BYTES = 5 * 80 * 576  # CB_WD: a chip's down tiles of one expert
+SPLITS = (((0, 2), (2, 2), (4, 1)), ((0, 3), (3, 2)))  # an expert on three cores or two: (first unit, units) each
+UP_BYTES, DOWN_BYTES = 160 * 576, 80 * 576  # a unit's gate/up and down tiles
 GUESSES_MAX = 64
-PRELOADED, READ_AHEAD = (
-    20,
-    8,
-)  # experts of the guess: in the program before (after LOAD_AFTER cycles), beside the router
+# experts of the guess: in the program before (after LOAD_AFTER cycles), beside the router
+PRELOADED, READ_AHEAD = 16, 0
 LOAD_AFTER, ROUTER_AFTER = 8 * 1350, 4 * 1350
+AHEAD_BLOCKS = 4  # of the next program's weight, read while the router runs
 AHEAD_AFTER = 72  # cores of the rectangle that have their units when the next program's weight starts
-SHARE_BASE, SHARE_STEP = 16, 5  # the shares grow with the row: the router's helpers in the first ones start late
+SHARE_HELD = 3  # of 4: the share of the other units for a core that has some of the guess
+DOWN_STREAM = 40  # of a shared core's 80 down tiles, the ones in L1 at a time
+SHARED_COLUMNS = 3, 2  # and of its three gate, up and scalar columns, for one user's rows and for more
 SHORT_ROWS = 8  # up to this many rows run on 8 x 32 tiles, more on 16 x 32 (kernels/expert_rows.h)
+
+
+SCRATCH = 832  # bytes the scan cores rank a row in, before the leader's copy of the guess page (kernels/scan.cpp)
+
+
+def staged_tile_rows(rows: int) -> int:
+    """The height of the rows' tiles in ``gr_span``'s stage: one user's four rows or two users' eight."""
+
+    return SHORT_ROWS // 2 if rows <= SHORT_ROWS // 2 else SHORT_ROWS
 
 
 def _rect_cores() -> list[tuple[int, int]]:
@@ -83,6 +92,19 @@ def first_guess(mesh):
     )
 
 
+def forget(guesses: list) -> None:
+    """Every page of ``guesses`` back to :func:`first_guess`. Which core multiplies an expert depends on the guess, and with it
+    the order of the partial sums: a request that starts from this one gives the same bits each time."""
+
+    core = ttnn.CoreCoord(0, 0)
+    size = 4 * int(guesses[0].shape[-1])
+    runtime = [(core, [page.buffer_address() for page in guesses])]
+    compile_args = [len(guesses), GUESSES_MAX, size, *fp.accessor_args(guesses[0])]
+    kernel = _kernel("forget.cpp", _set([(0, 0)]), compile_args, [], ttnn.WriterConfigDescriptor(), [], runtime)
+    cb = fp.cb_descriptor(0, U32, size, 1, _set([(0, 0)]))
+    fp.run_program([guesses[0], *guesses], fp.program_descriptor([kernel], cbs=[cb]))  # an op has an input and an output
+
+
 @dataclass(frozen=True)
 class Roles:
     """What the rectangle's cores read: ``own[core]`` = (entry of the guess page, first unit, units, whether the program
@@ -91,6 +113,8 @@ class Roles:
     guesses: int
     own: dict
     shares: tuple
+    depth: int = 3  # CB_W: units in flight
+    piece: int = INTER_TILES  # units of one expert that a core multiplies at once, which CB_WD holds
 
     def args(self, core) -> list[int]:
         i = core[1] * RECT[0] + core[0]
@@ -119,14 +143,18 @@ def roles(preloading: frozenset | None = None) -> Roles:
         cores = [(x, y) for y in range(RECT[1]) for x in range(GUESS_COLUMN, RECT[0])]
         own = {core: (g, 0, INTER_TILES, 0) for g, core in enumerate(cores)}
         return Roles(len(cores), own, _shares(lambda x, y: 16 + 5 * y if x < GUESS_COLUMN else 0))
-    loading = [core for core in _rect_cores() if core in preloading][: 2 * PRELOADED]
-    window = [core for core in _rect_cores() if core not in preloading][: 2 * READ_AHEAD]
-    own = {}
-    for cores, loaded in ((loading, 1), (window, 0)):
-        for a, b in zip(cores[::2], cores[1::2]):
-            entry = len(own) // 2
-            own[a], own[b] = ((entry, first, units, loaded) for first, units in PAIR)
-    return Roles(len(own) // 2, own, _shares(lambda x, y: SHARE_BASE + SHARE_STEP * y))
+    own, entry = {}, 0
+    for loaded, most in ((1, PRELOADED), (0, READ_AHEAD)):
+        cores = [core for core in _rect_cores() if (core in preloading) == bool(loaded)]
+        count = min(most, len(cores) // 2)
+        while count:  # on three cores as many of them as leaves the others two
+            split = SPLITS[0] if len(cores) >= 2 * count + 1 else SPLITS[1]
+            for (first, units), core in zip(split, cores):
+                own[core] = (entry, first, units, loaded)
+            cores, entry, count = cores[len(split) :], entry + 1, count - 1
+    weigh = lambda x, y: SHARE_HELD if (x, y) in own else 4  # noqa: E731
+    widest = max(units for _, _, units, _ in own.values())
+    return Roles(entry, own, _shares(weigh), max(2, widest), widest)
 
 
 @dataclass(frozen=True)
@@ -142,12 +170,12 @@ class Loading:
     roles: Roles
 
 
-def preload(w_gate_up, w_down, guess, free) -> Loading:
-    """The guess's units that ``free`` cores, idle in the program before :func:`expert_rows`, read for it."""
+def preload(w_gate_up, w_down, guess, free, rows: int = SHORT_ROWS) -> Loading:
+    """The guess's units that ``free`` cores, idle in the program before :func:`expert_rows` of ``rows`` rows, read for it."""
 
     mesh = w_gate_up.device()
     plan = roles(frozenset(free))
-    holding = _rect_cores() + [(x, 8) for x in range(SHARED)]  # the shared cores' weights fit the regions too
+    holding = _rect_cores()
     cores = [core for core in _rect_cores() if plan.own.get(core, (0, 0, 0, 0))[3]]
     config = lambda size: ttnn.MemoryConfig(  # noqa: E731
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -157,13 +185,13 @@ def preload(w_gate_up, w_down, guess, free) -> Loading:
     region = lambda size: fp.allocate(  # noqa: E731
         (1, 1, len(holding), size // 4), U32, ttnn.ROW_MAJOR_LAYOUT, mesh, config(size)
     )
-    up, down = region(UP_UNITS * UP_BYTES), region(DOWN_BYTES)
+    up, down = region(plan.depth * UP_BYTES), region(plan.piece * DOWN_BYTES)
     common = [t.buffer_address() for t in (guess, w_gate_up, w_down, up, down)]
     compile_args = [split_runs_per_bank(BANKS)["w0_w1"], *fp.accessor_args(guess)]
 
     def build(router_args):
         runtime = [(ttnn.CoreCoord(*c), [*plan.args(c)[:3], *router_args(c)]) for c in cores]
-        defines = _defines(plan, SHORT_ROWS, staged=True) + [
+        defines = _defines(plan, staged_tile_rows(rows), staged=True) + [
             ("EXPERT_LOAD_AFTER", str(LOAD_AFTER)),
             ("EXPERT_ROUTER_AFTER", str(ROUTER_AFTER)),
         ]
@@ -191,9 +219,10 @@ class Prediction:
 
     @staticmethod
     def prepare(mesh, cores: list) -> tuple[int, int]:
-        """The start counts, made before any trace capture."""
+        """The start counts, made before any trace capture: a pair for each set of cores (one user and several predict on
+        different cores of the same mesh)."""
 
-        return started.started_globals(mesh, (NAME, "predict"), _set(cores))
+        return started.started_globals(mesh, (NAME, "predict", *sorted(tuple(c) for c in cores)), _set(cores))
 
     @property
     def io(self) -> list:
@@ -204,7 +233,7 @@ class Prediction:
 
         common = [self.w_router.buffer_address(), self.held.buffer_address(), *self._pieces()]
         runtime = [(ttnn.CoreCoord(*c), [i]) for i, c in enumerate(cores)]
-        defines = _defines(roles(frozenset(self.free)), SHORT_ROWS, staged=True) + [
+        defines = _defines(roles(frozenset(self.free)), staged_tile_rows(self.rows), staged=True) + [
             ("EXPERT_PREDICT_CORES", str(len(cores)))
         ]
         compile_args = [delay_us * 1350, fp.TILE_BYTES[self.w_router.dtype]]
@@ -217,8 +246,8 @@ class Prediction:
         return [bank | (row << 8) for bank, row in self.router_plan]
 
     def build(self, mesh, cores: list, stage, hub: tuple):
-        target, plan = _set(cores), roles(frozenset(self.free))
-        defines = _defines(plan, SHORT_ROWS, staged=True) + [("EXPERT_PREDICT_CORES", str(len(cores)))]
+        target, plan, tile_rows = _set(cores), roles(frozenset(self.free)), staged_tile_rows(self.rows)
+        defines = _defines(plan, tile_rows, staged=True) + [("EXPERT_PREDICT_CORES", str(len(cores)))]
         dtype, tile = self.w_router.dtype, fp.TILE_BYTES[self.w_router.dtype]
         start = self.prepare(mesh, cores)
         guess, page = self.guess.buffer_address(), (4 * plan.guesses + 63) // 64 * 64 + EXPERTS + 64
@@ -229,13 +258,13 @@ class Prediction:
         else:
             defines += [("PREDICT_HELD", "1")]
             router_cb = fp.cb_on_tensor(14, self.held, dtype, tile, router_pages, target)
-        short = dict(tile=(SHORT_ROWS, 32))
+        short = dict(tile=(tile_rows, 32))
         cbs = [
             fp.cb_descriptor(0, U32, 64 * EXPERTS // 32, 1, target),
             fp.cb_descriptor(5, U32, 64, 1, target),
-            fp.cb_descriptor(6, BF16, SHORT_ROWS * 64, 80, target, **short),
+            fp.cb_descriptor(6, BF16, tile_rows * 64, 80, target, **short),
             router_cb,
-            fp.cb_descriptor(18, BF16, SHORT_ROWS * 64, 2, target, **short),
+            fp.cb_descriptor(18, BF16, tile_rows * 64, 2, target, **short),
             fp.cb_descriptor(23, U32, page, 1, target),
         ]
         acc = fp.accessor_args(self.guess)
@@ -256,8 +285,14 @@ def _noc(mesh, cores) -> list[int]:
     return [v for c in cores for p in (mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c)),) for v in (p.x, p.y)]
 
 
+def _shared_columns(tile_rows: int) -> int:
+    return SHARED_COLUMNS[tile_rows >= SHORT_ROWS]
+
+
 def _defines(plan: Roles, tile_rows: int, staged: bool) -> list:
     named = (("EXPERT_GUESSES", plan.guesses), ("EXPERT_SHARES", plan.shares[-1]), ("EXPERT_TILE_ROWS", tile_rows))
+    named += (("EXPERT_DEPTH", plan.depth), ("EXPERT_PIECE", plan.piece), ("EXPERT_DOWN_STREAM", DOWN_STREAM))
+    named += (("EXPERT_SHARED_COLUMNS", _shared_columns(tile_rows)),)
     return [(name, str(value)) for name, value in named] + ([("EXPERT_STAGED", "1")] if staged else [])
 
 
@@ -328,7 +363,7 @@ def expert_rows(
         if tile_output
         else packed
     )
-    tile_rows = SHORT_ROWS if rows <= SHORT_ROWS else ROWS_MAX
+    tile_rows = staged_tile_rows(rows) if staged is not None else SHORT_ROWS if rows <= SHORT_ROWS else ROWS_MAX
     slot = tile_rows * 64 + 16  # a tile of the rows and its landing mark (kernels/expert_rows.h)
     plan = roles() if loaded is None else loaded.roles
     defines = _defines(plan, tile_rows, staged is not None)
@@ -363,13 +398,13 @@ def expert_rows(
         cb(4, FP32, tile(FP32), 1, scan_set),
         # the rectangle
         x_cb(rect_set),
-        *weights(7, BF4, UP_BYTES * UP_UNITS // tile(BF4), rect_set, "up"),
-        *weights(8, BF4, DOWN_BYTES // tile(BF4), rect_set, "down"),
-        half(9, BF16, 10, rect_set),
-        half(10, BF16, 8, rect_set),  # a score tile per expert of the core
-        half(11, BF16, 5, rect_set),
+        *weights(7, BF4, UP_BYTES * plan.depth // tile(BF4), rect_set, "up"),
+        *weights(8, BF4, DOWN_BYTES * plan.piece // tile(BF4), rect_set, "down"),
+        half(9, BF16, 2 * plan.piece, rect_set),
+        half(10, BF16, 8, rect_set),  # a score tile per piece of the core
+        half(11, BF16, plan.piece, rect_set),
         cb(12, BF16, slot, 80, rect_set, tile=(tile_rows, 32)),
-        cb(13, U32, 64, 1, rect_set),
+        cb(13, U32, 64, 5, rect_set),
         cb(14, w_router.dtype, tile(w_router.dtype), 20, rect_set)
         if staged is None
         else fp.cb_on_tensor(14, staged.router, w_router.dtype, tile(w_router.dtype), 20, rect_set),
@@ -379,8 +414,8 @@ def expert_rows(
         cb(27, U32, guess_bytes, 1, rect_set),
         # the shared cores
         x_cb(shared_set),
-        *weights(24, BF8, 240, shared_set, "up"),
-        *weights(25, BF8, 80, shared_set, "down"),
+        cb(24, BF8, tile(BF8), 80 * _shared_columns(tile_rows), shared_set),
+        cb(25, BF8, tile(BF8), DOWN_STREAM, shared_set),
         half(9, BF16, 2, shared_set),
         half(10, BF16, 1, shared_set),
         half(11, BF16, 1, shared_set),
@@ -388,8 +423,8 @@ def expert_rows(
         cb(13, U32, 64, 1, shared_set),
         half(26, BF16, 1, shared_set),
         # the scan cores
-        *(cb(i, FP32, tile(FP32), 1, scan_set) for i in (18, 19, 20, 21, 22)),
-        cb(23, U32, 384 + guess_bytes + EXPERTS, 1, scan_set),
+        *(cb(i, FP32, tile(FP32), 1, scan_set) for i in (18, 22)),
+        cb(23, U32, SCRATCH + guess_bytes + EXPERTS, 1, scan_set),
     ]
     noc = lambda cores: _noc(mesh, cores)  # noqa: E731
     beside, told, extra = [], [], lambda core: []  # noqa: E731
@@ -424,9 +459,11 @@ def expert_rows(
             ("EXPERT_AHEAD", str(len(beside))),
             ("AHEAD_OTHERS", str(len(told))),
             ("AHEAD_AFTER", str(AHEAD_AFTER)),
+            ("AHEAD_BLOCKS", str(AHEAD_BLOCKS)),
             *ahead.defines,
         ]
     )
+    ranking = [*moving, ("EXPERT_SCRATCH", str(SCRATCH))]
     kernels = [
         _kernel(
             "expert_reader.cpp",
@@ -489,12 +526,12 @@ def expert_rows(
             fidelity=ttnn.MathFidelity.HiFi2,
             fp32_dest=True,
         ),
-        _kernel("scan.cpp", scan_set, [rows, len(rect_casts), *acc(guess)], scan_common, reader, moving, scan_runtime),
-        _kernel("scan.cpp", scan_set, [rows, len(rect_casts), *acc(guess)], scan_common, writer, moving, scan_runtime),
+        _kernel("scan.cpp", scan_set, [rows, len(rect_casts), *acc(guess)], scan_common, reader, ranking, scan_runtime),
+        _kernel("scan.cpp", scan_set, [rows, len(rect_casts), *acc(guess)], scan_common, writer, ranking, scan_runtime),
         fp.compute_kernel(
             fp.kernel_source(NAME, "scan_compute.cpp"),
             scan_set,
-            [],
+            [rows],
             scan_runtime,
             defines=defines,
             fidelity=ttnn.MathFidelity.HiFi4,
@@ -512,7 +549,7 @@ def expert_rows(
         + [w_router, w_gate_up, w_down, shared_gate_up, shared_down, guess]
         + ([] if packed is None else [packed])
         + ([] if loaded is None else [loaded.up, loaded.down])
-        + ([] if ahead is None else [ahead.weight, ahead.span_weight, ahead.region])
+        + ([] if ahead is None else ahead.io)
         + ([out] if tile_output else [])
     )
     meta = fp.program_meta(NAME, "decode", outputs=((out, None),)) if tile_output else None

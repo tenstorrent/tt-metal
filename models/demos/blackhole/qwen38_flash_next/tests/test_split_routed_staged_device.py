@@ -77,6 +77,8 @@ def test_split_routed_staged(tp_harness):
             lanes = torch.zeros(ROWS, HIDDEN_SIZE)
             lanes[:rows] = host
             tiles = lanes.reshape(ROWS, 80, 2, 16).permute(1, 2, 0, 3).reshape(1, 1, 1, -1)
+            marks = int(stage.shape[3]) - tiles.shape[3]  # behind the rows; not read here
+            tiles = torch.nn.functional.pad(tiles, (0, marks))
             source = _upload(
                 mesh,
                 tiles.expand(1, 1, cores, -1).contiguous(),

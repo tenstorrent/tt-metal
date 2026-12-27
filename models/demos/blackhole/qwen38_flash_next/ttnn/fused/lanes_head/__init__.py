@@ -12,6 +12,7 @@ page per row, ties to the lowest id). The weight is ``lm_head``'s bank-blocked o
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import ttnn
 
@@ -23,6 +24,9 @@ BF8, BF16, U32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.uint32
 ENTRY_WORDS, PAIR_BYTES = 16, 16
 IN_FLIGHT = 2  # reads of 32 tiles a core
 CB_LAND, CB_X, CB_W, CB_LOGITS, CB_PAGE = range(5)  # kernels/lanes_head.h
+CB_HELD = 5, 6
+DEPTH = lm_head.K_TILES // lm_head.KB  # blocks of a core's stream buffer: a column group
+BLOCK_BYTES = lm_head.KB * lm_head.NC * fp.TILE_BYTES[ttnn.bfloat8_b]
 
 
 def serves(span, weight, rows: int) -> bool:
@@ -68,15 +72,51 @@ def _runs(cores: list, mesh) -> dict:
     return runs
 
 
-def consumer(span, weight, rows: int):
+@dataclass(frozen=True)
+class Held:
+    """The first blocks (:data:`BLOCK_BYTES`, in the order they are multiplied) of each of ``cores`` in L1 over several
+    heads: a part of the weight that the later ones do not read again. ``regions``: up to two (tensor, blocks), the second's
+    behind the first's."""
+
+    regions: tuple
+    cores: frozenset
+
+    @staticmethod
+    def allocate(span, blocks: int, held: "Held | None" = None) -> "Held":
+        """``blocks`` on the head's cores, those of ``held`` among them."""
+
+        regions = () if held is None else held.regions
+        more = blocks - sum(own for _, own in regions)
+        if more <= 0 or len(regions) == 2:
+            raise ValueError(f"{NAME}: {blocks} blocks do not extend the {regions} held")
+        cores, size = span.beside, more * BLOCK_BYTES
+        shard = ttnn.ShardSpec(halfprog.core_set(cores), [1, size // 4], ttnn.ShardOrientation.ROW_MAJOR)
+        config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        shape = (1, 1, len(cores), size // 4)
+        region = fp.allocate(shape, U32, ttnn.ROW_MAJOR_LAYOUT, span.mesh, config)
+        return Held((*regions, (region, more)), frozenset(cores))
+
+    def release(self) -> None:
+        for region, _ in self.regions:
+            ttnn.deallocate(region)
+
+
+def consumer(span, weight, rows: int, held: Held | None = None, *, fill: bool = False, depth: int = DEPTH):
     """``(consumer, best)``: the head as the ``gr_span.Consumer`` of the final mixer's read, and the ``[1, 1, rows, 16]``
     uint32 ROW_MAJOR pages it fills: per row the largest logit's fp32 bits and its position among the device's columns.
-    """
+    ``held``: these blocks come from L1; with ``fill`` this call puts the last region's there. ``depth``: blocks of the stream buffer."""
 
     mesh, cores = span.mesh, span.beside
     out = fp.allocate((1, 1, rows, ENTRY_WORDS), U32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     runs, grid = _runs(cores, mesh), halfprog.core_set(cores)
     short, tile = span.rows * 64, fp.TILE_BYTES[BF8]
+    regions = () if held is None else held.regions
+    kept = [blocks for _, blocks in regions] + [0] * (2 - len(regions))
+    if sum(kept) > DEPTH * min(run.groups for run in runs.values()):
+        raise ValueError(f"{NAME}: a core has fewer than the {sum(kept)} blocks it is to hold")
+    if held is not None and held.cores != frozenset(cores):
+        raise ValueError(f"{NAME}: the held blocks are other cores'")
+    defines = [("LANES_HEAD_DEPTH", str(depth))]
 
     def build(hub_noc, started_count):
         first = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c)) for c in cores[:rows]]
@@ -85,29 +125,37 @@ def consumer(span, weight, rows: int):
             source("head_compute"),
             grid,
             [],
-            [(ttnn.CoreCoord(*c), [runs[c].groups]) for c in cores],
+            [(ttnn.CoreCoord(*c), [runs[c].groups, *kept]) for c in cores],
             fidelity=ttnn.MathFidelity.HiFi2,
             fp32_dest=True,
+            defines=defines,
         )
         kernels = [compute]
         for way in (0, 1):
             own = [(i, ttnn.CoreCoord(*c), runs[c]) for i, c in enumerate(cores) if runs[c].noc == way]
             own_set = halfprog.core_set([c for c in cores if runs[c].noc == way])
-            stream_rt = [(c, [run.bank, run.first, run.groups, run.step]) for _, c, run in own]
-            stream = fp.data_kernel(source("stream"), own_set, [IN_FLIGHT], stream_rt, processor=1, noc=way)
+            stream_rt = [(c, [run.bank, run.first, run.groups, run.step, *kept]) for _, c, run in own]
+            stream = fp.data_kernel(
+                source("stream"), own_set, [IN_FLIGHT, len(regions) - 1 if fill else len(CB_HELD)], stream_rt, processor=1, noc=way, defines=defines
+            )
             stream.common_runtime_args = [weight.buffer_address(), hub_noc.x, hub_noc.y, started_count]
             pick_rt = [(c, [i, run.column, run.groups, run.step * lm_head.NC]) for i, c, run in own]
             pick_ct = [rows, span.rows, len(cores), *fp.accessor_args(out)]
-            pick = fp.data_kernel(source("pick"), own_set, pick_ct, pick_rt, processor=0, noc=1 - way)
+            pick = fp.data_kernel(
+                source("pick"), own_set, pick_ct, pick_rt, processor=0, noc=1 - way, defines=defines
+            )
             pick.common_runtime_args = [out.buffer_address(), *(v for p in first for v in (p.x, p.y))]
             kernels += [stream, pick]
         cbs = [
             fp.cb_descriptor(CB_LAND, U32, PAIR_BYTES * len(cores), 1, grid),  # first: one address on every core
             fp.cb_on_tensor(CB_X, span.stage.tensor, BF16, short, lm_head.K_TILES, grid, tile=(span.rows, fp.TILE)),
-            fp.cb_descriptor(CB_W, BF8, tile, lm_head.K_TILES * lm_head.NC, grid),
+            fp.cb_descriptor(CB_W, BF8, tile, depth * lm_head.KB * lm_head.NC, grid),
             fp.cb_descriptor(CB_LOGITS, BF16, short, 2 * lm_head.NC, grid, tile=(span.rows, fp.TILE)),
             fp.cb_descriptor(CB_PAGE, U32, max(64, PAIR_BYTES * rows), 1, grid),
         ]
+        for cb, (region, blocks) in zip(CB_HELD, regions):
+            cbs.append(fp.cb_on_tensor(cb, region, BF8, tile, blocks * lm_head.KB * lm_head.NC, grid))
         return kernels, cbs
 
-    return gr_span.Consumer(cores, build, (weight, span.stage.tensor, out), ((out, None),)), out
+    io = (weight, span.stage.tensor, *(region for region, _ in regions), out)
+    return gr_span.Consumer(cores, build, io, ((out, None),)), out

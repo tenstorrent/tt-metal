@@ -77,7 +77,7 @@ QKV_TILES = 2560 // fp.TILE  # the q|k|v columns lead the projection
 NONE = 0xFF  # the kernels' "no semaphore"
 EVERY_BANK, SPAN_TILES = 0xFF, 88  # kernels/weight_ahead.h; gr_span.WEIGHT_TILES
 HELD_START_US = 3  # behind the first small reads of the boundary program
-HELD_COLUMNS_MAX = 3  # a worker's columns that fit the L1 beside the experts' program
+HELD_TILES_MAX = 240  # of a worker's weights: what fits the L1 beside the experts' program
 # the fused-half hooks off (the standalone program)
 NO_POST = {"post_semaphore": NONE, "post_x": 0, "post_y": 0}
 # xchg.cpp's GR head exchanges (ttnn/fused/gr_head, inside gdn_core with QWEN38_GDN_CORE_GR=1), off
@@ -289,7 +289,8 @@ def _rows_ready(res: Resources) -> tuple[int, int]:
 @dataclass(frozen=True)
 class _Columns:
     """How a projection's output tiles are split: ``per_bank`` workers a bank, ``chunks`` x ``nc`` columns each, of a weight
-    with ``bank`` columns a bank, ``out`` of all of them real."""
+    with ``bank`` columns a bank, ``out`` of all of them real. Where they do not divide the bank's columns the last workers
+    begin early: they make some of the columns before theirs again."""
 
     bank: int
     per_bank: int
@@ -301,22 +302,27 @@ class _Columns:
     def per(self) -> int:
         return self.chunks * self.nc
 
+    def first(self, i: int) -> int:
+        """The first column in its bank of the bank's worker ``i``."""
 
-def lane_columns(weight, res: "Resources") -> _Columns:
-    """The split of a DRAM width-sharded weight of any width over (some of) ``res``'s workers: as many a bank as divide its
-    columns into runs of at most four."""
+        return min(i * self.per, self.bank - self.per)
+
+
+def lane_columns(weight, res: "Resources", ahead: bool) -> _Columns:
+    """The split of a DRAM width-sharded weight of any width over (some of) ``res``'s workers: as many a bank as leave every
+    one of them columns of its own, in chunks of at most four. Unless the program before reads weights ``ahead`` that number
+    divides the bank's columns: the DRAM banks set the pace, and what two workers make is read twice."""
 
     bank = int(weight.memory_config().shard_spec.shape[1]) // fp.TILE
     for per_bank in range(res.workers_per_bank, 0, -1):
-        per = bank // per_bank
+        per = -(-bank // per_bank)
         nc = next((n for n in (3, 4, 2, 1) if per % n == 0), 0)
-        if bank % per_bank == 0 and nc:
+        if nc and ((per_bank - 1) * per < bank if ahead else per_bank * per == bank):
             return _Columns(bank, per_bank, per // nc, nc, int(weight.shape[3]) // fp.TILE)
     raise ValueError(f"{NAME}: no split of {bank} columns a bank")
 
 
-def lane_worker_cores(weight, res: "Resources") -> list:
-    columns = lane_columns(weight, res)
+def lane_worker_cores(columns: _Columns, res: "Resources") -> list:
     return [c for c, _, i in res.placement.workers if i < columns.per_bank]
 
 
@@ -339,26 +345,35 @@ class WeightAhead:
     columns: _Columns
     runs: dict  # worker core -> (bank, address in it)
     region: Any
+    count: int  # the address of the number of blocks read, on every worker
+    blocks: int  # of KB x nc tiles that a projection worker's region holds
     below: int  # the free bytes under it, where the circular buffers are
 
     @staticmethod
-    def allocate(weight, span, span_weight) -> "WeightAhead | None":
-        """``span``: ``gr_span``'s resources, ``span_weight`` its weights of the read into the layer. None: a worker's part of
-        the projection does not fit the L1 beside the experts' program."""
+    def allocate(weight, span, span_weight) -> "WeightAhead":
+        """``span``: ``gr_span``'s resources, ``span_weight`` its weights of the read into the layer. A worker's part of the
+        projection that is larger than the region streams through it."""
 
         res = rows_resources(weight.device(), span.rows)
-        columns, tile = lane_columns(weight, res), fp.TILE_BYTES[ttnn.bfloat8_b]
-        if columns.per > HELD_COLUMNS_MAX:
-            return None
+        columns, tile = lane_columns(weight, res, True), fp.TILE_BYTES[ttnn.bfloat8_b]
         first, bank_run = span_weight.buffer_address(), SPAN_TILES // res.placement.banks * tile
         runs = {c: (EVERY_BANK, first + j * bank_run) for j, c in enumerate(span.workers)}
         first = weight.buffer_address()
-        runs |= {c: (b, first + i * columns.per * tile) for c, b, i in res.placement.workers if i < columns.per_bank}
-        size = max(SPAN_TILES, K_TILES * columns.per) * tile + 64  # the blocks and their number
+        runs |= {c: (b, first + columns.first(i) * tile) for c, b, i in res.placement.workers if i < columns.per_bank}
+        blocks = min(columns.chunks * K_TILES, HELD_TILES_MAX // columns.nc) // KB
+        size = max(SPAN_TILES, blocks * KB * columns.nc) * tile
         mesh = weight.device()
         region = _l1_region(mesh, list(runs), size)
         below = int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
-        return WeightAhead(weight, span_weight, columns, runs, region, below)
+        # the number of blocks: in the router's region, which the experts' program is done with by then
+        count = span.router_region().buffer_address()
+        return WeightAhead(weight, span_weight, columns, runs, region, count, blocks, below)
+
+    @property
+    def whole(self) -> bool:
+        """Whether a projection worker's region holds all of its weights."""
+
+        return self.blocks * KB == self.columns.chunks * K_TILES
 
     @contextlib.contextmanager
     def above(self):
@@ -384,6 +399,8 @@ class WeightAhead:
             ("WEIGHT_AHEAD_BANK", str(c.bank)),
             ("WEIGHT_AHEAD_CHUNKS", str(c.chunks)),
             ("WEIGHT_AHEAD_NC", str(c.nc)),
+            ("WEIGHT_AHEAD_BLOCKS", str(self.blocks)),
+            ("WEIGHT_AHEAD_COUNT", str(self.count)),
         ]
 
     def args(self, core) -> list[int]:
@@ -393,22 +410,21 @@ class WeightAhead:
             return [0, 0, 0]
         return [self.region.buffer_address(), *self.runs[core]]
 
-    def count_address(self, tiles: int) -> int:
-        """Of a worker with ``tiles`` tiles."""
-
-        return self.region.buffer_address() + tiles * fp.TILE_BYTES[ttnn.bfloat8_b]
+    @property
+    def io(self) -> list:
+        return [self.weight, self.span_weight, self.region]
 
 
 def _worker_parts(
     weight, out, res: Resources, *, do_mm: int = 1, qkv=None, row_sem=SEM_ROW, caster=None, ready=None, start_sem=NONE,
-    columns: _Columns | None = None, ahead: WeightAhead | None = None, follow: bool = False,
+    columns: _Columns | None = None, ahead: WeightAhead | None = None, follow: bool = False, most: int | None = None,
 ):  # fmt: skip
     """``(kernels, cbs)`` of the projection workers: they raise the caster (``caster``: its NoC core, by default this
     program's exchange core) once, stream their weight columns from program start, and run on the rows in ``res.stage``
     once ``row_sem`` is 1; ``start_sem``: hold the weight stream until it is 1. ``ready``: the caster's started count when another program than this one's runs them.
     ``columns``: the split of another weight than the GDN's (:func:`lane_columns`). ``follow``: the rows are taken device by
     device, by the stage's marks (:func:`follows`). ``ahead``: the first blocks
-    were read by the program before."""
+    were read by the program before. ``most``: the weights stream through a buffer of at most that many tiles."""
 
     rows = res.rows
     pl = res.placement
@@ -420,6 +436,11 @@ def _worker_parts(
     else:
         workers = [w for w in workers if w[2] < columns.per_bank]
         w_pages = K_TILES * columns.per if res.core is not None else W_DEPTH_BLOCKS * KB * columns.nc
+    ring = None if most is None else most // (KB * columns.nc)
+    if ahead is not None:
+        w_pages = ahead.blocks * KB * columns.nc
+    elif ring is not None:
+        w_pages = ring * KB * columns.nc
     if rows > 1 and res.core is None and os.environ.get(ROWS_DEPTH_ENV, "") == "full":
         w_pages = K_TILES * res.per
         read_depth = int(os.environ.get(ROWS_READ_DEPTH_ENV, "") or 1)
@@ -470,12 +491,14 @@ def _worker_parts(
         prefetch_rt = [res.last_sequence]
     if ahead is not None:
         # what is left of the weights is little: it does not wait for gr_span's
-        reader_defines = [("GDN_W_HELD", "1"), ("GDN_W_START_DELAY", str(HELD_START_US * 1350))]
-        prefetch_rt, start_sem = [ahead.count_address(w_pages)], NONE
+        reader_defines = [("GDN_W_HELD", str(ahead.blocks)), ("GDN_W_START_DELAY", str(HELD_START_US * 1350))]
+        prefetch_rt, start_sem = [ahead.count, ahead.region.buffer_address()], NONE
+    elif ring is not None:
+        reader_defines = [("GDN_W_STREAM", str(ring))]
     if ready is not None:
         reader_defines = list(reader_defines) + [("HALFPROG_READY_STARTED", str(ready)), ("HALFPROG_READY_CALLS", "0")]
     reader_rt = [
-        (ttnn.CoreCoord(*c), [weight.buffer_address(), b, i * columns.per, xn.x, xn.y, *prefetch_rt])
+        (ttnn.CoreCoord(*c), [weight.buffer_address(), b, columns.first(i), xn.x, xn.y, *prefetch_rt])
         for c, b, i in workers
     ]
     compute_ct = [CB_IN0, CB_W, CB_OUT, K_TILES, KB, columns.chunks, columns.nc, do_mm]
@@ -523,7 +546,7 @@ def _worker_parts(
             [
                 stage,
                 out.buffer_address(),
-                b * columns.bank + i * columns.per,
+                b * columns.bank + columns.first(i),
                 res.stamps.address(),
                 pl.page(c),
                 *qkv_rt,
@@ -613,14 +636,20 @@ def follows(res: Resources, columns: _Columns | None) -> bool:
 
 
 def rows_consumer(
-    weight, out, res: Resources, qkv=None, columns: _Columns | None = None, ahead: WeightAhead | None = None
+    weight,
+    out,
+    res: Resources,
+    qkv=None,
+    columns: _Columns | None = None,
+    ahead: WeightAhead | None = None,
+    most: int | None = None,
 ):
     """The projection workers as a consumer inside another program (``gr_span.Consumer``): that program gathers the rows
-    into ``res.stage`` and raises the start and row semaphores on every worker."""
+    into ``res.stage`` and raises the start and row semaphores on every worker. ``most``: as :func:`_worker_parts`'."""
 
     from .. import gr_span
 
-    follow = follows(res, columns)
+    follow = follows(res, columns) and (most is None if ahead is None else ahead.whole)
 
     def build(caster, started):
         semaphores = dict(row_sem=gr_span.SEM_FLAG, start_sem=gr_span.SEM_START)
@@ -634,13 +663,14 @@ def rows_consumer(
             columns=columns,
             ahead=ahead,
             follow=follow,
+            most=most,
             **semaphores,
         )
 
     extra = () if qkv is None else (qkv,)
     held = () if ahead is None else (ahead.region,)
     return gr_span.Consumer(
-        cores=res.placement.worker_cores if columns is None else lane_worker_cores(weight, res),
+        cores=res.placement.worker_cores if columns is None else lane_worker_cores(columns, res),
         build=build,
         io=(weight, *held, res.stage.tensor, res.stamps.tensor, *extra, out),
         outputs=tuple((tensor, 3) for tensor in (out, *extra)),
@@ -662,15 +692,17 @@ def verify_consumer(gdn, rows_state):
     return rows_consumer(gdn.weights.qkvzab, out, rows_resources(mesh, _rows_of(rows_state)), qkv=qkv), out
 
 
-def lanes_consumer(weight, rows: int, ahead: WeightAhead | None = None):
+def lanes_consumer(weight, rows: int, ahead: WeightAhead | None = None, most: int | None = None):
     """``(consumer, projected)`` for the input projection of the lanes pass's next layer: ``rows`` rows x ``weight``, a DRAM
-    width-sharded bf8 [2560, W], into the ``[1, 1, 32, W]`` L1 tile row. ``ahead``: what the program before read of it.
+    width-sharded bf8 [2560, W], into the ``[1, 1, 32, W]`` L1 tile row. ``ahead``: what the program before read of it;
+    ``most``: the tiles of it that a core has room for (None: all).
     """
 
     mesh, width = weight.device(), int(weight.shape[3])
     out = fp.allocate((1, 1, fp.TILE, width), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.L1_MEMORY_CONFIG)
     res = rows_resources(mesh, rows)
-    return rows_consumer(weight, out, res, columns=lane_columns(weight, res), ahead=ahead), out
+    columns = lane_columns(weight, res, False) if ahead is None else ahead.columns
+    return rows_consumer(weight, out, res, columns=columns, ahead=ahead, most=most), out
 
 
 def run(hidden, weight, out, res: Resources):

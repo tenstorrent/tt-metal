@@ -10097,7 +10097,7 @@ class Qwen38TTNNQSA:
     ):
         """:meth:`forward_verify_lanes` on the merged projection and the fused lane programs."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lane_ccl, qsa_lanes, row_linear
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lane_ccl, row_linear
 
         lanes, rows = lane_verify.lanes, lane_verify.rows
         live = lanes * rows if lane_ccl.serves(self.mesh_device, lanes * rows) else None
@@ -10112,7 +10112,52 @@ class Qwen38TTNNQSA:
             self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
             fidelity = self.projection_compute_config.math_fidelity
             merged = row_linear.linear(full_hidden, self.weights.projections, live, fidelity=fidelity)
-        blocks = lane_verify.allocated_context // COMPRESS_RATIO
+        local_attention = self._attend_lanes_rows(
+            merged,
+            state.packed_kv_cache,
+            state.compressed_index_cache_flat,
+            verify_state,
+            (cos, sin, block_start_cos, block_start_sin),
+            inputs.position_row,
+            inputs.active_row,
+            lanes=lanes,
+            rows=rows,
+            blocks=lane_verify.allocated_context // COMPRESS_RATIO,
+            memory_config=self.out_act_memory_config if live is None else ttnn.L1_MEMORY_CONFIG,
+            project=project,
+        )
+        if project is not None:
+            _deallocate(full_hidden)
+            return local_attention
+        _retag_tensor(local_attention, reference=state.packed_kv_cache, shard_dim=3)
+        if live is None:
+            output = self._project_output_rows(local_attention, full_hidden, constants)
+        else:
+            output = self._project_lane_output(local_attention, full_hidden, live)
+        _deallocate(full_hidden)
+        return output
+
+    def _attend_lanes_rows(
+        self,
+        merged,
+        kv_cache,
+        index_cache,
+        verify_state,
+        rope: tuple,
+        position_row,
+        active_row,
+        *,
+        lanes: int,
+        rows: int,
+        blocks: int,
+        memory_config=None,
+        project=None,
+    ):
+        """The fused lane programs from the rows' merged projection (consumed) to their gated attention, or with
+        ``project`` to its out-projection's partial. ``rope``: the rows' cosines and sines, then the pooled blocks'."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_lanes
+
         lane_blocks = blocks + ttnn.TILE_SIZE
         index_query, sparse_query = qsa_lanes.tails(
             (
@@ -10121,13 +10166,10 @@ class Qwen38TTNNQSA:
                 verify_state.raw_rows,
                 self.weights.index_q_norm,
                 self.weights.index_k_norm,
-                cos,
-                sin,
-                block_start_cos,
-                block_start_sin,
-                state.compressed_index_cache_flat,
-                inputs.position_row,
-                inputs.active_row,
+                *rope,
+                index_cache,
+                position_row,
+                active_row,
             ),
             dict(
                 lanes=lanes,
@@ -10138,13 +10180,12 @@ class Qwen38TTNNQSA:
             ),
             (
                 merged,
-                inputs.position_row,
-                inputs.active_row,
+                position_row,
+                active_row,
                 self.weights.q_norm,
                 self.weights.k_norm,
-                cos,
-                sin,
-                state.packed_kv_cache,
+                *rope[:2],
+                kv_cache,
             ),
             dict(
                 lanes=lanes,
@@ -10155,12 +10196,12 @@ class Qwen38TTNNQSA:
                 v_first=PROJECTION_FIRST_TILE["v"],
             ),
         )
-        _retag_tensor(index_query, reference=state.packed_kv_cache, shard_dim=1)
-        _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
+        _retag_tensor(index_query, reference=kv_cache, shard_dim=1)
+        _retag_tensor(sparse_query, reference=kv_cache, shard_dim=1)
         unions = qsa_lanes.select_blocks(
             index_query,
-            state.compressed_index_cache_flat,
-            inputs.position_row,
+            index_cache,
+            position_row,
             lanes=lanes,
             rows=rows,
             blocks=blocks,
@@ -10172,25 +10213,60 @@ class Qwen38TTNNQSA:
             sparse_query,
             merged,
             unions,
-            state.packed_kv_cache,
+            kv_cache,
             lanes=lanes,
             rows=rows,
             lane_rows=self.allocated_context,
             qg_first=PROJECTION_FIRST_TILE["qg"],
-            memory_config=self.out_act_memory_config if live is None else ttnn.L1_MEMORY_CONFIG,
+            memory_config=memory_config,
             project=None if project is None else (project[0], self.weights.out, *project[1:]),
         )
         _deallocate(sparse_query, merged, unions)
-        if project is not None:
-            _deallocate(full_hidden)
-            return local_attention
-        _retag_tensor(local_attention, reference=state.packed_kv_cache, shard_dim=3)
-        if live is None:
-            output = self._project_output_rows(local_attention, full_hidden, constants)
-        else:
-            output = self._project_lane_output(local_attention, full_hidden, live)
-        _deallocate(full_hidden)
-        return output
+        return local_attention
+
+    def rows_lanes_serve(self, state: Qwen38TTNNQSAGenericState, rows: int) -> bool:
+        """Whether one user's ``rows`` rows run :meth:`forward_rows_partial`."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_lanes
+
+        return (
+            self._flat_tp4(state)
+            and self._rows_fused is not None
+            and self.weights.projections is not None
+            and qsa_lanes.admits(1, rows, self.allocated_compressed_blocks, self.mesh_device)
+        )
+
+    def forward_rows_partial(
+        self,
+        projected,
+        state: Qwen38TTNNQSAGenericState,
+        verify_state: Qwen38TTNNQSAVerifyState,
+        rope,
+        position_row,
+        active_row,
+        *,
+        rows: int,
+        project: tuple,
+    ):
+        """:meth:`forward_verify_generic`'s rows as one user of the fused lane programs: from their merged projection
+        (consumed) to the out-projection's packed partial (``project``: :meth:`forward_verify_lanes`'). ``position_row`` /
+        ``active_row``: uint32 rows whose first lane is P and 1."""
+
+        self._validate_generic_state(state)
+        self._validate_verify_state(verify_state)
+        return self._attend_lanes_rows(
+            projected,
+            state.packed_kv_cache,
+            state.compressed_index_cache,
+            verify_state,
+            (rope.cos, rope.sin, rope.block_start_cos, rope.block_start_sin),
+            position_row,
+            active_row,
+            lanes=1,
+            rows=rows,
+            blocks=self.allocated_compressed_blocks,
+            project=project,
+        )
 
     def _project_lane_output(self, attention, full_hidden, rows: int):
         """:meth:`_project_output_rows` of the lanes' ``rows`` rows (L1 interleaved, consumed) on ``fused.row_linear``, then

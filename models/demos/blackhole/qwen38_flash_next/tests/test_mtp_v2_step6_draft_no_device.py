@@ -448,6 +448,10 @@ class _RecordingPLE:
             contexts.append(context)
         return torch.zeros(1, 1, len(tokens), 2560, dtype=torch.bfloat16), tuple(contexts)
 
+    def host_words(self, tokens, context):
+        rows, contexts = self.host_rows(tokens, context)
+        return rows.view(torch.int64).reshape(len(contexts) - 1, 640).numpy(), contexts
+
 
 def _oracles(pattern: tuple[int, ...], k: int):
     """A target and a drafter whose pass n accepts exactly ``pattern[n]`` drafts: the drafter copies the target on
@@ -488,6 +492,7 @@ def _chain(fake, monkeypatch, pattern, *, k: int, split: bool, eos=(), enqueue=F
         tokens=(),
         contexts=(),
         active=True,
+        host_rows=None,  # no socket: the upload is a tensor copy
     )
     layers = [SimpleNamespace(ple=None)] * 48
     layers[1] = SimpleNamespace(ple=ple)
@@ -840,7 +845,9 @@ def test_draft_and_commit_bodies_create_no_host_tensors_and_move_ids_by_copy() -
     )
     for called in ordered_calls(functions["forward_draft_history"]):
         assert not called.startswith(HOST_TENSOR_CALLS), called
-    assert "if derive_history: forward_draft_history(model, verify, draft)" in draft
+    # (joined with the row's other inputs in one program where the fused forms serve)
+    assert "if derive_history: with fused_kernels.program.collect() if joined" in draft
+    assert "as beside: forward_draft_history(model, verify, draft)" in draft
     # The 1-row forms: handed off once (the private form at row 0, on the row's own position inputs), no
     # ``commit_verify`` (the advance is the ring's, inside the 1-row body).
     assert "qsa.handoff_draft_state_device(" in draft and "draft.ring_select_stack" in draft
@@ -930,9 +937,9 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
     # write_verify_inputs delegates the PLE rows; the token row and draft lanes are assembled on device.
     functions = source_functions(MTP_V2_SOURCE)
     inputs = source_segment(MTP_V2_SOURCE, functions["write_verify_inputs"])
-    assert inputs.endswith("return write_verify_ple_rows(model, verify, tokens)")
+    assert inputs.endswith("return write_verify_ple_rows(model, verify, tokens, pulled=pulled)")
     ple_rows = source_segment(MTP_V2_SOURCE, functions["write_verify_ple_rows"])
-    assert "ple.host_rows(tokens, ple_state.token_context)" in ple_rows and "verify.ple_rows.embedding_rows" in ple_rows
+    assert "ple.host_words(tokens, ple_state.token_context)" in ple_rows and "verify.ple_rows.embedding_rows" in ple_rows
     assert "verify.token_row" not in ple_rows and "verify.draft_lanes" not in ple_rows  # assembled on device
     exported = {
         "forward_draft",

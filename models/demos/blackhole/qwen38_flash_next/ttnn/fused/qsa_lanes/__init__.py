@@ -245,8 +245,13 @@ CHUNK_BLOCKS = 8
 LIST_HEADER = 16  # kernels/attend.h: a list's header words, before its entries
 UNION_SHARES = 4  # cores per (lane, device list) of the union: a share is the blocks of one residue
 MAX_ROWS = 4  # an entry's mask has four token bits per row
-MAX_PARTS = 60  # the cores of a lane's attention at most
+MAX_PARTS = 80  # the cores of a lane's attention at most
 MERGES = 8  # the merge cores of a lane; the next core leads
+KV_SLOTS, APART_KV_SLOTS = 3, 2  # a core's chunks of cache rows in flight; of one lane's parts, that seldom have three
+# one lane's parts by grid row: DRAM answers the first rows' cores last, and the largest share must not need another chunk
+PART_SHARES = (32, 32, 36, 36, 40)
+# and the blocks of a chunk that the reader fetches over its NoC (the writer the others over its own)
+READER_BLOCKS = (0, 0, 0x01, 0x11, 0x55)
 MAX_BLOCKS = 65536  # an entry's block id has 16 bits
 
 
@@ -609,7 +614,7 @@ def _merges_apart(cores: list) -> list:
             crowd = lambda c: sum(getattr(m, line) == getattr(c, line) for m in merges)  # noqa: E731, B023
             merges.append(min(left, key=crowd))
             left.remove(merges[-1])
-    return merges + left
+    return merges + left[::-1]
 
 
 def attend(
@@ -657,39 +662,53 @@ def attend(
         extra_kernels, extra_cbs = last.kernels()
         defines = [("ATTEND_STAGE", str(res.lanes * gdn_rows_solve.ROWS)), *last.defines]
         behind = [*res.noc(res.hub), res.stage.address(), res.landed[0]]
+    # one lane has the cores to give its merges nothing else: their landing tiles would come on top of a part's buffers
+    apart = lanes == 1 and parts > 2 * MERGES
+    if apart:
+        defines = [*defines, ("ATTEND_MERGES_APART", "1")]
     started_count, started_calls = started.started_globals(
         mesh, ("qsa_lanes_attend", lanes, parts, project is None), core_set
     )
     lists = int(unions.shape[2]) // lanes - 1  # and a page of their counts
-    chunks = -(-(rows * TOPK + 2) // CHUNK_BLOCKS)
-    most = -(-chunks // parts)  # the most chunks one core takes
+    sharing = parts - MERGES if apart else parts
+    shares = [PART_SHARES[min(int(c.y), len(PART_SHARES) - 1)] if apart else 1 for c in cores[parts - sharing : parts]]
+    slots = APART_KV_SLOTS if apart else KV_SLOTS
+    before = [sum(shares[:i]) for i in range(sharing)]
+    defines = [*defines, ("ATTEND_SHARES", str(sum(shares))), ("ATTEND_KV_SLOTS", str(slots))]
+    most = -(-(-(-(rows * TOPK + 2) * max(shares) // sum(shares))) // CHUNK_BLOCKS)  # the most chunks one core takes
     bf16, fp32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[ttnn.float32]
+    # What other cores write into comes first, at one address on every core: the maxima, their slots, and the landing tiles,
+    # which only the merges need (a third of a megabyte). Behind them the merges and the other cores are laid out apart.
+    merging = _core_set([c for i, c in enumerate(cores) if i % parts < MERGES])
+    others = _core_set([c for i, c in enumerate(cores) if i % parts >= MERGES])
+    sizes = {
+        0: (BF16, bf16, 8),
+        1: (BF16, bf16, min(most, slots) * 16),
+        2: (BF16, bf16, most),
+        3: (BF16, bf16, 1),
+        5: (U32, 128 + most * CHUNK_BLOCKS * (4 + CHUNK_BLOCKS * 4 + 16), 1),  # a chunk in at most 8 pieces
+        6: (U32, 64, 1),
+        7: (U32, 64, 1),
+        9: (BF16, bf16, 1),
+        11: (U32, 2 * 64, 1),
+        12: (BF16, bf16, 1),
+        16: (BF16, bf16, 8),
+        17: (BF16, bf16, 16 * most),
+        18: (ttnn.float32, fp32, most),
+        19: (BF16, bf16, most),
+        20: (BF16, bf16, 9),
+        21: (BF16, bf16, 1),
+        22: (BF16, bf16, most),
+        23: (BF16, bf16, 1),
+    }
     cbs = [
-        fp.cb_descriptor(index, dtype, page, pages, core_set)
-        for index, dtype, page, pages in (
-            (0, BF16, bf16, 8),
-            (1, BF16, bf16, 3 * 16),
-            (2, BF16, bf16, most),
-            (3, BF16, bf16, 1),
-            (4, BF16, bf16, 1),
-            (5, U32, 128 + most * CHUNK_BLOCKS * (4 + CHUNK_BLOCKS * 4 + 16), 1),  # a chunk in at most 8 pieces
-            (6, U32, 64, 1),
-            (7, U32, 64, 1),
-            (8, BF16, bf16, 2 * parts),
-            (9, BF16, bf16, 1),
-            (10, U32, 64 * (-(-parts // MERGES) + MERGES), 1),
-            (11, U32, 2 * 64 + bf16, 1),
-            (12, BF16, bf16, 1),
-            (16, BF16, bf16, 8),
-            (17, BF16, bf16, 16 * most),
-            (18, ttnn.float32, fp32, most),
-            (19, BF16, bf16, most),
-            (20, BF16, bf16, 9),
-            (21, BF16, bf16, 1),
-            (22, BF16, bf16, most),
-            (23, BF16, bf16, 1),
-        )
+        fp.cb_descriptor(4, BF16, bf16, 1, core_set),
+        fp.cb_descriptor(10, U32, 64 * (-(-sharing // MERGES) + MERGES + 1), 1, core_set),
+        fp.cb_descriptor(8, BF16, bf16, sharing + -(-sharing // fp.TILE), merging),
+        fp.cb_descriptor(8, BF16, bf16, 1, others),
     ]
+    of_merges = {i: (dtype, page, 1) for i, (dtype, page, _) in sizes.items()} if apart else sizes
+    cbs += [fp.cb_descriptor(i, *size, own) for own, all_ in ((merging, of_merges), (others, sizes)) for i, size in all_.items()]
     acc = fp.accessor_args
     addresses = [query.buffer_address(), kv_cache.buffer_address(), unions.buffer_address(), qg.buffer_address()]
     places = [(c, i // parts, i % parts) for i, c in enumerate(cores)]
@@ -698,13 +717,18 @@ def attend(
     ]
     named = {"started_count": started_count, "started_calls": started_calls}
     ends = lambda role, c: [] if last is None else getattr(last, f"{role}_args")((int(c.x), int(c.y)))  # noqa: E731
+    first = parts - sharing
+    share = lambda p: [0, 0] if p < first else [before[p - first], shares[p - first]]  # noqa: E731
     kernels = [
         fp.reader_kernel(
             _source("attend_reader.cpp"),
             core_set,
             [rows, parts, int(query.shape[2]), lane_rows, lists, qg_first, lanes]
             + [*acc(query), *acc(kv_cache), *acc(unions), *acc(qg)],
-            [(c, [*addresses, u, p, *lane_nocs[u][MERGES : 2 * MERGES], *ends("reader", c)]) for c, u, p in places],
+            [
+                (c, [*addresses, u, p, *share(p), READER_BLOCKS[min(int(c.y), len(READER_BLOCKS) - 1)], *lane_nocs[u][MERGES : 2 * MERGES], *ends("reader", c)])
+                for c, u, p in places
+            ],
             defines=defines,
         ),
         fp.compute_kernel(

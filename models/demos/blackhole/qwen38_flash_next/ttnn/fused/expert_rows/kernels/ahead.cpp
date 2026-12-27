@@ -8,6 +8,7 @@
 
 void kernel_main() {
     noc_semaphore_inc(core_addr(1, 0, get_common_arg_val<uint32_t>(0)), 1);  // this core runs the program
+    start_ahead(0);
     read_ahead(0);
     noc_async_atomic_barrier();
 }

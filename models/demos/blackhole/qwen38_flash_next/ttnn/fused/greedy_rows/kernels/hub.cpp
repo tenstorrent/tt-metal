@@ -14,9 +14,10 @@
 //   row
 // Compile-time args: 0 rows, 1 one lane, 2 accept, 3 pick, 4 embedding, 5 cb, 6 vocabulary per device, 7 tie break
 //   (float bits), 8 sentinel (float bits), accessors (lanes, drafts, accept tile, accept lane, accept index, next
-//   token, pick, table, embedding).
+//   token, pick, table, embedding, maxima).
+// Define GREEDY_MAXIMA: this device's pairs are the first words of the rows' pages of `maxima`; no core scans.
 // Runtime args: 0 rank, 1 slots, 2 slot stride, 3-4 arrival counters (per parity), 5 call counter, 6 landing buffer,
-//   7 scan cores, 8-16 the accessors' buffers, then the fabric connection.
+//   7 scan cores, 8-17 the accessors' buffers, then the fabric connection.
 
 #include "../../row_ccl/kernels/row_ccl.h"
 #include "../../kernels/settle.h"
@@ -38,7 +39,8 @@ constexpr auto next_args = TensorAccessorArgs<index_args.next_compile_time_args_
 constexpr auto pick_args = TensorAccessorArgs<next_args.next_compile_time_args_offset()>();
 constexpr auto table_args = TensorAccessorArgs<pick_args.next_compile_time_args_offset()>();
 constexpr auto embedding_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
-constexpr uint32_t tensors_at = 8, connection_at = 17;
+constexpr auto maxima_args = TensorAccessorArgs<embedding_args.next_compile_time_args_offset()>();
+constexpr uint32_t tensors_at = 8, connection_at = 18;
 constexpr uint32_t embed_tiles = 20, embed_bytes = embed_tiles * 2 * ROW_HALF;
 constexpr uint32_t embed_rows = one_lane ? 1 : rows;
 // the hub's L1: a zero fp32 tile, lanes, small reads, scalars, the embedding rows
@@ -116,6 +118,18 @@ void kernel_main() {
         noc_async_read(tensor(pick_args, 6).get_noc_addr(0), base + at_pick, 64);
     }
     const uint32_t landing = base + get_arg_val<uint32_t>(6), scanners = get_arg_val<uint32_t>(7);
+#if defined(GREEDY_MAXIMA)
+    const auto maxima = tensor(maxima_args, 9);
+    for (uint32_t r = 0; r < rows; ++r) {
+        noc_async_read(maxima.get_noc_addr(r), landing + r * PACKED_BYTES, PACKED_BYTES);
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    for (uint32_t r = 0; r < rows; ++r) {
+        words(own)[2 * r] = words(landing + r * PACKED_BYTES)[0];
+        words(own)[2 * r + 1] = words(landing + r * PACKED_BYTES)[1];
+    }
+#else
     noc_semaphore_wait_min(words(get_semaphore(SEM_POSTS)), scanners);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -133,6 +147,7 @@ void kernel_main() {
         words(own)[2 * r] = best_bits;
         words(own)[2 * r + 1] = best_id;
     }
+#endif
     step[0] = 1;
     settle(own + (2 * rows - 1) * 4);
     if (line.has_peers) {

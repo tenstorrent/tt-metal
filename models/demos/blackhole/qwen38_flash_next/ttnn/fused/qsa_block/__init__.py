@@ -1012,6 +1012,7 @@ _MAIN_TAIL_CBS = (
     (23, BF16, KV_TILES),
     (24, BF16, KV_TILES),
 )
+_STAGING_CBS = (19, 20, 23)  # of them, what only main_tail's own staging cores use
 CB_STGC, CB_STGW, CB_MT_POS_R, CB_MT_POS_W, CB_MT_POSCR, CB_MT_POSCW = 21, 22, 25, 26, 27, 28
 CB_MT_PT = 29  # the paged writer's page-table window (PAGED only)
 CB_MT_ROW = 30  # the one-row staging core's packed row (two 512 B pages: the V half, the K half)
@@ -1132,11 +1133,13 @@ def main_tail(
         mesh, ("qsa_main_tail", "kv_stage" if kv_stage else "staging", tuple((c.x, c.y) for c in staging_cores))
     )
     cbs = [
-        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, all_set) for index, dtype, pages in _MAIN_TAIL_CBS
+        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, all_set)
+        for index, dtype, pages in _MAIN_TAIL_CBS
+        if kv_stage is None or index not in _STAGING_CBS
     ]
     if kv_stage is not None:
         cbs += kv_stage.cb_descriptors(all_set)
-    cbs.append(
+    staging_cbs = [
         ttnn.CBDescriptor(  # the canonical staging: the compute's untilize input and the writer's drain, one allocation
             total_size=KV_TILES * TILE_BF16,
             core_ranges=all_set,
@@ -1145,9 +1148,10 @@ def main_tail(
                 for cb in (CB_STGC, CB_STGW)
             ],
         )
-    )
-    cbs += [fp.cb_descriptor(cb, ttnn.uint32, POS_PAGE, 1, all_set) for cb in (CB_MT_POS_R, CB_MT_POS_W)]
-    cbs += [fp.cb_descriptor(cb, ttnn.uint32, POSC_BYTES, 1, all_set) for cb in (CB_MT_POSCR, CB_MT_POSCW)]
+    ]
+    staging_cbs += [fp.cb_descriptor(cb, ttnn.uint32, POS_PAGE, 1, all_set) for cb in (CB_MT_POS_R, CB_MT_POS_W)]
+    staging_cbs += [fp.cb_descriptor(cb, ttnn.uint32, POSC_BYTES, 1, all_set) for cb in (CB_MT_POSCR, CB_MT_POSCW)]
+    cbs += staging_cbs if kv_stage is None else []
     mt_row = mt_row_admits(rows, paged, kv_stage)
     if mt_row:
         cbs.append(fp.cb_descriptor(CB_MT_ROW, BF16, HEAD_DIM * 2, 2, all_set))

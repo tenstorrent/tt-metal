@@ -82,8 +82,10 @@ from . import gdn_rows_solve  # after gdn_rows_scan and gdn_in: the four-row for
 from . import qsa_rows_attend  # after gdn_rows_solve: its out-projection workers
 from . import mtp_mix  # after row_ccl, whose slots it uses
 from . import draft_glue
+from . import host_rows  # after gr_fold, whose line of devices it goes along
 from . import greedy_rows  # after row_ccl, whose slots it uses
 from . import gr_span  # after row_ccl and gdn_in: the verify's layer-half boundaries on row_ccl's core
+from . import ple_rows  # after gr_span: the verify's PLE injection on its workers
 from . import lanes_ahead  # after expert_rows and gdn_rows_solve: their inputs, read in gr_span's program
 
 __all__ = [
@@ -113,6 +115,7 @@ __all__ = [
     "gr_span",
     "draft_glue",
     "greedy_rows",
+    "host_rows",
     "mtp_mix",
     "gr_write",
     "greedy_tail",
@@ -121,6 +124,7 @@ __all__ = [
     "moe_dense",
     "moe_post",
     "ple",
+    "ple_rows",
     "position_derive",
     "program",
     "qsa_block",

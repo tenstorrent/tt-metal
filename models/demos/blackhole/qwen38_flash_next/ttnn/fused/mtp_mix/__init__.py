@@ -139,22 +139,24 @@ class Mixer:
         for tensor in (*self.gamma.values(), self.constants):
             ttnn.deallocate(tensor)
 
-    def __call__(self, embedding, residual, *, lanes: bool = False):
+    def __call__(self, embedding, residual, *, lanes: bool = False, single: bool = False, beside=()):
         """``embedding`` [1, 1, R, 640] and branch-major ``residual`` [1, 4, R, 640], bf16 tiles with R = 1 row or 32 of
         which the first four (``lanes``: eight, on the lanes' form) count -> [1, 4, R, 640] bf16 in DRAM (the rows past them
-        zero)."""
+        zero). ``single``: only the first row counts, whatever the tile's height, and the result is a whole tile's.
+        ``beside``: ``program.Part``s that run in this program."""
 
-        height = int(residual.shape[2])
-        rows = 1 if height == 1 else LANE_ROWS if lanes else TILE_ROWS
+        height = fp.TILE if single else int(residual.shape[2])
+        rows = 1 if height == 1 or single else LANE_ROWS if lanes else TILE_ROWS
         if rows not in self.forms:
             raise RuntimeError(f"{NAME} has no {rows}-row form here (forms {self.forms})")
         out = fp.allocate((1, BRANCHES, height, LOCAL), BF16, ttnn.TILE_LAYOUT, self.mesh)
-        io = [embedding, residual, self.gamma[rows], self.constants, self.weights, out]
-        fp.run_program(io, self._program(embedding, residual, out, rows))
+        io = [*fp.join(beside)[3], embedding, residual, self.gamma[rows], self.constants, self.weights, out]
+        fp.run_program(io, self._program(embedding, residual, out, rows, beside))
+        fp.stamp_parts(beside)
         fp.stamp_topology(out, residual, shard_dim=3)
         return out
 
-    def _program(self, embedding, residual, out, rows: int):
+    def _program(self, embedding, residual, out, rows: int, beside=()):
         mesh, line = self.mesh, self.line
         noc = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
         n, dtype, tile_rows = groups(rows), self.weights.dtype, _tile_rows(rows)
@@ -190,6 +192,7 @@ class Mixer:
             fp.cb_descriptor(6, FP32, T32, 2, hub),
         ]
         semaphores = [fp.semaphore_descriptor(i, both) for i in range(SEMAPHORES)]
+        more, more_cbs, more_semaphores, _ = fp.join(beside, [*self.workers, self.hub])
         inputs = (embedding, residual, self.gamma[rows], self.constants, self.weights)
         reader_ct = [rows, weight_tile] + [a for t in inputs for a in fp.accessor_args(t)]
         reader_rt = [
@@ -220,7 +223,7 @@ class Mixer:
             ]
             hub_rt = [rank, self.constants.buffer_address(), state.slots_addr, stride, *state.data_addr]
             hub_rt += [state.seq_addr, *self.started, *rect]
-            return shared + [
+            return shared + more + [
                 fp.writer_kernel(
                     KERNELS["worker_writer"], workers, [rows, *fp.accessor_args(out)], writer_rt, defines=sized
                 ),
@@ -228,7 +231,7 @@ class Mixer:
                 fp.writer_kernel(KERNELS["hub"], hub, hub_ct, [(hub_core, hub_rt + forward)], defines=sized),
             ]
 
-        return row_ccl.line_program(mesh, line, kernels, cbs, semaphores, hub_core)
+        return row_ccl.line_program(mesh, line, kernels, cbs + more_cbs, semaphores + more_semaphores, hub_core)
 
 
 def serves(mesh, dtype) -> bool:

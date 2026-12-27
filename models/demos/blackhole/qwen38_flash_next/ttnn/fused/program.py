@@ -16,10 +16,11 @@ with ``program_meta`` and ``run_program`` stamps them after the launch.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 import ttnn
 
@@ -477,12 +478,82 @@ def restamp_outputs(outputs, io_tensors: Sequence, result=None) -> None:
                 target.update_tensor_topology(placement.tensor_topology())
 
 
+@dataclass(frozen=True)
+class Part:
+    """A program that did not run yet: its tensors, descriptor and :func:`run_program`'s ``meta``."""
+
+    io: tuple
+    descriptor: Any
+    meta: Any = None
+
+    @property
+    def cores(self) -> set:
+        ranges = [r for kernel in self.descriptor.kernels for r in kernel.core_ranges.ranges()]
+        return {(x, y) for r in ranges for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)}
+
+
+_COLLECTED: list | None = None
+
+
+@contextlib.contextmanager
+def collect():
+    """Programs given to :func:`run_program` in here do not run: the list has them as :class:`Part`, for programs that do not
+    need their results to run them beside themselves (:func:`join`)."""
+
+    global _COLLECTED
+    if _COLLECTED is not None:
+        raise RuntimeError("programs are collected already")
+    _COLLECTED = parts = []
+    try:
+        yield parts
+    finally:
+        _COLLECTED = None
+
+
+def join(parts: Sequence, own: Sequence = ()) -> tuple[list, list, list, list]:
+    """``(kernels, cbs, semaphores, tensors)`` of ``parts``, which share no core with each other or the ``own`` cores."""
+
+    taken = {(int(x), int(y)) for x, y in own}
+    kernels, cbs, semaphores, io = [], [], [], []
+    for part in parts:
+        cores = part.cores
+        if cores & taken:
+            raise ValueError(f"programs beside each other share the cores {sorted(cores & taken)}")
+        taken |= cores
+        kernels += part.descriptor.kernels
+        cbs += part.descriptor.cbs
+        semaphores += part.descriptor.semaphores
+        io += [t for t in part.io if all(t is not other for other in io)]
+    return kernels, cbs, semaphores, io
+
+
+def stamp_parts(parts: Sequence) -> None:
+    """What :func:`run_program` does after a program, for ``parts`` that ran beside another."""
+
+    for part in parts:
+        if part.meta is not None:
+            restamp_outputs(part.meta.outputs, part.io)
+
+
+def run_together(parts: Sequence) -> None:
+    """``parts`` as one program."""
+
+    kernels, cbs, semaphores, io = join(parts)
+    ttnn.generic_op(io, program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+    stamp_parts(parts)
+
+
 def run_program(io_tensors: Sequence, descriptor, *, meta: FusedProgramMeta | None = None):
     """Inputs first, pre-allocated outputs last; returns the last tensor.
 
     ``descriptor`` is a ProgramDescriptor or a MeshProgramDescriptor; ``meta``'s ``outputs`` are stamped with their
     declared placements after the launch."""
 
+    if _COLLECTED is not None:
+        if not isinstance(descriptor, ttnn.ProgramDescriptor):
+            raise RuntimeError("only programs that are the same on every device run beside others")
+        _COLLECTED.append(Part(tuple(io_tensors), descriptor, meta))
+        return io_tensors[-1]
     result = ttnn.generic_op(list(io_tensors), descriptor)
     if meta is not None:
         restamp_outputs(meta.outputs, io_tensors, result)

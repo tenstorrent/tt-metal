@@ -75,6 +75,7 @@ constexpr uint32_t CB_STAGE = 3, CB_STATS = 4, CB_ONES = 5, CB_RECIP_OUT = 6;
 constexpr uint32_t PAGE_ONES = 0;
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
+#include "../../kernels/bulk_read.h"
 // A run of a DRAM weight for the next program, into this core's persistent L1: the banks are idle for most of this one.
 // Runtime args from `first`: bytes (0: none here), bank, address in the bank, L1 address.
 struct Preload {
@@ -87,7 +88,7 @@ struct Preload {
         to(get_arg_val<uint32_t>(first + 3)) {}
     void start() const {
         if (bytes != 0) {
-            noc_async_read(get_noc_addr_from_bank_id<true>(bank, from), to, bytes);
+            bulk_read(get_noc_addr_from_bank_id<true>(bank, from), to, bytes);
         }
     }
 };

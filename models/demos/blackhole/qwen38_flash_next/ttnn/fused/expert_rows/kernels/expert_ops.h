@@ -57,26 +57,35 @@ ALWI void intermediate(uint32_t gu_cb, uint32_t columns, uint32_t score_cb, uint
     cb_reserve_back(gu_cb, 2 * (most - columns));
     cb_push_back(gu_cb, 2 * (most - columns));
     cb_wait_front(gu_cb, 2 * most);
-    cb_wait_front(score_cb, 1);
     cb_reserve_back(h_cb, most);
     operand_a(gu_cb);
     pack_reconfig_data_format(h_cb);
-    for (uint32_t j = 0; j < columns; ++j) {
+    for (uint32_t done = 0; done < columns;) {
+        // the products of up to three columns, then the weights beside them: these may still be on their way
+        const uint32_t left = columns - done, batch = left < 3 ? left : 3;
         tile_regs_acquire();
         copy_init(gu_cb);
-        copy_tile(gu_cb, 2 * j, 0);
-        copy_tile(gu_cb, 2 * j + 1, 1);
-        copy_init(score_cb);
-        copy_tile(score_cb, 0, 2);
         silu_tile_init();
-        silu_rows<iterations>(0);
         mul_binary_tile_init();
-        mul_rows<iterations>(0, 1, 0);
-        mul_rows<iterations>(0, 2, 0);
+        for (uint32_t j = 0; j < batch; ++j) {
+            copy_tile(gu_cb, 2 * (done + j), j);
+            copy_tile(gu_cb, 2 * (done + j) + 1, j + 1);
+            silu_rows<iterations>(j);
+            mul_rows<iterations>(j, j + 1, j);
+        }
+        cb_wait_front(score_cb, 1);
+        copy_init(score_cb);
+        copy_tile(score_cb, 0, batch);
+        for (uint32_t j = 0; j < batch; ++j) {
+            mul_rows<iterations>(j, batch, j);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, h_cb);
+        for (uint32_t j = 0; j < batch; ++j) {
+            pack_tile(j, h_cb);
+        }
         tile_regs_release();
+        done += batch;
     }
     cb_push_back(h_cb, most);
     cb_pop_front(gu_cb, 2 * most);
