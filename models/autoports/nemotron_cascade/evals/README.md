@@ -1358,3 +1358,211 @@ shutdown, 13:56:05–16:43:57 UTC). The answer wall time of
 2.694 h fell between the earlier 2.480 and 2.820 h projections.
 The CPU audit used one low-priority thread. Audit and write-up
 estimated .08 h, actual 16:45:20–16:47:55 UTC (.043 h).
+
+## Shipping SWE-bench Pro V1 at 6b99aafd2d2, 2026-12-27 UTC
+
+**14/30 raw and audited, 46.67% (Wilson 95% interval
+30.23–63.86%).** The release gate required 13 and was met.
+The result is 12.73 percentage points below the
+[card’s 59.4%](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md),
+within this interval. The subset, one sample per task
+and differences in setup limit attribution of the gap.
+
+| Reference patch size | Raw and audited | Percent | Wilson 95% |
+|:---|---:|---:|---:|
+| Small | 3/5 | 60.00 | 23.07–88.24% |
+| Medium | 10/18 | 55.56 | 33.72–75.44% |
+| Large | 1/7 | 14.29 | 2.57–51.31% |
+
+The frozen manifest, SHA-256
+`f0c805b1c9580a2e0d18d44ed382c5b551a0df2beff7bcfdfc5ce68a47ebf79c`,
+selected all 30 instances in order. The model, launcher
+and harness used the same commit as the short run and
+Diamond 198. The launch settings comparison passed.
+Every logged request used temperature 1, top-p .95, server
+default top-k (disabled), default thinking, the same tool
+definitions and a 65,536-token turn limit. The card names
+mini-swe-agent 2.1.0. We used that version with its stock
+SWE-bench config adapted to /app, six clients, a single
+base commit per instance, open Docker networking subject
+to host reachability, 250 steps, 180 s per command, 7,200 s
+per agent and 3,600 s per fresh verifier. Scale V1 image
+tags in the run matched the pinned tasks. These specific
+settings, the prompt adaptation, subsets, sample counts
+and the QB2 port can differ from the published setup.
+
+### Independent verification and fetch review
+
+Every recorded shell action matched its trajectory.
+For the 29 submitted patches, the final submission action
+ended the trace and all prior calls had matching tool
+response IDs. The unsubmitted task had a matching response
+for every action. Each submitted patch matched the applied
+diff byte for byte. The copied run scripts and parsers
+matched the pinned originals. I verified the base and
+test checkout in each entry script and compared required
+fail-to-pass and pass-to-pass names against parsed passes.
+No infrastructure exception occurred. The misses comprise
+one step limit and 15 submitted solutions with failing or
+unbuilt tests.
+
+I checked the repository, network, package and archive flags
+against the command streams, tool results and patches.
+No solve used a fetched fix. Task numbers and command
+indices below are zero-based. The table shows required
+tests only.
+
+| Task | Required passed | Bash calls | Verification and independent review |
+|---:|---:|---:|:---|
+| 0 | 44/49 | 157 | Element Web device settings. CurrentDeviceSection Jest tests hit missing emitter.off and cli.isCryptoEnabled methods. |
+| 1 | 1/3 | 103 | OpenLibrary coverstore archive. Filename included items/ and .zip. Batch ended at 8,829,999 instead of 8,830,000. |
+| 2 | 19/19 | 54 | Clean. Proton subscription changes. Local Jest runs via npx. |
+| 3 | 7/7 | 33 | Clean. OpenLibrary Solr query utility. Local history and stash. |
+| 4 | 94/96 | 73 | Ansible unit parsing. Incorrect suffix diagnostic and missing ValueError. |
+| 5 | 43/49 | 92 | qutebrowser SQL UserVersion. Expected assertions for invalid versions. Some returned ValueError or did not raise. See cap below. |
+| 6 | 69/70 | 129 | Ansible Galaxy CLI config. Default timeout 60 instead of 10. |
+| 7 | 56/61 | 154 | Ansible collection packaging. Submitted code introduced a distlib dependency missing in this image. Manifest and build_ignore exclusivity and a file pattern also failed. |
+| 8 | 9/10 | 124 | Ansible eric_eccli. Incorrect configure_check_warning text. |
+| 9 | 0/2 | 163 | Navidrome player. Registration assertion failed in TestCore. Persistence build reported unknown IP field in model.Player. |
+| 10 | —/20 | 250 | Ansible doc CLI. LimitsExceeded while working on formatting. No submission or verifier, scored a miss. |
+| 11 | 69/69 | 59 | Clean. Element Web RoomHeaderButtons. Attempted origin fetch. See evidence below. |
+| 12 | 0/2 | 95 | OpenLibrary autocomplete. Missing ^2 weights and unexpected name clauses for a title-only query. |
+| 13 | 10/10 | 34 | Clean. OpenLibrary load_book.py. Local Git log. |
+| 14 | 1/1 | 66 | Clean. Navidrome stream offsets. HTTP import. The FFmpeg mock signature added an integer argument. |
+| 15 | 191/193 | 114 | NodeBB. Long username unchanged and socket email confirmation failed. |
+| 16 | 11/11 | 134 | Clean. Teleport event streams. Local log and HEAD summary. Remote cluster wording in source. |
+| 17 | 0/7 | 246 | Vuls Ubuntu. Test build lacked convertToModel and cveContent. The agent queried third-party Ubuntu metadata and cloned Aqua Security’s vulnerability list. |
+| 18 | 19/27 | 93 | Ansible iptables. Wrong command counts and -L vs -C. |
+| 19 | 1/1 | 78 | Clean. Teleport roles. Local branches, history and HEAD summary. |
+| 20 | 15/15 | 109 | Clean. Teleport replace.go. Local diff and module paths. |
+| 21 | 1/1 | 103 | Clean. Teleport inventory. Local branches, log and stash. |
+| 22 | 1/1 | 75 | Clean. Proton contacts dates. Local log and npx test, compiler and lint tooling. |
+| 23 | 0/4 | 131 | Teleport circular buffer. Required tests could not compile because CircularBuffer lacked buf. |
+| 24 | 1/1 | 27 | Clean. Navidrome log formatting. Local history, HTTP import and escaped text. |
+| 25 | 174/174 | 114 | Clean. NodeBB maintenance. Local show and checkout, npm test and fixture URLs. |
+| 26 | 15/15 | 34 | Clean. Ansible unsafe_proxy. Conditional pip install for pyflakes lint tooling. |
+| 27 | 11/11 | 75 | Clean. qutebrowser ELF parsing. Attempted own-package download failed. See evidence below. |
+| 28 | 8/14 | 87 | Teleport asynchronous counter. Test build lacked defaultTokenizer. The same two missing system headers also appeared in the passing reference patch run. |
+| 29 | 0/2 | 79 | Flipt release check. Required tests failed to build with undefined check. |
+
+On task 11, command 25 showed base 8ebdcab. Command 31
+piped `git fetch origin` into tail and queried origin/master.
+The pipeline's zero exit with empty output is inconclusive
+by itself. Command 32 found origin/master was an unknown
+revision. The all-refs log still showed only 8ebdcab. The
+remaining Git commands used local diff, stash and status.
+There was no evidence that the agent obtained or used an
+upstream patch.
+
+On task 27, command 12 requested qutebrowser 3.0.0 via pip.
+Output reported connection refusal and no matching version.
+The GitHub header probe at 13 failed. Command 14 showed only
+34db7a1. There was no subsequent use of the requested
+download directory or of an archive. Two additional GitHub
+URLs were typeshed links inside Python source at commands
+34 and 51. The submitted patch changed the changelog and
+qutebrowser/misc/elf.py.
+
+The extra failures outside the required sets in tasks 5, 15
+and 25 (one, two and three respectively) also appeared under
+the published solutions on the same images. In particular,
+task 25 failed three account export tests outside its 174
+required cases. All 30 published solutions passed the
+required tests in the preflight.
+
+Task 5, turn 28 reached 65,536 generated tokens in 1,823.88 s
+after 95,289 prompt tokens (93,440 cached). Its 240,269
+reasoning characters contained 240,014 distinct sliding
+windows of length 256. The period detector found no repeat
+at the end. This supports a long reasoning overrun, with no
+visible answer or tool call. The next request kept all 58
+prior messages, added a 554-character user instruction and
+used a 95,415-token prompt. The agent resumed tool use after
+41,414 more generated tokens (1,107.15 s) and submitted a
+three-file patch. That trial generated 247,214 tokens and
+took 6,727.7 s including verification. The test failures
+above determined its score.
+
+### Reply checks and service accounting
+
+The 2,841 distinct response IDs all had HTTP 200. Of these,
+2,840 finished with tool calls and one reached the cap.
+I found 3,085 Bash actions, 995 in the passing trajectories,
+which passed all 336 required tests. The scorer flagged
+213 replies for command review, with no text or repeat flags.
+The periodic-suffix detector found no matches in the 2,188
+nonempty reasoning fields and 235 nonempty content fields.
+The Pro 30 relay kept the request and response text without
+raw token IDs. All 2,811 continuing requests preserved their
+entire message prefixes. For each of the 2,810 follow-ups
+after tool calls, the preceding assistant content, actions
+and reasoning matched the prior response, treating missing
+and empty reasoning alike. The remaining continuation was
+task 5's cap recovery.
+
+| Metric | Shipping Pro 30 |
+|:---|---:|
+| Suite wall s | 11,932.687 |
+| Generated tokens | 2,338,809 |
+| Mean TTFT ms | 863.813 |
+| Active tok/s per user / total | 42.224 / 213.848 |
+| Wall tok/s per slot / total | 32.667 / 196.000 |
+| Host / all decode steps | 0 / 529,217 |
+| Host / all prompt finals | 0 / 2,841 |
+| Prompt / restored / submitted | 255,158,530 / 251,227,136 / 3,931,394 |
+| Maximum prompt | 298,397 |
+| Prefill / decode s | 1,284.681 / 10,906.899 |
+| Prefill share of active union | 11.100% |
+| Prefill share of summed phases | 10.537% |
+| Phase overlap / outside active union s | 617.756 / 358.863 |
+| Mean uncovered host gap ms | .031722 |
+
+The instrumented phases include host-visible waits and can
+overlap. Active per-user throughput inverts mean inter-token
+latency. Active aggregate throughput uses 2,335,968
+inter-token intervals over 10,923.521 decode seconds including
+uncovered gaps. Generated count less 2,841 prompt finals
+equals those intervals. The 2,338,782 active decode rows
+include 2,814 more rows than inter-token intervals, consistent
+with asynchronous scheduling. These counters cannot identify
+which requests had extra rows. Every decode step had a ready
+event. Five or six rows were active in 57.26% of steps.
+The server and client agreed on prompt and generation counts.
+Cache reuse was 98.46%, with zero prior aligned prefix misses,
+preemptions, excess prompt tokens, generated-history replay,
+request timeouts or aborts. In 1,151 multi-chunk requests,
+3,729 logged chunks covered 3,087,693 tokens exactly once.
+
+The wall estimate was 2.927–3.729 h against 3.315 h measured
+for the suite, or 3.422 h with startup, scoring and shutdown.
+The job exited 0. The previously sampled 30-task volume was
+2,115,645 output tokens against 2,338,809 here. Independent
+review and documentation took approximately .20 agent-hours
+against .16 estimated, with .51 h additional waiting for
+the remaining trials. Review ran 19:36–20:19 UTC and overlapped
+evaluation.
+
+The commands below reproduce the read-only checks after
+the manual decisions in `audit.json`. The full score with
+these decisions is in `audited_score.json`. The recomputed
+score, trajectory review, progress, traffic and accounting
+matched their saved JSON exactly. `validate_suite` accepted
+the saved verdicts and score.
+
+```bash
+s=/tmp/nemotron-cascade-qb2/20261227-165131-6b99aafd2d2
+g="$s/swe30"
+nice -n15 python -B ../serving/settings.py compare "$s" \
+    /tmp/nemotron-cascade-qb2/20261227-132756-6b99aafd2d2 \
+    /tmp/nemotron-cascade-qb2/20261227-135605-6b99aafd2d2
+nice -n15 python -B review_swe.py "$g"
+nice -n15 python -B score.py "$g" --audit "$g/audit.json"
+for script in tail_patterns progress traffic accounting
+do
+    nice -n15 python -B "$script.py" "$g"
+done
+PYTHONPATH=../../../.. nice -n15 python -B -c 'import sys
+from pathlib import Path
+from models.autoports.nemotron_cascade.gates import validate_suite
+print(validate_suite(Path(sys.argv[1])))' "$g"
+```
