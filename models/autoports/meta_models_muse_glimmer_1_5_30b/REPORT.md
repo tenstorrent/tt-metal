@@ -1,15 +1,15 @@
-**Status:** current item: final report on build b15 (hours and cost, a last read-through) | started: 2026-12-27T19:05Z | next: none, every gate is met on b15 | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
+**Status:** current item: none, the run is finished; build b15 is the release build | started: 2026-12-27T19:05Z | next: none, every gate is met on b15 | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-All measured on build b15 (534fa47e450) with the settings it ships with.
+All measured on build b15 (534fa47e450) with the settings it ships with. The commits after it change documents, reference tools and test tools only. The branch as it stands (3b084403141) was served once more at the end of the run, 2026-12-27T19:06Z: API tests 22/22, determinism probe passed, 128/128 as below, first tokens at 2K, 8K and 32K 0.263, 1.06 and 4.48 s (0.265, 1.10 and 4.58 before).
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
-| API parameter tests | 22/22, no waivers | 22/22 | **met** | 534fa47e450 |
+| API parameter tests | 22/22, no waivers | 22/22, in both runs | **met** | 534fa47e450, 3b084403141 |
 | Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.5 % (14.33 ms per step) | **met** | 534fa47e450, measured offline |
-| Served 128/128, 1 user: tokens/s | at least 21.1 | 157 ± 14 | **met** | 534fa47e450 |
-| Served 128/128, 1 user: first token | at most 94 ms | 27.2 ms (25.9 to 32.7) | **met** | 534fa47e450 |
+| Served 128/128, 1 user: tokens/s | at least 21.1 | 140 over 80 requests (two runs of 40: 157 ± 14 and 126 ± 7) | **met** | 534fa47e450; second run 3b084403141, the same served code |
+| Served 128/128, 1 user: first token | at most 94 ms | 27.2 ms (25.9 to 32.7); second run 26.7 | **met** | the same two |
 | DeepSWE v1.1, 20 tasks | at least 11 | 15, the same after the audit | **met** | 534fa47e450 |
 | Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 534fa47e450 |
 
@@ -167,8 +167,8 @@ At 1 and 2 users the values move from run to run, because how predictable the re
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
 
 **128 in / 128 out, 1 user, warm:** first token 27.2 ms on b15 (25.9 to 32.7; 27.8 on b14), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
-itself. 157 +- 14 tokens/s with speculation on b15 (123 +- 7 on b14, 135 to 140 +- 9 on b8 to b10: decode is the same code on b14 and b15, the unseeded replies differ, and how well the drafts fit them decides); on natural text 176 +- 14. The plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
-and 47.6 ms to the first token; measured 3.7 x the first and 0.57 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
+itself. 157 +- 14 tokens/s with speculation on b15 and 126 +- 7 in a second run of the same code at the end, together 140; first token 26.7 ms there (123 +- 7 on b14, 135 to 140 +- 9 on b8 to b10: decode is the same code on b14 and b15, the unseeded replies differ, and how well the drafts fit them decides); on natural text 176 +- 14, then 200 +- 16. The plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
+and 47.6 ms to the first token; measured 3.7 and 3.0 x the first in the two runs, 0.57 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
 
 **First token at 1 user, cold, b15:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
 
@@ -540,7 +540,7 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 ## Known limits
 - The KV pool holds 1048576 tokens in all: one request at the full context, or 7 at 131072 tokens with long replies; 16 users share it at up to 65536 tokens each. Further requests wait.
 - The model itself sometimes repeats a list without end, up to the caller's `max_tokens` (one DeepSWE reply on b14; one or two question replies in most evals), or ends a reply inside a sentence. fp32 does the same on the replies compared (Long evals). Clients should set `max_tokens`.
-- Accuracy against fp32 is measured to 525K tokens; beyond that only recall was checked, to 1033K. Over each whole long text (32K, 131K, 525K) it is within the bounds; three single stretches of 615 to 636 tokens (at 32.0K, 100.9K and 394.5K) are outside them, which bfp8 storage causes. So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions). So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions).
+- Accuracy against fp32 is measured to 525K tokens; beyond that only recall was checked, to 1033K. Over each whole long text (32K, 131K, 525K) it is within the bounds; three single stretches of 615 to 636 tokens (at 32.0K, 100.9K and 394.5K) are outside them, which bfp8 storage causes. So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions). So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions). So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions).
 - With 9 to 16 users each gets one draft per cycle, so speculation gains less than with fewer users, and least at short contexts.
 - Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (50 to 62 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
   keep their seeds, but a draw made on the host may pick another token than the device's draw would. The same holds beside requests with `logprobs`, `top_k` outside 1 to 64, `min_tokens`, `bad_words`, `allowed_token_ids` or structured output.
@@ -576,7 +576,7 @@ The hours expected were written down before the work for a few attempts only; th
 ## Hours and cost
 From the session's own log with bringup/run_cost.py, at the end of the run; dollars are what the same tokens cost at API prices. "Active" leaves out every gap of 5 minutes or more between two actions of the main session: device jobs, evals, CPU work, or subagents working alone. A subagent's cost is also inside the work item during which it ran.
 
-API-equivalent cost: $449 over 44.5 h (3360 model calls; tokens: output 5.1M, cache read 722.5M, input + cache write 36.4M)
+API-equivalent cost: $449 over 44.7 h (3367 model calls; tokens: output 5.1M, cache read 723.8M, input + cache write 36.4M)
 
 | Model | $ |
 |---|---|
@@ -586,7 +586,7 @@ API-equivalent cost: $449 over 44.5 h (3360 model calls; tokens: output 5.1M, ca
 
 | Agent | $ |
 |---|---|
-| main | 169.0 |
+| main | 169.5 |
 | subagent: Fused prefill programs on shared layouts | 60.6 |
 | subagent: Fused DFlash-2 drafter device program | 55.0 |
 | subagent: 32-row speculation program: bound, build | 46.5 |
@@ -638,7 +638,8 @@ API-equivalent cost: $449 over 44.5 h (3360 model calls; tokens: output 5.1M, ca
 | build b15 (534fa47e450: global and sliding attention's products with K and V at HiFi2 in p | 6.9 | 4.3 | 0.4 |
 | final tables on build b15, the build to ship | 5.3 | 0.6 | 0.2 |
 | is the error of the harder stretches at 32K and beyond that of the storage formats (whole  | 2.2 | 0.6 | 0.1 |
-| error-feedback rounding of the bfp8 weights (same speed; aims at the error the storage for | 3.9 | 2.8 | 0.3 |
+| error-feedback rounding of the bfp8 weights (same speed; aims at the error the storage for | 4.2 | 3.0 | 0.3 |
+| final report on build b15 (hours and cost, a last read-through) | 0.2 | 0.0 | 0.0 |
 
 ## Versions
 Claude Code 2.1.358, model claude-opus-5-6, bring-up plugin 0.2.1. Stack: tenstorrent/agentic-models@19d964d7ad62; tt-metal 57d4ca8d9112 + 36 patches (`bringup-base`, 863da32db8f); vllm-tt-plugin f6fe76b63366 + 17 patches (431a5cb621b1), then
