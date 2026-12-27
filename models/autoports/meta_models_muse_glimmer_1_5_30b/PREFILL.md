@@ -518,6 +518,11 @@ tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the m
 | no blocks (cache of zeros) | 68 | 33 | 992 |
 
   So at 1M the energy counts too: score products about 50 J, value sums 40, carrying the blocks 68, everything that does not depend on the position 33.
+- **Products with K and V at HiFi2 (`ATT`): the default since 2412d60223f (build b15).** The all-HiFi2 ring above was turned down with q, k, v and o at HiFi2 as well; alone this change had not been tried. HiFi2 cuts the eighth mantissa bit of the queries and
+  of the attention weights (bf16 on srcB); K and V are bfp8 and lose nothing; the row sums that divide the values are at LoFi and see the same cut weights. Measured in turns, real keys and values, ms per 512 tokens, HiFi3 -> HiFi2: at 31744 73.4, 73.6 -> 72.3, 72.9; at 130048 104.0, 105.1 -> 98.4, 99.2; at 1047552 414, 426 -> 366. Whole prompts,
+  expected from that: 131072 -3 %, 1048576 -11 %. Accuracy, the same 4886 positions to 395K in both (32-position blocks, 95 %): KL 0.00124 -> 0.00118 [-0.00021, +0.00008], p95 0.00529 -> 0.00561 [-0.0003, +0.0009], top-1 98.94 -> 98.98 % [-0.16, +0.27]; none of the seven stretches is worse beyond its interval.
+  14 short texts: 0.00209 / 0.00392 / 99.25 -> 0.00238 / 0.00399 / 99.10, within the bounds.
+- One pass over the KV blocks per 512 tokens instead of two (plan 4x1): expected up to 34 J less per chunk at 1M; measured 220 J and 438 ms against 206 and 414. Its buffers leave a KV ring of 4 blocks instead of 6 and the cores wait; most of the "blocks only received" energy is what the chips use while they wait. Dropped. Estimated 0.3 h, took 0.2 h.
 - Earlier guess (499432b1142), power limit "not proven": now settled for this load.
 
 Reading each weight once per 512 tokens (estimate, not built). One pass is 6.73 GB per chip, 13.2 ms. What it costs in energy, four chips:
