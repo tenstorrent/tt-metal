@@ -201,6 +201,7 @@ def _ring(
             for j in set(writer_ids):
                 writers[j].defines = [*writers[j].defines, *writer_flags]
             program.kernels = writers
+            del writers
         tables = {j: program.kernels[j].runtime_args for j in set(writer_ids)}
         if owner:
             compute_args = program.kernels[len(kernels) - 1].runtime_args
@@ -217,6 +218,11 @@ def _ring(
                 for index, coord in enumerate(coords[4:]):
                     row[25 + index] = coord
         corners = list(tables[writer_ids[0]][0][0])[6:8]
+        # Release borrowed views before appending kernels reallocates
+        # the program's descriptor vector.
+        del row, tables
+        if owner:
+            del compute_args
         for helper, core in enumerate(helpers):
             link = helper % 2
             sender = helper >= 8 if pairs else helper < 2

@@ -293,7 +293,7 @@ class Model:
                 flush=True,
             )
 
-    def _forward(self, batch, observe=None, head=True):
+    def _forward(self, batch, observe=None, head=True, *, commands=None):
         x = self.embeddings[0]
         handoff = (
             self.handoff
@@ -330,6 +330,7 @@ class Model:
                 union_publish=self.union_publish if batched_experts else 0,
                 union_log=log if shared else None,
                 combined_union_log=None if shared else log,
+                commands=commands,
                 **args,
             )
             x = y
@@ -347,6 +348,7 @@ class Model:
                 None,
                 self.logits,
                 logit_center=self.logit_center,
+                commands=commands,
             )
 
     def _copy(self, x, dst):
@@ -390,16 +392,23 @@ class Model:
 
         sampler = self.sampler if sample else None
 
-        def enqueue():
-            self._forward(batch, head=head)
-            if sampler is not None:
-                sampler.run(self.logits, self.ids, self.meta, batch)
-
-        enqueue()
+        # Prepare once and issue the same descriptors inside capture.
+        # Scope them to this trace so changing a bucket, weight binding
+        # or sampler never reuses another trace's arguments.
+        commands = []
+        self._forward(batch, head=head, commands=commands)
+        assert len(commands) == len(self.layers) + int(head)
+        if head:
+            assert commands[-1][0][-1] is self.logits
+        if sampler is not None:
+            sampler.run(self.logits, self.ids, self.meta, batch)
         ttnn.synchronize_device(self.mesh)
         trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
         try:
-            enqueue()
+            for operands, desc in commands:
+                ttnn.generic_op(operands, desc)
+            if sampler is not None:
+                sampler.run(self.logits, self.ids, self.meta, batch)
         finally:
             ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
         self.traces[key] = trace

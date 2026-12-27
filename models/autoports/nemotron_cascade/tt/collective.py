@@ -298,6 +298,7 @@ class Collective:
                     if self.split_rx:
                         kernel.defines = [*kernel.defines, ("TP_SPLIT_RX", "1")]
                 program.kernels = kernels
+                del kernel, kernels
             if self.rank_sum:
                 # The last descriptor runs on all compute cores in both
                 # split-NoC and ordinary decode launches.
@@ -305,6 +306,7 @@ class Collective:
                 compute = kernels[-1]
                 compute.defines = [*compute.defines, ("TP_SUM", str(self.rank_sum))]
                 program.kernels = kernels
+                del compute, kernels
             writer = program.kernels[1].runtime_args
             for i in range(84):
                 owner = program.kernels[writers[i]].runtime_args if writers else writer
@@ -324,6 +326,11 @@ class Collective:
                         rt[11 + link] = target.x + (target.y << 8)
                 rt[13] = rank
             corners = list(writer[0][0])[6:8]
+            # RuntimeArgsView keeps its parent KernelDescriptor alive.
+            # Expanding the C++ kernels vector for the helpers invalidates
+            # the addresses of its elements. Drop every borrowed view before
+            # resizing, including the last row retained by the Python loop.
+            del rt, owner, writer
             if self.split_rx:
                 self._receivers(program, rank, gate)
             slot = base if self.split_rx else base + rank * self.payload

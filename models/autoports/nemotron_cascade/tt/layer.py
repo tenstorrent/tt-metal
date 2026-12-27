@@ -149,6 +149,7 @@ def run(
     handoff=0,
     handoff_last=False,
     logit_center=0,
+    commands=None,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -1347,7 +1348,10 @@ def run(
         desc = collective.program(
             desc, site, fp32_input=fp32_input, writers=writers, reuse_skip=bool(handoff and fp32_input)
         )
-    ttnn.generic_op(tensors + [output], desc)
+    operands = tensors + [output]
+    if commands is not None:
+        commands.append((operands, desc))
+    ttnn.generic_op(operands, desc)
 
 
 def check(y, gold):

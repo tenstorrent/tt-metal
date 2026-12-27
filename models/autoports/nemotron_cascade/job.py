@@ -43,6 +43,10 @@ def unclean(rc, log):
         for line in stream:
             if b"[shutdown] Process manager: force killing remaining process EngineCore pid " in line:
                 return True
+            # EngineCore may abort inside nanobind. The API parent
+            # reports exit 1 even though the worker died by signal.
+            if b"Critical nanobind error:" in line or b"Fatal Python error: Aborted" in line:
+                return True
             if rc and any(w in line for w in (b"TT_FATAL", b"TT_THROW", b"TT_ASSERT")):
                 return True
     return False

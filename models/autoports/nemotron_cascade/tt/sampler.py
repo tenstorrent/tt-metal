@@ -326,6 +326,8 @@ class Sampler:
                     partner.append(ttnn.get_global_semaphore_address(self.partner_gates[1]))
                 if self.timing is not None:
                     program.kernels[0].runtime_args[i % 8][i // 8].append(self.timing.buffer_address())
+            if pair:
+                del partner  # Last borrowed row, before the kernel vector grows.
             for link in range(1 if sharded and not pair else 2):
                 self._sender(program, rank, link, batch, ids)
             coord = ttnn.MeshCoordinate(0, rank)
