@@ -715,6 +715,10 @@ constants too.
 
 16 users - one user in pairs: KL -0.00014 +-0.00037, top-1 +0.16 +-0.96. Row 11 equals row 2 in 640 of 640 rows, no wait gave up. The gain in KL is shown; the one in top-1 is not, on this text alone.
 
+The one-user check that had failed by one position with the plain weights (`tests/test_long.py controls own_131k`: behind 130,304 tokens, 513 positions, 534f6f4ea2d, 487 right, 488 needed), once more with the build's
+default, HY41_EXPERTS not set (4faf297e457, 1227_053840_long, rc 0): **passes**, KL 0.00923 +-0.00186, top-1 96.88 +-0.82 (497 of 513). In pairs with the failed run, which had older kernels too: KL -0.00362 +-0.00148,
+top-1 +1.95 +-1.61. The positions are mostly those of the table, so this is not a second text. The failed result stays as it is; states and scores: work/long (plain), work/long_gptq2.
+
 ## Checks of the soak build with the fitted experts (9c9cdc187cb, 2026-12-27 06:05-06:12Z)
 - `copies` (1227_051432_step16, 600 steps, 15 rows): 3,135 of 3,135 rows of logits bit for bit equal in other rows and slots; no wait gave up; the unused row has no token; one-user and
   16-user programs give the same next token after changes of bucket.
