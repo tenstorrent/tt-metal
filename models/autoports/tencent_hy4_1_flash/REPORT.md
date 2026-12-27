@@ -1,4 +1,4 @@
-Status: current: prefill, wave 1 (scoring of the sparse attention, one program per edge) and the stage that reads the experts once for two halves; the drafter is off, final | started at: 2026-12-27T07:40:00Z | next: prefill in two waves (12:00Z and 18:00Z), final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: prefill, wave 1 (scoring of the sparse attention, one program per edge) and the stage that reads the experts once for two halves; the drafter is off, final | started at: 2026-12-27T07:40:00Z | next: prefill in two waves (12:00Z and 18:00Z), final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.75 (6.37 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -29,14 +29,14 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. Contexts from 32K on repeat a user's real blocks through the page table: all
 keys are read and scored, so the times hold, but it is not real long text.
 
-One user (1400bec6376; the builds from 6ccbcdf5d03 on take 6.24-6.31 ms at 2,200-4,200 tokens; to be measured again at all contexts on the final build):
+One user, fitted experts (78ad3dfeef9, 2026-12-27 09:24Z, log 1227_092042_spec, `tests/test_gap.py`: 3 x 200 free steps at each context, the first 131,072 tokens real text, 1M by the page table; to be repeated on the final build):
 
-| Context | ms per step | Floor, ms | DRAM utilization | tok/s |
-|---|---|---|---|---|
-| 4096 | 6.49 | 4.79 | 0.74 | 154 |
-| 32768 | 6.55 | 4.80 | 0.73 | 153 |
-| 131072 | 6.91 | 4.84 | 0.70 | 145 |
-| 1048576 | 8.29 | 5.18 | 0.62 | 121 |
+| Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before (1400bec6376) |
+|---|---|---|---|---|---|
+| 4096 | 6.27 | 4.79 | 0.76 | 159 | 6.49 |
+| 32768 | 6.37 | 4.80 | 0.75 | 157 | 6.55 |
+| 131072 | 6.73 | 4.84 | 0.72 | 149 | 6.91 |
+| 1048576 | 7.81 | 5.18 | 0.66 | 128 | 8.29 |
 
 16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
 step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
