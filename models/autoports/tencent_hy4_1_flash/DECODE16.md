@@ -71,7 +71,16 @@ Layers 30, 31, 32 and 35 pass 2 as well; the first count (768 tokens a text) had
 worse happens than today's last bit. One large constant for all would cost layer 1, whose sums have an rms of 0.002, 0.6 %.
 With the fitted 4-bit values (HY41_EXPERTS=gptq2; work/grid/parts_gptq2.jsonl, same tokens) the largest partial sum of a chip is 6.23 in layer 8 (6.35 with the checkpoint's), 5.29 in layer 31 (4.94) and 3.60 in
 layer 39 (3.64): 5.1, 6.0 and 4.4 times below the range, so the constants serve both. The other layers were not counted again. (The comment in tt/weights/sums.py says "packed weights"; it is the checkpoint's values.)
-Test: tests/test_dec16_grid.py 8 6 96, layer 8 on the boards with 6.0 and the new constant. Queued, no result yet. Then the item checks of both programs.
+Test on the boards: tests/test_dec16_grid.py 8 6 96, layer 8, fitted experts, 9c9cdc187cb (1227_051432_dec16_grid, rc 0): 158 tokens, 226 comparisons between sets of neighbours.
+
+| Constant | cores' sums not on the grid | fp32 sums of a chip that differ | streams, next input (what a user gets) that differ |
+|---|---|---|---|
+| 6 | 11,979 | 13 values, in 2 tokens | 0 |
+| 96 | 0 | 0 | 0 |
+
+The fault is there on the boards as calculated, the constant removes it, and as calculated no user's value had shown it. Largest sum of a chip 6.18 (limit 128).
+Layer 5's item with the fitted experts (1227_051432_dec16, `5 mlp`): **fails**, as before, on latent (moe_in) alone: 1.0e-2, limit 5e-3, the bfp8 weights (table of limits below), the same figures as on 2026-12-26
+(1226_164824). Everything else holds; no check changed sides. The experts' sum is nearer to fp32: worst user 0.15 -> 0.11, median 0.11 -> 0.072 (limit 0.2); row 7 of 16 and the user alone bit for bit equal.
 Four texts, 16 users, present weights, 9c9cdc187cb with the new constants against 0c4763cf7d0 with 6.0 (1227_022725_step16, rc 0): KL 0.01690, top-1 95.74; in pairs -0.00006, 95 % -0.00031 to
 +0.00019 (bar: mean at most +0.0003, upper end at most +0.0008). The constants stay; as expected they bring no measurable accuracy, only sums that do not depend on neighbours.
 
@@ -180,7 +189,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
 | Selection: bound of every list by reading; count of groups in the whole program | not estimated | 0.1 so far, boards not included | none: a check | by reading no list can overflow; tests queued |
 | Accuracy at 131,072 with 16 users and one (tests/test_long16.py) | 0.3 | 0.4, one attempt lost to a header missing in the snapshot | none: a check | passes, top-1 with no token to spare (section at the end) |
-| Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.9 so far, boards not included | none: equal bits beside other users | by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
+| Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.9, and 1.3 min of the boards | none: equal bits beside other users | shown on the boards in layer 8 (13 fp32 sums differ with 6.0, none with 96); by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
@@ -512,6 +521,7 @@ and it brings layer 1's failing check under its limit.
 |---|---|---|---|---|
 | old settings, 3d77ca4766d (1226_151540) | 23.565 | 21.679 | 22.519 | 33.060 |
 | new settings, 25b8830d868 (1226_204136) | 23.420 | 21.482 | 22.295 | 32.742 |
+| constants per layer and fitted experts, 9c9cdc187cb (1227_051432_step16, `speed`) | 23.340 | 21.390 | 22.228 | 32.513 |
 | difference | -0.145 | -0.197 | -0.224 | -0.318 |
 | the same at equal numbers of experts (0.080 ms per step for one more per layer) | -0.137 | -0.229 | -0.208 | -0.342 |
 | sum of the two single rows above | -0.261 | -0.354 | -0.291 | -0.298 |
@@ -704,3 +714,9 @@ constants too.
 | one user | 0.00850 +-0.00170 | 0.00168 | 0.03956 | 0.1049 | 96.09 +-1.46 (615 of 640) | KL -0.00504 (-0.00604 to -0.00404), top-1 +1.09 (-0.62 to +2.80) |
 
 16 users - one user in pairs: KL -0.00014 +-0.00037, top-1 +0.16 +-0.96. Row 11 equals row 2 in 640 of 640 rows, no wait gave up. The gain in KL is shown; the one in top-1 is not, on this text alone.
+
+## Checks of the soak build with the fitted experts (9c9cdc187cb, 2026-12-27 06:05-06:12Z)
+- `copies` (1227_051432_step16, 600 steps, 15 rows): 3,135 of 3,135 rows of logits bit for bit equal in other rows and slots; no wait gave up; the unused row has no token; one-user and
+  16-user programs give the same next token after changes of bucket.
+- `speed`: ms per step in the table of settings above. Distinct experts of that step 161.2 / 134.5 / 132.3 / 131.3 a layer against 161.7 / 134.6 / 133.1 / 132.3 before, worth 0.01 to 0.04 ms of the
+  0.07 to 0.23 ms difference: the build is not slower. Running free: 23.13 / 21.71 / 22.58 / 32.47 ms.
