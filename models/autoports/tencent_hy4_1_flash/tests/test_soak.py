@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """The served device model (tt/backend.py) without a server, for as long as asked: all programs in one process as under vLLM. 16 slots hold
-prompts of 130 to 38,000 tokens. Stretches of 2 to 400 greedy steps with changing sets of 1 to 16 of them, one step always submitted ahead;
+prompts of 130 to 38,000 tokens. Stretches of 2 to 400 steps, sampled at T = 1 with a seed per slot (with drafts: greedy, or as below), with changing sets of 1 to 16 of them, one step always submitted ahead;
 between them a slot is put back to its snapshot and the end of its prompt is read again, and the next stretch starts from the host's rows.
 Everything is repeated from the same state, so a slot's tokens must be the same every time it runs in the same program, beside whatever others.
 A slot whose prompt ends inside a group of 4 tokens reads that end again before every stretch: the keys of its unfinished group have one place,
@@ -25,7 +25,7 @@ rows that choose share a batch: two prompts end just before it, 0 is a failure.
 
 A stop is reported by name with HY41_BAIL (waits give up after so many cycles), else by the backend with HY41_TRIAGE.
 
-What everything is compared with has to be worth it: at the end the tokens that each slot is held against (its first run in either program) are counted, and fewer than FEW different ones in the first 256, or fewer than 256
+What everything is compared with has to be worth it: before the first stretch every slot gives its first 32 tokens behind freshly read prompts, by either program, and every later stretch has to begin with them. At the end the tokens that each slot is held against (its longest run in either program) are counted, and fewer than FEW different ones in the first 256, or fewer than 256
 tokens in every slot of a program, is a failure, as are logits behind a whole prompt that are not finite. A broken state gives one token for ever and is equal to itself (1227_134238).
 
   HY41_BAIL=300000000 tools/djob.sh -n soak -t 2400 -- python -u tests/test_soak.py MINUTES [seed] [most rows of a stretch]"""
@@ -41,6 +41,7 @@ LENGTHS = [38076, 27058, 300, 1940, 2049, 5000, 9100, 17000, 33000, 12000, 1988,
 EDGE = 2048  # from this position on a row chooses 511 groups; rows before it attend to all
 CALL = 2048  # tokens of one prefill call of the server
 FEW = 20  # different tokens in 256 that a slot's own reference has to hold
+FRESH = 32  # tokens behind freshly read prompts, before the first stretch: every reference has to begin with them
 MOST = 400  # steps of a stretch; with the window's 511 positions inside the ring of 1024
 
 
@@ -86,7 +87,10 @@ def main(minutes, seed, most):
         b.warmup(False), b.warmup(True)
         spec = getattr(b, "spec", None) is not None
         turns = b.spec.users if spec else 1
-        how = [Sampling(0.9, 1000 + s) if spec and s % 2 else GREEDY for s in range(16)]  # of a slot in the stretches of one user
+        # of a slot in the stretches of one user; how16: of a slot everywhere else. Without drafts every slot samples at T = 1 with a seed of its own (the noise goes by the position, so a repeated stretch gives the same
+        # tokens): decoded greedily, slot 2's text repeats itself, 14 different tokens in 256 (1227_145733, DESIGN.md)
+        how = [Sampling(0.9, 1000 + s) if spec and s % 2 else GREEDY if spec else Sampling(1.0, 1000 + s) for s in range(16)]
+        how16 = [GREEDY] * 16 if spec else how
         parted, late = {}, None  # parted: slot -> first token that the one-user program chooses otherwise
 
         def look(what):
@@ -106,6 +110,24 @@ def main(minutes, seed, most):
         blocks = plan.pool_tokens // plan.kv_block
         pages, page, high = np.random.default_rng(7).permutation(np.arange(1, blocks)), 0, 0
         edge, first, hist = {}, {}, {}
+
+        def read_whole(s):
+            """prompt s from its first token, with a wait behind every call; -> its first new token"""
+            for at in range(0, edge[s], CALL):
+                to = min(at + CALL, edge[s])
+                b.prefill(s, np.asarray(hist[s][at : to + 2]), at, to, "none", None)
+            b.snapshot_save(s, edge[s], s)
+            return b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], LENGTHS[s], "token", how16[s])
+
+        def fresh(B):
+            """the first FRESH tokens of every slot by the program of B users, right behind the prompts"""
+            out = []
+            for rows in ([[s] for s in range(16)] if B == 1 else [list(range(16))]):
+                step, got = Reload(np.array(rows, np.int32), np.array([LENGTHS[s] for s in rows], np.int32), np.array([hist[s][-2:] + [first[s]] for s in rows], np.int32), [how16[s] for s in rows]), []
+                for i in range(FRESH):
+                    got.append(b.read_end(b.read_begin(b.decode(DecodeStep(B, "token", None if i else step)))[0]).copy())
+                out += list(np.stack(got, 1).astype(np.int32))
+            return {(B, s): x for s, x in enumerate(out)}
         t0 = time.time()
         for s, n in enumerate(LENGTHS):
             k = -(-(n + MOST + 2) // 256)
@@ -115,20 +137,26 @@ def main(minutes, seed, most):
             at = 2500 * s
             hist[s] = [PAD_ID, PAD_ID] + ids[at : at + n]
             edge[s] = max(0, (n - 1) // 256 * 256 - 256 * int(rng.integers(0, 9)))
-            for at in range(0, edge[s], CALL):
-                to = min(at + CALL, edge[s])
-                b.prefill(s, np.asarray(hist[s][at : to + 2]), at, to, "none", None)
-            b.snapshot_save(s, edge[s], s)
-            first[s] = b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], n, "token", GREEDY)
+            first[s] = read_whole(s)
         print(f"RES {sum(LENGTHS)} prompt tokens read in {time.time() - t0:.1f} s, {page} pages of {blocks}, {high} of them above 4,095", flush=True)
         assert high or blocks <= 4096, "no page above 4,095"
+        # What everything is compared with begins with tokens behind freshly read prompts, no stretch in front: a state that a stretch leaves wrong is seen from the first one on, not taken for the reference (1227_145733)
+        ref, wrong = {}, 0
+        for B in (16,) if spec else (1, 16):
+            ref |= fresh(B)
+            for s in range(16):
+                got = read_whole(s)
+                if got != first[s]:
+                    wrong += 1
+                    print(f"RES WRONG first token of slot {s}: {got}, was {first[s]}, read from the start behind {FRESH} steps of the program of {B}", flush=True)
+        print(f"RES {len(ref)} references of {FRESH} tokens behind freshly read prompts, {time.time() - t0:.1f} s", flush=True)
         moved = set()  # slots that ran since they were last read again
-        ref, wrong, steps, stretches, prompts, slow, say, end = {}, 0, {1: 0, 16: 0}, 0, 0, 0.0, time.time() + 60, time.time() + 60 * minutes
+        steps, stretches, prompts, slow, say, end = {1: 0, 16: 0}, 0, 0, 0.0, time.time() + 60, time.time() + 60 * minutes
 
         def again(s):
             nonlocal prompts, wrong
             b.snapshot_load(s, s, edge[s])
-            got = b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], LENGTHS[s], "token", GREEDY)
+            got = b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], LENGTHS[s], "token", how16[s])
             prompts += 1
             moved.discard(s)
             if got != first[s]:
@@ -165,7 +193,7 @@ def main(minutes, seed, most):
                     for j, o in enumerate(rows):  # their tokens are known: the step can be submitted before the one before it is read
                         slot[j], pos[j], last3[j] = o, LENGTHS[o] + i, (hist[o][-2:] + [first[o]] + [int(v) for v in ref[16, o][: i + 1]])[i : i + 3]
                     for k in range(int(rng.integers(1, 3))):
-                        open_.append((b.decode(DecodeStep(16, "token", None if k else Reload(slot, pos, last3, [GREEDY] * 16))), i))
+                        open_.append((b.decode(DecodeStep(16, "token", None if k else Reload(slot, pos, last3, [how16[o] for o in rows] + [GREEDY] * (16 - len(rows))))), i))
                         i += 1
             read(open_)
             between += i
@@ -214,7 +242,7 @@ def main(minutes, seed, most):
             pos, last3, slot = np.full(B, -1, np.int32), np.full((B, 3), PAD_ID, np.int32), np.full(B, -1, np.int32)
             for i, s in enumerate(rows):  # the first new token, already known, is consumed first
                 slot[i], pos[i], last3[i] = s, LENGTHS[s], hist[s][-2:] + [first[s]]
-            samp = [how[s] for s in rows] + [GREEDY] * (B - k) if by_rounds else [GREEDY] * B
+            samp = [(how if by_rounds or B == 1 else how16)[s] for s in rows] + [GREEDY] * (B - k)
             for j, s in enumerate(rows if by_rounds else ()):  # both plain runs once, from the same state
                 if (1, s) in ref:
                     continue
