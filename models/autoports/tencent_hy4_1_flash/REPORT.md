@@ -41,9 +41,18 @@ block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 l
 
 Earlier tables had 7.81 and 8.34 ms at 1M for the build before: both were on blocks repeated through the page table, which is faster than real pages.
 
-**The 16-user figures at 32K, 128K and 1M below are of a synthetic state and probably too good (found 2026-12-27 16:22Z); only 4K is real text.** The test repeats each user's 3,840 tokens through the page table and sets the position forward, so the window rows stand at
-wrong distances; free text loops there (at 32K 11 of 16 users have fewer than 20 different tokens in 256) and fewer different experts are read. 16 real texts read by prefill took 23.56 ms at 32K (1227_100717_guess, 400 steps) instead of 21.4 to 21.7, and 23.77 at 4K.
-A run on real texts at true positions, all four contexts, with its own count of experts, replaces this table on the final build.
+**16 users on 16 different real texts, read by prefill at their true positions** (tests/test_real16.py, b0012edd6df, 1227_162330_real16, one run, 256 steps each; 4K and 32K; all four contexts follow on the final build):
+
+| Context | Temperature 1, ms | tok/s, all / per user | Greedy, ms | The texts' own tokens forced, ms | Experts read per layer | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|---|---|
+| 4096 | 24.24 | 660 / 41.2 | 24.12 | 24.27 | 174.1 | 18.14 | 0.75 |
+| 32768 | 23.78 | 673 / 42.1 | 23.64 | 24.29 | 172.1 | 18.15 | 0.75 |
+
+Experts, floor and utilization are of the forced steps (8 of the 256 counted). Every user has at least 30 different tokens in 256 steps at temperature 1.
+
+**The older table below is too good above 4K: its state is synthetic (found 2026-12-27 16:22Z).** That test repeats each user's 3,840 tokens through the page table and sets the position forward, so the window rows stand at wrong distances, greedy text loops
+(at 32K 11 of 16 users have fewer than 20 different tokens in 256) and fewer experts are read: 135 per layer at 32K instead of 172, 738 tok/s instead of 677 (greedy). The state itself is handled correctly (1227_162224_step16: the one-user program
+gives the same 256 greedy tokens for the three users that loop most, and at temperature 1 all 16 have 39 to 127 different ones), so comparisons of builds in it stand.
 
 16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
 step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
