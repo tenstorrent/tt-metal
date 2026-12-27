@@ -52,7 +52,9 @@ namespace ckernel {
  *
  * On Quasar the face transposes inside need the ALU format that topk_xl_init
  * or a reinit entry programs, and any FPU init (copy_tile_init included)
- * resets it: run one of them after the last FPU init before this call.
+ * resets it: run a reinit entry after copy_tile_init, or full topk_xl_init
+ * after any FPU init that uses Replay Bank 0 (transpose_dest, reduce, matmul,
+ * binary/broadcast) or another SFPLOADMACRO user.
  *
  * Return value: None
  *
@@ -141,7 +143,9 @@ ALWI void topk_xl_merge(std::uint32_t idst) {
  *
  * On Quasar the face transposes inside need the ALU format that topk_xl_init
  * or a reinit entry programs, and any FPU init (copy_tile_init included)
- * resets it: run one of them after the last FPU init before this call.
+ * resets it: run a reinit entry after copy_tile_init, or full topk_xl_init
+ * after any FPU init that uses Replay Bank 0 (transpose_dest, reduce, matmul,
+ * binary/broadcast) or another SFPLOADMACRO user.
  *
  * Return value: None
  *
@@ -202,21 +206,24 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * The hot loop must not re-call this per stage.
  *
  * On Quasar this also programs the ALU format the local sort and rebuild
- * transposes need. Any FPU init resets that format, copy_tile_init included,
- * so after one call topk_xl_reinit_mop_after_copy (fused),
- * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
- * next topk_xl_local_sort or topk_xl_rebuild.
+ * transposes need. Any FPU init resets that format, copy_tile_init included:
+ * after copy_tile_init call topk_xl_reinit_mop_after_copy (fused),
+ * topk_xl_reinit_unfused_rebuild_after_copy (unfused), or this init; after an
+ * FPU init that uses Replay Bank 0 (transpose_dest, reduce, matmul,
+ * binary/broadcast), call this full init before the next topk_xl_local_sort or
+ * topk_xl_rebuild.
  *
  * On Quasar, when not built with -DDISABLE_SFPLOADMACRO, this init
  * unconditionally programs the SFPLOADMACRO templates, sequences, and control
- * for the selected layout (both fused and unfused for all K), records the fused
- * len32 macro body into Replay Bank 0 when fused, and clobbers LREG0. The sort,
- * merge, and rebuild phases rely on that setup instead of reprogramming macros
- * per call. Call this full init after any other SFPLOADMACRO or Replay Bank 0
- * user (and re-run that op's init after TopK XL); the topk_xl_reinit_* /
- * topk_large_indices_reinit_fused_after_stamp helpers cache the last TopK macro
- * mode and only reprogram on TopK fused/unfused switches, so they do not
- * restore macros overwritten by another SFPLOADMACRO user.
+ * for the selected layout (fused or unfused, any K), records the fused len32
+ * macro body into Replay Bank 0 when fused (and invalidates it when unfused),
+ * and clobbers LREG0. The sort, merge, and rebuild phases rely on that setup
+ * instead of reprogramming macros per call. Call this full init after any other
+ * SFPLOADMACRO or Replay Bank 0 user (and re-run that op's init after TopK XL);
+ * the topk_xl_reinit_* / topk_large_indices_reinit_fused_after_stamp helpers
+ * cache TopK's last macro mode and Replay Bank 0 state and only reprogram on
+ * TopK fused/unfused switches, so they do not restore macros or Bank-0 replay
+ * overwritten by another user.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -431,9 +438,10 @@ ALWI void topk_xl_pack_supplied_indices(
  * On Quasar it reprograms the ALU format of the local sort and rebuild
  * transposes and, when not built with -DDISABLE_SFPLOADMACRO, switches the
  * cached TopK SFPLOADMACRO setup to fused or unfused if the previous TopK mode
- * differed (clobbering LREG0 when it reprograms). Call it after any FPU init or
- * a TopK fused/unfused mode switch. After another SFPLOADMACRO or Replay Bank 0
- * user, call full topk_xl_init instead.
+ * differed (clobbering LREG0 when it reprograms). Call it after a datacopy init
+ * or a TopK fused/unfused mode switch. After any other SFPLOADMACRO or Replay
+ * Bank 0 user (such as transpose_dest, reduce, matmul, or binary/broadcast
+ * inits), call full topk_xl_init instead.
  */
 template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
@@ -452,10 +460,11 @@ ALWI void topk_xl_reinit_mop_after_copy() {
  * Supplied-index packing init clears index tracking; after that call, use the full
  * topk_xl_init<K, false>() instead of this helper.
  *
- * On Quasar it restores the transpose ALU format and switches the cached TopK
- * SFPLOADMACRO setup to unfused if the previous TopK mode differed (clobbering
- * LREG0 when it reprograms), when not built with -DDISABLE_SFPLOADMACRO. After
- * another SFPLOADMACRO user, call full topk_xl_init<K, false>() instead.
+ * On Quasar it restores the transpose ALU format after a datacopy init and
+ * switches the cached TopK SFPLOADMACRO setup to unfused if the previous TopK
+ * mode differed (clobbering LREG0 when it reprograms), when not built with
+ * -DDISABLE_SFPLOADMACRO. After any other SFPLOADMACRO or Replay Bank 0 user,
+ * call full topk_xl_init<K, false>() instead.
  *
  * NOT restored: ADDR_MOD_4. copy init does not touch it, but
  * topk_xl_add_lsb_indices_init reprograms it to +16 while unfused rebuild

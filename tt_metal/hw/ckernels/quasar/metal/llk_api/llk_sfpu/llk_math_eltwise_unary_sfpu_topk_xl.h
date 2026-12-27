@@ -58,13 +58,14 @@ inline __attribute__((always_inline)) void topk_xl_run(
  * @tparam K: Elements per sequence, values = <512/1024/2048>
  * @tparam fused: Fused or unfused layout
  * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes of the local sort and rebuild. Any
- *       FPU init (a datacopy's included) resets it: after one, call this or a reinit entry before the local sort or
- *       rebuild.
+ *       FPU init (a datacopy's included) resets it: after a datacopy init, call this or a reinit entry before the
+ *       local sort or rebuild; after an FPU init that uses Replay Bank 0 (such as transpose_dest, reduce, matmul, or
+ *       binary/broadcast), call this full init.
  * @note When not built with -DDISABLE_SFPLOADMACRO, this unconditionally programs the SFPLOADMACRO templates,
- *       sequences, and control for the selected layout (both fused and unfused for all K), records the fused len32
- *       macro body into Replay Bank 0 when fused, and clobbers LREG0. Call this full init after any other
- *       SFPLOADMACRO or Replay Bank 0 user; the reinit entries cache TopK's last mode and only reprogram on TopK
- *       fused/unfused switches.
+ *       sequences, and control for the selected layout (fused or unfused, any K), records the fused len32 macro body
+ *       into Replay Bank 0 when fused (and invalidates it when unfused), and clobbers LREG0. Call this full init after
+ *       any other SFPLOADMACRO or Replay Bank 0 user; the reinit entries cache TopK's last mode and Replay Bank 0
+ *       state and only reprogram on TopK fused/unfused switches.
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
@@ -82,8 +83,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
  * @param vector_mode: VectorMode::None; the kernel walks the whole sequence itself
  * @note The unpack thread posts one dummy SrcB valid per call, which this call consumes.
  * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, and it relies on the fused SFPLOADMACRO
- *       setup (when not built with -DDISABLE_SFPLOADMACRO): call a fused reinit entry after an FPU init or unfused
- *       TopK phase, or @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> after another SFPLOADMACRO user.
+ *       setup and Bank-0 len32 replay (when not built with -DDISABLE_SFPLOADMACRO): call a fused reinit entry after a
+ *       datacopy init or unfused TopK phase, or @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> after any other
+ *       SFPLOADMACRO or Replay Bank 0 user.
  */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
@@ -99,9 +101,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
  * @tparam early_exit_K64: Stop once each column is sorted
  * @note Only the full sort consumes a dummy SrcB valid, and only it transposes faces, so only it needs the ALU format
  *       note of @ref llk_math_eltwise_unary_sfpu_topk_xl_local_sort.
- * @note Relies on the fused SFPLOADMACRO setup programmed by
- *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> (required after another SFPLOADMACRO user) or a fused
- *       reinit entry after an unfused TopK phase (when not built with -DDISABLE_SFPLOADMACRO).
+ * @note Relies on the fused SFPLOADMACRO setup and Bank-0 len32 replay programmed by
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> (required after any other SFPLOADMACRO or Replay Bank 0
+ *       user) or a fused reinit entry after a datacopy init or unfused TopK phase (when not built with
+ *       -DDISABLE_SFPLOADMACRO).
  */
 template <std::uint32_t K, bool early_exit_K64>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic(
@@ -132,9 +135,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_merge(
  *
  * @note The unpack thread posts one dummy SrcB valid per call, which this call consumes.
  * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, and it relies on the matching fused or
- *       unfused SFPLOADMACRO setup (when not built with -DDISABLE_SFPLOADMACRO): call the matching reinit entry after
- *       an FPU init or TopK layout switch, or @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused> after another
- *       SFPLOADMACRO user.
+ *       unfused SFPLOADMACRO setup (and Bank-0 len32 replay when fused, when not built with -DDISABLE_SFPLOADMACRO):
+ *       call the matching reinit entry after a datacopy init or TopK layout switch, or
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused> after any other SFPLOADMACRO or Replay Bank 0 user.
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild(
@@ -147,9 +150,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild(
  * @brief Sort each 64-row column of a fused K = 1024 tile whose columns are already bitonic.
  *
  * @note Issues no face transpose and consumes no dummy SrcB valid.
- * @note Relies on the fused SFPLOADMACRO setup programmed by
- *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> (required after another SFPLOADMACRO user) or a fused
- *       reinit entry after an unfused TopK phase (when not built with -DDISABLE_SFPLOADMACRO).
+ * @note Relies on the fused SFPLOADMACRO setup and Bank-0 len32 replay programmed by
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> (required after any other SFPLOADMACRO or Replay Bank 0
+ *       user) or a fused reinit entry after a datacopy init or unfused TopK phase (when not built with
+ *       -DDISABLE_SFPLOADMACRO).
  */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns(
@@ -181,9 +185,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t ds
  * @brief Reprogram the merge stages' state after a copy, instead of a full init.
  *
  * @tparam fused: Fused or unfused layout
- * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes after any FPU init and switches
+ * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes after a datacopy init and switches
  *       the cached TopK SFPLOADMACRO setup to fused or unfused if the previous TopK mode differed (clobbering LREG0
- *       when it reprograms), when not built with -DDISABLE_SFPLOADMACRO. After another SFPLOADMACRO user, call
+ *       when it reprograms), when not built with -DDISABLE_SFPLOADMACRO. After any other SFPLOADMACRO or Replay Bank 0
+ *       user (such as transpose_dest, reduce, matmul, or binary/broadcast inits), call
  *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init instead.
  */
 template <bool fused>
@@ -195,9 +200,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy() {
 /**
  * @brief Unfused counterpart of @ref llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy.
  *
- * @note Restores the transpose ALU format and switches the cached TopK SFPLOADMACRO setup to unfused if the previous
- *       TopK mode differed (clobbering LREG0 when it reprograms). After another SFPLOADMACRO user, call
- *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init instead.
+ * @note Restores the transpose ALU format after a datacopy init and switches the cached TopK SFPLOADMACRO setup to
+ *       unfused if the previous TopK mode differed (clobbering LREG0 when it reprograms). After any other SFPLOADMACRO
+ *       or Replay Bank 0 user, call @ref llk_math_eltwise_unary_sfpu_topk_xl_init instead.
  */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy() {
     topk_xl_configure_alu_for_transposes();
@@ -330,8 +335,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advan
  *
  * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT clobbered by the copy and switches the cached TopK
  *       SFPLOADMACRO setup back to fused if the previous TopK mode differed (clobbering LREG0 when it reprograms), so
- *       multi-segment rows that interleave unfused segment merges return to the fused setup. After another
- *       SFPLOADMACRO user, call @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> instead.
+ *       multi-segment rows that interleave unfused segment merges return to the fused setup. After any other
+ *       SFPLOADMACRO or Replay Bank 0 user (such as transpose_dest, reduce, matmul, or binary/broadcast inits), call
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> instead.
  */
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp() {
     topk_xl_configure_alu_for_transposes();
