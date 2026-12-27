@@ -1,4 +1,4 @@
-Status: current: fitted 4-bit experts on the devices, then checks and soaks of 9c9cdc187cb with the drafter; beside it: do replies end cleanly, against fp32 | started at: 2026-12-27T05:10:00Z | next: prefill stages, final build by 18:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: soaks of 9c9cdc187cb with the drafter and the fitted experts | started at: 2026-12-27T06:42:00Z | next: prefill stages (clocks from about 08:00Z), final build by 18:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -272,7 +272,7 @@ simulation had said 0.0114. From 2048 on KL 0.0155 -> 0.0106, top-1 95.57 -> 95.
 At 131,072 (own_131k, 640 positions, 05:32Z): 16 users KL 0.0134 -> 0.0084, top-1 95.00 -> 96.25 % (+1.25 +-1.6); one user 0.0135 -> 0.0085, 95.00 -> 96.09 %; every logit equal between two rows of the 16.
 The one-user control over 513 positions of own_131k, failed with the plain experts (94.93 %, KL 0.0129; that result stands for the builds up to 1ad471a7b39), passes with the fitted ones on 4faf297e457 (06:15Z): 96.88 +-0.82 %, KL 0.0092.
 Speed is the same: 16 users 23.13 / 21.71 / 22.58 / 32.47 ms per step at 4K / 32K / 128K / 1M (before 23.12 / 21.69 / 22.62 / 32.56).
-**Decided 2026-12-27 05:32Z, provisional since 06:03Z (see "replies that do not end cleanly" in section 5): the fitted experts are the default** of the final build (`HY41_EXPERTS=plain` gives the plain ones).
+**Decided 2026-12-27 05:32Z, confirmed 07:10Z ("Replies that do not end cleanly", section 5): the fitted experts are the default** of the final build (`HY41_EXPERTS=plain` gives the plain ones).
 Not done: a second fit of layers 12-41 on more text (254K tokens instead of 133K). Bound from four layers fitted on 37K and 86K tokens and judged on left-out replies: about 0.0001 KL, for 7 to 9 h of the host. The 4-bit format is
 the limit now, not the text. No text of any eval was used in the fit. 17 of
 20,992 experts saw fewer than 32 tokens in the fit; their output error falls as much as the others' (0.58 of plain rounding's energy, at most 0.64), because their own few tokens hardly count (ref/README.md).
@@ -324,13 +324,22 @@ end-of-thinking tag in its text.
 Terminal-Bench, first round, read by hand: the harness prints 9/9 because it leaves the ungraded task out; the table counts it. In that task (torch-tensor-parallelism) 11 of the grader's 13 tests had passed when the twelfth, four
 processes over gloo, stood still until the grader's limit of 1,800 s; the same test with the model's file, repeated on this host, passed 34 of 34 times (torch 2.11 there, 2.7 in the grader), so chance is likely, not proven. The audit takes off caffe-cifar-10 for a `git clone` of Caffe.
 
-**Open: replies that do not end cleanly.** In Terminal-Bench the reply is a JSON object in plain text. In 83 of 321 replies with valid JSON the token after it is not the end of the turn but `</arg_value>` (80) or `</think>` (3); some of
+**Replies that do not end cleanly: the original model's own behaviour (decided 2026-12-27 07:10Z).** In Terminal-Bench the reply is a JSON object in plain text. In 83 of 321 replies with valid JSON the token after it is not the end of the turn but `</arg_value>` (80) or `</think>` (3); some of
 these ramble on, 7 up to the cap of 32,768 tokens. While the history holds no such token it is 7 of 195 replies (3.6 %), afterwards 76 of 126: the model copies itself. SWE-bench Pro, with real tool calls, has 1 in 838. Being measured:
-the probability of these tokens in fp32 and on the devices at the same places. Rule fixed before (2026-12-27 05:10Z): more than 1.5 times fp32's expected count, and more than 0.5 % per reply above it, is a defect of this build.
+the probability of these tokens in fp32 and on the devices at the same places (result below). Rule fixed before (2026-12-27 05:10Z): more than 1.5 times fp32's expected count, and more than 0.5 % per reply above it, is a defect of this build.
 Measured on the devices (05:48Z and 06:02Z, 9c9cdc187cb, the position reached as served): it is the model's probabilities, not the sampler; most replies have the end of the turn above 0.99, some far below. Expected wrong endings over
 the 34 replies fixed for the comparison with fp32: 3.05 with the plain experts (16-user program 3.00), 4.67 with the fitted ones; over 65 replies 5.27 and 7.91 (+0.041 +-0.016 per reply). Whether the fitted experts do harm here or are
 nearer to the original is decided by fp32, rule fixed 06:03Z before its result: a set of experts whose expected count is above 1.5 times fp32's (and more than 0.5 % per reply above it) is not shipped if the other one holds; if both hold
 or both fail, the fitted ones stay unless their error of the end token's probability is larger by more than two standard errors.
+
+| 34 replies (fixed before; ref/end_token_list.json) | Expected wrong endings | against fp32 | per reply above fp32 | mean error of the end token's probability |
+|---|---|---|---|---|
+| fp32, original weights | 3.77 | | | |
+| plain experts, one user / 16 users | 3.05 / 3.00 | 0.81 / 0.79 | -2.1 +-1.7 % / -2.3 +-1.8 % | 0.046 / 0.053 |
+| fitted experts, one user / 16 users | 4.67 / 4.20 | 1.24 / 1.11 | +2.7 +-2.0 % / +1.3 +-1.6 % | 0.050 / 0.043 |
+
+Both sets hold the rule, so it is no defect and the fitted experts stay the default. Limits of this: nine replies carry 98 % of fp32's count, so differences below about 4 points per reply cannot be seen; only prompts without such a token in
+the history were compared; "not worse" is shown, "better" is not. The sampler fits: 5.4 +-1.7 expected over the 66 replies read on the devices, 4 seen. A client that parses such replies should cut at the first special token.
 
 Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). The card gives no scores for this instruct model that these could be compared with.
 
