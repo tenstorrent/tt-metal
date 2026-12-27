@@ -353,7 +353,7 @@ is found by both checks in all six cases. All six paths were taken ("ring full" 
 
 | Tokens | Attention to experts: three, one, saved, us | Experts to attention: three, one, saved, us | 39 + 39 edges, ms a chunk | Expected |
 |---|---|---|---|---|
-| 2048 | 374.8, 297.3, 77.5 +- 14.6 (median round 69.8) | 389.5, 289.8, 99.7 +- 13.3 (median round 86.7) | 6.1 by the medians | 7.3 |
+| 2048 | 374.8, 297.3, 77.5 +- 14.6 (median round 69.8) | 389.5, 289.8, 99.7 +- 13.3 (median round 86.7) | 6.0 by the medians, with the model's 77 fused edges (40 + 37) | 7.3 |
 | 512 | 132.4, 116.0, 16.5 +- 1.0 | 129.4, 111.9, 17.5 +- 0.3 | 1.3 | 2.0 |
 | 128 | 65.8, 65.5, 0.2 +- 0.1 | 67.2, 65.0, 2.3 +- 0.1 | 0.1 | 0.2 |
 
@@ -364,7 +364,7 @@ p_ffuse (27.12. 09:01Z, rc 1, 133 s) stopped before any comparison: the text "re
 tokens), same commit. No other queued job of prefill takes a text shorter than its case.
 
 **p_ffuse2, 27.12. 09:04 to 09:11Z (7f50d406588, mixed4k, layers 0 to 5, rc 1): 0 words differ between the two chains** in residual, post weights, sparse pool and rings, program by program, as traces in every order of
-sizes, with chip 2 late and with a ring of one packet; all six paths taken, lane flags right. Saved, ms a chain of nine fused edges: 2048 0.757 +- 0.482 (84 us an edge), 512 0.116 +- 0.065 (13), 128
+sizes, with chip 2 late and with a ring of one packet; all six paths taken, lane flags right. Saved, ms a chain of nine fused edges: 2048 0.757 +- 0.482 (84 +- 54 us an edge; the 70 and 87 of the edge alone are the better figures), 512 0.116 +- 0.065 (13), 128
 -0.027 +- 0.024 (-3). So by the rule 128 keeps the three programs. The job fails because one compared area is all zero at all three sizes and so proves nothing. By the code it is the open group, written only
 if a chunk's end is no multiple of 4. p_ffuse3 (90acd12ea93: A and the edge at 512 and 2048) names such areas, runs both chains also with T - 2 tokens, and fails if an area was never written at a size.
 
