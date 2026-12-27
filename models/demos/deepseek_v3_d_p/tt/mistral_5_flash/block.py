@@ -4,10 +4,10 @@
 """One Flash transformer layer in the stage-local three-stream layout."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA
 from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
 
-from .gdp_block import FlashGDP
 from .model_config import FlashConfig
 from .moe import build_moe, moe_forward_kwargs
 from .stage import CHUNK
@@ -54,7 +54,16 @@ class FlashLayer:
             self.attention = stage.direct_mqa(mesh, cfg, w, layer, cache_path=cache_path)
         else:
             self.local = layout.gdp.index(layer)
-            self.attention = FlashGDP(mesh, w, layout, eps=eps)
+            self.attention = TtMultiUpdateKDA(
+                mesh,
+                w,
+                layout.geo,
+                chunk_size=layout.chunk,
+                max_seq_len=layout.max_seq,
+                eps=eps,
+                decay_lower_bound=cfg["linear_decay_lower_bound"],
+                cache_prefix=cache_path / f"layer_{layer}.multi_update" if cache_path else None,
+            )
         if self.ffn != "none":
             self.ffn_read = read("ffn")
             self.ffn_write = write("ffn")
@@ -96,7 +105,7 @@ class FlashLayer:
             return self.attention(x, state, slot=slot, start=start, end=end, device_chunk=device_chunk)
         return self.attention.forward_slot(
             x,
-            state,
+            state.kda_states,
             layer=self.local,
             slot=slot,
             start=start,

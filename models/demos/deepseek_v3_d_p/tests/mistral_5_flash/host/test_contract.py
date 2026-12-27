@@ -12,26 +12,8 @@ from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import normalize
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import fp8_roundtrip, stable_topk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import dequantize_mxfp4
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.gdp_block import _owner_index, _projection_tiles
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH, FlashStage
-
-
-def test_gdp_projection_order(cfg, expect_error):
-    layout = FlashStage.build(cfg, 0, forward_chunks=1, users=16).layout
-    indices = _owner_index(layout)
-    keep, columns = _projection_tiles(indices)
-    assert len(columns) == 12 * 704 // 32
-    assert keep.sum().item() == 10 * 704
-    # Independently reconstruct every projected channel in Q/K/V order.
-    channels = torch.arange(len(columns) * 32) + 1
-    projected = torch.zeros(8448, dtype=channels.dtype)
-    projected[:7040] = channels[keep]
-    projected[7040:7936] = -1
-    assert torch.equal(projected.view(-1, 32)[columns].flatten(), torch.where(keep, channels, 0))
-    indices[0, 1, 0] = 40
-    with expect_error(ValueError, "head order"):
-        _projection_tiles(indices)
 
 
 def test_native_schedule(cfg, expect_error):

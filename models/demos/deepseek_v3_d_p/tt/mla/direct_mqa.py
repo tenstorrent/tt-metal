@@ -13,11 +13,10 @@ from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_cache_padding
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart, sparse_kv_dispatch_supported
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_transport import SparseKvTransport
-from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config, output_projection
+from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config, output_projection, tp_weight
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
-from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 
 class DirectIndexer(TtIndexer):
@@ -125,16 +124,13 @@ class TtDirectMQA(SparseKvTransport):
 
         def matrix(key, *names):
             weights = [w[f"attention.{name}.weight"] for name in names]
-            return ttnn.as_tensor(
+            return tp_weight(
+                mesh,
                 weights[0],
-                preprocess=lambda _: torch.cat(weights, 0).T.contiguous(),
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh,
+                0,
                 dtype=ttnn.bfloat8_b,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                cache_file_name=cache_path / f"layer_{layer}.direct_mqa_{key}" if cache_path else None,
-                cache_dump_mode=weight_cache_dump_mode(),
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 0)),
+                preprocess=lambda _: torch.cat(weights, 0).T.contiguous(),
+                cache_file=cache_path / f"layer_{layer}.direct_mqa_{key}" if cache_path else None,
             )
 
         self.qkv = matrix("qvk", "wq", "wv", "wk")

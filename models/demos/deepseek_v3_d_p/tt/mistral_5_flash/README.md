@@ -24,7 +24,7 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 | Checkpoint semantics | [CPU block graph](../../reference/mistral_5_flash/model.py), [weight loading](../../reference/mistral_5_flash/weights.py), [recording](../../reference/mistral_5_flash/golden.py) |
 | Serving | [Flash adapter](../runners/adapters/mistral_5_flash.py) builds the [runtime](runtime.py) via the [shared MLA adapter](../runners/adapters/mla.py). The [decoder layer](block.py) uses [three-stream residuals](wide.py). |
 | DSA | [Direct attention](../mla/direct_mqa.py) uses the [shared indexer](../mla/indexer.py), [sparse KV transport](../mla/sparse_kv_transport.py) and trace manager |
-| GDP | [Flash preparation](gdp_block.py) uses Kimi’s convolution exchange, recurrent scan and relay, with a 128×64 carry and three updates per token |
+| GDP | [Multi-update KDA](../kda/multi_update.py) uses Kimi’s convolution exchange, recurrent scan and relay, with a 128×64 carry and three updates per token |
 | Feed-forward | [Shared dense FFN](../tt_ffn.py), [Flash MoE](moe.py) and the shared [MoE block](../moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
 | State | [Shared storage](../runners/kv_caches.py), [geometry](kv_layout.py), [migration](migration.py) and [Blaze handoff](blaze.md) |
 
@@ -47,7 +47,7 @@ python -m pytest "$pkg/tests/mistral_5_flash/host" -q
 
 For repeat runs, point `PREFILL_TTNN_CACHE` at the same private, writable
 directory for both stages and widths. Keep it separate from the temporary results
-and kernel caches. The embedding, dense FFN, direct attention and indexer reuse the TTNN cache. Routed weights alone use about 5.91 GiB of BFP4_B per MoE layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint, mesh,
+and kernel caches. The embedding, dense FFN, multi-update KDA, direct attention and indexer reuse the TTNN cache. Routed weights alone use about 5.91 GiB of BFP4_B per MoE layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint, mesh,
 expert order and conversion version. Use a separate directory for a new checkpoint.
 
 For iteration, [select one affected test](blocks.md#local-iteration).
