@@ -194,7 +194,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Accuracy at 131,072 with 16 users and one (tests/test_long16.py) | 0.3 | 0.4, one attempt lost to a header missing in the snapshot | none: a check | passes, top-1 with no token to spare (section at the end) |
 | Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.9, and 1.3 min of the boards | none: equal bits beside other users | shown on the boards in layer 8 (13 fp32 sums differ with 6.0, none with 96); by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
 | Speed run's return code; is its hand-made 32K state sound (test_step16 `state`) | not estimated | about 0.15 (16:19-16:22Z, 16:44-16:46Z), and 4.4 min of the boards | none: a check | every bad verdict now ends with rc 1; the state is sound by the rule |
-| Step times on real contexts, 4K to 1M (tests/test_real16.py) | not estimated; boards 7 min for 4K and 32K, 15 min for all four | about 0.1 so far (16:22-16:24Z and the write-up); boards 4.9 min for 4K and 32K | none: right figures | 24.27 and 24.29 ms, utilization 0.75; 128K and 1M wait for the final build |
+| Step times on real contexts, 4K to 1M (tests/test_real16.py) | not estimated; boards 7 min for 4K and 32K, 15 min for all four | about 0.1 (16:22-16:24Z and the write-up), parts of the step 0.15 more (16:52Z on, host only); boards 4.9 min for 4K and 32K | none: right figures | 24.27 and 24.29 ms, utilization 0.75; 128K and 1M wait for the final build |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
@@ -543,6 +543,15 @@ Prompts are read by prefill at their true positions; the steps begin at their en
 - The step is no slower than known, it reads more: the old fixed steps plus 0.080 ms per further expert give 24.41 and 24.48 ms, measured 24.27 and 24.29. So real text at 32K needs 37 experts per layer more than the loops, and utilization is higher than published (0.71), not lower.
 - Different tokens per user at temperature 1: 30 to 134 at 4K, 44 to 156 at 32K. Greedy: 27 to 134 and 19 to 142; at 32K one user (row 2) has 19, so the round at temperature 1 is the one to quote there.
 - Not known: the spread between runs of this test, and experts of the free rounds (not counted). 128K and 1M wait for the final build's run; until then their published times are of the synthetic state and probably too short by about as much.
+
+**The step part by part, in the same test (from the final build's run on; not run on the boards yet).** In the untimed forced round, at 8 places of the text the same step runs 32 times by the host's clock; behind it the hub's item clocks and experts of the last one are read. So the parts, their floors, their sum and
+the step belong to the same step. The kernels always write these clocks, in the served build too, so reading them changes nothing.
+- Printed at each context: us per item by kind and layer; a table of window, sparse, experts, dense, engram, head, and start with the time between steps, each with its floor from tools/roofline.py (the counted experts, layer by layer) and its gap; the parts' floors have to add up to the whole floor.
+- The head ends when the hub has published the tokens. Start and the time between steps have one row: no clock separates them, and one more would mean new kernels.
+- Check: 0.3 to 1.0 ms of each step are left for start, head and between steps. The older speed runs give 0.49 to 0.73 (1226_204136, 1227_130223, 1227_143248).
+- Tried on the host. `log` on 1226_204136 gives the gap table above again (largest difference 0.01 ms), and on 1227_143248 and 1227_130223 every place passes. The whole test at all four contexts with a stand-in for the boards (work/hang/fake_real16.py) finds the parts that were put in; a step 2 ms longer than its parts ends with rc 1; without the head's clock the
+  three small parts share a row. The raw numbers go to work/long/real16_*.npz before they are evaluated, and an error in the evaluation fails the run without ending it: `test_real16.py parts FILE` repeats it without the boards.
+- Added time on the boards: about 0.5 minutes for all four contexts.
 
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
