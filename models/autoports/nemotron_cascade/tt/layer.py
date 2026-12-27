@@ -642,7 +642,14 @@ def run(
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size, tile=activation_tile(i))
         formats = [fmt, *mixed_alias]
         if i == router_alias:
-            formats.append(ttnn.CBFormatDescriptor(buffer_index=60, data_format=ttnn.bfloat16, page_size=2048))
+            formats.append(
+                ttnn.CBFormatDescriptor(
+                    buffer_index=60,
+                    data_format=ttnn.bfloat16,
+                    page_size=2048,
+                    tile=activation_tile(60) if wide_mamba else None,
+                )
+            )
         if alias_state and i == 10:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=11, data_format=dtype, page_size=size))
         if reuse_qkv and i == 2:
@@ -739,6 +746,11 @@ def run(
         defines.append(("MAMBA_WIDE", "1"))
         if window:
             defines.append(("WIDE_WINDOW", str(window)))
+        gather = int(os.getenv(f"CASCADE_WIDE_GATHER_{batch}", "0"))
+        if gather:
+            if batch not in (1, 16) or gather not in range(1, 7) or (gather >= 5 and not decode_ring):
+                raise ValueError("Wide input modes 1..4 apply to B1/16, modes 5 and 6 require B16 ring")
+            defines.append(("WIDE_GATHER", str(gather)))
     if precise_router:
         defines.append(("ROUTER_LO", "1"))
     if mode == "MOE" and up.shape[-2] == 5376:

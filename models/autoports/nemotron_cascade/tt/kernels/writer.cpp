@@ -242,7 +242,9 @@ void kernel_main() {
         }
     }
 #endif
-#if GQA_GATHER & 1
+#ifdef WIDE_GATHER
+    gather_normalized(core);
+#elif GQA_GATHER & 1
     cascade_attention::collect_both(core);
 #else
 #ifdef GATE_PREFETCH

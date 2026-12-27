@@ -328,10 +328,17 @@ inline void project(uint32_t input, uint32_t kt) {
     constexpr bool split_input = true;
 #endif
     const uint32_t offset = input == 2 || !split_input ? 0 : kt;
+#if WIDE_GATHER == 2 || WIDE_GATHER == 3
+    constexpr uint32_t wave = WIDE_GATHER == 2 ? 12 : 28;
+    if (input != 2) {
+        cb_wait_front(input, kt + offset);
+    }
+#else
     if (input == 2) {
         cb_wait_front(60, kt);
     }
     cb_wait_front(input, kt + offset);
+#endif
 #else
     cb_wait_front(input, kt);
 #endif
@@ -344,6 +351,12 @@ inline void project(uint32_t input, uint32_t kt) {
         const uint32_t weights = k >= 84 - DUAL_INPUT_K ? 53 : 3;
 #else
         constexpr uint32_t weights = weight_cb;
+#endif
+#if WIDE_GATHER == 2 || WIDE_GATHER == 3
+        if (input == 2 && k % wave == 0) {
+            cb_wait_front(60, k + wave);
+            cb_wait_front(input, k + wave);
+        }
 #endif
         cb_wait_front(weights, 4);
         for (uint32_t j = 0; j < 4; j++) {

@@ -33,7 +33,7 @@ def check(got, expected):
         torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
 
-def decode(mesh, pool, batch, layer, x, windows):
+def decode(mesh, pool, batch, layer, x, windows, gathers):
     ring = Collective(mesh, batch, pool)
     steps = []
     for pos in range(8):
@@ -42,7 +42,7 @@ def decode(mesh, pool, batch, layer, x, windows):
         labels = torch.full((16, 2), -1, dtype=torch.int32)
         labels[:batch, 0] = torch.arange(batch).roll(3)
         labels[:batch, 1] = pos
-        if windows and pos in (3, 5):
+        if (windows or gathers) and pos in (3, 5):
             labels[1 : batch : 3 if pos == 3 else 5] = -1
         steps.append((upload(mesh, rows, dtype=ttnn.float32), metadata(mesh, labels)))
     y = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
@@ -55,20 +55,26 @@ def decode(mesh, pool, batch, layer, x, windows):
         launch(6)
         launch(7)
 
-    for speed in windows or range(4):
+    trials = [-1] + [n for n in gathers if n < 5 or batch == 16] if gathers else windows or range(4)
+    for speed in trials:
         env = (
             dict(CASCADE_WIDE_STATE="3", CASCADE_WIDE_WINDOW=str(speed))
             if windows
             else dict(CASCADE_WIDE_STATE=str(speed), CASCADE_WIDE_WINDOW="0")
         )
+        if gathers:
+            env = dict(
+                CASCADE_WIDE_STATE="3", CASCADE_WIDE_WINDOW="27", CASCADE_HALF_PROJECTION="7" if speed >= 0 else "0"
+            )
+            env[f"CASCADE_WIDE_GATHER_{batch}"] = str(max(0, speed))
         with patch.dict(os.environ, **env):
-            print("decode", batch, "window" if windows else "state", speed, flush=True)
+            print("decode", batch, "gather" if gathers else "window" if windows else "state", speed, flush=True)
             outputs = []
             for pos in range(8):
                 launch(pos)
                 outputs.append(shards(y)[:, :batch].clone())
             result = (*outputs, *cache(layer))
-            if speed == 0:
+            if speed == (-1 if gathers else 0):
                 reference = result
             else:
                 check(result, reference)
@@ -133,7 +139,7 @@ def exercise(mesh, args):
     assert layer["aux"][2].dtype == ttnn.float32
     if not args.prompt_only:
         for b in args.batch:
-            decode(mesh, pool, b, layer, x, args.windows)
+            decode(mesh, pool, b, layer, x, args.windows, args.gathers)
     if not args.decode_only:
         for n in args.length:
             prompt(mesh, pool, n, layer, x)
@@ -148,7 +154,16 @@ if __name__ == "__main__":
     group.add_argument("--prompt-only", action="store_true")
     group.add_argument("--decode-only", action="store_true")
     parser.add_argument("--windows", type=int, nargs="+")
+    parser.add_argument("--gathers", type=int, nargs="+")
     args = parser.parse_args()
+    if args.gathers and (
+        args.windows
+        or not args.decode_only
+        or args.gathers[0] != 0
+        or any(n not in range(7) for n in args.gathers)
+        or not set(args.batch) <= {1, 16}
+    ):
+        parser.error("Use --decode-only with batches 1/16, initial control 0, then gathers 1..6")
     if args.windows and (
         args.batch != [16] or args.windows[0] != 0 or args.windows.count(0) != 1 or not args.decode_only
     ):
