@@ -384,6 +384,10 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 
 ## Stability
 
+**Soak of 9c9cdc187cb with the drafter (2 users in turns) and the fitted experts, 2026-12-27 06:42-07:14Z (1227_062016_spec): PASS.** 55,360 steps of 16 users, 61,564 of one, 1,283 prompts, 126 whole streams, 51,722 rounds of the
+drafter (2.81 tokens each; 407 starts with two users in turns), 0 wrong tokens, longest wait 36 ms. 0 of 211,536 cuts of the group choice lay outside the usual window. Started although two item checks are failed at their first limits
+(formats and a near tie, see the table of failed item checks); both are about accuracy, not stability.
+
 Soak (`tests/test_soak.py`): one and 16 users in turns, new prompts in between, whole prompts read again in calls of 2048 with steps of 16 users between the calls; every token, and the logits behind whole
 prompts, compared with the first pass. One wrong token or a wait that gives up fails it. It was written after the server on 6ccbcdf5d03 stopped in a 16-user step after 18 minutes, and reproduced that stop. Every build is served only after it has passed.
 
