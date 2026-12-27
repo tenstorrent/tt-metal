@@ -306,6 +306,18 @@ weights and residual are equal and nothing lies outside the regions. Cause open:
 The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
 not understood by 10:30Z the edge stays out of the first wave, which then is the scores alone (branch pf-w1).
 
+**p_fedge4, 27.12. 08:18Z (c2a8feaf24d, rc 1): every tile is right, the differing bytes lie outside the tiles.** At 2048 tokens 0 of 6144 tiles are made differently and 0 of 24,576 delivered copies
+differ from their source, in either form, in three runs of both edges. The slice of L1 the test compares still differs in 378,099 to 378,147 bytes (attention to experts) and 10,007,111 to 10,007,558
+(experts to attention). So the heading above was wrong: no wrong inputs were delivered. Who writes those bytes is not shown yet; the guess is that the three programs keep a buffer in the slice. P4
+computes it from the regions, then the test compares the bytes the next matmul reads, and each form may write only inside its own regions. The edge stays out until that has passed.
+
+| Edge at 2048 | Three programs, us | One program, us | Saves, us | Expected | Rule |
+|---|---|---|---|---|---|
+| attention to experts | 358.9 | 291.4 | 67.4 +- 0.8 | 93 | 40 |
+| experts to attention | 379.5 | 293.0 | 86.5 +- 5.5 | 93 | 40 |
+
+With 39 of each that is 6.0 ms a chunk (7.3 expected), 0.10 s at 32K. The path "ring full" was not taken at 2048 alone, which also fails the test; it has to be forced or shown to be impossible there.
+
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
 limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
 
