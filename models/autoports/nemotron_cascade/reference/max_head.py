@@ -61,7 +61,28 @@ def run(args):
     output = linear(rounded, packed)
     record("mixed", output)
     record("mixed_raw", bf(output))
-    record("mixed_center20", bf(output - 20) + 20)
+    centered = bf(output - 20) + 20
+    record("mixed_center20", centered)
+    if args.observed:
+        actual = torch.load(args.observed, weights_only=True, mmap=True).float()
+        record("observed", actual)
+        # Quantify device-vs-CPU differences on the very same residuals.
+        # The acceptance metrics above remain anchored to the FP32 teacher.
+        simulated = centered if args.observed_center else bf(output)
+        control = dict(gold, logits=simulated)
+        print(
+            json.dumps(
+                dict(
+                    tag="observed_against_mixed_simulation",
+                    max_delta=float((actual - simulated).abs().max()),
+                    equal=int((actual == simulated).sum()),
+                    numel=simulated.numel(),
+                    center=args.observed_center,
+                    **compare(actual, control, aggregate=True),
+                )
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
@@ -70,5 +91,8 @@ if __name__ == "__main__":
     p.add_argument("golden", type=Path)
     p.add_argument("residual", type=Path)
     p.add_argument("--threads", type=int, default=1)
-    p.add_argument("--check-teacher", action="store_true")
+    optional = p.add_mutually_exclusive_group()
+    optional.add_argument("--check-teacher", action="store_true")
+    optional.add_argument("--observed", type=Path)
+    p.add_argument("--observed-center", type=int, default=20, choices=(0, 20))
     run(p.parse_args())

@@ -1233,3 +1233,32 @@ states and does not bound errors on other incoming states.
 Estimated 0.06 h implementation and 0.02 h CPU. Implementation
 took about 0.01 h, followed by 39.35 s at nice 18 on one CPU
 thread, December 27 06:10:51–06:11:31 UTC. Peak RSS 4.63 GiB.
+
+The paired control below uses the actual device final residuals
+at 8df9c01ca0f. That run used the mixed vocabulary with no
+centering. The subsequent 5d6dc37f56d maximum-context capture
+aborted inside nanobind in the observed decode loop before saving
+the final residuals. The paired controls therefore describe the
+earlier trajectory.
+
+```sh
+nice -n 18 python -m "$R.max_head" "$W" "$D/max.pt" "$MAX_CAPTURE/residual-51.pt" \
+    --observed "$MAX_CAPTURE/observed.pt" --observed-center 0
+```
+
+| Output on fixed 8df9c01ca0f states | Top choice /351 | KL mean | KL p95 |
+|---|---:|---:|---:|
+|FP32|307|0.04367467|0.20233034|
+|BF16, centered|307|0.04368537|0.20333711|
+|Mixed, centered|307|0.04376224|0.20318645|
+|Mixed, raw|306|0.04410049|0.20157712|
+|Observed device, raw|306|0.04409841|0.20152315|
+
+Metrics above always use the original FP32 teacher and mask.
+Comparing the two raw mixed outputs to each other, all 351 top
+choices agreed and 41,944,122 of 50,462,720 logit values agreed
+exactly. The largest absolute discrepancy was 0.125. This control
+also gives little reason to expect a large gain from increasing
+vocabulary weight precision. The paired test took 33.52 s on one
+thread, estimated 0.02 h. Implementation and analysis took 0.02 h
+during delayed device checks on December 27 06:44–06:48 UTC.
