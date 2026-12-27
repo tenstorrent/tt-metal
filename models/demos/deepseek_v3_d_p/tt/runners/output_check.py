@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The last pipeline rank's output check for a leg that has no golden: every KV row it wrote is finite.
+
+A perf-only leg (no KV chunk table, no golden) still has to gate something: at least that the model's output is
+finite. The last rank's output is its KV cache. Its LAST cache layer (the deepest MTP level, else the last trunk
+layer) is computed from every earlier layer at that position through the residual stream, so a NaN or Inf produced
+anywhere upstream, on any rank, reaches that layer's row at the same position; reading only that layer over every
+written row keeps the read to one layer (about 21 MB per chip per 1M-token slot in scaled FP8).
+
+The rows are read on device with ``read_padded_kv_cache`` one chunk at a time, as the GLM-5.4 loop handoff reads them,
+decoded on the host (``MlaKvCache.unpack_host``: scaled FP8 rows widen latent x scale, so a non-finite scale shows),
+and counted. Rows never written are zero (the cache is zero-filled), so a slot's extent may be rounded up to a chunk.
+"""
+
+import os
+import time
+
+import torch
+
+import ttnn
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
+
+ENV = "PREFILL_CHECK_OUTPUT_FINITE"
+VERDICT = "OUTPUT_FINITE_CHECK"  # the log line run_multirank_pcc.sh gates a perf-only leg on
+
+
+def enabled() -> bool:
+    return os.environ.get(ENV, "0") == "1"
+
+
+def _scalar(mesh_device, value: int) -> ttnn.Tensor:
+    return ttnn.from_torch(
+        torch.tensor([value], dtype=torch.int64).reshape(1, 1, 1, 1),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+
+def _decode(kv: MlaKvCache, rows: torch.Tensor) -> torch.Tensor:
+    """Host rows as ``read_padded_kv_cache`` returns them (FP8 storage comes back as its bytes) -> logical values."""
+    if kv.format == MlaKvCacheFormat.SCALED_FP8:
+        rows = rows.contiguous().view(torch.uint8).view(torch.float8_e4m3fn)
+    return kv.unpack_host(rows)
+
+
+def count_nonfinite_rows(
+    kv: MlaKvCache,
+    mesh_device,
+    *,
+    layer: int,
+    num_layers: int,
+    slot_extents: dict[int, int],
+    chunk_size: int,
+    sp_axis: int,
+    tp_axis: int,
+) -> tuple[int, int]:
+    """(non-finite rows, rows read) of cache ``layer`` (of ``num_layers`` per slot) over positions
+    [0, extent) of each slot in ``slot_extents``, read chunk by chunk. A row is non-finite if any of its logical
+    values is NaN or Inf. The cache must be row-major (scaled FP8 or BF16), SP-striped on ``sp_axis`` and TP-deduped
+    on ``tp_axis``, as the GLM caches are."""
+    if kv.format == MlaKvCacheFormat.BFP8_TILE:
+        raise ValueError("the output check reads row-major caches (scaled FP8 or BF16), not the BFP8 tile cache")
+    if not 0 <= layer < num_layers:
+        raise ValueError(f"cache layer {layer} outside the {num_layers} layers per slot")
+    bad = total = 0
+    for slot, extent in sorted(slot_extents.items()):
+        slot_t = _scalar(mesh_device, slot)
+        for start in range(0, extent, chunk_size):
+            start_t = _scalar(mesh_device, start)
+            rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
+                kv.storage,
+                slot_t,
+                start_t,
+                first_layer=layer,
+                num_read_layers=1,
+                num_layers=num_layers,
+                chunk_size_global=chunk_size,
+                cluster_axis=sp_axis,
+                tp_axis=tp_axis,
+            )
+            for device_rows in ttnn.get_device_tensors(rows):
+                values = _decode(kv, ttnn.to_torch(device_rows)).reshape(-1, kv.geometry.logical_width)
+                bad += int((~torch.isfinite(values.float())).any(dim=-1).sum())
+                total += values.shape[0]
+            ttnn.deallocate(rows)
+            ttnn.deallocate(start_t)
+        ttnn.deallocate(slot_t)
+    return bad, total
+
+
+def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> None:
+    """Log the verdict line and raise on any non-finite row (``count_nonfinite_rows`` arguments)."""
+    t0 = time.perf_counter()
+    bad, total = count_nonfinite_rows(kv, mesh_device, **kwargs)
+    elapsed = time.perf_counter() - t0
+    slots = kwargs["slot_extents"]
+    ok = bad == 0 and total > 0
+    # print, not the logger: the CI gate reads this line from the rank log whatever LOGURU_LEVEL a leg sets.
+    print(
+        f"[pp rank {rank}] {VERDICT} {'ok' if ok else 'FAIL'} nonfinite_rows={bad} rows={total} "
+        f"cache_layer={kwargs['layer']} slots={dict(sorted(slots.items()))} elapsed_s={elapsed:.1f}",
+        flush=True,
+    )
+    if not ok:
+        raise RuntimeError(
+            f"output check: {bad} of {total} rows of cache layer {kwargs['layer']} are not finite"
+            if total
+            else "output check read no rows: no chunk was served"
+        )

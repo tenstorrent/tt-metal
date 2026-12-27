@@ -12,20 +12,22 @@
 #include "tt_metal/distributed/hd_socket_connector_state.hpp"
 #include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
 #include "tt_metal/distributed/pcie_core_writer.hpp"
+#include "tt_metal/distributed/noc_pinned_buffer.hpp"
 #include <tt-metalium/experimental/sockets/shm_resource_tracker.hpp>
 #include <tt-umd/driver_atomics.hpp>
 #include "tt_metal/impl/buffers/d2h_socket_internal.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/debug/inspector/inspector.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/l2cpu_lim.hpp"  // kL2cpuLimBase / kL2cpuLimTlbEnd
 #ifdef TT_METAL_USE_EMULE
 #include "emulated_program_runner.hpp"  // emule::pump_device
 #endif
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "impl/dispatch/system_memory_manager.hpp"
+#include "impl/dispatch/host_cq.hpp"
 #include "impl/threading/thread_pool.hpp"
 #include <tt-umd/io_window/io_window.hpp>
 #include <algorithm>
@@ -128,30 +130,35 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer(
         "System Memory Allocation Error: D2H socket buffer must be aligned to the PCIe alignment.");
     bytes_sent_ptr_ = host_buffer_.get() + (fifo_size_ / sizeof(uint32_t));
 
-    tt::tt_metal::HostBuffer host_buffer_view(
-        ttsl::Span<uint32_t>(host_buffer_.get(), total_buffer_size_words), tt::tt_metal::MemoryPin(host_buffer_));
-    pinned_memory_ =
-        tt::tt_metal::experimental::PinnedMemory::Create(*mesh_device, device_range, host_buffer_view, true);
-
-    const auto& noc_addr =
-        pinned_memory_->get_noc_addr(internal::get_device(*mesh_device, sender_core_.device_coord)->id());
-    TT_FATAL(noc_addr.has_value(), "Failed to get NOC address for D2H socket pinned memory.");
-    TT_FATAL(
-        noc_addr.value().device_id == internal::get_device(*mesh_device, sender_core_.device_coord)->id(),
-        "Pinned Memory used for D2H sockets must be mapped to the same device as the sender core. D2H Sockets cannot "
-        "communicate with remote devices.");
-
+    const NocPinnedBuffer pinned = pin_host_memory_for_noc(
+        *mesh_device,
+        device_range,
+        ttsl::Span<uint32_t>(host_buffer_.get(), total_buffer_size_words),
+        internal::get_device(*mesh_device, sender_core_.device_coord)->id(),
+        "D2H socket");
+    pinned_memory_ = pinned.pinned_memory;
     return PinnedBufferInfo{
-        .pcie_xy_enc = noc_addr.value().pcie_xy_enc,
-        .addr_lo = static_cast<uint32_t>(noc_addr.value().addr & 0xFFFFFFFFull),
-        .addr_hi = static_cast<uint32_t>(noc_addr.value().addr >> 32)};
+        .pcie_xy_enc = pinned.pcie_xy_enc,
+        .addr_lo = static_cast<uint32_t>(pinned.addr & 0xFFFFFFFFull),
+        .addr_hi = static_cast<uint32_t>(pinned.addr >> 32)};
+}
+
+bool D2HSocket::hugepage_fallback_supported_on_host() {
+#if defined(__x86_64__) || defined(__i386__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer_hugepage(const std::shared_ptr<MeshDevice>& mesh_device) {
 #if !defined(__x86_64__) && !defined(__i386__)
-    // Cache management for WB + non-snooped PCIe DMA is x86-specific (clflush + lfence).
-    // WH — the only architecture that takes this hugepage path — is x86-only, so this
-    // should never be reachable on other architectures.
+    // This path needs explicit cache management for WB memory under non-snooped PCIe DMA, and
+    // only the x86 sequence (clflush + lfence) is implemented here. The equivalent exists on
+    // other ISAs — dc civac on aarch64, cbo.flush/cbo.inval from Zicbom on riscv64 — so this
+    // is a gap in this file rather than a property of those hosts (see #65283). Until it is
+    // filled, callers must gate on hugepage_fallback_supported_on_host() rather than reaching
+    // here; evaluate_realtime_profiler_eligibility() does.
     TT_FATAL(false, "D2H hugepage path is not supported on non-x86 architectures");
     return {};
 #endif
@@ -159,9 +166,14 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer_hugepage(const std::shar
 
     auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
     auto device_id = device->id();
-    auto& sysmem_mgr = device->sysmem_manager();
+    AuxRegionAllocator& aux_region_allocator = cq_backing(*device).aux_region_allocator();
+    TT_FATAL(
+        aux_region_allocator.has_d2h_fallback_reserve(),
+        "D2H socket on device {} needs the hugepage fallback (no 64-bit PCIe addressing and no IOMMU), but the "
+        "device's command queues have no fallback reserve; DRAM-backed command queues don't provide one.",
+        device_id);
 
-    auto [data_host_ptr, data_dev_addr] = sysmem_mgr.allocate_region(fifo_size_);
+    auto [data_host_ptr, data_dev_addr] = aux_region_allocator.allocate(fifo_size_);
     hugepage_data_host_ptr_ = static_cast<uint32_t*>(data_host_ptr);
     std::memset(hugepage_data_host_ptr_, 0, fifo_size_);
 
@@ -206,7 +218,7 @@ void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_devic
         .sub_device_id = std::nullopt,
     };
 
-    MeshBufferConfig config_mesh_buffer_specs = ReplicatedBufferConfig{
+    ReplicatedBufferConfig config_mesh_buffer_specs{
         .size = config_buffer_size,
     };
 
@@ -358,12 +370,11 @@ void D2HSocket::init_common(const std::shared_ptr<MeshDevice>& mesh_device) {
     sender_device_range_set.merge(MeshCoordinateRange(sender_core_.device_coord));
 
     const uint32_t pcie_alignment = pcie_alignment_;
-    TT_FATAL(fifo_size_ % pcie_alignment == 0, "FIFO size must be PCIe-aligned.");
 
     // The hugepage fallback segfaults on mock (sysmem is stubbed); force the pinned path.
-    auto& ctx = mesh_device->impl().metal_context();
+    const auto& cluster = mesh_device->impl().metal_env().get_cluster();
     bool can_use_pinned_memory =
-        !d2h_uses_hugepage_fallback(ctx) || ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Mock;
+        !cluster.needs_d2h_hugepage_fallback() || cluster.get_target_device_type() == tt::TargetDevice::Mock;
 
     PinnedBufferInfo data_info;
     PinnedBufferInfo bytes_sent_info;
@@ -392,8 +403,7 @@ void D2HSocket::init_common(const std::shared_ptr<MeshDevice>& mesh_device) {
         data_info = init_host_buffer_hugepage(mesh_device);
 
         auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
-        auto& sysmem_mgr = device->sysmem_manager();
-        auto [bs_host_ptr, bs_dev_addr] = sysmem_mgr.allocate_region(sizeof(uint32_t));
+        auto [bs_host_ptr, bs_dev_addr] = cq_backing(*device).aux_region_allocator().allocate(sizeof(uint32_t));
         hugepage_bytes_sent_host_ptr_ = static_cast<volatile uint32_t*>(bs_host_ptr);
         *const_cast<uint32_t*>(hugepage_bytes_sent_host_ptr_) = 0;
 
@@ -430,6 +440,8 @@ D2HSocket::D2HSocket(
         return;
     }
     init_common(mesh_device);
+    Inspector::host_socket_created(
+        config_buffer_.get(), sender_core_, /*is_sender=*/true, fifo_size_, /*data_buffer_address=*/0);
 }
 
 D2HSocket::D2HSocket(
@@ -444,6 +456,7 @@ D2HSocket::D2HSocket(
     process_scope_(scope),
     mesh_device_(mesh_device.get()),
     rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), sender_core)) {
+    TT_FATAL(fifo_size_ % pcie_alignment_ == 0, "FIFO size must be PCIe-aligned.");
     TT_FATAL(external_config.address != 0, "External config buffer address must be non-zero.");
     const uint32_t l1_alignment = mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::L1);
     TT_FATAL(
@@ -453,8 +466,32 @@ D2HSocket::D2HSocket(
         l1_alignment);
     config_buffer_address_ = external_config.address;
     sender_core_type_ = external_config.sender_core_type;
+    // Not collective, unlike the standard constructor: the profilers construct these sockets per local device.
+    if (!rank_owns_endpoint_) {
+        return;
+    }
     init_common(mesh_device);
 }
+
+D2HSocket::D2HSocket(
+    MeshDevice& mesh_device,
+    const MeshCoreCoord& sender_core,
+    uint32_t fifo_size,
+    const MeshBuffer& l1_buffer,
+    uint32_t l1_offset,
+    ProcessScope scope) :
+    D2HSocket(
+        mesh_device.shared_from_this(),
+        sender_core,
+        fifo_size,
+        ExternalConfigBuffer{
+            .address = static_cast<uint32_t>(host_socket_l1_region_address(
+                mesh_device,
+                sender_core,
+                l1_buffer,
+                l1_offset,
+                required_config_buffer_size(mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1))))},
+        scope) {}
 
 D2HSocket::D2HSocket(
     MeshDevice& mesh_device, const MeshCoreCoord& sender_l2cpu, uint32_t fifo_size, uint32_t config_buffer_address) :
@@ -589,9 +626,9 @@ void D2HSocket::set_page_size(uint32_t page_size) {
         uint32_t bytes_adjustment = fifo_size_ - next_fifo_rd_ptr;
         uint32_t bytes_recv = bytes_sent_ - bytes_acked_;
 
-        tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_);
+        tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_);
         while (bytes_recv < bytes_adjustment) {
-            ecc_watch.poll();
+            error_watch.poll();
             // On mock, synthesize the wrap padding that bytes_acked_ consumes below.
             if (mock_flow_control_enabled_) {
                 simulate_device_sent(bytes_adjustment);
@@ -633,9 +670,9 @@ void D2HSocket::wait_for_bytes(uint32_t num_bytes) {
         num_bytes += fifo_size_ - fifo_curr_size_;
     }
     uint32_t bytes_recv = bytes_sent_ - bytes_acked_;
-    tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_);
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_);
     while (bytes_recv < num_bytes) {
-        ecc_watch.poll();
+        error_watch.poll();
         // On mock, synthesize exactly the wrap-adjusted bytes this read needs.
         if (mock_flow_control_enabled_) {
             simulate_device_sent(num_bytes);
@@ -747,9 +784,9 @@ void D2HSocket::barrier(std::optional<uint32_t> timeout_ms) {
     refresh_connector_read_state();
     volatile uint32_t bytes_sent_value = read_bytes_sent();
     auto start_time = std::chrono::high_resolution_clock::now();
-    tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_);
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_);
     while (bytes_acked_ - bytes_sent_value != 0) {
-        ecc_watch.poll();
+        error_watch.poll();
         refresh_connector_read_state();
         bytes_sent_value = read_bytes_sent();
         if (timeout_ms.has_value()) {
@@ -757,7 +794,7 @@ void D2HSocket::barrier(std::optional<uint32_t> timeout_ms) {
                                   std::chrono::high_resolution_clock::now() - start_time)
                                   .count();
             if (elapsed_ms > timeout_ms.value()) {
-                ecc_watch.check_now();
+                error_watch.check_now();
                 TT_THROW(
                     "Timeout waiting for host to acknowledge data over D2H socket. Bytes sent: {}, Bytes "
                     "acknowledged: {}. Barrier was potentially issued on host before all required reads were "
@@ -767,6 +804,8 @@ void D2HSocket::barrier(std::optional<uint32_t> timeout_ms) {
             }
         }
     }
+    // The next read's wait starts from bytes_sent_.
+    bytes_sent_ = bytes_sent_value;
 }
 
 void D2HSocket::read(void* data, uint32_t num_pages, bool notify_sender) {

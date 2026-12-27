@@ -19,6 +19,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
+#include "hostdevcommon/fabric_router_runtime_args.h"
 
 #include "router_common.hpp"
 #include "router_downstream.hpp"
@@ -33,33 +34,22 @@ constexpr bool is_teardown_master = MY_ERISC_ID == 0 || NUM_ACTIVE_ERISCS == 1; 
 // ERISC sync
 // ---------------------------------------------------------------------------------------------------------------------
 
-enum class Phase : uint32_t {
-    STREAMS_SET = 1,       // stream registers initialized
-    SETUP_DONE = 2,        // channels and connections set up locally
-    HANDSHAKE_DONE = 3,    // Ethernet and local-router handshakes done
-    DOWNSTREAMS_OPEN = 4,  // downstream connections opened
-    CMD_BUFS_SET = 5,      // forwarding command buffers programmed
-    CONNECTED = 6,         // static upstream connections in
-    TEARDOWN_START = 7,
-    TRANSACTIONS_DONE = 8,
-    TEARDOWN_DONE = 9,
-};
-
 // Both ERISCs of a router pass every phase together: the teardown master writes the phase, the other answers. No
 // termination check here: both see the same termination signal, and one leaving a sync early would leave the other
 // waiting for a value that never comes.
-__attribute__((noinline)) void sync_erisc(Phase phase) {
+__attribute__((noinline)) void sync_erisc(EriscSyncPhase phase) {
     if constexpr (NUM_ACTIVE_ERISCS > 1) {
-        const uint32_t start = 0x0A00 | static_cast<uint32_t>(phase);
-        const uint32_t answer = 0x0B00 | static_cast<uint32_t>(phase);
+        const uint32_t start = make_erisc_sync_value(EriscSyncStep::START, phase);
+        const uint32_t answer = make_erisc_sync_value(EriscSyncStep::ANSWER, phase);
         if constexpr (is_teardown_master) {
             write_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>(start);
-            while ((read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & 0x1FFF) != answer) {
+            while ((read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & k_erisc_sync_mask) != answer) {
                 router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
             }
-            write_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>(0);
+            write_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>(
+                static_cast<uint32_t>(EriscSyncStep::IDLE));
         } else {
-            while ((read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & 0x1FFF) != start) {
+            while ((read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & k_erisc_sync_mask) != start) {
                 router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
             }
             write_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>(answer);
@@ -79,20 +69,20 @@ FORCE_INLINE volatile tt_l1_ptr tt::tt_fabric::EDMStatus* edm_status() {
 
 // The init postcodes (EDMStatus), with the phase whose end posts each, in the order host tools and hang capture expect.
 // Two name steps this router orders differently; they are kept for that tooling (marked).
-constexpr std::pair<Phase, tt::tt_fabric::EDMStatus> phase_postcodes[] = {
-    {Phase::STREAMS_SET, tt::tt_fabric::EDMStatus::TXQ_INITIALIZED},
-    {Phase::STREAMS_SET, tt::tt_fabric::EDMStatus::STREAM_REG_INITIALIZED},
-    {Phase::SETUP_DONE, tt::tt_fabric::EDMStatus::STARTED},
-    {Phase::SETUP_DONE, tt::tt_fabric::EDMStatus::DOWNSTREAM_EDM_SETUP_STARTED},
-    {Phase::SETUP_DONE, tt::tt_fabric::EDMStatus::EDM_VCS_SETUP_COMPLETE},  // kept for tooling
-    {Phase::HANDSHAKE_DONE, tt::tt_fabric::EDMStatus::ETHERNET_HANDSHAKE_COMPLETE},
-    {Phase::DOWNSTREAMS_OPEN, tt::tt_fabric::EDMStatus::VCS_OPENED},
-    {Phase::CMD_BUFS_SET, tt::tt_fabric::EDMStatus::ROUTING_TABLE_INITIALIZED},  // kept for tooling
-    {Phase::CONNECTED, tt::tt_fabric::EDMStatus::INITIALIZATION_COMPLETE},
+constexpr std::pair<EriscSyncPhase, tt::tt_fabric::EDMStatus> phase_postcodes[] = {
+    {EriscSyncPhase::STREAMS_SET, tt::tt_fabric::EDMStatus::TXQ_INITIALIZED},
+    {EriscSyncPhase::STREAMS_SET, tt::tt_fabric::EDMStatus::STREAM_REG_INITIALIZED},
+    {EriscSyncPhase::SETUP_DONE, tt::tt_fabric::EDMStatus::STARTED},
+    {EriscSyncPhase::SETUP_DONE, tt::tt_fabric::EDMStatus::DOWNSTREAM_EDM_SETUP_STARTED},
+    {EriscSyncPhase::SETUP_DONE, tt::tt_fabric::EDMStatus::EDM_VCS_SETUP_COMPLETE},  // kept for tooling
+    {EriscSyncPhase::HANDSHAKE_DONE, tt::tt_fabric::EDMStatus::ETHERNET_HANDSHAKE_COMPLETE},
+    {EriscSyncPhase::DOWNSTREAMS_OPEN, tt::tt_fabric::EDMStatus::VCS_OPENED},
+    {EriscSyncPhase::CMD_BUFS_SET, tt::tt_fabric::EDMStatus::ROUTING_TABLE_INITIALIZED},  // kept for tooling
+    {EriscSyncPhase::CONNECTED, tt::tt_fabric::EDMStatus::INITIALIZATION_COMPLETE},
 };
 
 // The end of an init phase: the ERISCs meet, then the phase's postcodes.
-template <Phase PHASE>
+template <EriscSyncPhase PHASE>
 FORCE_INLINE void finish_phase() {
     sync_erisc(PHASE);
     for_each_index<std::size(phase_postcodes)>([](auto i) {
@@ -138,6 +128,61 @@ __attribute__((noinline)) void restore_keepalive() {
     }
 }
 
+// EXPERIMENTAL (Blackhole): RX FEC decoder bypass. rx_pcs_Cfg_2 bit 8 skips the RS(544,514) decoder on this link's RX
+// side (the TX side still encodes and the link stays up), about 110 ns less per link. A frame with errors is then
+// dropped by the MAC (bad FCS) instead of corrected, and the sending TX queue resends it once
+// ETH_TXQ_REMOTE_SEQ_TIMEOUT passes without an ack, so the router also shortens that timeout. The teardown master
+// applies both at init and restores the firmware's values at teardown; a process that dies without a teardown leaves
+// them until a reset.
+constexpr bool sets_fec_decoder_bypass = eth_fec_decoder_bypass && is_teardown_master;
+constexpr bool sets_resend_timeout = eth_txq_resend_timeout != 0 && is_teardown_master;
+#if defined(ARCH_BLACKHOLE)
+constexpr uint32_t eth_rx_pcs_cfg_2_addr = 0xFFBA3634;  // rx_pcs_Cfg_2, in the MAC/PCS block at 0xFFBA0000
+constexpr uint32_t eth_rx_fec_decoder_bypass_bit = 1u << 8;
+#endif
+struct FirmwareLinkSettings {
+    uint32_t rx_pcs_cfg_2;
+    uint32_t sender_queue_resend_timeout;
+    uint32_t receiver_queue_resend_timeout;
+};
+FirmwareLinkSettings firmware_link_settings;  // the firmware's values, restored at teardown
+
+__attribute__((noinline)) void set_link_settings() {
+#if defined(ARCH_BLACKHOLE)
+    if constexpr (sets_resend_timeout) {
+        firmware_link_settings.sender_queue_resend_timeout =
+            eth_txq_reg_read(sender_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT);
+        eth_txq_reg_write(sender_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, eth_txq_resend_timeout);
+        if constexpr (receiver_txq_id != sender_txq_id) {
+            firmware_link_settings.receiver_queue_resend_timeout =
+                eth_txq_reg_read(receiver_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT);
+            eth_txq_reg_write(receiver_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, eth_txq_resend_timeout);
+        }
+    }
+    if constexpr (sets_fec_decoder_bypass) {
+        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(eth_rx_pcs_cfg_2_addr);
+        firmware_link_settings.rx_pcs_cfg_2 = *cfg;
+        *cfg = firmware_link_settings.rx_pcs_cfg_2 | eth_rx_fec_decoder_bypass_bit;
+    }
+#endif
+}
+
+__attribute__((noinline)) void restore_link_settings() {
+#if defined(ARCH_BLACKHOLE)
+    if constexpr (sets_fec_decoder_bypass) {
+        *reinterpret_cast<volatile uint32_t*>(eth_rx_pcs_cfg_2_addr) = firmware_link_settings.rx_pcs_cfg_2;
+    }
+    if constexpr (sets_resend_timeout) {
+        eth_txq_reg_write(
+            sender_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, firmware_link_settings.sender_queue_resend_timeout);
+        if constexpr (receiver_txq_id != sender_txq_id) {
+            eth_txq_reg_write(
+                receiver_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, firmware_link_settings.receiver_queue_resend_timeout);
+        }
+    }
+#endif
+}
+
 // Zeroes one block of L1 credit counters (a word per sender channel): this router's receiver's first-level-ack and
 // completion counts, which its credit frames carry to the remote sender, or the block where the remote receiver's
 // credit frames land for this router's sender.
@@ -150,6 +195,7 @@ FORCE_INLINE void zero_credit_counters(size_t block_addr) {
 __attribute__((noinline)) void init_txqs() {
     eth_txq_reg_write(sender_txq_id, ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD, DEFAULT_NUM_ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD);
     set_keepalive();
+    set_link_settings();
     if constexpr (receiver_txq_id != sender_txq_id) {
         if constexpr (is_receiver_role) {
             // The receiver's queue carries completion credits; its counters start at 0. The block holds a count per
@@ -187,6 +233,7 @@ __attribute__((noinline)) void init_telemetry_block() {
     telemetry->static_info.direction = static_cast<uint8_t>(my_direction);
     telemetry->static_info.version = FABRIC_TELEMETRY_VERSION;
     telemetry->static_info.fabric_config = 0;
+    telemetry->static_info.channel_in_use = 1;  // routers are built only on the control plane's fabric channels
     telemetry->static_info.neighbor_mesh_id = 0xFFFF;  // set at the handshake
     telemetry->static_info.neighbor_device_id = 0xFF;
     telemetry->static_info.supported_stats = static_cast<DynamicStatistics>(
@@ -221,33 +268,41 @@ FORCE_INLINE void init_router() {
 // Runtime args
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The router's runtime args (erisc_datamover_builder.cpp get_runtime_args): sender-channel connection semaphores and
-// producer-cursor blocks, then per VC the downstream connections (see DownstreamArgs; VC1's only on VC1 routers), then
-// the downstream teardown semaphores (VC0's connections, then VC1's), then the UDM relay block.
-template <size_t N>
-struct VcDownstreamArgs {
-    uint32_t mask;
-    std::array<uint32_t, N> first_slot_addrs;
-    uint32_t noc_x;
-    uint32_t noc_y;
-    std::array<uint32_t, N> registration;
-    std::array<uint32_t, N> location_info;
-};
+// A relaying inter-domain router's relay connection (router_inter_domain_relay.hpp).
+using InterDomainRelayArgs = tt::tt_fabric::RouterInterDomainRelay;
+// An aux router's or its owner's receive relay (scenario 4; router_receiver.hpp).
+using InterDomainReceiveRelayArgs = tt::tt_fabric::RouterInterDomainReceiveRelay;
 
-struct RuntimeArgs {
-    std::array<size_t, MAX_NUM_SENDER_CHANNELS> connection_semaphores;
-    std::array<size_t, MAX_NUM_SENDER_CHANNELS> producer_cursors;
-    VcDownstreamArgs<NUM_DOWNSTREAM_SENDERS_VC0> vc0_args;
-    VcDownstreamArgs<NUM_DOWNSTREAM_SENDERS_VC1> vc1_args;
-    std::array<size_t, MAX_NUM_SENDER_CHANNELS> teardown_sems;
-    [[no_unique_address]] std::conditional_t<udm_mode, RelayArgs, NoRelayArgs> relay;
-
+// The router's runtime args, in the order walk_router_runtime_args (hostdevcommon/fabric_router_runtime_args.h) gives,
+// each block only on an ERISC whose role reads it: for the sender role, the sender-channel connection semaphores and
+// producer-cursor blocks; for the receiver role, per VC the downstream connections (see DownstreamArgs; VC1's only on
+// VC1 routers, VC2's only where it forwards), then the downstream teardown semaphores (VC0's connections, then VC1's,
+// then VC2's), then the UDM relay block; then for the sender role (a relaying or splitting inter-domain router's) the
+// inter-domain relay block; then for the receiver role (an aux router's or its owner's) the receive relay block. A
+// field of a role this ERISC doesn't have is left unset.
+struct RuntimeArgs : tt::tt_fabric::RouterRuntimeArgStorage<
+                         MAX_NUM_SENDER_CHANNELS,
+                         NUM_DOWNSTREAM_SENDERS_VC0,
+                         NUM_DOWNSTREAM_SENDERS_VC1,
+                         NUM_DOWNSTREAM_SENDERS_VC2,
+                         udm_mode> {
     DownstreamArgs vc0() const { return of(vc0_args, 0); }
     DownstreamArgs vc1() const { return of(vc1_args, NUM_DOWNSTREAM_SENDERS_VC0); }
+    DownstreamArgs vc2() const { return of(vc2_args, NUM_DOWNSTREAM_SENDERS_VC0 + NUM_DOWNSTREAM_SENDERS_VC1); }
+    template <size_t VC>
+    DownstreamArgs of_vc() const {
+        if constexpr (VC == 0) {
+            return vc0();
+        } else if constexpr (VC == 1) {
+            return vc1();
+        } else {
+            return vc2();
+        }
+    }
 
 private:
     template <size_t N>
-    DownstreamArgs of(const VcDownstreamArgs<N>& a, size_t first_teardown_sem) const {
+    DownstreamArgs of(const tt::tt_fabric::RouterDownstreamBlock<N>& a, size_t first_teardown_sem) const {
         return {
             a.mask & ((1u << max_downstreams) - 1),
             a.first_slot_addrs.data(),
@@ -259,56 +314,27 @@ private:
     }
 };
 
-template <size_t N>
-FORCE_INLINE void read_vc_downstream_args(VcDownstreamArgs<N>& a, size_t& i) {
-    a.mask = get_arg_val<uint32_t>(i++);
-    for (auto& v : a.first_slot_addrs) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    a.noc_x = get_arg_val<uint32_t>(i++);
-    a.noc_y = get_arg_val<uint32_t>(i++);
-    for (auto& v : a.registration) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    for (auto& v : a.location_info) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    i += N;  // buffer-index semaphores (unused by router-to-router connections)
-}
+// The walk's visitor on the router: each word read from the runtime-arg area in turn. The router's shape sizes both the
+// walk and RuntimeArgs' arrays, so every index is in range.
+struct RuntimeArgReader {
+    size_t next = 0;
 
-// UDM: the relay block (RelayArgs); there is none on other routers (R is then NoRelayArgs).
-template <typename R>
-FORCE_INLINE void read_relay_args(R& r, size_t& i) {
-    if constexpr (udm_mode) {
-        r.present = get_arg_val<uint32_t>(i++);
-        if (r.present) {
-            r.first_slot_addr = get_arg_val<uint32_t>(i++);
-            r.noc_x = get_arg_val<uint32_t>(i++);
-            r.noc_y = get_arg_val<uint32_t>(i++);
-            r.registration = get_arg_val<uint32_t>(i++);
-            r.location_info = get_arg_val<uint32_t>(i++);
-            r.free_slots_stream = get_arg_val<uint32_t>(i++);
-            r.teardown_word = get_arg_val<uint32_t>(i++);
+    template <typename Array>
+    FORCE_INLINE void array(tt::tt_fabric::RouterRuntimeArgLabel, Array& values, uint32_t count) {
+        for (uint32_t k = 0; k < count; k++) {
+            values[k] = get_arg_val<uint32_t>(next++);
         }
     }
-}
+    template <typename T>
+    FORCE_INLINE void word(tt::tt_fabric::RouterRuntimeArgLabel, T& value) {
+        value = get_arg_val<uint32_t>(next++);
+    }
+};
 
 __attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
-    size_t i = 0;
-    for (auto& v : a.connection_semaphores) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    for (auto& v : a.producer_cursors) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    read_vc_downstream_args(a.vc0_args, i);
-    if constexpr (has_vc1) {
-        read_vc_downstream_args(a.vc1_args, i);
-    }
-    for (auto& v : a.teardown_sems) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    read_relay_args(a.relay, i);
+    RuntimeArgReader reader;
+    tt::tt_fabric::walk_router_runtime_args(
+        reader, a, router_shape, tt::tt_fabric::RouterRoles{is_sender_role, is_receiver_role});
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -322,26 +348,28 @@ __attribute__((noinline, optimize("Os"))) void run_handshakes() {
     if constexpr (enable_ethernet_handshake) {
         const auto& routing_table = l1_routing_table();
         auto* termination = termination_signal();
-        if constexpr (is_handshake_sender) {
-            erisc::datamover::handshake::fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                routing_table.my_mesh_id,
-                routing_table.my_device_id,
-                termination,
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
-        } else {
-            erisc::datamover::handshake::fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                routing_table.my_mesh_id,
-                routing_table.my_device_id,
-                termination,
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+        if constexpr (!is_inter_domain_router) {
+            if constexpr (is_handshake_sender) {
+                erisc::datamover::handshake::fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                    handshake_addr,
+                    routing_table.my_mesh_id,
+                    routing_table.my_device_id,
+                    termination,
+                    DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+            } else {
+                erisc::datamover::handshake::fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                    handshake_addr,
+                    routing_table.my_mesh_id,
+                    routing_table.my_device_id,
+                    termination,
+                    DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+            }
+            auto* info =
+                reinterpret_cast<volatile tt_l1_ptr erisc::datamover::handshake::handshake_info_t*>(handshake_addr);
+            auto* telemetry = telemetry_block();
+            telemetry->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
+            telemetry->static_info.neighbor_device_id = info->neighbor_device_id;
         }
-        auto* info =
-            reinterpret_cast<volatile tt_l1_ptr erisc::datamover::handshake::handshake_info_t*>(handshake_addr);
-        auto* telemetry = telemetry_block();
-        telemetry->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
-        telemetry->static_info.neighbor_device_id = info->neighbor_device_id;
         *edm_status() = tt::tt_fabric::EDMStatus::REMOTE_HANDSHAKE_COMPLETE;
 
         if constexpr (wait_for_host_signal) {
@@ -393,11 +421,11 @@ FORCE_INLINE void wait_for_channel_transactions() {
 
 // Cold (optimized for size): it runs once, at termination.
 __attribute__((noinline, cold)) void teardown() {
-    sync_erisc(Phase::TEARDOWN_START);
+    sync_erisc(EriscSyncPhase::TEARDOWN_START);
     for_each_index<NUM_RECEIVER_CHANNELS>([](auto ch) { wait_for_channel_transactions<decltype(ch)::value>(); });
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Dynamic noc mode not supported");
     ncrisc_noc_counters_init();  // the router's writes do not all update the software counters
-    sync_erisc(Phase::TRANSACTIONS_DONE);
+    sync_erisc(EriscSyncPhase::TRANSACTIONS_DONE);
     if constexpr (wait_for_host_signal && is_local_handshake_master) {
         auto* termination = termination_signal();
         notify_subordinate_routers(
@@ -408,7 +436,8 @@ __attribute__((noinline, cold)) void teardown() {
 #if defined(ARCH_BLACKHOLE)
     noc_clear_packet_tags(noc_index);  // tagged writes do not reset the command buffers' transaction IDs
 #endif
-    sync_erisc(Phase::TEARDOWN_DONE);
+    sync_erisc(EriscSyncPhase::TEARDOWN_DONE);
+    restore_link_settings();
     restore_keepalive();
     if constexpr (is_teardown_master) {
         *edm_status() = tt::tt_fabric::EDMStatus::TERMINATED;

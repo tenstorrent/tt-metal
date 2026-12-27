@@ -10,14 +10,13 @@ namespace ttml::ops {
 
 // Canonical SwiGLU: weights use LinearLayer convention [out_features, in_features].
 // Composite forward (ttnn matmul + fused silu*multiply), fused swiglu_elemwise_bw kernel
-// for backward, in-place ops, 3 saved tensors. Drop-in replacement for LlamaMLP.
+// for backward, in-place ops, 3 saved tensors.
 autograd::TensorPtr swiglu(
     const autograd::TensorPtr& tensor,
     const autograd::TensorPtr& w1,
     const autograd::TensorPtr& w2,
     const autograd::TensorPtr& w3,
-    float dropout_prob = 0.0F,
-    bool use_per_device_seed = true);
+    float dropout_prob = 0.0F);
 
 // Baseline composite SwiGLU path (matmul + silu + mul + matmul + dropout).
 // Keep this only as a benchmark/reference baseline for A/B measurements.
@@ -27,7 +26,6 @@ autograd::TensorPtr swiglu_composite(
     const autograd::TensorPtr& w1,
     const autograd::TensorPtr& w2,
     const autograd::TensorPtr& w3,
-    float dropout_prob = 0.0F,
-    bool use_per_device_seed = true);
+    float dropout_prob = 0.0F);
 
 }  // namespace ttml::ops

@@ -22,9 +22,11 @@ from ...tests.test_factory import (
     PREFILL_BUCKETS,
     TestFactory,
     build_hf_prefill_mask,
+    cached_hf_build,
     compare_tensors,
     find_layer_idx,
     get_pcc_threshold,
+    hf_config_key,
     parametrize_batch_seq,
     parametrize_mesh_with_fabric,
 )
@@ -58,7 +60,15 @@ def test_layer_norms_count():
 
 
 def _create_hf_reference_layer(hf_text_config, layer_idx):
-    """Create HF Gemma4TextDecoderLayer with random weights as reference."""
+    """Create HF Gemma4TextDecoderLayer with random weights as reference (built once per config, layer and RNG
+    state: ``cached_hf_build``)."""
+    return cached_hf_build(
+        ("test_layer", hf_config_key(hf_text_config), layer_idx),
+        lambda: _build_hf_reference_layer(hf_text_config, layer_idx),
+    )
+
+
+def _build_hf_reference_layer(hf_text_config, layer_idx):
     from transformers.models.gemma4.modeling_gemma4 import Gemma4TextDecoderLayer as HFDecoderLayer
 
     hf_layer = HFDecoderLayer(hf_text_config, layer_idx=layer_idx)
@@ -229,6 +239,43 @@ def test_layer_forward(batch_size, seq_len, layer_idx, mesh_device, reset_seeds,
 
     passing, pcc_msg = compare_tensors(tt_output_torch, hf_output, pcc_threshold=get_pcc_threshold(request))
     assert passing, f"Full layer (layer_idx={layer_idx}, tp={tp}) PCC too low: {pcc_msg}"
+
+    # GEMMA4_PREFILL_SEQ_PARALLEL: the same layer on this chip's S / tp rows (seq_shard) against the replicated rows,
+    # where the model takes it (whole tiles per chip; a MoE layer only on an expert path that returns TP partials)
+    x_tt = ttnn.from_torch(
+        x_torch.unsqueeze(0).to(torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device) if is_mesh else None,
+    )
+    if (
+        tp > 1
+        and seq_len % (32 * tp) == 0
+        and (not tt_layer.enable_moe_block or tt_layer.moe.experts.tp_partial_prefill(x_tt))
+    ):
+        from models.demos.gemma4.tt.ccl import ccl_allgather
+
+        x_rows = ttnn.mesh_partition(
+            x_tt, dim=2, cluster_axis=mesh_config.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        sp_rows = tt_layer(
+            x_rows,
+            rope_mats=(cos_tt, sin_tt),
+            position_idx=None,
+            page_table=None,
+            kv_cache=None,
+            is_decode=False,
+            seq_shard=True,
+        )
+        sp_out = ccl_allgather(sp_rows, mesh_config, ccl_manager, dim=2)
+        sp_torch = ttnn.to_torch(ttnn.get_device_tensors(sp_out)[0]).squeeze(0).float()
+        passing, pcc_msg = compare_tensors(sp_torch, tt_output_torch, pcc_threshold=0.99999)
+        logger.info(
+            f"seq_shard vs replicated rows: {pcc_msg}, max |diff| {(sp_torch - tt_output_torch).abs().max():.3e}"
+        )
+        assert passing, f"seq_shard layer (layer_idx={layer_idx}, tp={tp}) vs replicated: {pcc_msg}"
+    x_tt.deallocate(True)
 
 
 # ── Decode Layer Test (fully on device) ───────────────────────────────────

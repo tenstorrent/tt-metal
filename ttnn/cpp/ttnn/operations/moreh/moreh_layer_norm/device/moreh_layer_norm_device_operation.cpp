@@ -210,6 +210,7 @@ ttnn::operations::moreh::moreh_layer_norm::MorehLayerNormOperation::tensor_retur
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_layer_norm::MorehLayerNormOperation;
+    operations::check_tensor_on_device(input, "moreh_layer_norm", "input");
     auto operation_attributes = OperationType::operation_attributes_t{
         normalized_dims,
         eps,

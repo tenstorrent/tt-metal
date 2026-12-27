@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Quasar (Metal-2) slice_write reader. The input is a RESIDENT sharded shard borrowed onto `dfb::in0`,
-// so there is no data to fetch — the reader just marks the whole shard available (reserve/push) for the
-// writer to drain. Mirrors the shared reader_unary_sharded producer.
+// so there is no data to fetch — the reader just marks `num_sticks` entries available (reserve/push) for the
+// writer to drain. The host sets `num_sticks` to exactly what the writer pops, which can be less than the
+// shard: on Quasar an entry pushed but never popped hangs the kernel at exit.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"

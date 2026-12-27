@@ -2,10 +2,10 @@
 
 ## Run it
 
-Kimi K2.7, no trace, 20 iterations per run, 20 runs — copy-paste from anywhere:
+GLM-5.3, no trace, 20 iterations per run, 20 runs — copy-paste from anywhere:
 
 ```bash
-MODEL=KIMI_K2_7 TRACE_ID=notrace ITERS_ID=iters20 TT_METAL_HOME=/data/$USER/tt-metal /data/$USER/tt-metal/models/demos/deepseek_v3_d_p/scripts/launch.sh 20
+MODEL=GLM5_3 TRACE_ID=notrace ITERS_ID=iters20 TT_METAL_HOME=/data/$USER/tt-metal /data/$USER/tt-metal/models/demos/deepseek_v3_d_p/scripts/launch.sh 20
 ```
 
 `./launch.sh [loop_count] [log_name]` — both optional (20, and
@@ -36,7 +36,6 @@ unset, the `weight_cache_path` fixture silently builds a fresh cache under the H
 
 | `MODEL` | test function | variant / layers |
 |---|---|---|
-| `KIMI_K2_7` | `test_kimi_prefill_transformer_chunked_perf` | `kimi_k2_7` / `L61` |
 | `GLM5_3` | `test_glm_prefill_transformer_chunked_no_pcc` | `glm53` / `L78` |
 
 The rest of the node id, overridable per run. These are parametrize **ids**, not values —
@@ -44,7 +43,7 @@ The rest of the node id, overridable per run. These are parametrize **ids**, not
 
 | Env | What it sets | Default | Other values |
 |---|---|---|---|
-| `CHUNKS_ID` | chunks prefilled per iteration, 5120 tokens each | `chunks20` | `chunks1`, `chunks2`, `chunks5`, `chunks10`, `chunks_eleven` |
+| `CHUNKS_ID` | chunks prefilled per iteration, `PREFILL_CHUNK_SIZE` tokens each | `chunks20` | `chunks1`, `chunks2`, `chunks5`, `chunks10`, `chunks_eleven` |
 | `ITERS_ID` | iterations per pytest run (the inner loop) | `iters20` | `iters1`, `two_iters`, `ten_iters`, `iters25`, `iters600` (soak — amortizes the ~50 min weight load over hours of forward instead of minutes) |
 | `PRELOAD_ID` | prior KV tokens faked into the cache, so the measured chunks run at that KV depth without prefilling up to it | `preload0` (empty cache) | `preload25k`, `preload50k`, `preload95k` — need a golden trace |
 | `TRACE_ID` | whether the chunk forward is captured once and replayed | `notrace` | `traced` |
@@ -82,7 +81,7 @@ uses defaults. `launch.sh` re-emits them onto both run panes.
 | `parse_iteration_times.py` | Per-iteration timing (min / avg / max) from any log with `Starting iteration:`. |
 
 Args are `<log_name> [loop_count]` throughout, so any pane can be run standalone against a live run
-(`MODEL=KIMI_K2_7 ./watch.sh LOG_name 20`). `REFRESH=` overrides a watcher's interval.
+(`MODEL=GLM5_3 ./watch.sh LOG_name 20`). `REFRESH=` overrides a watcher's interval.
 
 ## Why host_stats.sh watches hugepages
 

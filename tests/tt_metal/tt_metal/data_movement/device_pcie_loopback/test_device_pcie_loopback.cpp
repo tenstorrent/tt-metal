@@ -9,12 +9,13 @@
 
 #include "device_fixture.hpp"
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "dispatch/memcpy.hpp"
 #include <impl/debug/dprint_server.hpp>
@@ -72,6 +73,10 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, HostHugepagePcieLoopback) {
     TT_FATAL(device->is_mmio_capable(), "Host hugepage test requires an MMIO-capable device");
 
     auto& cluster = MetalContext::instance().get_cluster();
+    if (cluster.get_soc_desc(device->id()).get_cores(CoreType::PCIE, CoordSystem::TRANSLATED).empty()) {
+        GTEST_SKIP() << "The SOC descriptor has no PCIe core, so the kernel's PCIe NoC endpoint names no tile";
+    }
+
     const ChipId mmio_device_id = cluster.get_associated_mmio_device(device->id());
     const uint16_t channel = cluster.get_assigned_channel_for_device(device->id());
 
@@ -86,7 +91,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, HostHugepagePcieLoopback) {
     const uint32_t host_src_pcie_addr = static_cast<uint32_t>(pcie_base + kHostSrcOffset);
     const uint32_t host_dst_pcie_addr = static_cast<uint32_t>(pcie_base + kHostDstOffset);
 
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
     const uint32_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
     const uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
     const uint32_t l1_staging_addr = l1_base + l1_alignment * 8;
@@ -104,9 +109,9 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, HostHugepagePcieLoopback) {
     tt_driver_atomics::sfence();
 
     // Step 2-4: Kernel reads host src -> L1, then L1 -> host dst (via compile-time args).
-    const experimental::KernelSpecName DM_KERNEL{"device_pcie_loopback"};
+    const KernelSpecName DM_KERNEL{"device_pcie_loopback"};
 
-    experimental::KernelSpec dm_kernel_spec{
+    KernelSpec dm_kernel_spec{
         .unique_id = DM_KERNEL,
         .source = OVERRIDE_KERNEL_PREFIX
         "tests/tt_metal/tt_metal/data_movement/device_pcie_loopback/kernels/device_pcie_loopback.cpp",
@@ -116,21 +121,21 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, HostHugepagePcieLoopback) {
              {"host_dst_pcie_addr", host_dst_pcie_addr},
              {"l1_staging_addr", l1_staging_addr},
              {"transfer_size_bytes", kTransferSizeBytes}},
-        .hw_config = experimental::DataMovementHardwareConfig{},
+        .hw_config = DataMovementHardwareConfig{},
     };
 
-    experimental::WorkUnitSpec main_wu{
+    WorkUnitSpec main_wu{
         .name = "main",
         .kernels = {DM_KERNEL},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "device_pcie_loopback",
         .kernels = {dm_kernel_spec},
         .work_units = {main_wu},
     };
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
 
     LaunchProgram(this->device(), std::move(program));
 

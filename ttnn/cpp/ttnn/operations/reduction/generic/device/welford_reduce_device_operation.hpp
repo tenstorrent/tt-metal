@@ -29,6 +29,7 @@ struct WelfordReducePlan {
     std::uint32_t input_tile_size = 0;
     std::uint32_t output_tile_size = 0;
     std::uint32_t num_work_units = 0;
+    std::uint32_t width_shards = 1;
     std::uint32_t num_cores = 0;
     std::uint32_t work_group_1 = 0;
     std::uint32_t work_group_2 = 0;
@@ -59,13 +60,19 @@ struct WelfordReduceDeviceOperation {
         static WelfordReducePlan select_plan(
             const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
+        static ttnn::device_operation::ProgramArtifacts create_parallel_width_program(
+            const WelfordReducePlan& plan,
+            const operation_attributes_t& attributes,
+            const Tensor& input,
+            Tensor& output);
+
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
 
         // Cache-hit hook: re-applies the scalar that compute_program_hash excludes.
-        static tt::tt_metal::experimental::ProgramRunArgs override_runtime_arguments(
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,

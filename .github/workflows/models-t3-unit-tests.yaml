@@ -13,43 +13,33 @@ on:
         type: choice
         options:
           - all
-          - llama3.2-1b
-          - llama3.2-3b
-          - llama3.2-11b-vision
-          - falcon-7b
-          - falcon-40b
-          - qwen2.5-7b
-          - qwen2.5-72b
-          - qwen2.5-vl-32b
-          - qwen2.5-vl-7b
-          - qwq-32b
-          - phi-3-mini
-          - janus-pro-7b
           # phi-4-mini: disabled — assert freqs.shape[-1] == ext_factors.shape[-1]
-          # mamba-2.8b: disabled — PCC failures (see #42163)
-          - gemma-2-2b
-          - gemma-2-9b
           - gemma-4-e2b
-          - paddleocr-vl-1.6
           - gemma-4-e4b
           - hunyuan-image-3.0
           - panoptic-deeplab
-          - bevformer
-          - diffusiondrive
-          - mistral-small-3.1-24b
           - sd35
+          - qwenimage
+          - motif
+          - bevformer
           - mochi
-          - bert-large
           - tt-model-sampling
           - efficientdet-d0
           - mobilenetv3
           - retinanet
           - ssd512
-          - vadv2
+          - vad
           - openpdn-mnist
-          - yunet
           - xtts-v2
-          - vibevoice-1.5b
+          - gemma-3-4b
+          - gemma-3-27b
+          - qwen2.5-32b
+          - qwen2.5-coder-32b
+          - qwen2.5-vl-72b
+          - shallow-unet
+          - mistral-7b
+          - mixtral-8x7b
+          - bge_m3
       sku:
         description: "Select SKU to test (not all models are configured for all SKUs. If a combination is non-existent no test will be run)"
         required: false

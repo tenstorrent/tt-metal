@@ -78,7 +78,7 @@ The FIFO is parameterised by two quantities that directly control performance:
 | PCIe link  -  high-bandwidth chips (ASIC 6 per tray, 4 total) | **Rev A/B: Gen 4 x8** · **Rev C: Gen 5 x8**. Measured throughput / latency in S.4.1 (Rev A/B) and S.4.2 (Rev C). |
 | PCIe link  -  low-bandwidth chips (all others, 28 total) | **Rev A/B: Gen 4 x1** · **Rev C: Gen 5 x1**. Requires KMD >= 2.7  -  see S.4 hardware overview. |
 
-Sources: L1, DRAM, and NOC alignment from [`BlackholeBringUpProgrammingGuide.md`](../../../tech_reports/Blackhole/BlackholeBringUpProgrammingGuide.md); AI clock (1.35 GHz) from [`GEMM_FLOPS.md`](../../../tech_reports/GEMM_FLOPS/GEMM_FLOPS.md); PCIe link bandwidth from benchmark measurements in this report.
+Sources: L1, DRAM, and NOC alignment from [`BlackholeBringUpProgrammingGuide.md`](../Blackhole/BlackholeBringUpProgrammingGuide.md); AI clock (1.35 GHz) from [`GEMM_FLOPS.md`](../GEMM_FLOPS/GEMM_FLOPS.md); PCIe link bandwidth from benchmark measurements in this report.
 
 ---
 
@@ -201,7 +201,7 @@ CreateKernel(
 // 5. Dispatch the kernel. The workload is enqueued non-blocking; the kernel
 //    begins running once the dispatch queue reaches it and will poll bytes_sent
 //    waiting for the host to produce data.
-EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
 // 6. Host transfer loop: write one page at a time.
 //    write() blocks if the FIFO is full (FIFO size - (bytes_sent - bytes_acked) < page_size).

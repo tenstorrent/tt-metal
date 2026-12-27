@@ -85,10 +85,16 @@ SHARDED_MOVE_CASES = [
 # fmt: on
 
 
+def _dtype(dt):
+    """``_DT[dt]``, with bfloat8_b replaced by the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set."""
+    return U.bf8_dtype(dt) if dt == "bfp8" else _DT[dt]
+
+
 def _run_move(mesh, shape, dt, layout_rm, in_mem, out_mem):
+    U.xfail_bf8_on_quasar(dt)
     x = _rand(shape, dt)
     layout = ttnn.ROW_MAJOR_LAYOUT if layout_rm else ttnn.TILE_LAYOUT
-    tt_x = U.to_tt_mem(x, mesh, in_mem, dtype=_DT[dt], layout=layout)
+    tt_x = U.to_tt_mem(x, mesh, in_mem, dtype=_dtype(dt), layout=layout)
     ref = U.seen(tt_x, x, mesh)  # bfloat8_b: the quantized values must survive
     out = U.op("to_memory_config")(tt_x, U.resolve_memcfg(out_mem, mesh))
     U.assert_lossless(ref, out, mesh_device=mesh)
@@ -122,8 +128,8 @@ def test_move_sharded(ttnn_mesh_device, reset_seeds, shape, dt, shard):
     x = _rand(shape, dt)
     # Free a buffer allocated below the input so move has somewhere to go: if the output lands
     # on the input's own address, move returns without launching the copy kernel.
-    tt_dummy = U.to_tt_mem(x, mesh, ("hs", shard), dtype=_DT[dt])
-    tt_x = U.to_tt_mem(x, mesh, ("hs", shard), dtype=_DT[dt])
+    tt_dummy = U.to_tt_mem(x, mesh, ("hs", shard), dtype=_dtype(dt))
+    tt_x = U.to_tt_mem(x, mesh, ("hs", shard), dtype=_dtype(dt))
     input_address = tt_x.buffer_address()
     ttnn.deallocate(tt_dummy)
     out = U.op("move")(tt_x)
@@ -139,7 +145,7 @@ def _run_partial_s2i(mesh, shard_mem, num_slices, slice_rows, width):
     ortho = U.to_tt(torch.zeros(1, 1, total, width, dtype=torch.bfloat16), mesh)
     for i in range(num_slices):
         part = full[:, :, i * slice_rows : (i + 1) * slice_rows, :]
-        tt_part = ttnn.to_memory_config(U.to_tt(part, mesh), shard_mem)
+        tt_part = U.op("to_memory_config")(U.to_tt(part, mesh), shard_mem)
         ttnn.sharded_to_interleaved_partial(tt_part, ortho, num_slices, i, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     U.assert_lossless(full, ortho, mesh_device=mesh)
 

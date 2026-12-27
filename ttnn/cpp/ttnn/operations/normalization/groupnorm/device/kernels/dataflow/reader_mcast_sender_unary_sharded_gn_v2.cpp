@@ -10,21 +10,19 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_constants.hpp"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/dataflow/groupnorm_zero_fill.hpp"
 
 // split REDUCE across cores
 void kernel_main() {
-    constexpr uint32_t reduce_receiver_semaphore_id = get_compile_time_arg_val(0);
-    constexpr uint32_t reduce_sender_semaphore_id = get_compile_time_arg_val(1);
+    constexpr uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
+    constexpr uint32_t num_batch_group = get_arg(args::num_batch_group);
 
-    constexpr uint32_t num_mcast_cores = get_compile_time_arg_val(2);
-    constexpr uint32_t num_batch_group = get_compile_time_arg_val(3);
-
-    constexpr uint32_t per_core_N = get_compile_time_arg_val(4);
-    const uint32_t per_core_N_bytes = get_compile_time_arg_val(5);
-    const uint32_t per_core_N_bytes_with_stride = get_compile_time_arg_val(6);
-    constexpr uint32_t datum_size_bytes = get_compile_time_arg_val(7);
+    constexpr uint32_t per_core_N = get_arg(args::per_core_N);
+    const uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
+    const uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
+    constexpr uint32_t datum_size_bytes = get_arg(args::datum_size_bytes);
     // Per-core slots in dfb_ex_external are hardcoded to a dfb_ex_external_slot_pitch_bytes
     // pitch (see the `l1_write_addr_external += dfb_ex_external_slot_pitch_bytes`
     // increments below). Each NOC read writes datum_size_bytes into its slot, so
@@ -35,18 +33,18 @@ void kernel_main() {
         datum_size_bytes <= dfb_ex_external_slot_pitch_bytes,
         "dfb_ex_external slot pitch is hardcoded; "
         "datum_size_bytes must be <= dfb_ex_external_slot_pitch_bytes or per-slot writes will overflow");
-    constexpr uint32_t per_core_M = get_compile_time_arg_val(8);
-    constexpr uint32_t tile_height = get_compile_time_arg_val(9);
+    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
 
-    const bool has_mcast_first_group = get_arg_val<uint32_t>(0) == 1;
-    const bool has_mcast_last_group = get_arg_val<uint32_t>(1) == 1;
+    const bool has_mcast_first_group = get_arg(args::has_mcast_first_group) == 1;
+    const bool has_mcast_last_group = get_arg(args::has_mcast_last_group) == 1;
 
     // mid mcast group
-    const uint32_t mcast_dest_noc_start_x = get_arg_val<uint32_t>(2);
-    const uint32_t mcast_dest_noc_start_y = get_arg_val<uint32_t>(3);
-    const uint32_t mcast_dest_noc_end_x = get_arg_val<uint32_t>(4);
-    const uint32_t mcast_dest_noc_end_y = get_arg_val<uint32_t>(5);
-    const uint32_t num_mcast_cores_mid_group = get_arg_val<uint32_t>(6);
+    const uint32_t mcast_dest_noc_start_x = get_arg(args::mcast_dest_noc_start_x);
+    const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
+    const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
+    const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
+    const uint32_t num_mcast_cores_mid_group = get_arg(args::num_mcast_cores_mid_group);
 
     // first mcast group
     uint32_t mcast_first_group_dest_noc_start_x = 0;
@@ -58,8 +56,9 @@ void kernel_main() {
     uint32_t mcast_last_group_dest_noc_start_y = 0;
     uint32_t mcast_last_group_dest_noc_end_x = 0;
     uint32_t mcast_last_group_dest_noc_end_y = 0;
-    tt_l1_ptr uint32_t* noc_coord_x;
-    tt_l1_ptr uint32_t* noc_coord_y;
+    // NOC x / y of every core in the mcast group, the sender first.
+    const auto noc_coord_x = get_arg(args::noc_coord_x);
+    const auto noc_coord_y = get_arg(args::noc_coord_y);
 
     // number of cores in mcast groups
     uint32_t num_mcast_cores_first_group = 0;
@@ -68,71 +67,66 @@ void kernel_main() {
     // first and last group mcast coordinates passed directly in async_write_multicast calls below
 
     if (has_mcast_first_group and has_mcast_last_group) {
-        mcast_first_group_dest_noc_start_x = get_arg_val<uint32_t>(7);
-        mcast_first_group_dest_noc_start_y = get_arg_val<uint32_t>(8);
-        mcast_first_group_dest_noc_end_x = get_arg_val<uint32_t>(9);
-        mcast_first_group_dest_noc_end_y = get_arg_val<uint32_t>(10);
-        num_mcast_cores_first_group = get_arg_val<uint32_t>(11);
+        mcast_first_group_dest_noc_start_x = get_arg(args::mcast_first_group_dest_noc_start_x);
+        mcast_first_group_dest_noc_start_y = get_arg(args::mcast_first_group_dest_noc_start_y);
+        mcast_first_group_dest_noc_end_x = get_arg(args::mcast_first_group_dest_noc_end_x);
+        mcast_first_group_dest_noc_end_y = get_arg(args::mcast_first_group_dest_noc_end_y);
+        num_mcast_cores_first_group = get_arg(args::num_mcast_cores_first_group);
 
-        mcast_last_group_dest_noc_start_x = get_arg_val<uint32_t>(12);
-        mcast_last_group_dest_noc_start_y = get_arg_val<uint32_t>(13);
-        mcast_last_group_dest_noc_end_x = get_arg_val<uint32_t>(14);
-        mcast_last_group_dest_noc_end_y = get_arg_val<uint32_t>(15);
-        num_mcast_cores_last_group = get_arg_val<uint32_t>(16);
-
-        noc_coord_x = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(17));
-        noc_coord_y = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(17 + num_mcast_cores));
-
+        mcast_last_group_dest_noc_start_x = get_arg(args::mcast_last_group_dest_noc_start_x);
+        mcast_last_group_dest_noc_start_y = get_arg(args::mcast_last_group_dest_noc_start_y);
+        mcast_last_group_dest_noc_end_x = get_arg(args::mcast_last_group_dest_noc_end_x);
+        mcast_last_group_dest_noc_end_y = get_arg(args::mcast_last_group_dest_noc_end_y);
+        num_mcast_cores_last_group = get_arg(args::num_mcast_cores_last_group);
     } else if (has_mcast_first_group and not has_mcast_last_group) {
-        mcast_first_group_dest_noc_start_x = get_arg_val<uint32_t>(7);
-        mcast_first_group_dest_noc_start_y = get_arg_val<uint32_t>(8);
-        mcast_first_group_dest_noc_end_x = get_arg_val<uint32_t>(9);
-        mcast_first_group_dest_noc_end_y = get_arg_val<uint32_t>(10);
-        num_mcast_cores_first_group = get_arg_val<uint32_t>(11);
-
-        noc_coord_x = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(12));
-        noc_coord_y = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(12 + num_mcast_cores));
-
+        mcast_first_group_dest_noc_start_x = get_arg(args::mcast_first_group_dest_noc_start_x);
+        mcast_first_group_dest_noc_start_y = get_arg(args::mcast_first_group_dest_noc_start_y);
+        mcast_first_group_dest_noc_end_x = get_arg(args::mcast_first_group_dest_noc_end_x);
+        mcast_first_group_dest_noc_end_y = get_arg(args::mcast_first_group_dest_noc_end_y);
+        num_mcast_cores_first_group = get_arg(args::num_mcast_cores_first_group);
     } else if (not has_mcast_first_group and has_mcast_last_group) {
-        mcast_last_group_dest_noc_start_x = get_arg_val<uint32_t>(7);
-        mcast_last_group_dest_noc_start_y = get_arg_val<uint32_t>(8);
-        mcast_last_group_dest_noc_end_x = get_arg_val<uint32_t>(9);
-        mcast_last_group_dest_noc_end_y = get_arg_val<uint32_t>(10);
-        num_mcast_cores_last_group = get_arg_val<uint32_t>(11);
-
-        noc_coord_x = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(12));
-        noc_coord_y = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(12 + num_mcast_cores));
-
-    } else {
-        noc_coord_x = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(7));
-        noc_coord_y = reinterpret_cast<tt_l1_ptr uint32_t*>(get_arg_addr(7 + num_mcast_cores));
+        mcast_last_group_dest_noc_start_x = get_arg(args::mcast_last_group_dest_noc_start_x);
+        mcast_last_group_dest_noc_start_y = get_arg(args::mcast_last_group_dest_noc_start_y);
+        mcast_last_group_dest_noc_end_x = get_arg(args::mcast_last_group_dest_noc_end_x);
+        mcast_last_group_dest_noc_end_y = get_arg(args::mcast_last_group_dest_noc_end_y);
+        num_mcast_cores_last_group = get_arg(args::num_mcast_cores_last_group);
     }
 
     const bool has_mid_receivers = num_mcast_cores_mid_group != 0;
     const bool has_first_receivers = has_mcast_first_group && num_mcast_cores_first_group != 0;
 
     const Noc noc;
-    Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
-    Semaphore<> reduce_sender_sem(reduce_sender_semaphore_id);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
     reduce_sender_sem.set(VALID);
 
-    constexpr uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
-    constexpr uint32_t dfb_ex_id = tt::CBIndex::c_9;
-    constexpr uint32_t dfb_ex_external_id = tt::CBIndex::c_10;
-    constexpr uint32_t dfb_in0_id = tt::CBIndex::c_0;
-    constexpr uint32_t dfb_repack_id = tt::CBIndex::c_11;
-    constexpr uint32_t dfb_repack_out_id = tt::CBIndex::c_12;
-    constexpr uint32_t dfb_out0_id = tt::CBIndex::c_16;
+#ifndef COMPUTE_OWNS_EX_PARTIAL
+    DataflowBuffer dfb_ex_partial(dfb::ex_partial);
+#endif
+    DataflowBuffer dfb_ex(dfb::ex);
+    DataflowBuffer dfb_ex_external(dfb::ex_external);
+    DataflowBuffer dfb_ex_global(dfb::ex_global);
+    DataflowBuffer dfb_in0(dfb::in0);
+#ifdef READER_REPACK
+    DataflowBuffer dfb_repack(dfb::repack);
+    DataflowBuffer dfb_repack_out(dfb::repack_out);
+#endif
+    // Tile output with both gamma and beta: compute owns out0 (see the program factory), so it
+    // isn't bound here.
+#if defined(UNTILIZE_OUT) or not(defined(FUSE_GAMMA) and defined(FUSE_BETA))
+    DataflowBuffer dfb_out0(dfb::out0);
+#endif
 
-    DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
-    DataflowBuffer dfb_ex(dfb_ex_id);
-    DataflowBuffer dfb_ex_external(dfb_ex_external_id);
-    const DataflowBuffer dfb_in0(dfb_in0_id);
-    DataflowBuffer dfb_repack(dfb_repack_id);
-    DataflowBuffer dfb_repack_out(dfb_repack_out_id);
-    const DataflowBuffer dfb_out0(dfb_out0_id);
+#if defined(TILIZE_IN) and not defined(READER_REPACK)
+    // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
+    // whole shard present here to keep in0's counts balanced.
+    constexpr uint16_t in0_pages = per_core_M * per_core_N;
+    dfb_in0.reserve_back(in0_pages);
+    dfb_in0.push_back(in0_pages);
+#endif
 
-    const uint32_t single_tile_size_bytes = dfb_ex_partial.get_tile_size();
+    // ex_global has the same tile size as ex_partial, and is bound here in every configuration.
+    const uint32_t single_tile_size_bytes = dfb_ex_global.get_tile_size();
     const uint32_t num_bytes_read = datum_size_bytes;
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
@@ -161,9 +155,14 @@ void kernel_main() {
     // read each scalar at datum width; bf16 keeps the cheaper full-tile trick.
     constexpr bool stats_fp32_zero_fill = (datum_size_bytes >= 4);
     if constexpr (stats_fp32_zero_fill) {
-        zero_whole_cb(dfb_ex_external_id, noc);
+        zero_whole_dfb(dfb_ex_external, noc);
     }
 
+#ifdef COMPUTE_OWNS_EX_PARTIAL
+    // One core per mcast group: compute reads its own partial statistics back as the global ones, so the
+    // host binds ex_partial as a compute self-loop and this reader is not bound to it.
+    static_assert(num_mcast_cores == 1);
+#else
     if constexpr (num_mcast_cores > 1) {
         for (uint32_t m = 0; m < num_batch_group; ++m) {
             for (uint32_t n = 0; n < 2; ++n) {
@@ -224,21 +223,33 @@ void kernel_main() {
                 dfb_ex.wait_front(1);
                 dfb_ex_partial.pop_front(1);
 
+                // Compute wrote the combined statistic into dfb_ex. The reader fills dfb_ex_global on every
+                // core (here and in the receivers' reader), so compute only ever reads dfb_ex_global.
+                // dfb_ex_global sits at the same address on every core and is pushed the same number of times,
+                // so this core's write pointer is also each receiver's.
                 const uint32_t l1_read_addr_ex = dfb_ex.get_read_ptr();
-                const MulticastEndpoint mcast_dst;
+                dfb_ex_global.reserve_back(1);
+                const UnicastEndpoint ex_self_ep;
+                noc.async_read(
+                    ex_self_ep,
+                    CoreLocalMem<uint32_t>(dfb_ex_global.get_write_ptr()),
+                    single_tile_size_bytes,
+                    {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = l1_read_addr_ex},
+                    {});
                 if (has_mid_receivers) {
                     noc.async_write_multicast(
                         CoreLocalMem<uint32_t>(l1_read_addr_ex),
-                        mcast_dst,
+                        dfb_ex_global,
                         num_bytes_read,
                         num_mcast_cores_mid_group,
                         {},
                         {.noc_x_start = mcast_dest_noc_start_x,
                          .noc_y_start = mcast_dest_noc_start_y,
                          .noc_x_end = mcast_dest_noc_end_x,
-                         .noc_y_end = mcast_dest_noc_end_y,
-                         .addr = l1_read_addr_ex},
-                        true);
+                         .noc_y_end = mcast_dest_noc_end_y},
+                        false);
+                    // Wait until the value is in every receiver's L1 before sending VALID.
+                    noc.async_write_barrier();
                     reduce_sender_sem.set_multicast(
                         noc,
                         mcast_dest_noc_start_x,
@@ -252,16 +263,16 @@ void kernel_main() {
                 if (has_first_receivers) {
                     noc.async_write_multicast(
                         CoreLocalMem<uint32_t>(l1_read_addr_ex),
-                        mcast_dst,
+                        dfb_ex_global,
                         num_bytes_read,
                         num_mcast_cores_first_group,
                         {},
                         {.noc_x_start = mcast_first_group_dest_noc_start_x,
                          .noc_y_start = mcast_first_group_dest_noc_start_y,
                          .noc_x_end = mcast_first_group_dest_noc_end_x,
-                         .noc_y_end = mcast_first_group_dest_noc_end_y,
-                         .addr = l1_read_addr_ex},
-                        true);
+                         .noc_y_end = mcast_first_group_dest_noc_end_y},
+                        false);
+                    noc.async_write_barrier();
                     reduce_sender_sem.set_multicast(
                         noc,
                         mcast_first_group_dest_noc_start_x,
@@ -275,16 +286,16 @@ void kernel_main() {
                 if (has_mcast_last_group) {
                     noc.async_write_multicast(
                         CoreLocalMem<uint32_t>(l1_read_addr_ex),
-                        mcast_dst,
+                        dfb_ex_global,
                         num_bytes_read,
                         num_mcast_cores_last_group,
                         {},
                         {.noc_x_start = mcast_last_group_dest_noc_start_x,
                          .noc_y_start = mcast_last_group_dest_noc_start_y,
                          .noc_x_end = mcast_last_group_dest_noc_end_x,
-                         .noc_y_end = mcast_last_group_dest_noc_end_y,
-                         .addr = l1_read_addr_ex},
-                        true);
+                         .noc_y_end = mcast_last_group_dest_noc_end_y},
+                        false);
+                    noc.async_write_barrier();
                     reduce_sender_sem.set_multicast(
                         noc,
                         mcast_last_group_dest_noc_start_x,
@@ -295,10 +306,13 @@ void kernel_main() {
                         false);
                 }
                 noc.async_write_barrier();
+                noc.async_read_barrier();
+                dfb_ex_global.push_back(1);
                 dfb_ex.pop_front(1);
             }
         }
     }
+#endif
 
 #if defined(READER_REPACK) and defined(UNTILIZE_OUT)
     uint32_t l1_write_addr_repack = dfb_out0.get_write_ptr();
@@ -320,5 +334,15 @@ void kernel_main() {
         noc.async_read_barrier();
         dfb_repack_out.pop_front(per_core_N);
     }
+#endif
+
+#if not(defined(READER_REPACK) and defined(UNTILIZE_OUT)) and \
+    not(not defined(UNTILIZE_OUT) and defined(FUSE_GAMMA) and defined(FUSE_BETA))
+    // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
+    // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
+    // directly) and where compute owns it (tile output with both gamma and beta).
+    constexpr uint16_t out0_pages = per_core_M * per_core_N;
+    dfb_out0.wait_front(out0_pages);
+    dfb_out0.pop_front(out0_pages);
 #endif
 }

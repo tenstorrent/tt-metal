@@ -4,6 +4,8 @@
 from typing import List
 
 import pytest
+import torch
+from helpers.constraints import is_valid_quasar_dest_mode_conversion
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import UntilizeGolden, get_golden_generator
@@ -12,6 +14,7 @@ from helpers.llk_params import (
     PerfRunType,
 )
 from helpers.param_config import (
+    flat_axes,
     generate_perf_input_dimensions,
     generate_unary_input_dimensions,
     input_output_formats,
@@ -46,11 +49,53 @@ PACK_UNTILIZE_TILE_SIZES = [
     (2, 32),
 ]
 
+# Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
+INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
+
+# Largest magnitude a sign-magnitude Int8 holds. The packer clamps to +/- this.
+INT8_SATURATION_BOUND = 127
+
+# UInt16 values whose bit 15 is the SMAG16 sign bit: 0x8000 is -0 there, so a datapath that
+# canonicalizes -0 or sign-extends would change them. Seeded at the start of every face.
+UINT16_SIGN_BIT_SEEDS = (0x8000, 0x8001, 0xFFFF, 0x7FFF)
+
+
+def uint16_full_range_face(size, dtype, generator):
+    """Uniform over [0, 65535], with the bit-15 edge values seeded at the start of the face.
+
+    The default ramp tops out below 0x8000 here, where UInt16 and Int16 pack the same bytes, so
+    the UInt16 rows would only rerun the Int16 ones. This puts bit 15 in about half the data.
+    """
+    face = torch.randint(0, 1 << 16, (size,), generator=generator, dtype=torch.int32)
+    face[: len(UINT16_SIGN_BIT_SEEDS)] = torch.tensor(
+        UINT16_SIGN_BIT_SEEDS, dtype=torch.int32
+    )
+    return face.to(dtype)
+
+
+def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
+    """Stimuli that stay distinct across the whole tile for this format pair.
+
+    The default 1, 2, 3, ... ramp clamps at 127 for an Int8 endpoint, so every datum past the
+    127th comes back equal and the comparison stops being able to see a misplaced row, face or
+    tile. Sweep the signed 8-bit range at random instead, and overshoot it when the pack narrows
+    so the saturation at both ends is exercised as well.
+    """
+    if formats.input_format == DataFormat.UInt16:
+        return StimuliSpec(distribution=uint16_full_range_face)
+    if DataFormat.Int8 not in (formats.input_format, formats.output_format):
+        return StimuliSpec.sequential()
+    narrowing = formats.input_format.is_32_bit()
+    bound = float(INT8_SATURATION_BOUND) * (1.5 if narrowing else 1.0)
+    return StimuliSpec.uniform(low=-bound, high=bound)
+
 
 def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
+    # Besides the dest-full row and column, time the 2x2-tile block models untilize.
+    # The functional sweep already runs it (generate_unary_input_dimensions).
     return generate_perf_input_dimensions(
         dest_acc, dest_sync, tile_shape, use_largest_fallback=True
-    )
+    ) + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
 
 
 def generate_pack_untilize_combinations(
@@ -73,14 +118,14 @@ def generate_pack_untilize_combinations(
         # Skip if mixing integer and non-integer formats
         if in_fmt.is_integer() ^ out_fmt.is_integer():
             return False
-        # If input format is Int16, output format must also be Int16, and vice versa
-        if (in_fmt == DataFormat.Int16) ^ (out_fmt == DataFormat.Int16):
+        # A 16-bit integer input packs only to the same 16-bit integer format
+        if (in_fmt in INT16_FORMATS or out_fmt in INT16_FORMATS) and in_fmt != out_fmt:
             return False
         return True
 
     def get_dest_acc_modes(in_fmt):
-        # Int16 requires 16bit mode dest register
-        if in_fmt == DataFormat.Int16:
+        # Int16 (and UInt16, which rides the Int16 datapath) requires 16bit mode dest register
+        if in_fmt in INT16_FORMATS:
             return (DestAccumulation.No,)
         # Int32, Float32 (unpack_to_dest) requires 32bit mode dest register
         if in_fmt.is_32_bit():
@@ -100,6 +145,10 @@ def generate_pack_untilize_combinations(
             continue
 
         for dest_acc in get_dest_acc_modes(in_fmt):
+            # A 16-bit Dest cannot feed a 32-bit output: pack_in stays narrow and the packer has
+            # no narrow-to-32-bit conversion, so data_format_inference refuses the pair outright.
+            if not is_valid_quasar_dest_mode_conversion(in_fmt, out_fmt, dest_acc):
+                continue
             for dest_sync in dest_sync_modes:
                 tile_sizes = (
                     select_perf_tile_sizes(PACK_UNTILIZE_TILE_SIZES)
@@ -141,6 +190,7 @@ def generate_pack_untilize_combinations(
 PACK_UNTILIZE_FORMATS = input_output_formats(
     [
         DataFormat.Float16_b,
+        DataFormat.Int8,
         DataFormat.Int16,
         DataFormat.Int32,
         DataFormat.MxFp4,
@@ -148,6 +198,14 @@ PACK_UNTILIZE_FORMATS = input_output_formats(
         DataFormat.MxInt4,
         DataFormat.MxInt2,
     ],
+) + [InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16)]
+# Column names of the tuples ``generate_pack_untilize_combinations`` returns.
+PACK_UNTILIZE_FLAT_NAMES = (
+    "formats",
+    "dest_acc",
+    "dest_sync",
+    "input_dimensions",
+    "tile_dimensions",
 )
 ALL_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     PACK_UNTILIZE_FORMATS
@@ -157,44 +215,53 @@ PERF_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     is_perf=True,
 )
 # Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
-PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
-    [
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-    ]
+_PACK_UNTILIZE_FLOAT32_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
+    _PACK_UNTILIZE_FLOAT32_FORMATS, is_perf=True
 )
+PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
+    _PACK_UNTILIZE_FLOAT32_FORMATS
+)
+# The perf sweep must stay inside the functional one, so every timed Float32 row is also checked.
+PACK_UNTILIZE_FLOAT32_COMBINATIONS += [
+    combination
+    for combination in PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS
+    if combination not in PACK_UNTILIZE_FLOAT32_COMBINATIONS
+]
 
 
 @pytest.mark.quasar
 @parametrize(
-    formats_dest_acc_sync_dimensions_tile_dims=ALL_PACK_UNTILIZE_COMBINATIONS,
+    **flat_axes(PACK_UNTILIZE_FLAT_NAMES, ALL_PACK_UNTILIZE_COMBINATIONS),
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
 )
 def test_pack_untilize_quasar(
-    formats_dest_acc_sync_dimensions_tile_dims,
+    formats,
+    dest_acc,
+    dest_sync,
+    input_dimensions,
+    tile_dimensions,
     run_types,
     loop_factor,
     *,
     is_perf=False,
     perf_report=None,
 ):
-    combination = formats_dest_acc_sync_dimensions_tile_dims
-    if len(combination) == 1 and isinstance(combination[0], tuple):
-        combination = combination[0]
-    (formats, dest_acc, dest_sync_mode, input_dimensions, tile_dimensions) = combination
-
     tile_shape = construct_tile_shape(tile_dimensions)
 
-    sequential_spec = StimuliSpec.sequential()
+    spec = stimuli_spec_for(formats)
     src_A, tile_cnt_A, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
         tile_dimensions=tile_dimensions,
-        spec_A=sequential_spec,
-        spec_B=sequential_spec,
+        spec_A=spec,
+        spec_B=spec,
     )
 
     generate_golden = get_golden_generator(UntilizeGolden)
@@ -216,17 +283,17 @@ def test_pack_untilize_quasar(
         "test_name": "sources/quasar/pack_untilize_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
             ),
-            DEST_SYNC(dest_sync_mode),
+            DEST_SYNC(dest_sync),
             UNPACKER_ENGINE_SEL(),
         ],
         "runtimes": [
             TEST_FACE_DIMS(tile_shape.face_r_dim),
             NUM_FACES(num_faces),
             TILE_COUNT(tile_cnt_A),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
         ],
@@ -271,9 +338,17 @@ def test_pack_untilize_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    formats_dest_acc_sync_dimensions_tile_dims=PACK_UNTILIZE_FLOAT32_COMBINATIONS,
+    **flat_axes(PACK_UNTILIZE_FLAT_NAMES, PACK_UNTILIZE_FLOAT32_COMBINATIONS),
 )
-def test_pack_untilize_float32_quasar(formats_dest_acc_sync_dimensions_tile_dims):
+def test_pack_untilize_float32_quasar(
+    formats, dest_acc, dest_sync, input_dimensions, tile_dimensions
+):
     test_pack_untilize_quasar(
-        formats_dest_acc_sync_dimensions_tile_dims, [PerfRunType.L1_TO_L1], 1
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
     )

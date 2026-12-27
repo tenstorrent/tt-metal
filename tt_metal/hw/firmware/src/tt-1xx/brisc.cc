@@ -20,8 +20,13 @@
 #include "internal/firmware_common.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
+#include "internal/profiler/tile_counters.hpp"
 #include "hostdev/dev_msgs.h"
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
+#if defined(L1_ECC_HALT)
+#include "arc_pmm.h"
+#endif
 #include "internal/risc_attribs.h"
 #include "internal/circular_buffer_interface.h"
 #include "internal/circular_buffer_init.h"
@@ -212,48 +217,85 @@ void set_deassert_addresses() {
 // reads back as false SBEs and DBEs.
 constexpr uint32_t l1_ecc_populated_rows = MEM_L1_SIZE / (l1_ecc_banks * l1_ecc_word_bytes);
 
-// ECC_CTRL's interrupt enables while armed, and the ECC_STATUS view selected after arming and after a false error.
-constexpr uint32_t ecc_ctrl_armed = ECC_CTRL_L1_DBE_IRQ_EN;
-constexpr uint32_t ecc_ctrl_host_view = static_cast<uint32_t>(EccView::L1_COUNTS);
-
 inline __attribute__((always_inline)) uint32_t read_ecc_view(EccView view) {
     *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL) =
-        ecc_ctrl_armed | static_cast<uint32_t>(view);
+        l1_ecc_ctrl_irq_enables | static_cast<uint32_t>(view);
     // The view select must land before the ECC_STATUS load.
     asm volatile("fence" ::: "memory");
     return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_STATUS);
 }
 
-// Records the ECC state for the host and halts the core until the next device open releases it.
+// Clears the interrupt, the counts and the last error.
+inline __attribute__((always_inline)) void clear_l1_ecc_error() {
+    volatile tt_reg_ptr uint32_t* ecc_ctrl = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL);
+    *ecc_ctrl = l1_ecc_ctrl_armed | ECC_CTRL_COUNTS_CLR | ECC_CTRL_IRQ_CLR;
+    *ecc_ctrl = l1_ecc_ctrl_armed;
+}
+
+// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF. The interrupted code may have changed the
+// MID registers and source coordinate, so they are reprogrammed.
+inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
+    const uint32_t noc = noc_index;
+    constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
+    if (!arc_pmm_prepare_message<MEM_L1_ECC_HALT_BASE>(noc, &slot->pmm_message)) {
+        return;
+    }
+    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_MID, 0);
+    noc_cmd_buf_set_targ_addr_coordinate(noc, cmd_buf, NOC_XY_COORD(my_x[noc], my_y[noc]));
+    ncrisc_noc_fast_write<DM_DEDICATED_NOC, /*use_trid=*/true, /*update_counter=*/false>(
+        noc,
+        cmd_buf,
+        reinterpret_cast<uint32_t>(&slot->pmm_message),
+        NOC_XY_ADDR(arc_noc_x, arc_noc_y, arc_pmm_message_addr),
+        sizeof(slot->pmm_message),
+        NOC_UNICAST_WRITE_VC,
+        /*mcast=*/false,
+        /*linked=*/false,
+        /*num_dests=*/1,
+        /*multicast_path_reserve=*/false);
+}
+
+// Records the ECC state for the host and ARC, and halts the core until the next device open releases it.
 inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t last_l1_error_banks_0_15) {
     tt_l1_ptr l1_ecc_halt_slot_t* const slot = reinterpret_cast<tt_l1_ptr l1_ecc_halt_slot_t*>(MEM_L1_ECC_HALT_BASE);
+    slot->record.type = DEVICE_EVENT_L1_ECC_HALT;
     slot->record.ecc_ctrl = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL);
     slot->record.l1_counts = read_ecc_view(EccView::L1_COUNTS);
     slot->record.last_l1_error_banks_0_15 = last_l1_error_banks_0_15;
     slot->record.last_l1_error_banks_16_31 = read_ecc_view(EccView::LAST_L1_ERROR_BANKS_16_31);
     slot->record.program_id = mailboxes->launch[mailboxes->launch_msg_rd_ptr].kernel_config.host_assigned_id;
     asm volatile("fence" ::: "memory");
-    // A valid last error here is in a populated row; without one, IRQ 3 came from another source (the watchdog).
+    // A valid last error here is in a populated row and is treated as a DBE: a DBE in the last error's word interrupts
+    // without counting, so the DBE count can be 0. Without one, IRQ 3 came from another source (the watchdog).
     bool l1_dbe = last_l1_error_banks_0_15 & ECC_LAST_ERR_VALID_MASK;
+    // The host takes a known reason, and ARC a set magic, as a complete record.
     slot->record.reason = l1_dbe ? L1_ECC_HALT_REASON_DBE : L1_ECC_HALT_REASON_UNEXPECTED;
+    slot->record.magic = tile_event_record_magic;
     WAYPOINT("ECCH");
+    // When both kernels share one NOC (SHARED_DISJOINT_TRAFFIC), NCRISC can write through the command buffer the PMM
+    // message borrows; left running, it could change the message or send its own stateful writes to ARC. NCRISC is in
+    // reset once the register reads back with its bit set. Register writes it sent before then reach the NIU ahead of
+    // BRISC's, since one region processes requests in order.
+    WRITE_REG(RISCV_DEBUG_REG_SOFT_RESET_0, READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) | RISCV_SOFT_RESET_0_NCRISC);
+    while ((READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) & RISCV_SOFT_RESET_0_NCRISC) == 0) {
+    }
+    send_pmm_message(slot);
     while (true) {
     }
 }
 
-// Called from l1_ecc_irq_entry on PIC IRQ 3. A false error from an unpopulated row is cleared and returns;
-// anything else halts the core. PIC handlers do not nest, so nothing can change the ECC_CTRL view between a select
-// and its read.
+// Called from l1_ecc_irq_entry on PIC IRQ 3. False DBEs from unpopulated rows are cleared and return; anything else
+// halts the core. PIC handlers do not nest, so nothing can change the ECC_CTRL view between a select and its read.
 extern "C" __attribute__((noinline, used)) void l1_ecc_check() {
-    volatile tt_reg_ptr uint32_t* ecc_ctrl = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL);
     // The valid bit and row cover an error in any of the 32 banks.
     uint32_t last_l1_error_banks_0_15 = read_ecc_view(EccView::LAST_L1_ERROR_BANKS_0_15);
     if ((last_l1_error_banks_0_15 & ECC_LAST_ERR_VALID_MASK) &&
         (last_l1_error_banks_0_15 & ECC_LAST_ERR_ROW_MASK) >= l1_ecc_populated_rows) {
         // Without the IRQ clear, mret re-enters the handler. Without the last error clear, a later IRQ 3 from another
         // source (the watchdog) would find this error still valid and return here forever.
-        *ecc_ctrl = ecc_ctrl_armed | ecc_ctrl_host_view | ECC_CTRL_COUNTS_CLR | ECC_CTRL_IRQ_CLR;
-        *ecc_ctrl = ecc_ctrl_armed | ecc_ctrl_host_view;
+        clear_l1_ecc_error();
         return;
     }
     halt_on_ecc_error(last_l1_error_banks_0_15);
@@ -303,6 +345,20 @@ __attribute__((naked)) void l1_ecc_irq_entry() {
         "mret_loop: mret\n"
         "j mret_loop\n");
 }
+
+// After a power cycle, flops in the L1 ECC error logic hold stale banks that no reset clears, and while they do, a
+// false error from an unpopulated row is logged at a stale bank's last access: a populated row, so the core halts.
+// Only an ECC error on the read-modify-write path flushes them, so this stores 4 B (a read-modify-write) into each
+// word of the first unpopulated row.
+void flush_l1_ecc_error_banks() {
+    for (uint32_t bank = 0; bank < l1_ecc_banks; bank++) {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(MEM_L1_SIZE + bank * l1_ecc_word_bytes) = 0;
+    }
+    // A fence alone lets a later store to another region (ECC_CTRL) land first. L1 processes this core's requests in
+    // order, so reading back the last word waits for every store, and the fence waits for the read.
+    (void)*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(MEM_L1_SIZE + (l1_ecc_banks - 1) * l1_ecc_word_bytes);
+    asm volatile("fence" ::: "memory");
+}
 #endif
 
 void arm_l1_ecc_halt() {
@@ -311,9 +367,11 @@ void arm_l1_ecc_halt() {
     // ECC_CTRL survives RISC soft reset. Nothing else enables its interrupts today (ARC firmware leaves it at 0), so
     // any enable outside our own means another owner, such as future ARC firmware, and arming is skipped. The clears
     // are ours too: a reset between the handler's two ECC_CTRL writes leaves them set.
-    if (*ecc_ctrl & ~(ECC_CTRL_VIEW_MASK | ecc_ctrl_armed | ECC_CTRL_COUNTS_CLR | ECC_CTRL_IRQ_CLR)) {
+    if (*ecc_ctrl & ~(ECC_CTRL_VIEW_MASK | l1_ecc_ctrl_irq_enables | ECC_CTRL_COUNTS_CLR | ECC_CTRL_IRQ_CLR)) {
         return;
     }
+    // Only once ECC_CTRL is ours: the clear below drops the errors the flush raises.
+    flush_l1_ecc_error_banks();
     // Arm in this order: clear stale state, enable the ECC sources, install the handler, and enable BRISC at the
     // PIC last. Only that last write lets BRISC take IRQ 3, so the handler is always installed first (both PIC
     // writes land in order), and an ECC error raised before it stays latched until then.
@@ -321,11 +379,12 @@ void arm_l1_ecc_halt() {
     // Clear the counts, the last error and the IRQ.
     *ecc_ctrl = ECC_CTRL_COUNTS_CLR | ECC_CTRL_IRQ_CLR;
     *ecc_ctrl = 0;
-    *ecc_ctrl = ecc_ctrl_host_view | ecc_ctrl_armed;
+    *ecc_ctrl = l1_ecc_ctrl_armed;
     asm volatile("fence" ::: "memory");
     RISC_PIC_INT_PCS[pic_num_sw_ints + pic_hw_int_err] = reinterpret_cast<uint32_t>(l1_ecc_irq_entry);
     // Only BRISC takes IRQ 3. NCRISC needs no masking: it is still in soft reset here, which holds its PIC
-    // enables at 0, and nothing sets them later. Of the IRQ 3 sources, only the L1 DBE is armed.
+    // enables at 0, and nothing sets them later. Of the IRQ 3 sources, only the L1 DBE and the NoC errors (off at the
+    // NIU, NIU_CFG_0[11:9]) are armed.
     *RISC_PIC_BRISC_HW_INT_EN |= 1u << pic_hw_int_err;
 #endif
 }
@@ -371,6 +430,11 @@ void device_setup() {
     // Invalidate tensix icache for all 4 risc cores
     cfg_regs[RISCV_IC_INVALIDATE_InvalidateAll_ADDR32] =
         RISCV_IC_BRISC_MASK | RISCV_IC_TRISC_ALL_MASK | RISCV_IC_NCRISC_MASK;
+
+#ifdef RISC_PREFETCH_CTRL_VALUE
+    // The I$ prefetchers reset to off. This is a global config register, so one write at boot covers every launch.
+    cfg_regs[RISC_PREFETCH_CTRL_Enable_Trisc_ADDR32] = RISC_PREFETCH_CTRL_VALUE;
+#endif
 
     // Clear destination registers
     core.ex_zeroacc(instrn_buf[0]);
@@ -449,19 +513,7 @@ inline void start_ncrisc_kernel_run(uint32_t enables) {
 #endif
 }
 
-inline void wait_ncrisc_trisc() {
-    WAYPOINT("NTW");
-    while (subordinate_sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
-#if defined(ARCH_WORMHOLE)
-        // Avoid hammering L1 while other cores are trying to work. Seems not to
-        // be needed on Blackhole, probably because invalidate_l1_cache takes
-        // time.
-        asm volatile("nop; nop; nop; nop; nop");
-#endif
-        invalidate_l1_cache();
-    }
-    WAYPOINT("NTD");
-}
+inline void wait_ncrisc_trisc() { wait_subordinates_done(subordinate_sync); }
 
 inline void trigger_sync_register_init() { subordinate_sync->trisc0 = RUN_SYNC_MSG_INIT_SYNC_REGISTERS; }
 
@@ -594,6 +646,8 @@ int main() {
 #ifdef DEBUG_CHECKPOINT_ENABLED
                 debug_checkpoint_init(enables);
 #endif
+                // The tile counter windows open before any core of the launch can issue a request.
+                TileCountersBegin();
                 run_triscs(enables);
 
                 noc_index = launch_msg_address->kernel_config.brisc_noc_id;

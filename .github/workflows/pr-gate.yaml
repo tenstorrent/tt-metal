@@ -182,6 +182,7 @@ jobs:
       llk-perf-changed: ${{ steps.find-changes.outputs.llk-perf-changed }}
       llk-hardware-free-changed: ${{ steps.find-changes.outputs.llk-hardware-free-changed }}
       llk-ci-changed: ${{ steps.find-changes.outputs.llk-ci-changed }}
+      llk-unit-tests-changed: ${{ steps.find-changes.outputs.llk-unit-tests-changed }}
       ttsim-ci-changed: ${{ steps.find-changes.outputs.ttsim-ci-changed }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -466,6 +467,41 @@ jobs:
       enable-kernel-ccache: true
     secrets: inherit
 
+  build-train-smoke-image:
+    needs: [asan-build, build-docker-images, find-changed-files]
+    if: ${{
+      github.ref_name == 'main' ||
+      needs.find-changed-files.outputs.tt-train-changed == 'true'
+      }}
+    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    secrets: inherit
+    with:
+      artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
+      base-image: ${{ needs.build-docker-images.outputs.ci-test-tag }}
+      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
+      build-args: PRODUCT=tt-ml
+
+  # tt-train C++ smoke tests from the tt-ml-validation package (tests/pipeline_reorg/train_pr_gate_tests.yaml).
+  train-smoke-tests:
+    needs: [asan-build, find-changed-files, build-train-smoke-image]
+    # Do not use !failure() or success() since a failed image build must still let train smoke use the artifact.
+    if: ${{ !cancelled() && needs.asan-build.result == 'success' && (
+      github.ref_name == 'main' ||
+      needs.find-changed-files.outputs.tt-train-changed == 'true')
+      }}
+    uses: ./.github/workflows/tt-train-tests.yaml
+    secrets: inherit
+    with:
+      test-category: pr_gate
+      enabled-skus: ALL_SKUS_IN_TESTS
+      prebuilt-image: ${{ needs.build-train-smoke-image.outputs.image }}
+      docker-image: ${{ needs.asan-build.outputs.ci-test-docker-image }}
+      package-artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
+
   # A quick check that parses the models charts in README.md and models/README.md
   # and ensures that models attributes are in sync.
   model-charts-sync:
@@ -523,6 +559,7 @@ jobs:
          needs.find-changed-files.outputs.llk-sfpi-changed == 'true' ||
          needs.find-changed-files.outputs.llk-tests-changed == 'true' ||
          needs.find-changed-files.outputs.llk-hardware-free-changed == 'true' ||
+         needs.find-changed-files.outputs.llk-unit-tests-changed == 'true' ||
          needs.find-changed-files.outputs.llk-ci-changed == 'true' ||
          needs.find-changed-files.outputs.llk-perf-changed == 'true' ||
          needs.find-changed-files.outputs.llk-quasar-changed == 'true')
@@ -541,6 +578,7 @@ jobs:
             if ("${{ needs.find-changed-files.outputs.llk-sfpi-changed }}" === "true") expectedLabels.add("sfpi");
             if ("${{ needs.find-changed-files.outputs.llk-tests-changed }}" === "true") expectedLabels.add("llk:test-infra");
             if ("${{ needs.find-changed-files.outputs.llk-hardware-free-changed }}" === "true") expectedLabels.add("llk:test-infra");
+            if ("${{ needs.find-changed-files.outputs.llk-unit-tests-changed }}" === "true") expectedLabels.add("llk:test-infra");
             if ("${{ needs.find-changed-files.outputs.llk-ci-changed }}" === "true") expectedLabels.add("llk:ci");
             if ("${{ needs.find-changed-files.outputs.llk-perf-changed }}" === "true") expectedLabels.add("llk:performance");
             if ("${{ needs.find-changed-files.outputs.llk-quasar-changed }}" === "true") expectedLabels.add("llk:quasar");
@@ -632,13 +670,11 @@ jobs:
 
   # Quasar LLK tests on ttsim, two shards (llk_pr_gate_tests.yaml, sim_quasar_xl).
   # Sanity runs the same shards. The skip list is the script default.
-  # Disabled on merge_group: it was holding up the merge queue for too long.
-  # Still runs on PR gate and push-to-main.
+  # prepare-test-matrix routes merge_group runs to the sim_quasar_xl_prio pool.
   llk-quasar-tests:
     needs: [resolve-docker-pull-refs, build-docker-images, find-changed-files]
     if: ${{
         github.event.action != 'destroyed' &&
-        github.event_name != 'merge_group' &&
         (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
         (github.ref_name == 'main' ||
          needs.find-changed-files.outputs.llk-quasar-changed == 'true' ||
@@ -697,6 +733,7 @@ jobs:
       - ttnn-smoke-tests
       - runtime-examples
       - ttnn-examples
+      - train-smoke-tests
       - code-analysis
       - model-charts-sync
       - build-docs
@@ -720,6 +757,7 @@ jobs:
             asan-build, code-analysis,
             runtime-smoke-tests, ttnn-smoke-tests, runtime-examples, ttnn-examples,
             model-charts-sync, build-docs,
-            llk-smoke-tests, llk-quasar-tests, llk-hardware-free-tests
+            llk-smoke-tests, llk-quasar-tests, llk-hardware-free-tests,
+            train-smoke-tests
         env:
           NEEDS_CONTEXT: "${{ toJSON(needs) }}"

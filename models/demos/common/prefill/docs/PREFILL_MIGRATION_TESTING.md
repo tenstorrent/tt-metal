@@ -93,7 +93,7 @@ global_env:
   PREFILL_MANIFEST: "models/demos/my_model/tt/runners/manifests/my_model.json"
   PREFILL_NUM_LAYERS: "<L>"        # the runner defaults to 61 — pin the real depth
   PREFILL_MAX_SEQ_LEN: "<S>"
-  PREFILL_CHUNK_SIZE: "<C>"        # defaults to 5*1024
+  PREFILL_CHUNK_SIZE: "<C>"        # default: deepseek_v3_d_p/utils/chunk_config.py
   PREFILL_FABRIC_MODE: "2d"
   PREFILL_H2D_SERVICE_ID: "my_prefill"
   PREFILL_NUM_USERS: "4"           # must cover every dst slot: src 0,1 -> dst 2,3
@@ -251,6 +251,11 @@ part of its first chunk; aligning up instead would leave a permanent unwritten h
 sub-tile write offset is rejected outright (`update_padded_kv_cache` asserts `kv_actual_global % 32 == 0`,
 and the kernel's staircase disagrees with the host mirror off-tile). The replay is PCC-idempotent because
 the rope table is keyed on absolute position, though it is not bit-idempotent.
+
+For GLM-5.4, use turns aligned to 32 tokens. After the 128-row history wraps, the next
+query requires the 127 preceding rows. Rewinding more than one token would require a
+saved snapshot, so the producer rejects that continuation. Starting a new request at
+position zero is always safe.
 
 Every length the producer reports stays **absolute** — measured from cache position 0, never relative to
 the turn — because `actual_end` is a cache position. When a conversation no longer has room for another
@@ -551,7 +556,7 @@ gates you intend to run require.
 |------|------|-----------------------|
 | 1 | `build_kv_chunk_table` | serialises the block-cyclic layout; issues no comms |
 | 2 | `kv_migration_stages` | one `KvCacheStage` per migratable cache, for the cross-stage table merge |
-| 1, 2 | `cache_kind` (adapter) | what each table config holds (`kvpe` / `index` / other); the producer's index check and the driver's cache plan key on it instead of the config count. Kimi-K3 declares its KDA state configs here (`tt/kda/KDA_STATE_MIGRATION.md`) |
+| 1, 2 | `cache_kind` (adapter) | what each table config holds (`kvpe` / `index` / other); the producer's index check and the driver's cache plan key on it instead of the config count. Kimi-K3 declares its KDA state configs here (`tt/kda/KDA_STATE_MIGRATION.md`); Kimi-K3.1 inserts its DSA index cache at 01, which moves them from 01/02 to 02/03, so look configs up by kind, never by number |
 | 2 | `layer_position_range` (adapter) | positions one /migrate of a layer covers; default `[0, real_len)`. Kimi-K3 returns the KDA window `[0, 36864)` for its KDA layers. Consecutive layers with equal ranges share one call (at `real_len` 36864 that is every layer), and the byte verify walks each layer's own range |
 | 2 `dst-bytes` | **none** | nothing is decoded — the byte compare is model-agnostic |
 | 2 `dst-golden` | none beyond Gate 1 | reuses the producer's own read-back, not a runtime hook |

@@ -48,7 +48,7 @@
   - The next step is to generate the pytorch model graph. If you already have access to a torch reference model, you may generate it using the existing code. Otherwise, you will need to implement a torch model first as this will be used later on for comparison to the TTNN model outputs any ways. Here is an example: [yolov4_torch_graph](https://github.com/user-attachments/files/17112021/model_pytorch_yolov4.gv.pdf)
 
 ### 2.5 Extract the model summary
-  - Generate a torch model summary in order to extract the arguments and parameters of each op in the torch implementation. Here is a reference code for generating the model summary: [yolov4_model_summary_generation_script](https://github.com/tenstorrent/tt-metal/blob/main/models/demos/yolov4/reference/yolov4_summary.py)
+  - Generate a torch model summary in order to extract the arguments and parameters of each op in the torch implementation. Here is a reference code for generating the model summary: [yolov4_model_summary_generation_script](https://github.com/tenstorrent/tt-metal/blob/16614590949e14b6c4b9552df3d8407ea08ebc9d/models/demos/yolov4/reference/yolov4_summary.py)
   - Using the reference graph and model summary, document the modules and all torch ops required for the model implementation. For instance, in yolo-v4, there are 9 modules; Resblock, Downsample1 (DS1), DS2, DS3, DS4, DS5, Neck, Head and Yolov4. And, the following ops: Conv2d, Maxpool, concat, batch_norm, Mish, leakyRelu, upsample, add. The model summary will include the parameters of each op.
 
 ### 2.6 Create issues for potential bugs or missing TTNN ops
@@ -65,12 +65,12 @@
   - The unit tests per op will use [PCC](https://en.wikipedia.org/wiki/Pearson_correlation_coefficient) to ensure the TTNN op's output is an accurate match with that of torch.
   - It will also enable the user to try different settings and TTNN knobs available for the op and analyze the performance of the op and optimize it when possible. The optimization and range of knobs available to the user per op is a more advanced topic. However, once you develop a good command of the over all bring up process, you may refer to the [yolov4_tech_report](https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/YoloV4-TTNN/yolov4.md) to learn more. The existing unit tests such as the conv2d unit tests [here](https://github.com/tenstorrent/tt-metal/blob/main/tests/ttnn/unit_tests/operations/conv/test_conv2d.py) are also a great starting point. You may explore more unit tests for different ops under [operations unit tests](https://github.com/tenstorrent/tt-metal/tree/main/tests/ttnn/unit_tests/operations).
   - Once you have unit tests for all the ops in a module of your model, for instance, all the ops in Downsample1 module of yolov4, you may proceed with the module bring up in TTNN. At this stage, all ops might be supported on TTNN and the unit tests may pass for all which would be great. However, it might happen that an op does not have a kernel implementation for TTNN yet or it might fail with the configurations you need. In such cases, you may proceed with creating detailed git hub issues to request support for those and fall back to torch for those ops unit the support is added in TTNN.
-  - Here is an example of the downsample1 module implementation of YOLO-v4 in torch: [DS1 in torch](https://github.com/tenstorrent/tt-metal/blob/main/models/demos/yolov4/reference/downsample1.py). And the TTNN implementation of the same module is here: [DS1 in TTNN](https://github.com/tenstorrent/tt-metal/blob/main/models/demos/yolov4/tt/downsample1.py)
+  - Here is an example of the downsample1 module implementation of YOLO-v4 in torch: [DS1 in torch](https://github.com/tenstorrent/tt-metal/blob/16614590949e14b6c4b9552df3d8407ea08ebc9d/models/demos/yolov4/reference/downsample1.py). And the TTNN implementation of the same module is here: [DS1 in TTNN](https://github.com/tenstorrent/tt-metal/blob/16614590949e14b6c4b9552df3d8407ea08ebc9d/models/demos/yolov4/tt/downsample1.py)
 The diagram below illustrates the corresponding Downsample1 module:
 ![Downsample1 Diagram](images/Downsample1_diagram.png)
 
 ## 3.2 PCC
-  - Similar to individual ops unit tests, user is highly encouraged to check per module [PCC](https://en.wikipedia.org/wiki/Pearson_correlation_coefficient) to ensure the accueacy of per module output from the TTNN implementation. Here is an example of it in yolov4 implementation: [PCC assertion](https://github.com/tenstorrent/tt-metal/blob/main/models/demos/yolov4/tests/pcc/test_ttnn_yolov4.py#L69).
+  - Similar to individual ops unit tests, user is highly encouraged to check per module [PCC](https://en.wikipedia.org/wiki/Pearson_correlation_coefficient) to ensure the accueacy of per module output from the TTNN implementation. Here is an example of it in yolov4 implementation: [PCC assertion](https://github.com/tenstorrent/tt-metal/blob/16614590949e14b6c4b9552df3d8407ea08ebc9d/models/demos/yolov4/tests/pcc/test_ttnn_yolov4.py#L67-L71).
 
 
 ## 3.3 Optimization
@@ -145,13 +145,13 @@ The diagram below illustrates the corresponding Downsample1 module:
     ```
  - To generate ops information in a csv file, run profiler (for example):
     ```
-    python -m tracy -p -r -v -m pytest models/demos/yolov4/demo/demo.py
+    python -m tracy -p -r -v -m pytest models/demos/wormhole/bert_tiny/demo/demo.py::test_demo
     ```
 
 
-Reports Folder (sample generated database file and folder structure)             |  Performance Data Folder (Sample generated performance ops information csv and folder structure)
-:-------------------------:|:-------------------------:
-![](images/DB_Files.png)  |  ![](images/performance_ops_folder.png)
+Performance Data Folder (Sample generated performance ops information csv and folder structure)
+
+![](images/performance_ops_folder.png)
 
 - Visualizations and Information provided in operations, layers and performance are provided in the video: (it contains input, output buffer information, graph and performance of those ops) <br> <br>
 ![](https://github.com/user-attachments/assets/11511ead-e1fe-4a82-82c8-d7343ea5dcbd)

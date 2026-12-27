@@ -11,6 +11,7 @@ from fuser.fuser_config import GlobalConfig
 from fuser.golden.fpu.datacopy import datacopy_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
+from fuser.quasar.fpu.common import configure_alu_cfg
 
 
 class DatacopyFpu(Fpu):
@@ -32,21 +33,24 @@ class DatacopyFpu(Fpu):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
+        # Metal's datacopy init programs the ALU before the unpack-to-dest guard.
+        alu_cfg = configure_alu_cfg(
+            config, compute_unit, cfg_type="AluCfgType::DEFAULT"
+        )
         if compute_unit.unpack_to_dest.value:
-            return ""
+            return alu_cfg
 
         stage = operation.stage_id
         data_copy_type = compute_unit.data_copy_type.cpp_enum_value
-        num_faces = operation.tile_shape.total_num_faces()
-        face_r_dim = operation.tile_shape.face_r_dim
-        num_rows_per_matrix = face_r_dim * num_faces
+        tensor_shape = operation.tile_shape.cpp_value
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        num_matrices = block.block_cols
+        # ROW granularity: one execute copies the whole block row
+        num_tiles = block.block_cols
 
-        return (
+        return alu_cfg + (
             f"// Operation {stage}: Datacopy FPU\n"
             f"_llk_math_eltwise_unary_datacopy_init_<{data_copy_type}, {en_32bit_dest}>"
-            f"({num_rows_per_matrix}, {num_matrices});\n"
+            f"({tensor_shape}, {num_tiles});\n"
         )
 
     def calculate(
@@ -60,12 +64,3 @@ class DatacopyFpu(Fpu):
             return ""
 
         return f"_llk_math_eltwise_unary_datacopy_({block.tile_id_dest});\n"
-
-    def uninit(
-        self,
-        operation: L1Operation,
-        config: GlobalConfig,
-        compute_unit: FpuNode,
-        block: BlockData,
-    ) -> str:
-        return ""

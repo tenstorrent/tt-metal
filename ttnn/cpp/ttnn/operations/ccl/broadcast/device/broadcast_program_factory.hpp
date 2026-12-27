@@ -7,14 +7,13 @@
 #include "ttnn/operations/ccl/broadcast/device/broadcast_device_operation_types.hpp"
 
 #include "ttnn/distributed/types.hpp"
-
-#include <tt-metalium/workload_descriptor.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim {
 
 struct BroadcastProgramFactory {
-    // Workload-scoped semaphores; one ProgramDescriptor per coord; tensor addresses are Buffer* bindings.
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    // Workload-scoped GlobalSemaphores; one ProgramSpec per coord.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const BroadcastParams& operation_attributes,
         const BroadcastInputs& tensor_args,
         Tensor& tensor_return_value,

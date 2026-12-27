@@ -39,12 +39,17 @@ set(UNIT_TESTS_LEGACY_SRC
     test_sdpa_reduce_c.cpp
     test_single_dm_l1_write.cpp
     test_quasar_dram_backing.cpp
+    test_horizon_x2_flat_write.cpp
+    test_horizon_x2_flat_write_2_device.cpp
+    test_horizon_x2_mesh_fabric_apis.cpp
+    test_horizon_x2_a2a_fabric_apis.cpp
     test_stress_noc_mcast.cpp
     test_transpose_hc.cpp
     test_unaligned_read_write_core.cpp
     test_riscv_atomics.cpp
     test_noc_self_atomic.cpp
     test_noc_atomic_ops.cpp
+    test_noc_inline_write.cpp
     test_sem_scope.cpp
     test_globals_tls.cpp
 )

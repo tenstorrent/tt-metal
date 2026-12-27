@@ -95,13 +95,26 @@ void kernel_main() {
     Semaphore<> reduce_sender_sem(sem::reduce_sender);
     Semaphore<> reduce_second_stage_sem(sem::reduce_second_stage);
     UnicastEndpoint remote_ep;
-    MulticastEndpoint mcast_ep;
 
     // RMSNorm only allocates the Var[x] partial buffer; the host skips the E[x] one.
+#ifndef RMSNORM
+    DataflowBuffer dfb_ex_partial_obj(dfb::ex_partial);
+    DataflowBuffer dfb_ex_external_obj(dfb::ex_external);
+    DataflowBuffer dfb_ex_obj(dfb::ex);
+#endif
+#ifndef USE_WELFORD
+    DataflowBuffer dfb_ex_partial2_obj(dfb::ex_partial2);
+    DataflowBuffer dfb_ex_external2_obj(dfb::ex_external2);
+    DataflowBuffer dfb_ex2pe_obj(dfb::ex2pe);
+#ifdef TWO_STAGE_REDUCE
+    DataflowBuffer dfb_ex2_obj(dfb::ex2);
+#endif
+#endif
+    DataflowBuffer dfb_ex_global_obj(dfb::ex_global);
 #ifdef RMSNORM
-    DataflowBuffer dfb_partial_size_ref(dfb::ex_partial2);
+    const auto& dfb_partial_size_ref = dfb_ex_partial2_obj;
 #else
-    const DataflowBuffer dfb_partial_size_ref(dfb::ex_partial);
+    const auto& dfb_partial_size_ref = dfb_ex_partial_obj;
 #endif
     const uint32_t single_tile_size_bytes = dfb_partial_size_ref.get_tile_size();
 #ifdef ARCH_WORMHOLE
@@ -126,18 +139,12 @@ void kernel_main() {
     // the waiting on partial and combined results for all cores, and performs
     // the multicast of the final results to all cores
     // ============================================================================
-    const auto& global_reduce_sender = [&](const uint32_t dfb_partial_id,
-                                           const uint32_t dfb_external_id,
-                                           const uint32_t dfb_ex_id,
-                                           const uint32_t dfb_ex_global_id,
-                                           const uint32_t dfb_reduce_first_stage_id,
+    const auto& global_reduce_sender = [&](auto& dfb_partial_obj,
+                                           auto& dfb_external_obj,
+                                           auto& dfb_ex_obj,
+                                           auto& dfb_ex_global_obj,
+                                           const auto& dfb_reduce_first_stage_obj,
                                            const uint32_t num_tiles_scaler) __attribute__((always_inline)) {
-        DataflowBuffer dfb_partial_obj(static_cast<uint16_t>(dfb_partial_id));
-        DataflowBuffer dfb_external_obj(static_cast<uint16_t>(dfb_external_id));
-        DataflowBuffer dfb_ex_obj(static_cast<uint16_t>(dfb_ex_id));
-        DataflowBuffer dfb_ex_global_obj(static_cast<uint16_t>(dfb_ex_global_id));
-        const DataflowBuffer dfb_reduce_first_stage_obj(static_cast<uint16_t>(dfb_reduce_first_stage_id));
-
         // ============================================================================
         // Partial reduction
         // ============================================================================
@@ -321,7 +328,6 @@ void kernel_main() {
         }
         noc.async_read_barrier();
 
-        const uint32_t l1_read_addr_ex_global = dfb_ex_global_obj.get_read_ptr();
         dfb_ex_global_obj.push_back(static_cast<uint16_t>(block_h * num_tiles_scaler));
         if constexpr (num_blocks > 1) {
             uint32_t mcast_src_offset = 0;
@@ -339,7 +345,7 @@ void kernel_main() {
                             const uint32_t src_offset = mcast_src_offset + offset + face * face_bytes;
                             noc.async_write_multicast(
                                 dfb_ex_global_obj,
-                                mcast_ep,
+                                read_ptr_view(dfb_ex_global_obj),
                                 face_bytes,
                                 num_mcast_dests,
                                 {.offset_bytes = src_offset},
@@ -347,14 +353,14 @@ void kernel_main() {
                                  .noc_y_start = mcast_dest_noc_start_y,
                                  .noc_x_end = mcast_dest_noc_end_x,
                                  .noc_y_end = mcast_dest_noc_end_y,
-                                 .addr = l1_read_addr_ex_global + src_offset},
+                                 .offset_bytes = src_offset},
                                 true);
                         }
                     }
                 } else {
                     noc.async_write_multicast(
                         dfb_ex_global_obj,
-                        mcast_ep,
+                        read_ptr_view(dfb_ex_global_obj),
                         num_tiles_scaler * num_tiles_bytes,
                         num_mcast_dests,
                         {.offset_bytes = mcast_src_offset},
@@ -362,7 +368,7 @@ void kernel_main() {
                          .noc_y_start = mcast_dest_noc_start_y,
                          .noc_x_end = mcast_dest_noc_end_x,
                          .noc_y_end = mcast_dest_noc_end_y,
-                         .addr = l1_read_addr_ex_global + mcast_src_offset},
+                         .offset_bytes = mcast_src_offset},
                         true);
                 }
                 reduce_sender_sem.set_multicast(
@@ -388,18 +394,19 @@ void kernel_main() {
 
     // RMSNorm has no mean to reduce, so its buffers are not declared and the call is compiled out.
 #ifndef RMSNORM
-    global_reduce_sender(dfb::ex_partial, dfb::ex_external, dfb::ex, dfb::ex_global, dfb::ex, use_welford ? 2 : 1);
+    global_reduce_sender(
+        dfb_ex_partial_obj, dfb_ex_external_obj, dfb_ex_obj, dfb_ex_global_obj, dfb_ex_obj, use_welford ? 2 : 1);
 #endif
 
     // Welford produces the mean and variance together in the pass above, so it has no separate
     // variance reduction and those buffers are not declared either.
 #ifndef USE_WELFORD
 #ifdef TWO_STAGE_REDUCE
-    global_reduce_sender(dfb::ex_partial2, dfb::ex_external2, dfb::ex2pe, dfb::ex_global, dfb::ex2, 1);
+    global_reduce_sender(dfb_ex_partial2_obj, dfb_ex_external2_obj, dfb_ex2pe_obj, dfb_ex_global_obj, dfb_ex2_obj, 1);
 #else
     // A single-stage reduce has no first-stage result, so ex2 does not exist. The argument goes unused;
     // ex2pe stands in for it, as ex does in the E[x] call above.
-    global_reduce_sender(dfb::ex_partial2, dfb::ex_external2, dfb::ex2pe, dfb::ex_global, dfb::ex2pe, 1);
+    global_reduce_sender(dfb_ex_partial2_obj, dfb_ex_external2_obj, dfb_ex2pe_obj, dfb_ex_global_obj, dfb_ex2pe_obj, 1);
 #endif
 #endif
 }

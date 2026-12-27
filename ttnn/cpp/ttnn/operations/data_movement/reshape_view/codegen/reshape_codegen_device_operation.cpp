@@ -129,8 +129,8 @@ ttsl::hash::hash_t ReshapeCodegenDeviceOperation::compute_program_hash(
             operation_attributes.logical_output_shape,
             rcg::reshape_core_grid(tensor_args.input, operation_attributes.sub_core_grids).num_cores(),
             plan);
-        // Tile rows: rung and staging depth. LCM: output CB depth and write batch. Segment map: slicing and input
-        // CB depth.
+        // Tile rows: rung and staging depth. LCM: output DFB depth and write batch. Segment map: slicing and input
+        // DFB depth.
         size_t program = 0;
         uint32_t first = 0;
         uint32_t second = 0;

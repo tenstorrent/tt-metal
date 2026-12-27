@@ -46,14 +46,37 @@ IP_TO_CATEGORY = {
     "board": "board",
     "eth": "eth",
 }
-# eth deployment tests live in the "tests" phase with ip="other". Route them to
-# the eth category by name so they don't land in stress_test.
+# The eth deployment tests, the galaxy load's links test and the checks read
+# around the tests live in the "tests" phase. Route them by name so they don't
+# land in stress_test.
 CHECK_CATEGORY = {
     "post_reset_state_stable": "reset",
     "eth_bandwidth": "eth",
     "eth_link_up": "eth",
+    "retest_reset_ok": "reset",
+    # DIDT screens are stress tests; Category has no didt value, and adding one changes the dashboard schema.
+    "didt_runner_daily": "stress_test",
+    "didt_runner_weekly": "stress_test",
+    "links_pair": "eth",
+    "links_sweep": "eth",
+    "end_fabric": "eth",
+    "hsc_input_status": "board",
+    "pcie_enum_count_after_tests": "pcie",
+    "firmware_reads": "firmware",  # read in the tests phase, but no stress test
 }
-STRESS_PHASE = "tests"
+STRESS_PHASES = {"tests", "retest"}
+# A stress test that ran no test cases tested nothing (executed=0). The galaxy
+# load's bus-bar steps count none: each runs one program, so a PASS or FAIL ran.
+BUSBAR_STEP_PREFIX = "busbar_"
+
+# Cause class of a WARN/FAIL row, by category. A lost chip is UNKNOWN unless the run set the row's own cause from the
+# tray's power reads (diag/sensors.py).
+CAUSE_BY_CATEGORY = {
+    **dict.fromkeys(("pcie", "eth"), "PCIE/LINK"),
+    **dict.fromkeys(("gddr", "asic", "firmware", "thermal", "board"), "CHIP/BOARD"),
+}
+CHIP_LOST_CHECKS = {"pcie_enum_count", "asic_location_per_ubb"}
+TRAY_RE = re.compile(r"\((UBB\d)/U\d\)")
 
 # Benign fleet-wide WARNs: tracked but kept out of the actionable rollups.
 ACKNOWLEDGED_CHECKS = {"cpld_fw_old"}
@@ -63,9 +86,10 @@ ACKNOWLEDGED_CHECKS = {"cpld_fw_old"}
 EXCLUDED_CHECKS = {"snapshot_capture"}
 
 # checks whose details list offending BDFs or ETH port paths - keep more text
-# for triage. The qsfp_* entries name the ports at fault ("ubb=2/asic=1/
-# eth=6 -> ..."), which is the whole value of the row: truncated to 140 they
-# say a link is down without saying which.
+# for triage. The qsfp_* and eth_status_* entries name the ports at fault
+# ("ubb=2/asic=1/eth=6 -> ...", "UBB2/U6 ch4 (TRACE P9, dev 13)"), which is the
+# whole value of the row: truncated to 140 they say a link is down without
+# saying which. erisc_debug names the ELFs a host still needs.
 DETAIL_RICH = {
     "pcie_gen",
     "gddr_speed",
@@ -79,7 +103,32 @@ DETAIL_RICH = {
     "qsfp_link_asymmetry",
     "qsfp_cage_gaps",
     "qsfp_collection_failures",
+    "eth_status_pcie_gate",
+    "eth_status_links_down",
+    "eth_status_heartbeat",
+    "eth_status_fec_uncorrected",
+    "eth_status_retrains",
+    "eth_status_builtin_links",
+    "eth_status_cable_lanes",
+    "eth_status_cable_trays_alike",
+    "eth_status_cabling",
+    "links_pair",
+    "links_sweep",
+    "tray_power",
+    "pcie_enum_count",
+    "pcie_aer_diff",
+    "asic_thermal_precheck",
+    "end_fabric",
+    "hsc_input_status",
+    "pcie_enum_count_after_tests",
+    "pcie_aer_delta",
+    "telemetry_ranges",
+    "erisc_debug",
 }
+
+# every bus-bar check (diag/busbar.py BUSBAR: a step's own check, its hang/numeric/link faults) names its chips
+# or step; a prefix, since the step names come from the tier's BUSBAR_STEPS or the caller's busbar_steps.
+BUSBAR_PREFIX = "busbar_"
 
 # numeric forensic checks: dropped from checks_fact, folded into runs rollups.
 GDDR_INFO_PREFIX = "gddr_info_"
@@ -158,6 +207,8 @@ CHECKS_COLS = [
     "testcases_failed",
     "executed",
     "details_short",
+    "cause",
+    "part",
 ]
 
 
@@ -190,9 +241,22 @@ def category_for(phase: str, check: dict) -> str:
         return CHECK_CATEGORY[name]
     if phase == "reset_loop":
         return "reset"
-    if phase == STRESS_PHASE:
+    if phase in STRESS_PHASES:
         return "stress_test"
     return IP_TO_CATEGORY.get(check.get("ip", ""), "other")
+
+
+def cause_for(category: str, check_name: str) -> str:
+    if check_name in CHIP_LOST_CHECKS or category == "reset":
+        return "UNKNOWN"
+    return CAUSE_BY_CATEGORY.get(category, "UNKNOWN")
+
+
+def part_cell(parts: list) -> str:
+    """The check's chips, '; '-joined; a tray with all 8 chips listed is named once."""
+    trays = [m.group(1) if m else None for m in map(TRAY_RE.search, parts)]
+    whole = {t for t in trays if t and trays.count(t) == 8}
+    return "; ".join(dict.fromkeys(f"{t} (all 8 chips)" if t in whole else p for p, t in zip(parts, trays)))
 
 
 def iter_checks(report: dict, primary_only: bool = True):
@@ -223,12 +287,9 @@ def _hexint(v):
 
 
 def _max_asic_temp(report: dict):
-    c = _find_check(report, "asic_thermal_precheck")
-    if not c:
-        return ""
-    temps = (c.get("data", {}) or {}).get("all_temps_c", {}) or {}
-    vals = [float(v) for v in temps.values() if v not in ("", None)]
-    return round(max(vals), 1) if vals else ""
+    c = _find_check(report, "asic_thermal_precheck") or {}
+    t = (c.get("data", {}) or {}).get("hottest_temp_c")
+    return round(float(t), 1) if t not in ("", None) else ""
 
 
 def _gddr_temp_and_uncorr(report: dict):
@@ -335,8 +396,8 @@ def checks_rows(report: dict, meta: dict):
         cat = category_for(pname, c)
         tp, tf = _testcases(c)
         ran = isinstance(tp, int) and (tp + tf) > 0
-        executed = 0 if (cat == "stress_test" and not ran) else 1
-        cap = 400 if name in DETAIL_RICH else 140
+        executed = 0 if (cat == "stress_test" and not ran and not name.startswith(BUSBAR_STEP_PREFIX)) else 1
+        cap = 400 if name in DETAIL_RICH or name.startswith(BUSBAR_PREFIX) else 140
         rows.append(
             {
                 "schema_version": meta["schema_version"],
@@ -360,6 +421,8 @@ def checks_rows(report: dict, meta: dict):
                 "testcases_failed": tf,
                 "executed": executed,
                 "details_short": (c.get("details", "") or "").replace("\n", " | ")[:cap],
+                "cause": (c.get("cause") or cause_for(cat, name)) if st in ("WARN", "FAIL") else "",
+                "part": part_cell(c.get("parts") or []) if st in ("WARN", "FAIL") else "",
             }
         )
     return rows
@@ -495,7 +558,7 @@ def _validate(runs, checks):
     """Validate emitted rows against the Pydantic schema (health_check_models)
     when importable. Best-effort: logs drift, never blocks CSV production."""
     try:
-        from utils.health_check_models import RunRecord, CheckRecord
+        from utils.health_check_models import CheckRecord, RunRecord
     except Exception:
         return
     bad = 0
@@ -541,6 +604,7 @@ def analyze(
     discard=None,
     discard_reason=None,
     run_id_suffix="",
+    timestamp=None,
 ):
     """Translate a normalized diag_report.json dict into runs.csv (+ checks.csv).
 
@@ -551,9 +615,12 @@ def analyze(
     A truthy ``discard`` (e.g. run_health_check.py --exclude) forces discard=1 with
     ``discard_reason`` so a full end-to-end dev run still uploads but stays out of
     the fleet dashboards; it takes precedence over the report's own dry_run flag.
+
+    ``timestamp`` (ISO 8601 UTC) dates the rows; it defaults to now. Pass the run's own
+    time when analyzing a run after the fact, as ship_manual_runs.py does.
     """
     os.makedirs(csv_output_dir, exist_ok=True)
-    ts = now_iso()
+    ts = timestamp or now_iso()
     # run_id_suffix disambiguates the pre-reboot row from the post-reboot one
     # (Slurm reuses the job id on requeue); slurm_job_id column stays the raw id.
     base = os.path.join(csv_output_dir, f"health_check_{hostname}_{slurm_job_id}{run_id_suffix}")

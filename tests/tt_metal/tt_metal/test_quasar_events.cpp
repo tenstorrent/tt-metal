@@ -5,12 +5,13 @@
 #include "common/device_fixture.hpp"
 #include "context/metal_context.hpp"
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_event.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include <cstdint>
 #include <vector>
@@ -28,38 +29,38 @@ constexpr const char* SIMPLE_L1_WRITE_KERNEL =
 
 distributed::MeshWorkload make_l1_write_workload(
     distributed::MeshDevice& mesh_device,
-    const experimental::NodeCoord& node,
+    const NodeCoord& node,
     uint32_t address,
     uint32_t value,
     const std::string& kernel_id,
     const std::string& source = SIMPLE_L1_WRITE_KERNEL) {
     distributed::MeshWorkload wl;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device.shape());
-    const experimental::KernelSpecName DM_KERNEL{kernel_id};
-    experimental::KernelSpec dm_kernel_spec{
+    const KernelSpecName DM_KERNEL{kernel_id};
+    KernelSpec dm_kernel_spec{
         .unique_id = DM_KERNEL,
         .source = source,
         .num_threads = 1,
         .runtime_arg_schema = {.runtime_arg_names = {"address"}, .common_runtime_arg_names = {"value"}},
-        .hw_config = experimental::DataMovementHardwareConfig{},
+        .hw_config = DataMovementHardwareConfig{},
     };
-    experimental::WorkUnitSpec main_wu{.name = "main", .kernels = {DM_KERNEL}, .target_nodes = node};
-    experimental::ProgramSpec spec{
+    WorkUnitSpec main_wu{.name = "main", .kernels = {DM_KERNEL}, .target_nodes = node};
+    ProgramSpec spec{
         .name = std::string("l1_write_") + kernel_id, .kernels = {dm_kernel_spec}, .work_units = {main_wu}};
-    Program program = experimental::MakeProgramFromSpec(mesh_device, spec);
-    experimental::ProgramRunArgs params;
-    params.kernel_run_args = {experimental::ProgramRunArgs::KernelRunArgs{
+    Program program(mesh_device, spec);
+    ProgramRunArgs params;
+    params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = DM_KERNEL,
-        .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(node, {{"address", address}}),
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"address", address}}),
         .common_runtime_arg_values = {{"value", value}},
     }};
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     wl.add_program(device_range, std::move(program));
     return wl;
 }
 
 void run_cross_cq_handoff(distributed::MeshDevice& mesh_device, uint8_t producer_cq, uint8_t consumer_cq) {
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     const uint32_t producer_address = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
@@ -97,12 +98,7 @@ void run_cross_cq_handoff(distributed::MeshDevice& mesh_device, uint8_t producer
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, EventSynchronize) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     const uint32_t address = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
@@ -111,7 +107,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, EventSynchronize) {
     std::vector<uint32_t> zeros(1, 0);
     slow_dispatch::WriteToL1(this->device(), node, address, zeros);
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     distributed::MeshWorkload workload = make_l1_write_workload(this->device(), node, address, value, "cq_kernel");
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::MeshEvent event = cq.enqueue_record_event_to_host();
@@ -125,12 +121,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, EventSynchronize) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, EventQuery) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
 
     distributed::MeshEvent event = cq.enqueue_record_event_to_host();
 
@@ -141,12 +132,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, EventQuery) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, EventBetweenWorkloads) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     const uint32_t address_1 = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
@@ -157,7 +143,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, EventBetweenWorkloads) {
     std::vector<uint32_t> zeros(2, 0);
     slow_dispatch::WriteToL1(this->device(), node, address_1, zeros);
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
 
     auto wl1 = make_l1_write_workload(this->device(), node, address_1, value_1, "dm_kernel_1");
     auto wl2 = make_l1_write_workload(this->device(), node, address_2, value_2, "dm_kernel_2");
@@ -183,30 +169,17 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, EventBetweenWorkloads) {
 }
 
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, CrossCQEventHandoffCQ0ToCQ1) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
     run_cross_cq_handoff(this->device(), /*producer_cq=*/0, /*consumer_cq=*/1);
 }
 
 // Reverse direction: issue_record_event_commands / issue_wait_for_event_commands branch on
 // cq_id == 0, so CQ1-produces-CQ0-consumes is a distinct code path worth its own case.
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, CrossCQEventHandoffCQ1ToCQ0) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
     run_cross_cq_handoff(this->device(), /*producer_cq=*/1, /*consumer_cq=*/0);
 }
 
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, RecordEventToHostFromBothCQs) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     const uint32_t address_0 = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
@@ -245,12 +218,7 @@ TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, RecordEventToHostFromBothCQs) {
 // An event marks the recording queue's work up to the point it was recorded, so waiting on it must not wait for work
 // that queue takes on afterwards: here a workload that only finishes once the host releases it.
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, WaitOnEventIgnoresLaterWork) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     const uint32_t written_address = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);

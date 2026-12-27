@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import TYPE_CHECKING, List, Tuple, Union
 
+from helpers.chip_architecture import ChipArchitecture
 from helpers.llk_params import (
     DestSync,
     EltwiseBinaryReuseDestType,
@@ -36,6 +37,7 @@ from .pack_node import PackNode
 from .sfpu_node import SfpuNode
 
 if TYPE_CHECKING:
+    from .fuser_config import GlobalConfig
     from .l1_operation import L1Operation
     from .validator import IndexesSchema
 
@@ -43,10 +45,13 @@ Node = Union[FpuNode, SfpuNode, PackNode]
 Unit = Union[Fpu, Sfpu, Unpacker, Packer]
 
 
-def dest_tile_capacity(tile_shape, dest_sync: DestSync, dest_acc: bool) -> int:
+def dest_tile_capacity(tile_shape, dest_sync: DestSync, config: "GlobalConfig") -> int:
     faces = 32 if dest_sync == DestSync.Half else 64
-    if dest_acc:
+    if config.dest_acc.value:
         faces //= 2
+    # On WH/BH every dest tile takes a full 32x32 slot (4 faces), regardless of its shape.
+    if config.architecture != ChipArchitecture.QUASAR:
+        return faces // 4
     return faces // tile_shape.total_num_faces()
 
 
@@ -170,12 +175,6 @@ class PlannedBlock:
     def block_for(self, node: Node) -> BlockData:
         cols, rows = self.region.node_shape(node.block_tiles_x, node.block_tiles_y)
         return BlockData(
-            block_origin_x=(
-                self.region.x.var if self.region.x.looped else self.region.x.origin
-            ),
-            block_origin_y=(
-                self.region.y.var if self.region.y.looped else self.region.y.origin
-            ),
             block_cols=cols,
             block_rows=rows,
         )
@@ -375,14 +374,14 @@ def _num_banks(nodes) -> int:
 
 def plan_pipeline(
     operation: "L1Operation",
-    dest_acc: bool = False,
+    config: "GlobalConfig",
     *,
     unpack_to_dest_sync: bool = False,
 ) -> List[PlannedBlock]:
     if unpack_to_dest_sync:
         _check_unpack_to_dest_order(operation)
     dest_capacity = dest_tile_capacity(
-        operation.tile_shape, operation.dest_sync, dest_acc
+        operation.tile_shape, operation.dest_sync, config
     )
     tile_count_x = (
         operation.max_output_dimensions[1] // operation.tile_shape.total_col_dim()

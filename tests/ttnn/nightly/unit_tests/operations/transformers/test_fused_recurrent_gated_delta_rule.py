@@ -7,7 +7,8 @@ registered golden (the served per-device head counts, HV 6, 8, 12, 24, 32 with t
 within the grid; the token counts of decode and of speculative verify with 3, 7 and 11 draft tokens; with and without an
 initial state), the multi-token versus chained single-token identity matrix, run-to-run and trace-versus-eager
 determinism, drift over 64 chained steps against an fp64 reference, and the compatibility digests of the op's bits on
-fixed inputs.
+fixed inputs. The layer-input tests run the newer options at every served shape: bf16 inputs, the norm in the kernel,
+the in-place state, the preallocated output and ring mode.
 
 Runs on hardware in the L2 nightly ("ttnn nightly transformers tests" in tests/pipeline_reorg/ops_unit_tests.yaml). The
 sanity subset that gates every PR, on the simulators too, is
@@ -23,26 +24,70 @@ from loguru import logger
 import ttnn
 from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import (
+    BATCHES,
     K,
+    MAX_TOKENS,
     OP,
+    P150_CORES,
     PCC_MIN,
     SHAPES,
+    STATE_MODES,
     V,
     accuracy_cases,
+    assert_accuracy,
     assert_compatibility_golden,
     assert_decode_matches_golden,
     assert_multi_token_equals_chained,
+    assert_slices_equal_whole_head,
     case_id,
     golden_case_id,
     golden_cases,
     make_inputs,
     metrics,
     run_op,
+    skip_unless_fits,
     to_device,
 )
 from ttnn.operations.transformer_golden import recurrent_gated_delta_rule
 
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="fused_recurrent_gated_delta_rule is Blackhole-only")
+
+# Input dtype and where q and k are normalised. fp32 with the norm on the host is the accuracy matrix above.
+LAYER_OPTIONS = [
+    pytest.param(ttnn.bfloat16, True, id="bf16-norm"),
+    pytest.param(ttnn.bfloat16, False, id="bf16"),
+    pytest.param(ttnn.float32, True, id="fp32-norm"),
+]
+
+
+def _widest_batch(sh):
+    return max(b for b in BATCHES if b * sh.num_value_heads <= P150_CORES)
+
+
+def layer_cases():
+    """(shape, B, T, with_state) per served shape. B (1 or the widest that fits), T (1 or 12) and the zero state each
+    appear together with each other."""
+    for name, sh in SHAPES.items():
+        if not sh.supported_today:
+            continue
+        wide = _widest_batch(sh)
+        for B, T, with_state in ((1, 1, True), (wide, 12, True), (1, 12, False), (wide, 1, False)):
+            yield name, B, T, with_state
+
+
+def _layer_inputs(device, x, dtype):
+    """q, k, v, g and beta on the device in dtype, and the values the golden must use (rounded to bf16 when dtype is
+    bf16)."""
+    names = ("q", "k", "v", "g", "beta")
+    ref = {n: x[n].to(torch.bfloat16).float() if dtype == ttnn.bfloat16 else x[n] for n in names}
+    args = [ttnn.from_torch(ref[n], dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device) for n in names]
+    return args, ref
+
+
+def _ring(states):
+    """[B, T, HV, K, V] per-token states in the ring layout: block t * B * HV + b * HV + hv."""
+    B, T, HV = states.shape[:3]
+    return states.permute(1, 0, 2, 3, 4).reshape(T * B * HV, K, V)
 
 
 @pytest.mark.parametrize("shape, B, T, with_state", [pytest.param(*c, id=case_id(*c)) for c in accuracy_cases()])
@@ -51,12 +96,175 @@ def test_decode_matches_golden(device, shape, B, T, with_state):
     assert_decode_matches_golden(device, shape, B, T, with_state)
 
 
+@pytest.mark.parametrize("dtype, norm", LAYER_OPTIONS)
+@pytest.mark.parametrize("shape, B, T, with_state", [pytest.param(*c, id=case_id(*c)) for c in layer_cases()])
+def test_layer_inputs_match_golden(device, shape, B, T, with_state, dtype, norm):
+    """The calling convention of the layer: bf16 inputs or the norm in the kernel. o and the state after every token
+    (T > 1) or the final state (T = 1) match the golden on the same rounded inputs."""
+    sh = SHAPES[shape]
+    skip_unless_fits(device, B, sh.num_value_heads)
+    seed = zlib.crc32(f"layer-{shape}-{B}-{T}".encode())
+    x = make_inputs(
+        B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed, normalize_qk=not norm, with_state=with_state
+    )
+    args, ref = _layer_inputs(device, x, dtype)
+    s0 = to_device(device, x["initial_state"]) if with_state else None
+    per_token = T > 1
+    o, state = OP(
+        *args,
+        initial_state=s0,
+        output_final_state=not per_token,
+        output_per_token_state=per_token,
+        use_qk_l2norm_in_kernel=norm,
+    )
+    assert o.dtype == dtype
+    o_ref, state_ref = ttnn.get_golden_function(OP)(
+        ref["q"],
+        ref["k"],
+        ref["v"],
+        ref["g"],
+        ref["beta"],
+        initial_state=x["initial_state"],
+        output_final_state=not per_token,
+        output_per_token_state=per_token,
+        use_qk_l2norm_in_kernel=norm,
+    )
+    assert_accuracy(o_ref, ttnn.to_torch(o).float(), "o")
+    state = ttnn.to_torch(state)
+    if per_token:
+        for t in range(T):
+            assert_accuracy(state_ref[:, t], state[:, t], f"state after token {t}")
+    else:
+        assert_accuracy(state_ref, state, "final state")
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("shape", [name for name, sh in SHAPES.items() if sh.supported_today])
+def test_inplace_state_and_output_tensor_equal_plain_call(device, shape, dtype):
+    """inplace_final_state on a state with two extra rows, and o written into a preallocated output_tensor, give the
+    bits of the plain call. Rows [B:] of the state are untouched, and the caller's buffers come back."""
+    sh = SHAPES[shape]
+    B, T, HV = _widest_batch(sh), 4, sh.num_value_heads
+    skip_unless_fits(device, B, HV)
+    x = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=zlib.crc32(f"inplace-{shape}".encode()), normalize_qk=False)
+    args, _ = _layer_inputs(device, x, dtype)
+    o_plain, state_plain = OP(
+        *args,
+        initial_state=to_device(device, x["initial_state"]),
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+    extra = 0.05 * torch.randn(2, HV, K, V, generator=torch.Generator().manual_seed(1))
+    pool = to_device(device, torch.cat([x["initial_state"], extra]))
+    out = ttnn.from_torch(torch.zeros(B, T, HV, V), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    o, state = OP(*args, initial_state=pool, inplace_final_state=True, output_tensor=out, use_qk_l2norm_in_kernel=True)
+    assert o.buffer_address() == out.buffer_address(), "output_tensor was not returned"
+    assert state.buffer_address() == pool.buffer_address(), "inplace_final_state returned a copy"
+    pool_back = ttnn.to_torch(pool)
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(o_plain)), "o differs from the plain call"
+    assert torch.equal(pool_back[:B], ttnn.to_torch(state_plain)), "rows [0:B] differ from the plain final state"
+    assert torch.equal(pool_back[B:], extra), "rows [B:] were touched"
+
+
+@pytest.mark.parametrize(
+    "dtype, norm", [pytest.param(ttnn.float32, False, id="fp32"), pytest.param(ttnn.bfloat16, True, id="bf16-norm")]
+)
+@pytest.mark.parametrize(
+    "shape, B, T", [("qwen27b_tp4", 1, 12), ("qwen27b_tp4", 2, 12), ("qwen35b_a3b_tp4", 8, 4), ("qwen9b_tp1", 2, 4)]
+)
+def test_ring_mode_matches_golden(device, shape, B, T, dtype, norm):
+    """Two calls on one ring. The first starts head h from block h. The second starts each user from the state after a
+    different token of the first call, and reuses the first call's program. o and the ring each call leaves match the
+    golden."""
+    sh = SHAPES[shape]
+    HV = sh.num_value_heads
+    BH = B * HV
+    skip_unless_fits(device, B, HV)
+    seed = zlib.crc32(f"ring-{shape}-{B}-{T}".encode())
+    golden = ttnn.get_golden_function(OP)
+    ring = torch.zeros(T * BH, K, V)
+    x_a = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=seed, normalize_qk=not norm)
+    ring[:BH] = x_a["initial_state"].reshape(BH, K, V)
+    ring_dev = to_device(device, ring)
+
+    def call_and_check(x, idx, s0, label):
+        args, ref = _layer_inputs(device, x, dtype)
+        idx_dev = ttnn.from_torch(
+            torch.tensor(idx, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        )
+        o, state = OP(
+            *args,
+            initial_state=ring_dev,
+            initial_state_block_idx=idx_dev,
+            output_per_token_state=True,
+            use_qk_l2norm_in_kernel=norm,
+        )
+        assert state.buffer_address() == ring_dev.buffer_address(), f"{label}: ring mode returned a copy"
+        o_ref, states_ref = golden(
+            ref["q"],
+            ref["k"],
+            ref["v"],
+            ref["g"],
+            ref["beta"],
+            initial_state=s0,
+            output_per_token_state=True,
+            use_qk_l2norm_in_kernel=norm,
+        )
+        assert_accuracy(o_ref, ttnn.to_torch(o).float(), f"{label}: o")
+        ring_back, ring_ref = ttnn.to_torch(ring_dev), _ring(states_ref)
+        for t in range(T):
+            blocks = slice(t * BH, (t + 1) * BH)
+            assert_accuracy(ring_ref[blocks], ring_back[blocks], f"{label}: ring after token {t}")
+        return ring_back
+
+    ring_a = call_and_check(x_a, list(range(BH)), x_a["initial_state"], "first call")
+    entries = device.num_program_cache_entries()
+    # User b starts from the state after token mi[b]: head h = b * HV + hv reads block mi[b] * BH + h.
+    mi = ([T - 1, 0] + [(3 * b + 1) % T for b in range(B - 2)])[:B]
+    idx = [mi[h // HV] * BH + h for h in range(BH)]
+    x_b = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=seed + 1, normalize_qk=not norm)
+    call_and_check(x_b, idx, ring_a[idx].reshape(B, HV, K, V), "second call")
+    assert device.num_program_cache_entries() == entries, "the second call compiled a new program"
+
+
+def slice_cases():
+    """(shape, B, T, mode): every served shape at B 1 in every state mode, and the 27B TP 4 head count at B 2, where
+    four slices per head fill 96 cores. T is 1 for the modes that leave one state and 3 for the per-token ones."""
+    for name, sh in SHAPES.items():
+        if not sh.supported_today:
+            continue
+        for mode in STATE_MODES:
+            yield name, 1, (3 if mode in ("per_token", "ring") else 1), mode
+    for mode in STATE_MODES:
+        yield "qwen27b_tp4", 2, 4, mode
+
+
+@pytest.mark.parametrize(
+    "dtype, norm", [pytest.param(ttnn.float32, False, id="fp32"), pytest.param(ttnn.bfloat16, True, id="bf16-norm")]
+)
+@pytest.mark.parametrize(
+    "shape, B, T, mode", [pytest.param(*c, id=f"{c[0]}-B{c[1]}-T{c[2]}-{c[3]}") for c in slice_cases()]
+)
+def test_slices_equal_whole_head(device, shape, B, T, mode, dtype, norm):
+    """A head split into 2 and into 4 V-slices, one core per slice, gives the bits of the whole head on one core: o and
+    the state the mode leaves (the final state, from a given state and from zeros; the per-token states; the caller's
+    state in place, with its extra row; the ring)."""
+    assert_slices_equal_whole_head(device, shape, B, T, mode, dtype=dtype, norm=norm)
+
+
 @pytest.mark.parametrize("B", [1, 8])
-@pytest.mark.parametrize("K_draft", [3, 7, 11])
+@pytest.mark.parametrize("K_draft", [3, 7, 11, MAX_TOKENS - 1])
 def test_multi_token_equals_chained_single_token(device, K_draft, B):
     """One call with T = K + 1 tokens and per-token states is bit-identical to K + 1 chained single-token calls, each
-    fed the previous call's state: the speculative decoder's verify path equals its decode path."""
+    fed the previous call's state: the speculative decoder's verify path equals its decode path. The last K gives the
+    most tokens one call takes."""
     assert_multi_token_equals_chained(device, B=B, K_draft=K_draft)
+
+
+@pytest.mark.parametrize("with_state", [True, False], ids=["s0", "zero"])
+def test_most_tokens_in_one_call_match_golden(device, with_state):
+    """MAX_TOKENS tokens in one call: o and the state after every token against the golden."""
+    assert_decode_matches_golden(device, "qwen27b_tp4", 1, MAX_TOKENS, with_state)
 
 
 @pytest.mark.parametrize("shape, B, T", [("qwen27b_tp4", 8, 4), ("qwen9b_tp1", 2, 1)])
@@ -72,15 +280,28 @@ def test_repeat_runs_are_identical(device, shape, B, T):
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 2000000}], indirect=True)
+@pytest.mark.parametrize("bf16_norm", [False, True], ids=["fp32", "bf16-norm"])
 @pytest.mark.parametrize("B, T", [(1, 4), (8, 1)])
-def test_trace_equals_eager(device, B, T):
+def test_trace_equals_eager(device, B, T, bf16_norm):
     """The call captured into a trace and replayed three times gives the eager result bit for bit. The inputs are
     persistent device tensors written before the capture; the outputs are read through the captured handles after
     each replay."""
     sh = SHAPES["qwen27b_tp4"]
-    x = make_inputs(B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=zlib.crc32(f"trace-{B}-{T}".encode()))
+    x = make_inputs(
+        B,
+        T,
+        sh.num_key_heads,
+        sh.num_value_heads,
+        K,
+        V,
+        seed=zlib.crc32(f"trace-{B}-{T}".encode()),
+        normalize_qk=not bf16_norm,
+    )
     per_token = T > 1
-    inputs = {name: to_device(device, x[name]) for name in ("q", "k", "v", "g", "beta", "initial_state")}
+    dtype = ttnn.bfloat16 if bf16_norm else ttnn.float32
+    args, _ = _layer_inputs(device, x, dtype)
+    inputs = dict(zip(("q", "k", "v", "g", "beta"), args))
+    inputs["initial_state"] = to_device(device, x["initial_state"])
 
     def call():
         return OP(
@@ -92,6 +313,7 @@ def test_trace_equals_eager(device, B, T):
             initial_state=inputs["initial_state"],
             output_final_state=not per_token,
             output_per_token_state=per_token,
+            use_qk_l2norm_in_kernel=bf16_norm,
         )
 
     o_eager, state_eager = call()

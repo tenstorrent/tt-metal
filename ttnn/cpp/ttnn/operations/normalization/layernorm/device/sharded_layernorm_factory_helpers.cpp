@@ -4,10 +4,10 @@
 
 #include "ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 
 #include <algorithm>
@@ -57,6 +57,7 @@ const m2::DFBSpecName COL_MASK{"col_mask"};
 const m2::DFBSpecName VAR{"var"};
 const m2::DFBSpecName EX2PE{"ex2pe"};
 const m2::DFBSpecName STATS_REDUCED{"stats_reduced"};
+const m2::DFBSpecName MEAN_LOCAL{"mean_local"};
 const m2::DFBSpecName TRANSPOSE{"transpose"};
 const m2::DFBSpecName X{"x"};
 const m2::DFBSpecName RECIPROCALS{"reciprocals"};
@@ -83,7 +84,8 @@ void assert_subblock_compute_config_compatible(bool dst_full_sync_en, bool fp32_
         if (fp32_dest_acc_en) {
             TT_FATAL(
                 subblock_wt <= 4,
-                "subblock_wt={}, but subblock width must less than 4 tiles in fp32 mode when dst_full_sync_en is false",
+                "subblock_wt={}, but subblock width must be at most 4 tiles with fp32_dest_acc_en=True and "
+                "dst_full_sync_en=False; use a smaller subblock_w or set fp32_dest_acc_en=False",
                 subblock_wt);
         } else {
             TT_FATAL(
@@ -168,7 +170,12 @@ uint32_t get_num_blocks(bool mcast_1d, bool row_wise, CoreCoord grid_size, const
 //////////////////////////////////////////////////////////////////////////////
 
 GridParams GridParams::compute(const Tensor& input, uint32_t block_ht, CoreCoord compute_with_storage_grid_size) {
-    auto spec = input.shard_spec().value();
+    return compute(input, input.shard_spec().value(), block_ht, compute_with_storage_grid_size);
+}
+
+GridParams GridParams::compute(
+    const Tensor& input, const ShardSpec& shard_spec, uint32_t block_ht, CoreCoord compute_with_storage_grid_size) {
+    const auto& spec = shard_spec;
     const uint32_t tile_height = input.tensor_spec().tile().get_height();
     uint32_t M = input.physical_volume() / input.padded_shape()[-1];
     uint32_t block_h = block_ht * tile_height;
@@ -520,13 +527,6 @@ DFBSizeParams::Sizes DFBSizeParams::compute() const {
     sizes.in6_dfb_size = in0_block_tiles * beta_single_tile_size / block_ht;
 
     sizes.x_dfb_size = in0_block_tiles * single_tile_size;
-    if (is_post_all_gather && !rms_norm) {
-        // Non-RMSNORM post-allgather reuses x as both the E[x^2] and the intermediate buffer.
-        // The allgather worker writes 1 tile to the E[x^2] slot first, advancing the write
-        // pointer. The buffer needs an extra tile so the subsequent intermediate write has enough
-        // contiguous space.
-        sizes.x_dfb_size += single_tile_size;
-    }
     sizes.xmm_dfb_size = in0_block_tiles * single_tile_size;
 
     sizes.ex_partial_dfb_size = in0_block_tiles * single_tile_size / block_wt;
@@ -621,14 +621,34 @@ std::optional<tt::DataFormat> data_format_of(const m2::ProgramSpec& spec, const 
     return std::nullopt;
 }
 
+// After the all-gather, layer norm squares the reduced mean for the variance term. RMS norm has no
+// mean, so it has no read-back and no buffer for one. The condition is the compute kernel's RMSNORM
+// define negated, Welford term included, so the buffers always match what the kernel names.
+bool post_all_gather_reads_mean_back(const SpecConfig& c) {
+    return c.is_post_all_gather && !(c.rms_norm && !c.use_welford);
+}
+
+// After the all-gather, x only holds the normalised block on its way to gamma or beta. With neither,
+// the compute kernel packs straight to the output and never touches x.
+bool compute_uses_x(const SpecConfig& c) {
+    return !c.is_post_all_gather || c.has_gamma || c.has_beta;
+}
+
 }  // namespace
 
 void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
     const bool nd = !c.is_pre_all_gather && !c.is_post_all_gather;
     const auto& sizes = c.sizes;
 
-    // Input shard. The compute kernel reads it in place; nothing streams into it.
-    add_dfb(spec, IN0, sizes.in0_dfb_size, c.in_single_tile_size, c.in_data_format, INPUT);
+    // Input shard. The compute kernel reads it in place; nothing streams into it. An interleaved input has no shard
+    // to borrow: the writer reads this core's block into it.
+    add_dfb(
+        spec,
+        IN0,
+        sizes.in0_dfb_size,
+        c.in_single_tile_size,
+        c.in_data_format,
+        c.interleaved_input ? std::nullopt : std::optional<m2::TensorParamName>(INPUT));
 
     // Residual shard for the fused pre-add. The post-all-gather compute kernel has no pre-add, so it
     // never reads a residual even when one is supplied.
@@ -645,7 +665,11 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
     }
 
     if (!c.use_welford) {
-        add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+        // After the all-gather the compute kernel reduces the gathered statistics with the global
+        // scaler alone, so that stage has no per-core scaler.
+        if (!c.is_post_all_gather) {
+            add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+        }
 
         // The pre-all-gather compute kernel folds epsilon into the post-all-gather stage instead, so
         // it never reads an epsilon tile.
@@ -703,8 +727,11 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
         add_dfb(spec, BETA, sizes.in6_dfb_size, c.beta_single_tile_size, c.beta_dfb_data_format);
     }
 
-    // x: the pre-add result before the all-gather, x itself in the middle stage, E[x]^2 after it.
-    add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    // x: the pre-add result before the all-gather, x itself in the middle stage, and the block awaiting
+    // gamma or beta after it.
+    if (compute_uses_x(c)) {
+        add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    }
 
     // x - E[x], and the gamma/beta streaming intermediate. The pre-all-gather stage produces
     // statistics only and never forms either.
@@ -731,15 +758,15 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
             RECIP);
     }
 
-    // Output. When the writer reshards, this buffer is a plain intermediate and the output tensor is
-    // reached through its own binding instead.
+    // Output. When the writer reshards or writes an interleaved output, this buffer is a plain intermediate and the
+    // output tensor is reached through its own binding instead.
     add_dfb(
         spec,
         OUT,
         sizes.out_dfb_size,
         c.out_single_tile_size,
         c.out_data_format,
-        c.writes_back ? std::nullopt : std::optional<m2::TensorParamName>(OUTPUT));
+        c.writes_back || c.interleaved_output ? std::nullopt : std::optional<m2::TensorParamName>(OUTPUT));
 
     // Welford-fp32 alias: a second index over the primary buffer's SRAM, same total size. Alias group
     // members must agree on whether they borrow their memory, so the non-fused alias borrows the input
@@ -754,14 +781,21 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
         }
     }
 
-    // These three are the only buffers this op places on a subset of its cores: the all-to-all compute
+    // These are the only buffers this op places on a subset of its cores: the all-to-all compute
     // kernel binds them alone, so they exist on the all-to-all cores only. A buffer's device-facing slot
     // is the lowest one no buffer sharing a core with it has taken, so declaring them here, after every
     // all-core buffer, keeps each core's occupied slots a gap-free run starting at zero.
     if (c.is_post_all_gather) {
         add_dfb(spec, STATS, sizes.stats_dfb_size, c.stats_single_tile_size, c.stats_dfb_data_format, STATS_T);
         add_dfb(spec, STATS_REDUCED, sizes.stats_reduced_dfb_size, c.single_tile_size, c.dfb_data_format);
-        add_dfb(spec, VAR, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+        if (post_all_gather_reads_mean_back(c)) {
+            // One page: compute's own copy of E[x]. stats_reduced has the reader as its consumer, so
+            // compute cannot wait on or pop it. Var[x] itself never leaves the registers.
+            add_dfb(spec, MEAN_LOCAL, c.single_tile_size, c.single_tile_size, c.dfb_data_format);
+        } else {
+            // RMS norm reduces straight to E[x^2] and reads it back from here.
+            add_dfb(spec, VAR, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+        }
     }
 }
 
@@ -971,6 +1005,11 @@ m2::KernelSpec::CompileTimeArgs writer_compile_time_args(
         args.emplace("gamma_is_float32", static_cast<uint32_t>(c.gamma_dfb_data_format == tt::DataFormat::Float32));
         args.emplace("beta_is_float32", static_cast<uint32_t>(c.beta_dfb_data_format == tt::DataFormat::Float32));
     }
+    // Interleaved input/output blocks (unused, but declared, otherwise).
+    args.emplace("in0_interleaved", static_cast<uint32_t>(c.interleaved_input));
+    args.emplace("out_interleaved", static_cast<uint32_t>(c.interleaved_output));
+    args.emplace("io_Kt", c.K / c.tile_width);
+    args.emplace("io_block_ht", c.block_ht);
     if (c.writes_back) {
         args.emplace("worker_core_stride_w_bytes", c.block_wt * c.out_single_tile_size);
         args.emplace("storage_core_stride_w_bytes", c.block_wt_resharded * c.out_single_tile_size);
@@ -983,7 +1022,7 @@ m2::KernelSpec::CompileTimeArgs writer_compile_time_args(
             writer_num_varargs > 0,
             "Writer write-back segment block length is 0, but this configuration writes back. The "
             "length is measured by build_run_args, which must run before the kernel specs are built.");
-        args.emplace("max_write_back_segments", writer_num_varargs / 3);
+        args.emplace("max_write_back_segments", writer_num_varargs / 2);
     }
     return args;
 }
@@ -999,11 +1038,8 @@ void bind_writer_resources(m2::KernelSpec& kernel, const SpecConfig& c) {
     }
 
     if (!c.use_welford) {
-        if (c.is_post_all_gather) {
-            // After the all-gather the compute kernel reduces the gathered statistics with the global
-            // scaler alone, so the per-core scaler the writer still generates is never drained.
-            bind_self_loop(kernel, SCALER, "scaler");
-        } else {
+        // The post-all-gather stage has no per-core scaler (see add_dfb_specs).
+        if (!c.is_post_all_gather) {
             bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::PRODUCER);
         }
         bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::PRODUCER);
@@ -1020,11 +1056,15 @@ void bind_writer_resources(m2::KernelSpec& kernel, const SpecConfig& c) {
         bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::PRODUCER);
         bind_tensor(kernel, BETA_T, "beta");
     }
-    if (c.writes_back) {
+    if (c.writes_back || c.interleaved_output) {
         bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::CONSUMER);
-        // The write-back moves nothing through a buffer: it reads this binding's base address and
-        // issues its own remote writes to the storage cores.
+        // The write-back moves nothing through a buffer: it addresses this binding by shard (or, interleaved, by
+        // tile id) and issues its own writes.
         bind_tensor(kernel, OUTPUT, "dst");
+    }
+    if (c.interleaved_input) {
+        bind_dfb(kernel, IN0, "in0", m2::DFBEndpointType::PRODUCER);
+        bind_tensor(kernel, INPUT, "src");
     }
 }
 
@@ -1041,9 +1081,9 @@ void add_writer_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
     if (!c.writes_back) {
         kernel.compiler_options.defines.emplace("SKIP_WRITE_BACK", "1");
     }
-    // Matches bind_writer_resources: after the all-gather the writer holds both ends of the scaler DFB.
+    // Matches bind_writer_resources: after the all-gather there is no per-core scaler to generate.
     if (c.is_post_all_gather && !c.use_welford) {
-        kernel.compiler_options.defines.emplace("SCALER_SELF_LOOP", "1");
+        kernel.compiler_options.defines.emplace("SKIP_LOCAL_SCALER", "1");
     }
     if (c.do_col_mask) {
         kernel.compiler_options.defines.emplace("DO_COL_MASK", "1");
@@ -1061,6 +1101,7 @@ m2::KernelSpec::CompileTimeArgs compute_compile_time_args(
         {"block_h", c.block_ht},
         {"block_w", c.block_wt},
         {"subblock_w", c.subblock_wt},
+        {"in0_streamed", static_cast<uint32_t>(c.interleaved_input)},
         {"num_subblocks_w", c.block_wt / c.subblock_wt},
         {"num_tiles_per_block", c.block_ht * c.block_wt},
         {"float32_dtype", static_cast<uint32_t>(c.fp32_dest_acc_en)},
@@ -1101,8 +1142,13 @@ m2::KernelSpec::CompileTimeArgs compute_compile_time_args(
 }
 
 void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is_all_to_all_worker) {
-    // Every stage reads its input shard in place, so compute owns both ends of it.
-    bind_self_loop(kernel, IN0, "in0");
+    // Every stage reads its input shard in place, so compute owns both ends of it; an interleaved input is
+    // streamed in by the writer.
+    if (c.interleaved_input) {
+        bind_dfb(kernel, IN0, "in0", m2::DFBEndpointType::CONSUMER);
+    } else {
+        bind_self_loop(kernel, IN0, "in0");
+    }
     if (c.has_b && !c.is_post_all_gather) {
         bind_self_loop(kernel, IN1, "in1");
     }
@@ -1112,7 +1158,9 @@ void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is
     if (c.has_beta && !c.is_pre_all_gather) {
         bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::CONSUMER);
     }
-    bind_self_loop(kernel, X, "x");
+    if (compute_uses_x(c)) {
+        bind_self_loop(kernel, X, "x");
+    }
 
     if (c.is_pre_all_gather) {
         if (c.has_b) {
@@ -1137,9 +1185,9 @@ void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is
 
     bind_self_loop(kernel, XMM, "xmm");
     bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::CONSUMER);
-    // Where the writer reshards, it drains this buffer; compute is then the producer alone. Otherwise
-    // compute is its only toucher.
-    if (c.writes_back) {
+    // Where the writer reshards or writes an interleaved output, it drains this buffer; compute is then the
+    // producer alone. Otherwise compute is its only toucher.
+    if (c.writes_back || c.interleaved_output) {
         bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::PRODUCER);
     } else {
         bind_self_loop(kernel, OUT, "out");
@@ -1149,14 +1197,18 @@ void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is
         bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::CONSUMER);
         bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
         bind_self_loop(kernel, EX2, "ex2");
-        // The statistics reduction runs only on the cores that gather, and its three buffers are
+        // The statistics reduction runs only on the cores that gather, and its buffers are
         // placed with it.
         if (is_all_to_all_worker) {
             bind_self_loop(kernel, STATS, "stats");
-            bind_self_loop(kernel, VAR, "var");
             // The reader drains the reduced statistics to multicast them, so compute is the producer
-            // alone even though it also reads its own result back.
+            // alone. The mean it squares for the variance term comes from its own copy in mean_local.
             bind_dfb(kernel, STATS_REDUCED, "stats_reduced", m2::DFBEndpointType::PRODUCER);
+            if (post_all_gather_reads_mean_back(c)) {
+                bind_self_loop(kernel, MEAN_LOCAL, "mean_local");
+            } else {
+                bind_self_loop(kernel, VAR, "var");
+            }
         }
         return;
     }
@@ -1212,13 +1264,13 @@ void add_compute_defines(m2::KernelSpec& kernel, const SpecConfig& c, bool is_al
     if (c.use_two_stage_reduce) {
         kernel.compiler_options.defines.emplace("TWO_STAGE_REDUCE", "1");
     }
-    // The all-to-all workers read three extra runtime arguments and touch three extra buffers, so the
+    // The all-to-all workers read three extra runtime arguments and touch extra buffers, so the
     // distinction has to be visible to the preprocessor rather than to `if constexpr` alone.
     if (is_all_to_all_worker) {
         kernel.compiler_options.defines.emplace("IS_ALLGATHER_WORKER", "1");
     }
     // Without a write-back, compute holds both ends of the output buffer (bind_self_loop) and must pop it.
-    if (!c.writes_back && !c.is_pre_all_gather) {
+    if (!c.writes_back && !c.interleaved_output && !c.is_pre_all_gather) {
         kernel.compiler_options.defines.emplace("OUT_SELF_LOOP", "1");
     }
     for (const auto& [key, value] : c.activation_defines) {
@@ -1373,6 +1425,9 @@ void add_kernel_and_work_unit_specs(
             schema.runtime_arg_names.push_back("num_segments_to_write_back");
             schema.runtime_arg_names.push_back("storage_core_start_offset");
         }
+        if (!c.is_pre_all_gather) {
+            schema.runtime_arg_names.push_back("tile_row_start");  // interleaved input/output blocks only
+        }
         return schema;
     }();
 
@@ -1450,6 +1505,13 @@ void add_kernel_and_work_unit_specs(
     // semaphores in place; they do no work of their own. Their kernels compile their bodies out
     // entirely, so they take no arguments — the buffers land on the node through the host-side
     // bindings alone.
+    //
+    // Only the non-distributed kernels have that IDLE_CORE guard. The pre- and post-all-gather kernels
+    // do not, and validation rejects a non-rectangular shard grid for those stages, so no hole can
+    // reach here with them. Guard those kernels before lifting that restriction.
+    TT_FATAL(
+        !has_inactive_cores || (!c.is_pre_all_gather && !c.is_post_all_gather),
+        "Sharded layernorm has no idle-core kernels for the distributed stages");
     if (has_inactive_cores) {
         m2::KernelSpec idle_reader{
             .unique_id = IDLE_READER,
@@ -1666,9 +1728,9 @@ std::vector<uint32_t> sender_coord_varargs(const CoreIndices& idx, const Runtime
     return {ctx.mcast_noc_x[idx.height_index], ctx.mcast_noc_y[0]};
 }
 
-// Which storage-core segments this worker's output block spans, three values each: the byte count and
-// the destination node's coordinates. Advances the shared storage-core cursor, so it must be called
-// once per core in shard order.
+// Which storage-core segments this worker's output block spans, two values each: the byte count and
+// the destination output shard id (storage core i holds output shard i). Advances the shared
+// storage-core cursor, so it must be called once per core in shard order.
 std::vector<uint32_t> write_back_varargs(
     const RuntimeArgsContext& ctx,
     uint32_t& current_storage_core,
@@ -1687,8 +1749,7 @@ std::vector<uint32_t> write_back_varargs(
 
         num_segments_out += 1;
         args.push_back(tiles_to_write * ctx.out_single_tile_size);
-        args.push_back(ctx.storage_core_noc_x[current_storage_core]);
-        args.push_back(ctx.storage_core_noc_y[current_storage_core]);
+        args.push_back(current_storage_core);
 
         worker_offset += tiles_to_write;
         current_storage_core_offset += tiles_to_write;
@@ -1885,6 +1946,12 @@ RunArgsAndWriterVarargs build_run_args(
         if (!config.is_pre_all_gather || config.do_col_mask) {
             m2::AddRuntimeArgsForNode(
                 writer.runtime_arg_values, core, {{"width_shard_tile_start_id", idx.width_shard_tile_start_id}});
+        }
+        if (!config.is_pre_all_gather) {
+            m2::AddRuntimeArgsForNode(
+                writer.runtime_arg_values,
+                core,
+                {{"tile_row_start", ctx.interleaved_io ? idx.height_index * ctx.block_ht : 0}});
         }
         if (ctx.writes_back) {
             uint32_t num_segments = 0;

@@ -1,0 +1,4 @@
+E       RuntimeError: Compiler version probe returned no readable version for /data/mbezulj/tt-metal-pr67629/runtime/sfpi/compiler/bin/riscv-tt-elf-g++
+=========================== short test summary info ============================
+ERROR tests/didt/test_mm_mcast_write_ack_failure.py::test_mm_mcast_write_ack_failure_scan[blackhole-1x1] - RuntimeError: Compiler version probe returned no readable version for /data/mbezulj/tt-metal-pr67629/runtime/sfpi/compiler/bin/riscv-tt-elf-g++
+=============================== 1 error in 0.55s ===============================
