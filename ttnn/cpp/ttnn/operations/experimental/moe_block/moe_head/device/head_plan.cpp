@@ -378,8 +378,7 @@ ReduceScatterPlan make_reduce_scatter_plan(const HeadShape& shape, const HeadLay
         port_packet_tiles(layout.k_step_tiles, shape.payload),
         layout.compact_reduce_scatter_zones,
         !shape.gate_up_holds_dest,
-        shape.tokens_per_chip() / 32 / layout.row_chunks,
-        shape.nongated);
+        shape.tokens_per_chip() / 32 / layout.row_chunks);
 }
 
 SharedExpertSizing size_shared_expert(

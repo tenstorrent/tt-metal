@@ -107,7 +107,6 @@ def inputs(monkeypatch):
 def test_both_stages_use_shared_combine_planner(inputs, layer):
     moe = build_moe(SimpleNamespace(shape=(4, 4)), layer, inputs)
     assert moe.options.combine_landing is None
-    assert moe.options.align_head_to_chunks
 
 
 def test_checkpoint_projection_is_order_independent(inputs):
@@ -245,8 +244,6 @@ def test_checkpoint_router_and_flat_sources_share_the_blaze_chip_order(router_we
     op = build_moe(mesh, 5, w)
     # Checkpoint groups run down SP before moving to the next TP column.
     checkpoint = original.view(4, 4, 32).transpose(0, 1).flatten()
-    assert op.options.align_head_to_chunks
-    assert not type(op.options)().align_head_to_chunks
     assert op.dims.router.remap_experts
     assert torch.equal(checkpoint_ids(op).sort().values, original)
     assert not torch.equal(checkpoint_ids(op), checkpoint)

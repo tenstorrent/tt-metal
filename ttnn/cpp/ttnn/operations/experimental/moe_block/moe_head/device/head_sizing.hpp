@@ -159,8 +159,7 @@ public:
         uint32_t packet_tiles,
         bool compact_reduce_scatter_zones,
         bool defer_relay_finishes,
-        uint32_t owner_chunk_tiles,
-        bool row_invariant_reduction);
+        uint32_t owner_chunk_tiles);
 
     uint32_t tp_size, engine_columns, engine_rows, row_tiles_per_core, hidden_tiles, links, max_pass_width,
         chunk_row_tiles, num_cores;

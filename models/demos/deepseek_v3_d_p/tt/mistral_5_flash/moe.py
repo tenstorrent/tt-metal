@@ -8,12 +8,7 @@ from dataclasses import dataclass
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import (
-    MoEBlockFfnOptions,
-    MoEBlockPacking,
-    TtMoEBlockFfn,
-    block_order_perm,
-)
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking, TtMoEBlockFfn, block_order_perm
 from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import (
     ROUTED_CONVERSION,
     CheckpointExperts,
@@ -60,9 +55,8 @@ class _Expert:
 
 def build_moe(mesh, layer, w, *, cache_path=None):
     """Translate the checkpoint into the shared MoE block's state dictionary."""
-    options = MoEBlockFfnOptions(align_head_to_chunks=True)
     chips = mesh.shape[0] * mesh.shape[1]
-    router_ids = block_order_perm(mesh, FlashConfig.NUM_ROUTED_EXPERTS // chips, options.sp_axis)
+    router_ids = block_order_perm(mesh, FlashConfig.NUM_ROUTED_EXPERTS // chips)
     # Keep the router order (including SFPU ties) independent of physical placement.
     checkpoint_ids = expert_placement(w["gate.weight"], chips)
     experts = CheckpointExperts(w["experts"], w["routed_expert_down_proj.weight"])
@@ -86,4 +80,4 @@ def build_moe(mesh, layer, w, *, cache_path=None):
     if cache_path is not None:
         order = hashlib.sha256(str(checkpoint_ids.tolist()).encode()).hexdigest()
         cache_path = cache_path / order / ROUTED_CONVERSION
-    return TtMoEBlockFfn(mesh, FlashAdapter(), layer, state_dict=state, options=options, host_source_cache=cache_path)
+    return TtMoEBlockFfn(mesh, FlashAdapter(), layer, state_dict=state, host_source_cache=cache_path)

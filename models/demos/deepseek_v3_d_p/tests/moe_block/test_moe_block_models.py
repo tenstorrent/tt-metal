@@ -317,9 +317,7 @@ def _setup(
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
     m = MODELS[case.model]
-    opts = MoEBlockFfnOptions(
-        combine_snap=combine_snap, combine_landing=landing, align_head_to_chunks=case.model == "mistral_5_flash"
-    )
+    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing)
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
     if case.weights == "weka":
@@ -1019,13 +1017,12 @@ def test_head_plan_weight_traffic(case, mesh_device, device_params):
     flash = model == "mistral_5_flash"
     width = len(case.chunks) if case.chunks else 1
     try:
-        opts = mbf.MoEBlockFfnOptions(align_head_to_chunks=flash)
-        ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, options=opts)
+        ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer)
         block = ffn._block(case.chunk, width)
         plan = block.head_fit.planned[0]
         if flash:
-            assert block.resources.config.forward_chunks == block.row_blocks == width
-            assert block.splits == plan.layout.row_chunks == 1
+            assert block.resources.config.forward_chunks == width
+            assert block.splits == 1 and plan.layout.row_chunks >= 1
             from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import check_routed_traffic
 
             layout = ffn._routed_layout(block)
@@ -1267,7 +1264,16 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                 xs, ys = (ttnn.split(t, a // R, dim=2) for t in (runs[b].x_tt, runs[b].shared_tt))
                 for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
                     ttnn.deallocate(ffn(x, shared_input=y))
-                    assert torch.equal(shared(a)[:, 0], packed[:, i])
+                    # A different TP reduction order is legal across widths. Bound the
+                    # relative RMS error by BF16 unit roundoff before the tail.
+                    result = measure_accuracy(
+                        shared(a)[:, 0],
+                        packed[:, i],
+                        name=f"shared expert F1 vs packed lane {i}",
+                        pcc_threshold=0.9999,
+                        nrmse_threshold=torch.finfo(torch.bfloat16).eps / 2,
+                    )
+                    assert result.ok, "\n".join(result.failures)
             # Release the first adapter's routed experts before packing the next one.
             runs[first].ffn = None
             del ffn

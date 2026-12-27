@@ -105,8 +105,6 @@ class MoEBlockFfnOptions:
     combine_landing: the combine's landing pool (CombineLanding): "rings" (one ring a source chip, in the accumulators'
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
-    align_head_to_chunks: use one head row block per packed chunk so each token has the same TP owner and
-        router sum order as a one-chunk forward. Dispatch, experts and combine still run once on all rows.
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
         block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
     routed_weights_dtype: the routed experts' weights, bfloat4_b or bfloat8_b: the files written and read, and what the
@@ -116,7 +114,6 @@ class MoEBlockFfnOptions:
     combine_landing: Optional[str] = None
     sp_axis: int = 0
     routed_weights_dtype: Optional[ttnn.DataType] = None
-    align_head_to_chunks: bool = False
 
 
 @dataclass
@@ -436,8 +433,6 @@ class TtMoEBlockFfn:
             )
             cfg.sp_axis = opts.sp_axis
             cfg.forward_chunks = int(forward_chunks)
-            if opts.align_head_to_chunks and forward_chunks > 1:
-                cfg.force_head_row_blocks = cfg.forward_chunks
             cfg.chunk_aligned = forward_chunks > 1
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
