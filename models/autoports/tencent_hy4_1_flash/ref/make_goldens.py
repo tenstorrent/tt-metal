@@ -152,7 +152,7 @@ class KeepRows(hy_ref.HyRef):
         return out
 
 
-def long(texts, every=3, rows=None):
+def long(texts, every=3, rows=None, share=False):
     """Logits at each text's logit_positions.npy, resid of the last 640 positions. One state file per set of texts."""
     t0 = time.time()
     ref = KeepRows(log=log)
@@ -160,7 +160,12 @@ def long(texts, every=3, rows=None):
     seqs = [hy_ref.Seq(tokens(t)) for t in texts]
     for t, s in zip(texts, seqs):
         s.sel_last, s.dir = 16, f"{ROOT}/{t}"
-    state, start = f"{ROOT}/state_{'+'.join(texts)}.safetensors", 0
+    if share:
+        ref.shared = hy_ref.share(seqs)
+        log("rows", sum(s.T for s in seqs), "computed", len(ref.shared[0]))
+    name = "+".join(texts)
+    name = name if len(name) < 200 else hashlib.sha256(name.encode()).hexdigest()[:16]
+    state, start = f"{ROOT}/state_{name}.safetensors", 0
     if os.path.exists(state):
         st = load_file(state)
         start = int(st.pop("next"))
@@ -252,7 +257,9 @@ if __name__ == "__main__":
     ap.add_argument("--text", default="long32k")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--rows", type=int, help="ids: also keep every layer's K/V rows before this position")
+    ap.add_argument("--share", action="store_true", help="ids: compute the rows of common beginnings once (many replies of one conversation)")
     a = ap.parse_args()
+    assert not (a.share and a.rows), "--rows needs a text of its own"
     if a.what == "behind":  # --text NAME --rows P [name=token_file ...]
         torch.set_num_threads(a.threads)
         behind(a.text, a.rows, [f.split("=", 1) for f in a.files])
@@ -269,4 +276,4 @@ if __name__ == "__main__":
         assert len({n for n, _ in named}) == len(named), "names must differ"
         for n, f in named:
             import_ids(n, f)
-        long([n for n, _ in named], rows=a.rows)
+        long([n for n, _ in named], rows=a.rows, share=a.share)

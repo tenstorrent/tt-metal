@@ -229,6 +229,25 @@ class Seq:
         self.engram = {}
         self.sel_last = 0  # keep selected groups of the last n positions of every DSA layer
         self.selected = {}
+        self.first, self.parent, self.att = 0, None, None  # share(): rows before `first` are those of `parent`
+
+
+def share(seqs):
+    """Sequences that begin with the same tokens: attention and experts of the common rows are computed once, in the first sequence that has
+    them (a row depends only on the tokens up to it). Sets `first` and `parent` of each; returns (rows to compute, where each row finds its own)."""
+    where, take, n = [], [], 0
+    for i, sq in enumerate(seqs):
+        for j in range(i):
+            m = min(sq.T, seqs[j].T)
+            d = (sq.ids[:m] != seqs[j].ids[:m]).nonzero()
+            k = int(d[0]) if len(d) else m
+            if k > sq.first:
+                sq.first, sq.parent, up = k, seqs[j], j
+        own = torch.arange(sum(x.T for x in seqs[:i]) + sq.first, sum(x.T for x in seqs[: i + 1]))
+        where.append(torch.cat((where[up][: sq.first] if sq.first else own[:0], torch.arange(n, n + len(own)))))
+        take.append(own)
+        n += len(own)
+    return torch.cat(take), torch.cat(where)
 
 
 class HyRef:
@@ -241,6 +260,7 @@ class HyRef:
         self.tf, self.fp8, self.eng_vocab, self.experts = tf, fp8, eng_vocab, experts
         self.log = log or (lambda *_: None)
         self.times = {}
+        self.shared = None  # share(seqs), for passes without stage values
 
     def w(self, name):
         t = self.ck.raw(name)
@@ -364,7 +384,7 @@ class HyRef:
             for cs in range(0, T, C):
                 ce, ks = min(T, cs + C), max(0, cs - W + 1)
                 k, v = make_kv(ks, ce)
-                for s in range(cs, ce, B):
+                for s in range(max(cs, sq.first), ce, B):
                     e, a = min(ce, s + B), max(0, s - W + 1)
                     d = torch.arange(s, e)[:, None] - torch.arange(a, e)[None]
                     m = (d >= 0) & (d < W)
@@ -376,13 +396,16 @@ class HyRef:
         gate = torch.empty(T, H * c.vdim) if sq.cap is not None and l in sq.stages else None
         wg, wo = self.w(p + "linear_gate.weight"), self.w(p + "o_proj.weight")
         res = torch.empty(T, c.D)
-        for s in range(0, T, 4096):
+        for s in range(sq.first, T, 4096):
             g = torch.sigmoid(F.linear(h[s : s + 4096], wg))
             if gate is not None:
                 gate[s : s + 4096] = g
             res[s : s + 4096] = F.linear(out[s : s + 4096].flatten(1) * g, wo)
         if gate is not None:
             cap("attn_gate", gate.view(T, H, c.vdim))
+        if sq.first:
+            res[: sq.first] = sq.parent.att[: sq.first]
+        sq.att = res if self.shared else None
         cap("o_proj", res)
         self._tick("attn_proj", t0)
         return res
@@ -398,7 +421,7 @@ class HyRef:
         all_sel = torch.full((T, n_prior), -1, dtype=torch.int32) if stage else None
         B = 512 if T <= c.i_topk else 128
         used = 0
-        for s in range(0, T, B):
+        for s in range(sq.first, T, B):
             e = min(T, s + B)
             pos = torch.arange(s, e)
             own = pos // kp
@@ -541,7 +564,7 @@ class HyRef:
             cap_all("mlp_out", o)
             o = rms(o, self.w(p + "mlp.post_fc2_norm.weight"), c.eps)
         else:
-            o = self.moe(l, hcat, cap_all)
+            o = self.moe(l, hcat[self.shared[0]], lambda *_: None)[self.shared[1]] if self.shared else self.moe(l, hcat, cap_all)
         cap_all("ffn_out", o)
         for sq, (post, _), part in zip(seqs, hs, o.split(lens)):
             sq.x = sq.x + post[..., None] * part[:, None]
