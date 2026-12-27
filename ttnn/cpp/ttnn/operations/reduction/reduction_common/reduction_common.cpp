@@ -162,7 +162,8 @@ ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
         tt::tt_metal::TensorSpec(
             output.logical_shape(),
             tt::tt_metal::TensorLayout(output.dtype(), output.tensor_spec().page_config(), output.memory_config())),
-        output.device());
+        output.device(),
+        output.tensor_topology());
 }
 
 void copy_into_padded_output(const ttnn::Tensor& result, const ttnn::Tensor& output) {
