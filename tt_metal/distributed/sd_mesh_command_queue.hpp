@@ -48,8 +48,11 @@ protected:
     MeshEvent enqueue_record_event_to_host_nolock(
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
+    const distributed::multihost::DistributedContext* distributed_context() const override;
+    bool event_completed(const MeshEvent& event) override;
 
 public:
+    void wait_for_held_workloads_nolock() override;
     SDMeshCommandQueue(
         MeshDevice* mesh_device,
         uint32_t id,
@@ -101,6 +104,8 @@ public:
 
 private:
     void wait_for_cores_idle();
+    // What finish() waits for, before its cross-host barrier. Called with lock_api_function_() held.
+    void wait_idle_nolock();
     void enqueue_mesh_workload_impl(
         MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
@@ -110,6 +115,8 @@ private:
     bool configure_only_ = false;
     // Stamped into each recorded event, so a wait can tell whether this queue has moved past it
     std::atomic<uint32_t> num_workloads_enqueued_{0};
+    // How many of the enqueued workloads wait_for_cores_idle has seen finish
+    std::atomic<uint32_t> num_workloads_idle_{0};
 
     std::shared_ptr<ThreadPool> launch_thread_pool_;
     void dispatch_program(

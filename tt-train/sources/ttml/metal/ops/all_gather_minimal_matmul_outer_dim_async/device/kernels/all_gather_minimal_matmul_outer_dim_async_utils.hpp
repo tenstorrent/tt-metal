@@ -18,7 +18,7 @@ constexpr uint32_t kRelayCountShift = 16;
 constexpr uint32_t kLandedCountMask = (1U << kRelayCountShift) - 1;
 
 // send_on_grid.cpp's compile-time args before the route and the tensor accessors.
-constexpr uint32_t kSendFixedCtArgs = 11;
+constexpr uint32_t kSendFixedCtArgs = 12;
 
 // Page of tile (outer, k) of a matmul operand, where outer is its row (in0) or its column (in1): the operand is stored
 // [outer, K] (outer_first) or [K, outer].

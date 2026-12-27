@@ -26,12 +26,12 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     upload_slab,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates, device_scalar
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.trace import TracedStep, measure_host
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 pytestmark = [

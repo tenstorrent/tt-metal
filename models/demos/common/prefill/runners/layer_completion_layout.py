@@ -24,27 +24,22 @@ def layer_completion_layout(
     reports past the trunk (MTP levels plus drafter layers).
 
     With a looped model's `pass_schedule` (pass_schedule.PassSchedule) the split is in pass positions: every
-    position acks once, under its PassSchedule.ack_id, and the extra rows follow the model's layers."""
+    position acks once under its own ID. Extra rows follow the complete schedule."""
     first_layer_idx, num_my_layers = layer_split[rank]
     trunk_layers = sum(count for _, count in layer_split)
     last_rank = rank == len(layer_split) - 1
     if pass_schedule is not None:
         assert kv_slot_layer_ids is None, "a looped model acks every pass position"
-        extra_ids = list(range(pass_schedule.num_layers, pass_schedule.num_layers + extra_layers))
-        my_ids = pass_schedule.ack_ids(first_layer_idx, num_my_layers) + (extra_ids if last_rank else [])
-        overlap = set(extra_ids) & {pass_schedule.ack_id(p) for p in range(len(pass_schedule))}
-        assert not overlap, f"extra rows {sorted(overlap)} collide with loop pass ack ids"
-        return LayerCompletionLayout(
-            completions_per_chunk=trunk_layers + extra_layers,
-            rank_first_record=sum(count for _, count in layer_split[:rank]),
-            rank_record_count=num_my_layers + (extra_layers if last_rank else 0),
-            rank_layer_ids=my_ids,
-        )
     extra_layer_ids = list(range(trunk_layers, trunk_layers + extra_layers))
 
     if kv_slot_layer_ids is None:
         records_per_rank = [count for _, count in layer_split]
+        # The decoder labels dense records from rank_first_record. Only a shortened
+        # looped trunk followed by auxiliary rows leaves a gap in the IDs.
         my_layer_ids = []
+        if last_rank and extra_layers and pass_schedule is not None and trunk_layers < len(pass_schedule):
+            my_layer_ids = list(range(first_layer_idx, first_layer_idx + num_my_layers))
+            my_layer_ids.extend(range(len(pass_schedule), len(pass_schedule) + extra_layers))
     else:
         ids = sorted(kv_slot_layer_ids)
         records_per_rank = [sum(1 for layer in ids if first <= layer < first + count) for first, count in layer_split]

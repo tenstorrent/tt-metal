@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Parallel FPU matmul (TRISC0-2 -> buffer_C) + isolated SrcS SFPU add (TRISC3 -> buffer_Res).
-// FPU path uses Dest dvalid {FPU, PACK}. SFPU path uses UNP_S/SrcS/PACK1 only (no Dest).
+// FPU path hands Dest to pack through the MATH_PACK semaphore. SFPU path uses UNP_S/SrcS/PACK1 only (no Dest).
 
 #include <cstdint>
 
@@ -46,8 +46,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        set_up_dest_dvalid_per_thread<dest_dvalid_client::UNPACK>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
-        set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
+        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        {
+            set_up_dest_dvalid_per_thread<dest_dvalid_client::UNPACK>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
+        }
 
         // Matmul flips the unpacker roles: _llk_unpack_matmul_init_ arg0 drives UNPACR1/SrcB, arg1 drives
         // UNPACR0/SrcA -- so operand A is recorded under Unp1 and operand B under Unp0 (matches product).
@@ -113,9 +115,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks   = RT_DIM / rt_block;
     const std::uint32_t num_sections = LOOP_FACTOR * num_blocks;
 
+    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    {
+        _llk_math_pack_sync_init_<dest_sync>();
+    }
     {
         START_PERF_MEASURE("INIT")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
         }
@@ -149,11 +156,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // One Dest section per block of rt_block x CT_DIM output tiles.
             for (std::uint32_t loop = 0; loop < num_sections; loop++)
             {
+                _llk_math_wait_for_dest_available_();
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
                     _llk_math_matmul_block_(CT_DIM, rt_block);
                 }
-                _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }
         }
         PROFILER_SYNC();
@@ -176,15 +184,30 @@ using namespace ckernel::sfpu;
 
 #ifdef SRCS_FORCED_AHEAD_NOPS
 // The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
-// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
-// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
-// release (calculate()) run unchanged.
-template <typename AddOp>
-struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
+// the code under test: it issues the unpacks as the op's unpack_pair_ahead says (false: the in0 unpack of slice g+2
+// first, so its SrcS write meets the bank slice g still holds, and the in1 unpack after load(); true: the whole pair of
+// slice g+3 after load()) while the SFPU thread waits in the NOPs. A wrong result means the SrcS write did not hold.
+// Layouts without a split release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order
+// whatever its own trait says. The CRTP base is this exact specialization (THREE_PAIRS included), so run() reads the
+// unpack_pair_ahead below.
+template <typename AddOp, bool THREE_PAIRS = false>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp, THREE_PAIRS>, 2>
 {
     using Layout                           = typename AddOp::Layout;
     static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
     static constexpr bool split_release    = AddOp::split_release;
+    // Only a split_release op declares the trait; run() reads it for those only.
+    static constexpr bool unpack_pair_ahead = []
+    {
+        if constexpr (AddOp::split_release)
+        {
+            return THREE_PAIRS || AddOp::unpack_pair_ahead;
+        }
+        else
+        {
+            return false;
+        }
+    }();
 
     static void init_op()
     {
@@ -210,6 +233,27 @@ struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
         AddOp::calculate();
     }
 };
+
+#ifdef SRCS_TTI_THREE_PAIRS
+// The raw TTI add of the layout an SfpuSrcsOp of the float add is on, whatever impl the dispatcher picked.
+template <typename Op>
+struct TtiAddOf
+{
+    using type = Op;
+};
+
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+struct TtiAddOf<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, IMPL>>
+{
+    using type = SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>;
+};
+
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<typename TtiAddOf<Op>::type, true>;
+#else
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<Op>;
+#endif
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -226,15 +270,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const std::uint32_t num_tiles = TILE_CNT;
 
-    const DataFormat unpack_S_dst = static_cast<DataFormat>(formats.unpack_S_dst);
-    const DataFormat pack_S_src   = static_cast<DataFormat>(formats.pack_S_src);
+    const DataFormat unpack_S_dst  = static_cast<DataFormat>(formats.unpack_S_dst);
+    const DataFormat pack_S_src    = static_cast<DataFormat>(formats.pack_S_src);
+    [[maybe_unused]] const DataFormat l1_in_format  = static_cast<DataFormat>(formats.unpack_S_src);
+    [[maybe_unused]] const DataFormat l1_out_format = static_cast<DataFormat>(formats.pack_S_dst);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
-        // FormatConfig has no unpack_T_* fields, so T is unpacked with S's format. Callers must keep
-        // stimuli_T_format == stimuli_S_format or T will be read with the wrong format.
+        // Callers must keep stimuli_T_format == stimuli_S_format (FormatConfig has no unpack_T_* fields), so T is
+        // unpacked with S's format.
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
+#ifdef SRCS_FORCED_AHEAD_NOPS
+        // The forced-ahead op runs the production run(num_tiles), which unpacks and packs through the buffers init() sets.
         dispatch_sfpu_srcs_op<op::Add<>>(
             unpack_S_dst,
             pack_S_src,
@@ -247,6 +295,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     L1_ADDRESS(buffer_Res[0]),
                     static_cast<DataFormat>(formats.pack_S_dst));
             });
+#else
+        // init() takes no format: the L1 formats come per tile from Op::unpack and Op::pack in TILE_LOOP.
+        dispatch_sfpu_srcs_op<op::Add<>>(unpack_S_dst, pack_S_src, [&](auto op) { decltype(op)::init(); });
+#endif
         PROFILER_SYNC();
     }
     {
@@ -258,12 +310,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 pack_S_src,
                 [&](auto op)
                 {
+#ifndef SRCS_FORCED_AHEAD_NOPS
+                    using Op = decltype(op);
+#endif
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
 #ifdef SRCS_FORCED_AHEAD_NOPS
-                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
+                        ForcedAheadRunOp<decltype(op)>::run(num_tiles);
 #else
-                        decltype(op)::run(num_tiles);
+                        // As SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<S, T>, Pack<Res>>: unpack, pack and tile per tile.
+                        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+                        {
+                            Op::unpack(L1_ADDRESS(buffer_S[tile]), L1_ADDRESS(buffer_T[tile]), l1_in_format); // T is unpacked with S's format
+                            Op::pack(L1_ADDRESS(buffer_Res[tile]), l1_out_format);
+                            Op::run();
+                        }
 #endif
                     }
                 });
@@ -299,6 +360,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
 
+    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    {
+        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+    }
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math<->pack handshake.
@@ -306,10 +372,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             set_up_zero_dest_dvalid_handshake_for_pack();
-        }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-        {
-            set_up_dest_dvalid_per_thread<dest_dvalid_client::PACK>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
         }
 
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
@@ -340,8 +402,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
+                    _llk_packer_wait_for_math_done_();
                     _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * rt_block * CT_DIM /*start_l1_tile_idx*/);
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }

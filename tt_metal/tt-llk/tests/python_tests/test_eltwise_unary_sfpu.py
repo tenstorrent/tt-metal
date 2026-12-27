@@ -396,6 +396,32 @@ def test_eltwise_unary_sfpu(
     )
 
 
+# Approximate reciprocal with a 32-bit Dest on Wormhole runs the precise two-step path.
+_RECIPROCAL_APPROX_MAX_ULP = 1
+
+
+@wormhole_only
+def test_reciprocal_approx_fp32_accuracy():
+    """Approximate FP32 reciprocal must retain accuracy comparable to the precise path."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    input_dimensions = [32, 32]
+    result, golden = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.Yes,
+        mathop=MathOperation.Reciprocal,
+        input_dimensions=input_dimensions,
+        src_A=torch.linspace(
+            1.0, 2.0, input_dimensions[0] * input_dimensions[1], dtype=torch.float32
+        ),
+        return_golden=True,
+    )
+    distance = ulp_distance(golden, result, flush_subnormals=FLUSH_SUBNORMAL_OUTPUTS)
+    assert (
+        int(distance.max()) <= _RECIPROCAL_APPROX_MAX_ULP
+    ), f"approximate reciprocal reached {int(distance.max())} ULP"
+
+
 # Deliberate edge values. The random sweep above lands near knees and poles but never on
 # them; this lands on them, using the shared metadata in sfpu_domains: domain singularities
 # (cat A), op knees and rounding ties (cat D), and IEEE specials where the pipeline can carry
@@ -2666,9 +2692,6 @@ def build_eltwise_unary_sfpu_config(
     )
 
 
-# Inputs at or below this one store 0: the exp leaf's biased exponent 127 - |z| log2(e) drops below 1, so
-# e^-|z| is 0, as in stock's sigmoid. The exact result there is a tiny normal; it is not scored.
-_QUICK_GELU_LOGISTIC_FLUSH_INPUT = -51.5
 # An exact result this close (relative) above the smallest normal may be stored as 0 by the last multiply.
 _QUICK_GELU_BOUNDARY_BAND = 2.0**-12
 
@@ -2695,16 +2718,13 @@ def test_eltwise_unary_sfpu_quick_gelu_every_bf16_input(dest_acc):
     )
     values = (torch.arange(65536, dtype=torch.int32) << 16).view(torch.float32)
     values = torch.sort(values[torch.isfinite(values)]).values
-    inputs = torch.cat([values, torch.zeros(65536 - values.numel())])
     golden, result = golden.flatten().to(torch.bfloat16), result.flatten().to(
         torch.bfloat16
     )
     tiny = torch.finfo(torch.float32).tiny
     magnitude = golden.float().abs()
-    scored = (
-        (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND))
-        & (inputs > _QUICK_GELU_LOGISTIC_FLUSH_INPUT)
-        & torch.isfinite(golden.float())
+    scored = (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND)) & torch.isfinite(
+        golden.float()
     )
     scored[values.numel() :] = False
     steps = ulp_distance(golden, result)[scored]

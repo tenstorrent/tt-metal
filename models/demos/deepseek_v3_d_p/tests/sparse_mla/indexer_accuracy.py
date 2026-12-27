@@ -7,7 +7,7 @@ import torch
 from loguru import logger
 
 from models.demos.common.prefill.long_context_accuracy.topk_selection import topk_hits, topk_recall
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
+from tt_py_test_utils_common.measure.accuracy import measure_accuracy
 
 
 def measure_index_keys(expected, actual, *, name, pcc_threshold, nrmse_threshold):

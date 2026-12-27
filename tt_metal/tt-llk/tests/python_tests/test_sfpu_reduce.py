@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 
@@ -32,7 +33,20 @@ from helpers.param_config import (
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
-from helpers.sfpu_domains import generated_nan_sign_is_asserted, specials_safe
+from helpers.reduce_prod import (
+    PROD_DIMENSIONS,
+    PROD_SPECIAL_CLASSES,
+    PROD_STIMULI,
+    check_prod_result,
+    generate_prod_special_tile,
+    generate_prod_stimuli,
+    prod_tile_results,
+)
+from helpers.sfpu_domains import (
+    generated_nan_sign_is_asserted,
+    nan_survives_to_l1,
+    specials_safe,
+)
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
@@ -117,15 +131,17 @@ REDUCE_BASE_FORMATS = [
     DataFormat.Float16_b,
 ]
 
-# Float32 and Int32 are the formats ttnn routes to the SFPU reduce. UInt16 and UInt32 take separate
-# kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel), so they are timed too
-# rather than assumed to track their signed twins. Float16_b shares the Float32 paths, so it is left
-# to the functional suite.
+# Float32, Int32 and Float16_b are the formats ttnn routes to the SFPU reduce: a Float16_b MIN always
+# takes it on Wormhole and Blackhole. Float16_b shares the Float32 fold, but with a 16-bit Dest it
+# loads and stores at a different width; the Quasar perf_sfpu_reduce times it too. UInt16 and
+# UInt32 take separate kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel),
+# so they are timed too rather than assumed to track their signed twins.
 REDUCE_PERF_FORMATS = [
     DataFormat.Float32,
     DataFormat.Int32,
     DataFormat.UInt32,
     DataFormat.UInt16,
+    DataFormat.Float16_b,
 ]
 
 
@@ -190,17 +206,29 @@ class SFPU_REDUCE_DISPATCH(TemplateParameter):
         )
 
 
-# The single tile and the Dest-full blocks that the perf sweep times (the Quasar perf sweep times the
-# same blocks), where the functional validity check accepts them.
+# The single tile and the 4-tile tall, wide and square blocks that the perf sweep times, where the functional
+# validity check accepts them. The tall and wide blocks fill a 32-bit Dest half; with a 16-bit Dest (Float16_b at
+# dest_acc No) they fill only half of it, while Quasar sizes those rows to 8 tiles, so at 16-bit only [32, 32]
+# and [64, 64] line up with Quasar.
 SFPU_REDUCE_PERF_DIMENSIONS = [[32, 32], [128, 32], [32, 128], [64, 64]]
 
 # Every stage is timed, so one loop factor: 50, the value the multi-tile shapes already published.
 SFPU_REDUCE_PERF_LOOP_FACTOR = 50
 
 
+def sfpu_reduce_perf_dest_acc(formats: InputOutputFormat) -> list[DestAccumulation]:
+    """The Dest widths the perf sweep times per format. Float16_b gets both: ttnn's reduce defaults
+    to a 32-bit Dest, a caller's compute config can turn it off, and the Quasar perf sweep times the
+    16-bit one. Every other format keeps a 32-bit Dest: the 32-bit formats need it, and the UInt16
+    Sum/Average widen the output to UInt32, which only a 32-bit Dest can hold."""
+    if formats.input_format == DataFormat.Float16_b:
+        return [dest_acc_for(formats.input_format), DestAccumulation.Yes]
+    return [DestAccumulation.Yes]
+
+
 SFPU_REDUCE_PERF_SWEEP = dict(
     formats=get_reduce_perf_formats,
-    dest_acc=[DestAccumulation.Yes],
+    dest_acc=sfpu_reduce_perf_dest_acc,
     pool_type=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     mathop=get_supported_reduce_axioms,
 )
@@ -496,13 +524,14 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
         return False
 
 
-def sfpu_reduce_perf_input_dimensions(mathop, formats):
-    """The single tile plus the Dest-full perf blocks the reduce accepts with dest_acc=Yes."""
+def sfpu_reduce_perf_input_dimensions(mathop, dest_acc, formats):
+    """The single tile plus the multi-tile perf blocks the reduce accepts with this dest_acc (Dest-full only
+    with a 32-bit Dest)."""
     single_tile, *multi_tile = SFPU_REDUCE_PERF_DIMENSIONS
     return [single_tile] + [
         dim
         for dim in multi_tile
-        if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
+        if is_valid_reduce_dimension(mathop, dest_acc, formats, dim)
     ]
 
 
@@ -673,6 +702,91 @@ def check_sfpu_reduce(
     assert passed_test(
         golden_slice, res_slice, formats.output_format, custom_atol=reduce_atol
     )
+
+
+# Scalar PROD (REDUCE_SCALAR) multiplies each tile's 1024 values onto its element [0][0].
+PROD_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+]
+
+
+def _run_scalar_prod(formats, dest_acc, src_A, input_dimensions):
+    """Run the scalar PROD reduce over src_A and return the raw L1 result."""
+    tile_cnt = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
+
+    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        dest_acc,
+        formats,
+        input_dimensions,
+        TILE_DIMENSIONS,
+        BlocksCalculationAlgorithm.Standard,
+    )
+
+    src_B = torch.zeros_like(src_A)
+
+    return _run_functional_sfpu_reduce(
+        formats,
+        dest_acc,
+        MathOperation.ReduceScalar,
+        ReducePool.Prod,
+        input_dimensions,
+        tile_cnt,
+        src_A,
+        src_B,
+        num_blocks=num_blocks,
+        num_tiles_in_block=num_tiles_in_block,
+    )
+
+
+@parametrize(
+    formats=PROD_FORMATS,
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if formats.input_format.is_32_bit()
+        else [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+    stimulus=PROD_STIMULI,
+    dimension_combinations=PROD_DIMENSIONS,
+)
+def test_sfpu_reduce_prod(formats, dest_acc, stimulus, dimension_combinations):
+    input_dimensions = dimension_combinations
+    tile_cnt = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
+
+    src_A = generate_prod_stimuli(stimulus, tile_cnt).to(
+        format_dict[formats.input_format]
+    )
+    res_from_L1 = _run_scalar_prod(formats, dest_acc, src_A, input_dimensions)
+    check_prod_result(res_from_L1, src_A, tile_cnt, stimulus, formats, dest_acc)
+
+
+@parametrize(formats=PROD_FORMATS, special=PROD_SPECIAL_CLASSES)
+def test_sfpu_reduce_prod_specials(formats, special):
+    """IEEE specials through the scalar PROD multiply chain, in the two cells specials_safe() accepts."""
+    dest_acc = (
+        DestAccumulation.Yes
+        if formats.input_format.is_32_bit()
+        else DestAccumulation.No
+    )
+    assert specials_safe(formats.input_format, formats.output_format, dest_acc)
+
+    tile, expected = generate_prod_special_tile(special)
+    src_A = tile.to(format_dict[formats.input_format])
+    res_from_L1 = _run_scalar_prod(formats, dest_acc, src_A, [TILE_DIM, TILE_DIM])
+    result = prod_tile_results(res_from_L1, 1, formats.output_format)[0].item()
+
+    if not math.isnan(expected):
+        # == also accepts -0.0 for a zero product: SFPMAD's zero sign differs per arch.
+        assert (
+            result == expected
+        ), f"PROD '{special}': device={result}, expected={expected}"
+    elif nan_survives_to_l1(formats.input_format, formats.output_format, dest_acc):
+        assert math.isnan(result), f"PROD '{special}': device={result}, expected NaN"
+    else:
+        assert math.isnan(result) or math.isinf(
+            result
+        ), f"PROD '{special}': device={result}, expected NaN or an infinity"
 
 
 def _run_integer_reduce(
@@ -986,8 +1100,8 @@ def test_uint32_reduce_max_min_bit31(block, pool_type):
 # the single output element, so one poisoned lane is the whole answer rather than one probe among
 # 4096.
 #
-# ReduceScalar is not covered by this sweep and is not driven below: sfpu_reduce_test.cpp branches
-# on REDUCE_COL and REDUCE_ROW only, so there is no scalar path to reach through this source.
+# ReduceScalar is not part of this specials sweep: the scalar path is PROD-only, and
+# test_sfpu_reduce_prod_specials covers its specials through the same source.
 #
 # The classes below are therefore about the interaction between a special and the fold, which no
 # element-wise sweep can express:

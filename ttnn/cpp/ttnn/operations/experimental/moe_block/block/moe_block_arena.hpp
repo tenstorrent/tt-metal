@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -29,6 +30,8 @@ struct MoEDtypes;
 struct MoEBlockPlan {
     uint32_t accumulators = 0;
     BlockL1Plan l1;
+    // Pack weights for the streaming layout selected with this dispatch group and L1 budget.
+    std::shared_ptr<const flat_routed_expert::FlatRoutedExpertPlan> flat_plan;
     std::string note;  // the groups compared, for the logs
 };
 const MoEBlockPlan& moe_block_plan(

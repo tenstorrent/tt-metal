@@ -7,6 +7,12 @@ from loguru import logger
 
 import ttnn
 from models.common.sampling.generator import SamplingGenerator
+from models.demos.common.prefill.packed_activations import (
+    PackedLayout,
+    activation_prefix,
+    pad_activation,
+    tile_aligned_chunks,
+)
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.tt.weight_cache import CACHE_DUMP_MODE
 from models.demos.minimax_m3.utils.checkpoint import check_supported_config
@@ -379,7 +385,18 @@ class Model:
         Returns:
             logits: Output logits
         """
-        # Process through decoder layers
+        # Keep the original chunks for the fixed-size expert dispatch plan. Only the
+        # live prefix travels through attention, norms, dense layers and residuals.
+        count = None
+        if chunks and len(chunks) > 1 and skip_lm_head and get_last_token == -1:
+            capacity = hidden_states.shape[2]
+            layout = PackedLayout.for_forward(
+                len(chunks), chunks=chunks, compact=tile_aligned_chunks(capacity, len(chunks))
+            )
+            if layout.compact:
+                count = layout.retained
+                hidden_states = activation_prefix(hidden_states, count * (capacity // len(chunks)), consume=True)
+
         for i, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
                 hidden_states,
@@ -388,6 +405,7 @@ class Model:
                 kv_cache=kv_cache,
                 indexed_rope=indexed_rope,
                 chunks=chunks,
+                residual_chunks=count,
             )
             # Per-layer migration seam (no-op unless a pipeline supplies a callback).
             if on_layer_complete is not None:
@@ -395,7 +413,7 @@ class Model:
 
         # Non-last rank: hand the hidden state to the next rank (the norm/lm_head tail is last-rank only).
         if not self.is_last_rank:
-            return hidden_states
+            return pad_activation(hidden_states, capacity) if count is not None else hidden_states
 
         logits = hidden_states
 

@@ -811,4 +811,7 @@ void kernel_main() {
     } else {
         run(nullptr);
     }
+    // The multicast senders end on async_writes_flushed (issued, acks still in flight). Wait for every ack before
+    // the next program's kernel on this RISC samples the NoC counters, or its write barrier can wait forever.
+    noc.async_full_barrier();
 }

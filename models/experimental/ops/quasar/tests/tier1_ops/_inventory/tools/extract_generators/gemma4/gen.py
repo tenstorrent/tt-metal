@@ -3098,20 +3098,6 @@ rec(
     conf="unresolved",
 )
 rec(
-    "ttnn.experimental.deepseek_prefill.dispatch_fabric2d",
-    "models/demos/gemma4/tt/experts/dispatch_prefill.py:768",
-    rf_disp,
-    ms,
-    "prefill",
-    M41,
-    [expr("x, weights, indices, offsets")],
-    {},
-    [],
-    conf="unresolved",
-    ccl=CCL(2, axis=0, links=None),
-    notes="only when the custom dispatch plan is not used; branch unresolved",
-)
-rec(
     "ttnn.matmul",
     "models/demos/gemma4/tt/experts/dispatch_prefill.py:699",
     rf_disp,

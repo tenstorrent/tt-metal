@@ -68,6 +68,7 @@ CASES = [
     Case("minimax_m3", "2x4", 5120),
     Case("minimax_m3", "2x4", 4096),
     Case("minimax_m3", "2x4", 2048),
+    Case("narrow512", "8x4", 5120),
 ]
 
 
@@ -169,7 +170,7 @@ class BlockStages:
     and the kept head's shared expert output."""
 
     def __init__(self, mesh, case, cache, layout=None):
-        """layout: the flat expert's FlatLayoutOptions (e.g. x_bf16 / h_bf16), None: the block's default."""
+        """layout: the flat expert's FlatLayoutOptions (e.g. h_bf16), None: the block's default."""
         self.mesh, self.case = mesh, case
         model = MODELS[case.model]
         self.dims, self.act = moe_block_dims(model.cfg)
@@ -240,13 +241,13 @@ class BlockStages:
         return ttnn.allocate_tensor_on_device(self.block.arena_spec, self.mesh)
 
     def dispatch(self):
-        """sparse_dispatch_2d again on the kept head's xbuf + route (in a call's own arena): xbuf filled in place."""
+        """sparse_dispatch_2d again on the kept head's local rows and route, returning packed storage."""
         arena = self._arena()
-        xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
+        self.xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
             self.head.dispatch_buffer, self.head.route_words, self.res, arena=arena
         )
         ttnn.deallocate(arena)
-        return xg
+        return self.xg.storage
 
     def tail(self, y_own):
         """moe_tail on y_own and the kept head's shared expert output (no arena: MoEBlock runs it after the arena is
@@ -283,9 +284,7 @@ class BlockStages:
         )
         ids = rows[:, :K] & 0xFFFF
         ws = ((rows[:, K:] & 0xFFFF) << 16).to(torch.int32).view(torch.float32)
-        xin = []
-        for me, t in enumerate(ttnn.get_device_tensors(self.xg)):
-            xin.append(ttnn.to_torch(t).reshape(-1, self.Hr)[me * S : (me + 1) * S].float())
+        xin = [ttnn.to_torch(t).reshape(S, self.Hr).float() for t in ttnn.get_device_tensors(self.head.dispatch_buffer)]
         return ids, ws, torch.cat(xin)
 
     def log_load(self, ids):

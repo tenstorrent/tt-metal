@@ -10,6 +10,10 @@ from typing import Any
 
 PASS, WARN, FAIL, SKIP = "PASS", "WARN", "FAIL", "SKIP"
 
+SETUP_ERROR = (
+    "setup_error"  # Check.data key: why a stage could not run (a missing part of the install), no hardware finding
+)
+
 # Check.ip groups, in the order the console summary prints them.
 IP_ORDER = ("board", "pcie", "gddr", "eth", "asic", "fw", "thermal", "other")
 
@@ -22,6 +26,15 @@ class Check:
     data: dict[str, Any] = field(default_factory=dict)
     ip: str = "other"  # pcie / gddr / eth / fw / asic / thermal / other — used for console grouping
     console_visible: bool = True  # False → kept in JSON but hidden from console summary
+    parts: list[str] = field(default_factory=list)  # chips at fault, as galaxy.format_bdf names them
+    cause: str = ""  # a lost chip's cause class (one of verdict.CAUSES) when a reading shows it, else ""
+    repair: str = ""  # an outside tool's own next step; the verdict prints it in place of its row's
+
+
+def setup_error(name: str, reason: str, ip: str = "other", **data: Any) -> Check:
+    """A stage that could not run for want of a tool, a binary or a kernel build: SKIP, no cause and no repair line. The
+    verdict names it and is never PASS while one stands (it is not a fault of the unit)."""
+    return Check(name=name, status=SKIP, details=f"setup error: {reason}", data={SETUP_ERROR: reason, **data}, ip=ip)
 
 
 @dataclass
@@ -45,7 +58,9 @@ class Phase:
     def rollup(self) -> None:
         if any(c.status == FAIL for c in self.checks):
             self.status = FAIL
-        elif any(c.status == WARN for c in self.checks):
+        elif any(c.status == WARN or c.data.get(SETUP_ERROR) for c in self.checks):
+            # A stage that could not run is never a PASS.
             self.status = WARN
         elif self.checks:
-            self.status = PASS
+            # A phase whose checks all skipped checked nothing.
+            self.status = PASS if any(c.status != SKIP for c in self.checks) else SKIP
