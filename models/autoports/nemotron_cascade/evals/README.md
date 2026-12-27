@@ -273,7 +273,7 @@ Local differences include the seeded subset, a single trial, the mini-swe-agent 
 | 1 | hf-model-inference | Submitted, pass | 4/4 | 574.55 s | Flask, sentiment and error handling passed. Agent downloaded the requested DistilBERT model and served the local API. |
 | 2 | pytorch-model-cli | Timeout, miss | 0/6 | 945.92 s | No prediction.txt, CLI executable check failed. |
 | 3 | reshard-c4-data | Pass after timeout | 1/1 | 3,649.40 s | Compression and decompression workflow passed, 44.61 s verifier test. |
-| 4 | path-tracing-reverse | Timeout, miss | 0/3 | 1,806.47 s | No image.c. Compilation and similarity tests failed. |
+| 4 | path-tracing-reverse | Timeout, miss | 0/3 | 1,806.47 s | No mystery.c. Compilation and similarity tests failed. |
 | 5 | log-summary-date-ranges | Submitted, pass | 2/2 | 598.27 s | File, structure and counts passed. |
 | 6 | headless-terminal | Timeout, miss | 0/7 | 906.99 s | No headless_terminal module. |
 | 7 | constraints-scheduling | Submitted, pass | 3/3 | 947.40 s | Structure, conflicts and earliest-slot checks passed. Calendar dependency install attempted. |
@@ -1558,6 +1558,161 @@ nice -n15 python -B ../serving/settings.py compare "$s" \
 nice -n15 python -B review_swe.py "$g"
 nice -n15 python -B score.py "$g" --audit "$g/audit.json"
 for script in tail_patterns progress traffic accounting
+do
+    nice -n15 python -B "$script.py" "$g"
+done
+PYTHONPATH=../../../.. nice -n15 python -B -c 'import sys
+from pathlib import Path
+from models.autoports.nemotron_cascade.gates import validate_suite
+print(validate_suite(Path(sys.argv[1])))' "$g"
+```
+
+## Shipping Terminal-Bench 2.1 at 6b99aafd2d2, 2026-12-27 UTC
+
+**5/10 passed, 50.00% (Wilson 95% interval 23.66–76.34%).**
+The release gate required 3 and was met. The result is
+35.3 points below the [card's 85.3%](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md),
+outside this interval. Medium tasks scored 5/8 (62.50%,
+30.57–86.32%) and hard tasks 0/2 (0%, 0–65.76%). The frozen
+ten-task sample and setup differences limit conclusions
+about the source of this gap.
+
+The same server settings as the shipping short, Diamond
+and Pro runs passed the launch comparison. We ran one
+trial per task, serially, with mini-swe-agent 2.4.6 and
+its stock mini.yaml prompt on QB2. The card also names
+Claude Code 2.1.332, which we did not run. Sampling was
+temperature 1, top-p .95 and default top-k disabled.
+All requests used unchanged default thinking and a 65,536
+output limit. There were at most 250 steps per task and
+180 s per shell command. The local launcher used Docker
+with open networking, one CPU, no GPU and 2,048 MiB of
+memory per container except 8,192 MiB for task 9. These
+are the original per-task limits. I matched the task IDs,
+image tags and local image digests, initial instructions,
+working directories, difficulty and deadlines against the
+manifest, original tasks and preflight. The card does not
+provide all of the prompt, task, sampling-count, network,
+orchestration and limit details for this exact comparison.
+
+### Independent deadline and verifier checks
+
+The agent and verifier each had the listed deadline. On
+timeout, the launcher terminated the worker and judged
+files already in the task container using the original
+tests and binary reward, as described in the earlier
+deadline section. No retries or deadline extensions.
+I checked the timeout markers, submission status, file
+times and every pytest summary against the corresponding
+outcome. Each deadline marker appeared 15–23 ms after
+its limit relative to request file creation. Each
+verifier finished within its own limit. All ten published
+solutions passed the pinned tests during preflight.
+
+| ID and task | Limit s | Agent outcome | Tests | Total s | Verifier evidence |
+|:---|---:|---|---:|---:|:---|
+| 0 largest-eigenval | 900 | Deadline, miss | 25/27 | 903.44 | Only the two strict speed comparisons below failed. |
+| 1 hf-model-inference | 900 | Submitted, pass | 4/4 | 82.88 | Downloaded model, Flask service, sentiment prediction and error handling passed. |
+| 2 pytorch-model-cli | 900 | Submitted, miss | 5/6 | 522.47 | CLI predictions differed from expected values. |
+| 3 reshard-c4-data | 3,600 | Submitted, pass | 1/1 | 1,596.12 | Compression and decompression workflow passed. |
+| 4 path-tracing-reverse | 1,800 | Deadline, miss | 0/3 | 1,809.12 | Missing /app/mystery.c. Compilation and similarity checks failed. |
+| 5 log-summary-date-ranges | 900 | Submitted, pass | 2/2 | 94.10 | Summary file, structure and counts passed. |
+| 6 headless-terminal | 900 | Deadline, pass | 7/7 | 918.44 | Terminal implementation passed import, both command modes, cancellation, startup files, shell state and background commands. |
+| 7 constraints-scheduling | 1,200 | Submitted, pass | 3/3 | 332.24 | Structure, conflicts, business hours, tie breaks and buffer passed. |
+| 8 pytorch-model-recovery | 900 | Deadline, miss | 1/5 | 938.60 | Missing /app/model.pt prevented loading and comparing recovered weights. |
+| 9 torch-pipeline-parallelism | 900 | Deadline, miss | 2/4 | 1,116.81 | Rank 0 backward mismatches at microbatch 0. Maximum differences .035715 at lm_head and .013752 at model.layers.1. |
+
+Task 0 failed speedup[2] at 14.3920 vs 14.3275 µs per
+call and speedup[6] at 23.0390 vs 22.8790 µs. The measured
+overruns were .45% and .70%. The official comparisons
+stand. Relative to the earlier four-user run, task 6 now
+passed and 0 missed. In total four submissions and one
+timed-out agent passed. Four deadline cases and one submitted
+solution missed. There was no verifier crash or step limit.
+
+### Response audit and cancellation
+
+There were 532 distinct completed HTTP responses, all with
+tool calls, and three final client disconnects. Each of
+the 525 continuing requests kept the full message prefix
+and the previous assistant's tool calls, content and
+reasoning. The text scan found no cap, stray text flag
+or periodic suffix in 521 nonempty reasoning fields and
+198 content fields. No raw token IDs were saved for this
+suite. The 35 command flags included DistilBERT download
+and local endpoint checks, NumPy, SciPy and OpenBLAS sources,
+MNIST data and build or test dependencies. The /app/logs
+paths on task 5 were inputs to the requested analysis.
+No evidence of retrieved benchmark solutions or tampering
+with the verifier was found.
+
+The trajectories contain 561 of 563 recorded Bash calls,
+in order. Two agents reached the deadline after their last
+response and before saving the corresponding observation.
+The final task 0 Python timing command arrived 1.34 s before
+timeout. On task 9 the final test_ws.py command arrived
+79.00 s before timeout. Execution of those two calls
+cannot be confirmed from the saved trajectories. On
+tasks 4, 6 and 8 the worker disconnected while a generation
+was in flight. These three relay events were within 5 ms
+of the respective timeout markers. None has a completed
+reply or client usage. They account for the gap between
+server work and completed-request counters.
+
+### Service measurements
+
+| Metric | Shipping Terminal 10 |
+|:---|---:|
+| Wall s | 8,314.216 |
+| Server generated / completed client tokens | 847,847 / 839,379 |
+| Mean TTFT ms, 535 requests | 951.124 |
+| Active tok/s per user / total | 146.093 / 146.092 |
+| Single-slot wall tok/s, server / completed client | 101.976 / 100.957 |
+| Host / all decode steps | 0 / 847,850 |
+| Host / all prompt finals | 0 / 535 |
+| Server prompt / restored / submitted | 49,650,350 / 48,393,088 / 1,257,262 |
+| Completed prompt / cached / fresh | 49,045,565 / 47,796,224 / 1,249,341 |
+| Maximum completed prompt | 339,617 |
+| Prefill / decode s | 410.610 / 5,799.419 |
+| Prefill share of active union | 6.612% |
+| Phase overlap / outside active union s | 0 / 2,104.187 |
+| Mean uncovered host gap ms | .000501 |
+
+The 8,468 server-only output tokens and 604,785 additional
+prompt tokens (596,864 cached, 7,921 fresh) are included
+in server rates and activity. The completion histogram
+recorded 532 stops. Only 532 requests contributed to its
+prompt and output sums. The client timeouts are evidenced
+by the relay, even though the server's abort histogram
+recorded zero. There were 847,312 inter-token intervals,
+equal to the server generation count less 535 prompt
+finals. The step markers covered every decode, including
+three active rows in excess of the server output count.
+No preemptions, excess submitted prompt work or replayed
+generated tokens. Cache reuse was 97.47%. All 522
+measurable prior aligned prefix opportunities were met.
+Logged chunks covered 1,120,148 tokens in 1,265 chunks over
+318 requests exactly once.
+
+Serial suite estimate 2.975–3.030 h, measured 2.310 h
+(20:22:33–22:41:07 UTC). The job exited 0 after 8,674.754 s
+or 2.410 h including startup and teardown. Independent audit
+and documentation estimate .08 h, actual 22:41:41–22:45 UTC
+(.055 h).
+
+From this directory, these read-only commands reproduce
+the saved score, progress, timing and traffic checks. All
+four matched the saved records exactly. The suite validator
+accepted the task list, settings and score.
+
+```bash
+s=/tmp/nemotron-cascade-qb2/20261227-201650-6b99aafd2d2
+g="$s/terminal"
+nice -n15 python -B ../serving/settings.py compare "$s" \
+    /tmp/nemotron-cascade-qb2/20261227-132756-6b99aafd2d2 \
+    /tmp/nemotron-cascade-qb2/20261227-135605-6b99aafd2d2 \
+    /tmp/nemotron-cascade-qb2/20261227-165131-6b99aafd2d2
+for script in score tail_patterns progress traffic accounting
 do
     nice -n15 python -B "$script.py" "$g"
 done
