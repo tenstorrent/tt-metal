@@ -2333,4 +2333,13 @@ if __name__ == "__main__":
     except (OSError, ValueError) as e:
         logger.warning(f"[prefill] could not raise RLIMIT_NPROC to the hard limit: {e}")
 
+    # Keep this process out of swap: a swapped-out heap page read back from disk at a chunk hand-off stalls the stage by
+    # tens to hundreds of ms. ONFAULT locks pages as they are touched, so reserved but unused memory stays unbacked.
+    if os.environ.get("PREFILL_MLOCK", "1") == "1":
+        import ctypes
+
+        MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT = 1, 2, 4
+        if ctypes.CDLL(None, use_errno=True).mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT):
+            logger.warning(f"[prefill] mlockall failed: {os.strerror(ctypes.get_errno())}")
+
     main()
