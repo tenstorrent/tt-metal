@@ -248,6 +248,10 @@ at most 512 back (30 of 675). So the devices read such text as well as fp32 does
 So 8,216 and 8,221 are missed by the formats alone; at 8,226 they give a part, and the rest is open. One text, one variant: enough to explain these positions, no proof that the programs have no fault elsewhere. What can reduce it is
 a better fit of the 4-bit experts (GPTQ, being computed for the next round) or more bits.
 
+fp32 continued on the devices' own state behind 8,192 (1227 near_r1, first round's build, 512 forced tokens of the source file): at 8,216 fp32 itself misses there, so the stored rows' errors are enough; at 8,221 it does not, so
+the errors in the new tokens are, as with the formats alone; 8,226 goes either way between two runs of the devices with different prefill. Both have the text's token as first choice at 54.4 %; log p +0.037 +-0.097 (devices - fp32); a
+sure token is lost 5 times by the devices, 4 times by fp32. No sign of a systematic fault.
+
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
