@@ -289,6 +289,18 @@ the low end is the drop rule of the item or half of the model, the high end the 
 | P4, one program per edge | built, host checks pass (pf-fuse) | 0.05 to 0.12 | 1.6 to 3.7 | p_fedge3: at least 40 us an edge at 2048 |
 | P5 item 2, hand-over with the exponentials beside the FPU | b compiles, a not begun | 0 to 0.21 | 0 to 21 | p_clkheads; P5 itself says not to count on it |
 
+**p_clkscore2, 27.12. (rc 0, 69 s, six cases): A goes on.** The clocks show time of today's kernels only; A itself has not run.
+
+| Tokens before | Pass of 512 tokens, slowest core, us | of that the choice on the data movement cores | A should save a pass, us | Asked for | ms a 2048 chunk (48 passes) |
+|---|---|---|---|---|---|
+| 30,720 | 608 (layer 1: 617) | 321 | 120 to 220 | 100 | 6 to 11 |
+| 129,024 | 1,571 | 1,028 | about 800 | 450 | about 38 |
+| 1,042,432 | 7,144 | 4,713 | about 4,200 | - | about 200 |
+
+The saving rests on 9 cycles a score that is passed over (measured) and on two guesses, 38 to take one in and 35 to cut it. **Fixed before p_aclock runs: A stays only if the slowest core's pass takes at
+most 508 us at 32K on layer 5, 517 on layer 1, and 1,121 at 131K.** B's gain, which had not shown in whole prompts: about 100 us a pass on the slowest core at 32K, 4.8 ms a chunk (7 were expected).
+Scores seen on the boards: -11.1 to 1.8.
+
 **Second wave** (main, 07:40Z: merged and checked by 18:00Z, final build 20:00Z; the first wave by 12:00Z and by itself). Hours are estimates, the actual ones follow.
 
 | Item | Who | Expected, ms a 2048 chunk at 32K | Bound | 32K, s | 1M, s | Rule | Hours |
