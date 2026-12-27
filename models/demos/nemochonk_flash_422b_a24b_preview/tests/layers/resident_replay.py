@@ -13,7 +13,11 @@ from safetensors.torch import load_file
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import metrics
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import check_placement, packed_route_rows
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
+    check_placement,
+    checkpoint_ids,
+    packed_route_rows,
+)
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
@@ -141,7 +145,7 @@ def replay_layer(mesh, model, state, read, *, slot=0, packed=False):
         if model.ffn == "moe":
             serial_routes = check_placement(model.feed_forward._block(CHUNK).last_head, return_weights=True)
             picks, _ = serial_routes
-            matched = int((record["router"].gather(1, model.feed_forward.checkpoint_ids[picks]) > 0).sum())
+            matched = int((record["router"].gather(1, checkpoint_ids(model.feed_forward)[picks]) > 0).sum())
             print(f"Flash placement layer={layer} matched={matched} picks={picks.numel()}")
     if packed:
         _check_packed_first_chunk(mesh, model, state, read, record, actual, slot, score, serial_routes)

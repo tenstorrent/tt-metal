@@ -9,7 +9,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
 from .dsa_attention import FlashDsa
 from .gdp_block import FlashGDP
 from .model_config import FlashConfig
-from .moe import FlashMoE, moe_forward_kwargs
+from .moe import build_moe, moe_forward_kwargs
 from .projections import compute_config
 from .stage import CHUNK
 from .wide import TtWideRead, WideMix
@@ -81,7 +81,7 @@ class FlashLayer:
                 eps,
                 row_capacity=norm_rows,
             )
-            self.feed_forward = FlashMoE(mesh, layer, w, cache_path=cache_path)
+            self.feed_forward = build_moe(mesh, layer, w, cache_path=cache_path)
         elif self.ffn != "none":
             raise ValueError("Unsupported Flash FFN")
 

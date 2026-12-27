@@ -6,10 +6,11 @@
 import torch
 
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import (
+from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import (
     CheckpointExperts,
     _closest_grid,
     dominant_input,
+    expert_placement,
     project_bfp4,
     round_projection,
 )
@@ -101,7 +102,7 @@ def test_only_w1_uses_the_layer_direction():
             assert expert == 7 and projection in ("w1", "w2")
             return w
 
-    wrapper = CheckpointExperts({"experts": Source(), "routed_expert_down_proj.weight": torch.ones(32, 64)})
+    wrapper = CheckpointExperts(Source(), torch.ones(32, 64))
     assert torch.equal(wrapper.weight(7, "w1"), project_bfp4(w, torch.ones(32)))
     assert torch.equal(wrapper.weight(7, "w2"), round_projection(w))
     assert not torch.equal(wrapper.weight(7, "w1"), wrapper.weight(7, "w2"))
@@ -134,11 +135,10 @@ def test_checkpoint_only_conversion_is_pack_exact_and_uses_the_same_rule_for_eve
             return w if projection == "w1" else w.T
 
     down = torch.randn(64, 128, generator=g).bfloat16()
-    source = CheckpointExperts({"experts": Source(), "routed_expert_down_proj.weight": down})
+    source = CheckpointExperts(Source(), down)
     for projection in ("w1", "w2"):
         q = source.weight(0, projection)
         assert q.dtype == torch.bfloat16
-        assert q is source.weight(0, projection)
         assert torch.equal(q, source.weight(1, projection))
         assert torch.equal(q, _bfp4_round_trip(q))
     q = source.weight(1, "w1").float()
@@ -146,7 +146,6 @@ def test_checkpoint_only_conversion_is_pack_exact_and_uses_the_same_rule_for_eve
     assert torch.equal((w - q).abs(), (w - nearest).abs())
     assert torch.all(((w - q) @ source.direction).abs() <= ((w - nearest) @ source.direction).abs() + 1e-6)
     assert torch.equal(source.weight(1, "w2"), round_projection(w.T))
-    assert len(source.pairs) == 2 and all(set(x) == {"w1", "w2"} for x in source.pairs.values())
 
 
 def test_invalid_projection_and_direction_are_rejected(expect_error):
@@ -157,3 +156,16 @@ def test_invalid_projection_and_direction_are_rejected(expect_error):
     for direction in (torch.ones(33), torch.full((32,), float("inf"))):
         with expect_error(ValueError, "direction"):
             project_bfp4(torch.ones(16, 32), direction)
+
+
+def test_placement_separates_correlated_experts_and_handles_ties(expect_error):
+    gate = torch.eye(32, dtype=torch.bfloat16).repeat_interleave(16, dim=0)
+    order = expert_placement(gate, 16)
+    assert torch.equal(order, expert_placement(gate, 16))
+    assert torch.equal(order.sort().values, torch.arange(512))
+    # Each group of 16 identical gate rows is split across all 16 owners.
+    assert torch.equal(order.view(16, 32) // 16, torch.arange(32).expand(16, 32))
+    with expect_error(ValueError, "per chip"):
+        expert_placement(gate, 15)
+    with expect_error(ValueError, "Nonfinite"):
+        expert_placement(gate.fill_(torch.nan), 16)

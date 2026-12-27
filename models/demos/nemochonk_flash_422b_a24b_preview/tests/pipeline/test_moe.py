@@ -27,7 +27,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_block imp
     tensor_digest,
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import build_moe
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 
@@ -38,6 +38,7 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
     from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
     from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
+        checkpoint_ids,
         expert_counts,
         owner_loads,
         packed_route_rows,
@@ -80,7 +81,7 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
     lanes = []
     matched = 0
     for (start, v, source), output, words in zip(inputs, outputs, routes, strict=True):
-        logical = moe.checkpoint_ids[words[:, :10]]
+        logical = checkpoint_ids(moe)[words[:, :10]]
         matched += int((v["router"].gather(1, logical) > 0).sum())
         score = block_accuracy(output, v["shared_out"] + v["routed_out"])
         if not within_tolerance(score["pcc"], score["nrmse"]):
@@ -114,7 +115,7 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
 def _measure_layer(mesh, stage, root, layer, groups, results, failures):
     ref = NemoChonkReference(root, layers=[layer])
     try:
-        moe = FlashMoE(mesh, layer, ref.w[layer], cache_path=routed_cache(mesh, ref.ckpt))
+        moe = build_moe(mesh, layer, ref.w[layer], cache_path=routed_cache(mesh, ref.ckpt))
         width = stage.forward_chunks
         block = moe._block(CHUNK * width, width)
         moe._weights(block)

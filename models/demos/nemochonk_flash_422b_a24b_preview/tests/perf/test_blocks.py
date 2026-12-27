@@ -38,7 +38,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_block imp
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import build_moe
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 
@@ -84,11 +84,12 @@ def _measure_block(mesh, device_params, block, i, request):
                 if extra
                 else [(inputs, starts, None)]
             )
-            moe = FlashMoE(mesh, i, ref.w[i], cache_path=routed_cache(mesh, ref.ckpt))
+            cache = routed_cache(mesh, ref.ckpt)
+            moe = build_moe(mesh, i, ref.w[i], cache_path=cache)
             for start, values, source in moe_inputs(root, i, groups):
                 projected = values.get("routed_projected_v1")
                 if projected is None:
-                    projected = stored_routed(ref, i, values["shortcut"], values["router"], cache=moe.cache)
+                    projected = stored_routed(ref, i, values["shortcut"], values["router"], cache=cache)
                 row = measure_moe_case(
                     mesh, moe, i, start, source, payload, values, packed=values["shared_out"] + projected
                 )

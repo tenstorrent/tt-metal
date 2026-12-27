@@ -15,6 +15,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_host
 from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import _to_host, _traced_times
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import within_tolerance
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.operation_cost import dsa_row_counts
@@ -23,12 +24,12 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     check_dispatch_traffic,
     check_placement,
     check_routed_traffic,
+    checkpoint_ids,
     expert_counts,
     owner_loads,
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits import block_accuracy, budget_samples
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import projection_plans, selected_rows
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import ROUTED_CONVERSION
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 from tt_py_test_utils_common.measure.trace import time_traced
 from tt_py_test_utils_common.moe_block_op_checks import BLOCK_OPS, PERF_RUNS, median_us
@@ -213,7 +214,7 @@ def measure_moe_case(mesh, feed_forward, layer, start, source, payload, values, 
     moe = feed_forward._block(CHUNK, 1)
     r["routed_conversion"] = ROUTED_CONVERSION
     picks, weight_bits = check_placement(moe.last_head, return_weights=True)
-    logical_ids = feed_forward.checkpoint_ids[picks]
+    logical_ids = checkpoint_ids(feed_forward)[picks]
     layout = feed_forward._routed_layout(moe)
     assert moe.dtypes.routed_weights == ttnn.bfloat4_b
     counts = expert_counts(picks)

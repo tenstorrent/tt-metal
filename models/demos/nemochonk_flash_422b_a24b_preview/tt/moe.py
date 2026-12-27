@@ -6,9 +6,6 @@
 import hashlib
 from dataclasses import dataclass
 
-import numpy as np
-import torch
-
 import ttnn
 from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import (
@@ -17,11 +14,14 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import (
     TtMoEBlockFfn,
     block_order_perm,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import RoutedExperts
+from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import (
+    ROUTED_CONVERSION,
+    CheckpointExperts,
+    expert_placement,
+)
 
 from .adapter import FlashAdapter
 from .model_config import FlashConfig
-from .routed_weights import ROUTED_CONVERSION, CheckpointExperts
 from .stage import CHUNK
 
 
@@ -51,43 +51,22 @@ def moe_forward_kwargs(chunks, metadata_msg=None):
 class _Expert:
     """Dequantize only the projections requested by the donor's bounded gather batch."""
 
-    source: RoutedExperts | CheckpointExperts
+    source: CheckpointExperts
     expert: int
 
     def __getitem__(self, projection):
         return self.source.weight(self.expert, {"up_proj": "w1", "down_proj": "w2"}[projection])
 
 
-def expert_placement(gate, chips):
-    """Spread experts with similar router rows across equal-capacity chips.
-
-    The largest positive cosines identify pairs likely to activate together. Use
-    the eighth power so many weak matches do not dominate a close match. This
-    is checkpoint-only, with stable checkpoint and chip order for equal costs.
-    """
-    if gate.ndim != 2 or not gate.numel() or chips <= 0 or len(gate) % chips:
-        raise ValueError("Expected a gate matrix with the same number of experts per chip")
-    rows = torch.nn.functional.normalize(gate.detach().float(), dim=1)
-    similarity = rows @ rows.T
-    similarity.fill_diagonal_(0)
-    costs = np.maximum(similarity.numpy(), 0) ** 8
-    if not np.isfinite(costs).all():
-        raise ValueError("Nonfinite expert similarity")
-    capacity = len(gate) // chips
-    placement = np.empty((chips, capacity), dtype=np.int64)
-    used = np.zeros(chips, dtype=np.int32)
-    score = np.zeros((chips, len(gate)))
-    for expert in np.argsort(-costs.max(axis=1), kind="stable"):
-        chip = np.argmin(np.where(used < capacity, score[:, expert], np.inf))
-        placement[chip, used[chip]] = expert
-        used[chip] += 1
-        score[chip] += costs[expert]
-    return torch.from_numpy(placement.ravel())
-
-
-def moe_state_dict(w, checkpoint_ids, *, router_ids):
-    """Keep top-K independent of the physical order of the lazy projections."""
-    return {
+def build_moe(mesh, layer, w, *, cache_path=None):
+    """Translate the checkpoint into the shared MoE block's state dictionary."""
+    options = MoEBlockFfnOptions(align_head_to_chunks=True)
+    chips = mesh.shape[0] * mesh.shape[1]
+    router_ids = block_order_perm(mesh, FlashConfig.NUM_ROUTED_EXPERTS // chips, options.sp_axis)
+    # Keep the router order (including SFPU ties) independent of physical placement.
+    checkpoint_ids = expert_placement(w["gate.weight"], chips)
+    experts = CheckpointExperts(w["experts"], w["routed_expert_down_proj.weight"])
+    state = {
         "router_to_expert": checkpoint_ids.argsort()[router_ids].tolist(),
         "gate_weights": {
             "weight": w["gate.weight"][router_ids].contiguous(),
@@ -102,31 +81,9 @@ def moe_state_dict(w, checkpoint_ids, *, router_ids):
             "norm": w["routed_expert_norm.weight"],
             "up_proj": w["routed_expert_up_proj.weight"],
         },
-        "routed_expert_weights": [_Expert(w["experts"], e) for e in checkpoint_ids.tolist()],
+        "routed_expert_weights": [_Expert(experts, e) for e in checkpoint_ids.tolist()],
     }
-
-
-class FlashMoE(TtMoEBlockFfn):
-    def __init__(self, mesh, layer, w, *, cache_path=None):
-        options = MoEBlockFfnOptions(align_head_to_chunks=True)
-        # Keep the donor's router order, including its SFPU tie-break. Only
-        # the physical order of the expert weights changes.
-        rows, cols = mesh.shape
-        per_chip = FlashConfig.NUM_ROUTED_EXPERTS // (rows * cols)
-        router_ids = block_order_perm(mesh, per_chip, options.sp_axis)
-        self.checkpoint_ids = expert_placement(w["gate.weight"], rows * cols)
-        self.source = CheckpointExperts(w)
-        state = moe_state_dict({**w, "experts": self.source}, self.checkpoint_ids, router_ids=router_ids)
-        super().__init__(mesh, FlashAdapter(), layer, state_dict=state, cache_path=cache_path, options=options)
-
-    def _host_sources(self, experts, *, nongated=False):
-        # Preserve existing tensorbin identities. F1 and F4 read the same
-        # owner-sharded sources with the donor's bounded flat gather.
-        folder = None
-        if self.cache is not None:
-            order = hashlib.sha256(str(self.checkpoint_ids.tolist()).encode()).hexdigest()
-            folder = self.cache / order / ROUTED_CONVERSION
-        try:
-            return super()._host_sources(experts, nongated=nongated, cache_path=folder)
-        finally:
-            self.source.pairs.clear()
+    if cache_path is not None:
+        order = hashlib.sha256(str(checkpoint_ids.tolist()).encode()).hexdigest()
+        cache_path = cache_path / order / ROUTED_CONVERSION
+    return TtMoEBlockFfn(mesh, FlashAdapter(), layer, state_dict=state, options=options, host_source_cache=cache_path)

@@ -20,7 +20,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay
     replay_input,
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import resident_stack, stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import routing_ids
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import checkpoint_ids, routing_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
@@ -67,7 +67,7 @@ def _prefix(mesh, layer, state, read, width, records):
             for j in range(3):
                 score(start, f"stream{j}", lanes[lane, :, j], expected[:, j])
             if routes is not None:
-                logical = layer.feed_forward.checkpoint_ids[routes[lane]]
+                logical = checkpoint_ids(layer.feed_forward)[routes[lane]]
                 matched = int((record["router"].gather(1, logical) > 0).sum())
                 print(f"Flash prefix picks F{width} layer={i} start={start} matched={matched} picks={logical.numel()}")
     assert writes == starts

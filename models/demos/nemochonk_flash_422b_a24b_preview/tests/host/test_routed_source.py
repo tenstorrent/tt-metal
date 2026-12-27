@@ -10,8 +10,8 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
-from models.demos.nemochonk_flash_422b_a24b_preview.tt import routed_weights
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
+from models.demos.deepseek_v3_d_p.tt.moe_block import routed_weights
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import build_moe
 
 
 class _Source:
@@ -48,18 +48,17 @@ def inputs(monkeypatch):
 
 @pytest.mark.parametrize("layer", [5, 41])
 def test_both_stages_use_shared_combine_planner(inputs, layer):
-    moe = FlashMoE(SimpleNamespace(shape=(4, 4)), layer, inputs)
+    moe = build_moe(SimpleNamespace(shape=(4, 4)), layer, inputs)
     assert moe.options.combine_landing is None
     assert moe.options.align_head_to_chunks
 
 
 def test_checkpoint_projection_is_order_independent(inputs):
-    source = routed_weights.CheckpointExperts(inputs)
+    source = routed_weights.CheckpointExperts(inputs["experts"], inputs["routed_expert_down_proj.weight"])
     for expert in (511, 0):
         for name in ("w2", "w1"):
             data = source.weight(expert, name)
             assert torch.equal(data, _bfp4_round_trip(data))
-            assert source.weight(expert, name) is data
             assert inputs["experts"].read.count((expert, name)) == 1
 
 
@@ -77,7 +76,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     monkeypatch.setattr(ttnn, "ShardTensorToMesh", lambda mesh, dim: None)
 
     def block():
-        return FlashMoE(mesh, 3, inputs, cache_path=tmp_path)
+        return build_moe(mesh, 3, inputs, cache_path=tmp_path)
 
     kwargs = {"nongated": True}
     cold = block()
@@ -85,12 +84,11 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     assert len(saved) == len(cache) == 2
     assert all(p.parent.name == "projected-v1" and p.parent.parent.parent == tmp_path for p in cache)
     assert len(set(inputs["experts"].read)) == len(inputs["experts"].read) == 32
-    assert not cold.source.pairs
 
     warm = block()
     inputs["experts"].read.clear()
     assert all(a is b for a, b in zip(saved, warm._host_sources([0], **kwargs), strict=True))
-    assert not inputs["experts"].read and "direction" not in vars(warm.source)
+    assert not inputs["experts"].read and "direction" not in vars(warm.host_sd["routed_expert_weights"][0].source)
     missing = "up_proj"
     del cache[next(p for p in cache if p.name.endswith(missing))]
     recovered = warm._host_sources([0], **kwargs)
@@ -102,10 +100,9 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
         raise RuntimeError("transfer failed")
 
     monkeypatch.setattr(ttnn, "from_torch", fail)
-    warm.cache = None
+    warm.host_source_cache = None
     with expect_error(RuntimeError, "transfer failed"):
         warm._host_sources([0], **kwargs)
-    assert not warm.source.pairs
 
 
 def test_routed_reference_cache(tmp_path, inputs, monkeypatch):
