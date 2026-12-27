@@ -1401,6 +1401,12 @@ traces of the first k programs; the four passes in brackets):
 |---|---|---|---|---|---|---|
 | 129 | 706 (161 144 180 221) | 503 | 479 | 3834 (862 909 994 1069) | 955 | 271 |
 
+## Built, correct, not in the build
+
+| Item | What it does | Measured against wave 1, time (minus = less) | Why it is out | Open | Hours |
+|---|---|---|---|---|---|
+| **A**, scores of the sparse attention looked at as they come; from position 12,288 on, through a second trace per chunk size (branch pf-far 55ca27b27ea) | the same groups, found faster in long contexts; all bits equal (p_far2, p_fab_a2) | 131,072 tokens **-2.28 %** (-542 +- 19 ms); 512 behind 126,976 **-2.0 %**; 32,768 tokens 0.0 %; 2,048 behind 12,288 +0.46 +- 0.23 %; **round 1's requests -0.85 +- 0.12 %** | limit set before any number: round 1's requests at least -1 % (p_turns.py judge). One repeat was agreed and used | free DRAM on the full served build never counted (p_room withdrawn before it ran). Prefill's traces with A are 48.7 MB a chip, the server's trace region is the plugin's default of 50 MB: `trace_region_size` of 100 MB planned, so 50 MB a chip less DRAM. 1,040,384 tokens not timed with this version | estimated 2. Actual: not kept apart from P5's other items; first kernels committed 26.12. 22:29Z, verdict 27.12. 14:15Z, waiting included; 1.3 h of board time in 20 jobs |
+
 ## Known miss: scores of the sparse attention's index, more than 0.1 off (tests/test_p_dsa2.py prints FAIL)
 The test allows a score 0.1 against fp32. The number formats alone (bf16 query inputs, bfp8 query weights, bfp8 keys, bf16 query)
 exceed that: computed on the host with no other error, 0.115 on layer 1 and 0.164 on layer 5 (tokens 3072-3583), 5 to 19 of 426,000

@@ -15,7 +15,7 @@ Fails if the logits of the builds differ in one bit, or a repeat's do; if this t
 and more than two standard errors), a turn by more than 1.0 %; or if it does not save
 what was asked of it: need=n:ms, that many ms on n tokens, beyond two standard errors; without need= at least 2 % at 131072 tokens (the limit
 of the new scoring). It judges the rounds of this run only: several runs together are tests/p_turns.py pool. The weighted total of
-real turns is tests/p_turns.py's."""
+real turns is tests/p_turns.py's: a PASS here does not cover it (item A passed here and missed there, 27.12.)."""
 import importlib.util, os, sys, time, zlib
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -119,6 +119,7 @@ def main(folder, cases, need=None):
         u.close()
     if need and need[0] not in [f"{b}+{n}" if b else f"{n}" for b, n, _ in cases]:
         bad.append((need[0], "asked for, not run"))
+    print("RES NOT JUDGED HERE: the limit on real requests (total prefill time of round 1's turns). That is: python -m ...tests.p_turns judge OUTPUT_OF_THIS_RUN", flush=True)
     print("RES", "FAIL" if bad else "PASS", bad, "judged from the rounds of this run only; limits:", f"{need[1]} ms saved at {need[0]}" if need else "2 % saved at 131072 if it was run", "and none slower by more than 0.5 %, turns 1.0 %")
     sys.exit(bool(bad))
 
