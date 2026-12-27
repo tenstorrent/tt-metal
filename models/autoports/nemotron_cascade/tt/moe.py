@@ -47,7 +47,12 @@ def gate_planes(weights):
     assert weights.shape == (128, 2688)
     x = weights.float().reshape(128, -1, 8)
     scale = torch.exp2(torch.frexp(x.abs().amax(-1, keepdim=True))[1].float() - 5)
-    upper = (x / scale).round() * scale
+    coeff = (x / scale).round()
+    if os.getenv("CASCADE_GATE_CLIP", "0") == "1":
+        # A carry into bit five raises the exponent of the entire aligned
+        # product group. Leave that last unit in the exact low component.
+        coeff.clamp_(-31, 31)
+    upper = coeff * scale
     planes = torch.stack((upper, x - upper)).bfloat16()
     assert torch.equal(planes.float().sum(0), x)
     return planes.reshape(2, 128, 84, 32).permute(2, 0, 3, 1).reshape(5376, 128)
