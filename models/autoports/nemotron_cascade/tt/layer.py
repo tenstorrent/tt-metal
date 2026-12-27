@@ -185,8 +185,6 @@ def run(
                 page_pack = overlap_prefix = 0
             if not (expert_relay & 2):
                 local_relay = ring_finish = shared_tail = 0
-            if expert_relay:
-                assert relay_packet == 2 and line_exchange == 8
     if union_wave is None:
         union_wave = 2 if route_union else 0
     if trim_union is None:
@@ -658,6 +656,7 @@ def run(
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
         if expert_relay:
+            assert relay_packet == 2 and line_exchange == 8
             defines.append(("EXPERT_RELAY", "1"))
     if worker_offsets:
         # The generic cache key does not encode the offset in the slab.
