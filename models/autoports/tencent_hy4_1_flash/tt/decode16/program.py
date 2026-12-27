@@ -73,7 +73,7 @@ class Roles:
         self.own = free[:32]
 
 
-SWITCHES = dict(late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")])  # HY41_STEP16=page: the window's current page is read whole (DECODE16.md, "Page"); off until it has passed. HY41_STEP16=late: the new token's rows go to DRAM behind the marks others wait for; off until it has passed (DECODE16.md, "Late writes")
+SWITCHES = dict(late=[("KV_LATE", "1")], page=[("KV_PAGE", "1")])  # HY41_STEP16=page: the window's current page is read whole (DECODE16.md, "Page"); off: 0.09 ms at 32K with users spread, the limit was 0.1. HY41_STEP16=late: the new token's rows go to DRAM behind the marks others wait for; off until it has passed (DECODE16.md, "Late writes")
 
 
 def defines(items, bail=0):

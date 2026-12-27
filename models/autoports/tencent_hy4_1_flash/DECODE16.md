@@ -186,7 +186,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
 | Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms: dropped, 16 not timed |
-| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | about 0.4 so far, without waiting; boards 9 min | 0.15 ms at 32K, users spread | 0.148 and 0.076 against two plain loads: a repeat decides; bits equal so far |
+| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | about 0.6, without waiting; boards 17 min | 0.15 ms at 32K, users spread | 0.088 over 9 loads, limit 0.1: off |
 | Late writes (HY41_STEP16=late) | 1.0 | about 0.2, without waiting | 0.1 ms at 32K, bound 0.75 | bits equal, 0.01 ms: out |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
@@ -476,6 +476,20 @@ Hours: 0.5 estimated for the build and rule 1, 0.5 for the logits test.
 - Items at 32K, place 0 (us x number): experts 337.9 x 41 (1.93 per expert + 78.6), window 131.7 x 30, sparse 220.1 x 12, engram 85.0 x 4, dense 78.3. As in 1227_051432, so the ranking below ("What is left at 32K") stays as it is.
 
 **Rule for the repeat, 2026-12-27 14:32Z, before it runs:** three more loads of each build in turns, plain first, 32K only. The gain is the mean of all plain loads less the mean of all page loads at "spread", the three loads above included. Kept from 0.1 ms on, as before; below it `page` stays off, with no third run.
+
+**Repeat (621139c8c43, log 1227_143248_step16, rc 0): `page` stays off, 27 December 14:58Z.** 32K, the same step 96 times, ms; plain and page in turns, one process:
+
+| Place | plain, 3 loads | page, 3 loads | gain, these 6 loads | gain, all 9 loads (plain 5, page 4) |
+|---|---|---|---|---|
+| **spread** | 20.690, 20.687, 20.703 | 20.609, 20.609, 20.660 | 0.067 | **0.088** (20.720 against 20.632; limit 0.1) |
+| 0 | 21.378, 21.393, 21.378 | 21.350, 21.433, 21.385 | -0.006 | 0.009 |
+| 8 | 21.249, 21.255, 21.256 | 21.306, 21.194, 21.195 | 0.022 | 0.043 |
+| 24 | 21.566, 21.563, 21.564 | 21.361, 21.356, 21.334 | 0.214 | 0.225 |
+
+By the rule above that is the end of it: no third run. HY41_STEP16=page stays in the code, off, and does not change the default binaries. The window items agree: 0.09 ms at spread (128.1 against 125.1 us, x 30), 0.22 at place 24.
+It is a gain, only a small one: 100 free steps with all 16 users at the same, moving place take 0.13 ms less (21.71, 21.71, 21.81 against 21.58 three times). That is users who came in the same step.
+The logits test (tests/test_page16.py) was stopped while it loaded the weights (14:58Z): nothing depends on it. So whether `page` is right in all its cases is not shown; its checksums were equal in 28 of 28 comparisons with the plain build.
+Those comparisons do not yet meet the rule of 2026-12-27 14:50Z (the first build must give at least 20 different tokens per user in 256 steps): the plain build runs once more with the count (a4cc1f68425, queued).
 
 ### own_131k_b with 16 users (rule of 2026-12-27 14:33Z, before the run)
 The second text at 131,072 (REPORT.md), 3,072 of the model's own tokens behind 127,999, in rows 2 and 11 beside 14 other texts: `LONG16=own_131k_b tests/test_long16.py without`. The bounds are those of the text: KL mean at most 0.020, top-1 at least 95.0 over all 3,072 positions; row 11 bit for bit as row 2.
