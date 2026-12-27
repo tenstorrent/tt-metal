@@ -898,6 +898,7 @@ def sparse_sdpa_golden(
     v_dim,
     *,
     kv_format=None,
+    separate_kv=False,
     scale=None,
     cache_batch_idx=None,
     attention_sink=None,
@@ -913,14 +914,21 @@ def sparse_sdpa_golden(
     scale = q.shape[-1] ** -0.5 if scale is None else scale
     cache_batch_idx = int(_scalar(cache_batch_idx, 0))
     fmt = getattr(kv_format, "name", kv_format)
+    if separate_kv and (
+        fmt != "SCALED_FP8" or q.shape[-1] != v_dim or q.dtype != torch.bfloat16 or attention_sink is not None
+    ):
+        raise ValueError("Separate K and V require SCALED_FP8, BF16 queries of width v_dim and no attention sink")
     if fmt == "SCALED_FP8":
         if packed_kv is not None:
             kv = packed_kv
-        if q.shape[-1] == v_dim == 256 and kv.shape[-1] in (528, 656):
-            if attention_sink is not None:
-                raise ValueError("Separate K and V do not support an attention sink")
-            # [V | K] uses both halves of the scaled field. Score only K and ignore the optional RoPE tail.
-            kv = _unpack_scaled_fp8_kv(kv[..., :528], 2 * v_dim, 0)
+        if separate_kv:
+            # Score K only. Both cache views have [V | K | scales] before any unused BF16 rotary tiles.
+            latent = 2 * int(v_dim)
+            payload = latent + (latent // SCALE_BLOCK_WIDTH) * 4
+            tail = kv.shape[-1] - payload
+            if v_dim % SCALE_BLOCK_WIDTH or payload % 16 or tail < 0 or tail % (32 * 2):
+                raise ValueError("Invalid separate K and V packed row width or scale alignment")
+            kv = _unpack_scaled_fp8_kv(kv[..., :payload], latent, 0)
             q = torch.nn.functional.pad(q, (v_dim, 0))
         else:
             kv = _unpack_scaled_fp8_kv(kv, int(v_dim), q.shape[-1] - int(v_dim))

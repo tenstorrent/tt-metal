@@ -80,11 +80,17 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
     const auto kvs = kv.logical_shape();
     // kv is [B,1,T,K_DIM]: B == 1 normally; when indexed (cache_batch_idx set) B is the cache's batch slots
     // and cache_batch_idx selects one. q is always batch-1, so the selected slot serves the whole query.
+    const uint32_t packed_dim = attrs.separate_kv ? attrs.latent_width() : K_DIM;
     const uint32_t expected_kv_width =
-        attrs.has_scaled_kv() ? ::sparse_sdpa::packed_kv_payload_bytes(K_DIM, attrs.v_dim) : K_DIM;
+        attrs.has_scaled_kv() ? ::sparse_sdpa::packed_kv_payload_bytes(packed_dim, attrs.latent_width()) : K_DIM;
+    TT_FATAL(kvs.rank() == 4 && kvs[1] == 1, "kv must be [B,1,T,width] (got {})", kvs);
+    // A separate K already includes any rotary component. The same cache can be used
+    // directly or as a compact prefix ending after the scales.
+    const bool has_unused_rope = attrs.separate_kv && kvs[3] > expected_kv_width &&
+                                 (kvs[3] - expected_kv_width) % (tt::constants::TILE_WIDTH * sizeof(uint16_t)) == 0;
     TT_FATAL(
-        kvs.rank() == 4 && kvs[1] == 1 && (kvs[3] == expected_kv_width || t.has_separate_kv(attrs)),
-        "kv must be [B,1,T,{}] (got {})",
+        kvs[3] == expected_kv_width || has_unused_rope,
+        "kv must be [B,1,T,{}] before any unused RoPE tiles (got {})",
         expected_kv_width,
         kvs);
     TT_FATAL(kvs[2] > 0, "kv T (cache length) must be > 0");
@@ -130,15 +136,19 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
             TT_FATAL(kv_is_fp8, "SCALED_FP8 sparse KV format requires fp8_e4m3 byte storage");
             break;
     }
-    if (t.has_separate_kv(attrs)) {
+    if (attrs.separate_kv) {
+        TT_FATAL(
+            attrs.has_scaled_kv() && q.logical_shape()[-1] == attrs.v_dim,
+            "Separate K and V require SCALED_FP8 and query width equal to v_dim");
         TT_FATAL(!q_is_fp8 && !t.attention_sink, "Separate K and V require BF16 queries and no attention sink");
-    } else if (attrs.has_scaled_kv()) {
+    }
+    if (attrs.has_scaled_kv()) {
         TT_FATAL(
             attrs.v_dim % ::sparse_sdpa::SCALE_BLOCK_WIDTH == 0,
             "scaled KV v_dim must be divisible by {}",
             ::sparse_sdpa::SCALE_BLOCK_WIDTH);
         TT_FATAL(
-            ::sparse_sdpa::scaled_kv_rope_offset_is_aligned(attrs.v_dim),
+            ::sparse_sdpa::scaled_kv_rope_offset_is_aligned(attrs.latent_width()),
             "scaled KV scale/RoPE boundary must be {}-byte aligned (got v_dim={})",
             ::sparse_sdpa::PACKED_FIELD_ADDRESS_UNIT_BYTES,
             attrs.v_dim);
@@ -258,6 +268,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         std::bit_cast<uint32_t>(attrs.scale),
         attrs.v_dim,
         attrs.kv_format,
+        attrs.separate_kv,
         attrs.k_chunk_size,
         attrs.compute_kernel_config,
         t.q.logical_shape(),
@@ -308,7 +319,8 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    bool separate_kv) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -319,6 +331,7 @@ Tensor sparse_sdpa(
             .scale = scale,
             .v_dim = v_dim,
             .kv_format = kv_format,
+            .separate_kv = separate_kv,
             .k_chunk_size = k_chunk_size,
             .compute_kernel_config = compute_kernel_config,
             .cache_batch_idx = cache_batch_idx,
