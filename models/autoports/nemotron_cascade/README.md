@@ -59,3 +59,10 @@ bash "$model/qualify.sh" "$rev" "$out" sweep physical
 ```
 
 The driver binds each output directory to one commit. It rejects model overrides and refuses to overwrite any suite log. Each log identifies its actual snapshot with the device job log and results. The `physical` job takes its prompt seeds from the same run's HTTP sweep. After the [SWE audit](evals/README.md), run `bash "$model/qualify.sh" "$rev" "$out" gates`. This recomputes the seven checks in the run spec. Inspect the accuracy results, short evaluations and report-only Tau3 separately. Preserve failed runs and report any retest with its reason.
+
+To reproduce the eval timing and traffic tables, run the following from the checkout root. Supply the completed snapshot directories identified in the job logs. The tool reconciles each evaluator's start and stop times with the asynchronous device records and counts active rows, including results discarded after a request ended.
+
+```bash
+python -m "$mod.serving.eval_grid" "$short/gpqa10" "$short/swe2" "$diamond/gpqa198" "$pro/swe30" "$terminal/terminal"
+python -m "$mod.serving.grid" "$sweep/sweep.jsonl" --physical "$physical/job.log" --mixed "$validate/mixed.jsonl"
+```
