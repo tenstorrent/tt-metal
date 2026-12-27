@@ -19,6 +19,7 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 pkg=models/demos/nemochonk_flash_422b_a24b_preview
 donor=models/demos/deepseek_v3_d_p/tests
+common=models/demos/common/prefill/tests
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git rev-parse HEAD > "$results/commit"
     git status --porcelain > "$results/tree"
@@ -46,8 +47,12 @@ print(f"Verified {len(cases)} cases in {sys.argv[1]}")
 PY
 }
 # Keep one pytest process per device configuration. Check each constituent suite in the XML.
-run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_flat_gather test_kv_chunk_table" python -m pytest \
-    "$pkg/tests/host" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py"
+run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_flat_gather test_kv_chunk_table test_prefill_chunk test_prefill_producer_forwards test_prefill_runner_forwards test_glm_packed_cache_slots test_kda_migration_stages" python -m pytest \
+    "$pkg/tests/host" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py" \
+    "$common/test_prefill_chunk.py::test_packed_pipeline" "$common/test_prefill_producer_forwards.py::test_4x4_producer" \
+    "$common/test_prefill_runner_forwards.py::test_default_output_hook_keeps_last_kv_layer" \
+    "$donor/test_glm_packed_cache_slots.py::test_packed_cache_slots_match_runtime" \
+    "$donor/kimi_k3/test_kda_migration_stages.py::test_adapter_answers_match_the_published_table"
 TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa" python -m pytest \
     "$pkg/tests/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
     -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_vk or scaled_fp8_kv"

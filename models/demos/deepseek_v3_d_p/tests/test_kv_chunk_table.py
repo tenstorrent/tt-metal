@@ -45,6 +45,41 @@ def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, mon
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
 
 
+def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, indexed, window):
+    """Compare the published rows, adapter and migration driver against the model's independent layer schedule."""
+    from unittest.mock import patch
+
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.common.prefill.runners import prefill_producer
+    from models.demos.common.prefill.runners.migration_driver import _cache_plan
+
+    adapter = get_adapter(model)
+    layers = table.config(0).num_layers
+    tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
+    expected = [("kvpe", 576, kv_bytes)]
+    if indexed:
+        expected.append(("index", 128, 4 * 1088))
+    expected.extend([("kda_recurrent", None, 16384), ("kda_convolution", None, 384)])
+    with patch.multiple(prefill_producer, ADAPTER=adapter, NUM_LAYERS=layers):
+        plan = _cache_plan(table, None)
+    assert len(plan) == table.num_configs() == len(expected)
+    for cid, (kind, dim, size) in enumerate(expected):
+        cfg, entry = table.config(cid), plan[cid]
+        assert cfg.tensor_type == (tensor_type.Kv if dim else tensor_type.Snapshot)
+        assert cfg.chunk_size_bytes == size
+        assert entry["config_id"] == cid and entry["kind"] == adapter.cache_kind(cid) == kind
+        assert entry["head_dim"] == adapter.cache_head_dim(cid) == dim
+        ids = token_layers if dim else state_layers
+        rows = {i: i for i in ids if i < layers}
+        assert adapter.cache_layer_rows(cid, adapter.model_config.NUM_LAYERS) == {i: i for i in ids}
+        assert entry["rows"] == adapter.cache_layer_rows(cid, layers) == rows
+        assert {i for i in range(cfg.num_layers) if table.lookup(i, 0, 0, cid).size_bytes} == set(rows)
+        if not dim:
+            assert cfg.max_sequence_length == window
+        for length in (1, 32, 100, 56320):
+            assert all(adapter.layer_position_range(i, length) == (0, length if dim else window) for i in rows)
+
+
 @pytest.mark.parametrize("kv_row, snapshot_row", [(1, 0), (0, 1)], ids=["attention-last", "recurrent-last"])
 def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch, kv_row, snapshot_row):
     """KV Manager pairs configs by name; decode publishes K3 as "00"/"01"/"02"."""

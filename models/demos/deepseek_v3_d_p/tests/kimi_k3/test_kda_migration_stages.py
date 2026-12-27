@@ -241,7 +241,6 @@ _KVPE_STORAGE = {
         shape=(1, 1, 32, 656), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, buffer_aligned_page_size=lambda: 704
     ),
 }
-_TOKEN_CHUNK_BYTES = {("kimi_k3", "kvpe"): 18 * 1088, ("kimi_k3_1", "kvpe"): 32 * 704, ("kimi_k3_1", "index"): 4 * 1088}
 
 
 def _gathered(stage):
@@ -284,37 +283,22 @@ def _published_table(model, tmp_path, monkeypatch, num_layers=24) -> str:
 
 
 @pytest.mark.parametrize("num_layers", [24, 22], ids=["mla-last", "kda-last"])
-@pytest.mark.parametrize("model", ["kimi_k3", "kimi_k3_1"])
-def test_adapter_answers_match_the_published_table(model, num_layers, tmp_path, monkeypatch):
-    """Every config of the published table spans the model's layers and holds exactly the kind, layer rows, row
-    width and position window the adapter reports for it."""
-    adapter = get_adapter(model)
-    table = ttnn.experimental.disaggregation.import_from_protobuf_file(
-        _published_table(model, tmp_path, monkeypatch, num_layers)
-    )
+@pytest.mark.parametrize("model,kv_bytes,indexed", [("kimi_k3", 18 * 1088, False), ("kimi_k3_1", 32 * 704, True)])
+def test_adapter_answers_match_the_published_table(model, kv_bytes, indexed, num_layers, tmp_path, monkeypatch):
+    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import check_hybrid_table
 
-    tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
-    kinds = [adapter.cache_kind(i) for i in range(table.num_configs())]
-    assert kinds == ["kvpe", *(["index"] if model == "kimi_k3_1" else []), "kda_recurrent", "kda_convolution"]
-    assert adapter.cache_kind(table.num_configs()) == "other"
-    for config_id, kind in enumerate(kinds):
-        cfg = table.config(config_id)
-        assert cfg.num_layers == num_layers, kind
-        populated = {layer for layer in range(cfg.num_layers) if table.lookup(layer, 0, 0, config_id).size_bytes}
-        rows = adapter.cache_layer_rows(config_id, num_layers)
-        assert all(layer == row for layer, row in rows.items()) and populated == set(rows), kind
-        # Past this rank too: over the whole model, the identity on the layers of the config's kind.
-        ids = KimiK3Config.mla_layer_ids() if kind in ("kvpe", "index") else KimiK3Config.kda_layer_ids()
-        assert adapter.cache_layer_rows(config_id, KimiK3Config.NUM_LAYERS) == {layer: layer for layer in ids}, kind
-        head_dim = adapter.cache_head_dim(config_id)
-        if kind in ("kvpe", "index"):
-            assert cfg.tensor_type == tensor_type.Kv
-            assert cfg.chunk_size_bytes == _TOKEN_CHUNK_BYTES[(model, kind)]
-            assert head_dim == {"kvpe": 576, "index": 128}[kind]
-            assert all(adapter.layer_position_range(layer, 100) == (0, 100) for layer in rows)
-        else:
-            assert cfg.tensor_type == tensor_type.Snapshot and head_dim is None
-            assert all(adapter.layer_position_range(layer, 100) == (0, cfg.max_sequence_length) for layer in rows)
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(_published_table(model, tmp_path, monkeypatch, num_layers))
+    assert all(table.config(i).num_layers == num_layers for i in range(table.num_configs()))
+    assert get_adapter(model).cache_kind(table.num_configs()) == "other"
+    check_hybrid_table(
+        table,
+        model,
+        KimiK3Config.mla_layer_ids(),
+        KimiK3Config.kda_layer_ids(),
+        kv_bytes=kv_bytes,
+        indexed=indexed,
+        window=36_864,
+    )
 
 
 @pytest.mark.parametrize("model", ["kimi_k3", "kimi_k3_1"])
@@ -335,28 +319,6 @@ def test_kda_state_readback_walks_the_model_kda_configs(model, tmp_path, monkeyp
     first_kda = 2 if model == "kimi_k3_1" else 1
     assert walked == {(first_kda, "kda_recurrent"), (first_kda + 1, "kda_convolution")}
     assert {r["status"] for r in json.loads(out.read_text())["layers"]} == {"remote"}
-
-
-@pytest.mark.parametrize("model", ["kimi_k3", "kimi_k3_1"])
-def test_driver_cache_plan_follows_cache_kind(model, tmp_path, monkeypatch):
-    """The migration driver plans each published config by the adapter's `cache_kind`: rows on the model layer
-    axis, a decode width for the token caches only (kvpe, and K3.1's index cache at 01), none for the KDA
-    Snapshot configs (01/02 on K3, 02/03 on K3.1), which its dump skips and its byte verify walks whole."""
-    from models.demos.common.prefill.runners import prefill_producer
-    from models.demos.common.prefill.runners.migration_driver import _cache_plan
-
-    adapter = get_adapter(model)
-    table = ttnn.experimental.disaggregation.import_from_protobuf_file(_published_table(model, tmp_path, monkeypatch))
-    monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
-    monkeypatch.setattr(prefill_producer, "NUM_LAYERS", 24)
-
-    mla = [layer for layer in KimiK3Config.mla_layer_ids() if layer < 24]
-    kda = [layer for layer in KimiK3Config.kda_layer_ids() if layer < 24]
-    index = [("index", mla, 128)] if model == "kimi_k3_1" else []
-    expected = [("kvpe", mla, 576), *index, ("kda_recurrent", kda, None), ("kda_convolution", kda, None)]
-    plan = _cache_plan(table, None)
-    assert [entry["config_id"] for entry in plan] == list(range(len(expected)))
-    assert [(entry["kind"], sorted(entry["rows"]), entry["head_dim"]) for entry in plan] == expected
 
 
 def test_producer_scores_the_k31_index_cache_against_the_trace(tmp_path, monkeypatch):

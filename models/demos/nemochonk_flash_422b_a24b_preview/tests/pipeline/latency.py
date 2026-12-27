@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-from dataclasses import replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -16,7 +15,7 @@ import numpy as np
 
 import ttnn
 from models.demos.common.prefill.runners import prefill_producer as producer
-from models.demos.common.prefill.tests.test_prefill_producer_forwards import run as collect_forwards
+from models.demos.common.prefill.tests.producer_inputs import fixed_forwards
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
     check_boundary_completions,
     check_worker_descriptor,
@@ -32,21 +31,7 @@ def queued_forwards(length, users, width):
         raise ValueError("Invalid Flash queue size or input length")
     if width not in (1, 4) or width != producer.FORWARD_CHUNKS or producer.CHUNK_SIZE != CHUNK:
         raise ValueError("Queue width and chunk size must match the worker")
-    cfg = replace(
-        producer._config_from_env(),
-        num_users=users,
-        max_requests=users,
-        duration_s=float("inf"),
-        p_gap=0,
-        p_burst=0,
-        multi_turn_prob=0,
-        interleave="round_robin",
-        slot_lengths=dict.fromkeys(range(users), length),
-    )
-    batches, stats = collect_forwards(cfg)
-    if stats.completed != users or stats.total_chunks != users * ((length + CHUNK - 1) // CHUNK):
-        raise RuntimeError("Incomplete Flash request queue")
-    return batches
+    return fixed_forwards([length] * users)
 
 
 def _checked_events(length, users, submit, events):

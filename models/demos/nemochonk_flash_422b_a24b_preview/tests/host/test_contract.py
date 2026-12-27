@@ -2,20 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-import struct
 from collections import Counter
 from pathlib import Path
 
 import pytest
 import torch
 
-from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_real_counts
-from models.demos.common.prefill.prefill_chunk import (
-    PrefillChunk,
-    decode_forward_metadata,
-    pack_forward_metadata,
-    pad_chunks,
-)
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import normalize
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import fp8_roundtrip, stable_topk
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import dequantize_mxfp4
@@ -95,28 +88,6 @@ def test_stage(cfg, rank, expect_error):
                     owned[segment] = (row, col, shard)
         assert sorted(owned) == list(range(40 * width))
         assert len(set(owned.values())) == len(owned)
-
-
-@pytest.mark.parametrize("width,live", [(1, 1), (4, 1), (4, 2), (4, 3), (4, 4)])
-def test_rotations(cfg, width, live):
-    stage = FlashStage.build(cfg, 0, forward_chunks=width, users=16)
-    assert stage.token_slots() == 16 + (width == 4)
-    for offset in range(0, 2560, 32):
-        starts = [offset + 32 * i for i in range(width)]
-        tokens = [range(s, s + 2560) for s in starts]
-        chunks = pad_chunks([PrefillChunk(i, s, s + 641) for i, s in enumerate(starts[:live])], width)
-        updated = stage.validate_forward(chunks, prefix_lengths=dict(enumerate(starts[:live])))
-        assert updated == {i: s + 641 for i, s in enumerate(starts[:live])}
-        raw = pack_forward_metadata(chunks, width)
-        assert len(raw) == {1: 12, 4: 56}[width]
-        assert decode_forward_metadata(list(struct.unpack("<" + "i" * (len(raw) // 4), raw)), width) == chunks
-        packed = pack_forward_tokens(tokens, starts, 4)
-        for i, s in enumerate(starts):
-            counts = rotated_chunk_real_counts(s, 641, 4, 640)
-            for row in range(4):
-                lo = (row * width + i) * 640
-                want = [p for p in tokens[i] if p // 640 % 4 == row]
-                assert packed[lo : lo + 640] == want and counts[row] == sum(p < s + 641 for p in want)
 
 
 def test_forward_guards(cfg, expect_error):

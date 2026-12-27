@@ -29,12 +29,7 @@ from unittest.mock import Mock, create_autospec
 import pytest
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import (
-    EMPTY_CHUNK,
-    PrefillChunk,
-    packed_forward_capabilities,
-    packed_forward_refusals,
-)
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDAProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.kda import ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
@@ -540,54 +535,6 @@ def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adap
 
 
 # --- Kimi-K3.1 packed forwards: a DSA indexer per layer, no indexer indices between ranks ---
-
-
-def _k31_params(forward_chunks, use_trace, num_users=4):
-    from models.demos.common.prefill.adapter import PrefillRunParams
-
-    return PrefillRunParams(
-        mesh_shape=(8, 4),
-        num_layers=24,
-        first_layer_idx=0,
-        is_first_rank=True,
-        is_last_rank=False,
-        max_seq_len=8 * 5120,
-        chunk_size=5120,
-        num_users=num_users,
-        capacity_factor=8,
-        num_links=2,
-        gate_mode_name="DEVICE_FP32",
-        kv_only_last_layer=False,
-        weight_cache_path=None,
-        tp_shard_kv=True,
-        use_trace=use_trace,
-        forward_chunks=forward_chunks,
-    )
-
-
-def test_k31_adapter_packs_on_pp4():
-    """K3.1 packs, traced and with per-chunk D2H acks (the runner's kimi_k3_1_packed.json run). Its PP4 split passes no
-    indexer indices (every DSA layer owns its indexer), so the runner's multi-rank check (indexer_indices = num_ranks
-    > 1 and passes_indexer_indices) refuses nothing."""
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
-
-    assert KimiK31Adapter.supports_packed_forward
-    assert not KimiK31Adapter.passes_indexer_indices
-    caps = packed_forward_capabilities(KimiK31Adapter)
-    assert packed_forward_refusals(2, indexer_indices=KimiK31Adapter.passes_indexer_indices, **caps) == []
-    assert packed_forward_refusals(2, use_trace=True, d2h_acks=True, **caps) == []
-    # No MTP or drafter on K3.1's packed path.
-    assert packed_forward_refusals(2, mtp_levels=1, **caps)
-
-
-@pytest.mark.parametrize("forward_chunks,use_trace,extra", [(1, True, 0), (2, False, 0), (2, True, 1)])
-def test_k31_cache_slots_hold_the_traced_scratch_slot(forward_chunks, use_trace, extra):
-    """Every K3.1 KV cache, the DSA index cache included (allocate_kv_cache sizes both from kv_cache_slots), holds the
-    traced packed forward's scratch slot, which an empty chunk position writes."""
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
-
-    params = _k31_params(forward_chunks, use_trace)
-    assert KimiK31Adapter().kv_cache_slots(params) == params.num_users + extra
 
 
 class _GuardsPassed(Exception):

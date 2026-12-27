@@ -11,17 +11,16 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import CONFIGS,
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS, build_table, validate_slab_ranges
 
 
-def test_shared_cache_contract(cfg):
-    """Two 32-token caches and the K3.1 single-window recurrent tables."""
+def test_table(tmp_path, cfg, monkeypatch):
+    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import check_hybrid_table
+
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parents[1] / "fixtures"))
+    table, _ = verify_table(tmp_path, users=2, depth=2560 + 32)
     layout = KvLayout(cfg, range(52), 1048576, 16)
-    assert [layout.record_bytes(i) for i in range(4)] == [32 * 704, 4 * 1088, 16384, 384]
+    check_hybrid_table(table, "mistral_5_flash", layout.dsa, layout.gdp, kv_bytes=32 * 704, indexed=True, window=28160)
     assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
     assert [layout.extent(i) for i in range(4)] == [1048576] * 2 + [28160, 28160]
     assert [layout.segments(i) for i in (2, 3)] == [80, 440]
-
-
-def test_table(tmp_path):
-    verify_table(tmp_path, users=2, depth=2560 + 32)
 
 
 def test_export_sidecars_preserve_stage_order(tmp_path, expect_error):
@@ -96,59 +95,16 @@ def test_bad_layout(expect_error, cfg):
             build_table(cfg, metadata, users=1, depth=2560)
 
 
-def test_producer_scores_every_layer_and_rejects_mismatched_tokens(tmp_path, monkeypatch, expect_error):
-    import json
-    from types import SimpleNamespace
-
-    import torch
-    from safetensors.torch import save_file
-
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt import validation
-
-    table = SimpleNamespace(num_configs=lambda: len(CONFIGS), config_name=CONFIGS.__getitem__)
-    device_map = {divmod(i, 16): i for i in range(32)}
-    args = dict(table=table, device_map=device_map, slot_id=7, real_len=3, trace_dir=tmp_path, read_chunks=None)
-    (tmp_path / "manifest.json").write_text(json.dumps({"tokens": [7, 5, 4], "chunk_size": 2560}))
-    metadata = tmp_path / "metadata.json"
-    metadata.write_text(json.dumps({"token_ids": [4, 5, 7]}))
-    with expect_error(ValueError, "producer token IDs"):
-        validation.check_slot(**args)
-    metadata.write_text(json.dumps({"token_ids": [7, 5, 4]}))
-    seen = []
-    expected = torch.arange(3).float()
-    for i in range(52):
-        save_file({"post.key": expected}, tmp_path / f"0-L{i}.safetensors")
-
-    def decoded(layer, length, geo, read):
-        seen.append(layer)
-        return {"key": expected * (2 if layer == 0 else 1)}
-
-    monkeypatch.setattr(validation, "decode_layer", decoded)
-    with expect_error(ValueError, "slot 7 failed 1 state checks"):
-        validation.check_slot(**args)
-    assert seen == list(range(52))
-    monkeypatch.setattr(validation, "decode_layer", lambda *_: {"key": expected})
-    assert validation.check_slot(**args) == {"key": 1.0}
-    # Layer zero's error must be caught on the first stage. Rank one
-    # must only access the 26 layers local to its own mesh.
-    monkeypatch.setattr(validation, "decode_layer", decoded)
-    seen.clear()
-    args.update(num_ranks=2, rank=0, device_map={k: v for k, v in device_map.items() if k[0] == 0})
-    with expect_error(ValueError, "failed 1 state checks"):
-        validation.check_slot(**args)
-    assert seen == list(range(26))
-    args.update(rank=1, device_map={k: v for k, v in device_map.items() if k[0] == 1})
-    assert validation.check_slot(**args) == {"key": 1.0}
-    assert seen == list(range(52))
-    args["device_map"][(1, 15)] = args["device_map"][(1, 14)]
-    with expect_error(ValueError, "16 distinct chips"):
-        validation.check_slot(**args)
-    with expect_error(ValueError, "stage-local validators"):
-        validation.validation_layers(device_map, 0, 3)
-
-
-@pytest.mark.parametrize("rank", (0, 1))
-def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkeypatch, expect_error, rank, cfg):
+@pytest.mark.parametrize(
+    "rank,ranks,start,end,target,field",
+    [
+        (0, 1, 0, 52, 0, "gdp_state"),
+        (0, 2, 0, 26, 23, "value"),
+        (1, 2, 26, 52, 27, "value"),
+    ],
+)
+def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, start, end, target, field, cfg):
+    """Check all local fields and catch a scale error even when correlation is perfect."""
     import json
     from types import SimpleNamespace
 
@@ -160,7 +116,7 @@ def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkey
 
     adapter = SimpleNamespace(name="mistral_5_flash", load_hf_config=lambda: SimpleNamespace(**cfg))
     monkeypatch.setattr(producer, "ADAPTER", adapter)
-    devices = {(rank, i): rank * 16 + i for i in range(16)}
+    devices = {divmod(i, 16): i for i in range(32) if ranks == 1 or i // 16 == rank}
     monkeypatch.setattr(producer, "_read_device_map", lambda *args, **kwargs: devices)
     monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(tmp_path))
     for name in ("PREFILL_PCC_GOLDEN_LEN", "PREFILL_KV_ERROR_BARS"):
@@ -168,32 +124,56 @@ def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkey
     table = SimpleNamespace(num_configs=lambda: len(CONFIGS), config_name=CONFIGS.__getitem__)
     tokens = [5, 3, 7]
     (tmp_path / "manifest.json").write_text(json.dumps({"tokens": tokens, "chunk_size": 2560}))
-    (tmp_path / "metadata.json").write_text(json.dumps({"token_ids": tokens}))
+    seen = []
+
+    def decoded(layer, *_):
+        seen.append(layer)
+        return states[layer]
+
+    def check():
+        return validation.check_slot(table, devices, 7, 3, tmp_path, read_chunks=None, rank=rank, num_ranks=ranks)
+
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps({"token_ids": tokens[::-1]}))
+    with expect_error(ValueError, "producer token IDs"):
+        check()
+    metadata.write_text(json.dumps({"token_ids": tokens}))
     stats = SimpleNamespace(resident={7: SimpleNamespace(real_len=3)})
-    layers = list(range(rank * 26, rank * 26 + 26))
+    layers = list(range(start, end))
     reference = torch.arange(3).float()
     states = {}
     for i in layers:
         keys = ("key", "value", "index_key") if i in validation.FlashConfig.DSA_LAYERS else ("gdp_state", "conv_state")
         states[i] = {key: reference for key in keys}
         save_file({"post." + key: reference.clone() for key in keys}, tmp_path / f"0-L{i}.safetensors")
-    monkeypatch.setattr(validation, "decode_layer", lambda i, *args: states[i])
-    target = (23, 27)[rank]
+    monkeypatch.setattr(validation, "decode_layer", decoded)
     for scale in (2, 1):
         # Scaling changes NRMSE while preserving correlation. The shared PCC minimum alone cannot catch it.
-        states[target]["value"] = reference * scale
-        ok = producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=2)
+        states[target][field] = reference * scale
+        seen.clear()
+        if scale == 1:
+            assert check() == dict.fromkeys(("key", "value", "index_key", "gdp_state", "conv_state"), 1.0)
+        else:
+            with expect_error(ValueError, "slot 7 failed 1 state checks"):
+                check()
+        assert seen == layers
+        ok = producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=ranks)
         verdict = json.loads((tmp_path / f"rank{rank}.json").read_text())
         assert ok is verdict["ok"] is (scale == 1)
         assert verdict["min_pcc"] == 1.0 and verdict["slots_checked"] == 1
         checks = verdict["kv_error_bars"]
         assert checks["layers"] == layers and checks["lengths"] == {"7": 3}
         assert len(checks["failures"]) == scale - 1
-        assert sum(len(fields["7"]) for fields in checks["measured"].values()) == 58
-        assert checks["measured"][str(target)]["7"]["value"] == {"pcc": 1.0, "nrmse": scale - 1}
-    del states[target]["value"]
+        assert sum(len(fields["7"]) for fields in checks["measured"].values()) == 116 // ranks
+        assert checks["measured"][str(target)]["7"][field] == {"pcc": 1.0, "nrmse": scale - 1}
+    del states[target][field]
     with expect_error(ValueError, "Unexpected Flash state fields"):
-        producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=2)
+        producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=ranks)
+    devices[rank, 15] = devices[rank, 14]
+    with expect_error(ValueError, "distinct chips"):
+        check()
+    with expect_error(ValueError, "stage-local validators"):
+        validation.validation_layers(devices, 0, 3)
 
 
 @pytest.mark.parametrize("length", [1, 16, 31, 32, 33, 127, 128, 129, 159, 160, 161, 639, 640, 641, 1360, 2559, 2560])

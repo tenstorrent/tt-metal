@@ -7,6 +7,7 @@ pushes and bytes) and packed (every forward meets the order contract)."""
 import math
 import random
 import struct
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,6 +26,7 @@ from models.demos.common.prefill.prefill_chunk import (
     validate_chunks,
 )
 from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.common.prefill.tests.producer_inputs import fixed_forwards, manifest_producer, run
 
 C = 1024
 MAX_SEQ_LEN = 8 * C
@@ -59,17 +61,6 @@ def make_cfg(**kw):
     )
     base.update(kw)
     return producer.ProducerConfig(**base)
-
-
-def run(cfg):
-    forwards = []
-
-    def push_fn(pushes):
-        forwards.append(list(pushes))
-        return 0.0
-
-    stats = producer.run_schedule(cfg, push_fn=push_fn, now_fn=lambda: 0.0, sleep_fn=lambda s: None)
-    return forwards, stats
 
 
 # run_schedule pushes (slot, chunk_idx, start, end, actual_isl) recorded before packed forwards existed.
@@ -578,31 +569,46 @@ def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkey
         assert turns(length)[1][0].actual_start == resume
 
 
-@pytest.mark.parametrize("forward_chunks", [1, 4])
-@pytest.mark.parametrize("length,tail", [(1048512, 1472), (1048576, 1536)])
-def test_recurrent_tail_and_padded_depth(monkeypatch, forward_chunks, length, tail, expect_error):
-    # Both the 64-aligned prefill/decode cut and the direct prefill reach
-    # the same last window, with no overlap and a distinct logical end.
-    monkeypatch.setattr(producer, "CHUNK_SIZE", 2560)
-    monkeypatch.setattr(producer, "MAX_SEQ_LEN", 1064960)
-    cfg = make_cfg(
-        num_users=1,
-        max_requests=1,
-        forward_chunks=forward_chunks,
-        slot_lengths={0: length},
-        logical_context_tokens=1048576,
-        requires_exact_prefix=True,
-    )
-    forwards, stats = run(cfg)
-    chunks = [p for ps in forwards for p in ps]
-    assert len(chunks) == stats.total_chunks == 410
-    assert [p.actual_start for p in chunks] == list(range(0, length, 2560))
-    last = chunks[-1]
-    assert last.actual_end == stats.resident[0].real_len == length
-    assert last.actual_end - last.actual_start == tail
-    cfg.slot_lengths[0] = 1048577
-    with expect_error(ValueError, "logical context"):
-        run(cfg)
+@pytest.mark.parametrize(
+    "profile,model,width",
+    [
+        ("glm53_4x4", "glm_5_3", 1),
+        ("glm53_4x4_packed4", "glm_5_3", 4),
+        ("kimi_k3_1", "kimi_k3_1", 1),
+        ("kimi_k3_1_packed", "kimi_k3_1", 4),
+        ("mistral_large_4_4x4", "mistral_large_4", 1),
+        ("mistral_5_flash_4x4", "mistral_5_flash", 1),
+        ("mistral_5_flash_4x4_packed", "mistral_5_flash", 4),
+    ],
+)
+def test_4x4_producer(profile, model, width, expect_error):
+    """The 1M context and the decode handoff end at different cuts in the last physical chunk."""
+    manifests = Path(__file__).resolve().parents[3] / "deepseek_v3_d_p/tt/runners/manifests"
+    with manifest_producer(manifests / f"{profile}.json") as env:
+        cfg = producer._config_from_env()
+        assert producer.ADAPTER.name == model and cfg.forward_chunks == width
+        assert producer.NUM_ACK_LAYERS == producer.ADAPTER.model_config.NUM_LAYERS
+        assert producer.SP_FACTOR == int(env["PREFILL_TP"]) == 4
+        assert "PREFILL_SP_AXIS" not in env and all(isinstance(v, str) for v in env.values())
+        assert env["PREFILL_USE_TRACE"] == env["PREFILL_LAYER_ACK_D2H"] == env["PREFILL_TP_SHARD_KV"] == "1"
+        # Align to a full 2,560-token chunk and to 16 chips x 32 tokens x 8 DRAM banks.
+        assert producer.CHUNK_SIZE == 2560 and producer.MAX_SEQ_LEN == 1_064_960
+        for length, count, tail in [
+            (1, 1, 1),
+            (50000, 20, 1360),
+            (51200, 20, 2560),
+            (1048512, 410, 1472),
+            (1048576, 410, 1536),
+        ]:
+            forwards = fixed_forwards([length])
+            chunks = [p for ps in forwards for p in ps]
+            assert [len(ps) for ps in forwards] == [min(width, count - i) for i in range(0, count, width)]
+            assert [p.actual_start for p in chunks] == list(range(0, length, 2560))
+            assert all(p.actual_isl == length and p.slot_id == 0 for p in chunks)
+            assert chunks[-1].actual_end == length and chunks[-1].actual_start == length - tail
+        if cfg.logical_context_tokens:
+            with expect_error(ValueError, "logical context"):
+                fixed_forwards([cfg.logical_context_tokens + 1])
 
 
 @pytest.mark.parametrize("forward_chunks", [1, 4])

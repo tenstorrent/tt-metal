@@ -14,6 +14,6 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import DEPTH
 @pytest.mark.parametrize("width", [1, 4])
 def test_all_slots(tmp_path, width):
     # The private F4 scratch is never exported.
-    records = verify_table(tmp_path, users=FlashConfig.MAX_USERS, depth=DEPTH, width=width)
+    _, records = verify_table(tmp_path, users=FlashConfig.MAX_USERS, depth=DEPTH, width=width)
     assert sum(r["entries"] for r in records) == 807_232 * FlashConfig.MAX_USERS
     assert all(r["owners"] == 16 for r in records)
