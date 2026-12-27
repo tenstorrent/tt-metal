@@ -533,7 +533,7 @@ KernelRunArgs chip_run_args(
             words.size(),
             kFabricConnectionWords);
         words.resize(kFabricConnectionWords, 0u);
-        run_args.runtime_array_arg_values["fabric_connections"][core] = std::move(words);
+        run_args.runtime_array_arg_values["fabric_connections"][core] = words;
     }
     return run_args;
 }
