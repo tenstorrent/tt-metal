@@ -729,7 +729,8 @@ def run(
         defines.append(("TP_FP32", "1"))
     if attention_mode >= 3 and mode == "ATTENTION":
         gather_mode = os.getenv("CASCADE_ATTENTION_GATHER", "0")
-        gather = (3 if batch == 1 else 2) if gather_mode == "auto" else int(gather_mode)
+        # Paired RMS is faster until the B16 ring can take over.
+        gather = (2 if batch == 16 else 3) if gather_mode == "auto" else int(gather_mode)
         if gather not in range(4):
             raise ValueError("Attention gather flags are 1 for paired RMS and 2 for direct queries")
         if gather:
