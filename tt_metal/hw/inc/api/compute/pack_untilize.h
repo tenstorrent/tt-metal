@@ -22,6 +22,12 @@ namespace ckernel {
 
 namespace pack_untilize_detail {
 
+#if defined(ARCH_BLACKHOLE) && defined(TRISC_PACK)
+// Records whether the active pack_untilize init configured unpack-to-dest mode so
+// pack_untilize_block dispatches the matching execute path without re-reading format tables.
+inline bool pack_untilize_u2d_mode = false;
+#endif
+
 template <
     uint32_t block_ct_dim,
     uint32_t full_ct_dim,
@@ -47,20 +53,23 @@ ALWI void pack_untilize_dest_init_impl(
     PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
 #ifdef ARCH_BLACKHOLE
     PACK(([&] {
-        if constexpr (is_fp32_dest_acc_en) {
+        if constexpr (is_fp32_dest_acc_en && UnpackToDestEn) {
+            bool u2d = false;
             if (check_unpack_to_dest) {
-                const std::uint32_t in_df = masked_data_format(unpack_src_format[get_operand_id(icb)]);
-                if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
-                    llk_pack_untilize_init<
-                        block_ct_dim,
-                        full_ct_dim,
-                        false /*diagonal*/,
-                        narrow_row,
-                        row_num_datums,
-                        dense,
-                        true /*unpack_to_dest*/>(ocb);
-                    return;
-                }
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
+                u2d = (in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32));
+            }
+            pack_untilize_u2d_mode = u2d;
+            if (u2d) {
+                llk_pack_untilize_init<
+                    block_ct_dim,
+                    full_ct_dim,
+                    false /*diagonal*/,
+                    narrow_row,
+                    row_num_datums,
+                    dense,
+                    true /*unpack_to_dest*/>(ocb);
+                return;
             }
         }
         llk_pack_untilize_init<
@@ -319,9 +328,8 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
         PACK((llk_packer_wait_for_math_done()));
 #ifdef ARCH_BLACKHOLE
         PACK(([&] {
-            if constexpr (is_fp32_dest_acc_en) {
-                const std::uint32_t in_df = masked_data_format(unpack_src_format[get_operand_id(icb)]);
-                if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
+            if constexpr (is_fp32_dest_acc_en && UnpackToDestEn) {
+                if (pack_untilize_detail::pack_untilize_u2d_mode) {
                     llk_pack_untilize<
                         block_ct_dim,
                         full_ct_dim,

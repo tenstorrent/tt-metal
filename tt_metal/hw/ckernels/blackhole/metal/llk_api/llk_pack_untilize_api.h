@@ -102,7 +102,7 @@ inline void llk_pack_untilize_impl(
 
     for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt++) {
         _llk_pack_untilize_<block_ct_dim, full_ct_dim, narrow_row, tile_dst_ct_offset, dense, unpack_to_dest>(
-            pack_tile_addr, num_faces, block_rt * block_ct_dim + tile_dst_rt_offset);
+            pack_tile_addr, num_faces, block_rt * block_ct_dim + tile_dst_rt_offset, face_r_dim);
 
         pack_tile_addr += page_stride;
     }

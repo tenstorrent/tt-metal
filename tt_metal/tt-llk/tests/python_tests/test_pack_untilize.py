@@ -399,3 +399,57 @@ def test_pack_untilize_fp32_block_boundary(
         0,
         block_ct_dim=block_ct_dim,
     )
+
+
+# Boundary cases around Blackhole's 256 KiB carried output-Y window (Ch1.Y * Ch1.Ystride):
+# - ct=64 (FP32), ct=128 (BF16), ct=256 (FP8) sit at the exact 256 KiB boundary and take Ch1.Ystride;
+# - ct=72 (FP32) and ct=136 (BF16) exceed 256 KiB and fall back to CFGSHIFTMASK replay.
+@pytest.mark.parametrize(
+    "formats,dest_acc,input_dimensions,block_ct_dim",
+    [
+        (
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            DestAccumulation.No,
+            [32, 4096],
+            8,
+        ),
+        (
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            DestAccumulation.No,
+            [32, 4352],
+            8,
+        ),
+        (
+            InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+            DestAccumulation.Yes,
+            [32, 2048],
+            4,
+        ),
+        (
+            InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+            DestAccumulation.Yes,
+            [32, 2304],
+            4,
+        ),
+        (
+            InputOutputFormat(DataFormat.Fp8_e4m3, DataFormat.Fp8_e4m3),
+            DestAccumulation.No,
+            [32, 8192],
+            8,
+        ),
+    ],
+)
+def test_pack_untilize_wide_ystride_boundary(
+    formats, dest_acc, input_dimensions, block_ct_dim
+):
+    if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+        pytest.skip("Blackhole 256 KiB carried output-Y window boundary test")
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        PACK_UNTILIZE_FULL_TILE,
+        input_dimensions,
+        DestSync.Half,
+        0,
+        block_ct_dim=block_ct_dim,
+    )
