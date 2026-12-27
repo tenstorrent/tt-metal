@@ -5,20 +5,14 @@
 
 import json
 import os
+from itertools import chain
 from pathlib import Path
-from statistics import median
-from types import SimpleNamespace
 
 import pytest
-import torch
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
-    LONG_CACHE_TOKENS,
-    WARM_CACHE_TOKENS,
-    prefix_chunk_input,
-)
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import LONG_CACHE_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
@@ -33,48 +27,20 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits impo
     moe_fixture_starts,
     moe_replay_groups,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import prefix_steps
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_block import (
     gdp_state_hash,
     measure_block,
     measure_moe_case,
+    moe_inputs,
     put_block_input,
     record_block,
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
-
-
-def _dsa_steps(mesh, attention, cache, first):
-    """Use the same K3.1/GLM prefix generator and single slot for each projection pass."""
-    yield 0, first
-    direction = torch.randn(5632, generator=torch.Generator().manual_seed(999))
-
-    def seeded(pos):
-        return prefix_chunk_input(
-            mesh,
-            SimpleNamespace(hidden_size=5632),
-            pos,
-            chunk=CHUNK,
-            shard_dims=[-2, -1],
-            prompt_direction=direction,
-        )
-
-    span = 0
-    for length in (WARM_CACHE_TOKENS, LONG_CACHE_TOKENS, LAST_FULL_START):
-        for start in range(span, length, CHUNK):
-            previous = seeded(start)
-            attention.indexer.write_k(
-                previous, 640, start, cache_user_id=1, index_kbuf=cache.index_key, actual_end=start + CHUNK
-            )
-            q = attention.write_kv(previous, cache, 1, start, start + CHUNK)
-            ttnn.deallocate(q)
-            ttnn.deallocate(previous)
-        x = seeded(length)
-        yield length, x
-        ttnn.deallocate(x)
-        span = length
 
 
 def _cases():
@@ -106,123 +72,72 @@ def test_block_perf(mesh_device, device_params, block, i, request):
 def _measure_block(mesh, device_params, block, i, request):
     root = Path(os.environ["M5_CHECKPOINT"])
     inputs = Path(os.environ["M5_BLOCK_INPUTS"])
-    if block == "moe":
-        starts = moe_fixture_starts(int(os.getenv("M5_MOE_START", "0")), int(os.getenv("M5_MOE_CHUNKS", "1")))
-    else:
-        starts = (0,)
-    if block != "moe":
-        values, source = load_inputs(inputs, root, i, starts[0])
+    payload = device_params["fabric_router_config"].max_packet_payload_size_bytes
     ref = NemoChonkReference(root, layers=[i])
-    stage = FlashStage.build(ref.cfg, i // 26, forward_chunks=1, users=16)
-
-    def put(x):
-        return put_block_input(mesh, x)
-
-    groups = [(inputs, starts, None)]
+    results, failures = [], []
     try:
-        if block == "moe" and os.getenv("M5_MOE_EXTRA_REPLAYS"):
-            groups = moe_replay_groups(
-                inputs, starts, os.environ["M5_GOLDEN"], json.loads(os.environ["M5_MOE_EXTRA_REPLAYS"])
-            )
-        folder = routed_cache(mesh, ref.ckpt) if block == "moe" else None
-        layer = FlashLayer(mesh, ref.cfg, stage, i, ref.w[i], cache_path=folder)
-        if block == "dsa":
-            request.addfinalizer(layer.attention.release_sparse_mla_overlap_manager)
-        cases = []
-        if block == "ffn":
-            x = put(values["ffn_norm"])
-            cases.append((0, lambda: layer.feed_forward(x), values["mlp_out"]))
-        elif block == "gdp":
-            state = StageState.allocate(mesh, stage)
-            x = put(values["attn_norm"])
-
-            def run():
-                return layer.attention.forward_slot(x, state, layer=layer.local, slot=1, start=0)
-
-            cases.append((0, run, values["attn_out"]))
-        elif block == "dsa":
-            state = StageState.allocate(mesh, stage)
-            x = put(values["attn_norm"])
-
-        failures = []
-        results = []
-
-        def report(start, fn, target, reset=None, *, attention=None):
-            payload = device_params["fabric_router_config"].max_packet_payload_size_bytes
-            r, _ = measure_block(
-                mesh,
-                fn,
-                block,
-                target,
-                reset,
-                start=start,
-                payload_bytes=payload,
-                attention=attention,
-                state_hash=(lambda: gdp_state_hash(state, layer.local, start + CHUNK)) if block == "gdp" else None,
-            )
-            r.update(
-                layer=i, block=block, start=start, tokens=CHUNK, source=source, trace_median_ms=median(r["replay_ms"])
-            )
-            r["fabric_payload_bytes"] = payload
-            if block == "dsa":
-                att = attention
-                r.update(
-                    kv_transfer="dispatch" if att._full_layer_dispatches(start, None) else "overlap",
-                    scratch_rows=att._sparse_kv_gather_buffer.shape[2],
-                )
-            record_block(r, results, failures)
-
         if block == "moe":
-            for folder, offsets, replay in groups:
-                for start in offsets:
-                    values, source = load_inputs(folder, root, i, start)
-                    if replay is not None and replay["records"][f"{start}-L{i}"] != source:
-                        raise ValueError("MoE fixture does not match the original replay inputs")
-                    projected = values.get("routed_projected_v1")
-                    if projected is None:
-                        projected = stored_routed(
-                            ref, i, values["shortcut"], values["router"], cache=layer.feed_forward.cache
-                        )
-                    packed = values["shared_out"] + projected
-                    row = measure_moe_case(
-                        mesh,
-                        layer.feed_forward,
-                        i,
-                        start,
-                        source,
-                        device_params["fabric_router_config"].max_packet_payload_size_bytes,
-                        values["shortcut"],
-                        values["ffn_norm"],
-                        values["router"],
-                        values["shared_out"] + values["routed_out"],
-                        packed,
-                    )
-                    record_block(row, results, failures)
-        for start, fn, target in cases:
-            report(start, fn, target)
+            starts = moe_fixture_starts(int(os.getenv("M5_MOE_START", "0")), int(os.getenv("M5_MOE_CHUNKS", "1")))
+            extra = os.getenv("M5_MOE_EXTRA_REPLAYS")
+            groups = (
+                moe_replay_groups(inputs, starts, os.environ["M5_GOLDEN"], json.loads(extra))
+                if extra
+                else [(inputs, starts, None)]
+            )
+            moe = FlashMoE(mesh, i, ref.w[i], cache_path=routed_cache(mesh, ref.ckpt))
+            for start, values, source in moe_inputs(root, i, groups):
+                projected = values.get("routed_projected_v1")
+                if projected is None:
+                    projected = stored_routed(ref, i, values["shortcut"], values["router"], cache=moe.cache)
+                row = measure_moe_case(
+                    mesh, moe, i, start, source, payload, values, packed=values["shared_out"] + projected
+                )
+                record_block(row, results, failures)
+            return results, failures
+
+        values, source = load_inputs(inputs, root, i)
+        stage = FlashStage.build(ref.cfg, i // 26, forward_chunks=1, users=16)
+        layer = FlashLayer(mesh, ref.cfg, stage, i, ref.w[i])
+
+        def report(start, fn, target=None, **options):
+            row, _ = measure_block(mesh, fn, block, target, start=start, payload_bytes=payload, **options)
+            row.update(layer=i, source=source)
+            record_block(row, results, failures)
+
+        if block == "ffn":
+            x = put_block_input(mesh, values["ffn_norm"])
+            report(0, lambda: layer.feed_forward(x), values["mlp_out"])
+            return results, failures
+
+        att = layer.attention
+        state = StageState.allocate(mesh, stage)
+        x = put_block_input(mesh, values["attn_norm"])
         if block == "gdp":
-            # K3.1's SP4xTP4 case starts 320 rows into an SP shard. Run with
-            # nonempty recurrent and convolution state, reading and replacing
-            # the same slot each time. Reseed before the exact comparison.
+
+            def step(data, start=0, length=CHUNK):
+                return att.forward_slot(data, state, layer=layer.local, slot=1, start=start, length=length)
+
+            report(0, lambda: step(x), values["attn_out"], state_hash=lambda: gdp_state_hash(state, layer.local, CHUNK))
+            # K3.1's SP4xTP4 case starts 320 rows into an SP shard and carries nonempty history.
             pos = 1600
             perm = rotate_chunk_tokens(list(range(CHUNK)), pos, 4)
-            rotated = put(values["attn_norm"][perm])
-
-            def advance():
-                return layer.attention.forward_slot(rotated, state, layer=layer.local, slot=1, start=pos)
-
-            def seed():
-                ttnn.deallocate(layer.attention.forward_slot(x, state, layer=layer.local, slot=1, start=0, length=pos))
-
-            report(pos, advance, None, reset=seed)
-        if block == "dsa":
-            attention = layer.attention
-            for start, data in _dsa_steps(mesh, attention, state.dsa, x):
+            rotated = put_block_input(mesh, values["attn_norm"][perm])
+            report(
+                pos,
+                lambda: step(rotated, pos),
+                reset=lambda: ttnn.deallocate(step(x, length=pos)),
+                state_hash=lambda: gdp_state_hash(state, layer.local, pos + CHUNK),
+            )
+        else:
+            assert block == "dsa"
+            request.addfinalizer(att.release_sparse_mla_overlap_manager)
+            starts = (WARM_CACHE_TOKENS, LONG_CACHE_TOKENS, LAST_FULL_START)
+            for start, data in chain([(0, x)], prefix_steps(att, state.dsa, 1, starts)):
 
                 def step(data=data, start=start):
-                    return attention(data, state.dsa, slot=1, start=start, end=start + CHUNK)
+                    return att(data, state.dsa, slot=1, start=start, end=start + CHUNK)
 
-                report(start, step, values["attn_out"] if start == 0 else None, attention=attention)
+                report(start, step, values["attn_out"] if start == 0 else None, attention=att)
         return results, failures
     finally:
         release_blocks(mesh)

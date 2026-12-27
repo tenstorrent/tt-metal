@@ -14,6 +14,7 @@ import numpy as np
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, decode_forward_metadata, pad_chunks
 from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.common.prefill.tests.test_prefill_producer_forwards import run as collect_forwards
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
@@ -176,7 +177,8 @@ def boundary_forwards(wire, traces=None, expected=BOUNDARY_LENGTHS):
     forwards = []
     prefixes = [dict.fromkeys(tokens, 0) for _ in range(2)]
 
-    def push(pushes):
+    batches, stats = collect_forwards(cfg)
+    for pushes in batches:
         chunks, rows = payload(wire, pushes, tokens, prefixes)
         for c, lane in zip(chunks, rows, strict=True):
             if c.is_empty:
@@ -189,9 +191,6 @@ def boundary_forwards(wire, traces=None, expected=BOUNDARY_LENGTHS):
         # Restore the producer's [SP, 1, F * 640] payload, retaining the
         # UINT32_MAX pad word as sent to the embedding.
         forwards.append((chunks, rows.transpose(1, 0, 2).reshape(4, 1, -1)))
-        return 0.0
-
-    stats = producer.run_schedule(cfg, push_fn=push)
     assert stats.completed == len(expected) and stats.total_chunks == sum((n + CHUNK - 1) // CHUNK for n in expected)
     assert prefixes == [cfg.slot_lengths] * 2
     return forwards

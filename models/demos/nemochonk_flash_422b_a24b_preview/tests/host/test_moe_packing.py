@@ -6,13 +6,7 @@
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tests.moe_block.test_flat_gather import emulate_gather
-from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
-    _pages,
-    flat_face_map,
-    flat_weights_module,
-    gather_batches,
-)
+from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     _expected_placement,
@@ -21,7 +15,6 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     owner_loads,
     packed_route_rows,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.packing_fixture import flash_plan
 
 
 @pytest.mark.parametrize("blocks", [1, 2, 4])
@@ -65,9 +58,30 @@ def test_split_is_part_of_layout_key():
     assert not original.split_down_k
 
 
+def _flash_plan(experts):
+    # Synthetic bank placement with the eight K partitions and six output column groups.
+    return dict(
+        nongated=True,
+        gate_up_pairs_per_core=4,
+        column_groups_per_weight_slot=7,
+        gate_up_weight_slots=8,
+        gate_up_k_blocks=6,
+        down_core_count=48,
+        down_k_tiles=28,
+        down_k_first=[28 * s for s in range(8) for _ in range(6)],
+        down_columns_per_core=[8] * 48,
+        down_first_columns=[8 * t for t in range(6)] * 8,
+        dram_banks=8,
+        down_weight_region_tiles=32 * experts,
+        down_weight_regions_per_bank=48,
+        down_bank_patterns=[list(range(8))] * 48,
+        down_weight_region_bases=list(range(48)),
+    )
+
+
 def test_routed_read_traffic():
     layout = dict(
-        flash_plan(32),
+        _flash_plan(32),
         pin_chunk_sub_blocks=1,
         down_weights_per_load=True,
         down_weight_ring_experts=2,
@@ -83,7 +97,7 @@ def test_routed_read_traffic():
 
 def test_nongated_layout(expect_error):
     fw = flat_weights_module()
-    plan = flash_plan(1)
+    plan = _flash_plan(1)
     n = 48 * 224
     w1 = torch.arange(1, n + 1).view(48, 224).repeat_interleave(32, 0).repeat_interleave(32, 1)
     w2 = torch.arange(n + 1, 2 * n + 1).view(224, 48).repeat_interleave(32, 0).repeat_interleave(32, 1)
@@ -103,49 +117,6 @@ def test_nongated_layout(expect_error):
         assert TtMoEBlockFfn._routed_key(plan) != TtMoEBlockFfn._routed_key(other)
     with expect_error(ValueError, "Expert matrix count"):
         fw.flat_weight_regions([(w1, w1, w2)], plan)
-
-
-@pytest.mark.parametrize("nongated,units", [(False, 0), (False, 2), (True, 0)])
-def test_batch_sources(nongated, units):
-    # Two down workers per matrix, one bank each. No K split on the legacy plan.
-    layout = dict(
-        nongated=nongated,
-        units_per_core=units,
-        gate_up_pairs_per_core=0 if units else 1,
-        column_groups_per_weight_slot=1,
-        gate_up_weight_slots=2,
-        gate_up_k_blocks=1,
-        down_core_count=2,
-        down_columns_per_core=[4, 4],
-        down_first_columns=[0, 4],
-        dram_banks=2,
-        down_weight_region_tiles=17,
-        down_weight_regions_per_bank=2,
-        down_bank_patterns=[[0, 0], [1, 1]],
-        down_weight_region_bases=[0, 0],
-    )
-    stride = 2 if nongated else 3
-    faces = flat_face_map(256, 64, 4, layout)
-    # Check every value, including the order inside each face and the bank padding.
-    values = torch.arange(1, 4 * stride * 256 * 64 + 1, dtype=torch.float32).view(4, stride, -1)
-    weights = [tuple(v.view(256, 64) for v in row[:-1]) + (row[-1].view(64, 256),) for row in values]
-    srcs = [w for expert in weights for w in expert]
-    regions = flat_weights_module().flat_weight_regions(weights, layout)
-    for name, regs in zip(("w_gu", "w_d"), regions, strict=True):
-        assert torch.equal(emulate_gather(srcs, faces[name]), _pages(regs, layout["dram_banks"]))
-    if nongated:
-        ids = faces["w_gu"][:, 0].view(4, 8, 2).permute(2, 0, 1) // 64
-        assert ids[:, :, 0].tolist() == [[0, 2, 4, 6]] * 2
-        assert ids.eq(ids[:, :, :1]).all()
-        assert set((faces["w_d"][faces["w_d"] >= 0] // 64).tolist()) == {1, 3, 5, 7}
-    for first, end, sub in gather_batches(faces, 16, 4, 3, nongated=nongated):
-        for name, (rows, local) in sub.items():
-            full = faces[name][rows.long()]
-            valid = full >= 0
-            base = first * stride
-            stop = end * stride
-            assert torch.equal(local[valid] + base * 64, full[valid])
-            assert (local[valid] >= 0).all() and (local[valid] < (stop - base) * 64).all()
 
 
 def test_bias_selects_experts_without_changing_combine_weights():

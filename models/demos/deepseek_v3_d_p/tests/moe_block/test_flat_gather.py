@@ -8,7 +8,7 @@
   prep's packed pages, value for value.
 * test_flat_gather_device: the device gather from bfp4 sources equals bank_sharded of the same weights, bit for bit.
 
-The plan needs the 8x4 Galaxy (or the mock Galaxy for the layout test); both skip elsewhere."""
+The GLM plan needs the 8x4 Galaxy (or the mock Galaxy for the layout test). Small gated and nongated layouts run on the host."""
 
 import os
 
@@ -67,25 +67,65 @@ def _weights(seed=0):
     return [(r(H, I), r(H, I), r(I, H)) for _ in range(E)]
 
 
-def test_flat_gather_layout(mesh):
-    lay = _lay(mesh)
-    fm = flat_face_map(H, I, E, lay)
-    W = _weights()
-    regions, dregs = flat_weights_module().flat_weight_regions(W, lay)
-    srcs = [m_ for w in W for m_ in w]
-    for name, regs in (("w_gu", regions), ("w_d", dregs)):
+def _check_layout(lay, weights):
+    """Check full and batched gather against the weight packer, including incomplete batches."""
+    h, i = weights[0][0].shape
+    experts, stride = len(weights), len(weights[0])
+    faces = flat_face_map(h, i, experts, lay)
+    regions = flat_weights_module().flat_weight_regions(weights, lay)
+    srcs = [w for expert in weights for w in expert]
+    tiles = (h // 32) * (i // 32)
+    batches = gather_batches(faces, tiles, experts, 3, nongated=stride == 2)
+    for name, regs in zip(("w_gu", "w_d"), regions, strict=True):
         want = _pages(regs, lay["dram_banks"])
-        got = emulate_gather(srcs, fm[name])
+        got = emulate_gather(srcs, faces[name])
         assert torch.equal(got, want), f"{name}: {int((got != want).sum())} values differ"
-    # (in batches of 3 experts - the K3 loader's way, sources renumbered from the batch's first: the same pages)
-    NT = (H // 32) * (I // 32)
-    for name, regs in (("w_gu", regions), ("w_d", dregs)):
-        want = _pages(regs, lay["dram_banks"])
-        got = torch.full_like(want, float("nan"))
-        for e0, e1, sub in gather_batches(fm, NT, E, 3):
-            rows, m = sub[name]
-            got[rows.long()] = emulate_gather(srcs[3 * e0 : 3 * e1], m)
+        got.fill_(float("nan"))
+        for first, end, sub in batches:
+            rows, local = sub[name]
+            full = faces[name][rows.long()]
+            valid = full >= 0
+            assert torch.equal(local >= 0, valid)
+            assert torch.equal(local[valid] + first * stride * tiles * 4, full[valid])
+            assert (local[valid] < (end - first) * stride * tiles * 4).all()
+            got[rows.long()] = emulate_gather(srcs[stride * first : stride * end], local)
         assert torch.equal(got, want), f"{name} in batches: {int((got != want).sum())} values differ"
+    return faces
+
+
+def test_flat_gather_layout(mesh):
+    _check_layout(_lay(mesh), _weights())
+
+
+@pytest.mark.parametrize("nongated,units", [(False, 0), (False, 2), (True, 0)])
+def test_batch_sources(nongated, units):
+    # Two down workers per matrix, one bank each. No K split on the legacy plan.
+    layout = dict(
+        nongated=nongated,
+        units_per_core=units,
+        gate_up_pairs_per_core=0 if units else 1,
+        column_groups_per_weight_slot=1,
+        gate_up_weight_slots=2,
+        gate_up_k_blocks=1,
+        down_core_count=2,
+        down_columns_per_core=[4, 4],
+        down_first_columns=[0, 4],
+        dram_banks=2,
+        down_weight_region_tiles=17,
+        down_weight_regions_per_bank=2,
+        down_bank_patterns=[[0, 0], [1, 1]],
+        down_weight_region_bases=[0, 0],
+    )
+    stride = 2 if nongated else 3
+    # Check every value, including the order inside each face and the bank padding.
+    values = torch.arange(1, 4 * stride * 256 * 64 + 1, dtype=torch.float32).view(4, stride, -1)
+    weights = [tuple(v.view(256, 64) for v in row[:-1]) + (row[-1].view(64, 256),) for row in values]
+    faces = _check_layout(layout, weights)
+    if nongated:
+        ids = faces["w_gu"][:, 0].view(4, 8, 2).permute(2, 0, 1) // 64
+        assert ids[:, :, 0].tolist() == [[0, 2, 4, 6]] * 2
+        assert ids.eq(ids[:, :, :1]).all()
+        assert set((faces["w_d"][faces["w_d"] >= 0] // 64).tolist()) == {1, 3, 5, 7}
 
 
 @pytest.mark.parametrize("per", [None, 3], ids=["whole", "batches-of-3"])

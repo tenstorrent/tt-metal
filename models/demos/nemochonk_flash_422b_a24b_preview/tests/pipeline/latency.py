@@ -16,6 +16,7 @@ import numpy as np
 
 import ttnn
 from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.common.prefill.tests.test_prefill_producer_forwards import run as collect_forwards
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
     check_boundary_completions,
     check_worker_descriptor,
@@ -25,18 +26,9 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import Flash
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
 
-def requests(length):
-    if not 1 <= length <= DEPTH:
-        raise ValueError("Invalid Flash input length")
-    return [
-        producer.ChunkPush(0, i, start, min(length, start + CHUNK), length)
-        for i, start in enumerate(range(0, length, CHUNK))
-    ]
-
-
 def queued_forwards(length, users, width):
     """Build a fixed queue with the regular Blaze scheduler, one request per slot."""
-    if not 2 <= users <= FlashConfig.MAX_USERS or not 1 <= length <= DEPTH:
+    if not 1 <= users <= FlashConfig.MAX_USERS or not 1 <= length <= DEPTH:
         raise ValueError("Invalid Flash queue size or input length")
     if width not in (1, 4) or width != producer.FORWARD_CHUNKS or producer.CHUNK_SIZE != CHUNK:
         raise ValueError("Queue width and chunk size must match the worker")
@@ -51,24 +43,22 @@ def queued_forwards(length, users, width):
         interleave="round_robin",
         slot_lengths=dict.fromkeys(range(users), length),
     )
-    batches = []
-
-    def capture(batch):
-        batches.append(batch)
-        return 0.0
-
-    stats = producer.run_schedule(cfg, push_fn=capture)
+    batches, stats = collect_forwards(cfg)
     if stats.completed != users or stats.total_chunks != users * ((length + CHUNK - 1) // CHUNK):
         raise RuntimeError("Incomplete Flash request queue")
     return batches
 
 
+def _checked_events(length, users, submit, events):
+    chunks = check_boundary_completions((event for _, event in events), lengths=(length,) * users)
+    if events[0][0] < submit or any(t1 < t0 for (t0, _), (t1, _) in zip(events, events[1:])):
+        raise ValueError("Nonmonotonic completion times")
+    return chunks
+
+
 def queue_latency(length, submit, events, *, width, users, forwards):
     """Include pipeline fill, partial chunks and drain. Times are relative to submission of the whole queue."""
-    chunks = check_boundary_completions((event for _, event in events), lengths=(length,) * users)
-    first = events[0][0]
-    if first < submit or any(t1 < t0 for (t0, _), (t1, _) in zip(events, events[1:])):
-        raise ValueError("Nonmonotonic completion times")
+    chunks = _checked_events(length, users, submit, events)
     last = {
         event.slot_id: t - submit
         for t, event in events
@@ -96,10 +86,8 @@ def latency(length, submit, events, *, width=1, layer_times=False):
     """Check every layer and time a forward at the last live lane on each stage."""
     if width not in (1, 4):
         raise ValueError("Expected F1 or F4 for Flash latency")
-    chunks = check_boundary_completions((event for _, event in events), lengths=(length,))
+    chunks = _checked_events(length, 1, submit, events)
     first = events[0][0]
-    if first < submit or any(t1 < t0 for (t0, _), (t1, _) in zip(events, events[1:])):
-        raise ValueError("Nonmonotonic completion times")
     # Per-lane completions in a packed forward can be microseconds apart.
     # Use the last active lane at the 26/26 seam and at final retirement.
     layers = FlashConfig.NUM_LAYERS
@@ -166,12 +154,6 @@ def measure(service, tokens, lengths, runs, *, layer_times=False, users=1):
     )
     total = 0
 
-    def schedule(n, slots):
-        if slots > 1:
-            return queued_forwards(n, slots, width)
-        pushes = requests(n)
-        return [pushes[i : i + width] for i in range(0, len(pushes), width)]
-
     def run(n, slots, batches, repeat):
         nonlocal total
         total += layers * sum(map(len, batches))
@@ -193,9 +175,9 @@ def measure(service, tokens, lengths, runs, *, layer_times=False, users=1):
     try:
         # One trace warmup per worker, then warm each exact queue and tail.
         # All acknowledgments retire before the next schedule can reuse slots.
-        run(warmup, min(users), schedule(warmup, min(users)), -2)
+        run(warmup, min(users), queued_forwards(warmup, min(users), width), -2)
         for slots in users:
-            schedules = {n: schedule(n, slots) for n in lengths}
+            schedules = {n: queued_forwards(n, slots, width) for n in lengths}
             times = {n: [] for n in lengths}
             for repeat in range(-1, runs):
                 for n, batches in schedules.items():

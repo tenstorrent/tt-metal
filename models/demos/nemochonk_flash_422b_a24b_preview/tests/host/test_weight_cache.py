@@ -4,7 +4,6 @@
 """Ensure cache hits can only reuse the same checkpoint and device architecture."""
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -49,12 +48,11 @@ def test_claim_from_both_ranks(tmp_path, checkpoint, expect_error):
         claim(None)
 
 
-def test_mismatched_cache_fails_before_any_layer_load(tmp_path, checkpoint, expect_error):
-    from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
+def test_mismatched_cache_fails_before_any_layer_load(tmp_path, checkpoint, expect_error, cfg):
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
 
     folder = claim_routed_cache(tmp_path / "cache", checkpoint, "blackhole")
-    weights = SimpleNamespace(ckpt=checkpoint, cfg=load_config(Path(__file__).resolve().parents[1] / "fixtures"))
+    weights = SimpleNamespace(ckpt=checkpoint, cfg=cfg)
     mesh = SimpleNamespace(arch=lambda: "different")
     with expect_error(ValueError, "identity mismatch"):
         FlashDecoderStage(mesh, weights, 0, users=4, forward_chunks=1, cache_path=folder)

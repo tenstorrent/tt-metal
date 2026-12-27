@@ -3,11 +3,9 @@
 
 """Measure F1 or packed F4 MoEs through the Blaze loader on both physical 4×4 stages together."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
-from statistics import median
 
 import pytest
 import torch
@@ -18,10 +16,16 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_bloc
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
-from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs, serving_moe_inputs
+from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import serving_moe_inputs
+from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import within_tolerance
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_worker_l1, routed_cache
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits import check_budgets
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_block import measure_moe_case, record_block
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_block import (
+    measure_moe_case,
+    moe_inputs,
+    record_block,
+    tensor_digest,
+)
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
@@ -50,9 +54,6 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
     def upload(key):
         return put_block_input(mesh, torch.cat([v[key] for _, v, _ in inputs])[order], width=4)
 
-    def digest(tensor):
-        return hashlib.sha256(tensor.contiguous().numpy()).hexdigest()
-
     a, b = upload("shortcut"), upload("ffn_norm")
     metadata = _metadata_msg(mesh, forward_metadata_words(chunks, 4))
     kwargs = moe_forward_kwargs(chunks, metadata)
@@ -76,30 +77,25 @@ def _packed_moe(mesh, moe, layer, inputs, results, failures):
         logical = moe.checkpoint_ids[words[:, :10]]
         matched += int((v["router"].gather(1, logical) > 0).sum())
         score = block_accuracy(output, v["shared_out"] + v["routed_out"])
-        if not (score["pcc"] >= 0.99 and score["nrmse"] <= 0.10):
+        if not within_tolerance(score["pcc"], score["nrmse"]):
             failures.append((layer, start, score["pcc"], score["nrmse"]))
         lanes.append(
             dict(
                 start=start,
                 source=source,
-                output_sha256=digest(output),
-                logical_topk_sha256=digest(logical),
-                router_weights_sha256=digest(words[:, 10:]),
+                output_sha256=tensor_digest(output),
+                logical_topk_sha256=tensor_digest(logical),
+                router_weights_sha256=tensor_digest(words[:, 10:]),
                 **score,
             )
         )
     row.update(
         layer=layer,
-        block="moe",
-        start=0,
         lanes=lanes,
-        tokens=4 * CHUNK,
         picks=4 * CHUNK * 10,
         matched=matched,
         **owner_loads(expert_counts(routes[:, :, :10])),
         relay_requested=runner.D2D_RELAY,
-        trace_median_ms=median(row["replay_ms"]),
-        fabric_payload_bytes=runner._FABRIC_PAYLOAD_SIZE,
         serving_conversion="projected",
         remapped_slots=moe.dims.router.remap_experts,
         down_ksplit=moe._routed_layout(block)["down_ksplit"],
@@ -118,32 +114,14 @@ def _measure_layer(mesh, stage, root, layer, groups, results, failures):
         moe._weights(block)
         assert block.dtypes.routed_weights == ttnn.bfloat4_b and moe._routed_layout(block)["down_ksplit"] == 8
 
-        def inputs():
-            for path, starts, manifest in groups:
-                for start in starts:
-                    v, source = load_inputs(path, root, layer, start)
-                    assert source == manifest["records"][f"{start}-L{layer}"]
-                    yield start, v, source
-
+        inputs = moe_inputs(root, layer, groups)
         if width == 4:
-            return _packed_moe(mesh, moe, layer, list(inputs()), results, failures)
-        for start, v, source in inputs():
-            # Keep loading, packing and the wait for the other rank outside the timers.
+            return _packed_moe(mesh, moe, layer, list(inputs), results, failures)
+        for start, v, source in inputs:
+            # Keep packing and the wait for the other rank outside the timers.
             ttnn.synchronize_device(mesh)
             ttnn.distributed_context_barrier()
-            row = measure_moe_case(
-                mesh,
-                moe,
-                layer,
-                start,
-                source,
-                runner._FABRIC_PAYLOAD_SIZE,
-                v["shortcut"],
-                v["ffn_norm"],
-                v["router"],
-                v["shared_out"] + v["routed_out"],
-                packed=None,
-            )
+            row = measure_moe_case(mesh, moe, layer, start, source, runner._FABRIC_PAYLOAD_SIZE, v)
             row.update(serving_conversion="projected", relay_requested=runner.D2D_RELAY)
             misses = []
             record_block(row, results, misses)

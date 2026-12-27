@@ -177,14 +177,17 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
     tokens = {s: pool[s : s + cut] for s in range(SLOTS)}
     prefixes = [dict.fromkeys(tokens, 0) for _ in range(2)]
 
-    def push(pushes):
+    from models.demos.common.prefill.tests.test_prefill_producer_forwards import run as collect_forwards
+
+    batches, stats = collect_forwards(cfg)
+    for pushes in batches:
         # Validate all 410 scheduled chunks per slot. Pack the first and last forwards, where
         # owner selection and the two different partial lengths affect the wire payload.
         if all(0 < p.actual_start and p.actual_end < cut for p in pushes):
             chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end) for p in pushes]
             for rank, stage in enumerate(wire[1]):
                 prefixes[rank] = stage.validate_forward(chunks, prefix_lengths=prefixes[rank])
-            return 0.0
+            continue
         chunks, rows = payload(wire, pushes, tokens, prefixes)
         for c, lane in zip(chunks, rows, strict=True):
             n = c.actual_end - c.actual_start
@@ -193,9 +196,6 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
             if n < CHUNK:
                 assert c.actual_start == 1047040 and c.actual_end == cut
                 assert np.all(lane.reshape(-1)[n:] == producer.MTP_PAD_TOKEN_ID)
-        return 0.0
-
-    stats = producer.run_schedule(cfg, push_fn=push)
     assert stats.completed == cfg.num_users and stats.total_chunks == cfg.num_users * 410
     assert stats.total_pushes == stats.total_chunks // width
     assert prefixes == [dict.fromkeys(tokens, cut)] * 2

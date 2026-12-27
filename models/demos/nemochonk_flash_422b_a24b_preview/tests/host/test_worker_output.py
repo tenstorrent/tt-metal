@@ -3,7 +3,6 @@
 
 """Exercise Flash and the standard Blaze output verdict with on-wire records, without a device."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,14 +12,12 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillModelAdapter, get_adapter
 from models.demos.common.prefill.runners import migration, prefill_producer
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import CONFIGS, KvLayout
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import check_worker_padding, count_worker_output
 
 
 @pytest.fixture
-def worker(monkeypatch):
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
+def worker(monkeypatch, cfg):
     layout = KvLayout(cfg, range(26, 52), 1048576, 16)
     state = SimpleNamespace(
         kda=SimpleNamespace(geometry=layout.geo, num_slots=16, layer_ids=tuple(layout.gdp)), live_prefixes={15: 1}
