@@ -160,6 +160,8 @@ class DeviceGenerator(Generator):
                 print(f"Cascade capturing prompt length {variant.length}", flush=True)
                 for head in (False, True):
                     variant.trace(head)
+                    if variant.full_relay and variant.tail_min:
+                        variant.trace(head, partial=True)
         for pack in self.packed.values():
             print(f"Cascade capturing {pack.clients} independent 128-token prompts", flush=True)
             pack.capture()

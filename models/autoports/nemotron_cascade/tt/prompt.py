@@ -19,7 +19,11 @@ class Prompt:
     def __init__(self, model, length=32):
         self.length = length
         self.tail_min = None
+        self.full_relay = 0
         if length == 128:
+            self.full_relay = int(os.environ.get("CASCADE_FULL_PAGE_RELAY", "0"))
+            if self.full_relay not in (0, 23, 31):
+                raise ValueError("Invalid full-page expert relay")
             minimum = int(os.environ.get("CASCADE_TAIL_MIN", "33"))
             if not 33 <= minimum <= 128:
                 raise ValueError("Expected CASCADE_TAIL_MIN from 33 to 128")
@@ -95,7 +99,7 @@ class Prompt:
             return z, self.precise_mixed
         return self.projections[layer["width"] * 32], self.mixed
 
-    def wide_forward(self, head, observe, *, packed=None):
+    def wide_forward(self, head, observe, *, packed=None, partial=False):
         m = self.model
         # A packed trace uses independent metadata and selects row 127 of
         # every client. Its shared projections always cover the full width.
@@ -106,6 +110,13 @@ class Prompt:
             y = self.buffers[i % 2]
             embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
             if layer["mode"] == "MOE":
+                # Independent row buckets win for complete pages. For
+                # partial pages the shared tail saves more weight traffic.
+                separate = bool(
+                    self.full_relay and not partial and layer.get("wide_expert") and "prompt_expert" not in layer
+                )
+                staged = self.length > 128 or separate
+                page = not staged and self.shared_tail == 3
                 run(
                     mesh,
                     32,
@@ -113,17 +124,17 @@ class Prompt:
                     output=y if self.fused_tp else self.partials,
                     prompt_groups=True,
                     prompt_tp=self.collective if self.fused_tp else None,
-                    share_up=self.share_up if layer["aux"][0].dtype == ttnn.bfloat16 else 0,
-                    shared_tail=self.shared_tail,
-                    # Single pages reuse CB22 after the first relay.
-                    # Multi-page programs have separate input staging.
-                    page_pack=3 if self.length == 128 and self.shared_tail == 3 else 0,
-                    local_moves=1 if self.length == 128 and self.shared_tail == 3 else None,
-                    row_offsets=self.row_offsets,
-                    local_relay=2 if self.length > 128 else 0,
-                    reader_gather=3 if self.length > 128 else 0,
-                    early_scatter=int(self.length > 128),
-                    overlap_prefix=int(self.length > 128),
+                    share_up=(3 if separate else self.share_up) if layer["aux"][0].dtype == ttnn.bfloat16 else 0,
+                    shared_tail=0 if separate else self.shared_tail,
+                    independent_rows=separate,
+                    page_relay=self.full_relay if separate else 0,
+                    page_pack=3 if page else 0,
+                    local_moves=3 if separate else 1 if page else None,
+                    row_offsets=3 if separate else self.row_offsets,
+                    local_relay=2 if staged else 0,
+                    reader_gather=3 if staged else 0,
+                    early_scatter=int(staged),
+                    overlap_prefix=int(staged),
                     packed_rank=True,
                     ring_finish=3,
                     relay_packet=2,
@@ -163,9 +174,9 @@ class Prompt:
                 packed_head_clients=0 if packed is None else packed.clients,
             )
 
-    def forward(self, head, observe=None):
+    def forward(self, head, observe=None, *, partial=False):
         if self.length >= 128:
-            return self.wide_forward(head, observe)
+            return self.wide_forward(head, observe, partial=partial)
         m = self.model
         mesh = m.mesh
         x = m.embeddings[0]
@@ -206,25 +217,29 @@ class Prompt:
             group.warmup()
         if self.wide is not None:
             self.wide.warmup()
+            if self.wide.full_relay and self.wide.tail_min:
+                self.wide.forward(True, partial=True)
+                ttnn.synchronize_device(self.model.mesh)
         m = self.model
         m._table(self.guard_table())
         self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
         self.forward(True)
         ttnn.synchronize_device(m.mesh)
 
-    def trace(self, head):
+    def trace(self, head, *, partial=False):
         m = self.model
-        key = (self.length, head)
+        partial = bool(partial and self.full_relay)
+        key = (self.length, head, "partial") if partial else (self.length, head)
         if key not in m.traces:
             # Warmup can occur between chunks of a live request. Use the
             # reserved KV pages and Mamba slot beyond the admitted pool.
             m._table(self.guard_table())
             self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
-            self.forward(head)
+            self.forward(head, partial=partial)
             ttnn.synchronize_device(m.mesh)
             trace = ttnn.begin_trace_capture(m.mesh, cq_id=0)
             try:
-                self.forward(head)
+                self.forward(head, partial=partial)
             finally:
                 ttnn.end_trace_capture(m.mesh, trace, cq_id=0)
             m.traces[key] = trace
@@ -248,7 +263,7 @@ class Prompt:
             if n < group.length:
                 if group.tail_min is None or n < group.tail_min:
                     continue
-                trace = group.trace(project)
+                trace = group.trace(project, partial=True)
                 m._table(table.reshape(1, -1))
                 group.inputs(tokens, pos, slot, restore=restore, save=save, through=save_at - pos if save else 0)
                 ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)

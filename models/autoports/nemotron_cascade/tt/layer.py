@@ -97,6 +97,7 @@ def run(
     local_moves=None,
     parallel_bucket=None,
     independent_rows=False,
+    page_relay=0,
     retain_down=None,
     down_depth=30,
     dense_tiles=None,
@@ -205,7 +206,7 @@ def run(
             assert route_pipeline and not any(
                 (sparse_exchange, lookahead, launch_tiles, pipe_gather, carry_expert, grouped_shared)
             )
-            expert_relay = int(os.environ.get("CASCADE_EXPERT_RELAY", "0"))
+            expert_relay = page_relay or int(os.environ.get("CASCADE_EXPERT_RELAY", "0"))
             if expert_relay not in (0, 1, 3, 7, 15, 23, 31):
                 raise ValueError("Unsupported paired expert relay schedule")
             if paired_expert:
