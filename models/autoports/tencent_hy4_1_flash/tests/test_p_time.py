@@ -10,7 +10,7 @@ import contextlib, gc, os, sys
 import numpy as np
 
 SPARSE = ("keys and state", "scores", "lists", "choice", "sparse attention", "parts", "sum of parts")
-EDGE = ["shuffle out", "boundary", "shuffle in"]
+EDGE = ["shuffle out", "boundary", "shuffle in"]  # or "edge", all three in one (frame.py FUSE)
 MLP = ["matmul 1", "glue 1", "shuffle 1", "glue 2", "experts", "sums to bf16", "tilize", "shuffle 2", "add parts", "matmul 2", "matmul 3", "glue 5"]
 
 
@@ -105,22 +105,22 @@ def readchain(path, names_, T):
     for b, (l, n) in enumerate(lab):
         if n.startswith("engram"):
             part = "engram"
-        elif part == "engram" and n not in ("boundary", "shuffle in"):
+        elif part == "engram" and n not in ("boundary", "shuffle in", "edge"):
             part = None
         elif part == "start" and n == "attention matmul":
             part = None
         # programs in front of a layer carry the number of the layer before
         k = part or ("dense" if l == 0 else "sparse" if l in L.DSA else "sliding")
         i = seen[k, l, n] = seen.get((k, l, n), 0) + 1
-        parts.setdefault(k, {}).setdefault(n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in")), {}).setdefault(l, 0)
-        parts[k][n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in"))][l] += span[b]
+        parts.setdefault(k, {}).setdefault(n + f" {i}" * (n in (*EDGE, "edge")), {}).setdefault(l, 0)
+        parts[k][n + f" {i}" * (n in (*EDGE, "edge"))][l] += span[b]
     floor, low, att = floors(T), {}, ("swa", *SPARSE)
     n, total, rows = {"start": 1, "dense": 1, "engram": len(L.ENGRAM), "sparse": len(L.DSA) - 2, "sliding": 42 - len(L.DSA)}, 0, {}
     for k, q in parts.items():
         print(f"RES -- {k} ({n[k]} in the model): " + "; ".join(f"{a} {'/'.join(f'{v:.0f}' for v in x.values())}" for a, x in q.items()))
         for a, x in q.items():
             v = n[k] * np.mean(list(x.values())) / 1e3
-            a = a if a[-2:] not in (" 1", " 2", " 3") or not a.startswith(("shuffle out", "shuffle in", "boundary")) else a[:-2]
+            a = a if a[-2:] not in (" 1", " 2", " 3") or not a.startswith((*EDGE, "edge")) else a[:-2]
             a = "attention" if a in att else a
             rows[a], total = rows.get(a, 0) + v, total + v
             if a in floor and a != "attention" and k in ("sliding", "sparse"):

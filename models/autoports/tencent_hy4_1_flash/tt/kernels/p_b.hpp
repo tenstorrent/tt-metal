@@ -19,6 +19,8 @@ constexpr uint32_t C_PART = 5, TPART = 1088;  // the chips' parts of the output 
 constexpr uint32_t C_PART = 1, TPART = T16;
 #endif
 constexpr uint32_t C_F32 = 0, C_B16 = 1, C_FW = 2, C_O32 = 3, C_O16 = 4, H_MSG = 8, H_GO = 9, H_RED = 10, H_RET = 11, H_L1 = 12, H_PAR = 13;
+// FUSED, one program with both of its exchanges (p_be_rd.cpp): H_IN the four parts are here, H_FIN the next input is in L1
+constexpr uint32_t H_IN = 14, H_FIN = 15;
 constexpr uint32_t MSG_BYTES[3] = {1024, 2048, 1024}, RET_BYTES[3] = {1024, 2 * T32, 1024}, RET_AT[3] = {S_SCALE, S_PRE, S_SCALE};
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 

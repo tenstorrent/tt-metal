@@ -91,7 +91,7 @@ def install():
     D.dram = lambda m, a, page: Buf(a)
     D.per_chip = lambda build: [build(c) for c in ALL4]
     D.connect = lambda *a, **k: None
-    D.bcbs = lambda cores, part8=False: []
+    D.bcbs = lambda *a: []
     D.dm = lambda r, n: ("dm", r, n)
     D.compute = lambda *a, **k: ("compute",)
     return D
@@ -452,6 +452,90 @@ def boundary(b, P, name):
             a("W", "bout", D["B_OUT"], n * 2048, 3)
 
 
+def edge(b, P, chip):
+    """two exchanges with the boundary beside them, one chip. No phases: a row of tokens may be through while another one's parts still
+    come, and other chips may be ahead or behind. So everything may touch everything, except what a count, a flag or a circular buffer
+    orders (sync): parts, next inputs, constants, the root's messages; os and x: p_b_c.cpp's own order"""
+    at, on = (0, 9), dict(chips=[chip])
+    way = {(10, 8): 1, (10, 7): 1, (10, 9): -1, (10, 6): -1}  # right or left, by lane
+    core = lambda xy: ((xy >> 8 & 0xFF) - 2) * 11 + (xy & 0xFF) - 1
+    lanes = [gi(c) for k in P if k.src == "p_s_tx.cpp" for c in k.cores]
+    for k in P:
+        if k.src == "p_be_rd.cpp":
+            ctl, scr, table, pages = k.common[1:5]
+            x = b.buf[table].a.reshape(4, -1).view(np.uint8)[chip]
+            assert [core(k.common[num(k, "LANES_AT") + j]) for j in range(4)] == [gi(c) for c in way]
+            for c, rt in k.rt.items():
+                i, first, off, size = rt[:4]
+                t = x[first * 16384 + off :][:size].view(np.uint32)
+                nl, pulls, pushes = int(t[0]), int(t[1]) & 0xFFFF, int(t[1]) >> 16
+                assert ("LANE" in k.d) == (i in lanes) and (nl == 0 or i in lanes) and (pushes == 0 or rt[4])
+                e = t[4 : 4 + 4 * (nl + pulls + pushes)].reshape(-1, 4).astype(np.int64)
+                b.add("W", "table", i, scr, size, k.src, at, sync="table", **on)
+                b.add("R", ("table",), i, scr, 16 + 16 * len(e), k.src, at, sync="table", **on)
+                to = None
+                for j, w in enumerate(e):
+                    s, q, so, do, n = core(int(w[0])), core(int(w[0] >> 16)), int(w[1] & 0xFFFF) * 64, int(w[1] >> 16) * 64, int(w[2] & 0xFFFF)
+                    late = bool(w[3]) if j < nl else j >= nl + pulls
+                    assert not w[3] or w[3] == s + 1
+                    b.add("R", ("bout",) if late else ("out16",), s, so, n, k.src, at, sync="bout" if late else None, **on)
+                    chips = [chip]
+                    if j < nl:
+                        r = int(w[2] >> 16 & 0xFF)
+                        chips = [(chip + way[c] * h) % 4 for h in range(r >> 4, (r >> 4) + (r & 15))]
+                        do = do if to is None else to
+                        to = do + n if w[2] >> 25 & 1 else None
+                    else:
+                        assert (s if late else q) == i
+                    b.add("W", "home" if late else "parts", q, do, n, "link" if j < nl else k.src, at, sync=None if late else "parts", chips=chips)
+                if nl:
+                    b.add("W", "ring", i, scr + pages * 16384, 65536, k.src, at, sync="ring", **on)
+                b.add("A", ("shuffle words", "zero"), i, ctl, 0x80, k.src, at, sync="words", fresh=False, **on)
+                b.add("A", ("edge words", "zero"), i, ctl + 0x160, 0x50, k.src, at, sync="words", fresh=False, **on)
+                b.add("W", "stamps", i, ctl + 0xC0, 0x20, k.src, at, sync="stamps", **on)
+                if i in lanes:
+                    b.add("A", ("edge words", "zero"), i, ctl + 0x200, 440, k.src, at, sync="words", fresh=False, **on)
+                    b.add("W", "shuffle words", i, ctl + 0x80, 0x10, "p_s_tx.cpp", at, sync="words", **on)
+                    b.add("W", "headers", i, ctl + 0x400, 0x800, "p_s_tx.cpp", at, **on)
+                    b.add("R", ("ring",), i, scr + pages * 16384, 65536, "p_s_tx.cpp", at, sync="ring", **on)
+                if chip == 0:
+                    loads(b, i, k.common, 5, k.src, at)
+        if k.src == "p_b_dm.cpp":
+            for c, rt in k.rt.items():
+                b.add("A", ("counters", "zero"), gi(c), num(k, "B_CTL") + 0x100, 0x20, k.src, at, sync="bc", fresh=False, **on)
+                if "SIDE_PARK" in k.d:
+                    park(b, gi(c), num(k, "PK_AT"), num(k, "PK_BYTES"), num(k, "SIDE_PARK") == 1, k.src, [chip], num(k, "PK_FROM") * 16384, num(k, "PK_TO") * 16384)
+                n, i = num(k, "BN"), gi(c)
+                assert (rt[0] >> 16) == ("ROOT" in k.d) and (rt[0] >> 8 & 0xFF) == rt[1] * n and rt[0] & 0xFF != 0xFF
+                for h in range(n):
+                    for f in range(2):
+                        for kind, src in (("W", k.src), ("R", "p_b_c.cpp")):
+                            lab = "consts" if kind == "W" else ("consts",)
+                            b.add(kind, lab, i, num(k, "B_WN") + h * 4096 + f * 1024, 512, src, at, sync="consts", **on)
+                            for q in range(4):
+                                b.add(kind, lab, i, num(k, "B_F") + (4 * h + q) * 2048 + f * 1024, 512, src, at, sync="consts", **on)
+                if "ROOT" in k.d:
+                    b.add("W", "consts", i, num(k, "B_K"), 512, k.src, at, sync="consts", **on)
+                    b.add("R", ("consts",), i, num(k, "B_K"), 512, "p_b_c.cpp", at, sync="consts", **on)
+        if k.src == "p_b_c.cpp":
+            D = {n: int(v) for n, v in k.d.items()}
+            n, m = D["BN"], D["BM"]
+            for c in k.cores:
+                a = lambda kind, label, off, size, sync=None, **q: b.add(kind, label, gi(c), off, size, k.src, at, sync=sync, chips=[chip], **q)
+                a("R", ("parts",), D["B_PART"], 4 * n * (1088 if "B_PART8" in k.d else 2048), "parts")
+                a("W", "bs", D["B_S"], 5 * 4096 + (m + 3) // 4 * 4 * 2048, "messages")
+                a("W", "stamps", D["B_CTL"] + 0x140, 0x10)
+                a("W", "bos", D["B_OS"], n * 4096, "osx")
+                a("R", ("bos", "bx"), D["B_OS"], n * 4096, "osx")
+                a("R", ("post", "zero"), D["B_PP"] + 4096, 4096, "post", fresh=False)
+                a("W", "post", D["B_PP"], 8192, "post")
+                a("A", "residual", D["B_RES"], 4 * n * 4096, fresh=False)
+                a("W", "bv", D["B_V"], 4 * n * 2048)
+                if D["B_X"] != D["B_OS"]:
+                    a("W", "bx", D["B_X"], n * 4096)
+                a("W", "bout", D["B_OUT"], n * 2048, "bout")
+
+
 HOME = {"attention matmul": ("home",), "o_proj": ("attention",), "matmul 1": ("home",), "matmul 2": ("sum4",), "matmul 3": ("routed",), "dense 1": ("home",), "dense 2": ("home",), "engram matmul": ("ehome",)}
 
 
@@ -718,13 +802,16 @@ def model(name, p, size, base, buf, M):
     b.srcs = {k.src for q in ps or [p] for k in q.kernels}
     P = KL(p.kernels, p.cbs) if ps is None else KL(ps[0].kernels, ps[0].cbs)
     srcs = {k.src for k in P}
-    if "p_s_rd.cpp" not in srcs:  # a glue program with side work
+    if not srcs & {"p_s_rd.cpp", "p_be_rd.cpp"}:  # a glue program with side work
         for k in P:
             if "SIDE_ARGS" in k.d:
                 for x, rt in k.rt.items():
                     side(b, k, gi(x), rt[k.src == "p_g_rows.cpp"], ALL4)
         P = KL([k for k in P if k.src != "p_s_side.cpp"], P.cbs)
-    if "p_s_rd.cpp" in srcs:
+    if "p_be_rd.cpp" in srcs:
+        for c, q in enumerate(ps):
+            edge(b, q.kernels, c)
+    elif "p_s_rd.cpp" in srcs:
         for c, q in enumerate(ps):
             for k in q.kernels:
                 k.row0 = LAST.get("row0", 0)
