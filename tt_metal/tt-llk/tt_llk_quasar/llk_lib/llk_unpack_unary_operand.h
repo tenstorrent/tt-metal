@@ -20,12 +20,13 @@ using namespace ckernel;
  * @tparam UNP_SEL: Selects which unpacker resource to use,
  * values = p_unpacr::UNP_A/p_unpacr::UNP_B
  * @tparam EN_32BIT_DEST: Set to True to enable using Math destination Register in 32-bit mode
+ * @tparam HOLD_UNUSED_SRC: When set (with EN_32BIT_DEST) the unused source zeroing is skipped here; the init holds it instead
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  * stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param num_tiles: number of tiles to unpack at a time for a single operand
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
-template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
+template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST, bool HOLD_UNUSED_SRC = false>
 inline void _llk_unpack_unary_operand_variable_tile_size_mop_config_(
     const std::uint32_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
 {
@@ -59,9 +60,9 @@ inline void _llk_unpack_unary_operand_variable_tile_size_mop_config_(
     temp.set_inner_loop_len(MOP_INNER_LOOP - 1); // Inner loop iterates over num_faces-1 where the dvalid unpacking is done as the END_OP
     temp.set_end_ops(unpack_tile_w_dvalid_instrn, reset_dest_tile_cnt_instrn);
 
-    // If EN_32BIT_DEST and UNP_SEL = UNP_A, zero out the SRCB reg
+    // If EN_32BIT_DEST and UNP_SEL = UNP_A, zero out the SRCB reg (skipped when HOLD_UNUSED_SRC holds it)
     // The only test in which there is a unary upk to SRCA with 32b DF is the datacopy kernel, which uses ELWADD
-    if constexpr (EN_32BIT_DEST)
+    if constexpr (EN_32BIT_DEST && !HOLD_UNUSED_SRC)
     {
         const std::uint32_t clr_unused_unpacr_engine = nop_insn_for_unused_unpacker_engine<UNP_SEL>();
         if constexpr (UNP_SEL == p_unpacr::UNP_A)
@@ -91,11 +92,12 @@ inline void _llk_unpack_unary_operand_variable_tile_size_mop_config_(
  * @tparam UNP_SEL: Selects which unpacker resource to use,
  * values = p_unpacr::UNP_A/p_unpacr::UNP_B
  * @tparam EN_32BIT_DEST: Set to True to enable using Math destination Register in 32-bit mode
+ * @tparam HOLD_UNUSED_SRC: When set (with EN_32BIT_DEST) the unused source zeroing is skipped here; the init holds it instead
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  * stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param num_tiles: number of tiles to unpack at a time for a single operand
  */
-template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
+template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST, bool HOLD_UNUSED_SRC = false>
 inline void _llk_unpack_unary_operand_mop_config_(const std::uint32_t buf_desc_id, const std::uint32_t num_tiles)
 {
     static_assert((UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B), "UNP_SEL can only be set to p_unpacr::UNP_A/UNP_B");
@@ -116,9 +118,9 @@ inline void _llk_unpack_unary_operand_mop_config_(const std::uint32_t buf_desc_i
 
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn);
 
-    // If EN_32BIT_DEST and UNP_SEL = UNP_A, zero out the SRCB reg
+    // If EN_32BIT_DEST and UNP_SEL = UNP_A, zero out the SRCB reg (skipped when HOLD_UNUSED_SRC holds it)
     // The only test in which there is a unary upk to SRCA with 32b DF is the datacopy kernel, which uses ELWADD
-    if constexpr (EN_32BIT_DEST)
+    if constexpr (EN_32BIT_DEST && !HOLD_UNUSED_SRC)
     {
         const std::uint32_t clr_unused_unpacr_engine = nop_insn_for_unused_unpacker_engine<UNP_SEL>();
         if constexpr (UNP_SEL == p_unpacr::UNP_A)
@@ -308,6 +310,9 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
  * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
  * @tparam reuse_dest: When not NONE, configures per-face unpack that leaves the other source register to the math thread (a zero-clear NOP for DEST_TO_SRCA,
  * a dvalid-only NOP for DEST_TO_SRCB), values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>. EN_32BIT_DEST does not change this MOP.
+ * @tparam HOLD_UNUSED_SRC: Requires no transpose and no reuse_dest (static_assert); a no-op without EN_32BIT_DEST. Pairs only with this init (not tilize). Zeroes the unused source register (and sets its dvalid) once here
+ * instead of per tile; math must then clear only the used source dvalid per tile and release the held one once at the end
+ * (exactly one release per hold init; do not re-init before the release).
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
@@ -320,7 +325,12 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
  * @note @ref _llk_unpack_unary_operand_ is the matching execute call on this thread.
  * @note To unpack straight into DEST, use @ref _llk_unpack_unary_operand_to_dest_init_ (llk_unpack_unary_operand_to_dest.h) instead.
  */
-template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN, bool EN_32BIT_DEST, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
+template <
+    std::uint32_t UNP_SEL,
+    bool TRANSPOSE_EN,
+    bool EN_32BIT_DEST,
+    EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    bool HOLD_UNUSED_SRC                  = false>
 inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
@@ -330,6 +340,8 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
         (UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B),
         "UNP_SEL can only be set to p_unpacr::UNP_A/UNP_B; for unpack to DEST please use _llk_unpack_unary_operand_to_dest_init_");
     static_assert(!(TRANSPOSE_EN && reuse_dest != EltwiseBinaryReuseDestType::NONE), "Transpose is not supported with reuse_dest");
+    static_assert(
+        !HOLD_UNUSED_SRC || (!TRANSPOSE_EN && reuse_dest == EltwiseBinaryReuseDestType::NONE), "HOLD_UNUSED_SRC requires no transpose and no reuse_dest");
 
     if constexpr (UNP_SEL == p_unpacr::UNP_A)
     {
@@ -352,13 +364,23 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
     }
     else
     {
+        constexpr bool hold = HOLD_UNUSED_SRC && EN_32BIT_DEST;
         if (tensor_shape.total_num_faces() == NUM_FACES || tensor_shape.total_num_faces() == 1) // Using regular tile dimensions
         {
-            _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
+            _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST, hold>(buf_desc_id, num_tiles);
         }
         else // Using tiny-tiles
         {
-            _llk_unpack_unary_operand_variable_tile_size_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
+            _llk_unpack_unary_operand_variable_tile_size_mop_config_<UNP_SEL, EN_32BIT_DEST, hold>(buf_desc_id, num_tiles, tensor_shape);
+        }
+        if constexpr (hold)
+        {
+            // Zero the unused source and set its dvalid once; math never clears it per tile.
+            if constexpr (UNP_SEL == p_unpacr::UNP_A)
+            {
+                TT_INSN(retag_insn_for_cleared_srcb(buf_desc_id));
+            }
+            TT_INSN(nop_insn_for_unused_unpacker_engine<UNP_SEL>());
         }
     }
 }

@@ -66,7 +66,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
         }
 
-        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, 1 /*num_tiles*/);
+        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en, EltwiseBinaryReuseDestType::NONE, true /*HOLD_UNUSED_SRC*/>(
+            bfd_unpack, tensor_shape_A, 1 /*num_tiles*/);
         PROFILER_SYNC();
     }
     {
@@ -83,13 +84,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             const std::uint32_t src_handshake_iters = LOOP_FACTOR * TILE_CNT;
-            if constexpr (is_fp32_dest_acc_en)
-            {
-                // 32-bit datacopy uses ELWADD and consumes both the selected
-                // source and the dummy source produced by unpack.
-                _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(src_handshake_iters);
-            }
-            else if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
+            if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
             {
                 _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(src_handshake_iters);
             }
@@ -172,7 +167,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         DataFormat src_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
 
-        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
+        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en, true /*HOLD_UNUSED_SRC*/>(tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -184,11 +179,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             const std::uint32_t src_handshake_iters = LOOP_FACTOR * TILE_CNT;
-            if constexpr (is_fp32_dest_acc_en)
-            {
-                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(src_handshake_iters);
-            }
-            else if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
+            if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
             {
                 _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(src_handshake_iters);
             }
@@ -224,6 +215,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
+        }
+        if constexpr (is_fp32_dest_acc_en)
+        {
+            _llk_math_eltwise_unary_datacopy_release_held_src_<DATA_COPY_TYPE>();
         }
         PROFILER_SYNC();
     }

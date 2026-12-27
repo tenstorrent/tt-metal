@@ -49,7 +49,7 @@ namespace ckernel {
  * | transpose_within_16x16_face | Flag to perform transpose within 16x16 face       | uint32_t | Any positive value sets it; needs 16-row faces, no unpack to DST    | False    |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool hold_unused_src = false>
 ALWI void copy_init(
     std::uint32_t cbid,
     std::uint32_t transpose = 0,
@@ -60,24 +60,50 @@ ALWI void copy_init(
 #ifdef ARCH_QUASAR
     LLK_ASSERT(transpose_within_16x16_face == false, "Transpose within face not supported on Quasar");
     LLK_ASSERT(transpose == 0, "Transpose not supported on Quasar");
-#endif
+    UNPACK((llk_unpack_A_init<
+            BroadcastType::NONE,
+            false,
+            EltwiseBinaryReuseDestType::NONE,
+            UnpackToDestEn,
+            hold_unused_src>(transpose, transpose_within_16x16_face, cbid)));
+    MATH((llk_math_eltwise_unary_datacopy_init<
+          DataCopyType::A2D,
+          is_fp32_dest_acc_en,
+          BroadcastType::NONE,
+          UnpackToDestEn,
+          false,
+          false,
+          false,
+          hold_unused_src>(cbid)));
+#else
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         transpose, transpose_within_16x16_face, cbid)));
     // 4th template arg is arch-divergent (unpack_to_dest on Quasar, is_int_fpu_en on WH/BH); keep it
     // arch-specific so WH/BH don't wrongly enable the integer-FPU datacopy MOP.
-#ifndef ARCH_QUASAR
     MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(cbid)));
     // Src zero-substitution flag, chosen by source format: preserve (keep) bf16 -0.0 and 16b integer
     // datums (drop-in for the eltwise-unary short init and the plain-copy path), but flush fp8
     // (e4m3/e5m2) whose zero widens to a nonzero SrcA residual and must read back as 0. MATH-only
     // config: records no format-reconfig diff, so single-SrcA reconfig tracking is unchanged. Not on Quasar.
     MATH((ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))));
-#else
-    MATH((llk_math_eltwise_unary_datacopy_init<
+#endif
+}
+
+/**
+ * Releases any held unused source register acquired by copy_init<is_fp32_dest_acc_en, true>(cbid) on Quasar.
+ * Must be paired 1:1 with a hold_unused_src == true copy_init before switching to another math op.
+ */
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool hold_unused_src = false>
+ALWI void copy_uninit(std::uint32_t cbid) {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_datacopy_uninit<
+          BroadcastType::NONE,
+          UnpackToDestEn,
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
-          BroadcastType::NONE,
-          UnpackToDestEn>(cbid)));
+          hold_unused_src>(cbid)));
+#else
+    (void)cbid;
 #endif
 }
 // clang-format off
