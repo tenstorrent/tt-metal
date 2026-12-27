@@ -302,7 +302,8 @@ minutes after the merge, which should have waited for it.
 A fault in served code, in every build before 1ad471a7b39: the reader (tt/engram/engram.cpp, eng_loop_tokens) looked first at the feed's place and then whether the feed had been served. If it lost its CPU between the two and the
 feed arrived meanwhile, it took it for one that is gone, raised, and the server would have ended for all users. That it was this and not another fault follows by elimination: the caller was two feeds ahead at most, not 256, and the
 feed was not a reload. Fix: the two looks in the other order, the clock before both; nothing on the devices changes. tests/test_engram_gap.py (host only) puts a pause of 2 ms between the looks: old order 369 of 400 feeds reported gone,
-new order 0 of 400; as shipped 0 of 20,000. The first round's build is therefore 1ad471a7b39 = d5da20123ad + this fix, and its soak starts anew. The results on d5da20123ad above hold for it: same kernels, programs and weights.
+new order 0 of 400; as shipped 0 of 20,000. The first round's build is therefore 1ad471a7b39 = d5da20123ad + this fix, and its soak starts anew. (Its first start, 1227_003734_soak, was
+ended by the queue's watchdog after 200 s without output: compiling, after a job with other kernels; no test ran.) The results on d5da20123ad above hold for it: same kernels, programs and weights.
 
 Soaks up to 0c4763cf7d0 took their pages from the first 4,096 of a pool of that size; the server's pool has 6,144, so group numbers of more than 16 bits had been used only in the server. From a3e5333907b on the soak takes
 its pages from all over the server's pool.
