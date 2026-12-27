@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 def readout_mask():
-    return int(os.getenv("CASCADE_SCAN_READOUT", "0"))
+    return int(os.getenv("CASCADE_SCAN_READOUT", "3"))
 
 
 def scan_buffers(length, compact):
@@ -71,13 +71,13 @@ def run(
 
     wide = aux[2].dtype == ttnn.float32
     # FP32 Dst alone does not select the higher degree Blackhole softplus.
-    high_dt = wide and os.getenv("CASCADE_MAMBA_SOFTPLUS", "0") == "1"
-    row_dt = wide and os.getenv("CASCADE_SCAN_DT_ROW", "0") == "1"
-    clip = wide and os.getenv("CASCADE_SCAN_CLIP", "0") == "1"
+    high_dt = wide and os.getenv("CASCADE_MAMBA_SOFTPLUS", "1") == "1"
+    row_dt = wide and os.getenv("CASCADE_SCAN_DT_ROW", "1") == "1"
+    clip = wide and os.getenv("CASCADE_SCAN_CLIP", "1") == "1"
     bits = face_bits() if wide else 0
-    grids = int(os.getenv("CASCADE_SCAN_FACE", "0")) if wide else 0
-    fast = int(os.getenv("CASCADE_SCAN_FAST", "0")) if grids else 0
-    paired = int(os.getenv("CASCADE_SCAN_PAIRED_BITS", "0")) if grids else 0
+    grids = int(os.getenv("CASCADE_SCAN_FACE", "7")) if wide else 0
+    fast = int(os.getenv("CASCADE_SCAN_FAST", "1")) if grids else 0
+    paired = int(os.getenv("CASCADE_SCAN_PAIRED_BITS", "5")) if grids else 0
     if fast not in range(8) or (fast & 1 and face_k() != 8) or paired not in range(7):
         raise ValueError("Expected speed mask 0..7 (bit zero requires K8) and paired grid bits in 0..6")
     readout = readout_mask() if wide else 0
@@ -89,7 +89,7 @@ def run(
         output_bits = 6
     if output_bits and (output_bits not in range(3, 7) or not grids or face_k() != 8):
         raise ValueError("Wide SSD output grid needs a K8 scan and 3..6 fraction bits")
-    state_bits = int(os.getenv("CASCADE_SCAN_STATE_BITS", "0")) if wide else 0
+    state_bits = int(os.getenv("CASCADE_SCAN_STATE_BITS", "5")) if wide else 0
     if state_bits and (state_bits not in range(3, 7) or not grids & 2 or face_k() != 8):
         raise ValueError("Temporal K8 state grid needs mask bit 1 and 3..6 fraction bits")
     if grids not in range(8) or (grids and not bits):
@@ -98,7 +98,7 @@ def run(
         if projected.dtype != ttnn.float32 or output.shape[-1] != 2048 or output.dtype != ttnn.bfloat16:
             raise ValueError("Wide scan requires FP32 projections and two BF16 output planes")
         compact = True
-        speed = int(os.getenv("CASCADE_WIDE_SCAN", "0"))
+        speed = int(os.getenv("CASCADE_WIDE_SCAN", "2"))
         if speed not in (0, 1, 2):
             raise ValueError("Wide SSD accepts 0,1,2")
         split_norm = lookahead = gather_pipeline = defer_write = bool(speed)

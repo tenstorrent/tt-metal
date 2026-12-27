@@ -14,7 +14,7 @@ import torch
 
 def isolated_page():
     """Keep independent page arithmetic out of all shareable prefixes."""
-    mode = os.getenv("CASCADE_ISOLATED_PAGE", "0")
+    mode = os.getenv("CASCADE_ISOLATED_PAGE", "1")
     if mode not in ("0", "1"):
         raise ValueError("Expected CASCADE_ISOLATED_PAGE=0 or 1")
     return mode == "1"

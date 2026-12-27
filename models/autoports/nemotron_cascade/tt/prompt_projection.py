@@ -336,8 +336,8 @@ def _run(
     if wide:
         # Gather interleaved high/low feature columns into a bounded
         # double buffer shared by groups of four token tiles.
-        relay = int(os.getenv("CASCADE_WIDE_RELAY", "0"))
-        exchange = int(os.getenv("CASCADE_WIDE_RETURN", "0"))
+        relay = int(os.getenv("CASCADE_WIDE_RELAY", "11"))
+        exchange = int(os.getenv("CASCADE_WIDE_RETURN", "3"))
         if relay not in (0, 3, 11) or exchange not in (0, 1, 2, 3, 4, 5):
             raise ValueError("Wide input relay supports 0,3,11 and post exchange supports 0..5")
         multicast = ("striped" if exchange == 2 else False) if post else ("relay" if relay else False)
@@ -450,7 +450,7 @@ def _run(
     if pipeline:
         flags.append(("PIPE_POST", "1"))
         if wide and exchange in (3, 4):
-            prefetch = int(os.getenv("CASCADE_WIDE_PREFETCH", "0"))
+            prefetch = int(os.getenv("CASCADE_WIDE_PREFETCH", "1"))
             if prefetch not in range(4):
                 raise ValueError("Use CASCADE_WIDE_PREFETCH=0..3 for grouped wide posts")
             if not fp_input:

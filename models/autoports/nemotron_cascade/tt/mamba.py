@@ -48,7 +48,7 @@ def _constants(state_dict):
 
 def face_bits():
     """Significant bits kept after a shared leading exponent, zero disables the split experiment."""
-    n = int(os.getenv("CASCADE_FACE_SPLIT_BITS", "0"))
+    n = int(os.getenv("CASCADE_FACE_SPLIT_BITS", "3"))
     if n not in range(7):
         raise ValueError("Expected CASCADE_FACE_SPLIT_BITS in 0..6")
     return n
@@ -56,7 +56,7 @@ def face_bits():
 
 def face_k():
     """Projection activation group size for nonzero face_bits()."""
-    n = int(os.getenv("CASCADE_FACE_SPLIT_K", "16"))
+    n = int(os.getenv("CASCADE_FACE_SPLIT_K", "8"))
     if n not in (8, 16):
         raise ValueError("Expected CASCADE_FACE_SPLIT_K in (8, 16)")
     return n
@@ -64,7 +64,7 @@ def face_k():
 
 def wide(index):
     """Select the full-precision history and mixer for specified Mamba layers."""
-    policy = os.getenv("CASCADE_WIDE_MAMBA", "")
+    policy = os.getenv("CASCADE_WIDE_MAMBA", "all")
     if not policy:
         return False
     if policy == "all":

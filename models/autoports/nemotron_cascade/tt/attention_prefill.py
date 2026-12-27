@@ -44,7 +44,7 @@ def run(
     # A 4096-row chunk has 1024 query tiles. Five per traversal leaves
     # 205 traversals for two waves on the full 110-core worker grid.
     aligned = length in (128, 256, 512, 1024)
-    share = int(os.getenv("CASCADE_GQA_SHARE", "0"))
+    share = int(os.getenv("CASCADE_GQA_SHARE", "1"))
     if share not in (0, 1) or share and stream:
         raise ValueError("GQA_SHARE is 0 or 1 and requires the reader to own V")
     share = share and aligned and split_key
@@ -53,11 +53,11 @@ def run(
         raise ValueError("Expected CASCADE_UNITY 0, 1 (accelerated) or 2 (control)")
     fixed = os.getenv("CASCADE_FIXED_PEAK", "1") == "1" if not unity else unity == 1
     fixed_peak = fixed and length in (256, 512, 1024)
-    pipeline = int(os.getenv("CASCADE_PV_OVERLAP", "0"))
+    pipeline = int(os.getenv("CASCADE_PV_OVERLAP", "1"))
     if pipeline not in (0, 1):
         raise ValueError("CASCADE_PV_OVERLAP expects 0 or 1")
     pipeline = pipeline and paired_pv and length == 1024
-    if pipeline and (not fixed_peak or os.getenv("CASCADE_PV_GRID") != "5x0"):
+    if pipeline and (not fixed_peak or os.getenv("CASCADE_PV_GRID", "5x0") != "5x0"):
         raise ValueError("Paired PV overlap requires the fixed-peak path and the 5x0 grid")
     long_tails = os.environ.get("CASCADE_LONG_TAILS", "1") == "1" and length in (256, 512, 1024)
     heads = 5 if length == 4096 else 4 if tiles >= 96 or aligned else 2 if tiles >= 48 else 1

@@ -190,7 +190,7 @@ def run(
         shared_tail &= 2
         dense_tiles = 1 if x.shape[-2] > 128 or independent_rows else 0
     if wide_expert and route_union and batch <= 16 and up.shape[-2] == 5376:
-        switch = int(os.getenv("CASCADE_UNION_FULL", "0") if batch == 16 else os.getenv("CASCADE_UNION_PIPE", "0"))
+        switch = int(os.getenv("CASCADE_UNION_FULL", "7") if batch == 16 else os.getenv("CASCADE_UNION_PIPE", "2"))
         if switch in (4, 5, 6, 7) and batch == 16:
             union_ring = (1, 2, 3, 7)[switch - 4]
         elif switch in (0, 1, 2, 3):
@@ -198,7 +198,7 @@ def run(
         else:
             raise ValueError("Unsupported batched gate pipeline setting")
     if wide_expert and batch == 1 and up.shape[-2] == 5376:
-        switch = int(os.getenv("CASCADE_GATE_PIPE", "0"))
+        switch = int(os.getenv("CASCADE_GATE_PIPE", "2"))
         if switch not in (0, 1, 2, 3, 4, 5, 6):
             raise ValueError("Unsupported gate pipeline setting")
         if switch:
@@ -220,7 +220,7 @@ def run(
             assert route_pipeline and not any(
                 (sparse_exchange, lookahead, launch_tiles, pipe_gather, carry_expert, grouped_shared)
             )
-            expert_relay = page_relay or int(os.environ.get("CASCADE_EXPERT_RELAY", "0"))
+            expert_relay = page_relay or int(os.environ.get("CASCADE_EXPERT_RELAY", "31"))
             if expert_relay not in (0, 1, 3, 7, 15, 23, 31):
                 raise ValueError("Unsupported paired expert relay schedule")
             if paired_expert:
@@ -500,7 +500,7 @@ def run(
         # A 24-tile stream admits two 12-tile bursts. Once the input
         # projection retires the two 84-tile activation buffers can
         # hold the split output operands and the FP32 mixer readout.
-        fast = int(os.getenv("CASCADE_WIDE_STATE", "0"))
+        fast = int(os.getenv("CASCADE_WIDE_STATE", "3"))
         if fast not in (0, 1, 2, 3):
             raise ValueError("Wide state accepts 0..3")
         specs.pop(53, None)
@@ -518,7 +518,7 @@ def run(
         specs[61] = (1, ttnn.bfloat16)
         for idx, n in {4: 2, 8: 1, 11: 4, 12: 3, 14: 1, 15: 1, 18: 10, 20: 1, 21: 42, 24: 2, 28: 1}.items():
             specs[idx] = (n, ttnn.float32)
-        window = int(os.getenv("CASCADE_WIDE_WINDOW", "0")) if batch == 16 else 0
+        window = int(os.getenv("CASCADE_WIDE_WINDOW", "27")) if batch == 16 else 0
         if window not in range(32) or (window & 1 and fast != 3):
             raise ValueError("Wide B16 window 0..31, requiring wide state 3 for in-place updates")
         if window & 1:
@@ -529,7 +529,7 @@ def run(
             specs[11] = (24, ttnn.float32)
         if window & 16:
             mamba_probe |= 32
-        wide_pipe = int(os.getenv("CASCADE_WIDE_PIPE", "0")) if batch == 16 else 0
+        wide_pipe = int(os.getenv("CASCADE_WIDE_PIPE", "7")) if batch == 16 else 0
         if wide_pipe not in range(8) or (wide_pipe and (fast != 3 or window != 27)):
             raise ValueError("Wide B16 pipeline requires state 3 and window 27")
         if wide_pipe & 1:
@@ -550,7 +550,7 @@ def run(
     # The router consumes the low BF16 component alongside the main
     # RMS output. Only the dedicated gate workers need the second copy.
     # CB60 reuses storage that is first produced after the gate retires.
-    precise_router = mode == "MOE" and fp32_input and os.getenv("CASCADE_ROUTER_LO", "0") == "1"
+    precise_router = mode == "MOE" and fp32_input and os.getenv("CASCADE_ROUTER_LO", "1") == "1"
     router_alias = 21 if wide_mamba else None
     # The K,V cache is unchanged. QKV workers consume the low RMS
     # component immediately after the high component of each K tile.
@@ -660,13 +660,13 @@ def run(
     # but the left operand of an expert dot product can have fewer faces.
     expert_rows = 32
     if wide_expert and batch <= 16:
-        expert_rows = int(os.getenv("CASCADE_EXPERT_ROWS", "32"))
+        expert_rows = int(os.getenv("CASCADE_EXPERT_ROWS", "16"))
         if expert_rows not in (32, 16, 8):
             raise ValueError("Expert activation height must be 32, 16 or 8")
         if expert_rows == 8 and batch != 1:
             expert_rows = 16
 
-    product_mask = int(os.getenv("CASCADE_HALF_PROJECTION", "0"))
+    product_mask = int(os.getenv("CASCADE_HALF_PROJECTION", "7"))
     if not 0 <= product_mask <= 7:
         raise ValueError("Invalid decode projection mask")
     short_product = batch <= 16 and bool(product_mask & {"MAMBA": 1, "ATTENTION": 2, "LM_HEAD": 4}.get(mode, 0))
@@ -812,7 +812,7 @@ def run(
             raise ValueError("Unsupported expert schedule for FP32 partials")
         defines.append(("TP_FP32", "1"))
     if attention_mode >= 3 and mode == "ATTENTION":
-        gather_mode = os.getenv("CASCADE_ATTENTION_GATHER", "0")
+        gather_mode = os.getenv("CASCADE_ATTENTION_GATHER", "auto")
         # Paired RMS is faster until the B16 ring can take over.
         gather = (2 if batch == 16 else 3) if gather_mode == "auto" else int(gather_mode)
         if gather not in range(4):
@@ -830,14 +830,14 @@ def run(
                 if split_value:
                     defines.append(("SPLIT_VALUE", "1"))
                     if batch == 1 and mode == "ATTENTION":
-                        moves = int(os.getenv("CASCADE_GQA_B1_MOVE", "0"))
+                        moves = int(os.getenv("CASCADE_GQA_B1_MOVE", "7"))
                         if moves not in range(32) or moves & 18 == 18 or (moves and gather != 3):
                             raise ValueError("GQA B1 move requires gather 3 and at most one RMS schedule")
                         if moves:
                             defines.append(("GQA_B1_MOVE", str(moves)))
                             if moves & 18:
                                 defines.append(("WIDE_GATHER", "2" if moves & 2 else "4"))
-                        threshold = int(os.getenv("CASCADE_GQA_B1_STREAM", "8"))
+                        threshold = int(os.getenv("CASCADE_GQA_B1_STREAM", "1"))
                         if threshold not in range(1, 9):
                             raise ValueError("CASCADE_GQA_B1_STREAM expects 1..8 pages per worker")
                         if threshold != 8:
@@ -883,7 +883,7 @@ def run(
             defines.append(("WIDE_WINDOW", str(window)))
         if wide_pipe:
             defines.append(("WIDE_PIPE", str(wide_pipe)))
-        gather = int(os.getenv(f"CASCADE_WIDE_GATHER_{batch}", "0"))
+        gather = int(os.getenv(f"CASCADE_WIDE_GATHER_{batch}", "2" if batch == 1 else "0"))
         if gather:
             if batch not in (1, 16) or gather not in range(1, 7) or (gather >= 5 and not decode_ring):
                 raise ValueError("Wide input modes 1..4 apply to B1/16, modes 5 and 6 require B16 ring")
@@ -897,7 +897,7 @@ def run(
         # Both activation components are shared by the gate and up
         # projections. With a two-plane up weight, retain the finer
         # grid used in the paired product tests.
-        bits = int(os.getenv("CASCADE_GATE_BITS", "5"))
+        bits = int(os.getenv("CASCADE_GATE_BITS", "3"))
         if paired_expert:
             bits = int(os.getenv("CASCADE_PAIRED_GATE_BITS", "5"))
         if bits not in (3, 4, 5):
@@ -912,7 +912,7 @@ def run(
             defines.append(("PAIRED_EXPERT_UP", "1"))
         if expert_rows != 32:
             defines.append(("EXPERT_ROWS", str(expert_rows)))
-        route_precision = int(os.getenv("CASCADE_ROUTE_FINE", "0"))
+        route_precision = int(os.getenv("CASCADE_ROUTE_FINE", "2"))
         if route_precision not in (0, 1, 2):
             raise ValueError("Unknown expert weight encoding")
         if route_precision:
@@ -1266,7 +1266,7 @@ def run(
 
     def descriptor(name, config, group, runtime):
         flags = defines
-        if wide_mamba and name == "compute" and os.getenv("CASCADE_MAMBA_SOFTPLUS", "0") == "1":
+        if wide_mamba and name == "compute" and os.getenv("CASCADE_MAMBA_SOFTPLUS", "1") == "1":
             flags = [*flags, ("INP_FLOAT32", "1")]
         if name == "writer" and rms_multicast:
             flags = [*flags, ("RMS_MULTICAST", "1")]

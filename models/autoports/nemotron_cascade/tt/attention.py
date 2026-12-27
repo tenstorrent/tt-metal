@@ -13,7 +13,7 @@ import ttnn
 
 
 def projection_mode():
-    mode = int(os.getenv("CASCADE_WIDE_ATTENTION", "0"))
+    mode = int(os.getenv("CASCADE_WIDE_ATTENTION", "4"))
     if mode not in (0, 1, 2, 3, 4):
         raise ValueError(
             "Use 0 for BF16, 1 for split normalized inputs, 2 adds split mixed output, 3 adds split Q, 4 adds K8-aligned splits for RMS and O"
@@ -23,7 +23,7 @@ def projection_mode():
 
 def query_bits():
     """Fractional bits retained in the per-eight-channel query grid in mode 4."""
-    bits = int(os.getenv("CASCADE_QUERY_BITS", "0"))
+    bits = int(os.getenv("CASCADE_QUERY_BITS", "5"))
     if bits not in range(7):
         raise ValueError("Use 0 for BF16 components or a Q grid with 1..6 fractional bits")
     return bits
@@ -31,7 +31,7 @@ def query_bits():
 
 def key_bits():
     """Use all four score products when changing the K grid on split layers."""
-    bits = int(os.getenv("CASCADE_KEY_BITS", "0"))
+    bits = int(os.getenv("CASCADE_KEY_BITS", "5"))
     if bits not in range(7):
         raise ValueError("Use 0 for nearest BF16 keys or a K grid with 1..6 fractional bits")
     return bits
@@ -47,7 +47,7 @@ def round_query():
 
 def qk_clip():
     """Protect the leading product from a grid rounding across an exponent boundary."""
-    flag = int(os.getenv("CASCADE_QK_CLIP", "0"))
+    flag = int(os.getenv("CASCADE_QK_CLIP", "1"))
     if flag not in (0, 1):
         raise ValueError("CASCADE_QK_CLIP expects 0 or 1")
     if flag and (projection_mode() != 4 or query_bits() != 5 or key_bits() != 5 or round_query()):
@@ -56,21 +56,21 @@ def qk_clip():
 
 
 def split_keys():
-    active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "").split(",") if i}
+    active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "5,12,19,26,33,42").split(",") if i}
     if not active.issubset((5, 12, 19, 26, 33, 42)) or active and projection_mode() < 3:
         raise ValueError("Split K requires attention layer numbers and CASCADE_WIDE_ATTENTION >=3")
     return active
 
 
 def split_values():
-    active = {int(i) for i in os.environ.get("CASCADE_SPLIT_VALUES", "").split(",") if i}
+    active = {int(i) for i in os.environ.get("CASCADE_SPLIT_VALUES", "5,12,19,26,33,42").split(",") if i}
     if not active.issubset(split_keys()):
         raise ValueError("Split V requires the corresponding split K cache")
     return active
 
 
 def _pv_setting():
-    mode = int(os.getenv("CASCADE_PV_MODE", "0"))
+    mode = int(os.getenv("CASCADE_PV_MODE", "2"))
     if mode not in (0, 2):
         raise ValueError("CASCADE_PV_MODE expects 0 or 2")
     return mode
@@ -80,7 +80,7 @@ PV_GRIDS = {"3x8", "4x16", "5x0"}
 
 
 def pv_defines():
-    grid = os.getenv("CASCADE_PV_GRID", "3x8")
+    grid = os.getenv("CASCADE_PV_GRID", "5x0")
     if grid not in PV_GRIDS:
         raise ValueError("Expected a supported CASCADE_PV_GRID (fractional bits x positions)")
     defines = [("GQA_PAIRED_PV", "1")]
@@ -91,7 +91,7 @@ def pv_defines():
 
 
 def pv_layers():
-    choices = os.getenv("CASCADE_PV_LAYERS")
+    choices = os.getenv("CASCADE_PV_LAYERS", "5,12,19,26,33,42")
     mode = _pv_setting()
     if not mode:
         if choices:

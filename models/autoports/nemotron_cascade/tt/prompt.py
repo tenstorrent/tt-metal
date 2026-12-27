@@ -25,7 +25,7 @@ class Prompt:
         self.tail_min = None
         self.full_relay = 0
         if length == 128:
-            self.full_relay = int(os.environ.get("CASCADE_FULL_PAGE_RELAY", "0"))
+            self.full_relay = int(os.environ.get("CASCADE_FULL_PAGE_RELAY", "23"))
             if self.full_relay not in (0, 23, 31):
                 raise ValueError("Invalid full-page expert relay")
             minimum = int(os.environ.get("CASCADE_TAIL_MIN", "33"))

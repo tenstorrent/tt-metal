@@ -489,7 +489,7 @@ class PromptCascadeForCausalLM(CachedCascadeForCausalLM):
         super().warmup_model_decode(kv_cache, can_sample_on_device, enable_trace, **kwargs)
         # The plugin gathers rows of the 8192-column block table every step.
         # Keep weight preparation and trace capture at their launch settings.
-        if enable_trace and can_sample_on_device and os.getenv("CASCADE_WORKER_THREADS", "0") == "1":
+        if enable_trace and can_sample_on_device and os.getenv("CASCADE_WORKER_THREADS", "1") == "1":
             import torch
 
             if self._load_threads is None:

@@ -53,7 +53,7 @@ class CollectivePool:
             worker_pairs = os.getenv("CASCADE_TP_WORKER_PAIRS", "0" if stripe_pairs else "1") == "1"
         worker_pairs = prompt_pairs and worker_pairs
         if fp32_partials is None:
-            fp32_partials = os.getenv("CASCADE_TP_FP32", "0") == "1"
+            fp32_partials = os.getenv("CASCADE_TP_FP32", "1") == "1"
         if fp32_partials and not worker_pairs:
             raise ValueError("FP32 partials require paired workers")
         self.fp32_partials = fp32_partials
@@ -135,7 +135,7 @@ class Collective:
                 raise ValueError("FP32 partials require normal send and sum on a compiled batch width")
             # The slab per rank and link reaches 172032 bytes at T32.
             # Put each rank on its own helper and only use two sites.
-            packets = int(os.getenv("CASCADE_TP_FP32_PACKETS", "0"))
+            packets = int(os.getenv("CASCADE_TP_FP32_PACKETS", "1"))
             if packets not in range(6):
                 raise ValueError("Use CASCADE_TP_FP32_PACKETS=0..5")
             self.tiny = batch <= 2 and bool(packets & 1)

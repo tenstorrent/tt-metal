@@ -9,7 +9,7 @@ import torch
 
 def clipped_planes():
     """Clip only BF16 paired prompt layers. Original decode weights stay intact."""
-    value = os.getenv("CASCADE_PLANE_CLIP", "0")
+    value = os.getenv("CASCADE_PLANE_CLIP", "1")
     if value not in {"0", "1"}:
         raise ValueError("CASCADE_PLANE_CLIP must be 0 or 1")
     return value == "1"
@@ -23,7 +23,9 @@ def decode_pairs(index, *, folded=False):
     def selected(ids):
         return index in {int(i) for i in ids.split(",") if i}
 
-    return not folded and selected(os.getenv("CASCADE_DECODE_UP", "")), selected(os.getenv("CASCADE_DECODE_DOWN", ""))
+    return not folded and selected(os.getenv("CASCADE_DECODE_UP", "2,4")), selected(
+        os.getenv("CASCADE_DECODE_DOWN", "0,2,4,5,12,19,26,33,42")
+    )
 
 
 def page_layers(layers, selection):
@@ -62,7 +64,7 @@ def planes(weight):
 
 
 def clipped_experts():
-    value = os.getenv("CASCADE_CLIP_EXPERT", "0")
+    value = os.getenv("CASCADE_CLIP_EXPERT", "1")
     if value not in {"0", "1"}:
         raise ValueError("CASCADE_CLIP_EXPERT must be 0 or 1")
     return value == "1"

@@ -70,7 +70,7 @@ def prepare(mesh, state, *, snapshot=None, index=None, paired_gate=False):
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
 
-    precision = os.environ.get("CASCADE_EXPERT_PRECISION", "tail")
+    precision = os.environ.get("CASCADE_EXPERT_PRECISION", "bf16")
     if precision in ("tail", "last_kv"):
         # Keep the first six or five attention caches at control
         # precision. Only the last_kv trial changes layer 42 inputs.

@@ -51,13 +51,19 @@ def load_layer(mesh, weights, index, kind, capacity):
     gamma, w = weights.layer(index)
     args = dict(gamma=upload(mesh, gamma.expand(32, -1)), down=None)
     if kind == "E":
-        wide_layers = {int(i) for i in os.getenv("CASCADE_WIDE_EXPERT", "").split(",") if i}
-        paired_gate = index in wide_layers and os.getenv("CASCADE_GATE_SPLIT", "0") == "1"
+        wide_layers = {
+            int(i)
+            for i in os.getenv(
+                "CASCADE_WIDE_EXPERT", "1,3,6,8,10,13,15,17,20,22,24,27,29,31,34,36,38,40,43,45,47,49,51"
+            ).split(",")
+            if i
+        }
+        paired_gate = index in wide_layers and os.getenv("CASCADE_GATE_SPLIT", "1") == "1"
         gate, *aux = moe.prepare(mesh, w, snapshot=weights.path, index=index, paired_gate=paired_gate)
         args.update(mode="MOE", width=4, up=gate, aux=aux, extra_cbs=moe.cbs())
         if index in wide_layers:
             args["wide_expert"] = True
-        if index in {int(i) for i in os.getenv("CASCADE_EXPERT_PLANES", "").split(",") if i}:
+        if index in {int(i) for i in os.getenv("CASCADE_EXPERT_PLANES", "1,3,6,8").split(",") if i}:
             args["prompt_expert"] = moe.prompt_weights(mesh, weights.path, index, w)
         return args
     if kind == "M":
@@ -83,12 +89,12 @@ def load_layer(mesh, weights, index, kind, capacity):
         down = w["o_proj.weight"]
     down = down.T.reshape(4, 1024, 2688)
     args.update(up=upload(mesh, up, True), down=upload(mesh, down, True))
-    policy = os.getenv("CASCADE_PROMPT_PLANES", "")
+    policy = os.getenv("CASCADE_PROMPT_PLANES", "all")
     if policy == "all" or index in {int(i) for i in policy.split(",") if i}:
         from .projection_planes import planes
 
         assert (kind == "M" and mamba.wide(index)) or (kind == "*" and attention.projection_mode() == 4)
-        if index or os.getenv("CASCADE_FOLD_INPUT", "0") != "1":
+        if index or os.getenv("CASCADE_FOLD_INPUT", "1") != "1":
             args["prompt_up"] = upload(mesh, planes(up), True)
         args["prompt_down"] = upload(mesh, planes(down), True)
     return args
@@ -126,7 +132,7 @@ def weight_tiles(m, *, page=False):
         prompt_a=sum("prompt_down" in l and l["mode"] == "ATTENTION" for l in layers),
         score_cross=len(attention.split_keys()) if attention.key_bits() and not attention.round_query() else 0,
         experts=wide,
-        gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
+        gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "1") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
     )
     # Decoding consumes the same columns regardless of which subset
@@ -207,7 +213,7 @@ class Model:
         print("Cascade residual", self.residual_dtype, "grouped", grouped, flush=True)
         self.capacity = batch_size
         self.context = context
-        self.logit_center = int(os.getenv("CASCADE_LOGIT_CENTER", "0"))
+        self.logit_center = int(os.getenv("CASCADE_LOGIT_CENTER", "20"))
         if self.logit_center not in (0, 20, 24):
             raise ValueError("CASCADE_LOGIT_CENTER must be 0, 20 or 24")
         if self.logit_center:
@@ -241,9 +247,9 @@ class Model:
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
-        self.page_planes = os.getenv("CASCADE_PAGE_PLANES", "all")
+        self.page_planes = os.getenv("CASCADE_PAGE_PLANES", "0,2,4,5,12,19,26,33,42")
         self.folded = None
-        if os.getenv("CASCADE_FOLD_INPUT", "0") == "1":
+        if os.getenv("CASCADE_FOLD_INPUT", "1") == "1":
             from .fold import upload_tables
 
             assert self.layers[0]["mode"] == "MAMBA" and self.layers[0]["aux"][2].dtype == ttnn.float32
