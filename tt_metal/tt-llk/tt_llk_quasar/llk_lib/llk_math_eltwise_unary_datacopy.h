@@ -82,20 +82,20 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
     constexpr std::uint8_t num_rows_dest = ELTWISE_MATH_ROWS;
 
     // Increment rows for src register that is used, inc dest rows
-    addr_mod_t {
+    constexpr addr_mod_t mod0 {
         .srca = {.incr = num_rows_srca},
         .srcb = {.incr = num_rows_srcb},
         .dest = {.incr = num_rows_dest},
-    }
-        .set(ADDR_MOD_0);
+    };
+    mod0.set(ADDR_MOD_0);
 
     // Reset src counter that has been used, inc dest
-    addr_mod_t {
+    constexpr addr_mod_t mod1 {
         .srca = {.clr = use_srca},
         .srcb = {.clr = use_srcb},
         .dest = {.incr = ELTWISE_MATH_ROWS},
-    }
-        .set(ADDR_MOD_1);
+    };
+    mod1.set(ADDR_MOD_1);
 }
 
 /**
