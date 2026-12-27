@@ -225,11 +225,13 @@ def _run_cases(device, cases):
     for name, kwargs in cases:
         kwargs = dict(kwargs)
         expect_fail = kwargs.pop("expect_fail", None)
-        # A case that pins a core grid larger than this device's (a one- or two-node grid) cannot run here.
-        grid_yx = kwargs.get("grid_yx")
-        grid = device.compute_with_storage_grid_size() if grid_yx else None
-        if grid_yx and (grid_yx[0] > grid.y or grid_yx[1] > grid.x):
-            results[name] = f"SKIP: needs a {grid_yx[0]}x{grid_yx[1]} core grid, this device has {grid.y}x{grid.x}"
+        # A case that pins a core grid or a core count larger than this device's (a one- or two-node grid) cannot
+        # run here.
+        grid_yx, cores = kwargs.get("grid_yx"), kwargs.get("cores") or 1
+        grid = device.compute_with_storage_grid_size() if grid_yx or cores > 1 else None
+        if grid and (cores > grid.x * grid.y or (grid_yx and (grid_yx[0] > grid.y or grid_yx[1] > grid.x))):
+            need = f"a {grid_yx[0]}x{grid_yx[1]} core grid" if grid_yx else f"{cores} cores"
+            results[name] = f"SKIP: needs {need}, this device has {grid.y}x{grid.x}"
             logger.info(f"QPOOL-MATRIX: {name}: {results[name]}")
             continue
         try:
