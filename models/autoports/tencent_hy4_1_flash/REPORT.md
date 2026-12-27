@@ -1,4 +1,4 @@
-Status: current: second text at 131,072 (missed by one position): split by number format, so that a format can still change | started at: 2026-12-27T13:20:00Z | next: soak of the decode changes (running), prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.78 (6.16 ms per step, floor 4.80; target 0.5)
+Status: current: second text at 131,072 (missed by one position): split by number format, so that a format can still change | started at: 2026-12-27T13:20:00Z | next: prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -18,7 +18,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
-| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.78 | bc549f4121c (6.16 ms; soak still to come) |
+| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.78 | bc549f4121c (6.16 ms on real pages; 0.80 and 5.98 ms on the test's pages with 02914c3a3f8, soak passed) |
 | Users at once | 16 | 16 | 9ce1b20a885 |
 | Context per request | 131072 at least, 1048576 where accuracy holds | served at 1,048,576: 1,040,384 tokens read in 272 s, 4 of 4 facts found; accuracy at 131,072 on the edge of the bound, see 4 | 1ad471a7b39 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
@@ -418,6 +418,9 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 (since a086dfa15b8). They run again from a2d7cad1571 on and pass on both texts (4.4e-3, 5.5e-3, identical).
 
 ## Stability
+
+**One user's faster decode (02914c3a3f8: ring 56 + 8, faster choice of groups, page read; with prefill wave 1 and the adapter's fix): 30 minutes, PASS** (2026-12-27 13:01-13:35Z, log 1227_125723_spec): 71,283 steps of 16 users, 8,566 of one, 1,663
+prompts, 0 wrong, longest wait 29 ms, no wait gave up. The final build is soaked again.
 
 **Soak of 9c9cdc187cb with the drafter (2 users in turns) and the fitted experts, 2026-12-27 06:42-07:14Z (1227_062016_spec): PASS.** 55,360 steps of 16 users, 61,564 of one, 1,283 prompts, 126 whole streams, 51,722 rounds of the
 drafter (2.81 tokens each; 407 starts with two users in turns), 0 wrong tokens, longest wait 36 ms. 0 of 211,536 cuts of the group choice lay outside the usual window. A second soak of 10 min that forces batches in parts (`HY41_SPEC_UNITS=40`, 77,318 further parts; 07:14-07:27Z): PASS, 0 wrong in 13,584 + 16,912 steps and 322
