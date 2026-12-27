@@ -30,6 +30,7 @@ class Suffix:
         self.first = length - count
         self.offset = 0
         self.execute = ttnn.execute_trace
+        self.operations = {}
         self.groups = {g.length: g for g in (model.prompt.bulk, *model.prompt.intermediate, model.prompt.wide)}
         self.x = torch.empty((52, count, 2688), dtype=torch.float32)
         self.attn = {i: dict(qkv=[], mixed=[]) for i, l in enumerate(model.layers) if l["mode"] == "ATTENTION"}
@@ -43,6 +44,39 @@ class Suffix:
                     entries.append(tiles(t, size)[:, 1].clone())
                 torch.save(entries, f"{name}-{i}.pt")
         print("Stored active state", name, self.offset, flush=True)
+
+    def programs(self, n, head):
+        # These are the persistent tensors used during trace capture.
+        # Keep the observation markers interleaved with the same generic
+        # operations, including multi-program prompt layers. Inputs and
+        # cache addresses stay fixed. Their contents change on each step.
+        key = (n, head)
+        if key not in self.operations:
+            commands = []
+            layers = []
+
+            def record(tensors, desc):
+                commands.append((None, tensors, desc))
+
+            def mark(i, output):
+                assert commands and commands[-1][0] is None
+                layers.append(i)
+                commands.append((i, output, None))
+
+            with patch.object(ttnn, "generic_op", record):
+                if n == 1:
+                    # Expose the layer residuals in DRAM for the observer.
+                    self.m._forward(1, observe=mark, head=head)
+                else:
+                    self.groups[n].forward(head, observe=mark)
+            assert layers == list(range(52))
+            if n == 1:
+                assert len(commands) == 104 + int(head)
+            if head:
+                assert commands[-1][0] is None and commands[-1][1][-1] is self.m.logits
+            self.operations[key] = commands
+            print("Prepared observation", key, len(commands), flush=True)
+        return self.operations[key]
 
     def __call__(self, mesh, trace, **kwargs):
         (key,) = [k for k, v in self.m.traces.items() if v == trace]
@@ -78,12 +112,11 @@ class Suffix:
                     value = hi + lo
                 self.attn[i]["mixed"].append(value)
 
-        if n == 1:
-            # The observer needs DRAM residuals instead of the L1 handoff.
-            # Check equivalence to the original adapter logits at the end.
-            self.m._forward(1, observe=observe, head=head)
-        else:
-            self.groups[n].forward(head, observe=observe)
+        for index, value, desc in self.programs(n, head):
+            if index is None:
+                ttnn.generic_op(value, desc)
+            else:
+                observe(index, value)
         if n > 1 or not self.offset % 32:
             print("Observed through", self.offset, flush=True)
 
