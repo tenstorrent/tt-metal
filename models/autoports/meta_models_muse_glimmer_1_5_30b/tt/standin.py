@@ -23,6 +23,7 @@ import numpy as np
 from loguru import logger
 
 from . import sampling_ref as ref
+from .packing import chunks
 
 START, MESSAGE, EOM, EOT, EOS = 200022, 200023, 200007, 200008, 200001
 ASSISTANT, TO, SELF, USER = 140680, 328, 19669, 76976
@@ -82,7 +83,7 @@ def _fabric():
 
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
-    prefill_align = 32
+    prefill_align = 128  # as tt/generator.py
     spec_lanes = {r: {g: ((0, ms),) for g in groups} for r, groups, ms in ((32, (8, 16), 27.0), (16, (1, 2, 4, 8), 21.5), (8, (1, 2), 17.4))}
     fabric_config = _fabric()
 
@@ -98,7 +99,7 @@ class Generator:
         words, self.copy_after = self._vocabulary()
         self.favourites, self.words = words[:3], words[3:]
         self.checked = dict.fromkeys(
-            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows spec_cycles single_tokens".split(), 0
+            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows spec_cycles single_tokens prefill_chunks shared_chunks".split(), 0
         )
         self._warm, self._said = set(), time.monotonic()
         return self
@@ -286,16 +287,26 @@ class Generator:
             self.checked["unaligned_ends"] += r.end % self.prefill_align != 0
             for b in r.blocks[r.start // self.block :]:
                 assert writing.setdefault(int(b), i) == i, f"block {b} written by two rows of one prefill"
-        for r in rows:  # one after another, as tt/generator.py: a row finds what the rows before it wrote, and only that
-            self._read_back(r.blocks, r.start, r.tokens)
-            h = state = 0
-            if r.start:
-                cell = r.blocks[(r.start - 1) // self.block], (r.start - 1) % self.block
-                h, state = int(self.hash[cell]), int(self.state[cell])
-            for p in range(r.start, r.end):
-                t = int(r.tokens[p])
-                h, state = mix(h, t), next_state(state, t)
-                self._write(r.blocks[p // self.block], p % self.block, t, p, h, state)
+        # chunk by chunk, as tt/generator.py: the parts of a chunk find what the chunks before it wrote, and only that
+        for parts in chunks([(r.start, r.end, r.blocks) for r in rows], 4 * self.block, self.block):
+            assert sum(-(-(p.end - p.start) // self.block) for p in parts) <= 4
+            self.checked["prefill_chunks"] += 1
+            self.checked["shared_chunks"] += len(parts) > 1
+            before = []
+            for p in parts:
+                r, h, state = rows[p.row], 0, 0
+                self._read_back(r.blocks, p.start, r.tokens)
+                if p.start:
+                    cell = r.blocks[(p.start - 1) // self.block], (p.start - 1) % self.block
+                    h, state = int(self.hash[cell]), int(self.state[cell])
+                before.append((h, state))
+            for p, (h, state) in zip(parts, before):
+                r = rows[p.row]
+                for q in range(p.start, p.end):
+                    t = int(r.tokens[q])
+                    h, state = mix(h, t), next_state(state, t)
+                    self._write(r.blocks[q // self.block], q % self.block, t, q, h, state)
+        for r in rows:
             self._read_back(r.blocks, r.end, r.tokens)
         for r in rows:
             assert (r.params is not None) == device_sampling

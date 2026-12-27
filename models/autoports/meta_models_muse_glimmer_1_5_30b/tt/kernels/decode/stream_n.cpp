@@ -142,11 +142,15 @@ void embed(uint32_t rows_addr, uint32_t scale_addr) {
     cb_push_back(d::EMB, d::HC);
     cb_push_back(d::SCL, 1);
 }
-// this core's 256 values of page 0 of a row-major fp32 tensor: one 1 x 32 tile per 32 values (ROWS == 1)
+// this core's 256 values of a row-major fp32 tensor, a page per row
 void read_x(uint32_t addr) {
     const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), addr, 26624);
     cb_reserve_back(d::EMB, d::HC);
-    noc_async_read(t.get_noc_addr(0) + me * 1024, get_write_ptr(d::EMB), 1024);
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        for (uint32_t i = 0; i < 2 * d::HC; ++i) {  // 16 values: a row of one face
+            noc_async_read(t.get_noc_addr(r) + me * 1024 + 64 * i, get_write_ptr(d::EMB) + i / 2 * d::TB32 + d::in_tile(r, i % 2, 4), 64);
+        }
+    }
     noc_async_read_barrier();
     cb_push_back(d::EMB, d::HC);
 }

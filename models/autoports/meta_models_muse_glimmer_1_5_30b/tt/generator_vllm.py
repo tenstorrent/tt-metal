@@ -296,7 +296,7 @@ class MuseGlimmerForCausalLM:
             rows.append(
                 PrefillRow(tokens[i, :end].astype(np.int32), aligned, end, blocks, bool(mask[i]), params, seed, slot)
             )
-        # The rows run one after another. A row may have a prefix hit on blocks that another row of this call writes (vLLM hashes a block once
+        # The rows run in this order, the ends of several in one chunk where none reads what another writes (tt/packing.py). A row may have a prefix hit on blocks that another row of this call writes (vLLM hashes a block once
         # it is scheduled) and the plugin puts new requests first: by their starts, the writer always comes before the reader.
         order = sorted(range(n), key=lambda i: rows[i].start)
         rows = [rows[i] for i in order]

@@ -282,9 +282,11 @@ class Prefill:
         return v.x | v.y << 8
 
     # ---- control words (compute.cpp, dm.cpp, kv_read.cpp)
-    def control(self, plan: Plan, rows, last_row=None):
-        """rows: [(tokens of [start, end), start, page_table_row)], start a multiple of 128; last_row: the row whose last
-        hidden state goes to `last` -> (control page, block list, token index of every row's last token in the chunk)"""
+    def control(self, plan: Plan, rows, want=None):
+        """rows: [(tokens of [start, end), start, page_table_row)], start a multiple of 128; want: {row: the page of `last` its last hidden
+        state goes to}, or the row for page 0 -> (control page, block list, token index of every row's last token in the chunk)"""
+        want = {} if want is None else want if isinstance(want, dict) else {want: 0}
+        assert all(0 <= g < len(rows) and 0 <= p < self.last.shape[-2] for g, p in want.items()) and len(set(want.values())) == len(want), want
         none, R, N = 0xFFFFFFFF, plan.R, plan.NH
         ctrl = np.zeros((N, plan.ctrl_bytes // 4), np.uint32)
         ctrl[:, 64:128].reshape(N, 16, 4)[..., 1:3] = none
@@ -300,7 +302,7 @@ class Prefill:
                 c[64 + 4 * o : 64 + 4 * (o + n)] = np.stack([np.arange(p0, p0 + n), table[p0 : p0 + n], [k] * n, [0] * n], 1).reshape(-1)
                 c[512 + o * 128 : 512 + o * 128 + len(part)] = part
                 end = o * 128 + len(part) - 1
-                c[16 + 4 * k : 20 + 4 * k] = p0, p0 + n, end if g == last_row and not len(toks) else none, 0
+                c[16 + 4 * k : 20 + 4 * k] = p0, p0 + n, end if g in want and not len(toks) else none, want.get(g, 0)
                 c[0] += 1
                 old[h][0].append(table[max(0, p0 - 16) : p0])
                 old[h][1].append(table[:p0])
@@ -486,15 +488,15 @@ class Prefill:
         rd = lambda n: open(os.path.join(KDIR, n)).read().replace("#pragma once", "")  # noqa: E731
         return re.sub(r'#include "((?:dm|team|compute|score_exp)\.hpp)"', lambda m: rd(m[1]), rd(name))
 
-    def write(self, prog, rows, last_row=None):
-        ctrl, lst, last = self.control(prog["plan"], rows, last_row)
+    def write(self, prog, rows, want=None):
+        ctrl, lst, last = self.control(prog["plan"], rows, want)
         for x, t in ((ctrl, prog["ctrl"]), (lst, prog["lst"])):
             h = ttnn.from_torch(x, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(h, t)
         return last
 
-    def run(self, prog, rows, last_row=None):
-        last = self.write(prog, rows, last_row)
+    def run(self, prog, rows, want=None):
+        last = self.write(prog, rows, want)
         self.launch(prog)
         return last
 
@@ -519,18 +521,18 @@ class Prefill:
                     ttnn.end_trace_capture(self.mesh, t, cq_id=0)
                     self.traces[r] = t
 
-    def submit(self, rows, last_row=None):
+    def submit(self, rows, want=None):
         """Queue one chunk without waiting. rows: [(tokens of [start, end), start, physical blocks by position / 128)],
-        start a multiple of 128, together at most max_tokens after rounding every row up to 128. The last token's hidden
-        state (fp32, before the final norm) of rows[last_row] goes to `last`."""
+        start a multiple of 128, together at most max_tokens after rounding every row up to 128. The hidden state of
+        its last token (fp32, before the final norm) of every row in `want` ({row: page}, or one row for page 0) goes to that page of `last`."""
         need = sum(-(-len(t) // 128) for t, _, _ in rows)
         r = next((b for b in self.BUCKETS if b[0] * b[1] >= need), None)
         assert rows and r is not None, f"{need * 128} tokens after rounding, the largest bucket has {self.max_tokens}"
         if r in self.traces:
-            self.write(self.progs[r], rows, last_row)
+            self.write(self.progs[r], rows, want)
             ttnn.execute_trace(self.mesh, self.traces[r], cq_id=0, blocking=False)
         else:
-            self.run(self.progs[r], rows, last_row)
+            self.run(self.progs[r], rows, want)
 
 
 def print_profile(pf, chips=(0,)):

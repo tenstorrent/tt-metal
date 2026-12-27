@@ -24,6 +24,7 @@ from . import draft as DR
 from . import kv as KV
 from . import layout as L
 from .device import FABRIC
+from .packing import chunks
 from .prefill import Prefill, draft_weights
 from .sampler import Pair, Sampler
 from .sampling_ref import RowParams
@@ -200,6 +201,7 @@ class SpecLane(Lane):
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = L.BLOCK
+    first_rows = 4  # prompts that can end in one prefill chunk: its 512 tokens in rows of at least 128
     fabric_config = FABRIC
     # speculation: rows of a lane -> request groups it can hold -> ms per cycle with the longest one at a position (tests/test_lanes.py)
     at = lambda *ms: tuple(zip((4096, 32768, 131072, 1044480), ms))  # noqa: E731
@@ -225,7 +227,7 @@ class Generator:
         t0 = time.monotonic()
         mesh = self.mesh
         self.kv = [KV.allocate(mesh, -(-num_blocks // L.BANKS) * L.BANKS) for _ in range(L.LAYERS)]
-        self.last = ttnn.from_torch(torch.zeros(1, 1, 1, L.H), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+        self.last = ttnn.from_torch(torch.zeros(1, 1, self.first_rows, L.H), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                     memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
         kw = dict(**self.w, kv=self.kv, max_blocks=table_width)
         self.lanes = {}
@@ -251,7 +253,7 @@ class Generator:
                 like = dict(like=self.lanes[16].dec) if r > 16 else dict(taps=self.spec_by_rows[16].dec.taps) if r < 16 and 16 in self.spec_by_rows else {}
                 self.spec_by_rows[r] = SpecLane(mesh, r, self.lanes[self.max_batch].sampler, drafter, **like, **kw)
             self.spec = self.spec_by_rows[max(self.spec_by_rows)]
-        self.head = Lane(mesh, 1, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
+        self.head = Lane(mesh, self.first_rows, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
         self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len, draft=context)
         self.current = None  # the lane that holds the live rows
         ttnn.synchronize_device(mesh)
@@ -271,23 +273,26 @@ class Generator:
 
     # ---------------------------------------------------------------- prefill
     def prefill(self, rows, device_sampling: bool) -> list:
-        pending = []
-        for r in rows:  # one row at a time: a chunk's cost is set by its tokens, not by how many rows share it
-            p = r.start
-            while p < r.end:
-                q = min(r.end, p + self.pf.max_tokens)
-                last = r.sample and q == r.end
-                self.pf.submit([(r.tokens[p:q], p, r.blocks)], 0 if last else None)
-                p = q
-            if not r.sample:
-                pending.append(None)
+        """rows by ascending start: a row may read what the rows before it write"""
+        assert self.pf.max_tokens <= self.first_rows * self.prefill_align
+        pending, out = [], [None] * len(rows)
+        for parts in chunks([(r.start, r.end, r.blocks) for r in rows], self.pf.max_tokens, self.prefill_align):
+            ends = [g for g, p in enumerate(parts) if rows[p.row].sample and p.end == rows[p.row].end]  # their logits: rows 0, 1, .. of the head
+            self.pf.submit([(rows[p.row].tokens[p.start : p.end], p.start, rows[p.row].blocks) for p in parts], {g: k for k, g in enumerate(ends)})
+            if not ends:
                 continue
+            done = [parts[g].row for g in ends]
             if device_sampling:
-                self.head.sampler.set_params([RowParams.make(*r.params, r.seed)])
-                self.head.sampler.set_positions(np.array([r.end - 1], np.int32))
-            pending.append(self.head.step(device_sampling))
-        out = [None if o is None else self.read_finish(o)[0] for o in pending]
-        return [o if o is None or not device_sampling else int(o) for o in out]
+                idle = self.first_rows - len(done)
+                self.head.sampler.set_params([RowParams.make(*rows[i].params, rows[i].seed) for i in done] + [RowParams.make()] * idle)
+                self.head.sampler.set_positions(np.array([rows[i].end - 1 for i in done] + [-1] * idle, np.int32))
+            o = self.head.step(device_sampling)
+            o.live = list(range(len(done)))
+            pending.append((done, o))
+        for done, o in pending:
+            for k, x in zip(done, self.read_finish(o)):
+                out[k] = int(x) if device_sampling else x
+        return out
 
     # ---------------------------------------------------------------- decode
     def decode(self, step) -> Output:
@@ -332,8 +337,8 @@ class Generator:
     def read_finish(self, out: Output) -> np.ndarray:
         ttnn.event_synchronize(out.event)
         if out.logits:
-            dec = self.head.dec if out.live is None else self.lanes[out.rows].dec
-            return dec.host_logits(out.host, out.live).numpy()
+            lane = self.lanes.get(out.rows, self.head)  # the head's output has the layout of a lane of as many rows
+            return lane.dec.host_logits(out.host, out.live).numpy()
         t = ttnn.to_torch(ttnn.get_device_tensors(out.host)[0]).reshape(-1)[: out.rows]
         return t.numpy().astype(np.int64) if out.rows <= 16 else t.to(torch.int64).numpy().astype(np.int32)
 

@@ -78,7 +78,7 @@ class Decode:
                  max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False, groups=False, taps=False, like=None):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
-        embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
+        embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from from pages 0 .. rows - 1 of that
         replicated row-major fp32 DRAM tensor [.., 6656]; head: the LM head tensor or None; tokens: (core,
         address) in L1 where the sampler leaves the 16 (32) token ids, None: this class's own `tok`; like: a program of 16 rows whose
         post-norm tensor this one of 32 uses too"""
@@ -144,7 +144,7 @@ class Decode:
         if dump:  # LAND (32 bf16 tiles), INV 2, Y 8, G 12, W 8 fp32 tiles per stream core
             self.dump = l1_sharded(mesh, self.st, torch.zeros(1, 26, 1, (32 * rows * 64 + 30 * rows * 128) // 4, dtype=torch.int32), ttnn.uint32)
             self.io.append(self.dump)
-        assert x_from is None or (rows == 1 and embed is None)
+        assert x_from is None or (rows <= 16 and embed is None and x_from.shape[-2] == rows)
         self.embed, self.head, self.x_from = embed, head, x_from
         self.io += [*(embed or ()), *([x_from] if x_from is not None else []), *([head] if head is not None else [])]
         one = lambda fill, n=16: l1_sharded(mesh, [HUBS[1]], torch.full((1, 1, 1, n), fill, dtype=torch.int32), ttnn.uint32)  # noqa: E731

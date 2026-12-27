@@ -62,7 +62,8 @@ def test_chunks_and_prefix_equal_one_prefill(model):
     assert torch.equal(prefill(m, [t], [b], start=777), whole)
     shared = b[:7] + [50]
     assert torch.equal(prefill(m, [t], [shared], start=7 * BLOCK), whole)
-    assert m.stats.c["realigned_tokens"] == 300 % 32 + 777 % 32
+    a = m.gen.prefill_align
+    assert m.stats.c["realigned_tokens"] == 300 % a + 777 % a
 
 
 def test_a_row_reads_the_prefix_that_another_row_of_the_call_writes(model):
