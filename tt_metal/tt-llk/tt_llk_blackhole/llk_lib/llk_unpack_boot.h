@@ -40,6 +40,8 @@ inline void _llk_unpack_boot_warm_up_srcb_unpacker_()
     cfg::write<cfg::Access::TensixCfgUnit, R2.Out_data_format, cfg::Sec::S1, format>();
     cfg::write<cfg::Access::TensixCfgUnit, R2.Disable_zero_compress_cntx0, cfg::Sec::S1, 1>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Unpacker[1].Cntx[0].Base, cfg::Sec::S0, 0>();
+    // As configure_unpack_AB sets it: an UNPACR to a source register needs it, and it is 0 after a reset.
+    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 1>());
 
     adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0}, .channel1 = {.x = ckernel::FACE_C_DIM - 1, .y = 0}}.for_clients<adc::Client::Unpacker1>()>();
     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker1>()>();
