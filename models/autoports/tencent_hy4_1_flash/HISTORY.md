@@ -495,3 +495,53 @@ the worst place at 32K (all at 24) costs 0.2 ms more than the first. The first p
 
 Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
 tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).
+
+## Open points and defects as REPORT.md listed them until 2026-12-27 18:15Z
+
+- **Defect in 0c4763cf7d0 with drafts on (HY41_SPEC), found by reading at 19:51Z, fixed in 24d9962187c, shown on the boards (1226_202538_spec):** a reply that reaches position 1,048,573 makes the drafter read 64 bytes past the slot's page table into L1 where weights lie
+  (sparse layer 0's latent norm, pooled-key matrices); from then on other requests' tokens can be wrong as well, until the program is loaded again. Not possible with `--max-model-len` below 1,048,576. No session has come
+  near it (longest prompt 131,072). Fix: rounds stop at 1,048,572, the last tokens come from single rows of the pass. On the host's stand-in 60 of 60 runs at the table's end are wrong without it, 0 of 100 with it. On the boards with it the words behind the table and a second user's tokens are unchanged; without it 52 of 96 cores' words and 75 of the second user's 100 tokens change.
+- **Reference at 131,072 (own_131k): one of its controls failed at its first limit and stays recorded as failed.** The first 2,048 tokens computed alone differ from the long run by KL 0.0131 at position 1,715 (limit 0.01; mean
+  1.2e-5, limit 1e-4). Cause shown: in layer 27 the scores of the 16th and 17th expert are 4.5e-8 apart, below what fp32 resolves; with the other expert taken the short run gives the long run's state to 1.5e-6. A second
+  control (2,304 tokens alone) agrees on all 2,048 positions, KL at most 2.7e-8. So the reference is used. No second fp32 run covers the 640 scored positions near 131,072.
+- Not a defect: `tests/test_spec_far.py ties edge rounds` ended with rc 124 at its 500 s limit (1226_212811_spec, 22:58Z) and was taken for a stop. The kernel cache shows prefill kernels compiled for the first time until
+  22:57:31, so the tests had about 30 s, too few for the last case. The same order again, with that case four times (1226_231535_spec): PASS; rows on both sides of 2,048 in one batch and 400 tokens by rounds across it the
+  same as single rows, every list 512 groups also with more than 128 equal scores (a count "instead of 512" in the first log was the test's mistake), no wait gave up. With a page table that grows block by block, as the server
+  writes it, 700 tokens by rounds from 1,792 are those of single rows too (1226_213338_spec). No soak has crossed 2,048 by rounds yet; the next one counts the crossings and fails at 0.
+- Not a defect, drafter's pass: with the first search window of the scores moved (a test switch) the logits differ in 64 of 64 positions (1226_232021_spec). Both windows choose exactly: in the last sparse layer the 511 best of
+  the device's own scores, 0 of 256 lists wrong in the pass and 0 of 32 in the one-user program (1226_233848_spec, 1226_233850_spec; judged on the host, one planted wrong group found in 288 of 288; the tests' own rc 1 is an
+  overflow of 16-bit page numbers in the test). In the first sparse layer all 512 lists of the two runs hold the same groups, 380 in another order; the order changes last bits, and later layers then differ in about one
+  group per list. 0 of 12,144 cuts on real text lay outside the usual window. Open: how far such last bits may move a single sharp position (at 8,197 one token has 0.96 in the one-user program, 0.99 and 0.13 in the pass
+  with the two orders), and which value fp32 has there.
+- **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
+  has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
+  cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
+
+  | Text, lengths | Batches in parts | Without the fix | With it |
+  |---|---|---|---|
+  | real, 8K and 32K, parts forced (limit 40) | 3,680 of 3,680 | 37 to 64 of 64 in every case | 0 of 64 in every case |
+  | page table that repeats a prompt, 8K to 1M | 5,674 of 22,080 | wrong from 32K on | 0 of 64 in all 48 cases |
+  | real, 8K to 1,047,808 at 8 lengths, not forced | 179 of 14,720 with the fix (1.2 %; not counted without) | 0 of 64, and 200 tokens by rounds as single rows | the same (bf654be3850, 1226_212812_spec; its rc 1 is only the wrong count of groups) |
+
+  With both fixes a reply runs to the very end of the context by rounds: 511 tokens up to number 1,048,576 the same as single rows (`tests/test_spec_end.py` on bf654be3850, 1226_212815_spec; before, they differed from 1,048,080).
+  The one-user and 16-user programs do not contain the code. The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; not repeated, the drafter is off in this run.
+- **Second fault at the end of a 1M context, in every build so far:** a cached start inside the last 2,048 tokens that is no multiple of 2048, with a long rest behind it, chose a chunk whose size reaches past 1,048,576; an
+  assertion then ended the server (no wrong data). Fixed: `Prefill.take` knows the start and leaves such sizes out; `tests/test_p_take.py` (host) sees the fault without it and none with it.
+- Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
+  is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
+- 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
+  error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44): scores and choices bit for bit as before, the check passes. In the
+  sparse attention they stay: the error is larger at 63 and smaller at 61 of 124 positions, the chosen groups are the same but for one. Fixed before its numbers: they stay only if the whole model's KL
+  rises by at most 0.0003 (upper end of the 95 % interval at most 0.0008) against the old settings, on own_* and on own_swe32k. Measured, new (HY41_ROT=4, HY41_SUM=1) less old (1, 0), same positions, one build:
+
+  | Texts | Positions | KL old, new | KL difference (95 % interval) | Top-1 difference, points | First token right only with new / only with old |
+  |---|---|---|---|---|---|
+  | four own_* | 11,188 | 0.01691, 0.01696 | +0.00005 (-0.00022 to +0.00033) | -0.18 (-0.37 to +0.01) | 54 / 74 |
+  | own_swe32k | 17,509 | 0.00831, 0.00821 | -0.00010 (-0.00028 to +0.00008) | +0.05 (-0.10 to +0.19) | 87 / 79 |
+
+  Inside the bar in both: they stay (0.3 to 0.4 ms per step). Against it, outside the bar's wording: on own_* from position 2,048 on alone (4,424 positions) KL +0.00043 (-0.00013 to +0.00099); top-1 is lower on each
+  of the four own_* texts and on mixed4k (186 positions, 1 / 4). own_swe32k, nearly all of it behind 8K, shows neither. Logs 1226_181328, 1226_173654, 1226_181141, 1226_173701.
+- Verify pass on own_quantum from position 2,048 on: KL +0.00116 (95 % interval +0.0004 to +0.0019) above the one-user program, cause not found. The pass misses fewer of the reference's token groups than the
+  one-user program (4.0 against 4.6 of 511, layer 41), 50 of 2,048 positions make 76 % of it, all far from fp32 in both programs; it does not come back on own_swe32k (+0.00011 over 17,509). Over the four texts together +0.0002.
+- Sums per head and others in the table above fail at their first limits.
+- Better rounding of the bfp4 experts (same size and speed; KL 0.0169 -> 0.0125 in a test fit): fit for shipping waits for the references' CPUs; it changes accuracy only.
