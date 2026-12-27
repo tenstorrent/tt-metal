@@ -295,7 +295,9 @@ gives. The first eval round runs at a context of 131,072 because run_spec.json a
 | GPQA-10 | 10 of 10, 74,697 tokens | 72-100 % | 308 s, 10 at once | 0 of 37,985 | 0c4763cf7d0, drafter on (2.59 tokens a round) |
 | SWE-bench Pro short | 2 of 2 | 34-100 % | 1,798 s, beside other load | mixed with checks, see HISTORY.md | 9ce1b20a885 |
 | SWE-bench Pro short | 2 of 2, audited; 113 requests, 0 errors, 39,841 tokens | 34-100 % | 785 s, 2 at once | none from 20:05Z on (before: counters shared with the API tests) | 0c4763cf7d0, drafter on |
-| SWE-bench Pro V1, 10 tasks (gate) | not run | | | | |
+| GPQA-10 | 10 of 10, none cut off, 68,854 tokens | 72-100 % | 307 s, 10 at once | 0 of 30,979 | 1ad471a7b39, drafter off (first round) |
+| SWE-bench Pro short | 2 of 2, audited; 138 requests, 0 errors, 84,473 tokens; 135 of 138 requests start from a cached prefix (4,965,120 tokens from the cache, 188,060 read) | 34-100 % | 1,521 s, 2 at once | 0 of 74,242 | 1ad471a7b39, drafter off (first round) |
+| SWE-bench Pro V1, 10 tasks (gate) | running since 2026-12-27T02:35Z on 1ad471a7b39 | | | | |
 | Terminal-Bench 2.1, 10 tasks (gate) | not run | | | | |
 | GPQA Diamond, 198 | not run | | | | |
 | MMLU-Pro, 500 seeded | not run | | | | |
