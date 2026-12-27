@@ -104,13 +104,18 @@ void kernel_main() {
 
     // The output projection always reads the full traced capacity.
     // Erase inactive whole tiles while the active queries are computing.
+#ifdef SPLIT_GQA_POST
+    constexpr uint32_t planes = 2;
+#else
+    constexpr uint32_t planes = 1;
+#endif
     const bool tail = capacity >= 128 && length < capacity;
     if (tail) {
-        const uint32_t first_tile = ((length + 31) / 32) * 32 + core;
-        if (first_tile < capacity) {
+        const uint32_t first_tile = ((length + 31) / 32) * 32 * planes + core;
+        if (first_tile < capacity * planes) {
             zero_after(buf, 0);
             noc_async_read_barrier();
-            for (uint32_t tile = first_tile; tile < capacity; tile += worker_count) {
+            for (uint32_t tile = first_tile; tile < capacity * planes; tile += worker_count) {
                 noc_async_write_page(tile, out, buf);
             }
             noc_async_write_barrier();
@@ -180,21 +185,26 @@ void kernel_main() {
                 continue;
             }
         }
-        cb_wait_front(8, local_heads * 4);
+        cb_wait_front(8, local_heads * 4 * planes);
         const auto src = get_read_ptr(8);
         const uint32_t tile = work_item(core, i, total) * local_heads * 4;
         const uint32_t valid_tiles = minimum(local_heads * 4, ((length + 31) / 32) * 32 - tile);
         if (tail && (length % 32) && tile / 32 == length / 32) {
-            for (uint32_t j = 0; j < valid_tiles; ++j) {
+            for (uint32_t j = 0; j < valid_tiles * planes; ++j) {
                 zero_after(src + j * 2048, length % 32);
             }
             noc_async_read_barrier();
         }
         for (uint32_t j = 0; j < valid_tiles; ++j) {
-            noc_async_write_page(tile + j, out, src + j * 2048);
+            // The post projection reads all high tiles of each row,
+            // then the corresponding low tiles at offset 32.
+            for (uint32_t p = 0; p < planes; ++p) {
+                const uint32_t target = ((tile + j) / 32 * planes + p) * 32 + (tile + j) % 32;
+                noc_async_write_page(target, out, src + (j * planes + p) * 2048);
+            }
         }
         noc_async_write_barrier();
-        cb_pop_front(8, local_heads * 4);
+        cb_pop_front(8, local_heads * 4 * planes);
     }
     if constexpr (lanes > 1) {
         prefill_barrier(core);

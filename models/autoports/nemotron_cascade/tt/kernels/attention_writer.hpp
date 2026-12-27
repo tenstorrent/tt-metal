@@ -99,7 +99,12 @@ inline void receive(uint32_t child, uint32_t state) {
 
 inline void mixer(uint32_t core) {
     using namespace cascade_attention;
-    cb_reserve_back(5, 32);
+#ifdef SPLIT_GQA_POST
+    constexpr uint32_t planes = 2;
+#else
+    constexpr uint32_t planes = 1;
+#endif
+    cb_reserve_back(5, 32 * planes);
     cb_wait_front(12, 1);
     auto* info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(12));
     const uint32_t pos = info[0], last_page = info[1];
@@ -114,7 +119,7 @@ inline void mixer(uint32_t core) {
     }
     const auto dst = get_write_ptr(5);
     if (lane == 0 && !n) {
-        clear_tiles(get_write_ptr(28), 4);
+        clear_tiles(get_write_ptr(28), 4 * planes);
     }
     if (lane < n) {
         cb_reserve_back(11, 4);
@@ -142,7 +147,7 @@ inline void mixer(uint32_t core) {
     }
     // CB5 is only consumed after the complete online reduction. Launch
     // the first QK tile before spending local NoC cycles clearing padding.
-    clear_tiles(dst, 32);
+    clear_tiles(dst, 32 * planes);
     noc_async_read_barrier();
     // Fence the local flag resets and destination clears before any remote
     // notifications. Each child publishes only once and then keeps its
@@ -169,7 +174,7 @@ inline void mixer(uint32_t core) {
             }
         }
         if (lane == 0) {
-            cb_wait_front(28, 4);
+            cb_wait_front(28, 4 * planes);
             stamp(25);
         }
     }
@@ -182,7 +187,7 @@ inline void mixer(uint32_t core) {
         const auto packed = get_write_ptr(30);
         if (core == 0) {
             const auto src = get_read_ptr(28);
-            for (uint32_t t = 0; t < 4; ++t) {
+            for (uint32_t t = 0; t < 4 * planes; ++t) {
                 for (uint32_t half = 0; half < 2; ++half) {
                     exchange(core, src + t * 2048 + half * 512, packed + (t * 2 + half) * 256, 256);
                 }
@@ -191,12 +196,11 @@ inline void mixer(uint32_t core) {
         barrier(core);
         if (core < 84) {
             for (uint32_t h = 0; h < 8; ++h) {
-                for (uint32_t t = 0; t < 4; ++t) {
+                for (uint32_t t = 0; t < 4 * planes; ++t) {
+                    const uint32_t target = h * 4 + t / planes + (t % planes) * 32;
                     for (uint32_t half = 0; half < 2; ++half) {
                         noc_async_read(
-                            get_noc_addr(packed + (t * 2 + half) * 256 + h * 32),
-                            dst + (h * 4 + t) * 2048 + half * 512,
-                            32);
+                            get_noc_addr(packed + (t * 2 + half) * 256 + h * 32), dst + target * 2048 + half * 512, 32);
                     }
                 }
             }
@@ -208,24 +212,26 @@ inline void mixer(uint32_t core) {
         // worker. CB30's page table retired at the previous barrier.
         if (core < 64) {
             const uint32_t t = core / 2, half = core % 2;
-            const uint32_t src = get_read_ptr(28) + (t % 4) * 2048 + half_row(t / 4, half);
-            const uint32_t strip = get_write_ptr(30);
-            for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
-                const uint32_t user = (i + core) % BATCH_SIZE;
-                const uint32_t origin = adaptive ? info[4 + user] : user * group;
-                noc_async_read(peer_addr(origin, src), strip + user * 32, 32);
-            }
-            noc_async_read_barrier();
-            const uint32_t out = dst + t * 2048 + half * 512;
-            for (uint32_t i = 0; i < 84; ++i) {
-                noc_async_write(strip, peer_addr((i + core) % 84, out), BATCH_SIZE * 32);
+            for (uint32_t p = 0; p < planes; ++p) {
+                const uint32_t src = get_read_ptr(28) + ((t % 4) * planes + p) * 2048 + half_row(t / 4, half);
+                const uint32_t strip = get_write_ptr(30) + p * 512;
+                for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
+                    const uint32_t user = (i + core) % BATCH_SIZE;
+                    const uint32_t origin = adaptive ? info[4 + user] : user * group;
+                    noc_async_read(peer_addr(origin, src), strip + user * 32, 32);
+                }
+                noc_async_read_barrier();
+                const uint32_t out = dst + (t + p * 32) * 2048 + half * 512;
+                for (uint32_t i = 0; i < 84; ++i) {
+                    noc_async_write(strip, peer_addr((i + core) % 84, out), BATCH_SIZE * 32);
+                }
             }
         }
     }
     barrier(core);
     if (lane == 0 && n) {
-        cb_pop_front(28, 4);
+        cb_pop_front(28, 4 * planes);
     }
     cb_pop_front(12, 1);
-    cb_push_back(5, 32);
+    cb_push_back(5, 32 * planes);
 }

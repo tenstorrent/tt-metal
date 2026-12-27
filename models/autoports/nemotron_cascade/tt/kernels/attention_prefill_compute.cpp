@@ -15,6 +15,7 @@
 #define SDPA_FP32_ONLINE_BF16_OUTPUT 1
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "attention_correction.hpp"
+#include "attention_output.hpp"
 
 #include "attention_prefill_fused.hpp"
 
@@ -95,7 +96,7 @@ void kernel_main() {
             cb_pop_front(q, 4);
             online_reduce_sum_fp32(14, 1);
             recip_block_inplace(14, 1);
-            online_mul_add_fp32<1, 4, false, true, true>(15, 14, out);
+            attention_output<1>(15, 14, out);
             cb_pop_front(13, 1);
         }
         return;
@@ -196,7 +197,7 @@ void kernel_main() {
             }
         }
         recip_block_inplace(state + 1, heads);
-        online_mul_add_fp32<heads, 4, false, true, true>(state + 2, state + 1, out);
+        attention_output<heads>(state + 2, state + 1, out);
         cb_pop_front(state, heads);
     }
 }

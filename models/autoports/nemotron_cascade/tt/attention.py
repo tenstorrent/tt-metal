@@ -7,7 +7,16 @@ replicated K/V head on each rank. The checkpoint has no position rotation.
 Only 128-token pages are supported. Unallocated cache rows are never used.
 """
 
+import os
+
 import ttnn
+
+
+def projection_mode():
+    mode = int(os.getenv("CASCADE_WIDE_ATTENTION", "0"))
+    if mode not in (0, 1, 2):
+        raise ValueError("Use 0 for BF16, 1 for split normalized inputs, 2 to split the mixed result as well")
+    return mode
 
 
 def cbs():

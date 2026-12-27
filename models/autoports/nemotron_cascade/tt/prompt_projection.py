@@ -7,6 +7,7 @@ from pathlib import Path
 
 import ttnn
 
+from .attention import projection_mode
 from .collective import _grid
 from .mamba_prefill import scan_buffers
 
@@ -316,7 +317,10 @@ def _run(
     # The 81-column mixer benefits from a multicast down each column.
     if multicast is None and weight is not None:
         multicast = "relay" if width == 81 else "relay_unicast"
-    wide = (not post and width == 81 and output.dtype == ttnn.float32) or (post and extra.shape[-1] == 2048)
+    split_qkv = not post and width == 40 and projection_mode() != 0
+    wide = (
+        split_qkv or (not post and width == 81 and output.dtype == ttnn.float32) or (post and extra.shape[-1] == 2048)
+    )
     if wide:
         # Gather interleaved high/low feature columns into a bounded
         # double buffer shared by groups of four token tiles.
@@ -369,7 +373,7 @@ def _run(
         cbs = [
             _cb(2, 256 if post else 224),
             _cb(3, 32 if post else 84),
-            _cb(6, 8, not post),
+            _cb(6, 8, not post and not split_qkv),
             _cb(49, 8 if post else 4, fp_input and not post),
         ]
     if post:
@@ -388,6 +392,8 @@ def _run(
             ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
+    if split_qkv:
+        flags.append(("SPLIT_QKV", "1"))
     if wide:
         flags.append(("SPLIT_PROMPT", "1"))
         if post and exchange:

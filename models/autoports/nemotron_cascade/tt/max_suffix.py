@@ -60,7 +60,12 @@ class Suffix:
             if n > 1 and i in self.attn:
                 g = self.groups[n]
                 self.attn[i]["qkv"].append(tiles(g.projections[1280], 1280))
-                self.attn[i]["mixed"].append(tiles(g.mixed, 1024))
+                mixed = g._operands(self.m.layers[i])[1]
+                value = tiles(mixed, mixed.shape[-1])
+                if value.shape[-1] == 2048:
+                    hi, lo = value.float().chunk(2, -1)
+                    value = hi + lo
+                self.attn[i]["mixed"].append(value)
 
         if n == 1:
             # The observer needs DRAM residuals instead of the L1 handoff.

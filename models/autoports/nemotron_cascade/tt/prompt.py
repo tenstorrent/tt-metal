@@ -9,6 +9,7 @@ import torch
 import ttnn
 
 from . import attention_prefill, mamba_prefill, prompt_projection
+from .attention import projection_mode
 from .collective import Collective
 from .layer import run, upload
 from .model import host_tensor
@@ -35,6 +36,7 @@ class Prompt:
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
         if any(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in model.layers):
             self.precise_projection = upload(mesh, torch.zeros(4, length, 2592), True, dtype=ttnn.float32)
+        if hasattr(self, "precise_projection") or projection_mode() == 2:
             self.precise_mixed = upload(mesh, torch.zeros(4, length, 2048), True)
 
         if length >= 128:
@@ -85,6 +87,8 @@ class Prompt:
     def _operands(self, layer):
         if layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32:
             return self.precise_projection, self.precise_mixed
+        if layer["mode"] == "ATTENTION" and projection_mode() == 2:
+            return self.projections[1280], self.precise_mixed
         return self.projections[layer["width"] * 32], self.mixed
 
     def wide_forward(self, head, observe, *, packed=None):

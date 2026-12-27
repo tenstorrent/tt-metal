@@ -231,7 +231,7 @@ void kernel_main() {
     }
 #endif
     collect<50, 84, 2>(core);
-#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION)
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV)
     collect<61, 84, 60>(core);
 #endif
 #ifdef ROUTER_LO

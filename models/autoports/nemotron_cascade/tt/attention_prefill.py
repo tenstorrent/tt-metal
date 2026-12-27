@@ -13,11 +13,12 @@ KERNELS = Path(__file__).parent / "kernels"
 def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None):
     """Use the first position of metadata and row zero of page_table.
 
-    Per-rank BF16 tile shapes are [T,1280], [T,1024] and two
+    Per-rank BF16 tile shapes are [T,1280], [T,1024] or [T,2048] and two
     [pages,128,128] cache buffers, with T = ceil(length/32)*32.
     """
+    split_mixed = output.shape[-1] == 2048
     tiles = (length + 31) // 32
-    if length < 1 or projected.shape[-1] != 1280 or output.shape[-1] != 1024:
+    if length < 1 or projected.shape[-1] != 1280 or output.shape[-1] not in (1024, 2048):
         raise ValueError("Expected nonempty prefill with 8 Q heads and one local KV head")
     # Share each 128-token KV read across as many heads as possible while
     # maintaining enough independent work to fill the grid.
@@ -57,7 +58,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
         # Per-bank base adjustment. Both 40 and 32 tile columns
         # occupy complete stripes of eight Blackhole DRAM banks.
         args[0] += packed_start // 32 * (40 // 8) * 2048
-        args[1] += packed_start // 32 * (32 // 8) * 2048
+        args[1] += packed_start // 32 * (output.shape[-1] // 32 // 8) * 2048
     args[5:5] = [xy(0), xy(width - 1, 9)]
 
     def add_group(begin, end, n, region):
@@ -107,6 +108,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                         ("PREFILL_WORKERS", str(width * 10)),
                         ("ATTENTION", "1"),
                     ]
+                    + ([("SPLIT_GQA_POST", "1")] if split_mixed else [])
                     + ([("CASCADE_LONG_TAILS", "1")] if long_tails else [])
                     + ([("CASCADE_FIXED_PEAK", "1")] if fixed_peak else [])
                     + ([("CASCADE_UNITY", "1")] if unity else []),

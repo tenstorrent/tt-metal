@@ -402,7 +402,7 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
         return;
     }
 #endif
-#if defined(SPLIT_PROMPT) && !defined(POST)
+#if defined(SPLIT_PROMPT) && !defined(POST) && !defined(SPLIT_QKV)
     constexpr uint32_t dst = 6, bytes = 4096;
 #elif defined(FP32_OUTPUT)
     constexpr uint32_t dst = 52, bytes = 4096;

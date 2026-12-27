@@ -51,7 +51,7 @@ constexpr int active_iterations = 8;
 constexpr auto active_rows = VectorMode::RC;
 #endif
 
-#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION)
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV)
 #define ROUTER_LO 1
 #endif
 #if defined(ROUTER_LO) && defined(TRISC_MATH)
@@ -314,9 +314,14 @@ inline void normalize(uint32_t core) {
 
 template <uint32_t weight_cb = 3>
 inline void project(uint32_t input, uint32_t kt) {
-#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(WIDE_POST)
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV) || defined(WIDE_POST)
     const uint32_t low = input == 2 ? 60 : input;
-    const uint32_t offset = input == 2 ? 0 : kt;
+#if defined(SPLIT_QKV) && !defined(SPLIT_GQA_POST)
+    const bool split_input = input == 2;
+#else
+    constexpr bool split_input = true;
+#endif
+    const uint32_t offset = input == 2 || !split_input ? 0 : kt;
     if (input == 2) {
         cb_wait_front(60, kt);
     }
@@ -337,8 +342,10 @@ inline void project(uint32_t input, uint32_t kt) {
         cb_wait_front(weights, 4);
         for (uint32_t j = 0; j < 4; j++) {
             matmul_tiles(input, weights, k + j, j, 0);
-#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(WIDE_POST)
-            matmul_tiles(low, weights, k + j + offset, j, 0);
+#if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV) || defined(WIDE_POST)
+            if (split_input) {
+                matmul_tiles(low, weights, k + j + offset, j, 0);
+            }
 #endif
         }
         cb_pop_front(weights, 4);
@@ -358,6 +365,12 @@ inline void project(uint32_t input, uint32_t kt) {
         return;
     }
     cb_pop_front(input, kt);
+#elif defined(SPLIT_QKV)
+    if (input == 2) {
+        cb_pop_front(60, kt);
+    } else if (split_input) {
+        cb_pop_front(input, kt);
+    }
 #elif defined(WIDE_PROJECTION)
     cb_pop_front(60, kt);
 #elif defined(WIDE_POST)

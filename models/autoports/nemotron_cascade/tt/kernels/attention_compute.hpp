@@ -8,6 +8,7 @@
 #define SDPA_FP32_ONLINE_BF16_OUTPUT 1
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "attention_correction.hpp"
+#include "attention_output.hpp"
 
 #include "attention_pair.hpp"
 #include "attention_state.hpp"
@@ -247,7 +248,7 @@ inline void mixer(uint32_t core) {
             reconfig_data_format(l, l);
             pack_reconfig_data_format(l);
             recip_block_inplace(l, 1);
-            online_mul_add_fp32<1, 4, false, true, true>(o, l, 28);
+            attention_output<1>(o, l, 28);
             cb_pop_front(m, 1);
         } else {
             // Signal only after the final state has been packed.

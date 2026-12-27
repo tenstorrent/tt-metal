@@ -11,6 +11,8 @@ from safetensors import safe_open
 
 import ttnn
 
+from .attention import projection_mode
+
 KERNELS = Path(__file__).parent / "kernels"
 
 
@@ -476,7 +478,21 @@ def run(
     # CB60 reuses storage that is first produced after the gate retires.
     precise_router = mode == "MOE" and fp32_input and os.getenv("CASCADE_ROUTER_LO", "0") == "1"
     router_alias = 21 if wide_mamba else None
+    # The K,V cache is unchanged. QKV workers consume the low RMS
+    # component immediately after the high component of each K tile.
+    attention_mode = projection_mode() if width == 40 and mode in ("ATTENTION", "PROJECTION_ONLY") else 0
+    split_mixed = attention_mode == 2 and mode == "ATTENTION"
     spill = None
+    if attention_mode:
+        specs[60] = (84, ttnn.bfloat16)
+        specs[61] = (1, ttnn.bfloat16)
+        if collective is not None and collective.pool.worker_gates:
+            spill = collective
+        if split_mixed:
+            # The CB60 low RMS operand retires before the grid barrier
+            # publishing QKV. Reuse its storage for both O operands.
+            specs[28] = (8, ttnn.bfloat16)
+            specs.pop(5)
     if wide_expert:
         precise_router = True
         assert (
@@ -535,11 +551,17 @@ def run(
             assert end <= 344064
     cbs = []
     for i, (n, dtype) in specs.items():
+        mixed_alias = []
+        if split_mixed and i == 60:
+            mixed_alias = [ttnn.CBFormatDescriptor(buffer_index=5, data_format=ttnn.bfloat16, page_size=2048)]
         if i in worker_offsets:
             view = ttnn.cb_descriptor_from_sharded_tensor(
                 i, spill.pool.buf, address_offset=worker_offsets[i], total_size=n * 2048, core_ranges=cores
             )
-            view.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=2048)]
+            view.format_descriptors = [
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=2048),
+                *mixed_alias,
+            ]
             cbs.append(view)
             continue
         if reuse_qkv and i == 4:
@@ -551,7 +573,7 @@ def run(
             assert timing is not None and (n, dtype) == (1, ttnn.uint32)
             size = 32 * 4
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
-        formats = [fmt]
+        formats = [fmt, *mixed_alias]
         if i == router_alias:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=60, data_format=ttnn.bfloat16, page_size=2048))
         if alias_state and i == 10:
@@ -616,6 +638,10 @@ def run(
         if mode == "MOE" and not (early_shared or route_union or prompt_tp is not None):
             raise ValueError("Unsupported expert schedule for FP32 partials")
         defines.append(("TP_FP32", "1"))
+    if attention_mode:
+        defines.append(("SPLIT_QKV", "1"))
+    if split_mixed:
+        defines.append(("SPLIT_GQA_POST", "1"))
     if wide_projection:
         defines.append(("WIDE_PROJECTION", "1"))
     if wide_post:
