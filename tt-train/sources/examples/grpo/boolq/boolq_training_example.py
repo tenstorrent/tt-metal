@@ -6,13 +6,13 @@
 import argparse
 import logging
 import os
-from datetime import datetime, timezone
 
 from datasets import load_dataset
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
 from ttml.trainers import GRPOTrainer, get_grpo_config
+from ttml.trainers.grpo_trainer.grpo_ttml_model import resolve_model_source
 
 DEFAULT_MODEL_ID = "meta-llama/Llama-3.2-1B-Instruct"
 
@@ -90,7 +90,8 @@ if __name__ == "__main__":
         device_config.total_devices(),
     )
 
-    model_id = raw["training_config"].get("model_source") or DEFAULT_MODEL_ID
+    # Download once (at the pin, for repos in PINNED_REVISIONS); the tokenizer, config and weights all load from it.
+    model_id = resolve_model_source(raw["training_config"].get("model_source") or DEFAULT_MODEL_ID)
 
     assert training_config.model_config, "training_config.model_config must be set"
     transformer_config = get_model_config(training_config.model_config)
@@ -106,12 +107,7 @@ if __name__ == "__main__":
             .map(make_format_boolq(tokenizer, is_qwen3))
         )
 
-    output_dir = os.path.join(
-        tt_metal_root,
-        "generated/tt-train/grpo_run",
-        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
-    grpo_config = get_grpo_config(raw, output_dir=output_dir)
+    grpo_config = get_grpo_config(raw)
 
     grpo_trainer = GRPOTrainer(
         transformer_config=transformer_config,

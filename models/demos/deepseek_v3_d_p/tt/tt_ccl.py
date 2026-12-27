@@ -60,6 +60,16 @@ _SPARSE_MLA_OVERLAP_PROFILE_ALIASES = {"galaxy_rows1": "loudbox_rows1"}
 _SPARSE_MLA_OVERLAP_GATHER_ROWS = 1
 
 
+def attention_and_communication_grids(grid) -> tuple[ttnn.CoreRangeSet, ttnn.CoreRangeSet]:
+    """Reserve the worker row by Ethernet for communication and give attention the remaining rows."""
+    rows = _SPARSE_MLA_OVERLAP_GATHER_ROWS
+
+    def rectangle(first, last):
+        return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, first), ttnn.CoreCoord(grid.x - 1, last))])
+
+    return rectangle(rows, grid.y - 1), rectangle(0, rows - 1)
+
+
 def get_tt_ccl(mesh_device: ttnn.MeshDevice) -> "TT_CCL":
     """Get or create TT_CCL for mesh_device (cached per device id)."""
     mesh_id = mesh_device.id()
@@ -111,8 +121,10 @@ class TT_CCL:
 
         self.ring_attention_ccl_core_grid_offset = (full_compute_grid.x - 1, 0)
 
-        # create global semaphore handles
-        self.ring_attention_ccl_semaphore_handles = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
+        # Reserve the same two L1 words up front. Sparse layers never use
+        # dense ring attention. Assign each word to a single protocol for
+        # the lifetime of this mesh, even when both models share it.
+        self._unclaimed_attention_semaphores = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
 
         self.barrier_semaphore_idx = [0, 0, 0]
         self.barrier_semaphore_handles = [[], [], []]
@@ -205,14 +217,14 @@ class TT_CCL:
         # ttnn.experimental.indexer_fused's ready_semaphore; see get_indexer_fused_semaphore.
         self.indexer_fused_semaphore = None
 
-    def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
-        """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
-        pass a memo ([None, None, None], kept by the caller): its entry is then reused while x's spec and the weight
-        object are unchanged, which skips building the lookup key (~5 us) on every call."""
+    def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None, *, row_capacity=None):
+        """Return the next (semaphores, stats) pair. A caller with fixed axis, links and capacity can
+        pass a private [None, None, None] memo. Reusing it while the input spec and weight are unchanged
+        avoids rebuilding the lookup key (~5 us per call)."""
         if memo is not None and memo[2] is weight and x.spec == memo[0]:
             resources = memo[1]
         else:
-            resources = self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
+            resources = self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links, row_capacity)
             if memo is not None:
                 memo[0], memo[1], memo[2] = x.spec, resources, weight
         index = resources["next"]
@@ -227,10 +239,15 @@ class TT_CCL:
         self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
         ttnn.deallocate(x)
 
-    def _fused_rmsnorm_entry(self, x, weight, cluster_axis, num_links):
+    def _fused_rmsnorm_entry(self, x, weight, cluster_axis, num_links, row_capacity=None):
+        # The fused program and its statistics buffers depend on capacity, not the live prefix.
+        geometry = (
+            (tuple(x.shape), tuple(x.padded_shape))
+            if row_capacity is None
+            else (row_capacity, x.shape[-1], x.padded_shape[-1])
+        )
         key = (
-            tuple(x.shape),
-            tuple(x.padded_shape),
+            geometry,
             x.dtype,
             tuple(weight.shape),
             weight.dtype,
@@ -243,7 +260,7 @@ class TT_CCL:
             for _ in range(2):
                 semaphores = [ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)]
                 stats = ttnn.experimental.dit_fused_distributed_rmsnorm_create_stats_buffer(
-                    x, cluster_axis, self.mesh_device, num_links=num_links, weight=weight
+                    x, cluster_axis, self.mesh_device, num_links=num_links, weight=weight, row_capacity=row_capacity
                 )
                 pairs.append((semaphores, stats))
             # All chips must initialize their semaphores before any peer sends.
@@ -332,13 +349,7 @@ class TT_CCL:
                 f"Tensix grid, got {grid.x}x{grid.y}"
             )
 
-        rows = _SPARSE_MLA_OVERLAP_GATHER_ROWS
-        gather_core_grid = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, rows - 1))]
-        )
-        topk_core_grid = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, rows), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
-        )
+        topk_core_grid, gather_core_grid = attention_and_communication_grids(grid)
 
         semaphores = self.sparse_mla_overlap_semaphores.get(profile)
         if semaphores is None:
@@ -484,6 +495,28 @@ class TT_CCL:
                 ),
             )
         return self.mla_chunked_kv_buffers[key]
+
+    def _claim_attention_semaphore(self):
+        if self._unclaimed_attention_semaphores:
+            return self._unclaimed_attention_semaphores.pop(0)
+        return ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)
+
+    def get_ring_attention_semaphores(self):
+        """Claim both handles at dense MLA construction, before trace capture."""
+        return self.get_layer_shared(
+            "ring_attention_semaphores", lambda: [self._claim_attention_semaphore() for _ in range(2)]
+        )
+
+    def get_sliding_window_semaphore(self):
+        """Only sliding window cache transfers may increment this persistent tree counter."""
+
+        def claim():
+            semaphore = self._claim_attention_semaphore()
+            # No peer may enter the gather until initialization lands everywhere.
+            ttnn.synchronize_device(self.mesh_device)
+            return semaphore
+
+        return self.get_layer_shared("glm54_window_semaphore", claim)
 
     def get_layer_shared(self, key, build):
         """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers

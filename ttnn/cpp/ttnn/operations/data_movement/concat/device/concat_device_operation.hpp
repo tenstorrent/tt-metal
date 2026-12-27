@@ -45,6 +45,18 @@ struct ConcatDeviceOperation {
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
 
+    // A zero-volume output has nothing to write, and the program factories divide by its empty dims.
+    static bool skip_launch(
+        const operation_attributes_t& operation_attributes,
+        const tensor_args_t& tensor_args,
+        const tensor_return_value_t& output) {
+        if (output.logical_shape().volume() != 0) {
+            return false;
+        }
+        validate_on_program_cache_miss(operation_attributes, tensor_args);
+        return true;
+    }
+
     static tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> create_op_performance_model(
         const std::vector<Tensor>& input_tensors,
         const std::vector<std::optional<const Tensor>>& optional_input_tensors,

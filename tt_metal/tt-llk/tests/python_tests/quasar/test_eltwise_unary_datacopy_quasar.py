@@ -51,7 +51,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -206,6 +210,13 @@ DATACOPY_INT_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
         [DataFormat.Int8, DataFormat.UInt8, DataFormat.Int16], same=True
     ),
     tile_sizes=[(32, 32)],
+)
+
+# One-face Nx16 tiles take one 8-row Dest slot each; several tiles per run catch a wrong
+# per-tile Dest stride from the second tile on.
+DATACOPY_NX16_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
+    input_output_formats([DataFormat.Float16_b]),
+    tile_sizes=TINY_NX16_TILE_SIZES,
 )
 
 # 4 and 8 full Dest sections per run, so math/pack hand Dest over 3 and 7 times.
@@ -406,6 +417,33 @@ def test_eltwise_unary_datacopy_dest_depth_quasar(
     dest_index,
     tile_dimensions,
 ):
+    test_eltwise_unary_datacopy_quasar(
+        formats,
+        dest_acc,
+        data_copy_type,
+        input_dimensions,
+        dest_sync,
+        dest_index,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_NX16_COMBINATIONS),
+)
+def test_eltwise_unary_datacopy_nx16_quasar(
+    formats,
+    dest_acc,
+    data_copy_type,
+    input_dimensions,
+    dest_sync,
+    dest_index,
+    tile_dimensions,
+):
+    """Functional-only regression for the Nx16 Dest tile stride."""
     test_eltwise_unary_datacopy_quasar(
         formats,
         dest_acc,

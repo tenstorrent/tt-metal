@@ -6,8 +6,9 @@
 
 #include <cstdint>
 
-#include "ckernel_template.h"
 #include "experimental/llk_hw_cleanup.h"
+#include "hal/mop.h"
+#include "hal/nop.h"
 #include "llk_unpack_common.h"
 
 using namespace ckernel;
@@ -45,7 +46,7 @@ inline void _llk_unpack_hw_cleanup_canonical_()
     _llk_unpack_hw_cleanup_configure_current_bank_<is_fp32_dest_acc_en>();
 
     // 1x1 NOP double-loop so accidental MOP runs (template or unpack-template) are inert.
-    ckernel_template(1, 1).program();
+    hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, hal::nop::thread_operation())));
 
     hw_cleanup::finish<ThreadId::UnpackThreadId>();
 }

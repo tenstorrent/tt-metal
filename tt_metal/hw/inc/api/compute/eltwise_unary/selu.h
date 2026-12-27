@@ -30,6 +30,20 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void selu_tile(uint32_t idst, uint32_t scale, uint32_t alpha) {
+    // Where the architecture's kernel supports it (ckernel::sfpu::selu_whole_tile), one call walks the whole tile,
+    // so calculate_selu loads its loop-invariant constants once per tile instead of once per face.
+    MATH(if constexpr (ckernel::sfpu::selu_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_selu,
+            (APPROX, is_fp32_dest_acc_en, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::None,
+            scale,
+            alpha);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,

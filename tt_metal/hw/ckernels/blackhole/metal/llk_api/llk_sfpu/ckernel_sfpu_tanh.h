@@ -90,6 +90,8 @@ sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
 // val * (0.999004364013671875 + val * (3.0897438526153564453125e-2 + val * (-0.4890659749507904052734375 + val *
 // (0.281917631626129150390625 + val * (-6.6649019718170166015625e-2 + val *
 // (5.876733921468257904052734375e-3))))));
+// _situ_glu_softcap_x2_ (ckernel_sfpu_situ_glu.h) evaluates this polynomial in a hand-written copy of the chain:
+// keep it in step with the two evaluations below and with the constants tanh_init programs.
 constexpr float TANH_POLY_C1 = 0.999004364013671875f;
 constexpr float TANH_POLY_C2 = 3.0897438526153564453125e-2f;
 constexpr float TANH_POLY_C3 = -0.4890659749507904052734375f;
