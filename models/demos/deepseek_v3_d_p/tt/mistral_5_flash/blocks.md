@@ -32,7 +32,7 @@ the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run
 `tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.
 
-For changes to dispatch or trace ownership use `tests/layers/test_trace.py`.
+For dispatch and trace ownership use `$pkg/tests/mistral_5_flash/layers/test_trace.py`.
 On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,
 the rotated boundary, short tails and slot recycling. On bottom, `test_packed_trace`
 mixes a new user with three lanes that span the switch.
@@ -64,6 +64,14 @@ python -m "$mod.tests.mistral_5_flash.block_inputs" "$M5_CHECKPOINT" "$M5_GOLDEN
 M5_RANK=0 bash "$launcher" --half top -- "$pkg/tests/mistral_5_flash/perf/test_blocks.py" \
     -k "ffn0 or gdp2 or dsa3 or moe5" -s
 M5_RANK=1 bash "$launcher" --half bottom -- "$pkg/tests/mistral_5_flash/perf/test_blocks.py" -k moe41 -s
+```
+
+For a single-chip expert change, test both weight layouts and the isolated activation.
+
+```bash
+TT_VISIBLE_DEVICES=0 python -m pytest -q \
+    tests/ttnn/integration_tests/deepseek_moe/test_flat_routed_expert_weights.py \
+    tests/ttnn/unit_tests/operations/experimental/moe_block/flat_routed_expert/test_flat_routed_expert.py
 ```
 
 The shared `moe_block/test_moe_block_models.py::test_moe_block_accuracy` includes a
@@ -164,8 +172,9 @@ chip for 327,680 rows. This excludes persistent state and indexer scores.
 Flash uses [sparse MQA](../../reference/mistral_5_flash/model.py) with independent K and V projections.
 In absorbed MLA a single latent participates in both the dot product and the weighted
 sum. Flash needs distinct fields for these operations. The shared [sparse SDPA](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
-op uses `SCALED_FP8` for both models. For 256-wide Q and V with a 528- or 656-byte
-row, it reads 256 E4M3 values first, then 256 E4M3 keys and four FP32
+op uses `SCALED_FP8` for both. The [direct-MQA block](../mla/direct_mqa.py) passes
+`separate_kv=True` explicitly. The default keeps absorbed MLA even for equal widths.
+The Flash input contains 256 E4M3 values, 256 E4M3 keys and four FP32
 scales. The value read starts at zero and the score reads K at byte 256. Both
 transports copy this 528-byte prefix. The persistent cache adds 128 unused RoPE
 bytes for the common 656-byte row and 704-byte D-gen pitch.
@@ -190,13 +199,12 @@ export M5_DSA_TRACE="$work/capture"
 
 ## Roofline and capacity
 
-Each stage owns six DSA and
-20 GDP layers. An even pair of 1M users costs 80.5096 MiB per bank. F4 adds
-39.9902 MiB once, across all users. State size includes bank padding.
+Each stage owns six DSA and 20 GDP layers. A pair of 1M slots costs 80.51 MiB
+per bank including padding. F4 adds 39.99 MiB once for token scratch. The
+[per-bank calculation](kv_layout.py) rounds each state type to whole pages.
 
-For each running worker, add its
-allocated state back to the free space after trace capture, then subtract any
-reserve. For example, 32 F1 slots use 1,288.15 MiB per bank. With measured free
-space of 1,534.5 and 1,622.5 MiB, the two budgets before reserve are 2,822.65 and
-2,910.65 MiB. Verify allocation,
-last-slot retirement and reuse on both stages before increasing that limit.
+For each stage, add allocated state back to free space after trace capture and
+subtract the desired reserve. Use the tighter stage budget. At 64 slots we measured
+2,576.31 MiB per bank in F1 and 2,616.30 MiB in F4 for user state and scratch.
+These figures exclude weights, shared workspaces and traces. Verify allocation,
+last-slot retirement and reuse on both stages before increasing the slot limit.
