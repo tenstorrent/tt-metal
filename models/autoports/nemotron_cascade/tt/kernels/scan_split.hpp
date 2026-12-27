@@ -43,11 +43,12 @@ inline void prepare_planes() {
 
 template <bool split_rows = false, bool paired = false, bool vertical = false, bool readout = false>
 inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n) {
-    // The readout consists of one W tile and one X tile. Only W uses
-    // three planes. Its third tile rounds the first residual's error.
-    constexpr bool third = readout && split_rows;
+    // CB55 and CB56 each hold the first residual's rounding error.
+    // Only W is split by rows. X must be independent of future rows.
+    constexpr bool third = readout && (split_rows || (SCAN_READOUT & 4));
+    constexpr uint32_t low = split_rows ? 55 : 56;
     if constexpr (third) {
-        cb_reserve_back(55, 1);
+        cb_reserve_back(low, 1);
     }
     cb_reserve_back(high, n);
     cb_reserve_back(high + 1, n);
@@ -83,7 +84,7 @@ inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n
         }
         pack_tile(1, high + 1);
         if constexpr (third) {
-            pack_tile(2, 55);
+            pack_tile(2, low);
         }
         if (batch == 2) {
             pack_tile(3, high + 1);
@@ -91,8 +92,8 @@ inline void split_operand(uint32_t src, uint32_t base, uint32_t high, uint32_t n
         tile_regs_release();
     }
     if constexpr (third) {
-        cb_push_back(55, 1);
-        cb_wait_front(55, 1);
+        cb_push_back(low, 1);
+        cb_wait_front(low, 1);
     }
     cb_push_back(high, n);
     cb_push_back(high + 1, n);

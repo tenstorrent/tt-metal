@@ -40,7 +40,12 @@ def paired(x):
     return split(x, 5, True)
 
 
-def pointwise(x):
+def pointwise(x, triple=False):
+    if triple:
+        step = torch.exp2((exponent(x).clamp_min(-1) - 4).float())
+        high = (x / step).round().clamp(-31, 31) * step
+        low = (x - high).bfloat16().float()
+        return high, low, (x - high - low).bfloat16().float()
     step = torch.exp2((exponent(x).clamp_min(-3) - 5).float())
     high = (x / step).round().clamp(-63, 63) * step
     return high, (x - high).bfloat16().float()
@@ -81,8 +86,9 @@ def probe(layer, data):
         scan.extend((x, step, da, b, c))
         return chunk_scan(hidden, steps, A, B, C, **kwargs)
 
-    with patch.object(hf, "mamba2_chunk_scan", collect), layer.mixer.norm.register_forward_pre_hook(
-        lambda m, xs: norm.extend(xs)
+    with (
+        patch.object(hf, "mamba2_chunk_scan", collect),
+        layer.mixer.norm.register_forward_pre_hook(lambda m, xs: norm.extend(xs)),
     ):
         out = layer(data[None], past_key_values=DynamicCache(config=layer.config))[0]
     act, gate = norm
@@ -94,14 +100,14 @@ def probe(layer, data):
     w, prior = operands(*scan, True)
     parts = split(w, 3)
     third = (w - sum(parts)).bfloat16().float()
-    for mask in (0, 1, 2, 3):
+    for mask in (0, 1, 2, 3, 7):
         a = (*parts, third) if mask & 2 else parts
         xt = x.transpose(-1, -2)
-        b = pointwise(xt) if mask & 1 else split(xt, 7)
+        b = pointwise(xt, bool(mask & 4)) if mask & 1 else split(xt, 7)
         delta = dot(a, b) + prior - exact
         mixed = layer.mixer.norm(act + delta.transpose(1, 2).reshape_as(act), gate)
-        for bits in (3, 5) if not mask else (5,):
-            got = layer.mixer.out_proj(sum(split(mixed, bits, bits == 5)))
+        for bits in (3, 5) if not mask else (5, 6):
+            got = layer.mixer.out_proj(sum(split(mixed, bits, bits >= 5)))
             print(f"output={bits} mask={mask} rel_l2={rel(got, truth):.8f}", flush=True)
 
 

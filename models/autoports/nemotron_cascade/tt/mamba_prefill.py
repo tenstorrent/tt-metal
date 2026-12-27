@@ -77,8 +77,8 @@ def run(
     if fast not in range(8) or (fast & 1 and face_k() != 8) or paired not in range(7):
         raise ValueError("Expected speed mask 0..7 (bit zero requires K8) and paired grid bits in 0..6")
     readout = int(os.getenv("CASCADE_SCAN_READOUT", "0")) if wide else 0
-    if readout and (readout not in (1, 2, 3) or not row_dt or not grids & 1 or face_k() != 8):
-        raise ValueError("Readout needs mask 1..3, causal dt on W and a K8 W grid")
+    if readout and (readout not in (1, 2, 3, 7) or not row_dt or not grids & 1 or face_k() != 8):
+        raise ValueError("Readout needs mask 1..3 or 7, causal dt on W and a K8 W grid")
     output_bits = int(os.getenv("CASCADE_SCAN_OUTPUT_BITS", "0")) if wide else 0
     dense = paired_output and clipped_planes()
     if dense:
@@ -184,6 +184,8 @@ def run(
         bf[27] = 2
         if readout & 2:
             bf[55] = 1
+        if readout & 4:
+            bf[56] = 1
         bf.update({i: 4 if i < 44 else 1 for i in range(40, 50)})
     if timing is not None:
         bf[36] = 1

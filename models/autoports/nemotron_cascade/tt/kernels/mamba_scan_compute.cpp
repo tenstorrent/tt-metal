@@ -19,16 +19,22 @@
 namespace ckernel::sfpu {
 // The causal W row can use the entire group to set its K8 exponent.
 // X cannot use a future row. Use each value's own magnitude, with
-// a minimum exponent of -3 to give small SiLU terms a common grid.
-// The second plane carries the residual, including sub-grid terms.
+// a common minimum exponent for small SiLU terms. With a third X
+// plane we can coarsen the first grid and still resolve small terms.
 template <int bands>
 inline void split_readout_x() {
 #pragma GCC unroll 2
     for (int i = 0; i < bands; ++i) {
         const sfpi::vFloat x = sfpi::dst_reg[0];
+#if SCAN_READOUT & 4
+        const sfpi::vFloat scale = sfpi::max(sfpi::abs(x), sfpi::vFloat(0.5f));
+        const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), scale), 19);
+        const sfpi::vFloat limit = sfpi::copyexp(sfpi::vFloat(1.9375f), scale);
+#else
         const sfpi::vFloat scale = sfpi::max(sfpi::abs(x), sfpi::vFloat(0.125f));
         const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), scale), 18);
         const sfpi::vFloat limit = sfpi::copyexp(sfpi::vFloat(1.96875f), scale);
+#endif
         const sfpi::vFloat high = sfpi::min(limit, sfpi::max(-limit, (x + offset) - offset));
         sfpi::dst_reg[0] = high;
         sfpi::dst_reg[32] = x - high;
@@ -239,6 +245,11 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     matmul_tiles(55, 46, 0, 0, 0);
     matmul_tiles(55, 47, 0, 0, 0);
 #endif
+#if SCAN_READOUT & 4
+    matmul_tiles(44, 56, 0, 0, 0);
+    matmul_tiles(45, 56, 0, 0, 0);
+    matmul_tiles(55, 56, 0, 0, 0);
+#endif
     compensated_product(42, 40, 0, 4, true, 1);
 #else
     tile_regs_acquire();
@@ -279,6 +290,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     retire_operands(44, 1);
 #if SCAN_READOUT & 2
     cb_pop_front(55, 1);
+#endif
+#if SCAN_READOUT & 4
+    cb_pop_front(56, 1);
 #endif
 #else
     cb_pop_front(28, 4);
