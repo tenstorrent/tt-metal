@@ -2152,3 +2152,60 @@ at e2e2fc27d4e used 0.08 h, 06:24–06:29 UTC, estimated 0.10 h.
 The readout probe at 4e38efda017 used 0.06 h, 06:30–06:33 UTC,
 estimated 0.06 h. The standalone check and documentation took
 0.04 h, estimated 0.05 h. All 21 offline cross-compilations passed.
+
+Device e2e2fc27d4e ran in 109.02 s with higher-precision softplus
+and limited five-bit high terms. The corresponding 4e38efda017
+run added row weighting and took 152.03 s including the additional
+cache control. All runs used mask 7. Both schedules matched bit for
+bit in both 96-case sweeps. Alternative padding did not change live
+outputs, history or duplicated states. With row weighting active,
+the second test also reran the original weighting and verified the
+same history and state bits in each case.
+
+The following measurements use schedule 1. P is the shared grid
+width for paired operands in the readout, S is the width for the
+new carry. S = 0 uses the earlier split without a column grid on B.
+The column headed dt identifies the operand including the timestep
+in the causal matrix multiply. Errors are relative L2 with exact
+projected rows and the original FP32 output projection. Time is
+the median across the three layers.
+
+| Tokens | P | S | dt | State L0 | State L2 | State L32 | Post L0 | Post L2 | Post L32 | µs |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+|128|4|0|X|0.0000618|0.0001471|0.0000766|0.0000601|0.0001200|0.0002044|109.406|
+|128|4|0|W|0.0000618|0.0001471|0.0000766|0.0000588|0.0001067|0.0001943|111.682|
+|128|4|5|X|0.0000057|0.0000175|0.0000210|0.0000587|0.0001169|0.0001579|114.442|
+|128|4|5|W|0.0000057|0.0000175|0.0000210|0.0000573|0.0001035|0.0001338|116.768|
+|128|5|5|X|0.0000057|0.0000175|0.0000210|0.0000575|0.0001112|0.0001430|119.829|
+|128|5|5|W|0.0000057|0.0000175|0.0000210|0.0000556|0.0001001|0.0001128|122.121|
+|1024|4|0|X|0.0000513|0.0001202|0.0000607|0.0000571|0.0001173|0.0001765|702.759|
+|1024|4|0|W|0.0000513|0.0001202|0.0000607|0.0000555|0.0001049|0.0001578|727.911|
+|1024|4|5|X|0.0000068|0.0000204|0.0000208|0.0000544|0.0001124|0.0001606|755.751|
+|1024|4|5|W|0.0000068|0.0000204|0.0000208|0.0000526|0.0000993|0.0001307|775.886|
+|1024|5|5|X|0.0000068|0.0000204|0.0000208|0.0000528|0.0001073|0.0001426|798.840|
+|1024|5|5|W|0.0000068|0.0000204|0.0000208|0.0000508|0.0000937|0.0001072|817.971|
+|117|4|0|X|0.0000581|0.0000920|0.0000766|0.0000599|0.0001199|0.0002075|109.588|
+|117|4|0|W|0.0000581|0.0000920|0.0000766|0.0000586|0.0001071|0.0001972|111.915|
+|117|4|5|X|0.0000051|0.0000160|0.0000210|0.0000585|0.0001166|0.0001600|114.829|
+|117|4|5|W|0.0000051|0.0000160|0.0000210|0.0000570|0.0001039|0.0001346|117.212|
+|117|5|5|X|0.0000051|0.0000160|0.0000210|0.0000573|0.0001107|0.0001453|120.045|
+|117|5|5|W|0.0000051|0.0000160|0.0000210|0.0000554|0.0001004|0.0001135|122.577|
+|17|4|0|X|0.0000433|0.0001569|0.0000944|0.0000589|0.0001135|0.0002037|45.684|
+|17|4|0|W|0.0000433|0.0001569|0.0000944|0.0000593|0.0000971|0.0001611|46.106|
+|17|4|5|X|0.0000085|0.0000153|0.0000232|0.0000589|0.0001135|0.0002037|45.733|
+|17|4|5|W|0.0000085|0.0000153|0.0000232|0.0000593|0.0000971|0.0001611|46.014|
+|17|5|5|X|0.0000085|0.0000153|0.0000232|0.0000585|0.0001065|0.0001986|47.067|
+|17|5|5|W|0.0000085|0.0000153|0.0000232|0.0000582|0.0000978|0.0001470|47.699|
+
+The 128-row layer 2 carry error fell from 0.0000579 to
+0.0000175. This closely matches the CPU estimate 0.0000174 for
+storage error alone. The longer layer 2 case reached 0.0000204,
+and the layer 32 128-token and 1,024-token errors are still above
+the exploratory target of 0.00002. Moving dt into W and using
+five-bit paired operands gave the best post errors at both T128
+and T1024. Compared with the earlier four-bit paired readout and
+five-bit carry in 1f6b57a43d9, at T1024 the branch errors fell
+by 8%, 18% and 33% in layers 0, 2 and 32. The isolated cost
+increase of about 87 µs per layer would add about 2.0 ms over
+23 Mamba layers. That estimate excludes the separate effect of
+the higher precision softplus on decode.
