@@ -323,6 +323,17 @@ only runs with clocks count it. The whole prompts are p_fab (tests/test_p_ab.py,
 (e9419d0f, 779ba251, 704f77ce, 6aca25ac). The path "last portion without a tile of this core's" was taken 64 and 320 times, as calculated before, with the same groups as the old form (2fa42c33, 50337d8f).
 The four FAILs of p_aclock stay as they are: its cases did not take that path.
 
+**p_apair, 27.12. 09:35 to 09:37Z (rc 0, 126 s; d5da20123ad against 30cbba83614): pass.** The same groups in old and new form in all four cases, and six further runs of the new form over other garbage changed no list:
+
+| Tokens before | Layer | Chunk | Checksum, old = new | Farthest group that differs from the host's choice (limit 0.1 from the cut), old = new |
+|---|---|---|---|---|
+| 43,008 | 5 | 512 | 4566e935 | 0.046 |
+| 129,024 | 1 | 512 | bfe66149 | 0.039 |
+| 1,048,320 | 5 | 128 | 3f2f2711 | 0.040 |
+| 12,032 | 5 | 453 of 512 | f7fa4d99 | 0.053 |
+
+Lowest score on the boards so far: -11.36 (layer 1, 129,024 tokens before, old form; new form -11.31, each only from the last portion, the one still in L1); it was -11.11. The limit for "nothing scored" stays at -96.
+
 **p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
 weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
 The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
