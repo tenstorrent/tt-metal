@@ -357,6 +357,29 @@ Its time on layer 5: 5,377 us traced (old 5,345 and 5,361); with load 5,504 to 5
 
 All of these cuts go through more than 511 equal scores. The last case ran twice more over other garbage: no list changed.
 
+**p_fab_a, 27.12. 10:03 to 10:19Z (rc 1, 973 s): A alone (edge off) against today's build, in turns.** Two findings, both open: 2048 tokens from 0 miss the limit, and turns of 512 have other logits from their second run on, on both builds.
+
+| Tokens | Old, ms | A saves, ms | % | Rounds | |
+|---|---|---|---|---|---|
+| 128 | 61.6 | -0.16 +- 0.26 | -0.26 | 30 | |
+| 512 | 101.9 | -0.08 +- 0.51 | -0.08 | 20 | |
+| 2,048 | 250.2 | **-3.25 +- 1.39** | **-1.30** | 20 | limit 0.5 %: missed as it stands |
+| 4,096 | 527.1 | 2.96 +- 2.09 | 0.56 | 12 | |
+| 32,768 | 4,935 | 4.8 +- 6.6 | 0.10 | 5 | |
+| 131,072 | 24,280 | 763 +- 249 | 3.14 | 3 | limit 2 %: met |
+| 3,072+128 | 69.1 | -0.02 +- 0.13 | -0.02 | 40 | limit for turns -1.0 %: all met |
+| 3,072+512 | 111.5 | 0.08 +- 0.39 | 0.07 | 30 | |
+| 32,768+128 | 73.2 | 0.55 +- 0.32 | 0.75 | 40 | |
+| 32,768+512 | 124.9 | 1.26 +- 0.33 | 1.01 | 30 | |
+| 126,976+128 | 84.3 | -0.22 +- 0.36 | -0.26 | 40 | |
+| 126,976+512 | 152.9 | 3.89 +- 0.50 | 2.54 | 30 | |
+| 2,048+2,048 | 282.7 | -0.29 +- 1.48 | -0.10 | 20 | |
+
+- **Prefill time of round 1's 1,171 requests with these times: 398.5 to 393.1 s, 1.35 +- 0.32 % less** (SWE-bench Pro 1.20, Terminal-Bench 1.58): the limit of 1 % is met.
+- 32,768: the clocks (95 us a pass at 32K, 543 at 131K, straight lines, 12 layers) give 29 to 33 ms if passes near the start cost nothing, 10 ms if they cost 60 us each; 131,072 comes out at 750 to 775 either way. So a cost near the start explains 2,048 and 32,768 together; not shown yet.
+- 2,048, decided by the coordinator before more data: 60 more rounds, and 20 more at 512, A alone, pooled with these, nothing left out, the same limit (job p_fab_b, 88797ebc63b, tests/p_turns.py pool). Beside it P5's clocks of the stage at start 0. Misses the pooled result, A goes out, unless the cost in passes with nothing to choose is removed and p_fab_a repeated as a whole.
+- Logits: first reading: the test runs a turn again from the same start without restoring the rings; the decode step behind a turn of 512 stands at start + 512, where start - 512 was. That position is masked, but its page is read as a whole tile row, and K is packed in bfp8 with 16 tokens on one exponent. To be proved by p_fturn (0f0a3ea9d21): only that position put back, the rings from a snapshot, the start read anew. In the server every start other than 0 loads the rings from a snapshot (generator_vllm._prefill_row).
+
 **p_dsaends (paths 11, 12, 13), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases (path 11); cause found 10:03Z: the test's rule, not the choice.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. The FAIL stands as the result of that rule.
 
 **p_dsaends2, 27.12. 10:02 to 10:03Z (rc 0, 69 s; tests at 67b99266208): the choice is right.** The same case three times: old kernels (d5da20123ad) with a portion that keeps the bits of all 5,537,536 scores, old as they are, new (30cbba83614) as they are; judged from the bits for every token:
