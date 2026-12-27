@@ -90,13 +90,32 @@ def _pack_tile(tile, data_format):
     return packed, dequant
 
 
-def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):
+def tiles_in_stream_order(kt_dim, ct_dim, ct_dim_per_block=None):
+    """(k, c) of every weight tile in the order of the stream and of the metadata.
+
+    A call of the op takes the tiles of ct_dim_per_block columns in (k, c) order. A caller whose
+    output does not fit one Dest section runs the op once per block of columns, so the blocks follow
+    one another. Without ct_dim_per_block all columns are one block.
+    """
+    ct_dim_per_block = ct_dim_per_block or ct_dim
+    assert ct_dim % ct_dim_per_block == 0, "every block has the same number of columns"
+    return [
+        (k, c)
+        for block_start in range(0, ct_dim, ct_dim_per_block)
+        for k in range(kt_dim)
+        for c in range(block_start, block_start + ct_dim_per_block)
+    ]
+
+
+def pack_compressed_in1(in1, kt_dim, ct_dim, assignment, ct_dim_per_block=None):
     """Pack in1 into the compressed weight stream and its metadata.
 
     Args:
         in1: Row-major weights [kt_dim * 32, ct_dim * 32].
         kt_dim, ct_dim: Weight grid in tiles.
         assignment: One entry per tile in (k, c) order, an MX DataFormat or ZERO_TILE.
+        ct_dim_per_block: Columns of weight tiles that one call of the op takes, see
+            tiles_in_stream_order.
 
     Returns:
         (stream, metadata, in1_dequant): the L1 bytes of the stream and of the metadata, and in1
@@ -108,20 +127,19 @@ def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):
     entries = []
     in1_dequant = torch.zeros_like(in1, dtype=torch.bfloat16)
 
-    for k in range(kt_dim):
-        for c in range(ct_dim):
-            data_format = assignment[k * ct_dim + c]
-            if data_format is ZERO_TILE:
-                entries.append(_ZERO_TILE_ENTRY)
-                continue
+    for k, c in tiles_in_stream_order(kt_dim, ct_dim, ct_dim_per_block):
+        data_format = assignment[k * ct_dim + c]
+        if data_format is ZERO_TILE:
+            entries.append(_ZERO_TILE_ENTRY)
+            continue
 
-            rows = slice(k * TILE_DIM, (k + 1) * TILE_DIM)
-            cols = slice(c * TILE_DIM, (c + 1) * TILE_DIM)
-            packed, dequant = _pack_tile(in1[rows, cols], data_format)
+        rows = slice(k * TILE_DIM, (k + 1) * TILE_DIM)
+        cols = slice(c * TILE_DIM, (c + 1) * TILE_DIM)
+        packed, dequant = _pack_tile(in1[rows, cols], data_format)
 
-            entries.append(_metadata_entry(data_format, len(stream)))
-            stream += packed
-            in1_dequant[rows, cols] = dequant
+        entries.append(_metadata_entry(data_format, len(stream)))
+        stream += packed
+        in1_dequant[rows, cols] = dequant
 
     metadata = np.array(entries, dtype=np.uint32).tobytes()
     return bytes(stream), metadata, in1_dequant

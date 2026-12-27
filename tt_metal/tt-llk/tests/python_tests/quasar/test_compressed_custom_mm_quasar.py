@@ -11,9 +11,12 @@ and all-zero tiles are not stored.
 As in the Blackhole test, all three inputs are written to L1 already packed, and the golden
 multiplies in1 after MX quantization, so the quantization error does not count against the result.
 
-The output of the op has to fit one Dest section, so no shape here switches Dest banks. Both tests
-run on a 16-bit and on a 32-bit Dest. Where kt_dim is even they also split the K tiles over two
-execute calls of the op, see CALL_MODES: the result is that of one call.
+One call of the op has to fit one Dest section. A wider output runs as blocks of one section each:
+the test source calls the op once per block and hands the section to the packer after every block.
+The widest shape of the sweep takes three sections, so the op also runs in the second Dest bank and
+in the first one again. Both tests run on a 16-bit and on a 32-bit Dest. Where kt_dim is even they
+also split the K tiles over two execute calls of the op, see CALL_MODES: the result is that of one
+call.
 """
 
 import pytest
@@ -84,6 +87,11 @@ DEST_SYNC_MODE = DestSync.Half
 OUTPUT_TILES_PER_FULL_TILE = 4
 
 
+# The Dest sections of the widest output of the sweep. Three is the smallest count that comes back
+# to the bank it started in.
+DEST_SECTIONS_OF_WIDE_OUTPUT = 3
+
+
 def max_output_tiles(dest_acc):
     """Output tiles that fit the Dest section: 32 on a 16-bit Dest and 16 on a 32-bit one."""
     return max_dest_tiles(dest_acc, DEST_SYNC_MODE) * OUTPUT_TILES_PER_FULL_TILE
@@ -92,8 +100,9 @@ def max_output_tiles(dest_acc):
 def sweep_shapes(dest_acc):
     """The (ct_dim, kt_dim, M) of the sweep for one Dest width.
 
-    A single tile, the widest output that fits the Dest section with 8 and with 1 in0 rows, and two
-    small grids for M = 4 and M = 2, the first of them with odd sizes.
+    A single tile, the widest output that fits the Dest section with 8 and with 1 in0 rows, two
+    small grids for M = 4 and M = 2, the first of them with odd sizes, and an output of three Dest
+    sections, which walks the Dest banks 0, 1, 0.
     """
     widest = max_output_tiles(dest_acc)
     return [
@@ -102,15 +111,16 @@ def sweep_shapes(dest_acc):
         (widest, 8, 1),
         (5, 3, 4),
         (2, 4, 2),
+        (DEST_SECTIONS_OF_WIDE_OUTPUT * widest, 2, 4),
     ]
 
 
-# How the K tiles of a variant are split over back to back execute calls of the op, which all
-# accumulate into the same output:
-#   one_call          the whole matrix in one call
-#   two_calls         two calls between one init and one uninit
-#   two_calls_reinit  two calls with an init and an uninit each, so the second call starts right
-#                     after the uninit of the first
+# How the K tiles of a Dest section of output are split over back to back execute calls of the op,
+# which all accumulate into the same output tiles:
+#   one_call          all K tiles in one call
+#   two_calls         two calls, and one init and one uninit for the whole variant
+#   two_calls_reinit  two calls with an init and an uninit each, so a call starts right after the
+#                     uninit of the one before
 # With two calls the test source also holds the math thread back in front of each of them. The unpack
 # thread then runs ahead of math: it fills the ARG FIFO where a call has enough tiles, and it reaches
 # the end of a call while math is still behind.
@@ -183,9 +193,11 @@ def run_compressed_custom_mm(
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(TTSIM_SKIP_REASON)
 
-    assert ct_dim <= max_output_tiles(
-        dest_acc
-    ), "The output of the op has to fit one Dest section"
+    # The test source runs an output that is wider than one Dest section as blocks of one section.
+    ct_dim_per_block = min(ct_dim, max_output_tiles(dest_acc))
+    assert (
+        ct_dim % ct_dim_per_block == 0
+    ), "An output wider than one Dest section has to be a whole number of sections"
     assert kt_dim % num_calls == 0, "Every call takes the same share of the K tiles"
 
     torch_format = format_dict[FORMATS.output_format]
@@ -215,7 +227,7 @@ def run_compressed_custom_mm(
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
     in1_stream, metadata, in1_dequant = pack_compressed_in1(
-        in1, kt_dim, ct_dim, assignment
+        in1, kt_dim, ct_dim, assignment, ct_dim_per_block
     )
 
     golden_tensor = get_golden_generator(MatmulGolden)(

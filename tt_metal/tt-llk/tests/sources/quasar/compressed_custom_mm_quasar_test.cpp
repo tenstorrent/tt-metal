@@ -8,10 +8,17 @@
 //   buffer_C: the metadata, one word per in1 tile
 //   buffer_Res: ct_dim output tiles of two M x 16 faces
 //
-// The K tiles are split over NUM_EXECUTE_CALLS calls of the op, back to back and every call on the same share, and
-// all calls accumulate into the same output tiles. With INIT_PER_CALL every call of the unpack thread has an init and
-// an uninit of its own, so a call starts right after the uninit of the one before. Otherwise all calls run between one
-// init and one uninit.
+// One call of the op has to fit one Dest section, so an output that is wider runs as blocks of one section each. A
+// block multiplies in0 with the next columns of in1, and at its end math hands the section to pack, so the block
+// after it runs in the other Dest bank. The metadata holds one block after another.
+//
+// Math and pack hand Dest over with the semaphore scheme, which is the one the compute API uses on Quasar. In that
+// scheme the math thread keeps the base of the bank it writes, and the execute of the op starts its output there.
+//
+// The K tiles of a block are split over NUM_EXECUTE_CALLS calls of the op, back to back and every call on the same
+// share, and all calls accumulate into the output tiles of the block. With INIT_PER_CALL every call of the unpack
+// thread has an init and an uninit of its own, so a call starts right after the uninit of the one before. Otherwise
+// all calls run between one init and one uninit.
 
 #include <cstdint>
 
@@ -25,6 +32,9 @@
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
+
+// An output tile is [M, 32] with M <= 8. In Dest that is the smallest footprint there is, 16 rows.
+constexpr ckernel::trisc::DstTileShape OUTPUT_DEST_TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x8;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -76,24 +86,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // One metadata word per weight tile.
     constexpr std::uint32_t meta_bytes_per_tile = sizeof(std::uint32_t);
 
-    const std::uint32_t kt_dim_per_call     = params.KT_DIM / params.NUM_EXECUTE_CALLS;
-    const std::uint32_t meta_bytes_per_call = kt_dim_per_call * params.CT_DIM * meta_bytes_per_tile;
+    // The output tiles of one Dest section, and the sections the output takes.
+    const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
+    const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
 
-    for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+    const std::uint32_t kt_dim_per_call      = params.KT_DIM / params.NUM_EXECUTE_CALLS;
+    const std::uint32_t meta_bytes_per_call  = kt_dim_per_call * ct_dim_per_block * meta_bytes_per_tile;
+    const std::uint32_t meta_bytes_per_block = params.NUM_EXECUTE_CALLS * meta_bytes_per_call;
+
+    for (std::uint32_t block = 0; block < dest_blocks; block++)
     {
-        // Every call takes its own part of the metadata and of in0. The offsets in the metadata count from the start
-        // of the weight stream, so the stream address is the same for all calls.
-        const std::uint32_t call_address_meta = base_address_meta + call * meta_bytes_per_call;
-        const std::uint32_t call_start_tile_0 = start_l1_tile_idx_0 + call * kt_dim_per_call;
+        for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+        {
+            // Every call takes its own part of the metadata, and its own part of in0, which is the same for every
+            // block. The offsets in the metadata count from the start of the weight stream, so the stream address is
+            // the same for all calls.
+            const std::uint32_t call_address_meta = base_address_meta + block * meta_bytes_per_block + call * meta_bytes_per_call;
+            const std::uint32_t call_start_tile_0 = start_l1_tile_idx_0 + call * kt_dim_per_call;
+            const bool first_call                 = block == 0 && call == 0;
+            const bool last_call                  = block + 1 == dest_blocks && call + 1 == params.NUM_EXECUTE_CALLS;
 
-        if (params.INIT_PER_CALL || call == 0)
-        {
-            _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
-        }
-        _llk_unpack_compressed_custom_mm_(base_address_in1, call_address_meta, kt_dim_per_call, params.CT_DIM, call_start_tile_0, tensor_shape_A);
-        if (params.INIT_PER_CALL || call + 1 == params.NUM_EXECUTE_CALLS)
-        {
-            _llk_unpack_compressed_custom_mm_uninit_();
+            if (params.INIT_PER_CALL || first_call)
+            {
+                _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
+            }
+            _llk_unpack_compressed_custom_mm_(base_address_in1, call_address_meta, kt_dim_per_call, ct_dim_per_block, call_start_tile_0, tensor_shape_A);
+            if (params.INIT_PER_CALL || last_call)
+            {
+                _llk_unpack_compressed_custom_mm_uninit_();
+            }
         }
     }
 
@@ -120,17 +141,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
 
-    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+    // Takes Dest for math and puts the base of the math thread at bank 0.
+    _llk_math_pack_sync_init_<dest_sync>();
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
     _llk_math_compressed_custom_mm_init_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(math_format, math_format, tensor_shape_A);
+    // The output tiles of one Dest section, and the sections the output takes.
+    const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
+    const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
     // The init has recorded how many Dest rows an output tile takes, which is what get_dest_max_tiles counts in.
     constexpr std::uint32_t dst_index = 0;
     LLK_ASSERT(
-        (dst_index + params.CT_DIM <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
-        "compressed_custom_mm: CT_DIM output tiles overrun the Dest section");
-    // One execute per execute call of the unpack thread, all of them into the same Dest tiles.
+        (dst_index + ct_dim_per_block <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
+        "compressed_custom_mm: the output tiles of a block overrun the Dest section");
+    // One execute per execute call of the unpack thread, all those of a block into the same Dest tiles. The section
+    // goes to pack at the end of every block. That moves the base of the math thread to the other Dest bank, so the
+    // executes of the next block write there.
     //
     // With more than one call the math thread is held back in front of every execute, as in the Blackhole test of this
     // op, so that the unpack thread runs ahead of math until the hardware stops it. A call with enough tiles fills the
@@ -140,18 +167,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // two threads have.
     constexpr std::uint32_t math_hold_back_cycles = 2000;
     const std::uint32_t kt_dim_per_call           = params.KT_DIM / params.NUM_EXECUTE_CALLS;
-    for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+    for (std::uint32_t block = 0; block < dest_blocks; block++)
     {
-        if (params.NUM_EXECUTE_CALLS > 1)
+        _llk_math_wait_for_dest_available_();
+        for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
         {
-            const std::uint64_t hold_back_start = ckernel::read_wall_clock();
-            while (ckernel::read_wall_clock() - hold_back_start < math_hold_back_cycles)
+            if (params.NUM_EXECUTE_CALLS > 1)
             {
+                const std::uint64_t hold_back_start = ckernel::read_wall_clock();
+                while (ckernel::read_wall_clock() - hold_back_start < math_hold_back_cycles)
+                {
+                }
             }
+            _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, ct_dim_per_block);
         }
-        _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, params.CT_DIM);
+        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
     }
-    _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
 }
 
 #endif
@@ -172,14 +203,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape output_shape =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_B);
 
-    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+    // The pack side of the semaphore scheme starts at bank 0 as well.
+    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
     ckernel::trisc::program_bfd<bfd_pack>(output_shape, L1_ADDRESS(params.buffer_Res[0]), formats.pack_dst);
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
 
-    _llk_pack_matmul_init_(bfd_pack, 1 /*subblock_r_dim*/, params.CT_DIM, 1 /*num_subblocks_c_dim*/, output_shape);
-    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, 0 /*start_l1_tile_idx*/, output_shape);
-    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+    // The output tiles of one Dest section, and the sections the output takes.
+    const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
+    const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
+
+    _llk_pack_matmul_init_(bfd_pack, 1 /*subblock_r_dim*/, ct_dim_per_block, 1 /*num_subblocks_c_dim*/, output_shape);
+    // Every block is packed from the start of its Dest section to the next ct_dim_per_block output tiles in L1.
+    for (std::uint32_t block = 0; block < dest_blocks; block++)
+    {
+        _llk_packer_wait_for_math_done_();
+        _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * ct_dim_per_block /*start_l1_tile_idx*/, output_shape);
+        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+    }
 }
 
 #endif
