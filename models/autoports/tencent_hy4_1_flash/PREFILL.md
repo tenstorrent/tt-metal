@@ -295,6 +295,9 @@ the low end is the drop rule of the item or half of the model, the high end the 
   every chunk size.
 - In the queue since 02:42Z, behind the soaks: p_clkscore2, p_clkheads2 (3dc0e18571e), p_fedge3, p_fbig1 (92171c1dd79), p_aclock, p_apair, p_afresh, p_aedge, p_auneven, p_dsaties, p_dsaends
   (30cbba83614), p_ffuse (92171c1dd79). A's seven are withdrawn if p_clkscore2 fails its rule; then equal scores and long lists run on d5da20123ad.
+- **The fitted experts are the default from 4faf297e457 on** (05:38Z). Added for that: p_paths_gq, the 16 path cases on today's prefill with gptq2 (4faf297e457), the reference for the merged
+  build; p_fbig1 withdrawn and queued again with gptq2, so that layer 8 is tested as it is served. All other jobs of the list compare two forms on commits from before the change, with the plain
+  weights on both sides; that is what they need. p_paths_in ran with the plain weights: its checksums are no reference for anything that runs with gptq2.
 - **A and the edge change no bit, and only such items go in.** So the merged build is checked against today's logits, checksum by checksum, over all 16 path cases, and needs no new KL.
   For that the constant 12 in the adder, the experts' double chunk and their task order (all change last bits) stay out of this build. With the constant 6 a text whose sums pass 8 in layer 8
   can still give other last bits in a second run; none is known.
