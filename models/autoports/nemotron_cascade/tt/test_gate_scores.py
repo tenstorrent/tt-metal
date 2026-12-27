@@ -42,7 +42,17 @@ def check(mesh, weights, source, index):
     for lo in range(2):
         os.environ["CASCADE_ROUTER_LO"] = str(lo)
         for trace in (record, selections):
-            run(mesh, 32, x=source, output=target, routes=trace, prompt_groups=True, packed_rank=True, **layer)
+            run(
+                mesh,
+                32,
+                x=source,
+                output=target,
+                routes=trace,
+                prompt_groups=True,
+                split_gate=False,
+                packed_rank=True,
+                **layer,
+            )
         a = read(record)
         chosen = read(selections)[:, :6].sort(1).values
         assert a.isfinite().all() and a.min() >= 0 and a.max() <= 1
