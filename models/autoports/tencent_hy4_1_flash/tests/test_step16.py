@@ -5,6 +5,7 @@ different times.
   python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
   python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
+      T16_TURNS="none; HY41_GUESS=8; HY41_GUESS=8 HY41_STEP16=late; none": these builds one after the other, on the same state
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
                                                HY41_BITS_OUT / HY41_BITS_REF: a checksum of every row after every step, kept / compared with another setting's
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
@@ -134,54 +135,72 @@ def speed(layers, ram):
                 print(f"RES step {i} handed over", flush=True)  # a run that stops shows it by silence
         ttnn.synchronize_device(m)
         print(f"RES read 16 x {N} tokens, {passes} times, in {time.time() - t0:.1f} s", flush=True)
-        for ctx in (N + 256, 32768, 131072, 1048576):
-            if ctx > 4096:
+        turns = [t.strip() for t in os.environ.get("T16_TURNS", "").split(";") if t.strip()]  # "none; HY41_GUESS=8; ...; none": builds with these variables, one after the other in the same state
+        for turn, name in enumerate(turns or [""]):
+            if turns:
+                for k in {v.split("=")[0] for t in turns for v in t.split() if "=" in v}:
+                    os.environ.pop(k, None)
+                os.environ.update(v.split("=") for v in name.split() if "=" in v)
+                six.close()
+                six = None  # its buffers go before the next program's come
+                six = SixteenUsers(one, bail=300_000_000)
+                six.force([[120002] * 3] * 16, [-1] * 16, [0] * 16, greedy)
+                six.step()
+                if stuck(six.d, f"turn {turn}, {name}: a step without users"):
+                    return
+                six.capture()
                 for u in range(16):
-                    one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
-                    one.d.table[u, ctx // 256 - 1] = own[u][-1]  # the block the steps write stands there once: else a step reads groups it writes, and timing decides the bits
-                one.d._to_all(one.d.table, one.d.pool[3])
-            six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
-            for _ in range(20):
-                f = six.step()
-            ttnn.synchronize_device(m)
-            t0 = time.perf_counter()
-            for _ in range(100):
-                f = six.step()
-            ttnn.synchronize_device(m)
-            ms = (time.perf_counter() - t0) * 10
-            mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
-            run = np.stack([six.tokens(f - i) for i in range(20)])
-            print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
-            if stuck(six.d, f"context {ctx}"):
-                return
-            # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
-            for rep in (24, 96):
+                    one.d.table[u] = 0
+                    one.d.write_table(u, 0, own[u])
+                print(f"RES == turn {turn}: {name}", flush=True)
+            for ctx in (N + 256, 32768, 131072, 1048576):
+                if ctx > 4096:
+                    for u in range(16):
+                        one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
+                        one.d.table[u, ctx // 256 - 1] = own[u][-1]  # the block the steps write stands there once: else a step reads groups it writes, and timing decides the bits
+                    one.d._to_all(one.d.table, one.d.pool[3])
+                six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
+                for _ in range(20):
+                    f = six.step()
                 ttnn.synchronize_device(m)
                 t0 = time.perf_counter()
-                for _ in range(rep):
-                    six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
-                    six.step()
+                for _ in range(100):
+                    f = six.step()
                 ttnn.synchronize_device(m)
-                ms = (time.perf_counter() - t0) / rep * 1e3
-            mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
-            n = [int(mem[D16.ULOG // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]
-            t = [mem[(D16.ULOG + 512) // 4 + i] for i in range(len(six.d.items))]
-            d = [(int(b) - int(a)) % 2**32 / 1350 for a, b in zip(t, t[1:])]  # item i + 1, from its input to the next one's
-            by = {}
-            for (k, l), v in zip(six.d.items[1:-1], d):  # the head sends no input on
-                by.setdefault(("window", "sparse", "experts", "dense", "start", "engram", "head")[k], []).append((l, round(v, 1)))
-            for k, v in by.items():
-                print(f"RES   us per item, {k}: mean {np.mean([x for _, x in v]):.1f} x {len(v)} = {sum(x for _, x in v) / 1e3:.2f} ms: {v}")
-            i = [j for j, (k, _) in enumerate(six.d.items) if k == MOE]
-            a, b = np.polyfit([n[i.index(j)] for j in i], [d[j - 1] for j in i], 1)
-            print(f"RES   experts' items: {a:.3f} us per distinct expert + {b:.1f} us")
-            if g := [int(mem[D16.GHITS // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]:
-                print(f"RES   guessed experts that were needed, per layer: mean {np.mean(g):.2f}: {g}")
-            print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
-            x = six.read_logits()
-            print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
-            if stuck(six.d, f"context {ctx}, same step"):
-                return
+                ms = (time.perf_counter() - t0) * 10
+                mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
+                run = np.stack([six.tokens(f - i) for i in range(20)])
+                print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
+                if stuck(six.d, f"context {ctx}"):
+                    return
+                # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
+                for rep in (24, 96):
+                    ttnn.synchronize_device(m)
+                    t0 = time.perf_counter()
+                    for _ in range(rep):
+                        six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
+                        six.step()
+                    ttnn.synchronize_device(m)
+                    ms = (time.perf_counter() - t0) / rep * 1e3
+                mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
+                n = [int(mem[D16.ULOG // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]
+                t = [mem[(D16.ULOG + 512) // 4 + i] for i in range(len(six.d.items))]
+                d = [(int(b) - int(a)) % 2**32 / 1350 for a, b in zip(t, t[1:])]  # item i + 1, from its input to the next one's
+                by = {}
+                for (k, l), v in zip(six.d.items[1:-1], d):  # the head sends no input on
+                    by.setdefault(("window", "sparse", "experts", "dense", "start", "engram", "head")[k], []).append((l, round(v, 1)))
+                for k, v in by.items():
+                    print(f"RES   us per item, {k}: mean {np.mean([x for _, x in v]):.1f} x {len(v)} = {sum(x for _, x in v) / 1e3:.2f} ms: {v}")
+                i = [j for j, (k, _) in enumerate(six.d.items) if k == MOE]
+                a, b = np.polyfit([n[i.index(j)] for j in i], [d[j - 1] for j in i], 1)
+                print(f"RES   experts' items: {a:.3f} us per distinct expert + {b:.1f} us")
+                if g := [int(mem[D16.GHITS // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]:
+                    print(f"RES   guessed experts that were needed, per layer: mean {np.mean(g):.2f}: {g}")
+                print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
+                x = six.read_logits()
+                print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
+                if stuck(six.d, f"context {ctx}, same step"):
+                    return
         one.close()
 
 
