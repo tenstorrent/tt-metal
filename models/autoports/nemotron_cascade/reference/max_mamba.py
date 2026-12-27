@@ -114,6 +114,10 @@ def run(args):
         return torch.load(root / f"{stem}.pt", weights_only=True, mmap=True)
 
     model = Checkpoint(args.weights)
+    golden = torch.load(args.golden, weights_only=True, mmap=True)
+    ids = golden["tokens"]
+    assert len(ids) >= args.count and (len(ids) - args.count) % 1024 == 0
+    assert torch.equal(golden["positions"], torch.arange(len(ids) - 385, len(ids)))
     begin = time.monotonic()
     for i in args.layers or reversed(range(len(model.config.layers_block_type))):
         kind = model.config.layers_block_type[i]
@@ -121,12 +125,11 @@ def run(args):
             continue
         layer = model.block(i)
         if i == 0:
-            ids = torch.load(args.golden, weights_only=True, mmap=True)["tokens"]
-            x = F.embedding(ids[-16384:], model.weight("backbone.embeddings.weight"))
+            x = F.embedding(ids[-args.count :], model.weight("backbone.embeddings.weight"))
         else:
             x = load(f"residual-{i-1}")
         actual = load(f"residual-{i}")
-        assert x.shape == actual.shape == (16384, 2688)
+        assert x.shape == actual.shape == (args.count, 2688)
         assert torch.isfinite(actual).all() and torch.isfinite(x).all()
         if kind == "linear_attention":
             before = load(f"state-{i}")
@@ -146,6 +149,7 @@ if __name__ == "__main__":
     p.add_argument("weights", type=Path)
     p.add_argument("golden", type=Path)
     p.add_argument("captures", type=Path)
+    p.add_argument("--count", type=int, default=16384, choices=(1408, 16384))
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--layers", type=int, nargs="+")
     p.add_argument("--kind", choices=("moe", "linear_attention"))
