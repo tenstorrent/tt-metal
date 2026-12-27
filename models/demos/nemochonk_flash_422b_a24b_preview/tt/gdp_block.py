@@ -154,7 +154,7 @@ class FlashGDP:
 
         self.scale = vector(-torch.exp(per_head("decay.A_log").float()))
         self.bias = vector(per_head("decay.dt_bias").float())
-        # Index of the transient one-entry slabs. The live slot is selected by GdpSlabs.
+        # Index of the transient one-entry slabs. The live slot is selected by the state record.
         self.origin = device_scalar(mesh, 0)
         cfg = kimi_k3_program_config(active_seq_len_local=640, tp_ccl_topology=ttnn.Topology.Ring)
         self.main_cfg = ttnn.init_device_compute_kernel_config(
@@ -226,8 +226,8 @@ class FlashGDP:
         length = self.rows if length is None else length
         if start < 0 or start % CHUNK_START_ALIGN or not 0 < length <= self.rows or start + length > DEPTH:
             raise ValueError("Invalid Flash GDP prefix or live length")
-        history, carry, conv_start, conv_end, scan_start, scan_end = state.gdp.read(
-            layer, slot, start, start + length, record
+        history, carry, conv_start, conv_end, scan_start, scan_end = state.kda.load(
+            layer, slot, start, start + length, record, chunk_size=self.rows
         )
         # Reserve before the history exchange barrier. A peer may enter the relay before this rank.
         self.scan.reserve_affine_relay()
@@ -282,7 +282,7 @@ class FlashGDP:
             release_inputs=True,
             release_beta=True,
         )
-        state.gdp.publish_taps(layer, slot, result.final_state, taps, record)
+        state.kda.store(layer, slot, result.final_state, taps, record)
         if state_only:
             # Keep the K3.1 recurrence and distributed relay unchanged. No
             # output rows are consumed after the final serving state write.

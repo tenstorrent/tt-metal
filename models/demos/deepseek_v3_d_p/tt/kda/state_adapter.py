@@ -93,6 +93,8 @@ class KdaContractGeometry:
     sequence_parallel_size: int
     tensor_parallel_size: int
     sequence_parallel_axis: int
+    updates_per_token = 1
+    history_page_order = ()
 
     def __post_init__(self) -> None:
         if self.num_heads <= 0 or self.head_dim <= 0 or self.conv_history <= 0:
@@ -407,6 +409,36 @@ class KdaStates:
                 f"convolution slab page {convolution_page} != segment {self.geometry.convolution_segment_bytes} bytes; "
                 "the interleaved row form only matches the contract when one row is one aligned page"
             )
+
+    def load(self, layer_position, slot, start, end, record=None, *, chunk_size):
+        """Gather a transient local entry and both pairs of bounds for a multi-update scan."""
+        return ttnn.experimental.kda.load_state(
+            self.recurrent,
+            self.convolution,
+            layer=layer_position,
+            num_layers=self.num_layers,
+            chunk_size=chunk_size,
+            slot=slot,
+            start=start,
+            end=end,
+            metadata=record,
+            updates_per_token=self.geometry.updates_per_token,
+            history_page_order=self.geometry.history_page_order,
+        )
+
+    def store(self, layer_position, slot, carry, taps, record=None):
+        """Write only this chip's carry and convolution history. Inactive records are ignored."""
+        ttnn.experimental.kda.store_state(
+            self.recurrent,
+            self.convolution,
+            carry,
+            taps,
+            layer=layer_position,
+            num_layers=self.num_layers,
+            slot=slot,
+            metadata=record,
+            history_page_order=self.geometry.history_page_order,
+        )
 
     def entry(self, slot: ttnn.Tensor, layer_idx: int) -> KdaState:
         """Layer ``layer_idx``'s carry at the device ``slot`` scalar, as ``ttKDA.forward`` state (SP > 1 only): this
