@@ -1,7 +1,7 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
-**State, 2026-12-27: built, tested and in the backend, but off** (`HY41_SPEC` unset or 0). `HY41_SPEC=3` turns it on for one running user, `HY41_SPEC_USERS=2` for two in turns. One question is open, position 8197, and by a
-rule written down beforehand it keeps the switch off. Its last test is running; what it gives will stand here, at 14:00Z at the latest.
+**State, 2026-12-27: built, tested and in the backend, but off** (`HY41_SPEC` unset or 0). `HY41_SPEC=3` turns it on for one running user, `HY41_SPEC_USERS=2` for two in turns. One question is not answered, position 8197, and by a
+rule written down beforehand it keeps the switch off. The last test for it was not met on 2026-12-27 at 09:08Z (4.37 of the 5.0 asked): off for this run, final.
 
 | | Without | With 3 drafts | Where |
 |---|---:|---:|---|
@@ -14,17 +14,20 @@ rule written down beforehand it keeps the switch off. Its last test is running; 
 **Shown**
 - The tokens are those of the pass run row by row: 30 streams with 2 to 4 drafts, two users in 16 cases, and soaks. Last ones: 9c9cdc187cb, fitted experts, two users in turns, 30 and 10 minutes, 1,605 prompts, 0 wrong.
 - On text the model wrote the pass is as close to fp32 as the one-user program (9c9cdc187cb, fitted experts). Four own texts, 11,188 positions: KL +0.00002 +-0.00024; of 5,704 tokens fp32 is sure of, neither loses one.
-  own_swe32k, 17,509 positions up to 36,863: KL 0.00646 against 0.00642, top-1 97.63 against 97.66; behind a prefill of 16,384: +0.00026 +-0.00021.
+  own_swe32k, 17,509 positions up to 36,863: KL 0.00646 against 0.00642, top-1 97.63 against 97.66; behind a prefill of 16,384: +0.00026 +-0.00021. All five texts by the rules of `tests/spec_sure.py`: KL +0.00003 +-0.00013, 17,828 sure
+  tokens, none lost by either program: does not block. Read text was not run with the fitted experts.
 - API tests 22 of 22 with it on (0c4763cf7d0).
 
 **Not the same as without it:** the pass and the one-user program are two programs with other orders of sums. A greedy reply can part between them where two tokens are nearly even, so drafts on and off do not give the same text.
 
 **Why it is off.** At position 8197 of a source file fp32 is sure of the next token (0.9998). On an older build (6262b04e5a6, plain experts) the one-user program gives it 0.96 and the pass 0.13. It was the most extreme position looked at.
-Random errors of the programs' size do not do that, and exchanging the experts and groups which the two programs chose at 8197 explains 3.5 of the 5.0 in log odds. On the current build the token is not lost (0.81 against 0.93 with the
-plain experts; 0.51 against 0.46 with the fitted ones), but that shows no cause.
+Random errors of the programs' size do not do that. No program has a fault in its routers (layers 1, 2, 8, 14) or in its choice of groups (layer 1): each chooses rightly by what it had, and near the cut they choose differently because
+their inputs differ a little. Exchanging by hand all experts and groups that the two programs chose at 8192 to 8197 moves the token by 4.37 in log odds, on the boards it is 4.98, and the rule asked for 5.0. So most of the difference is
+the choices, but that they are all of it is not shown. On the current build the token is not lost (0.81 against 0.93 with the plain experts; 0.51 against 0.46 with the fitted ones), but that shows no cause.
 
 **To turn it on, someone has to show**
-1. what makes the difference at 8197: the choices or numbers which, exchanged by hand, move the token by at least 5.0 in log odds, and that no program has a fault there (limits: "What is asked instead", below);
+1. what makes the difference at 8197: the choices or numbers which, exchanged by hand, move the token by at least 5.0 in log odds. That no program has a fault in the choices there is shown. The
+   four runs of the last test gave practically the same numbers, so its scatter is not known; a new test needs runs that really differ;
 2. then, with the experts and the build that ship, `tests/spec_sure.py` on read text: the pass must not lose sure tokens significantly more often than the one-user program (exact sign test, p below 0.05 blocks). On the model's own
    text this is passed;
 3. a soak and a server session of that build with the switch on. For two users the server session has never been run.
@@ -801,6 +804,12 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
     because one run moves by about 1.2).
     - If this and the question about the routers and the groups of layer 1 (above) are both met, 8197 blocks no longer, and the sign test on read text with the fitted experts and the current build decides.
     - If one is not met, the drafter is off in this run. That is final, there is no further test. End 14:00Z as before.
+  - **The groups of layer 1: met** (09:01Z, 1227_075904_spec, old build). Scores of all 2,049 groups computed on the host from each program's own index query, head weights and keys: largest error 4.0e-3 (limit 7.7e-2). Every program took
+    exactly the 511 best of its own scores. Against the host's scores 4 groups are different in the usual pass, 4 with one user, none in the moved pass, all within 1.2e-3 of the cut (allowed 2.5 x the largest error, 8.8e-3).
+  - **The last test: not met** (09:08Z; `work/spec/swap_rows.py`, choices from 1227_075859_spec, which gave -1.90 and 3.08 again). At 8192 to 8197 the programs differ in 21, 20, 14, 45, 3 and 45 experts and 22, 41, 21, 101, 20 and 98
+    groups, all layers together. All exchanged: usual pass -2.16, one user 2.21, **change 4.37 of the 5.0 asked** (3.49 with 8197's alone; 4.98 on the boards).
+    The runs with 3 and 4 threads gave the same bits, those with 5 and 6 as well, and the two results differ by less than 1e-3 in log odds: the mean averages nothing. The 1.2 by which one run was seen to move came from runs that differed in what was computed beside the text as well. So
+    0.63 below the bar is less than that scatter: the test does not show that the choices explain the difference, nor that they do not. The rule was fixed before, there is no further test: **HY41_SPEC=3 is off in this run.**
   - If 1, the question in place of 2, and 3 all hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide, with the fitted experts and the build that ships, about HY41_SPEC=3. If not, it stays blocked.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
 - An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
