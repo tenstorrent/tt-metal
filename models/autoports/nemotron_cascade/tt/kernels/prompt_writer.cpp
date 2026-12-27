@@ -13,7 +13,7 @@ void kernel_main() {
     // gathers the first group's high/low activation columns.
     static_assert(PIPE_POST && (WIDE_RETURN == 3 || WIDE_RETURN == 4));
     if (core < 84) {
-        column(3, get_arg_val<uint32_t>(2), core, 84, 32);
+        column(3, get_arg_val<uint32_t>(2), core, 84, DENSE_PLANES * 32);
     }
 #endif
     for (uint32_t group = 0; group < GROUPS; ++group) {

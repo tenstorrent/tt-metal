@@ -74,7 +74,16 @@ def load_layer(mesh, weights, index, kind, capacity):
         up = pack_attention(w)
         args.update(mode="ATTENTION", width=40, extra_cbs=attention.cbs(), modes=attention.unpack_modes())
         down = w["o_proj.weight"]
-    args.update(up=upload(mesh, up, True), down=upload(mesh, down.T.reshape(4, 1024, 2688), True))
+    down = down.T.reshape(4, 1024, 2688)
+    args.update(up=upload(mesh, up, True), down=upload(mesh, down, True))
+    policy = os.getenv("CASCADE_PROMPT_PLANES", "")
+    if policy == "all" or index in {int(i) for i in policy.split(",") if i}:
+        from .projection_planes import planes
+
+        assert (kind == "M" and mamba.wide(index)) or (kind == "*" and attention.projection_mode() == 4)
+        if index or os.getenv("CASCADE_FOLD_INPUT", "0") != "1":
+            args["prompt_up"] = upload(mesh, planes(up), True)
+        args["prompt_down"] = upload(mesh, planes(down), True)
     return args
 
 
@@ -102,6 +111,10 @@ def weight_tiles(m):
         attention=attention.projection_mode(),
         key_planes=len(attention.split_keys()),
         folded=int(m.folded is not None),
+        prompt_m=sum("prompt_down" in l and l["mode"] == "MAMBA" for l in m.layers),
+        prompt_m_up=sum("prompt_up" in l and l["mode"] == "MAMBA" for l in m.layers),
+        prompt_a=sum("prompt_down" in l and l["mode"] == "ATTENTION" for l in m.layers),
+        score_cross=len(attention.split_keys()) if attention.key_bits() and not attention.round_query() else 0,
         experts=wide,
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),

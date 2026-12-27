@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifndef DENSE_PLANES
+#define DENSE_PLANES 1
+#endif
 #include "api/dataflow/dataflow_api.h"
 
 template <uint32_t bytes = 2048, bool defer = false>

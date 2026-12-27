@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifndef DENSE_PLANES
+#define DENSE_PLANES 1
+#endif
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary_sfpu.h"
@@ -57,7 +60,7 @@ inline void project_columns(uint32_t core) {
     cb_pop_front(2, 4);
 #else
 #if !(PROMPT_PHASE & 4) || defined(UNICAST_INPUT) || defined(SPLIT_PROMPT)
-    cb_wait_front(3, ktiles);
+    cb_wait_front(3, DENSE_PLANES * ktiles);
 #endif
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
     matmul_init(2, 3);
@@ -68,8 +71,16 @@ inline void project_columns(uint32_t core) {
         cb_wait_front(2, depth * 8);
         for (uint32_t k = 0; k < depth; ++k) {
             for (uint32_t row = 0; row < 4; ++row) {
-                matmul_tiles(2, 3, 8 * k + 2 * row, k0 + k, row);
-                matmul_tiles(2, 3, 8 * k + 2 * row + 1, k0 + k, row);
+                const uint32_t a = 8 * k + 2 * row;
+                const uint32_t w = DENSE_PLANES * (k0 + k);
+                matmul_tiles(2, 3, a, w, row);
+#if DENSE_PLANES == 2
+                matmul_tiles(2, 3, a, w + 1, row);
+#endif
+                matmul_tiles(2, 3, a + 1, w, row);
+#if DENSE_PLANES == 2
+                matmul_tiles(2, 3, a + 1, w + 1, row);
+#endif
             }
         }
         cb_pop_front(2, depth * 8);

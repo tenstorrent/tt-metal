@@ -26,6 +26,7 @@ def check_precision(data):
         fields,
         fields | {"key_planes"},
         fields | {"key_planes", "folded"},
+        fields | {"key_planes", "folded", "prompt_m", "prompt_m_up", "prompt_a", "score_cross"},
     ):
         raise ValueError("Incomplete precision descriptor")
     if not all(type(n) is int for n in data.values()) or not (
@@ -33,6 +34,10 @@ def check_precision(data):
         and 0 <= data["attention"] <= 4
         and 0 <= data.get("key_planes", 0) <= ATTN
         and 0 <= data.get("folded", 0) <= min(1, data["history"])
+        and 0 <= data.get("prompt_m_up", 0) <= data.get("prompt_m", 0) <= data["history"]
+        and data.get("prompt_m", 0) - data.get("prompt_m_up", 0) <= data.get("folded", 0)
+        and 0 <= data.get("prompt_a", 0) <= ATTN
+        and 0 <= data.get("score_cross", 0) <= data.get("key_planes", 0)
         and 0 <= data["gate_weights"] <= data["experts"] <= data["gate_input"] <= MOE
     ):
         raise ValueError("Invalid precision descriptor")
@@ -128,13 +133,16 @@ def split_work(length, precision, start=0):
     rows = (length + 31) // 32
     m = precision["history"]
     values["M"] += m * rows * 84 * (81 + 32) - 2 * precision.get("folded", 0) * rows * 84 * 81
+    if length >= 128:
+        values["M"] += 2 * rows * 84 * (81 * precision.get("prompt_m_up", 0) + 32 * precision.get("prompt_m", 0))
+        values["QKV+O"] += 2 * rows * 84 * (40 + 32) * precision.get("prompt_a", 0)
     values["SSD"] += 3 * m * rows * (16 * 4 + 32 * (1 + 4 + 4))
     a = precision["attention"]
     values["QKV+O"] += ATTN * rows * 84 * (40 * (a >= 1) + 32 * (a >= 2))
     # One Qlo @ Khi for split queries, plus Qhi @ Klo at each
-    # extended cache. There is no corresponding PV correction.
+    # extended cache. Fully paired scores also issue Qlo @ Klo.
     qk = values["QK+PV"] // (2 * ATTN)
-    values["QK+PV"] += qk * (ATTN * (a >= 3) + precision.get("key_planes", 0))
+    values["QK+PV"] += qk * (ATTN * (a >= 3) + precision.get("key_planes", 0) + precision.get("score_cross", 0))
     values["experts"] += precision["experts"] * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
     values["router"] += (precision["gate_input"] + 2 * precision["gate_weights"]) * rows * 84 * 4
     return values

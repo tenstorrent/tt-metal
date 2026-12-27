@@ -203,7 +203,7 @@ void kernel_main() {
 #endif
 #ifndef PARTIAL_ONLY
     if (core < WIDTH) {
-        cb_pop_front(3, ktiles);
+        cb_pop_front(3, DENSE_PLANES * ktiles);
     }
 #endif
 }

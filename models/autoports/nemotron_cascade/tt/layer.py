@@ -69,6 +69,8 @@ def run(
     timing=None,
     embeddings=None,
     folded=None,
+    prompt_up=None,
+    prompt_down=None,
     route_union=False,
     union_wave=None,
     trim_union=None,

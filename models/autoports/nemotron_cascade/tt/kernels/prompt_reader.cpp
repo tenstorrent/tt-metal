@@ -30,7 +30,7 @@ void kernel_main() {
         }
 #if !(WIDE_PREFETCH & 1)
         if (core < 84 && !group) {
-            column(3, get_arg_val<uint32_t>(2), core, 84, 32);
+            column(3, get_arg_val<uint32_t>(2), core, 84, DENSE_PLANES * 32);
         }
 #endif
 #endif
@@ -89,7 +89,7 @@ void kernel_main() {
                         column(3, get_arg_val<uint32_t>(2), core + k * WIDTH, WIDTH, depth);
                     }
 #else
-                    column(3, get_arg_val<uint32_t>(2), core, WIDTH, 84);
+                    column(3, get_arg_val<uint32_t>(2), core, WIDTH, DENSE_PLANES * 84);
 #endif
                 }
             }

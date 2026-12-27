@@ -52,6 +52,11 @@ def prompt_bytes(data, storage):
     values = decode(1, data["context"], [6] * MOE, **storage)
     values["routed"] = expert_bytes(data["experts"], storage["up_tile"], storage["down_tile"])
     compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
+    if data["length"] >= 128:
+        p = storage.get("precision", {})
+        compulsory += (
+            D * 2 * (2592 * p.get("prompt_m_up", 0) + 1024 * p.get("prompt_m", 0) + 2304 * p.get("prompt_a", 0))
+        )
     if not data["context"]:
         compulsory -= values["M state"]
 

@@ -374,11 +374,13 @@ def _run(
         if span not in (14, 21, 28):
             raise ValueError("Expected 14, 21 or 28 K columns per relay round")
     cbs = [_cb(2, 128 if post else 8 * span), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
+    planes = 1
     if wide:
+        planes = 2 if weight.shape[-2] == (2048 if post else 5376) else 1
         # 14 or 16 columns per gather, eight BF16 tiles per column.
         cbs = [
             _cb(2, 256 if post else 224),
-            _cb(3, 32 if post else 84),
+            _cb(3, planes * (32 if post else 84)),
             _cb(6, 8, not post and not split_qkv),
             _cb(49, 8 if post else 4, fp_input and not post),
         ]
@@ -422,6 +424,16 @@ def _run(
                 flags.extend([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))])
         if post and exchange:
             flags.append(("WIDE_RETURN", str(exchange)))
+    if planes == 2:
+        if scan is not None or (not post and int(os.getenv("CASCADE_PROMPT_PHASE", "1")) & 4):
+            raise ValueError("Dense planes require the full K column before group zero")
+        bits = int(os.getenv("CASCADE_PLANE_BITS", "5"))
+        if bits not in (3, 4, 5, 6):
+            raise ValueError("Use three to six input bits with paired projection weights")
+        flags.append(("DENSE_PLANES", "2"))
+        if not post:
+            assert dict(flags)["FACE_SPLIT_K"] == "8"
+            flags = [(k, str(bits) if k == "FACE_SPLIT_BITS" else v) for k, v in flags]
     if pipeline:
         flags.append(("PIPE_POST", "1"))
         if wide and exchange in (3, 4):
@@ -640,7 +652,7 @@ def project(
     return _run(
         mesh,
         x,
-        layer["up"],
+        layer.get("prompt_up", layer["up"]),
         layer["gamma"],
         output,
         layer["width"],
@@ -678,7 +690,7 @@ def post(
     return _run(
         mesh,
         x,
-        None if layer is None else layer["down"],
+        None if layer is None else layer.get("prompt_down", layer["down"]),
         mixed,
         output,
         84,
