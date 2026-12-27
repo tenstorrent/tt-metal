@@ -12,12 +12,11 @@ from ..roofline import DRAM, MOE, TOP, decode, observed_storage
 from .step_timing import UNION, read
 from .summary import wave
 
-KV_PER_SLOT_TOKEN = decode(1, 1, [TOP] * MOE)["KV"]
-
 
 def records(folder, storage=None):
     if storage is None:
         storage = observed_storage(folder)
+    kv_per_slot_token = decode(1, 1, [TOP] * MOE, **storage)["KV"]
     timings = read(folder / "step_timing.bin")
     seen = set()
     for step, context, *unions in UNION.iter_unpack((folder / "expert_unions.bin").read_bytes()):
@@ -29,7 +28,7 @@ def records(folder, storage=None):
         assert 1 <= batch <= sample["batch"] and 0 <= context <= batch * 1048576 and not sample["host"]
         assert all(TOP <= n <= TOP * batch for n in unions)
         parts = decode(batch, 0, unions, **storage)
-        parts["KV"] = KV_PER_SLOT_TOKEN * context
+        parts["KV"] = kv_per_slot_token * context
         sample.update(bytes=sum(parts.values()), kv=context, experts=sum(unions))
     if seen != {i for i, s in timings.items() if not s["host"]}:
         raise ValueError("Unmatched asynchronous route records")

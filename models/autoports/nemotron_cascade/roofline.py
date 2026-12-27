@@ -19,11 +19,15 @@ DRAM = 512e9
 
 
 def check_precision(data):
-    if not isinstance(data, dict) or set(data) != {"history", "attention", "experts", "gate_input", "gate_weights"}:
+    # Earlier snapshots predate the optional low K planes. Require
+    # the complete known schema for each version of the record.
+    fields = {"history", "attention", "experts", "gate_input", "gate_weights"}
+    if not isinstance(data, dict) or set(data) not in (fields, fields | {"key_planes"}):
         raise ValueError("Incomplete precision descriptor")
     if not all(type(n) is int for n in data.values()) or not (
         0 <= data["history"] <= MAMBA
         and 0 <= data["attention"] <= 4
+        and 0 <= data.get("key_planes", 0) <= ATTN
         and 0 <= data["gate_weights"] <= data["experts"] <= data["gate_input"] <= MOE
     ):
         raise ValueError("Invalid precision descriptor")
@@ -65,11 +69,12 @@ def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
 
 
 def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048, precision=None):
-    history = paired = 0
+    history = paired = keys = 0
     if precision is not None:
         check_precision(precision)
         history = precision["history"]
         paired = precision["gate_weights"]
+        keys = precision.get("key_planes", 0)
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
     return {
@@ -80,7 +85,7 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2) + history * batch * 1536 * 3 * 2,
         "M out": MAMBA * 1024 * D * 2,
         "QKV": ATTN * 1280 * D * 2,
-        "KV": ATTN * batch * context * 128 * 2 * 2,
+        "KV": (2 * ATTN + keys) * batch * context * 128 * 2,
         "O": ATTN * 1024 * D * 2,
         "router": MOE * (128 * D * 2 + 128 * 4) + paired * 128 * D * 2,
         "shared": expert_bytes([SHARED] * MOE, up_tile, down_tile),
@@ -120,8 +125,10 @@ def split_work(length, precision, start=0):
     values["SSD"] += 3 * m * rows * (16 * 4 + 32 * (1 + 4 + 4))
     a = precision["attention"]
     values["QKV+O"] += ATTN * rows * 84 * (40 * (a >= 1) + 32 * (a >= 2))
-    if a >= 3:
-        values["QK+PV"] += values["QK+PV"] // 2
+    # One Qlo @ Khi for split queries, plus Qhi @ Klo at each
+    # extended cache. There is no corresponding PV correction.
+    qk = values["QK+PV"] // (2 * ATTN)
+    values["QK+PV"] += qk * (ATTN * (a >= 3) + precision.get("key_planes", 0))
     values["experts"] += precision["experts"] * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
     values["router"] += (precision["gate_input"] + 2 * precision["gate_weights"]) * rows * 84 * 4
     return values

@@ -1,4 +1,4 @@
-Current item — profile the full K8 schedule against decode and prefill floors | 2026-12-27T05:15:46Z | Next — compare route precision and optimize prompt expert staging | B1 32768 DRAM 69.41%
+Current item — count physical low key traffic on mixed served steps | 2026-12-27T05:17:54Z | Next — overlap both expert activation planes with the preceding projection | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -1870,3 +1870,4 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * Trial31b estimate .09 h. Apply K8 across the recurrent projections, mode 4 including Q and paired gate planes to the preceding full compensation probe. Measure allocated DRAM after KV creation to budget additional precision. Two BF16 key planes across two layers add about .54 GB per chip, or .033 ms B1 peak read time at 32K. Keep all token slots.
 * 844b32ebbd6, .044 h. All checked attention widths T1024 through B1 at layers 19 and 33 were exact across widths and all three precision modes independently. Final T1024 mode 4 vs mode 2 at layer 19, Q relative .001664→.0000706, post .010531→.009907. Layer 33 .001708→.0001135 and .001744→.001701. At layer 5 with exact 1M input, suffix post .0007993→.0002840 and measured SDPA 129.2→137.3 ms.
 * Estimate .10 h board for 32768 real prefix sweep with stage marks. Before timing, use a92c409a7b6 prompt expert measured 31.62 ms and paired relay T128 probes 1.65–1.86 ms ×23. Predict 6–11 ms additional in this part, plus the heavier gating. Previous served first-token margin 13.52 ms. Decode allowance 1.42 ms total additional.
+* Storage accounting .03 h estimate, .019 h actual plus hooks. Include a separate 256 bytes per cached token per split layer per rank and one additional QK contraction, preserving the useful FPU denominator. Recover this traffic from the sum of the observed KV positions at each asynchronous step, including heterogeneous lengths. Checked 0–6 layers at both batch sizes with 0,128,32768,1048576 prior tokens and confirmed malformed plane counts fail.
