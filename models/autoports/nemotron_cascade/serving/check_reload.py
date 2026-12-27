@@ -38,11 +38,26 @@ class MockModel:
 
 
 def check_warmup():
-    for use_bulk, intermediate in ((False, ()), (True, ()), (True, (512, 256))):
+    for use_bulk, intermediate, relay, minimum in (
+        (False, (), 0, 33),
+        (True, (), 0, 33),
+        (True, (512, 256), 0, 33),
+        (True, (512, 256), 23, 33),
+        (True, (512, 256), 31, 33),
+        (True, (512, 256), 31, None),
+    ):
         calls = []
 
         def prompt(length):
-            return SimpleNamespace(length=length, trace=lambda head: calls.append((length, head)))
+            def trace(head, *, partial=False):
+                calls.append((length, head, partial))
+
+            return SimpleNamespace(
+                length=length,
+                full_relay=relay if length == 128 else 0,
+                tail_min=minimum if length == 128 else None,
+                trace=trace,
+            )
 
         primary = prompt(32)
         primary.wide = prompt(128)
@@ -59,7 +74,13 @@ def check_warmup():
         assert calls[:3] == [("warm decode", 1, True), ("warm decode", 16, True), "warm prompts"]
         expected = [32, 128, 1024] if use_bulk else [32, 128]
         expected.extend(intermediate)
-        assert calls[3:] == [(n, head) for n in expected for head in (False, True)]
+        planned = []
+        for n in expected:
+            for head in (False, True):
+                planned.append((n, head, False))
+                if n == 128 and relay and minimum:
+                    planned.append((n, head, True))
+        assert calls[3:] == planned
 
 
 def check_runtime_threads():
