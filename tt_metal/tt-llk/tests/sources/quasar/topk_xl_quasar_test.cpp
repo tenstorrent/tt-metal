@@ -272,7 +272,7 @@ inline void merge_stage_init()
     {
         if constexpr (FUSED)
         {
-            llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<FUSED, K>();
+            llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<FUSED>();
         }
         else
         {
@@ -353,7 +353,7 @@ inline void fused_e2e_row()
             }
             else
             {
-                llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp<K>();
+                llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp();
             }
             if constexpr (!PRESORTED)
             {

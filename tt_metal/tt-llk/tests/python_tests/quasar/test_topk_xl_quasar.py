@@ -702,13 +702,21 @@ def _positional_rank(values, descending):
 
 
 @pytest.mark.quasar
-@parametrize(K=K_VALUES, fused=[False, True], presorted=PRESORTED)
-def test_topk_xl_rebuild_ascending(K, fused, presorted):
+@parametrize(
+    K=K_VALUES,
+    fused=[False, True],
+    presorted=PRESORTED,
+    num_chunks=lambda K, fused: [2, 66] if K == 1024 and fused else [2],
+)
+def test_topk_xl_rebuild_ascending(K, fused, presorted, num_chunks):
     """
     rebuild(ascending=true) against the descending run: the same top-K, each lane holding the same rank counted from
     the opposite end. fused=False is the unfused (classic) rebuild, fused=True the fused rebuild (fused_e2e).
     """
-    kwargs = dict(num_chunks=2, fused_e2e=fused, presorted=presorted)
+    mode = f"planted:{K}" if num_chunks * K > 16384 else "positive"
+    kwargs = dict(
+        num_chunks=num_chunks, fused_e2e=fused, presorted=presorted, mode=mode
+    )
     desc_cfg, rows = _variant(K, sort_direction=TopKSortDirection.Descending, **kwargs)
     asc_cfg, _ = _variant(K, sort_direction=TopKSortDirection.Ascending, **kwargs)
     # Build both before running either: under --compile-producer run() skips after the first build.

@@ -435,13 +435,9 @@ ALWI void topk_xl_pack_supplied_indices(
  * a TopK fused/unfused mode switch. After another SFPLOADMACRO or Replay Bank 0
  * user, call full topk_xl_init instead.
  */
-template <bool fused = true, std::uint32_t K = 1024>
+template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
-#ifdef ARCH_QUASAR
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused, K>()));
-#else
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused>()));
-#endif
 }
 
 /**
@@ -663,13 +659,8 @@ ALWI void topk_xl_separate_indices_row_major_advance_chunk_base() {
 // On Quasar, reinit_fused_after_stamp restores the transpose ALU format and switches the cached TopK SFPLOADMACRO
 // setup back to fused if the previous TopK mode differed (clobbering LREG0 when it reprograms), when not built
 // with -DDISABLE_SFPLOADMACRO. After another SFPLOADMACRO or Replay Bank 0 user, call full topk_xl_init<K, true>().
-template <std::uint32_t K = 1024>
 ALWI void topk_large_indices_reinit_fused_after_stamp() {
-#ifdef ARCH_QUASAR
-    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp<K>()));
-#else
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
-#endif
 }
 
 ALWI void topk_large_indices_mark_neginf_indices_init() {

@@ -181,16 +181,15 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t ds
  * @brief Reprogram the merge stages' state after a copy, instead of a full init.
  *
  * @tparam fused: Fused or unfused layout
- * @tparam K: Elements per sequence (defaults to 1024)
  * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes after any FPU init and switches
  *       the cached TopK SFPLOADMACRO setup to fused or unfused if the previous TopK mode differed (clobbering LREG0
  *       when it reprograms), when not built with -DDISABLE_SFPLOADMACRO. After another SFPLOADMACRO user, call
  *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init instead.
  */
-template <bool fused, std::uint32_t K = 1024>
+template <bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy() {
     topk_xl_configure_alu_for_transposes();
-    sfpu::_topk_xl_reinit_macros_<fused, K>();
+    sfpu::_topk_xl_reinit_macros_<fused>();
 }
 
 /**
@@ -329,16 +328,14 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advan
 /**
  * @brief Restore fused sort state after a copy + stamp.
  *
- * @tparam K: Elements per sequence (defaults to 1024)
  * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT clobbered by the copy and switches the cached TopK
  *       SFPLOADMACRO setup back to fused if the previous TopK mode differed (clobbering LREG0 when it reprograms), so
  *       multi-segment rows that interleave unfused segment merges return to the fused setup. After another
  *       SFPLOADMACRO user, call @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> instead.
  */
-template <std::uint32_t K = 1024>
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp() {
     topk_xl_configure_alu_for_transposes();
-    sfpu::_topk_xl_reinit_macros_<true, K>();
+    sfpu::_topk_xl_reinit_macros_<true>();
 }
 
 /**
