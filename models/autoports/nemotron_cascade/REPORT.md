@@ -1,4 +1,4 @@
-Current item — retain normalization precision in fused expert routing | 2026-12-27T03:49:18Z | Next — measure router agreement and long-context propagation | B1 32768 DRAM 69.41%
+Current item — compare error growth and test the fused gate on identical inputs | 2026-12-27T03:54:51Z | Next — inject the initial FP32 states and verify GPQA samples | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 03:07:59 UTC
+### Accounting through 2026-12-27 03:54:51 UTC
 
-$1,044.7535 API-equivalent · 2,021,881,457 tokens
+$1,100.4117 API-equivalent · 2,120,406,272 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -280,8 +280,14 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | API and concurrent replay on a92c409a7b6 | 1326271 | 1319753 | 0 | 2546 | 1328817 | 0.6819 | 0.2764 |
 | short Diamond and Pro on a92c409a7b6 | 6406500 | 6354378 | 0 | 10384 | 6416884 | 3.3741 | 0.2830 |
 | HTTP teacher replay on a92c409a7b6 | 789697 | 785618 | 0 | 1373 | 791070 | 0.4018 | 0.1286 |
-| GPQA Diamond 198 on a92c409a7b6 | 2464189 | 2455138 | 0 | 3738 | 2467927 | 1.2040 | 1.6670 |
-| Total (elapsed) | 2018571881 | 2004827787 | 0 | 3309576 | 2021881457 | 1044.7535 | 25.4676 |
+| GPQA Diamond 198 on a92c409a7b6 | 2464189 | 2455138 | 0 | 3738 | 2467927 | 1.2040 | 1.6671 |
+| finish Diamond and check 1048576 against fp32 | 9668044 | 9151228 | 0 | 17114 | 9685158 | 8.4796 | 0.1522 |
+| maximum adapter and Diamond error analysis | 18998588 | 18815225 | 0 | 38730 | 19037318 | 10.5422 | 0.1721 |
+| isolate 1M accuracy failure on TT and FP32 | 32095624 | 31937403 | 0 | 53149 | 32148773 | 16.1667 | 0.1600 |
+| compare residuals and inject FP32 layer 42 | 13764488 | 13666768 | 0 | 15479 | 13779967 | 6.8676 | 0.1381 |
+| isolate the first five layers at the full context | 11105434 | 10969683 | 0 | 22692 | 11128126 | 6.3816 | 0.0742 |
+| retain normalization precision in fused expert routing | 12715950 | 12590534 | 0 | 29523 | 12745473 | 7.2205 | 0.0845 |
+| Total (elapsed) | 2116920009 | 2101958628 | 0 | 3486263 | 2120406272 | 1100.4117 | 26.2489 |
 
 <!-- cost end -->
 
@@ -1770,3 +1776,7 @@ KV length is weighted by live rows. Expert count averages distinct routed expert
 * 6d433e08702, final nine layers only, shipped trial precision. 84.02 s. An FP32 input after layer 42 for every position gave 337/351 (96.01%) and .001742/.005399 KL. This is a diagnostic, with no change to the full model score. Layer 42 or earlier accounts for most of the divergence. Test the same intervention on the first five layers at the original positions with the same 351-token mask, estimated .25 h per full run. Compare to the complete model and the final nine. Only the CPU reference creates the injected residuals. Never use them in service.
 * 8df9c01ca0f 20261227-034023, 290.08 s. Zero logit delta over 50,462,720 entries on the 32K control with capture, all coordinates and all 52 residuals available. 6d433e08702 20261227-034514 uncompressed tail with injected FP32, 342/351 and KL .0008812/.0019208. Full model uncompressed was still outside the bounds. Queue the paired isolated head test (108b606573e, .08 h) after the full capture.
 * 32K control. Restore device Mamba states, propagate individual blocks in FP32 on the TT inputs and compare branch changes. Worst layer decode error relative to its update .00877 over 23 recurrent layers. For 20 of 23 expert layers the largest local branch error was at a row where BF16 rounding after input normalization changed top-six membership, 99 of 8832 rows overall. Peak single-row error .49815. Test an opt-in second component only on the route projection, estimate .4 h. Reuse the same weights and transmit a BF16 remainder to four gate workers per tile, then accumulate both FMAs in FP32, within the same layer launch. Incremental FPU work per gate worker 84 HiFi4 tiles × 64 cycles at 1.35 GHz = 3.98 µs in the critical path without overlap, .092 ms over 23 layers at B1. Four workers per row read an extra 84 × 64 B at B1, a receiver floor of .124 µs on a 32 B/cycle port. At T1024 eight such groups each add .672 MiB per row-tile group of four selectors, ×4 for four rows of tiles, about 172032 B extra per receiving worker. Check top-six, FP32 agreement and speed before any adoption. Independent controls use the exact captured K/V and carries before the last 1024 inputs with CPU FP32 thereafter to separate historical and local drift.
+* Precision of gates. 3493f370e11 (estimate .4 h, .05 h through SFPI compilation including the descriptor) plus ea01e21ff7d (.02 h to build the probe, .07 h estimated on the board) test the new projection. Both sides of every gate share the same constant weights. SFPI passed B1, B16 and T1024. On CPU fda46f27af4 adding the BF16 remainder after the upper part cut 99/8832 disagreements to zero in the 32768 control. Compare actual device routes on the same 1024 positions including prefill, B16, B1 and T128 with the most sensitive rows first. Unmodified checks still decide acceptance.
+* 32bfdacf6c2, long control. Reconstruct the last 1024 rows with all FP32 blocks after restoring the observed history. Condition the first 384 of 1408 captured positions on per-layer TT inputs to initialize the carry. Keep TT K/V before the 1024 boundary. Recompute K/V after that. This produced 354/358 matches, KL .001798/.000295 in 162 s (.045 h, estimate .06). The final hidden state differed from TT by relative L2 .08793. The same match count as TT alone can mask substantial internal changes.
+* Entropy diagnostic (.01 h). Over the pinned scoring masks, FP32 mean top-token probabilities were .60272 short, .95093 agent, .96188 long and .61235 maximum. Mean entropy in nats 1.6474/.1836/.1127/1.5956, fraction of top-two margins below 1 logit .4141/.0522/.0475/.4416. RMS difference after removing each row's vocabulary mean .15047/.26557/.21560/.37109. The maximum trajectory is much less predictable than the 32768 control. At 1048576 correlation of per-row KL in the compressed and original-weight TT trials was .9960, compared with .0820 between the compressed model and the injected post-42 trial. This supports looking upstream of 42.
+* GPQA cohort. Seven CPU controls, estimated .6 h, completed in 36.12 min. Task 26 had one of the 896 observations outside the FP32 top-p set, 29 tokens before the repeated sequence. FP32 already predicts 125/128 of the sampled IDs. Verify pre-sampling probabilities with a6ffecbc913, estimated .25 h. Further variants will use the same evaluation questions and grading.
