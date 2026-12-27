@@ -1,7 +1,8 @@
-"""What sets the clock during prefill: 512-token chunks back to back, traced, all layers, start 0; the driver's readings of every chip every
-10 ms next to their limits, and joules per chunk. Usage: SECONDS [NAME:RxN:DBG:FID:PAUSE_MS ..] (DBG as in compute.cpp; FID of all matmuls or -)
+"""What sets the clock during prefill: 512-token chunks back to back, traced, all layers, start $START (0); the driver's readings of every chip every
+10 ms next to their limits, and joules per chunk. Usage: SECONDS [NAME:RxN:DBG:FID:PAUSE_MS ..] (DBG as in compute.cpp; FID of all matmuls, KEY=FID for one, or -)
+$SETTLE seconds (2) run before the measurement: far into a long prompt the clock needs most of a minute to come down.
 If the board power sits at its limit while current and temperature stay below theirs, the clock follows the energy of a chunk."""
-import glob, sys, threading, time
+import glob, os, sys, threading, time
 import numpy as np, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, kv as KV, layout as L, prefill as P
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
@@ -29,27 +30,29 @@ def sampler():
             time.sleep(0.01)
 
 
-sec = float(sys.argv[1])
+sec, start, settle = float(sys.argv[1]), int(os.environ.get("START", 0)), float(os.environ.get("SETTLE", 2))
+blocks = start // 128 + 64
 print("POWER limits", {k: read(w, 0) for k, w in LIMIT.items()}, "idle", {k: [round(read(w, c)) for c in range(len(root))] for k, w in READ.items()}, flush=True)
 threading.Thread(target=sampler, daemon=True).start()
 ck, mesh = L.Checkpoint(), open_mesh()
 try:
     w = [{k: L.upload(mesh, lambda: 1 / 0, "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"} for l in range(L.LAYERS)]
-    kv, emb, table = [KV.allocate(mesh, 64) for _ in range(L.LAYERS)], D.embed_tensors(mesh, ck), np.arange(64)
+    kv, emb, table = [KV.allocate(mesh, blocks) for _ in range(L.LAYERS)], D.embed_tensors(mesh, ck), np.random.default_rng(0).permutation(blocks)
     for v in sys.argv[2:] or VARIANTS.split():
         name, rn, dbg, fid, pause = v.split(":")
-        pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=8192, fid={"DBG": int(dbg)} | ({k: fid for k in ("QKVG", "O", "GU", "D", "ATT")} if fid != "-" else {}))
+        pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=max(8192, start + 8192), fid={"DBG": int(dbg)} | (
+            {} if fid == "-" else dict([fid.split("=")]) if "=" in fid else {k: fid for k in ("QKVG", "O", "GU", "D", "ATT")}))
         plan = P.Plan(*map(int, rn.split("x")), **({"in_slots": 2, "kv_half": 2} if rn == "4x1" else {}))
         prog = pf.build(plan)
-        pf.write(prog, [(np.arange(plan.tokens) + 1000, 0, table)])
+        pf.write(prog, [(np.arange(plan.tokens) + 1000, start, table)])
         pf.launch(prog); ttnn.synchronize_device(mesh)
         t = ttnn.begin_trace_capture(mesh, cq_id=0); pf.launch(prog); ttnn.end_trace_capture(mesh, t, cq_id=0)
         n, busy, group = 0, 0.0, 1 if float(pause) else 16
-        for phase in ("settle", "measure"):  # the first two seconds are not counted
+        for phase in ("settle", "measure"):  # not counted
             rows.clear(); n, busy, t0 = 0, 0.0, time.time()
             if phase == "measure":
                 on.set()
-            while time.time() - t0 < (2 if phase == "settle" else sec):
+            while time.time() - t0 < (settle if phase == "settle" else sec):
                 a = time.time()
                 for _ in range(group):
                     ttnn.execute_trace(mesh, t, cq_id=0, blocking=False)

@@ -1,17 +1,17 @@
-**Status:** current item: long evals on build b14: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300), after its speed sweeps | started: 2026-12-27T05:36Z | next: accuracy at 524K, the final tables | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
+**Status:** current item: GPQA (198) and Omniscience (300) on build b14; every gate is met on it | started: 2026-12-27T07:24Z | next: why a served 1M-token prompt takes 521 s and not 391, the reply that ran into the cap, accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b14.
+All measured on build b14 (6ba61a64948) with the settings it ships with.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
-| API parameter tests | 22/22, no waivers | 22/22 | **met** | 01da36d90d3 |
-| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.5 % (14.31 ms per step) | **met** | 01da36d90d3, measured offline |
-| Served 128/128, 1 user: tokens/s | at least 21.1 | 135 ± 8 | **met** | 01da36d90d3 |
-| Served 128/128, 1 user: first token | at most 94 ms | 26.8 ms (25.3 to 28.2) | **met** | 01da36d90d3 |
-| DeepSWE v1.1, 20 tasks | at least 11 | 15, the same after the audit | **met** | 01da36d90d3 |
-| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 01da36d90d3 |
+| API parameter tests | 22/22, no waivers | 22/22 | **met** | 6ba61a64948 |
+| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.6 % (14.32 ms per step) | **met** | 6ba61a64948, measured offline |
+| Served 128/128, 1 user: tokens/s | at least 21.1 | 123 ± 7 | **met** | 6ba61a64948 |
+| Served 128/128, 1 user: first token | at most 94 ms | 27.8 ms (25.9 to 30.8) | **met** | 6ba61a64948 |
+| DeepSWE v1.1, 20 tasks | at least 11 | 17, the same after the audit | **met** | 6ba61a64948 |
+| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 6ba61a64948 |
 
 ## Served builds
 | build | commit | API tests | GPQA-10 | SWE-bench Pro short | 128/128, 1 user | note |
@@ -63,6 +63,9 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
 |---|---|---|---|---|---|---|---|
 | DeepSWE v1.1, 20 tasks | **b14** | **17/20 = 85.0 %** [64.0, 94.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 0.96 h | 337 with 4 agents, tool time included | 0 of 132038 |
+| Terminal-Bench 2.1, 10 tasks | **b14** | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.42 h | 180 with 4 agents, tool time included | 0 of 49977 |
+| GPQA Diamond, all 198 | **b14** | **181/198 = 91.4 %** [86.7, 94.6] | report only | none | 0.53 h | 868 with 16 users | 0 of 77021 |
+| AA-Omniscience v1.1, 300 public questions | **b14** | **index -3.3** [-11.0, 4.3]; correct 21.7 % [17.4, 26.7], hallucination rate 31.9 % [26.3, 38.1] | report only | -5.9 (full private set, other grader) | 0.31 h, grading included | 859 with 16 users | 0 of 45263 |
 | DeepSWE v1.1, 20 tasks | b10 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.02 h | 296 with 4 agents, tool time included | 0 of 135238 |
 | Terminal-Bench 2.1, 10 tasks | b10 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.41 h | 180 with 4 agents, tool time included | 0 of 46160 |
 | AA-Omniscience v1.1, 300 public questions | b10 | **index -6.0** [-13.7, 1.7]; correct 20.0 % [15.9, 24.9], hallucination rate 32.5 % [26.9, 38.7] | report only | -5.9 (full private set, other grader) | 0.39 h, grading included | 775 with 16 users | 0 of 50999 |
@@ -75,6 +78,12 @@ b14: DeepSWE 1678 requests; Go 5/6, TypeScript 5/6, Python 6/6, Rust 1/1, JavaSc
 arktype-json-schema-refs-dependencies, testem-per-launcher-reports. Largest context 334,015 tokens (median 150,495), 98.9 % of the prompt tokens of the tasks from the prefix cache; 3.2 tokens per cycle and user. **Open:** one reply (wasmi-trap-coredumps, solved,
 prompt 268,479 tokens) ran to the 65,536-token cap; the client saw about 730 tokens of reasoning and one sentence, the rest was an unfinished `bash` call, which the tool parser leaves out. It came at 632 tokens/s, so it was very predictable, probably a loop.
 Whether it is the model's own is not known yet: the prompt is rebuilt (same SHA-256, same token count) and evals/replay_capped.py continues it once the boards are free. No reply of the b7 and b10 evals looks like this.
+Terminal-Bench 3.3 tokens per cycle and user; failed: raman-fitting, as on b7 and b10; no agent timeout, harness error or preemption. The audit stopped at mteb-retrieve and sam-cell-seg, both read and clean, for the reasons given under b7.
+GPQA: Biology 15/19, Chemistry 84/93, Physics 82/86; 1.85 tokens per cycle and user at up to 16 users; no preemption. gpqa-079 reached the 120,000-token cap without an answer, as on b7. Two "garbled" flags: a DNA sequence and Russian words the model recalls on purpose.
+Omniscience: no reply contained the gold answer without being graded correct, 23 were graded correct without it (disagreements.jsonl); no preemption, loop or capped reply; the nine "garbled" flags are foreign words quoted on purpose. One of the 300 gradings (omni-061) is missing and counts as not correct: the
+grader's reasoning ended in the middle of a word. Compared with fp32 on the same tokens: it gives `<|eot|>` 19.6 % there (rank 2), and the 685 tokens before are draws from its distribution (z +0.6; 2 just outside its top_p set). The model's own.
+Tool calls the client never saw, counted with the tokenizer over all 7,600 replies kept: the one above, and three in Terminal-Bench (b7: 2607 and 336 tokens, b10: 538), where the reply ended normally with its sentence before the call. The parser, like vLLM's own, takes
+only calls closed by `</atem:invoke>`; the raw text of these three was not kept, so whether the model left them open is not proven. The agent asked again each time.
 
 b10: DeepSWE 1636 requests, none flagged; Go 5/6, TypeScript 4/6, Python 4/6, Rust 1/1, JavaScript 1/1; largest context 325,193 tokens (median 135,784), 98.9 % of 185.9 M prompt tokens from the prefix cache. Terminal-Bench 207 requests; failed:
 raman-fitting, as on b7. No agent timeout, harness error or preemption in any of the three. The audit stopped at three solves, all read and clean: dasel-html-document-format sent one header request to the Go module proxy, a name its container
@@ -127,18 +136,19 @@ GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the s
 At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users got 64.7 tokens/s each on b10 at 4K (a cycle of 28.0 ms, 1.81
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
 
-**128 in / 128 out, 1 user, warm:** first token 26.5 to 27.5 ms (b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
-itself. 135 to 140 +- 9 tokens/s with speculation; the plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
-and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
+**128 in / 128 out, 1 user, warm:** first token 27.8 ms on b14 (25.9 to 30.8; 26.5 to 27.5 on b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
+itself. 123 +- 7 tokens/s with speculation on b14 (135 to 140 +- 9 on b8 to b10; the cycles are not longer, the unseeded replies differ, so the difference is within what drafts that fit more or less well make); on natural text 156 +- 10. The plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
+and 47.6 ms to the first token; measured 2.9 x the first and 0.58 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
 
-**First token at 1 user, cold:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
+**First token at 1 user, cold, b14:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
 
 | tokens in | first token, s | floor, s | share |
 |---|---|---|---|
-| 2048 | 0.259 | 0.109 | 42 % |
-| 8192 | 1.054 | 0.407 | 39 % |
-| 32768 | 4.45 | 1.69 | 38 % |
-| 131072 | 22.95 | 8.43 | 37 % |
+| 2048 | 0.268 | 0.109 | 41 % |
+| 8192 | 1.089 | 0.407 | 37 % |
+| 32768 | 4.61 | 1.69 | 37 % |
+| 131072 | 23.2 | 8.43 | 36 % |
+| 1047552 | 521 | 193.8 | 37 % |
 
 **Short prompts share a prefill chunk (3fb34a3e534, build b13).** A chunk of 512 tokens takes 60 ms and one of 128 takes 24, and the generator ran one prompt per chunk. Now the ends of up to 4 prompts run in one chunk (tt/packing.py) and
 their logits in one head of 4 rows. Expected 59 ms for 4 prompts of 128 tokens; measured from call to first tokens, through the generator:
@@ -257,6 +267,15 @@ The rows share KV blocks where the pool is smaller than rows x context; the byte
 | step | 14.32 / 14.12 | 19.68 / 18.19 |
 | time the weight streams stand still, without the time the KV reads need | 0.04 | 1.2 |
 
+The same at 131072:
+
+| ms per step: time / floor | 1 row | 16 rows |
+|---|---|---|
+| 39 sliding-window layers | 10.04 / 9.91 (258 us each / 254) | 11.48 / 10.57 (294 / 271) |
+| 13 full-attention layers | 4.19 / 4.19 (322 / 322) | 18.38 / 17.77 (1414 / 1367) |
+| head and the start of a step | 0.77 / 0.70 | 0.99 / 0.71 |
+| step | 15.00 / 14.80 | 30.85 / 29.05 |
+
 At 1 row the weight streams never wait: what is left is DRAM at 510 instead of 512 GB/s and 5 us at the start. At 16 rows they wait 23 us per layer for ring space, because the stages of a layer that need no weights are longer than what the ring (755 KB per core) has read ahead.
 
 The stages of one sliding-window layer (layer 24), us. They run one after another; the weights of a stage are read ahead into the ring, so a stage can take less than its DRAM time. "Matmul": its tile products at the measured rate of the kernel (34 and 36 cycles per tile of 8 and 16 rows, HiFi3).
@@ -292,10 +311,11 @@ blocks passed on in chains. The table by part below is from before the last two.
 | 4096 | 0.51 | 0.193 | 38 % | not sampled |
 | 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
 | 131072 | 21.5 | 8.42 | 39 % | 52 % |
-| 1048576 | 391, an estimate from bursts of eight 512-token chunks at 17 starts; the server took 521 on b14 (2026-12-27), 23 to 30 % more per chunk from 524K on, cause not found yet; a full run alone on the boards is to follow | 193.7 | 49.5 % | 54 % (1233 MHz) |
+| 1048576 | 513 (2026-12-27, b14's device code; 521 through the server) | 193.7 | 38 % | 51 % (991 MHz) |
 
-**The clock:** near the start of a prompt every chip runs at its power limit (114 to 125 W measured, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. There
-only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
+**The clock:** every chip runs at its power limit (114 to 125 W measured near the start of a prompt, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. A prompt of 1M tokens
+is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an estimate from bursts of 2 s, which ran at 1233 MHz
+before the firmware lowered the clock: wrong by 31 %. Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
 tokens instead of 256 costs more energy (31.9 against 30.4 J per chunk).
 
 The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one run of a 4-layer program times 13 ("-": no matmuls, should be hidden):
