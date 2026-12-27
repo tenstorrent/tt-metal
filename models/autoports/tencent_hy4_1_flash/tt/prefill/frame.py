@@ -645,8 +645,9 @@ class AttnIn:
 
 
 # the experts' task list with large and small tasks in turns and the smallest at the end, one for each worker (p_x_work.cpp), instead of the
-# largest first: at these chunk sizes. P_MIX=2048,512 for some, 0 for none. The sums' last bits depend on it
-MIX = tuple(int(v) for v in os.environ.get("P_MIX", "2048").split(","))
+# largest first: at these chunk sizes (nothing gained at 128). P_MIX=2048 for
+# one, 0 for none. The sums' last bits depend on it
+MIX = tuple(int(v) for v in os.environ.get("P_MIX", "512,2048").split(","))
 
 
 class Mlp:
