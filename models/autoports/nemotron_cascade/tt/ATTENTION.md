@@ -1047,3 +1047,18 @@ It does not simulate the Tensix arithmetic. The five generated
 study sources still matched the 9aa1e408a00 snapshot byte for
 byte after moving the header. Source and CPU checks
 23:57:40–23:58:40 UTC (0.017 h, estimated 0.04 h).
+
+### Power-of-two boundary fixture
+
+`20261227-000843-923f97a2596` passed the 409,600-value raw error
+checks for both 21-instruction sequences. Maximum absolute
+error 3.795e−8 and relative 7.435e−8, zero changed BF16 values,
+matching the control. The next independent check stopped on
+the fixture's size assertion. The boundary-window addition
+promoted int32 words to int64, then exposed both halves of each
+word in a float32 view. This gave 425,984 inputs. Construct
+the offsets as int32. The same host check then produced the
+intended 409,600 nonpositive values. No edge comparison or
+production timing ran before this repair. Device 7.00 s
+(0.002 h) after 0.281 h queued. Diagnosis and host check
+00:08:49–00:09:10 UTC, about 0.006 h vs 0.02 h.

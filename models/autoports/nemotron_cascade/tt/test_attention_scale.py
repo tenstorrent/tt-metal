@@ -57,7 +57,7 @@ def edges(mesh, variants):
     # Test the normal/subnormal transition densely. Bucket boundaries
     # include adjacent representable numbers and the SMAG16 limit.
     centers = (torch.arange(128).double() + 0.5) * -torch.log(torch.tensor(2.0, dtype=torch.double))
-    offsets = torch.arange(-64, 64)
+    offsets = torch.arange(-64, 64, dtype=torch.int32)
     windows = (centers.float().view(torch.int32)[:, None] + offsets).flatten().view(torch.float32)
     values = torch.cat(
         [
