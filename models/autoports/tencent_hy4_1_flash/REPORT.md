@@ -450,6 +450,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Known limits
 
+- **The fitted 4-bit experts are not in the repository.** They are 84 GB in `work/gptq/gptq2` on this host, the images made from them 86 GB in `work/weights`. Copy one of the two folders to serve elsewhere; without them the server stops at the start and
+  names the commands. Fitting them again takes a server for the calibration text and about 8 h of CPUs (README.md, "Weights"), gives other bits, and has to pass section 4 again. `HY41_EXPERTS=plain` needs only the original weights.
 - **tests/test_image.py fails on layer 42 (the output layer), found 2026-12-27 01:57Z, in the weights served so far as in the new ones (same bytes).** It allows a mean error of 0.3 steps per tile; one of six sampled streams (the end of the
   vocabulary) has 190 of 2,880 tiles above, the one it stops at has 0.306. The largest single error in all tiles looked at is 0.5 steps, which is correct rounding. The limit stays, the failure stands; layers 0 to 41 pass.
 - A greedy reply can depend on whether other requests run at the same time: one user and 16 users are two programs with different rounding. The determinism check
