@@ -67,6 +67,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     REAL_DATA_CASES,
     REAL_GATED,
     SCENARIO_CACHE_TOKENS,
+    STAGE_4X4_CHUNK_TOKENS,
     WARM_CACHE_TOKENS,
     build_sparse_perf_case,
     case_sp_axis,
@@ -81,7 +82,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, LAYERS_PER_STAGE, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -490,7 +490,9 @@ def test_mla_chunked_perf(
 
 
 # Full aligned queries. A partial final chunk has a separate trace check.
-FLASH_DSA_US = {0: 1300, WARM_CACHE_TOKENS: 1950, LONG_CACHE_TOKENS: 4950, (DEPTH // CHUNK - 1) * CHUNK: 7200}
+# Probe starts count prior tokens, including the last full-chunk replay of a 1M prompt.
+FLASH_DSA_US = {0: 1300, WARM_CACHE_TOKENS: 1950, LONG_CACHE_TOKENS: 4950, 1_044_480: 7200}
+FLASH_LAYERS_PER_STAGE = FlashConfig.NUM_LAYERS // 2
 
 
 @flash_checkpoint("dsa", 3)
@@ -526,7 +528,7 @@ def test_sparse_mla_checkpoint_perf(mesh_device, device_params, layer, flash_lay
             )
 
         def step():
-            y = att(data, cache, slot=1, start=start, end=start + CHUNK)
+            y = att(data, cache, slot=1, start=start, end=start + STAGE_4X4_CHUNK_TOKENS)
             if TRACE_ALLOC_TRACKING:
                 acknowledge_corruptible(y)
             return y
@@ -575,18 +577,18 @@ def transport_traces(att, run):
     [
         pytest.param(
             i,
-            [SPARSE_DISPATCH_FROM + j * CHUNK for j in (-1, 0, 1)],
+            [FlashConfig.TWO_LEVEL_FROM + j * STAGE_4X4_CHUNK_TOKENS for j in (-2, -1, 0)],
             False,
-            id=f"stage{i // LAYERS_PER_STAGE}-layer{i}-switch",
+            id=f"stage{i // FLASH_LAYERS_PER_STAGE}-layer{i}-switch",
         )
         for i in FlashConfig.DSA_LAYERS
     ]
     + [
-        pytest.param(i, starts, synthetic, id=f"stage{i // LAYERS_PER_STAGE}-layer{i}-long-{kind}")
+        pytest.param(i, starts, synthetic, id=f"stage{i // FLASH_LAYERS_PER_STAGE}-layer{i}-long-{kind}")
         for i in M5_REAL_DATA_LAYERS.values()
         for starts, synthetic, kind in (
             ([REAL_DATA_CASES["512k"]], False, "code-debug-512k"),
-            ([REAL_DATA_CASES["512k"], (DEPTH // CHUNK - 1) * CHUNK], True, "synthetic-512k-1m"),
+            ([REAL_DATA_CASES["512k"], max(FLASH_DSA_US)], True, "synthetic-512k-1m"),
         )
     ],
 )
@@ -602,7 +604,7 @@ def test_dsa_crossover(mesh_device, device_params, request, i, starts, synthetic
 
 def _compare(i, start, att, source, cache, slot, x, step):
     mesh = att.mesh
-    end = start + CHUNK
+    end = start + STAGE_4X4_CHUNK_TOKENS
     # Force the two-level search also on the chunk just before the production
     # switch. The gather branch always uses flat top-k. Ties can select different
     # keys, so compare each trace with its own host-addressed result.

@@ -10,8 +10,8 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_ids
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import checkpoint_ids
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block import routed_weights
@@ -163,7 +163,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
 
 
 def test_routed_reference_cache(tmp_path, inputs, monkeypatch):
-    from models.demos.deepseek_v3_d_p.tests.moe_block import checkpoint as moe_reference
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash import moe_reference
 
     calls = []
 

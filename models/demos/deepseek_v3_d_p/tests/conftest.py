@@ -23,17 +23,11 @@ from transformers import AutoConfig, AutoTokenizer
 
 import ttnn
 from models.common.utility_functions import is_blackhole, is_wormhole_b0
-from models.demos.common.prefill.adapter import ADAPTER_PATHS, PrefillModelAdapter, get_adapter
+from models.demos.common.prefill.adapter import PrefillModelAdapter, get_adapter
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import load_state_dict
-from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
-
-TestVariant = PrefillModelAdapter
-TEST_VARIANTS = {name: get_adapter(name) for name in ADAPTER_PATHS}
-DENSE_REFERENCE = DenseReference()
-TEST_VARIANTS[DENSE_REFERENCE.name] = DENSE_REFERENCE
-
 from models.demos.deepseek_v3_d_p.tests import _reuse
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     certified_torus_fabric,
     fabric2d_device_params,
@@ -46,6 +40,9 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     download_infinitebench_subset,
     extract_moe_layer_weights,
 )
+
+TestVariant = PrefillModelAdapter
+DENSE_REFERENCE = DenseReference()
 
 # Shared production-policy params for prefill block + transformer tests. LoudBox executes canonical
 # 2x4 Fabric2D and one 4x2 axis-order diagnostic; Galaxy production executes only 8x4 TorusXY.
@@ -418,12 +415,16 @@ def _assert_certified_torus_profile(request):
     assert per_axis_topology(mesh_device=mesh_device) == expected_topology[requested]
 
 
+def _variant_by_name(name: str) -> TestVariant:
+    return DENSE_REFERENCE if name == DENSE_REFERENCE.name else get_adapter(name)
+
+
 @pytest.fixture
 def variant(request) -> TestVariant:
     param = getattr(request, "param", None)
     if param is None:
         return DENSE_REFERENCE
-    return TEST_VARIANTS[param] if isinstance(param, str) else param
+    return _variant_by_name(param) if isinstance(param, str) else param
 
 
 def download_model_config_only(variant: TestVariant, cache_dir: Path) -> Path:
@@ -743,7 +744,7 @@ def _unwrap_multimodal_config(cfg):
 
 @lru_cache(maxsize=None)
 def _resolve_model_path(variant_name: str) -> Path:
-    v = TEST_VARIANTS[variant_name]
+    v = _variant_by_name(variant_name)
     return get_or_download_model(v, layer_idx=0, num_layers=v.num_layers_to_download)
 
 
@@ -763,7 +764,7 @@ def _resolve_hf_config(model_path_str: str):
 
 @lru_cache(maxsize=None)
 def _resolve_config_only(variant_name: str):
-    v = TEST_VARIANTS[variant_name]
+    v = _variant_by_name(variant_name)
     # Hand-built config takes precedence: some models (e.g. GLM-5.3 `glm_moe_dsa`, DeepSeek-V3.2
     # `deepseek_v32`) are not registered with transformers, so AutoConfig cannot load them. The builder
     # returns a ready HF-attribute config. (Result is lru_cached like the AutoConfig path; tests that
@@ -813,7 +814,7 @@ def _resolve_state_dict(model_path_str: str):
 
 @lru_cache(maxsize=None)
 def _resolve_tokenizer(variant_name: str, padding_side: str):
-    v = TEST_VARIANTS[variant_name]
+    v = _variant_by_name(variant_name)
     # Only variants that ship custom tokenizer code (e.g. Kimi) need trust_remote_code; DeepSeek-V3
     # uses a stock fast tokenizer and turns it off to avoid the flat-config custom-import path.
     trust_remote_code = v.tokenizer_trust_remote_code
@@ -1248,7 +1249,7 @@ def flash_layer(mesh_device, layer):
     """Supply one recorded layer to the dense, recurrent and sparse attention benchmarks."""
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import load_inputs
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routed_cache
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import routed_cache
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks

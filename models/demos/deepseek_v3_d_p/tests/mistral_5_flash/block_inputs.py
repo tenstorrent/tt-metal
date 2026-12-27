@@ -84,7 +84,7 @@ def build(checkpoint, replay, dest, layers, start=0, *, routed_bfp4=False):
             if "router" in values:
                 torch.testing.assert_close(values["router"], record["router"], rtol=0, atol=0)
                 if routed_bfp4:
-                    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import stored_routed
+                    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import stored_routed
 
                     packed = stored_routed(ref, i, values["shortcut"], values["router"])
                     values["routed_projected_v1"] = packed.contiguous()

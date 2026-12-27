@@ -25,7 +25,6 @@ test_moe_block_perf: traced replays on the real-time program profiler, each op's
 test_k3_moe_block's 4x4 runs. Kimi-K3 Weka cases need $KIMI_K3_CKPT and the golden trace ($KIMI_K3_GOLDEN_TRACE or the
 default) - they skip without them, and fail in CI."""
 
-import hashlib
 import json
 import os
 import re
@@ -45,6 +44,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import check_worker_l1, 
 from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routing_counts
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.accuracy import measure_accuracy
 from tt_py_test_utils_common.moe_block_op_checks import (
@@ -60,7 +60,7 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     traced_block_device_times,
     traced_op_device_times,
 )
-from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -393,7 +393,7 @@ if os.getenv("M5_CHECKPOINT"):
 def test_moe_block_accuracy(case, mesh_device, device_params, request):
     m = MODELS[case.model]
     if case.weights == "checkpoint":
-        from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import checkpoint_case
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_case
 
         ffn, x, shared, want, check = checkpoint_case(mesh_device, case, request)
         run = _Run(ffn, x, want, m.pcc, pad=case.pad, shared_tt=shared)
@@ -511,17 +511,6 @@ def _copy_rows(x: torch.Tensor, x_tt, mesh_device, case: BlockCase, H: int):
     ttnn.copy_host_to_device_tensor(x_host, x_tt)
 
 
-def _routing_counts(head, num_experts: int, chips: int) -> torch.Tensor:
-    """Per-(chip, local_expert) planned real-token counts from moe_head.counts."""
-    epc = num_experts // chips
-    return torch.stack(
-        [
-            ttnn.to_torch(d).reshape(-1)[i * epc : (i + 1) * epc].to(torch.int64)
-            for i, d in enumerate(ttnn.get_device_tensors(head.counts))
-        ]
-    )
-
-
 def _check_skew_counts(preset: str, counts: torch.Tensor, label: str):
     per_e = counts.flatten().float()
     per_c = counts.sum(dim=1).float()
@@ -617,7 +606,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
         assert (
             cache_entries == base_cache_entries
         ), f"{case.id} {preset}: program cache grew from {base_cache_entries} to {cache_entries} (recompiled!)"
-        counts = _routing_counts(head_block.last_head, E, chips)
+        counts = routing_counts(head_block.last_head, E, chips)
         _check_skew_counts(preset, counts, f"{case.id} {preset}")
         t_eag = time.perf_counter() - t_e0
 
@@ -1040,7 +1029,7 @@ def test_head_plan_weight_traffic(case, mesh_device, device_params):
         if flash:
             assert block.resources.config.forward_chunks == block.row_blocks == width
             assert block.splits == plan.layout.row_chunks == plan.parts["engine_weight_reads"] == 1
-            from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import check_routed_traffic
+            from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import check_routed_traffic
 
             layout = ffn._routed_layout(block)
             check_routed_traffic(layout)
@@ -1527,156 +1516,30 @@ def test_moe_block_packed_unaligned(case, mesh_device, device_params):
 
 
 # ------------------------------------------------------- Recorded MoE inputs
-def _checkpoint_forward(mesh, moe, layer, inputs, *, serving):
-    """F1 and packed AAAB use the same inputs, clock and output checks. Keep uploads outside timing."""
-    from models.demos.common.prefill.chunk_layout import pack_forward_tokens
-    from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
-    from models.demos.deepseek_v3_d_p.tests.moe_block import checkpoint as data
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import moe_forward_kwargs
-    from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION
-
-    width, chunk = len(inputs), data.CHUNK
-    block = moe._block(width * chunk, width)
-    layout = moe._routed_layout(block)
-    assert block.dtypes.routed_weights == ttnn.bfloat4_b
-    data.check_routed_traffic(layout)
-    meta, kwargs, order = None, {}, slice(None)
-    if width == 4:
-        from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
-
-        starts = [start for start, *_ in inputs]
-        assert starts == [0, chunk, 2 * chunk, 53760]
-        chunks = [PrefillChunk(int(i == 3), start, start + chunk) for i, start in enumerate(starts)]
-        order = torch.tensor(
-            pack_forward_tokens([list(range(i * chunk, (i + 1) * chunk)) for i in range(4)], starts, 4)
-        )
-        meta = _metadata_msg(mesh, forward_metadata_words(chunks, 4))
-        kwargs = moe_forward_kwargs(chunks, meta)
-
-    def upload(key):
-        x = torch.cat([v[key] for _, v, _, _ in inputs])[order].bfloat16()
-        return chunk_to_device(mesh, x[None, None], (2, 3))
-
-    a, b = upload("shortcut"), upload("ffn_norm")
-
-    def run():
-        return moe(a, shared_input=b, **kwargs)
-
-    try:
-        if serving:
-            ttnn.synchronize_device(mesh)
-            ttnn.distributed_context_barrier()
-        outputs = []
-        actual, row = measure_replays(
-            mesh, run, profile_ops=lambda: _traced_times(run, mesh, outputs, report_span=True)
-        )
-        times = row.pop("op_ns")
-        assert all(len(times[name]) == PERF_RUNS for name in BLOCK_OPS)
-        torch.testing.assert_close(actual, _to_host(outputs[0], mesh, *actual.shape), atol=0, rtol=0)
-        ttnn.deallocate(outputs[0])
-    finally:
-        for t in (a, b, meta):
-            if t is not None:
-                ttnn.deallocate(t)
-
-    if width == 1:
-        picks, weights = data.check_placement(block.last_head, return_weights=True)
-        routes = torch.cat([picks, weights], dim=-1).unsqueeze(0)
-    else:
-        raw = [ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(block.last_head.routing_rows)]
-        routes = data.packed_route_rows(torch.stack(raw), block.row_blocks)
-        actual = actual[order.argsort()]
-    ids = routes[..., :10]
-    counts = data.expert_counts(ids[0] if width == 1 else ids)
-    torch.testing.assert_close(counts, _routing_counts(block.last_head, counts.numel(), len(counts)), atol=0, rtol=0)
-    op_us = {name: median_us(times[name]) for name in BLOCK_OPS}
+def _measure_checkpoint(mesh, run):
+    """Time one recorded MoE call and cross-check the profiled output against replay."""
+    outputs = []
+    actual, row = measure_replays(mesh, run, profile_ops=lambda: _traced_times(run, mesh, outputs, report_span=True))
+    times = row.pop("op_ns")
+    assert all(len(times[name]) == PERF_RUNS for name in BLOCK_OPS)
+    torch.testing.assert_close(actual, _to_host(outputs[0], mesh, *actual.shape), atol=0, rtol=0)
+    ttnn.deallocate(outputs[0])
     row.update(
-        layer=layer,
-        width=width,
-        op_us=op_us,
+        op_us={name: median_us(times[name]) for name in BLOCK_OPS},
         moe_span_us=[ns / 1000 for ns in times["moe_span"]],
         other_us=sum(times["other"]) / PERF_RUNS / 1000,
-        routed_conversion=ROUTED_CONVERSION,
-        routed_weight_format="bfloat4_b",
-        remapped_slots=moe.dims.router.remap_experts,
-        down_ksplit=layout["down_ksplit"],
-        down_workers=layout["down_core_count"],
-        combine_landing=moe.options.combine_landing or "default",
-        **data.owner_loads(counts),
     )
-
-    def digest(t):
-        return hashlib.sha256(t.contiguous().numpy()).hexdigest()
-
-    lanes, misses = [], []
-    for (start, v, source, packed), out, picks, words in zip(inputs, actual.chunk(width), ids, routes, strict=True):
-        logical = data.checkpoint_ids(moe)[picks]
-        score = data.block_accuracy(out, v["shared_out"] + v["routed_out"], packed)
-        for prefix in ["", "packed_"] if packed is not None else [""]:
-            pair = score[prefix + "pcc"], score[prefix + "nrmse"]
-            if not data.within_tolerance(*pair):
-                misses.append((layer, start, prefix or "checkpoint", *pair))
-        lanes.append(
-            dict(
-                start=start,
-                source=source,
-                output_sha256=digest(out),
-                logical_topk_sha256=digest(logical),
-                topk_sha256=digest(picks),
-                router_weights_sha256=digest(words[:, 10:]),
-                picks=picks.numel(),
-                matched=int((v["router"].gather(1, logical) > 0).sum()),
-                **score,
-            )
-        )
-    print("MoE checkpoint " + json.dumps(dict(row, lanes=lanes), allow_nan=False), flush=True)
-    limits = data.checkpoint_limits(layer, inputs[0][0], row["replay_ms"], op_us) if width == 1 else []
-    return limits, misses
-
-
-def _checkpoint_replays(mesh, root, layers, groups, width, *, serving=False):
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.moe_block import checkpoint as data
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
-
-    require_high_power("MoE checkpoint")
-    require_realtime_profiler("MoE checkpoint")
-    failures, misses = [], []
-    total = 0
-    for layer in layers:
-        ref = NemoChonkReference(root, layers=[layer])
-        try:
-            cache = data.routed_cache(mesh, ref.ckpt)
-            moe = build_moe(mesh, layer, ref.w[layer], cache_path=cache)
-            moe._weights(moe._block(data.CHUNK * width, width))
-            inputs = []
-            for start, v, source in data.moe_inputs(root, layer, groups):
-                packed = None
-                if not serving:
-                    projected = v.get("routed_projected_v1")
-                    if projected is None:
-                        projected = data.stored_routed(ref, layer, v["shortcut"], v["router"], cache=cache)
-                    packed = v["shared_out"] + projected
-                inputs.append((start, v, source, packed))
-                if len(inputs) == width:
-                    gates, accuracy = _checkpoint_forward(mesh, moe, layer, inputs, serving=serving)
-                    failures.extend(gates)
-                    misses.extend(accuracy)
-                    total += width
-                    inputs.clear()
-            assert not inputs
-        finally:
-            ref.ckpt.close()
-            del ref
-    assert total == len(layers) * sum(len(starts) for _, starts, _ in groups)
-    return failures, misses
+    return actual, row
 
 
 @flash_checkpoint("moe", 5, 41)
 @torch.inference_mode()
 def test_moe_block_checkpoint_perf(mesh_device, device_params, layer):
-    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import moe_fixture_starts, moe_replay_groups
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
+        checkpoint_replays,
+        moe_fixture_starts,
+        moe_replay_groups,
+    )
 
     root = Path(os.environ["M5_CHECKPOINT"])
     inputs = Path(os.environ["M5_BLOCK_INPUTS"])
@@ -1688,7 +1551,7 @@ def test_moe_block_checkpoint_perf(mesh_device, device_params, layer):
         else [(inputs, starts, None)]
     )
     try:
-        failures, misses = _checkpoint_replays(mesh_device, root, [layer], groups, 1)
+        failures, misses = checkpoint_replays(mesh_device, root, [layer], groups, 1, measure=_measure_checkpoint)
     finally:
         _release_blocks(mesh_device)
     assert_no_perf_failures(failures)
@@ -1708,7 +1571,7 @@ def test_moe_block_checkpoint_perf(mesh_device, device_params, layer):
 def test_serving_moe(monkeypatch):
     from models.demos.common.prefill.runners import prefill_runner as runner
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import serving_moe_inputs
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_replays, serving_moe_inputs
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
     assert runner.ADAPTER.name == "mistral_5_flash"
@@ -1729,7 +1592,9 @@ def test_serving_moe(monkeypatch):
     with runner._runner_mesh(rank, 2) as mesh:
         check_worker_l1(mesh)
         try:
-            failures, misses = _checkpoint_replays(mesh, root, layers, groups, runner.FORWARD_CHUNKS, serving=True)
+            failures, misses = checkpoint_replays(
+                mesh, root, layers, groups, runner.FORWARD_CHUNKS, measure=_measure_checkpoint, serving=True
+            )
             ttnn.distributed_context_barrier()
         finally:
             _release_blocks(mesh)

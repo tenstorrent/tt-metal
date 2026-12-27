@@ -14,7 +14,7 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import check_worker_l1
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routed_cache
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import routed_cache
 from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer

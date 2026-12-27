@@ -13,7 +13,11 @@ from safetensors.torch import load_file
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import check_placement, checkpoint_ids, packed_route_rows
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
+    check_placement,
+    checkpoint_ids,
+    packed_route_rows,
+)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 
