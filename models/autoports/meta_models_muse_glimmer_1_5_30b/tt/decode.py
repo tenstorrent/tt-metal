@@ -209,8 +209,10 @@ class Decode:
 
         def sdpa(cores=sd):
             if self.joint:  # E and EU in one place, then QU and EACCU (common.hpp)
+                prep_at = {i: off[i] for i in (35, 39, 40)}
                 cb(4 * maxb * 2048, cores, fd(47, ttnn.bfloat16, 512, te), fd(40, ttnn.bfloat16, 2048))
                 cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9 * self.joint // 4, cores)
+                off.update(prep_at)  # the kernels' addresses of these numbers are the prep cores'
             else:
                 e16(47, 4 * maxb, cores)
             v32(49, 2, cores), v32(53, 2, cores)
