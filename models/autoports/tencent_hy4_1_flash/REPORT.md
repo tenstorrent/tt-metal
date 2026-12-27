@@ -354,7 +354,7 @@ number: if fp32's own swing under noise no larger than the boards' errors is at 
   The way in chunks of 2048 has only 64 positions there (formats 1.61 +-0.49 from it) and decides nothing.
 - **Reservation, written before the line above, which answers it for the medians:** the rule holds on the mean, which large jumps carry (fp32 to boards 1.79, noise 1e-2 1.35 and 1.49: 0.79 of it). The median position of the boards is 0.51 to 0.75 from fp32, of the noise 0.24. The boards round like noise of about 3e-3 per
   layer, not like bf16 (1.6e-3): in layers 5 to 21 their two ways part 2 to 3 times as far as bf16 noise explains. All numbers: work/again/twice_cmp.txt.
-- **Not shown:** why the boards are 1.35 to 1.98 from fp32 itself, when noise of 1e-2 moves fp32 by 1.34 and 1.48; the 4-bit weights are the likely rest, not tested yet. fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
+- **Not shown:** fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
 
