@@ -13,7 +13,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
 from ..reference.weights import FlashWeights
 from .decoder import FlashDecoderStage
-from .migration import migration_stages, serialize_table
+from .migration import build_table, migration_stages
 from .stage import CHUNK
 
 
@@ -225,4 +225,4 @@ class FlashRuntime(TtPrefillRuntime):
         return migration_stages(self.model.stage, kv_caches)
 
     def build_kv_chunk_table(self, kv_caches, path, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None):
-        return serialize_table(self.weights.cfg, stage_layouts, users=self.config.num_users, path=path)
+        return build_table(self.weights.cfg, stage_layouts, state=kv_caches, users=self.config.num_users, path=path)

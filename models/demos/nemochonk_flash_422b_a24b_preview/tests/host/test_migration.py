@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import audit_table, exported_nodes
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import stages, verify_table
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import build_table, stages, verify_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import CONFIGS, KvLayout
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS, build_table, validate_slab_ranges
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS, validate_slab_ranges
 
 
 def test_table(tmp_path, cfg, monkeypatch):

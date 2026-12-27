@@ -3,15 +3,14 @@
 
 """Use K3.1's four state kinds with Flash layer rows and physical strides."""
 
-import ttnn
-from models.demos.common.prefill.runners.migration import KvCacheStage, serialize_prebuilt_kv_chunk_table
-from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import KdaTableSpec, _dram_chunk_size_bytes, config_name
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
-    populate_kv_chunk_address_table_block_cyclic,
-    populate_kv_chunk_address_table_kda,
+from models.demos.common.prefill.runners.migration import KvCacheStage
+from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import (
+    KdaTableSpec,
+    _dram_chunk_size_bytes,
+    build_and_serialize_kv_chunk_table,
 )
 
-from .kv_layout import CONFIGS, KINDS, SNAPSHOT, KvLayout
+from .kv_layout import KINDS, KvLayout
 from .stage import CHUNK, DEPTH
 
 STAGE_COUNTS = (6, 6, 20, 20)
@@ -69,63 +68,27 @@ def _validate(layouts, layout):
         raise ValueError("Expected disjoint 4x4 meshes")
 
 
-def build_table(cfg, stage_layouts, *, users, depth=DEPTH):
-    """Rank zero consumes allgather_kv_stage_layouts in migration_stages order."""
-    lay = KvLayout(cfg, range(52), depth, users)
-    _validate(stage_layouts, lay)
-    d = ttnn.experimental.disaggregation
-    configs = {}
-    for cid, kind in enumerate(KINDS):
-        name = config_name(cid, len(KINDS))
-        c = d.KvChunkAddressTableConfig()
-        c.num_layers = 52
-        c.max_sequence_length = lay.extent(cid)
-        c.num_slots = users
-        c.chunk_n_tokens = lay.tokens(cid)
-        c.chunk_size_bytes = lay.record_bytes(cid)
-        if kind in SNAPSHOT:
-            c.tensor_type = d.KvChunkTensorType.Snapshot
-        configs[name] = c
-    table = d.KvChunkAddressTable(configs)
-    kda = KdaTableSpec(lay.geo, None, None, stage_layouts[2], stage_layouts[3], lay.gdp)
-    for cid, name in enumerate(CONFIGS):
-        if table.config_id_of(name) != cid:
-            raise ValueError("Unexpected config order")
-        kind = KINDS[cid]
-        if kind in SNAPSHOT:
-            populate_kv_chunk_address_table_kda(
-                table,
-                configs[name],
-                (4, 4),
-                0,
-                1,
-                kda.geometry,
-                kind,
-                num_users=users,
-                config_id=cid,
-                stage_layout=kda.layout(kind),
-                layer_rows=kda.layer_rows,
-            )
-        else:
-            populate_kv_chunk_address_table_block_cyclic(
-                table,
-                configs[name],
-                None,
-                (4, 4),
-                lay.padded_extent,
-                0,
-                None,
-                lay.record_bytes(cid),
-                num_users=users,
-                config_id=cid,
-                layer_rows=lay.dsa,
-                tp_axis=1,
-                stage_layout=stage_layouts[cid],
-                chunk_size_global=CHUNK,
-                logical_length=depth,
-            )
-    return table
-
-
-def serialize_table(cfg, stage_layouts, *, users, path):
-    return serialize_prebuilt_kv_chunk_table(table=build_table(cfg, stage_layouts, users=users), path=path)
+def build_table(cfg, stage_layouts, *, state, users, depth=DEPTH, path=None):
+    """Publish active positions with the bank-aligned allocation stride, excluding F4 scratch."""
+    layout = KvLayout(cfg, range(len(cfg["layer_types"])), depth, users)
+    _validate(stage_layouts, layout)
+    kvpe = state.dsa.kvpe
+    kda = KdaTableSpec(layout.geo, state.kda.recurrent, state.kda.convolution, *stage_layouts[2:], layout.gdp)
+    return build_and_serialize_kv_chunk_table(
+        mesh_device=kvpe.storage.device(),
+        kvpe_cache=kvpe,
+        index_kv_cache=state.dsa.index_key,
+        kda=kda,
+        seq_len=layout.padded_extent,
+        logical_length=depth,
+        num_layers=len(layout.layers),
+        mesh_shape=(layout.sp, layout.tp),
+        sp_axis=0,
+        tp_axis=1,
+        num_users=users,
+        chunk_size_global=CHUNK,
+        path=path,
+        stage_layouts=stage_layouts[:2],
+        layer_rows=layout.dsa,
+        index_layer_ids=layout.dsa,
+    )

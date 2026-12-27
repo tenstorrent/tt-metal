@@ -187,7 +187,8 @@ def build_and_serialize_kv_chunk_table(
     index_layer_ids=None,
     kda=None,
     kvpe_alias_rows=None,
-) -> str:
+    logical_length: int | None = None,
+) -> str | ttnn.experimental.disaggregation.KvChunkAddressTable:
     """Build the MLA block-cyclic KV chunk address table and serialize it to ``path`` for the
     inference server's SET_TABLE. Returns the path on success.
 
@@ -243,6 +244,10 @@ def build_and_serialize_kv_chunk_table(
     per-stage layout per block-cyclic cache (config order), so rank 0 builds one table spanning every
     stage while the collectives ran on all ranks. Leave it None to gather inline (single-rank / tests).
 
+    ``logical_length`` limits the published tokens when a hybrid cache has a larger
+    bank-aligned physical stride. In a merged table, ``path=None`` returns the live
+    table for readback without a protobuf round trip.
+
     ``cache_num_users``: slots the caches are allocated with, when more than the ``num_users`` the table
     publishes. A traced packed forward adds a scratch slot after them (``kv_cache_slots``); it only changes
     the layer count derived from a cache's folded batch dim. Defaults to ``num_users``.
@@ -250,6 +255,8 @@ def build_and_serialize_kv_chunk_table(
     KV dedup is read from the KVPE cache's declared topology (is_tp_deduped_kv_cache), so the table cannot
     disagree with the allocation. ``tp_axis`` is the dflash head-count geometry, not the dedup switch."""
 
+    if logical_length is not None and (kda is None or stage_layouts is None):
+        raise ValueError("A logical prefix requires the gathered hybrid cache layouts")
     primary_cache = kvpe_cache.storage
     # One tagged list of every cache this rank owns, merged into ONE table downstream. The tag routes
     # each cache to its populate path: "kvpe" / "index" are block-cyclic MLA caches named positionally
@@ -282,6 +289,7 @@ def build_and_serialize_kv_chunk_table(
             dflash_first_layer=dflash_first_layer,
             kvpe_layer_rows=layer_rows,
             kvpe_alias_rows=kvpe_alias_rows,
+            logical_length=logical_length,
         )
     assert kvpe_alias_rows is None, "kvpe_alias_rows is wired into the merged (DSA) table only"
 
@@ -337,7 +345,8 @@ def _build_and_serialize_merged_kv_chunk_table(
     dflash_first_layer=0,
     kvpe_layer_rows=None,
     kvpe_alias_rows=None,
-) -> str:
+    logical_length: int | None = None,
+) -> str | ttnn.experimental.disaggregation.KvChunkAddressTable:
     """Build ONE KvChunkAddressTable over every cache this rank owns and serialize it to ``path``.
     ``caches`` is a tagged list of ``(kind, payload)``: ``("kvpe", tensor)`` / ``("index", tensor)`` for
     the block-cyclic MLA caches, named "00" (KVPE), "01" (GLM-5.3 index); ``("dflash", (k_cache, v_cache))``
@@ -504,7 +513,7 @@ def _build_and_serialize_merged_kv_chunk_table(
             # every layer, and the index cache's full-indexer layers only (GLM-5.3 cross-layer reuse — the
             # shared layers own no indexer slot; dense has one per layer, so it equals num_layers).
             cfg.num_layers = merged_num_layers(stage_layout)
-        cfg.max_sequence_length = seq_len
+        cfg.max_sequence_length = seq_len if logical_length is None or stage_layout is None else logical_length
         cfg.num_slots = num_users
         cfg.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
         cfg.chunk_size_bytes = _dram_chunk_size_bytes(cache)
@@ -648,6 +657,7 @@ def _build_and_serialize_merged_kv_chunk_table(
                 ),
                 tp_axis=tp_axis if kv_dedup else None,
                 alias_rows=kvpe_alias_rows if name == kvpe_config_name else None,
+                logical_length=logical_length,
                 chunk_size_global=chunk_size_global,
             )
         else:  # one global kv-head of the drafter's K or V cache
@@ -717,4 +727,6 @@ def _build_and_serialize_merged_kv_chunk_table(
             layer_rows=spec.layer_rows,
         )
 
+    if path is None:
+        return table
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

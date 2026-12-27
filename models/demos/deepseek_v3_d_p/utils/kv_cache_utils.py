@@ -926,27 +926,22 @@ def populate_kv_chunk_address_table_dflash(
 
 def _kda_local_segments(geometry, kind: str, sp_row: int, tp_col: int):
     """One chip's segments of one layer: ``(global segment, shard index within the layer's batch)``."""
-    # Nonuniform head ownership and rectangular states can supply their own local numbering.
-    if hasattr(geometry, "local_segments"):
-        return geometry.local_segments(kind, sp_row, tp_col)
+    heads = geometry.live_heads(sp_row)
     if kind == "kda_recurrent":
         return [
-            (
-                geometry.recurrent_segment(tp_col, geometry.local_head(sp_row, j), band),
-                geometry.recurrent_local_shard(0, j, band),
-            )
-            for j in range(geometry.stored_heads)
+            (geometry.recurrent_segment(tp_col, head, band), geometry.recurrent_local_shard(0, j, band))
+            for j, head in enumerate(heads)
             for band in range(geometry.bands)
         ]
     if kind == "kda_convolution":
         return [
             (
-                geometry.convolution_segment(branch, tp_col, geometry.local_head(sp_row, j), half),
-                geometry.convolution_stored_page(branch, j, half),
+                geometry.convolution_segment(branch, tp_col, head, page),
+                geometry.convolution_stored_page(branch, j, page),
             )
-            for branch in range(3)
-            for j in range(geometry.stored_heads)
-            for half in range(geometry.halves)
+            for branch, width in enumerate(geometry.branch_pages)
+            for j, head in enumerate(heads)
+            for page in range(width)
         ]
     raise ValueError(f"unknown KDA state kind {kind!r} (expected 'kda_recurrent' or 'kda_convolution')")
 
