@@ -4,6 +4,8 @@
 
   python tests/test_long.py controls [NAME]  (tools/djob.sh)  own_swe32k behind 8192 .. 32768 and own_131k behind 130,304 tokens: fp32 of the whole text exists there
   python tests/test_long.py text        (tools/djob.sh)  long1m (ref/long_text.py): 32,768 to 1,047,808 tokens of one text; behind each a question and 640 tokens at 0.9
+  python tests/test_long.py second      (tools/djob.sh)  own_131k_b behind 127,744 tokens: every token the model wrote behind a prompt of 128,000. Bar: REPORT.md, fixed before the text existed
+  python tests/test_long.py files       (tools/djob.sh)  own_131k's prompt (repository files), 3456 positions behind 28,672 and behind 126,976, as own_131k_files: a comparison, no bar
   python tests/test_long.py score NAME ...               no boards: the boards against fp32 on their state, and against the whole pass where there is one
 
 One prefill per text, in calls of 2048 as the server's. At a fork the window rings are copied and the table's blocks shared with another slot, as behind a
@@ -22,6 +24,14 @@ def cases(which):
             return [("long1m", z["body"], [(int(P), t, 768, 127) for P, t in zip(z["forks"], z["tails"])])]
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 
+    if which == "second":  # a second text of the model's own at 131K, its bar fixed in REPORT.md before it existed: every token it wrote, the first one follows the prompt's last
+        g, start, P = Golden("own_131k_b"), 128000, 127744
+        assert g.model_mask[start] and not g.model_mask[start - 1]
+        ids = np.asarray(g.tokens).astype(np.int32)
+        return [("own_131k_b", ids, [(P, ids[P:], len(ids) - 1 - P, start - 1 - P)])]
+    if which == "files":  # repository files in own_131k's prompt, near its start and near its end: the same kind of text, fp32 from its last hidden states
+        ids = np.asarray(Golden("own_131k").tokens).astype(np.int32)
+        return [("own_131k_files", ids, [(P, ids[P : P + 3456], 3456, 0) for P in (28672, 126976)])]
     out = []
     for name, forks in (("own_swe32k", (8192, 16384, 24576, 32768)), ("own_131k", (130304,))):
         ids = np.asarray(Golden(name).tokens).astype(np.int32)
@@ -88,12 +98,12 @@ def boards(which, names=()):
     os.environ.setdefault("HY41_SIXTEEN", "0")
     os.environ["HY41_SPEC"] = "0"
     with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
-        plan = DeviceBackend.plan(None, 4, 1 << 18 if which == "controls" else 1 << 20, 16)
+        plan = DeviceBackend.plan(None, 4, 1 << 20 if which == "text" else 1 << 18, 16)
         b = DeviceBackend(m, SNAP, None, plan)
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
         u, r, free = b.u, Reader(b), 1
-        r.t0 = time.time()
+        r.t0, state = time.time(), which in ("controls", "text")  # for ref/on_state; the others have fp32 of the whole text
         for case, (name, ids, forks) in enumerate(todo):
             path, slot, nb = f"{WORK}/{name}", 2 * case, forks[-1][0] // 256
             os.makedirs(path, exist_ok=True)
@@ -107,7 +117,7 @@ def boards(which, names=()):
                     if at % 65536 == 0:
                         print(f"{name}: position {at}, {time.time() - r.t0:.0f} s", flush=True)
                     at = e
-                ring, own = r.ring(slot, P, 512), np.arange(free, free + -(-steps // 256))
+                ring, own = r.ring(slot, P, 512) if state else None, np.arange(free, free + -(-steps // 256))
                 free += len(own)
                 print(f"RES {name}: {P} tokens read, {time.time() - r.t0:.0f} s", flush=True)
                 b.snapshot_save(slot, P, 0)
@@ -125,10 +135,12 @@ def boards(which, names=()):
                         seq.append(t)
                 x.flush()
                 ids_ = np.array(seq[: steps + 2], np.int32)
-                kept[P] = dict(ids=ids_, ring=ring, win=r.ring(slot + 1, P + steps, steps), blocks=own, lat=np.zeros((12, steps, 576), np.float32), key=np.zeros((12, steps // 4, 128), np.float32))
+                if state:
+                    kept[P] = dict(ids=ids_, ring=ring, win=r.ring(slot + 1, P + steps, steps), blocks=own, lat=np.zeros((12, steps, 576), np.float32), key=np.zeros((12, steps // 4, 128), np.float32))
                 meta.append(dict(P=P, first=first, n=steps - first))
                 print(f"RES {name}: {steps} steps behind {P}, to position {P + steps - 1}, {time.time() - r.t0:.0f} s; finite {bool(np.isfinite(x).all())}; tokens {seq[-8:]}", flush=True)
-            r.pools(path, table, kept)
+            if state:
+                r.pools(path, table, kept)
             for P, f in kept.items():
                 np.savez(f"{path}/fork_{P}.npz", **{k: v for k, v in f.items() if k != "blocks"})
             json.dump(dict(forks=meta, commit=os.environ.get("HY41_COMMIT", "")), open(f"{path}/meta.json", "w"))
@@ -145,22 +157,38 @@ def score(names):
 
     torch.set_num_threads(4)
     bad, res = [], {}
+
+    def head(g, at, row):
+        """fp32 logits from the last hidden states, checked at positions whose logits are stored"""
+        from models.autoports.tencent_hy4_1_flash.ref.hy_ref import HyRef
+
+        w, h, known = HyRef().w("lm_head.weight").float(), g.final_hidden(), sorted(row)[:: max(1, len(row) // 16)]
+        out = lambda p: torch.nn.functional.linear(h[torch.as_tensor(np.asarray(p))].float(), w).numpy()
+        off = float(np.abs(out(known) - g.logits()[[row[p] for p in known]]).max())
+        print(f"RES {g.text}: logits from the last hidden states against the stored ones at {len(known)} positions: largest difference {off:.1e}", flush=True)
+        assert off < 1e-3
+        return out(at)
+
     for name in names:
-        g = None if name.startswith("long") else Golden(name)
+        files = name == "own_131k_files"
+        g = None if name.startswith("long") else Golden("own_131k" if files else name)
+        row = {} if g is None else {int(p): i for i, p in enumerate(g.logit_positions())}
         for f in json.load(open(f"{WORK}/{name}/meta.json"))["forks"]:
             P, first, n = f["P"], f["first"], f["n"]
             load = lambda what: np.load(f"{WORK}/{name}/{what}.npy", mmap_mode="r")
-            x = dict(dev=load(f"dev_{P}"), **{k: load(f"fp32_{P}_{k}") for k in "ahe"})
-            keep = np.arange(n - 1) if g is None else np.flatnonzero(np.append(g.model_mask, 0)[P + first + 1 : P + first + n + 1])
+            state = os.path.exists(f"{WORK}/{name}/fp32_{P}_h.npy")
+            x = dict(dev=load(f"dev_{P}"), **({k: load(f"fp32_{P}_{k}") for k in "ahe"} if state else {}))
+            keep = np.arange(n - 1 if g is None else n) if g is None or files else np.flatnonzero(np.append(g.model_mask, 0)[P + first + 1 : P + first + n + 1])
             if not len(keep):
                 print(f"RES {name} behind {P}: no position whose next token the model wrote, not judged", flush=True)
                 continue
             if g is not None:
-                row = {int(p): i for i, p in enumerate(g.logit_positions())}
-                x["full"] = g.logits()[[row[P + first + int(i)] for i in keep]]
+                at = P + first + keep
+                x["full"] = g.logits()[[row[int(p)] for p in at]] if all(int(p) in row for p in at) else head(g, at, row)
             if os.path.exists(f"{WORK}/{name}/pass_{P}.npy"):  # tests/test_spec_far.py forks
                 x["pass"] = load(f"pass_{P}")
-            pairs = [("h", "dev"), ("a", "dev"), ("a", "h"), ("h", "e")] + ([("full", "dev"), ("full", "h"), ("full", "e")] if g is not None else [])
+            pairs = [("h", "dev"), ("a", "dev"), ("a", "h"), ("h", "e")] if state else []
+            pairs += [("full", "dev")] + ([("full", "h"), ("full", "e")] if state else []) if g is not None else []
             pairs += [("h", "pass"), ("dev", "pass")] if "pass" in x else []
             for p, q in pairs:
                 k, t = kl_top(*(x[w] if w == "full" else x[w][keep] for w in (p, q)))
@@ -169,6 +197,8 @@ def score(names):
             if g is None:  # its token would be the first one behind the text
                 k, t = kl_top(x["h"][n - 1 : n], x["dev"][n - 1 : n])
                 print(f"RES {name}: last row, position {P + first + n - 1}: KL {k[0]:.5f}, top-1 {'agrees' if t[0] else 'differs'}", flush=True)
+            if files:  # not text of the model's own: compared, no bar
+                continue
             k, t = res[f"{name}/{P}/{'h' if g is None else 'full'}-dev"]
             ok = k.mean() <= 0.020 and 100 * t.mean() >= 95.0
             bad += [] if ok else [(name, P)]
