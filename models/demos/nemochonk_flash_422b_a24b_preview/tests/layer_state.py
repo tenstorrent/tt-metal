@@ -17,7 +17,7 @@ from models.demos.common.prefill.runners.migration import (
 from models.demos.common.prefill.runners.prefill_producer import _read_chunks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import audit_table
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import KvLayout, conv_from_records
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import KvLayout
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS, build_table, migration_stages
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import decode_layer
 
@@ -40,23 +40,6 @@ def value_projections(ref, layer, streams):
     return dict(
         incoming=incoming, cache_only=fp8_roundtrip(incoming), projection=projected, packed=fp8_roundtrip(projected)
     )
-
-
-def read_gdp(layout, history, carry):
-    """Recover unpadded logical heads and convolution channels from their unique owners."""
-    chips = torch.stack([ttnn.to_torch(d).reshape(3, 128, 64) for d in ttnn.get_device_tensors(carry)]).reshape(
-        4, 4, 3, 128, 64
-    )
-    rec = torch.stack([chips[layout.head_owner(i)].T for i in range(40)]).float()
-    hist = torch.stack([ttnn.to_torch(d).reshape(33, 3, 64) for d in ttnn.get_device_tensors(history)]).reshape(
-        4, 4, 33, 3, 64
-    )
-    records = []
-    for i in range(40):
-        r, c, lane = layout.head_owner(i)
-        for offset, width in ((0, 2), (6, 2), (12, 2), (18, 2), (24, 1), (27, 1), (30, 1)):
-            records.extend(hist[r, c, offset + lane * width : offset + (lane + 1) * width])
-    return rec, conv_from_records(torch.stack(records).float())
 
 
 def stages():
