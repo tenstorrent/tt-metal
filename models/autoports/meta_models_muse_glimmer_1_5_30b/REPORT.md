@@ -1,4 +1,4 @@
-**Status:** current item: three defects of all builds so far fixed (storage at multiples of 8192, shared prefixes within a prefill call, dead streams); full checks on the build with the fixes | started: 2026-12-26T21:53Z | next: build b11 with the fix and, if it passes, the shorter 32-row cycle; all checks and gated evals again | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: build b11 (4574b6c4316: three defects fixed, shorter 32-row cycle): soak against plain decoding, all short checks | started: 2026-12-27T00:02Z | next: gated evals, GPQA-198 and Omniscience on b11, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
