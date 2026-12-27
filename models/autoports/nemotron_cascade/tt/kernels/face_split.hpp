@@ -50,7 +50,7 @@ inline void split_face_row() {
         const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - fraction);
         sfpi::vFloat p = (a + offset) - offset;
         sfpi::vFloat q = (b + offset) - offset;
-#ifdef SCAN_CLIP
+#if defined(SCAN_CLIP) || defined(GQA_CLIP)
         // A pair of five-bit grids fits the ten aligned product bits
         // provided neither term rounds up across an exponent boundary.
         // Limit only the high part, then form the low residual as usual.

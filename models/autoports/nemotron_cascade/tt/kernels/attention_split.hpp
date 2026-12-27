@@ -4,6 +4,10 @@
 #include "attention_query.hpp"
 #include "face_split.hpp"
 
+#if defined(GQA_CLIP) && (GQA_QUERY_BITS != 5 || GQA_KEY_BITS != 5 || defined(GQA_ROUND_QUERY))
+#error "Clipped high Q and K require a five-bit grid on both operands and all four products"
+#endif
+
 #ifdef SPLIT_QUERY
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {

@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 import ttnn
 
-from .attention import key_bits, projection_mode, pv_defines, pv_mode, query_bits, round_query
+from .attention import key_bits, projection_mode, pv_defines, pv_mode, qk_clip, query_bits, round_query
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -820,6 +820,8 @@ def run(
             defines.append(("GQA_GATHER", str(gather)))
     if attention_mode:
         defines.append(("SPLIT_QKV", "1"))
+        if qk_clip() and split_key:
+            defines.append(("GQA_CLIP", "1"))
         if attention_mode >= 3:
             defines.append(("SPLIT_QUERY", "1"))
             if split_key:

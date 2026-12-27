@@ -45,6 +45,16 @@ def round_query():
     return bool(enabled)
 
 
+def qk_clip():
+    """Protect the leading product from a grid rounding across an exponent boundary."""
+    flag = int(os.getenv("CASCADE_QK_CLIP", "0"))
+    if flag not in (0, 1):
+        raise ValueError("CASCADE_QK_CLIP expects 0 or 1")
+    if flag and (projection_mode() != 4 or query_bits() != 5 or key_bits() != 5 or round_query()):
+        raise ValueError("QK clipping requires mode 4, Q5, K5 and all four products")
+    return bool(flag)
+
+
 def split_keys():
     active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "").split(",") if i}
     if not active.issubset((5, 12, 19, 26, 33, 42)) or active and projection_mode() < 3:

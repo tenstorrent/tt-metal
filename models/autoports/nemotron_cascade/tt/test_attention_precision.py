@@ -184,6 +184,8 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
     result = dict(y=observed[0])
     if n >= 32:
         qkv = download(z, q_width)
+        if args.split_key and attention.qk_clip():
+            check_clipped(qkv)
         result["q"] = query_rows(qkv[..., :1280])
         if mode >= 3:
             assert torch.count_nonzero(qkv[..., 1280:]) > 0
@@ -301,6 +303,20 @@ def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, share, 
             )
 
 
+def check_clipped(qkv):
+    """A nonzero group has a peak high coefficient in 32..63. Check its grid and residual."""
+    for plane in (qkv[..., :1024], qkv[..., 1024:1152]):
+        hi = plane.float().reshape(-1, 8)
+        offset = 1280 if plane.shape[-1] == 1024 else 2304
+        lo = qkv[..., offset : offset + plane.shape[-1]].float().reshape_as(hi)
+        step = torch.exp2(torch.frexp(hi.abs().amax(-1, keepdim=True)).exponent.float() - 6)
+        coeff = hi / step
+        assert (coeff == coeff.round()).all() and (coeff.abs() <= 63).all()
+        assert (lo.abs() <= step).all()
+        # A rounding across an exponent boundary would produce ±64 instead.
+        assert ((coeff.abs() == 63) & (lo.abs() > step * 0.5)).any()
+
+
 def teacher_key(values, bits, low):
     """Prepare a pre-existing K cache on the same grid as current projected keys."""
     result = torch.empty_like(values, dtype=torch.bfloat16)
@@ -308,7 +324,10 @@ def teacher_key(values, bits, low):
         group = src.float().reshape(-1, 8)
         peak = group.abs().amax(-1, keepdim=True)
         step = torch.exp2((torch.frexp(peak).exponent - 1 - bits).float().clamp_min(-126))
-        high = ((group / step).round() * step).view_as(src)
+        coeff = (group / step).round()
+        if attention.qk_clip():
+            coeff.clamp_(-63, 63)
+        high = (coeff * step).view_as(src)
         out.copy_(src - high if low else high)
     return result
 
@@ -377,6 +396,8 @@ def max_teacher(mesh, pool, weights, args):
         assert torch.isfinite(observed).all() and torch.equal(observed, observed[:1].expand_as(observed))
         y = observed[0]
         qkv = download(z, q_width)
+        if args.split_key and attention.qk_clip():
+            check_clipped(qkv)
         query = query_rows(qkv)
         if mode >= 3:
             query += query_rows(qkv[..., 1280:])
@@ -600,6 +621,7 @@ if __name__ == "__main__":
     parser.add_argument("--probe-peers", action="store_true")
     parser.add_argument("--query-bits", nargs="+", type=int, choices=range(7))
     parser.add_argument("--key-bits", nargs="+", type=int, choices=range(7))
+    parser.add_argument("--qk-clip", nargs="+", type=int, choices=(0, 1))
     parser.add_argument("--round-query", nargs="+", type=int, choices=(0, 1))
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ragged", action="store_true")
@@ -624,6 +646,8 @@ if __name__ == "__main__":
         parser.error("Probability grids require --query-bits, --split-value and CASCADE_PV_MODE=2")
     if args.split_value and not args.split_key:
         parser.error("A low V plane requires --split-key")
+    if args.qk_clip and (not args.key_bits or len(args.key_bits) != len(args.qk_clip)):
+        parser.error("Pass one QK clipping flag per key width")
     if args.round_query and (not args.key_bits or len(args.key_bits) != len(args.round_query)):
         parser.error("Pass one rounded query flag per key width")
     if args.key_bits and (not args.split_key or not args.query_bits or len(args.key_bits) != len(args.query_bits)):
@@ -656,13 +680,18 @@ if __name__ == "__main__":
                 raise ValueError("Query precision sweep requires --modes 4")
             keys = args.key_bits or [attention.key_bits()] * len(args.query_bits)
             combined = args.round_query or [int(attention.round_query())] * len(keys)
-            for bits, kbits, rounded in zip(args.query_bits, keys, combined, strict=True):
+            clips = args.qk_clip or [int(os.getenv("CASCADE_QK_CLIP", "0"))] * len(keys)
+            os.environ["CASCADE_WIDE_ATTENTION"] = str(args.modes[0])
+            for bits, kbits, rounded, clip in zip(args.query_bits, keys, combined, clips, strict=True):
                 if rounded and not kbits:
                     raise ValueError("The rounded third operand requires a shared K grid")
                 os.environ["CASCADE_ROUND_QUERY"] = str(rounded)
                 os.environ["CASCADE_QUERY_BITS"] = str(bits)
                 os.environ["CASCADE_KEY_BITS"] = str(kbits)
-                print("query bits", bits, "key bits", kbits, "rounded", rounded, flush=True)
+                os.environ["CASCADE_QK_CLIP"] = str(clip)
+                print(
+                    "query bits", bits, "key bits", kbits, "rounded", rounded, "clip", attention.qk_clip(), flush=True
+                )
                 for grid in args.pv_grids or (None,):
                     if grid:
                         os.environ["CASCADE_PV_GRID"] = grid

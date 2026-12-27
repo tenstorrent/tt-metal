@@ -7,7 +7,7 @@ from pathlib import Path
 
 import ttnn
 
-from .attention import key_bits, projection_mode, query_bits
+from .attention import key_bits, projection_mode, qk_clip, query_bits
 from .collective import _grid
 from .mamba_prefill import scan_buffers
 
@@ -404,6 +404,8 @@ def _run(
     if split_qkv:
         flags.append(("SPLIT_QKV", "1"))
     if split_query:
+        if qk_clip() and output.shape[-1] == 2560:
+            flags.append(("GQA_CLIP", "1"))
         if output.shape[-1] not in (2304, 2560):
             raise ValueError("Expected a 2304 or 2560-column projection with split Q")
         if output.shape[-1] == 2560:
