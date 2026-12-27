@@ -202,6 +202,40 @@ def test_sparse_sdpa_scaled_fp8_kv_multi_query_tile(device):
 
 
 @run_for_blackhole()
+@pytest.mark.parametrize("whole_queries", [False, True], ids=["flash_rows", "one_query_per_core"])
+def test_sparse_sdpa_scaled_fp8_vk(device, expect_error, whole_queries):
+    """Check separate V and K columns with and without the split-K merge."""
+    H, T, TOPK = 32, 4096, 2048
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    S = cores if whole_queries else 160
+    q, _, indices = make_inputs(H, S, T, TOPK, 256, lambda s: 1 + s * 31, seed=35)
+    packed, logical = make_scaled_kv_cache(device, 1, T, seed=36, block_amax=[8, 2, 1, 4])
+    fmt = ttnn.transformer.SparseKVFormat.SCALED_FP8_VK
+    tt_idx = idx_dev(indices, device)
+    tt_q = bf16_dev(q, device)
+
+    def run(cache):
+        return ttnn.to_torch(ttnn.transformer.sparse_sdpa(tt_q, cache, tt_idx, 256, k_chunk_size=128, kv_format=fmt))
+
+    actual = run(packed)
+    assert tuple(actual.shape) == (1, H, S, 256)
+    if cores in (110, 120):
+        assert split_k_ran(device, tt_q, packed, tt_idx, fmt, 128, v_dim=256) == (not whole_queries)
+    # Both strides share a query shape. A stale program would read the
+    # second row from the wrong address. Check staged and direct reads.
+    for rows in (packed[..., :528], packed):
+        torch.testing.assert_close(run(rows), actual, atol=0, rtol=0)
+        torch.testing.assert_close(run(unstaged_kv(device, rows)), actual, atol=0, rtol=0)
+    padded = torch.nn.functional.pad(q, (256, 64))
+    control = scaled_sdpa(bf16_dev(padded, device), packed, tt_idx, 128, scale=256**-0.5)
+    torch.testing.assert_close(actual, ttnn.to_torch(control)[..., :256], atol=0, rtol=0)
+    assert pcc(actual, golden(padded, logical, indices, 256**-0.5, 256)) >= 0.999
+    with expect_error(RuntimeError, "SCALED_FP8_VK requires"):
+        ttnn.transformer.sparse_sdpa(tt_q, packed, tt_idx, 128, kv_format=fmt)
+
+
+@run_for_blackhole()
 def test_sparse_sdpa_scaled_fp8_rejects_malformed_packed_width(device, expect_error):
     H, S, T, TOPK = 32, 32, 128, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)

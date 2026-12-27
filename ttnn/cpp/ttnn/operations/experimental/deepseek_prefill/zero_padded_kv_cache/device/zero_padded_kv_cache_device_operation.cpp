@@ -228,15 +228,6 @@ void ZeroPaddedKvCacheDeviceOperation::validate_on_program_cache_miss(
     if (cache.dtype() == DataType::FP8_E4M3) {
         TT_FATAL(cache.layout() == Layout::ROW_MAJOR, "fp8_e4m3 cache must be ROW_MAJOR");
     }
-    // The per-element-tensor (metadata) path is TILE-only: it patches the reader/writer kernels (0/2),
-    // which only exist for TILE (ROW_MAJOR is a dataflow-only single writer). ROW_MAJOR must use the
-    // scalar signature. (Guard added when rebasing the metadata overload onto main's ROW_MAJOR support.)
-    if (tensor_args.slot_idx.has_value()) {
-        TT_FATAL(
-            cache.layout() == Layout::TILE,
-            "zero_padded_kv_cache per-element-tensor (metadata) path supports TILE layout only; use the "
-            "scalar signature for ROW_MAJOR");
-    }
     const auto& cache_shape = cache.padded_shape();
     TT_FATAL(cache_shape.rank() == 4, "cache must be 4D (got rank {})", cache_shape.rank());
     TT_FATAL(cache_shape[1] == 1, "cache num-heads dim must be 1 (got {})", cache_shape[1]);
@@ -347,7 +338,7 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
     //         10 slot_idx_addr, 11 valid_global_addr.
     // Indices 3/9 are the scalar-path per-call values; 10/11 are the slot_idx/valid_global tensors' raw
     // DRAM addresses (metadata path, 0 on the scalar path). override_runtime_arguments patches whichever
-    // applies. The metadata (per-element-tensor) path is TILE-only; ROW_MAJOR uses the scalar values.
+    // applies to the dataflow kernels for this layout.
     const std::vector<uint32_t> common_runtime_args = {
         my_sp_coord,
         sp_factor,
@@ -362,6 +353,17 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         slot_idx_addr,
         valid_global_addr,
     };
+
+    auto add_cb = [&](uint32_t index, tt::DataFormat fmt, uint32_t page, uint32_t npages) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = npages * page,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{.buffer_index = index, .data_format = fmt, .page_size = page}}},
+        });
+    };
+    if (has_metadata) {
+        add_cb(kMetaCbIndexWriter, tt::DataFormat::UInt32, kMetadataBytes, 1);
+    }
 
     if (is_row_major) {
         // A row is one opaque DRAM page. Use a dataflow-only zero writer so FP8 never enters the
@@ -381,8 +383,12 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         writer.kernel_source = kRowMajorWriterKernelPath;
         writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
         writer.core_ranges = all_cores;
-        writer.compile_time_args = {kZeroCbIndex, row_page_size};
+        writer.compile_time_args = {
+            kZeroCbIndex, row_page_size, static_cast<uint32_t>(has_metadata), has_metadata ? kMetaCbIndexWriter : 0u};
         TensorAccessorArgs(cache.mesh_tensor()).append_to(writer.compile_time_args);
+        if (has_metadata) {
+            TensorAccessorArgs(tensor_args.slot_idx->mesh_tensor()).append_to(writer.compile_time_args);
+        }
         writer.config = WriterConfigDescriptor{};
         writer.common_runtime_args = common_runtime_args;
         writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
@@ -395,13 +401,6 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
     const uint32_t mask_tile_size = tt::tile_size(mask_format);
 
     // CBs: src (partial tile read), mask (bf16 row-mask), out (masked partial), zero (write scratch).
-    auto add_cb = [&](uint32_t index, tt::DataFormat fmt, uint32_t page, uint32_t npages) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = npages * page,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{.buffer_index = index, .data_format = fmt, .page_size = page}}},
-        });
-    };
     add_cb(kSrcCbIndex, cache_format, cache_tile_size, Wt);
     add_cb(kMaskCbIndex, mask_format, mask_tile_size, 1);
     add_cb(kOutCbIndex, cache_format, cache_tile_size, Wt);
@@ -410,7 +409,6 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         // Metadata read scratch: a SEPARATE L1 page per kernel. The reader and writer run on the same
         // core, so sharing one CB would race their concurrent NoC reads (see kMetaCbIndex/...Writer).
         add_cb(kMetaCbIndex, tt::DataFormat::UInt32, kMetadataBytes, 1);
-        add_cb(kMetaCbIndexWriter, tt::DataFormat::UInt32, kMetadataBytes, 1);
     }
 
     // Reader: reads cache (TensorAccessor) + builds mask.
@@ -491,16 +489,15 @@ void ZeroPaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_arg
     tensor_return_value_t& output) {
     descriptor_adapter_t::apply_descriptor(cached_workload, args, tensor_args, output);
     // Patch the per-call common args the buffer-binding fast path would otherwise leave stale.
-    //   - metadata (tensor) path [TILE-only]: reader (0) and writer (2) read slot_idx/valid_global
-    //     on-device from the two 1-element tensors, so only their raw DRAM addresses (indices 10/11)
-    //     need patching; compute (1) reads only structural args.
-    //   - scalar path: every kernel reads slot_idx (9)/valid_global (3). TILE has reader/compute/writer
-    //     (3 kernels); ROW_MAJOR is a dataflow-only writer (1 kernel).
+    // ROW_MAJOR has just a writer (0). TILE uses reader/compute/writer (0/1/2).
+    // Only the dataflow kernels read the metadata addresses. The scalar form
+    // uses per-call values in all kernels.
+    const uint32_t num_kernels = tensor_args.cache.layout() == Layout::ROW_MAJOR ? 1u : 3u;
     if (tensor_args.slot_idx.has_value()) {
         const uint32_t slot_idx_addr = static_cast<uint32_t>(tensor_args.slot_idx->mesh_buffer().address());
         const uint32_t valid_global_addr = static_cast<uint32_t>(tensor_args.valid_global->mesh_buffer().address());
         for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
-            for (uint32_t kernel_handle : {0u, 2u}) {  // reader, writer (metadata path is TILE-only)
+            for (uint32_t kernel_handle = 0; kernel_handle < num_kernels; kernel_handle += 2) {
                 auto& common = GetCommonRuntimeArgs(program, kernel_handle);
                 TT_FATAL(
                     kValidGlobalAddrCommonArgIdx < common.size(),
@@ -510,7 +507,6 @@ void ZeroPaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_arg
             }
         }
     } else {
-        const uint32_t num_kernels = tensor_args.cache.layout() == Layout::ROW_MAJOR ? 1u : 3u;
         for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
             for (uint32_t kernel_handle = 0; kernel_handle < num_kernels; ++kernel_handle) {
                 auto& common = GetCommonRuntimeArgs(program, kernel_handle);

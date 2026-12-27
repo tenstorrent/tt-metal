@@ -1733,8 +1733,9 @@ def test_high_bw_all_gather_selected_batch_prefix(mesh_device, ag_traced):
 
 
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_LINE_DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("output_width", [576, 512])
 @run_for_blackhole("high_bw_all_gather bounded output coverage requires Blackhole")
-def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
+def test_high_bw_all_gather_bounded_output(mesh_device, expect_error, output_width):
     """A bounded output (fewer rows than the worst case, rank r's at r * rows / ranks): eager gathers of host extents up
     to the bound, and one captured gather replayed with chunk starts below the bound and past it (clipped to the
     bound), each against the rows the ranks hold; the input as its own output is refused."""
@@ -1757,7 +1758,7 @@ def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
         ),
     )
     rank_rows = [ttnn.to_torch(shard)[:1] for shard in ttnn.get_device_tensors(device_input)]
-    poison_host = torch.full((1, 1, bound_local * axis_size, width), 3.0, dtype=torch.bfloat16)
+    poison_host = torch.full((1, 1, bound_local * axis_size, output_width), 3.0, dtype=torch.bfloat16)
     poison = _make_tensor(
         rank_line, poison_host, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(rank_line)
     )
@@ -1769,11 +1770,11 @@ def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
         """Every chip holds each rank's first `rows` rows at that rank's bounded offset, and the poison after them."""
         expected = poison_host.clone()
         for rank, shard in enumerate(rank_rows):
-            expected[:, :, rank * bound_local : rank * bound_local + rows, :] = shard[:, :, :rows, :]
+            expected[:, :, rank * bound_local : rank * bound_local + rows, :] = shard[:, :, :rows, :output_width]
         for chip, actual in enumerate(ttnn.get_device_tensors(output)):
             assert torch.equal(ttnn.to_torch(actual), expected), f"{what}: chip {chip}"
 
-    def gather(**extent):
+    def gather(*, row_prefix=output_width < width, **extent):
         ttnn.experimental.high_bw_all_gather(
             device_input,
             dim=2,
@@ -1781,6 +1782,7 @@ def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
             cluster_axis=cluster_axis,
             num_links=_NUM_LINKS,
             input_batch_index=0,
+            gather_row_prefix=row_prefix,
             **extent,
         )
 
@@ -1801,6 +1803,10 @@ def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
             input_batch_index=0,
             gathered_dim_size=local_rows,
         )
+
+    if output_width < width:
+        with expect_error(RuntimeError, "Output tensor shape"):
+            gather(row_prefix=False, gathered_dim_size=bound_local * axis_size)
 
     prefix_meta = _meta_scalar(rank_line, 0)
     traced = dict(gathered_prefix_tensor=prefix_meta, gathered_slab_global=slab_global)
