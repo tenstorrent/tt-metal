@@ -764,7 +764,9 @@ different ones. What lies above the cut is at most 511 over all chips, because i
 | SCORES, SEG, PT | core and pass | 96 batches; 16 users; 3 KB | 2304 batches on a chip in a pass; 16 users with unaligned table parts: 2784 B | passes |
 
 So no list grows with the number of equal scores, per core or per chip. Equal scores do take paths that ordinary text does not: rounds over group numbers, notes thrown away, all scores read again. The item test
-`test_v_sel ties` (40 different keys) compares every list with the exact choice, but had last run at 03:16Z, before these paths were rewritten (04:02-05:38Z); it is queued again at 32K and 256K.
+`test_v_sel ties` (40 different keys) compares every list with the exact choice. (Corrected 2026-12-27: it said here that this had last run before these paths were rewritten. It had passed behind the rewrite too, 1226_053834 and 1226_060153, but before the tag fix ae79d5b618d.)
+On today's kernels (4482a1fa669) it passes at 32K and 256K: 1227_123927 and 1227_123930, all 24 users' lists exact, rc 0. But in both no core threw its notes away and none read all scores again: 40 keys are too many for that. The second way (cut below the threshold)
+was taken 22 times by `clump` in 1226_060153, before the tag fix. The first (more equal scores on a core than places for notes) by no logged run. For it there is now `same` (2 different keys), and `same` and `clump` fail if no core took their way (2f9fec55276): queued, no result yet.
 The whole program: `test_step16 ties` (169e49bc445), rows whose context is 15 blocks 170 or 273 times beside ordinary rows: 511 groups and the own one in every list of all 12 sparse layers, counted by the user
 cores (HY41_COUNT=1; without it all 32 binaries of the 16-user program are byte for byte those of d5da20123ad), and the ordinary rows' logits bit for bit as without them. Queued, no result yet.
 
