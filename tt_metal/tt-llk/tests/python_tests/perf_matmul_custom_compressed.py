@@ -14,13 +14,17 @@ from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_matmul_custom_compressed import (
     COMPRESSION_GRANULARITY,
+    DEEPSEEK_IN0_TILE_ROWS,
     DEEPSEEK_SHAPES,
+    IN0_BLOCK_CASES,
+    IN0_BLOCK_FORMATS,
     LAYOUT_SHAPES,
     LAYOUTS,
     MULTI_FORMATS,
     SHAPES,
     SINGLE_FORMATS,
     WIDE_CASES,
+    run_deepseek_in0_block,
     run_tile_compressed,
 )
 
@@ -169,6 +173,68 @@ def test_perf_matmul_custom_compressed_deepseek(
         K,
         N,
         assignment,
+        **_perf_kwargs(
+            perf_report,
+            run_types,
+            loop_factor,
+            is_perf,
+            f"deepseek:seed={PERF_SEED}",
+        ),
+    )
+
+
+@pytest.mark.perf
+@blackhole_only
+@pytest.mark.parametrize(
+    "M,rt_dim,K,N,dest_layout,dest_sync",
+    [pytest.param(*case[1:], id=case[0]) for case in IN0_BLOCK_CASES],
+)
+@parametrize(**PERF_MEASUREMENT_AXES)
+def test_perf_matmul_custom_compressed_in0_block(
+    perf_report,
+    M,
+    rt_dim,
+    K,
+    N,
+    dest_layout,
+    dest_sync,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    assignment = assign_random(K, N, IN0_BLOCK_FORMATS, COMPRESSION_GRANULARITY)
+    run_tile_compressed(
+        M,
+        K,
+        N,
+        assignment,
+        dest_layout=dest_layout,
+        dest_sync=dest_sync,
+        rt_dim=rt_dim,
+        **_perf_kwargs(
+            perf_report,
+            run_types,
+            loop_factor,
+            is_perf,
+            f"in0_block:random:{','.join(IN0_BLOCK_FORMATS)}",
+        ),
+    )
+
+
+@pytest.mark.perf
+@blackhole_only
+@parametrize(
+    shape=DEEPSEEK_SHAPES,
+    rt_dim=DEEPSEEK_IN0_TILE_ROWS,
+    **PERF_MEASUREMENT_AXES,
+)
+def test_perf_matmul_custom_compressed_deepseek_in0_block(
+    perf_report, shape, rt_dim, run_types, loop_factor, is_perf
+):
+    run_deepseek_in0_block(
+        shape,
+        rt_dim,
+        PERF_SEED,
         **_perf_kwargs(
             perf_report,
             run_types,
