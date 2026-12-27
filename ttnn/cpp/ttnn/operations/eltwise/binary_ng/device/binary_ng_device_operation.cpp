@@ -890,21 +890,25 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
             equal_nan);
     }
 
-    // The readers without a broadcast step each operand by its own tile grid; the others use the output's.
+    auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
+        input_tensor_a.logical_shape()[-2],
+        input_tensor_a.logical_shape()[-1],
+        input_tensor_b.logical_shape()[-2],
+        input_tensor_b.logical_shape()[-1]);
+
+    // With equal shapes every reader steps each operand, and the writer the output, by its own padded shape.
     if (input_tensor_a.logical_shape() != input_tensor_b.logical_shape()) {
-        namespace dm = ttnn::operations::data_movement;
-        const auto broadcast_shape = operations::binary_ng::compute_broadcasted_output(
-            input_tensor_a.logical_shape(), input_tensor_b.logical_shape());
-        const bool rebuild_a = dm::broadcast_operand_needs_rebuild(input_tensor_a, broadcast_shape, output_tensor);
-        const bool rebuild_b = dm::broadcast_operand_needs_rebuild(input_tensor_b, broadcast_shape, output_tensor);
-        if (rebuild_a || rebuild_b) {
+        namespace bng = ttnn::operations::binary_ng;
+        const auto grid = subtile_broadcast_type == bng::SubtileBroadcastType::NONE ? bng::OperandGrid::Own
+                                                                                    : bng::OperandGrid::Output;
+        const auto run = [&](const Tensor& a, const Tensor& b, const std::optional<Tensor>& output) {
             return binary_ng(
-                rebuild_a ? dm::with_default_tile_padding(input_tensor_a, resolved_sub_core_grids) : input_tensor_a,
-                rebuild_b ? dm::with_default_tile_padding(input_tensor_b, resolved_sub_core_grids) : input_tensor_b,
+                a,
+                b,
                 binary_op_type,
                 output_dtype,
                 memory_config,
-                output_tensor,
+                output,
                 fast_and_approximate_mode,
                 lhs_activations,
                 rhs_activations,
@@ -915,14 +919,24 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                 rtol,
                 atol,
                 equal_nan);
+        };
+        if (bng::output_needs_temporary(output_tensor, grid)) {
+            return bng::write_padded_output(*output_tensor, resolved_sub_core_grids, [&](const Tensor& temporary) {
+                return run(input_tensor_a, input_tensor_b, temporary);
+            });
+        }
+        const auto output_shape =
+            bng::compute_broadcasted_output(input_tensor_a.logical_shape(), input_tensor_b.logical_shape());
+        const bool rebuild_a = bng::operand_needs_rebuild(input_tensor_a, output_shape, grid);
+        const bool rebuild_b = bng::operand_needs_rebuild(input_tensor_b, output_shape, grid);
+        if (rebuild_a || rebuild_b) {
+            const auto rebuilt = [&](const Tensor& t, bool rebuild) {
+                return rebuild ? ttnn::operations::data_movement::with_default_tile_padding(t, resolved_sub_core_grids)
+                               : t;
+            };
+            return run(rebuilt(input_tensor_a, rebuild_a), rebuilt(input_tensor_b, rebuild_b), output_tensor);
         }
     }
-
-    auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
-        input_tensor_a.logical_shape()[-2],
-        input_tensor_a.logical_shape()[-1],
-        input_tensor_b.logical_shape()[-2],
-        input_tensor_b.logical_shape()[-1]);
 
     DataType dtype_a = input_tensor_a.dtype();
     DataType dtype_b = input_tensor_b.dtype();

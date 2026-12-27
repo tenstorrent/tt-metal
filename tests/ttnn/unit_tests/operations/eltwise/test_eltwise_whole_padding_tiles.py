@@ -74,8 +74,9 @@ _SECOND = {
 _TENSOR_OPS = {
     "subtract": lambda a, b: ttnn.subtract(a, b),
     "isclose": lambda a, b: ttnn.isclose(a, b),
-    "where_condition": lambda a, b: ttnn.where(a, a, b),
-    "where_scalar": lambda a, b: ttnn.where(b, a, 2.0),
+    # relu leaves zeros in the predicate, so both branches are taken.
+    "where": lambda a, b: ttnn.where(ttnn.relu(a), a, b),
+    "where_false": lambda a, b: ttnn.where(ttnn.relu(b), 2.0, a),
     "addcmul": lambda a, b: ttnn.addcmul(a, a, b, value=0.5),
     "lerp": lambda a, b: ttnn.lerp(a, b, 0.25),
 }
@@ -97,47 +98,64 @@ def test_tensor_operands(device, op, second, padded_operand):
         assert_equal(expected, ttnn.to_torch(_TENSOR_OPS[op](tt_a, tt_b)))
 
 
+def _run_into(op, a, b, output):
+    if op == "ternary":
+        ttnn.where(ttnn.relu(a), a, b, output_tensor=output)
+    else:
+        ttnn.subtract(a, b, output_tensor=output)
+    return output
+
+
 @pytest.mark.parametrize("op", list(_TENSOR_OPS))
-def test_batch_broadcast_of_an_operand_padded_in_the_batch(device, op):
-    """The padded batch size of 2 must not be taken for the operand's own."""
+@pytest.mark.parametrize("padded_shape", [[2, 1, 64, 64], [1, 1, 64, 96], [1, 1, 96, 64]], ids=str)
+def test_batch_broadcast(device, op, padded_shape):
+    """A broadcast of the batch only. A padded batch size must not be taken for the operand's own."""
     torch.manual_seed(0)
     a, b = torch.randn([4, 1, 64, 64]).bfloat16(), torch.randn([1, 1, 64, 64]).bfloat16()
     expected = ttnn.to_torch(_TENSOR_OPS[op](_plain(device, a), _plain(device, b)))
-    assert_equal(expected, ttnn.to_torch(_TENSOR_OPS[op](_plain(device, a), _pad(device, b, [2, 1, 64, 64]))))
+    assert_equal(expected, ttnn.to_torch(_TENSOR_OPS[op](_plain(device, a), _pad(device, b, padded_shape))))
 
 
-@pytest.mark.parametrize("second", ["width", "height", "scalar"])
-@pytest.mark.parametrize("op", ["binary_in_place", "binary_output", "ternary_output"])
-def test_output_padded_like_the_input(device, op, second):
-    """An output with the same whole padding tiles as the input of its shape is written in place of a rebuild."""
+@pytest.mark.parametrize("padded_inputs", [False, True], ids=["plain_inputs", "padded_inputs"])
+@pytest.mark.parametrize("second", list(_SECOND) + ["batch"])
+@pytest.mark.parametrize("op", ["binary", "ternary"])
+def test_padded_output(device, op, second, padded_inputs):
+    """A preallocated output with whole padding tiles keeps its padded shape and gets the right values, whether or not
+    the inputs are padded."""
     for logical_shape, padded_shape in _SHAPES:
         torch.manual_seed(0)
         a = torch.randn(logical_shape).bfloat16()
-        b = _SECOND[second](a).contiguous()
+        b = (a[:1] * 1.5 if second == "batch" else _SECOND[second](a)).contiguous()
         b_padded_shape = list(b.shape[:-2]) + [-(-d // 32) * 32 + 32 for d in b.shape[-2:]]
-        tt_a, tt_b = _pad(device, a, padded_shape), _pad(device, b, b_padded_shape)
-        output = _pad(device, torch.zeros(logical_shape).bfloat16(), padded_shape)
-        if op == "ternary_output":
-            expected = ttnn.where(_plain(device, a), _plain(device, a), _plain(device, b))
-            ttnn.where(tt_a, tt_a, tt_b, output_tensor=output)
-        else:
-            expected = ttnn.subtract(_plain(device, a), _plain(device, b))
-            if op == "binary_in_place":
-                ttnn.subtract_(tt_a, tt_b)
-                output = tt_a
-            else:
-                ttnn.subtract(tt_a, tt_b, output_tensor=output)
+        tt_a = _pad(device, a, padded_shape) if padded_inputs else _plain(device, a)
+        tt_b = _pad(device, b, b_padded_shape) if padded_inputs else _plain(device, b)
+        zeros = torch.zeros(logical_shape).bfloat16()
+        expected = _run_into(op, _plain(device, a), _plain(device, b), _plain(device, zeros))
+        output = _run_into(op, tt_a, tt_b, _pad(device, zeros, padded_shape))
         assert_equal(ttnn.to_torch(expected), ttnn.to_torch(output))
         assert list(output.padded_shape) == padded_shape
 
 
+@pytest.mark.parametrize("second", ["width", "height", "scalar"])
+def test_binary_in_place(device, second):
+    for logical_shape, padded_shape in _SHAPES:
+        torch.manual_seed(0)
+        a = torch.randn(logical_shape).bfloat16()
+        b = _SECOND[second](a).contiguous()
+        tt_a, tt_b = _pad(device, a, padded_shape), _plain(device, b)
+        ttnn.subtract_(tt_a, tt_b)
+        assert_equal(ttnn.to_torch(ttnn.subtract(_plain(device, a), tt_b)), ttnn.to_torch(tt_a))
+        assert list(tt_a.padded_shape) == padded_shape
+
+
 @pytest.mark.parametrize("op", ["binary", "ternary"])
-def test_output_padded_unlike_the_input_is_rejected(device, op, expect_error):
+def test_padded_output_rejects_sub_core_grids(device, op, expect_error):
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
     a = torch.randn([1, 1, 64, 96]).bfloat16()
     tt_a, tt_b = _plain(device, a), _plain(device, a[..., :1].contiguous())
     output = _pad(device, torch.zeros_like(a), [1, 1, 64, 128])
-    with expect_error(RuntimeError, "needs the inputs of its shape to be padded the same way"):
+    with expect_error(RuntimeError, "is not supported with sub_core_grids"):
         if op == "binary":
-            ttnn.subtract(tt_a, tt_b, output_tensor=output)
+            ttnn.subtract(tt_a, tt_b, output_tensor=output, sub_core_grids=cores)
         else:
-            ttnn.where(tt_a, tt_a, tt_b, output_tensor=output)
+            ttnn.where(tt_a, tt_a, tt_b, output_tensor=output, sub_core_grids=cores)

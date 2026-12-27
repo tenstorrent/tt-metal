@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_utils.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
@@ -1102,6 +1103,44 @@ bool is_native_L1_sharding(
     }
 
     return false;
+}
+
+namespace {
+bool has_outer_dim_padding(const Tensor& tensor) {
+    const auto& logical = tensor.logical_shape();
+    const auto& padded = tensor.padded_shape();
+    return data_movement::has_non_default_tile_padding(tensor) && logical.rank() == padded.rank() &&
+           !std::equal(logical.cbegin(), logical.cend() - 2, padded.cbegin());
+}
+}  // namespace
+
+bool operand_needs_rebuild(const Tensor& operand, const ttnn::Shape& output_shape, const OperandGrid grid) {
+    if (grid == OperandGrid::Own) {
+        return has_outer_dim_padding(operand);
+    }
+    // Tiles of an operand of the output's shape are read right when its padding tiles all come after them. The dims a
+    // smaller operand broadcasts are taken from its padded shape, so any padding tile matters.
+    return operand.logical_shape() == output_shape ? data_movement::padding_tiles_precede_data(operand)
+                                                   : data_movement::has_non_default_tile_padding(operand);
+}
+
+bool output_needs_temporary(const std::optional<Tensor>& output, const OperandGrid grid) {
+    return output.has_value() && (grid == OperandGrid::Own ? has_outer_dim_padding(*output)
+                                                           : data_movement::has_non_default_tile_padding(*output));
+}
+
+Tensor write_padded_output(
+    const Tensor& output,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::function<Tensor(const Tensor&)>& launch) {
+    TT_FATAL(
+        !sub_core_grids.has_value(),
+        "An output with whole padding tiles, padded shape {} for the logical shape {}, is not supported with "
+        "sub_core_grids or sub_device_id here: the result is copied into it on the whole device grid",
+        output.padded_shape(),
+        output.logical_shape());
+    data_movement::copy_into_padded_output(launch(data_movement::allocate_with_default_padding(output)), output);
+    return output;
 }
 
 ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::Shape& shape_b) {

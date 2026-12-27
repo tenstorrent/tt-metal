@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/binary_ng/types.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -195,6 +197,24 @@ inline bool any_memory_config_sharded(std::initializer_list<const MemoryConfig*>
 }
 
 ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::Shape& shape_b);
+
+// Which tile grid a reader walks an operand by: the operand's own in H and W, as the binary readers without a subtile
+// broadcast do, or the output's, as the other binary readers and all the ternary ones do.
+enum class OperandGrid { Own, Output };
+
+// Whether an op whose output has the logical shape `output_shape` has to rebuild `operand` on the default tile grid
+// because its whole padding tiles would be read as data.
+bool operand_needs_rebuild(const Tensor& operand, const ttnn::Shape& output_shape, OperandGrid grid);
+
+// Whether such an op has to compute into a temporary output, since `output` has whole padding tiles that would shift
+// the tiles read or written.
+bool output_needs_temporary(const std::optional<Tensor>& output, OperandGrid grid);
+
+// Runs `launch` with a temporary output on the default tile grid and copies the result into `output`.
+Tensor write_padded_output(
+    const Tensor& output,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::function<Tensor(const Tensor&)>& launch);
 
 MemoryConfig compute_mem_config_actual(const ttnn::Tensor& input_tensor_a, const ttnn::Shape& shape_b);
 }  // namespace ttnn::operations::binary_ng
