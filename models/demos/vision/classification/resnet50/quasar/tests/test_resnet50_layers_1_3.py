@@ -7,7 +7,7 @@ Layers 1-3 of resnet50 end to end on Quasar: the largest slice of the model that
 
 The full model (test_resnet50_e2e.py) needs the full grid: layer 4 does not fit two nodes. This test runs the
 real model through layer 3 (stem, max pool and every layer 1-3 conv on the device) and checks the layer 3 output
-against the torch golden. On a one-node grid the model runs out of L1 right after the stem.
+against the torch golden. On a one-node grid the model runs out of L1 right after the stem, so the test skips there.
 
 Mechanism: TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3=1 makes the model return the layer3 output and skip
 layer4/avgpool/fc. RESNET_PCC_LOG=1 additionally prints per-op [GOLDENPCC] lines (stem, maxpool,
@@ -36,6 +36,13 @@ PCC = 0.98
 def test_resnet50_layers_1_3(device, use_pretrained_weight, model_location_generator):
     if (device.compute_with_storage_grid_size().x, device.compute_with_storage_grid_size().y) == (8, 7):
         pytest.skip("Test is not supported on n300 (8,7) grid")
+    grid = device.compute_with_storage_grid_size()
+    stem_out_bytes_per_node = 112 * 112 * 64 * 2 // (grid.x * grid.y)  # batch 1, bfloat16
+    if stem_out_bytes_per_node > 1_500_000:
+        pytest.skip(
+            f"stem output of {stem_out_bytes_per_node} B per node on {grid.x * grid.y} node(s): the model runs out of "
+            "L1 right after the stem; run on a larger grid."
+        )
 
     saved = {k: os.environ.get(k) for k in ("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3", "RESNET_PCC_LOG")}
     os.environ["TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3"] = "1"  # return the layer3 output; skip layer4/avgpool/fc
