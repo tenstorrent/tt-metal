@@ -49,10 +49,15 @@ from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING, acknowledg
 
 import ttnn
 from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_checkpoint, flash_stage_mesh, model_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate, median_ceiling
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_replays
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import (
+    flash_checkpoint,
+    flash_stage_mesh,
+    recorded_layer,
+)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
     dsa_row_counts,
     global_ids,
@@ -495,12 +500,15 @@ FLASH_DSA_US = {0: 1300, WARM_CACHE_TOKENS: 1950, LONG_CACHE_TOKENS: 4950, 1_044
 FLASH_LAYERS_PER_STAGE = FlashConfig.NUM_LAYERS // 2
 
 
+checkpoint_layer = pytest.fixture(recorded_layer)
+
+
 @flash_checkpoint("dsa", 3)
-def test_sparse_mla_checkpoint_perf(mesh_device, device_params, layer, flash_layer):
+def test_sparse_mla_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer):
     """Use one populated history for all probes. Keep captured coding data in the real-data cases."""
     from itertools import chain
 
-    block, values = flash_layer
+    block, values = checkpoint_layer
     att = block.attention
     cache = block.stage.allocate_caches(mesh_device)
     x = chunk_to_device(mesh_device, values["attn_norm"].bfloat16()[None, None], [2, 3])

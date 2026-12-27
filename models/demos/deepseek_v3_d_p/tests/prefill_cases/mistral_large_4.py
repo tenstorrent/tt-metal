@@ -3,51 +3,56 @@
 
 """Shared Mistral Large 4 stage geometry and synthetic weights."""
 
-import json
 import math
-from pathlib import Path
+from dataclasses import replace
 
-import pytest
 import torch
 
 from models.demos.common.prefill.adapter import PrefillRunParams
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import stage_mesh_4x4
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 
-MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
-
-
-def manifest_env() -> dict:
-    return json.loads(MANIFEST.read_text(encoding="utf-8"))["env"]
+STAGE = StageProfile(
+    "mistral_large_4",
+    (35, 37),
+    slots=5,
+    planes=1,
+    relay=False,
+    verify=False,
+    payload=6144,
+    small_l1=5696,
+    capacity=8,
+    gate="GPT_DEVICE",
+)
+manifest_env = STAGE.env
 
 
 def stage_params(first: int = 0, count: int = 35, **overrides) -> PrefillRunParams:
-    """A stage as the runner builds it from the manifest (runner defaults for the rest)."""
-    env = manifest_env()
+    last = first + count == MistralLarge4Config.NUM_LAYERS
     fields = dict(
-        mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
-        num_layers=count,
-        first_layer_idx=first,
-        is_first_rank=first == 0,
-        is_last_rank=first + count == MistralLarge4Config.NUM_LAYERS,
-        max_seq_len=int(env["PREFILL_MAX_SEQ_LEN"]),
-        chunk_size=int(env["PREFILL_CHUNK_SIZE"]),
-        num_users=int(env["PREFILL_NUM_USERS"]),
-        capacity_factor=8,
-        num_links=2,
-        gate_mode_name="GPT_DEVICE",
-        kv_only_last_layer=first + count == MistralLarge4Config.NUM_LAYERS,
-        weight_cache_path=None,
-        sp_axis=SP_AXIS,
-        tp_axis=TP_AXIS,
-        tp_shard_kv=env["PREFILL_TP_SHARD_KV"] == "1",
-        use_trace=env["PREFILL_USE_TRACE"] == "1",
+        first_layer_idx=first, num_layers=count, is_first_rank=first == 0, is_last_rank=last, kv_only_last_layer=last
     )
-    fields.update(overrides)
-    return PrefillRunParams(**fields)
+    return STAGE.params(0, **(fields | overrides))
+
+
+def check_stage(adapter, hf, params, expect_error):
+    adapter.check_binding(params, hf)
+    with expect_error(ValueError, "runs on 4x4 tray-half stages"):
+        adapter.check_binding(replace(params, sp_axis=1, tp_axis=0), hf)
+
+
+def build_runtime(adapter, params, monkeypatch):
+    """The startup suite checks the checkpoint and cache. Here exercise the runner configuration only."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    monkeypatch.setattr(TtPrefillRuntime, "_build_model", lambda self, state: None)
+    return MLAPrefillAdapter.build_runtime(
+        adapter, mesh_device=object(), hf_config=adapter.load_hf_config(), params=params
+    )
 
 
 ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(
@@ -55,19 +60,8 @@ ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(
 )
 MESH_SHAPE = (4, 4)
 
-ML4_STAGE_4X4 = pytest.mark.parametrize(
-    "mesh_device,device_params",
-    [
-        pytest.param(
-            MESH_SHAPE,
-            torus_x_device_params(
-                fabric_payload_size=ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
-            ),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="torus-x-4x4",
-        ),
-    ],
-    indirect=True,
+ML4_STAGE_4X4 = stage_mesh_4x4(
+    payload=ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE, name="torus-x-4x4"
 )
 
 # (hidden_size, num_attention_heads, chunk, valid tokens per chunk). "reduced" runs a full and a

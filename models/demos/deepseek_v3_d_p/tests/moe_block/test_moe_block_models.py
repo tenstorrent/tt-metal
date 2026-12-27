@@ -40,11 +40,11 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import check_worker_l1, flash_checkpoint
 from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routing_counts
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import check_worker_l1, flash_checkpoint
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.accuracy import measure_accuracy
 from tt_py_test_utils_common.moe_block_op_checks import (

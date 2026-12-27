@@ -12,7 +12,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import profiler
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_x_device_params
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD, direct_q_config_weights
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import ML4_FABRIC_PAYLOAD, direct_q_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology

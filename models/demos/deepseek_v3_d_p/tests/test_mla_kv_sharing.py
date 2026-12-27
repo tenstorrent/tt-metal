@@ -31,7 +31,10 @@ from ttnn.device import is_blackhole
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD, ml4_layer_config_weights
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import (
+    ML4_FABRIC_PAYLOAD,
+    ml4_layer_config_weights,
+)
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup

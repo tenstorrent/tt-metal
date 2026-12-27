@@ -339,7 +339,7 @@ def _device_params() -> dict:
     """The 4x4 stage's mesh as the ML4 attention and indexer device tests open it ([LINE, RING], the MoE block's
     fabric payload, the model's L1_SMALL)."""
     from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-    from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import ML4_FABRIC_PAYLOAD
 
     return torus_x_device_params(
         fabric_payload_size=ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE

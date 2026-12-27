@@ -25,12 +25,12 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    flash_checkpoint,
     torus_x_device_params,
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_replays
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_checkpoint, recorded_layer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
@@ -557,14 +557,17 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
 FLASH_FFN_US = 800
 
 
+checkpoint_layer = pytest.fixture(recorded_layer)
+
+
 @flash_checkpoint("ffn", 0)
-def test_ffn_checkpoint_perf(mesh_device, device_params, layer, flash_layer):
+def test_ffn_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer):
     from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 
-    block, values = flash_layer
+    block, values = checkpoint_layer
     x = chunk_to_device(mesh_device, values["ffn_norm"].bfloat16()[None, None], [2, 3])
     actual, times = measure_replays(mesh_device, lambda: block.feed_forward(x))
     label = f"Flash F1 L{layer} FFN"

@@ -97,7 +97,7 @@ ML4_STAGES = {"L0-3": (0, 4), "L35-39": (35, 5)}
 def _ml4_device_params():
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
     from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-    from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import ML4_FABRIC_PAYLOAD
 
     return torus_x_device_params(
         fabric_payload_size=ML4_FABRIC_PAYLOAD,

@@ -27,30 +27,49 @@ SUPPORTED = {
 DEMOS = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.parametrize(
-    "model,first_stage,planes,relay,payload,small_l1,verify",
-    [
-        ("mistral_large_4", 35, 1, False, 6144, 5696, False),
-        ("mistral_5_flash", 26, 3, True, 7232, 12288, True),
-    ],
-)
-def test_two_stage_profile(model, first_stage, planes, relay, payload, small_l1, verify, monkeypatch):
-    """Independent pins for both single-Galaxy Mistral adapters."""
+@pytest.mark.parametrize("model", ["mistral_large_4", "mistral_5_flash"])
+def test_two_stage_profile(model, monkeypatch, expect_error):
+    """Drive both ranks through the real manifest, binding and runtime configuration without weights."""
+    import ttnn
     from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
 
-    manifest = DEMOS / f"deepseek_v3_d_p/tt/runners/manifests/{model}_4x4.json"
-    counts = json.loads(manifest.read_text())["env"]["PREFILL_PP_LAYER_COUNTS"]
-    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", counts)
+    case = get_case(model)
+    spec = case.STAGE
+    if config := getattr(case, "CONFIG", None):
+        monkeypatch.setenv("PREFILL_HF_MODEL", str(config))
     adapter = get_adapter(model)
-    depth = adapter.model_config.NUM_LAYERS
-    assert compute_layer_split(depth, 2, adapter.layer_split_boundaries(depth)) == [
-        (0, first_stage),
-        (first_stage, depth - first_stage),
-    ]
-    assert adapter.pipeline_activation_planes(first_stage) == planes
-    assert adapter.d2d_relay_default is relay
-    assert adapter.verify_layer_completions is verify
-    assert adapter.fabric_payload_size() == payload and adapter.l1_small_size == small_l1
+    assert adapter.model_config.NUM_LAYERS == sum(spec.layers)
+    assert adapter.pipeline_activation_planes(spec.layers[0]) == spec.planes
+    assert adapter.d2d_relay_default is spec.relay and adapter.verify_layer_completions is spec.verify
+    assert adapter.fabric_payload_size() == spec.payload and adapter.l1_small_size == spec.small_l1
+    for width in spec.widths:
+        env = spec.env(width)
+        assert all(isinstance(v, str) for v in env.values())
+        assert env["PREFILL_MODEL"] == model and env["PREFILL_LAYER_ACK_D2H"] == "1"
+        assert "PREFILL_SP_AXIS" not in env
+        assert int(env.get("PREFILL_FORWARD_TOKENS_BUDGET", env["PREFILL_CHUNK_SIZE"])) == 2560 * width
+        monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", env["PREFILL_PP_LAYER_COUNTS"])
+        monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
+        depth = sum(spec.layers)
+        assert compute_layer_split(depth, 2, adapter.layer_split_boundaries(depth)) == [
+            (0, spec.layers[0]),
+            (spec.layers[0], spec.layers[1]),
+        ]
+        for rank in (0, 1):
+            params = spec.params(rank, width)
+            assert params.mesh_shape == (4, 4) and params.num_users == spec.slots
+            assert params.use_trace and params.chunk_size == 2560 and params.max_seq_len == 1_064_960
+            case.check_stage(adapter, adapter.load_hf_config(), params, expect_error)
+            rt = case.build_runtime(adapter, params, monkeypatch)
+            c = rt.config
+            assert c.topology == (ttnn.Topology.Linear, ttnn.Topology.Ring) and c.forward_chunks == width
+            assert c.tp_shard_kv and not c.build_missing_cache
+            assert c.routed_expert_weights_dtype == ttnn.bfloat4_b
+            assert c.routed_expert_activations_dtype == c.shared_expert_weights_dtype == ttnn.bfloat8_b
+            assert c.sparse_kv_cache_format == adapter.default_sparse_kv_cache_format
+            assert c.gate_fallback_mode.name == spec.gate
+            assert adapter.moe_impl == "block"
 
 
 def test_serving_inventory(monkeypatch, expect_error):

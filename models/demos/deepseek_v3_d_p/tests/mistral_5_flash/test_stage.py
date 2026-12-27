@@ -144,10 +144,10 @@ def test_flash_moe_config_and_fabric(cfg, monkeypatch):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_all_block_sweep(cfg, rank):
-    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_block_cases
     from models.demos.deepseek_v3_d_p.tests.kda.perf.test_layer_perf import FLASH_KDA_US
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import FLASH_MOE_US, FLASH_TRACE_US
     from models.demos.deepseek_v3_d_p.tests.pcc.test_ffn import FLASH_FFN_US
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_block_cases
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import FLASH_DSA_US
 
     jobs = list(flash_block_cases(cfg, rank))

@@ -1242,34 +1242,3 @@ def ml4_prepared_cache(monkeypatch):
         pytest.skip(f"set {adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
     monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
     return adapter.weight_cache_path(STAGE_MESH_SHAPE, STAGE_SP_AXIS)
-
-
-@pytest.fixture
-def flash_layer(mesh_device, layer):
-    """Supply one recorded layer to the dense, recurrent and sparse attention benchmarks."""
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import load_inputs
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import routed_cache
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-    from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-    from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
-
-    require_high_power("Flash F1 block perf")
-    require_realtime_profiler("Flash F1 block perf")
-    root = Path(os.environ["M5_CHECKPOINT"])
-    values, source = load_inputs(Path(os.environ["M5_BLOCK_INPUTS"]), root, layer)
-    print(f"Flash F1 L{layer} recorded activations {source}")
-    ref = NemoChonkReference(root, layers=[layer])
-    block = None
-    try:
-        stage = FlashStage.build(ref.cfg, layer // LAYERS_PER_STAGE, forward_chunks=1, users=16)
-        cache = routed_cache(mesh_device, ref.ckpt)
-        block = FlashLayer(mesh_device, ref.cfg, stage, layer, ref.w[layer], cache_path=cache)
-        yield block, values
-    finally:
-        if block and block.dsa:
-            block.attention.release_sparse_mla_overlap_manager()
-        release_blocks(mesh_device)
-        ref.ckpt.close()

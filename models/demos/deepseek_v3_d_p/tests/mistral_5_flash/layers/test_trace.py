@@ -21,7 +21,6 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import check_checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import check_dispatch_boundaries
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import allocation, read, resident_stack
@@ -31,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
     input_row,
     prompt_forwards,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 

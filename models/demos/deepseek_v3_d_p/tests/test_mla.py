@@ -33,7 +33,11 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.nd_localize import Localizer
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import DIRECT_Q_CASES, ML4_FABRIC_PAYLOAD, ssmax_lerope_config_weights
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import (
+    DIRECT_Q_CASES,
+    ML4_FABRIC_PAYLOAD,
+    ssmax_lerope_config_weights,
+)
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, RotarySetup, write_chunk_metadata
