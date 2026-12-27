@@ -13,20 +13,14 @@
 
 // === L1 layout for perf tests ===
 //
-// Stimuli generator buffers and the perf-counter region are kept in this header
-// so that the disjoint ranges are visible side-by-side and any future allocation
-// has to be reconciled against both. The perf-counter macros are only defined when perf
-// counters are compiled (the counter machinery in counters.h is gated by the same flag).
-
-// FIXME: this shouldn't be statically allocated
-constexpr std::uint32_t PERF_RING_TILES = 16;
-constexpr std::uint32_t PERF_INPUT_A    = 0x21000;
-constexpr std::uint32_t PERF_INPUT_B    = PERF_INPUT_A + PERF_RING_TILES * 4096;
-constexpr std::uint32_t PERF_INPUT_C    = PERF_INPUT_B + PERF_RING_TILES * 4096;
-constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
+// Stimuli buffers are addressed through the generated buffer_A/B/Res operands (StimuliConfig.STIMULI_L1_ADDRESS_PERF
+// is the first one), the same way as in the functional tests. The perf-counter region below must stay disjoint
+// from them. Only the matmul sweeps check that (matmul_fits_l1); the other sweeps are small enough that their
+// largest result buffer ends below it, so a wider sweep needs its own check. The perf-counter macros are only
+// defined when perf counters are compiled (the counter machinery in counters.h is gated by the same flag).
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
-// 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers above; both builds use it.
+// 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers; both builds use it.
 // The Tensix inventory must fit the config and data words (counters.h asserts it). The RISC-V monitor keeps one block per
 // thread in each zone, four threads for Quasar's four TRISCs (three on the others) of eight words (seven used, one spare);
 // the tile counters keep one block per launch (counters.h lays them out).
@@ -38,12 +32,6 @@ constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
 #define PERF_COUNTERS_RISCV_THREAD_WORDS 8
 #define PERF_COUNTERS_TILE_VALUE_WORDS   32
 #define PERF_COUNTERS_LAUNCH_BLOCK_WORDS (4 + 2 * PERF_COUNTERS_TILE_VALUE_WORDS)
-
-constexpr std::uint32_t PERF_ADDRESS(std::uint32_t buffer, std::uint32_t tile)
-{
-    std::uint32_t address = buffer + (tile % PERF_RING_TILES) * 4096; // Loop every 16 tiles, to prevent escaping memory
-    return address / 16 - 1;                                          // Correct the L1 Address for Tensix
-}
 
 enum class PerfRunType
 {
@@ -396,6 +384,43 @@ inline void _perf_mock_srcb_reuse_(const std::uint32_t a_count, const std::uint3
 #endif
 }
 
+#if defined(ARCH_BLACKHOLE)
+// Blackhole gives a source with UNPACR_NOP, which waits like an UNPACR for the bank the unpacker writes next, zeroes it
+// and sets it valid, as the rest of the Blackhole LLK does. SETDVALID after an unpack to Dest moves the SrcA bank math
+// reads without moving the one unpacks write, and gives the bank the format of the last UNPACR rather than
+// the unpacker's configured one.
+inline void _perf_unpack_zero_set_valid_(const bool set_a, const bool set_b)
+{
+    using nop = ckernel::p_unpacr_nop;
+    if (set_a)
+    {
+        TTI_UNPACR_NOP(
+            ckernel::p_srcs::SrcA,
+            0 /*Stream_Id*/,
+            0 /*Msg_Clr_Cnt*/,
+            nop::SET_DVALID,
+            0 /*Clr_to1_fmt_Ctrl*/,
+            nop::WAIT_LIKE_UNPACR,
+            0 /*Bank_Clr_Ctrl*/,
+            0 /*Src_ClrVal_Ctrl*/,
+            nop::UNP_ZEROSRC);
+    }
+    if (set_b)
+    {
+        TTI_UNPACR_NOP(
+            ckernel::p_srcs::SrcB,
+            0 /*Stream_Id*/,
+            0 /*Msg_Clr_Cnt*/,
+            nop::SET_DVALID,
+            0 /*Clr_to1_fmt_Ctrl*/,
+            nop::WAIT_LIKE_UNPACR,
+            0 /*Bank_Clr_Ctrl*/,
+            0 /*Src_ClrVal_Ctrl*/,
+            nop::UNP_ZEROSRC);
+    }
+}
+#endif
+
 inline void _perf_unpack_set_valid(std::uint32_t source)
 {
     std::uint32_t set_a = source == ckernel::p_srcs::SrcA ? 1 : 0;
@@ -418,6 +443,11 @@ inline void _perf_unpack_set_valid(std::uint32_t source)
     {
         TT_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 1 /*Set_Dvalid*/, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0, 0, ckernel::p_unpacr::UNP_SET_DVALID);
     }
+
+#elif defined(ARCH_BLACKHOLE)
+    (void)wait_clear_a;
+    (void)wait_clear_b;
+    _perf_unpack_zero_set_valid_(set_a, set_b);
 
 #else
     TT_STALLWAIT(ckernel::p_stall::STALL_TDMA, wait_clear_a | wait_clear_b);
@@ -467,6 +497,10 @@ inline void _perf_unpack_loop_set_valid(std::uint32_t iterations)
         {
             TTI_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 1 /*Set_Dvalid*/, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0, 0, ckernel::p_unpacr::UNP_SET_DVALID);
         }
+#elif defined(ARCH_BLACKHOLE)
+        (void)cond_clear_a;
+        (void)cond_clear_b;
+        _perf_unpack_zero_set_valid_(set_a, set_b);
 #else
         TTI_STALLWAIT(ckernel::p_stall::STALL_TDMA, cond_clear_a | cond_clear_b);
         TTI_SETDVALID((set_b << 1) | set_a);
@@ -566,6 +600,23 @@ inline void _perf_math_unpack_to_dest_handshakes(
             ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::DestReg>(dst_first + tile % dst_count);
             ckernel::math::math_unpack_to_dest_tile_ready();
         }
+    }
+}
+#endif
+
+#if defined(LLK_TRISC_UNPACK) && !defined(ARCH_QUASAR)
+#include "cunpack_common.h"
+
+// MATH_ISOLATE unpack stand-in for unpack to dest with 32-bit input: the unpack thread's half of the per-tile handshake, without
+// reading L1 or touching the unpacker config. Takes math's Dest index from the mailbox, waits for the Dest slot, then posts
+// UNPACK_TO_DEST to release the tile; the datacopy's math_unpack_to_dest_math_ready / math_unpack_to_dest_tile_ready pair blocks on it.
+inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
+{
+    for (std::uint32_t tile = 0; tile < tiles; ++tile)
+    {
+        (void)ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+        ckernel::unpacker::wait_for_dest_available();
+        ckernel::t6_semaphore_post<ckernel::p_stall::UNPACK0>(ckernel::semaphore::UNPACK_TO_DEST);
     }
 }
 #endif

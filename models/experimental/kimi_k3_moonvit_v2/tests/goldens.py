@@ -16,8 +16,8 @@ are saved instead of recomputed. One folder per case under `$MOONVIT_GOLDEN_DIR`
 The outputs are fp32 (folder `<grid>-seed<seed>-fp32`): the reference model cast to fp32, with
 attention computed `CHUNK_SIZE` query rows at a time (`chunked_attention`). Upstream's eager attention
 holds several 12 x L x L tensors at once, more than the host has. The norms keep the bf16 model's eps
-(2^-7): upstream `nn.RMSNorm(eps=None)` takes eps from the input dtype, so fp32 would otherwise change
-the model, not only the precision. The bf16 reference is not used: its own rounding (bf16 attention
+(2^-23): upstream `nn.RMSNorm(eps=None)` computes in float32 and takes float32's epsilon, also on bf16
+input; `to_fp32` pins that value. The bf16 reference is not used: its own rounding (bf16 attention
 probabilities and residual stream) is larger than the device's error in deeper layers.
 
 Pixels are `random_patches(config, grid, seed)`. The loop is `MoonViT3dEncoder.forward` with every
@@ -26,7 +26,8 @@ block's output kept: each block gets the arguments `forward` gives it (`referenc
 against upstream `eager_attention`, on small inputs. A run resumes from the last saved block (a
 finished folder only redoes the final norm and the model output). `meta.json` records hashes of the
 checkpoint index, the checkpoint's `config.json`, the vision and projector shards, the reference code
-and `chunked_attention`; `load` refuses a folder made from different ones.
+and `chunked_attention`, and the encoder norms' eps (`NORM_EPS`); `load` refuses a folder made from
+different ones.
 
     python -m models.experimental.kimi_k3_moonvit_v2.tests.goldens --grid 256x256 [--blocks 1]
 """
@@ -160,7 +161,7 @@ def use_sampled_attention(query_rows: torch.Tensor):
 
 def to_fp32(reference):
     """The reference in fp32 with the bf16 model's RMSNorm eps. Only the norms built with `eps=None`
-    (the encoder's) take it from the dtype; the projector's `post_norm` sets its own (1e-5) and keeps it."""
+    (the encoder's) get it here; the projector's `post_norm` sets its own (1e-5) and keeps it."""
     reference = reference.float()
     for module in reference.modules():
         if isinstance(module, torch.nn.RMSNorm) and module.eps is None:
@@ -184,6 +185,7 @@ def fingerprint(checkpoint: Path) -> dict:
         "attention": "chunked " + hashlib.sha256(inspect.getsource(chunked_attention).encode()).hexdigest(),
         **checkpoint_fingerprint(checkpoint),
         "reference_sha256": sha256([REFERENCE_DIR / name for name in REFERENCE_FILES]),
+        "norm_eps": NORM_EPS,
         "torch": torch.__version__,
     }
 
@@ -195,6 +197,7 @@ FINGERPRINT_KEYS = (
     "checkpoint_config_sha256",
     "vision_weights_sha256",
     "reference_sha256",
+    "norm_eps",
 )
 IDENTITY = ("grid", "seed", *FINGERPRINT_KEYS)
 

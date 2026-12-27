@@ -19,7 +19,7 @@ from ....layers.linear import ColParallelLinear, Linear
 from ....layers.module import Module, ModuleList, Parameter
 from ....layers.normalization import DistributedLayerNorm, DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.fuse_loras import LoraSpec, fuse_loras_into
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
@@ -318,7 +318,8 @@ class LTXTransformerBlock(Module):
         """
         normed = norm(x_1BND)
         normed = ttnn.addcmul(shift_ff, normed, scale_ff_p1)
-        if self.ccl_manager.topology == ttnn.Topology.Ring:
+        tp_axis = self.parallel_config.tensor_parallel.mesh_axis
+        if self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
             return ffn.forward_fused_addcmul(
                 normed,
                 x_1BND,
@@ -329,9 +330,7 @@ class LTXTransformerBlock(Module):
             )
         else:
             if self.parallel_config.tensor_parallel.factor > 1:
-                normed = self.ccl_manager.all_gather_persistent_buffer(
-                    normed, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
-                )
+                normed = self.ccl_manager.all_gather_persistent_buffer(normed, dim=3, mesh_axis=tp_axis)
             ff_out = ffn(normed, compute_kernel_config=self.ff_compute_kernel_config)
             return ttnn.addcmul(x_1BND, ff_out, gate_ff)
 

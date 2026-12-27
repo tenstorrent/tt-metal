@@ -49,6 +49,10 @@ void bind_reshape_view_operation(nb::module_& mod) {
             differs from the input's is applied with a copy. ND sharded tensors are staged through DRAM instead of
             viewed, unless only the logical shape changes.
 
+            Given only `shape`, a host tensor in TILE layout that fails these conditions is re-tiled on the host, where
+            ``BFLOAT8_B`` and ``BFLOAT4_B`` data is decoded to ``FLOAT32`` and re-quantized into the new blocks. The
+            dtype notes below are for device tensors.
+
             Args:
                 input_tensor (ttnn.Tensor): the input tensor.
                 shape (ttnn.Shape or List[int]): the new shape. As a list or tuple, one dimension may be `-1`.

@@ -23,6 +23,9 @@ inline void selu_init() {
     expm1_cw_init_prgm_consts();
 }
 
+// The compute API (selu_tile) calls this kernel once per face on this architecture.
+inline constexpr bool selu_whole_tile = false;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
     const sfpi::vFloat scale_val = Converter::as_float(scale);

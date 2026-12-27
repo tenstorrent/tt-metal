@@ -9,7 +9,7 @@ import ttnn
 from tests.ttnn.python_api_testing.sweep_tests.ttnn_pytorch_ops import tilize_with_zero_padding
 from tests.ttnn.utils_for_testing import assert_equal
 from tt_py_test_utils_common.utility_functions import is_quasar
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,

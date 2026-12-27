@@ -82,7 +82,9 @@ ttnn::Tensor chunked_scaled_dot_product_attention_wrapper(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<operations::transformer::SDPAProgramConfig>& program_config,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
-    std::optional<operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry) {
+    std::optional<operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
+    std::optional<uint32_t> sliding_window_size,
+    const std::optional<ttnn::Tensor>& attention_sink) {
     if (chunk_start_idx_tensor_opt.has_value()) {
         return ttnn::operations::experimental::quasar::transformer::chunked_scaled_dot_product_attention(
             input_tensor_q,
@@ -94,7 +96,9 @@ ttnn::Tensor chunked_scaled_dot_product_attention_wrapper(
             memory_config,
             program_config,
             compute_kernel_config,
-            paged_cache_geometry);
+            paged_cache_geometry,
+            sliding_window_size,
+            attention_sink);
     }
     if (!chunk_start_idx_arg.has_value()) {
         throw std::runtime_error(
@@ -111,7 +115,9 @@ ttnn::Tensor chunked_scaled_dot_product_attention_wrapper(
         memory_config,
         program_config,
         compute_kernel_config,
-        paged_cache_geometry);
+        paged_cache_geometry,
+        sliding_window_size,
+        attention_sink);
 }
 
 }  // namespace
@@ -236,7 +242,9 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("memory_config").noconvert() = nb::none(),
         nb::arg("program_config").noconvert() = nb::none(),
         nb::arg("compute_kernel_config").noconvert() = nb::none(),
-        nb::arg("paged_cache_geometry").noconvert() = nb::none());
+        nb::arg("paged_cache_geometry").noconvert() = nb::none(),
+        nb::arg("sliding_window_size") = nb::none(),
+        nb::arg("attention_sink").noconvert() = nb::none());
 
     const auto* const joint_doc = R"doc(
         JointAttention operation that efficiently performs non-causal attention over two

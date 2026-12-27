@@ -1477,8 +1477,8 @@ def _run_single_device_decoder_pass(
         orig_router = decoder_layer.mlp.router
         captured_router_indices = []
 
-        def _capturing_router(router_hidden_states, use_throughput_experts):
-            expert_indices, expert_weights = orig_router(router_hidden_states, use_throughput_experts)
+        def _capturing_router(router_hidden_states, use_throughput_experts, **kwargs):
+            expert_indices, expert_weights = orig_router(router_hidden_states, use_throughput_experts, **kwargs)
             idx_torch = ttnn.to_torch(
                 expert_indices,
                 mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape)),

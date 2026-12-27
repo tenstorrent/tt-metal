@@ -8,9 +8,8 @@
 // blocks from it by address), so blocks are waited cumulatively and nothing is popped before the
 // end. Per block:
 //   local head (destination == this chip): write its tiles into the local L1 output, one barrier
-//   remote head (sent by a fabric_tx core): bump that head's block counter (a per-head-slot
-//                                           GlobalSemaphore; its fabric_tx reader polls it and resets it
-//                                           to 0 after the head's last block)
+//   remote head (sent by a fabric_tx core): bump that head's block counter (a per-head-slot program
+//                                           semaphore, zero at launch; its fabric_tx reader polls it)
 
 #include <cstdint>
 
@@ -42,7 +41,7 @@ void kernel_main() {
     constexpr uint32_t row_stride = get_compile_time_arg_val(args::writer_ct::ROW_STRIDE);
 
     // Common runtime args only (no per-core args, which keeps the launch short):
-    //   [out_addr, my_pos, grid_x, table_base, block-counter address per head slot...,
+    //   [out_addr, my_pos, grid_x, table_base, block-counter semaphore id per head slot...,
     //    from table_base, per logical core index y * grid_x + x: head_start | num_heads << 8]
     const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
     // this chip's ring position = source index j
@@ -86,7 +85,7 @@ void kernel_main() {
             const bool local = (h / heads_per_chip) == my_pos;
             const uint32_t h_local = h % heads_per_chip;
             const uint64_t counter_noc_addr =
-                get_noc_addr(get_common_arg_val<uint32_t>(counter_args_base + head_idx), noc);
+                get_noc_addr(get_semaphore(get_common_arg_val<uint32_t>(counter_args_base + head_idx)), noc);
             for (uint32_t mb = 0; mb < blocks_per_rb; ++mb) {
                 const uint32_t mt0 = (rb * MtB) + (mb * mt_block);
                 const uint32_t mt_rows = (MtB - mb * mt_block) < mt_block ? (MtB - mb * mt_block) : mt_block;

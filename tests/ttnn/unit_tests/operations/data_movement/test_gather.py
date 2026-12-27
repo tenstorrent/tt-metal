@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import warnings
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 from tests.ttnn.utils_for_testing import assert_allclose, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -752,6 +753,32 @@ def test_gather_rejects_out_with_different_dtype(layout, out_dtype, device, expe
     ttnn_output = ttnn.from_torch(torch.zeros(1, 1, 32, 32), out_dtype, layout=layout, device=device)
     with expect_error(RuntimeError, "Output tensor dtype must match the input tensor dtype"):
         ttnn.gather(ttnn_input, -1, index=ttnn_index, out=ttnn_output)
+
+
+# sparse_grad is deprecated but still accepted for existing callers, see issue #64304.
+def test_gather_deprecated_sparse_grad(device, expect_error):
+    torch.manual_seed(0)
+    input = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
+    index = torch.randint(0, 64, (1, 1, 32, 32), dtype=torch.int64)
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
+    message = "the sparse_grad argument of ttnn.gather is deprecated and will be removed; use a call without sparse_grad instead."
+    with pytest.warns(FutureWarning, match=message):
+        ttnn_output = ttnn.gather(ttnn_input, -1, index=ttnn_index, sparse_grad=False)
+    assert torch.equal(ttnn.to_torch(ttnn_output), torch.gather(input, -1, index))
+    with pytest.warns(FutureWarning, match=message), expect_error(RuntimeError, "sparse_grad=True is not supported"):
+        ttnn.gather(ttnn_input, -1, index=ttnn_index, sparse_grad=True)
+
+
+def test_gather_without_sparse_grad_does_not_warn(device):
+    input = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
+    index = torch.randint(0, 64, (1, 1, 32, 32), dtype=torch.int64)
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        ttnn_output = ttnn.gather(ttnn_input, -1, index=ttnn_index)
+    assert torch.equal(ttnn.to_torch(ttnn_output), torch.gather(input, -1, index))
 
 
 def test_gather_rank1_nd_sharded_input(device):

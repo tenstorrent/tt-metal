@@ -14,10 +14,7 @@
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
-
-namespace tt::umd {
-class SysmemBuffer;
-}
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
 
 namespace tt::tt_metal {
 

@@ -35,7 +35,7 @@ void bind_moe_grouped_topk(nb::module_& mod) {
                     either way (this avoids a separate host-side typecast). The shape should be [N, B, S, E],
                     where N, B and S can be any value and E is the number of experts. For the grouped path
                     (n_groups == 8) E must be 256 (DeepSeek). For the single-group path (n_groups == 1) E may be
-                    any tile-aligned width (a multiple of 32), e.g. 384 for Kimi.
+                    any tile-aligned width of at least 64 (a multiple of 32), e.g. 384 for Kimi.
                 bias (ttnn.Tensor): Bias tensor (dtype must be FLOAT32 or BFLOAT16, layout must be TILE).
                     BFLOAT16 inputs are upcast to FLOAT32 inside the kernel. Same shape [N, B, S, E] as ``scores``.
                 n_groups (int): Number of groups to partition the experts into. Right now this number must be 8.

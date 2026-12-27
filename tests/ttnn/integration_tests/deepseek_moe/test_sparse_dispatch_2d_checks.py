@@ -1,12 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.experimental.moe_block.sparse_dispatch_2d on a Galaxy: determinism. The op's inputs (xbuf with every chip's own
-rows, the route words) are the real MoE head's outputs on seeded random weights and x (the routing steered through
-the router's bias), run once and kept; the dispatch then runs alone. Cases, routings, weights and the upstream ops:
-block_stages.py (the experts + combine checks' block).
+"""Repeated dispatch of the same local rows and routes must reproduce the packed bytes.
 
-* test_sparse_dispatch_2d_determinism: CALLS dispatches of the same rows; the filled xbuf (in place: every chip's own
-  rows and every row it received) bit-identical across calls, compared on the device."""
+BlockStages runs the head once with seeded inputs and routing bias. The test compares
+every chip's packed output on the host after each subsequent dispatch.
+"""
 
 import pytest
 
@@ -28,7 +26,7 @@ def test_sparse_dispatch_2d_determinism(case, routing, mesh_device, device_param
     try:
         st.route(routing)  # (the head, then a first dispatch)
         det = DeterminismMarker(mesh_device)
-        det.add({"xbuf": st.xg})  # (the route's dispatch: the baseline the later calls must match)
+        det.add({"xbuf": st.xg.storage})  # (the route's dispatch: the baseline the later calls must match)
         for _ in range(CALLS):
             det.add({"xbuf": st.dispatch()})  # (the same buffer, filled again)
         det.assert_identical(f"sparse_dispatch_2d {case.id} {routing}")
