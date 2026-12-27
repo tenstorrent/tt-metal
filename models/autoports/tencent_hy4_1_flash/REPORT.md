@@ -270,7 +270,7 @@ It is reported as missed; whether the weights ship is decided by the bounds of t
 **On the devices** (2026-12-27 05:24Z, 9c9cdc187cb, 16 users, four own texts, 11,188 positions): KL 0.0169 -> 0.0114 (paired -0.0055 +-0.0010), top-1 95.74 -> 96.35 % (+0.62 +-0.40), largest KL 2.11 -> 1.42; every text gains; the
 simulation had said 0.0114. From 2048 on KL 0.0155 -> 0.0106, top-1 95.57 -> 95.91 %; there top-1 is 0.74 points below that of the positions before 2048 (0.28 with the present weights; bound 1), because the early ones gain more.
 At 131,072 (own_131k, 640 positions, 05:32Z): 16 users KL 0.0134 -> 0.0084, top-1 95.00 -> 96.25 % (+1.25 +-1.6); one user 0.0135 -> 0.0085, 95.00 -> 96.09 %; every logit equal between two rows of the 16.
-**Decided 2026-12-27 05:32Z: the fitted experts are the default** of the final build (`HY41_EXPERTS=plain` gives the plain ones).
+**Decided 2026-12-27 05:32Z, provisional since 06:03Z (see "replies that do not end cleanly" in section 5): the fitted experts are the default** of the final build (`HY41_EXPERTS=plain` gives the plain ones).
 Not done: a second fit of layers 12-41 on more text (254K tokens instead of 133K). Bound from four layers fitted on 37K and 86K tokens and judged on left-out replies: about 0.0001 KL, for 7 to 9 h of the host. The 4-bit format is
 the limit now, not the text. No text of any eval was used in the fit. 17 of
 20,992 experts saw fewer than 32 tokens in the fit; their output error falls as much as the others' (0.58 of plain rounding's energy, at most 0.64), because their own few tokens hardly count (ref/README.md).
@@ -325,6 +325,10 @@ processes over gloo, stood still until the grader's limit of 1,800 s; the same t
 **Open: replies that do not end cleanly.** In Terminal-Bench the reply is a JSON object in plain text. In 83 of 321 replies with valid JSON the token after it is not the end of the turn but `</arg_value>` (80) or `</think>` (3); some of
 these ramble on, 7 up to the cap of 32,768 tokens. While the history holds no such token it is 7 of 195 replies (3.6 %), afterwards 76 of 126: the model copies itself. SWE-bench Pro, with real tool calls, has 1 in 838. Being measured:
 the probability of these tokens in fp32 and on the devices at the same places. Rule fixed before (2026-12-27 05:10Z): more than 1.5 times fp32's expected count, and more than 0.5 % per reply above it, is a defect of this build.
+Measured on the devices (05:48Z and 06:02Z, 9c9cdc187cb, the position reached as served): it is the model's probabilities, not the sampler; most replies have the end of the turn above 0.99, some far below. Expected wrong endings over
+the 34 replies fixed for the comparison with fp32: 3.05 with the plain experts (16-user program 3.00), 4.67 with the fitted ones; over 65 replies 5.27 and 7.91 (+0.041 +-0.016 per reply). Whether the fitted experts do harm here or are
+nearer to the original is decided by fp32, rule fixed 06:03Z before its result: a set of experts whose expected count is above 1.5 times fp32's (and more than 0.5 % per reply above it) is not shipped if the other one holds; if both hold
+or both fail, the fitted ones stay unless their error of the end token's probability is larger by more than two standard errors.
 
 Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). The card gives no scores for this instruct model that these could be compared with.
 
