@@ -1,6 +1,6 @@
 # Device jobs
 
-521 completed wrappers, 85 nonzero exits, 11 reset notices, 31.6656 h inside the job command.
+526 completed wrappers, 86 nonzero exits, 11 reset notices, 32.6733 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -531,4 +531,9 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261227-095256 | 47e7faec2e0 | tt.test_attention_precision | 0.00583 | 1 | — |
 | 20261227-095318 | 8e6d1a0e208 | tt.test_decode_trajectory | 0.37285 | 0 | — |
 | 20261227-101540 | fcb24b950d2 | tt.test_attention_precision | 0.02001 | 0 | — |
-| 20261227-101652 | 8ed01796649 | tt.test_decode_trajectory | — | — | — |
+| 20261227-101652 | 8ed01796649 | tt.test_decode_trajectory | 0.40620 | 0 | — |
+| 20261227-104115 | 6f093d1eade | serving.validate | 0.09058 | 1 | — |
+| 20261227-104847 | d243425baba | serving.validate | 0.10031 | 0 | — |
+| 20261227-105449 | 269cf256a5a | tt.max_suffix | 0.33119 | 0 | — |
+| 20261227-111441 | 269cf256a5a | shell wrapper | 0.07947 | 0 | — |
+| 20261227-111928 | 6cab75afaf1 | tt.test_decode_trajectory | — | — | — |

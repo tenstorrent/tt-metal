@@ -1,4 +1,4 @@
-Current item — improve causal recurrent readout alignment while the gate test runs | 2026-12-27T11:11:18Z | Next — test full prefix correction and select serving defaults | B1 32768 DRAM 62.67%
+Current item — verify million-token gate correction | 2026-12-27T11:19:50Z | Next — select recurrent readout and freeze full serving settings | B1 32768 DRAM 62.67%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 10:18:09 UTC
+### Accounting through 2026-12-27 11:19:50 UTC
 
-$1,496.8527 API-equivalent · 2,870,072,499 tokens
+$1,524.7119 API-equivalent · 2,921,400,004 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -360,8 +360,13 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | preserve all routing coefficients across device BF16 copy | 11361758 | 11219074 | 0 | 16852 | 11378610 | 6.3032 | 0.0680 |
 | validate five-bit attention scores and paired decode against fixed histories | 9027348 | 8960784 | 0 | 16755 | 9044103 | 4.7870 | 0.0963 |
 | replay 1M with corrected Q16 and compare ten decode settings | 10023398 | 9976156 | 0 | 14378 | 10037776 | 4.9435 | 0.3845 |
-| extend paired expert coverage through layer 17 to reduce 1M KL | 5191072 | 5168853 | 0 | 5771 | 5196843 | 2.4761 | 0.0485 |
-| Total (elapsed) | 2865364733 | 2844060852 | 0 | 4707766 | 2870072499 | 1496.8527 | 32.6372 |
+| extend paired expert coverage through layer 17 to reduce 1M KL | 8030144 | 7819108 | 0 | 9969 | 8040113 | 5.2147 | 0.4398 |
+| measure fast paired recurrent choice through vLLM and physical generator | 9227353 | 9160140 | 0 | 17804 | 9245157 | 4.9139 | 0.1131 |
+| fix nanobind descriptor lifetime in worker warmup | 1784341 | 1775150 | 0 | 3858 | 1788199 | 0.9379 | 0.0122 |
+| separate inherited key errors from local projection and test corrected warmup | 20105255 | 19989276 | 0 | 36291 | 20141546 | 10.3752 | 0.3018 |
+| resolve near-tie gate projection errors | 8417254 | 8333849 | 0 | 14938 | 8432192 | 4.5983 | 0.0673 |
+| improve causal recurrent readout alignment while the gate test runs | 8865118 | 8829808 | 0 | 12023 | 8877141 | 4.2953 | 0.1420 |
+| Total (elapsed) | 2916603126 | 2894799330 | 0 | 4796878 | 2921400004 | 1524.7119 | 33.6651 |
 
 <!-- cost end -->
 
@@ -693,3 +698,9 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * In the 269cf256a5a capture, the first expert layer raised relative residual error at 22246 from .0000384 to .19406. The sixth and seventh experts scored 19.07 millionths apart in FP32 and 7.63 millionths on device inputs reprojected in FP32. Exchanging the two in CPU replay left only 4.82 ppm error. A second case (8636) was tied at FP32 precision. Restoring the keys and values corresponding to just thirteen early layer outliers in a CPU diagnostic reduced L5 branch error at 26182 from 458 to 190 ppm. Test a uniform limit of 31 on the magnitude of the upper gate weight coefficient. This prevents raising the exponent on rounding, keeping the aligned dot products on their intended grid, with an exact BF16 remainder. Estimate .04 h coding and checking, .38 h to rerun the full prompt with ten restored suffixes. No new on-device instructions or traffic. Expect to repair the signed score difference at 22246 from −9.75 to +6.35 millionths. Unknown effect on downstream discrete choices.
 * 6cab75afaf1 .015 h preparation and commit. Reconstructed all 23 original gate matrices exactly after redistribution of 23,102 coefficients. In b9cf33a38fd, L1/3/6 over 32,768 rows, near-tie swaps relative to FP32 on the same input project to fall from 10/8/9 to 8/5/2. Against the full FP32 teacher, 13/13/38 to 11/14/33. Rounding to the FP32 bias grid would raise these counts to 14/15/34. Retain Q24 ranking. Reclaimed 21.25 GiB of regenerable compact expert archives created in 8ed01796649 only.
 * Additional readout probe. CPU estimate .045 h, development .06 h, hardware .05 h. On the original 128-row teacher the inferred HiFi4 W × X alignment model predicts recurrent branch errors L0 17.45→10.55 ppm and L2 34.47→22.98 ppm with the same dense output split. Use 4 fraction bits and a .5 minimum reference magnitude on X with a third BF16 plane instead of 5 bits, .125 and two planes. The bound with exact W × X is 10.31/21.94. X remains purely pointwise for causality and W keeps three planes. Cost per worker at T1024 is three more 32×32 products per group of 32 tokens, one BF16 tile of storage and one extra residual split. Estimate .21 ms for the extra products across all 23 layers at 128 cycles each and 1.35 GHz, plus packing and SFPU. Check the same prior state before and after and time each mask.
+
+#### Correct early key inputs
+
+* Diagnostic 269cf256a5a 20261227-105449 took 1192.277 s (.3312 h). All 50,462,720 logits equal the early-pair control at 8e6d1a0e208. This includes the overlap optimization on T1024. Captured all states at 1047552 and 1048576 and keys and values for all six attention layers. See [inherited key investigation](reference/MAX_KEY_DRIFT.md) at baa0829890d. Among the twelve largest KL divergences, correcting earlier keys in layer 12 reduced its branch error 4331→2329 ppm. Correcting only the projections of the early keys gave 4226 ppm. Of the decrease through correcting the keys for the first 32768 rows of the four sensitive heads, 96.67% came from the previous residual stream. Two diagnostic projections explain why layer 1 routing precision matters even at a million tokens.
+* 0c211871b4b .033 h implementation and commit. CPU readout controls .034 h including the second group of tests. Project 9.06→8.52 ppm at layer 4 in addition to the gains estimated above.
+* 269cf256a5a 20261227-111441 through 32768. 286.109 s (.0795 h) including startup and compile. Short 127/128 mean KL .0002626 p95 .0011444. Agent 476/479 .0030650/.0018937, 32K 356/358 .0004386/.0000970. All pass, worst bucket p95 .0167000. Paired recurrent decode through layer 4. Gate clipping yet to be measured on this set.
