@@ -6,7 +6,11 @@ W cores are played by d_standin.cpp. A text: its golden stages. A number: a cont
 keys and latents of mixed4k, repeated with noise. Blocks lie at random places of the pool; the tested tokens' rows are
 garbage before. Token keys of an unfinished group exist only for the last position, so any other group that a run closes needs all
 its four tokens in the list (2047 alone is a run of its own). Checks: the scores, the chosen groups against an exact choice from the device's own scores (equal scores:
-lower id), the output per head against fp64 on that choice, attn_heads against the golden, the new rows in DRAM."""
+lower id), the output per head against fp64 on that choice, attn_heads against the golden, the new rows in DRAM.
+
+  python tests/test_dsa.py <layer> choice [DEFINE,DEFINE] [sizes]
+The last token of contexts of 4,096 to 1,048,576 tokens, each with five kinds of keys: usual; equal (5 different scores); above and below (all scores outside the first window of the search, -16 to 16); gap (exactly
+511 groups far above the rest). The defines go to d_b.cpp, with DSA_COUNT: over all cases every path of the choice must have been taken. Scores beyond 16 may be off by 0.05 / 16 of their size."""
 import faulthandler, functools, os, re, sys, threading
 import numpy as np, torch, ttnn
 from ttnn._experimental.reload import read_core_l1
@@ -30,6 +34,7 @@ def _map():
 
 
 M = _map()
+PATHS_AT = int(re.search(r"PATHS = (0x\w+)", open(KD + "d_b1.hpp").read())[1], 16)
 KC = [(x, y) for y in range(6, 10) for x in range(2, 6)] + [(x, y) for y in (7, 8) for x in range(7, 11)]
 LC = [(4, 0), (5, 0)]
 WC = [(c, n) for bank in w_cores() for c, n in bank]
@@ -118,8 +123,68 @@ def inputs(layer, what, positions):
                 nw=w("kv_a_layernorm.weight").numpy(), sink=w("learnable_sink_param").numpy(), heads=st("attn_heads")[torch.from_numpy(src)].numpy() if T == T0 else None)
 
 
+def score(q, hw, k):
+    return np.maximum(q @ k.T, 0).T @ hw
+
+
+def query(G):
+    """of the last position, rotated, and the heads' weights"""
+    cs, sn = G["rope"][0][-1], G["rope"][1][-1]
+    q = G["iq"][-1].reshape(16, 128).astype(np.float64).copy()
+    r = q[:, 64:].copy()
+    q[:, 64::2], q[:, 65::2] = r[:, 0::2] * cs[0::2] - r[:, 1::2] * sn[0::2], r[:, 1::2] * cs[1::2] + r[:, 0::2] * sn[1::2]
+    return q, G["kv"][-1][704:720].astype(np.float64) / np.sqrt(2048)
+
+
+def keys_of(G, kind):
+    """keys with the scores wanted: a score is proportional to its key's length"""
+    if kind == "usual":
+        return G["key"]
+    n, rng = len(G["key"]), np.random.default_rng(2)
+    q, hw = query(G)
+    k = np.concatenate([G["key"][:1024], -G["key"][:1024]]).astype(np.float64)
+    v = score(q, hw, k)
+    hi, lo = int(v.argmax()), int(v.argmin())
+    assert v[hi] > 1 and v[lo] < -1, (v[hi], v[lo])
+    if kind == "equal":
+        want = np.array([-3.0, 1.0, 2.0, 5.0, 7.0])[rng.integers(0, 5, n)]
+    elif kind == "above":
+        want = rng.uniform(30, 50, n)
+    elif kind == "below":
+        want = rng.uniform(-50, -30, n)
+    else:
+        want = rng.uniform(-8, -4, n)
+        want[rng.permutation(n - 1)[:511]] = rng.uniform(4, 8, 511)  # the last group is the token's own
+    return np.where(want[:, None] > 0, k[hi] * (want / v[hi])[:, None], k[lo] * (want / v[lo])[:, None]).astype(np.float32)
+
+
+PATHS = ("second window", "equal scores", "above", "below", "whole bucket", "candidates", "batch passed over", "batch looked at", "full batch counted", "batch with places without a group", "candidates sent first")
+
+
+def choice(layer, defs, sizes):
+    todo = [(n, inputs(layer, str(n), [n - 1])) for n in sizes]  # before the boards are opened
+    fail, seen = [], np.zeros(len(PATHS), np.int64)
+    with mesh("FABRIC_1D_RING") as m:
+        for n, G in todo:
+            usual = dict(G)
+            for kind in ("usual", "equal", "above", "below", "gap"):
+                print(f"RES --- {n} tokens, keys {kind}")
+                m.clear_program_cache()  # the next case may differ in buffers only
+                bad, k = case(m, layer, [n - 1], dict(G, key=keys_of(usual, kind), kind=kind), defs + ["DSA_COUNT"])
+                seen += k
+                fail += [f"{n} {kind}: {b}" for b in bad]
+                print("RES", "FAIL" if bad else "ok", "; ".join(f"{p} {v}" for p, v in zip(PATHS, k)))
+    need = [i for i, p in enumerate(PATHS) if (i < 6 or "DSA_FAST" in defs or i == 10) and (i != 10 or "DSA_LISTS" in defs)]
+    fail += [f"path never taken: {PATHS[i]}" for i in need if not seen[i]]
+    print("RES paths over all cases:", "; ".join(f"{p} {v}" for p, v in zip(PATHS, seen)))
+    print("RES", f"FAIL {fail}" if fail else "PASS")
+    sys.exit(bool(fail))
+
+
 def main():
     torch.set_num_threads(8)
+    if sys.argv[2:3] == ["choice"]:
+        return choice(int(sys.argv[1]), [d for d in "".join(sys.argv[3:4]).split(",") if d], [int(v) for v in sys.argv[4].split(",")] if len(sys.argv) > 4 else [4096, 32768, 131072, 1048576])
     layer, what = int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "mixed4k"
     size = int(what) if what.isdigit() else len(Golden(what).tokens)
     positions = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else None
@@ -127,6 +192,12 @@ def main():
         positions = [p for p in (0, 1, 2, 3, 5, 2049, 3333, size - 1) if p < size]  # first: chips without any token
         positions = sorted(set(positions))
     G = inputs(layer, what, positions)
+    with mesh("FABRIC_1D_RING") as m:
+        fail, _ = case(m, layer, positions, G)
+    sys.exit(bool(fail))
+
+
+def case(m, layer, positions, G, defs=()):
     N, T, pos = len(positions), G["T"], G["pos"]
     assert N <= 8 and list(positions) == sorted(positions) and max(positions) < T
     rng = np.random.default_rng(0)
@@ -177,94 +248,93 @@ def main():
         put(M.ITD + i * 1024, u32(np.concatenate([G["rope"][0][i], G["rope"][1][i], G["rope4"][0][i], G["rope4"][1][i]]).astype(np.float32)))
     GAP, LEAD = 20 * 1350, int(3.2 * 1350)
     P, NO, FP = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor.SourceType.FILE_PATH
-    with mesh("FABRIC_1D_RING") as m:
-        dram = lambda a: ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
-        dl, dk = dram(lat_pages), dram(key_pages)
-        dp = dram(np.zeros((4, 16, M.PARTPAGE // 4), np.uint32) if G["part"] is None else np.repeat(G["part"][None], 4, 0))
-        tab = np.zeros((4, 16, M.PTPAGE // 2), np.uint16)
-        tab[:, slot] = ptab
-        dt = dram(tab.view(np.uint32))
-        for i in range(N):
-            put(M.TABLE + i * 32, np.array([pos[i], slot], np.uint32))
-        # shards are placed in the order of the core range set: put every core's data by its place there
-        kb = l1(m, KC, np.broadcast_to(km, (4, *km.shape)).copy())
-        lb = l1(m, LC, np.zeros((4, 2, M.L_SIZE // 4), np.uint32))
-        wl = [c for c, _ in WC]
-        wb = l1(m, wl, np.zeros((4, 32, (64 + M.W_SIZE) // 4), np.uint32))
-        wd = l1(m, wl, wi.reshape(4, 32, -1).copy().view(np.uint32))
-        res = l1(m, wl, np.zeros((4, 32, (1024 + N * KEEP) // 4), np.uint32))
-        xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 8
-        box = lambda a, b: xy(a) | xy(b) << 16
-        t32 = ttnn.Tile
+    dram = lambda a: ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+    dl, dk = dram(lat_pages), dram(key_pages)
+    dp = dram(np.zeros((4, 16, M.PARTPAGE // 4), np.uint32) if G["part"] is None else np.repeat(G["part"][None], 4, 0))
+    tab = np.zeros((4, 16, M.PTPAGE // 2), np.uint16)
+    tab[:, slot] = ptab
+    dt = dram(tab.view(np.uint32))
+    for i in range(N):
+        put(M.TABLE + i * 32, np.array([pos[i], slot], np.uint32))
+    # shards are placed in the order of the core range set: put every core's data by its place there
+    kb = l1(m, KC, np.broadcast_to(km, (4, *km.shape)).copy())
+    lb = l1(m, LC, np.zeros((4, 2, M.L_SIZE // 4), np.uint32))
+    wl = [c for c, _ in WC]
+    wb = l1(m, wl, np.zeros((4, 32, (64 + M.W_SIZE) // 4), np.uint32))
+    wd = l1(m, wl, wi.reshape(4, 32, -1).copy().view(np.uint32))
+    res = l1(m, wl, np.zeros((4, 32, (1024 + N * KEEP) // 4), np.uint32))
+    xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 8
+    box = lambda a, b: xy(a) | xy(b) << 16
+    t32 = ttnn.Tile
 
-        def cb(i, dt, shape):
-            s = t32(shape).get_tile_size(dt)
-            return ttnn.CBDescriptor(total_size=s, core_ranges=crs(KC), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=s, tile=ttnn.TileDescriptor(t32(shape)))])
+    def cb(i, dt, shape):
+        s = t32(shape).get_tile_size(dt)
+        return ttnn.CBDescriptor(total_size=s, core_ranges=crs(KC), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=s, tile=ttnn.TileDescriptor(t32(shape)))])
 
-        sig = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=crs(KC), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
-        cbs = [cb(M.C_F32, ttnn.float32, (32, 32)), cb(M.C_Q, ttnn.bfloat16, (16, 32)), cb(M.C_KEY, ttnn.bfloat8_b, (32, 16)), cb(M.C_L, ttnn.bfloat16, (32, 32)),
-               cb(M.C_INT, ttnn.uint32, (32, 32)), cb(M.C_S, ttnn.float32, (4, 16)), cb(M.C_O32, ttnn.float32, (32, 32)), cb(M.C_ROW16, ttnn.bfloat16, (4, 16)),
-               cb(M.C_INTO, ttnn.uint32, (16, 16)), cb(M.C_P, ttnn.bfloat16, (32, 32)), sig(M.KR, M.RINGP), sig(M.SA, 64), sig(M.SB, 64), sig(M.SC, 4),
-               cb(M.C_B16, ttnn.bfloat16, (16, 16)), cb(M.C_H32, ttnn.float32, (16, 32)), cb(M.C_F16, ttnn.float32, (16, 16))]  # fmt: skip
-        dm = lambda n, risc: ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[NO.NOC_0, NO.NOC_1][n])
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in (M.C_F32, M.C_INT):
-            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True)
-        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
-        nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
-        prog = ttnn.MeshProgramDescriptor()
-        for chip in range(4):
-            common = [kb.buffer_address(), lb.buffer_address(), wb.buffer_address() + 64, wb.buffer_address(), N, chip, dl.buffer_address(), dk.buffer_address(), dp.buffer_address(), dt.buffer_address(), 0, 0, box((2, 6), (5, 9)), box((7, 7), (10, 8))] + [xy(c) for c in KC + LC + wl]
-            ks = []
+    sig = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=crs(KC), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
+    cbs = [cb(M.C_F32, ttnn.float32, (32, 32)), cb(M.C_Q, ttnn.bfloat16, (16, 32)), cb(M.C_KEY, ttnn.bfloat8_b, (32, 16)), cb(M.C_L, ttnn.bfloat16, (32, 32)),
+           cb(M.C_INT, ttnn.uint32, (32, 32)), cb(M.C_S, ttnn.float32, (4, 16)), cb(M.C_O32, ttnn.float32, (32, 32)), cb(M.C_ROW16, ttnn.bfloat16, (4, 16)),
+           cb(M.C_INTO, ttnn.uint32, (16, 16)), cb(M.C_P, ttnn.bfloat16, (32, 32)), sig(M.KR, M.RINGP), sig(M.SA, 64), sig(M.SB, 64), sig(M.SC, 4),
+           cb(M.C_B16, ttnn.bfloat16, (16, 16)), cb(M.C_H32, ttnn.float32, (16, 32)), cb(M.C_F16, ttnn.float32, (16, 16))]  # fmt: skip
+    dm = lambda n, risc: ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[NO.NOC_0, NO.NOC_1][n])
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for i in (M.C_F32, M.C_INT):
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True)
+    cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+    nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
+    prog = ttnn.MeshProgramDescriptor()
+    for chip in range(4):
+        common = [kb.buffer_address(), lb.buffer_address(), wb.buffer_address() + 64, wb.buffer_address(), N, chip, dl.buffer_address(), dk.buffer_address(), dp.buffer_address(), dt.buffer_address(), 0, 0, box((2, 6), (5, 9)), box((7, 7), (10, 8))] + [xy(c) for c in KC + LC + wl]
+        ks = []
 
-            def add(src, cores, args, cfg, ct=(), defs=()):
-                ra = ttnn.RuntimeArgs()
-                for i, (x, y) in enumerate(cores):
-                    ra[x][y] = args(i, (x, y))
-                ks.append(ttnn.KernelDescriptor(kernel_source=src, source_type=FP, core_ranges=crs(cores), compile_time_args=list(ct), defines=list(defs), runtime_args=ra, common_runtime_args=common, config=cfg))
+        def add(src, cores, args, cfg, ct=(), defs=()):
+            ra = ttnn.RuntimeArgs()
+            for i, (x, y) in enumerate(cores):
+                ra[x][y] = args(i, (x, y))
+            ks.append(ttnn.KernelDescriptor(kernel_source=src, source_type=FP, core_ranges=crs(cores), compile_time_args=list(ct), defines=list(defs), runtime_args=ra, common_runtime_args=common, config=cfg))
 
-            add(KD + "d_lane.cpp", LC, lambda i, c: [i], dm(1, 0), defs=[("SEND", "1")])
-            add(KD + "d_lane.cpp", LC, lambda i, c: [i], dm(0, 1), defs=[("SEND", "0")])
-            add(KD + "d_a.cpp", KC, lambda i, c: [i], dm(0, 1))
-            add(KD + "d_b.cpp", KC, lambda i, c: [i], dm(1, 0))
-            add(KD + "d_compute.cpp", KC, lambda i, c: [i], cc)
-            for n in (0, 1):
-                add(HERE + "/d_standin.cpp", [c for c, k in WC if k != n], lambda i, c: [wl.index(c), wd.buffer_address(), res.buffer_address()], dm(n, 1 - n), ct=[GAP, LEAD])
-            p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
-            for h, c in enumerate(LC):
-                for d in (1, 3):
-                    p.kernels[0].runtime_args[c[0]][c[1]].extend(ttnn.setup_fabric_connection(m, nid(chip), nid(chip + d), h, p, ttnn.CoreCoord(*c)))
-            k = ttnn.MeshCoordinate(0, chip)
-            prog[ttnn.MeshCoordinateRange(k, k)] = p
+        add(KD + "d_lane.cpp", LC, lambda i, c: [i], dm(1, 0), defs=[("SEND", "1")])
+        add(KD + "d_lane.cpp", LC, lambda i, c: [i], dm(0, 1), defs=[("SEND", "0")])
+        add(KD + "d_a.cpp", KC, lambda i, c: [i], dm(0, 1))
+        add(KD + "d_b.cpp", KC, lambda i, c: [i], dm(1, 0), defs=[(d, "1") for d in defs])
+        add(KD + "d_compute.cpp", KC, lambda i, c: [i], cc)
+        for n in (0, 1):
+            add(HERE + "/d_standin.cpp", [c for c, k in WC if k != n], lambda i, c: [wl.index(c), wd.buffer_address(), res.buffer_address()], dm(n, 1 - n), ct=[GAP, LEAD])
+        p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
+        for h, c in enumerate(LC):
+            for d in (1, 3):
+                p.kernels[0].runtime_args[c[0]][c[1]].extend(ttnn.setup_fabric_connection(m, nid(chip), nid(chip + d), h, p, ttnn.CoreCoord(*c)))
+        k = ttnn.MeshCoordinate(0, chip)
+        prog[ttnn.MeshCoordinateRange(k, k)] = p
 
-        def stalled():  # where every core is
-            rd = lambda chip, c, a, n: np.array(read_core_l1(m, ttnn.CoreCoord(*c), a, n * 4, ttnn.MeshCoordinate(0, chip)), np.uint32)
-            try:
-                for chip in range(4):
-                    for j, c in enumerate(KC):
-                        h = rd(chip, c, kb.buffer_address(), 0x220 // 4)
-                        s = np.stack([rd(chip, c, kb.buffer_address() + M.STAMPS + i * 192, 48) for i in range(N)]).reshape(N, 3, 16) != 0
-                        last = ["%d:%s" % (s[:, r].any(1).sum() - 1, "".join(map(str, np.flatnonzero(s[max(0, s[:, r].any(1).sum() - 1), r])))) for r in range(3)]
-                        print("RES stall", chip, j, "a b t", *last, "| sum home W qi qi qv qv cut l1 l2 row hist", *h[0:48:4], "hx", *h[48:64:4], "amb", h[64], "ax", *h[68:84:4], "sel", h[84], "cmd", *h[92:95], "done", h[104], h[108], "cut", *h[128:136])
-                    for c in LC:
-                        print("RES stall lane", chip, c, rd(chip, c, lb.buffer_address(), 100)[::4].tolist())
-            except Exception as e:
-                print("RES dump failed", repr(e)[:300])
-            faulthandler.dump_traceback()
-            os._exit(125)
+    def stalled():  # where every core is
+        rd = lambda chip, c, a, n: np.array(read_core_l1(m, ttnn.CoreCoord(*c), a, n * 4, ttnn.MeshCoordinate(0, chip)), np.uint32)
+        try:
+            for chip in range(4):
+                for j, c in enumerate(KC):
+                    h = rd(chip, c, kb.buffer_address(), 0x220 // 4)
+                    s = np.stack([rd(chip, c, kb.buffer_address() + M.STAMPS + i * 192, 48) for i in range(N)]).reshape(N, 3, 16) != 0
+                    last = ["%d:%s" % (s[:, r].any(1).sum() - 1, "".join(map(str, np.flatnonzero(s[max(0, s[:, r].any(1).sum() - 1), r])))) for r in range(3)]
+                    print("RES stall", chip, j, "a b t", *last, "| sum home W qi qi qv qv cut l1 l2 row hist", *h[0:48:4], "hx", *h[48:64:4], "amb", h[64], "ax", *h[68:84:4], "sel", h[84], "cmd", *h[92:95], "done", h[104], h[108], "cut", *h[128:136])
+                for c in LC:
+                    print("RES stall lane", chip, c, rd(chip, c, lb.buffer_address(), 100)[::4].tolist())
+        except Exception as e:
+            print("RES dump failed", repr(e)[:300])
+        faulthandler.dump_traceback()
+        os._exit(125)
 
-        tm = threading.Timer(40, stalled)
-        tm.daemon = True
-        tm.start()
-        ttnn.generic_op([kb, lb, wb, wd, res, dl, dk, dp, dt], prog)
-        print("RES launched")
-        ttnn.synchronize_device(m)
-        tm.cancel()
-        kg, rg_, lg = back(kb, 24), back(res, 32), back(lb, 2)
-        kafter = [ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(pool, -1) for x in ttnn.get_device_tensors(dk)]
-        after = [ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(pool * 16, -1) for x in ttnn.get_device_tensors(dl)]
-    check(G, layer, N, pos, T, pt, keyq, kg, rg_, lg, after, lat_pages, good, kafter, key_pages)
+    tm = threading.Timer(40, stalled)
+    tm.daemon = True
+    tm.start()
+    ttnn.generic_op([kb, lb, wb, wd, res, dl, dk, dp, dt], prog)
+    print("RES launched")
+    ttnn.synchronize_device(m)
+    tm.cancel()
+    kg, rg_, lg = back(kb, 24), back(res, 32), back(lb, 2)
+    kafter = [ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(pool, -1) for x in ttnn.get_device_tensors(dk)]
+    after = [ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(pool * 16, -1) for x in ttnn.get_device_tensors(dl)]
+    return check(G, layer, N, pos, T, pt, keyq, kg, rg_, lg, after, lat_pages, good, kafter, key_pages)
 
 
 def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kafter, key_pages):
@@ -297,6 +367,7 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
             np.savez(os.environ["DSA_SAVE"], dev=dev, ref=ref, kg=kg[0], q=q, hw=hw, keyq=keyq[:own])
         print(f"RES scores of {own} groups: range {ref.min():.2f}..{ref.max():.2f}, error max {e.max():.1e} mean {e.mean():.1e}")
         print("RES   largest errors, group device reference:", ", ".join(f"{g} {dev[g]:.3f} {ref[g]:.3f}" for g in np.argsort(-e)[:4]), "; groups closed by this run:", [int(v) // 4 for v in pos if v % 4 == 3])
+        e = e / np.maximum(1, np.abs(ref) / 16) if G.get("kind") else e
         fail += ["scores"] * bool(not e.max() < 0.05)
         want = set(np.lexsort((np.arange(own), -y.astype(np.int64)))[:511].tolist())
     else:
@@ -399,7 +470,7 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
                     v = (v - t0[0, i]) / 1350
                     print(f"RES   {who} {n:24s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
     print("RES", "FAIL " + str(sorted(set(fail))) if fail else "PASS")
-    sys.exit(bool(fail))
+    return fail, kg[:, :, PATHS_AT // 4 :][:, :, : len(PATHS)].astype(np.int64).sum((0, 1))
 
 
 if __name__ == "__main__":
