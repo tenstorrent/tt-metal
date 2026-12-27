@@ -41,11 +41,11 @@ try:
     kv, emb, table = [KV.allocate(mesh, blocks) for _ in range(L.LAYERS)], D.embed_tensors(mesh, ck), np.random.default_rng(0).permutation(blocks)
     filled = np.r_[np.arange(start // 128) % 32 + 32, np.arange(64) + 64]  # position -> block: 32..63 hold real K, V; the chunk's own come behind
     if start:
-        fill = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=8192)
+        fill = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=8192); prog = fill.build(P.Plan(2, 2))
         ids = np.random.default_rng(1).integers(1000, 190000, 4096)
         for a in range(0, 4096, 512):
-            fill.submit([(ids[a : a + 512], a, np.arange(32) + 32)], None)
-        ttnn.synchronize_device(mesh); del fill
+            fill.run(prog, [(ids[a : a + 512], a, np.arange(32) + 32)])
+        ttnn.synchronize_device(mesh); del fill, prog
     for v in sys.argv[2:] or VARIANTS.split():
         name, rn, dbg, fid, pause = v.split(":")
         pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=max(8192, start + 8192), fid={"DBG": int(dbg)} | (
