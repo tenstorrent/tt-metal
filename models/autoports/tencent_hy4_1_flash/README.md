@@ -35,7 +35,7 @@ weights, in `ref/`:
     python gptq.py table                                                          # the decoder of the images against the fit's own
 
 - Time: calibration text about 625,000 tokens from the server; the last two steps took 8 h on the clock on a busy host, CPUs only, no boards.
-- Disk: 47 GB for the calibration, 84 GB for the values.
+- Disk: 50 GB for the calibration, 84 GB for the values.
 - The result is not the same bit for bit: the calibration replies are sampled. In the present fit layers 12 to 41 also used only 133,000 of the 254,000 tokens (`last_layer` in
   `<work>/calib_gen/sources.json`). A new fit has to pass the bounds of REPORT.md section 4 again.
 - No text of an eval may be used (`check` looks for it). Details and measurements: ref/README.md, "The fit on generated text".

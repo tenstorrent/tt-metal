@@ -71,7 +71,9 @@ Layers 30, 31, 32 and 35 pass 2 as well; the first count (768 tokens a text) had
 worse happens than today's last bit. One large constant for all would cost layer 1, whose sums have an rms of 0.002, 0.6 %.
 With the fitted 4-bit values (HY41_EXPERTS=gptq2; work/grid/parts_gptq2.jsonl, same tokens) the largest partial sum of a chip is 6.23 in layer 8 (6.35 with the checkpoint's), 5.29 in layer 31 (4.94) and 3.60 in
 layer 39 (3.64): 5.1, 6.0 and 4.4 times below the range, so the constants serve both. The other layers were not counted again. (The comment in tt/weights/sums.py says "packed weights"; it is the checkpoint's values.)
-Test: tests/test_dec16_grid.py 8 6 96, layer 8 on the boards with 6.0 and the new constant. Queued, no result yet. Then the item checks of both programs, and the four texts with the paired KL.
+Test: tests/test_dec16_grid.py 8 6 96, layer 8 on the boards with 6.0 and the new constant. Queued, no result yet. Then the item checks of both programs.
+Four texts, 16 users, present weights, 9c9cdc187cb with the new constants against 0c4763cf7d0 with 6.0 (1227_022725_step16, rc 0): KL 0.01690, top-1 95.74; in pairs -0.00006, 95 % -0.00031 to
++0.00019 (bar: mean at most +0.0003, upper end at most +0.0008). The constants stay; as expected they bring no measurable accuracy, only sums that do not depend on neighbours.
 
 The rounding runs on the pack thread's SFPU beside the
 matmuls and costs no time. Starting the accumulation from c instead, without rounding each term, is not enough: the packer rounds
@@ -691,3 +693,14 @@ of 2048 as served, then the 640 tokens the model wrote, forced. 16 users: this t
 - The 32 misses: in 28 the device takes the reference's second choice; the reference's gap between its first two is 0.18 nats in the median and above 0.5 in 4. KL per
   128 positions 0.0125, 0.0115, 0.0181, 0.0134, 0.0113: no growth along the 640. 5 % of the positions carry 38 % of the sum.
 - The reference's control runs cover its first 2,048 positions; the 640 scored here have no second fp32 run.
+
+### The same with the fitted experts (default since 4faf297e457)
+Build 9c9cdc187cb, HY41_EXPERTS=gptq2, log 1227_052439_long16, rc 0, 375 s; the same positions and limits. The pairs are against the run above, so they contain the experts' new
+constants too.
+
+| | KL mean | median | p95 | largest | top-1 | in pairs with the plain weights |
+|---|---|---|---|---|---|---|
+| 16 users, row 2 | 0.00836 +-0.00160 | 0.00165 | 0.03737 | 0.1078 | 96.25 +-0.82 (616 of 640) | KL -0.00500 (-0.00588 to -0.00411), top-1 +1.25 (-0.38 to +2.88) |
+| one user | 0.00850 +-0.00170 | 0.00168 | 0.03956 | 0.1049 | 96.09 +-1.46 (615 of 640) | KL -0.00504 (-0.00604 to -0.00404), top-1 +1.09 (-0.62 to +2.80) |
+
+16 users - one user in pairs: KL -0.00014 +-0.00037, top-1 +0.16 +-0.96. Row 11 equals row 2 in 640 of 640 rows, no wait gave up. The gain in KL is shown; the one in top-1 is not, on this text alone.
