@@ -45,8 +45,8 @@ inline void prefix() {
 inline void decay_matrix(uint32_t B, uint32_t C) {
     // W[i,j] = (C[i] @ B[j]^T) * exp(prefix[i] - prefix[j]), j <= i.
 #ifdef MAMBA_WIDE
-    split_operand(15, B, 40, 4);
-    split_operand(15, C, 42, 4);
+    split_operand<(SCAN_FACE & 4) != 0>(15, B, 40, 4);
+    split_operand<(SCAN_FACE & 1) != 0>(15, C, 42, 4);
     tile_regs_acquire();
     compensated_product(42, 40, 0, 4, true, 0);
 #else
@@ -156,7 +156,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 #if SHARE_SCAN_DECAY != 2
     decay_matrix(B, C);
 #elif defined(MAMBA_WIDE)
-    split_operand(15, C, 42, 4);
+    split_operand<(SCAN_FACE & 1) != 0>(15, C, 42, 4);
 #endif
 
     tile_regs_acquire();
@@ -176,7 +176,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     output(31);  // exp(prefix)
     cb_wait_front(22, 1);
 #ifdef MAMBA_WIDE
-    split_operand(prior, 0, 40, 4);
+    split_operand<(SCAN_FACE & 4) != 0>(prior, 0, 40, 4);
     split_operand(22, 0, 46, 1);
 #else
     cb_wait_front(28, 4);
@@ -187,7 +187,7 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(38, 1);
 #endif
 #ifdef MAMBA_WIDE
-    split_operand(33, 0, 44, 1);
+    split_operand<(SCAN_FACE & 1) != 0>(33, 0, 44, 1);
     tile_regs_acquire();
     compensated_product(44, 46, 0, 1, false, 0);
     compensated_product(42, 40, 0, 4, true, 1);
@@ -247,9 +247,12 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
         reconfig_data_format_srca(46 + i);
         transpose_init(46 + i);
         transpose_tile(46 + i, 0, 0);
-        output(48 + i);
+        output(((SCAN_FACE & 2) ? 44 : 48) + i);
     }
     retire_operands(46, 1);
+#if SCAN_FACE & 2
+    split_transposed_time();
+#endif
 #else
     tile_regs_acquire();
     reconfig_data_format_srca(22);

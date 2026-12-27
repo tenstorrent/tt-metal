@@ -64,6 +64,9 @@ def run(
 
     wide = aux[2].dtype == ttnn.float32
     bits = face_bits() if wide else 0
+    grids = int(os.getenv("CASCADE_SCAN_FACE", "0")) if wide else 0
+    if grids not in range(8) or (grids and not bits):
+        raise ValueError("SSD operand mask accepts 0..7 with nonzero CASCADE_FACE_SPLIT_BITS")
     if wide:
         if projected.dtype != ttnn.float32 or output.shape[-1] != 2048 or output.dtype != ttnn.bfloat16:
             raise ValueError("Wide scan requires FP32 projections and two BF16 output planes")
@@ -226,6 +229,7 @@ def run(
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("MAMBA_WIDE", "1")] if wide else [])
+                + ([("SCAN_FACE", str(grids))] if grids else [])
                 + ([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
