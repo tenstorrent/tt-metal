@@ -271,7 +271,7 @@ own_swe32k 32,768 and own_bio 512. Empty lists and B change no bit. They gain le
 - The two bfp8 runs of a round differ by 0.149 ms in the median, by their place in the round; the order bf16, bfp8, bfp8, bf16 cancels that as far as it grows evenly.
 - The residual behind layer 5 is 3.93e-2 off fp32 with bfp8 and 3.85e-2 with bf16: bfp8 does cost accuracy per layer, a fiftieth of what is there already; the KL does not show it.
 - Order of events: p_dsaedge3 is in the table of rules above, and I merged at 22:40 without looking for its result; it passed at 22:42:35. Nothing had been measured or served from the merge by then.
-- Still open for this build: the 16 path cases (p_paths_in), a condition for the evals of their own.
+- The 16 path cases on this build (p_paths_in), a condition for the evals of their own: all passed, 00:17Z (table under "Paths in the served prefill kernels").
 
 ### Plan for long prompts, 27.12. 05:00Z to 22:00Z (written 26.12. 21:55Z, on paper; main picks at 01:00Z)
 
@@ -468,18 +468,32 @@ still being computed). test_p_prompt now looks for whole references before it lo
 |---|---|---|---|---|---|
 | 1, chunk of 128 far behind, second portion | 99 tokens behind 32,768 | - | 0.0032, 0.0032 | read once | passed |
 | 1, chunk of 512 far behind, long rows | 399 behind 32,768 | - | 0.0031, 0.0031 | read once | passed |
-| 1, chunk of 512, second portion (from 39,936) | 195 behind 130,304 | | | | **open** |
+| 1, chunk of 512, second portion (from 39,936) | 195 behind 130,304 | | | | open; passed on d5da20123ad, below |
 | 2 | starts at 6400, 7168, 7936 | - | 0.0069, 0.0061; 0.0070, 0.0071; 0.0065, 0.0069 | read once | passed |
 | 3, 4 | prompts of 6 and 10 tokens | 0.0024, 0.0032 | 0.0244, 0.0230; 0.0267, 0.0260 | 4 equal | passed |
 | 3 | prompt of 21; 8 behind 1024; 5 behind 1280 | 0.0035, 0.0000, 0.0023 | 0.0306, 0.0296; 0.0006, 0.0004; 0.0070, 0.0060 | 4 equal | passed |
 | 5 | 123 behind 256 | 0.0006 | 0.0029, 0.0026 | 4 equal | passed |
 | 6 | prompt of 135 | 0.0033 | 0.0298, 0.0294 | 4 equal | passed |
-| 7 | 130,304 of own_131k | | | | **open** |
+| 7 | 130,304 of own_131k | | | | open; passed on d5da20123ad, below |
 | 10 | one token 120 and 2100 times | 0.0000, 0.0000 | - | 4 equal | ran without a stop; weakly judged |
 | 11 | one token 2100 times | 0.0000 | - | 4 equal | weakly judged: the next token is certain whatever groups are taken. Values: P5's stage test |
 
 "Forced" for the own_swe32k cases is the decode run over the whole text kept in work/own. Paired over the 3508 positions of the five cases prefilled is 0.00007 nats better (95 % interval
 -0.00040 to +0.00027). No kernel counted anything here: that a case takes its path is concluded from its lengths.
+
+**All 16 again on the merged build, 27.12. 00:04 to 00:17Z (p_paths_in, d5da20123ad, rc 0): all passed**, every prompt read twice or four times with the same bits. This is the evals' prefill;
+paths 1 to 7 are judged, 10 and 11 as weakly as before.
+
+| Case | KL to fp32, mean / max | Same top token, % | Positions | Limit |
+|---|---|---|---|---|
+| 195 behind 130,304 (chunk of 512; paths 1 and 7) | 0.0140 / 0.256 | 95.4 | 501 | mean 0.02, set before |
+| 99 behind 130,560 (chunk of 128) | 0.0142 / 0.320 | 94.3 | 401 | mean 0.02, set before |
+| own_swe32k: 6400, 7168, 7936; 99 and 399 behind 32,768 | 0.0066, 0.0065, 0.0057; 0.0032, 0.0031 | 96.0 to 99.3 | 3,508 | shown only |
+| nine short prompts and the repeated token, against forced decode | 0.0000 to 0.0041 | 95.1 to 100 | 41 to 83 each | 0.05, and at most 0.01 more than forced to fp32 |
+
+- Against the build before, paired over the 3,508 positions: -0.00033 (95 % -0.00060 to -0.00007). That is no sign that bfp8 is better: the eight prompts of p_rel_b8_2 gave +0.00006.
+- The two at 131K have no forced run beside them: the 0.014 are prefill's, decode's and the weights' together. Their reference was confirmed on its first 2,048 positions, not on the ones scored.
+- Time: 32,868 tokens 4.92 s, 33,168 5.01 s, 130,500 22.89 s, without the server.
 
 **Sums of the experts' outputs, same bits in any order** (P4, by calculation, 26.12. 23:16Z; no board run yet). p_x_add.cpp rounds every contribution to 2^-21, so a chip's sums are exact and
 independent of the order as long as they stay below 8. An earlier note that no text comes near was wrong: in layer 8 about 1 % of the contributions are 2 or more, up to 7.0, and the
