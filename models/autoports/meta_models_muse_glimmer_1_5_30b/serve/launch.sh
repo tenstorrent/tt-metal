@@ -38,6 +38,8 @@ export MUSE_TT_CACHE=${MUSE_TT_CACHE:-$W/work/tt_cache}
 export MUSE_KV_POOL_TOKENS=${MUSE_KV_POOL_TOKENS:-1048576}
 export MUSE_REPLY_LOG=${MUSE_REPLY_LOG:-$RUN/replies.jsonl} MUSE_STATS_FILE=${MUSE_STATS_FILE:-$RUN/stats.json}
 export MUSE_SPECULATE=$SPECULATE
+# An idle connection stays open for 75 s: vLLM's 5 s are what common clients also use, and a request sent as the server hangs up is lost
+export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=75
 export VLLM_SERVER_DEV_MODE=1 VLLM_NO_USAGE_STATS=1 PYTHONUNBUFFERED=1 # /reset_prefix_cache; loopback only
 JOB=("$M/tools/devjob.sh" -t "$LIMIT_S" -w "$LIMIT_S" -n "serve-$PORT" --)
 case $MODE in
