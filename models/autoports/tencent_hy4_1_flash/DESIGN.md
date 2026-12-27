@@ -334,6 +334,9 @@ The change that is on for one user, in the 16-user program (HY41_STEP16=page). L
 
 At 4,096, 131,072 and 1,048,576, one load each, spread: 0.065, 0.098 and 0.098; no context slower at any place. Rows cannot be compared with each other: other tokens, other experts. Details and what was not tested: DECODE16.md, "Page".
 
+**The short soak failed (1227_145733, d5bdf59038f, 16:19Z): slot 2 of the one-user program has 14 different tokens in its first 256.** Everything else passed: no token differed between runs in 7,114 steps of 16 users and 897 of one, logits behind 6 whole prompts are finite, and in the 16-user program the 16 slots have 28 to 114 different tokens, slot 2 (the same prompt, 300 tokens) 30. Other one-user slots did not reach 256 tokens and were not counted.
+Loop of the text or broken state: tests/test_loop.py, rule before its run. It reads the soak's prompts the same way and takes 256 tokens behind each, by both programs, greedy and at T = 1. The slot's greedy reply is then put through the fp32 reference. It is the text's own loop if all logits are finite and fp32 || boards has KL of at most 0.020 and top-1 of at least 95 % on that reply. Then the soak decodes all slots at T = 1, if every slot has at least 20 different tokens there in both programs.
+
 ### Not done: 8-bit routed experts in a few layers (on paper, 14:21Z; decided by the coordinator)
 Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
 
