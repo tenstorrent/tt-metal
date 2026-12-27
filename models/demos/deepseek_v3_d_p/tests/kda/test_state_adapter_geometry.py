@@ -317,7 +317,6 @@ def test_multi_update_heads_have_one_owner():
     )
     assert geometry.stored_recurrent_shape == (1, 3, 128, 64)
     assert geometry.stored_convolution_shape == (1, 33, 192)
-    assert sorted(geometry.history_page_order) == list(range(33))
     for i in range(geometry.convolution_segments_per_layer):
         assert geometry.convolution_segment(*geometry.decompose_convolution(i)) == i
     assert Counter(geometry.head_owner(h)[0] for h in range(40)) == {0: 12, 1: 12, 2: 8, 3: 8}
@@ -327,9 +326,19 @@ def test_multi_update_heads_have_one_owner():
             for col in range(4):
                 for segment, shard in _kda_local_segments(geometry, kind, row, col):
                     assert segment not in owned
-                    lane, part = divmod(shard, width)
-                    assert geometry.head_owner(segment // width) == (row, col, lane)
-                    assert segment % width == part
+                    head, part = divmod(segment, width)
+                    r, c, lane = geometry.head_owner(head)
+                    assert (r, c) == (row, col)
+                    if kind == "kda_convolution":
+                        # Q, K0..K2, V0..V2, each striped across three stored heads.
+                        pages = [
+                            base + lane * size + j
+                            for base, size in ((0, 2), (6, 2), (12, 2), (18, 2), (24, 1), (27, 1), (30, 1))
+                            for j in range(size)
+                        ]
+                        assert shard == pages[part]
+                    else:
+                        assert shard == lane * width + part
                     owned[segment] = (row, col, shard)
         assert sorted(owned) == list(range(40 * width))
         assert len(set(owned.values())) == len(owned)

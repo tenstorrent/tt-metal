@@ -22,7 +22,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.kda import (
     tp_gather_projection,
 )
 from models.demos.deepseek_v3_d_p.tt.kda.recurrence import KDARecurrence
-from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import RawOutput, SlabEntry
+from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import RawOutput
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates, device_scalar
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config, output_projection, tp_weight
@@ -84,6 +84,16 @@ def _projection_tiles(geo, indices):
     zero_tile = int(valid.sum()) + gate_width // _TILE + 1 + updates
     tiles = torch.where(valid, valid.cumsum(0) - 1, zero_tile + torch.arange(len(valid)) % (geo.head_dim // _TILE))
     return valid.repeat_interleave(_TILE), tiles.tolist()
+
+
+def multi_update_bounds(mesh, slot, start, end, updates, metadata=None):
+    """Share one set of device scalars across all recurrent layers of a chunk."""
+    if metadata is None:
+        return tuple(device_scalar(mesh, n) for n in (slot, start, end, start * updates, end * updates))
+    # Replay rewrites these scalars in place. Keep the convolution in token
+    # units and expand only the scan bounds, without a host read.
+    slot, start, end = metadata
+    return slot, start, end, ttnn.multiply(start, updates), ttnn.multiply(end, updates)
 
 
 class TtMultiUpdateKDA:
@@ -186,7 +196,6 @@ class TtMultiUpdateKDA:
 
         self.scale = vector("scale", -torch.exp(per_head("decay.A_log").float()))
         self.bias = vector("bias", per_head("decay.dt_bias").float())
-        self.origin = device_scalar(mesh, 0)
         cfg = kimi_k3_program_config(active_seq_len_local=self.local_rows, tp_ccl_topology=ttnn.Topology.Ring)
         self.main_cfg = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
@@ -254,14 +263,15 @@ class TtMultiUpdateKDA:
         # Shared KDA uses the scaled device bounds to mask the actual tail on each rank.
         return dict(q=q, k=k, v=v, gate=decay, beta=beta)
 
-    def forward_slot(self, x, state: KdaStates, *, layer, slot, start, length=None, record=None, state_only=False):
+    def forward_slot(self, x, state: KdaStates, *, layer, slot, start, length=None, bounds=None, state_only=False):
         """Advance the valid prefix of one physical chunk. A fresh slot ignores all prior contents."""
         length = self.rows if length is None else length
         if start < 0 or start % CHUNK_START_ALIGN or not 0 < length <= self.rows or start + length > self.depth:
             raise ValueError("Invalid multi-update KDA prefix or live length")
-        history, carry, conv_start, conv_end, scan_start, scan_end = state.load(
-            layer, slot, start, start + length, record, chunk_size=self.rows
-        )
+        if bounds is None:
+            bounds = multi_update_bounds(self.mesh, slot, start, start + length, self.updates)
+        index, conv_start, conv_end, scan_start, scan_end = bounds
+        entry = state.entry(index, layer)
         # Reserve before the history exchange barrier. A peer may enter the relay before this rank.
         self.scan.reserve_affine_relay()
         main = tp_gather_projection(
@@ -276,16 +286,16 @@ class TtMultiUpdateKDA:
                 dtype=ttnn.bfloat16,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
-        q, k, v, taps = ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry(
+        q, k, v, _ = ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry(
             main,
-            history,
+            entry.convolution.slab,
             *self.taps,
             *self.conv_widths,
             actual_start=conv_start,
             actual_end=conv_end,
             exchange_buffer=self.exchange.buffer,
             exchange_semaphores=self.exchange.semaphores,
-            slab_index=self.origin,
+            **entry.convolution.op_kwargs(),
             page_channels=KDA_CONVOLUTION_PAGE_CHANNELS,
             sequence_parallel_axis=0,
             memory_config=ttnn.L1_MEMORY_CONFIG,
@@ -309,13 +319,12 @@ class TtMultiUpdateKDA:
             **inputs,
             actual_start=scan_start,
             actual_end=scan_end,
-            initial_state=SlabEntry(carry, self.origin),
+            initial_state=entry.recurrent,
             beta_logits_column_offset=0,
             output_norm=self.raw,
             release_inputs=True,
             release_beta=True,
         )
-        state.store(layer, slot, result.final_state, taps, record)
         if state_only:
             # Keep the K3.1 recurrence and distributed relay unchanged. No
             # output rows are consumed after the final serving state write.
