@@ -6,7 +6,8 @@ different times.
   python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
       T16_TURNS="none; HY41_GUESS=8; HY41_GUESS=8 HY41_STEP16=late; none": these builds one after the other, on the same state,
-                      each at 4 places of a window page; "@32768" in a name: this context only. Their checksums are compared
+                      each at 4 places of a window page; "@32768" in a name: this context only. Their checksums are compared,
+                      and the first build has to be worth it: at least 20 different tokens per user in 256 free steps at every context, logits that are numbers
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
                                                HY41_BITS_OUT / HY41_BITS_REF: a checksum of every row after every step, kept / compared with another setting's
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
@@ -137,7 +138,7 @@ def speed(layers, ram):
         ttnn.synchronize_device(m)
         print(f"RES read 16 x {N} tokens, {passes} times, in {time.time() - t0:.1f} s", flush=True)
         turns = [t.strip() for t in os.environ.get("T16_TURNS", "").split(";") if t.strip()]  # "none; HY41_GUESS=8; ...; none": builds with these variables, one after the other in the same state
-        sums, table = {}, {}  # per context and place: the first build's checksums; every build's ms
+        sums, table, poor = {}, {}, []  # per context and place: every build's checksums and ms; where the first build's tokens or logits are no base for a comparison
         for turn, name in enumerate(turns or [""]):
             if turns:
                 for k in {v.split("=")[0] for t in turns for v in t.split() if "=" in v}:
@@ -179,6 +180,14 @@ def speed(layers, ram):
                 print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
                 if stuck(six.d, f"context {ctx}"):
                     return
+                if turn == 0:  # on to 256 free steps, up to the context's end. No step below looks at these rows
+                    free = [six.tokens(f - i) for i in range(119, -1, -1)]
+                    for _ in range(136):
+                        f = six.step()
+                    free = np.stack(free + [six.tokens(f - i) for i in range(135, -1, -1)])
+                    kinds = [len(set(x)) for x in free.T.tolist()]
+                    poor += [f"tokens at {ctx}"] * (min(kinds) < 20)
+                    print(f"RES context {ctx}: different tokens per user in {len(free)} free steps: {kinds}: {'ok' if min(kinds) >= 20 else 'FEWER THAN 20'}", flush=True)
                 # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
                 # further: a K core first reads the rows of its window's current page (position % 32) by small reads, none at the first place. Behind it, so that the checksums stay.
                 # spread: every user at another place of a page and in one of four pages, as users who came at different times. The free steps above have written all these rows
@@ -208,6 +217,8 @@ def speed(layers, ram):
                         print(f"RES   guessed experts that were needed, per layer: mean {np.mean(g):.2f}: {g}")
                     print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
                     x = six.read_logits()
+                    if turn == 0 and not (np.isfinite(x).all() and (x.std(1) > 0.1).all()):
+                        poor.append(f"logits at {ctx}, {off} further")
                     crc = zlib.crc32(run.astype(np.int64).tobytes()), zlib.crc32(np.ascontiguousarray(x).tobytes())
                     sums.setdefault((ctx, off), []).append(crc), table.setdefault((ctx, off), {}).update({f"{turn} {name}": ms})
                     print(f"RES context {ctx}{f', further: {off}' if off else ''}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
@@ -217,7 +228,7 @@ def speed(layers, ram):
             print(f"RES context {ctx}, {off} further, ms per step: " + "; ".join(f"{k}: {v:.3f}" for k, v in t.items()))
         if turns:
             bad = [k for k, v in sums.items() if len(set(v)) > 1]
-            print(f"RES checksums of {len(turns)} builds at {len(sums)} places, {sum(map(len, sums.values()))} in all: " + (f"DIFFER at {bad}" if bad else "equal"), "FAIL" if bad else "PASS", flush=True)
+            print(f"RES checksums of {len(turns)} builds at {len(sums)} places, {sum(map(len, sums.values()))} in all: " + (f"DIFFER at {bad}" if bad else "equal") + "; the first build's tokens and logits: " + (f"NO BASE at {poor}" if poor else "ok"), "FAIL" if bad or poor else "PASS", flush=True)
         one.close()
 
 
