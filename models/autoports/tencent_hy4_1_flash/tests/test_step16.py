@@ -7,7 +7,7 @@ different times.
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
       T16_TURNS="none; HY41_GUESS=8; HY41_GUESS=8 HY41_STEP16=late; none": these builds one after the other, on the same state,
                       each at 4 places of a window page; "@32768" in a name: this context only. Their checksums are compared,
-                      and the first build has to be worth it: at least 20 different tokens per user in 256 free steps at every context, logits that are numbers
+                      and the first build has to be worth it: at least 20 different tokens per user in 256 free steps at temperature 1 at every context, logits that are numbers
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
                                                HY41_BITS_OUT / HY41_BITS_REF: a checksum of every row after every step, kept / compared with another setting's
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
@@ -27,7 +27,7 @@ from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, HyRef, S
 from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
-from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, Sampling
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
 from models.autoports.tencent_hy4_1_flash.tt.decode.snapshots import Snapshots
@@ -166,6 +166,13 @@ def speed(layers, ram):
                         one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
                         one.d.table[u, ctx // 256 - 1] = own[u][-1]  # the block the steps write stands there once: else a step reads groups it writes, and timing decides the bits
                     one.d._to_all(one.d.table, one.d.pool[3])
+                if turn == 0:  # drawn, not greedy: on this hand-made state greedy text loops at 32K, with one user as with 16 (mode `state`, 1227_162224). Before the greedy steps, which write
+                    # over the rows that the steps below look at, so that their checksums stay
+                    six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, [Sampling(1.0, 1000 + u) for u in range(16)])
+                    drawn = np.stack([six.tokens(six.step()) for _ in range(256)])
+                    kinds = [len(set(x)) for x in drawn.T.tolist()]
+                    poor += [f"tokens at {ctx}"] * (min(kinds) < 20)
+                    print(f"RES context {ctx}: different tokens per user in {len(drawn)} free steps at temperature 1: {kinds}: {'ok' if min(kinds) >= 20 else 'FEWER THAN 20'}", flush=True)
                 six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
                 for _ in range(20):
                     f = six.step()
@@ -180,14 +187,6 @@ def speed(layers, ram):
                 print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
                 if stuck(six.d, f"context {ctx}"):
                     return
-                if turn == 0:  # on to 256 free steps, up to the context's end. No step below looks at these rows
-                    free = [six.tokens(f - i) for i in range(119, -1, -1)]
-                    for _ in range(136):
-                        f = six.step()
-                    free = np.stack(free + [six.tokens(f - i) for i in range(135, -1, -1)])
-                    kinds = [len(set(x)) for x in free.T.tolist()]
-                    poor += [f"tokens at {ctx}"] * (min(kinds) < 20)
-                    print(f"RES context {ctx}: different tokens per user in {len(free)} free steps: {kinds}: {'ok' if min(kinds) >= 20 else 'FEWER THAN 20'}", flush=True)
                 # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
                 # further: a K core first reads the rows of its window's current page (position % 32) by small reads, none at the first place. Behind it, so that the checksums stay.
                 # spread: every user at another place of a page and in one of four pages, as users who came at different times. The free steps above have written all these rows
@@ -235,7 +234,7 @@ def verdict(sums, poor, builds):
     """through check(), so that a difference or a poor base also ends the run with rc 1. Until 2026-12-27 16:30Z it was only printed"""
     n, bad = sum(map(len, sums.values())), [k for k, v in sums.items() if len(set(v)) > 1]
     check(f"checksums of {builds} builds at {len(sums)} places, {n} in all: equal", not bad, f"DIFFER at {bad}" if bad else "", of=n)
-    check("the first build is a base for comparing: at least 20 different tokens per user, logits that are numbers", not poor, f"NOT at {poor}" if poor else "")
+    check("the first build is a base for comparing: at least 20 different tokens per user at temperature 1, logits that are numbers", not poor, f"NOT at {poor}" if poor else "")
 
 
 def state(layers, ram):
@@ -244,7 +243,6 @@ def state(layers, ram):
     from tokenizers import Tokenizer
 
     from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
-    from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
 
     ck, tok, tab, tk = Checkpoint(), Golden("long32k").tokens, tables(ram), Tokenizer.from_file(f"{SNAP}/tokenizer.json")
     N, blocks, ctx, steps, few = 3840, 17, 32768, 256, (6, 9, 15)

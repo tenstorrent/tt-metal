@@ -511,6 +511,14 @@ Is the state itself sound, or does a kernel fault make the loops? `test_step16 s
 (a) from the same state the one-user program says the same 256 greedy tokens for users 6, 9 and 15 as the 16-user program, or their first difference lies where the first two logits are less than 0.1 apart in either program;
 (b) all 16 users with the sampler at temperature 1: at least 20 different tokens each in 256 steps; (c) the text that users 6, 9 and 15 read last and say first is printed. If (a) and (b) hold, the comparisons at 32K count, and the count uses the sampler from then on. If one fails, the final build stops.
 
+**Result: PASS (1227_162224_step16, 2b1e5d33458, 264 s of boards).** The state is that of the speed runs (8bf2da8a).
+- (a) Users 6, 9 and 15: 256 of 256 greedy tokens the same with one user as with 16. No near tie was needed: the first two logits are never closer than 0.93, 0.87 and 0.25 (16 users).
+- (b) At temperature 1 the 16 users have 110, 83, 41, 71, 72, 110, 97, 107, 39, 42, 39, 116, 127, 50, 54, 122 different tokens. The greedy round repeated afterwards gives the same 4,096 of 4,096 tokens.
+- (c) They are loops: user 6 "E[x]E[x]E[x]", user 9 "196196196", user 15 "tt-run`tt-run`", each behind ordinary text of documents and sources.
+- By the rule the comparisons of 1227_130223 and 1227_143248 count at 32K too. 1227_145516 stays recorded as failed at 32K: it was judged by greedy text.
+- What it does not show: both programs read the same state, weights and tables, and the 16-user program wrote that state. A fault that both share would pass (a). That such faults are absent rests on the comparisons with fp32 on real text (long16 today at 131K, the texts above), not on this test. fp32 has not been run on this state, so that the state itself makes the loops is likely, not shown.
+- From now on `speed` counts the tokens of 256 steps at temperature 1, limit 20 as before. They run before the greedy steps, so the checksums should stay as they are; not run on the boards yet.
+
 ### Step times on real contexts: tests/test_real16.py (these become the reported 16-user figures)
 Prompts are read by prefill at their true positions; the steps begin at their ends, with the users at 16 different places of a page.
 - 4K and 32K: 16 different texts, four or five of their own, the others windows of own_131k and own_131k_b in turns. 4K reads 60,280 tokens, 32K 519,032.
