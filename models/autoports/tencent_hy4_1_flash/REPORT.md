@@ -1,4 +1,4 @@
-Status: current: prefill of a million tokens on the final build b65827b9127, then round 2 on the server: checks, speed, API tests, all evals | started at: 2026-12-27T18:17:35Z | next: what the evals find, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: round 2 on the server with the final build b65827b9127: checks, speed, API tests, then all evals | started at: 2026-12-27T18:24:42Z | next: what the evals find, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -84,22 +84,40 @@ for one user at temperature 0.9, against about 160 without (measured on the boar
 
 FPU utilization = FPU floor / measured. With routed experts a chunk also has to read its experts, so the floor of all limits (stage by stage the largest of FPU, DRAM and the links between the chips) is given too.
 
-| One chunk, whole model | Measured, ms | Floor of all limits, ms | Utilization of that | FPU floor, ms | FPU utilization |
-|---|---|---|---|---|---|
-| 128 | 66.3 (62.4 as a prompt) | 34.8 | 0.52 | 3.0 | 0.05 |
-| 512 | 99.4 (100.8 as a prompt) | about 52 | 0.52 | 12.1 | 0.12 |
-| 2048 | 231.7 (256 as a prompt) | about 101 | 0.44 | 49.1 | 0.21 |
+**Final build b65827b9127** (tests/test_p_table.py, 1227_165824_p_table_try and p_table1m, 2026-12-27; one user, real text, chunks of 128, 512 and 2048 as the server cuts them, with its page writes and snapshots, without HTTP, vLLM and tokenizer; 20, 5, 2, 1 and 1 rounds):
 
-Counted up from profiles of six layers (6ccbcdf5d03; PREFILL.md has every part with its floor). Largest gaps at 2048: experts and sparse attention, together half of
-the gap. Without the server: 32,768 tokens 5.03 s (text) and 5.18 s (random tokens); 1,047,808 tokens about 283 s (+-3), FPU utilization 0.11. Plan for the sparse attention and the
-boundary, the largest gaps at long prompts: PREFILL.md. Through the server; the second build on a host whose CPUs were busy with the fp32 reference (load 28-35):
+| Tokens | Prefill, s | First token, s | Tokens/s | FPU floor, s | FPU utilization |
+|---|---|---|---|---|---|
+| 128 | 0.0610 | 0.0678 | 2,100 | 0.0030 | 0.05 |
+| 4096 | 0.490 | 0.498 | 8,360 | 0.0984 | 0.20 |
+| 32768 | 4.61 | 4.62 | 7,110 | 0.832 | 0.18 |
+| 131072 | 21.73 | 21.74 | 6,030 | 3.40 | 0.16 |
+| 1048576 | 266.5 | 266.5 | 3,940 | 31.73 | 0.12 |
+
+Gap part by part, seconds measured (FPU floor), share of the whole gap. The parts are counted up from a profile of six layers at position 0 on the same build; the last row is what the prompt takes beyond them, so it also holds host time and the profile's error (negative at 128):
+
+| Part | 128 | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|---|
+| Experts | 0.0354 (0.0010), 59 % | 0.136 (0.031), 27 % | 1.09 (0.24), 22 % | 4.35 (0.98), 18 % | 34.8 (7.8), 12 % |
+| Sparse attention, as at position 0 | 0.0037 (0.0001), 6 % | 0.067 (0.003), 16 % | 0.54 (0.02), 14 % | 2.15 (0.10), 11 % | 17.2 (0.8), 7 % |
+| Sparse attention's growth with the prefix, host | -0.0043, -7 % | 0.040 (0.002), 10 % | 1.01 (0.05), 25 % | 7.31 (0.29), 38 % | 151.1 (6.8), 61 % |
+| Exchanges between the chips, layer boundary | 0.0080 (0), 14 % | 0.105 (0), 27 % | 0.84 (0), 22 % | 3.37 (0), 18 % | 27.0 (0), 11 % |
+| Matmuls: attention, o_proj, router, shared expert | 0.0123 (0.0015), 19 % | 0.065 (0.049), 4 % | 0.52 (0.40), 3 % | 2.09 (1.58), 3 % | 16.7 (12.7), 2 % |
+| Sliding attention | 0.0029 (0.0004), 4 % | 0.033 (0.013), 5 % | 0.26 (0.11), 4 % | 1.04 (0.42), 3 % | 8.3 (3.4), 2 % |
+| Engram, start, layer 0's MLP, format changes | 0.0017 (0), 3 % | 0.033 (0.001), 8 % | 0.26 (0.01), 7 % | 1.06 (0.04), 6 % | 8.4 (0.3), 3 % |
+| Choice of the 16 experts | 0.0013 (0), 2 % | 0.011 (0), 3 % | 0.09 (0), 2 % | 0.36 (0), 2 % | 2.9 (0), 1 % |
+
+**Why the FPU is not the limit.** The floor of all limits (stage by stage the largest of FPU, DRAM and the links between the chips) is 34.8 ms for a chunk of 128, about 52 for 512 and about 101 for 2048, against 61, 98.6 and 240 ms at position 0: utilization of that floor 0.57 / 0.53 / 0.42.
+At 128 tokens reading the experts' weights alone takes 30.7 of their 35.4 ms. At long prompts the sparse attention scores every earlier group of four tokens for every new token, and a chunk of 2048 takes 240 ms at the start and 608 in the last half of a million. PREFILL.md has every part.
+
+Through the server; the last two builds on a host whose CPUs were busy with the fp32 reference (load 28-35); to be repeated on the final build:
 
 | Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|---|---|---|---|
 | First token, s, 9ce1b20a885 | 0.082 | 0.121 | 0.302 | 0.615 | 1.275 | 5.701 | to measure | to measure |
 | First token, s, 0c4763cf7d0, random tokens | 0.084 | 0.131 | 0.289 | 0.580 | 1.198 | 5.325 | - | - |
 | First token, s, 0c4763cf7d0, real text | 0.102 | - | - | 0.572 | - | 5.140 | 23.893 | to measure |
-| FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.099 | 0.204 | 0.837 | 3.42 | 31.9 |
+| FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.098 | 0.203 | 0.832 | 3.40 | 31.7 |
 
 ## 3. Served speed
 

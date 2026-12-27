@@ -1485,7 +1485,7 @@ Every round gave the same first token.
 | 4,096 | 0.490 (0.487 to 0.493) | 5 | 0.498 | 0.0984 | 0.201 | 0.392 |
 | 32,768 | 4.611 (4.606 to 4.615) | 2 | 4.618 | 0.832 | 0.180 | 3.779 |
 | 131,072 | 21.73 | 1 | 21.74 | 3.404 | 0.157 | 18.33 |
-| 1,048,576 | **to fill in** | 1 | | 31.73 | | |
+| 1,048,576 | 266.46 | 1 | 266.47 | 31.73 | 0.119 | 234.73 |
 
 Milliseconds a chunk of 2,048 by its place, 131,072 tokens: 240 up to 4,096, 272 to 8,192, 287 to 16,384, 307 to 32,768, 334 to 65,536, 367 to 131,072.
 
@@ -1493,14 +1493,14 @@ Milliseconds a chunk of 2,048 by its place, 131,072 tokens: 240 up to 4,096, 272
 
 | Part | 128 | 4,096 | 32,768 | 131,072 | 1,048,576 |
 |---|---|---|---|---|---|
-| Experts | 0.0354 (0.0010), 59 % | 0.136 (0.031), 27 % | 1.088 (0.244), 22 % | 4.35 (0.98), 18 % | 34.8 (7.81) |
-| Sparse attention, as at position 0 | 0.0037 (0.0001), 6 % | 0.067 (0.003), 16 % | 0.537 (0.024), 14 % | 2.15 (0.10), 11 % | 17.2 (0.78) |
-| Sliding attention | 0.0029 (0.0004), 4 % | 0.033 (0.013), 5 % | 0.260 (0.105), 4 % | 1.04 (0.42), 3 % | 8.3 (3.36) |
-| Matmuls: attention, o_proj, router, shared expert | 0.0123 (0.0015), 19 % | 0.065 (0.049), 4 % | 0.523 (0.395), 3 % | 2.09 (1.58), 3 % | 16.7 (12.66) |
-| Exchanges between the chips, with the layer boundary | 0.0080 (0), 14 % | 0.105 (0), 27 % | 0.843 (0), 22 % | 3.37 (0), 18 % | 27.0 (0.00) |
-| Choice of the 16 experts | 0.0013 (0), 2 % | 0.011 (0), 3 % | 0.090 (0), 2 % | 0.36 (0), 2 % | 2.9 (0.00) |
-| Engram, start, layer 0's MLP, format changes | 0.0017 (0), 3 % | 0.033 (0.001), 8 % | 0.264 (0.010), 7 % | 1.06 (0.04), 6 % | 8.4 (0.33) |
-| Sparse attention's growth with the prefix, host (the rest) | -0.0043 (0), -7 % | 0.040 (0.002), 10 % | 1.006 (0.053), 25 % | 7.31 (0.29), 38 % | the time less 115.4 (6.79) |
+| Experts | 0.0354 (0.0010), 59 % | 0.136 (0.031), 27 % | 1.088 (0.244), 22 % | 4.35 (0.98), 18 % | 34.82 (7.81), 12 % |
+| Sparse attention, as at position 0 | 0.0037 (0.0001), 6 % | 0.067 (0.003), 16 % | 0.537 (0.024), 14 % | 2.15 (0.10), 11 % | 17.18 (0.78), 7 % |
+| Sliding attention | 0.0029 (0.0004), 4 % | 0.033 (0.013), 5 % | 0.260 (0.105), 4 % | 1.04 (0.42), 3 % | 8.32 (3.36), 2 % |
+| Matmuls: attention, o_proj, router, shared expert | 0.0123 (0.0015), 19 % | 0.065 (0.049), 4 % | 0.523 (0.395), 3 % | 2.09 (1.58), 3 % | 16.74 (12.66), 2 % |
+| Exchanges between the chips, with the layer boundary | 0.0080 (0), 14 % | 0.105 (0), 27 % | 0.843 (0), 22 % | 3.37 (0), 18 % | 26.98 (0.00), 11 % |
+| Choice of the 16 experts | 0.0013 (0), 2 % | 0.011 (0), 3 % | 0.090 (0), 2 % | 0.36 (0), 2 % | 2.87 (0.00), 1 % |
+| Engram, start, layer 0's MLP, format changes | 0.0017 (0), 3 % | 0.033 (0.001), 8 % | 0.264 (0.010), 7 % | 1.06 (0.04), 6 % | 8.45 (0.33), 3 % |
+| Sparse attention's growth with the prefix, host (the rest) | -0.0043 (0), -7 % | 0.040 (0.002), 10 % | 1.006 (0.053), 25 % | 7.31 (0.29), 38 % | 151.1 (6.79), 61 % |
 
 How to read it:
 - The parts are counted up, not measured in the prompt: the profile of layers 0 to 5 on mixed4k at position 0, scaled to 42 layers (65.8 ms at 128, 225.1 at 2,048, same job), times the prompt's chunks. The last row is
@@ -1511,7 +1511,9 @@ How to read it:
 - FPU floor: tools/prefill_floor.py's cycles, layers 0 to 40 whole and of layer 41 only the state it leaves. REPORT.md's older 0.837 / 3.42 / 31.9 are up to 0.7 % higher; use these.
 - The differences to earlier times of the same prefill (4.741 s at 32,768 in p_fab_mix, 23.29 at 131,072 in p_fpairs) are not gains: other text and another way of calling.
 
-**To fill the last column.** Both commands put one job into the queue; the commit must hold tests/test_p_table.py.
+**The last column:** p_table1m, 27.12. 18:17 to 18:24Z (rc 0, 426 s; tt/ is b65827b9127's). Milliseconds a chunk of 2,048 by its place there: 335 to 65,536, 369 to 131,072, 415 to 262,144, 486 to 524,288, 608 to 1,048,576.
+
+**To measure it again.** Both commands put one job into the queue; the commit must hold tests/test_p_table.py.
 - Only the million, enough if the final build's tt/ is still b65827b9127's (`git diff --stat b65827b9127 COMMIT -- tt` prints nothing): `AT=COMMIT QUIET=600 work/pjob.sh table1m 1000 test_p_table 1048576:1`, about
   7.5 minutes of boards (3 loading, about 4.5 prefill by the old build's 272 to 283 s). Then `cat work/logs/1227_165824_p_table_try.log LOG_OF_THE_JOB > both.log; python tools/prefill_gap.py both.log` prints both tables with five lengths.
 - All five lengths and both profiles, needed if tt/ has changed: `bash work/table_job.sh p_table_final COMMIT`, about 12.5 minutes; it prints both tables itself.
