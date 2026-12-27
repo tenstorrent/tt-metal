@@ -1681,3 +1681,326 @@ and static integration 05:11:22–05:18:54 UTC, .126 h including hooks.
 The agent decomposition used one CPU thread at nice 19, estimated
 .004 h, measured 05:19:49–05:19:53, .001 h. Additional work on the
 CPU probe and reporting to 05:21:30 took .042 h.
+
+**Device check e458f01a029, Dec 27 05:32:16–05:33:24 UTC.**
+Estimated .022 h, measured 68.01 s (.019 h), following about .22 h on
+the queue. The first part of the queue overlapped the agent
+decomposition, documentation and preparation of the next speed tests.
+The test used the prior flags, changing to `--layers 12 19 --modes 4
+--split-key`. All checks passed. T1024 and eight T128 calls agreed
+exactly at the end of the 1M teacher. Both cold layers matched across
+T1024, 512, 256, 128 and 32 and across B16, 8, 6, 4, 2 and 1 at
+prefix 641. All key, value and low-key writes matched the projected
+operands, including every counted tail and packed view tested.
+
+| Layer and source | Q relative | K high | K with low | V | Post relative |
+|---|---:|---:|---:|---:|---:|
+| 5, final 1024 of 1M | .0000827 | .001649 | .0000412 | .001621 | .000268 |
+| 12, cold 1024 | .0000251 | .001623 | .0000364 | .001809 | .002412 |
+| 19, cold 1024 | .0000706 | .001689 | .0000496 | .001701 | .002807 |
+
+L19 post error was .009907 without low K. L5 improved less, from
+.000284. L12 measured 2501.0/1244.7/658.9/323.6/303.0 µs for
+T1024/512/256/128/32 and 155.3/122.2/117.4/114.6/111.7/127.8 µs
+for the six decode buckets in descending order. Final T1024 SDPA
+on L5 took 175.030 ms vs 137.262 ms without low K. If the increment
+scales linearly with context, all six layers would add about 116 s
+per cold 1M prompt. This motivates the following traffic probes.
+
+### Reducing movement of compensated operands
+
+At 1M, mode 4 with low K makes a B1 layer read 768 MiB of K and V.
+The mandatory DRAM time is 1.573 ms, 9.437 ms for six layers, and
+151.0 ms for those layers at B16. One query row of eight heads over
+96 workers needs .065 ms at HiFi4 peak or .259 ms counting the full
+hardware tiles. The last 1024 prompt rows instead need 57.8 ms per
+layer on 110 workers. The current repeated page schedule reads 52.32
+GB and therefore requires at least 102.19 ms. These figures describe
+attention only. All comparisons below hold precision fixed.
+
+* d2c5f5b6238, `CASCADE_ATTENTION_GATHER`, uses independently
+  selectable bits. Bit 1 pulls both normalized operands during the same
+  barrier and only at the 40 projection columns, reducing the read
+  volume by 60%. It retains the completion barrier on the outstanding
+  projection weights. Bit 2 reads the one active user row straight into
+  transposed head order on the worker that consumes it. This removes
+  the separate local transpose. Only the lane that owns the last page
+  needs to fetch K and V for the current token. A full B16 QKV transfer
+  would copy 8.19 MB over 100 workers. Direct pulls need at most 96 ×
+  64 × 64 + 16 × 12 × 64 = 405,504 bytes. The first projection's CB6
+  values occupy at most two slots, immutable until the later mixer
+  barrier. The O projection consumes a subsequent slot or CB62.
+* `CASCADE_GQA_V_WRITER=1` moves V onto the writer's network. The
+  reader keeps both K planes. This allows issuing 32 KiB of each
+  96 KiB page on NoC1 concurrent with the reader, with room to hide
+  a substantial fraction of the 37.77 ms increment in the 1M trial.
+* ce154dd3d8d, `CASCADE_GQA_SHARE=1`, tests a different schedule.
+  Two workers handle adjacent groups of four query heads for the
+  same 32 rows. They share lane, page order and double-buffer phase.
+  One reads high K, one low K, and each reads half the V page.
+  Each issues 48 KiB from its peer after both have completed DRAM.
+  A second sequence counter protects reuse and partial-page cleanup.
+  Seven waves of nine groups retain four pairs and one independent
+  group per wave. The two helper workers keep the original serial
+  treatment of the four remaining heads. For T1024 this lowers the
+  DRAM floor to about 58 ms, 37 streams instead of 65. Each paired
+  worker adds about 5.4 ms at 32 bytes per cycle across 4,781 pages
+  at maximum context, plus two semaphore exchanges per page. Expect
+  a net gain of 10–30 ms if memory stalls dominate. The standalone
+  host schedule test used C++17, GQA_SHARE=1, Q_HEADS=4, KV_LANES=12
+  and PREFILL_WORKERS=100 and 110. All 12,288 and 7,168 cases
+  respectively passed the coverage, stable partner, lane count and
+  double-buffer phase checks.
+
+Estimates .20 h for gather and NoC1 stream, .15 h for paired reuse.
+Preparation and commits 05:26:26–05:34:19 (.131 h) and
+05:34:19–05:37:23 (.051 h), respectively. Trial order chosen to
+measure the independent stream before the more complex paired scheme.
+
+**Device checks.** The tests used mode 4 and split K. FP32
+tensor-parallel reduction, relay setting 11 and return setting 3 stayed
+fixed. The B1 L5 test at position p uses the true FP32 input at p
+and the rounded FP32 prefix K,V. L12 uses the same 1024-row cold
+test as above. Each configuration matched control on all ranks.
+d2c5f5b6238 ran 05:42:59–05:44:09 UTC (estimated .04 h,
+measured .019 h). ce154dd3d8d ran 05:45:36–05:46:29
+(estimated .017 h, measured .015 h). Preceding validation,
+documentation and waiting after 05:37:23 took .093 h before
+the first test.
+
+| Layer, batch and prior positions | Control µs | Paired RMS µs | Direct Q µs | Both µs | Control again µs |
+|---|---:|---:|---:|---:|---:|
+| 5, B1, 0 | 101.22 | 98.40 | 96.38 | 92.81 | 101.18 |
+| 5, B1, 128 | 103.69 | 100.46 | 98.57 | 95.42 | 103.36 |
+| 5, B1, 32768 | 181.24 | 183.24 | 183.26 | 180.03 | 181.06 |
+| 5, B1, 1048575 | 1967.86 | 1970.92 | 1969.71 | 1969.23 | 1969.42 |
+| 12, B1, 641 | 106.29 | 103.26 | 101.49 | 98.57 | 105.83 |
+| 12, B16, 641 through 656 | 154.27 | 188.20 | 143.05 | 165.89 | 154.91 |
+
+The short B1 gain is 7.5–8.4 µs per layer with both settings,
+about 48 µs for all six layers. On the longest B1 example the
+cache reads alone use 80% of theoretical bandwidth. The gather
+is no longer measurable there. For B16, paired RMS replaces an
+efficient ring. Direct Q alone saves 11.5 µs per layer.
+
+| Final L5 SDPA time (ms) | Enabled | Disabled | Enabled again |
+|---|---:|---:|---:|
+| V on writer, T1024 | 151.976 | 174.238 | 153.241 |
+| Paired readers, T1024 | 153.981 | 174.671 | 154.242 |
+| V on writer, T128 | 23.996 | 23.550 | 23.447 |
+| Paired readers, T128 | 23.990 | 23.636 | 23.917 |
+
+Both reduce the T1024 cost by 20–22 ms. V on writer has the
+slightly better measured result with simpler synchronization.
+A linear extrapolation over all six layers and all chunks saves
+66 s per cold 1M prompt for V on writer. This is a component
+estimate. No comparable gain appeared at T128 with a full cache.
+
+cf89e8255c1 adds an automatic gather selector and a separate
+mixed and inactive test. The repeated pair of kernels visits each
+active count in each of six buckets on randomly placed users.
+Physical pages are shuffled, with a zero page reserved to detect
+stray writes. All active rows must match separate B1 computations
+and every page must remain identical to a known T1024 prefill.
+Only the two largest occupancies in each bucket are timed. Cold
+SDPA schedule comparisons now alternate control, V on writer,
+paired readers, V on writer and control. Estimated .09 h including
+the test implementation and launch. Preparation 05:46:02–05:47:50 UTC
+took .030 h, overlapping the end of the paired test and the start
+of the precision study.
+
+### Score alignment and residual value error, Dec 27 UTC
+
+The split K trial still had .002412/.002807 relative post error on
+cold L12 and L19. To distinguish the remaining sources I held all
+incoming activations fixed. `tt.attention_probabilities` uses the same
+agent history and twelve diagnostic positions as `cache_condition.py`.
+It reconstructs Q,K,V and O from original FP32 operands. On these
+1024-row prompts the 12 page stripes hold at most one 128-row page
+each. The numerator matmul consumes each unnormalized exponential.
+The denominator keeps the FP32 sum. The probe therefore rounds
+the numerator on each page before adjusting for the global maximum.
+
+The P estimate uses TF32 truncation, and separately tests rounding
+to nearest. The JIT chooses TF32 on unpack of a Float32 source
+with FP32 destination accumulation and B-format exponents.
+The QK arithmetic estimate uses the inferred HiFi4 K8 alignment
+model in `reference.face_alignment` on the high product and, with
+`--all-terms`, on every score product. Projection and SFPU errors
+are omitted. These are diagnostic estimates, not hardware results.
+
+| Change | L12 update | L19 update |
+|---|---:|---:|
+| Round V alone | .000731 | .000616 |
+| Truncate P alone | .000229 | .000271 |
+| Round P alone | .000059 | .000052 |
+| Split Q,K, no alignment or P,V rounding | .000032 | .000031 |
+| Include QK alignment | .002810 | .002544 |
+| Include QK alignment and V rounding | .002934 | .002618 |
+| Include QK alignment and P truncation | .002804 | .002564 |
+| QK alignment, P truncation, V rounding | .002932 | .002637 |
+
+These are means of the twelve per-row relative L2 errors. Correcting
+P alone has almost no effect on the last row of this comparison.
+Correcting V alone would reduce it by .000128/.000073. A second
+P or V matmul costs another 14.45 ms at peak on T1024 at the 1M
+limit per layer. A low V plane additionally needs 269,778,944
+bytes per rank per layer at 8233 physical pages, .524 ms DRAM time
+for B1 at 1M, and 34.1 ms of DRAM time in the current repeated
+T1024 traversal. Both interventions together require at least two
+extra matmuls to keep the two first-order products.
+
+The larger opportunity is suppression of QK high-product alignment
+error. In mode 4, `CASCADE_QUERY_BITS` changes the high query from
+BF16 nearest to the indicated number of fractional bits on a grid
+shared by eight channels. The low query is still the BF16 residual.
+This adds no matmul or DRAM traffic. `CASCADE_KEY_BITS` similarly
+changes K on split layers. Coarse splits make the fourth product
+essential. With a key grid the kernel includes Q low × K low in
+the same FP32 score accumulator, with no additional KV storage.
+Its extra FPU work is 14.45 ms at peak on the final T1024.
+The host's existing million-position teacher cache is prepared on
+the same grid. L5 queries and all KV updates in the last 1024
+positions continue to use the real TT projection.
+
+| Q/K bits and products | L12 post | L19 post |
+|---|---:|---:|
+| 0/0, three | .001612 | .001648 |
+| 3/0, three | .000769 | .000906 |
+| 4/0, three | .000762 | .000997 |
+| 4/4, omit both-low term, negative control | .003531 | .003027 |
+| 4/4, four | .000436 | .000443 |
+| 4/4, four with perfect V and P | .000142 | .000124 |
+
+The table includes all modeled alignment terms, using the same
+agent history and mean per-row metric. The 4/4 setting has enough
+predicted gain to revisit V precision after qualification.
+
+**Ordering control.** The next CPU study uses rows 43, 128,
+213, 299, 384, 469, 555, 640, 725, 811, 896 and 981 of the
+same 1024-row cold input at `8df9c01ca0f` as the device probe.
+Its L12 cross-order comparison failed on 14 of 393216 probabilities
+at absolute tolerance 5e-6 and relative tolerance 1e-5. Comparing
+FP32 softmax computed by scaling before shifting with the device
+order of shifting before scaling gave a maximum absolute
+difference .00014269 at a raw dot product of 120623.84. Maximum
+absolute raw product was 190452.30. Each paged decomposition
+separately agrees with the direct global softmax using its own
+order at the same tolerances. L19's maximum cross-order difference
+was .00000492. The mean relative post effect of the order alone
+was .00000065 at L12 and .00000122 at L19. The diagnostic retains
+the strict cross-order assertion after printing the measurements.
+Use `--from-tail --all-terms --third-query` and these `--positions`,
+with `--layers 12` and `--layers 19` separately.
+
+| Q/K bits on cold sample | L12 post | L19 post |
+|---|---:|---:|
+| 0/0, three | .002289 | .002774 |
+| 3/0, three | .001249 | .001241 |
+| 4/0, three | .001333 | .001374 |
+| 4/4, four | .001006 | .000499 |
+| 4/4, three with rounded sum | .001029 | .000556 |
+| 4/5, four | .000993 | .000468 |
+| 4/5, three with rounded sum | .001011 | .000490 |
+| 3/5, four | .000984 | .000474 |
+| 3/5, three with rounded sum | .000999 | .000499 |
+
+Here post is relative L2 over all selected rows together. A third
+query operand `BF16(Q_hi + Q_lo)` can replace the two products
+against K low by one product. It only rounds the Q component
+paired with the small key residual. The optimistic saving is one
+full QK product, about 44 s over all six layers of a 1M cold
+prompt if the kernel is compute bound, versus preparing the
+third operand once per 32 queries per worker.
+
+CPU studies used one thread at nice 19. Estimated .10 h for the
+agent study and .10 h per projection option. The first two CPU
+trials ran 05:48:50–05:49:19 (.008 h) and 05:49:32–05:51:35
+(.034 h). Initial diagnosis, tests and implementation overlapped
+those trials from 05:47:19 through 05:51:24 for Q (746896e7374)
+and 05:51:09–05:52:37 for K (e8cce12f3ea), .068 and .024 h
+respectively. CPU checks of K packing used 8193 rows, zeros and
+all bit widths. The 4-bit decomposition lost .0000367 relative
+L2 on this random input. The third-operand study was estimated
+at .10 h. The cross-order comparison failed after 7.08 s
+(.002 h). The independent ordering and operand diagnostics took
+146.54 s (.041 h) from 05:54:20. Diagnosis, analysis, staging and
+documentation starting 05:53:06 overlap the CPU measurements.
+
+The above includes work through 05:59:12 (.102 h), including
+the initial standalone code for the rounded third operand.
+e31a67d400b exposes `CASCADE_ROUND_QUERY=1` with coarse K. The
+SFPU adds the high and low operands once per query. It packs
+the result in CB58 (4 BF16 tiles/8 KiB per query tile), shared
+over the entire KV stripe. Each dot product uses the high and
+low Q components against K high. The third product uses the
+rounded query against K low. Expected gain at long context
+depends on how much of the fourth product's 14.45 ms floor is
+visible. Additional test setup and commit 05:59:12–06:00:37,
+.024 h including hooks.
+
+### Conditional score estimates on longer histories
+
+`tt.attention_pairs` measures a conditional approximation on the last
+16384 positions captured at 8df9c01ca0f. Reproject FP32 Q,K,V from
+actual incoming residuals for each layer. Place the last prompt chunk
+in context, selecting suffix rows 15872, 15903, 15904, 15999, 16000,
+16001, 16031, 16032, 16127, 16256, 16351 and 16383. The first four
+are prefill rows. The rest are decode. These probes use the complete
+16384-row suffix as context, omitting prior history. The distinct
+`--full` option includes all inherited cache pages before that suffix.
+
+First compute complete FP32 attention and a V-only rounding control.
+For score perturbations, retain the highest-mass 128 keys per query
+head and stratify another 384 samples over the remaining mass.
+Reweight by the modeled score changes. Approximately 44.4%/54.1%
+of L12/L19 probability is estimated by stratification. The largest
+absolute dot products were 182894 and 5308. Changing the sample
+from 32 exact and 64 stratified to 128 exact and 384 stratified
+preserved the ranking of the two rounded 5-bit K variants. Their
+score-effect estimates move with sampling, so these comparisons
+are directional. The paired product model matched an independent
+matrix implementation to 3.82e-6 maximum absolute on 34 random
+queries with seven keys each.
+
+| Bits and products | L12 post, scores only | L19 post, scores only | L12 plus V rounding | L19 plus V rounding |
+|---|---:|---:|---:|---:|
+| Exact QK | 0 | 0 | .000720 | .000150 |
+| 4/5, four | .000050 | .000045 | .000717 | .000157 |
+| 4/5, rounded third | .000079 | .000080 | .000720 | .000172 |
+| 3/5, four | .000072 | .000080 | .000720 | .000169 |
+| 3/5, rounded third | .000102 | .000098 | .000724 | .000180 |
+
+All columns use relative L2 of the concatenated selected post
+rows. The ordering of high-score choices favors testing 4/5,
+with either three or four products, ahead of 3/5. With these
+grids, the next avoidable error is V storage. This conclusion
+is conditional on the measured inputs and omits propagation.
+Estimate .12 h. Script development and review 06:00:37–06:03:17
+(.044 h) plus two overlapping nice 19 CPU probes of .008 h
+and .019 h. An independent paired-product cross-check ran in
+parallel with code review about 06:07:32–06:07:42, .003 h.
+
+### Optional compensated V
+
+aa6c74bae36 introduces `CASCADE_SPLIT_VALUES`, a subset of
+`CASCADE_SPLIT_KEYS`. Selecting all six layers costs 1,618,673,664
+additional bytes per chip at 8233 pages. The final four columns of
+the 80-tile QKV projection already contain the low V component.
+In decode the tail owner gathers these columns for its own row,
+commits the paged write and, for local appends, inserts them before
+publishing the page to the mixer. In prefill the wide projection,
+aligned and partial writes and packed offsets use the same layout.
+The reader, writer and paired-reader options share an invariant
+high-then-low order for both operand buffers. Zero padding applies
+to both V planes, including the final partial page. The masked,
+early, regular and grouped matrix products accumulate P times both
+V components in FP32 before any online rescaling or normalization.
+The prefill mask buffer holds one complete mask to accommodate the
+extra value storage. No extra projection or cache positions are
+introduced. The 1M T1024 peak costs are the additional V matmul
+and traffic reported above. At B1/32768 each selected layer adds
+16.384 µs of mandatory reads. Estimated .30 h. Staging and commit
+06:03:18–06:07:58 UTC, .078 h. The standalone test additionally
+checks the fourth plane's exact projection agreement and inactive
+cache sentinels.

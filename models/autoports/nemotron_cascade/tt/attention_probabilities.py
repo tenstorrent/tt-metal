@@ -36,13 +36,14 @@ def qk(q, k, aligned):
     return score
 
 
-def probabilities(logits, mask, bits, rounding):
+def probabilities(logits, mask, bits, rounding, pre_scaled=False):
     # At <=1024 tokens all 128-key pages occupy distinct online lanes.
     # The numerator matmul sees each exponential before renormalization.
+    scale = 1 if pre_scaled else 128**-0.5
     scores = logits.masked_fill(mask, -torch.inf).unflatten(-1, (-1, 128))
     maxima = scores.amax(-1, keepdim=True).clamp_min(-1e20)
-    numer = ((scores - maxima) * (128**-0.5)).exp()
-    factors = ((maxima - maxima.amax(-2, keepdim=True)) * (128**-0.5)).exp()
+    numer = ((scores - maxima) * scale).exp()
+    factors = ((maxima - maxima.amax(-2, keepdim=True)) * scale).exp()
     total = (factors * numer).sum((-2, -1), keepdim=True)
     if bits:
         q = torch.exp2((exponent(numer) - bits).float().clamp_min(-126))
@@ -63,7 +64,14 @@ def run(a, index):
     ideal = qk(q, k, False)
     base = ideal.masked_fill(mask, -torch.inf)
     truth = (base * (128**-0.5)).softmax(-1)
-    torch.testing.assert_close(probabilities(ideal, mask, 0, False), truth, atol=5e-6, rtol=1e-5)
+    torch.testing.assert_close(probabilities(ideal * (128**-0.5), mask, 0, False, True), truth, atol=5e-6, rtol=1e-5)
+    shifted = ((base - base.amax(-1, keepdim=True)) * (128**-0.5)).softmax(-1)
+    torch.testing.assert_close(probabilities(ideal, mask, 0, False), shifted, atol=5e-6, rtol=1e-5)
+    # The two orderings can differ measurably when scores are large.
+    # Keep the original strict cross-order comparison after diagnostics.
+    d = (shifted - truth).abs()
+    pos = torch.unravel_index(d.argmax(), d.shape)
+    print("ordering", index, float(d.max()), float(ideal[pos]), float(ideal.abs().max()), flush=True)
     target = torch.einsum("pght,gtd->pghd", truth, v).flatten(1)
     update = F.linear(target, ow)
     post = x + update
@@ -82,28 +90,38 @@ def run(a, index):
             float(((logits - ideal) * truth).abs().sum(-1).mean() * (128**-0.5)),
         ]
 
+    case("shift only", ideal, v)
     case("V only", ideal, rounded_v)
     case("P only", ideal, v, 10)
     case("P nearest", ideal, v, 10, True)
     case("P 7b", ideal, v, 7)
     case("PV", ideal, rounded_v, 10)
     print("Storage", index, out, flush=True)
-    for bq, bk in (
+    grids = (
         [(0, 0), (3, 0), (4, 0), (3, 3), (2, 0), (5, 0), (4, 4), (0, 3)]
         if a.all_terms
         else [(0, 0), (3, 0), (0, 3), (5, 0), (0, 5), (3, 3)]
-    ):
+    )
+    if a.third_query:
+        grids = [(0, 0), (4, 4), (3, 0), (4, 0), (5, 5), (4, 5), (3, 5)]
+    for bq, bk in grids:
         qh, ql = grid(q, bq, 8)
         kh, kl = grid(k, bk, 8)
         raw = qk(qh, kh, False)
         modeled = qk(qh, kh, True)
-        low = qk(ql, kh, a.all_terms) + qk(qh, kl, a.all_terms)
+        low_q = qk(ql, kh, a.all_terms)
+        low = low_q + qk(qh, kl, a.all_terms)
         second = qk(ql, kl, a.all_terms)
         tag = f"q{bq}k{bk}"
         case(tag, modeled + low, v)
         case(tag + " all terms", modeled + low + second, v)
         case(tag + " second PV", modeled + low + second, rounded_v, 10)
         case(tag + " PV", modeled + low, rounded_v, 10)
+        if a.third_query and bq and bk:
+            rounded = (qh + ql).bfloat16().float()
+            three = modeled + low_q + qk(rounded, kl, a.all_terms)
+            case(tag + " compensated", three, v)
+            case(tag + " compensated PV", three, rounded_v, 10)
         if not (bq or bk):
             case("split rounding", raw + qk(ql, kh, False) + qk(qh, kl, False), v)
             case("QK only", modeled + low, v)
@@ -113,6 +131,7 @@ def run(a, index):
             case("QK PV nearest", modeled + low, rounded_v, 10, True)
         print("QK", index, tag, out[tag], flush=True)
     print(json.dumps(dict(index=index, results=out)), flush=True)
+    torch.testing.assert_close(probabilities(ideal, mask, 0, False), truth, atol=5e-6, rtol=1e-5)
 
 
 if __name__ == "__main__":
@@ -124,6 +143,7 @@ if __name__ == "__main__":
         "--positions", nargs="+", type=int, default=[784, 785, 787, 807, 808, 883, 538, 536, 564, 561, 556, 811]
     )
     p.add_argument("--all-terms", action="store_true")
+    p.add_argument("--third-query", action="store_true")
     p.add_argument("--from-tail", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(1)
