@@ -132,7 +132,7 @@ inline void _llk_unpack_AB_compressed_custom_mm_mop_config_()
  * Records the per-format unpack sequences into the replay buffer, sets the unpacker X ends, and loads the per-format
  * SrcA tile-size increments (SCRATCH_SEC0-2) and tile descriptors (GPRs PERF_UNPACK_NUM_TILES_1-3) the execute uses.
  *
- * @tparam transpose: Transpose the SrcA read, values = <true/false>
+ * @tparam transpose: Transpose the SrcA read, values = <true/false>. Not with full_in0, as in the math init.
  * @tparam clear_src: Zero both SrcB banks once here, values = <true/false>. Power only. No default: it must match the
  *                    clear_src of the math init, which gives back the first cleared bank.
  * @tparam full_in0: The activation (SrcB) tiles are [32, 32], values = <true/false>; false is [{1, 2, 4, 8}, 32].
@@ -150,6 +150,8 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
     namespace hcfg = hal::cfg;
     namespace adc  = hal::counters::adc;
 
+    // The math walk of a [32, 32] in0 tile takes the in1 faces as they are stored, see the math init.
+    static_assert(!full_in0 || !transpose, "compressed custom_mm: a [32, 32] in0 tile has no transpose");
     if constexpr (full_in0)
     {
         LLK_ASSERT(unpB_face_r_dim == FACE_R_DIM, "compressed custom_mm: a [32, 32] in0 tile has 16-row faces");
