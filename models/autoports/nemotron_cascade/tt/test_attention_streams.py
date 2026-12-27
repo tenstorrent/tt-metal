@@ -23,7 +23,7 @@ def variants(root, schedules):
     for name in schedules:
         if name in result:
             continue
-        if name == "b1":
+        if name in ("b1", "multi"):
             result[name] = root
             continue
         path = Path.cwd() / f"streams-{name}"
@@ -44,10 +44,15 @@ def variants(root, schedules):
     return result
 
 
-def measure(mesh, pool, weights, x, pages, table, context, batch, mode, paths):
+def measure(mesh, pool, weights, x, pages, table, context, batch, mode, paths, mixed=False):
     meta = torch.full((16, 2), -1, dtype=torch.int32)
     meta[:batch, 0] = torch.arange(batch)
     meta[:batch, 1] = context
+    if mixed:
+        # Preserve the first row to check against B1. Keep enough simultaneous
+        # short rows to exercise both readers at once in adaptive groups.
+        for i in range(1, batch):
+            meta[i, 1] = context // (2 ** (i % 4))
     state = ttnn.to_device(host_tensor(mesh, meta.view(1, 32)), mesh)
     inputs = layer.upload(mesh, x, dtype=ttnn.float32)
     output = layer.upload(mesh, torch.full_like(x, float("nan")), dtype=ttnn.float32)
@@ -76,6 +81,8 @@ def measure(mesh, pool, weights, x, pages, table, context, batch, mode, paths):
     for name, directory in paths:
         if any(s == "b1" for s, _ in paths):
             os.environ["CASCADE_GQA_B1_STREAM"] = "1" if name == "b1" else "8"
+        if any(s == "multi" for s, _ in paths):
+            os.environ["CASCADE_GQA_MULTI_STREAM"] = "1" if name == "multi" else "8"
         layer.KERNELS = directory
         pair()
         obs = download(output, 2688)[:, :batch]
@@ -85,8 +92,19 @@ def measure(mesh, pool, weights, x, pages, table, context, batch, mode, paths):
         torch.testing.assert_close(obs, expected, rtol=0, atol=0)
         us = timing(mesh, pair, batch)
         torch.testing.assert_close(download(output, 2688)[:, :batch], expected, rtol=0, atol=0)
-        floor = context * batch * len(cache) * 256 / 512e3
-        print("step", mode, batch, context, name, "us", round(us, 3), "KV floor", round(floor, 3), flush=True)
+        floor = int(meta[:batch, 1].sum()) * len(cache) * 256 / 512e3
+        print(
+            "mixed" if mixed else "step",
+            mode,
+            batch,
+            context,
+            name,
+            "us",
+            round(us, 3),
+            "KV floor",
+            round(floor, 3),
+            flush=True,
+        )
     return expected
 
 
@@ -117,9 +135,13 @@ def execute(mesh, args):
                 pages.append(layer.upload(mesh, raw))
             for mode in args.modes:
                 solo = None
-                for b in (1, 16):
+                for b in (1, 2, 4, 6, 8, 16) if args.all_buckets else (1, 16):
                     paths = [("current", root)]
-                    if mode == args.modes[-1] and (b == 1 or args.test_batch):
+                    if (
+                        mode == args.modes[-1]
+                        and (b == 1 or args.test_batch)
+                        and not (b == 1 and args.schedules == ["multi"])
+                    ):
                         paths.extend((name, directories[name]) for name in args.schedules)
                         paths.append(("current", root))
                     obs = measure(mesh, pool, weights, x, pages, table, context, b, mode, paths)
@@ -127,6 +149,9 @@ def execute(mesh, args):
                         solo = obs
                     else:
                         torch.testing.assert_close(obs[:, :1], solo, rtol=0, atol=0)
+                        if args.mixed:
+                            mixed = measure(mesh, pool, weights, x, pages, table, context, b, mode, paths, mixed=True)
+                            torch.testing.assert_close(mixed[:, :1], solo, rtol=0, atol=0)
                 print("solo exact", mode, context, flush=True)
     finally:
         layer.KERNELS = root
@@ -139,9 +164,11 @@ if __name__ == "__main__":
         "--modes", nargs="+", choices=("00", "44", "45", "45r", "45v", "45rv"), default=["00", "45", "45r", "45rv"]
     )
     p.add_argument(
-        "--schedules", nargs="+", choices=("writer", "reader", "stagger", "b1"), default=["writer", "stagger"]
+        "--schedules", nargs="+", choices=("writer", "reader", "stagger", "b1", "multi"), default=["writer", "stagger"]
     )
     p.add_argument("--test-batch", action="store_true")
+    p.add_argument("--mixed", action="store_true")
+    p.add_argument("--all-buckets", action="store_true")
     p.add_argument("--index", type=int, default=12)
     args = p.parse_args()
     if any(c < 0 or c >= 65792 for c in args.contexts):

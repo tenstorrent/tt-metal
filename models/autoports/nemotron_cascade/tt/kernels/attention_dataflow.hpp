@@ -20,6 +20,9 @@ constexpr uint32_t tile_order(uint32_t j, uint32_t core, bool split) {
 #ifdef GQA_B1_STREAM
 static_assert(BATCH_SIZE == 1 && GQA_B1_STREAM > 0 && GQA_B1_STREAM <= 8);
 constexpr bool split_kv(uint32_t pages, uint32_t slots) { return pages > slots * GQA_B1_STREAM; }
+#elif defined(GQA_MULTI_STREAM)
+static_assert(BATCH_SIZE > 1 && GQA_MULTI_STREAM > 0 && GQA_MULTI_STREAM <= 8);
+constexpr bool split_kv(uint32_t pages, uint32_t slots) { return pages > slots * GQA_MULTI_STREAM; }
 #else
 constexpr bool split_kv(uint32_t pages, uint32_t slots) { return pages > slots * 8; }
 #endif
