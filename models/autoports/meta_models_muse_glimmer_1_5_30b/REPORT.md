@@ -1,17 +1,17 @@
-**Status:** current item: build b15 (534fa47e450: global and sliding attention's products with K and V at HiFi2 in prefill; 1M prompt 453 and 458 s for 513 and 518): short checks, sweeps, then the gated evals again; the tables below are b14's until they are done | started: 2026-12-27T10:43Z | next: accuracy at 524K | decode DRAM utilization (batch 1, 32K): 0.986 (14.32 ms, HiFi3)
+**Status:** current item: final tables on build b15, the build to ship (534fa47e450: global and sliding attention's products with K and V at HiFi2 in prefill; 1M prompt 453 and 458 s for 513 and 518): every gate is met on it; accuracy at 524K within the bounds, recall at 1M complete | started: 2026-12-27T15:00Z | next: cleanup, final review of this report | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-All measured on build b14 (6ba61a64948) with the settings it ships with.
+All measured on build b15 (534fa47e450) with the settings it ships with.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
-| API parameter tests | 22/22, no waivers | 22/22 | **met** | 6ba61a64948 |
-| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.6 % (14.32 ms per step) | **met** | 6ba61a64948, measured offline |
-| Served 128/128, 1 user: tokens/s | at least 21.1 | 123 ± 7 | **met** | 6ba61a64948 |
-| Served 128/128, 1 user: first token | at most 94 ms | 27.8 ms (25.9 to 30.8) | **met** | 6ba61a64948 |
-| DeepSWE v1.1, 20 tasks | at least 11 | 17, the same after the audit | **met** | 6ba61a64948 |
-| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 6ba61a64948 |
+| API parameter tests | 22/22, no waivers | 22/22 | **met** | 534fa47e450 |
+| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.5 % (14.33 ms per step) | **met** | 534fa47e450, measured offline |
+| Served 128/128, 1 user: tokens/s | at least 21.1 | 157 ± 14 | **met** | 534fa47e450 |
+| Served 128/128, 1 user: first token | at most 94 ms | 27.2 ms (25.9 to 32.7) | **met** | 534fa47e450 |
+| DeepSWE v1.1, 20 tasks | at least 11 | 15, the same after the audit | **met** | 534fa47e450 |
+| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 534fa47e450 |
 
 ## Served builds
 | build | commit | API tests | GPQA-10 | SWE-bench Pro short | 128/128, 1 user | note |
@@ -30,6 +30,7 @@ All measured on build b14 (6ba61a64948) with the settings it ships with.
 | b12 | 25b93d664c8 | not run | not run | not run | **138 ± 8 tok/s, first token 27.0 ms** (25.7 to 29.3), 40 requests | the second review's findings fixed; determinism probe passed; logit_bias and min_p checked live; **the soak did not finish**: the server hung up an idle connection just as the client sent its next request on it (see Setup faults); stopped there, b13 follows |
 | b13 | 07fe9bc682f | not run | not run | not run | not run | short prompts share a prefill chunk; board tests only, replaced by b14 before it was served |
 | b14 | 6ba61a64948 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **123 ± 7 tok/s, first token 27.8 ms** (25.9 to 30.8), 40 requests; on natural text 156 ± 10, 27.5 ms | a request's rows as one attention tile, the window's start; determinism probe passed, 14 of 14; **soak: 315 of 315 replies equal to plain decoding**; logit_bias and min_p checked live; cold first token 0.27 / 1.09 / 4.61 s at 2K / 8K / 32K; mixed load: 15 users 29.9 tok/s each with one 32K arrival (first token 5.3 s), 12 users 12.7 with four at once (5.4 to 21.5 s), worst 5 s 5.4 |
+| **b15** | 534fa47e450 | **22/22** | 8/10 [49.0, 94.3]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **157 ± 14 tok/s, first token 27.2 ms** (25.9 to 32.7), 40 requests; on natural text 176 ± 14, 27.6 ms | **the build to ship.** The products with K and V in prefill at HiFi2 (a 1M prompt in 453 and 458 s, not 513 and 518); decode as in b14; the parser logs what it leaves out, launch.sh keeps the last log. Determinism probe passed, 14 of 14; **soak: 315 of 315 replies equal to plain decoding**; logit_bias and min_p checked live; cold first token 0.26 / 1.10 / 4.58 s at 2K / 8K / 32K; mixed load: 15 users 29.1 tok/s each with one 32K arrival (first token 5.3 s), 12 users 12.5 with four at once (5.3 to 21.2 s), worst 5 s 5.4. The second GPQA miss, gpqa-091, was also missed on b2 and b8, with the same answer |
 
 The 128/128 rates of b2 to b7 are means of 5 requests. With speculation (b4 on) one request runs at 77 to 587 tok/s, depending on how predictable its reply is, so 5 requests cannot tell 113 from 135: b7 and b8 have the same decode
 code. From b8 on: 40 requests, ± the standard error. The first token does not have this problem.
@@ -62,10 +63,14 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 ## Long evals
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
 |---|---|---|---|---|---|---|---|
-| DeepSWE v1.1, 20 tasks | **b14** | **17/20 = 85.0 %** [64.0, 94.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 0.96 h | 337 with 4 agents, tool time included | 0 of 132038 |
-| Terminal-Bench 2.1, 10 tasks | **b14** | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.42 h | 180 with 4 agents, tool time included | 0 of 49977 |
-| GPQA Diamond, all 198 | **b14** | **181/198 = 91.4 %** [86.7, 94.6] | report only | none | 0.53 h | 868 with 16 users | 0 of 77021 |
-| AA-Omniscience v1.1, 300 public questions | **b14** | **index -3.3** [-11.0, 4.3]; correct 21.7 % [17.4, 26.7], hallucination rate 31.9 % [26.3, 38.1] | report only | -5.9 (full private set, other grader) | 0.31 h, grading included | 859 with 16 users | 0 of 45263 |
+| DeepSWE v1.1, 20 tasks | **b15** | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 0.91 h | 330 with 4 agents, tool time included | 0 of 128124 |
+| Terminal-Bench 2.1, 10 tasks | **b15** | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.57 h | 124 with 4 agents, tool time included; the last task alone for 17 min | 0 of 46995 |
+| GPQA Diamond, all 198 | **b15** | **178/198 = 89.9 %** [84.9, 93.4] | report only | none | 0.45 h | 948 with 16 users | 0 of 64448 |
+| AA-Omniscience v1.1, 300 public questions | **b15** | **index -1.7** [-9.3, 6.0]; correct 21.7 % [17.4, 26.7], hallucination rate 29.8 % [24.3, 35.9] | report only | -5.9 (full private set, other grader) | 0.34 h, grading included | 873 with 16 users | 0 of 50055 |
+| DeepSWE v1.1, 20 tasks | b14 | **17/20 = 85.0 %** [64.0, 94.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 0.96 h | 337 with 4 agents, tool time included | 0 of 132038 |
+| Terminal-Bench 2.1, 10 tasks | b14 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.42 h | 180 with 4 agents, tool time included | 0 of 49977 |
+| GPQA Diamond, all 198 | b14 | **181/198 = 91.4 %** [86.7, 94.6] | report only | none | 0.53 h | 868 with 16 users | 0 of 77021 |
+| AA-Omniscience v1.1, 300 public questions | b14 | **index -3.3** [-11.0, 4.3]; correct 21.7 % [17.4, 26.7], hallucination rate 31.9 % [26.3, 38.1] | report only | -5.9 (full private set, other grader) | 0.31 h, grading included | 859 with 16 users | 0 of 45263 |
 | DeepSWE v1.1, 20 tasks | b10 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.02 h | 296 with 4 agents, tool time included | 0 of 135238 |
 | Terminal-Bench 2.1, 10 tasks | b10 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.41 h | 180 with 4 agents, tool time included | 0 of 46160 |
 | AA-Omniscience v1.1, 300 public questions | b10 | **index -6.0** [-13.7, 1.7]; correct 20.0 % [15.9, 24.9], hallucination rate 32.5 % [26.9, 38.7] | report only | -5.9 (full private set, other grader) | 0.39 h, grading included | 775 with 16 users | 0 of 50999 |
@@ -73,6 +78,13 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 | Terminal-Bench 2.1, 10 tasks | b7 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.49 h (estimated 1.7 h) | 171 with 4 agents, tool time included | 0 of 54494 |
 | GPQA Diamond, all 198 | b7 | **179/198 = 90.4 %** [85.5, 93.8] | report only | none | 0.64 h | 709 with 16 users | 0 of 120555 |
 | AA-Omniscience v1.1, 300 public questions | b7 | **index -3.0** [-10.7, 4.7]; correct 21.7 % [17.4, 26.7], hallucination rate 31.5 % [25.9, 37.7] | report only | -5.9 (full private set, other grader) | 0.41 h, grading included | 707 with 16 users | 0 of 79639 |
+
+b15: DeepSWE 1683 requests, none flagged, every reply a complete tool call; Go 4/6, TypeScript 5/6, Python 5/6, Rust 1/1, JavaScript 0/1; no agent timeout, harness error or preemption. Failed: scc-bounded-memory-spilling, psd-tools-blend-range-api, pebble-durability-wait-apis, kea-atomic-signal-selectors,
+testem-per-launcher-reports, each failed by an earlier build too. Largest context 280,183 tokens (median 154,785), 98.9 % of the prompt tokens from the prefix cache; 3.1 tokens per cycle and user. The audit stopped at dasel-html-document-format: it asked for the versions of `golang.org/x/net`, then wrote its reader with the standard library; clean.
+Terminal-Bench: 215 requests; failed: raman-fitting, as on every build; the audit stopped at mteb-retrieve and sam-cell-seg, both read and clean, for the reasons given under b7; 3.1 tokens per cycle and user.
+GPQA: Biology 15/19, Chemistry 81/93, Physics 82/86; no capped reply. Against b14, 6 questions were right only there and 3 only here (p = 0.51). gpqa-079, capped on b7 and b14, was answered, and rightly; its broken characters stand within runs of `???`, as on b7 (below). The other flags: a DNA sequence, Russian words, the symbol `<|w|>`. 1.8 tokens per cycle and user.
+Omniscience: no preemption; two replies without an answer, both counted as not correct, both compared with fp32 on the served tokens (reference/odd_omni_b15.py) and **both the model's own**. omni-289 lists invented case names and repeats the list of about 80 up to the 120,000-token cap: over the first 9,000 tokens
+the served ones are draws from fp32's distribution (z -0.6), and from token 3,500 on the next token of the list is the only one in fp32's top_p set at every position. omni-002 ended inside a sentence, behind `"An`: fp32 gives `<|eot|>` 1.2 % there (ten tokens above it, together under 79 %, so inside its top_p set), and the 2,687 tokens before are ordinary draws (z +0.6). The "garbled" flags are foreign words quoted on purpose; 23 replies were graded correct without the gold answer in them. 1.9 tokens per cycle and user.
 
 b14: DeepSWE 1678 requests; Go 5/6, TypeScript 5/6, Python 6/6, Rust 1/1, JavaScript 0/1; no agent timeout, harness error or preemption; no solve reaches for upstream code. Failed: scc-bounded-memory-spilling,
 arktype-json-schema-refs-dependencies, testem-per-launcher-reports. Largest context 334,015 tokens (median 150,495), 98.9 % of the prompt tokens of the tasks from the prefix cache; 3.2 tokens per cycle and user. One reply (wasmi-trap-coredumps, solved,
@@ -92,7 +104,7 @@ cannot resolve; mteb-retrieve and sam-cell-seg as on b7. One Omniscience reply (
 the 6234 tokens compared the served ones are draws from fp32's distribution (z -0.7; the control omni-226 +0.3), and fp32 goes on with the loop itself (surprise 0.000 per token over the last 1734); all other flags are foreign words the model recalls on purpose.
 
 DeepSWE on b7: 1669 requests, no garbled reply, loop, cut-off or special token; no agent timeout, no harness error, no preemption; 98.9 % of 188.8 M prompt tokens from the prefix cache; the largest
-context was 323,862 tokens (median 146,142); accuracy is measured to 263K so far. Speculation gave 3.0 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
+context was 323,862 tokens (median 146,142); accuracy is measured to 525K by now. Speculation gave 3.0 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
 connection that failed within 5 ms while the server answered others, probably an idle connection closed as it was reused; the retry succeeded. By language: Go 5/6, TypeScript 5/6, Python 4/6, Rust 1/1, JavaScript 0/1.
 Differences from the card's setup: 20 of 113 tasks, one attempt each; the rest in evals/EVALS.md.
 
@@ -108,51 +120,54 @@ sampling: (surprise - fp32's entropy) / its deviation is between -1.0 and +1.5 p
 itself goes on with the loop of omni-227 (surprise 0.000 per token over its last 1349 tokens), gives the stray `<|message|>` 1.5 % (rank 11), and expects 37 +- 3 `???` in the last 800 positions of each reply where 31 were
 served. Not compared: the broken characters in gpqa-079, half an emoji within the same `"???"` habit, 47,000 tokens into the reply.
 
-## Served speed (build b14, `serve/bench.py`, natural text, card sampling, nothing cached)
+## Served speed (build b15, `serve/bench.py`, natural text, card sampling, nothing cached)
 24 requests per point; tokens/s are harmonic means over the requests, after the first token. All requests of a point arrive together, so the first token includes waiting for the others' prompts. The sweep ran after the API tests,
 GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the sweep: 0.
 
-| tokens in | users | tokens/s per user | the same on b10 | tokens/s in total | first token, mean s | longest s |
+| tokens in | users | tokens/s per user | the same on b14 | tokens/s in total | first token, mean s | longest s |
 |---|---|---|---|---|---|---|
-| 128 | 1 | 188.3 | 171.3 | 188 | 0.03 | 0.03 |
-| 128 | 2 | 141.5 | 165.8 | 299 | 0.07 | 0.15 |
-| 128 | 4 | 136.7 | 151.1 | 582 | 0.12 | 0.18 |
-| 128 | 8 | 104.9 | 101.2 | 909 | 0.22 | 0.25 |
-| 128 | 16 | 74.4 | 69.5 | 1206 | 0.35 | 0.37 |
-| 4096 | 1 | 201.7 | 178.0 | 202 | 0.51 | 0.52 |
-| 4096 | 2 | 190.2 | 168.3 | 417 | 0.82 | 1.15 |
-| 4096 | 4 | 145.7 | 140.2 | 597 | 1.44 | 2.38 |
-| 4096 | 8 | 112.4 | 91.6 | 961 | 2.70 | 4.96 |
-| 4096 | 16 | 73.6 | 64.5 | 1191 | 5.28 | 10.09 |
-| 32768 | 1 | 169.0 | 196.4 | 169 | 4.57 | 4.63 |
-| 32768 | 2 | 178.5 | 155.3 | 390 | 7.20 | 9.87 |
-| 32768 | 4 | 132.0 | 125.8 | 545 | 12.49 | 20.38 |
-| 32768 | 8 | 98.1 | 87.2 | 834 | 23.21 | 42.19 |
-| 32768 | 16 | 56.3 | 49.3 | 910 | 45.15 | 86.42 |
-| 131072 | 1 | 200.8 (4 requests) | not run | 201 | 23.2 | 23.3 |
-| 131072 | 2 | 272.8 (4) | not run | 614 | 35.7 | 48.6 |
-| 131072 | 4 | 172.0 (4) | not run | 692 | 61.5 | 100.0 |
-| 131072 | 7 | 104.8 (7) | not run | 756 | 101.0 | 180.1 |
-| 1047552 | 1 | 275 (1 request) | not run | 275 | 521 | 521 |
+| 128 | 1 | 158.9 | 188.3 | 159 | 0.03 | 0.03 |
+| 128 | 2 | 142.9 | 141.5 | 306 | 0.05 | 0.15 |
+| 128 | 4 | 137.9 | 136.7 | 599 | 0.13 | 0.18 |
+| 128 | 8 | 114.1 | 104.9 | 995 | 0.20 | 0.24 |
+| 128 | 16 | 76.5 | 74.4 | 1239 | 0.35 | 0.38 |
+| 4096 | 1 | 203.1 | 201.7 | 203 | 0.51 | 0.52 |
+| 4096 | 2 | 182.1 | 190.2 | 408 | 0.82 | 1.13 |
+| 4096 | 4 | 136.1 | 145.7 | 569 | 1.45 | 2.38 |
+| 4096 | 8 | 111.5 | 112.4 | 957 | 2.69 | 4.96 |
+| 4096 | 16 | 73.6 | 73.6 | 1192 | 5.23 | 10.03 |
+| 32768 | 1 | 161.5 | 169.0 | 162 | 4.51 | 4.58 |
+| 32768 | 2 | 174.2 | 178.5 | 374 | 7.13 | 9.79 |
+| 32768 | 4 | 135.0 | 132.0 | 568 | 12.38 | 20.22 |
+| 32768 | 8 | 98.1 | 98.1 | 847 | 23.01 | 41.82 |
+| 32768 | 16 | 51.1 | 56.3 | 824 | 44.76 | 85.67 |
+| 131072 | 1 | 148.4 (16 requests, 4 runs: 182, 149, 171, 112) | 200.2 (201, 285, 153, 203) | 148 | 22.3 | 22.5 |
+| 131072 | 2 | 198.6 (16 requests, 4 runs: 200, 175, 202, 223) | 195.7 (273, 169, 175, 195) | 433 | 34.7 | 47.7 |
+| 131072 | 4 | 114.9 (16 requests, 4 runs: 107, 147, 92, 129) | 118.4 (172, 112, 106, 104) | 483 | 59.8 | 98.6 |
+| 131072 | 7 | 82.4 (28 requests, 4 runs: 71, 93, 84, 85) | 72.2 (105, 67, 63, 67) | 609 | 98.4 | 179.6 |
+| 1047552 | 1 | 296 (1 request) | 275 (1) | 296 | 464 | 464 |
 
-131072 tokens: 7 users is what 1M tokens of shared KV holds with replies of up to 12,000 tokens. With 4 to 7 requests per point the text decides: single requests ran at 82 to 409 tokens/s, and 2 users came out faster than 1. The first token is the wait for the prompts before it, 23.2 s each at first and 25.7 s on average with 7.
+131072 tokens: 7 users is what 1M tokens of shared KV holds with replies of up to 12,000 tokens. The rate is taken over the second or two in which all users decode their first 128 tokens, so with 4 to 7 requests per run the text decides: the runs of one build differ by up to 1.9 times.
+Tokens per user and cycle, over all replies of the four runs: 3.46 [3.30, 3.65] on b15, 3.33 [3.02, 3.63] on b14 (18,000 and 20,000 cycles), so the builds do not differ; the lower value at 1 user is the draw of the replies. The first token is the wait for the prompts before it: 22.3 s for one prompt on b15, 23.2 on b14.
 
 At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users got 64.7 tokens/s each on b10 at 4K (a cycle of 28.0 ms, 1.81
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
 
-**128 in / 128 out, 1 user, warm:** first token 27.8 ms on b14 (25.9 to 30.8; 26.5 to 27.5 on b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
-itself. 123 +- 7 tokens/s with speculation on b14 (135 to 140 +- 9 on b8 to b10; the cycles are not longer, the unseeded replies differ, so the difference is within what drafts that fit more or less well make); on natural text 156 +- 10. The plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
-and 47.6 ms to the first token; measured 2.9 x the first and 0.58 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
+**128 in / 128 out, 1 user, warm:** first token 27.2 ms on b15 (25.9 to 32.7; 27.8 on b14), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
+itself. 157 +- 14 tokens/s with speculation on b15 (123 +- 7 on b14, 135 to 140 +- 9 on b8 to b10: decode is the same code on b14 and b15, the unseeded replies differ, and how well the drafts fit them decides); on natural text 176 +- 14. The plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
+and 47.6 ms to the first token; measured 3.7 x the first and 0.57 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
 
-**First token at 1 user, cold, b14:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
+**First token at 1 user, cold, b15:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
 
 | tokens in | first token, s | floor, s | share |
 |---|---|---|---|
-| 2048 | 0.268 | 0.109 | 41 % |
-| 8192 | 1.089 | 0.407 | 37 % |
-| 32768 | 4.61 | 1.69 | 37 % |
-| 131072 | 23.2 | 8.43 | 36 % |
-| 1047552 | 521 | 193.8 | 37 % |
+| 2048 | 0.2647 | 0.1084 | 41 % |
+| 8192 | 1.096 | 0.3999 | 36 % |
+| 32768 | 4.577 | 1.632 | 36 % |
+| 131072 | 22.26 | 7.616 | 34 % |
+| 1047552 | 464.3 | 144.8 | 31 % |
+
+The floors are those of b15: the products with K and V at HiFi2. At HiFi3 (b14) they were 1.69 s at 32768, 8.43 at 131072 and 193.8 at 1047552, so the share falls although the first token comes sooner: 464 s for 521 at 1M.
 
 **Short prompts share a prefill chunk (3fb34a3e534, build b13).** A chunk of 512 tokens takes 60 ms and one of 128 takes 24, and the generator ran one prompt per chunk. Now the ends of up to 4 prompts run in one chunk (tt/packing.py) and
 their logits in one head of 4 rows. Expected 59 ms for 4 prompts of 128 tokens; measured from call to first tokens, through the generator:
@@ -248,15 +263,15 @@ Same bits (tests/test_prefill_pack.py): 12 random calls of 3 to 16 rows, some be
 | 32768-33508 | 741 | 0.0025 | 0.0123 | 98.11% |
 | all | 2080 | 0.0015 | 0.0066 | 98.65% |
 
-## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-27, 6ba61a64948 = build b14)
+## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-27, 534fa47e450 = build b15; the same decode code as b14, whose times agree within 0.3 %)
 Floor: bytes each chip must read per step / 512 GB/s: weights 7.088 GB = 13.84 ms, plus 34816 B per user, layer and 128 tokens of context (39 of 52 layers: 2048 tokens at most). tests/test_decode_model.py time 1 4 8 16.
 
 | rows | 128 | 4096 | 32768 | 131072 | 1048512 |
 |---|---|---|---|---|---|
-| 1 | 14.07 (0.984) | 14.13 (0.985) | **14.32 (0.986)** | 15.00 (0.986) | 21.72 (0.973) |
-| 4 | 14.19 (0.977) | 14.46 (0.978) | 15.27 (0.978) | 18.82 (0.938) | 44.69 (0.962) |
-| 8 | 14.87 (0.933) | 15.44 (0.935) | 17.01 (0.942) | 22.71 (0.944) | 80.07 (0.901) |
-| 16 | 15.90 (0.874) | 16.39 (0.916) | 19.69 (0.924) | 30.86 (0.941) | 150.1 (0.869) |
+| 1 | 14.06 (0.985) | 14.13 (0.985) | **14.33 (0.985)** | 15.01 (0.985) | 21.74 (0.972) |
+| 4 | 14.19 (0.977) | 14.46 (0.978) | 15.28 (0.977) | 18.87 (0.935) | 44.73 (0.961) |
+| 8 | 14.86 (0.933) | 15.44 (0.935) | 17.01 (0.942) | 22.66 (0.946) | 80.07 (0.901) |
+| 16 | 15.91 (0.874) | 16.40 (0.916) | 19.68 (0.924) | 30.85 (0.942) | 150.5 (0.867) |
 | floor, 1 / 16 rows | 13.85 / 13.90 | 13.92 / 15.02 | 14.12 / 18.19 | 14.80 / 29.05 | 21.13 / 130.4 |
 
 The rows share KV blocks where the pool is smaller than rows x context; the bytes read per step are those of separate requests. The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
@@ -305,20 +320,23 @@ At 1M, 16 rows, the KV comes at 441 GB/s where a probe of the same reads gets 50
 Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
 0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
 
-## Prefill: seconds and FPU utilization (traced, alone on the device, no head; 2026-12-26, 2690d65a2d6 = build b8)
-Floor at 1350 MHz: attention HiFi3, feed-forward HiFi2 (`python tt/prefill_floor.py`). Since b7 (4.38 s at 32768, 22.4 at 131072) the global attention went from 2991 to 2343 cycles per block and row, bit-equal: two score tiles per section, an exp of 9.4 cycles per vector instead of 13.5, and KV
+## Prefill: seconds and FPU utilization (traced, alone on the device, no head; 2026-12-27, bb29b50b7c5 = build b15's code)
+Floor at 1350 MHz: the attention's weights HiFi3, its products with K and V and the feed-forward HiFi2 (`python tt/prefill_floor.py`). Since b7 (4.38 s at 32768, 22.4 at 131072) the global attention went from 2991 to 2343 cycles per block and row, bit-equal: two score tiles per section, an exp of 9.4 cycles per vector instead of 13.5, and KV
 blocks passed on in chains. The table by part below is from before the last two.
 
 | tokens | seconds | FPU floor, s | FPU utilization | at the measured clock |
 |---|---|---|---|---|
 | 128 | 0.0238 | 0.0058; the DRAM floor binds: 0.0132 | 24 % (55 % of the DRAM floor) | not sampled |
-| 4096 | 0.51 | 0.193 | 38 % | not sampled |
-| 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
-| 131072 | 21.5 | 8.42 | 39 % | 52 % |
-| 1048576 | 513 and 518, twice in a row (2026-12-27, b14's device code; 521 through the server) | 193.7 | 38 % | 51 % (991 MHz) |
+| 4096 | 0.51 | 0.191 | 38 % | 50 % (1014 to 1026 MHz) |
+| 32768 | 4.31 to 4.32 | 1.62 | 38 % | 50 to 51 % (1000 MHz) |
+| 131072 | 20.9 to 21.0 | 7.60 | 36 % | 48 % (1017 MHz) |
+| 1048576 | 453 and 458, twice in a row (464 through the server) | 145.1 | 32 % | 42 % (1034 MHz) |
+
+Until b14 the products with K and V ran at HiFi3: 4.28 to 4.29 s, 21.5 s, 513 and 518 s, with floors of 1.68, 8.42 and 193.7 s (39, 39 and 38 %). HiFi2 lowers the floor by a quarter at 1M and the time by 11.7 %, so the utilization falls while prefill gets faster: the chips are held by their power, not by the matmul cycles.
+In turns on one day, 32768 tokens took 1.8 % less and 131072 tokens 2.3 % less; the board's temperature moves these times by up to 6 %. Accuracy with both: PREFILL.md.
 
 **The clock:** every chip runs at its power limit (114 to 125 W measured near the start of a prompt, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. A prompt of 1M tokens
-is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an
+was no different at HiFi3: over its 513 s the four chips settled at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest set the pace. The 391 s reported here before were an
 estimate at 1233 MHz behind a KV cache of zeros. Multiplying zeros takes less power: the same chunk at the end of a 1M prompt takes 316 and 321 ms (155, 158 J) behind zeros and 414 and 426 ms (206, 211 J) behind real keys and values, measured in turns (tests/test_prefill_power.py). Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
 tokens instead of 256 costs more energy (31.9 against 30.4 J per chunk).
 
@@ -419,7 +437,34 @@ Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE r
 | all seven stretches | 4886 | 0.00125 | 0.00530 | 98.94 |
 
 All stretches together are within the bounds. The new one alone is not, in p95 and top-1; nor is the 32K stretch of the same kind of text (0.00154 / 0.00716 / 98.11), with 360K fewer tokens before it. With 12 and 12 misses in about 620
-tokens each, that points to the text rather than to the depth; one stretch per depth cannot prove it. The reference for 524K is being computed; beyond that no fp32 reference fits the run's hours.
+tokens each, that points to the text rather than to the depth; the next stretch, 130K deeper, confirms it.
+
+**Up to 525K, build b15** (534fa47e450, products with K and V at HiFi2 in prefill; long512k, 2026-12-27; prefill in chunks of 4096 tokens, then teacher-forced decode):
+
+| positions | n | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| 8.9K-9.6K | 703 | 0.00071 | 0.00390 | 99.72 |
+| 17.1K-17.7K | 636 | 0.00103 | 0.00427 | 98.90 |
+| 32.0K-32.7K | 635 | 0.00165 | 0.00698 | 97.95 |
+| 65.1K-65.8K | 724 | 0.00063 | 0.00339 | 99.72 |
+| 100.9K-101.5K | 636 | 0.00212 | 0.01098 | 98.74 |
+| 262.9K-263.8K | 937 | 0.00070 | 0.00326 | 99.15 |
+| 394.5K-395.1K | 615 | 0.00182 | 0.01105 | 98.37 |
+| **524.3K-525.0K** | 748 | **0.00134** | **0.00565** | **99.06** |
+| all | 5634 | 0.00120 | 0.00563 | 98.99 |
+
+The deepest stretch is within all three bounds by itself (0.00154 / 0.00615 / 98.94): the error does not grow with depth. b15 on the texts of 32K and 131K: 0.00132 / 0.00554 / 99.28 (2080 positions) and 0.00123 / 0.00596 / 99.04 (4075).
+Beyond 525K there is no fp32 reference: the last 131K tokens took about 12 h on this CPU, and 1M would take more than the whole run. What was checked there instead:
+
+**Recall through the server up to 1M tokens** (serve/recall_long.py, b15, 2026-12-27; card sampling, thinking on): documentation and sources of this repository, nothing repeated, with 24 facts of one form (`the storage code of the indigo saddle is 1311625`) between 1 % and 99.9 % of the depth; one question per fact, four about items that are not in the text.
+
+| prompt | facts found | absent items recognised | wrong answers |
+|---|---|---|---|
+| 518,770 tokens | 24 of 24 | 3 of 4 | 0 |
+| 1,033,244 tokens | 24 of 24 | 1 of 4 | 0 |
+| 1,033,237 tokens, other facts | 24 of 24 | 3 of 4 | 0 |
+
+The five without an answer reached the test's own limit of 2,500 tokens while the model went through the files one by one; their text was read: no loop, the other notes recalled rightly. This shows that the whole context is read at 1M tokens; it does not measure KL there.
 
 ## Changes outside the model folder
 tt-metal: none by this run. `git diff bringup-base` also shows 43 deleted files of `models/demos/muse_glimmer_30b*`: they come from the setup commit 13cbb50ad31, not from this run.
@@ -440,8 +485,8 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 ## Settings the server ships with
 | setting | value | why |
 |---|---|---|
-| precision | weights and KV bfp8, matmuls HiFi3 in decode and prefill attention, HiFi2 in prefill's feed-forward, sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
-| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 395K so far |
+| precision | weights and KV bfp8; matmuls HiFi3 in decode and for prefill's q, k, v, gate and o; HiFi2 in prefill's feed-forward and in its products with K and V; sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
+| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy against fp32 is measured to 525K (0.00134 KL mean in the last stretch; up to 1M all 48 facts set into two prompts were found) |
 | idle connections | stay open for 75 s | vLLM's 5 s lose requests of clients that reuse a connection (Faults found in the setup) |
 | speculation | on: DFlash-2 drafter, for up to 16 users; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
 | sampling | on the device, top_k up to 64 (the card's 1.0 / 0.95 / 64) | no step of the sweep or of the evals was sampled on the host |
