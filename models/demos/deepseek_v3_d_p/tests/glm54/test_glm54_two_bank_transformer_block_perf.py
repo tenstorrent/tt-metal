@@ -13,15 +13,17 @@ weight cache and prompt captures mounted. For example, from the repo root
     MESH_DEVICE=TG python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_transformer_block_perf.py -s
 
 Both L58 (median) and L42 (max) have timing targets at 64k and 512k for
-first_full, shared_last and full. Report shared_presend until calibrated.
+first_full, shared_last and full. Report shared_presend and boundary until calibrated.
 """
 
+import functools
 import os
 from pathlib import Path
 
 import pytest
 
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_roles import measure_roles, report_roles
@@ -48,7 +50,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     real_data_for,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
@@ -58,14 +60,12 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 NUM_LINKS = 2
 CASE = {role: f"glm_5_4-two_bank_transformer_block_{role}" for role in (*ROLES, "full")}
-# Galaxy 14 kW times in ms, ordered 64k untraced/traced, then 512k untraced/traced.
-# L58 64k on c94b6d85a48 (2026-12-15, one Galaxy) uses the midpoint of each observed range.
-# first_full (3 readings): 7.061–7.146 / 3.351–3.365. full (4 readings): 4.573–4.602 / 2.963–3.076.
-# Other targets average two runs (three for shared_last L58 512k untraced). Some predate captured bank A.
+# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
+# Each row lists (untraced, traced) in ms for 64k and 512k. Captures average two local runs.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (7.104, 3.358, 7.341, 3.928), "L42-max": (6.992, 3.441, 8.787, 5.365)},
-    CASE["shared_last"]: {"L58-median": (3.861, 2.755, 5.115, 3.83), "L42-max": (3.982, 2.851, 4.408, 3.268)},
-    CASE["full"]: {"L58-median": (4.588, 3.020, 4.946, 3.577), "L42-max": (4.505, 3.04, 6.37, 5.071)},
+    CASE["first_full"]: {"L58-median": (7.361, 3.440, 8.046, 4.040), "L42-max": (7.398, 3.447, 9.712, 5.742)},
+    CASE["shared_last"]: {"L58-median": (3.114, 2.700, 4.772, 4.289), "L42-max": (3.675, 3.152, 3.920, 3.467)},
+    CASE["full"]: {"L58-median": (3.865, 2.958, 4.441, 3.534), "L42-max": (3.880, 2.944, 6.178, 5.262)},
 }
 PERF_TARGETS_MS = {
     (case, "Galaxy", f"real_{layer}_{data}", mode): ms
@@ -106,7 +106,8 @@ def _transformer_block(case, layer, kind):
     return TtPrefillBlock(
         mesh_device=case.mesh,
         config=case.p2,
-        model_cfg=GLM54Config,
+        # The pretrained router and shared experts must match the GLM-5.3 expert cache.
+        model_cfg=GLM53Config if kind == "pretrained" else GLM54Config,
         state_dict=state_dict,
         layer_idx=layer,
         seq_len=CHUNK_TOKENS,
@@ -126,7 +127,7 @@ def _transformer_block(case, layer, kind):
         sparse_kv_cache_format=WINDOW_FORMATS[KV_FORMAT],
         moe_impl=glm54_moe_impl(),
         first_layer_idx=case.ids[0],
-        mla_cls=TtGlm54LoopMLA,
+        mla_cls=functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=case.get_sliding_window_cache),
     )
 
 
@@ -135,7 +136,17 @@ def transformer_block_factory(kinds: dict):
 
     def factory(layer, weights, case):
         if layer not in kinds:
-            return TtGlm54LoopMLA(case.p2, weights, case.mesh, layer_idx=layer, **case.common), None
+            return (
+                TtGlm54LoopMLA(
+                    case.p2,
+                    weights,
+                    case.mesh,
+                    layer_idx=layer,
+                    get_sliding_window_cache=case.get_sliding_window_cache,
+                    **case.common,
+                ),
+                None,
+            )
         transformer_block = _transformer_block(case, layer, kinds[layer])
         return transformer_block.mla, transformer_block
 

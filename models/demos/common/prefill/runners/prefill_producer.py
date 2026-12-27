@@ -449,10 +449,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
-    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
-    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
-    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
+    """A shortened run still labels MTP after the full pass schedule. Count only the records it sends."""
+    extras = chunk_layers - NUM_ACK_LAYERS
+    base = len(PASS_SCHEDULE) if extras and PASS_SCHEDULE is not None else NUM_LAYERS
+    return base + extras
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -802,6 +802,15 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
                     and rng.random() < cfg.multi_turn_prob
                 ):
                     _new_request(slot, next_req_id, cfg, rng, prefix_len=prefix, turn_idx=slot.turn_idx + 1)
+                    # A partial final KV stripe is replayed on the next turn. The GLM-5.4
+                    # history only retains the last W rows, of which the next query needs W-1.
+                    if slot.prefix_len and ADAPTER is not None and ADAPTER.name == "glm_5_4":
+                        window = ADAPTER.model_config.LOOP_WINDOW_SIZE
+                        if push.actual_end > window and push.actual_end - slot.prefix_len > 1:
+                            raise ValueError(
+                                f"GLM-5.4 cannot resume at {slot.prefix_len} after {push.actual_end} tokens "
+                                "without a window snapshot. Use 32-token aligned turns."
+                            )
                 else:
                     _new_request(slot, next_req_id, cfg, rng)
                 next_req_id += 1

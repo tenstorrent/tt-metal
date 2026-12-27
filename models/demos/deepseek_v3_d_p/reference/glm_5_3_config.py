@@ -21,8 +21,6 @@ class GLM53Config:
 
     # Core dimensions
     EMB_SIZE = 6144  # embedding dimension
-    # Callers can override this default with use_fused_rmsnorm at model initialization.
-    USE_FUSED_PREFILL_RMSNORM = True
     # The dense FFN (layers 0-2) fuses its TP gather and reduce-scatter into its matmuls (TtFfn fuse_tp_collectives).
     FUSE_DENSE_FFN_TP_COLLECTIVES = True
     FABRIC_PAYLOAD_SIZE = EMB_SIZE  # max fabric packet payload; must stay in sync with migration code
