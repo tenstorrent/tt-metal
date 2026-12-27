@@ -579,7 +579,10 @@ if __name__ == "__main__":
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ragged", action="store_true")
     parser.add_argument("--split-value", action="store_true")
+    parser.add_argument("--pv-grids", choices=sorted(attention.PV_GRIDS), nargs="+")
     args = parser.parse_args()
+    if args.pv_grids and (not args.query_bits or not args.split_value or os.getenv("CASCADE_PV_MODE") != "2"):
+        parser.error("Probability grids require --query-bits, --split-value and CASCADE_PV_MODE=2")
     if args.split_value and not args.split_key:
         parser.error("A low V plane requires --split-key")
     if args.round_query and (not args.key_bits or len(args.key_bits) != len(args.round_query)):
@@ -621,8 +624,12 @@ if __name__ == "__main__":
                 os.environ["CASCADE_QUERY_BITS"] = str(bits)
                 os.environ["CASCADE_KEY_BITS"] = str(kbits)
                 print("query bits", bits, "key bits", kbits, "rounded", rounded, flush=True)
-                exercise(dev, args)
-                ttnn.synchronize_device(dev)
+                for grid in args.pv_grids or (None,):
+                    if grid:
+                        os.environ["CASCADE_PV_GRID"] = grid
+                        print("PV grid", grid, flush=True)
+                    exercise(dev, args)
+                    ttnn.synchronize_device(dev)
         else:
             exercise(dev, args)
     finally:

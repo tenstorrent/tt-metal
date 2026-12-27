@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 import ttnn
 
-from .attention import key_bits, projection_mode, pv_mode, query_bits, round_query
+from .attention import key_bits, projection_mode, pv_defines, pv_mode, query_bits, round_query
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -1160,7 +1160,7 @@ def run(
         defines.append(("CASCADE_FUSED_GQA", "1"))
     if paired_pv:
         assert full_gqa and attention_mode == 4 and specs[59] == (8, ttnn.bfloat16)
-        defines.append(("GQA_PAIRED_PV", "1"))
+        defines.extend(pv_defines())
     if mode == "ATTENTION":
         unity = int(os.getenv("CASCADE_UNITY", "0"))
         if unity not in (0, 1, 2):

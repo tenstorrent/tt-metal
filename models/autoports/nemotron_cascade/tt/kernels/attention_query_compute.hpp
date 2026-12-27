@@ -4,6 +4,34 @@
 #include "attention_query.hpp"
 #ifdef GQA_PAIRED_PV
 #include "face_split.hpp"
+#if defined(GQA_PV_WIDTH) && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+// Probabilities are nonnegative. Every vector contains four independent
+// rows of odd or even positions within the 16-column tile face.
+template <int bits, int width>
+inline void split_probability() {
+    static_assert((bits == 4 && width == 16) || (bits == 5 && width == 0));
+#pragma GCC unroll 2
+    for (int i = 0; i < 8; i += 2) {
+        const sfpi::vFloat a = sfpi::dst_reg[0];
+        const sfpi::vFloat b = sfpi::dst_reg[1];
+        sfpi::vFloat offset = sfpi::vFloat(393216.0f);  // Constant 1.5 * 2^(23-5) gives spacing 1/32.
+        if constexpr (width == 16) {
+            const sfpi::vFloat peak = split_maximum(sfpi::max(a, b));
+            offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - bits);
+        }
+        const sfpi::vFloat x = (a + offset) - offset;
+        const sfpi::vFloat y = (b + offset) - offset;
+        sfpi::dst_reg[0] = x;
+        sfpi::dst_reg[1] = y;
+        sfpi::dst_reg[128] = a - x;
+        sfpi::dst_reg[129] = b - y;
+        sfpi::dst_reg++;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
 #endif
 
 namespace cascade_query {
@@ -66,7 +94,7 @@ ALWI void value_product(uint32_t p, uint32_t v, uint32_t offset, uint32_t dst) {
 #ifdef GQA_PAIRED_PV
 // Each head reuses a single eight-tile circular buffer. Hold all
 // unnormalized FP32 probabilities for one head in DEST, keep the
-// three-bit K8 grid in tiles 0..3 and place residuals in 4..7.
+// coarse probability grid in tiles 0..3 and place residuals in 4..7.
 // The denominator has already been accumulated from the original
 // exponentials. Neither operand needs another DRAM transaction.
 ALWI void paired_value(uint32_t p, uint32_t v, uint32_t h, uint32_t out) {
@@ -79,7 +107,11 @@ ALWI void paired_value(uint32_t p, uint32_t v, uint32_t h, uint32_t out) {
     mul_binary_tile_init();
     for (uint32_t i = 0; i < 4; ++i) {
         copy_tile(p, h * 4 + i, i);
+#ifdef GQA_PV_WIDTH
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_probability, (GQA_PV_BITS, GQA_PV_WIDTH), i, VectorMode::RC));
+#else
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, 3, 4), i, VectorMode::RC));
+#endif
     }
     tile_regs_commit();
     tile_regs_wait();

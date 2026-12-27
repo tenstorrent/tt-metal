@@ -7,7 +7,7 @@ from pathlib import Path
 
 import ttnn
 
-from .attention import key_bits, projection_mode, pv_mode, round_query
+from .attention import key_bits, projection_mode, pv_defines, pv_mode, round_query
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -150,7 +150,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
                     + ([("SPLIT_KEY", "1")] if split_key else [])
                     + ([("SPLIT_VALUE", "1")] if split_value else [])
-                    + ([("GQA_PAIRED_PV", "1")] if paired_pv else [])
+                    + (pv_defines() if paired_pv else [])
                     + ([("GQA_KEY_BITS", str(kbits))] if kbits else [])
                     + ([("GQA_ROUND_QUERY", "1")] if rounded else [])
                     + ([("GQA_V_WRITER", "1")] if split_key and stream else [])

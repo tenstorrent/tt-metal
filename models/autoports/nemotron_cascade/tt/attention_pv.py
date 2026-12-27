@@ -13,7 +13,7 @@ from models.autoports.nemotron_cascade.tt.attention_probabilities import matmul,
 from models.autoports.nemotron_cascade.tt.max_attention import load, weights
 
 
-def run(history, weights_dir, index):
+def run(history, weights_dir, index, planes=None):
     x = load(history / f"residual-{index-1}.pt")[-1024:].float()
     assert x.shape == (1024, 2688)
     pos = torch.tensor([43, 128, 213, 299, 384, 469, 555, 640, 725, 811, 896, 981])
@@ -38,10 +38,46 @@ def run(history, weights_dir, index):
     actual = sum(qk(a, b, True) for a in (qh, ql) for b in (kh, kl))
     page = actual.masked_fill(mask, -torch.inf).unflatten(-1, (-1, 128))
     peak = page.amax(-1, keepdim=True).clamp_min(-1e20)
+    if planes == "fixed":
+        # A constant grid depends on the exponent of each page relative to the
+        # online maximum. Model a single worker traversing adjacent pages.
+        peak = peak.cummax(dim=-2).values
     p = ((page - peak) * (128**-0.5)).exp()
     factor = ((peak - peak.amax(-2, keepdim=True)) * (128**-0.5)).exp()
     exact = (factor * p).sum((-1, -2)).unsqueeze(-1)
     print(index, "score", float(((actual - score) * truth).abs().sum(-1).mean()), flush=True)
+
+    def corrected(numerator, terms):
+        aligned = numerator.clone()
+        for j in range(2):
+            for block in range(8):
+                part = 0
+                for prob, value in terms:
+                    matrix = prob[:, j, :, block].reshape(-1, 128)
+                    value_part = value[j, block * 128 : (block + 1) * 128].T.contiguous()
+                    part = part + matmul(matrix, value_part)
+                aligned[:, j] += factor[:, j, :, block] * part.view(len(pos), 16, 128)
+        return aligned
+
+    if planes:
+        tests = {
+            "products": ((3, 8, 4), (3, 16, 4), (3, 32, 4), (3, 128, 4), (4, 16, 4), (3, 8, 3), (3, 16, 3)),
+            "columns": ((2, 1, 4), (3, 1, 4), (4, 1, 4), (5, 1, 4), (3, 2, 4), (4, 2, 4), (5, 2, 4)),
+            "fixed": ((3, 8, 4), (4, 16, 4), (3, 0, 4), (4, 0, 4), (5, 0, 4), (6, 0, 4), (7, 0, 4)),
+        }
+        for bits, width, count in tests[planes]:
+            if width:
+                ph, pl = grid(p, bits, width)
+            else:
+                ph = ((p * (2**bits)).round() * (2**-bits)).bfloat16().float()
+                pl = (p - ph).bfloat16().float()
+            numerator = torch.einsum("pght,gtd->pghd", (factor * (ph + pl)).flatten(-2), high + low)
+            if count == 3:
+                numerator -= torch.einsum("pght,gtd->pghd", (factor * pl).flatten(-2), low)
+            terms = ((ph, high), (pl, high), (ph, low), (pl, low))[:count]
+            measure(f"P{bits}K{width}_{count}", corrected(numerator, terms) / exact)
+        return
+
     for label, a in (
         ("float", p),
         ("trunc", (p.view(torch.int32) & -8192).view(torch.float32)),
@@ -51,15 +87,7 @@ def run(history, weights_dir, index):
         numerator = torch.einsum("pght,gtd->pghd", (factor * a).flatten(-2), high + low)
         measure(label + "_exact", numerator / exact)
         measure(label + "_matched", numerator / den)
-        aligned = numerator.clone()
-        for j in range(2):
-            for block in range(8):
-                matrix = a[:, j, :, block].reshape(-1, 128)
-                part = 0
-                for value in (high, low):
-                    value_part = value[j, block * 128 : (block + 1) * 128].T.contiguous()
-                    part = part + matmul(matrix, value_part)
-                aligned[:, j] += factor[:, j, :, block] * part.view(len(pos), 16, 128)
+        aligned = corrected(numerator, ((a, high), (a, low)))
         measure(label + "_fpu", aligned / exact)
         measure(label + "_fpu_matched", aligned / den)
 
@@ -75,18 +103,8 @@ def run(history, weights_dir, index):
             ph = a
         den = (factor * a).sum((-1, -2)).unsqueeze(-1)
         numerator = torch.einsum("pght,gtd->pghd", (factor * a).flatten(-2), vh + vl)
-        aligned = numerator.clone()
-        for j in range(2):
-            for block in range(8):
-                part = 0
-                for prob, value in ((ph, vh), (pl, vh), (a, vl)):
-                    if prob is pl and grid_by != "P":
-                        continue
-                    matrix = prob[:, j, :, block].reshape(-1, 128)
-                    value_part = value[j, block * 128 : (block + 1) * 128].T.contiguous()
-                    part = part + matmul(matrix, value_part)
-                aligned[:, j] += factor[:, j, :, block] * part.view(len(pos), 16, 128)
-        measure(grid_by + str(bits) + "_split", aligned / den)
+        terms = ((ph, vh), (pl, vh), (a, vl)) if grid_by == "P" else ((ph, vh), (a, vl))
+        measure(grid_by + str(bits) + "_split", corrected(numerator, terms) / den)
 
 
 if __name__ == "__main__":
@@ -94,8 +112,11 @@ if __name__ == "__main__":
     p.add_argument("history", type=Path)
     p.add_argument("weights_dir", type=Path)
     p.add_argument("--layers", type=int, nargs="+", default=[12, 19])
+    p.add_argument(
+        "--planes", choices=("products", "columns", "fixed"), help="Compare P groups at a fixed original denominator"
+    )
     args = p.parse_args()
     torch.set_num_threads(1)
     with torch.inference_mode():
         for i in args.layers:
-            run(args.history, args.weights_dir, i)
+            run(args.history, args.weights_dir, i, args.planes)

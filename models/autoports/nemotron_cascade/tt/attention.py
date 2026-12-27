@@ -66,6 +66,20 @@ def _pv_setting():
     return mode
 
 
+PV_GRIDS = {"3x8", "4x16", "5x0"}
+
+
+def pv_defines():
+    grid = os.getenv("CASCADE_PV_GRID", "3x8")
+    if grid not in PV_GRIDS:
+        raise ValueError("Expected a supported CASCADE_PV_GRID (fractional bits x positions)")
+    defines = [("GQA_PAIRED_PV", "1")]
+    if grid != "3x8":
+        bits, width = grid.split("x")
+        defines.extend([("GQA_PV_BITS", bits), ("GQA_PV_WIDTH", width)])
+    return defines
+
+
 def pv_layers():
     choices = os.getenv("CASCADE_PV_LAYERS")
     mode = _pv_setting()
