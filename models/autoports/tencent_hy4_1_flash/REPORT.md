@@ -1,4 +1,4 @@
-Status: current: accuracy on text that repeats a long document: the logits change with prefill's chunk size (KL 1.6 to 12 at two places of long32k put behind itself, first choice changes; 0.0008 on own_131k_b); fp32 is being computed to see whether it is a defect; beside it the page read and the soak of one user's faster decode | started at: 2026-12-27T11:50:00Z | next: soak of the decode changes, prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.78 (6.16 ms per step, floor 4.80; target 0.5)
+Status: current: second text at 131,072 (missed by one position): split by number format, so that a format can still change | started at: 2026-12-27T13:20:00Z | next: soak of the decode changes (running), prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.78 (6.16 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -311,6 +311,18 @@ first two choices are less than 0.4 nats apart (422 positions), 24 at 0.4 to 1.6
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
 
+### Text that repeats a long document: the model's own sensitivity (2026-12-27 11:48-13:18Z)
+
+A prompt that puts a 33,152-token session behind itself gives other logits when prefill cuts it into other chunks. Positions 33,153 to 33,408 (chat header and user text, read and not written by the model; the
+text's own tokens have -log p 9.3 in fp32): between 2048 / 512 / 256 / 128 / decode only, KL mean 0.79 to 1.08, first choice the same in 55 to 73 %; each way is 1.35 to 1.98 from fp32. Rule fixed at 12:05Z, before any fp32
+number: if fp32's own swing under noise no larger than the boards' errors is at least half of that, it is the model's; below a fifth, our defect.
+- **fp32 against fp32, exact rows before the last chunk (work/logs/edge_chain.log):** noise of 7e-4 in one place, behind layer 1, moves the same stretch by KL 0.68 and 0.73, two seeds against each other 0.84, first choice the same 76 %. Noise of 1e-3 to
+  1.6e-3 on every layer: 0.69 to 0.99, seeds 0.98 to 1.16. Rounding to bf16 alone: 0.98. At 1e-2 (state errors still 0.56 of the boards'): 1.34 and 1.48. On the 384 positions just before, written by the model, the same noise gives 0.0007 to 0.0027.
+- **Result by the rule: the model's own sensitivity** (0.7 to 1.2 against 0.8 to 1.1). fp32 also amplifies layer by layer as the boards do: one kick of 7e-4 is 0.034 behind layer 25 and 0.05 behind layer 33, boards 0.076; differing groups of 511 in layers
+  25 / 29 / 33: fp32 7 / 15 / 18, boards 15 / 25 / 28. No layer of the boards jumps; repetition is not needed for it either (read text in the first copy differs as much, 1.1 to 2.0).
+- **Tokens the model wrote** (what is sampled in use): five ways differ by KL 0.0003 (own_swe32k) and 0.0011 (behind a repeated session, 66,344 on): met at 0.005. end026 0.0057 and end030 0.0054: **missed**, limit unchanged; fp32 under noise there is being computed.
+- **Not shown:** fp32 behind more than one copy. At 126,976 (fourth copy) the boards' ways grow about three times further apart, and at 1M behind 141 copies one written token of p 0.999 at its first place has 0.60. Real text there is inside its bounds (long1m: KL 0.0073, top-1 97.7).
+
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
 
 16 prompts (documents cut at arbitrary places), 300 forced steps each: in 80 of 4,800 steps the verify pass or the 16-user program is more than KL 1 from the one-user program, up to 27.
@@ -495,6 +507,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Known limits
 
+- On long text that the model reads rather than writes, above all chat headers and user text behind a long session, its predictions change with rounding of any kind (chunk size, cached or fresh prompt, batch): KL around 1 between two correct ways, also in fp32 with noise of 7e-4. Tokens the model writes agree to 0.0003-0.006. See Accuracy.
 - **The fitted 4-bit experts are not in the repository.** They are 84 GB in `work/gptq/gptq2` on this host, the images made from them 86 GB in `work/weights`. Copy one of the two folders to serve elsewhere; without them the server stops at the start and
   names the commands. Fitting them again takes a server for the calibration text and about 8 h of CPUs (README.md, "Weights"), gives other bits, and has to pass section 4 again. `HY41_EXPERTS=plain` needs only the original weights.
 - **tests/test_image.py fails on layer 42 (the output layer), found 2026-12-27 01:57Z, in the weights served so far as in the new ones (same bytes).** It allows a mean error of 0.3 steps per tile; one of six sampled streams (the end of the
