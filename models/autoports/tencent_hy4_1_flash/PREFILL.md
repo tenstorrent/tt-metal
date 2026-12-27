@@ -280,7 +280,7 @@ Chunks of 4096 through all stages do not fit L1; only the experts can take 4096 
 expected, 32K would go from 5.0 to about 4.4 s, 131K from 23.9 to about 19.9, 1M from 283 to about 205 (items 1 to 5). Half of that gain is the safer figure: of what empty lists
 and B were expected to give at 32K, 15 to 40 % has shown so far (below).
 
-**What of it can still ship** (27.12. 02:35Z; boards for prefill from about 07:00Z, what is not merged and checked by 16:00Z does not ship). Expected gain a prompt, none of it measured;
+**What of it can still ship** (27.12. 02:24Z; boards for prefill from about 07:00Z, what is not merged and checked by 16:00Z does not ship). Expected gain a prompt, none of it measured;
 the low end is the drop rule of the item or half of the model, the high end the model. Today: 32K 4.90 s without the server, 5.16 with it; 1,040,384 tokens 272 s.
 
 | Item | State | 32K, s | 1M, s | Hangs on |
