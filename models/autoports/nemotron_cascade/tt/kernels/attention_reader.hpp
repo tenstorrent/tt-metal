@@ -108,6 +108,12 @@ inline void mixer(uint32_t core) {
         noc_async_read(table.get_noc_addr(row), page_base, ((listed + 15) / 16) * 64);
         noc_async_read_barrier();
     }
+#if GQA_B1_MOVE & 1
+    // All 100 writers, including helpers 96..99, take the same
+    // branch around the short all-producer QKV barrier.
+    static_assert(BATCH_SIZE == 1 && !adaptive);
+    writer[2] = words[1];
+#endif
     writer[0] = pos;
     writer[1] = live ? map[pages - 1] : 0;
     cb_push_back(12, 1);

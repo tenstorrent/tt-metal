@@ -791,6 +791,13 @@ def run(
                 if split_value:
                     defines.append(("SPLIT_VALUE", "1"))
                     if batch == 1 and mode == "ATTENTION":
+                        moves = int(os.getenv("CASCADE_GQA_B1_MOVE", "0"))
+                        if moves not in range(32) or moves & 18 == 18 or (moves and gather != 3):
+                            raise ValueError("GQA B1 move requires gather 3 and at most one RMS schedule")
+                        if moves:
+                            defines.append(("GQA_B1_MOVE", str(moves)))
+                            if moves & 18:
+                                defines.append(("WIDE_GATHER", "2" if moves & 2 else "4"))
                         threshold = int(os.getenv("CASCADE_GQA_B1_STREAM", "8"))
                         if threshold not in range(1, 9):
                             raise ValueError("CASCADE_GQA_B1_STREAM expects 1..8 pages per worker")

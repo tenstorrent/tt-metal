@@ -165,7 +165,16 @@ inline void mixer(uint32_t core) {
             append(packed + 76 * 2048, get_arg_val<uint32_t>(19), row, pos, last_page);
 #endif
 #endif
-            noc_async_write_barrier();
+#if GQA_B1_MOVE & 4
+            // A same-NoC reader uses the local current row, excluding
+            // it from DRAM. The barrier following clear_tiles then
+            // retires the append while math begins. Preserve the
+            // immediate fence for a second-NoC reader.
+            if (split_kv(pages, slots))
+#endif
+            {
+                noc_async_write_barrier();
+            }
         }
         noc_async_read_barrier();
         cb_push_back(11, cascade_query::tiles);
@@ -220,12 +229,20 @@ inline void mixer(uint32_t core) {
         }
         barrier(core);
         if (core < 84) {
+#if GQA_B1_MOVE & 8
+            noc_async_read_one_packet_set_state(get_noc_addr(packed), 32);
+#endif
             for (uint32_t h = 0; h < 8; ++h) {
                 for (uint32_t t = 0; t < 4 * planes; ++t) {
                     const uint32_t target = h * 4 + t / planes + (t % planes) * 32;
                     for (uint32_t half = 0; half < 2; ++half) {
+#if GQA_B1_MOVE & 8
+                        noc_async_read_one_packet_with_state(
+                            packed + (t * 2 + half) * 256 + h * 32, dst + target * 2048 + half * 512);
+#else
                         noc_async_read(
                             get_noc_addr(packed + (t * 2 + half) * 256 + h * 32), dst + target * 2048 + half * 512, 32);
+#endif
                     }
                 }
             }

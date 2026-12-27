@@ -17,13 +17,15 @@ from .model import host_tensor, load_layer
 from .sampler import Sampler
 from .test_attention_precision import download, timing
 
+MOVES = {f"move{n}": str(n) for n in range(1, 32) if n & 18 != 18}
+
 
 def variants(root, schedules):
     result = {"current": root}
     for name in schedules:
         if name in result:
             continue
-        if name in ("b1", "multi"):
+        if name in ("b1", "multi") or name in MOVES:
             result[name] = root
             continue
         path = Path.cwd() / f"streams-{name}"
@@ -83,6 +85,8 @@ def measure(mesh, pool, weights, x, pages, table, context, batch, mode, paths, m
             os.environ["CASCADE_GQA_B1_STREAM"] = "1" if name == "b1" else "8"
         if any(s == "multi" for s, _ in paths):
             os.environ["CASCADE_GQA_MULTI_STREAM"] = "1" if name == "multi" else "8"
+        if any(s in MOVES for s, _ in paths):
+            os.environ["CASCADE_GQA_B1_MOVE"] = MOVES.get(name, "0")
         layer.KERNELS = directory
         pair()
         obs = download(output, 2688)[:, :batch]
@@ -164,7 +168,10 @@ if __name__ == "__main__":
         "--modes", nargs="+", choices=("00", "44", "45", "45r", "45v", "45rv"), default=["00", "45", "45r", "45rv"]
     )
     p.add_argument(
-        "--schedules", nargs="+", choices=("writer", "reader", "stagger", "b1", "multi"), default=["writer", "stagger"]
+        "--schedules",
+        nargs="+",
+        choices=("writer", "reader", "stagger", "b1", "multi", *MOVES),
+        default=["writer", "stagger"],
     )
     p.add_argument("--test-batch", action="store_true")
     p.add_argument("--mixed", action="store_true")

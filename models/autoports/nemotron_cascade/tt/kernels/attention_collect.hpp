@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "wide_gather.hpp"
 
 namespace cascade_attention {
 #if GQA_GATHER & 1
@@ -35,6 +36,30 @@ inline void collect_both(uint32_t core) {
 #endif
 
 #if GQA_GATHER & 2
+#if GQA_B1_MOVE & 1
+inline void send_columns(uint32_t core, uint32_t pages) {
+    static_assert(BATCH_SIZE == 1 && WIDTH == 40 && cascade_query::low_columns == 40);
+    if (core < WIDTH && pages) {
+        // At most eight query consumers. Send each 32-element
+        // column in both planes, four packets per destination.
+        // K and V go only to the owner of the current page.
+        const bool query = core < 32;
+        const uint32_t src = get_read_ptr(6);
+        const uint32_t dst =
+            query ? get_write_ptr(11) + (core % 4) * 2048 + half_row(core / 4, 0) : get_write_ptr(4) + core * 2048;
+        const uint32_t low = dst + (query ? 4 : WIDTH) * 2048;
+        for (uint32_t p = query ? 0 : pages - 1; p < pages; ++p) {
+            noc_async_write_one_packet_set_state(peer_addr(p, 0), 32);
+            noc_async_write_one_packet_with_state(src, dst);
+            noc_async_write_one_packet_with_state(src + 512, dst + 512);
+            noc_async_write_one_packet_with_state(src + 2048, low);
+            noc_async_write_one_packet_with_state(src + 2560, low + 512);
+        }
+    }
+    barrier(core);
+}
+#endif
+
 inline void collect_direct(uint32_t core) {
     // The reader assigns one sequence per SDPA worker after issuing
     // the input weight column. All rows of other users can stay at
@@ -58,7 +83,16 @@ inline void collect_direct(uint32_t core) {
         cb_wait_front(6, count);
     }
     barrier(core);
-    if (live) {
+#if GQA_B1_MOVE & 1
+    const uint32_t extent = pages_for(info[2]);
+    const bool push = extent <= 8;
+    if (push) {
+        send_columns(core, extent);
+    }
+#else
+    constexpr bool push = false;
+#endif
+    if (live && !push) {
         const uint32_t offset = half_row(row, 0);
         const uint32_t src = get_read_ptr(6) + offset;
         const uint32_t q = get_write_ptr(11);
