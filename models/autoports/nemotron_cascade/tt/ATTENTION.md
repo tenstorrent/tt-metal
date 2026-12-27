@@ -1186,3 +1186,246 @@ to the tests. Neither went through joined qualification.
 Board 00:31:35–00:32:12 UTC, 0.010 h after 0.226 h queued.
 Analysis and documentation 00:32:12–00:32:52 UTC, ~0.011 h
 against 0.02 h estimated.
+
+### Maximum-context accuracy investigation, Dec 27 UTC
+
+On a92c409a7b6 in `20261227-031414-a92c409a7b6`, the very first
+logit at position 1,048,191 already has KL 0.20807 against the
+FP32 trajectory and the wrong top choice. The first decode row
+on each new page at 1,048,192, 1,048,320 and 1,048,448 gives KL
+0.00137, 0.00101 and 0.01654 respectively. The largest scored
+KL of 1.51337 is at 1,048,437, inside a page. These point
+measurements give no evidence of an isolated last-page error.
+
+**Addressing check.** The adapter receives one row of 8,192
+one-based physical pages. Each prompt call overwrites table row
+zero before replay when needed. Warmup has its own guard pages.
+The 1,048,192 prompt tokens use 1,023 calls of 1,024 tokens
+followed by 512 and 128. The 640-token tail is below the 641
+cutover for the longer trace. Every prompt call in this fixture
+starts on a 128-token boundary. The writer appends K and V before
+a barrier and only then publishes metadata to the reader. B1
+decode has 96 physical workers with one stripe each. The worker
+owning the current page appends it before either NoC consumes the
+last row. Physical page 8192 ends at tile 131087 and is addressed
+with 32-bit indices. The 8193-page benchmarking override is off.
+
+`python verify_attention_max.py` in 2740237ea65 compiled the
+kernel schedule and mask helpers on CPU. The test models page
+loops and linear addresses, runs the actual mask functions with
+host copies and checks the expected bits. The three schedules
+visited 263,761,113 main, 8,366,094 helper and 327,480 shorter
+prompt pages per layer. All 262,048 query head tiles had exactly
+one final causal mask. All 32,756 distinct prompt query tiles
+and 384 decode calls matched the expected mask at every
+row and column. The decode sweep traversed 3,145,344 pages,
+visited each logical page once per step, had one append owner per
+step and no tile-order or buffer-bound violation. This models
+the addressing and leaves the device memory contents and actual
+inter-core synchronization to be checked separately.
+
+**Numerical check.** `max_attention.py` in 7626bff6c62 uses only
+PyTorch and the original checkpoint. It verifies all captured
+suffix K and V writes against both replicas, compares K, V and
+prefill Q with the FP32 projection of the exact TT input, and
+runs FP32 softmax on contiguous logical KV blocks. The sampler
+is uninvolved. The decoder does not export Q or the mixed result.
+For decode only, estimate Q by rounding RMS-normalized rows and
+the projection to BF16. Compare the measured residual increment
+after O with FP32 O of the replayed SDPA. A separate FP32 Q
+path keeps the same K,V and `--exact-tail` also replaces the
+captured suffix's K,V with projections in FP32. No path replaces
+the older cached history. The independent CPU self-test covers
+a shuffled page table and five causal rows over two paths with
+unaligned boundaries, verified against torch SDPA. A separate
+512-token synthetic fixture with layer 5 checkpoint weights and
+a 256-row prefill slice gave residual update relative error
+below 1e-5 on all four test positions.
+
+Review, CPU diagnostic implementation, fixture and checks
+03:24:53–03:28:29 UTC, about 0.060 h vs 0.10 h estimated.
+The initial commit hook sorted imports. The subsequent commit
+passed. Address check and interpretation 03:29:23–03:32:13 UTC,
+about 0.047 h vs 0.06 h estimated. Estimate 0.08 h for the
+captured-row sweep, depending on concurrent CPU work.
+
+**QKV capture and key conditioning.** The 32K observer ran
+as 8df9c01ca0f on the aligned cache in
+`20261227-034023-8df9c01ca0f`. All 1,024 appended rows on
+each of 6 layers matched the projected K,V in both copies.
+Spot rows 31,744, 31,871, 32,766, 32,767, 32,768, 32,895,
+32,896, 33,013, 33,023, 33,024, 33,151 include the prefill
+boundary, every decode-page edge and an interior row. Across
+24 prefill comparisons, the largest mixed-output relative
+L2 error against FP32 attention on device Q,K,V was 0.004254.
+Across 66 projection comparisons with the original O weights
+and fixed cache, the largest relative error on the added
+update was 0.005829. The L19 update changed by 0.03873
+on row 32,768 when replacing suffix K and V with FP32 values.
+
+The normalized coordinates 1,428 and 2,550 are among the three
+largest columns of the norm-weighted K projection by L2 on every
+layer. A constant subtracted from the K input merely translates
+every key by one vector in real arithmetic. For each query the
+same number is subtracted from every softmax score. Earlier
+snapshots must use the same convention. In the CPU simulation
+add the translation back after rounding K so all variants share
+the earlier K cache exactly.
+
+`calibrate_keys.py` and `max_condition.py` in 67d9656fc98
+test 64 uniform random IDs (seed 914), 256 independent chat tokens
+and a 2,048-token repeat of that calibration chat. Neither the
+accuracy prompts nor the benchmark questions set the offsets.
+Use medians of the last 256 available RMS outputs after gamma.
+For channel 2,550 on L33 these offsets are -19.875, -32.5
+and -2.46875, while the measured 32K suffix median is +113.75.
+On L42 they are -75.5, -72 and -54.25 vs +85.91.
+Long-position sign changes can magnify rounding if using
+one fixed origin, particularly in the later layers.
+
+The alternative is to retain the BF16 residual of the RMS
+output on the two tiles containing these channels. Add two
+matmuls to K only, then pack the final key to BF16. Two of 84
+feature tiles serve four of 40 output tiles on each rank.
+That adds 8 / 3,360 or 0.24% to QKV arithmetic, 2.38% to the
+K-worker critical path. Each of those four workers reads an
+extra 4 KiB per 32-token tile. A planning allowance of 1–3 µs
+per decode layer is 6–18 µs per step, including the extra
+SFPU work. Allow 3–6 µs per 128 prompt rows per layer, or
+0.15–0.30 s over a cold million-token input. These are
+estimates before measurement.
+
+For the 32K capture, independently reproject the last 1,408
+keys from the measured layer inputs. For each query merge
+the earlier 31,744-token distribution with the causal suffix
+using the two log partition sums. Replace just the K-induced
+change in the residual while preserving other observed errors.
+The reference reprojects Q, K, V and O in FP32, leaving the
+old cache fixed. A direct PyTorch SDPA calculation gave the
+same measured relative residual errors to within 7e-7.
+This is a local sensitivity test. Six-layer root sum of
+squares aggregates relative errors in six distinct hidden
+states, without estimating downstream logits.
+
+| Layer | Measured | All inputs rounded, simulation | Low part on 2 tiles | Low part on all 84 | Center pair, 2048 calibration | Exact suffix K |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 | .00221 | .00220 | .00215 | .00214 | .00227 | .00213 |
+| 12 | .00388 | .00401 | .00368 | .00369 | .00343 | .00337 |
+| 19 | .00889 | .00798 | .00494 | .00474 | .00382 | .00339 |
+| 26 | .00381 | .00360 | .00358 | .00355 | .00329 | .00270 |
+| 33 | .00624 | .00496 | .00410 | .00420 | .00574 | .00239 |
+| 42 | .00520 | .00502 | .00444 | .00431 | .00715 | .00346 |
+| RSS | .01340 | .01214 | .00959 | .00946 | .01125 | .00724 |
+
+The all-input limit uses an FP32 K-projection input, still
+packing K to BF16. Exact K removes both quantizations. This
+leaves the other errors untouched. The discrete rounding
+steps can cause small reversals in individual layers.
+
+The max-length observer at `20261227-034657-8df9c01ca0f`
+matched all logits of the a92 adapter with zero maximum absolute
+difference. All 16,000 projected rows matched both K,V replicas
+in each of six layers. The first 32,768 positions of the two
+goldens have the same IDs. Their entire stored nonduplicate
+K and V prefixes were bitwise equal across the two independent
+runs, 201,326,592 bytes.
+
+Replay positions were 1,032,192, 1,048,191, 1,048,192, 1,048,437
+and 1,048,575. The worst relative L2 mixer error at the two prompt
+positions across six layers was 0.001939, or 0.003204 for one
+head. Across all 30 comparisons the maximum residual increment
+error versus FP32 O on fixed QKV was 0.006012, giving at most
+0.003784 relative error on the hidden output. Correcting the
+queried Q alone changed the projected update by at most 0.009569.
+The 16,384-row K,V replacement had a much smaller effect than
+at 32K, at most 0.000373. The largest attention score was
+16,060.90 in L12. Every output was finite.
+
+The sensitivity run tested positions 1,048,191, 1,048,192, 1,048,437,
+1,048,470 and 1,048,575. RSS of the measured residual errors was
+0.00696, unchanged to five decimal places by the sparse K correction,
+the full precision projection input or FP32 keys. Subtracting a
+fixed center gave 0.00697. Relative to the same Q,V, RSS due to
+suffix K error alone went from 0.00022 to 0.00017 with two-tile
+correction. Earlier K history is still fixed in this comparison.
+Given the small measured bound here I left the correction and
+centering out of the kernels. No device comparison of either change
+was made.
+
+Reproduce the CPU probes from the repo root with
+`A=models.autoports.nemotron_cascade.tt`, `W` the pinned snapshot,
+`L` and `M` the long and maximum observer job roots, and `C` a new
+local calibration output path.
+
+```bash
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+nice -n 15 python -m "$A.calibrate_keys" "$W" "$C" --n 2048
+positions=(31744 31871 32766 32767 32768 32895 32896 33013 33023 33024 33151)
+nice -n 15 python -m "$A.max_attention" "$L" --weights "$W" --exact-tail --positions "${positions[@]}"
+nice -n 15 python -m "$A.max_condition" "$L" "$W" "$C" "${positions[@]}"
+nice -n 15 python -m "$A.max_attention" "$M" --weights "$W" --exact-tail --positions 1032192 1048191 1048192 1048437 1048575
+nice -n 15 python -m "$A.max_condition" "$M" "$W" "$C" 1048191 1048192 1048437 1048470 1048575 --compare-prefix "$L"
+```
+
+The two replay computations took about 0.012 h of CPU wall time
+in total vs 0.08 h estimated, excluding waiting for the captures.
+K diagnosis, independent synthetic and passage calibration,
+comparison and design from 03:45:30 to 04:01:49 UTC took about
+0.272 h, overlapping other work and capture. Estimate was 0.16 h
+for the diagnostic and 0.50 h for the optional production prototype.
+No production prototype was committed for this bound.
+
+**Full layer 5 control.** The complete FP32 trajectory through
+layer 4 and its full K,V projections are available for layer 5.
+With `E` the output directory of `reference.max_layers`, run
+`nice -n 15 python -m "$A.max_first_key" "$M" "$E" "$W"`.
+It streams 8,192-row blocks for the full projection control and
+16,384-row blocks for FP32 SDPA. The five queries match the
+maximum-length replay above, including the worst-KL position.
+Four fall in the independent `5.pt` reference and all four
+agree with that direct CPU SDPA (atol 5e-5, rtol 2e-5).
+
+Full-context K,V relative L2 against FP32 were 0.004227 and
+0.012095. Both had their largest single-row errors at position
+4,949, 0.324 and 0.658. Starting from the full FP32 hidden
+state, rounding only the normalized input and projected output
+to BF16 gave K,V errors 0.002125 and 0.002262. Both controls
+use original weights and the same query scale and causal mask.
+Only the final 16,384 positions have a corresponding saved TT
+residual before the mixer. In that suffix, the total errors
+were 0.003875 and 0.012062. Reprojecting TT residuals in FP32
+isolates 0.003249 and 0.011838 inherited error, and comparing
+device K,V with this reprojection isolates local errors of
+0.002113 and 0.002316. The worst suffix K,V row at 1,045,619
+had pre-L5 residual error 0.503, inherited K,V errors 0.0883
+and 0.470, and total K,V errors 0.0888 and 0.470.
+
+This table reports relative L2 error over the five queries.
+Except for the final row, the mixer and O projection use FP32.
+Q is exact until explicitly changed. The second column measures
+the projected attention update before adding the skip connection.
+The last two columns hold the residual path to the FP32 or TT
+value, respectively.
+
+| K,V and Q source | O update | FP32 skip | TT skip |
+|---|---:|---:|---:|
+| BF16 input and K,V pack on FP32 teacher | .000487 | .000204 | .004644 |
+| Device K only | .002632 | .001104 | .004760 |
+| Device V only | .002047 | .000859 | .004760 |
+| Device K,V | .003330 | .001397 | .004868 |
+| Device K,V and FP32 Q on TT input | .008158 | .003422 | .005841 |
+| Device K,V with device or estimated Q | .008354 | .003504 | .005897 |
+| Measured TT update | .009418 | .003951 | .006126 |
+
+The rounded K,V control changes the hidden output by 0.000204
+when both Q and residual are exact. The largest change in this
+path decomposition occurs when including the inherited Q input
+error. The controls cover one layer, without propagating the
+changes through later routing decisions. They do not determine
+the final logit change or prove the cause of the 1M failure.
+
+Estimate 0.06 h, actual 04:00:39–04:03:10 UTC, 0.042 h for
+full K,V control code and replay. The two-thread CPU calculation
+took 69 s including startup. No board jobs were added. Documentation
+overlapped computation plus about 0.012 h afterwards, against
+0.02 h estimated.
