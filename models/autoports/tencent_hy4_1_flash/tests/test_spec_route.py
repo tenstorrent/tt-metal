@@ -4,7 +4,8 @@
 
   python tests/test_spec_route.py OUT.npz [layer,layer ..]     (tools/djob.sh, HY41_SPEC=3; HY41_SPEC_YLO=0x43000000: the pass with the moved window)
 
-At each of the first 16 positions a run that ends behind the named layer (14 and 15), then the whole step from the same state. Read back: the 16 experts and their weights, and
+At 8197 a run that ends behind every layer, at the other first 16 positions behind the named ones (14 and 15), then the whole step from the
+same state (where nothing was looked at, ids and scores are zero). In the sparse layers also the 511 groups of 8197, as sets of group numbers. Read back: the 16 experts and their weights, and
 all 512 scores (sigmoid + bias) as the choice saw them. The pass: from the lanes' L1, which keep what their chip's owners sent; the experts' sum lies over the
 users' own copy later in the item. The one-user program: from the topk core. Checked: the 16 experts are the 16 best of these scores; the logits are the same bits with
 the short runs in between as without them; no wait gave up.
@@ -16,10 +17,11 @@ from models.autoports.tencent_hy4_1_flash.tests.test_long import Reader
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
-from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, MOE
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import DENSE, DSA, M, MOE, S
 from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
+from models.autoports.tencent_hy4_1_flash.tt.spec.program import SB
 
-LONG, P, N, NL, V = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 8192, 64, 16, 120832
+LONG, P, N, NL, AT, V = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 8192, 64, 16, 5, 120832
 
 
 def main(out, layers):
@@ -39,7 +41,11 @@ def main(out, layers):
         b.snapshot_save(2, P, 1)
         b.write_pages(3, 0, np.r_[table, 100, 101, 0])
         print(f"RES {P} tokens read, {time.time() - t0:.0f} s; HY41_SPEC_YLO {os.environ.get('HY41_SPEC_YLO', 'as served')}", flush=True)
-        end = [[1 + max(k for k, x in enumerate(d.items) if tuple(x) == (MOE, l)) for l in layers] for d in (v.d, u.d)]
+        near, layers = set(layers), sorted({int(x[1]) for x in u.d.items if x[0] in (MOE, DENSE)})
+        seen, sparse = np.array([[i == AT or l in near for i in range(NL)] for l in layers]), [int(x[1]) for x in u.d.items if x[0] == DSA]
+        GR, inv = np.full((2, len(sparse), 520), -1, np.int64), {int(t): k for k, t in enumerate(u.d.table[3, : P // 256 + 1])}
+        dense = {int(x[1]) for x in u.d.items if x[0] == DENSE}
+        end = [[1 + max(k for k, x in enumerate(d.items) if x[0] in (MOE, DENSE) and x[1] == l) for l in layers] for d in (v.d, u.d)]
         ID, SC = np.zeros((2, len(layers), NL, 16), np.int64), np.zeros((2, len(layers), NL, 512), np.float32)
 
         def force(who, i):
@@ -60,23 +66,33 @@ def main(out, layers):
             mem = np.stack([ttnn.to_torch(x).numpy().reshape(110, -1).view(np.uint32) for x in ttnn.get_device_tensors(d.l1)])
             if g := d.stuck(mem):
                 bad.append(f"waits gave up: {g[:3]}")
-            if who == 0:
-                f = lambda c, core, off, n: mem[c, d.ix[core], off // 4 :][:n].copy().view(np.float32)
+            if layers[k] not in dense:
+                if who == 0:
+                    f = lambda c, core, off, n: mem[c, d.ix[core], off // 4 :][:n].copy().view(np.float32)
+                    for c in range(4):
+                        for o in range(4):  # owner 12 + o: experts 32 o.. of the chip's 128, a half tile of two faces [16 rows, 16]
+                            a = f(c, d.r.lanes[o % 2], SM.LS1 + (6 + o // 2) * SM.H32, 512).reshape(2, 16, 16)[:, 0]  # the position is row 0
+                            SC[0, k, i, 128 * c + 32 * o :][:32] = a.reshape(-1)
+                    core, off = d.r.user[0], SM.TIDS
+                else:
+                    SC[1, k, i] = mem[0, d.ix[d.r.topk], M.SCORES // 4 :][:512].copy().view(np.float32)
+                    core, off = d.r.topk, M.TIDS
+                x = mem[:, d.ix[core], off // 4 :][:, :8].copy().view(np.uint16)
+                if who == 0 and (x != x[:1]).any():
+                    bad.append(f"{who} {i}: other experts on another chip")
+                ID[who, k, i] = np.sort(x[0].astype(np.int64))
+                best = np.sort(np.argsort(-SC[who, k, i], kind="stable")[:16])
+                if (best != ID[who, k, i]).any():
+                    bad.append(f"{('pass', 'one user')[who]} {P + i} layer {layers[k]}: experts {ID[who, k, i].tolist()} are not the best of the scores {best.tolist()}")
+            if i == AT and layers[k] in sparse:  # the lists of the D cores, as tests/test_spec.py by_layer reads them
+                got = []
                 for c in range(4):
-                    for o in range(4):  # owner 12 + o: experts 32 o.. of the chip's 128, a half tile of two faces [16 rows, 16]
-                        a = f(c, d.r.lanes[o % 2], SM.LS1 + (6 + o // 2) * SM.H32, 512).reshape(2, 16, 16)[:, 0]  # the position is row 0
-                        SC[0, k, i, 128 * c + 32 * o :][:32] = a.reshape(-1)
-                core, off = d.r.user[0], SM.TIDS
-            else:
-                SC[1, k, i] = mem[0, d.ix[d.r.topk], M.SCORES // 4 :][:512].copy().view(np.float32)
-                core, off = d.r.topk, M.TIDS
-            x = mem[:, d.ix[core], off // 4 :][:, :8].copy().view(np.uint16)
-            if who == 0 and (x != x[:1]).any():
-                bad.append(f"{who} {i}: other experts on another chip")
-            ID[who, k, i] = np.sort(x[0].astype(np.int64))
-            best = np.sort(np.argsort(-SC[who, k, i], kind="stable")[:16])
-            if (best != ID[who, k, i]).any():
-                bad.append(f"{('pass', 'one user')[who]} {P + i} layer {layers[k]}: experts {ID[who, k, i].tolist()} are not the best of the scores {best.tolist()}")
+                    y = mem[c, d.ix[d.r.d[0]]]
+                    head, lst = (SM.DBLK + SB.fb(0) + SB.FHDR, SM.DBLK + SB.fb(0) + SB.FHDR + 16) if who == 0 else (S.DBLK + S.HDR2, S.DBLK + S.LST)
+                    got += [(inv.get(int(q) >> 4, -9999) * 16 + (int(q) & 15)) * 4 + c for q in y[lst // 4 :][: int(y[head // 4])]]
+                if len(got) != 512 or len(set(got)) != 512 or min(got) < 0:
+                    bad.append(f"{('pass', 'one user')[who]} layer {layers[k]}: {len(got)} groups, {len(set(got))} different ones, least {min(got, default=None)}")
+                GR[who, sparse.index(layers[k]), : min(520, len(got))] = np.sort(got)[:520]
 
         logits, ring, rows = [], Reader(b), []
         for who in (0, 1):
@@ -87,7 +103,7 @@ def main(out, layers):
                 plain.append(step(who))
             b.snapshot_load(1, 3, P)
             for i in range(N):
-                for k in range(len(layers) if i < NL else 0):
+                for k in np.flatnonzero(seen[:, i]) if i < NL else ():
                     b.arena.now = None  # the image again: a short run leaves counts of its own
                     force(who, i)
                     (v.d, u.d)[who].run(end[who][k])
@@ -102,11 +118,24 @@ def main(out, layers):
                     print(f"{('pass', 'one user')[who]}: position {P + i}, {time.time() - t0:.0f} s, {len(bad)} faults", flush=True)
             logits.append(np.stack(plain))
             rows.append(ring.ring(3, P + N, N))
-        np.savez(out, ids=ID, scores=SC, logits=np.stack(logits), rows=np.stack(rows), layers=np.array(layers), window=np.array(u.d.swa))
+        np.savez(out, ids=ID, scores=SC, logits=np.stack(logits), rows=np.stack(rows), layers=np.array(layers), seen=seen, groups=GR, sparse=np.array(sparse), window=np.array(u.d.swa))
         for k, l in enumerate(layers):
-            other = [P + i for i in range(NL) if (ID[0, k, i] != ID[1, k, i]).any()]
-            print(f"RES layer {l}: pass and one-user program choose other experts at {len(other)} of {NL} positions: {other}; scores differ by, median {np.median(abs(SC[0, k] - SC[1, k])):.1e}, largest {abs(SC[0, k] - SC[1, k]).max():.1e}", flush=True)
-        for x in bad[:12]:
+            if l in dense:
+                continue
+            other, d = [P + i for i in range(NL) if (ID[0, k, i] != ID[1, k, i]).any()], abs(SC[0, k] - SC[1, k])[seen[k]]
+            print(f"RES layer {l}: pass and one-user program choose other experts at {len(other)} of {seen[k].sum()} positions: {other}; scores differ by, median {np.median(d):.1e}, largest {d.max():.1e}", flush=True)
+            if P + AT in other:
+                a, c = (set(ID[w, k, AT].tolist()) for w in (0, 1))
+                show = lambda x: [(e, round(float(SC[0, k, AT, e]), 5), round(float(SC[1, k, AT, e]), 5)) for e in sorted(x)]
+                print(f"RES layer {l}, {P + AT}: only the pass {show(a - c)}, only one user {show(c - a)} (expert, score in the pass, in the one-user program)", flush=True)
+        for k, l in enumerate(sparse):
+            a, c = (set(GR[w, k].tolist()) - {-1} for w in (0, 1))
+            print(f"RES layer {l}, {P + AT}: groups only the pass {sorted(a - c)}, only one user {sorted(c - a)}", flush=True)
+        for w, who in enumerate(("pass", "one-user program")):
+            x = logits[w][AT].astype(np.float64)
+            x, t = x - np.logaddexp.reduce(x), int(ids[P + AT + 3])
+            print(f"RES {P + AT}, {who}: the text's next token {t} has p {np.exp(x[t]):.4f}, log odds {x[t] - np.log(-np.expm1(x[t])):.2f}", flush=True)
+        for x in bad[:20]:
             print("RES WRONG", x, flush=True)
         print(f"RES {'FAIL' if bad else 'done'}, {time.time() - t0:.0f} s", flush=True)
         b.close()

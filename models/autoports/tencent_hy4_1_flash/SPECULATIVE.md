@@ -701,6 +701,10 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
   2. The gap at that cut in the program's own scores is no larger than the measured difference of the scores between the programs in this layer at this position (not the median over the 64). Then either choice is within the
      arithmetic's error and neither program has a fault there. If the gap is larger, one program's routing has a fault: which one is to be said.
   3. In the formats' arithmetic, exchanging that one expert by hand moves p("ens") by at least 5.0 in log odds, or from above 0.5 to below, in the same direction.
+  - **Condition 3 tightened on 2026-12-27, about 05:50Z, with six results known, before any read-back:** "or from above 0.5 to below" is withdrawn. What counts is a change of at least 5.0 in log odds by the exchange or exchanges
+    read from the boards, together if there are several. Known then, single exchanges of layer 14's experts at 8197 on the formats' arithmetic (base log odds -0.21, p 0.45): 176 for 41 +0.14, 176 for 33 -0.66, 111 for 41 -0.93,
+    111 for 33 +1.49, 111 for 188 -1.74, 497 for 41 -0.98.
+  - **Bound:** without the cause by 14:00Z on 2026-12-27, HY41_SPEC=3 does not ship in this run.
   - If all three hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide about HY41_SPEC=3.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
 - An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
