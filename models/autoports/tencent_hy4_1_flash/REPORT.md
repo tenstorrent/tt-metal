@@ -1,4 +1,4 @@
-Status: current: one-user and 16-user decode (latents written behind the send, ring 56+8, faster choice of groups, guessed experts) beside prefill wave 1 (one program per edge; the new scoring is out of it: 2048 tokens 0.67 +- 0.30 % slower, limit 0.5 %) | started at: 2026-12-27T10:55:00Z | next: prefill wave 1 by 13:00Z, common soak of the decode changes from 15:30Z, prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.75 (6.37 ms per step, floor 4.80; target 0.5)
+Status: current: accuracy on text that repeats a long document: the logits change with prefill's chunk size (KL 1.6 to 12 at two places of long32k put behind itself, first choice changes; 0.0008 on own_131k_b); fp32 is being computed to see whether it is a defect; beside it the tests of one user's ring 56+8 and faster choice of groups | started at: 2026-12-27T11:50:00Z | next: soak of the decode changes, prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.75 (6.37 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
