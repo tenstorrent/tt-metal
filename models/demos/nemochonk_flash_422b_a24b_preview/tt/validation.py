@@ -103,6 +103,47 @@ def _reference_manifest(root, real_len, tokens):
     return manifest
 
 
+def check_blaze_inputs(summaries, trace_dir, tokens, *, accuracy, checkpoint):
+    """Bind the job to the staged inputs before either rank opens the Galaxy."""
+    from models.demos.common.prefill.runners.migration import is_per_host_storage
+    from models.demos.common.prefill.runners.runner_utils import load_trace_token_ids
+
+    from ..reference.golden import ORIGINAL_PROFILE, checked_record, fingerprint, token_hash
+
+    if not Path(summaries).is_absolute() or is_per_host_storage(summaries):
+        raise ValueError("PREFILL_SUMMARIES needs an absolute shared path for the two-rank KV table")
+    root, checkpoint = Path(trace_dir), Path(checkpoint)
+    ids = load_trace_token_ids(root)
+    if len(ids) < tokens:
+        raise ValueError(f"Flash requires {tokens} tokens, found {len(ids)} in {root}")
+    vocab = json.loads((checkpoint / "config.json").read_text())["vocab_size"]
+    if any(type(t) is not int or not 0 <= t < vocab for t in ids[:tokens]):
+        raise ValueError("Invalid Flash token ID")
+    # The reference and worker prefer the consolidated index when both names exist.
+    index = "consolidated.safetensors.index.json"
+    if not (checkpoint / index).exists():
+        index = "model.safetensors.index.json"
+    inputs = {name: fingerprint(checkpoint / name) for name in (index, "config.json", "tokenizer.json")}
+    result = dict(tokens=tokens, token_ids_sha256=token_hash(ids[:tokens]), inputs=inputs)
+    if accuracy:
+        from .stage import CHUNK
+
+        manifest = _reference_manifest(root, tokens, ids)
+        if manifest.get("profile") != ORIGINAL_PROFILE or manifest.get("chunk_size") != CHUNK:
+            raise ValueError("Flash accuracy requires an original checkpoint replay at the serving chunk size")
+        for name in ("params.json", "tekken.json"):
+            if (checkpoint / name).exists():
+                inputs[name] = fingerprint(checkpoint / name)
+        if manifest.get("inputs") != inputs:
+            raise ValueError("Flash reference and worker checkpoint inputs differ")
+        # Only these records are read by check_slot. Each holds the full prefix or the terminal carry.
+        start = (tokens - 1) // CHUNK * CHUNK
+        for i in range(FlashConfig.NUM_LAYERS):
+            checked_record(root, manifest, f"{start}-L{i}")
+        result["manifest_sha256"] = fingerprint(root / "manifest.json")
+    return result
+
+
 class FlashStateChecks:
     """Collect the full prefix and its terminal recurrent snapshots for the producer verdict."""
 

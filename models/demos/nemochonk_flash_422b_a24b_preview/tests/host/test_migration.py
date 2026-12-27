@@ -102,6 +102,65 @@ def test_bad_layout(expect_error):
             build_table(cfg, metadata, users=1, depth=2560)
 
 
+def test_blaze_preflight_rejects_local_storage_and_stale_inputs(tmp_path, expect_error):
+    import json
+
+    from models.demos.nemochonk_flash_422b_a24b_preview.reference.golden import (
+        ORIGINAL_PROFILE,
+        fingerprint,
+        token_hash,
+    )
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import check_blaze_inputs
+
+    def check(n=3, accuracy=True, destination="/ci/prefill_summaries"):
+        return check_blaze_inputs(destination, tmp_path, n, accuracy=accuracy, checkpoint=tmp_path)
+
+    for path in ("prefill_summaries", "/tmp/ci", "/dev/shm/ci", "/run/ci", "/var/tmp/ci", "/ci/../tmp/ci"):
+        with expect_error(ValueError, "absolute shared path"):
+            check(destination=path)
+
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 8}))
+    for name in ("tokenizer.json", "consolidated.safetensors.index.json"):
+        (tmp_path / name).write_text("{}")
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps({"token_ids": [3, 4, 8]}))
+    assert check(2, accuracy=False)["token_ids_sha256"] == token_hash([3, 4])
+    with expect_error(ValueError, "Invalid Flash token"):
+        check(accuracy=False)
+    tokens = [3, 4, 5]
+    metadata.write_text(json.dumps({"token_ids": tokens}))
+    with expect_error(ValueError, "requires 4 tokens"):
+        check(4, accuracy=False)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"tokens": [5, 4, 3]}))
+    with expect_error(ValueError, "producer token IDs"):
+        check()
+    manifest.write_text(json.dumps({"tokens": tokens}))
+    with expect_error(ValueError, "requested prefix"):
+        check(2)
+    inputs = check(accuracy=False)["inputs"]
+    records = {}
+    for i in range(52):
+        path = tmp_path / f"0-L{i}.safetensors"
+        path.write_bytes(bytes([i]))
+        records[path.stem] = fingerprint(path)
+    raw = dict(tokens=tokens, inputs=inputs, chunk_size=CHUNK, profile=ORIGINAL_PROFILE, records=records)
+    manifest.write_text(json.dumps(dict(raw, profile="converted")))
+    with expect_error(ValueError, "original checkpoint"):
+        check()
+    manifest.write_text(json.dumps(raw))
+    assert check() == dict(
+        tokens=3, token_ids_sha256=token_hash(tokens), inputs=inputs, manifest_sha256=fingerprint(manifest)
+    )
+    path.write_bytes(b"stale")
+    with expect_error(ValueError, "Record hash mismatch for 0-L51"):
+        check()
+    (tmp_path / "tokenizer.json").write_text('{"changed": true}')
+    with expect_error(ValueError, "checkpoint inputs differ"):
+        check()
+
+
 def test_producer_scores_every_layer_and_rejects_mismatched_tokens(tmp_path, monkeypatch, expect_error):
     import json
     from types import SimpleNamespace

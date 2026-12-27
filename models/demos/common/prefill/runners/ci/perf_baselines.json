@@ -1165,6 +1165,56 @@
         }
       }
     },
+    "mistral_5_flash": {
+      "sc1_4x4_perf": {
+        "14kw": {
+          "@2k": {
+            "throughput_tok_s": 47139,
+            "chunk_time_ms": 105.144
+          },
+          "@50k": {
+            "throughput_tok_s": 45681,
+            "ttft_s": 1.150401,
+            "chunk_time_ms": 109.512
+          },
+          "@55k": {
+            "throughput_tok_s": 45693,
+            "chunk_time_ms": 109.512
+          }
+        }
+      },
+      "sc1_4x4_perf_packed": {
+        "14kw": {
+          "@2k": {
+            "chunk_time_ms": 93.288
+          },
+          "@50k": {
+            "ttft_s": 1.155006,
+            "chunk_time_ms": 93.756
+          },
+          "@55k": {
+            "throughput_tok_s": 51650,
+            "chunk_time_ms": 94.224
+          }
+        }
+      },
+      "sc1_4x4_perf_1020k": {
+        "probe": "@1020k",
+        "14kw": {
+          "throughput_tok_s": 32259,
+          "ttft_s": 28.343949,
+          "chunk_time_ms": 157.04
+        }
+      },
+      "sc1_4x4_perf_1020k_packed": {
+        "probe": "@1020k",
+        "14kw": {
+          "throughput_tok_s": 36550,
+          "ttft_s": 24.974951,
+          "chunk_time_ms": 139.932
+        }
+      }
+    },
     "mistral_large_4": {
       "sc1_4x4_perf": {
         "probe": "@1020k",

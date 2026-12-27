@@ -101,6 +101,31 @@ quick check, use `--users 1` and leave out the long queues.
 python -m "$mod.tests.pipeline.latency" "$work/long" --width 1 --users 1 16 64 --lengths 2560 10240 50000 51200 --runs 3 --layer-times
 ```
 
+## Local Blaze performance
+
+Use the [Blaze launcher](../scripts/blaze.sh) on a single idle Galaxy with a
+valid 4×4 binding. Point `M5_FLASH_CI_ROOT` at an absolute directory containing
+`checkpoint`, `tt-d-gen` and the prompt's `gold1044480/metadata.json`. Use the
+prepared `PREFILL_TTNN_CACHE` from [local checks](../README.md#local-checks).
+Set `shared` to a writable absolute path on shared storage. Use fresh output
+and service names for each launch.
+
+```bash
+PREFILL_SUMMARIES="$(mktemp -d "${shared:?}/flash_XXXXXXXX")"
+export M5_FLASH_CI_ROOT PREFILL_TTNN_CACHE PREFILL_SUMMARIES
+export TTRUN_DIR="$PREFILL_SUMMARIES" PREFILL_H2D_SERVICE_ID="${PREFILL_SUMMARIES##*/}"
+export PREFILL_LAYER_COMPLETION_RING="/${PREFILL_H2D_SERVICE_ID}_ring"
+hostname > "$TTRUN_DIR/hostfile"
+PREFILL_REQUEST_LEN=1044480 bash "$pkg/scripts/blaze.sh" perf
+```
+
+Append `--variant packed` for F4. For the separate short test use
+`PREFILL_REQUEST_LEN=56320` and `gold56320/metadata.json`. Each run serves one
+coding prompt with all 64 slots allocated. The [14 kW gate](../../common/prefill/runners/ci/perf_baselines.json)
+uses the last window at 1,044,480 tokens for the long run. Compare it with the
+same probe and width. Full-request throughput includes the pipeline fill and
+drain between the first and last layer acknowledgments.
+
 ## Verify the d-gen boundary
 
 Run [the boundary test](../tests/pipeline/test_handoff.py) against a dedicated

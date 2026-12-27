@@ -38,6 +38,10 @@ def test_metrics_sidecar_splits_the_config_suffix_with_its_layout(tmp_path, monk
         ("kimi_k3_sc4_8x4", "kimi_k3", "sc4_8x4"),
         ("kimi_k3_sc4", "kimi_k3", "sc4"),
         ("glm53_mtp_kv_share_sc1", "glm53_mtp_kv_share", "sc1"),
+        ("mistral_large_4_sc1_4x4_perf", "mistral_large_4", "sc1_4x4_perf"),
+        ("mistral_5_flash_sc1_4x4_perf", "mistral_5_flash", "sc1_4x4_perf"),
+        ("mistral_5_flash_packed_sc1_4x4_perf", "mistral_5_flash_packed", "sc1_4x4_perf"),
+        ("mistral_5_flash_sc1_4x4_perf_1020k", "mistral_5_flash", "sc1_4x4_perf_1020k"),
     ):
         _publish_json({"num_chunks": 1}, name)
         rec = json.loads((tmp_path / "perf_json" / f"{name}.json").read_text())
@@ -331,6 +335,19 @@ def test_short_packed_request_uses_available_intervals():
     _, rec = _perf_metrics(spans, 2560, 2, {0, 5}, chunks_per_forward=4)
     assert list(rec["throughput_tok_s"].values()) == pytest.approx([51200, 51200])
     assert "pre_drain_throughput_tok_s" not in rec
+
+
+def test_flash_packed_short_probe_counts_the_two_live_tail_chunks_once():
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
+
+    # The short Flash profile packs 22 chunks into six forwards. All probes use
+    # the same five intervals after the first pack. Time to each probe differs.
+    spans = _packed_spans(22, 4, 0.2, tail_s=0.3)
+    # Match run_multirank_pcc.sh, including its zero-based halfway probe.
+    _, rec = _perf_metrics(spans, 2560, 2, {0, 10, 19, 21}, chunks_per_forward=4)
+    expected = {key: 18 * 2560 / 1.1 for key in ("@2k", "@28k", "@50k", "@55k")}
+    assert rec["throughput_tok_s"] == pytest.approx(expected)
+    assert rec["ttft_s"] == pytest.approx({"@28k": 0.6, "@50k": 1.0, "@55k": 1.3})
 
 
 def test_packed_request_of_one_forward_reports_no_rate():
