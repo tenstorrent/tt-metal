@@ -67,6 +67,7 @@ def load_layer(mesh, weights, index, kind, capacity):
         up = mamba.pack_in(w)
         args.update(
             mode="MAMBA",
+            dense_index=index,
             width=81,
             aux=mamba.prepare(mesh, w, capacity, high_precision=mamba.wide(index)),
             extra_cbs=mamba.cbs(),
@@ -76,7 +77,9 @@ def load_layer(mesh, weights, index, kind, capacity):
     else:
         assert kind == "*"
         up = pack_attention(w)
-        args.update(mode="ATTENTION", width=40, extra_cbs=attention.cbs(), modes=attention.unpack_modes())
+        args.update(
+            mode="ATTENTION", width=40, dense_index=index, extra_cbs=attention.cbs(), modes=attention.unpack_modes()
+        )
         down = w["o_proj.weight"]
     down = down.T.reshape(4, 1024, 2688)
     args.update(up=upload(mesh, up, True), down=upload(mesh, down, True))

@@ -258,7 +258,9 @@ void kernel_main() {
 #else
     constexpr uint32_t workers = 100;
 #endif
-#ifdef GATE_PLANES
+#if defined(DECODE_PAIR_UP) && defined(DUAL_INPUT_K)
+    constexpr uint32_t input_k = 168 - DUAL_INPUT_K;
+#elif defined(GATE_PLANES) || defined(DECODE_PAIR_UP)
     constexpr uint32_t input_k = 168;
 #elif defined(DUAL_INPUT_K)
     constexpr uint32_t input_k = 84 - DUAL_INPUT_K;
@@ -302,10 +304,15 @@ void kernel_main() {
     mixer(core);
 #endif
     if (core < 84) {
-        for (uint32_t k = 0; k < 24; k += 12) {
+#ifdef DECODE_PAIR_DOWN
+        constexpr uint32_t end = 60, last = 4;
+#else
+        constexpr uint32_t end = 24, last = 8;
+#endif
+        for (uint32_t k = 0; k < end; k += 12) {
             fetch(3, get_arg_val<uint32_t>(4), k * 84 + core, 12, 84);
         }
-        fetch(3, get_arg_val<uint32_t>(4), 24 * 84 + core, 8, 84);
+        fetch(3, get_arg_val<uint32_t>(4), end * 84 + core, last, 84);
     }
 #if defined(MAMBA_READER_DRAIN) && !defined(POST_ONLY)
     mamba_writeback(core);

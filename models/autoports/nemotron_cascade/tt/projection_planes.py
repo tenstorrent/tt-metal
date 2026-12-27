@@ -15,6 +15,17 @@ def clipped_planes():
     return value == "1"
 
 
+def decode_pairs(index, *, folded=False):
+    """Select the resident paired dense matrices, independent of batch composition."""
+    if index is None:
+        return False, False
+
+    def selected(key):
+        return index in {int(i) for i in os.getenv(key, "").split(",") if i}
+
+    return not folded and selected("CASCADE_DECODE_UP"), selected("CASCADE_DECODE_DOWN")
+
+
 def page_layers(layers, selection):
     """Choose the projection terms shared by solo and packed single pages."""
     if selection == "all":

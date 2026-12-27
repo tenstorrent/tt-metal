@@ -71,6 +71,7 @@ def run(
     folded=None,
     prompt_up=None,
     prompt_down=None,
+    dense_index=None,
     prompt_expert=None,
     route_union=False,
     union_wave=None,
@@ -731,6 +732,26 @@ def run(
     if union_publish:
         sem_count = 5
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(6 if share_up else sem_count)]
+    pair_up = pair_down = False
+    if dense_index is not None and batch <= 16:
+        from .projection_planes import decode_pairs
+
+        pair_up, pair_down = decode_pairs(dense_index, folded=folded is not None)
+        if pair_up or pair_down:
+            from .projection_planes import clipped_planes
+
+            if not (wide_mamba or attention_mode == 4) or not clipped_planes():
+                raise ValueError("Decode pairs require wide Mamba or mode-4 GQA and clipped paired prompt weights")
+            if pair_up:
+                if not wide_mamba:
+                    raise ValueError("Paired decode input is only implemented for Mamba")
+                if prompt_up is None or prompt_up.shape[-2] != 5376:
+                    raise ValueError("Missing paired decode input projection")
+                up = prompt_up
+            if pair_down:
+                if prompt_down is None or prompt_down.shape[-2] != 2048:
+                    raise ValueError("Missing paired decode output projection")
+                down = prompt_down
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
         assert len(args) == 15
@@ -843,6 +864,14 @@ def run(
 
         if bits := face_bits():
             defines.extend([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))])
+    if pair_up or pair_down:
+        if dict(defines).get("FACE_SPLIT_K") != "8":
+            raise ValueError("Paired decode requires a K8 grid")
+        defines.append(("CLIP_DENSE", "1"))
+        if pair_up:
+            defines.append(("DECODE_PAIR_UP", "1"))
+        if pair_down:
+            defines.append(("DECODE_PAIR_DOWN", "1"))
     if wide_mamba:
         defines.append(("MAMBA_WIDE", "1"))
         if folded is not None:

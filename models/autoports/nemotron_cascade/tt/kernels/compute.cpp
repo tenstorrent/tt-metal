@@ -60,7 +60,9 @@ constexpr auto active_rows = VectorMode::RC;
 namespace ckernel::sfpu {
 template <int bands>
 inline void split_router_input() {
-#ifdef FACE_SPLIT_BITS
+#ifdef DECODE_PAIR_UP
+    split_face_row<bands, 6>();
+#elif defined(FACE_SPLIT_BITS)
     split_face_row<bands>();
 #else
 #pragma GCC unroll 2
@@ -318,7 +320,7 @@ inline void normalize(uint32_t core) {
     }
 }
 
-template <uint32_t weight_cb = 3>
+template <uint32_t weight_cb = 3, bool paired = false>
 inline void project(uint32_t input, uint32_t kt) {
 #if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV) || defined(WIDE_POST)
     const uint32_t low = input == 2 ? 60 : input;
@@ -346,9 +348,13 @@ inline void project(uint32_t input, uint32_t kt) {
     pack_reconfig_data_format(6);
     matmul_init(input, weight_cb);
     tile_regs_acquire();
-    for (uint32_t k = 0; k < kt; k += 4) {
+    // The physical weight FIFO always advances by four tiles. Paired
+    // prompt weights interleave two successive planes at each logical K.
+    constexpr uint32_t planes = paired ? 2 : 1;
+    constexpr uint32_t advance = 4 / planes;
+    for (uint32_t k = 0; k < kt; k += advance) {
 #ifdef DUAL_INPUT_K
-        const uint32_t weights = k >= 84 - DUAL_INPUT_K ? 53 : 3;
+        const uint32_t weights = k * planes >= 84 * planes - DUAL_INPUT_K ? 53 : 3;
 #else
         constexpr uint32_t weights = weight_cb;
 #endif
@@ -359,11 +365,17 @@ inline void project(uint32_t input, uint32_t kt) {
         }
 #endif
         cb_wait_front(weights, 4);
-        for (uint32_t j = 0; j < 4; j++) {
-            matmul_tiles(input, weights, k + j, j, 0);
+        for (uint32_t j = 0; j < advance; j++) {
+            matmul_tiles(input, weights, k + j, j * planes, 0);
+            if constexpr (paired) {
+                matmul_tiles(input, weights, k + j, j * planes + 1, 0);
+            }
 #if defined(MAMBA_WIDE) || defined(WIDE_PROJECTION) || defined(SPLIT_QKV) || defined(WIDE_POST)
             if (split_input) {
-                matmul_tiles(low, weights, k + j + offset, j, 0);
+                matmul_tiles(low, weights, k + j + offset, j * planes, 0);
+                if constexpr (paired) {
+                    matmul_tiles(low, weights, k + j + offset, j * planes + 1, 0);
+                }
             }
 #endif
         }
@@ -457,13 +469,21 @@ void kernel_main() {
             continue;
         }
 #endif
+#ifdef DECODE_PAIR_UP
+        project<3, true>(2, 84);
+#else
         project(2, 84);
+#endif
     }
 #endif
 #if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
     mixer(core);
     if (core < 84) {
+#ifdef DECODE_PAIR_DOWN
+        project<3, true>(5, 32);
+#else
         project(5, 32);
+#endif
     }
 #endif
 #endif

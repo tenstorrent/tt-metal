@@ -239,9 +239,14 @@ void kernel_main() {
     // The peer-pull collector drains outstanding reads before releasing CB2.
     if (core < WIDTH) {
         const InterleavedAddrGen<true> w = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
+#ifdef DECODE_PAIR_UP
+        constexpr uint32_t depth = 168;
+#else
+        constexpr uint32_t depth = 84;
+#endif
         cb_reserve_back(53, DUAL_INPUT_K);
         for (uint32_t i = 0; i < DUAL_INPUT_K; ++i) {
-            noc_async_read_page((84 - DUAL_INPUT_K + i) * WIDTH + core, w, get_write_ptr(53) + 2048 * i);
+            noc_async_read_page((depth - DUAL_INPUT_K + i) * WIDTH + core, w, get_write_ptr(53) + 2048 * i);
         }
     }
 #endif
