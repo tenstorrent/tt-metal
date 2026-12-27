@@ -1,9 +1,10 @@
 """The selection for 16 users alone (tt/kernels/v_map.h), all four chips.
 
-  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near | clump | keys | slow | miss | copy | list] [repeats]
+  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | same | wide | near | clump | keys | slow | miss | copy | list] [repeats]
 
 Context 4096: every user reads the golden text mixed4k at a position of its own. Longer: golden keys repeated with noise, every user
-with its blocks in an order of its own. ties: 40 different keys only. wide: scores 6 times as large (the cut lies outside the first
+with its blocks in an order of its own. ties: 40 different keys only. same: 2 (a K core
+has more equal scores than places for notes). wide: scores 6 times as large (the cut lies outside the first
 histogram). near: scores 1/50 (all of them in a few buckets).
 keys (context 4096): one item, then the new tokens' keys and the pooled keys of finished groups against the goldens.
 slow: a K core that has no batches in item 3 has a compute thread that comes 100 us late to it.
@@ -132,6 +133,8 @@ class People:
             key = np.concatenate([key + (rng.standard_normal(key.shape).astype(np.float32) * 0.3 * key.std() if i else 0) for i in range(n)])
         if mode == "ties":
             key = key[rng.integers(0, 40, len(key))]
+        if mode == "same":
+            key = key[rng.integers(0, 2, len(key))]
         if mode == "clump":  # nearly all of the best groups live on chip 0
             key[np.arange(len(key)) % 4 != 0] *= 0.3
         content = np.zeros((self.pool, 64, 128), np.float32)
@@ -495,6 +498,9 @@ def check(P, seats, pos, kg, rg, ug, before=0):
     b = s[:, 24:28].astype(float).sum(0)
     print(f"RES   K b cycles to count a batch: {b[0] / max(b[2], 1):.0f} without notes ({b[2]:.0f} batches), {b[1] / max(b[3], 1):.0f} with ({b[3]:.0f})")
     print(f"RES   K noted scores per core {s[:, 14].min()}..{s[:, 14].max()}; looks at all scores of one of the {sum(p == last for p, *_ in split(pos[-1], 0))} (user, core) pairs: no notes {(full & 255).sum()}, cut below the threshold {(full >> 8).sum()}")
+    # ties does not take these ways of the K cores (0 at 32K and 256K, 2026-12-27); each of these modes is there for one of them
+    if mode := {"same": "no notes", "clump": "cut below the threshold"}.get(a[2] if len(a) > 2 else ""):
+        fail += [f"no core took the way: {mode}"] * (not ((full & 255) if mode == "no notes" else (full >> 8)).sum())
     print("RES", "FAIL " + "; ".join(sorted(set(fail))[:12]) if fail else "PASS")
     sys.exit(bool(fail))
 
