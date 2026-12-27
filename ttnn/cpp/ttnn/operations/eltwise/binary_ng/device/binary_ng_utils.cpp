@@ -1124,9 +1124,12 @@ bool operand_needs_rebuild(const Tensor& operand, const ttnn::Shape& output_shap
                                                    : data_movement::has_non_default_tile_padding(operand);
 }
 
-bool output_needs_temporary(const std::optional<Tensor>& output, const OperandGrid grid) {
-    return output.has_value() && (grid == OperandGrid::Own ? has_outer_dim_padding(*output)
-                                                           : data_movement::has_non_default_tile_padding(*output));
+bool output_needs_temporary(const std::optional<Tensor>& output, const std::initializer_list<const Tensor*> operands) {
+    return output.has_value() && data_movement::has_non_default_tile_padding(*output) &&
+           !std::all_of(operands.begin(), operands.end(), [&](const Tensor* operand) {
+               return operand->logical_shape() == output->logical_shape() &&
+                      operand->padded_shape() == output->padded_shape();
+           });
 }
 
 Tensor write_padded_output(

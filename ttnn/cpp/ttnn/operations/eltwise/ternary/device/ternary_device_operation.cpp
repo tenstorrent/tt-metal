@@ -680,11 +680,19 @@ namespace {
 
 using ttnn::operations::binary_ng::OperandGrid;
 
-// The ternary readers walk every operand by the output's tile grid, broadcast or not.
+// The ternary readers walk every operand by the output's tile grid, broadcast or not. Called once
+// output_needs_temporary is false, so an output with whole padding tiles has the same grid as every operand.
 Tensor rebuild_if_needed(
-    const Tensor& operand, const ttnn::Shape& output_shape, const std::optional<CoreRangeSet>& sub_core_grids) {
+    const Tensor& operand,
+    const ttnn::Shape& output_shape,
+    const std::optional<Tensor>& output,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    namespace dm = ttnn::operations::data_movement;
+    if (output.has_value() && dm::has_non_default_tile_padding(*output)) {
+        return operand;
+    }
     return ttnn::operations::binary_ng::operand_needs_rebuild(operand, output_shape, OperandGrid::Output)
-               ? ttnn::operations::data_movement::with_default_tile_padding(operand, sub_core_grids)
+               ? dm::with_default_tile_padding(operand, sub_core_grids)
                : operand;
 }
 
@@ -700,7 +708,8 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const bool fast_interpolate) {
-    if (ttnn::operations::binary_ng::output_needs_temporary(optional_output_tensor, OperandGrid::Output)) {
+    if (ttnn::operations::binary_ng::output_needs_temporary(
+            optional_output_tensor, {&input_a_arg, &input_b_arg, &input_c_arg})) {
         return ttnn::operations::binary_ng::write_padded_output(
             *optional_output_tensor, sub_core_grids, [&](const Tensor& temporary) {
                 return ternary(
@@ -717,9 +726,9 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     }
     const auto output_shape = ttnn::operations::ternary::compute_broadcasted_output_ternary(
         input_a_arg.logical_shape(), input_b_arg.logical_shape(), input_c_arg.logical_shape());
-    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, sub_core_grids);
-    const Tensor input_b = rebuild_if_needed(input_b_arg, output_shape, sub_core_grids);
-    const Tensor input_c = rebuild_if_needed(input_c_arg, output_shape, sub_core_grids);
+    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, optional_output_tensor, sub_core_grids);
+    const Tensor input_b = rebuild_if_needed(input_b_arg, output_shape, optional_output_tensor, sub_core_grids);
+    const Tensor input_c = rebuild_if_needed(input_c_arg, output_shape, optional_output_tensor, sub_core_grids);
     using OperationType = ttnn::operations::ternary::TernaryDeviceOperation;
 
     ttnn::operations::ternary::TernaryBroadcastType broadcast_type = ttnn::operations::ternary::get_broadcast_type(
@@ -764,7 +773,8 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    if (ttnn::operations::binary_ng::output_needs_temporary(optional_output_tensor, OperandGrid::Output)) {
+    if (ttnn::operations::binary_ng::output_needs_temporary(
+            optional_output_tensor, {&input_a_arg, &input_b_arg, &input_c_arg})) {
         return ttnn::operations::binary_ng::write_padded_output(
             *optional_output_tensor, sub_core_grids, [&](const Tensor& temporary) {
                 return ternary(
@@ -781,9 +791,9 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     }
     const auto output_shape = ttnn::operations::ternary::compute_broadcasted_output_ternary(
         input_a_arg.logical_shape(), input_b_arg.logical_shape(), input_c_arg.logical_shape());
-    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, sub_core_grids);
-    const Tensor input_b = rebuild_if_needed(input_b_arg, output_shape, sub_core_grids);
-    const Tensor input_c = rebuild_if_needed(input_c_arg, output_shape, sub_core_grids);
+    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, optional_output_tensor, sub_core_grids);
+    const Tensor input_b = rebuild_if_needed(input_b_arg, output_shape, optional_output_tensor, sub_core_grids);
+    const Tensor input_c = rebuild_if_needed(input_c_arg, output_shape, optional_output_tensor, sub_core_grids);
     using OperationType = ttnn::operations::ternary::TernaryDeviceOperation;
 
     TT_FATAL(
@@ -832,7 +842,7 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const bool fast_interpolate) {
-    if (ttnn::operations::binary_ng::output_needs_temporary(optional_output_tensor, OperandGrid::Output)) {
+    if (ttnn::operations::binary_ng::output_needs_temporary(optional_output_tensor, {&input_a_arg, &input_b_arg})) {
         return ttnn::operations::binary_ng::write_padded_output(
             *optional_output_tensor, sub_core_grids, [&](const Tensor& temporary) {
                 return ternary(
@@ -849,8 +859,8 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     }
     const auto output_shape = ttnn::operations::ternary::compute_broadcasted_output_binary(
         input_a_arg.logical_shape(), input_b_arg.logical_shape());
-    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, sub_core_grids);
-    const Tensor input_b = rebuild_if_needed(input_b_arg, output_shape, sub_core_grids);
+    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, optional_output_tensor, sub_core_grids);
+    const Tensor input_b = rebuild_if_needed(input_b_arg, output_shape, optional_output_tensor, sub_core_grids);
     using OperationType = ttnn::operations::ternary::TernaryDeviceOperation;
 
     ttnn::operations::ternary::TernaryBroadcastType broadcast_type =
@@ -892,7 +902,7 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    if (ttnn::operations::binary_ng::output_needs_temporary(optional_output_tensor, OperandGrid::Output)) {
+    if (ttnn::operations::binary_ng::output_needs_temporary(optional_output_tensor, {&input_a_arg, &input_c_arg})) {
         return ttnn::operations::binary_ng::write_padded_output(
             *optional_output_tensor, sub_core_grids, [&](const Tensor& temporary) {
                 return ternary(
@@ -908,8 +918,8 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     }
     const auto output_shape = ttnn::operations::ternary::compute_broadcasted_output_binary(
         input_a_arg.logical_shape(), input_c_arg.logical_shape());
-    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, sub_core_grids);
-    const Tensor input_c = rebuild_if_needed(input_c_arg, output_shape, sub_core_grids);
+    const Tensor input_a = rebuild_if_needed(input_a_arg, output_shape, optional_output_tensor, sub_core_grids);
+    const Tensor input_c = rebuild_if_needed(input_c_arg, output_shape, optional_output_tensor, sub_core_grids);
     using OperationType = ttnn::operations::ternary::TernaryDeviceOperation;
 
     ttnn::operations::ternary::TernaryBroadcastType broadcast_type =

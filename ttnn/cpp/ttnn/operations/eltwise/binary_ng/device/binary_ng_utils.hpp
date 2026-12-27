@@ -206,9 +206,10 @@ enum class OperandGrid { Own, Output };
 // because its whole padding tiles would be read as data.
 bool operand_needs_rebuild(const Tensor& operand, const ttnn::Shape& output_shape, OperandGrid grid);
 
-// Whether such an op has to compute into a temporary output, since `output` has whole padding tiles that would shift
-// the tiles read or written.
-bool output_needs_temporary(const std::optional<Tensor>& output, OperandGrid grid);
+// Whether an op has to compute into a temporary output on the default tile grid: `output` has whole padding tiles, and
+// not every operand has its logical and padded shape. The readers go over the output's tiles, so with different grids
+// they would shift an operand's tiles or read past its end. Operands that do share the output's grid need no rebuild.
+bool output_needs_temporary(const std::optional<Tensor>& output, std::initializer_list<const Tensor*> operands);
 
 // Runs `launch` with a temporary output on the default tile grid and copies the result into `output`.
 Tensor write_padded_output(

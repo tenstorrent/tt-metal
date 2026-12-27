@@ -136,6 +136,54 @@ def test_padded_output(device, op, second, padded_inputs):
         assert list(output.padded_shape) == padded_shape
 
 
+@pytest.mark.parametrize("op", ["binary", "ternary"])
+def test_output_and_operands_padded_alike_need_no_temporary(device, op):
+    """Everything on one grid: the op writes the output itself, in one program."""
+    torch.manual_seed(0)
+    a, b = torch.randn([2, 1, 64, 96]).bfloat16(), torch.randn([2, 1, 64, 96]).bfloat16()
+    c = (a > 0).bfloat16()
+    padded_shape = [2, 1, 96, 128]
+    tt_a, tt_b, tt_c = (_pad(device, t, padded_shape) for t in (a, b, c))
+    output = _pad(device, torch.zeros_like(a), padded_shape)
+    device.clear_program_cache()
+    if op == "binary":
+        ttnn.subtract(tt_a, tt_b, output_tensor=output)
+    else:
+        ttnn.where(tt_c, tt_a, tt_b, output_tensor=output)
+    assert device.num_program_cache_entries() == 1
+    if op == "binary":
+        expected = ttnn.subtract(_plain(device, a), _plain(device, b))
+    else:
+        expected = ttnn.where(_plain(device, c), _plain(device, a), _plain(device, b))
+    assert_equal(ttnn.to_torch(expected), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint8, ttnn.int32], ids=str)
+def test_padded_output_dtypes(device, dtype):
+    """The result reaches the padded output in every dtype, including those that pad does not take."""
+    torch.manual_seed(0)
+    integer = dtype in (ttnn.uint8, ttnn.int32)
+    a = torch.randint(0, 100, [2, 1, 64, 96], dtype=torch.int32) if integer else torch.randn([2, 1, 64, 96]).bfloat16()
+    b = a[..., :1].contiguous()
+    in_dtype = dtype if integer else ttnn.bfloat16
+
+    def tile(t, dt):
+        return ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # A row-major tensor cannot hold a block float, so the padded output is cast from a tensor that can be tilized.
+    wide = ttnn.int32 if integer else ttnn.bfloat16
+    zeros = ttnn.from_torch(torch.zeros_like(a), dtype=wide, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    output = ttnn.tilize_with_val_padding(zeros, ttnn.Shape([2, 1, 64, 128]), 0)
+    output = output if dtype == wide else ttnn.typecast(output, dtype)
+    assert list(output.padded_shape) == [2, 1, 64, 128]
+
+    plain_output = tile(torch.zeros_like(a), dtype)
+    ttnn.add(tile(a, in_dtype), tile(b, in_dtype), output_tensor=plain_output)
+    ttnn.add(tile(a, in_dtype), tile(b, in_dtype), output_tensor=output)
+    assert_equal(ttnn.to_torch(plain_output), ttnn.to_torch(output))
+    assert ttnn.to_torch(output).float().abs().sum() > 0
+
+
 @pytest.mark.parametrize("second", ["width", "height", "scalar"])
 def test_binary_in_place(device, second):
     for logical_shape, padded_shape in _SHAPES:

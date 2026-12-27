@@ -415,13 +415,6 @@ bool padding_tiles_precede_data(const ttnn::Tensor& tensor);
 ttnn::Tensor with_default_tile_padding(
     const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
-// Appends whole zero tiles to a TILE tensor with the default padding until its padded shape is `padded_shape`. Tiles
-// are copied as they are, so every value keeps its bits in every dtype.
-ttnn::Tensor with_whole_padding_tiles(
-    const ttnn::Tensor& tensor,
-    const ttnn::Shape& padded_shape,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids);
-
 // For a preallocated `output` with whole padding tiles past its logical shape, which a device op that writes its pages
 // in the order of the default tile grid cannot fill: a tensor of the same shape, dtype, layout and memory config with
 // the default padding for the op to write, and the copy of that result into `output`, which keeps every value's bits.
