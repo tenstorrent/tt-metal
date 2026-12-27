@@ -30,8 +30,8 @@ DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step.
 keys are read and scored, so the times hold, but it is not real long text.
 
 One user, fitted experts (78ad3dfeef9, 2026-12-27 09:24Z, log 1227_092042_spec, `tests/test_gap.py`: 3 x 200 free steps at each context, the first 131,072 tokens real text, 1M by the page table; to be repeated on the final build).
-The free steps were greedy, and a later run of this kind (10:55Z) fell into a loop of 7 different tokens in 256 steps at 4096. The steps below may have
-run on such loops too, always with the same experts; the repeat uses sampled steps and prints how many tokens differ:
+The free steps were greedy; sampled steps (T = 1, 1227_105850_spec) take the same time within 0.02 ms, so loops in greedy text do not matter here. That run
+has 8.34 ms at 1M on this build, not 7.81; which one holds on pages that do not repeat is being measured:
 
 | Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before (1400bec6376) |
 |---|---|---|---|---|---|
