@@ -235,7 +235,6 @@ class Decode:
                             cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048))
                             if self.rows < 16:
                                 v32(39, 9 * self.joint // 4, cores)
-                                v32(39, 9 * self.joint // 4, cores)
                 off.update(keep)
 
         if self.rows <= 16:
