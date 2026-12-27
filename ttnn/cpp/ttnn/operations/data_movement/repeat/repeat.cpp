@@ -726,7 +726,8 @@ ttnn::Tensor repeat(
             optional_output_tensor);
     }
 
-    return detail::repeat_native(input_tensor, repetition_vector, memory_config, optional_output_tensor);
+    // The prepared tensor, so that whole padding tiles are not rebuilt a second time.
+    return detail::repeat_native(working_tensor, working_repetition_vector, memory_config, optional_output_tensor);
 }
 
 ttnn::Tensor repeat(
