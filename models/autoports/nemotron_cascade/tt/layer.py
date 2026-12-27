@@ -178,9 +178,17 @@ def run(
                 (sparse_exchange, lookahead, launch_tiles, pipe_gather, carry_expert, grouped_shared)
             )
             expert_relay = int(os.environ.get("CASCADE_EXPERT_RELAY", "0"))
-            if expert_relay not in (0, 1, 3, 7):
+            if expert_relay not in (0, 1, 3, 7, 15, 23, 31):
                 raise ValueError("Unsupported paired expert relay schedule")
-            early_scatter = reader_gather = 0
+            if expert_relay < 15:
+                early_scatter = reader_gather = 0
+            elif x.shape[-2] > 128:
+                assert early_scatter == 1 and reader_gather == 3 and ring_finish == 3
+                if expert_relay == 31:
+                    # Consume the staged pair everywhere before overwriting it.
+                    ring_finish = 2
+                else:
+                    early_scatter = 2
             if not (expert_relay & 4):
                 page_pack = overlap_prefix = 0
             if not (expert_relay & 2):
@@ -315,7 +323,7 @@ def run(
             blocks = x.shape[-2] // 32
             assert down_depth in (30, 45, 60, 75, 90)
             bf.update({6: 2, 15: down_depth, 17: 1, 50: blocks})
-            if early_scatter == 1 and ring_finish & 1:
+            if (early_scatter == 1 and ring_finish & 1) or expert_relay >= 15:
                 # Reserve a second 17-tile staging window after routing.
                 # The four bias pages at the front of CB11 retire before
                 # any of these writes, even on a partial prompt.
@@ -685,6 +693,13 @@ def run(
         if expert_relay:
             assert relay_packet == 2 and line_exchange == 8
             defines.append(("EXPERT_RELAY", "1"))
+            if expert_relay >= 15:
+                if long_prompt:
+                    if expert_relay >= 23:
+                        defines.append(("READER_LOW", "1"))
+                else:
+                    assert page_pack == 3 and ring_finish == 3
+                    defines.append(("STAGE_PAGE", "1"))
     if worker_offsets:
         # The generic cache key does not encode the offset in the slab.
         for cb, offset in worker_offsets.items():

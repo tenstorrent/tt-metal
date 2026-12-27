@@ -228,9 +228,18 @@ inline void relay_input(uint32_t core, uint32_t begin) {
     // segment directly while placing its own local copy into CB2.
     static_assert(group_span <= 17 && group_width == 5);
     const auto initial = staging_base(begin);
+#ifdef EXPERT_RELAY
+    // One 17-tile scatter of each precision fits in the retired
+    // CB7 and CB11. The selected barrier separates successive sends.
+    static_assert(EARLY_SCATTER == 2 || !(RING_FINISH & 1));
+    const auto initial_low = get_write_ptr(11);
+#endif
     const auto offset = leading + lane * group_span;
     const auto size = 84 - offset > group_span ? group_span : 84 - offset;
     noc_async_read(get_noc_addr(initial), base + offset * 2048, size * 2048);
+#ifdef EXPERT_RELAY
+    noc_async_read(get_noc_addr(initial_low), get_write_ptr(60) + offset * 2048, size * 2048);
+#endif
 #endif
     auto send = [&](uint32_t index, uint32_t peer) {
         const auto first = leading + index * group_span;
@@ -245,7 +254,12 @@ inline void relay_input(uint32_t core, uint32_t begin) {
             noc_async_write(from, peer_addr(start + peer, tile), n * 2048);
 #ifdef EXPERT_RELAY
             const auto low = get_write_ptr(60) + 2048 * first;
-            noc_async_write(low, peer_addr(start + peer, low), n * 2048);
+#ifdef EARLY_SCATTER
+            const auto source_low = index == lane ? initial_low : low;
+#else
+            const auto source_low = low;
+#endif
+            noc_async_write(source_low, peer_addr(start + peer, low), n * 2048);
 #endif
         }
     };
@@ -312,7 +326,8 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src, uint32_t be
         return;
     }
 #endif
-    const uint32_t dst = staging_base(begin) + 2048 * ((core - leading) % group_span);
+    const uint32_t dst =
+        (target == 60 ? get_write_ptr(11) : staging_base(begin)) + 2048 * ((core - leading) % group_span);
 #else
     const uint32_t dst = get_write_ptr(target) + 2048 * core;
 #endif
@@ -555,7 +570,9 @@ inline void long_writer(uint32_t core) {
                 assign_tile(core, slice, staging, begin);
 #ifdef WIDE_EXPERT
                 const auto low = get_write_ptr(58) + (staging - get_write_ptr(22));
+#ifndef READER_LOW
                 move_rows<2, false>(plan, list[slice], get_read_ptr(61), low);
+#endif
                 assign_tile<60>(core, slice, low, begin);
 #endif
             }

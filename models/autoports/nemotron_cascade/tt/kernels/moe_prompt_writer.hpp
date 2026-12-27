@@ -721,6 +721,21 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
     }
     noc_async_read_barrier();
 }
+#ifdef STAGE_PAGE
+// The end-of-down barrier makes the next two activation planes
+// visible in retired RMS scratch. Each of ten columns owns at
+// most nine tile pairs, in the first 36 KiB of the 48 KiB scratch.
+inline void stage_input(uint32_t core) {
+    if (core < 84) {
+        const uint32_t base = get_write_ptr(7) + (core / 10) * 4096;
+        for (uint32_t i = 0; i < 10; ++i) {
+            const uint32_t dest = (core + i * 10) % 100;
+            noc_async_write(get_write_ptr(22), peer_addr(dest, base), 2048);
+            noc_async_write(get_write_ptr(58), peer_addr(dest, base + 2048), 2048);
+        }
+    }
+}
+#endif
 inline void distribute_input(uint32_t core, Words wave, bool prepared = false) {
     const uint32_t width = wave[0] * 15;
     if (core < 84) {
@@ -737,7 +752,15 @@ inline void distribute_input(uint32_t core, Words wave, bool prepared = false) {
 #endif
     }
 #ifdef LINE_EXCHANGE
+#ifdef STAGE_PAGE
+    if (!prepared) {
+        stage_input(core);
+        barrier(core);
+    }
+    relay_tiles<false, true>(core, 84, get_write_ptr(22), get_write_ptr(2), 100, get_write_ptr(58), true);
+#else
     share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2), 100, true);
+#endif
 #if defined(WIDE_EXPERT) && !defined(EXPERT_RELAY)
     share_tiles(core, 84, get_write_ptr(58), get_write_ptr(60));
 #endif
@@ -1004,6 +1027,11 @@ inline void prompt_writer(uint32_t core) {
                 stamp(10);
             }
         }
+#ifdef STAGE_PAGE
+        if (g + 1 < plan[0]) {
+            stage_input(core);
+        }
+#endif
 #ifdef LOOKAHEAD
         // Every up operation has retired before the down barrier. Start
         // gathering and sending the next wave during the down matmul.

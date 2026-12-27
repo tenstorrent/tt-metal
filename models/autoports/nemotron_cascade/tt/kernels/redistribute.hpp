@@ -61,7 +61,13 @@ inline void redistribute(uint32_t core, uint32_t width, uint32_t src, uint32_t d
 // K range. Wait for data acknowledgement before notifying the receiver.
 template <bool reverse, bool horizontal = false, uint32_t payload = 2048>
 inline void relay_tiles(
-    uint32_t core, uint32_t width, uint32_t src, uint32_t dst, uint32_t logical = 100, uint32_t low_input = 0) {
+    uint32_t core,
+    uint32_t width,
+    uint32_t src,
+    uint32_t dst,
+    uint32_t logical = 100,
+    uint32_t low_input = 0,
+    bool staged = false) {
 #ifdef EXPERT_RELAY
     static_assert(RELAY_PACKET == 2 && payload == 2048);
     const uint32_t low = get_write_ptr(60);
@@ -79,22 +85,36 @@ inline void relay_tiles(
     const uint32_t run = RELAY_PACKET == 4 ? 9 : (width + span - 1) / span;
 #endif
     const auto owner = logical == 100 ? core : logical;
-    if (owner < width) {
-        for (uint32_t i = 0; i < 10; ++i) {
-            for (uint32_t half = 0; half < 10; half += span) {
+#ifdef STAGE_PAGE
+    if (staged) {
+        // Copy this lane's own segment while forwarding it directly
+        // from scratch. Only the other segments travel in CB2/60.
+        for (uint32_t k = col; k < width; k += 10) {
+            const uint32_t from = get_write_ptr(7) + (k / 10) * 4096;
+            noc_async_read(get_noc_addr(from), dst + k * 2048, 2048);
+            noc_async_read(get_noc_addr(from + 2048), low + k * 2048, 2048);
+        }
+    } else {
+#endif
+        if (owner < width) {
+            for (uint32_t i = 0; i < 10; ++i) {
+                for (uint32_t half = 0; half < 10; half += span) {
 #if RELAY_PACKET >= 4
-                const uint32_t target = (row + col + i) % 10 * 10 + half + owner / run;
+                    const uint32_t target = (row + col + i) % 10 * 10 + half + owner / run;
 #else
                 const uint32_t target = (row + i) % 10 * 10 + half + owner % span;
 #endif
-                noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
+                    noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
 #ifdef EXPERT_RELAY
-                noc_async_write(low_input, peer_addr(target, low + 2048 * owner), payload);
+                    noc_async_write(low_input, peer_addr(target, low + 2048 * owner), payload);
 #endif
+                }
             }
         }
+        barrier(core);
+#ifdef STAGE_PAGE
     }
-    barrier(core);
+#endif
     const uint32_t direction = noc_index == 1 ? span - 1 : 1;
     const uint32_t adjacent = core - col % span + (col + direction) % span;
     auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
@@ -119,6 +139,14 @@ inline void relay_tiles(
 #endif
         for (uint32_t k = sender; k < width; k += span) {
             const uint32_t p = dst + 2048 * k;
+#ifdef STAGE_PAGE
+            if (staged && hop == 1) {
+                const auto from = get_write_ptr(7) + (k / 10) * 4096;
+                noc_async_write_one_packet_with_state(from, p);
+                noc_async_write_one_packet_with_state(from + 2048, low + 2048 * k);
+                continue;
+            }
+#endif
             noc_async_write_one_packet_with_state(p, p);
 #ifdef EXPERT_RELAY
             // The adjacent worker has the same CB60 layout. Reuse the
@@ -167,4 +195,9 @@ inline void relay_tiles(
     }
 #endif
     noc_semaphore_set(ready, 0);
+#ifdef STAGE_PAGE
+    if (staged) {
+        noc_async_read_barrier();
+    }
+#endif
 }

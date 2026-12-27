@@ -100,6 +100,11 @@ inline void prepare_inputs(Words plan, uint32_t begin) {
         const uint32_t record = plan[begin + j + 1];
         if (!contiguous_tile(plan + (record & 65535), (record >> 16) & 255)) {
             move_rows<2, false, true>(plan, record, get_read_ptr(50), get_write_ptr(22) + j * 2048);
+#ifdef READER_LOW
+            // The high plane's six-tile CB publishes and retires
+            // both gathers. Neither producer can lap the consumer.
+            move_rows<2, false, true>(plan, record, get_read_ptr(61), get_write_ptr(58) + j * 2048);
+#endif
         }
     }
     noc_async_read_barrier();
