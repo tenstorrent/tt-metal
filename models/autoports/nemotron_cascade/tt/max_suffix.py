@@ -33,15 +33,15 @@ class Suffix:
         self.x = torch.empty((52, count, 2688), dtype=torch.float32)
         self.attn = {i: dict(qkv=[], mixed=[]) for i, l in enumerate(model.layers) if l["mode"] == "ATTENTION"}
 
-    def save_boundary(self):
+    def save_boundary(self, name="state"):
         ttnn.synchronize_device(self.m.mesh)
         for i, l in enumerate(self.m.layers):
             if l["mode"] == "MAMBA":
                 entries = []
                 for t, size in zip(l["aux"][-2:], (48 * 96, 32 * 4 * 1024), strict=True):
                     entries.append(tiles(t, size)[:, 1].clone())
-                torch.save(entries, f"state-{i}.pt")
-        print("Stored active state at", self.first, flush=True)
+                torch.save(entries, f"{name}-{i}.pt")
+        print("Stored active state", name, self.offset, flush=True)
 
     def __call__(self, mesh, trace, **kwargs):
         (key,) = [k for k, v in self.m.traces.items() if v == trace]
@@ -103,13 +103,14 @@ def run(mesh, args):
         m._forward(1, observe=lambda *_: None)
         gold = torch.load(args.golden, mmap=True, weights_only=True)
         length = gold["tokens"].numel()
-        assert length % 1024 == args.count % 1024 == 0 and 1024 <= args.count <= length
+        assert length % 128 == 0 and (length - args.count) % 1024 == 0 and 1024 <= args.count <= length
         capture = Suffix(m, length, args.count)
         with patch.object(ttnn, "execute_trace", capture):
             result = replay(adapter, cache, gold, 1024)
         torch.save(result, "observed.pt")
         expected = torch.load(args.control, mmap=True, weights_only=True)
         print("Maximum logit delta", (result - expected).abs().max().item(), flush=True)
+        capture.save_boundary("end")
         capture.save(torch.arange(1, length // 128 + 1, dtype=torch.int32))
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
         print("All observed logits exact", result.numel(), flush=True)
