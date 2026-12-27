@@ -54,11 +54,9 @@ mesh, expert order and conversion version. Keep the original checkpoint availabl
 for the remaining parameters. Use a separate directory for a new checkpoint.
 
 For iteration, [select one affected test](blocks.md#local-iteration).
-For qualification on an idle Galaxy, `bash "$pkg/scripts/mistral_5_flash/verify.sh" "$work/blocks"` runs host checks,
-then single-chip operators, then one process per 4×4 stage. With a saved Galaxy
-binding the independent stages run together. The first run on a new Galaxy
-runs them in sequence so the launcher can discover the binding. Each process
-writes its own log and JUnit XML. Missing suites and skipped cases fail the run.
+Use `run_4x4_stage_tests.sh --half top` or `--half bottom` for stage tests.
+Use `--both` with a manifest for two-rank checks. The full-model accuracy and
+performance jobs use the shared `run_multirank_pcc.sh` launcher.
 The [block guide](blocks.md) covers
 real-input timings, DSA layer selection, precision and the roofline.
 The [integration guide](blaze.md) covers separate two-rank runs.

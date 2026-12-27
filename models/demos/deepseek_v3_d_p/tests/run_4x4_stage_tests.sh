@@ -18,14 +18,28 @@
 # With no test paths after --, runs the RMSNorm and dense FFN suite below (plus any options given).
 set -euo pipefail
 
-HALF=top
+# For a test or worker spanning both stages, pass a manifest and a complete command.
+#   run_4x4_stage_tests.sh --both <manifest.json> [--env VAR,VAR] -- python3 -m pytest <test>
+HALF=
+MANIFEST=
+PASS_ENV=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --half) HALF="$2"; shift 2 ;;
+    --both) MANIFEST="${2:?expected a stage manifest}"; shift 2 ;;
+    --env) PASS_ENV="${2:?expected comma-separated environment names}"; shift 2 ;;
     --) shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+if [[ -n "$MANIFEST" ]]; then
+  [[ -z "$HALF" && -f "$MANIFEST" && $# -gt 0 ]] || {
+    echo "--both needs a manifest, no --half, and a command after --" >&2; exit 2;
+  }
+else
+  [[ -z "$PASS_ENV" ]] || { echo "--env requires --both" >&2; exit 2; }
+fi
+HALF=${HALF:-top}
 case "$HALF" in
   top) RANK=0 ;;
   bottom) RANK=1 ;;
@@ -36,6 +50,34 @@ TOPO=models/demos/common/prefill/runners/topology_configuration
 BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml"
 if [[ ! -f "$BINDING" ]]; then
   python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4
+fi
+
+if [[ -n "$MANIFEST" ]]; then
+  # tt-run applies the host binding to both workers. Overlay this model's geometry
+  # and only the selected test inputs, keeping each rank's chip map intact.
+  exec python3 - "$BINDING" "$MANIFEST" "$PASS_ENV" "$@" <<'PYLAUNCH'
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+import yaml
+
+binding, manifest, names, *command = sys.argv[1:]
+spec = yaml.safe_load(Path(binding).read_text())
+profile = json.loads(Path(manifest).read_text())["env"]
+budget = profile.get("PREFILL_FORWARD_TOKENS_BUDGET", profile["PREFILL_CHUNK_SIZE"])
+if os.environ.get("PREFILL_FORWARD_TOKENS_BUDGET", budget) != budget:
+    sys.exit("The requested forward budget disagrees with the stage manifest")
+env = spec.setdefault("global_env", {})
+env.update(profile, PREFILL_MANIFEST=str(Path(manifest).resolve()), PREFILL_FORWARD_TOKENS_BUDGET=budget)
+env.update({k: os.environ[k] for k in names.split(",") if k in os.environ})
+with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as cfg:
+    yaml.safe_dump(spec, cfg)
+    cfg.flush()
+    sys.exit(subprocess.call(["tt-run", "--rank-binding", cfg.name, "--mpi-args", "--bind-to none", "--", *command]))
+PYLAUNCH
 fi
 
 VISIBLE=$(sed -nE "s/.*\{rank: $RANK, .*TT_VISIBLE_DEVICES: \"([0-9,]+)\".*/\1/p" "$BINDING")
