@@ -129,6 +129,7 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
         cfg = kwargs["program_config"]
         print("Flash score inputs", q.shape, q.dtype, k.shape, k.dtype, local.shape, weights.shape, cfg, outputs.shape)
         assert tuple(q.shape) == (1, 8, 160, 128) and q.dtype == ttnn.bfloat16
+        assert tuple(weights.shape) == (1, 1, 160, 8) and weights.dtype == ttnn.bfloat16
         assert kwargs["cluster_axis"] is None and kwargs["num_links"] == 2
         assert (cfg.q_chunk_size, cfg.k_chunk_size) == (32, 320)
         assert kwargs["block_cyclic_chunk_local"] == 160 and kwargs["block_max_from_length"] == 0

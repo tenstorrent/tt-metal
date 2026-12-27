@@ -14,11 +14,12 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.operation_cost import operation_costs
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import routed_cache, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_block, routed_cache, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     check_placement,
     check_routed_traffic,
@@ -30,93 +31,57 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
 @pytest.fixture
-def flash_moe(mesh_device, request):
+def flash_moe(mesh_device, request, layer_reference):
     layer = request.param
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
+    ref = layer_reference(layer)
     try:
         op = FlashMoE(mesh_device, layer, ref.w[layer], cache_path=routed_cache(mesh_device, ref.ckpt))
         yield ref, op
     finally:
         release_blocks(mesh_device)
-        ref.ckpt.close()
-
-
-@stage_mesh
-@pytest.mark.parametrize("flash_moe", [5], indirect=True)
-@pytest.mark.parametrize("chunks", [1, 4])
-def test_flash_moe_plan(mesh_device, device_params, flash_moe, chunks):
-    ref, op = flash_moe
-    b = op._block(2560 * chunks, chunks)
-    layout = op._routed_layout(b)
-    print("Flash MoE", chunks, b.splits, b.row_blocks, layout["down_core_count"])
-    assert layout["nongated"] and op.dims.top_k == ref.top_k
-    assert b.resources.config.forward_chunks == chunks
-    plan = b.head_fit.planned[0]
-    print(
-        "Flash MoE head",
-        chunks,
-        plan.layout,
-        plan.predicted_us,
-        plan.parts,
-        b.dtypes.shared_weights,
-        b.dtypes.shared_fidelity,
-    )
-    assert b.dtypes.shared_weights == ttnn.bfloat8_b and b.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
-    assert b.dtypes.routed_weights == ttnn.bfloat4_b
-    assert plan.parts["engine_weight_bytes"] == (176 * (2 * 56 + 12)) * 1088
-    # HeadCost counts one block. The packed head loops over four blocks
-    # while dispatch and the two routed matrices still run once.
-    assert b.splits == 1 and b.row_blocks == chunks
-    assert plan.layout.row_chunks == plan.parts["engine_weight_reads"] == 1
-    # Only F1 borrows the gathered H buffer for one step per sender.
-    assert plan.parts["shared_input_step_bytes"] == (2 * 11 * 2048 if chunks == 1 else 0)
-    # HeadCost uses its own fitted DRAM rate for layout selection. This
-    # catches charging an additional gate matrix to this nongated model.
-    assert plan.parts["w"] == round(plan.parts["engine_weight_bytes"] * plan.parts["engine_weight_reads"] / 244500)
-    if chunks == 1:
-        assert (
-            plan.layout.engine_columns,
-            plan.layout.engine_rows,
-            plan.layout.row_tiles_per_core,
-            plan.layout.k_step_tiles,
-        ) == (11, 10, 2, 11)
-        costs = operation_costs(1.35)
-        head = next(c for c in costs if c["region"] == "head")
-        assert head["input_bytes"] == 640 * (5632 + 1408) * 2
-        for phase, count in head["peak_tile_products"].items():
-            assert count == plan.parts[phase + "_tile_products"]
-        assert head["weight_bytes"] == plan.parts["engine_weight_bytes"] + (5632 // 4) * 512 * 2
-    assert layout["down_ksplit"] == 8
-    check_routed_traffic(layout)
-    assert (layout["row_tiles_per_sub_block"], layout["down_h_buffers"]) == (4, 4)
-    assert layout["down_k_tiles"] == 28 and layout["down_columns_per_core"] == [8] * 48
-    # Physical placement differs across tray halves. Every K stripe
-    # feeds all six teams, with exactly 24 disjoint two-column writers.
-    starts = layout["down_k_first"]
-    assert sorted(zip(starts, layout["down_first_columns"], strict=True)) == [
-        (k, c) for k in range(0, 224, 28) for c in range(0, 48, 8)
-    ]
-    assert sorted(c for k, c in zip(starts, layout["down_out_first"], strict=True) if k < 112) == list(range(0, 48, 2))
 
 
 @stage_mesh
 @pytest.mark.parametrize("flash_moe", [5], indirect=True)
 def test_flash_moe_placement_plan(mesh_device, device_params, flash_moe):
-    """Different layer placements share the same program and keep router order."""
+    """Check real remapped plans against the Flash roofline. The shared test covers model packing and dtypes."""
     ref, first = flash_moe
+    assert first.dims.top_k == ref.top_k
     gate = ref.w[5]["gate.weight"]
     second = FlashMoE(mesh_device, 5, {**ref.w[5], "gate.weight": gate.flip(0)})
     assert not torch.equal(first.checkpoint_ids, second.checkpoint_ids)
-    assert first._block(CHUNK) is second._block(CHUNK)
     assert torch.equal(*(op.checkpoint_ids[op.host_sd["router_to_expert"]] for op in (first, second)))
+    for width in (1, 4):
+        block = first._block(CHUNK * width, width)
+        assert block is second._block(CHUNK * width, width)
+        assert block.row_blocks == width
+        layout = first._routed_layout(block)
+        check_routed_traffic(layout)
+        assert (layout["row_tiles_per_sub_block"], layout["down_h_buffers"]) == (4, 4)
+        assert (
+            layout["down_ksplit"] == 8 and layout["down_k_tiles"] == 28 and layout["down_columns_per_core"] == [8] * 48
+        )
+        # Physical cores differ across tray halves. Every K stripe feeds six teams with 24 disjoint writers.
+        starts = layout["down_k_first"]
+        assert sorted(zip(starts, layout["down_first_columns"], strict=True)) == [
+            (k, c) for k in range(0, 224, 28) for c in range(0, 48, 8)
+        ]
+        writers = [c for k, c in zip(starts, layout["down_out_first"], strict=True) if k < 112]
+        assert sorted(writers) == list(range(0, 48, 2))
 
-
-def _check(name, actual, expected):
-    assert actual.isfinite().all()
-    pcc = torch.corrcoef(torch.stack([actual.flatten(), expected.flatten()]))[0, 1].item()
-    error = ((actual - expected).norm() / expected.norm()).item()
-    print(f"Flash MoE {name} PCC={pcc:.7f} NRMSE={error:.7f}")
-    assert pcc >= 0.99 and error <= 0.10
+    plan = first._block(CHUNK).head_fit.planned[0]
+    engine = plan.layout
+    assert (engine.engine_columns, engine.engine_rows, engine.row_tiles_per_core, engine.k_step_tiles) == (
+        11,
+        10,
+        2,
+        11,
+    )
+    head = next(c for c in operation_costs(1.35) if c["region"] == "head")
+    assert head["input_bytes"] == 640 * (5632 + 1408) * 2
+    for phase, count in head["peak_tile_products"].items():
+        assert count == plan.parts[phase + "_tile_products"]
+    assert head["weight_bytes"] == plan.parts["engine_weight_bytes"] + (5632 // 4) * 512 * 2
 
 
 @pytest.fixture(scope="module")
@@ -155,13 +120,7 @@ def _mesh_io(mesh):
     shape = tuple(mesh.shape)
 
     def upload(x):
-        return ttnn.from_torch(
-            x[None, None],
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=shape, dims=(2, 3)),
-        )
+        return chunk_to_device(mesh, x[None, None], (2, 3))
 
     def read(t, *, live=None):
         host = (
@@ -206,14 +165,14 @@ def test_flash_moe_forward(mesh_device, device_params, moe_prefix, flash_moe):
     # A dominant shared expert can hide a broken dispatch, so test both branches alone.
     only_routed = read(op(x, zero, actual_isl=live))[:live]
     only_shared = read(op(zero, y, actual_isl=live))[:live]
-    _check("combined", joint, routed + sh)
-    _check("shared", only_shared, sh)
+    check_block("combined", joint, routed + sh)
+    check_block("shared", only_shared, sh)
     # The same reference graph with the exact TT storage conversion isolates
     # routing, dispatch, combine and tail error from the checkpoint conversion.
     packed = stored_routed(ref, layer, sc, routes, cache=op.cache)
     print("Flash MoE routed storage loss", ((packed - routed).norm() / routed.norm()).item())
     print("Flash MoE routed native loss", ((only_routed - routed).norm() / routed.norm()).item())
-    _check("routed vs stored weights", only_routed, packed)
+    check_block("routed vs stored weights", only_routed, packed)
     assert (routes.gather(1, ids) > 0).all()
     torch.testing.assert_close(picks, routes.gather(1, ids), atol=0.003, rtol=0.005)
 
@@ -242,7 +201,7 @@ def test_flash_moe_forward(mesh_device, device_params, moe_prefix, flash_moe):
 
     packed = read(op(pack(shortcut), pack(shared), chunks=chunks))[selected]
     expected = torch.cat([joint.roll(i, 0) for i in range(4)])
-    _check("packed versus single", packed, expected)
+    check_block("packed versus single", packed, expected)
 
     # Identical lanes at the same depth exercise both directions of the TP
     # ring. Changing the shared expert reduction order by token row used to
@@ -271,8 +230,8 @@ def test_shared_input_steps_match_uncached_head(mesh_device, device_params, flas
         op(upload(x), upload(y), **({"chunks": chunks} if width == 4 else {}))
         return read(block.last_head.shared_expert_output)
 
-    # F4 uses two row chunks and reads the shared activation separately for both
-    # passes. Exercise F1 address updates and all four K shards on four calls.
+    # F4 reads the shared activation separately for each row block.
+    # Exercise F1 address updates and all four K shards on four calls.
     expected = observe(shortcut[order], shared[order], 4)[torch.argsort(order)]
     assert expected.abs().amax() > 0
     for start in range(0, 4 * CHUNK, CHUNK):

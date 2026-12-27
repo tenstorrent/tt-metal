@@ -71,18 +71,16 @@ def test_gdp_export(mesh_device, device_params):
 
 
 @stage_mesh
-def test_dsa_export(mesh_device, device_params, request):
+def test_dsa_export(mesh_device, device_params, request, layer_reference):
     """Load the final DSA layer and check both caches at the same live cut."""
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
-    from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.dsa_attention import FlashDsa
 
     mesh = mesh_device
     cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
     stage = FlashStage.build(cfg, int(os.environ["M5_RANK"]), forward_chunks=1, users=2)
     layer = stage.layout.dsa[-1]
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
-    request.addfinalizer(ref.ckpt.close)
+    ref = layer_reference(layer)
     state = StageState.allocate(mesh, stage)
     att = FlashDsa(
         mesh,

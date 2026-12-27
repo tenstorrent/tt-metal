@@ -55,11 +55,12 @@ run_half() {
     local half=$1
     export M5_RANK=$2
     run_suite "$half-blocks" \
-        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan blocks test_projection_plans" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_moe_block_models blocks test_projection_plans" \
         bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         "$donor/kda/components/test_qkv_convolution_exchange.py" \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
         "$donor/kda/components/test_relay_chunk_scan.py" \
+        "$donor/moe_block/test_moe_block_models.py::test_head_plan_weight_traffic" \
         "$pkg/tests/blocks"/test_*.py "$pkg/tests/perf/test_projection_plans.py::test_flash_projection_plans" \
         -k "(4x4 and flash) or (galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width))"
 }

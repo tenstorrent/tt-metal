@@ -3,33 +3,22 @@
 
 """Flash 4x4 stage. Compare each TT block with independent PyTorch inputs."""
 
-import os
 
 import pytest
 import torch
 
 import ttnn
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_block, stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.mlp import TtDenseMlp
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import TtWideRead
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.residual import TtWideWrite
 
 
-def check(name, actual, expected):
-    assert actual.shape == expected.shape
-    a, b = actual.float().flatten(), expected.float().flatten()
-    pcc = torch.corrcoef(torch.stack((a, b)))[0, 1]
-    error = torch.linalg.vector_norm(a - b) / torch.linalg.vector_norm(b)
-    print(f"{name} PCC={pcc.item():.7f} NRMSE={error.item():.7f}")
-    assert torch.isfinite(a).all() and pcc >= 0.99 and error <= 0.10
-
-
 @stage_mesh
 @pytest.mark.parametrize("chunks", [1, 4])
-def test_dense_stage(mesh_device, device_params, chunks):
+def test_dense_stage(mesh_device, device_params, chunks, layer_reference):
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[0])
+    ref = layer_reference(0)
     w = ref.w[0]
     rows = 2560 * chunks
     h = torch.randn((rows, 3, ref.H), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(31))
@@ -58,7 +47,7 @@ def test_dense_stage(mesh_device, device_params, chunks):
     gamma = w["ffn_norm.weight"]
     read_norm = TtWideRead(mesh, logit, gamma, ref.eps)
     x = ref._read(h.reshape(-1, ref.H), logit, gamma).bfloat16()
-    check("sharded norm", read(read_norm(stream)), x.view(1, 1, rows, -1))
+    check_block("sharded norm", read(read_norm(stream)), x.view(1, 1, rows, -1))
     w1, w2 = w["ffn.ffn.w1.weight"], w["ffn.ffn.w2.weight"]
     mlp = TtDenseMlp(mesh, w1, w2, ref.clamp)
     assert mlp.mm_cfg.math_fidelity == ttnn.MathFidelity.HiFi4 and mlp.mm_cfg.fp32_dest_acc_en
@@ -83,7 +72,7 @@ def test_dense_stage(mesh_device, device_params, chunks):
     y = ref._mlp(x.float(), w1, w2).bfloat16().view(1, 1, rows, -1)
     inputs = x.view(1, 1, rows, -1)
     actual = read(mlp(upload(inputs, (2, 3))))
-    check("dense", actual, y)
+    check_block("dense", actual, y)
     if chunks == 4:
         # Each SP row holds 640 tokens from each lane, in lane order. Use
         # distinct inputs so a lane permutation cannot pass this comparison.
@@ -100,4 +89,4 @@ def test_dense_stage(mesh_device, device_params, chunks):
         ref.max_forget,
     )
     expected = ref._write(h.reshape(-1, ref.H), y.reshape(rows, -1), "ffn_connection", w)
-    check("write", read(write(stream, upload(y, (2, 3)))), pack(expected))
+    check_block("write", read(write(stream, upload(y, (2, 3)))), pack(expected))
