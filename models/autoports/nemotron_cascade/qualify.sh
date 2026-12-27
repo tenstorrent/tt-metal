@@ -60,7 +60,7 @@ for suite in "$@"; do
                 python -m "$mod.reference.compare" --cached --chunk 1024 ${4:+--exact-directory "$4"} --logits-dir "$PWD/adapter" $paths
                 python -m "$mod.results" accuracy "$fixtures" "$PWD/adapter" --fixtures $names
                 if [[ $suite = accuracy ]]; then
-                    python -m "$mod.tt.test_layers"
+                    python -m "$mod.tt.test_layers" --bulk-goldens "$fixtures/layers29-agent"
                     python -m "$mod.tt.test_batch"
                 fi
             ' check "$mod" "$fixtures" "$suite" "$control" > "$log" 2>&1

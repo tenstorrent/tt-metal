@@ -189,13 +189,20 @@ def measurements(log, *, complete):
         table([family.title(), "Stage", "Measured µs", "Floor µs", "Gap µs"], rows)
 
 
-def layers(log):
+def layers(log, bulk=False):
     """Check the 52 isolated layer tests in both directions of execution."""
     with log.open() as stream:
         records = [json.loads(s) for s in stream if s.startswith('{"mode":')]
     assert len(records) == 104
+    modes = ["prompt", "decode"]
+    if bulk:
+        with log.open() as stream:
+            more = [json.loads(s) for s in stream if s.startswith('{"bulk":')]
+        assert len(more) == 156 and all(x["mode"] == f'page{x["bulk"]}' for x in more)
+        records.extend(more)
+        modes.extend(["page256", "page512", "page1024"])
     rows = []
-    for mode in ("prompt", "decode"):
+    for mode in modes:
         group = [r for r in records if r["mode"] == mode]
         assert sorted(r["layer"] for r in group) == list(range(52))
         for kind, count in (("MAMBA", 23), ("MOE", 23), ("ATTENTION", 6)):
@@ -267,7 +274,9 @@ def accuracy(root, saved, fixtures):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("layers").add_argument("log", type=Path)
+    layer_check = sub.add_parser("layers")
+    layer_check.add_argument("log", type=Path)
+    layer_check.add_argument("--bulk", action="store_true")
     speed = sub.add_parser("speed")
     speed.add_argument("log", type=Path)
     speed.add_argument("--trial", action="store_true", help="Label incomplete development sweeps")
@@ -277,7 +286,7 @@ if __name__ == "__main__":
     scores.add_argument("--fixtures", nargs="+", default=["short", "agent", "long", "max", "swe-turn", "swe-full"])
     args = parser.parse_args()
     if args.action == "layers":
-        layers(args.log)
+        layers(args.log, bulk=args.bulk)
     elif args.action == "speed":
         if args.trial:
             print("Development sweep")

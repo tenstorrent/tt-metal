@@ -8,6 +8,7 @@ This test includes the TP reduction and does not change the serving kernels.
 
 import argparse
 import json
+from pathlib import Path
 
 import torch
 
@@ -33,11 +34,14 @@ def verify(m, data, mode):
     mesh = m.mesh
     golden = data["hidden"]
     tokens = data["tokens"].flatten()
-    assert golden.shape == (53, 128, 2688)
+    expanded = mode in ("page256", "page512", "page1024")
+    rows = int(mode[4:]) if expanded else 128
+    assert golden.shape == (53, rows, 2688)
+    assert tokens.numel() == rows
     dtype = torch.float32 if m.residual_dtype == ttnn.float32 else torch.bfloat16
     result = torch.empty_like(golden[1:])
     start = 0
-    width = 128 if mode == "prompt" else 1
+    width = rows if expanded or mode == "prompt" else 1
 
     def observe(index, tensor):
         shards = [ttnn.to_torch(d).view(-1, 2688)[:width].float() for d in ttnn.get_device_tensors(tensor)]
@@ -53,12 +57,16 @@ def verify(m, data, mode):
         )
         ttnn.copy_host_to_device_tensor(host, tensor)
 
-    m._table(torch.tensor([[5]], dtype=torch.int32))
-    if mode == "prompt":
-        m.prompt.wide.inputs(tokens, 0, 0)
-        m.prompt.wide.forward(False, observe)
+    m._table(torch.arange(5, 5 + rows // 128, dtype=torch.int32).view(1, -1))
+    if expanded or mode == "prompt":
+        (page,) = [
+            g for g in (m.prompt.wide, m.prompt.bulk, *m.prompt.intermediate) if g is not None and g.length == rows
+        ]
+        page.inputs(tokens, 0, 0)
+        page.forward(False, observe)
     else:
         m.rings[1] = Collective(mesh, 1, m.ring_pool)
+        assert mode == "decode" and rows == 128
         for start in range(128):
             m._inputs(tokens[start : start + 1], torch.tensor([start]), [0])
             m._forward(1, observe, head=False)
@@ -73,6 +81,7 @@ def verify(m, data, mode):
         print(
             json.dumps(
                 dict(
+                    **({"bulk": rows} if expanded else {}),
                     mode=mode,
                     layer=index,
                     kind=layer["mode"],
@@ -93,6 +102,7 @@ def verify(m, data, mode):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--modes", nargs="+", default=["prompt", "decode"], choices=["prompt", "decode"])
+    p.add_argument("--bulk-goldens", type=Path, help="Full 1024-row agent trajectory from reference.trajectory_layers")
     args = p.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -110,6 +120,19 @@ if __name__ == "__main__":
             failures = []
             for name in args.modes:
                 failures.extend(verify(model, data, name))
+            if args.bulk_goldens:
+                root = args.bulk_goldens
+                agent = torch.load("/tmp/cascade-reference/agent.pt", weights_only=True, mmap=True)
+
+                def load(name):
+                    return torch.load(root / f"{name}.pt", weights_only=True, mmap=True)
+
+                torch.testing.assert_close(load("verified"), agent["logits"], rtol=0, atol=0)
+                hidden = torch.stack([load(i) for i in range(-1, 52)])
+                assert hidden.shape == (53, 1024, 2688) and hidden.dtype == torch.float32
+                for size in (256, 512, 1024):
+                    sample = dict(hidden=hidden[:, :size], tokens=agent["tokens"][:size])
+                    failures.extend(verify(model, sample, f"page{size}"))
             assert not failures, failures
         finally:
             model.close()

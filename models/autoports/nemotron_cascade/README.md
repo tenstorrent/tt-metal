@@ -46,6 +46,16 @@ python -m "$mod.reference.http_turn" /tmp/cascade-reference /path/to/http-replay
 
 Use `--trial` with the speed table generator for a partial development run. The full check requires all context points and one final head per measured prompt. The HTTP check uses all 488 teacher-forced response tokens on the selected SWE turn and compares them with cold and directly restored requests.
 
+For the additional per-layer tests at 256, 512 and 1,024 tokens, generate the complete FP32 agent history once in a new directory. The reference generator verifies all 513 logit rows against the existing fixture before saving the verification tensor.
+
+```bash
+D=/tmp/cascade-reference
+W=$(realpath ../hf/hub/models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382ac0c782af4bf77e1648df08cbfd219b99dcf1)
+python -m "$mod.reference.trajectory_layers" "$W" "$D/agent.pt" "$D/layers29-agent"
+```
+
+The qualification driver includes these checks. Use `python -m "$mod.results" layers /path/to/accuracy/job.log --bulk` for the complete summary. The dispatcher uses the same parameters and programs as the corresponding prompt width, with the incoming residual replaced by its golden before each block.
+
 ### Single-commit qualification
 
 Run the driver below from this checkout on the allocation described above, with the environment activated. The CPU and benchmark fixtures must be in `/tmp/cascade-reference`. Prepare an isolated [API suite](serving/README.md) and the frozen teacher replay plan as described there. Set `API_HOME` and `REPLAY_PLAN` to their absolute paths. The optional `EXACT_ADAPTER`, `EXACT_MAX` and `EXACT_PROBE` inputs point to the same-precision control logits directories and probe JSONL for bitwise comparisons.
