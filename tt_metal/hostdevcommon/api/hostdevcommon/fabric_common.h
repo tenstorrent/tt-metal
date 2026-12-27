@@ -1443,7 +1443,8 @@ struct fabric_flat_address_routing_l1_info_t {
     uint16_t my_device_id = 0;  // 2 B
     uint8_t my_noc_x = 0;       // 1 B
     uint8_t my_noc_y = 0;       // 1 B
-    uint16_t _pad0 = 0;         // 2 B (align to 8 bytes)
+    uint8_t mesh_ew_dim = 0;    // 1 B: columns in this mesh (ew)
+    uint8_t mesh_ns_dim = 0;    // 1 B: rows in this mesh (ns)
     uint64_t _reserved = 0;     // 8 B (reserved for future offset/window field)
     // ---- routing table: 2688 bytes ----
     uint64_t flat_addr[MAX_HORIZON_MESHES][MAX_HORIZON_DEVS_PER_MESH][MAX_HORIZON_NOC_X][MAX_HORIZON_NOC_Y] = {};

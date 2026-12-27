@@ -13,8 +13,8 @@ def measure_roles(case, roles, *, transformer_block=False):
     """Prepare each role immediately before timing it, since preparation changes the incoming prefix."""
     measured = {}
     for role in roles:
-        step = case.role_steps(role, transformer_block=transformer_block)
-        measured[role] = measure_host(case.mesh, step, attach=case.attach, detach=case.detach)
+        prepare, step = case.role_steps(role, transformer_block=transformer_block)
+        measured[role] = measure_host(case.mesh, step, prepare=prepare, attach=case.attach, detach=case.detach)
     return measured
 
 

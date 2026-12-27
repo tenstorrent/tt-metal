@@ -5,6 +5,7 @@
 #include "ttnn/operations/experimental/quasar/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/slice/device/slice_program_factory_tile_tensor_args.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 #include <tt-metalium/utils/work_split.hpp>
@@ -12,6 +13,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -42,6 +44,12 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
     uint32_t tile_width = tile_shape[1];
     uint32_t tile_height = tile_shape[0];
 
+    // The reader reads only the num_dims indices from page 0 of each index tensor, not a whole tile (#69788).
+    const uint32_t start_read_bytes =
+        ttnn::operations::data_movement::slice_index_tensor_read_bytes(start_tensor, num_dims, "start");
+    const uint32_t end_read_bytes =
+        ttnn::operations::data_movement::slice_index_tensor_read_bytes(end_tensor, num_dims, "end");
+
     // Resource names
     const DFBSpecName C0{"c0"};  // src0 (legacy CB c_0)
     const ScratchpadSpecName C1{"c1"};  // tensor scratch (legacy CB c_1)
@@ -60,9 +68,10 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
         .num_entries = num_input_tiles,
         .data_format_metadata = cb_data_format,
     };
+    // The reader reads the start and then the end indices into this scratchpad.
     ScratchpadSpec c1_scratch{
         .unique_id = C1,
-        .size_per_node = single_tile_size,
+        .size_per_node = std::max(start_read_bytes, end_read_bytes),
     };
 
     // --- Common reader args: num_unpadded_per_dim..., num_padded_per_dim..., input_shape...
@@ -123,7 +132,12 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
             {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "in"},
              TensorBinding{.tensor_parameter_name = START, .accessor_name = "start"},
              TensorBinding{.tensor_parameter_name = END, .accessor_name = "end"}},
-        .compile_time_args = {{"num_dims", num_dims}, {"tile_width", tile_width}, {"tile_height", tile_height}},
+        .compile_time_args =
+            {{"num_dims", num_dims},
+             {"tile_width", tile_width},
+             {"tile_height", tile_height},
+             {"start_read_bytes", start_read_bytes},
+             {"end_read_bytes", end_read_bytes}},
         .runtime_arg_schema = {.runtime_arg_names = {"start_id", "num_tiles"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
         .advanced_options = {.num_runtime_varargs = num_dims, .num_common_runtime_varargs = 3 * num_dims},

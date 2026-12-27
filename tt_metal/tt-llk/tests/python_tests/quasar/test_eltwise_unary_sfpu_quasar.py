@@ -169,14 +169,14 @@ def _erf_fp32_table(mathop, formats):
 
 
 def _inp_float32(mathop, formats):
-    # Digamma's fp32 table and its x > 102 series also sit behind INP_FLOAT32.
+    # Digamma's fp32 table and its x >= 51.005 series also sit behind INP_FLOAT32.
     return _erf_fp32_table(mathop, formats) or (
         mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
     )
 
 
-# Digamma inputs either side of the fp32 table's 51.005 segment split, in its [51.005, 102]
-# tail, past the x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
+# Digamma inputs either side of the fp32 table's 51.005 switch to the asymptotic series, past the
+# bf16 table's x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
 # +NaN only in Float32: the Float16_b golden turns NaN into +inf.
 DIGAMMA_SPECIAL_VALUES = (
     51.0,
@@ -203,7 +203,8 @@ def _digamma_special_values(torch_format) -> tuple:
 DIGAMMA_SERIES_SWITCH = 102.0
 
 # Relative bound on those inputs by output format and side of x = 102: two Float16_b steps; for
-# Float32 the rational tail holds 2**-19 and the 3rd-order log polynomial 2**-11.
+# Float32 the rational holds 2**-19 and the bf16 table's 3rd-order log polynomial 2**-11. With
+# INP_FLOAT32 the series uses an fp32 log, so 2**-19 holds on both sides.
 DIGAMMA_RTOL = {
     DataFormat.Float16_b: (2.0**-6, 2.0**-6),
     DataFormat.Float32: (2.0**-19, 2.0**-11),
@@ -530,6 +531,10 @@ def _plant_mish_large_negatives(src_A: torch.Tensor) -> torch.Tensor:
 # 65536 fp32 inputs).
 TANHSHRINK_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 13}
 
+# Largest ULP error of cumprod against the golden (measured 1 and 6 over the sweep). The per-format tolerance
+# alone passes a carry seeded one bf16 step off 1.0; that is thousands of fp32 ULP.
+CUMPROD_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 6}
+
 # Tanhshrink inputs at the |x| = 1 path switch, around the fp32 clamp at |x| = 9, huge and infinite.
 TANHSHRINK_SPECIAL_VALUES = (
     1.0,
@@ -837,6 +842,23 @@ def prepare_cumsum_inputs(
     return (-1.0 + 2.0 * u).to(format_dict[input_format])
 
 
+def prepare_cumprod_inputs(
+    src_A: torch.Tensor,
+    input_format: DataFormat,
+) -> torch.Tensor:
+    """
+    Map the uniform [0, 1] stimulus onto +-[0.8, 1.2] for the column-wise cumulative product.
+
+    A column product chains up to 32 multiplies, so |x| in [0.8, 1.2] keeps every partial
+    product within [0.8**32, 1.2**32] ~ [8e-4, 3e2] - finite in Float16 and clear of the
+    subnormal magnitudes the SFPU MAD datapath flushes to zero. The lower half of the
+    stimulus is negated so the chain sees sign flips as well as growth and decay.
+    """
+    u = src_A.to(torch.float32)  # uniform [0, 1] from the uniform stimuli spec
+    magnitude = 0.8 + 0.8 * (u % 0.5)
+    return torch.where(u < 0.5, -magnitude, magnitude).to(format_dict[input_format])
+
+
 def prepare_ema_inputs(
     src_A: torch.Tensor,
     input_format: DataFormat,
@@ -849,7 +871,7 @@ def prepare_ema_inputs(
 # Ops whose result depends on where in the tile a datum sits, so L1 has to hold a real tilized tile.
 # Every other op in this suite is element-wise and cannot tell a tilized buffer from a row-major one,
 # which is why the suite has always written the latter.
-LAYOUT_SENSITIVE_OPS = (MathOperation.Cumsum, MathOperation.Ema)
+LAYOUT_SENSITIVE_OPS = (MathOperation.Cumsum, MathOperation.Cumprod, MathOperation.Ema)
 
 _INT32_SMAG_MAX = 2**31 - 1
 # Must exceed every |scalar| so negative inputs straddle a negative scalar.
@@ -893,6 +915,8 @@ def prepare_unary_inputs(
         return prepare_square_inputs(src_A, src_B, input_format, output_format)
     if mathop == MathOperation.Cumsum:
         return prepare_cumsum_inputs(src_A, input_format)
+    if mathop == MathOperation.Cumprod:
+        return prepare_cumprod_inputs(src_A, input_format)
     if mathop == MathOperation.Ema:
         return prepare_ema_inputs(src_A, input_format)
     if mathop in TRIGONOMETRY_OPS:
@@ -1905,6 +1929,7 @@ _APPROX_MATHOPS = (
 _QSR_EXTRA_MATHOPS = (
     MathOperation.Relu,
     MathOperation.Cumsum,
+    MathOperation.Cumprod,
     MathOperation.Ema,
     MathOperation.Dropout,
     MathOperation.Log10,
@@ -1976,6 +2001,8 @@ OP_CONFIGS = [
     # cross-tile carry (first=false) needs the shared C++ source to thread
     # `first = (i == 0)` through its tile loop, so it is a follow-on.
     OpConfig(MathOperation.Cumsum, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
+    # The cumsum walk with a product step: carry seeded 1.0 per tile (first=true).
+    OpConfig(MathOperation.Cumprod, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     # Whole-tile like cumsum, carry zeroed per tile. Like ema_tile, the result lands one Dest tile after the
     # input (EMA_OUTPUT_TILE_DELTA = 1), so each input tile takes two Dest tiles.
     OpConfig(MathOperation.Ema, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
@@ -2662,6 +2689,8 @@ def run_eltwise_unary_sfpu_quasar(
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         lo, hi = DIGAMMA_RTOL[formats.output_format]
+        if _inp_float32(mathop, formats):
+            hi = lo
         rtol = torch.where(x > DIGAMMA_SERIES_SWITCH, hi, lo)
         ok = (
             (got == want)
@@ -2712,6 +2741,14 @@ def run_eltwise_unary_sfpu_quasar(
         assert (
             worst <= budget
         ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Cumprod and formats.output_format in CUMPROD_MAX_ULP:
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        budget = CUMPROD_MAX_ULP[formats.output_format]
+        assert (
+            worst <= budget
+        ), f"cumprod is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
@@ -4674,7 +4711,7 @@ def test_typecast_uint16_to_fp32_quasar(dest_sync):
         )
 
 
-# Dropout seeding: the PRNG mask is unpredictable, so check 0-or-x*scale, the dropped fraction,
+# Dropout seeding: the mask has no element-wise golden, so check 0-or-x*scale, the dropped fraction,
 # varying row-pair masks, and same-seed repeatability. The deterministic endpoints (p = 0 with a
 # real scale, p = 1) are fuser YAMLs: sfpu_dropout_real_scale / sfpu_dropout_drop_all.
 DROPOUT_DETECTOR_FORMATS = input_output_formats(
@@ -4773,7 +4810,7 @@ def _check_row_pair_masks_vary(name, dropped):
     distinct = torch.unique(masks, dim=0).shape[0]
     assert distinct >= DROPOUT_MIN_DISTINCT_MASK_FRACTION * masks.shape[0], (
         f"{name}: only {distinct} distinct masks among {masks.shape[0]} row pairs; "
-        "the PRNG is not stepping per lane / per row pair"
+        "the hash index is not stepping per lane / per row pair"
     )
 
 
@@ -4844,5 +4881,5 @@ def test_dropout_reseed_quasar(dropout_variant):
     alt_seed_diff = int((masks[0] != masks[2]).sum())
     assert alt_seed_diff > 0, (
         f"seeds {DROPOUT_SEED:#x} and {DROPOUT_SEED_ALT:#x} gave identical masks; "
-        "dropout_init does not reach the PRNG"
+        "dropout_init does not reach the hash key"
     )

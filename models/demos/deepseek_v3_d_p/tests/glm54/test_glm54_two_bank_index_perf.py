@@ -15,26 +15,23 @@ import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
-    replicated_uint32_scalar,
-    synthetic_topk,
-    two_bank_mesh_params,
-)
+from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import replicated_uint32_scalar
+from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import synthetic_topk, two_bank_mesh_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
-from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS, WARM_CACHE_TOKENS
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, ring_rows
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.timing import free
+from tt_py_test_utils_common.measure.trace import measure_host
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 PERF_TARGETS_MS: dict = {}
 MARGIN_OVERRIDES: dict = {}
 
-_INDEX_RING_BASE = WARM_CACHE_TOKENS + CHUNK_TOKENS  # the index math does not depend on where the ring starts
+_ACTIVE_KV_BASE = WARM_CACHE_TOKENS + CHUNK_TOKENS  # the index math does not depend on where the active KV range starts
 INDEX_CASE = {"joint_list": "glm_5_4-two_bank_joint_list", "start_chunk": "glm_5_4-two_bank_start_chunk"}
 INDEX_SCENARIO = "warm"
 
@@ -44,12 +41,12 @@ class _IndexBuild:
 
     def __init__(self, mesh_device):
         self.mesh = mesh_device
-        config = glm54_reduced_config(_INDEX_RING_BASE + ring_rows(CHUNK_TOKENS))
+        config = glm54_reduced_config(_ACTIVE_KV_BASE)
         sp, tp = tuple(mesh_device.shape)
         rows, topk = CHUNK_TOKENS // (sp * tp), config.index_topk
         self.index = TwoBankIndex(
             mesh_device,
-            ring_base=_INDEX_RING_BASE,
+            active_kv_base=_ACTIVE_KV_BASE,
             window=config.loop_window_size,
             chunk_global=CHUNK_TOKENS,
             query_rows=rows,
@@ -57,7 +54,7 @@ class _IndexBuild:
             sp_axis=SP_AXIS,
             tp_sequence_sharded=True,
         )
-        start = _INDEX_RING_BASE - CHUNK_TOKENS
+        start = _ACTIVE_KV_BASE - CHUNK_TOKENS
         self.chunk_start = replicated_uint32_scalar(mesh_device, start)
         self.chunk_end = replicated_uint32_scalar(mesh_device, start + CHUNK_TOKENS)
         host = synthetic_topk(start, sp, tp, rows, topk, "median", seed=17)
@@ -96,7 +93,7 @@ def _report_index_build(device_params, mesh_device, name, step):
             "mesh": "8x4",
             "sp_axis": SP_AXIS,
             "chunk_tokens": CHUNK_TOKENS,
-            "cache_tokens": _INDEX_RING_BASE - CHUNK_TOKENS,
+            "cache_tokens": _ACTIVE_KV_BASE - CHUNK_TOKENS,
             "fabric": device_params["fabric_config"].name,
             "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
             "trace_pcc": pcc,
