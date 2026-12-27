@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <vector>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -79,12 +79,6 @@ ttsl::SmallVector<uint32_t> get_inverse_permutation(const ttsl::SmallVector<uint
     }
 
     return inverse_permutation;
-}
-
-uint32_t get_buffer_alignment(const ttnn::Tensor& tensor) {
-    const auto props = tt::tt_metal::experimental::get_device_properties(*tensor.device());
-    return tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM ? props.dram_alignment()
-                                                                                  : props.node_local_mem_alignment();
 }
 
 }  // namespace detail
@@ -653,7 +647,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
     uint32_t W_t = W_p / tile_shape[1];
 
     uint32_t subtile_line_bytes = face_shape[1] * element_size;
-    uint32_t read_alignment = detail::get_buffer_alignment(input_tensor);
+    uint32_t read_alignment = input_tensor.mesh_buffer().alignment();
     uint32_t misalignment = read_alignment > subtile_line_bytes ? read_alignment - subtile_line_bytes : 0;
 
     uint32_t permuted_w_dim = 0;  // Will hold the position of w_dim in the permuted array

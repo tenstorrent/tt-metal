@@ -8,9 +8,8 @@
 // blocks from it by address), so blocks are waited cumulatively and nothing is popped before the
 // end. Per block:
 //   local head (destination == this chip): write its tiles into the local L1 output, one barrier
-//   remote head (sent by a fabric_tx core): bump that head's block counter (a per-head-slot
-//                                           GlobalSemaphore; its fabric_tx reader polls it and resets it
-//                                           to 0 after the head's last block)
+//   remote head (sent by a fabric_tx core): bump that head's block counter (a per-head-slot program
+//                                           semaphore, zero at launch; its fabric_tx reader polls it)
 
 #include <cstdint>
 
@@ -26,7 +25,6 @@ void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(args::writer_ct::NT);
     constexpr uint32_t mt_block = get_compile_time_arg_val(args::writer_ct::MT_BLOCK);
     constexpr uint32_t heads_per_chip = get_compile_time_arg_val(args::writer_ct::HEADS_PER_CHIP);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(args::writer_ct::RING_SIZE);
     constexpr uint32_t out_tile_bytes = get_compile_time_arg_val(args::writer_ct::OUT_TILE_BYTES);
     constexpr auto out_args = TensorAccessorArgs<args::writer_ct::COUNT>();
 
@@ -37,10 +35,13 @@ void kernel_main() {
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(args::writer_ct::SLOT_TILES);
     constexpr uint32_t MtB = Mt / row_blocks;
     constexpr uint32_t blocks_per_rb = (MtB + mt_block - 1) / mt_block;
-    constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;  // one destination head, all sources
+    // Output tile (h_local, token tile row R, column c) = h_local * head_stride + R * row_stride + c: per head
+    // (1, H/G, T*G, V) or heads concatenated (1, 1, T*G, H/G*V).
+    constexpr uint32_t head_stride = get_compile_time_arg_val(args::writer_ct::HEAD_STRIDE);
+    constexpr uint32_t row_stride = get_compile_time_arg_val(args::writer_ct::ROW_STRIDE);
 
     // Common runtime args only (no per-core args, which keeps the launch short):
-    //   [out_addr, my_pos, grid_x, table_base, block-counter address per head slot...,
+    //   [out_addr, my_pos, grid_x, table_base, block-counter semaphore id per head slot...,
     //    from table_base, per logical core index y * grid_x + x: head_start | num_heads << 8]
     const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
     // this chip's ring position = source index j
@@ -84,7 +85,7 @@ void kernel_main() {
             const bool local = (h / heads_per_chip) == my_pos;
             const uint32_t h_local = h % heads_per_chip;
             const uint64_t counter_noc_addr =
-                get_noc_addr(get_common_arg_val<uint32_t>(counter_args_base + head_idx), noc);
+                get_noc_addr(get_semaphore(get_common_arg_val<uint32_t>(counter_args_base + head_idx)), noc);
             for (uint32_t mb = 0; mb < blocks_per_rb; ++mb) {
                 const uint32_t mt0 = (rb * MtB) + (mb * mt_block);
                 const uint32_t mt_rows = (MtB - mb * mt_block) < mt_block ? (MtB - mb * mt_block) : mt_block;
@@ -96,10 +97,12 @@ void kernel_main() {
                 if (local) {
                     MaybeDeviceZoneScope("writer_local_write");  // issue + barrier into the local L1 output
                     uint32_t l1 = slot_base + in_slot * out_tile_bytes;
-                    const uint32_t tile0 = h_local * tiles_per_source_head + (my_pos * Mt + mt0) * Nt;
-                    for (uint32_t t = 0; t < block_tiles; ++t) {
-                        noc_async_write(l1, out.get_noc_addr(tile0 + t, 0, noc), out_tile_bytes, noc);
-                        l1 += out_tile_bytes;
+                    uint32_t row0 = h_local * head_stride + (my_pos * Mt + mt0) * row_stride;
+                    for (uint32_t r = 0; r < mt_rows; ++r, row0 += row_stride) {
+                        for (uint32_t c = 0; c < Nt; ++c) {
+                            noc_async_write(l1, out.get_noc_addr(row0 + c, 0, noc), out_tile_bytes, noc);
+                            l1 += out_tile_bytes;
+                        }
                     }
                     noc_async_write_barrier(noc);
                 }

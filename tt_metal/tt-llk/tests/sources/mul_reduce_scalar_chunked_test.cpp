@@ -66,7 +66,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t tile_cnt    = params.TILE_CNT;
     const std::uint32_t chunk_size  = params.CHUNK_SIZE;
     const int num_faces_r_dim_A     = params.num_faces_r_dim_A;
@@ -87,14 +86,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // compute_kernel_hw_startup
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
-            formats.unpack_B_src,
-            formats.unpack_A_dst,
-            formats.unpack_B_dst,
-            tensor_shape.face_r_dim,
-            tensor_shape.face_r_dim,
-            tensor_shape.total_num_faces(),
-            tensor_shape.total_num_faces());
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
 
         // mul_reduce_scalar_init: unpack A and B, no broadcast/transpose.
         _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
@@ -168,7 +160,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t tile_cnt    = params.TILE_CNT;
     const std::uint32_t chunk_size  = params.CHUNK_SIZE;
     const int num_faces_r_dim_A     = params.num_faces_r_dim_A;
@@ -300,7 +291,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const int num_faces_r_dim_A     = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A     = params.num_faces_c_dim_A;
     const Operand& buffer_Res       = params.buffer_Res;

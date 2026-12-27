@@ -7,6 +7,9 @@ projector) against the reference `KimiK3VisionModel` in fp32 (`goldens.to_fp32`)
 Not the bf16 reference: its own rounding is larger than the device's error. `test_full_size.py`
 runs it on a full-size image against the saved fp32 outputs.
 
+`test_vision_model_video` runs small video chunks of 2 to 4 frames: the time embedding, RoPE repeated per frame,
+attention over every frame of the chunk and the merger's mean over frames.
+
 `test_vision_model_small_image` is the CI end-to-end check: a 48x48-patch image (672x672 px), so the
 CPU reference takes seconds. CI runs it with the checkpoint's weights. The config and kernels stay at
 production size."""
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import copy
 
+import pytest
 import torch
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
@@ -32,6 +36,9 @@ from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vi
 
 # (t, h, w) in patches for `test_vision_model_small_image`: 2,304 patches, 576 after the 2x2 merge.
 SMALL_IMAGE_GRID = [(1, 48, 48)]
+# (t, h, w) video chunks for `test_vision_model_video`: every t of a chunk, small enough for the CPU reference, then
+# one of 19,040 rows, which has real rows on two chips (a chip holds 18,432).
+VIDEO_GRIDS = {"2x24x24": [(2, 24, 24)], "3x16x20": [(3, 16, 20)], "4x24x24": [(4, 24, 24)], "4x70x68": [(4, 70, 68)]}
 RELATIVE_RMSE = 0.07
 
 
@@ -51,6 +58,14 @@ def check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
 @REAL
 @ATTENTION_GRIDS
 def test_vision_model(mesh_device, sp_axis, num_links, config, reference, grid):
+    check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
+
+
+@RING
+@SYNTHETIC
+@REAL
+@pytest.mark.parametrize("grid", VIDEO_GRIDS.values(), ids=VIDEO_GRIDS.keys())
+def test_vision_model_video(mesh_device, sp_axis, num_links, config, reference, grid):
     check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
 
 

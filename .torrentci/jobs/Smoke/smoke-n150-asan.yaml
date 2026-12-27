@@ -5,6 +5,7 @@ jobs:
     name: Runtime smoke n150 (ASan)
     checkout: false
     description: "Run the PR Gate runtime validation smoke test (non-CPU cases) on one n150 with the ASan packages"
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -30,6 +31,14 @@ jobs:
           name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
           install: [tt-metalium, tt-metalium-validation]
     env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
       TT_METAL_CACHE: /tmp/tt-metal-cache
       ASAN_OPTIONS: color=always
       UBSAN_OPTIONS: "color=always:print_stacktrace=1:halt_on_error=1"

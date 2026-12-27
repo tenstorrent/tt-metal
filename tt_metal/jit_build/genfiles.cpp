@@ -192,6 +192,26 @@ void emit_programmatic_binding_token_getter(
     content << "}\n";
 }
 
+// A binding whose token holds only the index of one word in the kernel's common runtime args.
+struct CrtaWordBindingEntry {
+    string name;
+    uint32_t addr_crta_word;
+};
+
+// Emits `namespace <ns> { constexpr <token_type> <name>{<addr_crta_word>u}; ... }`, one token for each entry.
+// Emits nothing when entries is empty.
+void emit_crta_word_binding_tokens(
+    ostream& content, string_view ns, string_view token_type, const vector<CrtaWordBindingEntry>& entries) {
+    if (entries.empty()) {
+        return;
+    }
+    content << "namespace " << ns << " {\n";
+    for (const auto& entry : entries) {
+        content << "constexpr " << token_type << " " << entry.name << "{" << entry.addr_crta_word << "u};\n";
+    }
+    content << "}  // namespace " << ns << "\n";
+}
+
 // Generates the list of cached semaphores this kernel binds: each one's id and how many harts on
 // this core use it. The list may be empty.
 string generate_cached_semaphore_list(const JitBuildSettings& settings) {
@@ -230,18 +250,21 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         std::optional<LLKMetadata> metadata;
         uint8_t pap;
         uint8_t cap;
+        uint8_t trisc_roles;
         std::vector<NodeRange> watcher_node_ranges;
     };
     vector<DfbEntry> dfb_entries;
-    settings.process_dataflow_buffer_binding_handles(
-        [&dfb_entries](
-            const string& name,
-            uint16_t id,
-            bool is_relay,
-            uint8_t prefetcher_pipe_id,
-            const std::optional<LLKMetadata>& metadata,
-            uint8_t pap,
-            uint8_t cap) { dfb_entries.push_back({name, id, is_relay, prefetcher_pipe_id, metadata, pap, cap, {}}); });
+    settings.process_dataflow_buffer_binding_handles([&dfb_entries](
+                                                         const string& name,
+                                                         uint16_t id,
+                                                         bool is_relay,
+                                                         uint8_t prefetcher_pipe_id,
+                                                         const std::optional<LLKMetadata>& metadata,
+                                                         uint8_t pap,
+                                                         uint8_t cap,
+                                                         uint8_t trisc_roles) {
+        dfb_entries.push_back({name, id, is_relay, prefetcher_pipe_id, metadata, pap, cap, trisc_roles, {}});
+    });
     sort(dfb_entries.begin(), dfb_entries.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
 
     // Get the semaphore bindings from the settings callback
@@ -310,15 +333,17 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     });
 
     // GlobalSemaphore bindings: like scratchpads, in user-specified order (matches Kernel::compute_hash).
-    struct GlobalSemEntry {
-        string name;
-        uint32_t addr_crta_word;
-    };
-    vector<GlobalSemEntry> global_sem_entries;
+    vector<CrtaWordBindingEntry> global_sem_entries;
     settings.process_global_semaphore_binding_handles(
         [&global_sem_entries](const string& name, uint32_t addr_crta_word) {
             global_sem_entries.push_back({name, addr_crta_word});
         });
+
+    // MeshSocket bindings: in user-specified order (matches Kernel::compute_hash).
+    vector<CrtaWordBindingEntry> mesh_socket_entries;
+    settings.process_mesh_socket_binding_handles([&mesh_socket_entries](const string& name, uint32_t addr_crta_word) {
+        mesh_socket_entries.push_back({name, addr_crta_word});
+    });
 
     // Fabric connection bindings: in user-specified order (matches Kernel::compute_hash).
     struct FabricConnectionEntry {
@@ -330,6 +355,21 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     settings.process_fabric_connection_binding_handles(
         [&fabric_connection_entries](const string& name, uint32_t rta_word, uint32_t num_targets) {
             fabric_connection_entries.push_back({name, rta_word, num_targets});
+        });
+
+    // Fabric mux bindings: in user-specified order (matches Kernel::compute_hash), split by the version of the mux.
+    struct FabricMuxEntry {
+        string name;
+        uint32_t rta_word;
+        uint32_t num_buffers_per_client;
+    };
+    vector<FabricMuxEntry> fabric_mux_v1_entries;
+    vector<FabricMuxEntry> fabric_mux_v2_entries;
+    settings.process_fabric_mux_binding_handles(
+        [&fabric_mux_v1_entries, &fabric_mux_v2_entries](
+            const string& name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client) {
+            (version == 1 ? fabric_mux_v1_entries : fabric_mux_v2_entries)
+                .push_back({name, rta_word, num_buffers_per_client});
         });
 
     // PrefetcherPipe bindings: sorted by name for a deterministic header (Kernel::compute_hash
@@ -376,6 +416,23 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     content << "// AUTO-GENERATED — do not edit.\n\n"
                "#pragma once\n\n";
 
+    // Quasar: DFB_TRISC_ROLE_* bits per DFB slot, ahead of the includes so dataflow_buffer.inl sees them when parsed.
+    if (arch == tt::ARCH::QUASAR && !dfb_entries.empty()) {
+        const uint16_t max_slot = std::ranges::max_element(dfb_entries, {}, &DfbEntry::id)->id;
+        vector<uint8_t> roles(max_slot + 1, 0);
+        for (const auto& entry : dfb_entries) {
+            roles[entry.id] = entry.trisc_roles;
+        }
+        content << "#include <cstdint>\n"
+                   "// DFB_TRISC_ROLE_* bits per DFB slot; 0 means use the runtime mask.\n"
+                   "#define KERNEL_DFB_TRISC_ROLES 1\n"
+                << fmt::format(
+                       "namespace dfb_roles {{\nconstexpr std::uint8_t kernel_trisc_roles[{}] = {{{}}};\n}}\n\n",
+                       roles.size(),
+                       fmt::join(
+                           roles | std::views::transform([](uint8_t r) { return fmt::format("0x{:x}u", r); }), ", "));
+    }
+
     // Emit Includes:
     // Support get_token_if_present() helper.
     content << "#include \"internal/template_string.h\"\n";
@@ -408,9 +465,16 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         content << "#include \"api/dataflow/global_semaphore_binding_token.h\"\n";
     }
 
+    if (!mesh_socket_entries.empty()) {
+        // The kernel includes api/socket_api.h itself.
+        content << "#include \"api/dataflow/mesh_socket_binding_token.h\"\n";
+    }
+
     // Included unconditionally for the `get_token_if_present()` helper of the fabric namespace. The kernel includes the
     // fabric connection headers itself.
     content << "#include \"api/dataflow/fabric_connection_binding_token.h\"\n";
+    // Likewise for the `get_token_if_present()` helpers of the fabric_mux namespaces.
+    content << "#include \"api/dataflow/fabric_mux_binding_token.h\"\n";
 
     if (!tensor_binding_sequence_entries.empty()) {
         content << "#include <tuple>\n";
@@ -550,13 +614,8 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
 
     content << "}  // namespace scratch\n";
 
-    if (!global_sem_entries.empty()) {
-        content << "namespace global_sem {\n";
-        for (const auto& entry : global_sem_entries) {
-            content << "constexpr GlobalSemaphoreBindingToken " << entry.name << "{" << entry.addr_crta_word << "u};\n";
-        }
-        content << "}  // namespace global_sem\n";
-    }
+    emit_crta_word_binding_tokens(content, "global_sem", "GlobalSemaphoreBindingToken", global_sem_entries);
+    emit_crta_word_binding_tokens(content, "mesh_socket", "MeshSocketBindingToken", mesh_socket_entries);
 
     content << "namespace fabric {\n";
     for (const auto& entry : fabric_connection_entries) {
@@ -565,6 +624,21 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     }
     emit_programmatic_binding_token_getter(content, fabric_connection_entries, "FabricConnectionBindingToken");
     content << "}  // namespace fabric\n";
+
+    content << "namespace fabric_mux {\n";
+    const auto emit_fabric_mux_version =
+        [&content](string_view version, const vector<FabricMuxEntry>& entries, string_view token_type) {
+            content << "namespace " << version << " {\n";
+            for (const auto& entry : entries) {
+                content << "constexpr " << token_type << " " << entry.name << "{" << entry.rta_word << "u, "
+                        << entry.num_buffers_per_client << "u};\n";
+            }
+            emit_programmatic_binding_token_getter(content, entries, token_type);
+            content << "}  // namespace " << version << "\n";
+        };
+    emit_fabric_mux_version("v1", fabric_mux_v1_entries, "FabricMuxV1BindingToken");
+    emit_fabric_mux_version("v2", fabric_mux_v2_entries, "FabricMuxV2BindingToken");
+    content << "}  // namespace fabric_mux\n";
 
     write_file(path, content.str());
 }
@@ -679,7 +753,7 @@ void write_kernel_args_generated_header(const std::filesystem::path& out_dir, co
     // CRTA-side note: the vararg section starts at crta_layout.vararg_section_offset,
     // which already accounts for both the user-named CRTAs and the TensorBinding section.
     // RTA-side note: likewise, rta_layout.vararg_section_offset accounts for the user-named RTAs,
-    // the per-node TensorBinding section and the fabric connection section.
+    // the per-node TensorBinding section, the fabric connection section and the fabric mux section.
     content << "FORCE_INLINE uint32_t get_vararg(uint32_t idx) { return get_arg_val<uint32_t>("
             << rta_layout.vararg_section_offset << " + idx); }\n"
             << "FORCE_INLINE uint32_t get_common_vararg(uint32_t idx) { return get_common_arg_val<uint32_t>("

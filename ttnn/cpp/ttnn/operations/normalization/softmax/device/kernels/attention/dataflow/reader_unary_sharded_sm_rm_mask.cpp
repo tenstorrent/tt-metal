@@ -11,7 +11,6 @@
 #include "api/dataflow/endpoints.h"
 #include "experimental/kernel_args.h"
 #include "mask_padded_tile.hpp"
-#include "ttnn/operations/kernel_helper_functions/local_l1_copy.hpp"
 
 #include <cstdint>
 
@@ -54,10 +53,8 @@ void kernel_main() {
     constexpr std::uint32_t mask_read_tile_offset_bytes = FLOAT32_DTYPE ? 1024 : 512;
 
     dfb_attn_obj.reserve_back(block_wt);
-#ifndef ARCH_QUASAR
-    std::uint32_t local_noc_x = my_x[noc.get_noc_id()];  // Gen1 loopback source; Quasar copies with the RISC below
+    std::uint32_t local_noc_x = my_x[noc.get_noc_id()];
     std::uint32_t local_noc_y = my_y[noc.get_noc_id()];
-#endif
     std::uint32_t write_offset = 0;
     for (std::uint32_t w = 0; w < block_wt; w++) {
         noc.async_read(
@@ -67,16 +64,6 @@ void kernel_main() {
             {.page_id = mask_start_tile_id + w},
             {.offset_bytes = write_offset});
         noc.async_read_barrier();
-#ifdef ARCH_QUASAR
-        // Relocate the second half-row (cols 16..31) into face 1 with a scalar copy: the bytes are already
-        // resident from the barriered read above, and a NoC self-loopback (src coords == dst coords) spins
-        // on can_post or silently drops on Quasar (see local_l1_copy).
-        {
-            const std::uint32_t base = dfb_attn_obj.get_write_ptr() + write_offset;
-            local_l1_copy(
-                base + mask_read_tile_offset_bytes, base + mask_read_tile_face_bytes, mask_read_tile_face_bytes);
-        }
-#else
         std::uint32_t src_addr = dfb_attn_obj.get_write_ptr() + write_offset + mask_read_tile_face_bytes;
         noc.async_read(
             UnicastEndpoint{},
@@ -84,7 +71,6 @@ void kernel_main() {
             mask_read_tile_face_bytes,
             {.noc_x = local_noc_x, .noc_y = local_noc_y, .addr = src_addr},
             {.offset_bytes = write_offset + mask_read_tile_offset_bytes});
-#endif
         write_offset += mask_tile_bytes;
     }
     noc.async_read_barrier();

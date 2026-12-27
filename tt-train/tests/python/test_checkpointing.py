@@ -96,7 +96,7 @@ def _scalars(opt) -> dict:
 
     Optimizer-agnostic: works for flat state dicts (``AdamW``: top-level ``steps``) and nested ones
     (``MuonWithAdamW``: ``muon/steps``, ``adamw/steps``), so step/lr restoration is checked without
-    special-casing — `OptimizerBase` exposes no ``get_steps`` to Python.
+    special-casing.
     """
     out = {}
 

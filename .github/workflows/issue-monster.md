@@ -816,6 +816,8 @@ safe-outputs:
   # GH_AW_FAILURE_REPORT_AS_ISSUE=true and would file a diagnostic issue in tt-metal
   # on every failing scheduled run. Failures stay visible in the Actions tab instead.
   report-failure-as-issue: false
+  # Separate reporter for failed non-agent jobs (\"[aw] Failed jobs: ...\" issues).
+  report-failed-jobs: false
   messages:
     footer: "> 🍪 *Dispatched by [{workflow_name}]({run_url}) — automated; remove the `copilot-ready` label to opt an issue out.*{ai_credits_suffix}{history_link}"
 ---

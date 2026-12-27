@@ -39,7 +39,7 @@ jobs:
         kind: shell
         shell:
           run:
-            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch.yaml
             - tar -cf sim.tar sim/libttsim.so sim/soc_descriptor.yaml
   - id: ttsim-lib-wh
     name: ttsim library wh

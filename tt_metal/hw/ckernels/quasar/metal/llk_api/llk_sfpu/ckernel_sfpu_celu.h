@@ -28,7 +28,7 @@ inline void calculate_celu(std::uint32_t param0, std::uint32_t param1) {
         sfpi::vFloat result = alpha * expm1_cw_clamped(alpha_recip * x);
 
         v_if(x >= 0.0f) { result = x; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

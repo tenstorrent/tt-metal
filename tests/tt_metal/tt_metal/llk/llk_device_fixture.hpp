@@ -73,13 +73,13 @@ struct TtsimUnsupportedTest {
 };
 
 inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
-    // ttsim exits the process (UnsupportedFunctionality).
-    {"LLKMeshDeviceFixture.TensixComputeDropout", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
-    {"LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
-    {"SingleCoreSfpuCompute/SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture.*",
-     "tensix_cfg_wr32 reg=80/82: the PRNG is out of scope"},
-    // Never completes on ttsim v1.17.0.
-    {"LLKQuasarMeshDeviceSingleCardFixture.QuasarBfdDatacopy", "kernel hangs"},
+    // ttsim exits the process (UnimplementedFunctionality / UnsupportedFunctionality) on v1.18.0.
+    {"SingleCoreSfpuTypecast/SingleCoreSingleMeshDeviceSfpuTypecastFixture.TensixSfpuTypecast/Int32_to_Int8",
+     "tensix_sfp_stoch_rnd: instr_mod1=13"},
+    {"SingleCoreSfpuTypecast/SingleCoreSingleMeshDeviceSfpuTypecastFixture.TensixSfpuTypecast/Int16_to_Int8",
+     "tensix_sfp_stoch_rnd: instr_mod1=13"},
+    {"SingleCoreSfpuTypecast/SingleCoreSingleMeshDeviceSfpuTypecastFixture.TensixSfpuTypecast/UInt8_to_Int8",
+     "tensix_sfp_stoch_rnd: instr_mod1=13"},
 };
 
 // Reason the current test cannot run on ttsim, or empty when it can (or the target is not ttsim).

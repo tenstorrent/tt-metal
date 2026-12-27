@@ -780,8 +780,14 @@ def run_patterns(drv, cfg):
             raise ValueError(f"unknown pattern {pattern}")
 
 
+def default_grid():
+    """12x10 on a Blackhole Galaxy, else 11x10 (110 Tensix cores)."""
+    galaxy = ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY
+    return "12x10" if galaxy else "11x10"
+
+
 def act_config(env=os.environ):
-    """Chips and config from the ACT_* / STRESS_* knobs in env."""
+    """Chips and config from the ACT_* / STRESS_* knobs in env. STRESS_GRID overrides default_grid()."""
 
     def env_int(name, default):
         return int(env.get(name, str(default)), 0)
@@ -789,7 +795,7 @@ def act_config(env=os.environ):
     chips_env = env.get("ACT_CHIPS", "all")
     chips = list(range(ttnn.GetNumAvailableDevices())) if chips_env == "all" else [int(c) for c in chips_env.split(",")]
     ctrls_env = env.get("ACT_CTRLS", "3")
-    gx, gy = (int(v) for v in env.get("STRESS_GRID", "12x10").split("x"))
+    gx, gy = (int(v) for v in (env.get("STRESS_GRID") or default_grid()).split("x"))
     cfg = {
         "grid": (gx, gy),
         "bank_mb": env_int("STRESS_BANK_MB", 4096),

@@ -70,9 +70,10 @@ def make_adamw(params):
     return ttml.optimizers.AdamW(params, cfg)
 
 
-def train_step(model, opt, dim: int, input_scale: float = 1.0) -> None:
+def train_step(model, opt, dim: int, input_scale: float = 1.0):
     """One forward/backward/sync/optimizer step on a ``(1, 1, dim, dim)`` input, so every moment exists and has been
-    touched by the update kernel (and, for FSDP, so the gather -> compute -> reduce-scatter -> reshard hooks ran)."""
+    touched by the update kernel (and, for FSDP, so the gather -> compute -> reduce-scatter -> reshard hooks ran).
+    Returns the loss, an autograd tensor whose graph is reset."""
     ctx = ttml.autograd.AutoContext.get_instance()
     x = ttml.autograd.Tensor.from_numpy(
         np.random.default_rng(0).standard_normal((1, 1, dim, dim), dtype=np.float32) * input_scale,
@@ -85,6 +86,7 @@ def train_step(model, opt, dim: int, input_scale: float = 1.0) -> None:
     ttml.sync_gradients(model.parameters())
     opt.step()
     ctx.reset_graph()
+    return loss
 
 
 def fresh_tp(dim: int, make_optimizer=make_adamw):
@@ -92,6 +94,36 @@ def fresh_tp(dim: int, make_optimizer=make_adamw):
     model = TPBlock(dim)
     params = model.parameters()
     return model, params, make_optimizer(params)
+
+
+class Stack(AbstractModuleBase):
+    """Two stacked linear layers, used by the FSDP checkpointing tests."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.a = LinearLayer(dim, dim)
+        self.b = LinearLayer(dim, dim)
+
+    def forward(self, x):
+        return self.b(self.a(x))
+
+
+def gathered_fsdp_stack(dim: int):
+    """A trained ``Stack(dim)`` wrapped with ``fully_shard(reshard_after_forward=False)`` and left UNSHARDED after a
+    forward pass: ``(model, opt, x)``."""
+    from ttml.fsdp import _ShardedState
+
+    model = Stack(dim)
+    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
+    opt = make_adamw(model.parameters())
+    train_step(model, opt, dim)
+    x = ttml.autograd.Tensor.from_numpy(
+        np.zeros((1, 1, dim, dim), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+    )
+    model(x)  # leaves the module UNSHARDED with _cached_shards populated
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    return model, opt, x
 
 
 def trained_tp(dim: int, make_optimizer=make_adamw):

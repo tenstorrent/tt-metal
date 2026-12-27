@@ -37,7 +37,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from utils.diag_execution import run_diag_subprocess
+from utils.diag_execution import EXIT_CANCELLED, run_diag_subprocess
 from utils.jira_client import (
     add_comment_to_jira,
     artifact_upload_name,
@@ -78,15 +78,23 @@ log = logging.getLogger(__name__)
 LAUNCH_MODES = ("slurm", "orchestration")
 
 # Expiry kills the suite before it writes diag_report.json, so these sit above
-# the worst case, not a clean run: weekly's other steps take ~51 min (the GDDR
-# ACT screen runs twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage
-# and the QSFP phase ~7 min each), and
-# didt_runner_weekly may use its whole 120 min step timeout (+2 min grace) on
-# a unit whose ND chips get a VF sweep. full adds ~30 min of GDDR ACT patterns.
-# daily fits in 30 min on a healthy unit (didt_runner_daily ~7 min); the extra time is needed only when the
-# DIDT screen finds a bad node and its fallbacks (a throttled rerun, then each failing chip alone) run.
+# the worst case, not a clean run. Each of daily, weekly and full runs the DIDT
+# runner, which may use its whole step timeout (45 min daily, 120 min weekly and
+# full, +2 min grace) when its fallbacks or a VF sweep run, then the galaxy load
+# at smoke, plain or full length (~1, 19 or 56 min of bus-bar steps, plus ~10 min
+# of mesh open, compile and the links test), and a fault in it adds the links
+# sweep (300 s cap). weekly's other steps take ~51 min (the GDDR ACT screen runs
+# twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage and the QSFP phase
+# ~7 min each); full adds ~30 min of GDDR ACT patterns. daily fits in ~45 min on a
+# healthy unit. Worst cases add up to ~230 min weekly and ~320 min full, so the
+# limits leave about 40 min of margin. The deprecated names map to daily (light,
+# medium) and weekly (deploy).
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"daily": 60, "weekly": 180, "deploy": 180, "full": 210}
+TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 270, "deploy": 270, "full": 360}
+
+# Whole upload of a cancelled run: the kill (up to 15 s) and this upload have to
+# finish inside the container's stop timeout.
+CANCEL_SFTP_DEADLINE_S = 5
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +155,10 @@ def parse_args() -> argparse.Namespace:
         "--timeout-minutes",
         type=int,
         default=None,
-        help=f"Timeout for the diag run (default: {TIER_TIMEOUT_MINUTES} by tier, else {DEFAULT_TIMEOUT_MINUTES})",
+        help=(
+            f"Timeout for the diag run. Default: daily {TIER_TIMEOUT_MINUTES['daily']}, weekly "
+            f"{TIER_TIMEOUT_MINUTES['weekly']}, full {TIER_TIMEOUT_MINUTES['full']}, else {DEFAULT_TIMEOUT_MINUTES}."
+        ),
     )
     p.add_argument(
         "--telemetry-port",
@@ -313,10 +324,14 @@ def collect_run_artifacts(artifacts_dir: Path | None, *, node: str, slurm_job_id
     Callers pass ``results_dir`` rather than the directory ``run_diag_subprocess``
     hands back, which is *None* when the suite never started. Telemetry is
     collected before that point, so the dump is on disk and worth attaching even
-    on the run where nothing else is."""
+    on the run where nothing else is.
+
+    The suite's telemetry recording (``telemetry/``, tens of MB an hour) stays
+    off the ticket."""
     result_files: list[Path] = []
     if artifacts_dir and artifacts_dir.is_dir():
-        result_files = sorted(p for p in artifacts_dir.rglob("*") if p.is_file())
+        recording = artifacts_dir / "telemetry"
+        result_files = sorted(p for p in artifacts_dir.rglob("*") if p.is_file() and recording not in p.parents)
     attachment_names = [f"{node}-{slurm_job_id}.log"] + [artifact_upload_name(p, slurm_job_id) for p in result_files]
     return result_files, attachment_names
 
@@ -385,8 +400,9 @@ def main() -> int:
     # Collect Prometheus metrics from local telemetry endpoint. The port defaults
     # per deployment and --telemetry-port overrides it (see
     # telemetry_port_for_launch_mode).
+    telemetry_port = telemetry_port_for_launch_mode(launch_mode, args.telemetry_port)
     prom_metrics = collect_prometheus_metrics(
-        port=telemetry_port_for_launch_mode(launch_mode, args.telemetry_port),
+        port=telemetry_port,
         dump_path=results_dir / "logs" / f"telemetry_{node}.prom",
     )
     prom_output = ""
@@ -401,7 +417,8 @@ def main() -> int:
     telemetry_summary = aggregate_telemetry_for_csv(prom_metrics)
 
     # Run the diag suite as a subprocess. It writes its JSON report + per-test
-    # logs straight into results_dir on the host filesystem.
+    # logs straight into results_dir on the host filesystem, and records the
+    # same collector for the length of the run.
     exit_code, test_output, artifacts_dir = run_diag_subprocess(
         tier=args.tier,
         timeout_seconds=timeout_seconds,
@@ -409,6 +426,7 @@ def main() -> int:
         launch_mode=launch_mode,
         diag_runner=Path(args.diag_runner) if args.diag_runner else None,
         tt_metal_path=Path(args.tt_metal_path) if args.tt_metal_path else None,
+        extra_args=["--telemetry-source", f"deployed=localhost:{telemetry_port}"],
     )
 
     full_output = version_header + prom_output + "\n" + test_output
@@ -437,6 +455,36 @@ def main() -> int:
             )
     else:
         log.warning("No results directory present (diag run may have failed to start)")
+
+    # A cancelled run says nothing about the unit, and the node may already
+    # belong to the next job: record it out of fleet stats, and never ticket it
+    # or reboot it.
+    if exit_code == EXIT_CANCELLED:
+        log.warning("Run cancelled by SIGTERM/SIGINT; recording a discarded row, no JIRA ticket, no self-heal")
+        cancelled_csv = run_csv_analysis(
+            json_report=json_report,
+            node=node,
+            slurm_job_id=slurm_job_id,
+            ticket_key=None,
+            versions=versions,
+            telemetry=telemetry_summary,
+            discard=1,
+            discard_reason="cancelled",
+            # A requeued attempt keeps the job id; keep its row from replacing this one.
+            run_id_suffix="-cancelled",
+        )
+        if cancelled_csv and args.upload_sftp and sftp_user and sftp_host:
+            upload_csv_sftp(
+                cancelled_csv,
+                sftp_user,
+                sftp_host,
+                log_dir=log_dir,
+                launch_mode=launch_mode,
+                deadline_s=CANCEL_SFTP_DEADLINE_S,
+            )
+        if args.cleanup and cancelled_csv:
+            remove_path(tempfile.gettempdir(), cancelled_csv)
+        return exit_code
 
     # Don't fail/ticket if nothing actionable remains post-reset (pre-reset and
     # excluded-check FAILs cleared after tt-smi reset).

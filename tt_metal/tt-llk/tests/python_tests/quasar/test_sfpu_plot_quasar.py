@@ -25,7 +25,7 @@ CASES. Run one op (from tests/python_tests, Quasar simulator):
 
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -169,7 +169,7 @@ class Case:
 
     op: MathOperation
     spec: StimuliSpec
-    fmt: InputOutputFormat = BF16
+    fmt: InputOutputFormat = field(default_factory=lambda: BF16)
     expect_pass: bool = True
     name: Optional[str] = None
     approx_mode: ApproximationMode = ApproximationMode.No
@@ -379,6 +379,7 @@ def run_case(case: Case) -> bool:
             QUASAR_KERNEL,
             formats,
             templates=[
+                LOOP_FACTOR(1),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
                 MATH_OP(mathop=mathop),
                 APPROX_MODE(case.approx_mode),
@@ -394,7 +395,6 @@ def run_case(case: Case) -> bool:
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,

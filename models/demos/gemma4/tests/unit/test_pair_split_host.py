@@ -12,6 +12,8 @@ import math
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 
 from models.demos.gemma4.tt import kv_pair_shard as kps
 from models.demos.gemma4.tt import mesh_orientation as mo
@@ -281,7 +283,13 @@ def test_knob_is_registered_and_off_by_default(monkeypatch):
     assert ps.k_from_v_tiles(256, 0.5) == (0, 1, 4, 5)
     assert ps.k_from_v_tiles(512, 1.0) is None and ps.k_from_v_tiles(512, 0.3) is None  # all rotate / not whole tiles
     hf = Gemma4TextConfig(hidden_size=64, intermediate_size=64, num_hidden_layers=6, vocab_size=128)
-    rope_params, D = hf.rope_parameters["full_attention"], hf.global_head_dim
+    rope_params = hf.rope_parameters["full_attention"]
+    # transformers >= 5.15 keeps the global layers' head_dim in per_layer_config, not in global_head_dim.
+    # TODO: drop the < 5.15 branch when tt_metal/python_env/requirements-dev.txt pins transformers >= 5.15 (now 5.12.1).
+    if Version(transformers.__version__) >= Version("5.15.0"):
+        D = hf.per_layer_config[hf.layer_types.index("full_attention")].head_dim
+    else:
+        D = hf.global_head_dim
     assert rope_params["rope_type"] == "proportional"
     tiles = ps.k_from_v_tiles(D, rope_params["partial_rotary_factor"])
     assert tiles == (0, 1, 8, 9)

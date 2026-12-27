@@ -13,12 +13,12 @@
 #include <yaml-cpp/yaml.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -474,7 +474,7 @@ bool compare_asic_mapping_files(const std::filesystem::path& generated_file, con
 void check_asic_mapping_against_golden(const std::string& test_name, const std::string& golden_name) {
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     // Skip golden file comparison only when not using mock (real devices); check against golden only in mock tests
-    if (!rtoptions.get_mock_enabled()) {
+    if (!rtoptions.has_mock_cluster_desc()) {
         return;
     }
     std::string golden_file_base = golden_name.empty() ? test_name : golden_name;
@@ -568,7 +568,7 @@ bool compare_intermesh_port_assignment_files(
 void check_intermesh_port_assignment_against_golden(const std::string& golden_name) {
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     // Only compare in mock tests (real-device port assignment is hardware-specific).
-    if (!rtoptions.get_mock_enabled()) {
+    if (!rtoptions.has_mock_cluster_desc()) {
         return;
     }
     const auto& distributed_context = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();

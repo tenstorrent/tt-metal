@@ -6,6 +6,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/gdn/gdn_decode_step/device/kernels/dataflow/gdn_step_dataflow_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
+#define GDN_GATE_NOINLINE 1  // code size; see gdn_step_gate_math.hpp
 #include "ttnn/cpp/ttnn/operations/experimental/gdn/gdn_decode_step/device/kernels/dataflow/gdn_step_gate_math.hpp"
 
 using namespace gdn_step_df;

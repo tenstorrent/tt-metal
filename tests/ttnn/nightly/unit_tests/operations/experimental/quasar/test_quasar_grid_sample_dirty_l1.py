@@ -28,23 +28,30 @@ def _fill_free_l1_with_nan(device):
     l1 = ttnn.L1_MEMORY_CONFIG
     width = 2048  # 4 KB row-major pages
     num_banks = device.compute_with_storage_grid_size().x * device.compute_with_storage_grid_size().y
+    # Each fill stops on the allocator's out-of-memory error and fails if L1 holds more than it has room for.
+    l1_free = ttnn.get_max_worker_l1_unreserved_size(device)
     held = []
-    for rows_per_bank in (64, 1):  # 256 KB per bank, then 4 KB per bank to fill the gaps
-        while True:
-            try:
-                held.append(
-                    ttnn.from_torch(
-                        torch.full((1, 1, rows_per_bank * num_banks, width), float("nan"), dtype=torch.bfloat16),
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        device=device,
-                        memory_config=l1,
+    try:
+        for rows_per_bank in (64, 1):  # 256 KB per bank, then 4 KB per bank to fill the gaps
+            for _ in range(l1_free // (rows_per_bank * width * 2) + 2):
+                try:
+                    held.append(
+                        ttnn.from_torch(
+                            torch.full((1, 1, rows_per_bank * num_banks, width), float("nan"), dtype=torch.bfloat16),
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=device,
+                            memory_config=l1,
+                        )
                     )
-                )
-            except RuntimeError:
-                break
-    assert held, "could not allocate any L1"
-    for t in held:
-        ttnn.deallocate(t)
+                except RuntimeError as e:
+                    assert "Out of Memory" in str(e), e
+                    break
+            else:
+                pytest.fail(f"L1 never filled with {rows_per_bank} rows per bank")
+        assert held, "could not allocate any L1"
+    finally:
+        for t in held:
+            ttnn.deallocate(t)
 
 
 def _check(expected, actual):

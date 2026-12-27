@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only: the producer's PREFILL_PRODUCER_DRAIN_ACKS contract (a perf-only leg's single producer). With it, the
-producer drains the layer-completion channel and fails unless one ack per layer per chunk arrived, still sending the
-SHUTDOWN sentinel; without it and without PCC it is a pure token feeder that never touches the channel."""
+producer drains the layer-completion channel and fails unless one ack per layer per chunk arrived and no chunk failed,
+still sending the SHUTDOWN sentinel; without it and without PCC it is a pure token feeder that never touches the
+channel."""
 
 import types
 from unittest import mock
@@ -49,7 +50,7 @@ def run_main(monkeypatch):
     monkeypatch.setenv("PREFILL_PRODUCER_CHUNKS", str(CHUNKS))
     monkeypatch.setenv("PREFILL_SEND_SHUTDOWN", "1")
 
-    def run(*, drain_acks, channel=True, received=None):
+    def run(*, drain_acks, channel=True, received=None, failed_chunks=0):
         monkeypatch.setenv("PREFILL_PRODUCER_CHECK_PCC", "0")
         monkeypatch.setenv("PREFILL_PRODUCER_DRAIN_ACKS", "1" if drain_acks else "0")
         pushes = []
@@ -61,7 +62,9 @@ def run_main(monkeypatch):
         ) as connect, mock.patch.object(
             producer,
             "start_layer_completion_drain",
-            side_effect=lambda ch, **kw: None if ch is None else mock.MagicMock(),
+            side_effect=lambda ch, **kw: None
+            if ch is None
+            else mock.MagicMock(**{"reader.failed_chunks": failed_chunks}),
         ), mock.patch.object(
             producer,
             "wait_for_layer_completions",
@@ -94,6 +97,12 @@ def test_drain_acks_passes_when_every_ack_arrives(run_main):
 
 def test_drain_acks_fails_on_a_missing_ack_and_still_shuts_the_runner_down(run_main):
     rc, connected, pushes = run_main(drain_acks=True, received=CHUNKS * LAYERS - 1)
+    assert (rc, connected) == (1, True)
+    assert [p[-1] for p in pushes] == [b"\0" * METADATA_BYTES]
+
+
+def test_a_failed_chunk_fails_the_run_and_still_shuts_the_runner_down(run_main):
+    rc, connected, pushes = run_main(drain_acks=True, failed_chunks=1)
     assert (rc, connected) == (1, True)
     assert [p[-1] for p in pushes] == [b"\0" * METADATA_BYTES]
 

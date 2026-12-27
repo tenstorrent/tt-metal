@@ -414,6 +414,7 @@ def test_import_config_defers_budget_check(monkeypatch, expect_error):
     ):
         monkeypatch.setattr(producer, name, getattr(producer, name))  # restored after the reloads below
     monkeypatch.delenv("PREFILL_CHUNK_SIZE", raising=False)
+    monkeypatch.setenv("PREFILL_MODEL", "glm_5_3")
     monkeypatch.setenv("PREFILL_FORWARD_TOKENS_BUDGET", str(8 * C))
     producer._load_env_config(check_budget=False)  # the import-time call, before a manifest sets the chunk size
     with expect_error(AssertionError, "PREFILL_FORWARD_TOKENS_BUDGET"):
@@ -521,3 +522,19 @@ def test_packed_shutdown_payload_has_every_mtp_block(env, monkeypatch):
     monkeypatch.setattr(producer, "MTP_LEVELS", 1)
     rows, mtp, _ = producer._shutdown_payload()
     assert mtp.shape == (8, 1, 4 * producer.num_mtp_tokens(1))
+
+
+def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+
+    env()
+    monkeypatch.setattr(producer, "ADAPTER", GLM54Adapter())
+
+    def turns(length):
+        return run(make_cfg(num_users=1, max_requests=2, slot_lengths={0: length}, multi_turn_prob=1.0))[0]
+
+    # At 159 the ring starts at 31. Resuming from 128 would read positions 1..30 from the wrong turn.
+    with expect_error(ValueError, "cannot resume at 128 after 159 tokens"):
+        turns(159)
+    for length, resume in [(96, 96), (127, 96), (129, 128), (160, 160)]:
+        assert turns(length)[1][0].actual_start == resume

@@ -53,10 +53,10 @@ inline void calculate_erfc() {
         // Strict > (a float >= is unreliable at the boundary on Quasar, issue #50208); the polynomial
         // is accurate at the split point itself.
         v_if(ax > ERFC_SPLIT) { r = sfpi::approx_exp(t); }
-        v_endif;
+        v_endif
         // erfc(-x) = 2 - erfc(x)
         v_if(x < 0.0f) { r = 2.0f - r; }
-        v_endif;
+        v_endif
         sfpi::dst_reg[0] = r;
         sfpi::dst_reg++;
     }

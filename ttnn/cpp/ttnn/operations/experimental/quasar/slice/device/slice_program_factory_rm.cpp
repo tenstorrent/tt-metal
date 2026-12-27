@@ -7,9 +7,9 @@
 
 #include <optional>
 #include <vector>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -96,13 +96,8 @@ SliceRmRuntimeArgs get_slice_runtime_args_rm(
         accumulated_total_per_dim[i] = num_total_dim * accumulated_total_per_dim[i - 1];
     }
 
-    const auto props = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
-    auto src_buffer_alignment = input_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
-    auto dst_buffer_alignment = output_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output_tensor.mesh_buffer().alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
     uint32_t begins_bytes = output_tensor_start[-1] * input_tensor.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
@@ -185,13 +180,8 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_cb_size(
     const Shape& output_tensor_start,
     const uint32_t num_sticks_per_core_group_1,
     const uint32_t num_sticks_per_core_group_2) {
-    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
-    auto src_buffer_alignment = input.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
-    auto dst_buffer_alignment = output.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output.mesh_buffer().alignment();
     const auto single_alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
 
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();

@@ -5,6 +5,7 @@
 #include "topk_route_prep_device_operation.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 
 namespace ttnn::operations::reduction::topk_route_prep {
 
@@ -58,7 +59,9 @@ ttsl::hash::hash_t TopkRoutePrepDeviceOperation::compute_program_hash(
     //     split_blocks_for_tilize core partition (which cores carry kernels is create-time state);
     //   - the logical width fixes the output TensorAccessor's compile-time stick (page) size.
     // Logical R stays hash-free: it only feeds writer runtime args (the partial-tile-height row
-    // clamp), re-derived from the tensors in override_runtime_arguments on every cache hit.
+    // clamp), re-derived from the tensors in override_runtime_arguments on every cache hit. The
+    // factory binds the tensors with dynamic_tensor_shape, so the input is also keyed as Metal 2.0
+    // matches it under that relaxation (everything but the shape).
     const auto& padded = input.padded_shape();
     const uint32_t width_tiles = padded[-1] / tt::constants::TILE_WIDTH;
     const uint32_t total_tile_rows = (input.physical_volume() / padded[-1]) / tt::constants::TILE_HEIGHT;
@@ -72,7 +75,8 @@ ttsl::hash::hash_t TopkRoutePrepDeviceOperation::compute_program_hash(
         grid.y,
         width_tiles,
         total_tile_rows,
-        input.logical_shape()[-1]);
+        input.logical_shape()[-1],
+        tt::tt_metal::hash_tensorspec_with_relaxation(input.tensor_spec(), {.dynamic_tensor_shape = true}));
 }
 
 spec_return_value_t TopkRoutePrepDeviceOperation::compute_output_specs(

@@ -174,6 +174,7 @@ moreh_group_norm_backward_gamma_beta_grad(
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType =
         ttnn::operations::moreh::moreh_group_norm_backward::MorehGroupNormBackwardGammaBetaGradOperation;
+    operations::check_tensor_on_device(input, "moreh_group_norm_backward", "input");
     const auto arch = input.device()->arch();
     // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
     // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
