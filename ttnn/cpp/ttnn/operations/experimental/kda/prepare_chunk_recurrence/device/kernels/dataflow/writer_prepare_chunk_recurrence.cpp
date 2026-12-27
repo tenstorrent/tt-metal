@@ -4,6 +4,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/chronology.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/prep_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/work_batches.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/read_compact_gdp.hpp"
 
 #include <cstdint>
 
@@ -143,7 +144,13 @@ inline void fill_inverse_constants(DFB0& eye, DFB1& block_masks) {
     block_masks.push_back(mask_tile_count);
 }
 
-template <uint32_t Ct, uint32_t Kt, uint32_t max_items, uint32_t batch_items, uint32_t GATE_HALF_SCALE_BITS>
+template <
+    uint32_t Ct,
+    uint32_t Kt,
+    uint32_t max_items,
+    uint32_t batch_items,
+    uint32_t scalar_gate,
+    uint32_t GATE_HALF_SCALE_BITS>
 TT_KERNEL void writer(uint32_t work_item_start, uint32_t work_item_count, uint32_t num_chunks) {
     // Generate compute's constants in order of first use while the reader reads the first batch: the gate matrices,
     // the L2 norm's ones and the causal mask, then the inverse's identity and block masks.
@@ -160,15 +167,24 @@ TT_KERNEL void writer(uint32_t work_item_start, uint32_t work_item_count, uint32
         DataflowBuffer gate_ones(dfb::gate_ones);
         DataflowBuffer block_masks(dfb::block_masks);
         constexpr uint32_t fp32_sign_bit = 0x80000000U;
-        fill_ones_and_split(
-            gate_ones, GATE_HALF_SCALE_BITS, gate_centered, GATE_HALF_SCALE_BITS, GATE_HALF_SCALE_BITS ^ fp32_sign_bit);
+        if constexpr (scalar_gate) {
+            // The scalar path uses the strict upper mask to form suffix and interval sums.
+            fill_ones_and_split(gate_ones, GATE_HALF_SCALE_BITS, gate_centered, 0, fp32_one_bits);
+        } else {
+            fill_ones_and_split(
+                gate_ones,
+                GATE_HALF_SCALE_BITS,
+                gate_centered,
+                GATE_HALF_SCALE_BITS,
+                GATE_HALF_SCALE_BITS ^ fp32_sign_bit);
+        }
         fill_ones_and_split(ones, fp32_one_bits, tril, fp32_one_bits, /*upper_bits=*/0);
         fill_inverse_constants(eye, block_masks);
     }
     DataflowBuffer control(dfb::chronology_writer);
     control.wait_front(1);
-    const uint32_t valid_chunks =
-        kda_chronology::load(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(control.get_read_ptr())).chunk_count();
+    const auto topology = kda_chronology::load(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(control.get_read_ptr()));
+    const uint32_t valid_chunks = topology.chunk_count();
     control.pop_front(1);
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
@@ -186,9 +202,16 @@ TT_KERNEL void writer(uint32_t work_item_start, uint32_t work_item_count, uint32
     DataflowBuffer t_inv(dfb::t_inv);
     Noc noc;
 
+    // Compact GDP uses this core to expand K while the other expands Q, V, decay and beta.
+    kda_prep::gdp::Input<kda_prep::gdp::Field::k> keys;
     // Compute publishes each output for a whole stage batch, in this order.
     for (kda_prep::Batches<batch_items> batches(work_item_start, work_item_count, num_chunks, valid_chunks);
          batches.next();) {
+        if constexpr (kda_prep::gdp::enabled) {
+            const auto k_accessor = TensorAccessor(*tensor::get_token_if_present<"k">());
+            DataflowBuffer k(*dfb::get_token_if_present<"k">());
+            keys.publish(noc, k_accessor, k, batches, topology.partial_chunk(), topology.partial_rows());
+        }
         kda_prep::drain_items(noc, final_decay, final_decay_accessor, Kt, batches.items, batches.size);
         kda_prep::drain_items(noc, q_decay, q_decay_accessor, ck, batches.items, batches.size);
         kda_prep::drain_items(noc, kd, kd_accessor, ck, batches.items, batches.size);

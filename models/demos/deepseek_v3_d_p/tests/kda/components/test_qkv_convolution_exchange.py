@@ -23,7 +23,11 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
+    model_fabric_payload,
+    torus_x_device_params,
+)
 from models.demos.deepseek_v3_d_p.tests.kda.chronology_oracle import chronological_topology
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, encode_tail, make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import kda_device_params
@@ -85,6 +89,16 @@ _LOUDBOX = _mesh((2, 4), 0, kda_device_params((2, 4)), "mesh-2x4", "loudbox-SP2x
 # Each system's ids start with it, so its CI job selects them with -k.
 _MESHES = [
     _LOUDBOX,
+    # Mistral 5 Flash has ten real GDP heads per TP rank, padded to three lanes per SP owner.
+    # Q has one vector per head, K and V have three, and the output gate follows the convolution inputs.
+    _mesh(
+        (4, 4),
+        0,
+        torus_x_device_params(fabric_payload_size=model_fabric_payload("mistral_5_flash")),
+        "mesh-4x4",
+        "flash-4x4-SP4xTP4-torus-x",
+        _Geometry(640, (1536, 4608, 2304), 768, ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    ),
     # QuietBox: an SP4 ring on TorusY and SP2 on an unwrapped 2D fabric.
     _mesh((4, 1), 0, kda_device_params((4, 1)), "ring", "quietbox-SP4xTP1-ring", _COVERAGE),
     _mesh((2, 2), 0, kda_device_params((2, 2)), "mesh-2x2", "quietbox-SP2xTP2-fabric-2d", _COVERAGE),

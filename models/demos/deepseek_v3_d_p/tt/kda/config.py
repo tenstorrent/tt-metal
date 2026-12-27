@@ -89,14 +89,19 @@ def l1_when_it_fits(device, nbytes: int, bytes_per_core: int) -> ttnn.MemoryConf
     return ttnn.L1_MEMORY_CONFIG if nbytes <= bytes_per_core * grid.x * grid.y else ttnn.DRAM_MEMORY_CONFIG
 
 
-def preparation_bytes(batch_heads: int, num_chunks: int, key_dim: int, value_dim: int) -> int:
-    """Bytes of chunk preparation's seven outputs, in the order and formats KDA_PREP_OUTPUT_BF16_MASK selects."""
+def preparation_bytes(
+    batch_heads: int, num_chunks: int, key_dim: int, value_dim: int, *, output_mask: int = 0x7F
+) -> int:
+    """Storage for the selected outputs, including tile padding. Mask bits follow the seven-output ABI."""
+    if not 0 <= output_mask < 1 << 7:
+        raise ValueError("KDA preparation has seven outputs")
     key_tiles, value_tiles = key_dim // ttnn.TILE_SIZE, value_dim // ttnn.TILE_SIZE
     # v_beta, kd, q_decay, intra, k_dec_t, final_decay, t_inv tiles per chunk.
     tiles = (value_tiles, key_tiles, key_tiles, 1, key_tiles, key_tiles, 1)
     tile_bytes = sum(
         count * ttnn.TILE_SIZE * ttnn.TILE_SIZE * (2 if KDA_PREP_OUTPUT_BF16_MASK & (1 << index) else 4)
         for index, count in enumerate(tiles)
+        if output_mask & (1 << index)
     )
     return batch_heads * num_chunks * tile_bytes
 

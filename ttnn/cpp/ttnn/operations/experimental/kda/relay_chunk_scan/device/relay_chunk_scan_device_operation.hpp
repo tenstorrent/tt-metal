@@ -32,14 +32,14 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
     const Tensor& initial_state,
     const Tensor& final_e,
     const Tensor& final_b,
-    const Tensor& gate_input,
+    const std::optional<Tensor>& gate_input,
     const std::optional<Tensor>& gate_local,
-    const Tensor& gate_weight,
-    const Tensor& norm_weight,
+    const std::optional<Tensor>& gate_weight,
+    const std::optional<Tensor>& norm_weight,
     const Tensor& actual_start,
     const std::optional<Tensor>& actual_end,
     const Tensor& landing,
-    const Tensor& gate_workspace,
+    const std::optional<Tensor>& gate_workspace,
     uint32_t num_heads,
     tt::tt_metal::MathFidelity gate_math_fidelity,
     float norm_epsilon,
@@ -53,6 +53,7 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
     const std::vector<tt::tt_metal::CoreCoord>& cores,
     const std::optional<Tensor>& slab_index = std::nullopt,
     uint32_t slab_index_scale = 1,
-    uint32_t slab_index_offset = 0);
+    uint32_t slab_index_offset = 0,
+    uint32_t raw_output_width = 0);
 
 }  // namespace ttnn::experimental::prim

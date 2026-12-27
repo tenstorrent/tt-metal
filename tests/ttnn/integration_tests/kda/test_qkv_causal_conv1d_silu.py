@@ -138,6 +138,7 @@ def test_with_carry_kimi_k3_performance(zero_actual_start, device: ttnn.Device) 
         pytest.param((64, 64, 128), 256, 0, 0, 32, 32, id="one-tile-row-channel-paged-32"),
     ],
 )
+@pytest.mark.parametrize("mapped", [False, True], ids=("contiguous", "mapped"))
 def test_with_carry_tiled_input(
     zero_actual_start,
     device: ttnn.Device,
@@ -147,6 +148,7 @@ def test_with_carry_tiled_input(
     trailing_columns: int,
     sequence: int,
     page_channels: int | None,
+    mapped: bool,
 ) -> None:
     """Check the projected TILE input and replacement carry against the reference."""
     host, device_inputs = qkv_device_inputs(device, widths=widths, sequence=sequence, page_channels=page_channels)
@@ -154,17 +156,28 @@ def test_with_carry_tiled_input(
     _, history_tt, taps_tt = device_inputs
     rows = inputs.shape[1]
     channels = sum(widths)
+    projected = inputs
+    columns = []
+    if mapped:
+        # Repeated, non-monotonic source tiles. Include column offsets and
+        # paged history to exercise both readers of the projection.
+        source_tiles = channels // 64
+        projected = inputs[..., : source_tiles * 32]
+        columns = [(3 * i + 1) % source_tiles for i in range(channels // 32)]
+        inputs = projected.reshape(1, rows, source_tiles, 32)[:, :, columns].reshape(1, rows, channels)
     torch.manual_seed(17)
     wide = torch.cat(
         (
             torch.randn(1, rows, column_offset, dtype=inputs.dtype),
-            inputs,
+            projected,
             torch.randn(1, rows, trailing_columns, dtype=inputs.dtype),
         ),
         dim=-1,
     )
     wide_tt = qkv_to_device(wide, device, layout=ttnn.TILE_LAYOUT)
-    program_config = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=channel_chunk_size)
+    program_config = ttnn.QkvCausalConv1dSiluProgramConfig(
+        channel_chunk_size=channel_chunk_size, input_tile_indices=columns
+    )
     expected = qkv_reference(inputs, history, taps, widths)
 
     exchange_core = ttnn._ttnn.operations.experimental.kda.qkv_causal_conv1d_silu_exchange_core(
@@ -195,3 +208,34 @@ def test_with_carry_tiled_input(
     # One rank: the carry is the last three tokens.
     last_rows = inputs[:, -3:, :]
     assert_equal(last_rows, decode_tail(ttnn.to_torch(carry), page_channels), name="replacement carry", bitwise=True)
+
+
+def test_input_tile_indices(zero_actual_start, device: ttnn.Device, expect_error) -> None:
+    """An equal-sized change to the tile order must survive program caching."""
+    widths = (64, 64, 128)
+    (inputs, history, taps), (_, history_tt, taps_tt) = qkv_device_inputs(device, widths=widths, sequence=64)
+    inputs_tt = qkv_to_device(inputs, device, layout=ttnn.TILE_LAYOUT)
+
+    def run(indices, offset=0):
+        config = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=64, input_tile_indices=indices)
+        return ttnn.experimental.kda.qkv_causal_conv1d_silu(
+            inputs_tt,
+            history_tt,
+            *taps_tt,
+            *widths,
+            program_config=config,
+            actual_start=zero_actual_start,
+            predecessor_carry=history_tt,
+            input_column_offset=offset,
+        )
+
+    for indices in (list(range(8)), list(reversed(range(8))), list(range(8))):
+        reordered = inputs.reshape(1, 64, 8, 32)[:, :, indices].reshape_as(inputs)
+        golden = qkv_reference(reordered, history, taps, widths)
+        for name, ref, result in zip(("q", "k", "v"), golden, run(indices), strict=True):
+            assert_accurate(ref, ttnn.to_torch(result), name=name, pcc_threshold=0.999, nrmse_threshold=0.008)
+
+    with expect_error(RuntimeError, "one input tile index"):
+        run([0] * 7)
+    with expect_error(RuntimeError, "input tile index out of range"):
+        run(list(range(8)), offset=32)

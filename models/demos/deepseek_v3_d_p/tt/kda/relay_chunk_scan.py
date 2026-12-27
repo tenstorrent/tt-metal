@@ -38,7 +38,9 @@ import ttnn
 class SlabEntry:
     """Entry ``index * scale + offset`` of a ``[entries, ...]`` state slab; ``index`` is a replicated UINT32 device
     scalar the KDA ops read on device, so a captured trace follows the index of each replay. The ops read the carry
-    from the entry (zeros where ``actual_start`` reads 0) and write the replacement back in place."""
+    from the entry (zeros where ``actual_start`` reads 0) and write the replacement back in place.
+    For raw relay output, an interleaved [entries, H/SP, K, value_dim] slab can carry only the requested
+    columns. Gated output requires the original square state."""
 
     slab: ttnn.Tensor
     index: ttnn.Tensor
@@ -67,11 +69,24 @@ class OutputNorm:
     gate_math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2
 
 
+@dataclass(frozen=True)
+class RawOutput:
+    """Return the first value_dim corrected channels per head in FP32, before any model-specific gating."""
+
+    num_heads: int
+    value_dim: int
+    memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG
+
+    def __post_init__(self):
+        if self.value_dim <= 0 or self.value_dim % ttnn.TILE_SIZE:
+            raise ValueError("Raw relay width must be a positive multiple of the tile width")
+
+
 # A sender core's count semaphores, one per head it serves (relay_chunk_scan_max_heads_per_link).
 _MAX_HEADS_PER_LINK = 14
 
-# Heads per relay core (relay_chunk_scan_heads_per_relay_core).
-_HEADS_PER_RELAY_CORE = 2
+# The landing shard holds an entry and final state for each of one or two heads.
+_DEFAULT_HEADS_PER_RELAY_CORE = 2
 
 # The output gate's working L1 per correction core (its K blocks of x and W in flight). Allocated right before the
 # relay, it takes L1 the layer has freed by then (its q, k, v and projection); with the terms in L1 and more than 5
@@ -141,7 +156,11 @@ class RelayChunkScan:
         local_rows,
         max_cores,
         math_fidelity=ttnn.MathFidelity.HiFi3,
+        heads_per_relay_core: int = _DEFAULT_HEADS_PER_RELAY_CORE,
     ):
+        if type(heads_per_relay_core) is not int or heads_per_relay_core not in (1, 2):
+            raise ValueError("Expected one or two heads per relay core")
+        self.heads_per_relay_core = heads_per_relay_core
         if key_dim != value_dim:
             raise ValueError("relay prefix requires K == V")
         # The gated norm's FPU products lose too much below HiFi3; the op also refuses it at its first call.
@@ -166,7 +185,7 @@ class RelayChunkScan:
         cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
         senders = 2 * num_links
         relay_count = sum(
-            -(-len(range(link, batch_heads, num_links)) // _HEADS_PER_RELAY_CORE) for link in range(num_links)
+            -(-len(range(link, batch_heads, num_links)) // heads_per_relay_core) for link in range(num_links)
         )
         first_row = math.ceil((senders + relay_count) / grid.x)
         # Cores per head: the most that divide the head's chunks evenly (so each core's chunk rows are one shard), fit
@@ -209,7 +228,7 @@ class RelayChunkScan:
             return ttnn.CoreRangeSet([ttnn.CoreRange(lo, hi) for lo, hi in runs])
 
         # Per relay core, a K x K entry state per head slot, then a final state per slot, while reserved.
-        landing_rows = 2 * _HEADS_PER_RELAY_CORE * key_dim
+        landing_rows = 2 * heads_per_relay_core * key_dim
         self._landing_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -261,11 +280,11 @@ class RelayChunkScan:
         initial_state: ttnn.Tensor | SlabEntry,
         final_e,
         final_b,
-        output_norm: OutputNorm,
+        output_norm: OutputNorm | RawOutput,
         actual_start,
         actual_end=None,
     ):
-        """Return the gated-norm outputs (see OutputNorm) and the chunk's final carry [BH, K, K] FP32 on every rank.
+        """Return the gated or raw rows (OutputNorm or RawOutput) and the chunk's final carry [BH, K, K] FP32 on every rank.
         Frees the landing buffer once the relay has run. A slab entry ``initial_state`` is read in place (zeros at a
         request's head) and the final carry is written back into it: the carry returned is then the slab."""
         # Reserving here suffices only when no program of this rank runs between its predecessor's relay and its own.
@@ -274,22 +293,34 @@ class RelayChunkScan:
         if isinstance(initial_state, SlabEntry):
             slab_kwargs = initial_state.op_kwargs()
             initial_state = initial_state.slab
-        gate_workspace = ttnn.allocate_tensor_on_device(
-            self._gate_workspace_shape,
-            ttnn.float32,
-            ttnn.TILE_LAYOUT,
-            self.mesh_device,
-            self._gate_workspace_memory_config,
-        )
+        gate_workspace = None
+        if isinstance(output_norm, RawOutput):
+            gate_input = gate_weight = norm_weight = None
+            output_options = dict(raw_output_width=output_norm.value_dim, output_dtype=ttnn.float32)
+        else:
+            gate_input, gate_weight, norm_weight = output_norm.gate_input, output_norm.gate_weight, output_norm.weight
+            output_options = dict(
+                gate_local=output_norm.gate_local,
+                gate_math_fidelity=output_norm.gate_math_fidelity,
+                norm_epsilon=output_norm.norm_epsilon,
+                output_dtype=output_norm.output_dtype,
+            )
+            gate_workspace = ttnn.allocate_tensor_on_device(
+                self._gate_workspace_shape,
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                self.mesh_device,
+                self._gate_workspace_memory_config,
+            )
         result = ttnn.experimental.kda.relay_chunk_scan(
             packed,
             terms,
             initial_state,
             final_e,
             final_b,
-            output_norm.gate_input,
-            output_norm.gate_weight,
-            output_norm.weight,
+            gate_input,
+            gate_weight,
+            norm_weight,
             actual_start,
             self._landing,
             gate_workspace,
@@ -301,16 +332,14 @@ class RelayChunkScan:
             sequence_parallel_axis=self.axis,
             compute_kernel_config=self.compute_config,
             num_heads=output_norm.num_heads,
-            gate_local=output_norm.gate_local,
-            gate_math_fidelity=output_norm.gate_math_fidelity,
-            norm_epsilon=output_norm.norm_epsilon,
-            output_dtype=output_norm.output_dtype,
             memory_config=output_norm.memory_config,
+            **output_options,
             **slab_kwargs,
         )
         # Every write into it is consumed within the call: the predecessor's entry columns by this rank's heads, and
         # the last rank's final state by the first rank.
         ttnn.deallocate(self._landing)
         self._landing = None
-        ttnn.deallocate(gate_workspace)
+        if gate_workspace is not None:
+            ttnn.deallocate(gate_workspace)
         return result
