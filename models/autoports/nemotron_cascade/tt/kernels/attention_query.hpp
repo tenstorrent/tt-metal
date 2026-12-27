@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#if defined(GQA_KEY_BITS) && (!defined(SPLIT_QUERY) || !defined(SPLIT_KEY))
+#error "A shared K grid requires both K and Q residuals"
+#endif
+
 namespace cascade_query {
 #ifdef SPLIT_QUERY
 constexpr uint32_t tiles = 8;

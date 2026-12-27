@@ -29,6 +29,14 @@ def query_bits():
     return bits
 
 
+def key_bits():
+    """Use all four score products when changing the K grid on split layers."""
+    bits = int(os.getenv("CASCADE_KEY_BITS", "0"))
+    if bits not in range(7):
+        raise ValueError("Use 0 for nearest BF16 keys or a K grid with 1..6 fractional bits")
+    return bits
+
+
 def split_keys():
     active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "").split(",") if i}
     if not active.issubset((5, 12, 19, 26, 33, 42)) or active and projection_mode() < 3:

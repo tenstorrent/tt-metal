@@ -14,8 +14,11 @@ ALWI void product(uint32_t q, uint32_t k, uint32_t row, uint32_t dst) {
     matmul_block_k<true>(q, k, (rows + row) * 4, 0, dst, true, 4, 1, 4, 4, 4);
 #ifdef SPLIT_KEY
     // Both first-order corrections enter the same FP32 accumulator.
-    // The second-order product of the two residuals is omitted.
     matmul_block_k<true>(q, k, row * 4, 16, dst, true, 4, 1, 4, 4, 4);
+#ifdef GQA_KEY_BITS
+    // A shared K grid makes both low components large enough to matter.
+    matmul_block_k<true>(q, k, (rows + row) * 4, 16, dst, true, 4, 1, 4, 4, 4);
+#endif
 #endif
 #endif
 }

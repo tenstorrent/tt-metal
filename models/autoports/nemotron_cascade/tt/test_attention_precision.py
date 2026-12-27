@@ -292,6 +292,18 @@ def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, share):
             )
 
 
+def teacher_key(values, bits, low):
+    """Prepare a pre-existing K cache on the same grid as current projected keys."""
+    result = torch.empty_like(values, dtype=torch.bfloat16)
+    for out, src in zip(result.split(4096), values.split(4096), strict=True):
+        group = src.float().reshape(-1, 8)
+        peak = group.abs().amax(-1, keepdim=True)
+        step = torch.exp2((torch.frexp(peak).exponent - 1 - bits).float().clamp_min(-126))
+        high = ((group / step).round() * step).view_as(src)
+        out.copy_(src - high if low else high)
+    return result
+
+
 def max_teacher(mesh, pool, weights, args):
     """Compare the last 1024 prompt rows to the exact 1M FP32 trajectory."""
     directory = args.teacher
@@ -314,10 +326,12 @@ def max_teacher(mesh, pool, weights, args):
     for name in names:
         values = load(directory / f"{name[0]}5.pt")
         assert values.shape == (total, 2, 128)
-        if name == "k_low":
-            values = values - values.bfloat16().float()
-        else:
+        if name != "k_low":
             kv.append(values[-n:].clone())
+        if name != "v" and args.split_key and args.modes == [4] and attention.key_bits():
+            values = teacher_key(values, attention.key_bits(), name == "k_low")
+        elif name == "k_low":
+            values = values - values.bfloat16().float()
         source = values.bfloat16().transpose(0, 1).repeat_interleave(2, dim=0).view(4, total // 128, 128, 128)
         source[:, start // 128 :].zero_()
         cache.append(upload(mesh, source, True))
@@ -551,9 +565,14 @@ if __name__ == "__main__":
     parser.add_argument("--probe-v", action="store_true")
     parser.add_argument("--probe-peers", action="store_true")
     parser.add_argument("--query-bits", nargs="+", type=int, choices=range(7))
+    parser.add_argument("--key-bits", nargs="+", type=int, choices=range(7))
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ragged", action="store_true")
     args = parser.parse_args()
+    if args.key_bits and (not args.split_key or not args.query_bits or len(args.key_bits) != len(args.query_bits)):
+        parser.error("Pass a key grid for each query grid, with --split-key")
+    if args.split_key and attention.key_bits() and args.modes != [4]:
+        parser.error("Key grids require --modes 4")
     if args.cold and (not args.split_key or not {1024, 128}.issubset(args.sizes)):
         parser.error("--cold requires --split-key and both T128 and T1024")
     if args.ragged and (not args.gathers or max(args.sizes) != 1024):
@@ -578,9 +597,11 @@ if __name__ == "__main__":
         if args.query_bits:
             if args.modes != [4]:
                 raise ValueError("Query precision sweep requires --modes 4")
-            for bits in args.query_bits:
+            keys = args.key_bits or [attention.key_bits()] * len(args.query_bits)
+            for bits, kbits in zip(args.query_bits, keys, strict=True):
                 os.environ["CASCADE_QUERY_BITS"] = str(bits)
-                print("query bits", bits, flush=True)
+                os.environ["CASCADE_KEY_BITS"] = str(kbits)
+                print("query bits", bits, "key bits", kbits, flush=True)
                 exercise(dev, args)
                 ttnn.synchronize_device(dev)
         else:

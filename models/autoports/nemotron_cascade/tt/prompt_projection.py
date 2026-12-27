@@ -7,7 +7,7 @@ from pathlib import Path
 
 import ttnn
 
-from .attention import projection_mode, query_bits
+from .attention import key_bits, projection_mode, query_bits
 from .collective import _grid
 from .mamba_prefill import scan_buffers
 
@@ -411,6 +411,8 @@ def _run(
             flags.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
             if qbits := query_bits():
                 flags.append(("GQA_QUERY_BITS", str(qbits)))
+            if output.shape[-1] == 2560 and (kbits := key_bits()):
+                flags.append(("GQA_KEY_BITS", str(kbits)))
     if wide:
         flags.append(("SPLIT_PROMPT", "1"))
         if not post and width == 81:

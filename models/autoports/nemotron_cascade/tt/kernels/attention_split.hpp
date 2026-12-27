@@ -29,9 +29,14 @@ inline void emit_query() {
     for (uint32_t i = 0; i < rows; ++i) {
 #ifdef GQA_QUERY_BITS
         // Each projection worker owns one 32-channel tile. Adjust the
-        // 32 Q tiles while leaving both K and V rounding unchanged.
+        // 32 Q tiles independently of K. V always uses nearest BF16.
         if (get_arg_val<uint32_t>(0) < 32) {
             MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, GQA_QUERY_BITS, rows), i, VectorMode::RC));
+        } else
+#endif
+#ifdef GQA_KEY_BITS
+            if (get_arg_val<uint32_t>(0) >= 32 && get_arg_val<uint32_t>(0) < 36) {
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (8, GQA_KEY_BITS, rows), i, VectorMode::RC));
         } else
 #endif
         {

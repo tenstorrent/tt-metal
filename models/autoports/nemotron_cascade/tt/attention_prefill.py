@@ -7,7 +7,7 @@ from pathlib import Path
 
 import ttnn
 
-from .attention import projection_mode
+from .attention import key_bits, projection_mode
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -20,6 +20,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     """
     split_mixed = output.shape[-1] == 2048
     split_key = projected.shape[-1] == 2560
+    kbits = key_bits() if split_key and projection_mode() == 4 else 0
     stream = int(os.getenv("CASCADE_GQA_V_WRITER", "0"))
     if stream not in (0, 1):
         raise ValueError("V stream selection requires 0 or 1")
@@ -131,6 +132,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     ]
                     + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
                     + ([("SPLIT_KEY", "1")] if split_key else [])
+                    + ([("GQA_KEY_BITS", str(kbits))] if kbits else [])
                     + ([("GQA_V_WRITER", "1")] if split_key and stream else [])
                     + ([("GQA_SHARE", "1")] if share else [])
                     + (
