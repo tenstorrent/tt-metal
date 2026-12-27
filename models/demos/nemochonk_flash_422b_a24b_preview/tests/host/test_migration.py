@@ -111,10 +111,12 @@ def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, s
     import torch
     from safetensors.torch import save_file
 
+    from models.demos.common.prefill.adapter import get_adapter
     from models.demos.common.prefill.runners import prefill_producer as producer
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import validation
 
-    adapter = SimpleNamespace(name="mistral_5_flash", load_hf_config=lambda: SimpleNamespace(**cfg))
+    adapter = get_adapter("mistral_5_flash")
+    monkeypatch.setattr(adapter, "load_hf_config", lambda: SimpleNamespace(**cfg))
     monkeypatch.setattr(producer, "ADAPTER", adapter)
     devices = {divmod(i, 16): i for i in range(32) if ranks == 1 or i // 16 == rank}
     monkeypatch.setattr(producer, "_read_device_map", lambda *args, **kwargs: devices)
@@ -131,7 +133,7 @@ def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, s
         return states[layer]
 
     def check():
-        return validation.check_slot(table, devices, 7, 3, tmp_path, read_chunks=None, rank=rank, num_ranks=ranks)
+        return producer._read_slot_kv_and_check_pcc(table, devices, 7, 3, tmp_path, rank=rank, num_ranks=ranks)
 
     metadata = tmp_path / "metadata.json"
     metadata.write_text(json.dumps({"token_ids": tokens[::-1]}))

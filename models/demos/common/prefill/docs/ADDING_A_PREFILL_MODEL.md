@@ -421,9 +421,11 @@ runner with `PREFILL_ENABLE_MIGRATION=0` (the default, so the table stays on dis
 `PREFILL_PRODUCER_CHECK_PCC=1`. Full two-terminal
 recipe in `docs/PREFILL_MIGRATION_TESTING.md` Gate 1. The runner PCCs nothing on any path — it publishes
 the table and the device map, and every read-back runs in the reader's own process. The producer's reader
-dispatches a few models by name and otherwise takes the merged MLA layout (DeepSeek / Kimi); an adapter with
-another layout defines `read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)`, which the
-producer calls before the MLA fallback.
+calls the adapter's optional `read_slot_kv_and_check_pcc` before the MLA fallback. It receives
+`table, device_map, slot_id, real_len, trace_dir` plus the keyword arguments `read_chunks`, `rank`,
+`num_ranks` and `checks`. Return the minimum PCC for each cache. To include per-layer limits
+in the rank verdict, set `kv_check_type` to the class that collects them. The producer creates one
+instance per validation run. Standalone reads pass `checks=None` and must enforce the same limits.
 
 **Live migration** — `PREFILL_ENABLE_MIGRATION=1` hands the same table to a migration worker instead
 and blocks on its ready, so the endpoint must be up (see
