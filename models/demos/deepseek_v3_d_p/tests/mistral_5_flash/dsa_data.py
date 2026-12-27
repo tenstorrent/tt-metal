@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
@@ -19,7 +20,6 @@ from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.operation_cost import dsa_row_counts
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     M5_REAL_DATA_LAYERS,
@@ -31,8 +31,6 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.indexer import SPARSE_DISPA
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows, write_sharded_rows
-
-from .perf.projection_plans import selected_rows
 
 # Retokenized GLM 5.3 prompt, including two chunks after the 512k benchmark prefix.
 ROWS = 517120
@@ -213,6 +211,66 @@ def input_dir(root, layer):
 
 def selected_file(root, layer, start):
     return root / "selected" / f"{start}-L{layer}.safetensors"
+
+
+@contextmanager
+def selected_rows(attention, *, expected=1):
+    """Keep the eager global IDs until the overlap manager has joined. No hooks during timing."""
+    outputs = []
+    if attention is None:
+        yield outputs
+        return
+    finalize = attention.indexer.finalize_distribution
+
+    def observe(*args, **kwargs):
+        ids = finalize(*args, **kwargs)
+        outputs.append(ids)
+        return ids
+
+    with patch.object(attention.indexer, "finalize_distribution", observe):
+        yield outputs
+    assert len(outputs) == expected
+
+
+def dsa_row_counts(indices, prior_kv):
+    """Count rows the Flash planner deduplicates on each 4×4 destination.
+
+    Use the eager layer's global top-k, before compact renumbering. Owner i
+    holds every sixteenth stripe, starting with stripe i. The matrix counts
+    compact rows per (destination, owner). Multicast shares links, so its
+    column sums describe demand, not bytes read from DRAM or sent on wire.
+    """
+    if type(prior_kv) is not int or prior_kv < 0 or prior_kv % CHUNK or prior_kv + CHUNK > DEPTH:
+        raise ValueError("Expected a complete aligned F1 chunk within 1M")
+    chips, k = 16, 2048
+    stripe = CHUNK // chips
+    ids = np.asarray(indices)
+    if ids.shape != (chips, stripe, k) or ids.dtype != np.int32:
+        raise ValueError("Expected signed int32 top-k on 16 chips with -1 for padding")
+    requests = np.zeros(prior_kv + CHUNK, dtype=np.uint16)
+    history, current, demand = [], [], []
+    for dest, group in enumerate(ids):
+        end = prior_kv + dest * stripe + np.arange(1, stripe + 1)
+        if (group < -1).any() or (group >= end[:, None]).any():
+            raise ValueError(f"Invalid or noncausal top-k on chip {dest}")
+        if not np.array_equal((group >= 0).sum(axis=1), np.minimum(k, end)):
+            raise ValueError(f"Incomplete top-k on chip {dest}")
+        ordered = np.sort(group, axis=1)
+        if ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any():
+            raise ValueError(f"Repeated top-k row within one query on chip {dest}")
+        unique = np.unique(group[group >= 0])
+        requests[unique] |= 1 << dest
+        historical = int((unique < prior_kv).sum())
+        history.append(historical)
+        current.append(len(unique) - historical)
+        demand.append(np.bincount((unique // stripe) % chips, minlength=chips))
+    result = dict(
+        historical=history,
+        current=current,
+        owner_rows=np.stack(demand).tolist(),
+        global_distinct=int(np.count_nonzero(requests)),
+    )
+    return result
 
 
 def global_ids(mesh, indices):

@@ -190,21 +190,13 @@ export M5_DSA_TRACE="$work/capture"
 
 ## Roofline and capacity
 
-```bash
-python -m "$mod.scripts.mistral_5_flash.roofline" --mode F1 --context 514560 --unique-rows 39468
-python -m "$mod.scripts.mistral_5_flash.roofline" --mode AABB --context 514560 --unique-rows 39468
-```
-
-Context includes the current chunk. Use total distinct rows per destination, including
-the current chunk, for dispatch traffic. A letter denotes one user, so AAAA, AAAB,
-AABB, AABC and ABCD cover the F4 ownership patterns. The roofline lists the main KV, index KV, FP32 recurrence, BF16 convolution history
-and private F4 scratch separately, in MiB per bank. Each stage owns six DSA and
+Each stage owns six DSA and
 20 GDP layers. An even pair of 1M users costs 80.5096 MiB per bank. F4 adds
 39.9902 MiB once, across all users. State size includes bank padding.
 
-Give `--free-mib` the state budget on each stage. For a running worker add its
+For each running worker, add its
 allocated state back to the free space after trace capture, then subtract any
 reserve. For example, 32 F1 slots use 1,288.15 MiB per bank. With measured free
 space of 1,534.5 and 1,622.5 MiB, the two budgets before reserve are 2,822.65 and
-2,910.65 MiB. The calculator caps the result at the model limit. Verify allocation,
+2,910.65 MiB. Verify allocation,
 last-slot retirement and reuse on both stages before increasing that limit.

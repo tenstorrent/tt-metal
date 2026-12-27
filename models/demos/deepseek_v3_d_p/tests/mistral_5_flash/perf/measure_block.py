@@ -12,13 +12,11 @@ import torch
 from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING, acknowledge_corruptible
 
 import ttnn
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.compare_replays import within_tolerance
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.operation_cost import dsa_row_counts
 from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_host
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.block_inputs import load_inputs
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import global_ids
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import dsa_row_counts, global_ids, selected_rows
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import within_tolerance
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
-    check_dispatch_traffic,
     check_placement,
     check_routed_traffic,
     checkpoint_ids,
@@ -26,7 +24,6 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
     owner_loads,
 )
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.block_limits import block_accuracy, budget_samples
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.projection_plans import projection_plans, selected_rows
 from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import _to_host, _traced_times
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
@@ -81,15 +78,13 @@ def measure_block(
         trace_args = dict(attach=attention.set_trace_controller, detach=lambda: attention.set_trace_controller(None))
     if reset:
         reset()
-    with projection_plans() as plans, selected_rows(attention) as selected:
+    with selected_rows(attention) as selected:
         before = fn()
     ttnn.synchronize_device(mesh)
     actual = _read(mesh, before, width)
     assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
     ttnn.deallocate(before)
-    result = dict(
-        block=block, start=start, tokens=width * CHUNK, fabric_payload_bytes=payload_bytes, projection_plans=plans
-    )
+    result = dict(block=block, start=start, tokens=width * CHUNK, fabric_payload_bytes=payload_bytes)
     if state_hash is not None:
         result["gdp_state_sha256"] = state_hash()
     if block in ("moe", "gdp"):
@@ -98,12 +93,7 @@ def measure_block(
         picks = global_ids(mesh, selected.pop())
         compact = attention._full_layer_dispatches(start, None)
         scratch = attention._sparse_kv_gather_buffer
-        counts = dsa_row_counts(
-            picks.numpy(),
-            start,
-            dispatch_payload=payload_bytes if compact else None,
-            row_bytes=scratch.buffer_aligned_page_size(),
-        )
+        counts = dsa_row_counts(picks.numpy(), start)
         # Match the real ordered global top-k before compact renumbering and
         # the returned tensor. Per-link traffic alone cannot prove parity.
         # Both transfers to the host already happened outside the timed loop.
@@ -114,7 +104,7 @@ def measure_block(
             historical_rows_chip0=counts["historical"][0],
             topk_sha256=tensor_digest(picks),
             output_sha256=tensor_digest(actual),
-            vk_packets=scratch.shape[-1] == 528,
+            row_bytes=scratch.buffer_aligned_page_size(),
         )
         if start:
             assert min(counts["historical"]) > 2 * picks.shape[-1], "Collapsed DSA history"
@@ -223,7 +213,6 @@ def measure_moe_case(mesh, feed_forward, layer, start, source, payload, values, 
         remapped_slots=feed_forward.dims.router.remap_experts,
         logical_topk_sha256=tensor_digest(logical_ids),
         router_weights_sha256=tensor_digest(weight_bits),
-        dispatch_traffic=check_dispatch_traffic(moe.last_head, picks),
         topk_sha256=tensor_digest(picks),
         combine_landing=feed_forward.options.combine_landing or "default",
         routed_weight_format="bfloat4_b",

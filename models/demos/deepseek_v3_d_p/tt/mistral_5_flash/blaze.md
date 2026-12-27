@@ -29,7 +29,7 @@ and exports on private storage.
 - At 64 users, storage per bank includes 2,145 MiB of row-major scaled FP8 KV,
   414.375 MiB of BFP8_B index KV, 15 MiB of FP32 carry and 1.934 MiB of BF16
   history. F4 adds 39.990 MiB of KV scratch once. These totals include padding.
-  [The roofline calculator](../../scripts/mistral_5_flash/roofline.py) handles other user counts.
+  See [the per-bank capacity calculation](blocks.md#roofline-and-capacity) for other user counts.
 - Check queued and active cancellation, replacement after retirement, reconnects,
   request IDs, valid lengths, acknowledgment order and clean shutdown. No cancelled
   request may complete. Compare returned bytes and the first decoded continuation.

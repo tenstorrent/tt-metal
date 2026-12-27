@@ -15,8 +15,6 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.cache import cached_reference
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.mesh_traffic import moe_traffic
-from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.roofline import routed_owner_cost
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.block_inputs import load_inputs
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
@@ -61,10 +59,6 @@ def check_routed_traffic(layout):
             for block in range(expert * blocks, (expert + 1) * blocks):
                 down[pattern[block % banks]] += k * width
         assert down == [up] * banks, (expert, up, down)
-    per_bank = 2 * up * 576
-    cost = routed_owner_cost(32, 1600, 64)
-    assert 32 * banks * per_bank == cost["weight_bytes"]
-    return cost["weight_bytes"]
 
 
 def checkpoint_ids(moe):
@@ -121,12 +115,6 @@ def _expected_placement(rows, chip):
     table[pos, 0] = (weights[owner, k][order] & 0x7FFF) << 16
     table[pos, 1] = ((local << 24) | (token << 8) | source)[order]
     return counts, starts, indices, table
-
-
-def check_dispatch_traffic(head, picks):
-    """Read one word per token after profiling. The head retains these until the next call."""
-    words = torch.stack([ttnn.to_torch(t).long().reshape(-1) for t in ttnn.get_device_tensors(head.route_words)])
-    return moe_traffic(words.numpy(), picks=picks.numpy())
 
 
 def expert_counts(ids):
