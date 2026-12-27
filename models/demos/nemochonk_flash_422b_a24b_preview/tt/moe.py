@@ -130,6 +130,3 @@ class FlashMoE(TtMoEBlockFfn):
             return super()._host_sources(experts, nongated=nongated, cache_path=folder)
         finally:
             self.source.pairs.clear()
-
-    def __call__(self, shortcut, shared, **kwargs):
-        return super().__call__(shortcut, shared_input=shared, **kwargs)

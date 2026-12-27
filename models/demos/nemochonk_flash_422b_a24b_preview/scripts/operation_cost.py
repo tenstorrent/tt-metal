@@ -284,7 +284,7 @@ def operation_costs(
             peak_tile_products={k: v[0] for k, v in products.items()},
         )
 
-    # Cross-check against HeadPlanned.parts in tests/blocks/test_moe.py.
+    # Cross-check against the shared test_head_plan_weight_traffic case.
     # Per chip, IU=56 shared tiles and 12 latent tiles. The busiest column
     # has six shared and two latent tiles. Each row handles two M tiles.
     # The router sees TP-local K. Its widest column holds two expert tiles.

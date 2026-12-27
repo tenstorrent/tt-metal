@@ -1,16 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check the Flash flat plan's eight-way K split independently of physical core placement."""
+"""Check Flash routing, placement and packed load accounting."""
 
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     _expected_placement,
-    check_routed_traffic,
     expert_counts,
     owner_loads,
     packed_route_rows,
@@ -46,77 +43,6 @@ def test_packed_loads_round_expert_rows_after_merging_lanes(expect_error):
         ids[3, -1, 9] = bad
         with expect_error(ValueError, "distinct physical experts"):
             expert_counts(ids)
-
-
-def test_split_is_part_of_layout_key():
-    fw = flat_weights_module()
-    legacy = fw.flat_layout()
-    original = fw.flat_layout(relu2_softcap=True)
-    split = fw.flat_layout(original, split_down_k=True)
-    assert len({tuple(lay.key()) for lay in (legacy, original, split)}) == 3
-    assert fw.flat_layout(split, arena_bytes=1300000).split_down_k
-    assert not original.split_down_k
-
-
-def _flash_plan(experts):
-    # Synthetic bank placement with the eight K partitions and six output column groups.
-    return dict(
-        nongated=True,
-        gate_up_pairs_per_core=4,
-        column_groups_per_weight_slot=7,
-        gate_up_weight_slots=8,
-        gate_up_k_blocks=6,
-        down_core_count=48,
-        down_k_tiles=28,
-        down_k_first=[28 * s for s in range(8) for _ in range(6)],
-        down_columns_per_core=[8] * 48,
-        down_first_columns=[8 * t for t in range(6)] * 8,
-        dram_banks=8,
-        down_weight_region_tiles=32 * experts,
-        down_weight_regions_per_bank=48,
-        down_bank_patterns=[list(range(8))] * 48,
-        down_weight_region_bases=list(range(48)),
-    )
-
-
-def test_routed_read_traffic():
-    layout = dict(
-        _flash_plan(32),
-        pin_chunk_sub_blocks=1,
-        down_weights_per_load=True,
-        down_weight_ring_experts=2,
-        gate_up_weight_ring_blocks=12,
-        gate_up_cores=list(range(56)),
-        # Stagger the starting bank as the device planner does. Each worker
-        # reads 14 blocks per expert, so a fixed start would favor six banks.
-        down_bank_patterns=[[(d + k) % 8 for k in range(8)] for d in range(48)],
-        down_ksplit=8,
-    )
-    assert check_routed_traffic(layout) == 32 * 2 * 1536 * 7168 * 576 // 1024
-
-
-def test_nongated_layout(expect_error):
-    fw = flat_weights_module()
-    plan = _flash_plan(1)
-    n = 48 * 224
-    w1 = torch.arange(1, n + 1).view(48, 224).repeat_interleave(32, 0).repeat_interleave(32, 1)
-    w2 = torch.arange(n + 1, 2 * n + 1).view(224, 48).repeat_interleave(32, 0).repeat_interleave(32, 1)
-    up, down = fw.flat_weight_regions([(w1, w2)], plan)
-    for group, start in ((up, 1), (down, n + 1)):
-        tags = torch.cat([r[:, 0, 0] for r in group])
-        assert torch.equal(torch.sort(tags[tags != 0]).values, torch.arange(start, start + n))
-    for worker in range(48):
-        s, t = divmod(worker, 6)
-        want = w2[32 * 28 * s : 32 * 28 * (s + 1) : 32, 32 * 8 * t : 32 * 8 * (t + 1) : 32].reshape(14, 16)
-        for bank in range(8):
-            got = down[worker * 8 + bank][:, 0, 0]
-            assert torch.equal(got[got != 0], want[bank::8].flatten())
-    for change in ({"nongated": False}, {"down_k_first": plan["down_k_first"][6:] + [0] * 6}, {"down_k_tiles": 14}):
-        other = {**plan, **change}
-        assert not fw.same_packing(plan, other)
-        assert TtMoEBlockFfn._routed_key(plan) != TtMoEBlockFfn._routed_key(other)
-    with expect_error(ValueError, "Expert matrix count"):
-        fw.flat_weight_regions([(w1, w1, w2)], plan)
 
 
 def test_bias_selects_experts_without_changing_combine_weights():
