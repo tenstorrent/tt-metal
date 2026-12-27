@@ -691,6 +691,22 @@ the block; layer 2 also at 512; six rounds, every second one in reverse; plain e
 - Largest errors: layer 2 4.7e-3 to 5.2e-3, layer 8 5.3e-3 to 6.2e-3; the new order raises one of them (layer 8, first half, 5.3e-3 to 5.5e-3) and lowers the others or leaves them.
 - p_fmixar, 13:38Z (2432dbd04f1, rc 0): item 8 with the buffers placed as in the chain: same bits both runs (2560bb8a), 1,678 and 1,719 us, errors of the sums mean 3.4e-3, max 5.3e-3 on one chip, no token over 1e-2.
 - **p_fmixrep and p_fmixch, 13:38 to 13:43Z (2432dbd04f1, both rc 0): item 8's board tests are through.** 4,000 tokens in calls of 2048: state equal in 6 fills, and 8 times 52 decode steps from it equal. Six layers in turns with the old order, 6 rounds: 1.04 ms faster in the median, mean 0.99 +- 0.15 (range 0.39 to 1.43); times 8 that is an estimate of 8.4 ms a chunk (95 %: 5.0 to 10.4), where 227 us a layer from p_fmix2 suggest about 9. Residual behind six layers 3.140e-02 against 3.143e-02; 51,288 tasks, no sum wrong. Before the merge: paired KL (at most +0.0008) and the 16 path cases, both queued.
+- **Item 8, its last tests (2432dbd04f1 on wave 1): all passed.**
+  - Paired KL (p_mix_off, p_mix_on, 15:33 to 15:48Z), old order against new, fitted experts: 11,619 positions, 0.00906 to 0.00895, -0.00011 (95 % -0.00039 to +0.00013; limit +0.0008), same first choice 96.94 to 96.90 %. own_swe32k alone, 4,795 positions: +0.00016 (-0.00009 to +0.00041).
+  - 16 path cases (p_paths_mix, 15:48 to 15:58Z, rc 0): all pass, repeats equal; KL of the five own_swe32k prompts against p_paths_gq -0.00005 (-0.00033 to +0.00023). own_131k against fp32 (tests/p_kept.py, at most 0.02): from 130,500 on 0.0096 (max 0.097, first choice 96.6 %; before 0.0094, 96.8), from 130,660 on 0.0092 (max 0.132, 96.5 %; before 0.0093, 95.8).
+  - Whole prompts in turns with wave 1 (p_fab_mix, 16:00 to 16:04Z, rc 0):
+
+| Tokens | Wave 1, s | With item 8, s | Saved | Expected |
+|---|---|---|---|---|
+| 128 | 0.0618 | 0.0616 | 0.19 +- 0.11 ms (same bits, old order kept there) | 0 |
+| 512 | 0.0998 | 0.0986 | 1.15 +- 0.32 ms, 1.2 % | 1.4 ms |
+| 2,048 | 0.2502 | 0.2443 | 5.98 +- 1.67 ms, 2.4 % | 7 to 8.4 ms |
+| 4,096 | 0.5180 | 0.4984 | 19.6 +- 1.7 ms, 3.8 % | 14 to 17 ms |
+| 32,768 | 4.866 | 4.741 | **125.5 +- 8.1 ms, 2.6 %** | 0.11 to 0.13 s |
+
+- **p_fties2, 15:58Z (a8c95586083, bringup's kernels, rc 1, 10 s): FAIL, because nothing could be judged.** No wrong list was found, but all 2,560 lists were left unjudged: the score bits were not in L1 any more and the call did not name a file with them (my fault in the arguments). Three lists cut through two keys and count as failures for that reason. Groups' checksum 6dfd0f0f, as in p_dsaends2.
+  - p_fties3 runs the case twice in one job: with a portion that keeps all bits (`whole save=`), then as served with `bits=` that file. Checked on the host with p_dsaends2's files: without the file 0 of 2,560 lists are judged, with it all 2,560; a wrong group planted at each of the three cuts is found.
+- **Item 7 (bfp8 inputs, pf-in8 b3716b1cc0f): no result.** p_fin8 did not start before its deadline (16:00Z). Not in the build; its gain was only an estimate. X_BIG 12: not tested, 6 stays.
 - **p_fpairs, 15:16 to 15:23Z (12dfb846614, rc 0, 428 s): whole prompts with pairs keep all limits.** long32k, repeated beyond its end; pairs and single chunks in turns on one opening:
 
 | Tokens | Pairs | Single, ms | Saved, ms | KL between the ways, one position |
