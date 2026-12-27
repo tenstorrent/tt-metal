@@ -123,8 +123,15 @@ def audit(path, checkpoint, layer, positions, block, exact_tail):
             if not torch.equal(rows, kl[:, first : first + n]):
                 raise ValueError("Low projected K disagrees with appended rows")
         # FP32 direct replay includes the second-order Q_lo @ K_lo
-        # term, which is omitted on the device.
+        # term. The original device split omits it. Grid-based
+        # K variants include it exactly or via the rounded query.
         k = k.float() + kl.float()
+    if "v_low" in data:
+        vl = logical(data["v_low"], table)
+        for rows in (data["projected_v_low"][::2], data["projected_v_low"][1::2]):
+            if not torch.equal(rows, vl[:, first : first + n]):
+                raise ValueError("Low projected V disagrees with appended rows")
+        v = v.float() + vl.float()
     if not positions:
         positions = [first, first + n - 1, first + n, end - 1]
     pos = torch.tensor(positions)

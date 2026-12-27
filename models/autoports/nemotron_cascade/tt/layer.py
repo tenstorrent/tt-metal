@@ -510,7 +510,8 @@ def run(
     # component immediately after the high component of each K tile.
     attention_mode = projection_mode() if width == 40 and mode in ("ATTENTION", "PROJECTION_ONLY") else 0
     split_mixed = attention_mode >= 2 and mode == "ATTENTION"
-    split_key = (mode == "ATTENTION" and len(aux) == 3) or (
+    split_value = mode == "ATTENTION" and len(aux) == 4
+    split_key = (mode == "ATTENTION" and len(aux) in (3, 4)) or (
         mode == "PROJECTION_ONLY" and width == 40 and output.shape[-1] == 2560
     )
     if split_key and attention_mode < 3:
@@ -529,6 +530,8 @@ def run(
                     # tiles from the column FIFO, which advances by 12
                     # except for the last 8 tiles of the O projection.
                     specs[13] = (64, ttnn.bfloat16)
+                    if split_value:
+                        specs[14] = (64, ttnn.bfloat16)
                     if attention_mode == 4 and key_bits() and round_query():
                         specs[58] = (4, ttnn.bfloat16)
                     specs[3] = (max(24, specs[3][0] - 36), ttnn.bfloat16)
@@ -737,6 +740,8 @@ def run(
             defines.append(("SPLIT_QUERY", "1"))
             if split_key:
                 defines.append(("SPLIT_KEY", "1"))
+                if split_value:
+                    defines.append(("SPLIT_VALUE", "1"))
         if attention_mode == 4:
             defines.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
             if qbits := query_bits():

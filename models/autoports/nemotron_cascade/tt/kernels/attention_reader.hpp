@@ -48,6 +48,9 @@ inline void scatter_current(uint32_t row, uint32_t pos) {
             noc_async_read(get_noc_addr(src + 40 * 2048), keys + (16 + tc * 4 + tr) * 2048 + offset, 32);
 #endif
             noc_async_read(get_noc_addr(src + 4 * 2048), vals + (tr * 4 + tc) * 2048 + offset, 32);
+#ifdef SPLIT_VALUE
+            noc_async_read(get_noc_addr(src + 44 * 2048), vals + (16 + tr * 4 + tc) * 2048 + offset, 32);
+#endif
         }
     }
     noc_async_read_barrier();
@@ -60,6 +63,9 @@ inline void mixer(uint32_t core) {
     const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(9), .page_size = 32768};
     const InterleavedAddrGen<true> keys = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 2048};
     const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 2048};
+#ifdef SPLIT_VALUE
+    const InterleavedAddrGen<true> vlow = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 2048};
+#endif
 #ifdef SPLIT_KEY
     const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 2048};
 #endif
@@ -134,7 +140,7 @@ inline void mixer(uint32_t core) {
 #endif
             cb_reserve_back(13, cascade_query::key_tiles);
             if (!split) {
-                cb_reserve_back(14, 16);
+                cb_reserve_back(14, cascade_query::value_tiles);
             }
 #ifdef STAGE_TIMES
             const auto issuing = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -152,6 +158,9 @@ inline void mixer(uint32_t core) {
 #endif
                     if (!split) {
                         noc_async_read_page(base + i, values, v_dst);
+#ifdef SPLIT_VALUE
+                        noc_async_read_page(base + i, vlow, v_dst + 16 * 2048);
+#endif
                     }
                 } else {
                     const uint32_t rows = cached > tr * 32 ? cached - tr * 32 : 0;
@@ -161,6 +170,9 @@ inline void mixer(uint32_t core) {
 #endif
                     if (!split) {
                         read_tail(values, base + i, v_dst, rows);
+#ifdef SPLIT_VALUE
+                        read_tail(vlow, base + i, v_dst + 16 * 2048, rows);
+#endif
                     }
                 }
             }
@@ -181,7 +193,7 @@ inline void mixer(uint32_t core) {
             }
             cb_push_back(13, cascade_query::key_tiles);
             if (!split) {
-                cb_push_back(14, 16);
+                cb_push_back(14, cascade_query::value_tiles);
             }
         }
     }

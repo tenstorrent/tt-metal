@@ -91,7 +91,7 @@ class Prompt:
         if layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32:
             return self.precise_projection, self.precise_mixed
         if layer["mode"] == "ATTENTION" and projection_mode() >= 2:
-            z = self.key_projection if len(layer["aux"]) == 3 else self.projections[1280]
+            z = self.key_projection if len(layer["aux"]) in (3, 4) else self.projections[1280]
             return z, self.precise_mixed
         return self.projections[layer["width"] * 32], self.mixed
 

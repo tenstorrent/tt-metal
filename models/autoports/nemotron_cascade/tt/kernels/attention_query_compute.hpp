@@ -50,6 +50,40 @@ ALWI void pop(uint32_t q) {
 #endif
 }
 
+// Each row of probabilities has four tiles. Keep the FP32
+// numerator live for both halves of V, including the early
+// product that issues while the remaining scores are packed.
+ALWI void value_product(uint32_t p, uint32_t v, uint32_t offset, uint32_t dst) {
+    matmul_block_k<true>(p, v, offset, 0, dst, false, 4, 1, 4, 4, 4);
+#ifdef SPLIT_VALUE
+    matmul_block_k<true>(p, v, offset, 16, dst, false, 4, 1, 4, 4, 4);
+#endif
+}
+
+template <uint32_t rows>
+ALWI void values(uint32_t p, uint32_t v, uint32_t out) {
+#ifdef SPLIT_VALUE
+    cb_wait_front(p, rows * 4);
+    cb_wait_front(v, value_tiles);
+    cb_reserve_back(out, rows * 4);
+    matmul_block_init<true>(p, v, false, 4, 1, 4);
+    for (uint32_t h = 0; h < rows; ++h) {
+        tile_regs_acquire();
+        value_product(p, v, h * 4, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < 4; ++i) {
+            pack_tile(i, out);
+        }
+        tile_regs_release();
+    }
+    cb_pop_front(v, value_tiles);
+    cb_push_back(out, rows * 4);
+#else
+    matmul_blocks(p, v, out, rows, 4, 4, rows, 1, 4, 1, 4, false);
+#endif
+}
+
 // Four Q tiles and the transposed K page contribute one 1x4 score
 // block. Keep the accumulator live for the residual before computing
 // maxima. There is no extra K/V read or materialized partial product.

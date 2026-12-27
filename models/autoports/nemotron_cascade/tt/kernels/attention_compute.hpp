@@ -110,7 +110,7 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
 #else
     reconfig_data_format(v, scores);
     pack_reconfig_data_format(new_o);
-    matmul_blocks(scores, v, new_o, 1, 4, 4, 1, 1, 4, 1, 4, false);
+    cascade_query::values<1>(scores, v, new_o);
     cb_pop_front(scores, 4);
     if (!first) {
         cascade_factor<scale, factor_vectors>(m, new_m, f, 1);

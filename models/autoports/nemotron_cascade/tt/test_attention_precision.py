@@ -63,12 +63,14 @@ def cpu(x, w, i):
     return dict(q=q, k=k, v=v, mixed=mixed, y=x + linear(mixed, "o"))
 
 
-def verify_layout(mesh, z, m, mapping, projected, width, n):
+def verify_layout(mesh, z, m, mapping, projected, width, n, split_value):
     """Replay packed offsets and traced partial lengths against the full launch."""
     assert n in (32, 128, 256, 512, 1024)
     baseline = download(m, width)
     sentinel = -13.25
     offsets = (1024, 1152, 2304) if projected.shape[-1] == 2560 else (1024, 1152)
+    if split_value:
+        offsets += (2432,)
 
     def reset(count, packed):
         cache = [upload(mesh, torch.full((4, 8, 128, 128), sentinel, dtype=torch.bfloat16), True) for _ in offsets]
@@ -118,14 +120,14 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
     meta = torch.full((1, 32), -1, dtype=torch.int32)
     table = torch.zeros(16, 8192, dtype=torch.int32)
     mixed_width = 2048 if mode >= 2 else 1024
-    names = ("k", "v", "k_low") if args.split_key else ("k", "v")
+    names = ("k", "v", "k_low", "v_low")[: 2 + int(args.split_key) + int(args.split_value)]
     if n >= 32:
         q_width = 2560 if args.split_key else 2304 if mode >= 3 else 1280
         z = upload(mesh, torch.zeros(4, r, q_width), True)
         mixed = upload(mesh, torch.zeros(4, r, mixed_width), True)
         meta[0, :2] = 0
         table[0, :8] = torch.arange(8, dtype=torch.int32)
-        cache = attention.prepare(mesh, 8, 128, split_key=args.split_key)
+        cache = attention.prepare(mesh, 8, 128, split_key=args.split_key, split_value=args.split_value)
     else:
         # User i sees the same causal prefix as query first+i in prefill.
         # Clear the appended row to independently verify decode writes.
@@ -190,24 +192,27 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
             m = h + l
         result["mixed"] = m.transpose(0, 1).reshape(n, -1)
         if args.verify_joins:
-            verify_layout(mesh, z, mixed, mapping, qkv, mixed_width, n)
+            verify_layout(mesh, z, mixed, mapping, qkv, mixed_width, n, args.split_value)
     err = {name: compare(val, ref[name][first : first + n])["rel"] for name, val in result.items()}
     for i, name in enumerate(names):
         values = download(cache[i], 128)
         if n >= 32:
             values = values[:, :n]
-            offset = (1024, 1152, 2304)[i]
+            offset = (1024, 1152, 2304, 2432)[i]
             torch.testing.assert_close(values, qkv[:, :, offset : offset + 128], atol=0, rtol=0)
         else:
             values = values[:, first :: stride * 128 + 1]
             torch.testing.assert_close(values, seed[name][:, first : first + n], atol=0, rtol=0)
         assert torch.equal(values[::2], values[1::2])
-        if name != "k_low":
+        if name not in ("k_low", "v_low"):
             err[name] = compare(values[::2].transpose(0, 1), ref[name][first : first + n])["rel"]
         result[name] = values
     if args.split_key:
         reconstructed = result["k"].float() + result["k_low"].float()
         err["reconstructed_k"] = compare(reconstructed[::2].transpose(0, 1), ref["k"][first : first + n])["rel"]
+    if args.split_value:
+        projected = result["v"].float() + result["v_low"].float()
+        err["reconstructed_v"] = compare(projected[::2].transpose(0, 1), ref["v"][first : first + n])["rel"]
     print(json.dumps(dict(index=index, n=n, mode=mode, us=us, err=err)), flush=True)
     return result
 
@@ -322,15 +327,15 @@ def max_teacher(mesh, pool, weights, args):
     qref = F.linear(F.rms_norm(x, (2688,), gamma.float(), 1e-5), params["q_proj.weight"].float()).view(n, 32, 128)
     cache = []
     kv = []
-    names = ("k", "v", "k_low") if args.split_key else ("k", "v")
+    names = ("k", "v", "k_low", "v_low")[: 2 + int(args.split_key) + int(args.split_value)]
     for name in names:
         values = load(directory / f"{name[0]}5.pt")
         assert values.shape == (total, 2, 128)
-        if name != "k_low":
+        if name not in ("k_low", "v_low"):
             kv.append(values[-n:].clone())
-        if name != "v" and args.split_key and args.modes == [4] and attention.key_bits():
+        if name in ("k", "k_low") and args.split_key and args.modes == [4] and attention.key_bits():
             values = teacher_key(values, attention.key_bits(), name == "k_low")
-        elif name == "k_low":
+        elif name in ("k_low", "v_low"):
             values = values - values.bfloat16().float()
         source = values.bfloat16().transpose(0, 1).repeat_interleave(2, dim=0).view(4, total // 128, 128, 128)
         source[:, start // 128 :].zero_()
@@ -386,6 +391,10 @@ def max_teacher(mesh, pool, weights, args):
             projected = qkv[..., 1024:1152].float() + qkv[..., 2304:2432].float()
             assert torch.equal(projected[::2], projected[1::2])
             result["reconstructed_k"] = compare(projected[::2].transpose(0, 1), kv[0])
+        if args.split_value:
+            projected = qkv[..., 1152:1280].float() + qkv[..., 2432:2560].float()
+            assert torch.equal(projected[::2], projected[1::2])
+            result["reconstructed_v"] = compare(projected[::2].transpose(0, 1), kv[1])
         print("L5 errors", json.dumps(result), flush=True)
         samples = []
         for _ in range(5):
@@ -417,7 +426,7 @@ def ragged(mesh, pool, layer, x, seed, args):
     sizes = [p // 128 + 1 for p in positions]
     count = sum(sizes)
     maps = torch.zeros(16, 8192, dtype=torch.int32)
-    names = ("k", "v", "k_low") if args.split_key else ("k", "v")
+    names = ("k", "v", "k_low", "v_low")[: 2 + int(args.split_key) + int(args.split_value)]
     # Keep page 0 as a canary for any writes from inactive slots.
     pages = {name: torch.zeros(4, count + 1, 128, 128, dtype=torch.bfloat16) for name in names}
     order = torch.randperm(count, generator=rng) + 1
@@ -537,7 +546,7 @@ def exercise(mesh, args):
                         seed = result
                     else:
                         for key, val in result.items():
-                            want = seed[key][:, :n] if key in ("k", "v", "k_low") else seed[key][:n]
+                            want = seed[key][:, :n] if key in ("k", "v", "k_low", "v_low") else seed[key][:n]
                             torch.testing.assert_close(val, want, atol=0, rtol=0)
                 else:
                     if decode is None:
@@ -569,7 +578,10 @@ if __name__ == "__main__":
     parser.add_argument("--round-query", nargs="+", type=int, choices=(0, 1))
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ragged", action="store_true")
+    parser.add_argument("--split-value", action="store_true")
     args = parser.parse_args()
+    if args.split_value and not args.split_key:
+        parser.error("A low V plane requires --split-key")
     if args.round_query and (not args.key_bits or len(args.key_bits) != len(args.round_query)):
         parser.error("Pass one rounded query flag per key width")
     if args.key_bits and (not args.split_key or not args.query_bits or len(args.key_bits) != len(args.query_bits)):

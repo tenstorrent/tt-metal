@@ -55,7 +55,12 @@ void kernel_main() {
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 128};
     const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 32768};
 #ifdef SPLIT_KEY
+#ifdef SPLIT_VALUE
+    constexpr uint32_t append_tiles = 16;
+    const InterleavedAddrGen<true> vlow = {.bank_base_address = get_arg_val<uint32_t>(11), .page_size = 2048};
+#else
     constexpr uint32_t append_tiles = 12;
+#endif
     const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(10), .page_size = 2048};
 #else
     constexpr uint32_t append_tiles = 8;
@@ -84,7 +89,9 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < append_tiles; ++i) {
-#ifdef SPLIT_KEY
+#ifdef SPLIT_VALUE
+            const auto& cache = i < 4 ? k : i < 8 ? v : i < 12 ? low : vlow;
+#elif defined(SPLIT_KEY)
             const auto& cache = i < 4 ? k : i < 8 ? v : low;
 #else
             const auto& cache = i < 4 ? k : v;
@@ -153,21 +160,27 @@ void kernel_main() {
             const uint32_t streams = active(first);
             for (uint32_t l = lane; l < (serial ? streams : lane + 1) && l < streams; ++l) {
                 for (uint32_t page = l; page * 128 < end; page += streams) {
-                    cb_reserve_back(6, 16);
+                    cb_reserve_back(6, cascade_query::value_tiles);
                     const uint32_t vb = get_write_ptr(6);
                     const uint32_t base = map[page] * 16;
                     for (uint32_t j = 0; j < 16; ++j) {
                         noc_async_read_page(base + j, v, vb + j * 2048);
+#ifdef SPLIT_VALUE
+                        noc_async_read_page(base + j, vlow, vb + (16 + j) * 2048);
+#endif
                     }
                     noc_async_read_barrier();
                     if (page * 128 + 128 > start + length) {
                         for (uint32_t j = 0; j < 16; ++j) {
                             const uint32_t off = page * 128 + j / 4 * 32;
                             zero_after(vb + j * 2048, start + length > off ? start + length - off : 0);
+#ifdef SPLIT_VALUE
+                            zero_after(vb + (16 + j) * 2048, start + length > off ? start + length - off : 0);
+#endif
                         }
                         noc_async_read_barrier();
                     }
-                    cb_push_back(6, 16);
+                    cb_push_back(6, cascade_query::value_tiles);
                 }
             }
         }

@@ -59,11 +59,11 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
                 cascade_query::product<heads>(q, k, h + 1, peak);
             } else {
                 constexpr uint32_t values = 6;
-                cb_wait_front(values, 16);
+                cb_wait_front(values, cascade_query::value_tiles);
                 cb_wait_front(scores, score_batch);
                 reconfig_data_format(values, scores);
                 matmul_block_init<true>(scores, values, false, 4, 1, 4);
-                matmul_block_k<true>(scores, values, 0, 0, 0, false, 4, 1, 4, 4, 4);
+                cascade_query::value_product(scores, values, 0, 0);
             }
             tile_regs_commit();
         }
@@ -149,9 +149,9 @@ inline void unchanged_group(uint32_t state, uint32_t next, uint32_t out) {
     for (uint32_t pair = 0; pair < heads / 2; ++pair) {
         if (pair) {
             tile_regs_acquire();
-            matmul_block_k<true>(scores, v, pair * 8, 0, 0, false, 4, 1, 4, 4, 4);
+            cascade_query::value_product(scores, v, pair * 8, 0);
         }
-        matmul_block_k<true>(scores, v, pair * 8 + 4, 0, 4, false, 4, 1, 4, 4, 4);
+        cascade_query::value_product(scores, v, pair * 8 + 4, 4);
         tile_regs_commit();
         tile_regs_wait();
         if (!pair) {
@@ -184,7 +184,7 @@ inline void unchanged_group(uint32_t state, uint32_t next, uint32_t out) {
 template <uint32_t scores, uint32_t v, uint32_t factor>
 inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t out) {
     if (!early_pv) {
-        cb_wait_front(v, 16);
+        cb_wait_front(v, cascade_query::value_tiles);
     }
     cb_wait_front(scores, heads * 4);
     if (!initial) {
@@ -202,7 +202,7 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
             reconfig_data_format(v, scores);
             matmul_block_init<true>(scores, v, false, 4, 1, 4);
             tile_regs_acquire();
-            matmul_block_k<true>(scores, v, h * 4, 0, 0, false, 4, 1, 4, 4, 4);
+            cascade_query::value_product(scores, v, h * 4, 0);
         }
         if (!initial) {
 #ifdef CASCADE_UNITY
@@ -271,7 +271,7 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
 #endif
         tile_regs_release();
     }
-    cb_pop_front(v, 16);
+    cb_pop_front(v, cascade_query::value_tiles);
     cb_pop_front(scores, heads * 4);
     if (!initial) {
         cb_pop_front(out, heads * 4);

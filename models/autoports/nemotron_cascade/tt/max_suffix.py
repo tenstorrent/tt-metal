@@ -64,6 +64,8 @@ class Suffix:
                 qkv = tiles(projection, projection.shape[-1])
                 if qkv.shape[-1] == 2560:
                     self.attn[i].setdefault("projected_low", []).append(qkv[..., 2304:2432].clone())
+                    if len(self.m.layers[i]["aux"]) == 4:
+                        self.attn[i].setdefault("projected_v_low", []).append(qkv[..., 2432:2560].clone())
                 if qkv.shape[-1] >= 2304:
                     qkv = torch.cat(
                         (qkv[..., :1024].float() + qkv[..., 1280:2304].float(), qkv[..., 1024:1280]), dim=-1
@@ -94,6 +96,8 @@ class Suffix:
         for i, rec in self.attn.items():
             data = {k: torch.cat(v, dim=1) for k, v in rec.items()}
             names = ("k", "v", "k_low") if "projected_low" in rec else ("k", "v")
+            if "projected_v_low" in rec:
+                names += ("v_low",)
             for name, t in zip(names, self.m.layers[i]["aux"], strict=True):
                 # Keep just one copy of each KV head. Drop every inactive
                 # physical page, which can hold uninitialized guard data.

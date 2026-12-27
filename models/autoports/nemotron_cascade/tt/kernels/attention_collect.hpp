@@ -81,7 +81,7 @@ inline void collect_direct(uint32_t core) {
                 noc_async_read_one_packet_with_state(src, dst);
                 noc_async_read_one_packet_with_state(src + 512, dst + 512);
 #ifdef SPLIT_KEY
-                if (peer < 36) {
+                if (peer < cascade_query::low_columns && (peer < 36 || cascade_query::value_tiles == 32)) {
                     noc_async_read_one_packet_with_state(src + 2048, dst + 40 * 2048);
                     noc_async_read_one_packet_with_state(src + 2560, dst + 40 * 2048 + 512);
                 }

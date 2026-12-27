@@ -75,7 +75,7 @@ constexpr uint32_t heads = 1;
 template <uint32_t scores, uint32_t v, uint32_t factor>
 inline void output_page(uint32_t state, uint32_t next, bool initial) {
     const auto old = state + 2, out = next + 2;
-    cb_wait_front(v, 16);
+    cb_wait_front(v, cascade_query::value_tiles);
     cb_wait_front(scores, heads * 4);
     if (!initial) {
         cb_wait_front(factor, heads);
@@ -89,7 +89,7 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
         reconfig_data_format(v, scores);
         matmul_block_init<true>(scores, v, false, 4, 1, 4);
         tile_regs_acquire();
-        matmul_block_k<true>(scores, v, h * 4, 0, 0, false, 4, 1, 4, 4, 4);
+        cascade_query::value_product(scores, v, h * 4, 0);
         if (!initial) {
             reconfig_data_format_srca(factor);
             copy_init(factor);
@@ -116,7 +116,7 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
         }
         tile_regs_release();
     }
-    cb_pop_front(v, 16);
+    cb_pop_front(v, cascade_query::value_tiles);
     cb_pop_front(scores, heads * 4);
     cb_push_back(out, heads * 4);
     if (!initial) {

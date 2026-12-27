@@ -34,7 +34,7 @@ inline void masked_page(uint32_t state, uint32_t next, bool prior) {
     sub_exp_block_bcast_cols_inplace<scores, nheads, scale, true, true, VectorMode::RC>(next, next + 1, 4);
     reconfig_data_format(v, scores);
     pack_reconfig_data_format(next + 2);
-    matmul_blocks(scores, v, next + 2, nheads, 4, 4, nheads, 1, 4, 1, 4, false);
+    cascade_query::values<nheads>(scores, v, next + 2);
     cb_pop_front(scores, nheads * 4);
 }
 

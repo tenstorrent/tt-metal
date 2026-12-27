@@ -21,7 +21,12 @@ inline void read_pair(
     const InterleavedAddrGen<true>& keys,
     const InterleavedAddrGen<true>& low,
     const InterleavedAddrGen<true>& values) {
+#ifdef SPLIT_VALUE
+    const uint32_t peer = get_arg_val<uint32_t>(12);
+    const InterleavedAddrGen<true> vlow = {.bank_base_address = get_arg_val<uint32_t>(11), .page_size = 2048};
+#else
     const uint32_t peer = get_arg_val<uint32_t>(11);
+#endif
     const uint32_t side = (core / lanes) & 1;
     const auto& selected = side ? low : keys;
     for (uint32_t i = 0; i < 16; ++i) {
@@ -31,6 +36,9 @@ inline void read_pair(
     for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t j = side * 8 + (i + core) % 8;
         noc_async_read_page(base + j, values, vb + j * 2048);
+#ifdef SPLIT_VALUE
+        noc_async_read_page(base + j, vlow, vb + (16 + j) * 2048);
+#endif
     }
     noc_async_read_barrier();
     rendezvous(peer, get_semaphore(2), seq);
@@ -43,6 +51,9 @@ inline void read_pair(
     for (uint32_t j = 0; j < 2; ++j) {
         const uint32_t at = vsrc + j * 8192;
         noc_async_read(get_noc_addr(peer & 255, peer >> 8, at), at, 8192);
+#ifdef SPLIT_VALUE
+        noc_async_read(get_noc_addr(peer & 255, peer >> 8, at + 32768), at + 32768, 8192);
+#endif
     }
     noc_async_read_barrier();
     // Do not zero a partial page or let compute recycle a CB until

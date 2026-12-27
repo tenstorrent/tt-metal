@@ -15,17 +15,18 @@ KERNELS = Path(__file__).parent / "kernels"
 def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None):
     """Use the first position of metadata and row zero of page_table.
 
-    Per-rank BF16 tile shapes are [T,1280], [T,2304] or [T,2560], [T,1024] or [T,2048] and two or three
+    Per-rank BF16 tile shapes are [T,1280], [T,2304] or [T,2560], [T,1024] or [T,2048] and two to four
     [pages,128,128] cache buffers, with T = ceil(length/32)*32.
     """
     split_mixed = output.shape[-1] == 2048
     split_key = projected.shape[-1] == 2560
+    split_value = split_key and len(aux) == 4
     kbits = key_bits() if split_key and projection_mode() == 4 else 0
     rounded = kbits and round_query()
     stream = int(os.getenv("CASCADE_GQA_V_WRITER", "0"))
     if stream not in (0, 1):
         raise ValueError("V stream selection requires 0 or 1")
-    if len(aux) != (3 if split_key else 2):
+    if len(aux) != 2 + int(split_key) + int(split_value):
         raise ValueError("Split K and cache buffer count disagree")
     tiles = (length + 31) // 32
     if length < 1 or projected.shape[-1] not in (1280, 2304, 2560) or output.shape[-1] not in (1024, 2048):
@@ -78,6 +79,9 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     if split_key:
         tensors.append(aux[2])
         args.append(aux[2].buffer_address())
+    if split_value:
+        tensors.append(aux[3])
+        args.append(aux[3].buffer_address())
 
     def add_group(begin, end, n, region):
         bf = {0: 1, 1: 16, 2: 8, 3: 1, 4: 8 * n, 5: 32, 6: 32, 7: 8 * n, 8: 8 * n}
@@ -87,6 +91,13 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                 bf[58] = 4 * n
             if n <= 4:
                 bf[5] = 64
+        if split_value:
+            bf[2] = 16
+            # The mask is only needed on the last causal page.
+            # One local mask leaves space for two complete V pages.
+            bf[7] = 4 * n
+            if n <= 4:
+                bf[6] = 64
         fp = {9: 4 * n, 10: n, 11: n, 12: 4 * n, 13: n, 14: n, 15: 4 * n, 16: n}
         if wide and n == 2:
             fp[20] = n
@@ -135,6 +146,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     ]
                     + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
                     + ([("SPLIT_KEY", "1")] if split_key else [])
+                    + ([("SPLIT_VALUE", "1")] if split_value else [])
                     + ([("GQA_KEY_BITS", str(kbits))] if kbits else [])
                     + ([("GQA_ROUND_QUERY", "1")] if rounded else [])
                     + ([("GQA_V_WRITER", "1")] if split_key and stream else [])

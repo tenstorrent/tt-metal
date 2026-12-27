@@ -12,11 +12,14 @@ namespace cascade_attention {
 // Both streams advance in leaf order with independent double buffers.
 inline void stream_values(uint32_t core, uint32_t lane, uint32_t pages, uint32_t pos, uint32_t slots) {
     const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 2048};
+#ifdef SPLIT_VALUE
+    const InterleavedAddrGen<true> vlow = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 2048};
+#endif
     auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(30));
     for (uint32_t leaf = lane * span(pages, slots); leaf < stop(pages, lane, slots); ++leaf) {
         for (uint32_t page = leaf; page < pages; page += 96) {
             const uint32_t n = page == pages - 1 ? (pos % 128 + 1) : 128;
-            cb_reserve_back(14, 16);
+            cb_reserve_back(14, cascade_query::value_tiles);
             const uint32_t base = map[page] * 16;
             const uint32_t dst = get_write_ptr(14);
             for (uint32_t j = 0; j < 16; ++j) {
@@ -24,13 +27,19 @@ inline void stream_values(uint32_t core, uint32_t lane, uint32_t pages, uint32_t
                 const uint32_t tr = i / 4;
                 if (n >= (tr + 1) * 32) {
                     noc_async_read_page(base + i, values, dst + i * 2048);
+#ifdef SPLIT_VALUE
+                    noc_async_read_page(base + i, vlow, dst + (16 + i) * 2048);
+#endif
                 } else {
                     const uint32_t rows = n > tr * 32 ? n - tr * 32 : 0;
                     read_tail(values, base + i, dst + i * 2048, rows);
+#ifdef SPLIT_VALUE
+                    read_tail(vlow, base + i, dst + (16 + i) * 2048, rows);
+#endif
                 }
             }
             noc_async_read_barrier();
-            cb_push_back(14, 16);
+            cb_push_back(14, cascade_query::value_tiles);
         }
     }
 }
@@ -152,6 +161,9 @@ inline void mixer(uint32_t core) {
             append(packed + 36 * 2048, get_arg_val<uint32_t>(17), row, pos, last_page);
 #ifdef SPLIT_KEY
             append(packed + 72 * 2048, get_arg_val<uint32_t>(18), row, pos, last_page);
+#ifdef SPLIT_VALUE
+            append(packed + 76 * 2048, get_arg_val<uint32_t>(19), row, pos, last_page);
+#endif
 #endif
             noc_async_write_barrier();
         }

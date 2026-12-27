@@ -119,6 +119,8 @@ def weight_tiles(m):
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
     )
+    if planes := len(attention.split_values()):
+        precise["value_planes"] = planes
     if any(precise.values()):
         record["precision"] = precise
     return record
@@ -202,10 +204,15 @@ class Model:
         if self.pages or block != 128 or pages < 1:
             raise ValueError("Expected first allocation of 128-token blocks")
         split_keys = attention.split_keys()
+        split_values = attention.split_values()
         for index, args in enumerate(self.layers):
             if args["mode"] == "ATTENTION":
                 args["aux"] = attention.prepare(
-                    self.mesh, pages + (8 if self.bulk else 1), block, split_key=index in split_keys
+                    self.mesh,
+                    pages + (8 if self.bulk else 1),
+                    block,
+                    split_key=index in split_keys,
+                    split_value=index in split_values,
                 )
         self.pages = pages
         ttnn.synchronize_device(self.mesh)
