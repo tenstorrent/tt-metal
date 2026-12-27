@@ -58,9 +58,7 @@ moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 LINKS = 2
 GATHER_EXPERTS = 4  # (local experts a flat_gather batch)
-_BLOCKS: dict = (
-    {}
-)  # (id(mesh), chunk, forward_chunks, options, id(model_config), remap) -> (mesh, resources, block, token)
+_BLOCKS: dict = {}  # (id(mesh), chunk, forward_chunks, options, id(model_config)) -> (mesh, resources, block, token)
 # The layers using a cached block: key -> [its token, the live TtMoEBlockFfn using it]. A block lives as long as a
 # layer of a model uses it - the layers of one model (its MTP layer too) share it; when the last is collected (the
 # model deleted), the block's resources (persistent L1_SMALL words, L1 arena, DRAM) are released with it, so a second
@@ -364,11 +362,6 @@ class TtMoEBlockFfn:
         # them by conversion and placement, separately from the original checkpoint's cache.
         self.host_source_cache = host_source_cache
         self.dims, self.act = moe_block_dims(model_cfg)
-        # Only the presence of a placement table changes the shared program. Its contents
-        # are layer weights, so different permutations still share a single block.
-        self._router_to_expert = (state_dict or {}).get("router_to_expert")
-        if self._router_to_expert is not None:
-            self.dims.router.remap_experts = True
         self.shared_act = getattr(self.model_config, "SHARED_EXPERT_ACTIVATION", self.act)
         self.words_slab = moe_block_words_slab(model_cfg)
         self.expert_cache = self._expert_cache(cache_path) if cache_path is not None else None
@@ -411,15 +404,7 @@ class TtMoEBlockFfn:
     def _block(self, chunk, forward_chunks: int = 1):
         validate_moe_block_capacity(forward_chunks)
         opts = self.options
-        split_down_k = getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False)
-        key = (
-            id(self.mesh),
-            chunk,
-            int(forward_chunks),
-            opts,
-            id(self.model_config),
-            self._router_to_expert is not None,
-        )
+        key = (id(self.mesh), chunk, int(forward_chunks), opts, id(self.model_config))
         hit = _BLOCKS.get(key)
         if hit is not None and hit[0] is not self.mesh:  # (another mesh at this id: its block goes now)
             _BLOCKS.pop(key)[1].release()
@@ -451,7 +436,7 @@ class TtMoEBlockFfn:
                 # fitted into the combine's arena)
                 layout=moe_block_utils.FlatLayoutOptions(
                     relu2_softcap=self.act == "relu2_softcap",
-                    split_down_k=split_down_k,
+                    split_down_k=getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False)
                 ),
                 combine=_combine_config(opts),
             )
@@ -727,7 +712,6 @@ class TtMoEBlockFfn:
             w["router_bias"] = self._router_bias(w.get("router_bias"))
             host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
             if head is None:
-                placement = {} if self._router_to_expert is None else {"router_to_expert": self._router_to_expert}
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(
                     host("gate") if w["gate"] is not None else None,
                     host("up"),
@@ -738,7 +722,6 @@ class TtMoEBlockFfn:
                     resources=res,
                     dtypes=block.dtypes,
                     accumulators=block.accumulators,
-                    **placement,
                 )
             if w_up is None and "latent_up" in w:
                 w_up = ttnn.experimental.moe_block.prepare_moe_tail_weights(

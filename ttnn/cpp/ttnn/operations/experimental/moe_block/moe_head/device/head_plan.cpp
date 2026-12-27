@@ -67,8 +67,7 @@ std::string cores_check(
     const uint32_t tp_size = shape.tp_size, links = shape.links, grid_rows = shape.grid[1];
     const bool ring = shape.ring && tp_size > 2;
     const uint32_t expert_tiles = shape.router_candidates / 32;
-    const auto [router_offsets, router_bytes] =
-        router_layout(tp_size, expert_tiles, shape.top_k, shape.row_blocks > 1, shape.remap_experts);
+    const auto [router_offsets, router_bytes] = router_layout(tp_size, expert_tiles, shape.top_k, shape.row_blocks > 1);
     arena = std::max(arena, router_bytes);
     if (router_bytes > arena_cap) {
         return "router cores' arena " + kilobytes(router_bytes) + " KB > " + kilobytes(arena_cap) + " KB";

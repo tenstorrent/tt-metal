@@ -414,7 +414,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.top_k = shape.top_k;
     int64_t router_bytes = 0;
     std::tie(model.router_offsets, router_bytes) =
-        router_layout(tp_size, model.expert_tiles, model.top_k, shape.row_blocks > 1, shape.remap_experts);
+        router_layout(tp_size, model.expert_tiles, model.top_k, shape.row_blocks > 1);
     model.arena_bytes = std::max(sizing.arena_bytes, router_bytes);
     TT_FATAL(
         model.arena_bytes <= sizing.args.arena_max,

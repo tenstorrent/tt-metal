@@ -334,7 +334,7 @@ struct SharedExpertSizing {
 // them once all router rows are written. Earlier blocks leave the region intact because a peer
 // one block ahead can already be writing the next logits there.
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false, bool remap_experts = false);
+    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false);
 
 // ---- the routing exchange ----
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances);

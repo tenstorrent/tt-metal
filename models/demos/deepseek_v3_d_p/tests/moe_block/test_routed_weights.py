@@ -10,7 +10,6 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import (
     CheckpointExperts,
     _closest_grid,
     dominant_input,
-    expert_placement,
     project_bfp4,
     round_projection,
 )
@@ -156,16 +155,3 @@ def test_invalid_projection_and_direction_are_rejected(expect_error):
     for direction in (torch.ones(33), torch.full((32,), float("inf"))):
         with expect_error(ValueError, "direction"):
             project_bfp4(torch.ones(16, 32), direction)
-
-
-def test_placement_separates_correlated_experts_and_handles_ties(expect_error):
-    gate = torch.eye(32, dtype=torch.bfloat16).repeat_interleave(16, dim=0)
-    order = expert_placement(gate, 16)
-    assert torch.equal(order, expert_placement(gate, 16))
-    assert torch.equal(order.sort().values, torch.arange(512))
-    # Each group of 16 identical gate rows is split across all 16 owners.
-    assert torch.equal(order.view(16, 32) // 16, torch.arange(32).expand(16, 32))
-    with expect_error(ValueError, "per chip"):
-        expert_placement(gate, 15)
-    with expect_error(ValueError, "Nonfinite"):
-        expert_placement(gate.fill_(torch.nan), 16)

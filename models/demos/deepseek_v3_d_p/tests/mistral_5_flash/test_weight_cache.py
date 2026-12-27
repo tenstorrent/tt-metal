@@ -138,7 +138,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     cold = block()
     saved = cold._host_sources([0], **kwargs)
     assert len(saved) == len(cache) == 2
-    assert all(p.parent.name == "projected-v1" and p.parent.parent.parent == tmp_path for p in cache)
+    assert all(p.parent == tmp_path / "projected-v1" for p in cache)
     assert len(set(inputs["experts"].read)) == len(inputs["experts"].read) == 32
 
     warm = block()
@@ -221,8 +221,7 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch, router_we
 
     first, other = (build_moe(mesh, i, weights) for i in (0, 2))
     second = build_moe(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
-    assert not torch.equal(checkpoint_ids(first), checkpoint_ids(second))
-    assert torch.equal(*(checkpoint_ids(op)[op.host_sd["router_to_expert"]] for op in (first, second)))
+    assert torch.equal(checkpoint_ids(first), checkpoint_ids(second))
     # A different adapter can share mesh and options but need another layout.
     other.model_config = type("OtherConfig", (first.model_config,), {})
     try:
@@ -244,11 +243,7 @@ def test_checkpoint_router_and_flat_sources_share_the_blaze_chip_order(router_we
     op = build_moe(mesh, 5, w)
     # Checkpoint groups run down SP before moving to the next TP column.
     checkpoint = original.view(4, 4, 32).transpose(0, 1).flatten()
-    assert op.dims.router.remap_experts
-    assert torch.equal(checkpoint_ids(op).sort().values, original)
-    assert not torch.equal(checkpoint_ids(op), checkpoint)
-    slots = op.host_sd["router_to_expert"]
-    assert torch.equal(checkpoint_ids(op)[slots], checkpoint)
+    assert torch.equal(checkpoint_ids(op), checkpoint)
     gate = op.host_sd["gate_weights"]
     assert torch.equal(gate["weight"], w["gate.weight"][checkpoint])
     assert torch.equal(gate["e_score_correction_bias"], w["router_biases"][checkpoint])

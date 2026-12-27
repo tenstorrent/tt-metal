@@ -87,8 +87,7 @@ void bind_config(nb::module_& mod) {
     def_kwargs_init(router);
     router.def_rw("score_func", &RouterSpec::score_func)
         .def_rw("route_scale", &RouterSpec::route_scale)
-        .def_rw("fold", &RouterSpec::fold)
-        .def_rw("remap_experts", &RouterSpec::remap_experts);
+        .def_rw("fold", &RouterSpec::fold);
 
     nb::class_<MoEModelDims> dims(mod, "MoEModelDims", R"doc(
         The model's dims (MoEModel; K3Dims H/latent/I/E/K is the subset the exchange carries).

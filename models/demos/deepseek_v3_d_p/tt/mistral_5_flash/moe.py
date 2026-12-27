@@ -3,17 +3,12 @@
 
 """Flash checkpoint and shortcut inputs for Blaze's shared MoE block."""
 
-import hashlib
 from dataclasses import dataclass
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking, TtMoEBlockFfn, block_order_perm
-from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import (
-    ROUTED_CONVERSION,
-    CheckpointExperts,
-    expert_placement,
-)
+from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION, CheckpointExperts
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 
 from .model_config import FlashConfig
@@ -57,11 +52,8 @@ def build_moe(mesh, layer, w, *, cache_path=None):
     """Translate the checkpoint into the shared MoE block's state dictionary."""
     chips = mesh.shape[0] * mesh.shape[1]
     router_ids = block_order_perm(mesh, FlashConfig.NUM_ROUTED_EXPERTS // chips)
-    # Keep the router order (including SFPU ties) independent of physical placement.
-    checkpoint_ids = expert_placement(w["gate.weight"], chips)
     experts = CheckpointExperts(w["experts"], w["routed_expert_down_proj.weight"])
     state = {
-        "router_to_expert": checkpoint_ids.argsort()[router_ids].tolist(),
         "gate_weights": {
             "weight": w["gate.weight"][router_ids].contiguous(),
             "e_score_correction_bias": w["router_biases"][router_ids].contiguous(),
@@ -75,9 +67,8 @@ def build_moe(mesh, layer, w, *, cache_path=None):
             "norm": w["routed_expert_norm.weight"],
             "up_proj": w["routed_expert_up_proj.weight"],
         },
-        "routed_expert_weights": [_Expert(experts, e) for e in checkpoint_ids.tolist()],
+        "routed_expert_weights": [_Expert(experts, e) for e in router_ids.tolist()],
     }
     if cache_path is not None:
-        order = hashlib.sha256(str(checkpoint_ids.tolist()).encode()).hexdigest()
-        cache_path = cache_path / order / ROUTED_CONVERSION
+        cache_path = cache_path / ROUTED_CONVERSION
     return TtMoEBlockFfn(mesh, FlashAdapter(), layer, state_dict=state, host_source_cache=cache_path)

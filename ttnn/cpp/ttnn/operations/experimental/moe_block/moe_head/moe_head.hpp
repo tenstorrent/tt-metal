@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <vector>
 
 #include "ttnn/tensor/types.hpp"
 
@@ -70,7 +69,7 @@ struct MoEHeadWeights {
     Tensor w;             // the engine's per-core W regions, bank-sharded (DRAM)
     Tensor w_router;      // W_r^T [E, H / TP] a chip, bf16 TILE
     Tensor router_bias;   // [E, 32] fp32 TILE
-    Tensor router_index;  // [E, 32] uint16 TILE plus one optional [32, 32] expert permutation
+    Tensor router_index;  // [E, 32] uint16 TILE
 };
 
 // The weights in the head's layouts, from host tensors (float32 or bf16, row-major, any rank with these trailing
@@ -87,8 +86,7 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free = std::nullopt,
-    const std::vector<uint32_t>& router_to_expert = {});
+    std::optional<int64_t> l1_free = std::nullopt);
 
 // The head's planned layout, programs' host model and persistent words on the block's resources (made once; a call
 // only reads them). l1_free: the free L1 a core the head plans on (default: measured on the mesh now, as
