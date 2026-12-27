@@ -269,7 +269,8 @@ All 16 texts gain; on own_swe32k by as much at 16K-24K as at 2K-8K. Same format 
 It is reported as missed; whether the weights ship is decided by the bounds of this section, measured on the devices.
 **On the devices** (2026-12-27 05:24Z, 9c9cdc187cb, 16 users, four own texts, 11,188 positions): KL 0.0169 -> 0.0114 (paired -0.0055 +-0.0010), top-1 95.74 -> 96.35 % (+0.62 +-0.40), largest KL 2.11 -> 1.42; every text gains; the
 simulation had said 0.0114. From 2048 on KL 0.0155 -> 0.0106, top-1 95.57 -> 95.91 %; there top-1 is 0.74 points below that of the positions before 2048 (0.28 with the present weights; bound 1), because the early ones gain more.
-Still to pass before it becomes the default: 16 users at 131,072 (test_long16).
+At 131,072 (own_131k, 640 positions, 05:32Z): 16 users KL 0.0134 -> 0.0084, top-1 95.00 -> 96.25 % (+1.25 +-1.6); one user 0.0135 -> 0.0085, 95.00 -> 96.09 %; every logit equal between two rows of the 16.
+**Decided 2026-12-27 05:32Z: the fitted experts are the default** of the final build (`HY41_EXPERTS=plain` gives the plain ones).
 Not done: a second fit of layers 12-41 on more text (254K tokens instead of 133K). Bound from four layers fitted on 37K and 86K tokens and judged on left-out replies: about 0.0001 KL, for 7 to 9 h of the host. The 4-bit format is
 the limit now, not the text. No text of any eval was used in the fit. 17 of
 20,992 experts saw fewer than 32 tokens in the fit; their output error falls as much as the others' (0.58 of plain rounding's energy, at most 0.64), because their own few tokens hardly count (ref/README.md).
