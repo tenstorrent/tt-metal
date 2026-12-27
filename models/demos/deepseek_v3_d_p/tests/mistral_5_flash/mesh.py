@@ -16,7 +16,6 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import Flash
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
@@ -51,7 +50,7 @@ def isolated_layers(mesh, indices, *, width, users):
     layers = []
     try:
         stage = FlashStage.build(weights.cfg, indices[0] // LAYERS_PER_STAGE, forward_chunks=width, users=users)
-        state = StageState.allocate(mesh, stage)
+        state = stage.allocate_caches(mesh)
         cache = routed_cache(mesh, weights.ckpt)
         for i in indices:
             layers.append(FlashLayer(mesh, weights.cfg, stage, i, weights.layer(i), cache_path=cache))

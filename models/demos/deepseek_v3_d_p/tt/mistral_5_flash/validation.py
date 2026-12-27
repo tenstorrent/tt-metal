@@ -197,11 +197,11 @@ def count_worker_output(state, slot_extents, read):
 
     dsa_layer = FlashConfig.DSA_LAYERS[-1]
     last = FlashConfig.NUM_LAYERS - 1
-    if state.kda.layer_ids[-1] != last:
+    if state.kda_states.layer_ids[-1] != last:
         raise ValueError("Missing final GDP layer from Flash state")
     counts = {}
     for slot, length in sorted(slot_extents.items()):
-        if not 0 <= slot < state.kda.num_slots or not 0 < length <= DEPTH:
+        if not 0 <= slot < state.kda_states.num_slots or not 0 < length <= DEPTH:
             raise ValueError(f"Invalid Flash output extent for slot {slot}")
 
         def check(layer, start, rows):
@@ -210,7 +210,7 @@ def count_worker_output(state, slot_extents, read):
 
             # This verdict counts nonfinite live values only. The migration
             # checks validate the padding separately at the final boundary.
-            fields = decode_layer(layer, rows, state.kda.geometry, pages, start=start, check_padding=False)
+            fields = decode_layer(layer, rows, state.kda_states.geometry, pages, start=start, check_padding=False)
             for key, value in fields.items():
                 nonfinite = ~value.abs().amax(dim=-1).isfinite()
                 bad, total = counts.get(key, (0, 0))
@@ -240,7 +240,7 @@ def check_worker_padding(state, slot_extents, read, layers):
             def pages(cid, positions):
                 return read(cid, layer, slot, positions)
 
-            decode_layer(layer, end - start, state.kda.geometry, pages, start=start)
+            decode_layer(layer, end - start, state.kda_states.geometry, pages, start=start)
             checked += 1
     return checked
 
@@ -260,7 +260,7 @@ def check_worker_output(rank, state, mesh_device, slot_extents):
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(migration_table_path())
     if tuple(table.config_name(i) for i in range(table.num_configs())) != CONFIGS:
         raise ValueError("Expected the four Flash cache configurations")
-    if any(table.config(i).num_slots != state.kda.num_slots for i in range(len(CONFIGS))):
+    if any(table.config(i).num_slots != state.kda_states.num_slots for i in range(len(CONFIGS))):
         raise ValueError("Flash table and user slot counts differ")
     ids = {(m, c): u for m, c, u in _build_device_map(mesh_device, tuple(mesh_device.shape))}
     layers = validation_layers(ids, rank, 2)

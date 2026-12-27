@@ -26,7 +26,7 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 | DSA | [Direct attention](dsa_attention.py) uses the [shared indexer](../mla/indexer.py), [sparse KV transport](../mla/sparse_kv_transport.py) and trace manager |
 | GDP | [Flash preparation](gdp_block.py) uses Kimi’s convolution exchange, recurrent scan and relay, with a 128×64 carry and three updates per token |
 | Feed-forward | [Shared dense FFN](../tt_ffn.py), [Flash MoE](moe.py) and the shared [MoE block](../moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
-| State | [Storage](kv_cache.py), [geometry](kv_layout.py), [migration](migration.py) and [Blaze handoff](blaze.md) |
+| State | [Shared storage](../runners/kv_caches.py), [geometry](kv_layout.py), [migration](migration.py) and [Blaze handoff](blaze.md) |
 
 ## Local checks
 

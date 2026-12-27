@@ -77,7 +77,6 @@ def flash_chunks(mesh, request, rotated_lengths):
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.dsa_attention import FlashDsa
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import AttentionCache
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
@@ -90,13 +89,13 @@ def flash_chunks(mesh, request, rotated_lengths):
     stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots=2), forward_chunks=1)
     block = FlashDsa(mesh, ref.cfg, ref.w[layer], layer, stage)
     request.addfinalizer(block.release_sparse_mla_overlap_manager)
-    cache, control = [AttentionCache.allocate(mesh, stage) for _ in range(2)]
+    cache, control = [stage.allocate_caches(mesh, attention_only=True) for _ in range(2)]
     assert block.indexer._idx_wq_b.dtype == block.indexer._idx_wk.dtype == ttnn.bfloat16
     assert cache.kvpe.storage.dtype == ttnn.fp8_e4m3 and cache.kvpe.storage.layout == ttnn.ROW_MAJOR_LAYOUT
-    assert cache.index_key.dtype == ttnn.bfloat8_b and cache.index_key.layout == ttnn.TILE_LAYOUT
+    assert cache.index.dtype == ttnn.bfloat8_b and cache.index.layout == ttnn.TILE_LAYOUT
 
     def pages(c, slot):
-        kv, index = (striped_cache_to_host(t, mesh, sp_axis=0)[slot] for t in (c.kvpe.storage, c.index_key))
+        kv, index = (striped_cache_to_host(t, mesh, sp_axis=0)[slot] for t in (c.kvpe.storage, c.index))
         return kv.contiguous().view(torch.uint8), index.float()
 
     def run(dev, ordered, start, end):
@@ -118,7 +117,7 @@ def flash_chunks(mesh, request, rotated_lengths):
         if full:
             with patch.object(block.indexer, "_sequence_sharded_keys", False):
                 block.indexer.write_k(
-                    dev, CHUNK // 4, start, cache_user_id=slot, index_kbuf=control.index_key, actual_end=end
+                    dev, CHUNK // 4, start, cache_user_id=slot, index_kbuf=control.index, actual_end=end
                 )
         with selected_rows(block if full else None) as picks:
             out = block(dev, cache, slot=slot, start=start, end=end)
@@ -377,9 +376,7 @@ def prefix_steps(att, cache, slot, starts, source=None):
             yield pos, x
         if pos != starts[-1]:
             # Rewrite measured rows too. The next probe must not depend on the last trace replay.
-            att.indexer.write_k(
-                x, CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index_key, actual_end=pos + CHUNK
-            )
+            att.indexer.write_k(x, CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index, actual_end=pos + CHUNK)
             ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + CHUNK))
         ttnn.deallocate(x)
 
@@ -391,7 +388,6 @@ def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.dsa_attention import FlashDsa
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import AttentionCache
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
@@ -407,7 +403,7 @@ def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False
     att = FlashDsa(mesh, ref.cfg, ref.w[i], i, stage)
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     assert att._dispatch is not None and att.local == layout.dsa.index(i)
-    cache = AttentionCache.allocate(mesh, stage)
+    cache = stage.allocate_caches(mesh, attention_only=True)
     if crossover:
         # Only the forced HBAG control needs the longer buffer. Reserve once before first use.
         att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + CHUNK)

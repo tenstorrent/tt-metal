@@ -33,11 +33,11 @@ def validate_slab_ranges(layout, bases, *, token_slots=None):
 def migration_stages(stage, state):
     """Gather only real state. F4's extra token scratch slot is never exported."""
     rank = stage.layout.layers[0] // 26
-    tensors = (state.dsa.kvpe.storage, state.dsa.index_key, state.kda.recurrent, state.kda.convolution)
+    tensors = (state.kvpe.storage, state.index, state.kda_states.recurrent, state.kda_states.convolution)
     for cid, t in enumerate(tensors[:2]):
         if _dram_chunk_size_bytes(t) != stage.layout.record_bytes(cid):
             raise ValueError("Token page pitch does not match the Flash allocation")
-    state.kda.validate_physical_layout()
+    state.kda_states.validate_physical_layout()
     bases = [int(t.buffer_address()) for t in tensors]
     validate_slab_ranges(stage.layout, bases, token_slots=stage.token_slots())
     return [KvCacheStage(base, rank * n, n) for base, n in zip(bases, STAGE_COUNTS, strict=True)]
@@ -72,12 +72,14 @@ def build_table(cfg, stage_layouts, *, state, users, depth=DEPTH, path=None):
     """Publish active positions with the bank-aligned allocation stride, excluding F4 scratch."""
     layout = KvLayout(cfg, range(len(cfg["layer_types"])), depth, users)
     _validate(stage_layouts, layout)
-    kvpe = state.dsa.kvpe
-    kda = KdaTableSpec(layout.geo, state.kda.recurrent, state.kda.convolution, *stage_layouts[2:], layout.gdp)
+    kvpe = state.kvpe
+    kda = KdaTableSpec(
+        layout.geo, state.kda_states.recurrent, state.kda_states.convolution, *stage_layouts[2:], layout.gdp
+    )
     return build_and_serialize_kv_chunk_table(
         mesh_device=kvpe.storage.device(),
         kvpe_cache=kvpe,
-        index_kv_cache=state.dsa.index_key,
+        index_kv_cache=state.index,
         kda=kda,
         seq_len=layout.padded_extent,
         logical_length=depth,

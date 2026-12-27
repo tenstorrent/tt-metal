@@ -56,7 +56,7 @@ class FlashDecoderStage:
             if layer.dsa:
                 # The index and main KV writers both hash the compact layer
                 # index. A rotated prefix uses a different TP input window.
-                layer.attention.warm_eager_transport(state.dsa)
+                layer.attention.warm_eager_transport(state)
 
     def set_trace_controller(self, controller):
         for layer in self.layers:

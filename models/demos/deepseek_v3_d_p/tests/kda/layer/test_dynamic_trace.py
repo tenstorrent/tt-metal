@@ -229,7 +229,6 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import read as read_shards
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.gdp_block import FlashGDP
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.measure.trace import TracedStep
@@ -240,7 +239,7 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(0,))
     request.addfinalizer(ref.ckpt.close)
     stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
-    state = StageState.allocate(mesh, stage)
+    state = stage.allocate_caches(mesh)
     block = FlashGDP(mesh, ref.w[0], stage.layout, eps=ref.eps)
     generator = torch.Generator().manual_seed(438)
     chunks = (
@@ -314,5 +313,5 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
                 torch.testing.assert_close(read(0, s, end), prior, atol=0, rtol=0)
     # The last two SP owners in each column each have one unused lane.
     for slot, end in ends.items():
-        carry = state.kda.load(0, slot, end, end, chunk_size=CHUNK)[1]
+        carry = state.kda_states.load(0, slot, end, end, chunk_size=CHUNK)[1]
         assert not read_shards(carry).reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()

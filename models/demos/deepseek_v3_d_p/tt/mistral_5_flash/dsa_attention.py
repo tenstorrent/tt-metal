@@ -10,9 +10,9 @@ from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_cache_padding
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart, sparse_kv_dispatch_supported
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_transport import SparseKvTransport
+from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 
 from .indexer import FABRIC_LINKS, SPARSE_DISPATCH_FROM, TWO_LEVEL_FROM, FlashIndexer
-from .kv_cache import KV_FORMAT, KV_GEOMETRY, AttentionCache
 from .kv_layout import KV_PAD_ALIGNMENT
 from .projections import output_projection
 from .stage import CHUNK, DEPTH
@@ -34,6 +34,7 @@ class FlashDsa(SparseKvTransport):
         if self.local != self.indexer._index_layer_idx or self.layer_num != len(stage.layout.dsa):
             raise ValueError("Indexer cache stride does not match stage ownership")
         seq_len = stage.layout.padded_extent
+        self.geometry = stage.layout.geometry
         self.mesh = self.mesh_device = mesh
         self.tt_ccl = self.indexer.tt_ccl
         self.sp_axis, self.tp_axis = 0, 1
@@ -45,8 +46,8 @@ class FlashDsa(SparseKvTransport):
         self.topk = cfg["index_topk"]
         self._sparse_kv_gather_spec = dict(
             seq_len=seq_len,
-            row_width=KV_GEOMETRY.rope_offset_bytes,
-            dtype=KV_FORMAT.storage_dtype,
+            row_width=self.geometry.rope_offset_bytes,
+            dtype=stage.layout.cache_format.storage_dtype,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
         self._sparse_mla_overlap = self.tt_ccl.get_sparse_mla_overlap_resources("auto")
@@ -74,7 +75,7 @@ class FlashDsa(SparseKvTransport):
         # Preserve the K3.1 512+64 cache row for the shared writer, dispatch and
         # migration. Only the 512 FP8 channels participate in Flash attention.
         def zero_rope(rows):
-            shape = (1, 1, rows, KV_GEOMETRY.rope_dim)
+            shape = (1, 1, rows, self.geometry.rope_dim)
             return self.tt_ccl.get_layer_shared(
                 ("flash_attention_pad", shape),
                 lambda: ttnn.from_torch(
@@ -128,7 +129,7 @@ class FlashDsa(SparseKvTransport):
         if direct:
             # Socket placeholders and embedding reshapes can label the SP axis replicated.
             # The local block and TP row scatter give exactly the cache's row-major window.
-            if tuple(kv.shape) != (1, 1, CHUNK // (self.sp_factor * self.tp_factor), KV_GEOMETRY.latent_dim):
+            if tuple(kv.shape) != (1, 1, CHUNK // (self.sp_factor * self.tp_factor), self.geometry.latent_dim):
                 raise ValueError("Expected one Flash KV stripe per chip")
             kv.update_tensor_topology(cache.kvpe.storage.tensor_topology())
         rows = kv if direct else ttnn.all_gather(kv, dim=2, cluster_axis=self.tp_axis)
@@ -146,7 +147,7 @@ class FlashDsa(SparseKvTransport):
         self._clear_tail(cache.kvpe.storage, slot, end, metadata)
         return query
 
-    def __call__(self, x, cache: AttentionCache, *, slot, start, end, device_chunk=None):
+    def __call__(self, x, cache: MlaKvCaches, *, slot, start, end, device_chunk=None):
         if (
             start < 0
             or start % CHUNK_START_ALIGN
@@ -181,14 +182,14 @@ class FlashDsa(SparseKvTransport):
             640,
             start_pos=start,
             cache_user_id=slot,
-            index_kv_cache=cache.index_key,
+            index_kv_cache=cache.index,
             # A gather capture never reads block maxima. Mixed F4 dispatch
             # still lets each lane switch search at its own populated length.
             two_level_from=TWO_LEVEL_FROM if compact else None,
             actual_end=end,
             metadata=metadata,
         )
-        self._clear_tail(cache.index_key, slot, end, metadata)
+        self._clear_tail(cache.index, slot, end, metadata)
         query = self.write_kv(x, cache, slot, start, end, metadata)
         vk = cache.kvpe.storage
         batch = slot * self.layer_num + self.local

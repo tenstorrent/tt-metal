@@ -15,7 +15,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input, replay_layer
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import isolated_layers, load_only
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
@@ -44,7 +43,7 @@ def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
         load_only(monkeypatch, [51])
         decoder = FlashDecoderStage(mesh, ref, 1, users=8, forward_chunks=4, kv_only_last_layer=True)
         stage, (last,) = decoder.stage, decoder.layers
-        state = StageState.allocate(mesh, stage)
+        state = stage.allocate_caches(mesh)
         read = live_table(mesh, stage, state, ref.cfg) if compare_state else None
         rng = torch.Generator().manual_seed(516)
         parts = [replay_input(mesh, torch.randn((3 * 97, 5632), generator=rng)) for _ in range(4)]

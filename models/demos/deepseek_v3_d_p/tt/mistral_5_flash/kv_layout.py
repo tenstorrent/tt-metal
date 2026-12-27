@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, MlaKvCacheGeometry
 
 CHUNK = 2560
 RECORD = 32
@@ -28,6 +29,10 @@ class KvLayout:
     sp = tp = 4
     banks = 8
     chunk = CHUNK
+    cache_format = MlaKvCacheFormat.SCALED_FP8
+    pad_alignment = KV_PAD_ALIGNMENT
+    # The scaled-FP8 writer uses the latent field for separate V and K. Leave its RoPE tail zero.
+    qk_rope_head_dim = 64
     blk = chunk // sp
     per_chip = blk // tp
     geo = KdaContractGeometry(
@@ -47,6 +52,9 @@ class KvLayout:
             raise ValueError("Invalid logical cache extent")
         self.layers = list(layers)
         self.max_seq, self.slots = max_seq, slots
+        self.kv_lora_rank = cfg["v_head_dim"] + cfg["head_dim"]
+        self.index_head_dim = cfg["index_head_dim"]
+        self.geometry = MlaKvCacheGeometry.from_config(self)
         alignment = self.chunk * self.banks
         self.padded_extent = ((max_seq + alignment - 1) // alignment) * alignment
         self.rows = self.padded_extent // (self.sp * self.tp)

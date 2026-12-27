@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 import ttnn
@@ -26,6 +26,27 @@ class MlaKvCaches(KvCaches):
     kvpe: MlaKvCache
     index: Optional[ttnn.Tensor] = None
 
+    @classmethod
+    def allocate(
+        cls, *, cache_format, hf_config, num_kvpe_cache_layers, num_index_layers=0, index_dtype=ttnn.bfloat8_b, **split
+    ):
+        """Allocate both token caches with one physical split. Only full indexer layers own index rows."""
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+
+        kvpe = index = None
+        if num_kvpe_cache_layers:
+            kvpe = init_mla_kv_cache(
+                cache_format=cache_format, hf_config=hf_config, num_kvpe_cache_layers=num_kvpe_cache_layers, **split
+            )
+        if num_index_layers:
+            index = init_kvpe_cache(
+                kvpe_cache_head_dim=hf_config.index_head_dim,
+                dtype=index_dtype,
+                num_kvpe_cache_layers=num_index_layers,
+                **split,
+            )
+        return cls(kvpe=kvpe, index=index)
+
 
 def kv_cache_slots(num_users: int, *, forward_chunks: int = 1, use_trace: bool = False) -> int:
     """KV-cache user slots a runtime addresses: ``num_users``, plus one scratch slot (index ``num_users``, the last)
@@ -39,9 +60,8 @@ def kv_cache_slots(num_users: int, *, forward_chunks: int = 1, use_trace: bool =
 
 
 @dataclass
-class KimiK3KvCaches(MlaKvCaches):
-    """Kimi-K3's caches: the MLA kvpe cache plus the store of every KDA layer's state; on Kimi-K3.1 also
-    the DSA ``index`` cache.
+class HybridKvCaches(MlaKvCaches):
+    """Token caches for the attention layers and one set of recurrent slabs for the linear layers.
 
     ``kda_states`` is migration stage 1 (recurrent) and 2 (convolution) next to kvpe at 0, or 2 and 3 after
     K3.1's index cache at 1. It is None
@@ -50,3 +70,10 @@ class KimiK3KvCaches(MlaKvCaches):
     """
 
     kda_states: Optional[KdaStates] = None
+
+    # Track only real users' logical extents for post-drain validation.
+    live_prefixes: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+
+# Existing Kimi callers construct the same object directly.
+KimiK3KvCaches = HybridKvCaches

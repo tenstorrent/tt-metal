@@ -12,7 +12,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
 
 
@@ -21,7 +21,7 @@ def test_gdp_export(mesh_device, device_params):
     mesh = mesh_device
     cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
     stage = FlashStage.build(cfg, int(os.environ["M5_RANK"]), forward_chunks=1, users=2)
-    state = StageState.allocate(mesh, stage)
+    state = stage.allocate_caches(mesh)
     layout = stage.layout
 
     def upload(x, dtype, storage):
@@ -56,7 +56,7 @@ def test_gdp_export(mesh_device, device_params):
             history[r, c, j * 11 : (j + 1) * 11] = by_head[head].reshape(11, 64, 3).transpose(1, 2).reshape(11, 192)
         src = upload(heads.reshape(4, 4, 384, 64), ttnn.float32, ttnn.TILE_LAYOUT)
         taps = history[:, :, torch.tensor(order).argsort()].contiguous()
-        state.kda.store(
+        state.kda_states.store(
             layer,
             slot,
             ttnn.reshape(src, (1, 3, 128, 64)),
@@ -86,7 +86,7 @@ def test_dsa_export(mesh_device, device_params, request):
 
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(layer,))
     request.addfinalizer(ref.ckpt.close)
-    state = StageState.allocate(mesh, stage)
+    state = stage.allocate_caches(mesh)
     att = FlashDsa(mesh, cfg, ref.w[layer], layer, stage)
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     read = live_table(mesh, stage, state, cfg)
@@ -98,7 +98,7 @@ def test_dsa_export(mesh_device, device_params, request):
         order = rotate_chunk_tokens(list(range(2560)), start, 4)
         device_x = chunk_to_device(mesh, x[order][None, None], (2, 3))
         end = start + length
-        output = att(device_x, state.dsa, slot=slot, start=start, end=end)
+        output = att(device_x, state, slot=slot, start=start, end=end)
         ctx = ref.chunk_context(layer, start, length, refs[slot])
         ids = ref.component(layer, "indexer")(ctx, x[:length].float())
         ref.component(layer, "attention")(ctx, x[:length].float(), ids)
@@ -124,27 +124,30 @@ def test_state_only(mesh_device, device_params, forward_chunks):
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import migration_stages
 
     cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
-    stage = FlashStage.build(cfg, int(os.environ["M5_RANK"]), forward_chunks=forward_chunks, users=16)
+    stage = FlashStage.build(
+        cfg, int(os.environ["M5_RANK"]), forward_chunks=forward_chunks, users=FlashConfig.MAX_USERS
+    )
+    batches = FlashConfig.MAX_USERS * 20
 
     def usage():
         ttnn.synchronize_device(mesh_device)
         return ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
 
     before = usage()
-    state = StageState.allocate(mesh_device, stage)
+    state = stage.allocate_caches(mesh_device)
     allocated = usage() - before
-    caches = (state.dsa.kvpe.storage, state.dsa.index_key)
+    caches = (state.kvpe.storage, state.index)
     assert [t.dtype for t in caches] == [ttnn.fp8_e4m3, ttnn.bfloat8_b]
     assert [t.layout for t in caches] == [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT]
     assert [tuple(t.shape) for t in caches] == [(stage.token_slots() * 6, 1, 66560, w) for w in (656, 128)]
-    rec, conv = state.kda.recurrent, state.kda.convolution
-    assert tuple(rec.shape) == (320, 3, 128, 64) and rec.dtype == ttnn.float32
-    assert tuple(conv.shape) == (320, 33, 192) and conv.dtype == ttnn.bfloat16
+    rec, conv = state.kda_states.recurrent, state.kda_states.convolution
+    assert tuple(rec.shape) == (batches, 3, 128, 64) and rec.dtype == ttnn.float32
+    assert tuple(conv.shape) == (batches, 33, 192) and conv.dtype == ttnn.bfloat16
     allocations = (*caches, rec, conv)
     addresses = {t.buffer_address() for t in allocations}
     assert len(addresses) == len(allocations)
     assert [t.buffer_aligned_page_size() for t in allocations] == [704, 1088, 4096, 384]
-    model = stage.token_slots() * 6 * 260 * (32 * 704 + 4 * 1088) + 320 * (6 * 16384 + 33 * 384) // 8
+    model = stage.token_slots() * 6 * 260 * (32 * 704 + 4 * 1088) + batches * (6 * 16384 + 33 * 384) // 8
     print(
         f"Flash state F{forward_chunks} slot_count={stage.layout.slots} bank_bytes={allocated} estimated={model} addresses={sorted(addresses)}",
         flush=True,

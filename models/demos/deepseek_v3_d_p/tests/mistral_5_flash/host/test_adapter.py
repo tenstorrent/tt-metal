@@ -16,7 +16,7 @@ from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk,
 from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import stage_params
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import runtime
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
+from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
 
 
 @pytest.fixture
@@ -116,12 +116,12 @@ def test_runtime_contract(build, adapter, width, monkeypatch, expect_error):
 @pytest.mark.parametrize("width", [1, 4])
 def test_rejects_unbound_replay(build, expect_error, width):
     rt = build(width, trace=True)
-    rt._state = state = StageState(None, None)
+    rt._state = state = HybridKvCaches(None, None)
     rt.compiled = rt._trace_captured = True
     rt._trace_d2h_service = object()
     chunks = [PrefillChunk(1, 0, 31)] + [EMPTY_CHUNK] * (width - 1)
     with expect_error(ValueError, "different cache"):
-        rt.prefill_forward(None, StageState(None, None), chunks)
+        rt.prefill_forward(None, HybridKvCaches(None, None), chunks)
     with expect_error(ValueError, "pre-registered completion transport"):
         rt.prefill_forward(None, state, chunks, d2h_service=object(), metadata_msg=object())
     with expect_error(ValueError, "socket metadata"):
@@ -134,7 +134,7 @@ def test_rejects_unbound_replay(build, expect_error, width):
 @pytest.mark.parametrize("width", [1, 4])
 def test_eager_ack_records(build, width, monkeypatch, expect_error):
     rt = build(width)
-    rt._state = state = StageState(None, None)
+    rt._state = state = HybridKvCaches(None, None)
     rt.compiled = True
     chunks = [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2592), PrefillChunk(2, 0, 7), EMPTY_CHUNK][:width]
     events = []

@@ -243,7 +243,7 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error)
         # serving path never needs. Finish every replay before calling it.
         rt.release_captures()
         att = next(layer.attention for layer in rt.model.layers if layer.dsa)
-        check_dispatch_boundaries(att, state.dsa, expect_error)
+        check_dispatch_boundaries(att, state, expect_error)
 
 
 @flash_stage_mesh(trace_region_size=256 << 20)
