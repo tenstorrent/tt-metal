@@ -122,6 +122,9 @@ inline void decay_helper(uint32_t core) {
     cb_wait_front(18, 3);
 #if SHARE_SCAN_DECAY == 2
     decay_matrix(B, B + 8);
+#ifdef MAMBA_WIDE
+    retire_operands(42, 4);
+#endif
 #endif
     scale_decay(B, read_tile_value(18, 1, 512 + 15 * 16));
     cb_pop_front(15, 48);
@@ -152,6 +155,8 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(18, 3);
 #if SHARE_SCAN_DECAY != 2
     decay_matrix(B, C);
+#elif defined(MAMBA_WIDE)
+    split_operand(15, C, 42, 4);
 #endif
 
     tile_regs_acquire();
@@ -297,10 +302,15 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     pack_reconfig_data_format(next);
     for (uint32_t i = 0; i < 4; i += 2) {
         tile_regs_acquire();
+#ifdef MAMBA_WIDE
+        compensated_product(48, 40, i, 1, false, 0);
+        compensated_product(48, 40, i + 1, 1, false, 1);
+#else
         reconfig_data_format<SrcOrder::Reverse>(23, 26);
         matmul_init(23, 26);
         matmul_tiles(23, 26, 0, i, 0);
         matmul_tiles(23, 26, 0, i + 1, 1);
+#endif
         copy_from(prior, i, 2);
         copy_tile(prior, i + 1, 3);
         binop_with_scalar_tile_init();

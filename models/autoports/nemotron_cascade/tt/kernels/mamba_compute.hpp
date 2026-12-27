@@ -269,6 +269,22 @@ inline void reduce_row() {
 }
 
 #if defined(MAMBA_PROBE) && (MAMBA_PROBE & 256)
+#ifdef MAMBA_WIDE
+// Keep the FP32 update in registers. The SFPU loads row zero of the
+// multiplier once before the first output store. Use the spare tile as
+// the destination to preserve the other input for the next product.
+inline void wide_row_product(uint32_t x, uint32_t row, uint32_t dest) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        true,
+        _calculate_sfpu_binary_bcast_full_tile_,
+        (ckernel::BinaryOp::MUL, ckernel::BroadcastType::ROW),
+        x,
+        row,
+        dest,
+        VectorMode::None)));
+}
+#endif
 template <int tile>
 inline void add_state_column(uint32_t decay) {
     unary_bcast<BroadcastType::ROW>(18, 1 + tile, 6);
@@ -295,6 +311,31 @@ inline void step(uint32_t core, uint32_t user) {
     for (uint32_t i = 1; i < 4; ++i) {
         copy_tile(10, i, i + 1);
     }
+#ifdef MAMBA_WIDE
+    fill_tile_init();
+    fill_tile(5, 0.0f);
+    copy_from(18, 0, 6);
+    sfpu_bcast_col_init();
+    sfpu_add_bcast_col(5, 6);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(5, dt);
+    for (uint32_t i = 0; i < 4; ++i) {
+        copy_tile(18, 2 + i, 6);
+        sfpu_bcast_row_init();
+        wide_row_product(5, 6, 7);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(1 + i, decay);
+        add_binary_tile_init();
+        add_binary_tile(1 + i, 7, 1 + i);
+        copy_tile(18, 6 + i, 6);
+        sfpu_bcast_row_init();
+        wide_row_product(1 + i, 6, i ? 7 : 0);
+        if (i) {
+            add_binary_tile_init();
+            add_binary_tile(0, 7, 0);
+        }
+    }
+#else
     reconfig_data_format_srca(18);
     unary_bcast_init<BroadcastType::COL>(18);
     unary_bcast<BroadcastType::COL>(18, 0, 5);
@@ -307,6 +348,7 @@ inline void step(uint32_t core, uint32_t user) {
     add_state_column<3>(decay);
     add_state_column<4>(decay);
     unary_bcast_uninit<BroadcastType::ROW>(18);
+#endif
     reduce_row();
     copy_from(18, 0, 5);
     copy_tile(18, 1, 6);

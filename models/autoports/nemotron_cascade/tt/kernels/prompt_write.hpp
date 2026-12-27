@@ -167,6 +167,12 @@ inline uint64_t stripe(uint32_t core, uint32_t offset) {
 
 template <uint32_t cb, uint32_t cols>
 inline void gather(uint32_t core) {
+#ifdef WIDE_RETURN
+    static_assert(cols == 32 && WIDTH == 84);
+    if (core < WIDTH) {
+        cb_reserve_back(2, 256);
+    }
+#endif
     if (core < cols) {
 #ifdef SPLIT_PROMPT
         cb_wait_front(cb, 8);
@@ -178,7 +184,35 @@ inline void gather(uint32_t core) {
 #ifndef PIPE_POST
     stamp(4);
 #endif
-#ifdef SPLIT_PROMPT
+#ifdef WIDE_RETURN
+    // One complete block of four split rows fits in the 256-tile CB.
+    // No second publication may overwrite it before every K is consumed.
+    const uint32_t buffer = get_write_ptr(2);
+    if (core < 32) {
+        for (uint32_t part = 0; part < 16384; part += 8192) {
+            const uint32_t src = get_read_ptr(cb) + part;
+            const uint32_t dst = buffer + core * 16384 + part;
+#if WIDE_RETURN == 2
+            noc_async_write_multicast_loopback_src(src, stripe<false>(core, dst), 8192, 10);
+#else
+            exchange(core, src, dst, 8192);
+#endif
+        }
+    }
+#if WIDE_RETURN == 2
+    barrier(core);
+    for (uint32_t i = core % 10; i < 32; i += 10) {
+        for (uint32_t part = 0; part < 16384; part += 8192) {
+            const uint32_t addr = buffer + i * 16384 + part;
+            noc_async_write_multicast(addr, stripe<true>(core, addr), 8192, 9);
+        }
+    }
+#endif
+    barrier(core);
+    if (core < WIDTH) {
+        cb_push_back(2, 256);
+    }
+#elif defined(SPLIT_PROMPT)
     if (core < WIDTH) {
         constexpr uint32_t depth = cols == 84 ? 14 : 16;
         for (uint32_t base = 0; base < cols; base += depth) {
@@ -295,7 +329,7 @@ inline void gather(uint32_t core) {
         }
     }
 #endif
-#if GROUPS > 1 && !defined(MULTICAST_INPUT)
+#if GROUPS > 1 && !defined(MULTICAST_INPUT) && !defined(WIDE_RETURN)
     // Prevent a fast producer from reusing its payload while other
     // receivers still consume the previous group.
     barrier(core);

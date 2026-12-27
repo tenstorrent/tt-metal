@@ -320,7 +320,11 @@ def _run(
     if wide:
         # Gather interleaved high/low feature columns into a bounded
         # double buffer shared by groups of four token tiles.
-        multicast = False
+        relay = int(os.getenv("CASCADE_WIDE_RELAY", "0"))
+        exchange = int(os.getenv("CASCADE_WIDE_RETURN", "0"))
+        if relay not in (0, 3, 11) or exchange not in (0, 1, 2):
+            raise ValueError("Wide input relay supports 0,3,11 and post exchange supports 0,1,2")
+        multicast = ("striped" if exchange == 2 else False) if post else ("relay" if relay else False)
     if read_noc0 is None:
         read_noc0 = weight is not None
     rows = output.shape[-2]
@@ -352,7 +356,10 @@ def _run(
         dual = int(os.getenv("CASCADE_PROMPT_DUAL", "15" if width == 81 else "7"))
         if dual not in (0, 1, 2, 3, 6, 7, 11, 15):
             raise ValueError("Unsupported dual projection schedule")
-    if dual:
+    if wide and not post:
+        dual = relay
+        span = 14
+    elif dual:
         span = int(os.getenv("CASCADE_PROMPT_SPAN", "28"))
         if span not in (14, 21, 28):
             raise ValueError("Expected 14, 21 or 28 K columns per relay round")
@@ -383,6 +390,8 @@ def _run(
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
     if wide:
         flags.append(("SPLIT_PROMPT", "1"))
+        if post and exchange:
+            flags.append(("WIDE_RETURN", str(exchange)))
     if pipeline:
         flags.append(("PIPE_POST", "1"))
     if not post:

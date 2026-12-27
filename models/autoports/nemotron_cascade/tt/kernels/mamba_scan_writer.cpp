@@ -112,14 +112,14 @@ void kernel_main() {
         // destination halves because b-1 still consumes B and C
         // during its carry update after the second barrier. The
         // second barrier of b-1 required completed carries for b-2.
-        const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * 2048;
+        const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * mixer_bytes;
 #if PUSH_SCAN_BC == 1
 #ifdef SHARE_SCAN_DECAY
         // Helpers always need B. Only matrix sharing also needs C.
         if (SHARE_SCAN_DECAY == 2 || core < 40) {
             for (uint32_t i = 0; i < 8; ++i) {
                 const uint32_t peer = decay_base + 8 * ((core / 4) % 2) + (i + core) % 8;
-                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), mixer_bytes);
             }
         }
 #endif
@@ -132,11 +132,11 @@ void kernel_main() {
             const uint32_t base = ((core / 4) % 2) * consumers;
             for (uint32_t i = 0; i < consumers; ++i) {
                 const uint32_t peer = base + (i + core) % consumers;
-                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), mixer_bytes);
             }
         }
 #else
-        exchange(core, get_read_ptr(14), dst, 2048);
+        exchange(core, get_read_ptr(14), dst, mixer_bytes);
 #endif
     };
 #endif
@@ -197,8 +197,8 @@ void kernel_main() {
 #ifdef EARLY_X
         const auto send_x = [&](uint32_t row) {
             // The channel worker's own CB15 stays at its base.
-            const uint32_t dst = get_write_ptr(15) + ((row & 1) * 48 + channel) * 2048;
-            noc_async_write(get_read_ptr(14), peer_addr(channel, dst), 2048);
+            const uint32_t dst = get_write_ptr(15) + ((row & 1) * 48 + channel) * mixer_bytes;
+            noc_async_write(get_read_ptr(14), peer_addr(channel, dst), mixer_bytes);
         };
         if (channel < 32
 #ifdef PIPE_SCAN
@@ -400,7 +400,7 @@ void kernel_main() {
             cb_wait_front(33, 1);
             const uint32_t w = get_read_ptr(33);
             for (uint32_t i = 0; i < 2; ++i) {
-                noc_async_write(w, peer_addr(2 * head + i, w), 2048);
+                noc_async_write(w, peer_addr(2 * head + i, w), mixer_bytes);
             }
             noc_async_write_barrier();
             for (uint32_t i = 0; i < 2; ++i) {
@@ -411,7 +411,7 @@ void kernel_main() {
             cb_wait_front(26, 4);
             const uint32_t addr = get_read_ptr(26);
             for (uint32_t i = 0; i < 2; ++i) {
-                noc_async_write(addr, peer_addr(2 * head + i, addr), 8192);
+                noc_async_write(addr, peer_addr(2 * head + i, addr), 4 * mixer_bytes);
             }
             noc_async_write_barrier();
             cb_pop_front(26, 4);
@@ -477,7 +477,7 @@ void kernel_main() {
 #endif
                 uint32_t address = get_read_ptr(20);
 #ifdef PIPE_SCAN
-                address += (b % 2) * 2048;
+                address += (b % 2) * mixer_bytes;
 #endif
                 noc_async_read(peer_addr(peer, address), get_write_ptr(21) + peer * mixer_bytes, mixer_bytes);
             }

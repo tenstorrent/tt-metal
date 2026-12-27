@@ -11,7 +11,15 @@ static_assert(84 % span == 0);
 #else
 constexpr uint32_t span = 21;
 #endif
-constexpr uint32_t slice = 8192;
+#ifdef SPLIT_PROMPT
+// Every row has high and low operands. Each processor delivers
+// a different 8 KiB half of the 16 KiB source into its column.
+static_assert(span == 14 && (PROMPT_DUAL == 3 || PROMPT_DUAL == 11));
+constexpr uint32_t operands = 8;
+#else
+constexpr uint32_t operands = 4;
+#endif
+constexpr uint32_t slice = operands * 2048;
 
 template <bool reader>
 inline void signal() {
@@ -38,7 +46,7 @@ inline void step(uint32_t core, uint32_t first, uint32_t cb2, uint32_t group) {
     const uint32_t base = origin + ((offset + first) % (2 * span)) * slice + part;
     if constexpr (!reader) {
         if (core < WIDTH) {
-            cb_reserve_back(2, span * 4);
+            cb_reserve_back(2, span * operands);
         }
         // Normalization runs after the last matmul popped both halves.
         // Its grid barrier already protects the first two destinations.
@@ -112,7 +120,7 @@ inline void step(uint32_t core, uint32_t first, uint32_t cb2, uint32_t group) {
         }
         barrier(core);
         if (core < WIDTH) {
-            cb_push_back(2, span * 4);
+            cb_push_back(2, span * operands);
         }
     }
 }
@@ -122,7 +130,7 @@ inline void gather(uint32_t core, uint32_t group, uint32_t cb2) {
     constexpr bool dual = (PROMPT_DUAL & 2) != 0;
     if constexpr (!reader) {
         if (core < 84) {
-            cb_wait_front(50, 4);
+            cb_wait_front(50, operands);
         }
         barrier(core);
         stamp(4);
@@ -131,14 +139,16 @@ inline void gather(uint32_t core, uint32_t group, uint32_t cb2) {
     for (uint32_t first = 0; first < 84; first += span) {
         if (dual && (!(PROMPT_DUAL & 4) || group != 0 || first != 0)) {
             step<reader, true>(core, first, cb2, group);
+#ifndef SPLIT_PROMPT
         } else if constexpr (!reader) {
             step<false, false>(core, first, cb2, group);
+#endif
         }
     }
     if constexpr (!reader) {
         stamp(5);
         if (core < 84) {
-            cb_pop_front(50, 4);
+            cb_pop_front(50, operands);
         }
     }
 }

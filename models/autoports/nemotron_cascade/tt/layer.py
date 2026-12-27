@@ -437,10 +437,19 @@ def run(
         # A 24-tile stream admits two 12-tile bursts. Once the input
         # projection retires the two 84-tile activation buffers can
         # hold the split output operands and the FP32 mixer readout.
+        fast = int(os.getenv("CASCADE_WIDE_STATE", "0"))
+        if fast not in (0, 1, 2, 3):
+            raise ValueError("Wide state accepts 0..3")
         specs.pop(53, None)
-        late_k = 0
-        mamba_probe = 1
-        specs[3] = (24, ttnn.bfloat16)
+        late_k = 12 if fast & 2 and batch == 1 else 0
+        if late_k:
+            specs[53] = (late_k, ttnn.bfloat16)
+        mamba_probe = 1 | ((fast & 1) << 8)
+        specs[3] = (84 - late_k if fast & 2 else 24, ttnn.bfloat16)
+        # The high-precision writer drains the carry after each
+        # user. Limit the input queue to the actual user stripe.
+        if fast & 2:
+            specs[10] = (4 * ((batch + 2) // 3), ttnn.float32)
         specs[5] = (64, ttnn.bfloat16)
         specs[27] = (2, ttnn.bfloat16)
         specs[61] = (1, ttnn.bfloat16)
