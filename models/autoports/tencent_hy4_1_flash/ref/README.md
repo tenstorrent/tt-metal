@@ -261,15 +261,67 @@ card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the fo
   0 differ). The first version failed on 0.7% of them: the exponent bytes 1, 2 and 255, which the packer never writes, decode differently
   there. Only 0 and 3 to 254 are compared now, and the table says so.
 
-### What is left to do
-- Answer the prompts on a served build, then `gptq.py calib` (1-1.5 h for 75K tokens), `run` (about 1.2 h), `quant_sim.py --variants A,G` on
-  own_* and on the hand-written texts (about 0.5 h). Gate: the KL mean over the four own_* texts must fall and no text may get worse.
-  The hand-written texts must not get worse either, and no token may show a new large error (see above).
-- Then the layer images: `HY41_EXPERTS=<recipe>` makes `tt/weights/image.py` take the experts' values from `<work>/gptq/<recipe>` instead of
-  rounding the checkpoint (same format, same size, no cost at run time) and gives the image cache a directory of its own, so the present
-  `<work>/weights/8fff61eb29_bfp8_bfp4` stays untouched. `tests/test_image.py` then compares every sampled tile against the recipe's values
-  exactly, not within the rounding error. Off by default; it becomes the default only after own_*, long32k and the hand-written texts have been
-  measured on the boards with it.
-- Disk: about 83 GB of codes, 12 GB of calibration data, about 91 GB for the new images.
-- The run on the GPQA replies (`<work>/calib_own`, layers 1-41) is a test of the pipeline and measures the ratio at high layers only. Its codes
-  must never be shipped: own_* and the replies both come from GPQA Diamond, which is reported in full.
+### The fit on generated text (recipe `gptq2`, 2026-12-26/27)
+`HY_OPT='{"n0": 1500, "other": 1.0, "cap": 4000, "cap_from": 10}'`. The options were chosen on calibration replies left out of the fit (`gptq.py tune`, layers 2,
+4, 10): `other` 1.0 costs the model's tokens up to 0.005 of the error energy left and gains 0.04 on prompt and tool tokens; `n0` 1500 pulls experts with few tokens
+towards what all experts share.
+- Layers 1-11 are fitted on 254K tokens (35 replies; the four own_* were carried along, not fitted), layers 12-41 on 133K (two of the four replies of a kind, one
+  each of German and Chinese, the three short ones; `last_layer` in sources.json): the host was shared and the full set would have taken until morning. Cost on
+  left-out replies: 0.409 -> 0.425 at layer 10, 0.777 -> 0.774 at layer 9; deeper layers not tested. From layer 10 on an expert is fitted on its
+  4,000 tokens with the largest routing weights at most (at layer 2 such a cap cost 0.395 -> 0.447, at layer 10 nothing measurable).
+- Tokens per expert (after the cap; a token counts for each of its 16 experts):
+
+| Layer | set | fewest | median | | Layer | set | fewest | median | | Layer | set | fewest | median |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 254K | 630 | 6,987 | | 15 | 133K | 177 | 2,897 | | 29 | 133K | 7 | 2,482 |
+| 2 | 254K | 676 | 6,327 | | 16 | 133K | 46 | 2,282 | | 30 | 133K | 20 | 2,418 |
+| 3 | 254K | 813 | 6,709 | | 17 | 133K | 105 | 2,666 | | 31 | 133K | 37 | 2,592 |
+| 4 | 254K | 899 | 6,459 | | 18 | 133K | 6 | 2,659 | | 32 | 133K | 58 | 2,529 |
+| 5 | 254K | 286 | 5,749 | | 19 | 133K | 248 | 3,491 | | 33 | 133K | 68 | 2,536 |
+| 6 | 254K | 303 | 5,868 | | 20 | 133K | 59 | 2,897 | | 34 | 133K | 63 | 2,445 |
+| 7 | 254K | 491 | 5,783 | | 21 | 133K | 299 | 3,573 | | 35 | 133K | 43 | 2,581 |
+| 8 | 254K | 333 | 6,209 | | 22 | 133K | 130 | 3,042 | | 36 | 133K | 63 | 2,594 |
+| 9 | 254K | 303 | 6,106 | | 23 | 133K | 18 | 2,774 | | 37 | 133K | 46 | 2,680 |
+| 10 | 254K | 299 | 4,000 | | 24 | 133K | 13 | 2,823 | | 38 | 133K | 1 | 2,930 |
+| 11 | 254K | 402 | 4,000 | | 25 | 133K | 40 | 2,657 | | 39 | 133K | 48 | 2,711 |
+| 12 | 133K | 193 | 3,108 | | 26 | 133K | 15 | 2,730 | | 40 | 133K | 11 | 2,484 |
+| 13 | 133K | 127 | 3,202 | | 27 | 133K | 15 | 2,619 | | 41 | 133K | 60 | 2,706 |
+| 14 | 133K | 203 | 3,253 | | 28 | 133K | 3 | 2,143 | |  | | |  |
+
+- Experts with very few tokens: 17 of 20,992 have fewer than 32 (layers 18-40; one has a single token, in layer 38, and none has zero). They are fitted, not left at
+  plain rounding, but hardly on their own tokens: own statistics get the weight tokens / (tokens + 1500). With one token that is 0.0007, so gate_up is
+  fitted on the inputs of all tokens of the layer, and down is in effect rounded value by value, with the better of two exponents per block (0.9% of its values differ from
+  that). Why that is safe, measured on all 17 (`work/jobs/few_tokens.py`): on 2,000 tokens drawn from the whole layer, almost none of them routed to these experts,
+  the output error energy is 0.58 of plain bfp4's (largest 0.64), as for two ordinary experts of the same layers (0.59, largest 0.66); the error of down's
+  values is 0.92 of plain, of gate_up's 1.16, as intended by the method (ordinary: 1.19). Those tokens are part of the layer's statistics, so they are not left-out text.
+
+KL to fp32, weights only (`quant_sim.py --compare A,G`), the model's own tokens, +- one standard error over blocks of 64 tokens:
+
+| Texts | Tokens | plain | fitted | gain | top-1 |
+|---|---|---|---|---|---|
+| own_bio | 1211 | 0.0296 | 0.0217 | 0.0080 +- 0.0033 | 94.63 -> 96.28 |
+| own_chem | 4046 | 0.0143 | 0.0094 | 0.0049 +- 0.0007 | 95.80 -> 96.56 |
+| own_phys | 2023 | 0.0121 | 0.0077 | 0.0044 +- 0.0011 | 96.74 -> 97.13 |
+| own_quantum | 3908 | 0.0181 | 0.0121 | 0.0060 +- 0.0008 | 95.19 -> 95.60 |
+| own_*, the four | 11188 | 0.0169 | 0.0114 | 0.0055 +- 0.0006 | 95.63 -> 96.30 |
+| held_*, eight generated replies outside the fit | 15474 | 0.0237 | 0.0173 | 0.0064 +- 0.0006 | 94.62 -> 95.55 |
+| reason, code, agentic (hand-written) | 4389 | 0.0106 | 0.0083 | 0.0024 +- 0.0006 | 97.02 -> 97.22 |
+| soak slots 10, 15, 3 (raw documents, no chat template; not in the gate) | 900 | 0.196 | 0.177 | 0.020 +- 0.033 | 94.0 -> 93.2 |
+
+- held_*: agent, biology, chemistry, code, general (philosophy), language (French), maths, physics; first 2048 tokens each, agent 4096. Picked before any KL was
+  seen, by a rule: per kind, of the replies outside the fit, one that ended by itself, the shortest first. All eight gain, 0.0023 (agent) to 0.0118 (biology).
+- Gate: the own_* mean falls, no own_* text and no hand-written text gets worse: met. No new large error on any token (from below 0.5 to above 1): **missed**. Of the
+  model's tokens 4 are new above 1 (largest 1.91) and 11 are gone (12 above 1 before, 6 after); of the prompt and tool tokens of the hand-written texts 13 are new and 51 gone, the largest
+  goes from 17.4 to 29.5. Nothing is sampled at those positions; what later tokens read from them is in the KL of the model's tokens.
+- In prompts and tool output of a chat this model's predictions mean little even in fp32: nll 6-12 per token there, 0.3-0.9 on its own tokens.
+- Images: `HY41_EXPERTS=gptq2`, directory `<work>/weights/8fff61eb29_bfp8_bfp4_gptq2`. Everything but the experts is byte-equal to the present images (layers 0-42).
+  `tests/test_image.py`: layers 0-41 pass, sampled expert tiles equal the codes. Layer 42 fails the test's mean bound (0.306 steps, limit 0.3) in both directories
+  alike, the two files being equal; largest error there 0.5 steps. Off by default until measured on the boards.
+
+### Controls of a long reference
+`own_131k` (131,072 tokens): the first 2,304 tokens computed alone agree on all 2,048 positions compared, KL at most 2.7e-8. The first 2,048 alone do not at 59
+positions, KL up to 0.0131 (limit 0.01, so that control counts as failed): at position 1715, layer 27, the 16th and the 17th expert's scores are 4.5e-8 apart and
+rounding decides. With the other expert taken there the short run gives the long run's state to 1.5e-6. Near ties of this kind are in every fp32 pass; both sides
+are valid. The scored positions near 131,072 have no second run.
+
+`make_goldens.py ids NAME=FILE --rows P` also keeps what attention holds of the rows before P; `behind` continues other replies from them.
