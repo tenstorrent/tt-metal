@@ -60,7 +60,6 @@ class FlashLayer:
                 layer_num=len(layout.layers),
                 seq_len=layout.padded_extent,
                 slots=stage.token_slots(),
-                packed=stage.forward_chunks > 1,
             )
             if self.attention.local != layout.dsa.index(layer) or self.attention.layer_num != len(layout.dsa):
                 raise ValueError("Indexer cache stride does not match stage ownership")
@@ -91,7 +90,7 @@ class FlashLayer:
         if chunk.is_empty:
             if state_only:
                 return None
-            return ttnn.zeros_like(ttnn.slice(x, [0, 0, 0, 0], [1, 1, 640, 1408]))
+            return ttnn.zeros_like(x)
         if self.dsa:
             return self.attention(x, state.dsa, slot=slot, start=start, end=end, device_chunk=device_chunk)
         return self.attention.forward_slot(
@@ -121,6 +120,8 @@ class FlashLayer:
         if state_only and (self.dsa or self.layer != 51):
             raise ValueError("State-only Flash execution requires the terminal GDP layer")
         if prefix_lengths is not None:
+            if device_chunks is not None and len(device_chunks) != len(chunks):
+                raise ValueError("Expected one device record per Flash lane")
             self.stage.for_width(len(chunks)).validate_forward(chunks, prefix_lengths=prefix_lengths)
         if tuple(streams.shape) != (1, 1, 640 * len(chunks), 4224) or streams.dtype != ttnn.bfloat16:
             raise ValueError("Expected three local 1408-wide BF16 stream slices")
@@ -130,25 +131,17 @@ class FlashLayer:
             x, shortcut = self.before.read_with_shortcut(streams, self.shortcut)
         else:
             x = self.before(streams)
-        if len(chunks) == 1:
-            record = None if device_chunks is None else device_chunks[0]
-            attn = self._attention(x, state, chunks[0], record, state_only=state_only)
-            if on_write is not None and not chunks[0].is_empty:
-                on_write(self.layer, 0, chunks[0])
-        else:
-            # Chunks of a user are consecutive. Advance caches in their wire order.
-            # The residual, normalization and feed-forward blocks stay packed.
-            pieces = []
-            for i, chunk in enumerate(chunks):
-                part = ttnn.slice(x, [0, 0, i * 640, 0], [1, 1, (i + 1) * 640, x.shape[3]])
-                record = None if device_chunks is None else device_chunks[i]
-                pieces.append(self._attention(part, state, chunk, record, state_only=state_only))
-                if on_write is not None and not chunk.is_empty:
-                    on_write(self.layer, i, chunk)
-            if not state_only:
-                attn = ttnn.concat(pieces, dim=2)
+        # Advance each user's caches in wire order. Keep the residual and FFN packed.
+        pieces = []
+        for i, chunk in enumerate(chunks):
+            part = x if len(chunks) == 1 else ttnn.slice(x, [0, 0, i * 640, 0], [1, 1, (i + 1) * 640, x.shape[3]])
+            record = None if device_chunks is None else device_chunks[i]
+            pieces.append(self._attention(part, state, chunk, record, state_only=state_only))
+            if on_write is not None and not chunk.is_empty:
+                on_write(self.layer, i, chunk)
         if state_only:
             return None
+        attn = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=2)
         mid = self.after(streams, attn)
         if self.ffn == "none":
             return mid

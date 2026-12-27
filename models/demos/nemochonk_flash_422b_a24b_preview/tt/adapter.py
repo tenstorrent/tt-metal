@@ -10,9 +10,9 @@ from types import SimpleNamespace
 from models.demos.common.prefill.adapter import PrefillModelAdapter
 
 from ..reference.config import load_config
-from .kv_layout import CONFIGS, KINDS
+from .kv_layout import CONFIGS, KINDS, KvLayout
 from .model_config import FlashConfig
-from .stage import CHUNK, DEPTH, FlashStage
+from .stage import CHUNK, DEPTH, LAYERS_PER_STAGE, FlashStage
 
 
 class FlashAdapter(PrefillModelAdapter):
@@ -21,7 +21,7 @@ class FlashAdapter(PrefillModelAdapter):
     hf_model_default = ""
     ttnn_cache_default = ""
     prefill_trace_default = ""
-    moe_impl = "block"
+    moe_impl = FlashConfig.MOE_IMPL
     l1_small_size = FlashConfig.L1_SMALL_SIZE
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
@@ -46,9 +46,9 @@ class FlashAdapter(PrefillModelAdapter):
         return SimpleNamespace(**load_config(Path(self.hf_model_path)))
 
     def layer_split_boundaries(self, num_layers):
-        if num_layers != 52:
+        if num_layers != FlashConfig.NUM_LAYERS:
             raise ValueError("Expected 52 Flash layers")
-        return {0, 26, 52}
+        return {0, LAYERS_PER_STAGE, num_layers}
 
     def pipeline_activation_planes(self, boundary_layer_idx):
         return 3
@@ -79,14 +79,18 @@ class FlashAdapter(PrefillModelAdapter):
         return {"kvpe": 576, "index": 128}.get(self.cache_kind(config_id))
 
     def layer_position_range(self, layer_idx, real_len):
-        return (0, real_len if layer_idx in FlashConfig.DSA_LAYERS else 28160)
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_window
+
+        return (0, real_len if layer_idx in FlashConfig.DSA_LAYERS else kda_window(KvLayout.geo))
 
     @staticmethod
     def stage_for(hf_config, params):
         p = params
-        if (tuple(p.mesh_shape), p.sp_axis, p.tp_axis, p.chunk_size, p.num_layers) != ((4, 4), 0, 1, CHUNK, 26):
+        geometry = (tuple(p.mesh_shape), p.sp_axis, p.tp_axis, p.chunk_size, p.num_layers)
+        if geometry != ((4, 4), 0, 1, CHUNK, LAYERS_PER_STAGE):
             raise ValueError("Expected a 26-layer Flash stage on a 4x4 line x ring mesh with 2560 tokens")
-        if (p.first_layer_idx, p.is_first_rank, p.is_last_rank) not in ((0, True, False), (26, False, True)):
+        position = (p.first_layer_idx, p.is_first_rank, p.is_last_rank)
+        if position not in ((0, True, False), (LAYERS_PER_STAGE, False, True)):
             raise ValueError("Flash uses two stages with a boundary at layer 26")
         if p.kv_only_last_layer and not p.is_last_rank:
             raise ValueError("Only the final Flash stage can omit the last layer output")
@@ -104,7 +108,7 @@ class FlashAdapter(PrefillModelAdapter):
         ):
             raise ValueError("Flash requires TP-sharded scaled FP8 KV and BFP8_B index records")
         stage = FlashStage.build(
-            vars(hf_config), p.first_layer_idx // 26, forward_chunks=p.forward_chunks, users=p.num_users
+            vars(hf_config), p.first_layer_idx // p.num_layers, forward_chunks=p.forward_chunks, users=p.num_users
         )
         if p.max_seq_len != stage.layout.padded_extent:
             raise ValueError("Flash requires the 1064960-position padded allocation")

@@ -715,6 +715,12 @@ class _SlotFill(NamedTuple):
 def _new_request(
     slot: _Slot, req_id: int, cfg: ProducerConfig, rng: random.Random, *, prefix_len: int = 0, turn_idx: int = 0
 ) -> None:
+    # A fixed final turn may use fewer than CHUNK_SIZE logical positions.
+    # Random turns always reserve at least one whole chunk.
+    if prefix_len and cfg.logical_context_tokens is not None:
+        length = (cfg.slot_lengths or {}).get(slot.slot_id, CHUNK_SIZE)
+        if prefix_len + length > cfg.logical_context_tokens:
+            prefix_len = turn_idx = 0
     slot.req_id = req_id
     slot.next_chunk = 0
     slot.prefix_len = prefix_len
@@ -724,9 +730,7 @@ def _new_request(
         cfg.check_slot_length(real_len)
         slot.target_chunks = (real_len + CHUNK_SIZE - 1) // CHUNK_SIZE
         # The last chunk is padded, so the turn needs whole chunks of room past its prefix.
-        if prefix_len + slot.target_chunks * CHUNK_SIZE > MAX_SEQ_LEN or (
-            cfg.logical_context_tokens is not None and prefix_len + real_len > cfg.logical_context_tokens
-        ):
+        if prefix_len + slot.target_chunks * CHUNK_SIZE > MAX_SEQ_LEN:
             prefix_len = slot.prefix_len = 0
             slot.turn_idx = 0
         slot.actual_isl = prefix_len + real_len
@@ -840,7 +844,11 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
             completed += 1
             if next_req_id < cfg.max_requests:
                 prefix = (slot.actual_isl // _KV_CHUNK_TOKENS) * _KV_CHUNK_TOKENS
-                if cfg.multi_turn_prob > 0 and cfg.whole_chunks_left(prefix) > 0 and rng.random() < cfg.multi_turn_prob:
+                if (
+                    cfg.multi_turn_prob > 0
+                    and prefix + CHUNK_SIZE <= MAX_SEQ_LEN
+                    and rng.random() < cfg.multi_turn_prob
+                ):
                     _new_request(slot, next_req_id, cfg, rng, prefix_len=prefix, turn_idx=slot.turn_idx + 1)
                     # A partial final KV stripe is replayed on the next turn. The GLM-5.4
                     # history only retains the last W rows, of which the next query needs W-1.
@@ -968,7 +976,7 @@ def _read_slot_kv_and_check_pcc(
             rank=rank,
             num_ranks=1 if num_ranks is None else num_ranks,
         )
-    elif ADAPTER.name == "minimax_m3":
+    if ADAPTER.name == "minimax_m3":
         check = _read_slot_kv_and_check_pcc_m3
     elif ADAPTER.name == "llama_3p1_8b":
         check = _read_slot_kv_and_check_pcc_llama

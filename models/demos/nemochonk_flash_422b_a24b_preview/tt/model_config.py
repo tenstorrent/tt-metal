@@ -16,7 +16,6 @@ class FlashConfig:
     # 174,080 prior tokens on code_debug. The score kernel uses the populated length.
     TWO_LEVEL_FROM = 176_640
     MOE_IMPL = "block"
-    MOE_BLOCK_SPLIT_ROWS = 0
     # Two MoE word slabs plus DSA and GDP collectives. A mixed 0–3
     # warm-up needed 8,320 B per bank before sharing DSA gather counters.
     L1_SMALL_SIZE = 12288

@@ -634,6 +634,11 @@ def test_recurrent_turns_preserve_every_committed_token(env, forward_chunks, exp
     forwards, _ = run(cfg)
     starts = [p.actual_start for ps in forwards for p in ps if p.chunk_idx == 0]
     assert starts[:3] == [0, 2 * C + 32, 0]
+    # Physical padding fits a whole chunk when only half a chunk of context remains.
+    cfg.logical_context_tokens = 4 * C
+    cfg.slot_lengths = {0: C // 2}
+    forwards, _ = run(cfg)
+    assert [p.actual_start for ps in forwards for p in ps] == list(range(0, 4 * C, C // 2)) * 3
     cfg.slot_lengths = {0: C + 1}
     with expect_error(ValueError, "32-token boundary"):
         run(cfg)

@@ -136,6 +136,9 @@ def test_serving_terminal_state(adapter, monkeypatch, expect_error, width):
     monkeypatch.setattr(ttnn, "zeros_like", lambda x: x)
     ref = SimpleNamespace(cfg=vars(cfg), layer=lambda _: None)
     model = decoder.FlashDecoderStage(object(), ref, 1, users=4, forward_chunks=width, kv_only_last_layer=True)
+    with expect_error(ValueError, "one device record"):
+        model.layers[-1](residual, object(), chunks=chunks, prefix_lengths={1: 0, 2: 0}, device_chunks=[])
+    assert not events
     for observe in (False, True):
         events.clear()
         seen = []
@@ -279,7 +282,7 @@ def test_warm_rotated_cache_writers_for_each_local_dsa(rank):
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("width", [1, 4])
-def test_trace_warms_padded_head_before_full_capture(monkeypatch, rank, width):
+def test_trace_warms_eager_head_before_capture(monkeypatch, rank, width):
     rt = FlashRuntime.__new__(FlashRuntime)
     rt.config = replace(stage_params(rank, width), use_trace=True)
     rt.model = SimpleNamespace(warm_eager_transport=lambda state: events.append("transport"))
@@ -288,7 +291,7 @@ def test_trace_warms_padded_head_before_full_capture(monkeypatch, rank, width):
     events = []
     record = object()
 
-    expected = [PrefillChunk(0, i * 2560, (i + 1) * 2560 - int(i == width - 1)) for i in range(width)]
+    expected = [PrefillChunk(0, i * 2560, (i + 1) * 2560 - int(width > 1 and i == width - 1)) for i in range(width)]
 
     def metadata(words):
         assert words == tuple(forward_metadata_words(expected, width))
@@ -296,9 +299,9 @@ def test_trace_warms_padded_head_before_full_capture(monkeypatch, rank, width):
 
     def warm(x, state, chunks, service, msg):
         assert state is caches and x == chunks == expected
-        assert msg is record and service is None
+        assert msg is (record if width > 1 else None) and service is None
         state.live_prefixes[0] = chunks[0].actual_end
-        events.append("partial")
+        events.append("eager")
 
     caches = StageState(None, None)
     monkeypatch.setattr(rt, "_meta_words_dev", metadata)
@@ -307,88 +310,10 @@ def test_trace_warms_padded_head_before_full_capture(monkeypatch, rank, width):
     monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh: events.append("sync"))
     prepare = "_prepare_trace" if width == 1 else "_prepare_trace_packed"
     monkeypatch.setattr(rt, prepare, lambda state: events.append("full"))
-    monkeypatch.setattr(rt, "_tail_forward", lambda state, capture: events.append(("tail", capture)))
     rt.compile(caches)
     rt.compile(caches)
-    tails = width == 1
-    assert rt._use_tail_trace == tails
-    extra = [("tail", False), "sync"] if tails else []
-    assert events == ["partial", "transport", "sync", "full", *extra]
+    assert events == ["eager", "transport", "sync", "full"]
     assert rt._state is caches and not caches.live_prefixes and rt.compiled
-
-
-@pytest.mark.parametrize("mode", ["limited", "gather", "both", "miss", "failed"])
-def test_f1_tail_capture_lifecycle(monkeypatch, mode, expect_error):
-    """Keep full replays on low space. Failed captures release both sets of traces."""
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
-
-    rt = FlashRuntime.__new__(FlashRuntime)
-    rt.config = replace(stage_params(0, 1), use_trace=True)
-    rt._use_tail_trace = True
-    rt._trace_captured = False
-    rt._controllers_by_real_count = {}
-    rt._on_layer_complete = rt._trace_output = None
-    rt._full_layers_from = 5120
-    rt._full_layer_gather_buffer_bounded = lambda: True
-    rt._trace_room = lambda: 124 if mode == "limited" else 125
-    rt._set_full_layers_dispatch = lambda flag: switches.append(flag)
-    rt.model = SimpleNamespace(set_trace_controller=lambda controller: restored.append(controller))
-    released, restored, switches, forwards = [], [], [], []
-    full = rt._controller = SimpleNamespace(
-        trace_bytes=lambda: 100 if rt._trace_captured else 0, release=lambda: released.append("full")
-    )
-    dispatch = SimpleNamespace(release=lambda: released.append("dispatch"))
-    rt._dispatch_captures = None if mode == "gather" else (dispatch, {})
-    monkeypatch.setattr(
-        runtime.TtPrefillRuntime, "_capture_trace_chunk", lambda self, kv: setattr(self, "_trace_captured", True)
-    )
-
-    tails = []
-
-    def controller(mesh):
-        name = "short-dispatch" if tails else "short-gather"
-        tails.append(SimpleNamespace(release=lambda: released.append(name)))
-        return tails[-1]
-
-    monkeypatch.setattr(runtime, "SubDeviceTraceController", controller)
-    rt.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: int(mode == "miss" and len(forwards) == 2))
-
-    def capture(ctrl, forward):
-        forward()
-        if mode == "failed" and len(forwards) == 2:
-            raise RuntimeError("capture failed")
-
-    rt._capture_into = capture
-    rt._tail_forward = lambda kv, capture: forwards.append((rt._controller, capture))
-
-    if mode in ("miss", "failed"):
-        with expect_error(RuntimeError, "compiled a new program" if mode == "miss" else "capture failed"):
-            rt.capture_trace(None)
-        assert not rt._trace_captured and rt._tail_traces is rt._dispatch_captures is None
-        assert released == ["short-gather", "short-dispatch", "dispatch", "full"]
-        assert rt._controller is full and restored == [full, full] and switches == [True, False]
-        return
-
-    rt.capture_trace(None)
-    assert rt._trace_captured and rt._controller is full
-    assert forwards == [(controller, True) for controller in tails]
-    assert rt._chunk_trace_controller(0, 2560) is full
-    assert rt._chunk_trace_controller(32, 64) is full
-    assert rt._chunk_trace_controller(0, None) is full
-    deep = full if mode == "gather" else dispatch
-    assert rt._chunk_trace_controller(None, None) is deep
-    assert rt._chunk_trace_controller(5120, 7680) is deep
-    if mode == "limited":
-        assert not tails and not rt._tail_traces and rt._chunk_trace_controller(0, 1) is full
-    else:
-        assert len(tails) == (1 if mode == "gather" else 2)
-        assert rt._chunk_trace_controller(0, 1) is tails[0]
-        assert rt._chunk_trace_controller(5120, 5121) is tails[-1]
-        assert switches == ([] if mode == "gather" else [True, False])
-        assert restored == [full] * len(tails)
-    rt.release_captures()
-    assert rt._tail_traces is None and not rt._trace_captured
-    assert len(released) == len(tails) + 1 + int(mode != "gather")
 
 
 def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, expect_error):
@@ -402,17 +327,14 @@ def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, exp
     runtime._state = state = StageState(None, None)
     ends = state.live_prefixes
     service = runtime._trace_d2h_service = object()
-    persistent = runtime._trace_metadata_msg = object()
-    runtime._trace_input = object()
-    runtime._trace_output = None
+    with expect_error(ValueError, "different cache"):
+        runtime.capture_trace(StageState(None, None))
     record, events = object(), []
 
     def replay(self, tensor, caches, **kwargs):
         events.append(("replay", kwargs["d2h_service"], kwargs["metadata_msg"]))
 
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", replay)
-    monkeypatch.setattr(runtime, "_stage_chunk", lambda x, msg, *_: events.append(("stage", msg)))
-    monkeypatch.setattr(runtime, "_run", lambda x, kv, chunks, d2h, msg: events.append(("eager", d2h, msg)))
     for end in (2560, 31):
         pos = dict(slot_id=1, actual_start=0, actual_end=end)
         with expect_error(ValueError, "pre-registered completion transport"):
@@ -420,9 +342,8 @@ def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, exp
         with expect_error(ValueError, "socket metadata"):
             runtime.prefill_chunk(None, state, **pos, d2h_service=service)
         runtime.prefill_chunk(None, state, **pos, d2h_service=service, metadata_msg=record)
-    # Only the whole-chunk trace updates the prefix here. The eager control is stubbed.
-    assert state.live_prefixes is ends and ends == {1: 2560}
-    assert events == [("replay", service, record), ("stage", record), ("eager", service, persistent)]
+    assert state.live_prefixes is ends and ends == {1: 31}
+    assert events == [("replay", service, record)] * 2
 
 
 @pytest.mark.parametrize("with_service", [False, True])
@@ -435,7 +356,8 @@ def test_packed_trace_replays_chunk_aligned_lanes(adapter, monkeypatch, expect_e
     rt.compiled = rt._trace_captured = True
     rt._state = state = StageState(None, None)
     service = rt._trace_d2h_service = object() if with_service else None
-    rt._trace_input, rt._trace_metadata_msg, rt._trace_output = object(), object(), None
+    rt._trace_input, rt._trace_metadata_msg = object(), object()
+    rt._trace_output = rt._trace_indices_out = None
     events = []
     record = object()
 
@@ -483,8 +405,7 @@ def test_packed_trace_replays_chunk_aligned_lanes(adapter, monkeypatch, expect_e
     assert events == [("stage", record), ("tail", inside)]
 
 
-@pytest.mark.parametrize("tail", [False, True])
-def test_traced_f1_acks_start_at_capture(monkeypatch, tail):
+def test_traced_f1_acks_start_at_capture(monkeypatch):
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
 
     rt = FlashRuntime.__new__(FlashRuntime)
@@ -504,17 +425,17 @@ def test_traced_f1_acks_start_at_capture(monkeypatch, tail):
 
     def forward(x, kv, *, chunks, device_chunks, on_write, moe_metadata, **kwargs):
         assert device_chunks == [(rt._trace_metadata.scalars, rt._trace_metadata_msg)]
-        assert chunks == [PrefillChunk(0, 0, 2559 if tail else 2560)]
-        assert moe_metadata is (rt._trace_metadata_msg if tail else None)
+        assert chunks == [PrefillChunk(0, 0, 2559)]
+        assert moe_metadata is rt._trace_metadata_msg
         if on_write is not None:
             on_write(0, 0, chunks[0])
         return x, {}
 
     rt.model = SimpleNamespace(forward=forward)
-    rt._forward_flash(None, 1, tail=tail)
+    rt._forward_traced(None)
     assert not sent
     rt.compiled = True
-    rt._forward_flash(None, 1, tail=tail)
+    rt._forward_traced(None)
     assert sent == [(service, rt._trace_metadata_msg)]
 
 

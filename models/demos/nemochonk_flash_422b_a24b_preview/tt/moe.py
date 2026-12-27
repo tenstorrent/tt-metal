@@ -29,7 +29,7 @@ def moe_forward_kwargs(chunks, metadata_msg=None):
     """Share Blaze's received padding record across all MoE heads on this stage."""
     width = len(chunks)
     if width == 1 and chunks[0].actual_end - chunks[0].actual_start == CHUNK:
-        # All rows are live, including for the shape captured in the F1 trace.
+        # An eager, full F1 chunk needs no mask.
         return {}
     # Capture chunks are placeholders. Never substitute them for a malformed device record.
     if metadata_msg is None:
