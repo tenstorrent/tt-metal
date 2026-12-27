@@ -100,12 +100,12 @@ def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
     token_slots = users + (width == 4)
     sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(stage_counts(lay))]
     # Per bank, six layers each hold 52 groups of five records per slot. The 20 recurrent
-    # layers store six FP32 bands and 33 BF16 history pages per chip, with no F4 scratch.
+    # layers store twelve FP32 bands (six live) and 33 BF16 history pages per chip, with no F4 scratch.
     records = token_slots * 6 * 52 * 5
     assert sizes == [
         records * 32 * 704,
         records * 4 * 1088,
-        users * 20 * 6 // 8 * 16384,
+        users * 20 * 12 // 8 * 16384,
         (users * 20 * 33 + 7) // 8 * 384,
     ]
     bases = [64 + sum(sizes[:i]) for i in range(4)]

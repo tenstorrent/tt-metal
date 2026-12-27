@@ -387,7 +387,6 @@ class KDARecurrence:
         gate_scale: float = 1.0,
         sequence_sharded: bool = True,
         preparation_l1_mask: int = 0,
-        heads_per_relay_core: int = 2,
         updates_per_token: int = 1,
         heads_per_group: int = 1,
     ) -> None:
@@ -498,7 +497,6 @@ class KDARecurrence:
                 num_links=links,
                 local_rows=local_rows,
                 max_cores=program_config.relay_max_cores,
-                heads_per_relay_core=heads_per_relay_core,
                 math_fidelity=program_config.affine_prefix_math_fidelity or ttnn.MathFidelity.HiFi3,
             )
         # Both scans read the chunk terms chunk by chunk; keeping them in L1 when they fit spares those DRAM reads

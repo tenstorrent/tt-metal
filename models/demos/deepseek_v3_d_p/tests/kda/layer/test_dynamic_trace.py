@@ -326,4 +326,4 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     carry = torch.stack(_device_shards(slabs.recurrent))
     for slot in ends:
         entry = carry[:, slabs.batch_index(slot, 0)]
-        assert not entry.reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()
+        assert not entry.reshape(4, 4, 3, 128, 128)[2:, :, 2].count_nonzero()

@@ -47,7 +47,7 @@ the full [local checks](README.md#local-checks) for qualification.
 | Dense FFN | BFP8_B weights and HiFi4 for both projections. Keep the up result and soft cap in FP32, then round the activation to BF16 for the down projection. |
 | DSA | BFP8_B Q/K/V/O weights with HiFi4. Row-major E4M3 main cache with FP32 scales. V and K each have 256 channels. Sparse SDPA returns BF16. Its HiFi2 program [selects LoFi](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp) for the QK and PV matmuls over scaled FP8 with BF16 queries. |
 | [Indexer](../mla/direct_mqa.py) | BF16 direct query and projection weights. Cache keys in tiled BFP8_B. The shared [score operation](../../../../../ttnn/cpp/ttnn/operations/experimental/indexer_score/device/indexer_score_device_operation.cpp) uses HiFi2 for these inputs and LoFi when both operands are block float. |
-| GDP | Three updates per token. BFP8_B input and output weights with HiFi2 and HiFi3 respectively. FP32 128×64 carry and three BF16 convolution samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
+| GDP | Three updates per token. BFP8_B input and output weights with HiFi2 and HiFi3 respectively. Each square FP32 relay slab exports a 128×64 carry per head. The convolution keeps three BF16 samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
 | MoE | [BF16 router weights](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/head_weights.cpp) with FP32 bias and logits. The [router matmul](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/compute/shared_expert_compute.cpp) uses HiFi3. Shared BFP8_B experts use HiFi2. Routed W1 and W2 use BFP4_B and LoFi. ReLU squared with soft cap 16 is fused into the up pass. |
 
 ## Feed-forward and attention timings
@@ -219,13 +219,13 @@ capture in `M5_DSA_TRACE` across all 12 layers. Keep token IDs and activations p
 
 ## Roofline and capacity
 
-Each stage owns six DSA and 20 GDP layers. A pair of 1M slots costs 80.51 MiB
+Each stage owns six DSA and 20 GDP layers. A pair of 1M slots costs 80.98 MiB
 per bank including padding. F4 adds 39.99 MiB once for token scratch. The
 [per-bank calculation](kv_layout.py) rounds each state type to whole pages.
 
 For each stage, add allocated state back to free space after trace capture and
-subtract the desired reserve. Use the tighter stage budget. At 64 slots we measured
-2,576.31 MiB per bank in F1 and 2,616.30 MiB in F4 for user state and scratch.
+subtract the desired reserve. Use the tighter stage budget. At 64 slots the layout requires
+2,591.31 MiB per bank in F1 and 2,631.30 MiB in F4 for user state and scratch.
 These figures exclude weights, shared workspaces and traces. Verify allocation,
 last-slot retirement and reuse on both stages before increasing the slot limit.
 

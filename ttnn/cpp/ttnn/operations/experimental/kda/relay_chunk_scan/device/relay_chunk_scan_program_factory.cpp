@@ -179,16 +179,12 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t behind = ring ? sp_size - 1 : sp_size - 1 - ahead;
     const auto [batch_heads, key_dim] = relay_state_geometry(in);
     const uint32_t kt = key_dim / tt::constants::TILE_HEIGHT;
-    const uint32_t vt = in.initial_state.logical_shape()[-1] / tt::constants::TILE_WIDTH;
-    const uint32_t state_tiles = kt * vt;
-    const uint32_t summary_tiles = kt * kt;
+    const uint32_t state_tiles = kt * kt;
     const uint32_t state_tile = tt::constants::TILE_HW * sizeof(float);
     const uint32_t summary_tile = tt::constants::TILE_HW * sizeof(uint16_t);
     const uint32_t heads_per_link = (batch_heads + attrs.num_links - 1) / attrs.num_links;
     const uint32_t num_chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
-    const uint32_t relay_heads = in.landing.memory_config().shard_spec()->shape[0] / (relay_landing_slots * key_dim);
-    const RelayPlacement placement{batch_heads, attrs.num_links, relay_heads};
-    const uint32_t cores_per_head = placement.cores_per_head(attrs.cores.size());
+    const uint32_t cores_per_head = relay_chunk_scan_cores_per_head(attrs.cores.size(), batch_heads, attrs.num_links);
     const uint32_t core_chunks = num_chunks / cores_per_head;
     const uint32_t grid_y = mesh->compute_with_storage_grid_size().y;
     // The correction cores' layout (kernels/correction_core.hpp): head h's are a column from row first_row.
@@ -320,7 +316,8 @@ tt::tt_metal::ProgramDescriptor build_program(
             const uint32_t step = (h / stored_heads + sp_size - sp_rank) % sp_size;
             return step == 0 ? 0u : reaching(step);
         }
-        const uint32_t link_cores = placement.link_cores(h % attrs.num_links);
+        const uint32_t link_cores =
+            relay_chunk_scan_link_relay_cores(batch_heads, attrs.num_links, h % attrs.num_links);
         return alternate ? 1u << (h / attrs.num_links % link_cores % 2)
                          : uint32_t(relay_range != 0) | uint32_t(back_range != 0) << 1;
     };
@@ -332,10 +329,13 @@ tt::tt_metal::ProgramDescriptor build_program(
     const std::vector<CoreCoord> sender_cores(
         attrs.cores.begin() + correction_cores.size(),
         attrs.cores.begin() + correction_cores.size() + 2 * attrs.num_links);
-    const std::vector<CoreCoord> relay_cores(attrs.cores.end() - placement.relay_cores(), attrs.cores.end());
+    // The relay cores run the hop, each for up to relay_chunk_scan_heads_per_relay_core heads of one link.
+    constexpr uint32_t relay_heads = relay_chunk_scan_heads_per_relay_core;
+    const std::vector<CoreCoord> relay_cores(
+        attrs.cores.end() - relay_chunk_scan_relay_cores(batch_heads, attrs.num_links), attrs.cores.end());
     std::vector<std::vector<uint32_t>> relay_core_heads(relay_cores.size());
     for (uint32_t h = 0; h < batch_heads; ++h) {
-        relay_core_heads[placement.slot(h).core].push_back(h);
+        relay_core_heads[relay_chunk_scan_relay_slot(h, batch_heads, attrs.num_links).core].push_back(h);
     }
     // The output gate x @ W: every core of a head forms its chunks' rows of it. The cores at a place of a batch's heads
     // need the same rows of x: each run of them along a row or column reads x and multicasts it along the run, on the
@@ -484,15 +484,12 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t sender_slots = relay_chunk_scan_sender_slots(kt, mesh->arch());
     const auto device_props = tt::tt_metal::experimental::get_device_properties(*mesh);
     const uint32_t chron_slot_bytes = std::max(device_props.dram_alignment(), device_props.node_local_mem_alignment());
-    // Retain the square landing reservation. Once all entry states have been consumed,
-    // cb_fe reuses the first half for the full K x K transition across a split.
-    // Both state views pack the K x V heads together at the start of their own half.
+    // The landing buffer on each relay core, in place: a K x K entry state per head slot, then a final state per slot.
     const auto landing_cb = [&](uint32_t index, uint32_t first_slot) {
-        const uint32_t tiles = index == cb_fe ? summary_tiles : state_tiles;
         auto cb = kda_factory_detail::cb_descriptor(
-            index, relay_heads * tiles, state_tile, tt::DataFormat::Float32, relay_set);
+            index, relay_heads * state_tiles, state_tile, tt::DataFormat::Float32, relay_set);
         cb.tensor = &in.landing.mesh_tensor();
-        cb.address_offset = first_slot * summary_tiles * state_tile;
+        cb.address_offset = first_slot * state_tiles * state_tile;
         return cb;
     };
     // A chunk row of F(0) then of F(I). In place, the core's whole terms shard: its chunk rows of F(0), then of F(I).
@@ -524,14 +521,11 @@ tt::tt_metal::ProgramDescriptor build_program(
         // The relay core's heads' [E | B], one head after the other; on the first rank, once the hops are done, the
         // heads' final transitions (FP32): E in the entry states' landing slots, B in cb_b's storage.
         kda_factory_detail::cb_descriptor(
-            cb_e, relay_heads * summary_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
+            cb_e, relay_heads * state_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
         shared_cb(
             relay_set,
-            {{cb_b,
-              tt::DataFormat::Float16_b,
-              relay_heads * summary_tiles * summary_tile,
-              summary_tiles * summary_tile},
-             {cb_fb, tt::DataFormat::Float32, relay_heads * summary_tiles * state_tile, summary_tiles * state_tile}}),
+            {{cb_b, tt::DataFormat::Float16_b, relay_heads * state_tiles * summary_tile, state_tiles * summary_tile},
+             {cb_fb, tt::DataFormat::Float32, relay_heads * state_tiles * state_tile, state_tiles * state_tile}}),
         landing_cb(cb_fe, 0),
         landing_cb(cb_ein, 0),
         landing_cb(cb_ein_exact, 0),
@@ -855,9 +849,6 @@ tt::tt_metal::ProgramDescriptor build_program(
         std::move(relay_reader),
         std::move(relay_writer),
         std::move(relay_compute)};
-    for (auto& kernel : desc.kernels) {
-        kernel.defines.emplace_back("KDA_STATE_VALUE_TILES", std::to_string(vt));
-    }
     tt::tt_metal::KernelHandle sender_kernel = 3;
 
     desc.kernels[sender_kernel].emplace_common_runtime_args(
@@ -880,7 +871,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (uint32_t link = 0; link < attrs.num_links; ++link) {
         std::vector<uint32_t> heads, notify, head_slots, masks, head_indices;
         for (uint32_t h = link; h < batch_heads; h += attrs.num_links) {
-            const auto [relay_core, slot] = placement.slot(h);
+            const auto [relay_core, slot] = relay_chunk_scan_relay_slot(h, batch_heads, attrs.num_links);
             heads.push_back(xy(mesh->worker_core_from_logical_core(relay_cores[relay_core])));
             notify.push_back(first_notify_semaphore_id + h / attrs.num_links);
             head_slots.push_back(slot);

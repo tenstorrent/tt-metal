@@ -313,9 +313,7 @@ def _pack(mesh_device, a: torch.Tensor, b: torch.Tensor) -> ttnn.Tensor:
     )
 
 
-def _relay(
-    mesh_device, math_fidelity=_MATH_FIDELITY, max_cores=_PROGRAM_CONFIG.relay_max_cores, *, heads_per_relay_core=2
-) -> RelayChunkScan:
+def _relay(mesh_device, math_fidelity=_MATH_FIDELITY, max_cores=_PROGRAM_CONFIG.relay_max_cores) -> RelayChunkScan:
     axis = _sp_axis(mesh_device)
     return RelayChunkScan(
         mesh_device,
@@ -327,7 +325,6 @@ def _relay(
         local_rows=_ROWS,
         max_cores=max_cores,
         math_fidelity=math_fidelity,
-        heads_per_relay_core=heads_per_relay_core,
     )
 
 
@@ -385,13 +382,11 @@ _LAYOUTS = {
 
 @_MESH
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
-@pytest.mark.parametrize(("width", "heads_per_relay_core"), [(32, 2), (64, 2), (96, 2), (64, 1)])
-def test_relay_raw_output(mesh_device, layout, width, heads_per_relay_core):
+@pytest.mark.parametrize("width", [32, 64, 96])
+def test_relay_raw_output(mesh_device, layout, width):
     """Compare a narrowed correction and an owner-sharded slab with the original square FP32 relay."""
     start, end, actual_start, actual_end = _bounds(mesh_device, "split-bounded")
-    # Charge one relay worker per head in the compact landing case.
-    extra = _HEADS // 2 if heads_per_relay_core == 1 else 0
-    relay = _relay(mesh_device, max_cores=_LAYOUTS[layout][0] + extra, heads_per_relay_core=heads_per_relay_core)
+    relay = _relay(mesh_device, max_cores=_LAYOUTS[layout][0])
     assert relay.terms_memory_config.buffer_type == _LAYOUTS[layout][1]
     transforms = _Transforms(mesh_device, relay, seed=140, batch=2)
     transforms.norm = RawOutput(_HEADS // 2, width)
@@ -420,7 +415,7 @@ def test_relay_raw_output(mesh_device, layout, width, heads_per_relay_core):
     # correction. Both leading and trailing inactive slots must be untouched.
     sp_size, _ = _sp_tp(mesh_device)
     per_rank = _HEADS // sp_size
-    entries = torch.stack([transforms.initial + j for j in (-1, 0, 1)])[..., :width].contiguous()
+    entries = torch.stack([transforms.initial + j for j in (-1, 0, 1)])
     slab = ttnn.from_torch(
         entries,
         device=mesh_device,
@@ -448,7 +443,7 @@ def test_relay_raw_output(mesh_device, layout, width, heads_per_relay_core):
         rank = _rank_tp(mesh_device, i)[0]
         rows = 32 * chunks[rank][0]
         expected = entries[:, rank * per_rank : (rank + 1) * per_rank].clone()
-        expected[1] = ttnn.to_torch(want_state)[rank * per_rank : (rank + 1) * per_rank, :, :width]
+        expected[1] = ttnn.to_torch(want_state)[rank * per_rank : (rank + 1) * per_rank]
         assert_equal(expected, ttnn.to_torch(got_state), name=f"live slab device={i}", bitwise=True)
         assert_equal(
             ttnn.to_torch(want_y)[:, :rows].contiguous(),
@@ -675,7 +670,7 @@ def test_relay_chunk_scan_adds_the_entry_state_and_b_in_fp32(mesh_device):
 
 @_MESH
 def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
-    """Only a raw relay matching every live column may update a rectangular state."""
+    """The slab always stores a square carry, even when the raw output is narrower."""
     relay = _relay(mesh_device)
     transforms = _Transforms(mesh_device, relay, seed=172)
     terms, final_e, final_b = transforms.inputs
@@ -689,8 +684,8 @@ def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
     )
     entry = SlabEntry(slab, make_actual_start(mesh_device, 0))
     start = make_actual_start(mesh_device, 640)
-    for norm in (RawOutput(_HEADS, 32), RawOutput(_HEADS, 96), transforms.norm):
-        with expect_error(RuntimeError, "raw_output_width"):
+    for norm in (RawOutput(_HEADS, 32), RawOutput(_HEADS, 64), RawOutput(_HEADS, 96), transforms.norm):
+        with expect_error(RuntimeError, "slab must be"):
             relay(transforms.packed, terms, entry, final_e, final_b, norm, start)
 
 
