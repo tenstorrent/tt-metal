@@ -492,6 +492,12 @@ ALWI void typecast_tile(uint32_t idst) {
 
 /**
  * Please refer to documentation for any_init.
+ *
+ * @tparam IN_DTYPE: Source DataFormat cast to uint32_t.
+ * @tparam OUT_DTYPE: Destination DataFormat cast to uint32_t.
+ * @tparam is_fp32_dest_acc_en: True when Dest is configured in 32-bit mode (defaults to DST_ACCUM_MODE).
+ *         On Quasar this selects the SFPLOADMACRO load/store sfpmem modes and must match the value passed
+ *         to @ref typecast_tile; a mismatch silently programs the wrong sequence.
  */
 template <uint32_t IN_DTYPE, uint32_t OUT_DTYPE, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void typecast_tile_init() {

@@ -128,6 +128,8 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
         return values.abs()
     seeds = _INT32_SIGN_SEEDS
     if formats.input_format == DataFormat.Int32:
+        # Int32 -> Int16 narrows directly via SFPSTORE(SMAG16), which stores sign + low 15 magnitude bits
+        # without saturating (matching the SFPI fallback), so INT32_MIN and >32767 overflow seeds are excluded.
         if formats.output_format != DataFormat.Int16:
             seeds += (_INT32_MIN,)
         if formats.output_format in _OUTPUT_CLAMP_RANGE:
