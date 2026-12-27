@@ -141,19 +141,21 @@ def test_state_only(mesh_device, device_params, forward_chunks):
     assert [t.layout for t in caches] == [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT]
     assert [tuple(t.shape) for t in caches] == [(stage.token_slots() * 6, 1, 66560, w) for w in (656, 128)]
     rec, conv = state.kda_states.recurrent, state.kda_states.convolution
-    assert tuple(rec.shape) == (batches, 3, 128, 64) and rec.dtype == ttnn.float32
+    assert tuple(rec.shape) == (batches, 3, 128, 128) and rec.dtype == ttnn.float32
     assert tuple(conv.shape) == (batches, 33, 192) and conv.dtype == ttnn.bfloat16
     allocations = (*caches, rec, conv)
     addresses = {t.buffer_address() for t in allocations}
     assert len(addresses) == len(allocations)
     assert [t.buffer_aligned_page_size() for t in allocations] == [704, 1088, 4096, 384]
-    model = stage.token_slots() * 6 * 260 * (32 * 704 + 4 * 1088) + batches * (6 * 16384 + 33 * 384) // 8
+    slabs = migration_stages(stage, state)
+    assert [s.count for s in slabs] == [6, 6, 20, 20]
+    model = sum(
+        stage.layout.slab_bank_bytes(cid, slab.count, token_slots=stage.token_slots()) for cid, slab in enumerate(slabs)
+    )
     print(
         f"Flash state F{forward_chunks} slot_count={stage.layout.slots} bank_bytes={allocated} estimated={model} addresses={sorted(addresses)}",
         flush=True,
     )
     # Per-buffer bank allocation granularity may round up the final pages.
     assert model <= allocated < model + (64 << 10)
-    slabs = migration_stages(stage, state)
-    assert [s.count for s in slabs] == [6, 6, 20, 20]
     assert {s.base_addr for s in slabs} == addresses

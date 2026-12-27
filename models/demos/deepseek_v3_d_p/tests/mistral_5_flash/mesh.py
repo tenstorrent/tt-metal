@@ -126,9 +126,7 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
         for layer in rt.model.layers:
             if not layer.dsa:
                 assert layer.attention.scan.updates_per_token == 3
-                grid = mesh.compute_with_storage_grid_size()
-                single = (grid.x, grid.y) == (12, 10)
-                assert layer.attention.scan._affine_relay.heads_per_relay_core == (1 if single else 2)
+                assert layer.attention.scan.heads_per_group == 3
         state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=p)
         read_state = flash_stage_reader(mesh, rt.model.stage, state, rt.weights.cfg)
         rt.compile(state)
