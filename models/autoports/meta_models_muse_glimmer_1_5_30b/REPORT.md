@@ -129,9 +129,12 @@ GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the s
 | 32768 | 8 | 98.1 | 87.2 | 834 | 23.21 | 42.19 |
 | 32768 | 16 | 56.3 | 49.3 | 910 | 45.15 | 86.42 |
 | 131072 | 1 | 200.8 (4 requests) | not run | 201 | 23.2 | 23.3 |
+| 131072 | 2 | 272.8 (4) | not run | 614 | 35.7 | 48.6 |
+| 131072 | 4 | 172.0 (4) | not run | 692 | 61.5 | 100.0 |
+| 131072 | 7 | 104.8 (7) | not run | 756 | 101.0 | 180.1 |
 | 1047552 | 1 | 275 (1 request) | not run | 275 | 521 | 521 |
 
-131072 tokens with 2 to 7 users: the benchmark stopped itself (the first user's 1000 tokens were over before the second prompt was read); to be repeated with longer replies.
+131072 tokens: 7 users is what 1M tokens of shared KV holds with replies of up to 12,000 tokens. With 4 to 7 requests per point the text decides: single requests ran at 82 to 409 tokens/s, and 2 users came out faster than 1. The first token is the wait for the prompts before it, 23.2 s each at first and 25.7 s on average with 7.
 
 At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users got 64.7 tokens/s each on b10 at 4K (a cycle of 28.0 ms, 1.81
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
