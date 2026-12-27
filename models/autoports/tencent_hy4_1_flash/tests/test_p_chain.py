@@ -2,7 +2,9 @@
   python -m ...tests.test_p_chain first last T text [tokens]      (tools/djob.sh)
 tokens: how many of the chunk's T are there, the rest is padding; compared are only these
 ab=N: last, a second chain whose half layers travel as bf16 (as P_OUT16=1), and both as traces in turns on this opening, N rounds of bf16, bfp8, bfp8, bf16. A round's
-difference is the mean of its two bf16 runs less that of its two bfp8 runs; the result is the median over the rounds, times 82 / (2 x layers): the model has 82 half layers."""
+difference is the mean of its two bf16 runs less that of its two bfp8 runs; the result is the median over the rounds, times 82 / (2 x layers): the model has 82 half layers.
+mix=N: the same with a second chain whose experts take the largest tasks first (as P_MIX=0) in place of the bf16 one; times 40 / (layers with experts). Its error may
+not be a tenth below the new order's, and the task list in L1 must have the order that each chain claims."""
 import os, sys, time
 import numpy as np
 
@@ -28,7 +30,7 @@ def residual(x, f, R):
     return np.stack([untile(a) for a in s], 1)
 
 
-def main(first, last, T, text, used_tokens=None, rounds=0):
+def main(first, last, T, text, used_tokens=None, rounds=0, mix=False):
     if os.environ.get("P_BAD_SUM"):  # the stage stops: what does the host get, and when? (read when ttnn is loaded)
         os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "30")
     import ttnn
@@ -104,16 +106,18 @@ def main(first, last, T, text, used_tokens=None, rounds=0):
                 out.append(np.stack([v[:, q // 2 * 4 : q // 2 * 4 + 4, q % 2] for q in range(8)], 1).reshape(4, 32).T)
             return np.concatenate(out)
 
-        tasks = []
+        tasks, lists = [], []
 
-        def count(name):
-            """the experts' tasks: done once each? (the kernels check it too, and stop if not)"""
+        def count(name, turns=T in F.MIX):
+            """the experts' tasks: done once each? (the kernels check it too, and stop if not); and is their list in this chain's order?"""
             if name == "experts":
                 x = st.read()[:, GRID.index(c.mlp.readers[0]), 0x1000 // 4 :].astype(np.int64)  # C_SUM, C_SQ, C_ENDS, LIST of reader 0
                 for v in x:
                     n = int(v[0x200 // 4])
                     ok = (v[0], v[0x40 // 4], v[0x50 // 4]) == (sum(range(n)) % 2**32, sum(t * t for t in range(n)) % 2**32, len(c.mlp.workers))
                     tasks.append(n if ok else -n)
+                    size = (v[0x210 // 4 :][:n] >> 18 & 0x1FF) - (v[0x210 // 4 :][:n] >> 9 & 0x1FF)
+                    lists.append((np.diff(size) > 0).any() == turns)
 
         def each(l, name):
             """behind every program: what it left, against the golden's stage where there is one"""
@@ -215,12 +219,18 @@ def main(first, last, T, text, used_tokens=None, rounds=0):
                 print(f"RES on used memory ({kind}): residual {'equal' if same else 'DIFFERENT'}", flush=True)
                 bad += [] if same else [kind]
         if rounds:
-            assert F.OUTB == S.T8, "this chain is the bfp8 one: P_OUT16 must not be set"
-            F.OUT, F.OUTB = F.B16, S.T16
+            new, old = ("in turns", "largest first") if mix else ("bfp8", "bf16")
+            was_ = F.OUT, F.OUTB, F.MIX
+            if mix:
+                assert T in F.MIX, "this chain is the one in turns: P_MIX must have this size"
+                F.MIX = ()
+            else:
+                assert F.OUTB == S.T8, "this chain is the bfp8 one: P_OUT16 must not be set"
+                F.OUT, F.OUTB = F.B16, S.T16
             c2 = C.Chain(m, c_fixed, W, T, st.l1, SIZE, att, page)
-            F.OUT, F.OUTB = F.B8, S.T8
+            F.OUT, F.OUTB, F.MIX = was_
             c2.inputs(np.r_[[120002, 120002], ids[:N]].astype(np.int32), 0, N, 0, Tables(ram=False))
-            c2.run(None, lambda l, name: print(f"bf16: layer {l} {name}", flush=True))
+            c2.run(lambda l, name: count(name, not mix and T in F.MIX), lambda l, name: print(f"{old}: layer {l} {name}", flush=True))
             ttnn.synchronize_device(m)
             c2.trace()
 
@@ -233,22 +243,23 @@ def main(first, last, T, text, used_tokens=None, rounds=0):
 
             timed(c), timed(c2)
             t4 = np.array([[timed(x) for x in (c2, c, c, c2)] for _ in range(rounds)])
-            d, k = (t4[:, 0] + t4[:, 3] - t4[:, 1] - t4[:, 2]) / 2, 82 / (2 * len(ls))
+            d, k = (t4[:, 0] + t4[:, 3] - t4[:, 1] - t4[:, 2]) / 2, 40 / sum(l > 0 for l in ls) if mix else 82 / (2 * len(ls))
             draw = np.median(d[np.random.default_rng(0).integers(0, rounds, (10000, rounds))], 1)
-            print(f"RES SUMMARY bf16 against bfp8, {rounds} rounds, layers {first}-{last}, T {T}: medians {np.median(t4[:, [0, 3]]):.3f} and {np.median(t4[:, [1, 2]]):.3f} ms; difference median {np.median(d):.3f} ms, mean "
-                  f"{d.mean():.3f}; times {k:.3f} = {np.median(d) * k:.2f} ms a chunk (95 % of the median {np.quantile(draw, 0.025) * k:.2f} to {np.quantile(draw, 0.975) * k:.2f}); the two bfp8 runs of a round "
+            print(f"RES SUMMARY {old} against {new}, {rounds} rounds, layers {first}-{last}, T {T}: medians {np.median(t4[:, [0, 3]]):.3f} and {np.median(t4[:, [1, 2]]):.3f} ms; difference median {np.median(d):.3f} ms, mean "
+                  f"{d.mean():.3f} +- {d.std(ddof=1) / rounds ** 0.5:.3f}, rounds {d.round(3).tolist()}; times {k:.3f} = {np.median(d) * k:.2f} ms a chunk (95 % of the median {np.quantile(draw, 0.025) * k:.2f} to {np.quantile(draw, 0.975) * k:.2f}); the two runs in the middle of a round "
                   f"differ by {np.median(t4[:, 1] - t4[:, 2]):+.3f} (median)", flush=True)
-            for name, x in (("bfp8", c), ("bf16", c2)):
+            for name, x in ((new, c), (old, c2)):
                 timed(x)
                 v = rel(residual(st.read().view(np.uint8).reshape(4, 110, -1), x.start.f, R)[:N], g.resid_in(last + 1)[:N].numpy())
-                print(f"RES {name}: residual at the end {v.mean():.4e} mean (first run of the bfp8 chain {e.mean():.4e})", flush=True)
-                bad += [] if np.isfinite(v).all() and (v.mean() == e.mean() if x is c else v.mean() <= 0.1) else [f"{name} at the end"]
+                print(f"RES {name}: residual at the end {v.mean():.4e} mean (first run of the chain with {new} {e.mean():.4e})", flush=True)
+                bad += [] if np.isfinite(v).all() and (v.mean() == e.mean() if x is c else e.mean() <= 1.1 * v.mean() if mix else v.mean() <= 0.1) else [f"{name} at the end"]
         print(f"RES experts: {len(tasks)} stages, {sum(map(abs, tasks))} tasks, sums wrong in {sum(n <= 0 for n in tasks)}")
-        bad += ["tasks"] * any(n <= 0 for n in tasks)
+        print(f"RES   their lists in the order asked for: {sum(map(bool, lists))} of {len(lists)}")
+        bad += ["tasks"] * any(n <= 0 for n in tasks) + ["order of the lists"] * (not all(lists))
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
 
 if __name__ == "__main__":
-    a = [x for x in sys.argv[1:] if not x.startswith("ab=")]
-    main(int(a[0]), int(a[1]), int(a[2]), a[3], int(a[4]) if len(a) > 4 else None, next((int(x[3:]) for x in sys.argv if x.startswith("ab=")), 0))
+    a = [x for x in sys.argv[1:] if not x.startswith(("ab=", "mix="))]
+    main(int(a[0]), int(a[1]), int(a[2]), a[3], int(a[4]) if len(a) > 4 else None, next((int(x.split("=")[1]) for x in sys.argv if x.startswith(("ab=", "mix="))), 0), any(x.startswith("mix=") for x in sys.argv))
