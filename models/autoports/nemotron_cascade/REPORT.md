@@ -22,9 +22,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 12:14:32 UTC
+### Accounting through 2026-12-27 13:57:49 UTC
 
-$1,534.6875 API-equivalent · 2,940,441,275 tokens
+$1,549.2212 API-equivalent · 2,966,450,501 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -373,8 +373,17 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | count extra readout products and verify physical speed | 2342410 | 2331289 | 0 | 3933 | 2346343 | 1.1788 | 0.0831 |
 | compare million-token histories with three readout components | 4457409 | 4426660 | 0 | 6796 | 4464205 | 2.2885 | 0.1115 |
 | bound precision of unpaired expert projections and test full recurrence | 865466 | 862521 | 0 | 1417 | 866883 | 0.4252 | 0.2446 |
-| compare single-weight expert alignment at fixed inputs | 1955837 | 1948278 | 0 | 2748 | 1958585 | 0.9497 | 0.0380 |
-| Total (elapsed) | 2935613066 | 2913662111 | 0 | 4828209 | 2940441275 | 1534.6875 | 34.5769 |
+| compare single-weight expert alignment at fixed inputs | 1955837 | 1948278 | 0 | 2748 | 1958585 | 0.9497 | 0.0384 |
+| measure three-bit single-weight expert grid at maximum context | 1854168 | 1847443 | 0 | 3693 | 1857861 | 0.9405 | 0.3575 |
+| qualify shipping defaults on QB2 | 568300 | 566422 | 0 | 551 | 568851 | 0.2636 | 0.0102 |
+| verify shipping precision through 32768 on adapter and layer tests | 572846 | 571303 | 0 | 516 | 573362 | 0.2615 | 0.1088 |
+| check preemption and prefix isolation on shipping defaults | 772889 | 769999 | 0 | 791 | 773680 | 0.3628 | 0.0587 |
+| measure maximum-context cold and restored accuracy | 1179139 | 1175312 | 0 | 1637 | 1180776 | 0.5662 | 0.3098 |
+| HTTP, concurrency, cache and API tests | 9887343 | 9778256 | 0 | 20624 | 9907967 | 5.6090 | 0.3797 |
+| short Diamond and SWE Pro | 1517669 | 1512045 | 0 | 2609 | 1520278 | 0.7542 | 0.3015 |
+| replay the recorded agent trajectory and compare HTTP logits | 8256080 | 8051256 | 0 | 8272 | 8264352 | 5.1900 | 0.1683 |
+| run all 198 Diamond questions | 1361434 | 1359480 | 0 | 665 | 1362099 | 0.5860 | 0.0267 |
+| Total (elapsed) | 2961582934 | 2939293627 | 0 | 4867567 | 2966450501 | 1549.2212 | 36.2983 |
 
 <!-- cost end -->
 
@@ -761,3 +770,8 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 * Point in this validation run, 188.805 tokens/s and 56.0030504 ms first token. COMPLETE by tier, **missed** the explicit first-token limit here. Adapter 47.0365 ms, engine 51.409 ms, client overhead 4.594 ms above engine. Server and CPU teacher overlapped. Keep the prescribed full serving sweep separate as the gate run and record both measurements. Suspend only this run's background FP32 reconstruction during that sweep to avoid sharing host compute. No change to client, prompts or engine settings.
 * Sixteen users while a new 32768-token prompt arrived. At simultaneous vs staggered arrival, pre-existing users averaged 47.467/37.094 tokens/s, 744.280/563.759 total. After the first user finished, 15 still decoding, minimum 11.498/10.752 tokens/s vs 5 requested. Additional prompt first token 27.831/18.920 s including 21.051/10.178 s waiting for a free slot. No preemption.
 * 14f0682a647 CPU full L5–18 continuation completed in 32448.17 s (9.0134 h). L12 alone 13997.35 s with concurrent measurement jobs. Full layer 18 is the input to the rank-local K,V and suffix investigation at f048f8af9f1. Allow 15.4 h CPU plus the hold during the HTTP grid.
+
+#### Short evaluations and replay on 6b99aafd2d2
+
+* 20261227-132756 .2965 h including server startup and exit. GPQA-10 9/10, 90% (Wilson 95% 59.58–98.21%), card Diamond 84.8% on a larger set. One incorrect chemistry answer in the required format. 453.76 s, TTFT 347.61 ms, 72.779 tokens/s/user, 331.101 active total and 330.514 wall total, host sampling 0/34694. Pro 2/2 before and after audit, 100% (34.24–100%), card 59.4% on the full benchmark. 264.97 s, 298.82 ms, 174.294 tokens/s/user, 174.094 active total and 92.211 wall total, host 0/24433. [Floors, hit rates, preemptions and idle time](measurements/6b99aafd2d2-short.md). No missing or replayed prompt tokens. All 97 calls matched the default template. No caps. OpenLibrary restored a temporarily edited test before submission. Both proposals changed production code only, 59/59 and 60/60 required checks, no evidence of fetched solutions. [Audit details](evals/README.md) in 8cc99f9f2ff.
+* 20261227-134545 .1720 h, HTTP teacher replay 282.122 s and 19366/19366 forced steps on host by design. Both traces together 83 turns, 19,449 fixed tokens. Across all 2,549,219,328 logit entries compared to the previous serving build a92c409a7b6, 99.357% top-1 with 125 changes, 75 original ties, maximum original margin .375. KL .0005479/.0028684, maximum .057515. Task zero 14004 predictions, .0006201/.0031510. Task one 5445 predictions, .0003622/.0019381. This compares two hardware builds. Separately, HTTP vs original-weight CPU FP32 over task 0 turn 8, 488 predictions from positions 12692–13179, matched 485 (.99385), KL .00007730/.00039843. All 63,963,136 logits in the latter comparison exactly reproduced the cold and restored adapter. CPU comparison .011 h. The server stored restored center-shifted values in FP32 for this diagnostic.
