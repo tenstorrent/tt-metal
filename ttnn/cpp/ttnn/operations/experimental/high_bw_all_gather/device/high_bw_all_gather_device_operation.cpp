@@ -536,8 +536,7 @@ HighBwAllGatherDeviceOperation::program_factory_t HighBwAllGatherDeviceOperation
     return program_factory_t{HighBwAllGatherFabricFactory{}};
 }
 
-// Resolve mesh, fabric, sub-device and grid before launching the collective.
-static std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_build_operation_args(
+std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_build_operation_args(
     const Tensor& input_tensor,
     const ttnn::Tensor& output_tensor,
     int32_t dim,
