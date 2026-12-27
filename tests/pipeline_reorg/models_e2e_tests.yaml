@@ -1633,7 +1633,7 @@
     wh_llmbox_perf:
       timeout: 6
       tier: 1
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: e2e
 

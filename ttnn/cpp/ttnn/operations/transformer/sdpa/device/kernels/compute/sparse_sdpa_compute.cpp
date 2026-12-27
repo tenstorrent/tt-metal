@@ -240,16 +240,12 @@ template <uint32_t head_dim_t, uint32_t dst_size, uint32_t col_identity_cb, uint
 __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb, uint32_t cur_out_cb, uint32_t sbh) {
     // Pack untilize needs equal column blocks: the largest divisor of head_dim_t that DEST holds.
     constexpr uint32_t batch = column_batch_width(head_dim_t, dst_size);
-    // The caller's last ops vary; later rows switch between this function's own operands.
-    reconfig_data_format(col_identity_cb, cur_sum_cb);  // matmul: in1 -> srcA, in0 -> srcB
-    pack_reconfig_data_format(scratch_cb);
+    // The caller leaves both sources and the packer in the intermediate format. As in normalize_row_streaming,
+    // use scratch_cb for the format of the runtime-selected sum and output buffers.
     for (uint32_t s = 0; s < sbh; s++) {
         // 1/sum (first column) -> scratch_cb.
+        sdpa_maybe_reconfig_data_format<scratch_cb, col_identity_cb, scratch_cb, scratch_cb>();
         matmul_block_init(cur_sum_cb, col_identity_cb, 0, 1, 1, 1);
-        if (s > 0) {
-            reconfig_data_format(cur_out_cb, col_identity_cb, scratch_cb, cur_sum_cb);
-            pack_reconfig_data_format(out_rm_cb, scratch_cb);
-        }
         configure_single_tile_pack(scratch_cb);
         CircularBuffer(col_identity_cb).wait_front(1);
         CircularBuffer(cur_sum_cb).wait_front(1);
@@ -266,9 +262,9 @@ __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb
         sdpa_cb_pop_front_out_of_line(cur_sum_cb, 1);
 
         // out * bcast_cols(1/sum), untilized from DEST into this tile row of out_rm_cb.
-        reconfig_data_format(col_identity_cb, cur_out_cb, cur_sum_cb, scratch_cb);
+        sdpa_maybe_reconfig_data_format<col_identity_cb, scratch_cb, scratch_cb, scratch_cb>();
         mul_bcast_cols_init(cur_out_cb, scratch_cb);
-        pack_reconfig_data_format(scratch_cb, out_rm_cb);
+        sdpa_maybe_pack_reconfig_data_format<scratch_cb, out_rm_cb>();
         pack_untilize_dest_init<batch, head_dim_t>(out_rm_cb);
         CircularBuffer(cur_out_cb).wait_front(head_dim_t);
         CircularBuffer(scratch_cb).wait_front(1);
@@ -284,11 +280,11 @@ __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb
             tile_regs_release();
         }
         pack_untilize_uninit(out_rm_cb);
+        sdpa_maybe_pack_reconfig_data_format<out_rm_cb, scratch_cb>();
         sdpa_cb_push_back_out_of_line(out_rm_cb, head_dim_t);
         sdpa_cb_pop_front_out_of_line(scratch_cb, 1);
         sdpa_cb_pop_front_out_of_line(cur_out_cb, head_dim_t);
     }
-    pack_reconfig_data_format(out_rm_cb, scratch_cb);
 }
 
 ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
@@ -386,15 +382,14 @@ __attribute__((cold, noinline)) bool merge_split_tail(
     // max_prev / out_prev / sum_prev are empty here (consumed by this chunk, or never filled).
     recv_max.wait_front(Sqt);
     max_cur.wait_front(Sqt);
-    // The last chunk left both sources and the packer on BF16 intermediates (as cb_qk_im).
-    reconfig_data_format_srca(cb_qk_im, cb_recv_max);
-    pack_reconfig_data_format(cb_qk_im, max_prev.get_cb_id());
+    // cb_qk_im represents the format of the runtime-selected max, sum and output buffers.
+    sdpa_maybe_reconfig_data_format<cb_qk_im, cb_recv_max, cb_qk_im, cb_qk_im>();
     pack_reconfig_l1_acc(0);
     configure_single_tile_pack(max_prev.get_cb_id());
     max_block_sfpi(max_cur.get_cb_id(), cb_recv_max, max_prev.get_cb_id(), Sqt);
     out_prev.reserve_back(Sqt * vDHt);
     sum_prev.reserve_back(Sqt);
-    reconfig_data_format(cb_recv_max, out_cur.get_cb_id(), cb_qk_im, cb_corr);
+    sdpa_maybe_reconfig_data_format<cb_recv_max, cb_qk_im, cb_qk_im, cb_corr>();
     rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
         max_cur.get_cb_id(),
         max_prev.get_cb_id(),
@@ -426,6 +421,15 @@ __attribute__((cold, noinline)) bool merge_split_tail(
     sdpa_cb_pop_front_out_of_line(max_prev.get_cb_id(), Sqt);
     pack_to_unpack_sync();  // merged packs must be visible to normalize's unpack
     return true;
+}
+
+template <uint32_t scores, uint32_t... buffers>
+constexpr bool same_intermediate_format() {
+#ifdef TRISC_PACK
+    return ((pack_dst_format[scores] == pack_dst_format[buffers]) && ...);
+#else
+    return (!sdpa_unpack_format_changed<scores, buffers>() && ...);
+#endif
 }
 
 void kernel_main() {
@@ -477,6 +481,19 @@ void kernel_main() {
     constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_SUM);
     constexpr uint32_t cb_merge_ctrl = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_MERGE_CTRL);
 
+    // Split-K and normalization select the ping-pong buffers at runtime but check their formats at compile time.
+    static_assert(
+        same_intermediate_format<
+            cb_qk_im,
+            cb_max_a,
+            cb_max_b,
+            cb_sum_a,
+            cb_sum_b,
+            cb_out_a,
+            cb_out_b,
+            cb_recip_scratch>(),
+        "Sparse SDPA max, sum, output and reciprocal buffers must share the score tile format");
+
     constexpr uint32_t qsb =
         get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QUERY_SUBBLOCK);  // query tile-rows per DST group
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::PACKED_ROW_BYTES);
@@ -487,6 +504,7 @@ void kernel_main() {
     constexpr uint32_t k_chunk_keys = Skt * tt::constants::TILE_WIDTH;
     // Scaled KV: cb_k_in holds only the latent (= V) columns; RoPE lives in cb_k_rope_tile.
     constexpr uint32_t rope_DHt = DHt - vDHt;
+    constexpr uint32_t last_k_cb = scaled_kv ? cb_k_rope_tile : cb_k_in;
     constexpr uint32_t k_in_row_tiles = scaled_kv ? vDHt : DHt;
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
     // sub_exp packs qsb*sbw tiles into DST: full Skt width when one group fits, else one key-tile column at a time.
@@ -643,7 +661,7 @@ void kernel_main() {
             // K tilize also leaves the packer on its last output: cb_k_in (bfp8 for fp8 K), or the BF16 RoPE tiles for
             // scaled KV. Restore bf16 once per chunk for the downstream packs (cb_qk_im/max/sum/out share its
             // geometry); configure_pack_width in the qg loop refreshes only the MOP.
-            pack_reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im);
+            sdpa_maybe_pack_reconfig_data_format<last_k_cb, cb_qk_im>();
 
             const bool is_first = (chunk == 0);
             const bool is_last = (chunk == num_active_chunks - 1);
@@ -684,7 +702,7 @@ void kernel_main() {
                     // later group follows the previous group's BF16 intermediates.
                     if constexpr (q_groups > 1) {
                         if (qg > 0) {
-                            reconfig_data_format(cb_qk_im, cb_k_in, cb_qk_im, cb_q_in);
+                            sdpa_maybe_reconfig_data_format<cb_qk_im, cb_k_in, cb_qk_im, cb_q_in>();
                         }
                     }
                     if constexpr (scaled_kv) {
@@ -720,7 +738,7 @@ void kernel_main() {
                 {
                     // QK left srcA on K (its RoPE tiles for scaled KV), srcB on Q. The mask/reduce/sub_exp read
                     // cb_qk_im (srcA) + bf16 scalers (srcB); restore both to bf16.
-                    reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
+                    sdpa_maybe_reconfig_data_format<last_k_cb, cb_qk_im, cb_q_in, cb_scale>();
                     if (has_mask) {
                         qk_cb.wait_front((qg + 1) * qsb * KT_stride);  // band visible before the in-place mask
                         // Same mask for every query row of this group. cb_mask_part stays until popped after the group
@@ -770,7 +788,7 @@ void kernel_main() {
                     qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.
-                    reconfig_data_format(cb_qk_im, cb_k_in, cb_scale, cb_qk_im);
+                    sdpa_maybe_reconfig_data_format<cb_qk_im, cb_k_in, cb_scale, cb_qk_im>();
                     mm_no_mop_init_short_fidelity<k_fidelity>(
                         cb_qk_im, cb_k_in, /*transpose=*/false, pv_cols, pv_rows, Skt);
                     configure_row_pack_width(out_cur.get_cb_id(), pv_cols);
@@ -797,7 +815,8 @@ void kernel_main() {
                     // Flush PV's HELD out_cur packs (push_back deferred to after the group loop) so SALAD's
                     // L1-accumulate (!is_first) reads them; normalize reads post-push_back, so it is covered.
                     pack_to_unpack_sync();
-                    reconfig_data_format_srca(cb_k_in, cb_qk_im);  // PV left srcA in cb_k_in's format; restore bf16
+                    // PV left srcA in cb_k_in's format. Restore the intermediate format before SALAD.
+                    sdpa_maybe_reconfig_data_format<cb_k_in, cb_qk_im, cb_qk_im, cb_qk_im>();
                 }
 
                 // ===== SALAD flash combine (skip on the first chunk) =====

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "update_padded_kv_cache_device_operation.hpp"
-#include "chip_table_mesh_workload.hpp"
+#include "kv_cache_mesh_workload.hpp"
 #include "kv_cache_linearization.hpp"
 #include "kv_cache_metadata.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache.hpp"
@@ -25,7 +25,6 @@
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
-#include "ttnn/operations/experimental/deepseek_prefill/chip_position/chip_position_table.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache {
@@ -104,23 +103,12 @@ bool quantizes_latent(const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& t
     return tensor_args.cache.dtype() == DataType::FP8_E4M3 && tensor_args.input.dtype() == DataType::BFLOAT16 &&
            tensor_args.rope.has_value();
 }
-// The kernels' chip table entry for `coord`: its position on the linearized sp*tp axis.
+// The device's position on the linearized sp*tp axis.
 uint32_t linear_coord_of(
     const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args,
     const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args,
     const ttnn::MeshCoordinate& coord) {
     return kv_cache_linear_coord(tensor_args.cache, coord, args.cluster_axis, args.tp_axis);
-}
-
-// The whole-mesh chip table, if any; create_descriptor and create_mesh_workload both decide through this.
-std::optional<std::vector<uint32_t>> whole_mesh_chip_table(
-    const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args,
-    const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args) {
-    const auto& cache = tensor_args.cache;
-    return chip_lookup_table(
-        *cache.device(), cache.device_storage().get_coords(), [&](const ttnn::MeshCoordinate& coord) {
-            return linear_coord_of(args, tensor_args, coord);
-        });
 }
 
 // The window offset is not hashed, so its bounds are checked on every call, before anything divides by the
@@ -597,8 +585,7 @@ ttsl::hash::hash_t UpdatePaddedKvCacheDeviceOperation::compute_program_hash(
         tensor_args.slot_idx.has_value() ? tensor_args.slot_idx->memory_config() : MemoryConfig{},
         // A window's row count shapes the work split; its offset is a runtime arg patched on cache hits.
         has_input_window(args, input.padded_shape()[-2]),
-        written_input_rows(args, input.padded_shape()[-2]),
-        chip_mapping_hash(*cache.device(), cache.device_storage().get_coords()));
+        written_input_rows(args, input.padded_shape()[-2]));
 }
 
 tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFactory::create_descriptor(
@@ -616,10 +603,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     auto* device = input.device();
     const bool has_metadata = tensor_args.slot_idx.has_value();
     const bool has_valid = tensor_args.valid_global.has_value() || args.valid_global.has_value();
-    // linear_coord comes from the whole-mesh chip table, else (a per-chip program) common arg 0, which keeps it out
-    // of the compile-time args so every chip shares one kernel binary. Nothing else uses `coord`.
-    const std::vector<uint32_t> chip_table = whole_mesh_chip_table(args, tensor_args).value_or(std::vector<uint32_t>{});
-    const uint32_t linear_coord = chip_table.empty() ? linear_coord_of(args, tensor_args, coord) : 0;
+    const uint32_t linear_coord = linear_coord_of(args, tensor_args, coord);
 
     const auto& cache_shape = cache.padded_shape();
     const auto& input_shape = input.padded_shape();
@@ -815,9 +799,8 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     writer_kernel.compile_time_args = std::move(writer_compile_args);
     writer_kernel.config = WriterConfigDescriptor{};
 
-    // Common rt-args: per-chip kernel inputs for on-device update_idxt + start_id derivation. Indices
-    // 0-7 are structural (constant for this cached program): linear_coord (0 with a chip table, which then holds
-    // it)/linear_factor/chunk_local_t are this chip's position on the linearized sp*tp axis, layer_idx is hashed.
+    // Common rt-args: per-chip kernel inputs for on-device update_idxt + start_id derivation.
+    // Word 0 is the device rank. Words 1-7 are shared across the range.
     // Indices 8 and 9 carry the per-call values that override_runtime_arguments patches on cache hits (the
     // buffer-binding fast path leaves them stale otherwise): metadata path -> [8]=slot_idx tensor's raw DRAM address,
     // [9]=kv_actual_global tensor's raw DRAM address; scalar path -> [8]=slot_idx, [9]=kv_actual_global.
@@ -896,14 +879,9 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     writer_kernel.named_compile_time_args.emplace_back("quantize_scale_tiles_cb", kQuantScaleTilesCbIndex);
     writer_kernel.named_compile_time_args.emplace_back("quantize_scale_scratch_cb", kQuantScaleScratchCbIndex);
     writer_kernel.named_compile_time_args.emplace_back("quantize_rope_cb", kQuantRopeOutCbIndex);
-    // The chip table (size 0 without one) follows the other compile-time args (cache_dataflow_helpers.hpp).
     for (KernelDescriptor* kernel : {&reader_kernel, &writer_kernel}) {
         kernel->named_compile_time_args.emplace_back("quantize_latent", static_cast<uint32_t>(quantize));
         kernel->named_compile_time_args.emplace_back("quantize_blocks_per_row", quant_blocks_per_row);
-        kernel->named_compile_time_args.emplace_back(
-            "chip_table_offset", static_cast<uint32_t>(kernel->compile_time_args.size()));
-        kernel->named_compile_time_args.emplace_back("chip_table_size", static_cast<uint32_t>(chip_table.size()));
-        kernel->compile_time_args.insert(kernel->compile_time_args.end(), chip_table.begin(), chip_table.end());
     }
     const uint32_t g1_numcores = core_group_1.num_cores();
 
@@ -975,11 +953,7 @@ UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::create_mesh_workload(
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output) {
-    if (!whole_mesh_chip_table(args, tensor_args).has_value()) {
-        return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output);
-    }
-    return create_chip_table_mesh_workload<descriptor_adapter_t, ProgramFactory>(
-        args, tensor_coords, tensor_args, output);
+    return create_kv_mesh_workload<descriptor_adapter_t, ProgramFactory>(args, tensor_coords, tensor_args, output, 2);
 }
 
 void UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_arguments(

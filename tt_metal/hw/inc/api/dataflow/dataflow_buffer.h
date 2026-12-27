@@ -253,7 +253,8 @@ public:
     uint16_t get_consumer_share() const;
     // Spacing between the entries of one op (1 = contiguous). Only a STRIDED side facing BLOCKED
     // consumers/producers has a stride > 1. copy_tile / pack_tile apply it to their tile index
-    // themselves (llk_unpack_A / llk_pack); raw L1 reads and DM NoC transfers multiply by it.
+    // themselves (llk_unpack_A / llk_pack); DM NoC transfers (offset_bytes) multiply by it, and so do
+    // raw L1 reads except on a bank-major ring (see get_read_ptr).
     uint16_t get_producer_stride_tiles() const;
     uint16_t get_consumer_stride_tiles() const;
 
@@ -392,7 +393,7 @@ public:
     }
 #endif
 
-#endif // DFB_DESCRIPTORS_DEFINED
+#endif  // DFB_DESCRIPTORS_DEFINED
 
 #ifdef COMPILE_FOR_TRISC
     uint32_t get_tile_address(uint32_t tile_index);
@@ -422,18 +423,53 @@ public:
     // transfers (pass the DFB).
     // On Quasar DM, this returns the uncached alias temporarily until we figure out a long term
     // cache strategy.
+    // On a bank-major BLOCKED ring on Quasar only the cursor's entry is at this address; a compute kernel
+    // reads the other entries of an op through get_tile_address and writes them with pack_tile.
     uint32_t get_write_ptr() const { return get_write_ptr_impl() + L1_UNCACHED_OFFSET; }
     uint32_t get_read_ptr() const { return get_read_ptr_impl() + L1_UNCACHED_OFFSET; }
+
+#if defined(COMPILE_FOR_TRISC) && defined(ARCH_QUASAR) && (defined(UCK_CHLKC_UNPACK) || defined(UCK_CHLKC_PACK))
+    // Quasar operand at this hart's current cursor (read cursor on unpack, write cursor on pack), in tile units.
+    // The cursor counts DFB entries; an entry may hold several tiles (e.g. one tilize block), so scale by tiles per
+    // entry.
+    template <typename Operand>
+    [[nodiscard]] Operand operand_at_cursor() const {
+        static_assert(Operand::tile_words != 0, "DataflowBuffer operand: this format has no L1 tile size");
+        const auto& dfb = local_dfb_interface_;
+#ifdef UCK_CHLKC_UNPACK
+        std::uint32_t tile_idx = dfb.tc_slots[dfb.tc_idx].rd_entry_idx;
+#else
+        std::uint32_t tile_idx = dfb.tc_slots[dfb.tc_idx].wr_entry_idx;
+#endif
+        const std::uint32_t tiles_per_entry = dfb.entry_size / Operand::tile_words;
+        ASSERT(tiles_per_entry != 0 && tiles_per_entry * Operand::tile_words == dfb.entry_size);
+        // A stride of several multi-tile entries is not one tile step: only contiguous rings may hold more.
+        ASSERT(tiles_per_entry == 1 || dfb.stride_size_tiles == 1);
+        tile_idx *= tiles_per_entry;
+        ASSERT(tile_idx <= 0xFFFF);  // LLKOperand::entry_idx is 16 bits
+        return Operand{dfb.tc_slots[0].base_addr, tile_idx, dfb.stride_size_tiles};
+    }
+#endif
 
 #ifdef COMPILE_FOR_TRISC
     // Returns the LLKOperand pointing to the front (reading address) of the DFB
     // Functionalities meant to be used with LLKOperand for LLK 2.0
+    // Take the operand after wait_front(n) and before pop_front(): it names the waited entries.
+    // Quasar: {ring base (one buffer descriptor covers the ring), current read tile, stride in tiles}, no -1.
     //
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<dfb::token>)
     template <typename Operand>
     [[nodiscard]] Operand front() const {
-#if DFB_IS_COMPUTE_MATH
+#ifdef ARCH_QUASAR
+#ifdef UCK_CHLKC_UNPACK
+        return operand_at_cursor<Operand>();
+#else
+        // The 2.0 ops read the front on the unpack TRISC only. The SFPU thread can also own a DFB end; its case gets
+        // added with the first SFPU-thread 2.0 op.
+        return Operand{0};
+#endif
+#elif DFB_IS_COMPUTE_MATH
         return Operand{0};
 #else
         return Operand{(get_read_ptr_impl() >> (4 - cb_addr_shift)) - 1};
@@ -442,12 +478,22 @@ public:
 
     // Returns the LLKOperand pointing to the back (writing address) of the DFB
     // Functionalities meant to be used with LLKOperand for LLK 2.0
+    // Take the operand after reserve_back(n) and before push_back(): it names the reserved entries.
+    // Quasar: {ring base (one buffer descriptor covers the ring), current write tile, stride in tiles}, no -1.
     //
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<dfb::token>)
     template <typename Operand>
     [[nodiscard]] Operand back() const {
-#if DFB_IS_COMPUTE_MATH
+#ifdef ARCH_QUASAR
+#ifdef UCK_CHLKC_PACK
+        return operand_at_cursor<Operand>();
+#else
+        // The 2.0 ops write the back on the pack TRISC only. The SFPU thread can also own a DFB end; its case gets
+        // added with the first SFPU-thread 2.0 op.
+        return Operand{0};
+#endif
+#elif DFB_IS_COMPUTE_MATH
         return Operand{0};
 #else
         return Operand{(get_write_ptr_impl() >> (4 - cb_addr_shift)) - 1};
@@ -489,14 +535,18 @@ private:
     void wait_front_impl(uint16_t num_entries);
     void pop_front_impl(uint16_t num_entries);
     uint32_t get_write_ptr_impl() const;
-    uint32_t get_read_ptr_impl()  const;
+    uint32_t get_read_ptr_impl() const;
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC) && !DFB_IS_COMPUTE_MATH
+    // DFB_TRISC_ROLE_* bits: the kernel's compile-time table when it has this DFB, else the runtime mask.
+    uint8_t trisc_roles() const;
+#endif
 
     // On a TRISC, set this thread's counters to the PrefetcherPipe's saved position.
     template <dfb::AccessPattern TokPap, dfb::AccessPattern TokCap>
     void align_relay_to_prefetcher_pipe([[maybe_unused]] RelayDFBBindingToken<TokPap, TokCap> token) {
 #if defined(COMPILE_FOR_TRISC) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_ISOLATE_SFPU)
         if (token.prefetcher_pipe_id() != RelayDFBBindingToken<TokPap, TokCap>::NO_PREFETCHER_PIPE) {
-            experimental::align_local_dfb_to_prefetcher_pipe_slot(
+            ::experimental::align_local_dfb_to_prefetcher_pipe_slot(
                 logical_dfb_id_, token.prefetcher_pipe_id(), get_consumer_share());
         }
 #endif
@@ -511,6 +561,8 @@ private:
     // NOC APIs do not accept uncached addresses, but this is private so not exposed to kernels.
     uint32_t get_noc_write_addr() const { return get_write_ptr_impl(); }
     uint32_t get_noc_read_addr() const { return get_read_ptr_impl(); }
+    // L1 address of the entry at page-order address `addr`.
+    uint32_t entry_addr(uint32_t addr) const;
 
 #ifndef COMPILE_FOR_TRISC
     friend struct noc_traits_t<DFB_CLASS>;
@@ -548,12 +600,10 @@ private:
     // on every RR TC this object owns. After push_back(N) in the relay loop, the
     // outstanding gap is those N entries.
     void wait_relay_consumer_caught_up() const;
-#endif // !COMPILE_FOR_TRISC
-#endif // ARCH_QUASAR
+#endif  // !COMPILE_FOR_TRISC
+#endif  // ARCH_QUASAR
 
-    constexpr uint32_t address_units_to_bytes(uint32_t units) const {
-        return units << cb_addr_shift;
-    }
+    constexpr uint32_t address_units_to_bytes(uint32_t units) const { return units << cb_addr_shift; }
 
     uint16_t logical_dfb_id_;
 

@@ -28,7 +28,7 @@ TT_FATAL(!input_tensor_kv.has_value(), "KV tensor cannot be passed in when shard
 ```
 Write:
 ```cpp
-TT_FATAL(!input_tensor_kv.has_value(), "Invalid operation: KV tensor should not be provided when the input tensor is sharded. Please ensure that the KV tensor is only used in non-sharded configurations.");
+TT_FATAL(!input_tensor_kv.has_value(), "Invalid operation: KV tensor should not be provided when the input tensor is sharded. Ensure that the KV tensor is only used in non-sharded configurations.");
 ```
 
 ### 3. Include Relevant Information
@@ -49,18 +49,18 @@ Stating what went wrong without providing guidance on how to fix it can be frust
 
 Instead of:
 ```cpp
-TT_FATAL(head_size % TILE_WIDTH != 0, "Head size is invalid.");
+TT_FATAL(head_size % TILE_WIDTH == 0, "Head size is invalid.");
 ```
 Write:
 ```cpp
-TT_FATAL(head_size % TILE_WIDTH != 0, "Invalid head size: {}. The head size must be a multiple of tile width ({}). Please adjust the dimensions accordingly.", head_size, TILE_WIDTH);
+TT_FATAL(head_size % TILE_WIDTH == 0, "Invalid head size: {}. The head size must be a multiple of tile width ({}). Adjust the dimensions accordingly.", head_size, TILE_WIDTH);
 ```
 
 ## Good Example
 This message clearly states the problem, includes the actual value of head_size, and offers guidance on how to fix it.
 ```cpp
 TT_FATAL(head_size % TILE_WIDTH == 0,
-         "Invalid head size: {}. The head size must be a multiple of the tile width ({}). Please adjust the dimensions accordingly.",
+         "Invalid head size: {}. The head size must be a multiple of the tile width ({}). Adjust the dimensions accordingly.",
          head_size, TILE_WIDTH);
 ```
 

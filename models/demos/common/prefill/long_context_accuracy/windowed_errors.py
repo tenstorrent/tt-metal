@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Windowed errors for long-context accuracy: per-row sums, fixed row windows, trends and the per-row NRMSE floor.
+"""Windowed errors for long-context accuracy: per-row sums, fixed row windows and trends.
 
 A device result over a long prompt is scored chunk by chunk without holding its rows: each chunk becomes per-row
 FP64 sufficient statistics (``row_sums``), from which the NRMSE, PCC and absolute RMS error of any set of rows follow
@@ -107,17 +107,6 @@ def cross_sums(sums: torch.Tensor) -> torch.Tensor:
 def gain(sums: torch.Tensor) -> float:
     """The least-squares gain ``Σxy / Σyy`` of the device values x on the golden y over the rows of ``sums``."""
     return float(cross_sums(sums).sum() / sums[:, SUM_YY].sum())
-
-
-# A golden's per-row NRMSE floor is this fraction of its median row norm (``nrmse_floor``).
-NRMSE_FLOOR_FRACTION = 0.01
-
-
-def nrmse_floor(slice_norms: torch.Tensor) -> float:
-    """NRMSE denominator floor for a golden whose slices have these norms: 1% of their median."""
-    if slice_norms.numel() <= 1:
-        return 0.0
-    return NRMSE_FLOOR_FRACTION * float(slice_norms.to(torch.float64).median())
 
 
 def floored_nrmse(e2: torch.Tensor, yy: torch.Tensor, floor: float) -> torch.Tensor:
