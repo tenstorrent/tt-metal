@@ -73,13 +73,25 @@ void kernel_main() {
             for (uint32_t f = 0; f < 2; ++f) {
                 const uint32_t src = B + KTOK + t * 64 + f * 32, o = face_row(t, f, r);
                 noc_async_write_one_packet(src, get_noc_addr(lp + o), 32);
+#ifndef KV_LATE
                 noc_async_write_one_packet(src, page(pg, o), 32);
+#endif
             }
         }
         noc_async_write_barrier();
         *L(B + S_KWIN) = y.seq;
+#ifdef KV_LATE  // the window is complete without the copy in DRAM. Only this RISC reads that one, in the next step, and other programs behind this one: the item ends with a barrier
+#ifdef KV_HOLD  // tests: much later than it could be
+        for (const uint32_t t = get_timestamp_32b(); get_timestamp_32b() - t < KV_HOLD;);
+#endif
+        for (uint32_t t = 0; t < KNQ; ++t)
+            for (uint32_t f = 0; f < 2; ++f) noc_async_write_one_packet(B + KTOK + t * 64 + f * 32, page(pg, face_row(t, f, r)), 32);
+#endif
         for (uint32_t d = 0; d < 16; d += K_CT) {
             cb_wait_front(SIG_A, 1);
+#ifdef KV_LATE
+            if (d + K_CT == 16) noc_async_writes_flushed();  // KTOK is written again for the next window layer, which needs this output
+#endif
             send_out(B, wcore, me, 0, d, d + K_CT == 16);
             cb_pop_front(SIG_A, 1);
         }

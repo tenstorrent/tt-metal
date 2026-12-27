@@ -73,6 +73,9 @@ class Roles:
         self.own = free[:32]
 
 
+SWITCHES = dict(late=[("KV_LATE", "1")])  # HY41_STEP16=late: the new token's rows go to DRAM behind the marks others wait for; off until it has passed (DECODE16.md, "Late writes")
+
+
 def defines(items, bail=0):
     """of every kernel; also for tools/stack_build.py"""
     if os.environ.get("HY41_SPARSE", "2") != "2":
@@ -80,6 +83,8 @@ def defines(items, bail=0):
     if os.environ.get("HY41_SUM", "1") not in ("0", "1") or os.environ.get("HY41_ROT", "4") not in ("1", "4"):
         raise ValueError("HY41_SUM: 0 or 1 (the default); HY41_ROT: 1 or 4 (the default); see DECODE16.md")
     d = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
+    d += [x for s in os.environ.get("HY41_STEP16", "").split(",") if s for x in SWITCHES[s]]
+    d += [("KV_HOLD", os.environ["HY41_KV_HOLD"])] if "HY41_KV_HOLD" in os.environ else []  # tests: cycles that these writes are held back
     d += [("HAS_DSA", str(2 * int(any(k == DSA for k, _ in items))))]  # 2: all users at once (1 was the deleted first version)
     return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), *([("U_GWRONG", "1")] if os.environ.get("HY41_GUESS_WRONG") == "1" else []), ("U_SUM", os.environ.get("HY41_SUM", "1")), ("U_ROT", os.environ.get("HY41_ROT", "4"))] + [("V_COUNT", "1")] * (os.environ.get("HY41_COUNT") == "1")
 

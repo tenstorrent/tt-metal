@@ -47,12 +47,28 @@ struct Attend {
         const uint32_t r = pos & 3, d = unit(s) + r * 32;
         const uint64_t p = page(G) + r * 32;
         wait_tag(B + URDY, seq);
+#ifdef KV_LATE  // attend() needs the row in its unit only. The one in the pool: own_dram, behind the mark
+        (void)p;
+        for (uint32_t i = 0; i < 36; ++i) noc_async_write_one_packet(B + UTOK + i * 32, get_noc_addr(d + (i >> 1) * 2048 + (i & 1) * 512), 32);
+#else
         for (uint32_t i = 0; i < 36; ++i) {
             noc_async_write_one_packet(B + UTOK + i * 32, get_noc_addr(d + (i >> 1) * 2048 + (i & 1) * 512), 32);
             noc_async_write_one_packet(B + UTOK + i * 32, p + i * 128, 32);
         }
+#endif
         noc_async_write_barrier();
     }
+#ifdef KV_LATE
+    // Who could read it: this RISC in the next step (fetch of the open group), a prefill, snapshot or one-user step behind this one. All of them are other programs,
+    // and this one ends behind noc_async_full_barrier. UTOK is written again for the next attention layer, which needs this one's output, sent after the flush here
+    void own_dram(uint32_t G) const {
+#ifdef KV_HOLD  // tests: much later than it could be
+        for (const uint32_t t = get_timestamp_32b(); get_timestamp_32b() - t < KV_HOLD;);
+#endif
+        for (uint32_t i = 0; i < 36; ++i) noc_async_write_one_packet(B + UTOK + i * 32, page(G) + (pos & 3) * 32 + i * 128, 32);
+        noc_async_writes_flushed();
+    }
+#endif
     // Reading the units. A batch is BG groups, BP parts of 4; two batches fit. RISC 1 takes a batch's parts from the front as soon as the
     // list is there, RISC 0 (it brings the query meanwhile) from the back, also while it waits: `Ahead`. Who takes a part says so first:
     // the front looks at the back's claims before it claims, the back after it, so a part can be read twice, but never by nobody.
@@ -139,6 +155,9 @@ struct Attend {
                 d[3] = vs::tag(seq, b + 1);
             }
             give(rd);
+#ifdef KV_LATE
+            if (own) own_dram(l[end]);
+#endif
             if (last) {
                 for (uint32_t i = 0; i < (b ? 2u : 1u); ++i) take(fr);
                 return;
