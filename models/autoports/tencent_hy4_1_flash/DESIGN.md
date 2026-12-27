@@ -197,3 +197,31 @@ The current page's rows were written by this same RISC in earlier items, each of
 (b) `o` over 3e-2 on the worst head in ten cases from 32,768 on, 1.4e-1 to 2.0e-1 at 1,048,576. The inputs there are 4,096 tokens put behind each other. The kernel is told the token's real position and rotates the new row for it; the test's reference took the row of the source token, rotated for position 4,095. Computed on the host in fp64 with bf16 inputs, the right row against the wrong reference gives 1.4e-1, 1.8e-1, 1.9e-1, 1.9e-1 and 2.0e-1 in the five cases
 at 1,048,576: the device's numbers, case by case, also at 131,072 and 32,768. Against a reference with the right row the same computation gives at most 1.9e-2 there and 3.0e-2 over all. So the error of the kernel at 1,048,576 is not shown to grow; the run with the corrected reference has to show it. The test had left the check of the written row out above 4,096 tokens for the same reason; it is in for all lengths now.
 Limits as before (3e-2 for `o`). The new run takes both builds in one process, each case one behind the other, and compares sums, divisors, latents, keys and chosen groups bit for bit.
+
+### ring + dsa on real pages, 12:34Z (work/logs/1227_111516_spec.log, ca3a8301fe2)
+1,046,528 tokens of one text read, every block its own. Base against base equal; ring + dsa equal in all tokens and logits at four contexts (256 steps on the text, 256 free, 8 behind a prefill and 8 on a snapshot; at the longest context the steps only). Sampled free steps, ms, 3 rounds of 240, mean over the positions (the range over stretches of 16 positions):
+
+| | 4,096 | 32,768 | 131,072 | 1,046,528 |
+|---|---|---|---|---|
+| before | 6.243 | 6.329 | 6.753 | 8.540 |
+| ring + dsa | 6.143 (5.94-6.63) | 6.165 (6.00-6.65) | 6.519 (6.35-7.01) | 6.946 (6.78-7.44) |
+| difference | -0.101 | -0.164 | -0.234 | -1.594 |
+
+The 7.81 and 8.34 ms measured before at 1,048,576 were on repeated blocks; 8.54 is the number for a text of its own. dsa alone was not run on real pages; ring alone gives -0.16 on repeated ones, so about 1.4 ms of the 1.59 are dsa's.
+Parts with ring + dsa, ms, mean of 16 steps, one in every 16 positions, chip 0; weights are read ahead, so a floor can lie above its item's time:
+
+| Part | 4,096: measured | floor | gap | 32,768: measured | floor | gap | 131,072: measured | floor | gap | 1,046,528: measured | floor | gap |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| window attention, 30 | 1.705 | 2.167 | -0.462 | 1.707 | 2.167 | -0.460 | 1.785 | 2.167 | -0.382 | 1.809 | 2.167 | -0.358 |
+| sparse attention, 12 | 0.945 | 0.473 | 0.472 | 0.959 | 0.484 | 0.476 | 1.188 | 0.521 | 0.667 | 1.606 | 0.864 | 0.742 |
+| experts, 41 | 3.058 | 1.840 | 1.218 | 3.057 | 1.840 | 1.217 | 3.107 | 1.840 | 1.267 | 3.090 | 1.840 | 1.250 |
+| dense, 1 | 0.047 | 0.066 | -0.019 | 0.046 | 0.066 | -0.020 | 0.046 | 0.066 | -0.020 | 0.047 | 0.066 | -0.020 |
+| start with the embedding, 1 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 |
+| engram, 4 | 0.187 | 0.049 | 0.138 | 0.187 | 0.049 | 0.138 | 0.184 | 0.049 | 0.135 | 0.181 | 0.049 | 0.132 |
+| head and sampler, 1 | 0.151 | 0.193 | -0.041 | 0.152 | 0.193 | -0.041 | 0.152 | 0.193 | -0.040 | 0.152 | 0.193 | -0.041 |
+| between steps, 1 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 | 0.069 | 0.000 | 0.069 |
+| sum | 6.175 | 4.788 | 1.387 | 6.189 | 4.799 | 1.390 | 6.542 | 4.836 | 1.706 | 6.965 | 5.179 | 1.786 |
+| the step on the host's clock | 6.152 (+0.37 %) | as built 5.109 |  | 6.173 (+0.26 %) | as built 5.120 |  | 6.527 (+0.24 %) | as built 5.157 |  | 6.958 (+0.11 %) | as built 5.500 |  |
+
+**The choice of groups with the corrected test, 12:46Z (95ad4f692c5, work/logs/1227_123609_spec.log):** all 40 cases pass, today's code and DSA_FAST one behind the other: exact choice from the device's scores, every path taken, and sums, divisors, latents, keys and chosen groups equal in every bit. `o` on the worst head at 1,048,576: 1.1e-2 to 1.7e-2 (limit 3e-2; largest over all lengths 2.9e-2), so its error does not grow with the position. The rows written: 0 values off at every length.
+ring and dsa are on by default from here on (HY41_STEP1= without a name turns them off). The soak of the build is still to come.

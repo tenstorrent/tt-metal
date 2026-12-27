@@ -63,7 +63,7 @@ def main(out, bits, times, todo, how):
     os.environ.setdefault("HY41_SIXTEEN", "0")
     os.environ.setdefault("HY41_PREFILL", "2048")
     os.environ["HY41_POOL_TOKENS"], os.environ["HY41_SPEC"] = str(P + 12288), "0"
-    assert not os.environ.get("HY41_STEP1")
+    os.environ["HY41_STEP1"] = ""  # base: none of the switches, also those that are on by default
     ids, bad, res = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][: P + 2056]].astype(np.int32), 0, {}
     with mesh("FABRIC_1D_RING", trace=600_000_000) as m:
         plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
