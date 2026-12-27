@@ -87,7 +87,9 @@ def _check_projections(layers, width):
                 assert kwargs["cluster_axis"] == 1 and kwargs["num_links"] == 2
                 assert all(t.dtype == ttnn.bfloat16 for t in (y if isinstance(y, (list, tuple)) else [y]))
                 assert plan["schedule"] == "ring_balanced"
-                actual[k, n, plan["math_fidelity"]] += 1
+                config = kwargs.get("compute_kernel_config")
+                fidelity = ttnn.MathFidelity.HiFi2 if config is None else config.math_fidelity
+                actual[k, n, fidelity.name] += 1
             return y
 
         return invoke

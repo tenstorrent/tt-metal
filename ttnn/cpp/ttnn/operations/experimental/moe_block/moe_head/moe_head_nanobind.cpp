@@ -34,15 +34,7 @@ void bind_head_plan(nb::module_& mod) {
         .def("__repr__", [](const HeadLayout& layout) { return describe_layout(layout); });
 
     nb::class_<HeadPlanned> planned(mod, "HeadPlanned", "A sized layout and its predicted time (us).");
-    planned.def_ro("layout", &HeadPlanned::layout)
-        .def_ro("predicted_us", &HeadPlanned::predicted_us)
-        .def_prop_ro("parts", [](const HeadPlanned& p) {
-            nb::dict parts;
-            for (const auto& [name, value] : p.parts) {
-                parts[name.c_str()] = value;
-            }
-            return parts;
-        });
+    planned.def_ro("layout", &HeadPlanned::layout).def_ro("predicted_us", &HeadPlanned::predicted_us);
 
     nb::class_<HeadFit> fit(mod, "HeadFit", R"doc(
         plan_moe_head's answer: ok, planned (best first), reason (the requirement that failed, with its numbers and
