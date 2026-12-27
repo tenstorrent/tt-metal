@@ -43,6 +43,8 @@ if __name__ == "__main__":
                 lp.append(int(at[i])); lx.append(torch.from_numpy(x[i]).half())
         ok = set(pos.tolist()); o = [i for i in np.argsort(lp, kind="stable") if lp[i] in ok]  # the stretches have a few unscored tokens
         x = torch.stack([lx[i] for i in o])
+        if os.environ.get("SAVE"):  # the logits, for a paired comparison of two builds
+            torch.save((torch.tensor([lp[i] for i in o]), x), os.environ["SAVE"])
         C.report({t["name"]: C.compare_text(REF, t["name"], x, torch.tensor([lp[i] for i in o]))})
         g.close()
     finally:

@@ -317,8 +317,8 @@ blocks passed on in chains. The table by part below is from before the last two.
 | 1048576 | 513 and 518, twice in a row (2026-12-27, b14's device code; 521 through the server) | 193.7 | 38 % | 51 % (991 MHz) |
 
 **The clock:** every chip runs at its power limit (114 to 125 W measured near the start of a prompt, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. A prompt of 1M tokens
-is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an estimate from a run of
-under a minute at 1233 MHz; the same estimate right after the two full runs gives 516 s at 988 MHz. So a board that has worked for minutes is slower than a rested one; why (temperature, most likely) is being measured. Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
+is no different: over its 513 s the four chips settle at 1048, 985, 1025 and 893 MHz (samples 124 to 143 W), and the slowest sets the pace. The 391 s reported here before were an
+estimate at 1233 MHz behind a KV cache of zeros. Multiplying zeros takes less power: the same chunk at the end of a 1M prompt takes 316 and 321 ms (155, 158 J) behind zeros and 414 and 426 ms (206, 211 J) behind real keys and values, measured in turns (tests/test_prefill_power.py). Only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
 tokens instead of 256 costs more energy (31.9 against 30.4 J per chunk).
 
 The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one run of a 4-layer program times 13 ("-": no matmuls, should be hidden):

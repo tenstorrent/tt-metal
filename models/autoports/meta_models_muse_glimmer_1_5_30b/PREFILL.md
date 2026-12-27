@@ -34,8 +34,9 @@ tiles = the defaults. FPU floor: attention's matmuls at HiFi3, feed-forward at H
 | 131072 | 22.3-22.4 | 1030-1037 | 8.42 | 38 % | 49 % |
 | 1048576 | 440 (estimate, too low: see below) | 1254 | 193.7 | 44 % | 47 % |
 
-1048576 is integrated from bursts of eight 512-token chunks at 17 starts; the same method gives 22.4 s at 131072. **It does not hold at 1M** (2026-12-27): with today's defaults it gave 391 s at 1233 MHz on a rested board; the whole prompt from start to end takes 513 and 518 s
-at 991 and 986 MHz, and the same bursts right after that give 516 s at 988 MHz. So the method is right and the clock is not: it depends on what the board did in the minutes before. Every estimate at 1048576 in this file is from a rested board: compare them with each other in cycles, not with a served prompt. In the build served before the ring of 6
+1048576 is integrated from bursts of eight 512-token chunks at 17 starts; the same method gives 22.4 s at 131072. **It does not hold at 1M** (2026-12-27): with today's defaults it gave 391 s at 1233 MHz; the whole prompt from start to end takes 513 and 518 s
+at 991 and 986 MHz, and the same bursts right after that, behind the cache those runs had written, 516 s at 988 MHz. The bursts of the estimate had read a cache of zeros, which takes less power, and power sets the clock (below, "Behind real keys and values").
+Every estimate at 1048576 in this file is of that kind: compare them with each other in cycles, not with a served prompt. In the build served before the ring of 6
 blocks, short exp and half sections (79feb21b193): 0.0230 / 0.505 / 4.58 / 24.1-24.3 / 619 s.
 
 Parts, time / own floor, seconds at 1350 MHz: stage stamps of a 4-layer program (3 sliding layers, 1 global), one run, times 13, interpolated over
@@ -503,6 +504,20 @@ tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the m
 - Waiting is almost free (tests/probe_poll_power.py, 42150331869+; the whole grid, 1350 MHz, 0.84 V, mean of the chips): all RISCs asleep 65.4 W, all polling L1 as
   cb_wait_front does 67.0 W (data movement 0.2, compute 1.0), with 32 nops between polls 65.9, 256 nops 65.5. Quieter waits could give 1.6 W of 125, so about 1 %:
   not built. The other result: 65 W per chip are base power at full clock, before any work.
+- **Behind real keys and values** (2026-12-27, START=1047552: the last 512 tokens of a 1M prompt; all four chips at 121 to 131 W; two values: measured twice, zeros and real in turns; 64 to 79 C, the later run 3 % slower):
+
+| run | ms per 512 tokens | J per chunk | slowest chip, MHz |
+|---|---|---|---|
+| cache of zeros | 316, 321 | 155, 158 | 1252, 1229 |
+| real keys and values | 414, 426 | 206, 211 | 951, 925 |
+| scores and value sums at HiFi2 | 366 | 184 | 993 |
+| no exp | 390 | 200 | 920 |
+| no score products | 325 | 158 | 1086 |
+| no value sums | 337 | 168 | 1055 |
+| blocks only received | 218 | 101 | 1291 |
+| no blocks (cache of zeros) | 68 | 33 | 992 |
+
+  So at 1M the energy counts too: score products about 50 J, value sums 40, carrying the blocks 68, everything that does not depend on the position 33.
 - Earlier guess (499432b1142), power limit "not proven": now settled for this load.
 
 Reading each weight once per 512 tokens (estimate, not built). One pass is 6.73 GB per chip, 13.2 ms. What it costs in energy, four chips:
