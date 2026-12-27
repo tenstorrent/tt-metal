@@ -131,9 +131,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
         (dst_index + params.CT_DIM <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
         "compressed_custom_mm: CT_DIM output tiles overrun the Dest section");
     // One execute per execute call of the unpack thread, all of them into the same Dest tiles.
-    const std::uint32_t kt_dim_per_call = params.KT_DIM / params.NUM_EXECUTE_CALLS;
+    //
+    // With more than one call the math thread is held back in front of every execute, as in the Blackhole test of this
+    // op, so that the unpack thread runs ahead of math until the hardware stops it. A call with enough tiles fills the
+    // ARG FIFO, and the store of the next entry is held until math takes a tile. A shorter call is pushed whole, and
+    // with INIT_PER_CALL the entries of the second call can follow before the uninit of the first has turned the ARG
+    // FIFO off. Either way the end of a call comes while math is still behind. A single call runs with the timing the
+    // two threads have.
+    constexpr std::uint32_t math_hold_back_cycles = 2000;
+    const std::uint32_t kt_dim_per_call           = params.KT_DIM / params.NUM_EXECUTE_CALLS;
     for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
     {
+        if (params.NUM_EXECUTE_CALLS > 1)
+        {
+            const std::uint64_t hold_back_start = ckernel::read_wall_clock();
+            while (ckernel::read_wall_clock() - hold_back_start < math_hold_back_cycles)
+            {
+            }
+        }
         _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, params.CT_DIM);
     }
     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();

@@ -2525,7 +2525,10 @@ class TILE_COUNT(RuntimeParameter):
 class NUM_EXECUTE_CALLS(RuntimeParameter):
     """Split the work of a test kernel's op over back to back execute calls.
 
-    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel.
+    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel. With more than one,
+                           the test kernel holds math back before each call, so the unpacker runs
+                           ahead of math and reaches the next call while math is still on the one
+                           before.
     ``INIT_PER_CALL``      every call gets the init and the uninit of the op too. Otherwise all
                            calls run between one init and one uninit.
     """
