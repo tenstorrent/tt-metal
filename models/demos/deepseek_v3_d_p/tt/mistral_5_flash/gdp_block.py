@@ -226,7 +226,7 @@ class FlashGDP:
         length = self.rows if length is None else length
         if start < 0 or start % CHUNK_START_ALIGN or not 0 < length <= self.rows or start + length > DEPTH:
             raise ValueError("Invalid Flash GDP prefix or live length")
-        history, carry, conv_start, conv_end, scan_start, scan_end = state.kda.load(
+        history, carry, conv_start, conv_end, scan_start, scan_end = state.kda_states.load(
             layer, slot, start, start + length, record, chunk_size=self.rows
         )
         # Reserve before the history exchange barrier. A peer may enter the relay before this rank.
@@ -282,7 +282,7 @@ class FlashGDP:
             release_inputs=True,
             release_beta=True,
         )
-        state.kda.store(layer, slot, result.final_state, taps, record)
+        state.kda_states.store(layer, slot, result.final_state, taps, record)
         if state_only:
             # Keep the K3.1 recurrence and distributed relay unchanged. No
             # output rows are consumed after the final serving state write.

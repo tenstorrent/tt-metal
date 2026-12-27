@@ -80,10 +80,9 @@ def build_table(cfg, layouts, *, users, depth=1048576):
         )
 
     state = SimpleNamespace(
-        dsa=SimpleNamespace(
-            kvpe=SimpleNamespace(storage=cache(0, 656, ttnn.fp8_e4m3)), index_key=cache(1, 128, ttnn.bfloat8_b)
-        ),
-        kda=SimpleNamespace(recurrent=None, convolution=None),
+        kvpe=SimpleNamespace(storage=cache(0, 656, ttnn.fp8_e4m3)),
+        index=cache(1, 128, ttnn.bfloat8_b),
+        kda_states=SimpleNamespace(recurrent=None, convolution=None),
     )
     with patch.object(ttnn, "distributed_context_get_rank", return_value=0):
         return build_cache_table(cfg, layouts, state=state, users=users, depth=depth)

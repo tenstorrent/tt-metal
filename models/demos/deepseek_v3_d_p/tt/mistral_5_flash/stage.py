@@ -37,6 +37,33 @@ class FlashStage:
     def token_slots(self):
         return self.layout.slots + int(self.forward_chunks == 4)
 
+    def allocate_caches(self, mesh, *, attention_only=False):
+        """Only token caches need a scratch slot for packed forwards."""
+        from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates
+        from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
+
+        layout = self.layout
+        if tuple(mesh.shape) != (layout.sp, layout.tp):
+            raise ValueError("Expected a full Flash stage")
+        caches = HybridKvCaches.allocate(
+            mesh_device=mesh,
+            hf_config=layout,
+            cache_format=layout.cache_format,
+            seq_len=layout.padded_extent,
+            mesh_shape=list(mesh.shape),
+            sp_axis=0,
+            tp_axis=1,
+            num_kvpe_cache_layers=len(layout.dsa),
+            num_index_layers=len(layout.dsa),
+            num_users=self.token_slots(),
+            bank_aligned=True,
+        )
+        if not attention_only:
+            caches.kda_states = KdaStates.allocate(
+                mesh, layout.geo, layer_ids=tuple(layout.gdp), num_slots=layout.slots
+            )
+        return caches
+
     def for_width(self, count):
         """An F4 allocation can also run a single-chunk plan on the same slots."""
         if count == 1 and self.forward_chunks == 4:

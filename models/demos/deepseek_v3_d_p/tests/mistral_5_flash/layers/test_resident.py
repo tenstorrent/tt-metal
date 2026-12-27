@@ -24,7 +24,6 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay i
     run_stage_chunk,
 )
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_dsa_workspace, isolated_layers
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
@@ -47,7 +46,7 @@ def isolate(mesh, model, state, cfg, *, prepare_packed=True):
         raise ValueError("F4 layer controls require the packed stage")
     for layer in model.layers:
         try:
-            replay_layer(mesh, layer, state, read, slot=state.kda.num_slots - 1, packed=packed)
+            replay_layer(mesh, layer, state, read, slot=state.kda_states.num_slots - 1, packed=packed)
         except AssertionError as error:
             failures.append((layer.layer, str(error)))
             print("Flash parity failure", layer.layer, str(error)[:200])
@@ -80,7 +79,7 @@ def test_resident_stage(mesh_device, device_params):
         _memory(mesh, "empty")
         folder = FlashAdapter().weight_cache_path(tuple(mesh.shape))
         model = FlashDecoderStage(mesh, ref, rank, users=16, forward_chunks=4, cache_path=folder)
-        state = StageState.allocate(mesh, model.stage)
+        state = model.stage.allocate_caches(mesh)
         _memory(mesh, "before_experts")
         failures = isolate(mesh, model, state, ref.cfg)
         assert not failures, failures

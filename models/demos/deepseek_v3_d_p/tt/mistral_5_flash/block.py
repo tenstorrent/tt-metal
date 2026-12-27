@@ -92,7 +92,7 @@ class FlashLayer:
                 return None
             return ttnn.zeros_like(x)
         if self.dsa:
-            return self.attention(x, state.dsa, slot=slot, start=start, end=end, device_chunk=device_chunk)
+            return self.attention(x, state, slot=slot, start=start, end=end, device_chunk=device_chunk)
         return self.attention.forward_slot(
             x,
             state,

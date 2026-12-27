@@ -119,9 +119,7 @@ class FlashAdapter(MLAPrefillAdapter):
         return stage
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params):
-        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
-
-        return StageState.allocate(mesh_device, self.stage_for(hf_config, params))
+        return self.stage_for(hf_config, params).allocate_caches(mesh_device)
 
     def check_output_finite(
         self, rank, kv_caches, mesh_device, *, cache_num_users, slot_extents, chunk_size, sp_axis, tp_axis

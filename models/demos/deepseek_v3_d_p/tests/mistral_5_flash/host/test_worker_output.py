@@ -20,7 +20,8 @@ from models.demos.deepseek_v3_d_p.tt.runners import output_check
 def worker(monkeypatch, cfg):
     layout = KvLayout(cfg, range(26, 52), 1048576, 16)
     state = SimpleNamespace(
-        kda=SimpleNamespace(geometry=layout.geo, num_slots=16, layer_ids=tuple(layout.gdp)), live_prefixes={15: 1}
+        kda_states=SimpleNamespace(geometry=layout.geo, num_slots=16, layer_ids=tuple(layout.gdp)),
+        live_prefixes={15: 1},
     )
     table = SimpleNamespace(
         num_configs=lambda: 4,

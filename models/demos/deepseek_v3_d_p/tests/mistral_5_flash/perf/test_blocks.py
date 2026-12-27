@@ -36,7 +36,6 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.perf.measure_block impor
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import LONG_CACHE_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_cache import StageState
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
@@ -112,7 +111,7 @@ def _measure_block(mesh, device_params, block, i, request):
             return results, failures
 
         att = layer.attention
-        state = StageState.allocate(mesh, stage)
+        state = stage.allocate_caches(mesh)
         x = put_block_input(mesh, values["attn_norm"])
         if block == "gdp":
 
@@ -134,10 +133,10 @@ def _measure_block(mesh, device_params, block, i, request):
             assert block == "dsa"
             request.addfinalizer(att.release_sparse_mla_overlap_manager)
             starts = (WARM_CACHE_TOKENS, LONG_CACHE_TOKENS, LAST_FULL_START)
-            for start, data in chain([(0, x)], prefix_steps(att, state.dsa, 1, starts)):
+            for start, data in chain([(0, x)], prefix_steps(att, state, 1, starts)):
 
                 def step(data=data, start=start):
-                    return att(data, state.dsa, slot=1, start=start, end=start + CHUNK)
+                    return att(data, state, slot=1, start=start, end=start + CHUNK)
 
                 report(start, step, values["attn_out"] if start == 0 else None, attention=att)
         return results, failures
