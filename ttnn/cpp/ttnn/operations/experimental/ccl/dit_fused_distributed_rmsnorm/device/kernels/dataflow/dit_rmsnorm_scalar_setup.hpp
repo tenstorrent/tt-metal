@@ -21,10 +21,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
-#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 
 // Generate the SUM (pre) and AVG (post, scaled by reduce_factor == 1/H_full)
 // reduce scalars + the bcast-col epsilon tile, then — if RoPE is fused — read
@@ -38,23 +38,36 @@ template <
     uint32_t transmat_cb,
     uint32_t reduce_factor,
     bool fuse_rope,
-    typename TMatAccessor>
-FORCE_INLINE void dit_rmsnorm_generate_scalars_and_transmat(uint32_t eps_bits, const TMatAccessor& tmat_acc) {
+    typename TMatAccessor,
+    typename SumDFB,
+    typename AvgDFB,
+    typename EpsDFB,
+    typename TransmatDFB>
+FORCE_INLINE void dit_rmsnorm_generate_scalars_and_transmat(
+    SumDFB& sum_dfb,
+    AvgDFB& avg_dfb,
+    EpsDFB& eps_dfb,
+    TransmatDFB& transmat_dfb,
+    uint32_t eps_bits,
+    const TMatAccessor& tmat_acc) {
+    ASSERT(sum_dfb.get_id() == sum_cb);
+    ASSERT(avg_dfb.get_id() == avg_cb);
+    ASSERT(eps_dfb.get_id() == eps_cb);
+    ASSERT(transmat_dfb.get_id() == transmat_cb);
     dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<sum_cb, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+        calculate_and_prepare_reduce_scaler<sum_cb, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(sum_dfb);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         avg_cb,
         ckernel::PoolType::AVG,
         ckernel::ReduceDim::REDUCE_ROW,
-        reduce_factor>();
-    generate_bcast_col_scalar(CircularBuffer(eps_cb), eps_bits);
+        reduce_factor>(avg_dfb);
+    generate_bcast_col_scalar(eps_dfb, eps_bits);
 
     if constexpr (fuse_rope) {
         Noc noc;
-        CircularBuffer cb_transmat(transmat_cb);
-        cb_transmat.reserve_back(1);
-        noc.async_read(tmat_acc, cb_transmat, tmat_acc.get_aligned_page_size(), {.page_id = 0}, {});
+        transmat_dfb.reserve_back(1);
+        noc.async_read(tmat_acc, transmat_dfb, tmat_acc.get_aligned_page_size(), {.page_id = 0}, {});
         noc.async_read_barrier();
-        cb_transmat.push_back(1);
+        transmat_dfb.push_back(1);
     }
 }

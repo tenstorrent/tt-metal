@@ -11,9 +11,10 @@
 - the geometry: a head split into V-slices gives the bits of the whole head.
 
 The ttnn sanity job ("ttnn misc ops group" in tests/pipeline_reorg/ttnn_sanity_tests.yaml) runs this directory on every
-SKU, the ttsim simulators included, which are roughly 100x slower than silicon; this file is sized for that. The digests
-and the shape sweeps are hardware-only (the simulator's bits are not the silicon's). The full accuracy matrix, the
-identity matrix, the determinism, trace and drift checks and every digest run on hardware in the L2 nightly:
+SKU, the ttsim simulators included, which are roughly 100x slower than silicon; this file is sized for that. The shape
+sweeps run on hardware only (tests/pipeline_reorg/ttsim-skip-list.yaml); the Blackhole simulator checks the two digests
+here against the silicon ones. The full accuracy matrix, the identity matrix, the determinism, trace and drift checks
+and every digest run on hardware in the L2 nightly:
 tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py. The helpers the two
 files share are in gdn_decode_test_utils.py."""
 
@@ -36,7 +37,6 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     assert_slices_equal_whole_head,
     case_id,
     golden_case_id,
-    hw_only,
     make_inputs,
 )
 from ttnn.operations.transformer_golden import l2_norm
@@ -71,7 +71,6 @@ def test_multi_token_equals_chained_single_token(device):
     assert_multi_token_equals_chained(device, B=1, K_draft=3)
 
 
-@hw_only
 @pytest.mark.parametrize(
     "shape, batch, tokens, with_state", [pytest.param(*c, id=golden_case_id(*c)) for c in SANITY_GOLDEN_CASES]
 )
@@ -292,9 +291,9 @@ def test_program_config_default_equals_none(device):
     "mode, dtype, norm",
     [
         pytest.param("per_token", ttnn.float32, False, id="per_token-fp32"),
-        pytest.param("inplace", ttnn.bfloat16, True, id="inplace-bf16-norm", marks=hw_only),
-        pytest.param("ring", ttnn.bfloat16, True, id="ring-bf16-norm", marks=hw_only),
-        pytest.param("zero", ttnn.float32, True, id="zero-fp32-norm", marks=hw_only),
+        pytest.param("inplace", ttnn.bfloat16, True, id="inplace-bf16-norm"),
+        pytest.param("ring", ttnn.bfloat16, True, id="ring-bf16-norm"),
+        pytest.param("zero", ttnn.float32, True, id="zero-fp32-norm"),
     ],
 )
 def test_slices_equal_whole_head(device, mode, dtype, norm):
@@ -305,7 +304,7 @@ def test_slices_equal_whole_head(device, mode, dtype, norm):
 
 @pytest.mark.parametrize(
     "shape",
-    ["qwen27b_tp4"] + [pytest.param(s, marks=hw_only) for s in SHAPES if s != "qwen27b_tp4"],
+    ["qwen27b_tp4"] + [s for s in SHAPES if s != "qwen27b_tp4"],
 )
 def test_qk_l2norm_in_kernel_matches_host_norm(device, shape):
     """The op on raw q, k with use_qk_l2norm_in_kernel, and the op on inputs normalised by the golden module's l2_norm
@@ -347,9 +346,9 @@ def test_qk_l2norm_in_kernel_matches_host_norm(device, shape):
     "gate_dtype, norm_in_kernel, with_state",
     [
         pytest.param(ttnn.bfloat16, True, True, id="bf16_gates-norm-s0"),
-        pytest.param(ttnn.bfloat16, False, False, id="bf16_gates-zero_state", marks=hw_only),
-        pytest.param(ttnn.float32, True, False, id="norm-zero_state", marks=hw_only),
-        pytest.param(ttnn.float32, False, True, id="s0", marks=hw_only),
+        pytest.param(ttnn.bfloat16, False, False, id="bf16_gates-zero_state"),
+        pytest.param(ttnn.float32, True, False, id="norm-zero_state"),
+        pytest.param(ttnn.float32, False, True, id="s0"),
     ],
 )
 def test_bf16_inputs_match_the_golden(device, gate_dtype, norm_in_kernel, with_state):
@@ -412,7 +411,7 @@ def test_output_tensor_is_written_in_place(device):
     assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(o_plain))
 
 
-@pytest.mark.parametrize("shared", ["q", pytest.param("k", marks=hw_only)])
+@pytest.mark.parametrize("shared", ["q", "k"])
 def test_output_tensor_in_q_or_k_buffer(device, shared, expect_error):
     """output_tensor may be q or k itself (H = HV, K = V). The op then runs whole heads, also after a call of the same
     shapes with its own output put the split program in the cache. o has the bits of that call. A split asked for in
@@ -433,7 +432,6 @@ def test_output_tensor_in_q_or_k_buffer(device, shared, expect_error):
         _op(device, x, dev_repl={shared: buf}, output_tensor=buf, program_config=Config(num_slices=4))
 
 
-@hw_only
 def test_program_cache_grows_only_with_the_program(device):
     """Repeated calls and a default program config add no program-cache entries; a different batch width does."""
     x = _inputs(seed=13)

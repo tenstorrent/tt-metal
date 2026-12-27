@@ -14,7 +14,7 @@ from helpers.llk_params import (
 )
 from helpers.tile_shape import TileShape
 
-from .arch_common import fpu_common, pack_common, unpack_common
+from .arch_common import fpu_common, pack_common, sfpu_common, unpack_common
 from .base_fpu import Fpu
 from .base_sfpu import Sfpu
 from .fpu_node import FpuNode
@@ -59,6 +59,16 @@ class L1Operation:
 
     def _get_pack_nodes(self) -> List[PackNode]:
         return [pn for pn in self.pack_nodes if isinstance(pn, PackNode)]
+
+    def _get_sfpu_nodes(self) -> List[Tuple[str, SfpuNode]]:
+        sfpu_nodes: List[Tuple[str, SfpuNode]] = []
+        for node in self.math_nodes:
+            if isinstance(node, SfpuNode):
+                sfpu_nodes.append(("MATH", node))
+        for node in self.pack_nodes:
+            if isinstance(node, SfpuNode):
+                sfpu_nodes.append(("PACK", node))
+        return sfpu_nodes
 
     def get_math_units(self) -> List[Union[Fpu, Sfpu]]:
         math_units = []
@@ -254,6 +264,9 @@ class L1Operation:
                     )
                     if not hoist:
                         body += cu.fpu_uninit(self, config, block)
+                elif isinstance(cu, SfpuNode) and config.sfpu_on_trisc3:
+                    if not config.skip_sync:
+                        body += sfpu_common.sfpu_lend_dest("MATH")
                 elif isinstance(cu, SfpuNode):
                     body += cu.sfpu_init(self, config, block)
                     body += planned.plan(cu, "sfpu").emit_calls(
@@ -276,6 +289,37 @@ class L1Operation:
             uninit_code += fpu_ops[0].fpu_uninit(self, config, None)
         code += self._zone(config, "UNINIT", uninit_code)
 
+        return code
+
+    def sfpu(self, config: "GlobalConfig", blocks: List[PlannedBlock]) -> str:
+        code = f"// Operation {self.stage_id}: SFPU\n"
+        nodes = (
+            self._get_sfpu_nodes()
+            if config.sfpu_on_trisc3 and not config.skip_sfpu
+            else []
+        )
+        code += self._zone(config, "INIT", "")
+
+        def batch_body(planned: PlannedBlock, constants):
+            body = ""
+            for lender, node in nodes:
+                block = planned.block_for(node)
+                body += node.sfpu_init(self, config, block)
+                if not config.skip_sync:
+                    body += sfpu_common.sfpu_wait_for_dest_available(lender)
+                body += planned.plan(node, "sfpu").emit_calls(
+                    constants,
+                    partial(node.sfpu_call, self, config, block),
+                )
+                body += node.sfpu_uninit(self, config, block)
+                if not config.skip_sync:
+                    body += sfpu_common.sfpu_section_done(lender)
+            return body
+
+        code += self._zone_loop(
+            config, "TILE_LOOP", self._batch_loop(blocks, batch_body)
+        )
+        code += self._zone(config, "UNINIT", "")
         return code
 
     def pack(
@@ -304,7 +348,11 @@ class L1Operation:
             prev_was_pack = False
             for pack_node in self.pack_nodes:
                 block = planned.block_for(pack_node)
-                if isinstance(pack_node, SfpuNode):
+                if isinstance(pack_node, SfpuNode) and config.sfpu_on_trisc3:
+                    if not config.skip_sync:
+                        body += sfpu_common.sfpu_lend_dest("PACK")
+                    prev_was_pack = False
+                elif isinstance(pack_node, SfpuNode):
                     if prev_was_pack:
                         body += "TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK);\n"
                     body += pack_node.sfpu_init(self, config, block)

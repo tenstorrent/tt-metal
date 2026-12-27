@@ -28,7 +28,6 @@ Tensor gather_force_native(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
@@ -40,7 +39,6 @@ Tensor gather_force_codegen(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);

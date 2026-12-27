@@ -41,7 +41,7 @@ void check_buffer_allocated(const Buffer& buffer, const char* op) {
     }
 }
 
-void check_program_metadata_size(Program& program) {
+void check_program_metadata_size(Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     // The CB/L1 validators only fire when an L1 tensor pins
     // lowest_occupied_compute_l1_address; on a freshly-initialized device a
     // program can still statically exceed the reserved KERNEL_CONFIG window.
@@ -49,7 +49,10 @@ void check_program_metadata_size(Program& program) {
     const auto& metadata_sizes = program.impl().get_program_config_sizes();
     for (uint32_t pct_index = 0; pct_index < hal.get_programmable_core_type_count(); pct_index++) {
         HalProgrammableCoreType pct = hal.get_programmable_core_type(pct_index);
-        uint32_t metadata_size = metadata_sizes[pct_index];
+        // As check_kernel_config_fits: a Tensix core's kernel text in a kernel config buffer is outside the window.
+        const uint32_t metadata_size = kernel_config_buffer != nullptr && pct == HalProgrammableCoreType::TENSIX
+                                           ? program.impl().get_program_config(pct_index).kernel_text_offset
+                                           : metadata_sizes[pct_index];
         // TENSIX disallows hal.get_dev_size(KERNEL_CONFIG); its window is dynamic
         // = DEFAULT_UNRESERVED_base - KERNEL_CONFIG_base. Other core types report a
         // static KERNEL_CONFIG size. Mirrors program_dispatch::initialize_worker_config_buf_mgr.

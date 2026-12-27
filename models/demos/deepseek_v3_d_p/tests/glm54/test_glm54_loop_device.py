@@ -206,7 +206,7 @@ def _layer_check(dev_in, dev_out, ref_out) -> tuple[dict, list]:
 
 
 def _build(mesh_device, device_params, num_links, config, weights, max_seq: int):
-    """The stack and its caches: one user slot of max_seq pass-1 positions (the cache adds the window ring)."""
+    """The stack and its caches: one user slot of max_seq pass-1 positions."""
     n = config.num_hidden_layers
     transformer = TtGlm54Transformer(
         mesh_device=mesh_device,
@@ -229,7 +229,6 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         tp_shard_kv=True,
         sparse_kv_cache_format=MlaKvCacheFormat.BF16_RM,
     )
-    # Pass 2 keeps its window in a ring past each slot's pass-1 positions: the transformer names the cache length.
     kvpe_cache = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.BF16_RM,
         hf_config=config,
@@ -354,8 +353,8 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
       fed the device's input of that step and chunk, ``teacher_forced``): a layer's contribution and a gate's update
       within the error the floor's noise assumes at that site.
     * Taps (``accuracy.BARS["stack.free.<tap>"]``, STREAM_TAPS: prelude out, pass-1 out, gate 1, pass-2 out, gate 2,
-      coda out): PCC above, NRMSE below, and fitted gain within a band around, the reference's own drift when every
-      site carries its error (worst of the seeds, with a margin).
+      coda out): PCC and NRMSE must clear the reference noise floor. Fitted gain must stay within each tap's
+      calibrated band (see accuracy.py).
 
     Per-chunk PCC is reported. The input is checked first: the device's embedding rows equal the reference's input.
     Known deviations (``accuracy.EXPECTED_FAILURES``: layer 0's gain at long context) make it an expected failure
@@ -428,7 +427,7 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
     step_failures = []
     # Sparse-KV dispatches per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends
     # L2's prefix and L2 receives the rest; pass 2's L1 receives all its rows and pre-sends L2's bank A, L2 receives
-    # its ring rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
+    # its active KV rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
     if sends != {"ALL": 1, "PREFIX": 2, "REST": 2}:
         step_failures.append(f"sparse-KV dispatches per forward {sends}, expected ALL 1, PREFIX 2, REST 2")
     step_failures += loop_accuracy(config, weights, {k: v[:ROWS] for k, v in device.items()})

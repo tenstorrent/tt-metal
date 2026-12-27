@@ -43,6 +43,7 @@ struct AddOpGraphTestParam {
     uint32_t expected_peak_L1_memory_usage = 0;
     uint32_t expected_intermediate_tensors_count = 0;
     uint32_t expected_cb_peak_per_core = 0;
+    uint32_t expected_dataflow_buffer_peak_per_core = 0;
     uint32_t expected_l1_output_per_core = 0;
     uint32_t expected_l1_peak_per_core = 0;
     std::vector<graph::TensorInfo> expected_output_info;
@@ -88,6 +89,7 @@ TEST_P(AddOpGraphTestFixture, AddGraphTrace) {
             const auto usage = graph::extract_resource_usage_per_core(json_trace);
 
             EXPECT_EQ(usage.peak_cb, params.expected_cb_peak_per_core);
+            EXPECT_EQ(usage.peak_dataflow_buffer, params.expected_dataflow_buffer_peak_per_core);
             EXPECT_EQ(usage.peak_l1, params.expected_l1_peak_per_core);
         }
 
@@ -113,7 +115,8 @@ INSTANTIATE_TEST_SUITE_P(
                     {"BinaryNgDeviceOperation", "tt::tt_metal::create_device_tensor", "Tensor::deallocate"},
                 .expected_peak_L1_memory_usage = 30720,
                 .expected_intermediate_tensors_count = 0,
-                .expected_cb_peak_per_core = 3 * 4096,
+                .expected_cb_peak_per_core = 0,
+                .expected_dataflow_buffer_peak_per_core = 3 * 4096,
                 .expected_l1_output_per_core = 2048,
                 .expected_l1_peak_per_core = 2048,
                 .expected_output_info = {graph::TensorInfo{
@@ -128,7 +131,8 @@ INSTANTIATE_TEST_SUITE_P(
                     {"BinaryNgDeviceOperation", "tt::tt_metal::create_device_tensor", "Tensor::deallocate"},
                 .expected_peak_L1_memory_usage = 67584,
                 .expected_intermediate_tensors_count = 0,
-                .expected_cb_peak_per_core = 3 * 4096,
+                .expected_cb_peak_per_core = 0,
+                .expected_dataflow_buffer_peak_per_core = 3 * 4096,
                 .expected_l1_output_per_core = 2048,
                 .expected_l1_peak_per_core = 2048,
                 .expected_output_info = {graph::TensorInfo{
@@ -149,7 +153,8 @@ INSTANTIATE_TEST_SUITE_P(
                             ShardOrientation::COL_MAJOR}},
                 .expected_calltrace =
                     {"BinaryNgDeviceOperation", "tt::tt_metal::create_device_tensor", "Tensor::deallocate"},
-                .expected_peak_L1_memory_usage = 20054016,
+                // The tensors' L1 only: the sharded dataflow buffers borrow it rather than adding to it.
+                .expected_peak_L1_memory_usage = 3 * 2 * (3 * 32 * 32 * 32 * 32),
                 .expected_intermediate_tensors_count = 0,
                 .expected_cb_peak_per_core = 0,
                 .expected_l1_output_per_core = 2 * (3 * 32 * 32 * 32 * 32) / 16,

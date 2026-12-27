@@ -188,9 +188,11 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/topk_xl.h
     inc/api/compute/binary_fmod.h
     inc/api/compute/gcd.h
+    inc/api/compute/hypot.h
     inc/api/compute/isclose.h
     inc/api/compute/layernorm.h
     inc/api/compute/lcm.h
+    inc/api/compute/ldexp.h
     inc/api/compute/logaddexp.h
     inc/api/compute/logaddexp2.h
     inc/api/compute/logsigmoid.h
@@ -243,12 +245,15 @@ set(HW_JIT_API_HEADERS
     inc/api/dataflow/semaphore_binding_token.h
     inc/api/dataflow/global_semaphore.h
     inc/api/dataflow/fabric_connection_binding_token.h
+    inc/api/dataflow/fabric_mux_binding_token.h
     inc/api/dataflow/global_semaphore_binding_token.h
+    inc/api/dataflow/mesh_socket_binding_token.h
     inc/api/core_local_mem.h
     inc/api/tensor/noc_traits.h
     inc/hostdev/buf_rw_common.h
     inc/hostdev/debug_ring_buffer_common.h
     inc/hostdev/dev_msgs.h
+    inc/hostdev/device_events.h
     inc/hostdev/device_print_common.h
     inc/hostdev/device_print_structures.h
     inc/hostdev/profiler_common.h
@@ -261,6 +266,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/rta_constants.h
     inc/hostdev/socket.h
     inc/hostdev/fabric_edm_packet_header.hpp
+    inc/hostdev/fabric_a2a_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
     inc/internal/profiler/capture_hold_back.hpp
@@ -291,6 +297,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h
     inc/internal/pch.h
+    inc/internal/pch_compute.h
     inc/internal/risc_attribs.h
     inc/internal/runtime_reload.h
     inc/internal/scoped_lock_cache_ops.h
@@ -301,6 +308,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/dataflow/dataflow_api_common.h
     inc/internal/dataflow/dataflow_api_raw.h
     inc/internal/dataflow/dataflow_cmd_bufs.h
+    inc/internal/dataflow/fabric_mux_binding_args.h
     inc/internal/dataflow/noc_address_backend_xy.h
     inc/internal/debug/assert_common.h
     inc/internal/debug/dprint_buffer.h
@@ -329,6 +337,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/tensor/helpers.h
     inc/internal/tensor/transfer_noc_addr.h
     inc/internal/tt-1xx/cache.h
+    inc/internal/tt-1xx/blackhole/arc_pmm.h
     inc/internal/tt-1xx/blackhole/c_tensix_core.h
     inc/internal/tt-1xx/blackhole/cfg_defines.h
     inc/internal/tt-1xx/blackhole/core_config.h

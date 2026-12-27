@@ -6,6 +6,7 @@
 
 #include "device/moreh_layer_norm_backward_gamma_beta_grad_device_operation.hpp"
 #include "device/moreh_layer_norm_backward_input_grad_device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 using namespace tt::tt_metal;
 
@@ -20,6 +21,8 @@ std::vector<std::optional<Tensor>> moreh_layer_norm_backward_gamma_beta_grad(
     const std::optional<const Tensor>& beta_grad,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    ttnn::operations::check_tensor_on_device(output_grad, "moreh_layer_norm_backward", "output_grad");
+    ttnn::operations::check_tensor_on_device(input, "moreh_layer_norm_backward", "input");
     auto* device = input.device();
     auto compute_kernel_config_val =
         init_device_compute_kernel_config(device->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4);

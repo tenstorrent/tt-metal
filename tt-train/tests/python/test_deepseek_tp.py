@@ -27,7 +27,6 @@ import ttml
 import ttnn
 from ttml.models.deepseek import DeepSeek, DeepSeekConfig
 from ttml.models.deepseek.transformer import DeepSeekMLP
-from ttml.models.llama.autograd_ops import SliceLastDim
 
 pytestmark = pytest.mark.requires_device
 
@@ -113,7 +112,7 @@ def test_vocab_parallel_loss_matches_plain_loss(tp_mesh, vocab):
     def plain(logits):
         full = ttml.ops.distributed.all_gather(logits, 3, tp_axis, ttml.ops.distributed.GradOutputType.REPLICATED)
         if model.padded_vocab_size != vocab:
-            full = SliceLastDim.apply(full, vocab)
+            full = ttml.ops.reshape.slice(full, -1, 0, vocab)
         return ttml.ops.loss.cross_entropy_loss(full, labels, ttml.ops.ReduceType.MEAN)
 
     # The vocab-parallel loss needs each rank to hold its own vocab shard of the logits.

@@ -17,7 +17,7 @@
 //   PROBE_VICTIM          rank that misbehaves (default 1)
 //   PROBE_DELAY_MS        delay before the victim misbehaves (default 300)
 //   PROBE_SURVIVOR_ACTION finalize (default; what tt-metal does today: unwind to exit)
-//                         | revoke_shrink | abort | exit_nofinalize
+//                         | revoke_shrink | abort | exit_nofinalize; job: handle_peer_exit installs SIGUSR1
 //   PROBE_SECOND_BARRIER  1 -> survivors try a second collective after an error
 //   PROBE_PIDDIR          directory to write rank_<r>.pid into (external per-rank signals)
 //   PROBE_STOP_DELAY_MS   all_hang, job: ms a rank takes to close after the stop (PROBE_STOP_DELAY_MS_<r>: one rank)
@@ -125,10 +125,10 @@ static void print_events() {
 
 // "job": ranks wait in a polled barrier. On a stop they close and exit 128 + the signal; on SIGUSR1 they work on and
 // finish with 0. With no ending the barrier completes.
-static int job_rank(MPI_Comm comm, int is_victim, long delay_ms) {
+static int job_rank(MPI_Comm comm, int is_victim, long delay_ms, bool handle_peer_exit) {
     std::signal(SIGINT, on_terminate_signal);
     std::signal(SIGTERM, on_terminate_signal);
-    std::signal(SIGUSR1, on_peer_exit_signal);
+    std::signal(SIGUSR1, handle_peer_exit ? on_peer_exit_signal : SIG_DFL);
     const char* ending = env_or("PROBE_ENDING", "none");
     char key[64];
     snprintf(key, sizeof key, "PROBE_STOP_DELAY_MS_%d", g_rank);
@@ -218,6 +218,12 @@ int main(int argc, char** argv) {
         (int)getpgrp(),
         (int)getsid(0),
         host);
+    if (!std::strcmp(scenario, "job")) {
+        char ns[64] = {};
+        if (::readlink("/proc/self/ns/pid", ns, sizeof(ns) - 1) > 0) {
+            mark("pid_namespace=%s", ns);
+        }
+    }
     // PROBE_PIDDIR: write rank_<r>.pid so a runner can send a signal to ONE rank from outside (rank_signal cases)
     const char* piddir = getenv("PROBE_PIDDIR");
     if (piddir && *piddir) {
@@ -239,7 +245,7 @@ int main(int argc, char** argv) {
 
     const int is_victim = (g_rank == victim);
     if (!strcmp(scenario, "job")) {
-        return job_rank(comm, is_victim, delay_ms);
+        return job_rank(comm, is_victim, delay_ms, !strcmp(survivor_action, "handle_peer_exit"));
     }
     if (!strcmp(scenario, "all_hang")) {
         // Catch the stop ONLY in this scenario, so a rank can prove it RECEIVED the signal (and which one) rather

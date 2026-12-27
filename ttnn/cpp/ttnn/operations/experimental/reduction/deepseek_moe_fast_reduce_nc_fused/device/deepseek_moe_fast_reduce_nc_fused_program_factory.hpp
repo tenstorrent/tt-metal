@@ -5,20 +5,20 @@
 #pragma once
 
 #include <cstdint>
-
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <vector>
 
 #include "deepseek_moe_fast_reduce_nc_fused_device_operation_types.hpp"
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
-// Contract-2 mesh-workload factory: builds one ProgramDescriptor per mesh
-// coordinate (the per-coord reader RT args embed the (row, col) mesh
-// coordinate, so a single replicated descriptor would not be correct).
+// Mesh-workload spec factory: builds one ProgramSpec per mesh coordinate (the per-coord reader runtime args
+// embed the (row, col) mesh coordinate, so a single replicated spec would not be correct).
 struct DeepseekMoEFastReduceNCFusedMeshWorkloadFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const DeepseekMoEFastReduceNCFusedParams& operation_attributes,
         const DeepseekMoEFastReduceNCFusedInputs& tensor_args,
         std::vector<ttnn::Tensor>& tensor_return_value,

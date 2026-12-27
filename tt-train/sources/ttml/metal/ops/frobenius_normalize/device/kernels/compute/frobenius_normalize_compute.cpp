@@ -23,7 +23,7 @@
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "api/compute/tile_move_copy.h"
-#include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sfpu_reduce_utils.hpp"
 
 constexpr auto cb_input = tt::CBIndex::c_0;
 constexpr auto cb_sq_acc = tt::CBIndex::c_1;
@@ -41,12 +41,6 @@ inline void drain_padding_tiles() {
         cb_wait_front(cb_input, padding);
         cb_pop_front(cb_input, padding);
     }
-}
-
-inline void sfpu_reduce_sum_fp32(uint32_t dst_idx) {
-    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(dst_idx);
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(dst_idx);
 }
 
 void kernel_main() {
@@ -89,24 +83,7 @@ void kernel_main() {
     // =========================================================================
     // Phase 2: sfpu_reduce → scalar. Pack to cb_sq_partial for reader to write to origin.
     // =========================================================================
-    {
-        cb_wait_front(cb_sq_acc, 1);
-
-        // Mid-kernel phase switch (hw startup already done at kernel top): reconfig SrcA + Pack for the
-        // new operands instead of a mid-kernel init_sfpu.
-        reconfig_data_format_srca(cb_sq_acc);
-        pack_reconfig_data_format(cb_sq_partial);
-
-        tile_regs_acquire();
-        copy_init(cb_sq_acc);
-        copy_tile(cb_sq_acc, 0, 0);
-        cb_pop_front(cb_sq_acc, 1);
-
-        sfpu_reduce_sum_fp32(0);
-
-        tile_regs_commit();
-        pack_and_push(0, cb_sq_partial);
-    }
+    sum_tile_to_scalar_fp32(cb_sq_acc, cb_sq_partial);
 
     // =========================================================================
     // Phase 3 (origin only): sfpu_reduce the reduction tile (all partials summed
@@ -114,30 +91,15 @@ void kernel_main() {
     // =========================================================================
     {
 #ifdef IS_ORIGIN
-        {
-            // cb_recv has one tile with all partials at positions 0, 4, 8, ...
-            // sfpu_reduce sums all the partials
-            cb_wait_front(cb_recv, 1);
-
-            tile_regs_acquire();
-            copy_init(cb_recv);
-            copy_tile(cb_recv, 0, 0);
-            cb_pop_front(cb_recv, 1);
-
-            sfpu_reduce_sum_fp32(0);
-
+        // cb_recv has one tile with every core's partial in its first words and zeros after them
+        sum_tile_to_scalar_fp32(cb_recv, cb_norm, [eps_u32]() {
             sqrt_tile_init();
             sqrt_tile(0);
-
             binop_with_scalar_tile_init();
             add_unary_tile(0, eps_u32);
-
             recip_tile_init();
             recip_tile(0);
-
-            tile_regs_commit();
-            pack_and_push(0, cb_norm);
-        }
+        });
 #endif
     }
 

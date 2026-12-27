@@ -83,6 +83,7 @@ class PackNode:
         if config.perf_run_type in (
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.MATH_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         ):
             return ""
         block.tile_id_dest = call.dest

@@ -26,8 +26,9 @@ Recovered invocations
   slice assignment writing 16-wide rows into a 32-wide fp32 DRAM tensor [M rows / H widths].
 * reshard: 16-wide bf16 rows (32-byte units) DRAM -> L1 shards over 20 cores [H width / L rows].
 
-Quasar status: of these, only reshard / slice_write have Quasar ports in
-``ttnn/cpp/ttnn/operations/experimental/quasar``; the others need ports before they pass there.
+Quasar status: reshard / slice_write have Quasar ports in
+``ttnn/cpp/ttnn/operations/experimental/quasar``, and the mainline ``ttnn.nonzero`` supports Quasar
+directly (it has no separate Quasar copy); the others need ports before they pass there.
 """
 
 import pytest
@@ -97,7 +98,6 @@ def test_multi_scale_deformable_attn(ttnn_mesh_device, reset_seeds, batch, num_q
 @pytest.mark.parametrize("num_hits", [3680, 3072, 1376, 992], ids=lambda h: f"hits{h}")
 def test_nonzero(ttnn_mesh_device, reset_seeds, num_hits):
     """Per-camera BEV hit indices: nonzero over the (1, 1, 1, 10000) hit-count row."""
-    U.xfail_on_quasar("ttnn.nonzero has no Quasar port yet (see module docstring)")
     mesh = ttnn_mesh_device
     row = torch.zeros(1, 1, 1, Q, dtype=torch.bfloat16)
     hit_idx = torch.randperm(Q)[:num_hits]
@@ -196,9 +196,6 @@ def test_slice_write_fp32(ttnn_mesh_device, reset_seeds, out_shape, value_width)
 
     begins = [0, 0, 0, 0]
     ends = [*out_shape[:-1], value_width]
-    U.xfail_on_quasar(
-        "Quasar slice_write does not support interleaved input; " "https://github.com/tenstorrent/tt-metal/issues/66459"
-    )
     U.op("slice_write", experimental=True)(tt_value, tt_dst, begins, ends, [1, 1, 1, 1])
 
     ref = dst.clone()

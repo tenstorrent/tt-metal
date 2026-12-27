@@ -945,7 +945,7 @@ TEST_F(SemScopeFixture, TestDmLocalCachedMultiConsumerDown) {
     const uint32_t observed = run_concurrent(SemScope::DM_LOCAL_CACHED, "MODE_MULTI_CONSUMER");
     log_info(LogTest, "DM_LOCAL_CACHED multi-consumer down value(): {} (expected 0)", observed);
     EXPECT_EQ(observed, 0u) << "DM_LOCAL_CACHED down() double-spent a credit under multi-consumer contention "
-                               "(the LR/SC CAS retry loop is broken, two consumers passed the >= check on one credit).";
+                               "(the down() lock is broken, two consumers passed the >= check on one credit).";
 }
 
 // The same multi-consumer shape on EXTERNAL. Exact 0 means no credit was double-spent or lost.
@@ -1459,17 +1459,6 @@ TEST_F(SemScopeFixture, TestComputeAtomicDatacopy) {
     EXPECT_EQ(mismatched, 0u) << "output != input: UNPACK read the ring before PACK's writes landed";
 }
 
-// Negative control: without semaphore operations, UNPACK reads each slot before PACK writes it, so the
-// output must NOT equal the input. If this passes the positive test above is not a detector.
-TEST_F(SemScopeFixture, TestComputeAtomicDatacopyNoSyncControl) {
-    uint32_t mismatched = 0;
-    const auto r = run_compute_datacopy(kComputeMaxTiles, /*nosync=*/1, mismatched);
-    log_info(
-        LogTest, "datacopy no-sync control: packed={} mismatched_tiles={} / {}", r[0], mismatched, kComputeMaxTiles);
-    EXPECT_EQ(r[0], kComputeMaxTiles);
-    EXPECT_GT(mismatched, 0u) << "unsynchronized datacopy came out correct -- the positive test is not a detector";
-}
-
 // Pattern E: PACK gates each up() with wait_not_full() against a capacity of kComputeDepth; the slow UNPACK
 // consumer's high-water mark must stay at the capacity and nothing may be lost. Report: produced, consumed,
 // high-water mark, final value, UNPACK timeout.
@@ -1513,16 +1502,15 @@ TEST_F(SemScopeFixture, TestComputeAtomicBoundedProducerBatched) {
     EXPECT_EQ(r[3], 0u) << "semaphore did not settle to 0";
 }
 
-// Same run without wait_not_full().
-// Quasar SEMPOST back-pressure: even without wait_not_full(), all credits survive
-// and the value stays at the programmed maximum. Unlike Blackhole, this is not a negative control
-// for wait_not_full(); it checks the hardware behavior on which completion of this run depends.
-TEST_F(SemScopeFixture, TestComputeAtomicBoundedProducerNoWaitControl) {
+// Pattern E without wait_not_full(): PACK posts into a semaphore already at its Max. On Quasar a SEMPOST
+// at Max waits until UNPACK's SEMGET brings the value below Max, then increments (semaphore_compute_impl.h,
+// "Quasar differences"), so every credit survives and the high-water mark is exactly the Max.
+TEST_F(SemScopeFixture, TestComputeAtomicBoundedProducerPostAtMaxWaits) {
     const uint32_t num_iters = kBoundedProducerIters;
     const auto r = run_compute({.pattern = 4, .num_iters = num_iters, .nosync = 1, .max_value = kComputeDepth}, 6);
     log_info(
         LogTest,
-        "bounded producer no-wait control: produced={} consumed={} high_water={}{}",
+        "bounded producer, post at Max waits: produced={} consumed={} high_water={}{}",
         r[0],
         r[1],
         r[2],

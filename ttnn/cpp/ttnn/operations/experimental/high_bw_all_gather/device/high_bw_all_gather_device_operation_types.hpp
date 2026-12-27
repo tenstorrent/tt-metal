@@ -47,9 +47,9 @@ struct HighBwAllGatherParams {
     std::optional<GlobalSemaphore> ready_semaphore;
     std::optional<GlobalSemaphore> data_valid_semaphore;
 
-    // Optional runtime controls for gathering one slot of a persistent cache into a maximum-capacity
-    // output buffer. `gathered_dim_size` is the global (post-gather) valid extent along dim; each rank's
-    // local prefix occupies that rank's fixed worst-case output slot, and the allocation remains full size.
+    // Optional runtime controls for gathering one slot of a persistent cache. `gathered_dim_size` is the
+    // global (post-gather) valid extent along dim, at most the output's; each rank's local prefix occupies
+    // that rank's equal share of the output, which may be smaller than the rank's input extent.
     // Their values are hash-excluded and patch only indexed kernel runtime arguments, so slots/prefixes
     // reuse one cached program.
     std::optional<uint32_t> input_batch_index;
