@@ -1,4 +1,4 @@
-Status: current: prefill, wave 1 (scoring of the sparse attention, one program per edge) and the stage that reads the experts once for two halves; the drafter is off, final | started at: 2026-12-27T07:40:00Z | next: prefill in two waves (12:00Z and 18:00Z), final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.75 (6.37 ms per step, floor 4.80; target 0.5)
+Status: current: one-user and 16-user decode (latents written behind the send, ring 56+8, faster choice of groups, guessed experts) beside prefill wave 1 (one program per edge; the new scoring is out of it: 2048 tokens 0.67 +- 0.30 % slower, limit 0.5 %) | started at: 2026-12-27T10:55:00Z | next: prefill wave 1 by 13:00Z, common soak of the decode changes from 15:30Z, prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.75 (6.37 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -29,7 +29,9 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. Contexts from 32K on repeat a user's real blocks through the page table: all
 keys are read and scored, so the times hold, but it is not real long text.
 
-One user, fitted experts (78ad3dfeef9, 2026-12-27 09:24Z, log 1227_092042_spec, `tests/test_gap.py`: 3 x 200 free steps at each context, the first 131,072 tokens real text, 1M by the page table; to be repeated on the final build):
+One user, fitted experts (78ad3dfeef9, 2026-12-27 09:24Z, log 1227_092042_spec, `tests/test_gap.py`: 3 x 200 free steps at each context, the first 131,072 tokens real text, 1M by the page table; to be repeated on the final build).
+The free steps were greedy, and a later run of this kind (10:55Z) fell into a loop of 7 different tokens in 256 steps at 4096. The steps below may have
+run on such loops too, always with the same experts; the repeat uses sampled steps and prints how many tokens differ:
 
 | Context | ms per step | Floor, ms | DRAM utilization | tok/s | ms per step before (1400bec6376) |
 |---|---|---|---|---|---|
