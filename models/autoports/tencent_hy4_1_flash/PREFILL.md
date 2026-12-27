@@ -329,6 +329,19 @@ byte changed in the dump found by both, with "ring full" forced by a ring of one
 
 With 39 of each that is 6.0 ms a chunk (7.3 expected), 0.10 s at 32K. The path "ring full" was not taken at 2048 alone, which also fails the test; it has to be forced or shown to be impossible there.
 
+**p_fedge5, 27.12. 08:34 to 08:44Z (c7c2745e60e, rc 0): the edge passes at 2048, 512 and 128.** For both edges and four runs each (one with chip 2 late, one with a ring of one packet): 0 bytes and 0 tiles of
+what the next matmul reads differ, 0 bytes written outside a form's own regions. Of the bytes that differ in the unread part the three programs wrote all, the one program none. A byte changed in the dump
+is found by both checks in all six cases. All six paths were taken ("ring full" 19,866 times, by the forced runs). Kernel stacks: 654 builds, none over, none with less than 128 bytes left.
+
+| Tokens | Attention to experts: three, one, saved, us | Experts to attention: three, one, saved, us | 39 + 39 edges, ms a chunk | Expected |
+|---|---|---|---|---|
+| 2048 | 374.8, 297.3, 77.5 +- 14.6 (median round 69.8) | 389.5, 289.8, 99.7 +- 13.3 (median round 86.7) | 6.1 by the medians | 7.3 |
+| 512 | 132.4, 116.0, 16.5 +- 1.0 | 129.4, 111.9, 17.5 +- 0.3 | 1.3 | 2.0 |
+| 128 | 65.8, 65.5, 0.2 +- 0.1 | 67.2, 65.0, 2.3 +- 0.1 | 0.1 | 0.2 |
+
+At 2048 three rounds were disturbed (172.8, 28.4 and 192.8 us saved), so the medians count; they agree with p_fedge4. Next: p_ffuse (7f50d406588), six layers in a chain, bit for bit and timed. If the
+chain is not faster at 128, that size keeps the three programs.
+
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
 limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
 
