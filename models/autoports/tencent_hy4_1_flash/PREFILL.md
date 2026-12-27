@@ -280,6 +280,26 @@ Chunks of 4096 through all stages do not fit L1; only the experts can take 4096 
 expected, 32K would go from 5.0 to about 4.4 s, 131K from 23.9 to about 19.9, 1M from 283 to about 205 (items 1 to 5). Half of that gain is the safer figure: of what empty lists
 and B were expected to give at 32K, 15 to 40 % has shown so far (below).
 
+**What of it can still ship** (27.12. 02:35Z; boards for prefill from about 07:00Z, what is not merged and checked by 16:00Z does not ship). Expected gain a prompt, none of it measured;
+the low end is the drop rule of the item or half of the model, the high end the model. Today: 32K 4.90 s without the server, 5.16 with it; 1,040,384 tokens 272 s.
+
+| Item | State | 32K, s | 1M, s | Hangs on |
+|---|---|---|---|---|
+| P5 A, scores looked at as they come | built, host checks pass (dsa-s2) | 0.05 to 0.09 | 23 to 46 | p_clkscore: at least 100 us a pass at 32K, 450 at 131K |
+| P4, one program per edge | built, host checks pass (pf-fuse) | 0.05 to 0.12 | 1.6 to 3.7 | p_fedge3: at least 40 us an edge at 2048 |
+| P5 item 2, hand-over with the exponentials beside the FPU | b compiles, a not begun | 0 to 0.21 | 0 to 21 | p_clkheads; P5 itself says not to count on it |
+
+- Order: P5's two clock jobs and P4's edge first (about 20 minutes, they decide what is dropped), then A through its tests, then the edge in the six-layer chain, then both merged. Item 2 only
+  if its clocks are good and it has passed its own tests by 11:00Z.
+- **A and the edge change no bit, and only such items go in.** So the merged build is checked against today's logits, checksum by checksum, over all 16 path cases, and needs no new KL.
+  For that the constant 12 in the adder, the experts' double chunk and their task order (all change last bits) stay out of this build. With the constant 6 a text whose sums pass 8 in layer 8
+  can still give other last bits in a second run; none is known.
+- Merge at 13:00Z, checks until 15:00Z: path cases, garbage-first, six-layer chain, tests/test_p_end.py, P5's two jobs with equal scores and long lists, P4's scaled test of layer 8 as it is
+  served (paths 9, 11, 12, 13, 15). One hour is left for one repair; what fails is taken out.
+- Fitted experts (HY41_EXPERTS=gptq2): prefill reads the 512 experts only through the backend's one Weights object and the same offsets, so the variable reaches it (read in the code, not run).
+  Its own copies (shared experts' and layer 0's down, attention) come from the checkpoint; those weights are the same in both images. If gptq2 is served, today's prefill runs the 16 path
+  cases on it once: that judges prefill on these weights and gives the checksums for the merged build. P4 counts the adders' largest sums again with them (6.35 of 8 today).
+
 **Measured tonight, new**
 
 | Prompt | Seconds | FPU floor, s | Utilization | From |
