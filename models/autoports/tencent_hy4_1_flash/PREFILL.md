@@ -327,6 +327,10 @@ limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dr
 | 540 | 1,408 | 1.2 | 7.4 | 11.4 |
 | 1,500 | 3,449 | 1.1 | 20.6 | 34.9 |
 
+**Item 2, limits of its own jobs, set 27.12. 08:26Z before any has run** (branch dsa-h3 e0566dce09c, P5; host checks pass): all three changes together at most 1,304 us at 540 groups, and 200 groups not above
+699 us by more than the scatter of two runs. The masks stay only if they alone save at least 50 us at 540 groups (replay: 83) and cost nothing at 200. Output equal to d5da20123ad's bit for bit in eight
+cases; the makers' flag that leaves behind the next half is forced in a job of its own (p_hlate). Jobs in order: p_hclock, p_hstep, p_hpair, p_hlate, p_hpairb, p_hfresh, p_huneven, p_hedge.
+
 Gains from a replay fitted to this job (up to 3 % low on long rows), not measured. A prompt of 32K has about 450 groups on average: 6.5 ms, with masks 9.6, instead of the 13 promised. **Limits set before any run: at most
 1,304 us at 540 groups (5 ms a chunk), and the 200-group case not slower than today; else dropped.**
 
