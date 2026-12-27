@@ -316,6 +316,17 @@ computes it from the regions, then the test compares the bytes the next matmul r
 | attention to experts | 358.9 | 291.4 | 67.4 +- 0.8 | 93 | 40 |
 | experts to attention | 379.5 | 293.0 | 86.5 +- 5.5 | 93 | 40 |
 
+**Explained at 08:30Z (P4, host count from the L1 model's list of writes; the board run that has to confirm it is p_fedge5, c7c2745e60e):** the byte check took the whole region reserved for the inputs, the
+tile check only the tiles in it. In the part no matmul reads, the one program writes nothing and the three programs write their own buffers:
+
+| Edge | Written there by the three programs | Bytes | Should differ | Measured |
+|---|---|---|---|---|
+| attention to experts | "shuffle out", the boundary's constants | 378,880 | 378,140 | 378,099 to 378,147 |
+| experts to attention | the boundary's B_OS and B_V | 10,027,008 | 10,007,424 | 10,007,111 to 10,007,558 |
+
+(One byte in 512 is equal by chance, as every second garbage byte is random.) p_fedge5 compares exactly what the next matmul reads, for both checks from one dump, and passes only at 0 differences, with a
+byte changed in the dump found by both, with "ring full" forced by a ring of one packet, and with no form writing outside its own regions.
+
 With 39 of each that is 6.0 ms a chunk (7.3 expected), 0.10 s at 32K. The path "ring full" was not taken at 2048 alone, which also fails the test; it has to be forced or shown to be impossible there.
 
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
@@ -366,6 +377,8 @@ with want "none" and runs it with the next one, or alone as soon as a decode ste
   for the 0.10 s asked for. So the probe has to show more: (0.10 s / 7 + 3 ms) / 41 = **425 us a layer**. Set before the probe has run. P4's estimate is 396 to 516.
 - This counts the experts alone. The fused edge is expected to save 93 us an edge (rule 40), and a pair has four per layer. If the pair cannot use it, the item loses 160 to 370 us a layer and is dropped
   once the edge ships.
+- By P4's reading of the L1 plan (08:30Z) a pair can use all four edges, if the half that waits lies in DRAM meanwhile: also its routed inputs, its y and its sums, not only the residual. The 3 ms a pair for
+  parking were my guess and may be too low (rough bound without overlap: 180 us a layer, 7 ms a pair). Rule in full: saving of p_fdouble less the extra parking at least **348 us a layer**. P4 calculates the parking.
 
 **Per prompt length, now and expected with A and the edge** (27.12. 07:40Z; expected = now less the two rows above, from the drop rules to the full model; not measured):
 
