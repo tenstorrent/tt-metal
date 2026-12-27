@@ -615,3 +615,14 @@ tokens, 2 each: 128 0.082, 512 0.116, 2048 0.272, 4096 0.564, 8192 1.158, 32768 
 Facts in very long prompts (`serve/checks/needles.py`, same session): four notes of our own invention at 5, 35, 65 and 95 % of the text, and a question for one that is not there. 131,072 tokens: 4 of 4, and "no such note".
 1,040,384 tokens: read in 272 s (01:58:19 to 02:02:51Z), 4 of 4 found, follow-up questions start from the cache in 1.4 s. **The check FAILED on the fifth question at 1,040,384:** no answer within its 3,000 tokens; the model went
 through the files one by one while thinking. It invented nothing. The cap stays as it was set, the failure stands.
+
+## Short evals of earlier builds (REPORT.md until 2026-12-27 21:10Z)
+
+| Eval | Result | 95 % interval (Wilson) | Wall time | Steps sampled on the host | Build |
+|---|---|---|---|---|---|
+| GPQA-10 | 10 of 10 | 72-100 % | 358 s, 10 at once | 0 of 37,564 | 9ce1b20a885 |
+| GPQA-10 | 10 of 10, 74,697 tokens | 72-100 % | 308 s, 10 at once | 0 of 37,985 | 0c4763cf7d0, drafter on (2.59 tokens a round) |
+| SWE-bench Pro short | 2 of 2 | 34-100 % | 1,798 s, beside other load | mixed with checks, see HISTORY.md | 9ce1b20a885 |
+| SWE-bench Pro short | 2 of 2, audited; 113 requests, 0 errors, 39,841 tokens | 34-100 % | 785 s, 2 at once | none from 20:05Z on (before: counters shared with the API tests) | 0c4763cf7d0, drafter on |
+| GPQA-10 | 10 of 10, none cut off, 68,854 tokens | 72-100 % | 307 s, 10 at once | 0 of 30,979 | 1ad471a7b39, drafter off (first round) |
+| SWE-bench Pro short | 2 of 2, audited; 138 requests, 0 errors, 84,473 tokens; 135 of 138 requests start from a cached prefix (4,965,120 tokens from the cache, 188,060 read) | 34-100 % | 1,521 s, 2 at once | 0 of 74,242 | 1ad471a7b39, drafter off (first round) |
