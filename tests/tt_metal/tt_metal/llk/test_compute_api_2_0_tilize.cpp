@@ -15,6 +15,8 @@
 // _relu: the untilize init's packer ReLU, Relu::MaxThreshold at 0.5 (clamp to [0, 0.5]).
 // _r<n>: untilize to out tiles of n rows x 32 (a tile row of the output is n rows): the first n rows of each Dest tile.
 // The input tiles, and so the Dest tiles, have the same shape.
+// _lateinit: the untilize init is called for every block, right before its pack (after the math), not once up front.
+// On Blackhole it shows a start-up that leaves the Dest remap off only as a core's first untilize: run it alone.
 // _mxint8 / _mxint4: Quasar only, untilize to an MX output (Float16_b in): the output is read back as MX tiles whose
 // blocks of 32 elements, in storage order, are the row-major rows one tile wide. Checked within the MX element step. An
 // odd block makes the untilize pack its last tile twice (the LLK's packer workaround), and the next block follows it.
@@ -40,6 +42,7 @@ struct TilizeCase {
     bool at_once = false;  // untilize only: one reserve (src: and one wait) for all rows; tile indices pick the block
     bool relu = false;     // untilize only: the init's Relu::MaxThreshold at 0.5
     std::uint32_t out_rows = 32;  // untilize only: rows of an out tile
+    bool late_init = false;       // untilize only: the init is called for every block, right before its pack
     tt::DataFormat out_fmt = tt::DataFormat::Float16_b;  // untilize only, Quasar: an MX output (Float16_b in)
 };
 
@@ -59,7 +62,7 @@ std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
            format + (c.entry > 1 ? "_e" + std::to_string(c.entry) : "") +
            (c.rt > 1 ? "_rt" + std::to_string(c.rt) + "_off" + std::to_string(c.off) : "") + (c.at_once ? "_idx" : "") +
            (c.relu ? "_relu" : "") + (c.out_rows != 32 ? "_r" + std::to_string(c.out_rows) : "") +
-           fmt_suffix(c.out_fmt);
+           (c.late_init ? "_lateinit" : "") + fmt_suffix(c.out_fmt);
 }
 
 constexpr std::uint32_t ROWS = 2;  // tile rows
@@ -88,9 +91,11 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
     }
     const std::uint32_t h = c.fp32_l1 ? 2 : 1;  // uint16 halves per element
     io.entry_tiles = c.entry;
-    std::uint32_t op = 0;  // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once; + 8: ReLU
+    // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once; + 8: ReLU;
+    // + 16: init before every pack
+    std::uint32_t op = 0;
     if (c.untilize) {
-        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0);
+        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0) + (c.late_init ? 16 : 0);
     }
     const std::uint32_t in_rows = c.out_rows;
     io.in_tile_rows = in_rows;
@@ -181,6 +186,7 @@ std::vector<TilizeCase> tilize_cases() {
         {.untilize = true, .block = 2, .full = 4, .fp32 = false, .at_once = true},
         {.untilize = true, .block = 2, .full = 4, .fp32 = false, .relu = true},
         {.untilize = true, .block = 2, .full = 4, .fp32 = false, .out_rows = 1},
+        {.untilize = true, .block = 4, .full = 4, .fp32 = false, .late_init = true},
     };
 }
 
