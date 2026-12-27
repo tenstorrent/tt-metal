@@ -12,17 +12,16 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import (
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
     FLASH_MOE_US,
     _expected_placement,
-    block_accuracy,
     checkpoint_limits,
     expert_counts,
     moe_fixture_starts,
     moe_replay_groups,
-    owner_loads,
     packed_route_rows,
 )
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import block_accuracy, owner_loads
 from tt_py_test_utils_common.ci_failure import PerfGateFailure
 from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 

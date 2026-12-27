@@ -146,7 +146,7 @@ def test_flash_moe_config_and_fabric(cfg, monkeypatch):
 def test_all_block_sweep(cfg, rank):
     from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_block_cases
     from models.demos.deepseek_v3_d_p.tests.kda.perf.test_layer_perf import FLASH_KDA_US
-    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import FLASH_MOE_US, FLASH_TRACE_US
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import FLASH_MOE_US, FLASH_TRACE_US
     from models.demos.deepseek_v3_d_p.tests.pcc.test_ffn import FLASH_FFN_US
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import FLASH_DSA_US
 
@@ -171,7 +171,7 @@ def test_all_block_sweep(cfg, rank):
 
 def test_moe_layer_sweep(cfg, expect_error):
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import moe_layers
-    from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import serving_moe_layers
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import serving_moe_layers
 
     top, bottom = serving_moe_layers(cfg)
     assert len(top) == len(bottom) == 18

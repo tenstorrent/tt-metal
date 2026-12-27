@@ -34,7 +34,6 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.reference import pretrained_mla_weights
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.block import rms_norm
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     STAGE_4X4_TOPOLOGY,
@@ -51,8 +50,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK as M5_CHUNK
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -687,6 +684,8 @@ M5_PROMPT_SHA256 = "a83ce75e69bf7614bd8f88bd9b81417b9013b094ae7ce426869172a7d50c
 
 
 def check_tokens(tokens):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
+
     if len(tokens) != M5_CAPTURE_ROWS or token_hash(tokens) != M5_PROMPT_SHA256:
         raise ValueError("Expected the first 517,120 Flash tokens of code_debug")
 
@@ -719,20 +718,21 @@ class FlashInputs:
 
 def prefix_steps(att, cache, slot, starts, source=None):
     """Advance one cache with the shared MLA generator, independent of the transport under test."""
-    config = SimpleNamespace(hidden_size=FlashConfig.EMB_SIZE)
+    chunk = STAGE_4X4_CHUNK_TOKENS
+    config = SimpleNamespace(hidden_size=att.hidden_size)
     direction = None if source else torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999))
-    for pos in range(0, starts[-1] + M5_CHUNK, M5_CHUNK):
+    for pos in range(0, starts[-1] + chunk, chunk):
         x = prefix_chunk_input(
-            att.mesh, config, pos, chunk=M5_CHUNK, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
+            att.mesh, config, pos, chunk=chunk, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
         )
         if pos in starts:
             yield pos, x
         if pos != starts[-1]:
             # Rewrite measured rows too. The next probe must not depend on the last trace replay.
             att.indexer.write_k(
-                x, M5_CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index, actual_end=pos + M5_CHUNK
+                x, att.local_rows, pos, cache_user_id=slot, index_kbuf=cache.index, actual_end=pos + chunk
             )
-            ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + M5_CHUNK))
+            ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + chunk))
         ttnn.deallocate(x)
 
 
@@ -742,6 +742,7 @@ def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False
 
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
@@ -760,12 +761,12 @@ def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False
     cache = stage.allocate_caches(mesh, attention_only=True)
     if crossover:
         # Only the forced HBAG control needs the longer buffer. Reserve once before first use.
-        att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + M5_CHUNK)
+        att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + layout.chunk)
     request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
     for pos, x in prefix_steps(att, cache, slot, starts, source):
-        words = (slot, pos, pos + M5_CHUNK)
+        words = (slot, pos, pos + layout.chunk)
         metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
-        step = partial(att, x, cache, slot=0, start=0, end=M5_CHUNK, device_chunk=metadata)
+        step = partial(att, x, cache, slot=0, start=0, end=layout.chunk, device_chunk=metadata)
         yield att, source, cache, slot, x, step
 
 
@@ -775,7 +776,7 @@ def flash_real_cases(mesh, request, layer, depths):
     probes = flash_prefixes(mesh, request, M5_REAL_DATA_LAYERS[layer], starts)
     for depth, start, (att, source, cache, slot, x, step) in zip(depths, starts, probes, strict=True):
         with selected_rows(att) as selected:
-            ref = att(x, cache, slot=slot, start=start, end=start + M5_CHUNK)
+            ref = att(x, cache, slot=slot, start=start, end=start + STAGE_4X4_CHUNK_TOKENS)
         ids = global_ids(mesh, selected.pop())
         torch.testing.assert_close(ids, source.selection(start), rtol=0, atol=0)
         counts = dsa_row_counts(ids.numpy(), start)["historical"]

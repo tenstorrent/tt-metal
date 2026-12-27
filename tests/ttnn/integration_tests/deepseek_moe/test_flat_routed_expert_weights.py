@@ -8,7 +8,6 @@ import os
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
 from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import CheckpointExperts
 from tests.ttnn.unit_tests.operations.experimental.moe_block.flat_routed_expert.test_flat_routed_expert import (
     cases,
@@ -37,6 +36,8 @@ def pin_boundary_inputs(split_down_k):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 @pytest.mark.parametrize("split_down_k", [False, True], ids=["columns", "split8"])
 def test_mistral_5_flash_expert_weights(device, request, split_down_k):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
+
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[5])
     request.addfinalizer(ref.ckpt.close)
     experts = CheckpointExperts(ref.w[5]["experts"], ref.w[5]["routed_expert_down_proj.weight"])

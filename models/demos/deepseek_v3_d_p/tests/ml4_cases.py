@@ -50,7 +50,9 @@ def stage_params(first: int = 0, count: int = 35, **overrides) -> PrefillRunPara
     return PrefillRunParams(**fields)
 
 
-ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, MistralLarge4Config.FABRIC_PAYLOAD_SIZE)
+ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(
+    mistral_large_4.MistralLarge4Adapter(), MistralLarge4Config.FABRIC_PAYLOAD_SIZE
+)
 MESH_SHAPE = (4, 4)
 
 ML4_STAGE_4X4 = pytest.mark.parametrize(

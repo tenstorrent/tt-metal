@@ -510,11 +510,10 @@ class BlockModel:
                 self.payload_floor, moe_block_fabric_payload(width, moe_block_split_rows(self.cfg))
             ),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
-            # (the model's L1_SMALL_SIZE, else the block's words' slab and the allocator's 64 B alignment; + the perf
-            # test's barrier: its all-gathers' semaphores go in L1_SMALL - DSv4.1's mesh opened with exactly the block's
-            # 2368 B had none left)
-            l1_small_size=max(getattr(self.cfg, "L1_SMALL_SIZE", 0), moe_block_words_slab(self.cfg) + 64)
-            + BARRIER_L1_SMALL,
+            # The config covers the model's own slab. Use the default slab plus allocator alignment as a
+            # floor for synthetic configs, without loading serving adapters during collection. The perf
+            # barrier's all-gather semaphores need additional L1_SMALL space.
+            l1_small_size=max(getattr(self.cfg, "L1_SMALL_SIZE", 0), moe_block_words_slab() + 64) + BARRIER_L1_SMALL,
             trace_region_size=trace_region,
         )
 

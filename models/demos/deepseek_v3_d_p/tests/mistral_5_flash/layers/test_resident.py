@@ -32,7 +32,11 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import (
     metrics,
     resident_stack,
 )
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import checkpoint_ids, routing_ids, within_tolerance
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
+    checkpoint_ids,
+    routing_ids,
+    within_tolerance,
+)
 from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, LAYERS_PER_STAGE
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage

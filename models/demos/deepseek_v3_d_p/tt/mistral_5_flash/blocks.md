@@ -97,7 +97,7 @@ measurements always run again.
 
 Use the [FFN](../../tests/pcc/test_ffn.py) seven-sample device median, the 15-replay trace median for
 [KDA](../../tests/kda/perf/test_layer_perf.py) and [DSA](../../tests/sparse_mla/test_sparse_mla_perf.py),
-and both trace and [per-program limits for MoE](../../tests/moe_block/checkpoint.py). The F1 MoE ceiling applies to any complete 2,560-token chunk.
+and both trace and [per-program limits for MoE](../../tests/mistral_5_flash/moe_reference.py). The F1 MoE ceiling applies to any complete 2,560-token chunk.
 Route imbalance can change how many rows the slowest chip processes. Compare against
 both original and stored weights. The [converter](../moe_block/routed_weights.py) uses only
 checkpoint weights and the standard transposed BFP4_B packing groups of 16 outputs.
