@@ -294,6 +294,9 @@ towards what all experts share.
   that). Why that is safe, measured on all 17 (`work/jobs/few_tokens.py`): on 2,000 tokens drawn from the whole layer, almost none of them routed to these experts,
   the output error energy is 0.58 of plain bfp4's (largest 0.64), as for two ordinary experts of the same layers (0.59, largest 0.66); the error of down's
   values is 0.92 of plain, of gate_up's 1.16, as intended by the method (ordinary: 1.19). Those tokens are part of the layer's statistics, so they are not left-out text.
+- More tokens for layers 12-41 (`work/jobs/more_tokens.py`, layers 14, 22, 30, 38, judged on five left-out replies): 86K against 37K tokens leave 0.467 / 0.510, 0.537 / 0.582, 0.546 / 0.590 and
+  0.721 / 0.772 of plain bfp4's error energy. With an excess falling as 1 / tokens, 254K instead of 133K would bring about 0.010 more, about 0.0001 of KL on own_*, and
+  unlimited tokens less than 0.0003, for 7-9 h of host time: not done.
 
 KL to fp32, weights only (`quant_sim.py --compare A,G`), the model's own tokens, +- one standard error over blocks of 64 tokens:
 
