@@ -708,6 +708,20 @@ the block; layer 2 also at 512; six rounds, every second one in reverse; plain e
 - **p_fties2, 15:58Z (a8c95586083, bringup's kernels, rc 1, 10 s): FAIL, because nothing could be judged.** No wrong list was found, but all 2,560 lists were left unjudged: the score bits were not in L1 any more and the call did not name a file with them (my fault in the arguments). Three lists cut through two keys and count as failures for that reason. Groups' checksum 6dfd0f0f, as in p_dsaends2.
   - p_fties3 runs the case twice in one job: with a portion that keeps all bits (`whole save=`), then as served with `bits=` that file. Checked on the host with p_dsaends2's files: without the file 0 of 2,560 lists are judged, with it all 2,560; a wrong group planted at each of the three cuts is found.
 - **Item 7 (bfp8 inputs, pf-in8 b3716b1cc0f): no result.** p_fin8 did not start before its deadline (16:00Z). Not in the build; its gain was only an estimate. X_BIG 12: not tested, 6 stays.
+- **Item 5 is NOT merged, neither on nor off (coordinator, 16:35Z).** With pairs the cut of a cold prompt over 4,096 tokens depends on whether another request's step comes between its calls, so the same prompt alone and among others gives other bits. Today it gives the same, and that is what test_soak and the served check of alone against among others compare. Its gain, 3 % on an otherwise idle server and only for such prompts, is not worth that check. Listed under "Built, correct, not in the build".
+- **p_fpairrows, 16:25 to 16:29Z (pf-pc2 e9b1ea523e9, rc 0, 209 s): PASS, pairs are not worse against fp32.** Pair / single, median error of a layer's rows, over the three cuts:
+
+| Kind of row | Half | Layers' median, highest of the cuts (limit 1.02) | Highest layer (limit 1.10) |
+|---|---|---|---|
+| latents | first / second | 1.0018 / 1.0018 | 1.020 (layer 41) / 1.013 (33) |
+| rotated | first / second | 1.0007 / 1.0000 | 1.013 (17) / 1.010 (33) |
+| group keys | first / second | 1.0000 / 1.0000 | 1.042 (37) / 1.052 (37) |
+| window rows, 30 layers | first / second | 1.0011 / 1.0000 | 1.022 (32) / 1.051 (32) |
+
+  Largest errors, no limit: layers' median 0.976 to 1.014, highest layer 1.39 (rotated, first half). For scale, KL from single 2,048 at one position: at 6,000 pairs 0.90, chunks of 512 0.13; at 8,192 pairs 0.33, chunks of 512 0.94. KL from fp32 over 512 forced positions behind 8,192: single 0.567, pairs 0.538, chunks of 512 0.600.
+- **p_pair_on, 16:29 to 16:33Z (12dfb846614, rc 0, 256 s): PASS.** own_swe32k, 4,795 positions behind at least one pair: KL 0.00614 to 0.00594, -0.00020 (95 % -0.00049 to +0.00006; limit +0.0008), same first choice 98.19 to 98.27 %.
+- **p_fties3, 16:25Z (bringup's kernels, rc 0, 27 s): PASS.** Both runs, the one that keeps all score bits and the one as served: all 2,560 lists are the exact choice, 3 of them cut through two keys, checksum 6dfd0f0f.
+- **Item 8 is merged: b65827b9127** (16:26Z). Prefill's sources and all headers they include are those of the tested 2432dbd04f1; host checks of the merge: p_l1 0 findings, 646 ELFs, no overflow.
 - **p_fpairs, 15:16 to 15:23Z (12dfb846614, rc 0, 428 s): whole prompts with pairs keep all limits.** long32k, repeated beyond its end; pairs and single chunks in turns on one opening:
 
 | Tokens | Pairs | Single, ms | Saved, ms | KL between the ways, one position |
@@ -1460,8 +1474,9 @@ traces of the first k programs; the four passes in brackets):
 | Item | What it does | Measured against wave 1, time (minus = less) | Why it is out | Open | Hours |
 |---|---|---|---|---|---|
 | **A**, scores of the sparse attention looked at as they come; from position 12,288 on, through a second trace per chunk size (branch pf-far 55ca27b27ea) | the same groups, found faster in long contexts; all bits equal (p_far2, p_fab_a2) | 131,072 tokens **-2.28 %** (-542 +- 19 ms); 512 behind 126,976 **-2.0 %**; 32,768 tokens 0.0 %; 2,048 behind 12,288 +0.46 +- 0.23 %; **round 1's requests -0.85 +- 0.12 %** | limit set before any number: round 1's requests at least -1 % (p_turns.py judge). One repeat was agreed and used | free DRAM on the full served build never counted (p_room withdrawn before it ran). Prefill's traces with A are 48.7 MB a chip, the server's trace region is the plugin's default of 50 MB: `trace_region_size` of 100 MB planned, so 50 MB a chip less DRAM. 1,040,384 tokens not timed with this version | estimated 2, for the second trace 0.5 more. Actual about 4 (P5, from commit times, waiting for boards not in it): 1.6 kernels and host tests, 1.5 clocks and counts on real text, 0.8 the second trace; besides 1.3 h of boards in 20 jobs. Most of the time went into finding out where it pays |
+| **5**, two chunks of 2,048 through common experts, calls held back for a partner (branch pf-pc2 e9b1ea523e9; merged with item 8 for tests as pf-m5 a52c5be0c12; HY41_PAIRS, off there) | the experts of a layer read once for 4,096 tokens; other last bits, not worse (p_fpairrows, p_pair_on) | 6,144 tokens -20 ms of 770; 32,768 **-141 +- 8 ms** of 4,746 (3.0 %); 131,072 -554 +- 8 ms of 23,294 (2.4 %); nothing up to 4,097 tokens and nothing while others decode (by the code). Against item 8, not wave 1 | a cold prompt's bits would depend on its neighbours, see above | before anyone turns it on: the holding back on the boards (host only so far, tests/test_p_hold.py), a reference per cut in test_soak and the served checks, trace_region_size 100 MB (45 MB used, p_room; the drafter not counted) | stage: ready 10:02Z, passed 14:34Z, of it 0.9 h for its two faults; chain, backend and their tests: not logged |
 
-**Built, checked on the host, never run on a board:**
+**Built, checked on the host, not yet run on a board:**
 
 | Item | What it does | Expected, nothing measured | Why it is out | Limits set before any run | Hours |
 |---|---|---|---|---|---|
@@ -1472,6 +1487,8 @@ traces of the first k programs; the four passes in brackets):
 2. Its stage tests (batch60: late, pair3, pair3b, fresh, uneven, edge): every output equal to the old kernels' bit for bit, both new paths and the late flag counted above 0, garbage in front, no stop.
 3. Whole prompts and turns on top of what is merged by then, in turns with that build (test_p_ab.py, p_fab_a2's cases): all logits equal, so no KL of its own; 32,768 tokens at least 0.07 s faster beyond two standard errors; no length from 0 slower by more than 0.5 % and no turn by more than 1.0 %, both beyond two standard errors; round 1's requests at least 1 % less (p_turns.py judge; no other figure was written for this item before). At least 500 chunks of 2048 in these runs without a stop.
 4. The 16 path cases equal to the merged build's before the merge. Merged by 19:30Z, or it stays out.
+
+**Item 2 now stands on item 8 alone (coordinator, 16:35Z): branch pf-h8 06a2554d93f = b65827b9127 and the four commits of dsa-h5, no conflict; its own files are those of 204588d97e9.** In the queue behind p_kclock: the six stage tests (p_hlate8, p_hpair8, p_hpairb8, p_hfresh8, p_huneven8, p_hedge8), whole prompts and turns against bringup's prefill (p_fab_h8) and the 16 path cases (p_fpaths_h8). The last two start only if p_kclock has passed and all six ended with 0. If p_kclock has not started by 18:15Z, item 2 is not done.
 
 Item 2, checked: all prefill kernels compile, 0 overflows; p_l1 at three sizes 0 findings; both new paths have counters and the test fails at 0. Not checked: bits, times, garbage in front, uneven ends, chunks behind each other, the makers' flag that leaves late (the one risk of order), and item 2 together with items 5 or 8.
 To run first: the clock (work/item2/batch61.sh; p_kclock, if it still runs today), then batch60.sh in the same folder: late, pair3, pair3b, fresh, uneven, edge; then the chain and test_p_ab.
