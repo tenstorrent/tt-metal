@@ -1,4 +1,4 @@
-Current item — measure maximum-context cold and restored accuracy | 2026-12-27T12:46:32Z | Next — HTTP, concurrency, cache and API tests | B1 32768 DRAM 63.02%
+Current item — HTTP, concurrency, cache and API tests | 2026-12-27T13:05:15Z | Next — short Diamond and SWE Pro | B1 32768 DRAM 63.02%
 
 ## Release gates
 
