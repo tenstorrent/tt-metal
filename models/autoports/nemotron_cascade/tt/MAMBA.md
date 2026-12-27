@@ -1539,3 +1539,160 @@ release 8. Retesting a later candidate would require checking
 T256/T512, packed and regular prompts, dynamic counts, long
 cached replay and served measurements. Allow 0.15 h of active
 work plus device time for those comparisons before evaluation.
+
+## Maximum-context precision trials
+
+The local sensitivity sweep in [the reference notes](../reference/README.md)
+showed independent rounding effects at every BF16 boundary of the
+Mamba block. As an accuracy experiment, `CASCADE_WIDE_MAMBA=all`
+selects every Mamba layer. A comma-separated list of indices selects
+only those blocks. Selection depends on model configuration, never
+the prompt. `CASCADE_TP_FP32=1` retains the same precision for each
+output projection shard. Both switches apply at load. The recurrent
+state remains in its original FP32 layout. Three history rows use
+FP32 instead of BF16 in the selected layers. Rebuild every prompt
+trace and cache on changing either precision.
+
+Per rank, splitting the normalized activation and the mixed operand
+doubles the projection arithmetic while preserving the weight reads
+of 13,934,592 and 5,505,024 bytes. At T128 the useful 11.73 and
+4.63 µs FPU floors correspond to at least 23.46 and 9.26 µs
+of issued work for this experiment. The model-wide useful-work
+floor still counts each original operation once. The wider scanner
+reads 1,327,104 bytes of projected inputs per T128 rank and writes
+524,288 bytes of split products, adding 1.81 µs of DRAM traffic.
+The 32-row dual scan has 13 tile products per state worker.
+Compensating both inputs to each product raises the compute floor
+on 32 state workers to 52 × 64 / 1350 = 2.47 µs per 32-row block
+before SFPU and communication. At B1 the three-row history read
+grows by 9,216 bytes per rank, a 0.018 µs increment. The two
+projection stages use the same input and output fusion boundaries
+as the release candidate. Decode keeps all terms in one program.
+
+* cbbb7171941 retains the FP32 normalized input as two BF16
+  projection operands, then performs convolution, state update,
+  readout and group norm with FP32 intermediates and a split
+  output operand. The writer sends each 32-column gate, data or
+  timestep product only to workers which need it. It uses the
+  prologue storage again after every projected column has retired.
+  Compensating both projection inputs targets a tenfold decrease
+  in isolated branch error when combined with FP32 TP.
+* 351c4dc022a extends both operand splits and FP32 storage to all
+  prompt lengths, including T32 tails and independently addressed
+  pages of a packed prompt. Every 32-row state update forms high
+  and low components for both matrix operands, accumulating all
+  four product terms. Whole chunks and partial tails preserve both
+  the three history rows and every FP32 state element on cache save
+  and restore. The projection, SSD and TP post programs have their
+  own tests. Before device checks all three RISC variants of compute
+  and both data movement variants compiled using this stack's SFPI.
+  Decode and prompt implementation, estimated 0.65 h, took 0.24 h
+  from 04:06 through 04:21 UTC on December 27 including overlap with
+  the CPU decompositions and offline compilation.
+* 86d2dd075e7 adds optional schedule trials. Full input prefetch
+  with a second 12-tile reader at B1 can hide the remaining five
+  primary 12-tile bursts behind the wide norm gather, bounded by
+  19.44 µs of weight time. A register carry eliminates a 16 KiB
+  scratch write and reread for each of 32 half-heads per user.
+  The FPU broadcast can discard low bits, so this alternate keeps
+  the reader terms in full Dst and uses SFPU row products with a
+  distinct output tile. The two-NoC input relay uses 14-column
+  waves and the same L1 footprint as 28 ordinary columns.
+  The earlier 84-column pull sweep suggests 350–480 µs of T128
+  savings on the expanded input if relay scaling holds. On output
+  the full 256-tile operand fits at once, allowing striped or
+  direct multicast, each bounded by the time in 512 KiB of
+  input pulls per projection worker. The scan trials dedicate
+  16 decay helpers and 32 norm workers to overlap the FP32
+  recurrent carry with the following chunk's convolution. They
+  preserve both a 32-row ordered scan and the four product terms.
+  Estimate 0.15 h. Implementation and offline validation took
+  0.10 h, 04:24 through 04:30 UTC, with the schedule test loading
+  all output and cache elements for exact comparisons.
+
+#### Probe measurements before schedule changes
+
+The four-chip FP32 TP probe at cbbb7171941 completed
+in 14.01 s. The same 32 input steps at B1 and B16 matched exactly,
+including equality across all sixteen user rows and TP recipients.
+Inputs were short per-layer FP32 teacher states. The reference
+checks the residual and its change as separate outputs. B1 and B16
+branch relative L2 error was 0.0002644 in layer 0, 0.0004360 in
+layer 2 and 0.0000655 in layer 4. Residual errors were 0.0002329,
+0.0001192 and 0.0000613. Real device error is substantially higher
+than ideal split CPU operand rounding. Other effects include FPU
+arithmetic, SFPU functions and reduction order.
+
+The 351c4dc022a prompt probe finished in 81.02 s. It used
+embedding rows in layer 0 and the same setup with replicated
+FP32 hidden states in layer 2. Lengths above 128 use rotations
+of the 128 teacher rows with a fresh full FP32 reference.
+It checked live outputs and the first B1 step on both full and
+counted tails, immutable slot zero, exact duplicate snapshots,
+and bitwise equivalence of every resumed live row and terminal
+cache following the internal 128-token snapshot. All passed,
+including 117/128 and 401/512 valid rows. The table gives relative
+L2 errors against the same CPU computation at each stage.
+
+| Layer | Rows | Input projection | Mamba output | History | State | Residual | Branch | B1 step |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|32|0.0002007|0.0002770|0.0002023|0.0001096|0.0002580|0.0002930|0.0002679|
+|0|117|0.0002037|0.0003209|0.0001944|0.0001123|0.0002354|0.0002816|0.0001968|
+|0|128|0.0002037|0.0003200|0.0001957|0.0001162|0.0002329|0.0002796|0.0001855|
+|0|256|0.0002037|0.0003388|0.0002081|0.0001103|0.0002262|0.0002738|0.0001957|
+|0|401|0.0002037|0.0003504|0.0002073|0.0000903|0.0002240|0.0002723|0.0002208|
+|0|1024|0.0002037|0.0003755|0.0001996|0.0001110|0.0002233|0.0002729|0.0001579|
+|2|32|0.0002364|0.0003636|0.0002489|0.0003266|0.0001407|0.0005146|0.0002330|
+|2|117|0.0002414|0.0004149|0.0002847|0.0002766|0.0002006|0.0005684|0.0002545|
+|2|128|0.0002414|0.0004161|0.0002589|0.0003510|0.0002045|0.0005664|0.0004173|
+|2|256|0.0002414|0.0004335|0.0002816|0.0003130|0.0002070|0.0005750|0.0003261|
+|2|401|0.0002414|0.0004373|0.0002446|0.0002782|0.0002097|0.0005731|0.0003733|
+|2|1024|0.0002414|0.0004475|0.0002427|0.0003173|0.0002095|0.0005695|0.0003156|
+
+Median µs measured by traces. At T32 each trace instance uses
+two posts with alternating sites, so the post time below is
+half the measured pair. At grouped lengths each trace instance
+runs one post including the TP sum. The slow grouped post with
+plain pulls warrants the independent transfer tests below.
+
+| Layer | Rows | Input | SSD | Post | Sum |
+|---|---:|---:|---:|---:|---:|
+|0|32|247.976|48.233|84.150|380.359|
+|0|128|528.970|154.240|234.317|917.527|
+|0|256|926.457|295.890|1191.346|2413.693|
+|0|1024|3553.695|1134.246|4838.398|9526.339|
+|2|32|196.027|48.053|85.266|329.346|
+|2|128|478.730|156.074|230.494|865.298|
+|2|256|904.415|309.672|1203.347|2417.434|
+|2|1024|3527.824|1132.796|5103.343|9763.963|
+
+#### Wide schedule controls
+
+`tt.test_wide_schedule` at 86d2dd075e7 passed all bitwise comparisons
+in 70.02 s on December 27. Decode compares eight distinct rotations of
+input rows and slots. Every rotation compares all replicas and both
+final cache tensors. The timing trace reuses the final two steps with
+alternating communication slots. Prompt uses the exact same projected
+inputs, cache and outputs for each stage separately. Times are median
+trace µs per step or prompt. The first number in each row is the
+wide precision control and each subsequent number enables one of the
+schedules in the indicated order. These figures exclude host setup.
+
+| Stage | Environment variable suffix | Values | Control µs | Trial A | Trial B | Trial C |
+|---|---|---|---:|---:|---:|---:|
+|B1 layer|WIDE_STATE|0,1,2,3|124.741|89.921|77.663|77.033|
+|B16 layer|WIDE_STATE|0,1,2,3|232.612|220.309|211.561|208.081|
+|128 input|WIDE_RELAY|0,3,11|482.878|104.118|98.899| |
+|128 scan|WIDE_SCAN|0,1,2|155.099|98.645|99.902| |
+|128 post|WIDE_RETURN|0,1,2|237.091|175.089|172.186| |
+|1024 input|WIDE_RELAY|0,3,11|3525.956|647.120|630.457| |
+|1024 scan|WIDE_SCAN|0,1,2|1137.337|650.515|572.306| |
+|1024 post|WIDE_RETURN|0,1,2|5087.035|892.715|998.925| |
+
+With a common setting across lengths, the projected sum for layer 2
+is 373.890 µs at T128 and 2095.478 µs at T1024. These projections use
+state 3, relay 11, scan 2, return 1 with a `CASCADE_` prefix on each
+name. Compared to 23 layers at about 65 µs B1 and 250 µs T128 before
+widening, this projects about 0.28 ms more per B1 step and 2.85 ms
+more per T128 prompt. These estimates omit host overhead and changes
+outside Mamba. The settings require full integrated validation.

@@ -1082,3 +1082,82 @@ Reproduce with the output directory from
 nice -n 15 python -u -m "$R.max_components" "$W" "$MAX_CAPTURE" "$D/all-boundaries" \
     --layers 0 --threads 2 --variants npcsgmt n p c s g m t d csg np npcsgm sg csgm
 ```
+
+An additional sweep on 94b123700bb isolated the same terms in
+the second Mamba block and the most locally sensitive block
+at maximum context. Layout, token IDs, state and preceding
+hidden input were fixed independently per block. The 16,384
+rows include decode. The sweep applies 32-row SSD to the whole
+window so it captures the effect of rounding each component
+without duplicating the device's distinct final 384 serial
+updates. The observed device row uses the actual schedule.
+
+| Precision control | Layer 0 | Layer 2 | Layer 32 |
+|---|---:|---:|---:|
+| Observed device branch |0.00245835|0.00453290|0.01441361|
+| Seven BF16 factors together |0.00246232|0.00451095|0.01436450|
+| Normalization |0.00057192|0.00186226|0.00535019|
+| Projection |0.00124167|0.00203447|0.00864989|
+| Convolution |0.00100990|0.00218996|0.00786632|
+| SSD |0.00068635|0.00179876|0.00580334|
+| Gate product |0.00083592|0.00129779|0.00140418|
+| Group norm output |0.00077397|0.00115723|0.00141682|
+| TP partials |0.00116318|0.00139952|0.00147076|
+| Normalization and projection |0.00136847|0.00275001|0.01016118|
+| Convolution through group norm |0.00167128|0.00330834|0.00998852|
+| High and low components with BF16 partials |0.00116336|0.00139964|0.00147110|
+| High and low components with FP32 partials |0.00000201|0.00000489|0.00001481|
+
+Elapsed 499 s from December 27 04:22:50 UTC to 04:31:09 UTC
+(0.139 h versus a 0.083 h estimate for two layers, with layer 0
+added as a control and concurrent recovery of middle and final
+million-row states). Layer times were 160.17 s, 158.28 s and
+170.07 s in invocation order, excluding setup. Even with local
+FP32 math the layer 2 residual differs from the exact full run
+by 0.005341 on these rows. The original observed error was
+0.006027. The residual comparison includes inherited differences.
+These empirical sensitivities support wider projections, mixer,
+and TP partials as a combined trial.
+
+```sh
+nice -n 18 python -u -m "$R.max_components" "$W" "$MAX_CAPTURE" "$D/all-boundaries" \
+    --threads 2 --layers 32 2 0 --variants w npcsgmt n p c s g m t wt np csgm
+```
+
+#### Effect of two-term activation splits
+
+The device isolates in [MAMBA.md](../tt/MAMBA.md) still show errors
+about two orders of magnitude above CPU rounding of a BF16 high term
+and its BF16 remainder. A synthetic integer experiment in
+[tp_alignment.py](../tt/tp_alignment.py) suggests alignment of HiFi4
+products to a shared exponent. A CPU sweep on every eighth row starting
+at row 1 and every 101st output starting at output 13 probes this
+hypothesis. It assumes K16 groups, 6 and 4 high fraction bits, alignment
+of the high product to a 10-bit fraction at the maximum sum of input
+exponents, and further shifts by 4, 6 and 10 bits for the three lower
+phases. The high-phase rule passed dedicated integer tests. The other
+phase rules are estimates. Each FP32 teacher activation is rounded to
+the grid shown, stored in BF16, and the BF16 remainder product is
+added. A face grid uses spacing 2^(largest input exponent in its K16
+group minus b). The numbers are predicted relative L2 projection errors
+including the quantization of both terms and the estimated FPU effects.
+
+| Grid | Layer 0 | Layer 2 | Layer 32 |
+|---|---:|---:|---:|
+| BF16 |0.00027752|0.00035096|0.00026241|
+| Face b=2 |0.00011821|0.00016557|0.00016792|
+| Face b=3 |0.00009737|0.00014733|0.00013009|
+| Face b=4 |0.00011828|0.00019347|0.00014404|
+
+The BF16 predictions exceed the observed errors of 0.0002037 and
+0.0002414 in the first two layers. The purpose of these estimates is
+to select trials. Lowering per-element precision alone gave little
+improvement. The first sweep ran 17 s and the expanded sweep 40 s
+at nice 18 on two threads. CPU estimate 0.02 h, elapsed 0.016 h.
+The command below reproduces the expanded sweep. The shared-grid
+device control also measures a one-hot matrix with exactly one
+nonzero product per output, eliminating alignment as a confounder.
+
+```sh
+nice -n 18 python -u -m "$R.face_alignment" "$W" "$D/short.pt"
+```
