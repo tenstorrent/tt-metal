@@ -141,6 +141,7 @@ PP_RR=0
 # run leaves an empty one behind). With a checkpoint, the directory is the model directory and the cache below it is
 # keyed by that checkpoint and the TP axis (cache_layout), resolved on the host.
 PP_CACHE_DIR=""
+PP_REQUIRED_INPUTS=()
 PP_CACHE_CHECKPOINT=""
 # PCC verdicts, rank logs and any rank binding, kept for the run's artifact upload.
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
@@ -439,13 +440,18 @@ mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
     case "${VARIANT}" in ""|_packed) ;; *) echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2 ;; esac
     MANIFEST="${MANIFEST_DIR}/${MODEL}_4x4${VARIANT}.json"
     mistral_4x4
-    PP_CACHE_DIR="${PREFILL_TTNN_CACHE:?set PREFILL_TTNN_CACHE to the prebuilt cache root}/${MODEL}/4x4_sp0"
-    FLASH_CHECKPOINT="${PREFILL_HF_MODEL:-${M5_CHECKPOINT:?set PREFILL_HF_MODEL or M5_CHECKPOINT}}"
-    PRODUCER_ENV="export PREFILL_HF_MODEL=$(printf %q "${FLASH_CHECKPOINT}");"
-    RUNNER_ENV="${PRODUCER_ENV} export PREFILL_TTNN_CACHE=$(printf %q "${PREFILL_TTNN_CACHE}");"
-    PRODUCER_ENV+=" export PREFILL_TRACE_DIR=$(printf %q "${PREFILL_TRACE_DIR:?set PREFILL_TRACE_DIR to the Flash recording}");"
+    FLASH_ROOT=/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache
+    FLASH_CACHE="${PREFILL_TTNN_CACHE:-$FLASH_ROOT/prefill}"
+    FLASH_CHECKPOINT="${PREFILL_HF_MODEL:-${M5_CHECKPOINT:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}}"
+    FLASH_TRACE="${PREFILL_TRACE_DIR:-$FLASH_ROOT/golden_traces/code_debug_$REQUEST_LEN}"
+    PP_CACHE_DIR="$FLASH_CACHE/$MODEL/4x4_sp0"
+    PP_REQUIRED_INPUTS=("$FLASH_CHECKPOINT/params.json" "$PP_CACHE_DIR/identity.json" "$FLASH_TRACE/metadata.json")
+    PRODUCER_ENV="export PREFILL_HF_MODEL=$(printf %q "$FLASH_CHECKPOINT");"
+    RUNNER_ENV="$PRODUCER_ENV export PREFILL_TTNN_CACHE=$(printf %q "$FLASH_CACHE");"
+    PRODUCER_ENV+=" export PREFILL_TRACE_DIR=$(printf %q "$FLASH_TRACE");"
     EXACT_GOLDEN=1
     if [ "${PERF_ONLY}" = 0 ]; then
+      PP_REQUIRED_INPUTS+=("$FLASH_TRACE/manifest.json")
       # The GDP state is valid only at the recorded prefix. Match this length with PREFILL_REQUEST_LEN.
       PCC_THRESHOLD=0.99
       WARMUP_CHUNKS=0
@@ -520,11 +526,10 @@ if [ -n "${VARIANT}" ]; then
     REQUIRE_TPS=1
   fi
 fi
-# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs, GLM-5.4's sc4 leg and Mistral-Large-4's perf leg are perf legs: one with no
-# baseline fails (after reporting what it measured, so the baseline can be taken from that run) rather than pass ungated.
-# Mistral-Large-4's sc1_4x4 checks accuracy only.
+# Require a baseline per performance configuration and variant. The two Mistral sc1_4x4 legs check accuracy only.
 case "${MODEL}/${CONFIG}" in
-  kimi_k3/*|kimi_k3_1/*|glm53/*|glm54/sc4|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  kimi_k3/*|kimi_k3_1/*|glm53/*|glm54/sc4|mistral_large_4/sc1_4x4_perf|mistral_5_flash/sc1_4x4_perf)
+    REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
@@ -776,6 +781,18 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
   if [ -n "${PP_CACHE_CHECKPOINT}" ]; then
     CACHE_PROBE="d='${PP_CACHE_DIR}'/\$(cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout '${PP_CACHE_CHECKPOINT}' 4 4 1) || \
       { echo \"\$(hostname): no ${MODEL} checkpoint index at ${PP_CACHE_CHECKPOINT} to key its weight cache by (set PREFILL_HF_MODEL)\" >&2; exit 1; };"
+  fi
+  for path in "${PP_REQUIRED_INPUTS[@]}"; do
+    CACHE_PROBE+=" p=$(printf %q "$path"); [ -r \"\$p\" ] || { echo \"\$(hostname): missing ${MODEL} input \$p\" >&2; exit 1; };"
+  done
+  if [ "$MODEL" = mistral_5_flash ] && [ "$PERF_ONLY" = 1 ]; then
+    # The producer may repeat a short token pool. Require the actual long recording before launching the ranks.
+    CHECK_LENGTH='import json, sys
+with open(sys.argv[1]) as f:
+    n = len(json.load(f)["token_ids"])
+if n != int(sys.argv[2]):
+    sys.exit(f"expected {sys.argv[2]} Flash token IDs, found {n}")'
+    CACHE_PROBE+=" python3 -c $(printf %q "$CHECK_LENGTH") $(printf %q "$FLASH_TRACE/metadata.json") $REQUEST_LEN || exit 1;"
   fi
   "${MPIRUN}" -np "${PP_4X4_HOSTS}" --host "$(printf '%s:1,' "${HOST_LIST[@]}" | sed 's/,$//')" --map-by slot \
     --bind-to none --allow-run-as-root \

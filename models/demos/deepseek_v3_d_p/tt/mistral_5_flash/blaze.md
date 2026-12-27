@@ -49,8 +49,17 @@ to a recording available on the host.
 
 Pass `mistral_5_flash` and the configuration as the two arguments. Append
 `--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
-It has no calibrated Flash baseline yet. The shared block suite runs without
-a checkpoint and does not establish an end-to-end rate.
+The final @1020k probe requires a [14 kW baseline](../../../common/prefill/runners/ci/perf_baselines.json)
+for each width. Three independent local launches per width on one Galaxy gave these medians.
+
+| Width | Final window (tok/s) | TTFT (s) | Sum of stage times per chunk (ms) |
+| --- | ---: | ---: | ---: |
+| F1 | 32,259 | 28.343949 | 157.040 |
+| F4 | 36,550 | 24.974951 | 139.932 |
+
+The two-sided tolerances are 1.5% for throughput and TTFT and 10% for chunk time.
+Throughput at the probe measures the final window. Whole-request throughput uses the full
+1,044,480 tokens divided by TTFT. F4 has four consecutive chunks of the same prompt here.
 
 ## Local two-rank checks
 
