@@ -345,26 +345,19 @@ def test_multi_update_heads_have_one_owner():
 
 
 @pytest.mark.parametrize("heads,sp,tp,key,value,steps", [(40, 4, 4, 128, 64, 3), (18, 2, 2, 64, 64, 2)])
-def test_multi_update_projection_order(heads, sp, tp, key, value, steps, expect_error):
-    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import _owner_index, _projection_tiles
+def test_multi_update_projection_order(heads, sp, tp, key, value, steps):
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import _channels, _group_heads, _owner_index
 
     geo = KdaContractGeometry(
         heads, key, 3, sp, tp, 0, value_dim=value, updates_per_token=steps, head_major_history=True
     )
     indices = _owner_index(geo)
-    keep, columns = _projection_tiles(geo, indices)
-    # Independently reconstruct the SP owner lanes, scalar tiles and absent heads.
-    padded = sp * geo.stored_heads
-    width = key + steps * (key + value)
-    actual = heads // tp * width
-    assert len(columns) * 32 == padded * width
-    assert keep.sum().item() == actual
-    channels = torch.arange(len(columns) * 32) + 1
-    end = actual + padded * value + (steps + 1) * 32
-    projected = torch.zeros(end + key, dtype=channels.dtype)
-    projected[:actual] = channels[keep]
-    projected[actual:end] = -1
-    assert torch.equal(projected.view(-1, 32)[columns].flatten(), torch.where(keep, channels, 0))
-    indices[0, 1, 0] = heads
-    with expect_error(ValueError, "head order"):
-        _projection_tiles(geo, indices)
+    for updates, width in ((1, key), (steps, key), (steps, value)):
+        weights = torch.arange(1, heads * updates * width + 1).view(heads, updates, width)
+        projected = _channels(_group_heads(weights.flatten(0, 2), heads, indices), updates, width)
+        # Each TP shard has one contiguous span per SP owner. Pad absent heads with zeros on each update.
+        expected = torch.zeros(tp, sp, updates, geo.stored_heads, width, dtype=weights.dtype)
+        for col in range(tp):
+            for row, shard in enumerate(weights.chunk(tp)[col].tensor_split(sp)):
+                expected[col, row, :, : len(shard)] = shard.transpose(0, 1)
+        assert torch.equal(projected, expected.flatten(2))
