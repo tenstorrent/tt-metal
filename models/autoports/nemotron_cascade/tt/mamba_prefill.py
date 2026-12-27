@@ -60,7 +60,10 @@ def run(
     """
     import ttnn
 
+    from .mamba import face_bits
+
     wide = aux[2].dtype == ttnn.float32
+    bits = face_bits() if wide else 0
     if wide:
         if projected.dtype != ttnn.float32 or output.shape[-1] != 2048 or output.dtype != ttnn.bfloat16:
             raise ValueError("Wide scan requires FP32 projections and two BF16 output planes")
@@ -223,6 +226,7 @@ def run(
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("MAMBA_WIDE", "1")] if wide else [])
+                + ([("FACE_SPLIT_BITS", str(bits))] if bits else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])

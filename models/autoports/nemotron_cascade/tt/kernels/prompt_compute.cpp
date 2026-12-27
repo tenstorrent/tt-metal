@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt_math.hpp"
+#include "face_split.hpp"
 
 #ifndef POST
 #ifdef SPLIT_PROMPT
@@ -8,6 +9,9 @@
 namespace ckernel::sfpu {
 template <int bands>
 inline void split_prompt_row() {
+#ifdef FACE_SPLIT_BITS
+    split_face_row<bands>();
+#else
 #pragma GCC unroll 2
     for (int i = 0; i < bands; ++i) {
         const sfpi::vFloat x = sfpi::dst_reg[0];
@@ -16,6 +20,7 @@ inline void split_prompt_row() {
         sfpi::dst_reg[32] = x - h;
         sfpi::dst_reg++;
     }
+#endif
 }
 }  // namespace ckernel::sfpu
 #endif

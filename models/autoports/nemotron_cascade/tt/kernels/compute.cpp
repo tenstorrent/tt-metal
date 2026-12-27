@@ -10,6 +10,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "fixed_row_sum.hpp"
+#include "face_split.hpp"
 #include "tp_partial.hpp"
 
 #ifdef MAMBA
@@ -58,6 +59,9 @@ constexpr auto active_rows = VectorMode::RC;
 namespace ckernel::sfpu {
 template <int bands>
 inline void split_router_input() {
+#ifdef FACE_SPLIT_BITS
+    split_face_row<bands>();
+#else
 #pragma GCC unroll 2
     for (int i = 0; i < bands; ++i) {
         const sfpi::vFloat x = sfpi::dst_reg[0];
@@ -66,6 +70,7 @@ inline void split_router_input() {
         sfpi::dst_reg[32] = x - h;
         sfpi::dst_reg++;
     }
+#endif
 }
 }  // namespace ckernel::sfpu
 #endif

@@ -46,6 +46,14 @@ def _constants(state_dict):
     return coeff, dt
 
 
+def face_bits():
+    """Significant bits kept after a shared leading exponent, zero disables the split experiment."""
+    n = int(os.getenv("CASCADE_FACE_SPLIT_BITS", "0"))
+    if n not in range(7):
+        raise ValueError("Expected CASCADE_FACE_SPLIT_BITS in 0..6")
+    return n
+
+
 def wide(index):
     """Select the full-precision history and mixer for specified Mamba layers."""
     policy = os.getenv("CASCADE_WIDE_MAMBA", "")

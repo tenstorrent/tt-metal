@@ -396,6 +396,11 @@ def _run(
         flags.append(("SPLIT_QKV", "1"))
     if wide:
         flags.append(("SPLIT_PROMPT", "1"))
+        if not post and width == 81:
+            from .mamba import face_bits
+
+            if bits := face_bits():
+                flags.append(("FACE_SPLIT_BITS", str(bits)))
         if post and exchange:
             flags.append(("WIDE_RETURN", str(exchange)))
     if pipeline:

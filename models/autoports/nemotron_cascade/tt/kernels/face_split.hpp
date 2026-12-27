@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#if defined(FACE_SPLIT_BITS) && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+
+// HiFi4 aligns product significands in a group of K lanes. Preserve
+// large inputs on a grid shared by the group and keep the residual in
+// a second BF16 tile. The residual has a smaller alignment exponent.
+template <int bands>
+inline void split_face_row() {
+    static_assert(bands % 2 == 0);
+    static_assert(FACE_SPLIT_BITS >= 1 && FACE_SPLIT_BITS <= 6);
+#pragma GCC unroll 2
+    for (int i = 0; i < bands; i += 2) {
+        const sfpi::vFloat a = sfpi::dst_reg[0];
+        const sfpi::vFloat b = sfpi::dst_reg[1];
+        // Four independent 16-channel rows. Merge even and odd
+        // lanes then perform the subvector maximum butterfly.
+        sfpi::vFloat peak = sfpi::max(sfpi::abs(a), sfpi::abs(b));
+        peak = sfpi::max(peak, sfpi::vFloat(sfpi::subvec_shflror1(peak)));
+        peak = sfpi::max(peak, sfpi::vFloat(sfpi::subvec_shflror1(sfpi::subvec_shflror1(peak))));
+        peak = sfpi::max(
+            peak,
+            sfpi::vFloat(
+                sfpi::subvec_shflror1(sfpi::subvec_shflror1(sfpi::subvec_shflror1(sfpi::subvec_shflror1(peak))))));
+        // A binary32 add with this offset rounds to the nearest
+        // 2^(peak_exponent - FACE_SPLIT_BITS) on both sides of zero.
+        const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - FACE_SPLIT_BITS);
+        const sfpi::vFloat p = (a + offset) - offset;
+        const sfpi::vFloat q = (b + offset) - offset;
+        sfpi::dst_reg[0] = p;
+        sfpi::dst_reg[1] = q;
+        sfpi::dst_reg[32] = a - p;
+        sfpi::dst_reg[33] = b - q;
+        sfpi::dst_reg++;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif

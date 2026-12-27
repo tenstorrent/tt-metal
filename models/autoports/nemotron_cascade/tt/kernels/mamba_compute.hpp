@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "mamba_lanes.hpp"
+#include "face_split.hpp"
 #include "fixed_row_sum.hpp"
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
@@ -496,7 +497,11 @@ inline void group_norm(uint32_t core) {
     sfpu_mul_bcast_col(1, 0, vectors);
     mul_weight();
 #ifdef MAMBA_WIDE
+#ifdef FACE_SPLIT_BITS
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_face_row, (bands), 1, vectors));
+#else
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_mamba_row, (bands), 1, vectors));
+#endif
     tile_regs_commit();
     cb_reserve_back(27, 2);
     tile_regs_wait();
