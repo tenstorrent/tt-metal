@@ -1,4 +1,4 @@
-Current item — maximum adapter and Diamond error analysis | 2026-12-27T03:17:07Z | Next — SWE-bench Pro V1 30 | B1 32768 DRAM 69.41%
+Current item — isolate 1M accuracy failure on TT and FP32 | 2026-12-27T03:27:27Z | Next — correct the source and requalify | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -1757,3 +1757,8 @@ Prefill share uses observed prefill and decode intervals. Idle is time outside e
 | gpqa198 | 483974 | 3098640 | 22971.5 | 30.19 | 8.9857 | 12.6001 | 71.314% | 712.52 |
 
 KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
+
+### Maximum context accuracy defect
+
+* a92c409a7b6 20261227-031414. Missed. Elapsed 614.075 s, normal runtime close and nonzero check status. Cold and physically restored logits (1048064 hit) matched exactly. Against FP32 306/351, 87.179% vs 96% minimum, mean KL .0440984 vs .016 and p95 .2015232 vs .020. The first three buckets had 112/128/110 selected positions at 83.929/89.844/87.273%, p95 .177059/.232646/.186370 vs .085. Final one position 100%, KL .010844. Keep 1048576, pause other long evals. Use a full BF16 expert and head control (.20 h), a per-layer capture of last 16384 TT states, all KV and suffix prefill QKV/mixer (.40 h), and independent residuals from FP32 layer 42 and layers 0–5 (estimate .75–1.5 h). Preserve the old maximum logits to check instrumentation.
+* The original 1023×1024, 512, 128 and 384 decode sequence passed an independent host replay of every input, table, slot, valid length and selected logit index. The first index was 1048191 as required. Maximum-position FP32 logits rounded to BF16 alone give .000246 mean KL. Checkpoints through the final attention layer permit suffix isolation. Test the cause before changing the production code.
