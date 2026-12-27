@@ -6,6 +6,7 @@
   python tests/test_long.py text        (tools/djob.sh)  long1m (ref/long_text.py): 32,768 to 1,047,808 tokens of one text; behind each a question and 640 tokens at 0.9
   python tests/test_long.py second      (tools/djob.sh)  own_131k_b behind 127,744 tokens: every token the model wrote behind a prompt of 128,000. Bar: REPORT.md, fixed before the text existed
   python tests/test_long.py files       (tools/djob.sh)  own_131k's prompt (repository files), 3456 positions behind 28,672 and behind 126,976, as own_131k_files: a comparison, no bar
+  python tests/test_long.py near        (tools/djob.sh)  long1m's first 8192 tokens, then 512 more of the same source file, forced, as long1m_near, with the state: why single positions miss
   python tests/test_long.py score NAME ...               no boards: the boards against fp32 on their state, and against the whole pass where there is one
 
 One prefill per text, in calls of 2048 as the server's. At a fork the window rings are copied and the table's blocks shared with another slot, as behind a
@@ -22,6 +23,9 @@ def cases(which):
     if which == "text":
         with np.load(f"{OWN}/long1m.npz") as z:
             return [("long1m", z["body"], [(int(P), t, 768, 127) for P, t in zip(z["forks"], z["tails"])])]
+    if which == "near":
+        ids = np.load(f"{OWN}/long1m.npz")["body"][: 8192 + 512].astype(np.int32)
+        return [("long1m_near", ids, [(8192, ids[8192:], 512, 0)])]
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 
     if which == "second":  # a second text of the model's own at 131K, its bar fixed in REPORT.md before it existed: every token it wrote, the first one follows the prompt's last
@@ -103,7 +107,7 @@ def boards(which, names=()):
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
         u, r, free = b.u, Reader(b), 1
-        r.t0, state = time.time(), which in ("controls", "text")  # for ref/on_state; the others have fp32 of the whole text
+        r.t0, state = time.time(), which in ("controls", "text", "near")  # for ref/on_state; the others have fp32 of the whole text
         for case, (name, ids, forks) in enumerate(todo):
             path, slot, nb = f"{WORK}/{name}", 2 * case, forks[-1][0] // 256
             os.makedirs(path, exist_ok=True)
