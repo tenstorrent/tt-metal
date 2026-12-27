@@ -11,7 +11,8 @@ and all-zero tiles are not stored.
 As in the Blackhole test, all three inputs are written to L1 already packed, and the golden
 multiplies in1 after MX quantization, so the quantization error does not count against the result.
 
-The output of the op has to fit one Dest section, so no shape here switches Dest banks.
+The output of the op has to fit one Dest section, so no shape here switches Dest banks. Both tests
+run on a 16-bit and on a 32-bit Dest.
 """
 
 import pytest
@@ -34,7 +35,7 @@ from helpers.llk_params import (
     format_dict,
     format_tile_sizes,
 )
-from helpers.param_config import parametrize, runtime
+from helpers.param_config import max_dest_tiles, parametrize, runtime
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.target_config import TestTargetConfig
@@ -72,15 +73,36 @@ WEIGHT_ASSIGNMENTS = {
     "all_zero": lambda kt, ct: assign_uniform(kt, ct, ZERO_TILE),
 }
 
-# (ct_dim, kt_dim, M): a single tile, the widest output that fits the Dest section with 8 and with 1
-# in0 rows, and two small grids for M = 4 and M = 2, the first of them with odd sizes.
-CT_KT_ROWS = [
-    (1, 1, 1),
-    (32, 2, 8),
-    (32, 8, 1),
-    (5, 3, 4),
-    (2, 4, 2),
-]
+# Both Dest widths. The op itself does not know the width: the products are accumulated at the width
+# the math and the pack thread configure, and a 32-bit Dest section holds half as many output tiles.
+DEST_ACC_MODES = [DestAccumulation.No, DestAccumulation.Yes]
+DEST_SYNC_MODE = DestSync.Half
+# An output tile is two M x 16 faces and takes 16 Dest rows, a quarter of the 32x32 tile that
+# max_dest_tiles counts in.
+OUTPUT_TILES_PER_FULL_TILE = 4
+
+
+def max_output_tiles(dest_acc):
+    """Output tiles that fit the Dest section: 32 on a 16-bit Dest and 16 on a 32-bit one."""
+    return max_dest_tiles(dest_acc, DEST_SYNC_MODE) * OUTPUT_TILES_PER_FULL_TILE
+
+
+def sweep_shapes(dest_acc):
+    """The (ct_dim, kt_dim, M) of the sweep for one Dest width.
+
+    A single tile, the widest output that fits the Dest section with 8 and with 1 in0 rows, and two
+    small grids for M = 4 and M = 2, the first of them with odd sizes.
+    """
+    widest = max_output_tiles(dest_acc)
+    return [
+        (1, 1, 1),
+        (widest, 2, 8),
+        (widest, 8, 1),
+        (5, 3, 4),
+        (2, 4, 2),
+    ]
+
+
 # Where in0 starts in its L1 buffer, in tiles, for the shapes above. The kernel takes that index as an
 # argument, and the DeepSeek test covers index 0.
 IN0_START_TILE = 3
@@ -127,11 +149,16 @@ def run_compressed_custom_mm(
     kt_dim,
     in0_rows,
     assignment,
+    dest_acc,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
     in0_start_tile=0,
 ):
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(TTSIM_SKIP_REASON)
+
+    assert ct_dim <= max_output_tiles(
+        dest_acc
+    ), "The output of the op has to fit one Dest section"
 
     torch_format = format_dict[FORMATS.output_format]
 
@@ -174,6 +201,8 @@ def run_compressed_custom_mm(
         input_A_format=FORMATS.input_format,
         # in1_dequant holds what the MX tiles unpack to.
         input_B_format=FORMATS.input_format,
+        # On a 16-bit Dest the golden rounds the sum to Float16_b after every K tile, as Dest does.
+        dest_acc=dest_acc,
     ).reshape(in0_rows, ct_dim * TILE_DIM)
 
     # An in0 tile in L1 is two M x 16 faces, the layout the Blackhole custom_mm tests use.
@@ -184,7 +213,7 @@ def run_compressed_custom_mm(
         FORMATS,
         templates=[
             MATH_FIDELITY(FIDELITY),
-            DEST_SYNC(DestSync.Half),
+            DEST_SYNC(DEST_SYNC_MODE),
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
@@ -224,7 +253,7 @@ def run_compressed_custom_mm(
             use_dense_tile_dimensions=True,
         ),
         unpack_to_dest=False,
-        dest_acc=DestAccumulation.No,
+        dest_acc=dest_acc,
     )
 
     res_from_L1 = configuration.run().result
@@ -236,40 +265,51 @@ def run_compressed_custom_mm(
         res_tensor.numel() == golden_tensor.numel()
     ), "Result tensor and golden tensor are not of the same length"
 
+    # A 16-bit Dest rounds the sum after every K tile. The error of that grows with kt_dim, so the
+    # tolerance there is scaled by it. A 32-bit Dest is held to the tolerance of the output format.
+    custom_atol = (
+        matmul_acc_atol(golden_tensor, kt_dim)
+        if dest_acc == DestAccumulation.No
+        else None
+    )
     assert passed_test(
         golden_tensor.flatten(),
         res_tensor.flatten(),
         FORMATS.output_format,
-        custom_atol=matmul_acc_atol(golden_tensor, kt_dim),
+        custom_atol=custom_atol,
     ), "Assert against golden failed"
 
 
-# Every axis only changes what is written to L1 and the runtime parameters, so all variants of a test
-# share one build.
+# The Dest width is a build parameter, so a test has one build per width. Every other axis only
+# changes what is written to L1 and the runtime parameters.
 @pytest.mark.quasar
 @parametrize(
+    dest_acc=DEST_ACC_MODES,
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
-    ct_kt_rows=runtime(CT_KT_ROWS),
+    ct_kt_rows=runtime(sweep_shapes),
 )
-def test_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
+def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
     run_compressed_custom_mm(
-        ct_dim, kt_dim, in0_rows, assignment, in0_start_tile=IN0_START_TILE
+        ct_dim, kt_dim, in0_rows, assignment, dest_acc, in0_start_tile=IN0_START_TILE
     )
 
 
 @pytest.mark.quasar
-@parametrize(shape=runtime(DEEPSEEK_SHAPES))
-def test_compressed_custom_mm_quasar_deepseek(shape):
-    # parametrize passes the value of a single axis wrapped in a 1-tuple.
-    ((M, K, N),) = shape
+@parametrize(
+    dest_acc=DEST_ACC_MODES,
+    shape=runtime(DEEPSEEK_SHAPES),
+)
+def test_compressed_custom_mm_quasar_deepseek(dest_acc, shape):
+    M, K, N = shape
     codes = generate_exact_assignment(K, N, DEEPSEEK_T420)
     run_compressed_custom_mm(
         N // TILE_DIM,
         K // TILE_DIM,
         M,
         [_BFP_CODE_TO_MX[code] for code in codes],
+        dest_acc,
         # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
         spec=StimuliSpec.uniform(low=-1.0, high=1.0),
     )

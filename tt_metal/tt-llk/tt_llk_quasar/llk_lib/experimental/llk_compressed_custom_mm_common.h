@@ -18,8 +18,9 @@
 // in1 tile format: MxInt8, MxInt4 or MxInt2, chosen per tile
 // rt_dim: 1
 // ct_dim: any integer >= 1, as long as the ct_dim output tiles fit in one Dest section. An output tile takes
-//         16 Dest rows, so 32 of them fit a 16-bit Dest in SyncHalf mode.
+//         16 Dest rows, so a section in SyncHalf mode holds 32 of them on a 16-bit Dest and 16 on a 32-bit Dest.
 // kt_dim: any integer >= 1
+// Dest: 16-bit or 32-bit. The op does not depend on the width, the math and the pack thread configure it.
 //
 // Weight stream in L1: the stored tiles in row-major (k, c) order, back to back, each at the size of its own format.
 //
