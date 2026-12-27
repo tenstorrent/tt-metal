@@ -153,8 +153,11 @@ def speed(layers, ram):
                     one.d.table[u] = 0
                     one.d.write_table(u, 0, own[u])
                 print(f"RES == turn {turn}: {name}", flush=True)
-            for ctx in (N + 256, 32768, 131072, 1048576):
-                if ctx > 4096:
+            for ctx in (32768, N + 256, 131072, 1048576) if turns else (N + 256, 32768, 131072, 1048576):
+                if ctx == N + 256:
+                    for u in range(16):
+                        one.d.write_table(u, 0, own[u])
+                else:
                     for u in range(16):
                         one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
                         one.d.table[u, ctx // 256 - 1] = own[u][-1]  # the block the steps write stands there once: else a step reads groups it writes, and timing decides the bits
