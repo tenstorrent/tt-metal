@@ -9,7 +9,7 @@ Data: `/home/ttuser/bringup-muse-opus56/work/ref/` (not in git). Code: this fold
 | `goldens.py` | writes the per-layer goldens |
 | `gen_texts.py`, `score.py` | the short teacher-forcing texts (written by the model itself) and their fp32 log-probs |
 | `compare.py` | TT logits against the reference: KL mean and p95, top-1, gain, per text and position bucket |
-| `long_context.py` | the same at 32768 / 131072 tokens of context |
+| `long_context.py`, `extend_context.py` | the same at 32768 / 131072 and 524288 tokens of context |
 | `drafter.py`, `draft_accept.py`, `verify_drafter.py` | the DFlash-2 drafter in fp32, its acceptance length, checks: DRAFTER.md |
 | `bfp.py`, `quant.py`, `gptq.py` | block-float simulation and the precision study: QUANT.md |
 
@@ -79,13 +79,16 @@ the prefix, `k0` = position of the first entry (sliding layers keep the last 204
 |---|---|---|---|---|
 | 32768 | 703 at 8.9K, 636 at 17.1K, 741 at 32.8K | 0.75, 0.89, 0.53 | 44 min (12.4 tok/s) | 67 GB, mapped weight files included |
 | 131072 | 703 at 8.9K, 636 at 17.1K, 635 at 32.0K, 724 at 65.1K, 636 at 100.9K, 741 at 131.1K | 0.75, 0.89, 0.69, 0.39, 0.59, 0.61 | about 3.7 h | 61 GB |
+| 524288 | the 131072 rows up to 100.9K, 937 at 262.9K, 615 at 394.5K, 748 at 524.3K | 0.66, 0.43, 0.64, 0.59 | 393K new tokens in 29 h with pauses; about 22-24 h without | not recorded |
 
-Both texts share their first 32021 tokens and were computed separately: on the 1339 scored rows in common top-1 is equal everywhere, KL
+Both shorter texts share their first 32021 tokens and were computed separately: on the 1339 scored rows in common top-1 is equal everywhere, KL
 at most 2.9e-4 (fp16 storage).
 
-`extend_context.py 524288` continues the 131072 text to 524288 (`work/ref/long512k/`), scored turns after 262144 and 393216 and the
-model's answer at the end; `partial/` holds what is scored so far. All long runs keep their state per layer: run the command again
-to go on. To pause: `kill -STOP` / `-CONT` the pid in the folder's `PID` file.
+`extend_context.py 524288` continued the 131072 text to 524288 (`work/ref/long512k/`, `agent_524288`, 5634 rows). The turns after 262144 and
+393216 are pasted from the short set; the answer after 524288 was written in this context, cut at 640 tokens. `partial/`: the text and
+rows without that answer. K and V per segment: `seg_S/kv_XX.safetensors`. Computing in segments was checked against one pass on 8 layers:
+log-probs equal within fp16 storage (0.016). Nothing beyond 32K was compared with HF. All long runs keep their state per layer: run
+the command again to go on.
 
 `texts.json`: [{name, kind, ids, kinds}]; `kinds` per token: 0 system, 1 user, 2 written by the model, 3 tool output (never
 scored). `<name>.safetensors`: `pos` [P] (row r is the distribution after `ids[:pos[r]+1]`), `logprobs` [P, 202048] fp16,
