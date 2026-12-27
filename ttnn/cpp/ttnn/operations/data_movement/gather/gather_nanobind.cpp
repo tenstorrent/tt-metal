@@ -13,12 +13,45 @@
 #include "gather.hpp"
 #include "gather_force.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 
 namespace ttnn::operations::data_movement::detail {
+
+namespace {
+
+// sparse_grad is None unless the caller passes it, so only callers that still pass it are warned. Removal is tracked
+// in https://github.com/tenstorrent/tt-metal/issues/64304.
+Tensor gather_with_deprecation_warning(
+    const Tensor& input_tensor,
+    const int8_t dim,
+    const Tensor& input_index_tensor,
+    const std::optional<bool> sparse_grad,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    std::optional<Tensor> optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    if (!sparse_grad.has_value()) {
+        return ttnn::gather(
+            input_tensor, dim, input_index_tensor, memory_config, std::move(optional_output_tensor), sub_core_grids);
+    }
+    ttnn::warn_deprecated("the sparse_grad argument of ttnn.gather", "a call without sparse_grad");
+    return ttnn::gather(
+        input_tensor,
+        dim,
+        input_index_tensor,
+        *sparse_grad,
+        memory_config,
+        std::move(optional_output_tensor),
+        sub_core_grids);
+}
+
+}  // namespace
 
 void bind_gather_operation(nb::module_& mod) {
     const auto* doc = R"doc(
         The `gather` operation extracts values from the input tensor based on indices provided in the index tensor along a specified dimension.
+
+        .. deprecated:: 0.85
+           The ``sparse_grad`` argument. Call ``ttnn.gather`` without it.
 
         The input tensor and the index tensor must have the same number of dimensions.
         For all dimensions except the specified one (`dim`), the size of the index tensor must not exceed the size of the input tensor.
@@ -31,18 +64,18 @@ void bind_gather_operation(nb::module_& mod) {
             dim (int): The dimension along which values are gathered.
             index (ttnn.Tensor): A tensor containing the indices of elements to gather, with the same number of dimensions as the input tensor.
 
-        Keyword Arguments:
-            sparse_grad (bool, optional): If `True`, the gradient computation will be sparse. Defaults to `False`.
+        Keyword Args:
+            sparse_grad (bool, optional): Deprecated, see the note above. Only `False` is accepted. Defaults to `None`.
             memory_config (ttnn.MemoryConfig, optional): Specifies the memory configuration for the output tensor. Defaults to `None`.
             out (ttnn.Tensor, optional): A preallocated tensor to store the gathered values. Defaults to `None`.
             sub_core_grids (ttnn.CoreRangeSet, optional): Custom core range set for operation execution. Allows specification of which cores should be used for the operation. Defaults to `None`.
 
-        Additional Information:
-            * Currently, the `sparse_grad` argument is not supported.
+        Returns:
+            ttnn.Tensor: the gathered values, with the same shape as `index`.
 
         Note:
 
-            Supported dtypes and layout for input tensor values:
+            Supported dtypes and layouts for input tensor values:
 
             .. list-table::
                 :header-rows: 1
@@ -50,13 +83,11 @@ void bind_gather_operation(nb::module_& mod) {
                 * - Dtypes
                   - Layouts
                 * - BFLOAT16, FLOAT32
-                  - TILE
-                * - UINT16, UINT32
-                  - TILE
-                * - INT32
+                  - TILE, ROW_MAJOR
+                * - UINT16, UINT32, INT32
                   - TILE
 
-            Supported dtypes and layout for index tensor values:
+            Supported dtypes and layouts for index tensor values:
 
             .. list-table::
                 :header-rows: 1
@@ -64,21 +95,24 @@ void bind_gather_operation(nb::module_& mod) {
                 * - Dtypes
                   - Layouts
                 * - UINT16, UINT32
-                  - TILE
+                  - TILE, ROW_MAJOR
+
+            The input and index tensors must use the same layout.
 
         Memory Support:
             - Interleaved: DRAM and L1
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; TILE input and index tensors can also be HEIGHT_SHARDED in DRAM
     )doc";
 
     ttnn::bind_function<"gather">(
         mod,
         doc,
-        &ttnn::gather,
+        &gather_with_deprecation_warning,
         nb::arg("input").noconvert(),
         nb::arg("dim"),
         nb::arg("index"),
         nb::kw_only(),
-        nb::arg("sparse_grad") = false,
+        nb::arg("sparse_grad") = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("out") = nb::none(),
         nb::arg("sub_core_grids") = nb::none());
@@ -93,7 +127,6 @@ void bind_gather_operation(nb::module_& mod) {
         nb::arg("dim"),
         nb::arg("index"),
         nb::kw_only(),
-        nb::arg("sparse_grad") = false,
         nb::arg("memory_config") = nb::none(),
         nb::arg("out") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
@@ -110,7 +143,6 @@ void bind_gather_operation(nb::module_& mod) {
         nb::arg("dim"),
         nb::arg("index"),
         nb::kw_only(),
-        nb::arg("sparse_grad") = false,
         nb::arg("memory_config") = nb::none(),
         nb::arg("out") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),

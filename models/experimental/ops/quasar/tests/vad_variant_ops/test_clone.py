@@ -58,7 +58,7 @@ def test_reallocate(ttnn_mesh_device, reset_seeds, shape, layout, dt, mem):
     mesh = ttnn_mesh_device
     x_torch = U.torch_rand(shape)
     x = U.to_tt_mem(x_torch, mesh, mem, dtype=U.DTYPES[dt], layout=layout)
-    out = ttnn.reallocate(x)
+    out = U.op("reallocate")(x)
     U.assert_lossless(x_torch, out, mesh_device=mesh)
 
 
@@ -69,9 +69,10 @@ def test_reallocate_sharded(ttnn_mesh_device, reset_seeds, shape, dt):
     mesh = ttnn_mesh_device
     rows = shape[-2]
     shard_h = -(-rows // U.MODEL_NUM_CORES // U.TILE) * U.TILE  # tile-aligned ceil(rows / 20)
+    U.xfail_bf8_on_quasar(dt)
     x_torch = U.torch_rand(shape)
-    x = U.to_tt_mem(x_torch, mesh, ("hs", (shard_h, shape[-1])), dtype=U.DTYPES[dt])
+    x = U.to_tt_mem(x_torch, mesh, ("hs", (shard_h, shape[-1])), dtype=U.bf8_dtype(dt))
     ref = U.seen(x, x_torch, mesh)
-    out = ttnn.reallocate(x)
+    out = U.op("reallocate")(x)
     assert out.is_sharded()
     U.assert_lossless(ref, out, mesh_device=mesh)

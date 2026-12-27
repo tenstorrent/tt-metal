@@ -18,7 +18,7 @@ These static variables of the TestConfig class abstract the usage of file paths 
 class TestConfig:
 
 	# Paths in the tmpfs as to where all build and runtime artefacts end up
-	DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = Path("/tmp/tt-llk-build/")
+	DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = Path(f"/tmp/tt-llk-build-{os.getuid()}/")
     ARTEFACTS_DIR: ClassVar[Path]
     SHARED_DIR: ClassVar[str]
     SHARED_OBJ_DIR: ClassVar[str]
@@ -48,7 +48,7 @@ All of these variables are initialized in `pytest`'s `def pytest_configure(confi
 
 # TestConfig object
 ## Build.h generation
-Every compiled kernel variant has its own build.h header used to pass Python parameters to the C++ part of the test. That file is located at `/tmp/tt-llk-build/test/path/variant_hash/build.h`. In order to generate this file, the following `TestConfig` constructor arguments are used:
+Every compiled kernel variant has its own build.h header used to pass Python parameters to the C++ part of the test. That file is located at `/tmp/tt-llk-build-<uid>/test/path/variant_hash/build.h`. In order to generate this file, the following `TestConfig` constructor arguments are used:
 `formats`, `templates`, `runtimes`, `unpack_to_dest`, `disable_format_inference`, `dest_acc`.
 Most importantly, `templates` and `runtimes` lists can be populated with object instances of classes defined in `helpers.test_variant_parameters`. These classes wrap types defined in `llk_params.py` and enable C++ code generation.
 Elements of the `templates` list generate concrete `constexpr`-like variables used as template arguments to LLK API calls. When the list is processed, the `def convert_to_cpp(self) -> str:` method of every list element is called to generate C++ variable definitions.
@@ -92,7 +92,7 @@ Addresses outlined in the tables below are abstracted away using the following v
 | 0x00020000 - 0x0002FFFF | Runtime arguments struct |
 | 0x00021000 - 0x00169FFF | Stimuli space |
 | 0x0016A000 - 0x0016AFF3 | Performance counters data |
-| 0x0016AFF4 - 0x0016AFFF | Profiler barrier |
+| 0x0016AFFC - 0x0016AFFF | Profiler epoch word (`llk_profiler::EPOCH_ADDR`) |
 | 0x0016B000 - 0x0016B3FF | TRISC0 (Unpack) perf counter memory |
 | 0x0016C000 - 0x0016C3FF | TRISC1 (Math) perf counter memory |
 | 0x0016D000 - 0x0016D3FF | TRISC2 (Pack) perf counter memory |
@@ -124,7 +124,7 @@ Addresses outlined in the tables below are abstracted away using the following v
 | 0x0006E000 - 0x00070000 | Runtime arguments struct |
 | 0x00070000 - 0x00169FFF | Stimuli space |
 | 0x0016A000 - 0x0016AFF3 | Performance counters data |
-| 0x0016AFF4 - 0x0016AFFF | Profiler barrier |
+| 0x0016AFFC - 0x0016AFFF | Profiler epoch word (`llk_profiler::EPOCH_ADDR`) |
 | 0x0016B000 - 0x0016B3FF | TRISC0 (Unpack) perf counter memory |
 | 0x0016C000 - 0x0016C3FF | TRISC1 (Math) perf counter memory |
 | 0x0016D000 - 0x0016D3FF | TRISC2 (Pack) perf counter memory |

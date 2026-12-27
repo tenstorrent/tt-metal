@@ -13,6 +13,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import nearest_32
 from models.ttt_compat.tt.common import RopeScaling, gather_cos_sin, get_rot_transformation_mat
+from models.ttt_compat.tt.model_config import qk_fused_core_ranges
 from models.ttt_compat.tt.prefetcher import Prefetcher
 from ttnn import replicate_tensor_to_mesh_mapper
 
@@ -789,9 +790,21 @@ class RotarySetup(LightweightModule):
             tuple(device.shape) if self.is_mesh_device else (),
             shard_batch_to_mesh_dim,
         )
-        # Always use (8, 8) on wormhole (compute_with_storage_grid_size returns (8, 9) on Galaxy)
+        # Always use (8, 8) on wormhole (compute_with_storage_grid_size returns (8, 9) on Galaxy);
+        # Blackhole and Quasar use the device's actual compute grid.
+        arch_name = ttnn.get_arch_name()
         self.core_grid = (
-            device.compute_with_storage_grid_size() if ttnn.get_arch_name() == "blackhole" else ttnn.CoreCoord(8, 8)
+            device.compute_with_storage_grid_size() if arch_name in ("blackhole", "quasar") else ttnn.CoreCoord(8, 8)
+        )
+        grid_cores = self.core_grid.x * self.core_grid.y
+        # On small Quasar grids (e.g. 2x1, 1x3, 2x2) with B > grid_cores, keep full-batch RoPE tensors
+        # DRAM-interleaved so attention decode micro-batching can slice and shard them per chunk without
+        # requesting unavailable cores during model initialization.
+        self._interleaved_batch_mats = (
+            arch_name == "quasar"
+            and self.prefetcher is None
+            and not use_qk_fused
+            and self.batch_size_per_device_group > grid_cores
         )
 
         self.start_core = ttnn.CoreCoord(1, 0)
@@ -819,45 +832,52 @@ class RotarySetup(LightweightModule):
         )
 
         def get_batch_grid(batch_size, core_grid, start_core, batch_size_per_device_group, prefetcher):
-            if ttnn.get_arch_name() == "blackhole":
-                if prefetcher is not None:
-                    return ttnn.num_cores_to_corerangeset_in_subcoregrids(
-                        start_core,
-                        batch_size_per_device_group,
-                        prefetcher.all_worker_cores_range_set,
-                        row_wise=True,
-                    )
-                else:
-                    # Use batch_size (which is doubled_batch_size for fused QK) to determine the number of cores
-                    if batch_size % 32 == 0:
-                        return ttnn.CoreGrid(y=8, x=8)
-                    return ttnn.num_cores_to_corerangeset(batch_size, core_grid, row_wise=True)
-            else:
-                return ttnn.num_cores_to_corerangeset(batch_size, core_grid, row_wise=True)
+            if ttnn.get_arch_name() == "blackhole" and prefetcher is not None:
+                return ttnn.num_cores_to_corerangeset_in_subcoregrids(
+                    start_core,
+                    batch_size_per_device_group,
+                    prefetcher.all_worker_cores_range_set,
+                    row_wise=True,
+                )
+            if use_qk_fused:
+                # cos, sin and trans_mat are consumed on the cores that hold Q and K, so this grid
+                # must be Q's cores followed by K's cores. num_cores_to_corerangeset fills the device
+                # grid's rows instead, which on a grid wider than 8 columns hands K another user's
+                # cos/sin. batch_size is already the doubled batch here.
+                q_range, k_range = qk_fused_core_ranges(batch_size // 2)
+                return ttnn.CoreRangeSet({q_range, k_range})
+            if ttnn.get_arch_name() == "blackhole" and batch_size % 32 == 0:
+                return ttnn.CoreGrid(y=8, x=8)
+            return ttnn.num_cores_to_corerangeset(batch_size, core_grid, row_wise=True)
 
-        self.batch_grid = get_batch_grid(
-            self.batch_size_per_device_group,
-            self.core_grid,
-            self.start_core,
-            self.batch_size_per_device_group,
-            self.prefetcher,
-        )
+        if self._interleaved_batch_mats:
+            self.batch_grid = None
+            trans_mat = get_rot_transformation_mat(dhead=ttnn.TILE_SIZE)
+            trans_mat_mem_config = ttnn.DRAM_MEMORY_CONFIG
+        else:
+            self.batch_grid = get_batch_grid(
+                self.batch_size_per_device_group,
+                self.core_grid,
+                self.start_core,
+                self.batch_size_per_device_group,
+                self.prefetcher,
+            )
 
-        # Generate the transformation matrix
-        trans_mat = get_rot_transformation_mat(dhead=ttnn.TILE_SIZE).repeat(
-            1,
-            1,
-            self.batch_size_per_device_group,
-            1,
-            # 1, 1, num_cores, 1
-        )  # Repeat across all cores on device
-        trans_mat_mem_config = ttnn.create_sharded_memory_config(
-            shape=(ttnn.TILE_SIZE, ttnn.TILE_SIZE),
-            core_grid=self.batch_grid,
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            use_height_and_width_as_shard_shape=True,
-        )
+            # Generate the transformation matrix
+            trans_mat = get_rot_transformation_mat(dhead=ttnn.TILE_SIZE).repeat(
+                1,
+                1,
+                self.batch_size_per_device_group,
+                1,
+                # 1, 1, num_cores, 1
+            )  # Repeat across all cores on device
+            trans_mat_mem_config = ttnn.create_sharded_memory_config(
+                shape=(ttnn.TILE_SIZE, ttnn.TILE_SIZE),
+                core_grid=self.batch_grid,
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
         self.transformation_mat = ttnn.from_torch(
             trans_mat,
             device=device,
@@ -1010,23 +1030,24 @@ class RotarySetup(LightweightModule):
             cos = ttnn.transpose(cos, 1, 2)  # [1, batch, 1[32], head_dim]
             sin = ttnn.transpose(sin, 1, 2)  # [1, batch, 1[32], head_dim]
 
-            mem_config = ttnn.create_sharded_memory_config(
-                shape=(ttnn.TILE_SIZE, self.head_dim),
-                core_grid=self.batch_grid,
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=True,
-            )
             if self.batch_size_per_device_group % ttnn.TILE_SIZE != 0:
                 cos = cos[:, : self.batch_size_per_device_group, :, :]
                 sin = sin[:, : self.batch_size_per_device_group, :, :]
 
-            cos = ttnn.interleaved_to_sharded(
-                cos, mem_config
-            )  # [1, 1 (= batch / shard_num_cores), 1[32], self.head_dim]
-            sin = ttnn.interleaved_to_sharded(
-                sin, mem_config
-            )  # [1, 1 (= batch / shard_num_cores), 1[32], self.head_dim]
+            if not self._interleaved_batch_mats:
+                mem_config = ttnn.create_sharded_memory_config(
+                    shape=(ttnn.TILE_SIZE, self.head_dim),
+                    core_grid=self.batch_grid,
+                    strategy=ttnn.ShardStrategy.HEIGHT,
+                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                    use_height_and_width_as_shard_shape=True,
+                )
+                cos = ttnn.interleaved_to_sharded(
+                    cos, mem_config
+                )  # [1, 1 (= batch / shard_num_cores), 1[32], self.head_dim]
+                sin = ttnn.interleaved_to_sharded(
+                    sin, mem_config
+                )  # [1, 1 (= batch / shard_num_cores), 1[32], self.head_dim]
 
         if return_rot_idxs:
             return [cos, sin], rot_idxs

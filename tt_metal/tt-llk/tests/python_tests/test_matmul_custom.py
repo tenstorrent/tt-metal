@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from helpers.bfp_format_utils import bfp8b_to_float16b
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
-from helpers.format_config import DataFormat, is_dest_acc_needed
+from helpers.format_config import DataFormat, InputOutputFormat, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
@@ -12,17 +13,19 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
+    Transpose,
 )
 from helpers.matmul_sweep import (
     ODD_REUSE_KT_DIMS,
     ODD_REUSE_RT_CT,
     generate_matmul_dimension_combinations,
     generate_tile_dims,
+    matmul_tile_dims,
 )
 from helpers.param_config import input_output_formats, max_dest_tiles, parametrize
+from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
@@ -30,6 +33,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     THROTTLE_LEVEL,
     TILE_COUNT,
+    UNPACK_TRANS_FACES,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test, result_tensor
@@ -38,16 +42,17 @@ from helpers.utils import passed_test, result_tensor
 # NOPs between MVMULs to cap compute throughput, so the numeric result is IDENTICAL
 # for every level -> the golden is the same MatmulGolden as the non-throttled path.
 #
-# Blackhole implements run_throttled_sequence_no_mop<1..5>, so it sweeps 0-5.
+# Blackhole implements run_throttled_sequence_no_mop<1..5>. Level 0 is already
+# covered by the main sweep, so the dedicated throttle sweep covers only 1-5.
 # Wormhole B0's LLK static_asserts THROTTLE_LEVEL == 0 (llk_math_matmul_custom_no_mop.h:
 # "Wormhole custom no-mop matmul only supports THROTTLE_LEVEL == 0") -- levels 1-5 have no
-# throttle sequences and do not compile there. Any non-Blackhole arch is therefore level 0
-# only; throttle 1-5 on WH is unsupported by design, not an untested gap. This gate is
+# throttle sequences and do not compile there. The throttle sweep is empty on WH;
+# throttle 1-5 there is unsupported by design, not an untested gap. This gate is
 # arch-explicit (not a bare else) so a future arch that gains throttle sequences must opt in.
 if get_chip_architecture() == ChipArchitecture.BLACKHOLE:
-    THROTTLE_LEVELS = [0, 1, 2, 3, 4, 5]
+    THROTTLE_LEVELS = [1, 2, 3, 4, 5]
 else:
-    THROTTLE_LEVELS = [0]
+    THROTTLE_LEVELS = []
 
 
 MATMUL_FORMATS = input_output_formats(
@@ -59,12 +64,29 @@ MATMUL_FORMATS = input_output_formats(
 )
 
 # Odd t_dim on the 16-tile dest (DestSync.Full); the SyncHalf sweeps above cannot reach it.
-ODD_REUSE_DIMS = [
-    ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
-    for rt_dim, ct_dim in ODD_REUSE_RT_CT
-    for kt_dim in ODD_REUSE_KT_DIMS
-]
+ODD_REUSE_DIMS = matmul_tile_dims(ODD_REUSE_RT_CT, ODD_REUSE_KT_DIMS)
 ODD_REUSE_FORMATS = input_output_formats([DataFormat.Float16_b])
+TIGHT_FIDELITY_FORMATS = input_output_formats([DataFormat.Float16_b])
+
+# SDPA no-mop matmul subblocks (QK^T and PV in streaming SDPA, ct=1 in sparse SDPA): rt and ct up to
+# the 8-tile SyncHalf dest, kt = DHt for a 256-wide head (the main sweep stops at kt=4).
+SDPA_DIMS = matmul_tile_dims(((1, 1), (1, 4), (1, 8), (2, 1), (2, 4)), (8,))
+# SDPA feeds bf16 or bfp8 Q/K/V and keeps bf16 scores.
+SDPA_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float16_b),
+]
+SDPA_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
+# transpose=Yes unpacks each in1 tile transposed (SDPA Q@K^T). The full sweep keeps No;
+# the SDPA and throttle slices cross both.
+TRANSPOSE_MODES = [Transpose.No, Transpose.Yes]
+
+
+def _transpose_in1_tiles(src_B, input_B_dimensions):
+    """Transpose each 32x32 tile of row-major in1, the operand the device multiplies."""
+    rows, cols = input_B_dimensions
+    tiles = src_B.reshape(rows // TILE_DIM, TILE_DIM, cols // TILE_DIM, TILE_DIM)
+    return tiles.permute(0, 3, 2, 1).reshape(src_B.shape)
 
 
 def _run_matmul_custom(
@@ -76,6 +98,13 @@ def _run_matmul_custom(
     throttle_level: int,
     boot_mode: BootMode,
     dest_sync: DestSync = DestSync.Half,
+    transpose: Transpose = Transpose.No,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+    max_ulp=None,
 ):
     sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -90,10 +119,19 @@ def _run_matmul_custom(
     # Calculate all matmul dimensions using helper function
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    golden_B, golden_B_format = src_B, formats.input_format
+    if transpose == Transpose.Yes:
+        # Quantize in the device's (untransposed) block layout first, so the golden does not
+        # regroup the shared Bfp8_b exponents after the transpose.
+        if golden_B_format == DataFormat.Bfp8_b:
+            golden_B = bfp8b_to_float16b(golden_B, input_B_dimensions)
+            golden_B_format = DataFormat.Float16_b
+        golden_B = _transpose_in1_tiles(golden_B, input_B_dimensions)
+
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
         src_A,
-        src_B,
+        golden_B,
         formats.output_format,
         math_fidelity,
         input_A_dimensions=input_A_dimensions,
@@ -101,7 +139,7 @@ def _run_matmul_custom(
         # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
         tilize=True,
         input_A_format=formats.input_format,
-        input_B_format=formats.input_format,
+        input_B_format=golden_B_format,
     )
 
     if formats.input_format != DataFormat.Bfp8_b:
@@ -116,39 +154,49 @@ def _run_matmul_custom(
         tilized_A = src_A
         tilized_B = src_B
 
-    configuration = TestConfig(
-        "sources/matmul_custom_test.cpp",
-        formats,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            THROTTLE_LEVEL(throttle_level),
-            DEST_SYNC(dest_sync),
-        ],
-        runtimes=[
-            NUM_FACES(),
-            TILE_COUNT(matmul_dims.output_tile_cnt),
-            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-        ],
-        variant_stimuli=StimuliConfig(
-            tilized_A.flatten(),
-            formats.input_format,
-            tilized_B.flatten(),
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=matmul_dims.output_tile_cnt,
-        ),
-        dest_acc=dest_acc,
+    outcome = execute_llk(
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
         boot_mode=boot_mode,
+        test_config_kwargs=dict(
+            test_name="sources/matmul_custom_test.cpp",
+            formats=formats,
+            templates=[
+                MATH_FIDELITY(math_fidelity),
+                THROTTLE_LEVEL(throttle_level),
+                DEST_SYNC(dest_sync),
+                UNPACK_TRANS_FACES(transpose),
+            ],
+            runtimes=[
+                NUM_FACES(),
+                TILE_COUNT(matmul_dims.output_tile_cnt),
+                CRK_TILE_DIMM(
+                    matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim
+                ),
+            ],
+            variant_stimuli=StimuliConfig(
+                tilized_A.flatten(),
+                formats.input_format,
+                tilized_B.flatten(),
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=matmul_dims.output_tile_cnt,
+            ),
+            dest_acc=dest_acc,
+        ),
     )
-
-    res_from_L1 = configuration.run().result
+    if is_perf:
+        return
+    res_from_L1 = outcome.result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     assert passed_test(
-        golden_tensor, res_tensor, formats.output_format
+        golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     ), "Assert against golden failed"
 
 
@@ -184,6 +232,27 @@ def test_matmul_custom(
     )
 
 
+@parametrize(
+    math_fidelity=ALL_MATH_FIDELITIES,
+    formats=TIGHT_FIDELITY_FORMATS,
+)
+def test_matmul_custom_fidelity_accuracy(
+    math_fidelity,
+    formats,
+    boot_mode=BootMode.DEFAULT,
+):
+    _run_matmul_custom(
+        math_fidelity,
+        formats,
+        DestAccumulation.No,
+        [TILE_DIM, TILE_DIM],
+        [TILE_DIM, TILE_DIM],
+        throttle_level=0,
+        boot_mode=boot_mode,
+        max_ulp=2,
+    )
+
+
 # Representative fidelity x format subset for the throttle sweep. Throttle inserts
 # NOPs between MVMULs without changing the numeric result, so it is orthogonal to
 # format/fidelity/dims; a small subset per throttle level keeps the sweep tractable
@@ -202,12 +271,14 @@ THROTTLE_DIMS = ([32, 32], [32, 32])
     math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4],
     formats=THROTTLE_FORMATS,
     dest_acc=DEST_ACC_MODES,
+    transpose=TRANSPOSE_MODES,
 )
 def test_matmul_custom_throttle(
     throttle_level,
     math_fidelity,
     formats,
     dest_acc,
+    transpose,
     boot_mode=BootMode.DEFAULT,
 ):
     # Known limitation of the current LLK: throttle levels 4 and 5 only advance
@@ -232,6 +303,7 @@ def test_matmul_custom_throttle(
         input_B_dimensions,
         throttle_level=throttle_level,
         boot_mode=boot_mode,
+        transpose=transpose,
     )
 
 
@@ -256,4 +328,30 @@ def test_matmul_custom_odd_reuse(
         throttle_level=0,
         boot_mode=boot_mode,
         dest_sync=DestSync.Full,
+    )
+
+
+@parametrize(
+    math_fidelity=SDPA_FIDELITIES,
+    formats=SDPA_FORMATS,
+    dimensions=SDPA_DIMS,
+    transpose=TRANSPOSE_MODES,
+)
+def test_matmul_custom_sdpa(
+    math_fidelity,
+    formats,
+    dimensions,
+    transpose,
+    boot_mode=BootMode.DEFAULT,
+):
+    input_A_dimensions, input_B_dimensions = dimensions
+    _run_matmul_custom(
+        math_fidelity,
+        formats,
+        DestAccumulation.No,
+        input_A_dimensions,
+        input_B_dimensions,
+        throttle_level=0,
+        boot_mode=boot_mode,
+        transpose=transpose,
     )

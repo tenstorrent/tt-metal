@@ -6,7 +6,7 @@ MoE MLP: Router + Experts with minimal abstraction
 """
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt.expert_configs import GPTOSSProgramConfig
-from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
+from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name, get_compute_grid_size
 from models.experimental.ops.quasar.gpt_oss.utils.substate import substate
 
 from .experts import ExpertConfig, Experts
@@ -139,8 +139,10 @@ class MLP:
                 swiglu_limit=hf_config.swiglu_limit,
             )
 
-            # Use GPT-OSS specific program config
-            program_config = GPTOSSProgramConfig()
+            # Use GPT-OSS specific program config. Its core grids assume a device with at least 6 core rows, so
+            # each grid is fitted to the device's compute grid.
+            grid = get_compute_grid_size(mesh_device)
+            program_config = GPTOSSProgramConfig(max_grid=(grid.x, grid.y))
 
             # Create experts with new modular implementation
             self.experts = Experts(
@@ -161,7 +163,18 @@ class MLP:
         Returns:
             Expert output tensor [batch, seq_len, hidden_size]
         """
-        expert_indices, expert_weights = self.router(hidden_states, self.use_throughput_experts)
+        use_indexed = (
+            is_decode
+            and not self.use_throughput_experts
+            and hasattr(self.experts, "supports_indexed_decode")
+            and self.experts.supports_indexed_decode(hidden_states)
+        )
+        if use_indexed:
+            expert_indices, expert_weights = self.router(
+                hidden_states, self.use_throughput_experts, indexed_decode=True
+            )
+        else:
+            expert_indices, expert_weights = self.router(hidden_states, self.use_throughput_experts)
         expert_output = self.experts(
             hidden_states, topk_expert_indices=expert_indices, topk_expert_weights=expert_weights, is_decode=is_decode
         )

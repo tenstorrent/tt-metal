@@ -21,26 +21,27 @@
 // first MAC (expert 0) correctly seeds the accumulator.
 
 #include "api/compute/bcast.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 using namespace ckernel;
 
-constexpr uint32_t num_output_tiles = get_compile_time_arg_val(0);
-constexpr uint32_t reduction_dim_size = get_compile_time_arg_val(1);
-constexpr uint32_t input_granularity = get_compile_time_arg_val(2);
-constexpr uint32_t compute_input_cb_id_0 = get_compile_time_arg_val(3);
-constexpr uint32_t compute_input_cb_id_1 = get_compile_time_arg_val(4);
-constexpr uint32_t compute_output_cb_id = get_compile_time_arg_val(5);
-// Output tile ids handled by this core: start_tile (runtime arg 0), then every num_cores-th tile.  A tile's row
+constexpr uint32_t num_output_tiles = get_arg(args::num_output_tiles);
+constexpr uint32_t reduction_dim_size = get_arg(args::reduction_dim_size);
+constexpr uint32_t input_granularity = get_arg(args::input_granularity);
+constexpr uint32_t compute_input_cb_id_0 = dfb::act;
+constexpr uint32_t compute_input_cb_id_1 = dfb::scores;
+constexpr uint32_t compute_output_cb_id = dfb::out;
+// Output tile ids handled by this core: start_tiles_read (runtime arg), then every num_cores-th tile.  A tile's row
 // tile within its [.., tokens, hidden] slab is (tile_id / Wt) % Ht.
-constexpr uint32_t num_cores_to_be_used = get_compile_time_arg_val(6);
-constexpr uint32_t input_tensor_Wt = get_compile_time_arg_val(7);
-constexpr uint32_t num_row_tiles = get_compile_time_arg_val(8);
+constexpr uint32_t num_cores_to_be_used = get_arg(args::num_cores_to_be_used);
+constexpr uint32_t input_tensor_Wt = get_arg(args::input_tensor_Wt);
+constexpr uint32_t num_row_tiles = get_arg(args::num_row_tiles);
 
 void kernel_main() {
-    CircularBuffer cb_in0(compute_input_cb_id_0);
-    CircularBuffer cb_in1(compute_input_cb_id_1);
-    CircularBuffer cb_out(compute_output_cb_id);
+    DataflowBuffer cb_in0(dfb::act);
+    DataflowBuffer cb_in1(dfb::scores);
+    DataflowBuffer cb_out(dfb::out);
 
     constexpr uint32_t dst0 = 0;
     constexpr uint32_t one_tile = 1;
@@ -61,7 +62,7 @@ void kernel_main() {
     // Wait for all score tiles — they are pre-loaded once by the reader prologue
     // and remain resident for the entire kernel invocation.
     cb_in1.wait_front(num_score_tiles);
-    uint32_t tile_id = get_arg_val<uint32_t>(0);  // this core's first output tile id
+    uint32_t tile_id = get_arg(args::start_tiles_read);  // this core's first output tile id
     for (uint32_t i = 0; i < num_output_tiles; ++i) {
         const uint32_t row_tile = (tile_id / input_tensor_Wt) % num_row_tiles;
         const uint32_t score_tile_base = row_tile * reduction_dim_size;

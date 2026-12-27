@@ -587,15 +587,35 @@ public:
      *
      * Iterates pairs [0, pair_high_watermark_] inclusive — skips unconfigured pairs above.
      * Preserves id_L, cnt_sel_L, and control flags; disables all ClientR slot routing.
+     * After clearing an armed pair, calls on_end(client_id, counter) for its ClientL and each valid ClientR slot.
      */
-    void clear_clientL_valid_up_to_high_watermark_hw() {
+    template <typename OnEnd>
+    void clear_clientL_valid_up_to_high_watermark_hw(OnEnd&& on_end) {
         constexpr uint32_t valid_field_mask = 0xFu << CLIENTL_VALID_FIELD_LSB;
         const uint32_t limit = (pair_high_watermark_ + 1u < REMAP_NUM_PAIRS)
                                    ? pair_high_watermark_ + 1u
                                    : REMAP_NUM_PAIRS;
         for (uint32_t pair_idx = 0; pair_idx < limit; pair_idx++) {
             const uint32_t addr = REMAP_CLIENT_L_CONFIG_REG_ADDR32(pair_idx);
-            WRITE_REG32(addr, READ_REG32(addr) & ~valid_field_mask);
+            tClientL_Config_Reg_u clientL;
+            clientL.val = READ_REG32(addr);
+            WRITE_REG32(addr, clientL.val & ~valid_field_mask);
+            if (clientL.f.valid == 0) {
+                continue;
+            }
+            while (get_clientL_valid_hw(pair_idx) != 0u) {
+            }
+            tClientR_Config_Reg_u clientR;
+            clientR.val = READ_REG32(REMAP_CLIENT_R_CONFIG_REG_ADDR32(pair_idx));
+            const uint32_t id_R[4] = {clientR.f.id_0, clientR.f.id_1, clientR.f.id_2, clientR.f.id_3};
+            const uint32_t cnt_sel_R[4] = {
+                clientR.f.cnt_sel_0, clientR.f.cnt_sel_1, clientR.f.cnt_sel_2, clientR.f.cnt_sel_3};
+            on_end(clientL.f.id_L, clientL.f.cnt_sel_L);
+            for (uint32_t slot = 0; slot < 4; slot++) {
+                if (clientL.f.valid & (1u << slot)) {
+                    on_end(id_R[slot], cnt_sel_R[slot]);
+                }
+            }
         }
     }
 

@@ -1,23 +1,26 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor-SCALAR for the Quasar binary_ng DFB path (writer-fill of the RHS scalar tile).
+"""Tensor-scalar for the Quasar binary_ng DFB factories (native and Metal 2.0).
 
 Black-box, same op/golden/PCC as the no-broadcast suite, but the RHS is a Python number instead of a
-tensor. On the DFB path the writer becomes the producer of the RHS input DFB (in1) and fills it ONCE
+tensor. On Quasar the native gate goes first and takes the cases it admits, unless TTNN_QSR_NATIVE=0: its reader
+fills one full tile of the RHS input DFB (in1) per Neo with the packed scalar, inside scoped_write_lock. On the
+Metal 2.0 path the writer becomes the producer of the RHS input DFB (in1) and fills it ONCE
 with the packed scalar via a coherent store (the non-cacheable L1 alias on Quasar DM cores, since the
 DM write-back D$ is incoherent with the TL1 the compute consumer reads); the reader produces in0 only;
 the compute waits on in1 once and reuses tile index 0. This is the make-or-break coherence proof: a
 plain cacheable fill would leave the consumer reading zeros (out ~ a / ~ 0) or corrupt the neighbor DFB.
 
 add/subtract are bf16-FPU. The metal_v2 / DFB tensor-scalar path is arch-portable -- CB-backed on
-Wormhole/Blackhole, overlay-backed on Quasar -- and the is_scalar gate admits interleaved + sharded
-scalar ops to it with no arch check, so these tests run on all three.
+Wormhole/Blackhole, overlay-backed on Quasar, where it runs only with TTNN_QSR_NATIVE=0 -- so these tests
+run on all three.
 
-Routing: every case here runs the v2 factory; an op outside its slice throws. The program-cache test below
-guards the property that makes the v2 path safe: the packed scalar is baked into the program, so it must
-participate in the cache key. This op's operation_attributes_t::attribute_values() includes `scalar` (unlike
-production binary_ng, which excludes it and patches it as a runtime arg), and the adapter's default
-compute_program_hash folds the whole attribute tuple, so a distinct scalar mints a distinct program.
+Routing: every case here runs a DFB factory: on Quasar the native factory by default, and the Metal 2.0 factory with
+TTNN_QSR_NATIVE=0 or off Quasar; an op outside their slices throws. The program-cache test below guards the property
+that makes both DFB paths safe: the packed scalar is baked into the program, so it must participate in the cache key.
+This op's operation_attributes_t::attribute_values() includes `scalar` (unlike production binary_ng, which excludes it
+and patches it as a runtime arg), and the adapter's default compute_program_hash folds the whole attribute tuple, so a
+distinct scalar mints a distinct program.
 
 Run on the Quasar simulator:
     unset TT_METAL_DISABLE_SFPLOADMACRO
@@ -71,12 +74,8 @@ def test_scalar_fp32_interleaved(device, op_name, scalar):
     # (non-commutative) guards an a/scalar operand swap; two scalars exercise the program-hash scalar fold.
     # Reuses _run_scalar (fp32 is exact enough for the file's _PCC[float32] = 0.9999).
     #
-    # int32 tensor-scalar is intentionally NOT covered here: although the gate's format invariant would
-    # admit int32 add/multiply (their RHS derives to int32 == a, and add_int_sfpu / mul_int_sfpu are in
-    # the SFPU scalar kernel), the int32 SFPU tile ops do NOT produce correct results on the Quasar DFB
-    # compute path (empirically: scalar add/mul return all-zero tiles, int32 tensor-tensor returns
-    # garbage) -- a compute/sim-level gap, not a format issue. The gate refuses every int32 op, so
-    # this stays out of the suite until the int32 DFB compute path is fixed.
+    # int32 tensor-scalar is not covered: the gate refuses every int32 op, because the Metal 2.0 factory
+    # unpacks Int32 through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
     _run_scalar(device, op_name, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32, [2, 1, 64, 128], scalar)
 
 
@@ -131,8 +130,8 @@ def test_scalar_lhs_activation_several_tiles_per_core(device, op_name):
 
 # --- The packed scalar must participate in the program-cache key ----------------------------------------
 def test_scalar_participates_in_program_cache_key(device):
-    # The DFB tensor-scalar path BAKES the packed scalar into the program (the writer's packed_scalar arg,
-    # filled once into in1), and the metal_v2 cache-hit adapter refreshes only tensor bindings -- it does
+    # Both DFB factories BAKE the packed scalar into the program (a packed_scalar arg: the native reader's,
+    # or the Metal 2.0 writer's), and the cache-hit adapter refreshes only tensor bindings -- it does
     # not re-emit that arg. So a cached program is only reusable for the scalar it was built with, and the
     # scalar MUST be part of the cache key or a second call with a different scalar would silently reuse
     # the stale baked value. Assert exactly that, on the SAME shape:

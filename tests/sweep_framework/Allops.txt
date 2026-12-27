@@ -279,13 +279,9 @@ ttnn.moreh_abs_pow
 ttnn.moreh_adam
 ttnn.moreh_adamw
 ttnn.moreh_arange
-ttnn.moreh_bmm
 ttnn.moreh_bmm_backward
 ttnn.moreh_clip_grad_norm
-ttnn.moreh_cumsum
 ttnn.moreh_cumsum_backward
-ttnn.moreh_dot
-ttnn.moreh_dot_backward
 ttnn.moreh_fold
 ttnn.moreh_full
 ttnn.moreh_full_like

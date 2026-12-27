@@ -51,6 +51,10 @@ concurrency:
   group: "gh-aw-${{ github.workflow }}-${{ github.event.workflow_run.id }}"
 
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   mentions: false
   create-issue:
     # Shadow: write-only PAT → tt-auto-triage. Prod: target-repo=tt-metal, drop token (GITHUB_TOKEN), add issues:write.

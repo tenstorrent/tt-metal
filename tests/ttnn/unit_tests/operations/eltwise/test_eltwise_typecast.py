@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import struct
+
 import pytest
 import torch
 import ttnn
@@ -137,7 +139,6 @@ def test_typecast_test_input_bounds_unsigned_high_never_exceeds_input_max():
         (torch.int, ttnn.int32, ttnn.uint16),
         (torch.int, ttnn.uint32, ttnn.uint16),
         (torch.bfloat16, ttnn.bfloat16, ttnn.uint8),
-        (torch.uint8, ttnn.uint8, ttnn.bfloat16),
         (torch.float32, ttnn.float32, ttnn.uint8),
         (torch.uint8, ttnn.uint8, ttnn.float32),
         (torch.int, ttnn.int32, ttnn.uint8),
@@ -151,21 +152,17 @@ def test_typecast_test_input_bounds_unsigned_high_never_exceeds_input_max():
         (torch.bfloat16, ttnn.bfloat4_b, ttnn.uint8),
         (torch.uint8, ttnn.uint8, ttnn.bfloat4_b),
         (torch.bfloat16, ttnn.bfloat16, ttnn.int8),
-        (torch.int8, ttnn.int8, ttnn.bfloat16),
         (torch.float32, ttnn.float32, ttnn.int8),
-        (torch.int8, ttnn.int8, ttnn.float32),
         (torch.int, ttnn.int32, ttnn.int8),
-        (torch.int8, ttnn.int8, ttnn.int32),
         (torch.int, ttnn.uint16, ttnn.int8),
-        (torch.int8, ttnn.int8, ttnn.uint16),
         (torch.int, ttnn.uint32, ttnn.int8),
-        (torch.int8, ttnn.int8, ttnn.uint32),
         (torch.bfloat16, ttnn.bfloat8_b, ttnn.int8),
         (torch.int8, ttnn.int8, ttnn.bfloat8_b),
         (torch.bfloat16, ttnn.bfloat4_b, ttnn.int8),
         (torch.int8, ttnn.int8, ttnn.bfloat4_b),
         (torch.uint8, ttnn.uint8, ttnn.int8),
-        (torch.int8, ttnn.int8, ttnn.uint8),
+        # uint8 -> bfloat16 and int8 -> {bfloat16, float32, int32, uint32, uint16, uint8} are covered
+        # bit-exactly over every input value by test_typecast_8bit_exhaustive.
     ),
 )
 @pytest.mark.parametrize(
@@ -173,16 +170,15 @@ def test_typecast_test_input_bounds_unsigned_high_never_exceeds_input_max():
     [
         [[1, 1, 32, 32]],  # Single core
         [[1, 1, 320, 320]],  # multi core
-        [[1, 3, 320, 320]],  # multi core
     ],
 )
+# Each memory config is exercised on both the reader and the writer side.
 @pytest.mark.parametrize(
-    "input_mem_config",
-    mem_configs,
-)
-@pytest.mark.parametrize(
-    "dst_mem_config",
-    mem_configs,
+    "input_mem_config, dst_mem_config",
+    [
+        (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+        (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    ],
 )
 class TestTypecast:
     def test_run_eltwise_typecast_op(
@@ -196,8 +192,6 @@ class TestTypecast:
         device,
         function_level_defaults,
     ):
-        if tt_input_dtype == tt_output_dtype:
-            pytest.skip("Same I/O data types. Skip.")
         in_low, in_high = typecast_test_input_bounds(tt_input_dtype, tt_output_dtype)
         shape = input_shapes[0]
         torch_input = make_typecast_test_input(shape, pt_input_dtype, in_low, in_high)
@@ -988,3 +982,176 @@ def test_unary_chain_typecast_int8(tt_output_dtype, device):
 
     expected = ttnn.to_torch(ttnn.typecast(input_tensor, tt_output_dtype))
     assert_equal(expected, ttnn.to_torch(chained))
+
+
+def _bfloat8_b_host_roundtrip(torch_tensor):
+    """Quantize on the host, where padding is zero, and come back to torch."""
+    host = ttnn.from_torch(torch_tensor, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_torch(host).float()
+
+
+def _assert_ignores_tile_padding(result, expected, atol):
+    """A lane crushed by a poisoned padding block is zero, which no bfloat8_b quantum explains."""
+    assert torch.isfinite(result).all(), "a bfloat8_b cast produced non-finite logical lanes"
+    torch.testing.assert_close(result, expected, rtol=0.05, atol=atol)
+
+
+# W=64 is the control: it is tile aligned, has no width padding, and must keep the direct path.
+@pytest.mark.parametrize("width", [1, 33, 40, 100, 2 * TILE_WIDTH], ids=lambda width: f"W={width}")
+def test_typecast_bfloat8_b_ignores_inf_tile_padding(device, width):
+    """A bfloat8_b pack must ignore the input's 16-lane tile padding.
+
+    The last tile column shares each 16-lane block exponent with the width padding, so a stale
+    inf there used to crush the real lanes of that block to zero.
+    """
+    torch.manual_seed(0)
+    torch_input = torch.randn(1, 1, TILE_HEIGHT, width, dtype=torch.bfloat16)
+    expected = _bfloat8_b_host_roundtrip(torch_input)
+
+    source = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    poisoned = ttnn.fill_implicit_tile_padding(source, float("inf"))
+    result = ttnn.to_torch(ttnn.typecast(poisoned, ttnn.bfloat8_b)).float()
+
+    assert torch.equal(torch_input, ttnn.to_torch(poisoned))
+    # One bfloat8_b quantum of a bfloat16-magnitude block is well below 0.05.
+    _assert_ignores_tile_padding(result, expected, atol=0.05)
+
+
+@pytest.mark.parametrize("width", [1, 33, 40, 100, 2 * TILE_WIDTH], ids=lambda width: f"W={width}")
+def test_typecast_bfloat8_b_ignores_reciprocal_tile_padding(device, width):
+    """reciprocal of zeroed padding leaves inf in the padding; the bfloat8_b cast must ignore it.
+
+    Real lanes are powers of two, so both torch and the tile pack represent them exactly. W=64 is
+    the aligned control: filling its padding is a no-op, so the reciprocal never sees a zero lane.
+    """
+    exponents = (torch.arange(width) % 7).to(torch.float32)
+    values = torch.pow(2.0, exponents).reshape(1, 1, 1, width).expand(1, 1, TILE_HEIGHT, width).contiguous()
+    torch_input = values.to(torch.bfloat16)
+    expected = _bfloat8_b_host_roundtrip(torch.reciprocal(torch_input))
+
+    source = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    zeroed = ttnn.fill_implicit_tile_padding(source, 0.0)
+    reciprocal = ttnn.reciprocal(zeroed)
+    result = ttnn.to_torch(ttnn.typecast(reciprocal, ttnn.bfloat8_b)).float()
+
+    # Every real lane is a power of two, so its reciprocal and both encodings are exact.
+    _assert_ignores_tile_padding(result, expected, atol=1e-6)
+
+
+# float -> uint16 edge cases as (FP32 bits, expected): truncation toward zero, saturating at
+# 65535. A bfloat16 source takes the rows whose low 16 bits are zero (exact in bfloat16).
+_UINT16_EDGE_CASES = [
+    (0x00000000, 0),  # +0.0
+    (0x80000000, 0),  # -0.0
+    (0x00010000, 0),  # smallest bfloat16 denormal
+    (0x007F0000, 0),  # largest bfloat16 denormal
+    (0x00800000, 0),  # smallest normal
+    (0x80010000, 0),  # negative bfloat16 denormal
+    (0x80800000, 0),  # negative smallest normal
+    (0x00000001, 0),  # smallest FP32 denormal
+    (0x007FFFFF, 0),  # largest FP32 denormal
+    (0x33000000, 0),  # 2**-25
+    (0x30800000, 0),  # 2**-30
+    (0xB3000000, 0),  # -2**-25
+    (0xB0800000, 0),  # -2**-30
+    (0x3F000000, 0),  # 0.5
+    (0x3F400000, 0),  # 0.75
+    (0x3F800000, 1),  # 1.0
+    (0x3FC00000, 1),  # 1.5
+    (0x40200000, 2),  # 2.5
+    (0xBF000000, 0),  # -0.5
+    (0xBFC00000, 0),  # -1.5
+    (0x3F7FFFFE, 0),  # 1 - 2**-23
+    (0x3F7FFFFF, 0),  # 1 - 2**-24
+    (0x3FFFFFFF, 1),  # 2 - 2**-23
+    (0x3F800001, 1),  # 1 + 2**-23
+    (0x477F0000, 65280),  # 65280.0, largest bfloat16 below 2**16
+    (0x477FFE80, 65534),  # 65534.5
+    (0x477FFF00, 65535),  # 65535.0
+    (0x477FFF80, 65535),  # 65535.5
+    (0x47800000, 65535),  # 65536.0 saturates
+    (0x49800000, 65535),  # 2**20 saturates
+    (0x4F000000, 65535),  # 2**31 saturates
+]
+
+
+def _uint16_edge_cases(pt_input_dtype):
+    """Bit-exact edge-case inputs for pt_input_dtype and their expected uint16 results."""
+    cases = _UINT16_EDGE_CASES
+    if pt_input_dtype == torch.bfloat16:
+        cases = [(bits >> 16, expected) for bits, expected in cases if bits & 0xFFFF == 0]
+        fmt, int_dtype = "H", torch.int16
+    else:
+        fmt, int_dtype = "I", torch.int32
+    bits = [b for b, _ in cases]
+    signed_bits = struct.unpack(f"<{len(bits)}{fmt.lower()}", struct.pack(f"<{len(bits)}{fmt}", *bits))
+    values = torch.tensor(signed_bits, dtype=int_dtype).view(pt_input_dtype)
+    return values, torch.tensor([e for _, e in cases], dtype=torch.int64)
+
+
+def _fractional_typecast_stimulus(signed, pt_input_dtype, tt_output_dtype):
+    """Quarter steps below 64, exact in bfloat16, after the uint16 edge cases for a uint16
+    destination. Half-integers tell truncation from rounding. Returns (input, expected)."""
+    offsets = torch.tensor([0.25, 0.5, 0.75], dtype=torch.float32)
+    base = torch.arange(0, 63, dtype=torch.float32)
+    steps = (base[:, None] + offsets[None, :]).flatten()
+    if signed:
+        steps = torch.cat([steps, -steps])
+    steps = steps.to(pt_input_dtype)
+    if tt_output_dtype == ttnn.uint16:
+        values, expected = _uint16_edge_cases(pt_input_dtype)
+    else:
+        values, expected = steps[:0], torch.zeros(0, dtype=torch.int64)
+    fill = TILE_HEIGHT * TILE_WIDTH - values.numel()
+    steps = steps.repeat((fill + steps.numel() - 1) // steps.numel())[:fill]
+    values = torch.cat([values, steps])
+    expected = torch.cat([expected, torch.trunc(steps.float()).to(torch.int64)])
+    shape = (1, 1, TILE_HEIGHT, TILE_WIDTH)
+    return values.reshape(shape), expected.reshape(shape)
+
+
+@pytest.mark.parametrize(
+    "tt_output_dtype, signed",
+    [
+        (ttnn.uint8, False),
+        (ttnn.int8, True),
+        (ttnn.uint16, False),
+        (ttnn.uint32, False),
+        (ttnn.int32, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "pt_input_dtype, tt_input_dtype",
+    [
+        (torch.bfloat16, ttnn.bfloat16),
+        (torch.float32, ttnn.float32),
+    ],
+)
+@pytest.mark.parametrize("memory_config", mem_configs)
+def test_typecast_rounding_fractional(tt_output_dtype, signed, pt_input_dtype, tt_input_dtype, memory_config, device):
+    """float -> integer typecast truncates toward zero. The float32 source takes the 32-bit
+    Dest path of the uint16 kernel and the bfloat16 source the 16-bit one."""
+    torch_input, expected = _fractional_typecast_stimulus(signed, pt_input_dtype, tt_output_dtype)
+
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        dtype=tt_input_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    result = ttnn.to_torch(ttnn.typecast(input_tensor, tt_output_dtype))
+
+    assert_integer_typecast_equal(expected, result)

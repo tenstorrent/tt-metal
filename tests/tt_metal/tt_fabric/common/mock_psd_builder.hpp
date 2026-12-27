@@ -5,12 +5,13 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 
 namespace tt::tt_fabric::test {
 
@@ -49,6 +50,12 @@ tt::tt_metal::PhysicalSystemDescriptor build_grid_mock_psd(
     uint32_t channels = 2,
     const std::vector<std::pair<int, int>>& extra_links = {},
     uint64_t base_asic_id = 100);
+
+// The PSD a solve over a subset of hosts sees: only `hosts` keep their ASIC descriptors, ranks and topologies,
+// but their ASICs keep every eth link they report, including links to ASICs on hosts outside the subset.
+// Built through the protobuf constructor, as an externally produced descriptor would be.
+tt::tt_metal::PhysicalSystemDescriptor restrict_mock_psd_to_hosts(
+    const tt::tt_metal::PhysicalSystemDescriptor& psd, const std::set<std::string>& hosts);
 
 // Topology-shape edge lists (0-based indices), to hand to build_mock_psd.
 std::vector<std::pair<int, int>> line_edges(int num_asics);       // 0-1-2-...-(n-1)

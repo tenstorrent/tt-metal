@@ -17,6 +17,7 @@
 #endif
 
 #include "hostdev/profiler_common.h"
+#include "internal/profiler/capture_hold_back.hpp"
 #include "internal/risc_attribs.h"
 #include "internal/hw_thread.h"
 
@@ -85,7 +86,8 @@ constexpr bool DO_ACCUMULATE = true;
 constexpr bool DO_ACCUMULATE = false;
 #endif
 // Accumulate mode: headroom to flush before the buffer can't fit the next iteration's main+child markers.
-constexpr uint32_t ACCUMULATE_FLUSH_HEADROOM = PROFILER_L1_GUARANTEED_MARKER_COUNT * PROFILER_L1_MARKER_UINT32_SIZE;
+constexpr uint32_t ACCUMULATE_FLUSH_HEADROOM =
+    PROFILER_L1_GUARANTEED_MARKER_COUNT * PROFILER_L1_MARKER_UINT32_SIZE + CAPTURE_HOLD_BACK_WORDS;
 constexpr uint32_t TRACE_MARK_FW_START = (1 << 31);
 constexpr uint32_t TRACE_MARK_KERNEL_START = (1 << 30);
 constexpr uint32_t TRACE_MARK_ALL_ENDS = (1 << 29);
@@ -221,6 +223,10 @@ inline __attribute__((always_inline)) bool bufferHasRoom(uint32_t additional_slo
 
 #if defined(ARCH_QUASAR)
 inline __attribute__((always_inline)) uint64_t quasar_read_wall_clock_64() {
+#if defined(COMPILE_FOR_DISPATCH_ENGINE)
+    // Dispatch engines don't have Neos, so they can't read a Neo wall clock.
+    return get_timestamp();
+#else
 #if defined(COMPILE_FOR_TRISC)
     // The wall clock counter is per-Neo. Empirically the four Neo wall clocks are synchronized and
     // cycle-aligned, so a TRISC reading its own Neo's clock stays on the same timeline as the others.
@@ -237,6 +243,7 @@ inline __attribute__((always_inline)) uint64_t quasar_read_wall_clock_64() {
     uint32_t time_low = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(wall_clock_0_addr);
     uint32_t time_high = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(wall_clock_1_at_addr);
     return (static_cast<uint64_t>(time_high) << 32) | time_low;
+#endif
 }
 #endif
 
@@ -766,6 +773,24 @@ struct profileScope {
     }
 };
 
+// DeviceZoneScopedNIf: a zone that exists only when `active`, decided at compile time. `active` true is
+// profileScope itself (an alias, not a derived type, so the zone's code is exactly DeviceZoneScopedN's);
+// `active` false is an empty type, so an inactive zone leaves no code and no marker in the kernel. A
+// condition that is not a constant expression does not compile: the DRAM backend records no zone decided at
+// run time (the streaming backend's DeviceZoneScopedNIf does).
+template <bool active, uint32_t timer_id, DoingDispatch dispatch>
+struct profileScopeIfSelect {
+    using type = profileScope<timer_id, dispatch>;
+};
+
+template <uint32_t timer_id, DoingDispatch dispatch>
+struct profileScopeIfSelect<false, timer_id, dispatch> {
+    struct type {};
+};
+
+template <uint32_t timer_id, DoingDispatch dispatch, bool active>
+using profileScopeIf = typename profileScopeIfSelect<active, timer_id, dispatch>::type;
+
 template <uint32_t timer_id, uint32_t index>
 struct profileScopeGuaranteed {
     static constexpr uint32_t start_index = (2 * index * PROFILER_L1_MARKER_UINT32_SIZE) + GUARANTEED_MARKER_1_H;
@@ -1009,6 +1034,14 @@ __attribute__((noinline)) void trace_only_init() {
     auto constexpr hash = kernel_profiler::Hash16_CT(PROFILER_MSG_NAME(name)); \
     kernel_profiler::profileScope<hash> zone = kernel_profiler::profileScope<hash>();
 
+// A zone that exists only when `active`, a constant expression (a template or compile-time arg): false
+// compiles the zone out of the kernel entirely.
+#define DeviceZoneScopedNIf(name, active)                                                                \
+    DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                                                         \
+    auto constexpr hash = kernel_profiler::Hash16_CT(PROFILER_MSG_NAME(name));                           \
+    kernel_profiler::profileScopeIf<hash, kernel_profiler::DoingDispatch::NOT_DISPATCH, (active)> zone = \
+        kernel_profiler::profileScopeIf<hash, kernel_profiler::DoingDispatch::NOT_DISPATCH, (active)>();
+
 #define DeviceTimestampedData(name, data)                                          \
     {                                                                              \
         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
@@ -1027,6 +1060,12 @@ __attribute__((noinline)) void trace_only_init() {
     kernel_profiler::profileScope<hash, kernel_profiler::DoingDispatch::DISPATCH> zone = \
         kernel_profiler::profileScope<hash, kernel_profiler::DoingDispatch::DISPATCH>();
 
+#define DeviceZoneScopedNIf(name, active)                                                            \
+    DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                                                     \
+    auto constexpr hash = kernel_profiler::Hash16_CT(PROFILER_MSG_NAME(name));                       \
+    kernel_profiler::profileScopeIf<hash, kernel_profiler::DoingDispatch::DISPATCH, (active)> zone = \
+        kernel_profiler::profileScopeIf<hash, kernel_profiler::DoingDispatch::DISPATCH, (active)>();
+
 #define DeviceTimestampedData(name, data)                                                            \
     {                                                                                                \
         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                                                 \
@@ -1039,11 +1078,13 @@ __attribute__((noinline)) void trace_only_init() {
 // Dispatch but disabled
 #else
 
-#define DeviceZoneScopedN(name) (void(sizeof(name)))
+#define DeviceZoneScopedN(name) (static_cast<void>(sizeof(name)))
 
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceZoneScopedNIf(name, active) (static_cast<void>(sizeof(name) + sizeof(active)))
 
-#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
+
+#define DeviceRecordEvent(event_id) (static_cast<void>(sizeof(event_id)))
 
 #endif
 
@@ -1104,15 +1145,15 @@ __attribute__((noinline)) void trace_only_init() {
 // size-constrained accumulate firmware.
 #if (PROFILE_KERNEL & PROFILER_OPT_DO_ACCUMULATE) && !defined(DISPATCH_KERNEL)
 #undef DeviceTimestampedData
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 #undef DeviceZoneScopedSumN1
-#define DeviceZoneScopedSumN1(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
 #undef DeviceZoneScopedSumN2
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 #undef DeviceZoneSetCounter
-#define DeviceZoneSetCounter(counter) (void(sizeof(counter)))
+#define DeviceZoneSetCounter(counter) (static_cast<void>(sizeof(counter)))
 #undef DeviceValidateProfiler
-#define DeviceValidateProfiler(condition) (void(sizeof(condition)))
+#define DeviceValidateProfiler(condition) (static_cast<void>(sizeof(condition)))
 #endif
 
 #else
@@ -1122,25 +1163,27 @@ __attribute__((noinline)) void trace_only_init() {
 // diagnostics, if the only use of a particular var is here.  The
 // sizeof argument is processed in a non-evaluating context -- no code
 // is generated.
-#define DeviceValidateProfiler(condition) (void(sizeof(condition)))
+#define DeviceValidateProfiler(condition) (static_cast<void>(sizeof(condition)))
 
-#define DeviceZoneScopedMainN(name) (void(name))
+#define DeviceZoneScopedMainN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedMainChildN(name) (void(name))
+#define DeviceZoneScopedMainChildN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedN(name) (void(name))
+#define DeviceZoneScopedN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedSumN1(name) (void(name))
+#define DeviceZoneScopedNIf(name, active) (static_cast<void>(name), static_cast<void>(sizeof(active)))
 
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
+
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 
 #define DeviceTraceOnlyProfilerInit()
 
-#define DeviceZoneSetCounter(counter) (void(sizeof(counter)))
+#define DeviceZoneSetCounter(counter) (static_cast<void>(sizeof(counter)))
 
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 
-#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+#define DeviceRecordEvent(event_id) (static_cast<void>(sizeof(event_id)))
 
 #define DeviceProfilerInit()
 
@@ -1160,15 +1203,11 @@ __attribute__((noinline)) void trace_only_init() {
 #define StopPerfCounters()
 #define RecordPerfCounters()
 
-#define SYNC_WAIT(name, key) (void(sizeof(key)))
+#define SYNC_WAIT(name, key) (static_cast<void>(sizeof(key)))
 #define SYNC_WAIT_ZONE(name)
-#define SYNC_WAIT_KEY(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (void(sizeof(addr) + sizeof(noc)))
+#define SYNC_WAIT_KEY(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (static_cast<void>(sizeof(addr) + sizeof(noc)))
 
 #endif
-#endif
-
-#ifndef DeviceZoneScopedNIf
-#define DeviceZoneScopedNIf(name, active) DeviceZoneScopedN(name)
 #endif

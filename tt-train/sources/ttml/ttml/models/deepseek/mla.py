@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import ttml
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer, RowParallelLinear
+from ttml.modules.linear import replicate_for_tp
 
 from .transformer import RMSNormLayer
-from .autograd_ops import autograd_split
 
 
 class MultiHeadLatentAttention(AbstractModuleBase):
@@ -43,9 +43,11 @@ class MultiHeadLatentAttention(AbstractModuleBase):
         super().__init__()
 
         use_tp = bool(getattr(config, "use_tp", False))
+        self._tp_axis = None
         if use_tp:
             tp_size = ttml.mesh().axis_size("tp")
             self.n_heads = config.n_heads // tp_size
+            self._tp_axis = ttml.mesh().axis_index("tp")
         else:
             self.n_heads = config.n_heads
 
@@ -115,7 +117,6 @@ class MultiHeadLatentAttention(AbstractModuleBase):
                 attn_in,
                 config.dim,
                 has_bias=False,
-                input_is_parallel=True,
                 axis_name="tp",
             )
         else:
@@ -135,10 +136,13 @@ class MultiHeadLatentAttention(AbstractModuleBase):
 
         # ── KV path ──
         kv_full = self.wkv_a(x)  # [B, 1, S, kv_lora_rank + qk_rope]
-        kv, k_pe = autograd_split(kv_full, [self.kv_lora_rank, qk_rope], dim=3)
+        kv, k_pe = ttml.ops.reshape.split(kv_full, [self.kv_lora_rank, qk_rope], 3)
 
         # RoPE on k_pe (shared across heads, shape [B, 1, S, qk_rope])
         k_pe = ttml.ops.rope.rope(k_pe, self.rope_params)
+        if self._tp_axis is not None:
+            # Every head uses k_pe but this rank holds only its own, so the gradient they send it is partial.
+            k_pe = replicate_for_tp(k_pe, self._tp_axis, sequence_parallel=False)
 
         kv_up = self.wkv_b(self.kv_norm(kv))  # [B, 1, S, n_heads * (qk_nope + v_dim)]
 

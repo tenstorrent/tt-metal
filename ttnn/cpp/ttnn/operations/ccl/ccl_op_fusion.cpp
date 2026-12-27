@@ -5,9 +5,9 @@
 #include <bitset>
 #include <unordered_set>
 #include <algorithm>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 
@@ -131,6 +131,23 @@ void StridedAllGatherFusedOpSignaler::init_all_gather(
     }
 
     // Get the noc coords for the all gather workers
+    this->all_gather_worker_cores_noc.clear();
+    for (const auto& core : all_gather_worker_cores) {
+        this->all_gather_worker_cores_noc.push_back(device->worker_core_from_logical_core(core));
+    }
+    initialized_all_gather = true;
+}
+
+void StridedAllGatherFusedOpSignaler::init_all_gather(
+    ProgramDescriptor& desc,
+    const tt::tt_metal::distributed::MeshDevice* device,
+    const CoreRangeSet& all_gather_workers,
+    const std::vector<CoreCoord>& all_gather_worker_cores) {
+    // The sync semaphore is only needed when more than one worker core has to synchronize
+    if (all_gather_worker_cores.size() > 1) {
+        this->all_gather_worker_sync_semaphore = add_semaphore_descriptor(desc, all_gather_workers);
+    }
+
     this->all_gather_worker_cores_noc.clear();
     for (const auto& core : all_gather_worker_cores) {
         this->all_gather_worker_cores_noc.push_back(device->worker_core_from_logical_core(core));
@@ -618,15 +635,14 @@ void MatmulFusedOpSignaler::init_fused_op(
 }
 
 void MatmulFusedOpSignaler::push_matmul_fused_op_rt_args(
-    std::vector<uint32_t>& out_rt_args, uint32_t curr_worker_in0_idx, uint32_t curr_worker_in1_idx) {
+    std::vector<uint32_t>& out_rt_args, const tt::tt_metal::CoreCoord& curr_worker_core) {
     TT_FATAL(initialized_fused_op && initialized_reduce_scatter, "MatmulFusedOpSignaler not initialized fully.");
 
     out_rt_args.push_back(static_cast<uint32_t>(this->matmul_worker_cores_noc.size()));
     uint32_t curr_worker_index = 0;
     bool core_found = false;
     for (uint32_t i = 0; i < this->matmul_worker_cores.size(); i++) {
-        if ((curr_worker_in0_idx == matmul_worker_cores.at(i).y) &&
-            (curr_worker_in1_idx == matmul_worker_cores.at(i).x)) {
+        if (matmul_worker_cores.at(i) == curr_worker_core) {
             curr_worker_index = i;
             core_found = true;
             break;

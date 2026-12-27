@@ -25,14 +25,16 @@ constexpr auto to_underlying(T t) noexcept
     return static_cast<std::underlying_type_t<T>>(t);
 }
 
-enum Srcs
+// Source register selector, written into instruction fields (e.g. UNPACR Unpack_block_selection).
+// Plain integer constants rather than an enum class so they can be used directly as encoding values.
+struct p_srcs
 {
-    SrcA = 0,
-    SrcB = 1,
-    SrcC = 2
+    constexpr static std::uint32_t SrcA = 0;
+    constexpr static std::uint32_t SrcB = 1;
+    constexpr static std::uint32_t SrcC = 2;
 };
 
-enum register_space_e
+enum class register_space_e
 {
     TDMA_REGS     = 0x0,
     LOCAL_REGS    = 0x1,
@@ -44,7 +46,7 @@ enum register_space_e
 // quasar/tt_t6_trisc_map.h, which backs mailbox_base[4] in ckernel.h. Note hal_2xx_common.cpp's
 // COMPILE_FOR_TRISC=<processor_id> is the cluster-GLOBAL id (NEO_n_COMPUTE_m = n*4 + m, see
 // QuasarComputeProcessor in impl/kernels/kernel.hpp); it only agrees with this enum modulo 4.
-enum ThreadId
+enum class ThreadId
 {
     UnpackThreadId      = 0,
     MathThreadId        = 1,
@@ -108,6 +110,62 @@ enum class BinaryOp : std::uint8_t
     GCD,
     LCM,
     RESHUFFLE_ROWS,
+    RSUB,
+    MUL_SM_SHIFT23,
+    GEGLU_TANH,
+    MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS,
+    XLOGY,
+    NEXTAFTER,
+    NEXTAFTER_BF16,
+    // The 8-bit quantization.h entry points (UInt8 / Int8 output, int8 input), named as on Blackhole.
+    // QUANT / REQUANT / DEQUANT above are the Int32 ones.
+    QUANT_UINT8,
+    QUANT_INT8,
+    REQUANT_UINT8,
+    REQUANT_INT8,
+    REQUANT_INT8_IN,
+    REQUANT_INT8_IN_UINT8_OUT,
+    REQUANT_INT8_IN_INT8_OUT,
+    DEQUANT_INT8,
+    // Fused BF16 backward kernels (<op>_bw_tile): x in Dest tile idst, grad in idst + 1, result in place.
+    ABS_BW,
+    ACOS_BW,
+    ASIN_BW,
+    ASINH_BW,
+    ATANH_BW,
+    COSH_BW,
+    ELU_BW,
+    ERF_BW,
+    ERFINV_BW,
+    EXP2_BW,
+    EXPM1_BW,
+    HARDSHRINK_BW,
+    HARDSIGMOID_BW,
+    HARDSWISH_BW,
+    HARDTANH_BW,
+    LEAKY_RELU_BW,
+    LOG_BW,
+    LOG10_BW,
+    LOG1P_BW,
+    LOG2_BW,
+    LOG_SIGMOID_BW,
+    LOGIT_BW,
+    MULTIGAMMALN_BW,
+    RECIPROCAL_BW,
+    RELU_BW,
+    RELU6_BW,
+    RSQRT_BW,
+    SELU_BW,
+    SIGMOID_BW,
+    SILU_BW,
+    SINH_BW,
+    SOFTPLUS_BW,
+    SOFTSHRINK_BW,
+    SQRT_BW,
+    SQUARE_BW,
+    TANH_BW,
+    COPY_DEST_ROWS,
+    COPY_DEST_ROW,
 };
 
 enum class DataLayout

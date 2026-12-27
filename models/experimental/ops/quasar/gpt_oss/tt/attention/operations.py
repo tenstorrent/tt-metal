@@ -5,6 +5,8 @@ import math
 
 import ttnn
 
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+
 from .weights import AttentionWeights
 
 
@@ -19,7 +21,7 @@ def apply_qkv_projection(hidden_states, weights: AttentionWeights):
     Returns:
         Fused QKV tensor [batch, seq_len, total_qkv_dim]
     """
-    xqkv_fused = ttnn.linear(hidden_states, weights.wqkv, bias=weights.wqkv_bias, dtype=ttnn.bfloat16)
+    xqkv_fused = prefetch.experimental_linear(hidden_states, weights.wqkv, bias=weights.wqkv_bias, dtype=ttnn.bfloat16)
     return xqkv_fused
 
 
@@ -111,7 +113,7 @@ def apply_output_projection(tensor, weights: AttentionWeights, activation_dtype)
         Output tensor after projection
     """
     tensor = ttnn.typecast(tensor, ttnn.bfloat8_b)
-    out = ttnn.matmul(tensor, weights.o_proj, dtype=activation_dtype)
+    out = prefetch.experimental_matmul(tensor, weights.o_proj, dtype=activation_dtype)
     tensor.deallocate(True)
     ttnn.add(out, weights.o_proj_bias, output_tensor=out)
     return out

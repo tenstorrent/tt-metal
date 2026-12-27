@@ -29,6 +29,7 @@
 #include "ttnn-nanobind/bfloat_dtype_traits.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
 #include "ttnn-nanobind/json_class.hpp"
+#include "ttnn-nanobind/py_buffer_borrow.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/serialization.hpp"
 #include "ttnn/tensor/overlapped_tensor.hpp"
@@ -36,12 +37,13 @@
 
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/topology_check.hpp"
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt_stl/reflection.hpp>
 #include "ttnn/tensor/types.hpp"
 
 using namespace tt::tt_metal;
@@ -53,6 +55,37 @@ namespace ttnn::tensor {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::CoreRange;
 using tt::tt_metal::CoreRangeSet;
+
+namespace {
+
+// Python needs objects that compare equal to hash equally. When both configs were created the same way, operator==
+// ignores what TensorSpec derives for a config (the other shard spec, and the 2D layout of a config created from an
+// nd_shard_spec), so hash the config without them. A hand-written config has none and keeps its hash, which names
+// files such as lazy_weight caches.
+//
+// Configs created from different specs (one from a shard_spec, one from an nd_shard_spec) can still compare equal,
+// when both carry both specs and the same layout, yet hash differently. That is accepted: it needs a tensor's config
+// compared against one created the other way, and hashing them equally would mean dropping the creation path, which
+// would change every existing hash.
+MemoryConfig without_derived_fields(const MemoryConfig& config) {
+    // An INTERLEAVED config can carry a shard spec that allocation ignores, as one loaded from an older tensor file
+    // does. Leave it out, so that rebuilding the config doesn't depend on the constructor accepting it.
+    MemoryConfig rebuilt = config.created_with_nd_shard_spec()
+                               ? MemoryConfig(config.buffer_type(), config.nd_shard_spec())
+                               : MemoryConfig(
+                                     config.memory_layout(),
+                                     config.buffer_type(),
+                                     config.is_sharded() ? config.shard_spec() : std::nullopt);
+    if (experimental::per_core_allocation::is_per_core_allocation(config)) {
+        experimental::per_core_allocation::set_per_core_allocation(rebuilt, true);
+    }
+    if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(config)) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(rebuilt, true);
+    }
+    return rebuilt;
+}
+
+}  // namespace
 
 void tensor_mem_config_module_types(nb::module_& m_tensor) {
     export_enum<Layout>(m_tensor);
@@ -544,7 +577,7 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
         .def(
             "__hash__",
             [](const MemoryConfig& memory_config) -> ttsl::hash::hash_t {
-                return ttsl::hash::detail::hash_object(memory_config);
+                return ttsl::hash::detail::hash_object(without_derived_fields(memory_config));
             })
         .def("is_sharded", &MemoryConfig::is_sharded, "Whether tensor data is sharded across multiple cores in L1")
         .def(
@@ -741,6 +774,75 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
                 same size and, unless compare_replica_contents is False, the same values (tile padding is not
                 compared). Raises RuntimeError naming
                 the coordinates and the label otherwise.
+            )doc")
+        .def(
+            "host_tensor_from_bytes",
+            // nb::ro: a read-only buffer (np.frombuffer over bytes, a memoryview of bytes) is accepted and borrowed;
+            // the tensor must then not be written through.
+            [](const nb::ndarray<nb::array_api, nb::ro>& buffer, const tt::tt_metal::TensorSpec& spec) -> Tensor {
+                using tt::tt_metal::HostBuffer;
+                // The buffer's memory becomes the host tensor's, so it must be CPU memory: a DLPack exporter of
+                // device memory (a CUDA tensor) would otherwise hand a device pointer to code that reads it on the
+                // host. Refused rather than copied, since this function never copies.
+                TT_FATAL(
+                    buffer.device_type() == nb::device::cpu::value,
+                    "host_tensor_from_bytes takes a buffer in CPU memory (got DLPack device type {})",
+                    buffer.device_type());
+                TT_FATAL(
+                    buffer.dtype() == nb::dtype<uint8_t>() && buffer.ndim() == 1 &&
+                        (buffer.size() == 0 || buffer.stride(0) == 1),
+                    "host_tensor_from_bytes takes a contiguous one-dimensional uint8 buffer (got ndim {}, itemsize {})",
+                    buffer.ndim(),
+                    buffer.itemsize());
+                const auto element_size = py_buffer::borrowable_element_size(spec.data_type());
+                TT_FATAL(
+                    element_size.has_value(),
+                    "host_tensor_from_bytes: unsupported data type {} (block-float and fp8 formats are sized by the "
+                    "device runtime)",
+                    spec.data_type());
+                // Sized from the spec's cached physical shape, not compute_packed_buffer_size_bytes(): that asks the
+                // Tile for its size, which initialises the device runtime, and a host-only constructor must not open
+                // devices. For the fixed-width types borrowable_element_size admits the two sizes are equal.
+                const auto& physical = spec.physical_shape();
+                const size_t elements = physical.height() * physical.width();
+                const size_t expected = elements * *element_size;
+                const size_t nbytes = buffer.size();
+                TT_FATAL(
+                    nbytes == expected,
+                    "host_tensor_from_bytes: the buffer holds {} bytes but a {} tensor of logical shape {} "
+                    "(physical shape {} x {}) needs {}",
+                    nbytes,
+                    spec.data_type(),
+                    spec.logical_shape(),
+                    physical.height(),
+                    physical.width(),
+                    expected);
+                // Borrowed, not copied: the HostBuffer pins the Python object and reads its memory in place.
+                HostBuffer host_buffer = py_buffer::borrow_py_buffer(buffer, spec.data_type(), elements);
+                return Tensor(std::move(host_buffer), spec);
+            },
+            nb::arg("buffer"),
+            nb::arg("tensor_spec"),
+            R"doc(
+                Wrap a Python byte buffer as a host tensor without copying or converting it.
+
+                ``buffer`` is a contiguous one-dimensional uint8 array (a numpy array, a memoryview over bytes, or
+                any DLPack exporter of CPU memory) holding exactly the bytes of ``tensor_spec``: its storage dtype,
+                in its layout, at its physical shape (tile padding included for TILE layouts), i.e.
+                ``physical_shape().height() * physical_shape().width()`` elements, starting at an address aligned to
+                the dtype's element size. Fixed-width dtypes only: block-float
+                and fp8 specs are refused, because sizing them needs the device runtime, which this function never
+                touches. The tensor
+                keeps the Python object alive and reads its memory in place, so the bytes must not change while the
+                tensor is in use. A read-only buffer (``np.frombuffer`` over ``bytes``, a ``memoryview`` of
+                ``bytes``) is accepted and borrowed just the same; the tensor must then not be written through. This
+                is the zero-copy way to build a bfloat16 host tensor from raw bytes, which the ndarray constructor
+                cannot do: numpy has no bfloat16 and the constructor converts values.
+
+                .. code-block:: python
+
+                    spec = ttnn.TensorSpec(ttnn.Shape([1, 1, 64, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+                    tensor = ttnn.host_tensor_from_bytes(np.frombuffer(raw_bf16_bytes, dtype=np.uint8), spec)
             )doc");
 
     nb::class_<OverlappedTensorView>(m_tensor, "OverlappedTensor", R"doc(

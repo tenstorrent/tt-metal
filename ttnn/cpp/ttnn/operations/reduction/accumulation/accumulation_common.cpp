@@ -3,9 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "accumulation_common.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/tensor/layout/tensor_layout.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/tensor/tensor_spec.hpp"
 
 namespace ttnn::operations::reduction::accumulation::common {
 
@@ -108,22 +112,40 @@ Tensor accumulation_invoke(
     const auto& input_shape = input_tensor.logical_shape();
     const int32_t& input_rank = input_shape.rank();
 
+    // Checked here, before the permute that moves the scan axis to dim 0.
+    const std::string_view op_name = op == ttnn::prim::AccumulationOp::CUMPROD ? "ttnn.cumprod" : "ttnn.cumsum";
+    ttnn::prim::validate_reduce_op_default_tile(input_tensor, op_name, "the input");
     if (optional_out.has_value()) {
         validate_output_tensor(input_tensor, *optional_out);
+        ttnn::prim::validate_reduce_op_default_tile(*optional_out, op_name, "the output");
     }
 
-    if (input_rank == 0 || input_tensor.logical_volume() == 0) {
-        if (!optional_out.has_value()) {
-            return ttnn::clone(
-                input_tensor, /*dtype=*/std::nullopt, memory_config, /*compute_kernel_config=*/std::nullopt);
+    if (input_tensor.logical_volume() == 0) {
+        if (optional_out.has_value()) {
+            return optional_out.value();
         }
+        // Nothing to copy, and a clone that changes dtype would build a program with no work.
+        return create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                input_shape,
+                tt::tt_metal::TensorLayout(
+                    dtype.value_or(input_tensor.dtype()),
+                    input_tensor.tensor_spec().page_config(),
+                    memory_config.value_or(input_tensor.memory_config()))),
+            input_tensor.device(),
+            input_tensor.tensor_topology());
+    }
 
-        Tensor& preallocated_tensor = optional_out.value();
-        // It only makes sense to copy non-zero volume tensor.
-        if (input_tensor.logical_volume() > 0) {
-            ttnn::copy(input_tensor, preallocated_tensor);
+    if (input_rank == 0) {
+        if (!optional_out.has_value()) {
+            // clone rejects an integer -> float conversion; typecast covers every dtype change.
+            if (dtype.has_value() && *dtype != input_tensor.dtype()) {
+                return ttnn::typecast(input_tensor, *dtype, memory_config);
+            }
+            return ttnn::clone(input_tensor, std::nullopt, memory_config, /*compute_kernel_config=*/std::nullopt);
         }
-        return preallocated_tensor;
+        ttnn::copy(input_tensor, optional_out.value());
+        return optional_out.value();
     }
 
     TT_FATAL(

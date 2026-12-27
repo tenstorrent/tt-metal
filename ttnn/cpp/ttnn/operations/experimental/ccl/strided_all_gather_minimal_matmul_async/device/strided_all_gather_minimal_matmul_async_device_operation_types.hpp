@@ -26,43 +26,40 @@ struct StridedAllGatherMinimalMatmulAsyncParams {
     const StridedAllGatherAsync ag_op;
     const MMSignalAggregatorMode mm_signal_aggregator_mode = MMSignalAggregatorMode::Auto;
 
-    // Compile-time attributes select exactly the program-structure-affecting fields for the default
-    // program-cache reflection hash + canonical key
+    // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a shard of in1, [K / ring_size, N] and
+    // gets in0 @ gathered(in1), [M, N]. Inside the op the two tensors trade places: input_tensor, the one the op
+    // gathers, holds the in1 shard and weight_tensor holds in0.
+    const bool gather_in1 = false;
+    // With gather_in1: the caller's shard is in1's transpose, [N, K / ring_size].
+    const bool transpose_b = false;
+
+    // Reflection (logging, graph capture) only; the program-cache key is StridedAllGatherMinimalMatmulAsync::
+    // compute_program_hash. ag_op is left out because it carries no state.
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "dim",
-        "num_links",
-        "ring_size",
-        "output_mem_config",
-        "topology",
-        "cluster_axis",
-        "num_workers_per_link",
-        "num_buffers_per_channel",
-        "mm_cores_y",
-        "mm_block_ht",
-        "mm_block_wt",
+        "strided_all_gather_async_struct",
         "matmul_struct",
         "all_gather_core_grid_offset",
         "read_local_slice_from_input",
-        "mm_signal_aggregator_mode");
+        "mm_signal_aggregator_mode",
+        "gather_in1",
+        "transpose_b");
     auto attribute_values() const {
         return std::make_tuple(
-            strided_all_gather_async_struct.dim,
-            strided_all_gather_async_struct.num_links,
-            strided_all_gather_async_struct.ring_size,
-            std::cref(strided_all_gather_async_struct.output_mem_config),
-            strided_all_gather_async_struct.topology,
-            std::cref(strided_all_gather_async_struct.cluster_axis),
-            std::cref(strided_all_gather_async_struct.num_workers_per_link),
-            std::cref(strided_all_gather_async_struct.num_buffers_per_channel),
-            std::cref(strided_all_gather_async_struct.mm_cores_y),
-            std::cref(strided_all_gather_async_struct.mm_block_ht),
-            std::cref(strided_all_gather_async_struct.mm_block_wt),
+            std::cref(strided_all_gather_async_struct),
             std::cref(matmul_struct),
             std::cref(all_gather_core_grid_offset),
             read_local_slice_from_input,
-            mm_signal_aggregator_mode);
+            mm_signal_aggregator_mode,
+            gather_in1,
+            transpose_b);
     }
 };
+
+// With gather_in1 and no transpose_b the gathered tensor is in1 as stored, [K / n, N]: its shards are split along
+// dim 2 and the program, which gathers [N, K / n] along dim 3, reads its tile grid transposed.
+inline bool strided_agmm_shards_are_rows(const StridedAllGatherMinimalMatmulAsyncParams& params) {
+    return params.gather_in1 && !params.transpose_b;
+}
 
 struct StridedAllGatherMinimalMatmulAsyncInputs {
     const Tensor input_tensor;

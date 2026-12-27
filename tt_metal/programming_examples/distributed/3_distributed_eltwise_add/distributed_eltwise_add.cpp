@@ -3,23 +3,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <functional>
+#include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::distributed;
 
 Program CreateEltwiseAddProgram(
+    MeshDevice& mesh_device,
     const std::shared_ptr<MeshBuffer>& a,
     const std::shared_ptr<MeshBuffer>& b,
     const std::shared_ptr<MeshBuffer>& c,
     size_t tile_size_bytes,
     uint32_t num_tiles) {
-    auto program = CreateProgram();
+    auto program = CreateProgram(mesh_device);
     auto target_tensix_core = CoreRange(CoreCoord{0, 0});
 
     // Add circular buffers for data movement
@@ -89,68 +96,126 @@ Program CreateEltwiseAddProgram(
 
 // The example demonstrates distributed element-wise addition across a 2x4 mesh of devices:
 //
-// 1. Allocating distributed buffers that automatically shard data across the mesh
-// 2. Initializing and distributing input data to each device's local memory
+// 1. Allocating buffers in lock-step: a buffer of the same size, at the same address, on every device
+// 2. Distributing input data across the mesh by writing its own part of the data to each device
 // 3. Executing a distributed compute kernel that performs element-wise addition
 //    in parallel across all devices
 // 4. Gathering and validating the results from the distributed computation
 //
 // The example showcases TT-Metalium's ability to abstract away the complexity
 // of distributed memory management and compute.
+//
+// This example splits the data across devices by hand. To have it split and gathered back automatically, use TT-NN
+// distributed tensors; see "Distributing Tensor to MeshDevice" in
+// tech_reports/Programming_Mesh_of_Devices/Programming_Mesh_of_Devices_with_TT-NN.md.
 int main() {
     auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(2, 4)));
 
-    // Define the global buffer shape and shard shape for distributed buffers
-    auto shard_shape = Shape2D{32, 32};
-    auto distributed_buffer_shape =
-        Shape2D{shard_shape.height() * mesh_device->num_rows(), shard_shape.width() * mesh_device->num_cols()};
+    // Each device holds one 32x32 tile of each input and of the output.
     auto num_tiles = 1;
     auto tile_size_bytes = tt::tile_size(tt::DataFormat::Float16_b);
-    auto distributed_buffer_size_bytes = mesh_device->num_rows() * mesh_device->num_cols() * tile_size_bytes;
+    auto distributed_buffer_size_bytes = mesh_device->num_devices() * tile_size_bytes;
+    auto device_range = MeshCoordinateRange(mesh_device->shape());
 
     // Configure device-local buffer settings
     auto local_buffer_config =
         DeviceLocalBufferConfig{.page_size = tile_size_bytes, .buffer_type = BufferType::DRAM, .bottom_up = false};
-    auto distributed_buffer_config = tt::tt_metal::distributed::ShardedBufferConfig{
-        .global_size = distributed_buffer_size_bytes,
-        .global_buffer_shape = distributed_buffer_shape,
-        .shard_shape = shard_shape,
-        .shard_orientation = ShardOrientation::ROW_MAJOR};
+    // Every device gets a buffer of the same size, at the same address
+    auto buffer_config = ReplicatedBufferConfig{.size = tile_size_bytes};
 
-    // Create distributed buffers for inputs and output
-    auto a = MeshBuffer::create(distributed_buffer_config, local_buffer_config, mesh_device.get());
-    auto b = MeshBuffer::create(distributed_buffer_config, local_buffer_config, mesh_device.get());
-    auto c = MeshBuffer::create(distributed_buffer_config, local_buffer_config, mesh_device.get());
+    // Allocate buffers for the inputs and the output on every device
+    auto a = MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
+    auto b = MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
+    auto c = MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
 
-    // Create and initialize source data
+    // Create and initialize source data: `a` has a different tile for each device, `b` the same tile on every device
     constexpr auto val_to_add = 0.5f;
     std::vector<uint32_t> a_data =
         create_random_vector_of_bfloat16(distributed_buffer_size_bytes, 1 /* rand_max_float */, 0 /* seed */);
-    std::vector<uint32_t> b_data = create_constant_vector_of_bfloat16(distributed_buffer_size_bytes, val_to_add);
+    std::vector<uint32_t> b_data = create_constant_vector_of_bfloat16(tile_size_bytes, val_to_add);
 
-    // Write data to distributed buffers
-    auto& cq = mesh_device->mesh_command_queue();
-    EnqueueWriteMeshBuffer(cq, a, a_data, false /* blocking */);
-    EnqueueWriteMeshBuffer(cq, b, b_data, false /* blocking */);
+    // Row 0, column 16 of each device's tile of `a` holds 2, well apart from the random values below 1, so the check of
+    // the tiled result after the read-back can tell whether the tile came back in the tiled layout.
+    constexpr float tiled_check_value = 2.0f;
+    {
+        std::vector<bfloat16> a_values = unpack_uint32_vec_into_bfloat16_vec(a_data);
+        const size_t values_per_device = tile_size_bytes / sizeof(bfloat16);
+        for (size_t device = 0; device < mesh_device->num_devices(); ++device) {
+            a_values[(device * values_per_device) + 16] = bfloat16(tiled_check_value);
+        }
+        a_data = pack_bfloat16_vec_into_uint32_vec(a_values);
+    }
+
+    // Each tile above is a row-major 32x32 tile, packed two bfloat16 values per uint32_t. The device stores a tile as
+    // four 16x16 faces, so each tile is converted to that tiled layout before the upload, and each result tile is
+    // converted back to row-major after the read-back.
+    auto tilize_tile = [](const std::vector<uint32_t>& packed) {
+        return pack_bfloat16_vec_into_uint32_vec(tilize_nfaces(
+            unpack_uint32_vec_into_bfloat16_vec(packed), tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH));
+    };
+    auto untilize_tile = [](const std::vector<uint32_t>& packed) {
+        return pack_bfloat16_vec_into_uint32_vec(untilize_nfaces(
+            unpack_uint32_vec_into_bfloat16_vec(packed), tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH));
+    };
+
+    // Write its own tile of `a` to each device, in row-major order of the mesh, and the same tile of `b` to all of them.
+    // On a mesh that spans several processes, WriteShard skips a device another process owns, so only the tiles of this
+    // process's devices are converted and written; `offset` still steps over every device's tile.
+    auto& cq = mesh_device->mesh_command_queue(0);
+    const size_t words_per_device = tile_size_bytes / sizeof(uint32_t);
+    const MeshCoordinateRange local_range = mesh_device->get_view().get_local_mesh_coord_range();
+    size_t offset = 0;
+    for (const auto& coord : device_range) {
+        if (local_range.contains(coord)) {
+            std::vector<uint32_t> a_tile =
+                tilize_tile(std::vector<uint32_t>(a_data.begin() + offset, a_data.begin() + offset + words_per_device));
+            WriteShard(cq, a, a_tile, coord, true /* blocking */);
+        }
+        offset += words_per_device;
+    }
+    std::vector<uint32_t> b_tile = tilize_tile(b_data);
+    EnqueueWriteMeshBuffer(cq, b, b_tile, false /* blocking */);
 
     // Create program for distributed computation
-    auto program = CreateEltwiseAddProgram(a, b, c, tile_size_bytes, num_tiles);
+    auto program = CreateEltwiseAddProgram(*mesh_device, a, b, c, tile_size_bytes, num_tiles);
 
     // Create mesh workload and broadcast the program across all devices
     auto mesh_workload = MeshWorkload();
-    auto device_range = MeshCoordinateRange(mesh_device->shape());
 
     mesh_workload.add_program(device_range, std::move(program));
     EnqueueMeshWorkload(cq, mesh_workload, false /* blocking */);
 
-    // Read back results
-    std::vector<uint32_t> result_data(a_data.size(), 0);
-    EnqueueReadMeshBuffer(cq, result_data, c, true /* blocking */);
+    // Read back each device's result tile, and keep it in line with that device's tile of `a`. On a mesh that spans
+    // several processes, ReadShard leaves `c_shard` empty for a device another process owns, so only this process's
+    // tiles are converted and checked.
+    std::vector<uint32_t> result_data;
+    std::vector<uint32_t> a_local;
+    result_data.reserve(a_data.size());
+    a_local.reserve(a_data.size());
+    size_t num_marker_failures = 0;
+    offset = 0;
+    for (const auto& coord : device_range) {
+        std::vector<uint32_t> c_shard;
+        ReadShard(cq, c_shard, c, coord, true /* blocking */);
+        if (!c_shard.empty()) {
+            // Addition gives the right sums even if the data never enters the tiled layout, so also check the tiled
+            // result: there, row 0, column 16 is value 256, the first value of the second 16x16 face. 2 + 0.5 is exact
+            // in bfloat16, so the value is compared exactly.
+            const std::vector<bfloat16> c_tiled = unpack_uint32_vec_into_bfloat16_vec(c_shard);
+            if (static_cast<float>(c_tiled[256]) != tiled_check_value + val_to_add) {
+                num_marker_failures++;
+            }
+            c_shard = untilize_tile(c_shard);
+            result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
+            a_local.insert(a_local.end(), a_data.begin() + offset, a_data.begin() + offset + words_per_device);
+        }
+        offset += words_per_device;
+    }
 
     // Verify results
     auto transform_to_golden = [](const bfloat16& a) { return bfloat16(static_cast<float>(a) + val_to_add); };
     std::vector<uint32_t> golden_data =
-        pack_bfloat16_vec_into_uint32_vec(unpack_uint32_vec_into_bfloat16_vec(a_data, transform_to_golden));
+        pack_bfloat16_vec_into_uint32_vec(unpack_uint32_vec_into_bfloat16_vec(a_local, transform_to_golden));
 
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
     std::cout << "Partial results: (note we are running under BFP16. It's going to be less accurate)\n";
@@ -168,8 +233,11 @@ int main() {
     std::cout << "Total values: " << total_values << "\n";
     std::cout << "Distributed elementwise add verification: " << (total_values - num_failures) << " / " << total_values
               << " passed\n";
-    if (num_failures > 0) {
-        std::cout << "Distributed elementwise add verification failed with " << num_failures << " failures\n";
+    std::cout << "Tiled result check: " << (num_marker_failures == 0 ? "passed" : "failed") << "\n";
+    if (num_failures > 0 || num_marker_failures > 0) {
+        std::cout << "Distributed elementwise add verification failed with " << num_failures << " failures, and "
+                  << num_marker_failures << " result tiles whose tiled value at row 0, column 16 isn't "
+                  << (tiled_check_value + val_to_add) << "\n";
         throw std::runtime_error("Distributed elementwise add verification failed");
     }
 

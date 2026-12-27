@@ -279,7 +279,7 @@ void run_spec_device_contract(
     // Named RT values may be declared after attach: generated get_vararg must use
     // the final named-argument offset, preserving both the caller prefix and helper slices.
     spec.kernels.front().runtime_arg_schema.runtime_arg_names = {"seed", "report_addr"};
-    auto workload = m2::MakeMeshWorkloadFromSpec(device, spec);
+    m2::distributed::MeshWorkload workload(device, spec);
     auto* physical = device.impl().get_devices().front();
     for (uint32_t run = 0; run < 3; ++run) {
         const uint32_t seed = 19 + run * 173;
@@ -295,9 +295,9 @@ void run_spec_device_contract(
             tt::tt_metal::detail::WriteToDeviceL1(physical, node, report_addr, zero);
         }
         for (auto& [region, program] : workload.get_programs()) {
-            m2::SetProgramRunArgs(program, invocation);
+            program.set_program_run_args(invocation);
         }
-        EnqueueMeshWorkload(device.mesh_command_queue(), workload, true);
+        EnqueueMeshWorkload(device.mesh_command_queue(0), workload, true);
         for (auto node : placed) {
             SCOPED_TRACE(::testing::Message() << "run=" << run << " node=(" << node.x << "," << node.y << ")");
             std::vector<uint32_t> base, result;

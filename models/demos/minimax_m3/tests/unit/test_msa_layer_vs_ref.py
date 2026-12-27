@@ -39,7 +39,7 @@ from models.demos.minimax_m3.tt.model import create_rope_setup
 from models.demos.minimax_m3.utils.general_utils import get_default_num_links
 from models.demos.minimax_m3.utils.model_variant import load_config, select_variant
 from models.demos.minimax_m3.utils.weight_conversion import convert_hf_qkv_to_meta_format_partial
-from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_msa_test_utils import sparse_attention_ref_msa_sampled_tokens
+from tt_py_test_utils_common.sparse_sdpa_msa_test_utils import sparse_attention_ref_msa_sampled_tokens
 
 from ..test_factory import parametrize_mesh_with_fabric
 
@@ -98,12 +98,12 @@ def test_msa_layer_vs_ref(mesh_device, device_params, seq_len, reset_seeds):
     # quantized checkpoint -> fp32 here; loaded as bf16 on device below). Real attention structure gives well-separated block scores, so the
     # indexer top-16 is STABLE across bf16/fp32 (random weights give near-tie scores where the top-16
     # cutoff flips spuriously between precisions).
-    from models.demos.minimax_m3.reference.model import SafetensorsWeights
+    from models.common.quantized_checkpoint import SafetensorsWeights
 
     base = os.environ.get("M3_CKPT") or os.environ.get("HF_MODEL")
     if not base:
         pytest.skip("set HF_MODEL (or M3_CKPT) to a MiniMax-M3 checkpoint for the real-weights MSA test")
-    ckpt = SafetensorsWeights(base, dtype=torch.float32)
+    ckpt = SafetensorsWeights(base, prefix="language_model.", dtype=torch.float32)
     pre = "model.layers.3.self_attn."
     names = {
         "q": "q_proj",
@@ -262,7 +262,7 @@ def test_msa_layer_vs_ref(mesh_device, device_params, seq_len, reset_seeds):
         scale=scale,
         num_groups=NIDX,
         block_size=BLOCK,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024),
     )
     bs_d = ttnn.to_torch(ttnn.get_device_tensors(bs_dev)[0]).float()[:, :NIDX]  # [1,NIDX,S,nblk]
     sc = scale * (iq @ ik.transpose(-1, -2))

@@ -65,20 +65,18 @@ TEST(InjectionPoliciesTest, NonExpressNonTorusGuardsOnlyTheWorker) {
     }
 }
 
-TEST(InjectionPoliciesTest, NonExpressVc1CarriesNoGuard) {
+TEST(InjectionPoliciesTest, NonExpressVc1TurnsAreGuarded) {
+    // Landed inter-mesh traffic rides the destination mesh's torus on VC1, so its turns are guarded (#68432).
     const builder::RouterProducerSlots slots(NORTH, {4, 4, 0});
     const NonExpressInjectionPolicy policy(Topology::Torus, NORTH);
     EXPECT_EQ(
-        compute_sender_channel_injection_flags(slots, /*vc=*/1, policy),
-        std::vector<bool>({false, false, false, false}));
+        compute_sender_channel_injection_flags(slots, /*vc=*/1, policy), std::vector<bool>({true, true, false, true}));
 }
 
-TEST(InjectionPoliciesTest, NonExpressVc2WorkerIsGuarded) {
-    // The visible VC2 difference: the non-express gate excludes VC1 but not VC2, so the single
-    // worker-type sender on VC2 is an injection channel here; the express policy excludes both.
+TEST(InjectionPoliciesTest, NonExpressVc2CarriesNoGuard) {
     const builder::RouterProducerSlots slots(NORTH, {4, 4, 1});
     const NonExpressInjectionPolicy policy(Topology::Torus, NORTH);
-    EXPECT_EQ(compute_sender_channel_injection_flags(slots, /*vc=*/2, policy), std::vector<bool>({true}));
+    EXPECT_EQ(compute_sender_channel_injection_flags(slots, /*vc=*/2, policy), std::vector<bool>({false}));
 }
 
 }  // namespace

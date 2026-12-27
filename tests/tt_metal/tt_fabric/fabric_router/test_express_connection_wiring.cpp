@@ -30,8 +30,7 @@ constexpr std::array<RoutingDirection, 5> k_all_directions = {
     RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W, RoutingDirection::Z};
 constexpr std::array<EdgeCapability, 3> k_all_capabilities = {
     EdgeCapability::INTRAMESH_CARDINAL, EdgeCapability::INTRAMESH_EXPRESS, EdgeCapability::INTERMESH};
-constexpr std::array<ZPortRole, 3> k_all_z_roles = {
-    ZPortRole::NONE, ZPortRole::INTERMESH_BOUNDARY, ZPortRole::EXPRESS_CHORD};
+constexpr std::array<ZPortRole, 3> k_all_z_roles = {ZPortRole::NONE, ZPortRole::BOUNDARY, ZPortRole::EXPRESS_CHORD};
 
 // Cardinals are ordinary same-mesh edges; the Z capability follows the chip role.
 std::optional<EdgeCapability> egress_capability_on(RoutingDirection egress, ZPortRole chip_z_role) {
@@ -39,7 +38,7 @@ std::optional<EdgeCapability> egress_capability_on(RoutingDirection egress, ZPor
         return EdgeCapability::INTRAMESH_CARDINAL;
     }
     switch (chip_z_role) {
-        case ZPortRole::INTERMESH_BOUNDARY: return EdgeCapability::INTERMESH;
+        case ZPortRole::BOUNDARY: return EdgeCapability::INTERMESH;
         case ZPortRole::EXPRESS_CHORD: return EdgeCapability::INTRAMESH_EXPRESS;
         case ZPortRole::NONE: break;
     }
@@ -121,7 +120,7 @@ TEST(ExpressConnectionWiringTest, BoundaryProducerFeedsNothingOnVC0InEitherMode)
                 RoutingDirection::Z,
                 EdgeCapability::INTERMESH,
                 egress,
-                ZPortRole::INTERMESH_BOUNDARY,
+                ZPortRole::BOUNDARY,
                 express,
                 /*vc=*/0))
                 << "express=" << enchantum::to_string(express) << " egress " << enchantum::to_string(egress);
@@ -129,7 +128,7 @@ TEST(ExpressConnectionWiringTest, BoundaryProducerFeedsNothingOnVC0InEitherMode)
                 RoutingDirection::Z,
                 EdgeCapability::INTERMESH,
                 egress,
-                ZPortRole::INTERMESH_BOUNDARY,
+                ZPortRole::BOUNDARY,
                 express,
                 /*vc=*/1))
                 << "express=" << enchantum::to_string(express) << " egress " << enchantum::to_string(egress);
@@ -146,7 +145,7 @@ TEST(ExpressConnectionWiringTest, IntrameshXWiresIntoAnIntermeshEgressOnAnyLette
                 EdgeCapability::INTRAMESH_CARDINAL,
                 seam,
                 EdgeCapability::INTERMESH,
-                seam == RoutingDirection::Z ? ZPortRole::INTERMESH_BOUNDARY : ZPortRole::EXPRESS_CHORD,
+                seam == RoutingDirection::Z ? ZPortRole::BOUNDARY : ZPortRole::EXPRESS_CHORD,
                 k_express,
                 /*vc=*/0))
                 << "X producer " << enchantum::to_string(x) << " must reach the seam on " << enchantum::to_string(seam);
@@ -213,8 +212,8 @@ TEST(ExpressConnectionWiringTest, ArityRespectsPerChipCapabilities) {
 // Legal input combinations for the property sweeps.
 bool archetype_buildable(RoutingDirection facing, EdgeCapability capability, ZPortRole role, ExpressAxis express) {
     if (facing == RoutingDirection::Z) {
-        if (is_z_boundary_router(facing, capability)) {
-            return role == ZPortRole::INTERMESH_BOUNDARY;
+        if (is_z_intermesh_router(facing, capability)) {
+            return role == ZPortRole::BOUNDARY;
         }
         return capability == EdgeCapability::INTRAMESH_EXPRESS && role == ZPortRole::EXPRESS_CHORD &&
                express != ExpressAxis::NONE;
@@ -232,7 +231,7 @@ TEST(ExpressConnectionWiringTest, TurnSetMembershipMatchesThePrimitive) {
     // Turn-set emission and the primitive must describe the same relation.
     for (const auto facing : k_all_directions) {
         for (const auto capability : k_all_capabilities) {
-            if (is_z_boundary_router(facing, capability)) {
+            if (is_z_intermesh_router(facing, capability)) {
                 continue;  // the boundary template, not turn-matrix-derived
             }
             for (const auto role : k_all_z_roles) {
@@ -260,7 +259,7 @@ TEST(ExpressConnectionWiringTest, OnlyTheBoundaryProducerIsVcSensitive) {
     // Only the boundary producer changes wiring by carrier VC.
     for (const auto producer : k_all_directions) {
         for (const auto capability : k_all_capabilities) {
-            if (is_z_boundary_router(producer, capability)) {
+            if (is_z_intermesh_router(producer, capability)) {
                 continue;  // the one intended exception
             }
             for (const auto egress : k_all_directions) {
@@ -288,7 +287,7 @@ TEST(ExpressConnectionWiringTest, Vc1CarriesEveryVc0OutputExceptTheBoundaryTarge
     } vc_cases[] = {{nullptr, false}, {&k_full_mesh, false}, {&pass_through, true}};
     for (const auto facing : k_all_directions) {
         for (const auto capability : k_all_capabilities) {
-            if (is_z_boundary_router(facing, capability)) {
+            if (is_z_intermesh_router(facing, capability)) {
                 continue;  // the boundary template has its own VC1 shape
             }
             for (const auto role : k_all_z_roles) {
@@ -307,7 +306,7 @@ TEST(ExpressConnectionWiringTest, Vc1CarriesEveryVc0OutputExceptTheBoundaryTarge
                         std::set<RoutingDirection> expected = target_directions(turns, 0);
                         if (vc_case.config == nullptr) {
                             expected.clear();
-                        } else if (role == ZPortRole::INTERMESH_BOUNDARY && !vc_case.pass_through) {
+                        } else if (role == ZPortRole::BOUNDARY && !vc_case.pass_through) {
                             expected.erase(RoutingDirection::Z);
                         }
                         EXPECT_EQ(target_directions(turns, 1), expected)
@@ -327,7 +326,7 @@ TEST(ExpressConnectionWiringTest, SameMeshXIngressNeverReentersY) {
         for (const auto capability : {EdgeCapability::INTRAMESH_CARDINAL, EdgeCapability::INTRAMESH_EXPRESS}) {
             for (const auto egress : {RoutingDirection::N, RoutingDirection::S, RoutingDirection::Z}) {
                 for (const auto role : k_all_z_roles) {
-                    if (egress == RoutingDirection::Z && role == ZPortRole::INTERMESH_BOUNDARY) {
+                    if (egress == RoutingDirection::Z && role == ZPortRole::BOUNDARY) {
                         continue;
                     }
                     for (const uint32_t vc : {0u, 1u}) {
@@ -426,7 +425,7 @@ TEST(ExpressConnectionWiringTest, NonExpressAdmitsEveryNonSelfCardinal) {
     // Preserve the existing producer-blind cardinal wiring in non-express mode.
     for (const auto producer : k_all_directions) {
         for (const auto capability : k_all_capabilities) {
-            if (is_z_boundary_router(producer, capability)) {
+            if (is_z_intermesh_router(producer, capability)) {
                 continue;
             }
             for (const auto role : k_all_z_roles) {
@@ -444,7 +443,7 @@ TEST(ExpressConnectionWiringTest, NonExpressAdmitsEveryNonSelfCardinal) {
                     if (producer != RoutingDirection::Z) {  // a Z producer never faces a Z egress
                         EXPECT_EQ(
                             wires_into_chip(producer, capability, RoutingDirection::Z, role, k_no_express, vc),
-                            role == ZPortRole::INTERMESH_BOUNDARY)
+                            role == ZPortRole::BOUNDARY)
                             << "producer " << enchantum::to_string(producer) << " (" << enchantum::to_string(capability)
                             << ") -> Z, chip role " << enchantum::to_string(role) << ", vc " << vc;
                     }

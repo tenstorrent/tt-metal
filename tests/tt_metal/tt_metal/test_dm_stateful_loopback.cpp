@@ -4,11 +4,12 @@
 
 #include "common/device_fixture.hpp"
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -23,14 +24,8 @@ using namespace tt::tt_metal;
 // Device coverage for the stateful NoC APIs (set_state / with_state pairs):
 // one read state reused across chunked DRAM->L1 reads (one-packet flavor) and
 // one write state reused across chunked L1->DRAM writes (any-len flavor).
-// This test requires a simulator environment.
 TEST_F(QuasarMeshDeviceSingleCardFixture, DmStatefulLoopback) {
-    char* env_var = std::getenv("TT_METAL_SIMULATOR");
-    if (env_var == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator. Set TT_METAL_SIMULATOR environment variable.";
-    }
-
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     constexpr uint32_t chunk_bytes = 64;
     constexpr uint32_t num_chunks = 4;
@@ -51,15 +46,15 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, DmStatefulLoopback) {
     slow_dispatch::WriteToDRAMChannel(this->device(), 0, dram_out_address, poison);
     MetalContext::instance().get_cluster().dram_barrier(this->device().get_device_ids()[0]);
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(this->device().shape());
 
-    const experimental::KernelSpecName STATEFUL{"stateful_dram_loopback"};
+    const KernelSpecName STATEFUL{"stateful_dram_loopback"};
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "dm_stateful_loopback",
-        .kernels = {experimental::KernelSpec{
+        .kernels = {KernelSpec{
             .unique_id = STATEFUL,
             .source = OVERRIDE_KERNEL_PREFIX "tests/tt_metal/tt_metal/test_kernels/dataflow/stateful_dram_loopback.cpp",
             .num_threads = 1,
@@ -67,26 +62,26 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, DmStatefulLoopback) {
                 {
                     .runtime_arg_names = {"dram_in_addr", "dram_out_addr", "l1_addr", "dram_bank_id"},
                 },
-            .hw_config = experimental::DataMovementHardwareConfig{},
+            .hw_config = DataMovementHardwareConfig{},
         }},
-        .work_units = {experimental::WorkUnitSpec{
+        .work_units = {WorkUnitSpec{
             .name = "main",
             .kernels = {STATEFUL},
             .target_nodes = node,
         }},
     };
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
 
-    experimental::ProgramRunArgs params;
-    params.kernel_run_args.push_back(experimental::ProgramRunArgs::KernelRunArgs{
+    ProgramRunArgs params;
+    params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
         .kernel = STATEFUL,
-        .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
             node,
             {{"dram_in_addr", dram_in_address},
              {"dram_out_addr", dram_out_address},
              {"l1_addr", l1_address},
              {"dram_bank_id", 0u}})});
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, true);

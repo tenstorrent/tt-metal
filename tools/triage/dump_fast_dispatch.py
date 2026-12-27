@@ -18,7 +18,7 @@ Owner:
 """
 
 from dataclasses import dataclass
-from triage import ScriptConfig, log_warning, triage_field, run_script, log_check
+from triage import ScriptConfig, log_warning, triage_field, run_script, log_check, log_check_location
 from ttexalens.hardware.risc_debug import RiscDebug, RiscLocation
 from ttexalens.memory_access import MemoryAccess, RiscDebugMemoryAccess
 from run_checks import run as get_run_checks
@@ -30,7 +30,6 @@ from ttexalens.tt_exalens_lib import read_word_from_device
 from inspector_data import run as get_inspector_data, InspectorData
 from metal_device_id_mapping import run as get_metal_device_id_mapping, MetalDeviceIdMapping
 from typing import Optional, Any
-from ttexalens.umd_device import TimeoutDeviceRegisterError
 
 
 # Dumping dispatch debug information for triage purposes
@@ -62,6 +61,12 @@ class DumpWaitGlobalsData:
     last_event_issued_to_cq: int | None = triage_field("last_event_issued_to_cq", verbose=2)
     # Number of extra pages available in the circular buffer that are not included in cb_fence_
     sem_minus_local: int | None = triage_field("cb_extra_pages", verbose=1)
+    # Completion queue write and read words and the count of commands processed, as the dispatch core holds them
+    # in L1. Different words: the device queued a completion the host has not taken. Equal words, with last_event
+    # behind last_event_issued_to_cq: the dispatcher never finished the event.
+    completion_q_wr_ptr: int | None = triage_field("completion_q_wr_ptr", verbose=1)
+    completion_q_rd_ptr: int | None = triage_field("completion_q_rd_ptr", verbose=1)
+    dispatch_progress: int | None = triage_field("dispatch_progress", verbose=1)
 
 
 def _read_symbol_value(elf_obj: ElfFile, symbol: str, mem_access: MemoryAccess, check_value: bool = True) -> int | None:
@@ -71,8 +76,6 @@ def _read_symbol_value(elf_obj: ElfFile, symbol: str, mem_access: MemoryAccess, 
     """
     try:
         return int(elf_obj.get_global(symbol, mem_access).read_value())
-    except TimeoutDeviceRegisterError:
-        raise
     except Exception as e:
         if check_value:
             log_check(False, f"Failed to read symbol {symbol} from kernel {elf_obj.elf_file_path} with error {str(e)}")
@@ -213,8 +216,6 @@ def read_wait_globals(
     circular_buffer_fence: int | None
     try:
         circular_buffer_fence = int(kernel_elf.get_global("dispatch_cb_reader", loc_mem_access).cb_fence_)
-    except TimeoutDeviceRegisterError:
-        raise
     except Exception:
         if dispatcher_core_data.kernel_name == "cq_dispatch":
             log_check(False, f"Failed to read circular_buffer_fence for kernel {dispatcher_core_data.kernel_name}")
@@ -226,8 +227,6 @@ def read_wait_globals(
             value = kernel_elf.get_constant(name)
             assert isinstance(value, int)
             return value
-        except TimeoutDeviceRegisterError:
-            raise
         except Exception:
             if check_value:
                 log_check(False, f"Failed to read constant {name} for kernel {dispatcher_core_data.kernel_name}")
@@ -267,8 +266,6 @@ def read_wait_globals(
             # Two's-complement 32-bit wrapping difference
             delta = (int(sem_value) - int(local_count)) & 0xFFFFFFFF
             sem_minus_local = delta - 0x100000000 if (delta & 0x80000000) else delta
-    except TimeoutDeviceRegisterError:
-        raise
     except Exception:
         log_check(
             False,
@@ -276,6 +273,21 @@ def read_wait_globals(
         )
         # Leave as None if any lookups fail
         sem_minus_local = None
+
+    def read_word_at_constant(name: str) -> int | None:
+        # Only cq_dispatch has these constants. l1_uncached_addr is the identity on Blackhole and Wormhole.
+        address = get_const_value(name, check_value=dispatcher_core_data.kernel_name == "cq_dispatch")
+        if address is None:
+            return None
+        try:
+            return read_word_from_device(location, address)
+        except Exception as e:
+            log_check_location(location, False, f"Failed to read {name} at 0x{address:x}: {e}")
+            return None
+
+    completion_q_wr_ptr = read_word_at_constant("dev_completion_q_wr_ptr")
+    completion_q_rd_ptr = read_word_at_constant("dev_completion_q_rd_ptr")
+    dispatch_progress = read_word_at_constant("dev_dispatch_progress_ptr")
 
     # Get virtual coordinate for this specific core
     virtual_coord = location.to("translated")
@@ -307,6 +319,9 @@ def read_wait_globals(
         servicing_device_id=getattr(core_info, "servicingMetalDeviceId", None),
         last_event_issued_to_cq=getattr(core_info, "eventID", None),
         sem_minus_local=sem_minus_local,
+        completion_q_wr_ptr=completion_q_wr_ptr,
+        completion_q_rd_ptr=completion_q_rd_ptr,
+        dispatch_progress=dispatch_progress,
     )
 
 
@@ -338,7 +353,9 @@ def run(args, context: Context):
             continue
 
         device = run_checks.get_device_by_unique_id(chip_unique_id)
-        assert device is not None, f"No device found for unique_id {chip_unique_id}"
+        # No device: it is unhealthy, or --dev didn't select it
+        if device is None:
+            continue
         # Create OnChipCoordinate for this dispatcher core location
         location = OnChipCoordinate(x, y, "translated", device)
 

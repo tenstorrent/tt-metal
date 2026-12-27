@@ -59,12 +59,14 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/deployment)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/device)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/context)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/dispatch)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/drisc_service)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eth)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/hal_codegen)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/integration)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/jit_build)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/llk)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/perf_microbenchmark)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/profiler_options)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/noc)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/noc_debugging)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/lightmetal)
@@ -86,11 +88,13 @@ add_custom_target(
         unit_tests_device
         unit_tests_context
         unit_tests_dispatch
+        unit_tests_drisc_service
         unit_tests_eth
         unit_tests_integration
         unit_tests_llk
         unit_tests_noc
         unit_tests_noc_debugging
+        unit_tests_profiler_options
         unit_tests_lightmetal
         unit_tests_sfpi
         unit_tests_misc
