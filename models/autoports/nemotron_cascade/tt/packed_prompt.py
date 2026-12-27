@@ -4,6 +4,8 @@
 
 import torch
 
+from .token_ids import validate_ids
+
 
 def eligible(width, i, chunks, positions, slots, table, histories, lengths, readouts):
     """Only group cold complete prompts, never a resumable chunk or shared KV page."""
@@ -97,6 +99,7 @@ class PackedPrompt:
         m = self.model
         if min(slots) < 0 or max(slots) >= m.capacity or min(pages) < 0 or max(pages) >= m.pages:
             raise ValueError("Packed slot or page outside the active cache")
+        validate_ids(histories[:, :128])
         tokens = histories[:, :128].contiguous().int()
         live = len(slots)
         if tokens.shape != (live, 128) or len(pages) != live or not self.clients // 2 < live <= self.clients:

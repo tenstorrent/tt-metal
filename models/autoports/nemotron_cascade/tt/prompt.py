@@ -14,6 +14,7 @@ from .collective import Collective
 from .layer import run, upload
 from .model import host_tensor
 from .projection_planes import page_layers
+from .token_ids import validate_ids
 
 
 class Prompt:
@@ -71,6 +72,7 @@ class Prompt:
     def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0):
         m = self.model
         valid = tokens.numel()
+        validate_ids(tokens)
         partial = self.tail_min is not None and self.tail_min <= valid < self.length
         if partial:
             if pos % 128:

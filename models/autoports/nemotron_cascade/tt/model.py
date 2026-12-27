@@ -15,6 +15,7 @@ from . import attention, mamba, moe
 from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
 from .prefix import padded_table
+from .token_ids import validate_ids
 
 
 def vocabulary(mesh, weights):
@@ -390,6 +391,7 @@ class Model:
         self._copy(padded_table(table), self.table)
 
     def _inputs(self, tokens, pos, slots):
+        validate_ids(tokens, pos)
         batch = len(slots)
         ids = torch.zeros(self.id_pages, 16, dtype=torch.int32)
         ids[0, :batch] = tokens.flatten()
