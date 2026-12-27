@@ -343,7 +343,7 @@ only (`reasoning_effort: no_think`, a switch the model's own template has); the 
 
 | Check | Limit | Measured | Raised or dropped in | Cause |
 |---|---|---|---|---|
-| decode, latent (moe_in) | 5e-3 | 8.2e-3 one user, 9.5e-3 16 users: FAILS | 9b1ae11c845 (to 2e-2) | bfp8 weights: alone they give 9.2e-3 to 9.6e-3 on the host where the device has 9.5e-3 to 1.0e-2 (layers 2 and 5; layer 11 8.4e-3 and 9.4e-3 against 8.9e-3 and 9.8e-3); on the same weights the check at 4e-3 is separate |
+| decode, latent (moe_in) | 5e-3 | 8.2e-3 one user, 9.5e-3 16 users, 1.0e-2 in layer 5 on 9c9cdc187cb (12-27 06:06Z; the soaks of that build start all the same): FAILS | 9b1ae11c845 (to 2e-2) | bfp8 weights: alone they give 9.2e-3 to 9.6e-3 on the host where the device has 9.5e-3 to 1.0e-2 (layers 2 and 5; layer 11 8.4e-3 and 9.4e-3 against 8.9e-3 and 9.8e-3); on the same weights the check at 4e-3 is separate |
 | decode, shared expert | 1e-2 | 8.9e-3, 9.0e-3: passes | 9b1ae11c845 (to 3e-2) | |
 | 16 users, divisors of the sparse attention | 1e-2 | 1.2e-2 to 1.9e-2: FAILS | dcc138826f9 (only shown) | shown in part: rounding the inputs to bf16 gives up to 1.1e-2, the device's query is 7e-3 off as well; from the device's own query 2.2e-3; the quotient o is within its 1e-2 (7.6e-3) |
 | 16 users, sums over all chips per head (the served version) | 1e-2 | 2.5e-2, 2.6e-2; layer 1 of mixed4k 6.6e-2 (median 7.4e-3; the same in every build measured, added to this table 16:50Z): FAILS | a086dfa15b8 (written with 3e-2 when its sibling had failed at 1e-2) | the formats alone give 2.7e-2 and 3.9e-2 at these positions (host); see the next row |
@@ -465,8 +465,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - Sparse attention ranks scores as score + 96. A score below -96 or not a number would rank as the highest and a wrong group would be chosen; nothing checks for it. Seen so far: -9.7 to 13.6 (prefill).
 - Equal scores and long lists in prefill's choice of groups: the kernels' own functions on the host, 1,876 cases with 512 to 262,143 groups, up to one score for all: always 511 groups, the lower number first, nothing
   written outside. The extreme inputs have not run on the boards yet.
-- 16 users and the drafter's pass: the experts' sums are exact, whatever the neighbours, only while one expert's output stays within +-2. By a calculation on the host (23:15Z) layer 8 reaches 7.0, and there 7 of 983,040
-  values of its largest tokens depend in their last bits on which users share the step. Not seen on the boards (soaks: 0 wrong tokens); accuracy is not affected. To be changed in the build after the first eval round.
+- Builds before 9c9cdc187cb, round 1's among them: the experts' sums of layer 8 could depend in their last bits on which users share the step (7 of 983,040 values by calculation). Since a62089f824a each layer has its own sum constant; on the
+  devices (06:06Z) 226 comparisons of 158 tokens beside other users have no differing value, where the old constant shows 13.
 - Drafter: 3 drafts and at most two users in turns; 4 drafts have run only in `tests/test_dfly.py` (30 streams with 2 to 4 drafts, all tokens those of single rows), not in the soak or a server, and are refused at the start. The pass's batch tags wrap after about 230 h of
   uninterrupted rounds without a change of programs; the comparisons are written for it, no test has run that long.
 - Blackhole's path-reservation fault for overlapping multicasts: avoided in prefill; in decode two lanes still overlap, argued harmless (tt/kernels/multicasts.md).
