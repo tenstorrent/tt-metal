@@ -7,12 +7,12 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 ## Gates
 
-**None of these is final: the final build is not chosen yet.** "Measured" is the last result on a build that was served; the gated runs are repeated on the build that ships.
+"Measured" is the result on the build that ships, a4b9b169314, except where a row says round 1: those evals are being repeated on it now.
 
 | Gate | Needed | Measured so far | Met | Commit |
 |---|---|---|---|---|
-| API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 1ad471a7b39, drafter off; 0c4763cf7d0, drafter on |
-| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 160.8 tok/s, first token 84 ms (100 requests, random prompts, drafter off as shipped): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 1ad471a7b39 |
+| API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only; 2026-12-27 19:51Z) | **met** | a4b9b169314 |
+| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 157.3 tok/s, first token 71 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | **met** | a4b9b169314 |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | first round: 4 audited, 8 raw | yes, on this build | 1ad471a7b39, drafter off |
 | Terminal-Bench 2.1, 10 tasks | >= 3 solved | first round: 8 audited, 9 raw, of 10 | yes, on this build | 1ad471a7b39, drafter off |
 
@@ -22,7 +22,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 | Users at once | 16 | 16 | 9ce1b20a885 |
 | Context per request | 131072 at least, 1048576 where accuracy holds | served at 1,048,576: 1,040,384 tokens read in 272 s, 4 of 4 facts found; accuracy at 131,072 on the edge of the bound, see 4 | 1ad471a7b39 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
-| Mixed load, 16 users decoding while 32768-token prompts arrive | nobody below 5 tok/s | slowest 6.0 tok/s, 0 of 97 windows of 2 s below 5 | 0c4763cf7d0 |
+| Mixed load, 16 users decoding while 32768-token prompts arrive | nobody below 5 tok/s | slowest 7.0 tok/s, 0 of 87 windows of 2 s below 5 | a4b9b169314 |
 
 ## 1. Decode
 
@@ -110,70 +110,47 @@ Gap part by part, seconds measured (FPU floor), share of the whole gap. The part
 **Why the FPU is not the limit.** The floor of all limits (stage by stage the largest of FPU, DRAM and the links between the chips) is 34.8 ms for a chunk of 128, about 52 for 512 and about 101 for 2048, against 61, 98.6 and 240 ms at position 0: utilization of that floor 0.57 / 0.53 / 0.42.
 At 128 tokens reading the experts' weights alone takes 30.7 of their 35.4 ms. At long prompts the sparse attention scores every earlier group of four tokens for every new token, and a chunk of 2048 takes 240 ms at the start and 608 in the last half of a million. PREFILL.md has every part.
 
-Through the server; the last two builds on a host whose CPUs were busy with the fp32 reference (load 28-35); to be repeated on the final build:
-
-| Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1048576 |
-|---|---|---|---|---|---|---|---|---|
-| First token, s, 9ce1b20a885 | 0.082 | 0.121 | 0.302 | 0.615 | 1.275 | 5.701 | to measure | to measure |
-| First token, s, 0c4763cf7d0, random tokens | 0.084 | 0.131 | 0.289 | 0.580 | 1.198 | 5.325 | - | - |
-| First token, s, 0c4763cf7d0, real text | 0.102 | - | - | 0.572 | - | 5.140 | 23.893 | to measure |
-| FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.098 | 0.203 | 0.832 | 3.40 | 31.7 |
+Through the server: section 3.
 
 ## 3. Served speed
 
-Server settings as shipped (thinking on, temperature 0.9). 9ce1b20a885: 2026-12-26 13:01-13:49Z, no drafter. 0c4763cf7d0: the same day from 19:48Z, drafter with 3 drafts, host CPUs busy:
+**The build that ships, a4b9b169314, server with bare defaults** (no `HY41_*` variable; thinking on, temperature 0.9; round 3, 2026-12-27 19:37-20:15Z, through vLLM and HTTP):
 
-| Point | 9ce1b20a885 | 0c4763cf7d0 with the drafter |
+| Point | Measured | Floor |
 |---|---|---|
-| 128 in / 128 out, 1 user, 5 requests | 161.6 tok/s, first token 81.4 ms: COMPLETE | 261.2 tok/s, 84.5 ms: COMPLETE |
-| the same, 100 requests in a row | 161.5 tok/s, 80.4 ms | 254.8 tok/s, 83.1 ms |
-| 1 and 16 users by prompt length (`serve/checks/sweep.py`) | not run | table below |
-| 16 users while 32768-token prompts arrive (`serve/checks/mixed_load.py`) | not run | active users 23.2 tok/s on average, slowest 6.0 (0 of 97 windows of 2 s below 5), longest gap 0.49 s; the new prompts' first token after 18.6 s on average, 26.3 at most: 11.8 waiting for a slot, 6.8 reading |
+| 128 in / 128 out, 1 user, 100 requests in a row | **157.3 tok/s, first token 71.3 ms: COMPLETE** (needs 49.5 tok/s and 278 ms); 162.6 and 69.8 on b65827b9127 an hour before, same kernels | 4.79 ms a step = 209 tok/s; first token 34.8 ms (one chunk of 128, floor of all limits) and one decode step 4.8 |
+| 16 users decoding while 32,768-token prompts arrive (`serve/checks/mixed_load.py`) | slowest user 7.0 tok/s, mean 24.6; 0 of 87 windows of 2 s below 5; longest gap 0.39 s | target: nobody below 5 |
+| first token of the arriving prompts | 15.4 s mean, 21.2 at most: 9.3 waiting for a slot (all 16 are in use), 6.0 reading | 4.6 s alone on the boards |
 
-One token a step has a floor of 4.79 ms = 209 tok/s; the drafter passes it because one pass of the model gives several tokens (3.19 a round of 12.96 ms over the first 13,652 rounds of the session). The 128/128
-prompts are random tokens; what the drafter gains depends on the text, so the sweep on real text is the figure to go by.
+Tier by the served-speed skill's formula (11.31e9 parameters read a step, 155.6e9 in all, 2 bytes each, 560 GB/s a chip): 1.59 times the decode ceiling and 0.51 times the first token's; above the ceiling because the experts are read at 4 bits, not 16.
 
-By users and prompt length on real text, 256 tokens each at temperature 0.9 (`serve/checks/sweep.py`; 0c4763cf7d0, drafter on, host CPUs busy):
+First token by prompt length, cold, 1 user, random tokens (2 requests each, the last two lengths 1):
 
-| Users | Prompt | Tokens/s per user | Total | First token cold, s: first / mean / last user | First token, prompt cached, s |
-|---|---|---|---|---|---|
-| 1 | 128 | 214.78 | 214.8 | 0.102 / 0.102 / 0.102 | 0.093 |
-| 1 | 4096 | 232.28 | 232.3 | 0.572 / 0.572 / 0.572 | 0.161 |
-| 1 | 32768 | 217.8 | 217.8 | 5.14 / 5.14 / 5.14 | 0.203 |
-| 1 | 131072 | 230.88 | 230.9 | 23.893 / 23.893 / 23.893 | 0.433 |
-| 16 | 128 | 44.1 | 705.6 | 0.094 / 0.708 / 1.333 | 1.126 |
-| 16 | 4096 | 42.8 | 684.8 | 0.596 / 4.925 / 9.271 | 1.673 |
-| 16 | 32768 | 43.6 | 697.7 | 5.372 / 44.039 / 82.592 | 1.93 |
-| 8 | 131072 | no result: with 256 tokens the users did not all decode at one time; again with longer replies | | | |
+| Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1047808 |
+|---|---|---|---|---|---|---|---|---|
+| First token, s | 0.070 | 0.106 | 0.250 | 0.511 | 1.076 | 4.91 | 23.3 | 277.9 |
+| FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.098 | 0.203 | 0.832 | 3.40 | 31.7 |
 
-First token at 128/128: about 60 of the 81 ms are the chunk on the boards, 7.6 the last prompt token through decode, about 11 the host.
-
-The same build without the drafter, 21:06-21:10Z, same host load (first token cold / cached in s; drafter's figures from the table above):
-
-| Users | Prompt | Tokens/s per user without | with the drafter | First token without | with |
-|---|---|---|---|---|---|
-| 1 | 128 random / 128 out | 156.5 | 254.8 | 0.089 | 0.083 |
-| 1 | 128 | 155.3 | 214.8 | 0.084 / 0.083 | 0.102 / 0.093 |
-| 1 | 4096 | 158.6 | 232.3 | 0.568 / 0.138 | 0.572 / 0.161 |
-| 1 | 32768 | 160.0 | 217.8 | 5.07 / 0.188 | 5.14 / 0.203 |
-| 1 | 131072 | 159.9 | 230.9 | 23.55 / 0.322 | 23.89 / 0.433 |
-| 2 | 4096 | 87.3 | 110.3 in turns (without the server; `HY41_SPEC_USERS=2`, not served yet) | 0.86 / 0.220 | - |
-| 3 / 4 / 6 | 4096 | 79.9 / 73.6 / 59.2 | not used | 1.17 / 1.45 / 2.47 | - |
-
-**First eval round's build, 1ad471a7b39, drafter off** (session 6, 2026-12-27 01:37-02:05Z, host load 15 to 21): 128/128 with 1 user, 100 requests: **160.8 tok/s, first token 83.9 ms: COMPLETE**. First token by prompt length, random
-tokens, 2 each: 128 0.082, 512 0.116, 2048 0.272, 4096 0.564, 8192 1.158, 32768 5.158 s. The same request four times beside other users: 0 of 14 cases differ. Sweep on real text, 2,048 tokens each:
+By users and prompt length on real text, 1,024 tokens each (8 users: 8,192), counted while all users decode (`serve/checks/sweep.py`):
 
 | Users | Prompt | Tokens/s per user | Total | First token cold, s: first / mean / last user | First token, prompt cached, s |
 |---|---|---|---|---|---|
-| 1 | 4096 | 159.4 | 159.4 | 0.586 / 0.586 / 0.586 | 0.139 |
-| 2 | 4096 | 87.6 | 175.2 | 0.576 / 0.854 / 1.131 | 0.238 |
-| 3 | 4096 | 80.0 | 240.1 | 0.556 / 1.118 / 1.680 | 0.308 |
-| 2 | 32768 | 87.9 | 175.7 | 4.986 / 7.457 / 9.928 | 0.301 |
-| 8 | 131072 | no result: all eight decoded at one time for only 703 tokens, the tool wants more; again with longer replies | | | |
+| 1 | 128 | 160.2 | 160.2 | 0.074 | 0.072 (too short for the cache) |
+| 1 | 4096 | 168.3 | 168.3 | 0.518 | 0.118 |
+| 1 | 32768 | 167.6 | 167.6 | 4.73 | 0.144 |
+| 1 | 131072 | 160.2 | 160.2 | 22.3 | 0.200 |
+| 2 | 4096 | 87.8 | 175.7 | 0.52 / 0.78 / 1.04 | 0.188 |
+| 2 | 32768 | 87.9 | 175.8 | 4.77 / 7.16 / 9.55 | 0.215 |
+| 3 | 4096 | 80.0 | 240.0 | 0.51 / 1.03 / 1.54 | 0.266 |
+| 8 | 118784 | 56.5 | 452.1 | 20.2 / 90.1 / 160.1 | 0.867 |
+| 16 | 128 | 43.7 | 698.5 | 0.08 / 0.61 / 1.13 | 0.94 (too short for the cache) |
+| 16 | 4096 | 43.5 | 695.6 | 0.52 / 4.38 / 8.25 | 1.34 |
+| 16 | 32768 | 44.2 | 706.8 | 4.83 / 40.8 / 76.7 | 1.49 |
 
-Facts in very long prompts (`serve/checks/needles.py`, same session): four notes of our own invention at 5, 35, 65 and 95 % of the text, and a question for one that is not there. 131,072 tokens: 4 of 4, and "no such note".
-1,040,384 tokens: read in 272 s (01:58:19 to 02:02:51Z), 4 of 4 found, follow-up questions start from the cache in 1.4 s. **The check FAILED on the fifth question at 1,040,384:** no answer within its 3,000 tokens; the model went
-through the files one by one while thinking. It invented nothing. The cap stays as it was set, the failure stands.
+- One user through the server is as fast as the program alone (167.6 against 167 tok/s at 32,768). Prompts are read one after the other, so many cold long ones at a time wait for each other: that is the largest remaining cost of a cold start with 16 users.
+- From two users on the 16-user program runs; its step hardly depends on how many of its rows are in use, which is why two users get 88 tok/s each and not 160.
+- **Share of decode steps sampled on the host in the sweeps and the mixed load: 0 % (0 of 19,346).** Only requests with logprobs or penalties are sampled there.
+- The same request four times beside 15 others: 0 of 14 cases differ (`repeat_busy.py`). One user against 16: six known differences (section Known limits).
 
 **Found in round 2 (2026-12-27 18:52Z, b65827b9127) and fixed in a4b9b169314: eight users with 118,784 tokens each read everything again on their next request** (first token after 99 s on average instead of 0.2 s; nothing from the cache). The key-value rows were still there, but a request can only continue where a snapshot
 of the sliding windows exists; there are 48 (39 MB a chip each), and a long prompt left seven inside itself, so eight users drove out each other's ends. Now snapshots inside a prompt, those a request has already continued from and the unused end of a finished turn go first above 12 of them.
