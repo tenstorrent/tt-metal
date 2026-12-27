@@ -18,6 +18,12 @@ static_assert(BATCH_SIZE >= 1 && BATCH_SIZE <= 16);
 constexpr uint32_t ssm_slices = BATCH_SIZE >= 3 ? 3 : BATCH_SIZE;
 #endif
 constexpr uint32_t ssm_workers = 32 * ssm_slices;
+#if WIDE_PIPE & 1
+// 10 live pages plus padding for a 3-way circular buffer in CB21.
+constexpr uint32_t mamba_vectors = 14;
+#else
+constexpr uint32_t mamba_vectors = 10;
+#endif
 
 #if defined(MAMBA_PROBE) && (MAMBA_PROBE & 32)
 #define MAMBA_READER_HISTORY 1

@@ -116,6 +116,45 @@ inline void cascade_state_output() {
     }
 }
 #if defined(MAMBA_PROBE) && (MAMBA_PROBE & 256)
+#if WIDE_PIPE & 4
+// Each transpose places the four 32-channel rows of the two matrices
+// in L0..3 and L4..7. Repeat row zero in both groups, then store in
+// the original layout for every band. The FPU row broadcast would
+// discard significant bits of these recurrent inputs.
+template <int base>
+__attribute__((noinline, noclone)) void cascade_expand_bc() {
+    constexpr auto fmt = InstrModLoadStore::DEFAULT;
+    constexpr int b = base * 64, c = (base + 1) * 64;
+    TTI_SFPLOAD(0, fmt, ADDR_MOD_7, b);
+    TTI_SFPLOAD(1, fmt, ADDR_MOD_7, b + 2);
+    TTI_SFPLOAD(2, fmt, ADDR_MOD_7, b + 16);
+    TTI_SFPLOAD(3, fmt, ADDR_MOD_7, b + 18);
+    TTI_SFPLOAD(4, fmt, ADDR_MOD_7, c);
+    TTI_SFPLOAD(5, fmt, ADDR_MOD_7, c + 2);
+    TTI_SFPLOAD(6, fmt, ADDR_MOD_7, c + 16);
+    TTI_SFPLOAD(7, fmt, ADDR_MOD_7, c + 18);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    TTI_SFPMOV(0, 0, 1, 0);
+    TTI_SFPMOV(0, 0, 2, 0);
+    TTI_SFPMOV(0, 0, 3, 0);
+    TTI_SFPMOV(0, 4, 5, 0);
+    TTI_SFPMOV(0, 4, 6, 0);
+    TTI_SFPMOV(0, 4, 7, 0);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        const int off = (i / 4) * 32 + (i % 4) * 4;
+        TTI_SFPSTORE(0, fmt, ADDR_MOD_7, b + off);
+        TTI_SFPSTORE(1, fmt, ADDR_MOD_7, b + off + 2);
+        TTI_SFPSTORE(2, fmt, ADDR_MOD_7, b + off + 16);
+        TTI_SFPSTORE(3, fmt, ADDR_MOD_7, b + off + 18);
+        TTI_SFPSTORE(4, fmt, ADDR_MOD_7, c + off);
+        TTI_SFPSTORE(5, fmt, ADDR_MOD_7, c + off + 2);
+        TTI_SFPSTORE(6, fmt, ADDR_MOD_7, c + off + 16);
+        TTI_SFPSTORE(7, fmt, ADDR_MOD_7, c + off + 18);
+    }
+}
+#endif
 // Four carried tiles, one accumulated output, one dx vector, B and C.
 // Explicit product stores keep the FP32 multiply and add rounding points.
 template <int tile>
@@ -286,6 +325,15 @@ inline void wide_row_product(uint32_t x, uint32_t row, uint32_t dest) {
         VectorMode::None)));
 }
 #endif
+#if WIDE_PIPE & 4
+template <int tile>
+inline void wide_update(uint32_t decay) {
+    copy_tile(18, 1 + tile, 6);
+    copy_tile(18, 5 + tile, 7);
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_expand_bc, (6), 0, VectorMode::None));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_accumulate_state, (tile), 0, VectorMode::RC, decay));
+}
+#endif
 template <int tile>
 inline void add_state_column(uint32_t decay) {
     unary_bcast<BroadcastType::ROW>(18, 1 + tile, 6);
@@ -297,7 +345,7 @@ inline void add_state_column(uint32_t decay) {
 inline void step(uint32_t core, uint32_t user) {
     // Each worker owns [32 channels,128 states] from a single head.
     // Tile 0 = x column, tile 1 = gate column, tiles 2..5 = B rows, 6..9 = C rows.
-    cb_wait_front(18, 10);
+    cb_wait_front(18, mamba_vectors);
     cb_wait_front(10, 4);
     const uint32_t offset = user * 16 + core / 2;
     const uint32_t dt = read_tile_value(17, 0, offset);
@@ -320,6 +368,12 @@ inline void step(uint32_t core, uint32_t user) {
     sfpu_add_bcast_col(5, 6);
     binop_with_scalar_tile_init();
     mul_unary_tile(5, dt);
+#if WIDE_PIPE & 4
+    wide_update<1>(decay);
+    wide_update<2>(decay);
+    wide_update<3>(decay);
+    wide_update<4>(decay);
+#else
     for (uint32_t i = 0; i < 4; ++i) {
         copy_tile(18, 2 + i, 6);
         sfpu_bcast_row_init();
@@ -336,6 +390,7 @@ inline void step(uint32_t core, uint32_t user) {
             add_binary_tile(0, 7, 0);
         }
     }
+#endif
 #else
     reconfig_data_format_srca(18);
     unary_bcast_init<BroadcastType::COL>(18);
@@ -458,7 +513,7 @@ inline void step(uint32_t core, uint32_t user) {
     output(20);
     cb_pop_front(19, 4);
 #endif
-    cb_pop_front(18, 10);
+    cb_pop_front(18, mamba_vectors);
 }
 
 inline void group_norm(uint32_t core) {

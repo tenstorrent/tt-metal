@@ -125,8 +125,8 @@ inline void mixer(uint32_t core) {
     cb_push_back(17, 2);
     const uint32_t local = get_write_ptr(28);
     if (core < ssm_workers) {
-        for (uint32_t j = mamba_first_user(core); j < BATCH_SIZE; j += ssm_slices) {
-            cb_reserve_back(18, 10);
+        const auto gather = [&](uint32_t j) {
+            cb_reserve_back(18, mamba_vectors);
             const uint32_t base = get_write_ptr(18);
             for (uint32_t t = 0; t < 8; ++t) {
                 const uint32_t idx = 32 + (t / 4) * 8 + (lane / 16) * 4 + t % 4;
@@ -135,7 +135,22 @@ inline void mixer(uint32_t core) {
             wide_transpose<true>(x + j * 64, base);
             wide_transpose<true>(projected + j * 64, base + 4096);
             noc_async_read_barrier();
-            cb_push_back(18, 10);
+            cb_push_back(18, mamba_vectors);
+        };
+        const uint32_t first = mamba_first_user(core);
+#if WIDE_PIPE & 1
+        gather(first);
+#endif
+        for (uint32_t j = first; j < BATCH_SIZE; j += ssm_slices) {
+#if WIDE_PIPE & 1
+            // The current state's SFPU work can begin immediately.
+            // Publish the next user before waiting on this one.
+            if (j + ssm_slices < BATCH_SIZE) {
+                gather(j + ssm_slices);
+            }
+#else
+            gather(j);
+#endif
 #ifdef MAMBA_STATE_WINDOW
             // The 24-page state buffers share storage. Each input
             // page is consumed before its corresponding write. Neither
@@ -202,8 +217,13 @@ inline void mixer(uint32_t core) {
             for (uint32_t j = 0; j < 2; ++j) {
                 const auto addr = peer_addr(peer, get_read_ptr(27) + j * 2048);
                 const auto dst = get_write_ptr(5) + (peer + j * 32) * 2048;
+#if WIDE_PIPE & 2
+                static_assert(BATCH_SIZE == 16);
+                noc_async_read(addr, dst, 1024);
+#else
                 noc_async_read(addr, dst, 32 * BATCH_SIZE);
                 noc_async_read(addr + 512, dst + 512, 32 * BATCH_SIZE);
+#endif
             }
         }
         noc_async_read_barrier();

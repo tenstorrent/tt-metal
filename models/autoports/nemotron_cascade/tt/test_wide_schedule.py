@@ -33,7 +33,7 @@ def check(got, expected):
         torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
 
-def decode(mesh, pool, batch, layer, x, windows, gathers):
+def decode(mesh, pool, batch, layer, x, windows, gathers, pipes):
     ring = Collective(mesh, batch, pool)
     steps = []
     for pos in range(8):
@@ -42,7 +42,7 @@ def decode(mesh, pool, batch, layer, x, windows, gathers):
         labels = torch.full((16, 2), -1, dtype=torch.int32)
         labels[:batch, 0] = torch.arange(batch).roll(3)
         labels[:batch, 1] = pos
-        if (windows or gathers) and pos in (3, 5):
+        if (windows or gathers or pipes) and pos in (3, 5):
             labels[1 : batch : 3 if pos == 3 else 5] = -1
         steps.append((upload(mesh, rows, dtype=ttnn.float32), metadata(mesh, labels)))
     y = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
@@ -55,20 +55,23 @@ def decode(mesh, pool, batch, layer, x, windows, gathers):
         launch(6)
         launch(7)
 
-    trials = [-1] + [n for n in gathers if n < 5 or batch == 16] if gathers else windows or range(4)
+    trials = [-1] + [n for n in gathers if n < 5 or batch == 16] if gathers else windows or pipes or range(4)
     for speed in trials:
         env = (
             dict(CASCADE_WIDE_STATE="3", CASCADE_WIDE_WINDOW=str(speed))
             if windows
             else dict(CASCADE_WIDE_STATE=str(speed), CASCADE_WIDE_WINDOW="0")
         )
+        if pipes:
+            env = dict(CASCADE_WIDE_STATE="3", CASCADE_WIDE_WINDOW="27", CASCADE_WIDE_PIPE=str(speed))
         if gathers:
             env = dict(
                 CASCADE_WIDE_STATE="3", CASCADE_WIDE_WINDOW="27", CASCADE_HALF_PROJECTION="7" if speed >= 0 else "0"
             )
             env[f"CASCADE_WIDE_GATHER_{batch}"] = str(max(0, speed))
         with patch.dict(os.environ, **env):
-            print("decode", batch, "gather" if gathers else "window" if windows else "state", speed, flush=True)
+            name = "gather" if gathers else "window" if windows else "pipe" if pipes else "state"
+            print("decode", batch, name, speed, flush=True)
             outputs = []
             for pos in range(8):
                 launch(pos)
@@ -139,7 +142,7 @@ def exercise(mesh, args):
     assert layer["aux"][2].dtype == ttnn.float32
     if not args.prompt_only:
         for b in args.batch:
-            decode(mesh, pool, b, layer, x, args.windows, args.gathers)
+            decode(mesh, pool, b, layer, x, args.windows, args.gathers, args.pipes)
     if not args.decode_only:
         for n in args.length:
             prompt(mesh, pool, n, layer, x)
@@ -155,7 +158,17 @@ if __name__ == "__main__":
     group.add_argument("--decode-only", action="store_true")
     parser.add_argument("--windows", type=int, nargs="+")
     parser.add_argument("--gathers", type=int, nargs="+")
+    parser.add_argument("--pipes", type=int, nargs="+", choices=range(8))
     args = parser.parse_args()
+    if args.pipes and (
+        args.gathers
+        or args.windows
+        or args.batch != [16]
+        or not args.decode_only
+        or args.pipes[0] != 0
+        or args.pipes.count(0) != 1
+    ):
+        parser.error("Pipeline trials require --batch 16 --decode-only and one initial control 0")
     if args.gathers and (
         args.windows
         or not args.decode_only

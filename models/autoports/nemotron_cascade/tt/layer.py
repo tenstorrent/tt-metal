@@ -486,6 +486,7 @@ def run(
     if wide_post:
         specs[5] = (64, ttnn.bfloat16)
     alias_down = (prompt_groups and not lookahead) or reuse_up or wide_mamba
+    wide_pipe = 0
     if wide_mamba:
         # A 24-tile stream admits two 12-tile bursts. Once the input
         # projection retires the two 84-tile activation buffers can
@@ -519,6 +520,17 @@ def run(
             specs[11] = (24, ttnn.float32)
         if window & 16:
             mamba_probe |= 32
+        wide_pipe = int(os.getenv("CASCADE_WIDE_PIPE", "0")) if batch == 16 else 0
+        if wide_pipe not in range(8) or (wide_pipe and (fast != 3 or window != 27)):
+            raise ValueError("Wide B16 pipeline requires state 3 and window 27")
+        if wide_pipe & 1:
+            # CB60 retires at the projection barrier. Three groups of
+            # 14 pages fit its 42-page FP32 alias. The readout barrier
+            # retires CB18 before the same storage is used for CB21.
+            assert specs[21] == (42, ttnn.float32)
+            specs.pop(18)
+        if wide_pipe & 4:
+            mamba_probe |= 1 << 23
     alias_state = mode == "MAMBA" and batch == 16 and bool(mamba_probe and mamba_probe & (7 << 24))
     if alias_state:
         # Each CB10 tile is loaded once. Packing CB11 writes the same
@@ -687,6 +699,8 @@ def run(
                     tile=activation_tile(60) if wide_mamba else None,
                 )
             )
+        if wide_pipe & 1 and i == 21:
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=18, data_format=dtype, page_size=size))
         if alias_state and i == 10:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=11, data_format=dtype, page_size=size))
         if reuse_qkv and i == 2:
@@ -813,6 +827,8 @@ def run(
             defines.append(("FOLDED_INPUT", "1"))
         if window:
             defines.append(("WIDE_WINDOW", str(window)))
+        if wide_pipe:
+            defines.append(("WIDE_PIPE", str(wide_pipe)))
         gather = int(os.getenv(f"CASCADE_WIDE_GATHER_{batch}", "0"))
         if gather:
             if batch not in (1, 16) or gather not in range(1, 7) or (gather >= 5 and not decode_ring):
