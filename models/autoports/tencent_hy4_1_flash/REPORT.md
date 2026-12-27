@@ -41,6 +41,10 @@ block of the longest context its own; 1M is 1,046,528). Tokens and all 120,832 l
 
 Earlier tables had 7.81 and 8.34 ms at 1M for the build before: both were on blocks repeated through the page table, which is faster than real pages.
 
+**The 16-user figures at 32K, 128K and 1M below are of a synthetic state and probably too good (found 2026-12-27 16:22Z); only 4K is real text.** The test repeats each user's 3,840 tokens through the page table and sets the position forward, so the window rows stand at
+wrong distances; free text loops there (at 32K 11 of 16 users have fewer than 20 different tokens in 256) and fewer different experts are read. 16 real texts read by prefill took 23.56 ms at 32K (1227_100717_guess, 400 steps) instead of 21.4 to 21.7, and 23.77 at 4K.
+A run on real texts at true positions, all four contexts, with its own count of experts, replaces this table on the final build.
+
 16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
 step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
 
@@ -54,8 +58,8 @@ step 96 times; its experts are counted, and floor and utilization belong to it. 
 Against the settings before (ROT=1, SUM=0; 1226_151540) the fixed step is 0.15 / 0.20 / 0.22 / 0.32 ms faster; two runs with equal bits differ by up to 0.02, four at 4K by up to 0.05. The figures that
 stood here before (21.64 / 22.32 / 33.68 from 32K on) had other blocks in the page table and cannot be compared.
 
-Open (2026-12-27 11:20Z): the fixed step has all users at a position that begins a page of 32 tokens. One user's step is up to 0.36 ms longer further inside a page (small reads
-of the page from one DRAM bank, 30 window layers); the 16-user program has the same loop. If it shows there too, the fixed steps above are too short for a mix of positions; being measured.
+Place inside a page of 32 tokens, measured 2026-12-27 (same synthetic state, 1227_130223 and 1227_143248): with users spread over places and pages the fixed step at 4K / 32K / 128K / 1M is 20.8 / 20.7 / 21.8 / 31.4 ms, with all at the first place 23.4 / 21.4 / 22.3 / 32.6;
+the worst place at 32K (all at 24) costs 0.2 ms more than the first. The first place, used in the table, is therefore not a favourable one. Other tokens are read at other places, so part of the difference is experts, not small reads.
 
 Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
 tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).
