@@ -118,6 +118,7 @@
       C=models/demos/common/prefill/tests
       python3 -m pytest "$F" --ignore="$F/layers" --ignore="$F/pipeline" \
         --ignore="$F/test_migration_device.py" --ignore="$F/test_dsa_reference.py" \
+        "$F/../cache/test_routed_expert_cache.py::test_checkpoint_cache_identity" \
         "$C/test_prefill_registry.py::test_two_stage_profile" \
         "$C/test_prefill_producer_forwards.py::test_4x4_producer" \
         "$C/test_prefill_producer_forwards.py::test_recurrent_turns_preserve_every_committed_token" \

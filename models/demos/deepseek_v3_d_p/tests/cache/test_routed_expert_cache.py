@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import report_and_clear
 
@@ -63,3 +66,46 @@ def test_routed_expert_check_cache_complete_is_dtype_aware(tmp_path):
     assert not TtRoutedExpert.check_cache_complete(
         tmp_path, prefix, experts_per_chip, ttnn.bfloat8_b
     ), "a missing projection at the requested dtype must read as incomplete"
+
+
+@pytest.mark.parametrize("name", ["mistral_large_4", "mistral_5_flash"])
+def test_checkpoint_cache_identity(tmp_path, name, expect_error):
+    """A partial build may be resumed only by the checkpoint and device that started it."""
+    case = get_case(name)
+    cache = tmp_path / "cache"
+    a, b = tmp_path / "a", tmp_path / "b"
+    index = "consolidated.safetensors.index.json"
+    for source in (a, b):
+        source.mkdir()
+        (source / index).write_text(json.dumps({"weight_map": dict.fromkeys(("one", "two"), "weights")}))
+        (source / "weights").write_bytes(source.name.encode())
+
+    tensor = cache / "expert_order" / "source.tensorbin"
+    tensor.parent.mkdir(parents=True)
+    tensor.touch()
+    with expect_error(case.CACHE_ERROR, case.MISSING_MARKER):
+        case.claim_cache(a, cache, "blackhole")
+    tensor.unlink()
+    tensor.parent.rmdir()
+    case.claim_cache(a, cache, "blackhole")
+    tensor.parent.mkdir()
+    tensor.touch()
+    case.claim_cache(a, cache, "blackhole")
+    marker = cache / "identity.json"
+    identity = marker.read_bytes()
+
+    def reject(root=a, arch="blackhole"):
+        with expect_error(case.CACHE_ERROR, "identity mismatch"):
+            case.claim_cache(root, cache, arch)
+        assert marker.read_bytes() == identity and tensor.exists()
+
+    reject(arch="other")
+    reject(b)
+    (a / index).write_text(json.dumps({"weight_map": {"one": "weights"}}))
+    reject()
+    (a / index).write_bytes((b / index).read_bytes())
+    (a / "weights").write_bytes(b"replacement")
+    reject()
+    marker.write_text("{}")
+    with expect_error(case.CACHE_ERROR, "identity mismatch"):
+        case.claim_cache(a, cache, "blackhole")
