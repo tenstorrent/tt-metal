@@ -52,12 +52,18 @@ sfpi_inline void sigmoid_core(sfpi::vFloat a, sfpi::vFloat& es, sfpi::vFloat& P,
         v_endif;
         es = core;
     }
-    // P = 1 / (1 + e): the hardware's 7-bit reciprocal and two Newton steps, an error of about 2^-28 on 1 + e in
-    // [1, 2].
+    // P = 1 / (1 + e) for 1 + e in [1, 2]. Blackhole: the hardware's 7-bit reciprocal and two Newton steps, an error of
+    // about 2^-28. Wormhole has no reciprocal instruction: the best linear estimate on [1, 2], within 1/17, and three
+    // Newton steps, an error of about 2^-32 before fp32 rounding.
     {
         vFloat e = es * 5.421010862427522e-20f;
         vFloat denominator = e + 1.0f;
+#ifdef ARCH_WORMHOLE
+        P = denominator * -0.47058823529411764f + 1.411764705882353f;  // -8/17, 24/17
+        P = P * (-denominator * P + 2.0f);
+#else
         P = approx_recip(denominator);
+#endif
         P = P * (-denominator * P + 2.0f);
         P = P * (-denominator * P + 2.0f);
         N = e * P;
