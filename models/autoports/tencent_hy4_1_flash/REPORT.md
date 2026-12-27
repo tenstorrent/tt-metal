@@ -1,4 +1,4 @@
-Status: current: first eval round (session 6, build 1ad471a7b39, drafter off): speed, API tests, then the gated evals | started at: 2026-12-27T01:33:00Z | next (about 05:00Z): fitted weights on the devices, checks and soaks of 9c9cdc187cb with the drafter; prefill stages; the report-only evals on the final build | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: fitted 4-bit experts on the devices, then checks and soaks of 9c9cdc187cb with the drafter; beside it: do replies end cleanly, against fp32 | started at: 2026-12-27T05:10:00Z | next: prefill stages, final build by 18:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -14,7 +14,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 | API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only) | yes, on this build | 1ad471a7b39, drafter off; 0c4763cf7d0, drafter on |
 | Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 254.8 tok/s, first token 83 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | yes, on this build | 0c4763cf7d0, drafter on |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | first round: 4 audited, 8 raw | yes, on this build | 1ad471a7b39, drafter off |
-| Terminal-Bench 2.1, 10 tasks | >= 3 solved | first round running | open | 1ad471a7b39, drafter off |
+| Terminal-Bench 2.1, 10 tasks | >= 3 solved | first round: 8 audited, 9 raw, of 10 | yes, on this build | 1ad471a7b39, drafter off |
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
@@ -306,7 +306,7 @@ gives. The first eval round runs at a context of 131,072 because run_spec.json a
 | GPQA-10 | 10 of 10, none cut off, 68,854 tokens | 72-100 % | 307 s, 10 at once | 0 of 30,979 | 1ad471a7b39, drafter off (first round) |
 | SWE-bench Pro short | 2 of 2, audited; 138 requests, 0 errors, 84,473 tokens; 135 of 138 requests start from a cached prefix (4,965,120 tokens from the cache, 188,060 read) | 34-100 % | 1,521 s, 2 at once | 0 of 74,242 | 1ad471a7b39, drafter off (first round) |
 | SWE-bench Pro V1, 10 tasks (gate), first round | 8 of 10 raw; **4 of 10 audited** (a pass that fetched anything from a forge or package index counts as failed); 838 requests, 0 errors, 214,724 tokens; 824 of 838 requests start from a cached prefix | raw 49-94 %, audited 17-69 % | 3,666 s, 4 at once | 0 of 156,095 | 1ad471a7b39, drafter off |
-| Terminal-Bench 2.1, 10 tasks (gate), first round | running since 2026-12-27T03:36Z on 1ad471a7b39 | | | | |
+| Terminal-Bench 2.1, 10 tasks (gate), first round | 9 of 10 raw; **8 of 10 audited**; one task was never graded (grader timed out) and counts as not solved here; 333 requests, 0 errors, 948,489 tokens; 315 of 333 requests start from a cached prefix | raw 60-98 %, audited 49-94 % | 5,538 s, 4 at once | 0 of 515,784 | 1ad471a7b39, drafter off |
 | GPQA Diamond, 198 | not run | | | | |
 | MMLU-Pro, 500 seeded | not run | | | | |
 
@@ -314,6 +314,13 @@ SWE-bench Pro, first round, read by hand: in 3 of the 8 solved tasks (teleport, 
 (ansible-949c50) it only tried whether pypi.org answers; the audit takes that off too, so 5 of 10 would be fair, and 4 is what is reported. The two failures are the model's: the patches run and miss tests of the new behaviour
 (flipt: TestLoad's two cases of environment variables; webclients: 3 of 4 tests of remote images). The scan's 4 "tool-call parse failures" include summaries that the harness asks for in plain text; one reply of 838 holds a second
 end-of-thinking tag in its text.
+
+Terminal-Bench, first round, read by hand: the harness prints 9/9 because it leaves the ungraded task out; the table counts it. In that task (torch-tensor-parallelism) 11 of the grader's 13 tests had passed when the twelfth, four
+processes over gloo, stood still until the grader's limit of 1,800 s; whether the model's file or the test's own shutdown hangs is not known. The audit takes off caffe-cifar-10 for a `git clone` of Caffe.
+
+**Open: replies that do not end cleanly.** In Terminal-Bench the reply is a JSON object in plain text. In 83 of 321 replies with valid JSON the token after it is not the end of the turn but `</arg_value>` (80) or `</think>` (3); some of
+these ramble on, 7 up to the cap of 32,768 tokens. While the history holds no such token it is 7 of 195 replies (3.6 %), afterwards 76 of 126: the model copies itself. SWE-bench Pro, with real tool calls, has 1 in 838. Being measured:
+the probability of these tokens in fp32 and on the devices at the same places. Rule fixed before (2026-12-27 05:10Z): more than 1.5 times fp32's expected count, and more than 0.5 % per reply above it, is a defect of this build.
 
 Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). The card gives no scores for this instruct model that these could be compared with.
 

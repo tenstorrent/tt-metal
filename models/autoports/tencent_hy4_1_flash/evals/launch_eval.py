@@ -327,6 +327,7 @@ def summarize_harbor(run_dir, cfg):
         "of": len(rows),
         "score_raw": C.fmt_score(k, len(scored)),
         "score_audited": C.fmt_score(audited, len(scored)),
+        "score_of_all": {"raw": C.fmt_score(k, len(rows)), "audited": C.fmt_score(audited, len(rows))},  # not graded = not solved
         "passed": k,
         "passed_audited": audited,
         "tasks": rows,
