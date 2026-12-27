@@ -11,20 +11,20 @@ import torch
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read as read_shards
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS, FlashGDP
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
 from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
 
-@stage_mesh(trace_region_size=16 << 20)
+@flash_stage_mesh(trace_region_size=16 << 20)
 def test_gdp_dynamic_state(mesh_device, device_params):
     mesh = mesh_device
     cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
@@ -106,7 +106,7 @@ def test_gdp_dynamic_state(mesh_device, device_params):
         ttnn.release_trace(mesh, tid)
 
 
-@stage_mesh(trace_region_size=128 << 20)
+@flash_stage_mesh(trace_region_size=128 << 20)
 def test_gdp_relay_trace(mesh_device, device_params, layer_reference):
     """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
     mesh = mesh_device

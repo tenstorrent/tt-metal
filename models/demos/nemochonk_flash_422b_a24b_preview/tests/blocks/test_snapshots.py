@@ -8,14 +8,14 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import FlashStage
 
 
-@stage_mesh
+@flash_stage_mesh
 def test_gdp_export(mesh_device, device_params):
     mesh = mesh_device
     cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
@@ -70,7 +70,7 @@ def test_gdp_export(mesh_device, device_params):
         print("Flash live GDP records", layout.gdp[layer], slot, 80, 440, flush=True)
 
 
-@stage_mesh
+@flash_stage_mesh
 def test_dsa_export(mesh_device, device_params, request, layer_reference):
     """Load the final DSA layer and check both caches at the same live cut."""
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens

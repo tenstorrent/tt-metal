@@ -9,6 +9,8 @@ Return a fresh dictionary for every ``pytest.param`` so cases cannot share mutab
 import re
 from pathlib import Path
 
+import pytest
+
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
@@ -238,3 +240,20 @@ def assert_requested_tp_wrap_was_realized(mesh_device) -> None:
             f"{ttnn.get_fabric_config(mesh_device)} was requested but mesh axis {axis} came up unwrapped; "
             f"this box cannot gate a wrap-direction bug -- check the wrap cabling"
         )
+
+
+def flash_stage_mesh(test=None, **overrides):
+    size = model_fabric_payload("mistral_5_flash")
+    decorate = pytest.mark.parametrize(
+        "mesh_device,device_params",
+        [
+            pytest.param(
+                (4, 4),
+                torus_x_device_params(fabric_payload_size=size, l1_small_size=FlashConfig.L1_SMALL_SIZE, **overrides),
+                id="4x4-line-ring",
+                marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            )
+        ],
+        indirect=True,
+    )
+    return decorate(test) if test is not None else decorate

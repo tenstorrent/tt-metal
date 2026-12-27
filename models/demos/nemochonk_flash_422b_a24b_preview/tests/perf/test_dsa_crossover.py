@@ -12,6 +12,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import skip_with_llk_assert, skip_with_watcher
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import M5_REAL_DATA_LAYERS, REAL_DATA_CASES
 from tt_py_test_utils_common.measure.trace import time_traced
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
@@ -22,7 +23,6 @@ from ...tt.indexer import SPARSE_DISPATCH_FROM
 from ...tt.model_config import FlashConfig
 from ...tt.stage import CHUNK, DEPTH
 from ..dsa_data import flash_prefixes, global_ids, transport_traces
-from ..mesh import stage_mesh
 from .projection_plans import selected_rows
 
 
@@ -49,7 +49,7 @@ from .projection_plans import selected_rows
         )
     ],
 )
-@stage_mesh(trace_region_size=64 << 20)
+@flash_stage_mesh(trace_region_size=64 << 20)
 def test_dsa_crossover(mesh_device, device_params, request, i, starts, synthetic):
     """Compare flat top-k beside HBAG and two-level top-k followed by dispatch. Report only."""
     clock = hold_full_cpu_clock()

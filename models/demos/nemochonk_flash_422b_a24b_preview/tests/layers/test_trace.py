@@ -12,11 +12,12 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.dsa_data import check_dispatch_boundaries
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read, resident_stack, stage_mesh
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read, resident_stack
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import (
     check_projections,
     projection_plans,
@@ -92,7 +93,7 @@ def _check_endpoints(rt):
     assert token.predict(3, 31) == logits[-1].argmax().item()
 
 
-@stage_mesh(trace_region_size=256 << 20)
+@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(1800)
 def test_trace(mesh_device, device_params, monkeypatch):
     mesh = mesh_device
@@ -151,7 +152,7 @@ def test_trace(mesh_device, device_params, monkeypatch):
                 torch.testing.assert_close(parts(slot), parts(slot + 2), rtol=0, atol=0)
 
 
-@stage_mesh(trace_region_size=256 << 20)
+@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(3600)
 def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error):
     """Compare the short dispatch replay with eager on the same prefix, including a recycled slot."""
@@ -209,7 +210,7 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error)
         check_dispatch_boundaries(att, state.dsa, expect_error)
 
 
-@stage_mesh(trace_region_size=256 << 20)
+@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(1800)
 def test_packed_trace(mesh_device, device_params, monkeypatch):
     """Replay four full lanes, inactive lanes and short tails against eager disjoint slots."""
@@ -336,7 +337,7 @@ def _mixed_prefills(rt, state, queued):
         yield i, c, out
 
 
-@stage_mesh(trace_region_size=256 << 20)
+@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(1800)
 def test_mixed_first_continuation(mesh_device, device_params, monkeypatch):
     """Isolate the first one-token return after five full traces without sockets or acknowledgments."""
