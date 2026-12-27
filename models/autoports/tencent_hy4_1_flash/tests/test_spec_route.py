@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which experts the verify pass and the one-user program choose behind 8192 tokens of the 1M text, and the scores they choose by. For position 8197 (SPECULATIVE.md).
 
-  python tests/test_spec_route.py OUT.npz [layer,layer ..]     (tools/djob.sh, HY41_SPEC=3; HY41_SPEC_YLO=0x43000000: the pass with the moved window)
+  python tests/test_spec_route.py OUT.npz [layer,layer .. | groups]     (tools/djob.sh, HY41_SPEC=3; HY41_SPEC_YLO=0x43000000: the pass with the moved window)
 
 At 8197 a run that ends behind every layer, at the other first 16 positions behind the named ones (14 and 15), then the whole step from the
 same state (where nothing was looked at, ids and scores are zero). In the sparse layers also the 511 groups of 8197, as sets of group numbers. Read back: the 16 experts and their weights, and
@@ -10,6 +10,9 @@ all 512 scores (sigmoid + bias) as the choice saw them. The pass: from the lanes
 users' own copy later in the item. The one-user program: from the topk core. Checked: the 16 experts are the 16 best of these scores; the logits are the same bits with
 the short runs in between as without them; no wait gave up.
 Also the input of the experts' items at 8197 (bf16), from a run that ends before them: the scores can be computed again from what the router had.
+groups: only what the choice of groups at 8197 goes by, in the sparse layers up to 13, from a run that ends right behind their attention: index query, head weights, the scores
+of all groups before the own one, the chosen ones, and the pooled keys as the pool holds them. Checked: the 511 are the best of these scores. OUT: q [2, sparse, 16, 128], w [2, sparse, 16],
+scores [2, sparse, G], keys [2, sparse, G, 128], chosen [2, sparse, 512], sparse.
 OUT: ids [2, layers, 16, 16], inputs [2, layers, 3072], scores [2, layers, 16, 512], logits [2, 64, V], rows (window layers' own rows) [2, layers, 64, 640]; first index: pass, one-user program."""
 import os, sys, time
 import numpy as np, ttnn
@@ -25,7 +28,7 @@ from models.autoports.tencent_hy4_1_flash.tt.spec.program import SB
 LONG, P, N, NL, AT, V = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 8192, 64, 16, 5, 120832
 
 
-def main(out, layers):
+def main(out, layers, which=None):
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
     os.environ["HY41_POOL_TOKENS"] = str(1 << 18)
@@ -105,6 +108,68 @@ def main(out, layers):
                 bad.append(f"{('pass', 'one user')[who]} layer {layers[k]}: another input on another chip")
             IN[who, k] = (x[0].astype(np.uint32) << 16).view(np.float32)
 
+        def index(who, l):
+            """after a run that ended behind the attention of the sparse layer l -> query, head weights, scores, keys, chosen groups"""
+            d, G, name = (v.d, u.d)[who], (P + AT) // 4, f"{('pass', 'one user')[who]} layer {l}"
+            mem = np.stack([ttnn.to_torch(x).numpy().reshape(110, -1).view(np.uint32) for x in ttnn.get_device_tensors(d.l1)])
+            if g := d.stuck(mem):
+                bad.append(f"waits gave up: {g[:3]}")
+            fb = SB.fb(0)
+            Q, W, SCO, HD, L = [SM.DBLK + x for x in (fb + SB.FQI, fb + SB.FWT, SB.SCO, fb + SB.FHDR, fb + SB.FHDR + 16)] if who == 0 else [S.DBLK + x for x in (S.QIDX, S.WTILE, S.SCORES, S.HDR2, S.LST)]
+            y = mem[:, [d.ix[c] for c in d.r.d]]  # [chip, K core, words]
+            q, w = y[..., Q // 4 :][..., :1024].copy(), y[..., W // 4 :][..., :256].copy()
+            if (q != q[:1, :1]).any() or (w != w[:1, :1]).any():
+                bad.append(f"{name}: query or head weights differ between cores")
+            q = (q[0, 0].view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(4, 2, 16, 16).transpose(2, 0, 1, 3).reshape(16, 128)
+            w = w[0, 0].view(np.float32).reshape(16, 16)[:, 0] * 2  # the device adds x and |x|
+            sc, i = np.full(G, np.nan, np.float32), np.arange(64)
+            for c in range(4):
+                for k in range(len(d.r.d)):
+                    for n in range(4):  # batches of 4 blocks: d_b.hpp local()
+                        g = ((k + (n * 4 + (i & 1) * 2 + (i >> 5)) * len(d.r.d)) * 16 + (i & 14) + (i >> 4 & 1)) * 4 + c
+                        sc[g[g < G]] = y[c, k, SCO // 4 + n * 64 :][:64][g < G].copy().view(np.float32) - 96
+            t, keys = u.d.table[3, : G // 64 + 1], np.zeros((G // 64 * 64 + 64, 128), np.float32)
+            for c in range(4):
+                k = ttnn.to_torch(ttnn.get_device_tensors(u.d.pool[1])[c]).numpy().reshape(len(sparse), u.d.key_pages, -1)[sparse.index(l), t]
+                k = np.ascontiguousarray(k).view(np.uint8).reshape(len(t), 4, 544)
+                m = k[..., 32:].reshape(len(t), 4, 2, 16, 16)
+                x = np.exp2(k[..., :32].reshape(len(t), 4, 2, 16, 1).astype(np.float32) - 127) * ((m & 127) / np.float32(64)) * np.where(m >> 7, np.float32(-1), np.float32(1))
+                keys[c::4] = x.transpose(0, 3, 1, 2, 4).reshape(-1, 128)
+            got = np.sort([(inv.get(int(x) >> 4, -9999) * 16 + (int(x) & 15)) * 4 + c for c in range(4) for x in y[c, 0, L // 4 :][: int(y[c, 0, HD // 4])]])
+            best = np.sort(np.r_[np.argsort(-sc, kind="stable")[:511], G])
+            if np.isnan(sc).any():
+                bad.append(f"{name}: {np.isnan(sc).sum()} groups without a score")
+            if len(got) != 512 or (got != best).any():
+                cut = np.sort(sc)[-511]
+                bad.append(f"{name}: {len(got)} groups are not the best of the device's scores: {[(int(g), float(sc[g] - cut)) for g in np.setxor1d(got, best) if 0 <= g < G][:8]}")
+            return q, w, sc, keys[:G], got
+
+        if which == "groups":
+            few, res = [l for l in sparse if l <= 13 and l not in dense], [[], []]
+            for who in (0, 1):
+                b.snapshot_load(1, 3, P)
+                for i in range(AT):
+                    force(who, i)
+                    step(who)
+                for l in few:
+                    b.arena.now = None
+                    force(who, AT)
+                    d = (v.d, u.d)[who]
+                    d.run(1 + max(k for k, x in enumerate(d.items) if x[0] == DSA and x[1] == l))
+                    ttnn.synchronize_device(m)
+                    res[who].append(index(who, l))
+            for x in bad[:20]:
+                print("RES WRONG", x, flush=True)
+            a = [np.stack([np.stack([y[j] for y in x]) for x in res]) for j in range(4)]
+            C = np.full((2, len(few), 512), -1, np.int64)
+            for w, x in enumerate(res):
+                for k, y in enumerate(x):
+                    C[w, k, : min(512, len(y[4]))] = y[4][:512]
+            np.savez(out, q=a[0], w=a[1], scores=a[2], keys=a[3], chosen=C, sparse=np.array(few))
+            print(f"RES groups of {few} at {P + AT}: {'FAIL' if bad else 'done'}, {time.time() - t0:.0f} s", flush=True)
+            b.close()
+            sys.exit(bool(bad))
+
         logits, ring, rows = [], Reader(b), []
         for who in (0, 1):
             b.snapshot_load(1, 3, P)
@@ -160,4 +225,6 @@ def main(out, layers):
 
 
 if __name__ == "__main__":
+    if sys.argv[2:] == ["groups"]:
+        main(sys.argv[1], [], "groups")
     main(sys.argv[1], [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [14, 15])
