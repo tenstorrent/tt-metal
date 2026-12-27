@@ -12,7 +12,7 @@
 //                                where the remote port writes it (the same base on every chip).
 //                                local head:  read the own quarter of the head's rows (all batches, all K) from DRAM
 //                                remote head: wait for the slot's arrival counter (fused inc on the entry's last
-//                                             packet), re-arm it (-1)
+//                                             packet; a cb_sync slot), re-arm it (-1)
 //                                then push the slot (compute retains it across the head's n-blocks)
 //   forward (tail split)         a late-landing head's rows are copied to a helper core's slot (+ arrival inc), which
 //                                multiplies the head's other n-blocks: this core keeps [nb0, nb1) of the head
@@ -26,6 +26,10 @@
 // rope_seq through cb_rope_stage (the remote quarters' rope tiles come from the port cores).
 //
 // Slot tile order (b, mt, k) = matmul_block's in0 order (rows of Kt tiles).
+//
+// Start of the call: a core that receives anything from another core (a remote head, a helper or M-split piece) zeroes
+// its slots' arrival counters (cb_sync, this call's own L1), then bumps ZEROED_SEM on every connected port of its chip:
+// the ports send this chip's readies, so no arrival can land before the zeroing.
 
 #include <cstdint>
 
@@ -79,8 +83,9 @@ void kernel_main() {
     const uint32_t in_addr = get_common_arg_val<uint32_t>(reader_common::IN_ADDR);
     const uint32_t w_addr = get_common_arg_val<uint32_t>(reader_common::W_ADDR);
     const uint32_t my_q = get_common_arg_val<uint32_t>(reader_common::MY_Q);  // this chip's position in its group
-    const uint32_t landing_addr = get_write_ptr(cb_a_landed);       // the ring's base: nothing reserved or pushed yet
-    constexpr uint32_t arrival_base = reader_common::ARRIVAL_BASE;  // arrival counter address of slot s
+    const uint32_t landing_addr = get_write_ptr(cb_a_landed);  // the ring's base: nothing reserved or pushed yet
+    // the arrival counter of slot s: cb_sync's base + s * kSyncSlotBytes (nothing pushes or pops cb_sync)
+    const uint32_t sync_addr = get_write_ptr(get_compile_time_arg_val(reader_ct::CB_SYNC));
     // Per slot: (h | wait << 16), (nb0 | nb1 << 16), forward, helper x, helper y, helper slot addr, helper arrival
     // addr; weight blocks read before the landing wait (tail M-split piece slots read all of theirs; else
     // w_prefetch_blocks)
@@ -95,7 +100,25 @@ void kernel_main() {
     constexpr uint32_t cap_tiles = get_compile_time_arg_val(reader_ct::CAP_TILES);
     static_assert(row_blocks == 1 || !retile, "row blocks need tile-aligned blocks");
     uint32_t rb = 0;
-    const uint32_t freed_rec = reader_rt::SLOTS_BASE + n_slots * SLOT_WORDS;  // row blocks only
+    // the connected ports of this chip to signal (none when this core receives nothing from another core)
+    const uint32_t ports_rec = reader_rt::SLOTS_BASE + n_slots * SLOT_WORDS;
+    const uint32_t n_ports = get_arg_val<uint32_t>(ports_rec);
+    auto signal_ports = [&](uint32_t sem_id) {
+        for (uint32_t p = 0; p < n_ports; ++p) {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_arg_val<uint32_t>(ports_rec + 1 + 2 * p),
+                    get_arg_val<uint32_t>(ports_rec + 2 + 2 * p),
+                    get_semaphore(sem_id)),
+                1);
+        }
+    };
+    if (n_ports > 0) {
+        for (uint32_t s = 0; s < n_slots; ++s) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync_addr + s * kSyncSlotBytes)[0] = 0;
+        }
+        signal_ports(sem::ZEROED);
+    }
 
     const auto in = TensorAccessor(in_args, in_addr, in_tile_bytes);
     const auto w = TensorAccessor(w_args, w_addr, w_tile_bytes);
@@ -158,15 +181,7 @@ void kernel_main() {
     if constexpr (row_blocks > 1) {
         if (rb > 0) {
             cb_reserve_back(cb_a_landed, cap_tiles);  // every slot of block rb - 1 consumed
-            const uint32_t freed_addr = get_arg_val<uint32_t>(freed_rec);
-            const uint32_t n_ports = get_arg_val<uint32_t>(freed_rec + 1);
-            for (uint32_t p = 0; p < n_ports; ++p) {
-                noc_semaphore_inc(
-                    get_noc_addr(
-                        get_arg_val<uint32_t>(freed_rec + 2 + 2 * p), get_arg_val<uint32_t>(freed_rec + 3 + 2 * p),
-                        freed_addr),
-                    1);
-            }
+            signal_ports(sem::FREED);
         }
     }
     for (uint32_t s = 0; s < n_slots; ++s) {
@@ -191,7 +206,7 @@ void kernel_main() {
         const uint32_t slot_l1 = get_write_ptr(cb_a_landed);
         if (remote) {
             volatile tt_l1_ptr uint32_t* arrived =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_common_arg_val<uint32_t>(arrival_base + s));
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync_addr + s * kSyncSlotBytes);
             noc_semaphore_wait_min(arrived, 1);
             noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(arrived)), 0u - 1u);
             noc_async_atomic_barrier();
@@ -232,7 +247,8 @@ void kernel_main() {
             const uint32_t fwd_slot = landing_addr + get_arg_val<uint32_t>(rec + reader_slot::FWD_SLOT_OFFSET);
             noc_async_write(slot_l1, get_noc_addr(fx, fy, fwd_slot), slot_tiles * in_tile_bytes);
             noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(fx, fy, get_arg_val<uint32_t>(rec + reader_slot::FWD_ARRIVAL_ADDR)), 1);
+            noc_semaphore_inc(
+                get_noc_addr(fx, fy, sync_addr + get_arg_val<uint32_t>(rec + reader_slot::FWD_ARRIVAL_OFFSET)), 1);
         }
 
         for (uint32_t nb = nb_pre; nb < nb1; ++nb) {

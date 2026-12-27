@@ -16,8 +16,10 @@ from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_topk_xl import (
     GROUP_ID,
     GROUP_SHIFT,
+    TOPK_XL_COPY_SWEEP,
     _run,
     _run_test_topk,
+    _run_test_topk_copy,
 )
 
 pytestmark = [skip_for_wormhole, skip_for_quasar]
@@ -431,5 +433,18 @@ def test_perf_topk_xl_blaze_compat_pack_remove_msb(
         index_op=TopKXLIndexOp.RemoveMsb,
         core_id=core_id,
         blaze_compat=True,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@parametrize(**TOPK_XL_COPY_SWEEP, **PERF_MEASUREMENT_AXES)
+def test_perf_topk_xl_copy(
+    perf_report, K, tail_elements, dest_acc, run_types, loop_factor, is_perf
+):
+    _run_test_topk_copy(
+        K,
+        tail_elements,
+        dest_acc,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )

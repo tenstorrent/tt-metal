@@ -657,5 +657,310 @@ def test_a_managed_parameter_without_a_gradient_is_resharded(fsdp_mesh, optimize
     assert value_shapes() == shard_shapes
 
 
+# ---------------------------------------------------------------------------
+# Gradient accumulation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def count_collectives(monkeypatch):
+    """``count_collectives()`` returns the all-gathers and reduce-scatters issued since its previous call."""
+    counts = {"all_gather": 0, "reduce_scatter": 0}
+    for name in counts:
+        original = getattr(ttml.core.distributed, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            counts[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(ttml.core.distributed, name, counted)
+
+    def take() -> dict:
+        taken = dict(counts)
+        counts.update(dict.fromkeys(counts, 0))
+        return taken
+
+    return take
+
+
+def _seeded(model: AbstractModuleBase, seed: int) -> AbstractModuleBase:
+    """``model`` with seeded replicated weights, the same in every process."""
+    rng = np.random.default_rng(seed)
+    for _, tensor in sorted(model.named_parameters()):
+        _set_param_replicated(tensor, rng.standard_normal(tuple(tensor.shape())).astype(np.float32) * 0.1)
+    return model
+
+
+def _managed_count(model: AbstractModuleBase) -> int:
+    """How many parameters the ``fully_shard`` wrappers under ``model`` shard."""
+    modules = [module for _, module in model.named_modules() if ttml.fsdp._is_fsdp_wrapped_module(module)]
+    return sum(len(module._fsdp_state.managed) for module in modules)
+
+
+def _mean_loss(model: AbstractModuleBase, features: int, seed: int):
+    """Forward on a seeded batch; returns the output's mean."""
+    input_np = np.random.default_rng(seed).standard_normal((2, 1, 32, features)).astype(np.float32) * 0.1
+    x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper())
+    return ttml.ops.unary.mean(model(x))
+
+
+def _mean_backward(model: AbstractModuleBase, features: int, seed: int) -> None:
+    """One micro-batch: forward on a seeded batch, backward of the output's mean."""
+    _mean_loss(model, features, seed).backward(False)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+def test_accumulated_gradients_stay_sharded(fsdp_mesh, count_collectives):
+    """A second micro-batch issues the first one's collectives: the gradient shard the first left is set aside and added
+    to the new reduce-scattered one, not all-gathered (three all-gathers per parameter before)."""
+    features = 64
+    model = _seeded(_TinyModel(features, 128, features, num_blocks=2), seed=20)
+    model.train()
+    for block in model.blocks:
+        ttml.fsdp.fully_shard(block)
+    ttml.fsdp.fully_shard(model)
+    managed = _managed_count(model)
+    assert managed == 9  # four per block and the root's head
+
+    count_collectives()
+    _mean_backward(model, features, seed=21)
+    first = count_collectives()
+    grad_shapes = {name: tuple(tensor.get_grad().shape) for name, tensor in model.named_parameters()}
+    _mean_backward(model, features, seed=22)
+    second = count_collectives()
+
+    assert first == second == {"all_gather": 2 * managed, "reduce_scatter": managed}
+    assert {name: tuple(tensor.get_grad().shape) for name, tensor in model.named_parameters()} == grad_shapes
+
+
+def test_a_parameter_a_micro_batch_does_not_reach_keeps_its_gradient(fsdp_mesh):
+    """``backward_pre`` sets every accumulated shard aside, so one the next backward doesn't reach is put back as it
+    was, while the others add the new gradient."""
+    features = 64
+    model = _seeded(_TwoBranch(features), seed=23)
+    model.train()
+    ttml.fsdp.fully_shard(model)
+
+    def gradient(tensor) -> np.ndarray:
+        return _read_fsdp_sharded_to_numpy(tensor.get_grad_tensor(), fsdp_mesh, int(tensor._fsdp_shard_dim))
+
+    a_weight, b_weight = model.a.weight.tensor, model.b.weight.tensor
+    _mean_backward(model, features, seed=24)
+    a_first, b_first = gradient(a_weight), gradient(b_weight)
+    model.use_b = False
+    _mean_backward(model, features, seed=25)
+
+    np.testing.assert_array_equal(gradient(b_weight), b_first)
+    assert not np.array_equal(gradient(a_weight), a_first)
+
+
+def _gradients(model: AbstractModuleBase, mesh) -> Dict[str, np.ndarray]:
+    """Every parameter's full gradient: gathered from the shards, or read on one device if the parameter is replicated."""
+    return {
+        name: (
+            _read_fsdp_sharded_to_numpy(tensor.get_grad_tensor(), mesh, int(tensor._fsdp_shard_dim))
+            if ttml.fsdp.is_fsdp_managed(tensor)
+            else _read_replicated_to_numpy(tensor.get_grad_tensor(), mesh)
+        )
+        for name, tensor in model.named_parameters()
+    }
+
+
+def _assert_same_gradients(actual: Dict[str, np.ndarray], expected: Dict[str, np.ndarray]) -> None:
+    assert actual.keys() == expected.keys()
+    for name, values in expected.items():
+        np.testing.assert_array_equal(actual[name], values, err_msg=name)
+
+
+class _RaisesBetween(AbstractModuleBase):
+    """``b(a(x))`` with a backward hook between the two that raises once ``raise_in_backward`` is set: that backward
+    stops after ``b``'s closures, before ``a``'s and the wrapper's ``backward_post``."""
+
+    def __init__(self, features: int) -> None:
+        super().__init__()
+        self.a = LinearLayer(features, features, has_bias=False)
+        self.b = LinearLayer(features, features, has_bias=False)
+        self.raise_in_backward = False
+
+    def forward(self, x):
+        return self.b(ttml.autograd.callback(self.a(x), self._hook))
+
+    def _hook(self) -> None:
+        if self.raise_in_backward:
+            self.raise_in_backward = False
+            raise RuntimeError("backward interrupted")
+
+
+def test_a_backward_that_raises_leaves_nothing_for_the_next_one(fsdp_mesh, expect_error):
+    """The raising backward set the first micro-batch's shards aside and never added them back. The next forward drops
+    them and clears the in-backward flag, so after ``zero_grad()`` a micro-batch gets the gradients a fresh model gets,
+    bit for bit."""
+    features = 64
+
+    def wrapped() -> _RaisesBetween:
+        model = _seeded(_RaisesBetween(features), seed=50)
+        model.train()
+        ttml.fsdp.fully_shard(model)
+        return model
+
+    fresh = wrapped()
+    _mean_backward(fresh, features, seed=53)
+
+    model = wrapped()
+    optimizer = ttml.optimizers.create_optimizer({"type": "SGD", "lr": 0.1}, model.parameters())
+    _mean_backward(model, features, seed=51)
+    model.raise_in_backward = True
+    with expect_error(RuntimeError, "backward interrupted"):
+        _mean_backward(model, features, seed=52)
+    context = ttml.autograd.AutoContext.get_instance()
+    context.reset_graph()
+    assert not context.is_backward_in_progress()
+    optimizer.zero_grad()
+    loss = _mean_loss(model, features, seed=53)
+    assert not model._fsdp_state._in_backward and not model._fsdp_state._accumulated
+    loss.backward(False)
+    context.reset_graph()
+
+    _assert_same_gradients(_gradients(model, fsdp_mesh), _gradients(fresh, fsdp_mesh))
+    assert not model._fsdp_state._in_backward and not model._fsdp_state._accumulated
+
+
+class _TwoOutputs(AbstractModuleBase):
+    """Returns ``(a(x), b(x))``: its wrapper's ``backward_pre`` fires once per output."""
+
+    def __init__(self, features: int) -> None:
+        super().__init__()
+        self.a = LinearLayer(features, features, has_bias=False)
+        self.b = LinearLayer(features, features, has_bias=False)
+
+    def forward(self, x):
+        return self.a(x), self.b(x)
+
+
+class _SumOfTwoOutputs(AbstractModuleBase):
+    def __init__(self, features: int) -> None:
+        super().__init__()
+        self.pair = _TwoOutputs(features)
+        self.head = LinearLayer(features, features, has_bias=False)
+
+    def forward(self, x):
+        first, second = self.pair(x)
+        return self.head(first + second)
+
+
+@pytest.mark.parametrize("micro_batches", [1, 2])
+def test_a_module_with_two_outputs_matches_the_model_without_fsdp(fsdp_mesh, micro_batches):
+    """Shards are set aside at the first output's ``backward_pre`` only, so the second leaves the gradient the first
+    output's closures built alone. Every device gets the same batch, so the gradients equal the model's without FSDP."""
+    features = 64
+    gradients = {}
+    for use_fsdp in (False, True):
+        model = _seeded(_SumOfTwoOutputs(features), seed=60)
+        model.train()
+        if use_fsdp:
+            ttml.fsdp.fully_shard(model.pair)
+            ttml.fsdp.fully_shard(model)
+        for micro_batch in range(micro_batches):
+            _mean_backward(model, features, seed=61 + micro_batch)
+        gradients[use_fsdp] = _gradients(model, fsdp_mesh)
+
+    _assert_same_gradients(gradients[True], gradients[False])
+
+
+# ---------------------------------------------------------------------------
+# Gradient checkpointing (memory-efficient runner)
+# ---------------------------------------------------------------------------
+
+
+class _RunnerBlock(_TinyBlock):
+    """``_TinyBlock`` taking ``(x, mask)``, as ``ttml.models.memory_efficient_runner`` calls a block, and counting its
+    forwards."""
+
+    def __init__(self, in_features: int, hidden: int, out_features: int) -> None:
+        super().__init__(in_features, hidden, out_features)
+        self.forwards = 0
+
+    def forward(self, x, mask=None):
+        self.forwards += 1
+        return super().forward(x)
+
+
+class _CheckpointedModel(AbstractModuleBase):
+    """Blocks run through the memory-efficient runner while ``memory_efficient`` is set, as the transformer models run
+    them under ``runner_type: memory_efficient``, and a head the root wrapper owns."""
+
+    def __init__(self, features: int, num_blocks: int = 2) -> None:
+        super().__init__()
+        self.blocks = ModuleList([_RunnerBlock(features, 2 * features, features) for _ in range(num_blocks)])
+        self.head = LinearLayer(features, features, has_bias=False)
+        self.memory_efficient = True
+
+    def forward(self, x):
+        for block in self.blocks:
+            x = ttml.models.memory_efficient_runner(block, x, None) if self.memory_efficient else block(x, None)
+        return self.head(x)
+
+
+def _checkpointed_model(features: int, *, memory_efficient: bool) -> _CheckpointedModel:
+    model = _seeded(_CheckpointedModel(features), seed=40)
+    model.memory_efficient = memory_efficient
+    model.train()
+    for block in model.blocks:
+        ttml.fsdp.fully_shard(block)
+    ttml.fsdp.fully_shard(model)
+    return model
+
+
+def test_memory_efficient_runner_gathers_each_weight_twice_per_micro_batch(fsdp_mesh, count_collectives):
+    """Each block runs its forward twice per micro-batch, the second time as the recompute in the backward, which keeps
+    the weights it gathered for the block's backward that follows. Every backward leaves the weights sharded for the
+    optimizer and no shard set aside."""
+    features = 64
+    model = _checkpointed_model(features, memory_efficient=True)
+    managed = _managed_count(model)
+    native = ttml.autograd.PreferredPrecision.NATIVE
+    shard_shapes = {name: tuple(tensor.get_value(native).shape) for name, tensor in model.named_parameters()}
+    states = [module._fsdp_state for _, module in model.named_modules() if ttml.fsdp._is_fsdp_wrapped_module(module)]
+
+    count_collectives()
+    for micro_batch in range(2):
+        forwards = sum(block.forwards for block in model.blocks)
+        _mean_backward(model, features, seed=41 + micro_batch)
+
+        assert sum(block.forwards for block in model.blocks) - forwards == 2 * len(model.blocks)
+        assert count_collectives() == {"all_gather": 2 * managed, "reduce_scatter": managed}, micro_batch
+        assert {
+            name: tuple(tensor.get_value(native).shape) for name, tensor in model.named_parameters()
+        } == shard_shapes
+        assert not any(state._accumulated for state in states)
+    assert not ttml.autograd.AutoContext.get_instance().is_backward_in_progress()
+
+
+def test_memory_efficient_runner_matches_the_default_runner(fsdp_mesh):
+    """The recompute runs the same ops on the same gathered weights: over two micro-batches, the same losses and
+    accumulated gradients, bit for bit."""
+    features = 64
+    inputs = [
+        np.random.default_rng(42 + i).standard_normal((2, 1, 32, features)).astype(np.float32) * 0.1 for i in (0, 1)
+    ]
+    losses, gradients = {}, {}
+    for memory_efficient in (False, True):
+        model = _checkpointed_model(features, memory_efficient=memory_efficient)
+        losses[memory_efficient] = []
+        for input_np in inputs:
+            x = ttml.autograd.Tensor.from_numpy(
+                input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper()
+            )
+            loss = ttml.ops.unary.mean(model(x))
+            losses[memory_efficient].append(_read_replicated_to_numpy(loss, fsdp_mesh))
+            loss.backward(False)
+            ttml.autograd.AutoContext.get_instance().reset_graph()
+        gradients[memory_efficient] = _gradients(model, fsdp_mesh)
+
+    for micro_batch, (actual, expected) in enumerate(zip(losses[True], losses[False])):
+        np.testing.assert_array_equal(actual, expected, err_msg=f"loss of micro-batch {micro_batch}")
+    _assert_same_gradients(gradients[True], gradients[False])
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded reduction sanity coverage; the full matrices run in nightly/reduction."""
+"""Bounded reduction sanity coverage; the nightly/reduction covering set runs the rest."""
 
 import pytest
 import torch

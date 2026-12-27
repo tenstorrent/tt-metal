@@ -129,7 +129,7 @@
   cmd: |
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric2D*Fixture.*"
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricTrafficGeneratorKernelIntegrationTest.*"
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*"
+    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*:HostRdmaServicesFixture.*:HostRdmaCompletions.*:HostRdmaClient.*"
   skus:
     bh_loudbox:
       timeout: 15
@@ -137,6 +137,17 @@
     #   timeout: 15
     bh_quietbox_2:
       timeout: 15
+  team: scaleout
+  budget_type: unit
+  owner_id: U06US5C7M7X # Sean Nijjar
+
+- name: BH host RDMA Python binding tests
+  cmd: TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 pytest -q tests/ttnn/unit_tests/test_host_rdma_services.py
+  skus:
+    bh_loudbox:
+      timeout: 5
+    bh_quietbox_2:
+      timeout: 5
   team: scaleout
   budget_type: unit
   owner_id: U06US5C7M7X # Sean Nijjar
@@ -227,12 +238,40 @@
     PAYLOAD_B=1088 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
     PAYLOAD_A=1088 FUSED=1 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
     PAYLOAD_B=1088 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+    # a short final piece: 4352 B of payload as 4336 B and 16 B, the fused increment after it
+    PAYLOAD_A=4336 FUSED=1 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
+    # pieces of a payload smaller than the header: 80 B as 32, 32 and 16 B
+    PAYLOAD_A=80 PAYLOAD_B=32 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
+    # every sender to every receiver, and all at once with the routes checked on fabric telemetry, splitting
+    PAYLOAD_B=1088 FUSED=1 TEST=AllPairs ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+    PAYLOAD_A=2176 TEST=AllAtOnce TT_METAL_FABRIC_TELEMETRY=1 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+    PAYLOAD_B=4336 FUSED=1 TEST=AllPairs ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+    PAYLOAD_A=4336 TEST=AllAtOnce ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+    PAYLOAD_B=4336 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+    # plane 1's links down, relayed through plane 0's (scenarios 1 and 2); the case skips where the two ends of a cable
+    # number their planes differently, as on a cross-wired P300 QuietBox
+    TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=1 TEST=RelayingPlanes ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
   skus:
     bh_quietbox_2:
       timeout: 10
   team: scaleout
   budget_type: unit
   owner_id: U06US5C7M7X # Sean Nijjar
+
+# Inter-domain on a Galaxy: two domains of half the Galaxy each (dual_2x4, quad_1x4, mixed_2x4_1x4_1x4), packet
+# splitting, RelayingPlanes on the Galaxy's 4-link sides and with plane 1 down, and VC1 pass-through on long- and
+# short-edge domains. About a minute a case; the runner checks the Galaxy's links first and stops at the first failure.
+- name: BH galaxy fabric inter-domain tests
+  cmd: |
+    export TIMEOUT=300 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
+    OUT=generated/test_logs/inter_domain_galaxy ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_galaxy.sh
+  skus:
+    bh_galaxy:
+      timeout: 45
+  team: scaleout
+  budget_type: unit
+  owner_id: U06US5C7M7X # Sean Nijjar
+  auto_triage: false
 
 - name: BH fabric stability nightly tests
   # TT_METAL_OPERATION_TIMEOUT_SECONDS=0 disables hang detection for the long-running stability suite.

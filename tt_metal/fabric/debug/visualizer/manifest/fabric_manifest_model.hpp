@@ -172,6 +172,7 @@ inline constexpr bool is_ring_buffer_v = std::is_same_v<M, RingBuffer>;
 // under Header's registered name.
 template <typename Header>
 RingBuffer register_ring_buffer(uint32_t address, uint32_t num_slots, uint32_t slot_size) {
+    static_assert(is_in_list_v<Header, PacketHeaderTypes>, "Ring buffer slots require a router packet header");
     return RingBuffer{register_l1_region<Header>(address, num_slots, slot_size)};
 }
 
@@ -381,6 +382,9 @@ struct RouterFields {
     bool channel_trimming_capture_enabled = false;
     // Fed only with the channel trimming capture on.
     std::optional<L1At<ChannelTrimmingOverrides>> channel_trimming_capture;
+    bool channel_progress_log_enabled = false;
+    // Fed only with the channel progress log on.
+    std::optional<L1At<RouterChannelProgressLog>> channel_progress_log;
 
     // What differs between a router's ERISCs by design: each one's role, its handshake, and its context switching.
     bool local_handshake_master = false;
@@ -722,7 +726,7 @@ struct FabricInfo {
     tt::tt_metal::FabricSettings config;
     Topology topology = Topology::Linear;
     Routing routing = Routing1D{};
-    // The registered name of the packet header type the run's routers use (packet_header_types.hpp).
+    // The manifest name of the packet header type the run uses (packet_header_types.hpp).
     std::string packet_header;
     // The bytes a packet's header takes: the type's size, plus the UDMControlFields that follow it in UDM mode.
     size_t packet_header_size_bytes = 0;

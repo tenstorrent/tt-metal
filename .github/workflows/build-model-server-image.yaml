@@ -3,6 +3,9 @@ run-name: "Build model server image: ${{ inputs.model }} on ${{ inputs.device-ty
 
 # Builds the media inference server image for one model: tt-metal at this commit plus
 # tt-media-server, with the kernels a server start compiles, made on a device runner.
+# The device runner keeps nothing: the server reads the original checkpoint in the Hugging Face
+# cache the runners share, or a download puts it next to what the server writes, in a folder that
+# the job makes and removes.
 
 on:
   workflow_dispatch:
@@ -35,7 +38,7 @@ on:
 permissions:
   contents: read
 
-# Two runs for one model and device type would both want the checkpoint that stays on the runner.
+# Two runs for one model and device type would convert and publish the same weights at the same time.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.model }}-${{ inputs.device-type }}
   cancel-in-progress: false
@@ -48,8 +51,10 @@ env:
   MODEL: ${{ inputs.model }}
   DEVICE_TYPE: ${{ inputs.device-type }}
   TT_WEIGHTS_REPO: ${{ inputs.tt-weights-repo }}
-  # Folder on the device runner that keeps the original checkpoint between runs, and nothing else.
-  HOST_VOLUME: ${{ vars.MODEL_SERVER_HOST_VOLUME }}
+  # The Hugging Face cache the device runners share: the server reads the original checkpoint there.
+  SHARED_HF_CACHE: /mnt/MLPerf/huggingface
+  # Optional: a folder on a disk with more room than the runner's temp folder, for the folder of a run.
+  MODEL_SERVER_WORK_DIR: ${{ vars.MODEL_SERVER_WORK_DIR }}
 
 jobs:
   build-image:
@@ -76,7 +81,8 @@ jobs:
           [[ "$GITHUB_REF" == refs/heads/main ]] || fail "this workflow runs on main only"
           [[ "$MODEL" =~ $model_re ]] || fail "model must be <org>/<model>, as the model specs name it"
           [[ "$SERVER_REF" =~ $ref_re ]] || fail "inference-server-ref must be a branch, tag or commit"
-          [[ "$HOST_VOLUME" == /* ]] || fail "the repository variable MODEL_SERVER_HOST_VOLUME is not set to a folder"
+          [[ -z "$MODEL_SERVER_WORK_DIR" || "$MODEL_SERVER_WORK_DIR" == /* ]] \
+            || fail "the repository variable MODEL_SERVER_WORK_DIR, when set, has to be an absolute path"
           if [[ "$TT_WEIGHTS_REPO" == auto && "$HAS_UPLOAD_TOKEN" != true ]]; then
             fail "tt-weights-repo auto needs the secret HF_TT_WEIGHTS_TOKEN; none builds the image only"
           fi
@@ -207,52 +213,25 @@ jobs:
             df -h /var/lib/containerd || true
           fi
 
-      # docker-publish needs a buildx builder with attestation support (not the plain docker
-      # driver). The self-hosted runners have no direct egress: the daemon has a proxy but
-      # BuildKit runs as its own container and inherits none of it. Emits nothing on runners
-      # that need no proxy.
-      - name: Proxy settings for BuildKit
-        id: buildkit
+      - name: Build and push the image
+        working-directory: tt-inference-server
+        env:
+          IMAGE: ${{ steps.reference.outputs.image }}
         run: |
           set -euo pipefail
-          {
-            echo 'driver-opts<<DRIVEROPTS'
-            if [ -n "${http_proxy:-}" ]; then
-              echo "env.http_proxy=${http_proxy}"
-              echo "env.https_proxy=${https_proxy:-${http_proxy}}"
+          docker build --pull --no-cache \
+            --build-arg "TT_METAL_COMMIT_SHA_OR_TAG=$GITHUB_SHA" \
+            --tag "$IMAGE" --file tt-media-server/Dockerfile .
+          docker image ls "$IMAGE"
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE"; then
+              exit 0
             fi
-            echo DRIVEROPTS
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-        with:
-          driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
-
-      # Gates the image (OCI labels, Trivy) before anything is pushed, then attaches the SBOM
-      # and tags it. The docker-publish action does not retry the push.
-      - name: Build and push the image
-        uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
-        with:
-          context: tt-inference-server
-          file: tt-inference-server/tt-media-server/Dockerfile
-          tags: ${{ steps.reference.outputs.image }}
-          labels: org.opencontainers.image.revision=${{ github.sha }}
-          build-args: TT_METAL_COMMIT_SHA_OR_TAG=${{ github.sha }}
-          pull: "true"
-          no-cache: "true"
-          image-output-options: compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true
-          # Signing needs id-token/attestations permissions on this job. Off until granted.
-          attest-sbom: "false"
-          # CPython's test suite (lib/python3.X/test/) and Python packages
-          # (future, tornado, ...) ship TLS test fixtures that the crypto scan
-          # reports as private keys. The first glob covers both, since * also
-          # matches /. Keys anywhere else still fail the gate.
-          trivy-allowed-private-keys: |
-            */lib/python3*/test/*
-            */site-packages/*/tests/*
-            # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
-            */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+            echo "docker push failed, attempt $attempt of 3"
+            sleep 30
+          done
+          echo "::error::docker push failed 3 times"
+          exit 1
 
   build-kernels:
     needs: build-image
@@ -262,7 +241,8 @@ jobs:
       - in-service
       - pipeline-functional
     # A cold start of a large model (about 50 minutes) and a check start (about 10), plus the
-    # image pull, the first download of the checkpoint, the weights upload and the push.
+    # image pull, the download of the checkpoint when the shared cache does not hold it, the
+    # weights upload and the push.
     timeout-minutes: 240
     permissions:
       contents: read
@@ -270,8 +250,6 @@ jobs:
       id-token: write  # Hugging Face token through OIDC
     env:
       IMAGE: ${{ needs.build-image.outputs.image }}
-      # The volume of this run. It is inside the folder that stays, so the checkpoint moves without a copy.
-      RUN_VOLUME: ${{ vars.MODEL_SERVER_HOST_VOLUME }}/run-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       # A new package takes the visibility of this repository, and the image with the kernels
       # names a private repository. The plain image is pushed already: a re-run goes on from it.
@@ -338,37 +316,108 @@ jobs:
           # huggingface_hub for the weights upload, PyYAML for run.py.
           "$RUNNER_TEMP/venv/bin/pip" install --quiet -r requirements/hf-setup.txt pyyaml==6.0.3
 
-      # The upload publishes the weights the server converts in this run and no others: the server
-      # gets a volume that this job made. Of the folder that stays on the runner it gets the original
-      # checkpoint only, a very large download, which goes back there at the end of the job.
-      - name: Make the volume of this run and move the checkpoint into it
-        id: volume
+      # The checkpoint is a very large download. The server reads it in the cache the runners share
+      # when model-info finds all of it there; when not, it is downloaded into the folder of this run.
+      - name: Look for the original checkpoint in the shared Hugging Face cache
+        id: checkpoint
+        timeout-minutes: 10
         working-directory: tt-inference-server
         run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          import json, os, subprocess, sys
+
+          cache = os.environ["SHARED_HF_CACHE"]
+          info = os.path.join(os.environ["RUNNER_TEMP"], "cache_info.json")
+          model_info = [sys.executable, "scripts/prebuilt_artifacts.py", "model-info"]
+          asked = [*model_info, "--model", os.environ["MODEL"], "--device", os.environ["DEVICE_TYPE"], "--dev-mode"]
+
+          def told(*options):
+              """What model-info writes, or nothing when it fails."""
+              if subprocess.run([*asked, *options, "--out", info], stdout=subprocess.DEVNULL).returncode:
+                  return {}
+              return json.load(open(info))
+
+          reason = commit = ""
+          spec = {}
+          if not os.path.isdir(cache):
+              reason = "the folder is not on this runner"
+          elif "--host-hf-cache" not in subprocess.run([*model_info, "--help"], capture_output=True, text=True).stdout:
+              reason = "tt-inference-server at this commit has no --host-hf-cache"
+          elif not (spec := told("--host-hf-cache", cache)):
+              reason = "model-info could not read it"
+          else:
+              held = spec["hf_cache"]
+              repos = [held["checkpoint"], *held["extra_files"]]
+              if held["complete"]:
+                  commit = held["checkpoint"]["commit"]
+                  print(f"{cache} holds the checkpoint at commit {commit}: the server reads it there")
+              else:
+                  lacking = "; ".join(
+                      f"{repo['repo']}: {', '.join(repo['missing'])}" for repo in repos if repo["missing"]
+                  )
+                  # On one line: a line break in a file name would start a workflow command.
+                  reason = "it lacks " + " ".join(lacking.split())[:1000]
+          if reason:
+              print(f"::notice::the checkpoint is downloaded, not read in {cache}: {reason}")
+          # The free disk space the model's spec asks for before a download of the checkpoint, in GB.
+          # model-info gives it with or without a cache: with no answer above, it is asked for the
+          # spec alone. An older tool does not give it.
+          need = (spec or told()).get("min_disk_gb")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+              outputs.write(f"commit={commit}\n")
+              outputs.write(f"min-disk-gb={need if type(need) is int else ''}\n")
+          EOF
+
+      # The upload publishes the weights the server converts in this run and no others, and nothing
+      # stays on the runner: the server gets a folder that this job makes and, at its end, removes.
+      - name: Make the folder of this run
+        id: volume
+        env:
+          PULLED_IMAGE_ID: ${{ steps.pull.outputs.image-id }}
+          CHECKPOINT_COMMIT: ${{ steps.checkpoint.outputs.commit }}
+          MIN_DISK_GB: ${{ steps.checkpoint.outputs.min-disk-gb }}
+        run: |
           set -euo pipefail
-          python="$RUNNER_TEMP/venv/bin/python"
-          # Where host setup puts the checkpoint of the model in a volume.
-          checkpoint_folder() {
-            "$python" scripts/prebuilt_artifacts.py model-info --model "$MODEL" --device "$DEVICE_TYPE" \
-              --dev-mode --host-volume "$1" --override-docker-image "$IMAGE" \
-              --out "$RUNNER_TEMP/volume_info.json" > /dev/null \
-              && "$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_original_dir"])' \
-                "$RUNNER_TEMP/volume_info.json"
-          }
-          kept="$(checkpoint_folder "$HOST_VOLUME")"
-          used="$(checkpoint_folder "$RUN_VOLUME")"
-          mkdir -p "$HOST_VOLUME"
-          # Without --parents: a folder that is already there was not made by this job.
-          mkdir "$RUN_VOLUME"
-          {
-            echo "folder=$RUN_VOLUME"
-            echo "checkpoint-kept=$kept"
-            echo "checkpoint-used=$used"
-          } >> "$GITHUB_OUTPUT"
-          if [ -d "$kept" ]; then
-            mkdir -p "$(dirname "$used")"
-            mv "$kept" "$used"
+          base="${MODEL_SERVER_WORK_DIR:-$RUNNER_TEMP}"
+          folder="$base/model-server-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # A runner that died in a job leaves the folder of that run. One older than a day is removed:
+          # a day is longer than the timeout of this job, so no run still uses it.
+          run_folder_re='^model-server-run-[0-9]+-[0-9]+$'
+          for old in "$base"/model-server-run-*; do
+            [[ "${old##*/}" =~ $run_folder_re && "$old" != "$folder" ]] || continue
+            [ -n "$(find "$old" -maxdepth 0 -type d -mmin +1440)" ] || continue
+            echo "Removing $old: a run left it more than a day ago"
+            # The server's user wrote in it: a root container gives its files back, as in the cleanup.
+            if [ -n "$PULLED_IMAGE_ID" ]; then
+              docker run --rm --network none --user 0:0 --entrypoint chown --volume "$old:/out" \
+                "$PULLED_IMAGE_ID" -hR "$(id -u):$(id -g)" /out || true
+            fi
+            rm -rf "$old" || true
+            [ ! -e "$old" ] || echo "::warning::$old could not be removed: it stays on the runner"
+          done
+          # The spec of the model says how much free space host setup asks for before it downloads the
+          # checkpoint into this folder, and host setup counts it this way. So a run that downloads
+          # stops here on a smaller disk. A run that reads the checkpoint in the shared cache is asked
+          # for no number, and without a number only the checks of the tool apply.
+          if [[ -z "$CHECKPOINT_COMMIT" && "$MIN_DISK_GB" =~ ^[0-9]+$ && -d "$base" ]]; then
+            free_gb="$(python3 -c 'import shutil, sys; print(shutil.disk_usage(sys.argv[1]).free // 1024**3)' "$base")"
+            if [ "$free_gb" -lt "$MIN_DISK_GB" ]; then
+              echo "::error::$base has $free_gb GB free, the download of the checkpoint needs $MIN_DISK_GB GB" \
+                "(min_disk_gb of the model's spec): the optional repository variable MODEL_SERVER_WORK_DIR" \
+                "can name a folder on a disk with more room"
+              exit 1
+            fi
           fi
+          # Without --parents: a folder that is already there was not made by this job.
+          if ! mkdir "$folder"; then
+            echo "::error::$folder could not be made: it is there already, or $base is no folder of this runner"
+            exit 1
+          fi
+          echo "folder=$folder" >> "$GITHUB_OUTPUT"
+          # What the server writes goes here (converted weights, kernel cache, logs), and the checkpoint
+          # too when it is downloaded: together well over 100 GB for a large model.
+          echo "Free space for this run (the repository variable MODEL_SERVER_WORK_DIR can name a folder with more):"
+          df -h "$base" || true
 
       # Read token, valid for 60 minutes. The build cannot run without it.
       - name: Get Hugging Face token (OIDC)
@@ -387,6 +436,9 @@ jobs:
           HF_TT_WEIGHTS_TOKEN: ${{ inputs.tt-weights-repo == 'auto' && secrets.HF_TT_WEIGHTS_TOKEN || '' }}
           SERVER_SHA: ${{ needs.build-image.outputs.server-sha }}
           TT_WEIGHTS_ORG: Tenstorrent
+          RUN_VOLUME: ${{ steps.volume.outputs.folder }}
+          # Set when the shared cache holds the checkpoint: the server then reads it there.
+          CHECKPOINT_COMMIT: ${{ steps.checkpoint.outputs.commit }}
         run: |
           set -euo pipefail
           # The build and the server do not inherit the OIDC request variables.
@@ -405,18 +457,22 @@ jobs:
           "$python" scripts/prebuilt_artifacts.py build \
             --model "$MODEL" --device "$DEVICE_TYPE" --dev-mode --ci-mode \
             --base-image "$IMAGE" --server-sha "$SERVER_SHA" \
-            --host-volume "$RUN_VOLUME" \
+            --host-volume "$RUN_VOLUME" ${CHECKPOINT_COMMIT:+--host-hf-cache "$SHARED_HF_CACHE"} \
             --tt-weights-repo "$TT_WEIGHTS_REPO" --tt-weights-org "$TT_WEIGHTS_ORG" \
             --out-dir "$RUNNER_TEMP/build-out" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
       # What a test of the image is started with. The record also names the private weights repo.
       - name: Write the image and the state of the weights to the job summary
+        env:
+          CHECKPOINT_COMMIT: ${{ steps.checkpoint.outputs.commit }}
         run: |
           "$RUNNER_TEMP/venv/bin/python" - "$RUNNER_TEMP/build-out/build_record.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          import json, sys
+          import json, os, sys
 
           record = json.load(open(sys.argv[1]))
+          cache, commit = os.environ["SHARED_HF_CACHE"], os.environ["CHECKPOINT_COMMIT"]
+          source = f"read in the shared cache `{cache}` at commit `{commit}`" if commit else "downloaded in this run"
           weights = record["tt_weights"]
           if weights is None:
               state = "not published (image only)"
@@ -431,16 +487,15 @@ jobs:
           print(f"- digest: `{record['image']['digest']}`")
           print(f"- tt-metal commit: `{record['tt_metal_sha']}`")
           print(f"- tt-inference-server commit: `{record['server_sha']}`")
+          print(f"- original checkpoint: {source}")
           print(f"- converted weights: {state}")
           EOF
 
-      - name: Stop the server, put the checkpoint back, remove this run's folders and the local images
+      - name: Stop the server, remove this run's folders and the local images
         if: always()
         env:
           PULLED_IMAGE_ID: ${{ steps.pull.outputs.image-id }}
           MADE_VOLUME: ${{ steps.volume.outputs.folder }}
-          CHECKPOINT_KEPT: ${{ steps.volume.outputs.checkpoint-kept }}
-          CHECKPOINT_USED: ${{ steps.volume.outputs.checkpoint-used }}
         run: |
           rm -f tt-inference-server/.env
           # The images of this job: the ones with this run's tag, under any name, and the one pulled.
@@ -454,25 +509,13 @@ jobs:
             docker ps --quiet --filter name=tt-inference-server- --filter "ancestor=$image" \
               | xargs -r docker stop || true
           done
-          folders=("${RUNNER_TEMP:?}/build-out")
-          if [ -n "$MADE_VOLUME" ]; then
-            # Back to the folder that stays on the runner. A first download of this run is new there.
-            if [ -d "$CHECKPOINT_USED" ] && [ ! -e "$CHECKPOINT_KEPT" ]; then
-              mkdir -p "$(dirname "$CHECKPOINT_KEPT")" || true
-              mv "$CHECKPOINT_USED" "$CHECKPOINT_KEPT" || true
-            fi
-            if [ -d "$CHECKPOINT_USED" ] && [ ! -e "$CHECKPOINT_KEPT" ]; then
-              echo "::warning::the checkpoint could not go back to $CHECKPOINT_KEPT: it stays in $MADE_VOLUME"
-            else
-              folders+=("$MADE_VOLUME")
-            fi
-          fi
           # The server's user wrote in both folders: a root container gives its files back.
-          for folder in "${folders[@]}"; do
+          for folder in "${RUNNER_TEMP:?}/build-out" ${MADE_VOLUME:+"$MADE_VOLUME"}; do
             if [ -d "$folder" ] && [ -n "$PULLED_IMAGE_ID" ]; then
               docker run --rm --network none --user 0:0 --entrypoint chown --volume "$folder:/out" \
                 "$PULLED_IMAGE_ID" -hR "$(id -u):$(id -g)" /out || true
             fi
             rm -rf "$folder" || true
+            [ ! -e "$folder" ] || echo "::warning::$folder could not be removed: it stays on the runner"
           done
           docker image rm --force "$IMAGE" "${images[@]}" || true

@@ -1,5 +1,8 @@
-# The dev image built from the same commit as the build artifact copied in below.
-FROM ${TT_METAL_DEV_IMAGE} as base
+# The wheel is only mounted for the install below, so it never lands in an image layer.
+FROM scratch AS wheel
+COPY ttnn-*.whl /
+
+FROM ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:${TT_METAL_DEV_VERSION} as base
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -13,11 +16,22 @@ LABEL org.opencontainers.image.licenses=MIT
 # Switch to user "user"
 USER user
 
-RUN git clone https://github.com/tenstorrent/tt-metal --recurse-submodules /home/user/tt-metal
+# Everything under /home/user ends up mode 777 (for cross-user MPI runs). Each step sets
+# that mode on the files it writes: a mode change in a later step stores the whole file again.
+#
+# Fetch only the commit under test. The tests don't read the history, and a full clone
+# adds about 3 GB of already-compressed pack to every image. An empty SHA would make the
+# fetch take every branch, so fail instead.
+RUN test -n "${TT_METAL_COMMIT_SHA}" \
+    && git init -q /home/user/tt-metal \
+    && cd /home/user/tt-metal \
+    && git remote add origin https://github.com/tenstorrent/tt-metal \
+    && git fetch -q --depth 1 origin ${TT_METAL_COMMIT_SHA} \
+    && git checkout -q FETCH_HEAD \
+    && git submodule update --init --recursive --depth 1 \
+    && chmod -R 777 /home/user/tt-metal
 
 WORKDIR /home/user/tt-metal
-
-RUN git reset --hard ${TT_METAL_COMMIT_SHA} && git submodule update --init --recursive
 
 ENV PYTHONPATH=/home/user/tt-metal
 ENV LD_LIBRARY_PATH=/home/user/tt-metal/build/lib
@@ -26,22 +40,25 @@ ENV TT_METAL_HOME=/home/user/tt-metal
 RUN ls -hal
 
 # Can delete these to reduce container image size?
-COPY _tt-metal/build/ ./build/
-COPY _tt-metal/runtime/ ./runtime/
-COPY ttnn-*.whl ./
+COPY --chmod=777 _tt-metal/build/ ./build/
+COPY --chmod=777 _tt-metal/runtime/ ./runtime/
 
 # UMD api_tests locate their YAML descriptors (soc_descs, cluster_descriptor_examples, ...)
 # relative to the working directory unless UMD_DESCRIPTORS_PATH is set; this image keeps
 # sources under /home/user/tt-metal.
 ENV UMD_DESCRIPTORS_PATH=/home/user/tt-metal/tt_metal/third_party/umd/descriptors
 
-RUN uv pip install $(ls -1 *.whl)
+# No cache, so uv's cache doesn't land in the layer either.
+RUN --mount=type=bind,from=wheel,target=/tmp/wheel uv pip install --no-cache /tmp/wheel/ttnn-*.whl
 
 RUN TRACY_NO_INVARIANT_CHECK=1 TT_METAL_SKIP_ETH_CORES_WITH_RETRAIN=1 ./build/test/tt_metal/unit_tests_dispatch --gtest_filter="UnitMeshCQSingleCardBufferFixture.ShardedBufferLarge*ReadWrites" --gtest_list_tests
-RUN TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'
+# Python 3.10 writes frozenset constants into .pyc files in string-hash order, which is
+# random per process. A fixed seed keeps that order the same from build to build.
+RUN PYTHONHASHSEED=0 TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'
 
-# Give other full access to the user directory (for cross-user MPI runs)
-RUN sudo chmod -R 777 /home/user
+# Give other full access to the user directory (for cross-user MPI runs). Only touch
+# what isn't 777 yet, so this layer holds just the few files written since.
+RUN sudo find /home/user ! -perm 777 -exec chmod 777 {} +
 
 # Allow files with insecure permissions to be used as authorized keys by disabling SSH StrictModes (for MPI operator key mounts)
 RUN sudo mkdir -p /run/sshd

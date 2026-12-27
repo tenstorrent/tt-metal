@@ -128,7 +128,8 @@ def inspect_mcast_ct(kernel, prefix="mcast"):
     fields["data_ready"] = take()
     if fields["flags"] & 1:
         fields["consumer_ready"] = take()
-    if (fields["flags"] >> 3) & 3:
+    # Chain relays and rotating Flag senders (bit 19 without the Counter bit) carry a signal source.
+    if (fields["flags"] >> 3) & 3 or (control & (1 << 19) and not fields["flags"] & 2):
         fields["signal_source"] = take()
     if control & (1 << 18):
         fields["remote"] = take()
@@ -357,6 +358,8 @@ def _run_channel(
     # The config getter uses the runtime NOC enum, while ttnn.NOC is the descriptor enum.
     noc = config.noc.value
     counter = config.data_ready == ttnn.McastDataReady.Counter
+    # Rotating Flag senders send only VALID.
+    rotating_flag = not counter and len(specs[0][1]) > 1
     # specs are (exact logical receivers, ordered logical senders).
     all_coords = {c for receivers, senders in specs for c in receivers + senders}
     width = max(c[0] for c in all_coords) + (2 if with_barrier else 1)
@@ -470,7 +473,7 @@ def _run_channel(
         for index, coord in enumerate(dispatch):
             if coord in all_coords:
                 if control:
-                    expected = rounds if counter else control_value
+                    expected = rounds if counter else 1 if rotating_flag else control_value
                     assert actual[index, 0].contiguous().view(torch.int32).flatten()[0].item() == expected, coord
                 else:
                     group_index = next(i for i, (receivers, _) in enumerate(specs) if coord in receivers)
@@ -487,7 +490,7 @@ def _run_channel(
                 pages = (max_pages if r % 2 else 1) if dynamic else 1
                 if control or (mixed_events and r % 2):
                     assert actual[index, max_pages * r].contiguous().view(torch.int32).flatten()[0].item() == (
-                        r + 1 if counter else control_value + (r % 3 if mixed_events else 0)
+                        r + 1 if counter else 1 if rotating_flag else control_value + (r % 3 if mixed_events else 0)
                     )
                 else:
                     for p in range(pages):

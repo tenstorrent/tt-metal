@@ -47,12 +47,18 @@ def _mla(rows, cutoff):
     )
 
 
-def _capture(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0, planner=None, cutoff=None):
+def _capture(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0, planner=None, cutoff=None, max_seq_len=8):
     region = _Region(region_mb * MB)
     region.used = used_before_mb * MB  # e.g. another capture made earlier on the device
     rt = object.__new__(TtPrefillRuntime)
     rt.config = SimpleNamespace(
-        forward_chunks=4, use_trace=True, num_layers=1, is_last_rank=True, chunk_size=1, max_seq_len=8
+        forward_chunks=4,
+        use_trace=True,
+        num_layers=1,
+        is_last_rank=True,
+        chunk_size=1,
+        max_seq_len=max_seq_len,
+        num_users=1,
     )
     rt.mtp_predictor = None
     rt._on_layer_complete = None
@@ -66,6 +72,8 @@ def _capture(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0, plan
     )
     rt._controller = _Controller(region, full_mb * MB)
     rt._trace_d2h_service = None
+    rt._trace_output = None
+    rt._trace_indices_out = None
     rt._controllers_by_real_count = {}
     rt._forward_traced = lambda kv: None
     rt._forward_traced_with_empty_tail = lambda kv, real, capture: None
@@ -103,6 +111,11 @@ def test_captures_stop_when_the_region_cannot_hold_a_full_capture(
 ):
     rt = _capture(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb)
     assert sorted(rt._controllers_by_real_count) == counts
+
+
+def test_capture_only_reachable_occupancies(monkeypatch):
+    rt = _capture(monkeypatch, 100, 20, 10, max_seq_len=1)
+    assert rt._trace_captured and list(rt._controllers_by_real_count) == [1]
 
 
 def test_the_full_dispatching_capture_comes_before_the_optional_ones(monkeypatch):

@@ -42,12 +42,14 @@
 #include <gtest/gtest.h>
 
 #include "device_fixture.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/llrt/hal/tt-2xx/quasar/qa_att_windows.hpp"
 #include "tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -114,6 +116,15 @@ std::string iter_mode_name(IterMode m) {
 // The HW AddrGen transfer path is compiled in only for ATT builds (qa_hal.cpp defines NOC_ATT_ENABLED iff
 // TT_METAL_NOC_ATT is set); without it every transfer address is software.
 bool att_enabled() { return std::getenv("TT_METAL_NOC_ATT") != nullptr; }
+
+// Whether the active ATT map (MetalEnvImpl may switch the one TT_METAL_NOC_ATT names) gives DRAM the workers' bank
+// shift. Only then can an L1 tensor and a DRAM tensor share an address generator.
+bool dram_shares_worker_shift() {
+    const auto map_name = MetalContext::instance().rtoptions().get_noc_att_map();
+    const quasar_att::MapInfo* map_info = map_name.has_value() ? quasar_att::find_map(*map_name) : nullptr;
+    return map_info == nullptr || noc_att::map_window(map_info->map, noc_att::WindowClass::Dram).endpoint_shift ==
+                                      noc_att::map_window(map_info->map, noc_att::WindowClass::Worker).endpoint_shift;
+}
 
 // Host check: does the HW AddrGen serve this device's interleaved `type` banks? Needs no per-bank offset, and for L1
 // bank i's ATT selector == bank 0's + i (the same check the JIT build makes;
@@ -1487,8 +1498,9 @@ INSTANTIATE_TEST_SUITE_P(
 //     a parked sequence (spilling the least recently used one);
 //   - the write sequence has a destination side to itself: seeked once and never spilled, however the reads behave.
 // Sources and destinations may have different layouts (even different memories: an L1-sharded source with a DRAM
-// destination walks two different ATT windows on the two sides of one address generator). The copied page size and
-// page count must match.
+// destination walks two different ATT windows on the two sides of one address generator). On a map whose DRAM bank
+// shift differs from the workers', an L1 and a DRAM tensor cannot share a generator, so the reads hold
+// both generators and every write goes to software. The copied page size and page count must match.
 struct MixedParam {
     std::string src_layout;
     std::string dst_layout;
@@ -1611,13 +1623,16 @@ TEST_P(TensorAccessorAddrgenMixed, ReadsAndWritesDoNotCompete) {
     std::vector<uint32_t> stats;
     slow_dispatch::ReadFromL1(device, node, stats_region->address(), kNumStatsWords * sizeof(uint32_t), stats);
     const uint32_t transfers = (kNumSrc + kNumDst) * pages;
+    // Several tensors per direction: the reads share their sides by reloading. When L1 and DRAM bank shifts
+    // differ, the reads hold both generators and every write goes to software.
+    const bool shifts_differ = lc.buffer_type != lc_dst.buffer_type && !dram_shares_worker_shift();
     expect_transfer_stats(
         "mixed",
         stats,
         transfers,
         IterMode::PageIdLoop,
         /*addrgen_allowed=*/true,
-        /*expected_sw=*/0u);  // several tensors per direction: the reads share their sides by reloading
+        /*expected_sw=*/shifts_differ ? kNumDst * pages : 0u);
 
     // Every tensor is a distinct record, reads and writes separate (dst0/dst1 never appear as read).
     const ll_api::BufRwInfo rw = query_buf_rw(workload, device, "mixed");
@@ -1666,6 +1681,7 @@ enum class Mode : uint32_t {
     ShardPagesPartial = 1,
     TxnIdL1 = 2,
     InlineDwWrite = 3,
+    ExplicitPageSize = 4,
 };
 
 std::string mode_name(Mode m) {
@@ -1674,6 +1690,7 @@ std::string mode_name(Mode m) {
         case Mode::ShardPagesPartial: return "ShardPagesPartial";
         case Mode::TxnIdL1: return "TxnIdL1";
         case Mode::InlineDwWrite: return "InlineDwWrite";
+        case Mode::ExplicitPageSize: return "ExplicitPageSize";
     }
     return "?";
 }
@@ -1702,7 +1719,17 @@ std::vector<Param> params() {
     add(Mode::ShardPagesPartial, {"HeightL1", "WidthDram", "NdRoundRobinL1", "NdBlockRoundRobinL1"});
     add(Mode::TxnIdL1, {"InterleavedDram", "InterleavedL1", "HeightL1", "NdBlockRoundRobinL1"});
     add(Mode::InlineDwWrite, {"InterleavedL1", "HeightL1"});
+    add(Mode::ExplicitPageSize, {"InterleavedDramUnalignedRow", "InterleavedL1UnalignedRow"});
     return out;
+}
+
+// ExplicitPageSize layouts: ROW_MAJOR rows of 20 bytes, which isn't a multiple of any bank alignment, so a bank holds
+// them an aligned page apart. Only this mode uses them. The test sets rows from the bank count.
+std::vector<unit_tests::dm::ta_addrgen::LayoutCase> unaligned_row_cases() {
+    return {
+        {.name = "InterleavedDramUnalignedRow", .buffer_type = BufferType::DRAM, .cols = 5},
+        {.name = "InterleavedL1UnalignedRow", .buffer_type = BufferType::L1, .cols = 5},
+    };
 }
 
 }  // namespace api_cov
@@ -1715,10 +1742,16 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
     using api_cov::Mode;
     const auto& p = GetParam();
     auto& device = *devices_.at(0);
-    const auto cases = layout_cases();
+    auto cases = layout_cases();
+    const auto unaligned = api_cov::unaligned_row_cases();
+    cases.insert(cases.end(), unaligned.begin(), unaligned.end());
     const auto it = std::find_if(cases.begin(), cases.end(), [&](const LayoutCase& c) { return c.name == p.layout; });
     ASSERT_NE(it, cases.end()) << p.layout;
-    const LayoutCase lc = resolve_grid(device, *it);
+    LayoutCase lc = resolve_grid(device, *it);
+    if (p.mode == Mode::ExplicitPageSize) {
+        // Enough pages to wrap around the banks twice, whatever the device has (see ta_api_copy's mode 4).
+        lc.rows = (2 * device.allocator()->get_num_banks(lc.buffer_type)) + 1;
+    }
     if (const auto reason = skip_reason(device, lc); !reason.empty()) {
         GTEST_SKIP() << lc.name << ": " << reason;
     }
@@ -1726,6 +1759,8 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
     const uint32_t page_size = page_size_bytes(lc);
     const uint32_t pages = num_pages(lc);
     const uint32_t words_per_page = page_size / sizeof(uint32_t);
+    // A scratchpad slot per page, an aligned page apart like the pages in a bank.
+    const uint32_t slot_size = tt::align(page_size, device.allocator()->get_alignment(lc.buffer_type));
     const TensorSpec tensor_spec = make_tensor_spec(lc);
     MeshTensor src_tensor = MeshTensor::allocate_on_device(device, tensor_spec);
     MeshTensor dst_tensor = MeshTensor::allocate_on_device(device, tensor_spec);
@@ -1734,7 +1769,7 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
         .unique_id = m2::KernelSpecName{"api"},
         .source = std::filesystem::path{api_cov::kKernel},
         .num_threads = 1,
-        .compile_time_args = {{"mode", static_cast<uint32_t>(p.mode)}, {"num_pages", pages}},
+        .compile_time_args = {{"mode", static_cast<uint32_t>(p.mode)}, {"num_pages", pages}, {"page_size", page_size}},
         .runtime_arg_schema = {.runtime_arg_names = {"report_addr"}},
         .hw_config = m2::DataMovementHardwareConfig{},
     };
@@ -1747,7 +1782,7 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
         .name = "ta_api_copy",
         .kernels = {kernel},
         .scratchpads = {m2::ScratchpadSpec{
-            .unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = pages * page_size}},
+            .unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = pages * slot_size}},
         .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"api"})},
     };
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src"}, .spec = tensor_spec});
@@ -1811,6 +1846,10 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
         return;
     }
     EXPECT_GT(hw, 0u) << "a bound accessor's transfers should use the address generator";
+    if (p.mode == Mode::ExplicitPageSize) {
+        // Only the start of each of the four runs (two per direction) may take software.
+        EXPECT_GE(hw + 4, requests) << "the address generator should serve the pages across the bank wraps";
+    }
     if (api_cov::may_push(p.mode)) {
         EXPECT_GT(pushes, 0u) << "streaming transfers through Noc::async_read / async_write should push";
         EXPECT_LE(pushes, hw);

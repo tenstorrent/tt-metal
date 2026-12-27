@@ -23,7 +23,7 @@ differences, each of which the per-layer schedules or the HF-attribute config be
 4. Indexer reuse (``indexer_types``) follows an explicit pattern, not GLM's freq/offset formula.
    Indexer queries come from the hidden state (LayerNorm then ``wq_b``), not from a q latent.
 5. SSMax: attention and indexer queries are multiplied by a learned per-head
-   ``scale * ln(pos + 1) + bias``. This is not Mistral Small 4's ``llama_4_scaling_beta``.
+   ``scale * ln(pos + 1) + bias``.
 6. LeRoPE: RoPE inverse frequencies are multiplied by a learned ``exp(alpha)``.
 7. YaRN (factor 2048 over a 512-token window) shapes the frequencies only. The softmax scale is
    a plain ``qk_head_dim ** -0.5`` (``rope_parameters.attention_factor`` 1.0, ``yarn.apply_scale``
@@ -42,7 +42,6 @@ class MistralLarge4Config:
 
     # Core dimensions
     EMB_SIZE = 6144  # hidden_size
-    USE_FUSED_PREFILL_RMSNORM = True
     # The dense FFN (layer 0) fuses its TP gather and reduce-scatter into its matmuls, as GLM-5.3's.
     FUSE_DENSE_FFN_TP_COLLECTIVES = True
     FABRIC_PAYLOAD_SIZE = EMB_SIZE  # max fabric packet payload; must stay in sync with migration code
